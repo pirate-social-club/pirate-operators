@@ -179,6 +179,7 @@ export function localCanonicalCommunity(
         return {
           config: opening,
           community: attemptCommunity,
+          openedLive: true,
           async verifyFreshAuthority() {
             const recheckStarted = Date.now();
             let fresh: CommunityConfig;
