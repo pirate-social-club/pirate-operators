@@ -19,7 +19,9 @@
  * 8. The minute job of the new version rewrites or cleans up an object, or a
  *    job is queued, before or during the restore. Every restore then refuses.
  * 9. A cut comes between Docker and the record of the old container: it is
- *    removed or created, and its record still says otherwise. */
+ *    removed or created, and its record still says otherwise.
+ * 10. A cut comes inside Docker's own removal. Docker then lists the container
+ *    as dead for ever, and every repeat refuses that state. */
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { link, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
@@ -271,6 +273,33 @@ test("a cut between Docker and the record of the old container can be repeated",
     assert.deepEqual((await f.docker.readState()).containers.map((row) => [row.Name, row.State.Running]), [[name, true]]);
     await serves(f);
   }
+});
+
+test("a container that a cut removal left dead is removed by the next run", async (t) => {
+  type Change = Parameters<typeof inject>[1];
+  const cases: { name: string; phase: string; first: Change; cut: "upgrade" | "rollback" | "restore-backup"; next: "upgrade" | "rollback" | "restore-backup"; dead: 1 | 2 }[] = [
+    { name: "the old one, then forward", phase: "retiring_prior", first: {}, cut: "upgrade", next: "upgrade", dead: 1 },
+    { name: "the old one, then back", phase: "retiring_prior", first: {}, cut: "upgrade", next: "rollback", dead: 1 },
+    { name: "the new one before its start", phase: "creating", first: { injectLostReply: "create" }, cut: "rollback", next: "rollback", dead: 2 },
+    { name: "the new one after its start", phase: "starting", first: { injectLostReply: "start" }, cut: "restore-backup", next: "restore-backup", dead: 2 },
+  ];
+  for (const { name, phase, first, cut, next, dead } of cases) await t.test(name, async (t) => {
+    const f = await createDisposableInstallationFixture(t), paths = at(f);
+    const [older, newer] = [f.priorPolicy, f.successorPolicy].map((policy) => "/" + policy.body.target.containers[0]!.name);
+    await inject(f, cut === "upgrade" ? { injectCutRemoval: true } : first);
+    assert.notEqual((await runOperatorCli(f.cliConfigPath, "upgrade")).exitCode, 0);
+    assert.equal((await readPrivateJSON<Web2UpgradeJournal>(paths.journal)).phase, phase);
+    if (cut !== "upgrade") {
+      await inject(f, { injectCutRemoval: true });
+      assert.notEqual((await runOperatorCli(f.cliConfigPath, cut)).exitCode, 0);
+    }
+    assert.deepEqual((await f.docker.readState()).containers.map((row) => [row.Name, row.State.Status]), [[dead === 1 ? older : newer, "dead"]]);
+    const again = await runOperatorCli(f.cliConfigPath, next);
+    assert.equal(again.exitCode, 0, again.stderr);
+    for (const path of [paths.journal, paths.restoring, paths.guard]) await assert.rejects(lstat(path), { code: "ENOENT" });
+    assert.deepEqual((await f.docker.readState()).containers.map((row) => [row.Name, row.State.Running]), [[next === "upgrade" ? newer : older, true]]);
+    await serves(f);
+  });
 });
 
 test("the lock of a killed upgrade tool is released only when its owner is gone", async (t) => {

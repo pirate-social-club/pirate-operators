@@ -4841,9 +4841,9 @@ async function runStoppedWeb2Rollback(
   };
 
   const containerHasEverStarted = (actual: {
-    State: { Status?: string; Running?: boolean; Pid?: number; StartedAt?: string };
+    State: { Status?: string; Running?: boolean; Dead?: boolean; Pid?: number; StartedAt?: string };
   }) =>
-    actual.State.Status !== "created" ||
+    (actual.State.Status !== "created" && actual.State.Dead !== true) ||
     actual.State.Running === true ||
     actual.State.Pid !== 0 ||
     (typeof actual.State.StartedAt === "string" &&
@@ -6552,7 +6552,9 @@ async function runWeb2BackupRestore(
             String(obs.finishedAt ?? "") &&
           Number(row.actual.State?.ExitCode ?? 0) ===
             Number(obs.exitCode ?? 0) &&
-          String(row.actual.State?.Status ?? "") === String(obs.status ?? ""),
+          (String(row.actual.State?.Status ?? "") === String(obs.status ?? "") ||
+            // Its removal had begun and was cut.
+            (allowAlreadyRemoved && row.actual.State?.Dead === true)),
         "web2_restore_successor_custody_changed",
         409,
       );

@@ -509,6 +509,8 @@ export interface UpgradeDockerState {
   counts: { create: number; start: number; stop: number; rm: number };
   injectLostReply?: "stop" | "rm" | "create" | "start" | null;
   injectRefusalNoEffect?: "stop" | "rm" | "create" | "start" | null;
+  /** Docker is cut inside its next removal and calls the container dead. */
+  injectCutRemoval?: boolean;
   injectConfigDriftImage?: string | null;
   injectStartFailure?: boolean;
   /** What Docker reports for a container that had to be killed, until reset. */
@@ -737,6 +739,13 @@ if (args[0] === "container" && args[1] === "rm") {
     process.stderr.write("simulated no-effect rm refusal\\n");
     process.exit(1);
   }
+  if (!isPreflightProbe && state.injectCutRemoval) {
+    state.injectCutRemoval = false;
+    Object.assign(state.containers[idx].State, { Status: "dead", Dead: true });
+    write(state);
+    process.stderr.write("simulated cut removal\\n");
+    process.exit(1);
+  }
   if (!isPreflightProbe) state.counts.rm++;
   state.containers.splice(idx, 1);
   const lost = !isPreflightProbe && state.injectLostReply === "rm";
@@ -750,6 +759,10 @@ if (args[0] === "container" && args[1] === "start") {
   const id = args[args.length - 1];
   const row = state.containers.find((c) => c.Id === id);
   if (!row) process.exit(1);
+  if (row.State.Dead) {
+    process.stderr.write("container is marked for removal and cannot be started\\n");
+    process.exit(1);
+  }
   if (state.injectStartFailure || state.injectRefusalNoEffect === "start") {
     state.injectStartFailure = false;
     if (state.injectRefusalNoEffect === "start") state.injectRefusalNoEffect = null;
