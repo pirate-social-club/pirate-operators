@@ -1,7 +1,7 @@
 // Source playback transition cases from pirate-web-solid c7cb87835a1858a1955c820b03d566365e6d42db; imports adapted. UNRUN.
 import type { JSX } from "@solidjs/web";
 import { render as solidRender } from "@solidjs/web";
-import { createSignal } from "solid-js";
+import { createSignal, flush } from "solid-js";
 import { afterEach, expect, test, vi } from "vitest";
 import { KaraokePracticeSurface } from "../src/karaoke/practice-surface.tsx";
 import {
@@ -120,6 +120,89 @@ test("starts the backing track once the scored microphone session becomes active
   expect(play).not.toHaveBeenCalled();
   setStatus("active");
   await vi.waitFor(() => expect(play).toHaveBeenCalledOnce());
+});
+
+test("closing leaves at once before singing and asks first during it", async () => {
+  vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue();
+  vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
+  const [status, setStatus] = createSignal<"idle" | "active">("idle");
+  const onExit = vi.fn();
+  const host = document.createElement("div");
+  document.body.appendChild(host);
+  cleanups.push(
+    mountUi(
+      () => (
+        <KaraokePracticeSurface
+          title="Fixture song"
+          lines={[]}
+          singingStatus={status()}
+          onStartSinging={() => {}}
+          onExit={onExit}
+        />
+      ),
+      host,
+    ),
+  );
+  const close = () =>
+    host.querySelector<HTMLButtonElement>('button[aria-label="Exit karaoke"]')!.click();
+  const dialog = () => document.body.querySelector<HTMLElement>('[role="dialog"]');
+
+  close();
+  expect(onExit).toHaveBeenCalledTimes(1);
+  expect(dialog()).toBeNull();
+
+  setStatus("active");
+  flush();
+  close();
+  await vi.waitFor(() =>
+    expect(dialog()?.textContent).toContain("Stop singing?"),
+  );
+  button(dialog()!, "Keep singing")!.click();
+  await vi.waitFor(() => expect(dialog()).toBeNull());
+  expect(onExit).toHaveBeenCalledTimes(1);
+
+  close();
+  await vi.waitFor(() => expect(dialog()).not.toBeNull());
+  button(dialog()!, "Stop")!.click();
+  expect(onExit).toHaveBeenCalledTimes(2);
+});
+
+test("a take that ends behind the stop question does not ask again on the next take", async () => {
+  vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue();
+  vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
+  const [status, setStatus] = createSignal<"idle" | "active" | "ended" | "error">("idle");
+  const onExit = vi.fn();
+  const host = document.createElement("div");
+  document.body.appendChild(host);
+  cleanups.push(
+    mountUi(
+      () => (
+        <KaraokePracticeSurface
+          title="Fixture song"
+          lines={[]}
+          singingStatus={status()}
+          onStartSinging={() => {}}
+          onExit={onExit}
+        />
+      ),
+      host,
+    ),
+  );
+  const dialog = () => document.body.querySelector('[role="dialog"]');
+  for (const end of ["ended", "error"] as const) {
+    setStatus("active");
+    flush();
+    expect(dialog()).toBeNull();
+    host.querySelector<HTMLButtonElement>('button[aria-label="Exit karaoke"]')!.click();
+    await vi.waitFor(() => expect(dialog()?.textContent).toContain("Stop singing?"));
+    setStatus(end);
+    await vi.waitFor(() => expect(dialog()).toBeNull());
+  }
+  setStatus("active");
+  flush();
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  expect(dialog()).toBeNull();
+  expect(onExit).not.toHaveBeenCalled();
 });
 
 test("keeps route recovery status visible and actionable while a take is active", async () => {

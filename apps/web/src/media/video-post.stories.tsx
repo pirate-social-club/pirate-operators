@@ -102,6 +102,15 @@ const PAUSED: MediaStatus = {
   expiresAt: 4_102_444_800_000,
 };
 
+/** A take whose bytes the server is still waiting for. */
+const UPLOADING: MediaStatus = {
+  id: PAUSED.id,
+  state: "uploading",
+  purpose: "public-feed",
+  canRetry: false,
+  expiresAt: PAUSED.expiresAt,
+};
+
 async function savedTake(): Promise<MediaAttempt> {
   const bytes = new Uint8Array(8);
   const intent: MediaIntent = {
@@ -249,6 +258,63 @@ export const ChooseFileComputer: Story = {
   play: async ({ canvasElement }) => {
     await userEvent.click(await button(canvasElement, "Next"));
     await button(canvasElement, "Choose a video");
+  },
+};
+
+/** The saved take on its way up; the simulated server never answers the bytes. */
+function UploadingPost() {
+  let saved: MediaAttempt | null = null;
+  return (
+    <VideoPost
+      ports={{
+        ...ports(),
+        storage: {
+          exclusive: (work) => work(),
+          load: async () =>
+            (saved ??= { ...(await savedTake()), status: { ...UPLOADING }, pending: "upload" }),
+          save: async (record) => {
+            saved = record;
+          },
+          remove: async () => {
+            saved = null;
+          },
+        },
+      }}
+      client={mediaClient(
+        () => "story",
+        (_input, init) =>
+          init?.method === "PUT"
+            ? new Promise((_resolve, reject) =>
+                init.signal?.addEventListener("abort", () => reject(new DOMException("Stopped", "AbortError"))),
+              )
+            : Promise.resolve(
+                new Response(JSON.stringify(UPLOADING), { headers: { "content-type": "application/json" } }),
+              ),
+      )}
+    />
+  );
+}
+
+export const Uploading: Story = {
+  ...phone,
+  render: () => <UploadingPost />,
+  play: async ({ canvasElement }) => {
+    await button(canvasElement, "Stop");
+    await expect(within(canvasElement).getByRole("heading", { name: "Uploading" })).toBeInTheDocument();
+  },
+};
+
+export const UploadStopped: Story = {
+  name: "Upload stopped",
+  ...phone,
+  render: () => <UploadingPost />,
+  play: async ({ canvasElement }) => {
+    await userEvent.click(await button(canvasElement, "Stop"));
+    await button(canvasElement, "Try again");
+    await waitFor(() =>
+      expect(within(canvasElement).getByText("Stopped. Your video is saved here.")).toBeInTheDocument(),
+    );
+    await button(canvasElement, "Start over");
   },
 };
 

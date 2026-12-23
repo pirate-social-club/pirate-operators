@@ -157,7 +157,7 @@ test("hosted Send is explicit navigation; reload/history never replays a transfe
   await page.getByRole("button", { name: "Send", exact: true }).click();
   let dialog = page.getByRole("dialog", { name: "Send test USDm" });
   await expect(dialog.getByText(/Max reserves a fee allowance/)).toBeVisible();
-  await dialog.getByRole("button", { name: "Continue", exact: true }).click();
+  await dialog.getByRole("button", { name: "Next", exact: true }).click();
   await dialog
     .getByRole("button", { name: "Continue in wallet", exact: true })
     .click();
@@ -330,10 +330,10 @@ test("quoted Max reviews exact fee/recipient; reload and explicit retry keep the
   const errors = await fixture(page, "quoted"),
     dialog = await reviewQuoted(page);
   await dialog
-    .getByRole("button", { name: "Authorize send", exact: true })
+    .getByRole("button", { name: "Send 0.028 test USDm", exact: true })
     .click();
   await expect(
-    dialog.getByText(/The network is checking this send/),
+    dialog.getByRole("heading", { name: "Sending", exact: true }),
   ).toBeVisible();
   const before = await page.evaluate(
     () =>
@@ -367,7 +367,7 @@ test("quoted Max reviews exact fee/recipient; reload and explicit retry keep the
     },
   ]);
   await page.reload();
-  await page.getByRole("button", { name: "Review same guarded Send" }).click();
+  await page.getByRole("button", { name: "Retry this send" }).click();
   await expect.poll(() => count(page, "fixture_guard_calls")).toBe(2);
   expect(await count(page, "fixture_prepares")).toBe(1);
   expect(
@@ -377,12 +377,10 @@ test("quoted Max reviews exact fee/recipient; reload and explicit retry keep the
     ),
   ).toBe(before);
   await page
-    .getByRole("button", { name: "Refresh status", exact: true })
+    .getByRole("button", { name: "Check again", exact: true })
     .click();
   await expect(
-    page.getByText(
-      "This send is confirmed. The test USDm arrived at the recipient.",
-    ),
+    page.getByRole("heading", { name: "Sent", exact: true }),
   ).toBeVisible();
   expect(errors).toEqual([]);
 });
@@ -394,11 +392,11 @@ test("lost prepare response recovers the server intent before any fresh details 
     localStorage.setItem("fixture_prepare_failure", "true"),
   );
   const dialog = page.getByRole("dialog", { name: "Send test USDm" });
-  await dialog.getByLabel("Send to", { exact: true }).fill(recipient);
-  await dialog.getByLabel("Amount (test USDm)").fill("0.001");
-  await dialog.getByRole("button", { name: "Continue", exact: true }).click();
+  await dialog.getByLabel("To", { exact: true }).fill(recipient);
+  await dialog.getByLabel("Amount", { exact: true }).fill("0.001");
+  await dialog.getByRole("button", { name: "Next", exact: true }).click();
   await dialog
-    .getByRole("button", { name: "Authorize send", exact: true })
+    .getByRole("button", { name: "Send 0.001 test USDm", exact: true })
     .click();
   await expect(dialog.getByText(/Nothing new was signed/)).toBeVisible();
   expect(await count(page, "fixture_prepares")).toBe(1);
@@ -406,10 +404,10 @@ test("lost prepare response recovers the server intent before any fresh details 
     dialog.getByRole("button", { name: "Max", exact: true }),
   ).toHaveCount(0);
   await dialog
-    .getByRole("button", { name: "Cancel prepared Send", exact: true })
+    .getByRole("button", { name: "Cancel send", exact: true })
     .click();
   await dialog.getByRole("button", { name: "New send", exact: true }).click();
-  await expect(dialog.getByLabel("Send to", { exact: true })).toHaveValue("");
+  await expect(dialog.getByLabel("To", { exact: true })).toHaveValue("");
   expect(await count(page, "fixture_guard_calls")).toBe(0);
 });
 test("unresolved guarded cancellation signs only the same payment ID and no token call", async ({
@@ -418,17 +416,17 @@ test("unresolved guarded cancellation signs only the same payment ID and no toke
   await fixture(page, "quoted");
   const dialog = await reviewQuoted(page);
   await dialog
-    .getByRole("button", { name: "Authorize send", exact: true })
+    .getByRole("button", { name: "Send 0.028 test USDm", exact: true })
     .click();
   await expect(
-    dialog.getByText(/The network is checking this send/),
+    dialog.getByRole("heading", { name: "Sending", exact: true }),
   ).toBeVisible();
   const before = await page.evaluate(
     () =>
       JSON.parse(localStorage.getItem("fixture_intent")!).payment.guardNonce,
   );
   await dialog
-    .getByRole("button", { name: "Cancel Send through wallet", exact: true })
+    .getByRole("button", { name: "Cancel send", exact: true })
     .click();
   await expect.poll(() => count(page, "fixture_guard_calls")).toBe(2);
   const request = await page.evaluate(() =>

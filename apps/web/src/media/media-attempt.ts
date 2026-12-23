@@ -29,6 +29,9 @@ export interface MediaAttempt {
    * Missing on a legacy pending record is conservatively uncertain. */
   readonly commandDispatched?: boolean;
   readonly authenticationHold?: boolean;
+  /** The author stopped the upload. Status reads continue, but only a new
+   * submission sends the bytes again, also after a reload. */
+  readonly stopped?: true;
 }
 /** Host owns durable storage and account isolation. No reference localStorage. */
 export interface MediaAttemptStorage {
@@ -281,6 +284,7 @@ export class MediaAttemptController {
       const {
         rejection: _rejection,
         authenticationHold: _hold,
+        stopped,
         ...accepted
       } = current!;
       const pending =
@@ -293,6 +297,10 @@ export class MediaAttemptController {
         status,
         pending,
         commandDispatched: pending !== null,
+        // Bytes that all arrived before the stop are an upload, not a stop.
+        ...(stopped && ["uploading", "receiving"].includes(status.state)
+          ? { stopped }
+          : {}),
       };
     }, active);
     if (
@@ -443,7 +451,11 @@ export class MediaAttemptController {
     }
     await this.accept(status, active);
     active.assert();
-    if (pending === "upload" && status.state === "uploading")
+    if (
+      pending === "upload" &&
+      status.state === "uploading" &&
+      !this.require().stopped
+    )
       await this.execute("upload", active);
     if (pending === "retry" && status.state === "failed" && status.canRetry) {
       // Failed may be the outcome of the acknowledged retry. Require a new
@@ -544,6 +556,11 @@ export class MediaAttemptController {
     return this.exclusive(async (active) => {
       if (mediaNeedsStartOver(this.record))
         throw new Error("Start over after closing the retained video");
+      if (this.record?.stopped)
+        await this.update((current) => {
+          const { stopped: _stopped, ...resumed } = current!;
+          return resumed;
+        }, active);
       await this.reconcile(active);
       const record = this.require();
       if (record.rejection)
@@ -553,6 +570,18 @@ export class MediaAttemptController {
       else if (record.status?.state === "failed" && record.status.canRetry)
         await this.execute("retry", active);
       return this.require().status;
+    });
+  }
+  /** Abort the bytes and keep them stopped. The host may already hold the whole
+   * video, so its status is read before this settles. */
+  async stop() {
+    const inFlight = this.busy ? this.busyDone : undefined;
+    this.pause();
+    await inFlight;
+    await this.exclusive(async (active) => {
+      if (!this.record || mediaNeedsStartOver(this.record)) return;
+      await this.update((current) => ({ ...current!, stopped: true }), active);
+      await this.reconcile(active);
     });
   }
   refresh() {

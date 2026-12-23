@@ -309,7 +309,7 @@ function LoadedStudyingLesson(
                     ? STUDY_SHORT_RECORDING_MESSAGE
                     : errorMessage(
                         rejection,
-                        "The speech service declined that recording. Record a new answer.",
+                        "Couldn’t check that. Record it again.",
                       ),
             },
           }));

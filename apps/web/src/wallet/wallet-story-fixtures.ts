@@ -278,6 +278,9 @@ export type WalletSendStoryScenario =
   | "details-review"
   | "prepare-failure"
   | "unresolved-reconcile"
+  | "declined"
+  | "failed"
+  | "unconfirmed"
   | "authorization-expired"
   | "palm-required"
   | "unavailable-reload";
@@ -315,6 +318,7 @@ function buildSendRecord(
     amountAtomic?: string;
     recipient?: string;
     everDispatched?: boolean;
+    outcome?: "cancelled" | "unknown";
     transactionHash?: string | null;
     verificationRequired?: boolean;
   },
@@ -347,7 +351,17 @@ function buildSendRecord(
       guardNonce: "7",
       everDispatched: options?.everDispatched ?? false,
       latestAttemptId: options?.everDispatched ? "attempt-story-1" : null,
-      attempts: [],
+      attempts: options?.outcome
+        ? [
+            {
+              attemptId: "attempt-story-1",
+              action: "pay",
+              outcome: options.outcome,
+              transactionHash: null,
+              createdAt: Date.UTC(2026, 11, 8, 12, 1, 0),
+            },
+          ]
+        : [],
     },
   };
   const terminal = status === "confirmed" || status === "cancelled";
@@ -379,6 +393,16 @@ export function createWalletSendStoryDependencies(
           everDispatched: true,
           transactionHash: `0x${"5a".repeat(32)}`,
         })
+      : scenario === "declined" || scenario === "unconfirmed"
+        ? buildSendRecord("review_required", {
+            everDispatched: true,
+            outcome: scenario === "declined" ? "cancelled" : "unknown",
+          })
+      : scenario === "failed"
+        ? buildSendRecord("reverted", {
+            everDispatched: true,
+            transactionHash: `0x${"5a".repeat(32)}`,
+          })
       : scenario === "palm-required"
         ? buildSendRecord("reserved", { verificationRequired: true })
         : null;

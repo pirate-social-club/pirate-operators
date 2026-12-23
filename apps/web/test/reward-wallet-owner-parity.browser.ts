@@ -15,11 +15,11 @@ async function review(page: Page, scenario = "") {
   // Modal portals into body, never #app or the Storybook root.
   const dialog = page.getByRole("dialog", { name: "Send test USDm" });
   await expect(
-    dialog.getByText("Wallet balance: 0.03 test USDm"),
+    dialog.getByText("Balance 0.03 test USDm"),
   ).toBeVisible();
-  await dialog.getByLabel("Send to", { exact: true }).fill(sourceRecipient);
-  await dialog.getByLabel("Amount (test USDm)").fill("0.001");
-  await dialog.getByRole("button", { name: "Continue", exact: true }).click();
+  await dialog.getByLabel("To", { exact: true }).fill(sourceRecipient);
+  await dialog.getByLabel("Amount", { exact: true }).fill("0.001");
+  await dialog.getByRole("button", { name: "Next", exact: true }).click();
   return { dialog, errors };
 }
 
@@ -48,12 +48,12 @@ for (const [name, width, height] of [
       dialog.getByText("Covered by Pirate", { exact: true }),
     ).toHaveCount(0);
     await dialog
-      .getByRole("button", { name: "Change details", exact: true })
+      .getByRole("button", { name: "Change", exact: true })
       .click();
-    await expect(dialog.getByLabel("Send to", { exact: true })).toHaveValue(
+    await expect(dialog.getByLabel("To", { exact: true })).toHaveValue(
       sourceRecipient,
     );
-    await expect(dialog.getByLabel("Amount (test USDm)")).toHaveValue("0.001");
+    await expect(dialog.getByLabel("Amount", { exact: true })).toHaveValue("0.001");
     expect((await snapshot(page)).reserve).toBe(0);
     expect((await snapshot(page)).approve).toBe(0);
     if (width < 600)
@@ -78,11 +78,11 @@ test("source lost reservation response signs nothing, retains the original recor
 }) => {
   const { dialog, errors } = await review(page, "reserve-lost");
   await dialog
-    .getByRole("button", { name: "Authorize send", exact: true })
+    .getByRole("button", { name: "Send 0.001 test USDm", exact: true })
     .click();
   await expect(dialog.getByText(/Nothing new was signed/)).toBeVisible();
   await expect(
-    dialog.getByText("Recorded amount: 0.001 test USDm"),
+    dialog.getByText(/^0\.001 test USDm to 0x/),
   ).toBeVisible();
   const calls = await snapshot(page);
   expect(calls.reserve).toBe(1);
@@ -95,7 +95,7 @@ test("source uncertain submission is retained through reopening and never signs 
 }) => {
   const { dialog, errors } = await review(page, "submit-lost");
   await dialog
-    .getByRole("button", { name: "Authorize send", exact: true })
+    .getByRole("button", { name: "Send 0.001 test USDm", exact: true })
     .click();
   await expect(dialog.getByText(/may have reached the network/)).toBeVisible();
   await page.evaluate(() =>
@@ -108,7 +108,7 @@ test("source uncertain submission is retained through reopening and never signs 
     (window as unknown as { reopenOwnerFixture(): void }).reopenOwnerFixture(),
   );
   await expect(
-    dialog.getByText(/The network is checking this send/),
+    dialog.getByRole("heading", { name: "Sending", exact: true }),
   ).toBeVisible();
   const calls = await snapshot(page);
   expect(calls.approve).toBe(1);
@@ -122,7 +122,7 @@ for (const scenario of ["changed", "wrong-chain"]) {
   }) => {
     const { dialog, errors } = await review(page, scenario);
     await dialog
-      .getByRole("button", { name: "Authorize send", exact: true })
+      .getByRole("button", { name: "Send 0.001 test USDm", exact: true })
       .click();
     await expect(dialog.getByText(/Nothing new was signed/)).toBeVisible();
     const calls = await snapshot(page);
@@ -153,9 +153,9 @@ test("source close/unmount during restoration disposes wallet and late completio
 }) => {
   const errors = await walletFixture(page, "source-flow", "deferred");
   const dialog = page.getByRole("dialog", { name: "Send test USDm" });
-  await dialog.getByLabel("Send to", { exact: true }).fill(sourceRecipient);
-  await dialog.getByLabel("Amount (test USDm)").fill("0.001");
-  await dialog.getByRole("button", { name: "Continue", exact: true }).click();
+  await dialog.getByLabel("To", { exact: true }).fill(sourceRecipient);
+  await dialog.getByLabel("Amount", { exact: true }).fill("0.001");
+  await dialog.getByRole("button", { name: "Next", exact: true }).click();
   await expect.poll(async () => (await snapshot(page)).restore).toBe(1);
   await page.keyboard.press("Escape"); // Original machine refuses closing while its operation is active.
   expect((await snapshot(page)).close).toBe(0);
@@ -186,7 +186,7 @@ test("real MOSS port delegates pointer and keyboard custody to its external wall
   const errors = await walletFixture(page);
   await page.getByRole("button", { name: "Send", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "Send test USDm" });
-  await dialog.getByRole("button", { name: "Continue", exact: true }).click();
+  await dialog.getByRole("button", { name: "Next", exact: true }).click();
   await dialog
     .getByRole("button", { name: "Continue in wallet", exact: true })
     .click();

@@ -50,13 +50,11 @@ test("Your songs that cannot be read has a red cross and a Try again that retrie
   expect(onRetry).toHaveBeenCalledTimes(1);
 });
 
-test("no songs yet is calm and still leads somewhere", async () => {
-  const navigate = vi.fn();
-  const host = await mount(() => <YourSongsPage songs={[]} navigate={navigate} />);
+test("no songs yet is calm and draws no button", async () => {
+  const host = await mount(() => <YourSongsPage songs={[]} navigate={() => {}} />);
   expect(mark(host)).toBe("calm");
   expect(host.textContent).toContain("No songs yet");
-  button(host, "Browse For You")!.click();
-  expect(navigate).toHaveBeenCalledWith("/");
+  expect(host.querySelector("button")).toBeNull();
 });
 
 test("signed out is calm, not a fault, and its Sign in signs in", async () => {
@@ -77,14 +75,15 @@ test("a post loads as rows", async () => {
   expect(host.querySelectorAll("[data-list-skeleton-row]")).toHaveLength(3);
 });
 
-test("a post that cannot be read has a red cross, Try again and a way home", async () => {
+test("a post that cannot be read has a red cross and only Try again, with Back above", async () => {
   const onRetry = vi.fn();
   const host = await mount(() => <SongDetailScreen {...postProps} error onRetry={onRetry} />);
   expect(host.querySelector('[role="alert"] h1')!.textContent).toBe("Couldn’t load this post");
   expect(mark(host)).toBe("failed");
   button(host, "Try again")!.click();
   expect(onRetry).toHaveBeenCalledTimes(1);
-  expect(button(host, "Go home")!.getAttribute("href")).toBe("/#/community");
+  expect(button(host, "Go home")).toBeUndefined();
+  expect(host.querySelector('button[aria-label^="Back"]')).not.toBeNull();
 });
 
 test("a post that is not there is calm and offers no retry", async () => {
@@ -92,6 +91,7 @@ test("a post that is not there is calm and offers no retry", async () => {
   expect(host.querySelector("h1")!.textContent).toBe("This post is gone");
   expect(mark(host)).toBe("calm");
   expect(button(host, "Try again")).toBeUndefined();
+  expect(button(host, "Go home")).toBeUndefined();
 });
 
 test.each([

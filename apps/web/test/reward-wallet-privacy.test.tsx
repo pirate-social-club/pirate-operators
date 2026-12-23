@@ -375,7 +375,7 @@ test("network drop on post-load refresh shows fixed copy and Try again while kee
 
   await vi.waitFor(() =>
     expect(x.host.querySelector('[role="alert"]')?.textContent).toContain(
-      "Your wallet could not be refreshed. Check your connection and try again.",
+      "Balances couldn’t be read. These may be out of date.",
     ),
   );
   expect(x.host.textContent).not.toContain("Failed to fetch");
@@ -604,7 +604,7 @@ test("explicit ?lang=ar localizes wallet ErrorState and fixed failure notices in
   const initialAlert = x1.host.querySelector('[role="alert"]')!;
   expect(initialAlert.getAttribute("lang")).toBe("ar");
   expect(initialAlert.getAttribute("dir")).toBe("rtl");
-  expect(initialAlert.textContent).toContain("تعذّر تحميل محافظك.");
+  expect(initialAlert.textContent).toContain("تعذّرت قراءة محفظتك الآن.");
   // The button is beside the announced words, not inside them.
   expect(initialAlert.textContent).not.toContain("حاول مرة أخرى");
   expect(x1.host.textContent).toContain("حاول مرة أخرى");
@@ -642,7 +642,7 @@ test("explicit ?lang=ar localizes wallet ErrorState and fixed failure notices in
 
   await vi.waitFor(() =>
     expect(x2.host.querySelector('[role="alert"]')?.textContent).toContain(
-      "تعذّر تحديث محفظتك. تحقّق من اتصالك وحاول مرة أخرى.",
+      "تعذّرت قراءة الأرصدة. قد لا تكون هذه المبالغ محدّثة.",
     ),
   );
   const refreshAlert = x2.host.querySelector('[role="alert"]')!;

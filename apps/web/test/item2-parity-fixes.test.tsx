@@ -293,7 +293,7 @@ describe("Item 2 Paper and copy parity fixes", () => {
     expect(unresolvedHost.querySelector("[data-community-banner]")).toBeNull();
     expect(unresolvedHost.querySelector("[data-community-tabs]")).toBeNull();
     expect(unresolvedHost.querySelector("h1")?.textContent).toBe(
-      "Couldn’t load this community",
+      "Couldn’t load the community",
     );
     expect(unresolvedHost.textContent).toContain(
       "The community is temporarily unavailable. Please try again.",

@@ -153,7 +153,7 @@ export function DanceRecordingStatusSurface(props: {
       >
         <ModalContent>
           <ModalHeader>
-            <ModalTitle>Cancel review of this recording?</ModalTitle>
+            <ModalTitle>Cancel review of this video?</ModalTitle>
           </ModalHeader>
           <p>
             Private playback and new review dispatch will stop. A decision
