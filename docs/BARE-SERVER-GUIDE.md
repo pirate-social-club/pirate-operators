@@ -933,26 +933,26 @@ Where the example shows a text for `policy`, `recognition` or `source`, put the 
 
 ### Publishing terms
 
-Every site needs these, for step 9. Write them now, as `TERMS`, and have the owner and reviewer accept them. The numbers are examples.
+Every site needs these, for step 9. Write them now, as `TERMS`, and have the owner and reviewer accept them. The limits and quotas shown are the largest that are accepted. Signed terms cannot be changed later, so a small number stops the site one day. The small balance of the publisher wallet protects network fees only. Storage is billed by the pinning provider: every signed-in account can post up to 20 videos of 32 MiB a day, they are stored before the wallet is looked at, and `pinAdds` and `pinBytes` are the only totals. Decide on `pinBytes` with that in mind. The dates are examples. The command warns when a limit is enough for fewer than 1000 songs. [Publishing limits](self-hosting/publishing-limits.md) says what each one counts and what happens at its end.
 
 ```json
 {
   "schema": "pirate.managed-launch-terms/1",
   "limits": {
-    "songs": 10, "pinAdds": 100, "pinBytes": "1073741824",
-    "recognitionRequests": 50, "postFeeWei": "10000000000000000"
+    "songs": 100000, "pinAdds": 1000000, "pinBytes": "109951162777600",
+    "recognitionRequests": 1000000, "postFeeWei": "10000000000000000000"
   },
   "validFrom": 1797900000,
   "expiresAt": 2113260000,
   "requestCap": 25,
-  "quotas": { "service": 1000, "community": 1000 }
+  "quotas": { "service": 1000000, "community": 1000000 }
 }
 ```
 
 | Field | Meaning |
 | --- | --- |
-| `songs`, `pinAdds`, `pinBytes`, `recognitionRequests` | The most songs, storage additions, stored bytes and song checks for the whole period. At any of these limits publishing stops, so ten songs in ten years is only an example |
-| `postFeeWei` | The most that network fees may cost for the whole period, in wei. Hiding a video also uses it. When it is used up, publishing stops with `funding_cap_exhausted`. The example is 0.01 test ETH for all ten songs together |
+| `songs`, `pinAdds`, `pinBytes`, `recognitionRequests` | The most songs, storage additions, stored bytes and song checks for the whole period. At any of these limits publishing stops |
+| `postFeeWei` | The most that network fees may cost for the whole period, in wei. Hiding a video also uses it. When it is used up, publishing stops with `funding_cap_exhausted`. A post reserves at most 0.00003 ETH and gets back what it did not cost |
 | `requestCap` | Moderation requests, from `1` to `100` |
 | `quotas.service`, `quotas.community` | Recognition limits for the whole service and for this community, up to `1000000`. The second cannot be above the first |
 

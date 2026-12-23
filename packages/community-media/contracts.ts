@@ -159,6 +159,8 @@ export interface MediaRecord extends MediaBinding {
   uploadExpiresAt: number;
   expiresAt: number;
   attempts: number;
+  /** Tries given back because the host stopped in the middle of them. */
+  interruptions?: number;
   claim?: string;
   leaseUntil?: number;
   sourceKey?: string;

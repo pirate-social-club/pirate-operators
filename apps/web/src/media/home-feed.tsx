@@ -15,8 +15,12 @@ import {
 export function HomeFeed(props: {
   communityId: string;
   songs: readonly PublicSongView[];
-  /** As the community feed lists them. Home shows only one that is on now. */
+  /** As the community feed lists them. Home shows only one that is on, and its
+   * replay in the same place if it ends meanwhile. */
   livePosts?: readonly PublicLivePostView[];
+  /** The name shown for an author. */
+  nameOf?: (authorId: string) => string | undefined;
+  communityName?: string;
   activities: (postId: string) => readonly FeedActivity[];
   navigate: (href: string) => void;
   startAt?: string;
@@ -41,6 +45,11 @@ export function HomeFeed(props: {
     transport,
     onRevoked: (id) => props.onRevoked?.(id),
     onRefresh: () => setLocalRefresh((v) => v + 1),
+  });
+  const broadcast = createMemo<PublicLivePostView | undefined>((before) => {
+    const listed = props.livePosts ?? [];
+    return listed.find((post) => post.state === "live") ??
+      listed.find((post) => post.postId === before?.postId && post.replay !== "ended");
   });
   let live = true;
   let taps = 0;
@@ -71,7 +80,9 @@ export function HomeFeed(props: {
     <>
       <MediaFeed
         client={client}
-        live={props.livePosts?.find((post) => post.state === "live")}
+        live={broadcast()}
+        liveHost={broadcast()?.authorId && props.nameOf?.(broadcast()!.authorId!)}
+        community={props.communityName}
         startAt={props.startAt}
         kept={props.kept}
         onVideo={props.onVideo}

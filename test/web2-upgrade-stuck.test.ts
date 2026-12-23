@@ -21,7 +21,9 @@
  * 9. A cut comes between Docker and the record of the old container: it is
  *    removed or created, and its record still says otherwise.
  * 10. A cut comes inside Docker's own removal. Docker then lists the container
- *    as dead for ever, and every repeat refuses that state. */
+ *    as dead for ever, and every repeat refuses that state.
+ * 11. The machine stops after the receipt and before the journal, and the new
+ *    container is lost. The upgrade refuses, and the way back calls it opened. */
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { link, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
@@ -109,10 +111,25 @@ test("an upgrade cut after its receipt starts the stopped new container and fini
   }
 
   // A container that is gone is never replaced here.
+  await loseContainer(f);
   await inject(f, { containers: [] });
   const missing = await runOperatorCli(f.cliConfigPath, "upgrade");
   assert.notEqual(missing.exitCode, 0);
   assert.match(missing.stderr, /web2_upgrade_completed_container_not_running/);
+
+  // Beside the journal nobody has opened the site, so it can go back.
+  await writeFile(paths.journal, journal, { mode: 0o600 });
+  assert.notEqual((await runOperatorCli(f.cliConfigPath, "upgrade")).exitCode, 0);
+  const begun = await runOperatorCli(f.cliConfigPath, "restore-backup", ["--successor-never-opened"]);
+  assert.doesNotMatch(begun.stderr, /web2_restore_successor_was_opened/);
+  if (begun.exitCode !== 0) {
+    const back = await runOperatorCli(f.cliConfigPath, "restore-backup", ["--successor-never-opened", "--allow-absent-pre-swap-successor"]);
+    assert.equal(back.exitCode, 0, back.stderr);
+  }
+  for (const path of [paths.journal, paths.completed, paths.restoring, paths.guard]) await assert.rejects(lstat(path), { code: "ENOENT" });
+  assert.deepEqual((await f.docker.readState()).containers.map((row) => [row.Name, row.State.Running]),
+    [["/" + f.priorPolicy.body.target.containers[0]!.name, true]]);
+  await serves(f);
 });
 
 /** The new version never started, and the restore was cut before the swap. */
@@ -142,8 +159,11 @@ test("a restore cut before the swap can be given up when the new version never c
   const aborted = await runOperatorCli(f.cliConfigPath, "abort-restore-pre-swap");
   assert.equal(aborted.exitCode, 0, aborted.stderr);
   await assert.rejects(lstat(paths.restoring), { code: "ENOENT" });
+  // The new version holds its work while the journal is there.
+  await lstat(paths.journal);
   const finished = await runOperatorCli(f.cliConfigPath, "upgrade");
   assert.equal(finished.exitCode, 0, finished.stderr);
+  await assert.rejects(lstat(paths.journal), { code: "ENOENT" });
   await serves(f);
 });
 

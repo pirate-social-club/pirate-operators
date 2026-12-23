@@ -115,6 +115,38 @@ for (const how of ["coming back to the tab", "pressing Receive"] as const)
     await expect(page.getByText(address)).toHaveCount(0);
   });
 
+// 7. Coming back to the tab starts a second read while Receive waits for the
+//    first. The first answer is dropped, and Receive opens on the old address.
+test("Receive waits for the newest answer about who is signed in", async ({ page }) => {
+  await serveCommunity(page, true, false, false, "strict-origin", { songs: true });
+  await page.goto(origin + "/wallet");
+  const receive = page.getByRole("button", { name: "Receive", exact: true });
+  await expect(receive).toBeEnabled();
+  const known = await page.evaluate(async () => (await fetch("/api/session")).json());
+  const other = "0x" + "4".repeat(40);
+  const answers: (() => Promise<void>)[] = [];
+  await page.route(origin + "/api/session", (route) => {
+    answers.push(() => route.fulfill({
+      json: { ...known, authorId: "someone-else", mossAddress: other, csrf: "other-csrf" },
+    }));
+  });
+  await receive.click();
+  await expect.poll(() => answers.length).toBe(1);
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect.poll(() => answers.length).toBe(2);
+  const dialog = page.getByRole("dialog");
+  await answers[0]!();
+  await page.waitForTimeout(300);
+  await expect(dialog).toHaveCount(0);
+  await answers[1]!();
+  await expect(page.getByText(address)).toHaveCount(0);
+  await receive.click();
+  await expect.poll(() => answers.length).toBe(3);
+  await answers[2]!();
+  await expect(dialog.getByText(other, { exact: true })).toBeAttached();
+  await expect(page.getByText(address)).toHaveCount(0);
+});
+
 test("a community that cannot say whether it has rewards does not hide them", async ({ page }) => {
   await serveCommunity(page, true, false, false, "strict-origin", { songs: true });
   await page.route(origin + "/api/capabilities", (route) => route.fulfill({ status: 503, json: { error: "peer_unavailable" } }));

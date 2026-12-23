@@ -56,7 +56,7 @@ If the command answers `usage`, it comes from an older release that does not kno
 
 The command first opens a page for the names and prints `readThisFile`. That file holds the SSH command and the link for the owner. The page offers only the kind of name that the site does not have yet. It shows the records to set for a Handshake name at once. The site keeps running, and the command waits until the owner has pressed Finish. Then it prepares the upgrade and opens the page for the approval, which lists the new names. So the owner opens two links and signs once.
 
-If the page is closed early, the command ends with 3. A repeat opens it again, with or without `--names`. To change the names before the upgrade begins, repeat with `--names`. To leave them out, choose Continue without names there.
+Closing the page in the browser ends nothing: the command still waits. Stop it with Ctrl-C and it ends with 3. A repeat opens the page again with a new link, with or without `--names`. To change the names before the upgrade begins, repeat with `--names`. To leave them out, press Change if the page shows saved names, clear every field, press Continue without names, and then Finish.
 
 A Handshake name needs [the low ports](../BARE-SERVER-GUIDE.md#open-the-low-ports-for-a-handshake-name). The command stops with `hns_unprivileged_ports_required` until they are open, and keeps the names. An ENS name is published after the upgrade, from Status in the Wizard. Open it with [`sudo community-open`](../BARE-SERVER-GUIDE.md#open-the-setup-page-again). If the name already shows other IPNS content, clear its Content record in the ENS app first.
 
@@ -79,7 +79,11 @@ Whatever copy starts, it takes the program for this upgrade from the release wit
 
 ## What happens
 
-The command checks the release, the site and the free space, copies the release beside the running one, and prepares the upgrade. The site still runs. It then prints `readThisFile`. Only root and the service account can read that file, so open it with `sudo cat`. It holds one SSH command and a link to the owner's page. The page listens only on the server itself, so the owner needs an SSH login or help from the operator. Run the SSH command on the computer with the owner's wallet, then open the link there. If it was sent in a message, copy it into the address bar. If you reach the server through a router or a jump host, use your usual address in the SSH command.
+The command checks the release, the site and the free space, copies the release beside the running one, and prepares the upgrade. The site still runs. The command then prints `readThisFile`. Only root and the service account can read that file, so open it with `sudo cat`. It holds one SSH command and a link to the owner's page. The page listens only on the server itself, so the owner needs an SSH login or help from the operator. Run the SSH command on the computer with the owner's wallet, then open the link there. If it was sent in a message, copy it into the address bar. If you reach the server through a router or a jump host, use your usual address in the SSH command.
+
+Every disk that the upgrade writes to must have room, also the one of `/tmp`, where the database is copied to look at it. If one is too full, the command ends with 1 and `disk_space_insufficient`, names the folder and stops nothing.
+
+You need not install every release in turn. The command goes from an older version to the newest in one step. If it ends with 1 and the `code` is `web2_upgrade_unreviewed_migration_append_profile`, the release was built without a feature that the site could then never get. The site keeps running. Ask for a release that has every feature.
 
 The page shows the version and the release digest. Compare both with what you were given before you approve with the owner's wallet.
 
@@ -87,7 +91,7 @@ Sometimes the network has not confirmed a recent state yet. The page and the com
 
 The upgrade asks the network once more after the site has stopped. If the network is late at that moment, the site stays closed for up to ten minutes more. After that the old version returns, and the owner must approve again.
 
-On a site with paid Live, the command does not stop the site while a live runs, a paid live has not been broadcast, or a replay is not finished. It ends with 1 and `live_work_unfinished`, and `next` says what to wait for. On a site with prizes it ends the same way with `reward_payment_unfinished` while a prize payment from an earlier version is open in the wallet: settle it on the running site first. An approval that the owner has given stays good. If such work begins in the last moment before the stop, the old version returns and the command names it as `reason`.
+The command does not stop the site while a live runs or is being prepared, because the live would end for good. On a site with paid Live it also refuses while somebody may be paying for a live, until every paid live has been broadcast, and until every replay is finished. It ends with 1 and `live_work_unfinished`, and `next` says what to wait for. On a site with prizes it ends the same way with `reward_payment_unfinished` while a prize payment from an earlier version is open in the wallet: settle it on the running site first. An approval that the owner has given stays good. If the command cannot read the state of the lives or the prizes, it ends with 1 and `live_work_unknown` or `reward_payments_unknown` and stops nothing. If paid work or a prize payment begins in the last moment before the stop, the old version returns and the command names it as `reason`.
 
 After the approval the command stops the site, backs up its database, starts the new version and checks it. The site opens only after that check, so going back loses nothing that a visitor did.
 
@@ -101,7 +105,7 @@ Before the site stops, repeat the same command. It goes on where it was. After t
 | --- | --- |
 | 0 | The new version runs, or `--check` passed |
 | 1 | Refused. This run stopped nothing. Read `error` and `next`. With `upgrade_already_running`, another run is at work, and the site may be down until it ends |
-| 3 | The owner's page was closed. Repeat the command to open it again |
+| 3 | The command was stopped while it waited for the owner, for example with Ctrl-C. Repeat it to open the page again |
 | 4 | The old version is back. A repeat asks the owner again |
 | 5 | The site may be down. Read the message and repeat the command |
 
@@ -118,7 +122,9 @@ sudo sh -c 'grep -h web2-upgrade-cli.ts /var/lib/pirate-web2-upgrade/SITE/*/rece
 umask 077 && cd / && sudo setpriv --reuid 1000 --regid 1000 --groups "$(stat -c %g /run/docker.sock)" env -i HOME=/ PATH=/usr/sbin:/usr/bin:/sbin:/bin RELEASE/toolchain/node --import RELEASE/toolchain/node_modules/tsx/dist/loader.mjs RELEASE/source/deploy/linux/web2-upgrade-cli.ts --config OPERATION --action restore-backup
 ```
 
-`RELEASE` is the part of the program's path before `/toolchain/node`. To keep the new version instead, use `--action abort-restore-pre-swap`. That works only before the database was replaced.
+`RELEASE` is the part of the program's path before `/toolchain/node`. To keep the new version instead, use `--action abort-restore-pre-swap`. That works only before the database was replaced. If the upgrade itself was never finished, repeat `community-upgrade` after it: it finishes the upgrade or brings the old version back. Until then the new version does no work of its own.
+
+If every repeat ends with `upgrade_cleanup_unfinished`, the new version may have lost its container after the last check. Nobody has reached it yet, so you may go back: run the command above with `--action restore-backup --successor-never-opened`, also if it refuses, then repeat `community-upgrade`. It finishes the way back, or upgrades again.
 
 ## What it does not do
 

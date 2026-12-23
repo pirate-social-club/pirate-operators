@@ -278,7 +278,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     clearClaimVerificationUi();
     setLocalizedNotice("openingRecovery");
   }
-  async function refreshWallet(current = active) {
+  async function refreshWallet(current = active, keepNotice = false) {
     if (!current()) return;
     const serial = ++refreshSerial;
     const belongs = () => active() && current() && serial === refreshSerial;
@@ -350,12 +350,17 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     setView(wallet);
     setCredits(rows);
     setLoadState("ready");
+    // A read that nobody asked for leaves the words of a claim alone.
+    if (!keepNotice || refreshFailed()) clearNotice();
     setRefreshFailed(false);
-    clearNotice();
   }
   async function refresh() {
     const serial = verificationSerial;
     await refreshWallet(() => currentVerification(serial));
+  }
+  async function readBalance() {
+    const serial = verificationSerial;
+    await refreshWallet(() => currentVerification(serial), true);
   }
   async function perform(action: () => Promise<void>, current = active) {
     if (!current()) return;
@@ -371,7 +376,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
         const next = walletActionNotice(
           error,
           // Only balances still on screen can be out of date.
-          action === refresh && view() !== null,
+          (action === refresh || action === readBalance) && view() !== null,
           locale,
         );
         setNotice(next.text, next.localized);
@@ -381,7 +386,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
         setBusy(false);
         if (readAgain) {
           readAgain = false;
-          void Promise.resolve().then(() => run(refresh));
+          void Promise.resolve().then(() => run(readBalance));
         }
       }
     }
@@ -393,7 +398,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
   /** A read that is under way may have begun before what this one is for. */
   function refreshAfterSend() {
     if (busy()) readAgain = true;
-    else void run(refresh);
+    else void run(readBalance);
   }
   function creditFromUrl() {
     if (!active()) return null;

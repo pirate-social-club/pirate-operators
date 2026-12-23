@@ -2,7 +2,9 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { rewardSummary, drawingStatus } from "../src/wallet/reward-status.ts";
 import { closeAvailability } from "../src/wallet/close-readiness.ts";
+import { WalletBusyError } from "../src/wallet/wallet-lock.ts";
 import {
+  browserSendLock,
   rewardWalletIdentity,
   sendHostedReward,
   type SendLock,
@@ -486,4 +488,34 @@ test("guarded Send recovery retains immutable nonce/recipient/amount/fee; quote 
   replacement.payment.guardNonce = current.payment.guardNonce;
   replacement.quote.fee.reserveAtomic = "1999";
   assert.throws(() => sameSendIntent(view, current, replacement));
+});
+
+test("without browser locks, a second send in the same tab is told to reload", async () => {
+  const locks = Object.getOwnPropertyDescriptor(Navigator.prototype, "locks")!;
+  Object.defineProperty(Navigator.prototype, "locks", { configurable: true, value: undefined });
+  let answer!: (value: { status: "cancelled" }) => void, asked!: () => void;
+  const asking = new Promise<void>((resolve) => { asked = resolve; });
+  const moss: RewardMoss = {
+    status: async () => ({ status: "connected", address: sender, network: "testnet" }),
+    initialise: async () => {},
+    connect: async () => ({ address: sender, network: "testnet" }),
+    open: async () => {},
+    callContract: async () => {},
+    send: () => {
+      asked();
+      return new Promise((resolve) => { answer = resolve; });
+    },
+  };
+  try {
+    const first = sendHostedReward(view, browserSendLock(), async () => moss);
+    await asking;
+    await assert.rejects(
+      sendHostedReward(view, browserSendLock(), async () => moss),
+      (error) => error instanceof WalletBusyError && error.here && /Reload this page/.test(error.message),
+    );
+    answer({ status: "cancelled" });
+    assert.equal((await first).outcome, "cancelled");
+  } finally {
+    Object.defineProperty(Navigator.prototype, "locks", locks);
+  }
 });

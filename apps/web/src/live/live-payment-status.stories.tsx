@@ -456,3 +456,33 @@ export const ReleasedOrder: StoryObj<typeof meta> = {
     await expect(canvas.queryByRole("button", { name: "Sign in" })).toBeNull();
   },
 };
+
+export const PaidSignedOut: StoryObj<typeof meta> = {
+  beforeEach: () => {
+    const original = window.fetch;
+    const funding = quote("preparing");
+    window.fetch = async (input, init) => {
+      if (input === "/api/public/live-payment/" + handle) return Response.json({ funding });
+      return original(input, init);
+    };
+    return () => { window.fetch = original; };
+  },
+  render: () => (
+    <main class="min-h-screen">
+      <LivePaymentPage
+        route={"#/live-payment/" + handle}
+        community={community}
+        session={null}
+        signIn={fn()}
+        leave={fn()}
+      />
+    </main>
+  ),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement.ownerDocument.body);
+    await expect(await canvas.findByText("Paid")).toBeVisible();
+    await expectDetails(canvas);
+    await expect(canvas.getByText("Sign in to check the storage.")).toBeVisible();
+    await expect(canvas.getByRole("button", { name: "Sign in" })).toBeEnabled();
+  },
+};

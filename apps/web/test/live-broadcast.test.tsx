@@ -1339,6 +1339,16 @@ test("unsent files and an end that was chosen are not dropped by leaving", async
     unmount();
   }
 
+  // The upload stopped with nothing left to send, and nobody pressed End live.
+  const idle = await mountMobileLive();
+  idle.failUpload(new Error("live_upload_timeout"));
+  await advance();
+  expect(press()).toBe(false);
+  await advance();
+  expect(dialog()?.textContent).toContain("It stops for everyone.");
+  expect(dialog()?.textContent).not.toContain("confirmed yet");
+  unmount();
+
   // End live was pressed and its answer got lost.
   const ui = await mountMobileLive();
   ui.endBroadcast.mockRejectedValueOnce(new Error("timeout"));

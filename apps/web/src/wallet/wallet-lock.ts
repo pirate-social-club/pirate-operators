@@ -26,21 +26,24 @@ export async function holdWallet<T>(
   mode: "exclusive" | "shared",
   work: () => Promise<T>,
 ): Promise<T> {
+  const counted = async () => {
+    open++;
+    try {
+      return await work();
+    } finally {
+      open--;
+    }
+  };
   // Every current browser has locks on a secure origin. Without them only the
   // account checks before and after the call apply.
-  if (typeof navigator === "undefined" || !navigator.locks) return work();
+  if (typeof navigator === "undefined" || !navigator.locks) return counted();
   return navigator.locks.request(
     name,
     { mode, ifAvailable: true },
     async (lock) => {
       if (!lock)
         throw new WalletBusyError();
-      open++;
-      try {
-        return await work();
-      } finally {
-        open--;
-      }
+      return counted();
     },
   );
 }
