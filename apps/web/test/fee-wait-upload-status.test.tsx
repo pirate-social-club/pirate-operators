@@ -128,6 +128,18 @@ test("PendingSongs and PostedSong render the exact fee-wait and funds-wait sente
   const funds = "Waiting for publishing funds.";
   await shows(funds, funds, funds);
 
+  setItem({
+    ...feeWaitItem,
+    view: {
+      status: "processing",
+      submissionId,
+      phase: "analysis",
+      reasonCode: "community_registration_confirming",
+    },
+  });
+  const network = "Waiting for the network to confirm this new community.";
+  await shows(network, network, network);
+
   setItem(normalProcessingItem);
   await shows("Publishing your song.", "Publishing your song", "Publishing your song");
 

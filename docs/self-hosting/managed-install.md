@@ -153,7 +153,7 @@ node "$CLI" --action attach --config "$CONFIG" --commitment "$COMMITMENT"
 node "$CLI" --action health --config "$CONFIG" --commitment "$COMMITMENT"
 ```
 
-Require success before Approval 4. Recheck after practice activation with current receipts. Every check after the first success needs a fresh safe block, including with `confirmation` set to `included`. Scoped health verifies the community, grant, profile, selection, admission and community pin custody. Recognition enrollment and playback still need a real song.
+Require success before Approval 4. That is enough to open the permanent site. A later check is optional. Every check after the first success needs a fresh safe block, including with `confirmation` set to `included`. Scoped health verifies the community, grant, profile, selection, admission and community pin custody. Recognition enrollment and playback still need a real song.
 
 ## Interruption and resumption
 

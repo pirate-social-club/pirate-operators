@@ -27,7 +27,10 @@ function page(clips: number) {
         bind: (...values: unknown[]) =>
           all(rows.slice(0, Math.min(listed, values.at(-1) as number)).map((row) => ({ body: JSON.stringify(row) }))),
       }),
-      withSession: () => ({ prepare: () => ({ bind: () => all([]) }) }),
+      withSession: () => ({
+        prepare: () => ({ bind: () => all([]) }),
+        batch: (reads: ReturnType<typeof all>[]) => Promise.all(reads.map((read) => read.all())),
+      }),
     } as unknown as D1Database;
   const input = {
     store: createPublicResults(() => now, settle),
@@ -170,7 +173,10 @@ test("a tick during the first check of a page proves no clip twice", async () =>
 test("a clip that becomes ready during the first check is proved by the tick that waited", async () => {
   const f = page(3),
     first = f.ask();
-  while (!f.seen.proved.length) await settle(); // The first check has read its list.
+  let ended = false;
+  void first.then(() => { ended = true; }, () => { ended = true; });
+  // Until the first check has read its list, or has failed before that.
+  while (!f.seen.proved.length && !ended) await settle();
   f.add();
   await Promise.all([first, f.ask({ renew: true })]);
   assert.ok(f.seen.proved.includes("clip-3"));

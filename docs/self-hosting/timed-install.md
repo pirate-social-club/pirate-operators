@@ -63,7 +63,7 @@ node harness/launch-contracts.ts --action verify "${STEP_ARGS[@]}"
 mark "$N-$STEP" end
 ```
 
-`prepare` prints `OPERATION_DIGEST` and `review` prints `REVIEW_DIGEST`. Repeat only `verify` while it says `waiting`, and set the end mark after the last one. Never repeat `send`. While `prepare` for Dance says `launch_contract_learning_not_verified`, repeat it, and mark that wait as `03-learning-safe`.
+`prepare` prints `OPERATION_DIGEST` and `review` prints `REVIEW_DIGEST`. Repeat only `verify` while it says `waiting`, and set the end mark after the last one. Never repeat `send`. Dance follows Learning at once: neither waits for a safe block. Repeat Dance’s `verify` once just before approval 4, and require `verified` again.
 
 Registration service. `BOOTSTRAP_REQUEST` is the file of [step 4](../BARE-SERVER-GUIDE.md#registration-service).
 
@@ -236,19 +236,6 @@ node harness/launch-approval4.ts after --batch "$BATCH_AFTER" --batch-sha256 "$(
 
 ## Open the site
 
-The operator repeats these two about once a minute, until the first says `closed` and the second passes.
-
-```sh
-mark 24-settle start
-ATTEMPT=$(ls -d "$DIRECTORY"/attempt-* | sort -V | tail -n 1)
-node harness/enrollment-origin-cli.ts observe "$ATTEMPT/request.json" "$(jq -r .review "$ATTEMPT/review.json")"
-clean_env node harness/launch-managed-login.ts --installation "$SITE" health --login-project "$PROJECT_ID" \
-  --config "$BREAK/config.json" --commitment "$(jq -r .commitment "$BREAK/state/installation.json")" --project "$AUTOMATION_PROJECT"
-mark 24-settle end
-```
-
-These commands take the last `attempt-…` folder. An earlier one belongs to an opening that was closed unused. The Infisical administrator then deletes the values that start with `MANAGED_ACCESS_APPROVAL_`. The Cloudflare creation token can be revoked as soon as the program has said “Deployment verified”.
-
 The administrator starts the permanent site. Use `ACTIVE_REVISION=1` for a site with songs only.
 
 ```sh
@@ -266,6 +253,17 @@ From the operator’s machine, wait for the first healthy answer. That is the en
 until curl --fail --silent --max-time 20 "https://$SITE_HOSTNAME/health" | jq -e '.signIn == "available"'; do sleep 2; done
 mark 25-permanent-site end
 ```
+
+## Clean up after the site is open
+
+This is not part of the setup time. The registration is `closed` once its block is safe, 2 to 10 minutes after it was made. The permanent site settles it by itself. The operator repeats this until it says `closed`.
+
+```sh
+ATTEMPT=$(ls -d "$DIRECTORY"/attempt-* | sort -V | tail -n 1)
+node harness/enrollment-origin-cli.ts observe "$ATTEMPT/request.json" "$(jq -r .review "$ATTEMPT/review.json")"
+```
+
+This takes the last `attempt-…` folder. An earlier one belongs to an opening that was closed unused. The Infisical administrator deletes the values that start with `MANAGED_ACCESS_APPROVAL_`. The Cloudflare creation token can be revoked as soon as the program has said “Deployment verified”.
 
 ## Collect the times
 
