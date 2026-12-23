@@ -479,5 +479,5 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
   assert.deepEqual(events.filter(x => ["disarm", "observe-inclusion", "registration", "recognition", "deploy",
     "recover", "seal", "stage", "receipt", "activation", "attach", "health"].includes(x)),
     ["registration", "observe-inclusion", "disarm", "observe-inclusion", "registration", "recognition", "deploy", ...(lost ? ["recover"] : []),
-      "seal", "stage", "receipt", "receipt", "activation", "attach", "health"]);
+      ...(scenario === "lost-preparation" ? ["seal"] : []), "seal", "stage", "receipt", "receipt", "activation", "attach", "health"]);
 });
