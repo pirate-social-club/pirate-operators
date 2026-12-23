@@ -5,6 +5,7 @@ import type {
   ProfileMutationReceipt,
   ProfileActivityPage,
 } from "../../../../../packages/community-profile/contracts.ts";
+import { MEDIA_VERSION } from "../../../../../packages/community-media/contracts.ts";
 import type { PublicSongView } from "../../api-contract.ts";
 
 export class ProfileRequestError extends Error {
@@ -77,6 +78,12 @@ export function decodeProfile(
     coverRef: media(row.coverRef),
   };
 }
+export interface ProfileVideo {
+  readonly id: string;
+  readonly title: string;
+  readonly readyAt: number;
+  readonly playbackUrl: string;
+}
 export interface ProfileClient {
   owner(signal: AbortSignal): Promise<OwnerProfile>;
   public(authorId: string, signal: AbortSignal): Promise<PublicProfile>;
@@ -89,6 +96,12 @@ export interface ProfileClient {
     cursor: string | null,
     signal: AbortSignal,
   ): Promise<ProfileActivityPage<PublicSongView>>;
+  /** The author's public videos, newest first. A page may be empty and not the last. */
+  videos?(
+    authorId: string,
+    cursor: string | null,
+    signal: AbortSignal,
+  ): Promise<{ items: ProfileVideo[]; nextCursor: string | null }>;
   save(
     body: ProfileMutation,
     csrf: string,
@@ -259,11 +272,13 @@ export function createProfileClient(
             "pirate.community-post/1",
             "pirate.community-post/2",
             "pirate.community-post/3",
+            "pirate.community-post/4",
           ].includes(String(manifest.schema)) ||
           typeof manifest.title !== "string" ||
           manifest.title.length > 1024 ||
           typeof manifest.language !== "string" ||
           !["general", "adult"].includes(String(manifest.rating)) ||
+          !(manifest.publishedAt === undefined || Number.isSafeInteger(manifest.publishedAt)) ||
           post.audioUrl !== `/api/public/posts/${postId}/audio` ||
           post.postUrl !== `/#song-${postId}` ||
           typeof post.transactionHash !== "string" ||
@@ -280,6 +295,7 @@ export function createProfileClient(
             title: manifest.title,
             language: manifest.language,
             rating: manifest.rating,
+            ...(manifest.publishedAt !== undefined ? { publishedAt: manifest.publishedAt } : {}),
           },
           audioUrl: post.audioUrl,
           postUrl: post.postUrl,
@@ -297,6 +313,36 @@ export function createProfileClient(
         items,
         nextCursor: row.nextCursor as string | null,
         window: "current-public-catalogue",
+      };
+    },
+    async videos(id, cursor, signal) {
+      author(id);
+      const row = record(
+        await request(
+          `/api/media/feed?author=${id}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`,
+          signal,
+        ),
+      );
+      if (row.version !== MEDIA_VERSION || !Array.isArray(row.items) || row.items.length > 50) fail();
+      return {
+        items: (row.items as unknown[]).map((value) => {
+          const video = record(value);
+          if (
+            video.authorId !== id ||
+            typeof video.id !== "string" ||
+            typeof video.title !== "string" ||
+            !Number.isSafeInteger(video.readyAt) ||
+            video.playbackUrl !== `/api/media/${video.id}/playback`
+          )
+            fail();
+          return {
+            id: video.id as string,
+            title: video.title as string,
+            readyAt: video.readyAt as number,
+            playbackUrl: video.playbackUrl as string,
+          };
+        }),
+        nextCursor: nullable(row.cursor, 256),
       };
     },
     async save(body, csrf, signal) {

@@ -2,9 +2,9 @@
 
 The publishing terms hold these numbers for the whole life of a community. They are counted from the first day of the period to its last day and never start again at zero. Signed terms cannot be raised today, so a site should start with the largest numbers, as the example in the [bare server guide](../BARE-SERVER-GUIDE.md#publishing-terms) does.
 
-The publisher wallet protects network fees only: it can spend no more than its balance, so keep little in it.
+The publisher wallet protects network fees: it can spend no more than its balance, so keep little in it.
 
-It does not protect against the cost of storage. The pinning provider bills the community for that. Where members may post videos, every signed-in account can post up to 20 a day, each up to 32 MiB, and a video is stored with the provider before the program looks at the wallet. `pinAdds` and `pinBytes` are the only totals for the whole community, and the largest `pinBytes` is 100 TiB. Signed terms cannot be lowered later either. An owner who wants a firm end to this cost sets a limit at the provider, if its plan has one, or signs a smaller `pinBytes`. Songs stop at that number too.
+Storage is a cost of its own: the pinning provider bills the community for it. Where members may post videos, every signed-in account can post up to 20 a day, each up to 32 MiB. The program looks at the wallet first: with too little for the post it stores nothing, and the video waits until the wallet is refilled. So the balance also limits how many videos can be stored before the next refill. `pinAdds` and `pinBytes` are the only totals for the whole community, and the largest `pinBytes` is 100 TiB. Signed terms cannot be lowered later either. An owner who wants a firm end to this cost sets a limit at the provider, if its plan has one, or signs a smaller `pinBytes`. Songs stop at that number too.
 
 | Limit | Largest | What one song uses | Enough for | What happens at the end |
 | --- | --- | --- | --- | --- |

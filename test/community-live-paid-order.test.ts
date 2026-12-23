@@ -990,6 +990,8 @@ test("paid lease: partition stops intake, then the waiting request takes over",{
 for (const outcome of ["late acceptance","hidden acceptance","gateway lost response"] as const) {
   test("paid SOC: unresolved handoff with "+outcome,async t=>{
     const {m,wrap}=leaseMeter(), f=await start(t,undefined,wrap);
+    // After 30 s the same bytes may be sent again, so the test decides how old the write is.
+    const clock=leaseClock(t), hanging=latch();
     await f.put("init.m4s");
     await f.put(segment(1));
     await f.play(1);
@@ -1000,16 +1002,18 @@ for (const outcome of ["late acceptance","hidden acceptance","gateway lost respo
     const source=manifest(2), closing=manifest(3,true);
     const expected=sha(bytes(render(source)));
     const startAt=Date.now(), initialClaims=m.claims;
-    let calls=0, overlaps=0, stored=0, aborted=false, visible=false;
+    let calls=0, sentAt=0, overlaps=0, stored=0, aborted=false, visible=false;
     const storage:Promise<Response>[]=[];
     const facts:unknown[]=[];
     bee.control.soc=async(signal,commit)=>{
       const ordinal=++calls;
+      if(ordinal>2) facts.push({ordinal,ageMs:Date.now()-sentAt});
       if(ordinal===1) return Response.json({message:"explicit refusal"},{status:503});
       if(ordinal!==2){
         if(!visible){overlaps++;return Response.json({message:"parallel SOC"},{status:409});}
         return commit();
       }
+      sentAt=Date.now();
       const row=(await snapshots(f)).at(-1)!;
       const lease=await leaseState(f);
       facts.push({ordinal,claim:m.claims-initialClaims,ageMs:Date.now()-startAt,
@@ -1030,11 +1034,17 @@ for (const outcome of ["late acceptance","hidden acceptance","gateway lost respo
         const cancel=()=>{aborted=true;reject(signal.reason);};
         if(signal.aborted)cancel();
         else signal.addEventListener("abort",cancel,{once:true});
+        hanging.release();
       });
     };
     const first=f.installed();
     try {
-      await f.put("live.m3u8",source,first.writer);
+      const sent=f.put("live.m3u8",source,first.writer);
+      if(outcome==="late acceptance"){
+        await Promise.race([hanging.promise,sent.then(()=>Promise.all(first.jobs))]);
+        clock.run(20_000);
+      }
+      await sent;
       await Promise.all(first.jobs);
       assert.equal(calls,2,"retry explicit refusal once, never retry ambiguous delivery");
       assert.equal(aborted,outcome==="late acceptance");
@@ -1043,6 +1053,7 @@ for (const outcome of ["late acceptance","hidden acceptance","gateway lost respo
       assert.equal(outstanding.payloadSha256,expected);
       assert.equal(stored,outcome==="late acceptance"?0:1);
       assert.equal((await leaseState(f)).owner,null);
+      clock.age(sentAt+29_000-Date.now());
       const before=bee.control.exactReads;
       const retry=f.installed(), next=f.installed(), tail=f.installed();
       await f.put("live.m3u8",source,retry.writer);

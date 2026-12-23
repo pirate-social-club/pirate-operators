@@ -1,5 +1,5 @@
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
-import { expect, within } from "storybook/test";
+import { expect, waitFor, within } from "storybook/test";
 import { ProfileCompositionInput } from "../../../test/profile-composition-inputs.tsx";
 
 // Reused from origin/main (`f4605c0`): real CommunityProfilePage over a
@@ -24,6 +24,18 @@ export default meta;
 type Story = StoryObj<typeof meta>;
 
 export const Populated: Story = {};
+/** One newest-first list of songs and videos. */
+export const WithPosts: Story = {
+  args: { scenario: "with-posts" },
+  play: async ({ canvasElement }) => {
+    // The songs are there at once; the videos join them.
+    await waitFor(() =>
+      expect(
+        within(canvasElement).getAllByRole("article").map((post) => post.getAttribute("data-community-post")),
+      ).toEqual(["video-1", "song-2", "video-5", "song-26"]),
+    );
+  },
+};
 export const NoNameYet: Story = { args: { scenario: "empty" } };
 export const Loading: Story = { args: { scenario: "loading" } };
 export const SignedOut: Story = { args: { scenario: "signed-out" } };

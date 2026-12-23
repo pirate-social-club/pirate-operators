@@ -13,6 +13,8 @@ export type {
 } from "../../../../packages/community-media/contracts.ts";
 export interface MediaClient {
   feed(cursor?: string): Promise<MediaFeedPage>;
+  /** One public video, as its shared link names it. */
+  linked(id: string): Promise<MediaFeedPage>;
   capability(
     songKey: string,
     songRevision: number,
@@ -26,6 +28,8 @@ export interface MediaClient {
   status(id: string, account?: string): Promise<MediaStatus>;
   retry(id: string, account?: string): Promise<MediaStatus>;
   withdraw(id: string, signal?: AbortSignal, account?: string): Promise<MediaStatus>;
+  /** Withdraws an unfinished upload. Refused once the host has the whole video. */
+  abandon(id: string, account?: string): Promise<MediaStatus>;
   revoke?(id: string, signal?: AbortSignal): Promise<void>;
 }
 /** A parsed HTTP refusal is distinct from a lost or malformed acknowledgement. */
@@ -162,6 +166,7 @@ export function mediaClient(
         // the author's session to decide whether media is publicly posted.
         "omit",
       ),
+    linked: (id) => call(`/api/media/feed?video=${encodeURIComponent(id)}`, { cache: "no-store" }, "omit"),
     capability: (songKey, songRevision) =>
       call(
         `/api/media/capability?songKey=${encodeURIComponent(songKey)}&songRevision=${songRevision}`,
@@ -176,6 +181,8 @@ export function mediaClient(
       call(`/api/media/${id}/upload`, { method: "PUT", body: file, signal, headers: of(account) }),
     status: (id, account) => call(`/api/media/${id}`, { headers: of(account) }),
     retry: (id, account) => call(`/api/media/${id}/retry`, { method: "POST", headers: of(account) }),
+    abandon: (id, account) =>
+      call(`/api/media/${id}?unless=held`, { method: "DELETE", headers: of(account) }),
     withdraw: (id, signal, account) =>
       call(`/api/media/${id}`, { method: "DELETE", signal, headers: of(account) }),
     revoke: async (id, signal) => {

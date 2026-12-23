@@ -34,6 +34,15 @@ export const WithSongs: Story = {
     await expect(first.queryByRole("group", { name: "Post actions" })).toBeNull();
   },
 };
+export const WithVideos: Story = {
+  args: { scenario: "community-videos" },
+  play: async ({ canvasElement }) => {
+    const posts = await within(canvasElement).findAllByRole("article");
+    await expect(posts.map((post) => post.getAttribute("data-community-post"))).toEqual(["video-1", "a", "video-5", "b", "c"]);
+    await expect(within(posts[0]!).getByRole("button", { name: "Play Fixture song a" })).toBeVisible();
+    await expect(within(posts[0]!).getByText(/^User [A-Z0-9]{6}$/)).toBeVisible();
+  },
+};
 export const LongTitle: Story = { args: { scenario: "community-long-title" } };
 export const Loading: Story = { args: { scenario: "community-loading" } };
 export const InitialLoadUnavailable: Story = {

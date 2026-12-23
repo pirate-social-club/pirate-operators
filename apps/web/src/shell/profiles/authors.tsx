@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createSignal, onCleanup } from "solid-js";
+import { createEffect, createMemo, createSignal, onCleanup, untrack } from "solid-js";
 import { isServer, type JSX } from "@solidjs/web";
 import type { PublicProfile } from "../../../../../packages/community-profile/contracts.ts";
 import type { ProfileClient } from "./client.ts";
@@ -24,8 +24,8 @@ export function ProfileAuthorProvider(props: {
   ) => JSX.Element;
 }) {
   const [profiles, setProfiles] = createSignal<PublicProfile[] | undefined>();
-  const key = () =>
-    `${props.communityId}:${props.authorityKey}:${[...new Set(props.authorIds)].join(",")}`;
+  // Names already read stay while more authors are asked for.
+  const key = () => `${props.communityId}:${props.authorityKey}`;
   const [loadedKey, setLoadedKey] = createSignal("");
   let request: AbortController | undefined,
     generation = 0;
@@ -41,7 +41,7 @@ export function ProfileAuthorProvider(props: {
       const revision = ++generation;
       const capturedKey = key();
       request?.abort();
-      setProfiles(undefined);
+      if (!ids || untrack(loadedKey) !== capturedKey) setProfiles(undefined);
       if (isServer || !client || !ids) return;
       const abort = new AbortController();
       request = abort;

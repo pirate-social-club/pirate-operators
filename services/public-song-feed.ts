@@ -15,7 +15,7 @@ export const createPublicResults = (
     now,
     unreachable: chainUnreachable,
     // Page sizes share their places: a caller chooses the size freely.
-    places: { playback: 8, clips: 2 },
+    places: { playback: 8, clips: 2, authorclips: 2 },
     ...(wait ? { wait } : {}),
   });
 

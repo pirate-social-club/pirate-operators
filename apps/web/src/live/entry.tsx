@@ -76,6 +76,7 @@ import { HomeWaiting } from "../media/home-waiting.tsx";
 import type { FeedActivity } from "../media/MediaFeed.tsx";
 import {
   appView,
+  linkedVideo,
   activityRoute,
   activityUrl,
   withoutActivity,
@@ -95,6 +96,7 @@ import { createHandleDisplayNameSync } from "../shell/profiles/handle-display-na
 import type {
   ShellFeatureContext,
   ShellIntegrations,
+  ShellPublicVideo,
 } from "../shell/interfaces.ts";
 import { DancePageLoading, danceLoadingKind } from "../dance/dance-page.tsx";
 
@@ -202,7 +204,11 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       createSignal<CommunityCapabilities | null>(null),
     [feed, setFeed] = createSignal<CommunityFeed | null>(null),
     [videoFeedVersion, setVideoFeedVersion] = createSignal(0),
-    [publicVideoCount, setPublicVideoCount] = createSignal<number | undefined>(),
+    [publicVideos, setPublicVideos] = createSignal<readonly ShellPublicVideo[] | undefined>(
+      undefined,
+      // Leaving the page takes them back, from its cleanup.
+      { ownedWrite: true },
+    ),
     // Reads that nobody asked for and that failed, one after the other.
     [feedMisses, setFeedMisses] = createSignal(0),
     [composerInitialVideo, setComposerInitialVideo] = createSignal<{
@@ -2247,6 +2253,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     (videoHome() || homeWaiting());
   // Home opens on the video it was left on.
   let lastVideo: string | undefined;
+  // One text, so that a further page by the same people asks for no names.
+  const [homeAuthors, setHomeAuthors] = createSignal("", { ownedWrite: true });
   // Nobody is named until the session has answered, nor while one is changing.
   const keptVideos = createKeptFeed(() => {
     const communityId = boot()?.communityId;
@@ -2338,7 +2346,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
             communityId={communityId}
             songs={feed()?.posts ?? []}
             livePosts={feed()?.livePosts}
-            nameOf={(authorId) => authorJoinResolver({ communityId }, authors?.())(authorId).handle}
+            authorOf={(authorId) => authorJoinResolver({ communityId }, authors?.())(authorId)}
+            linked={linkedVideo(fragment())}
+            onItems={(items) => setHomeAuthors(feedAuthorIds(undefined, items).join())}
             communityName={name()}
             activities={feedActivities}
             navigate={navigateInApp}
@@ -2663,7 +2673,10 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
               ? `${session()?.csrf ?? "anonymous"}:${authorProfileRefresh()}`
               : (session()?.csrf ?? "anonymous")
           }
-          authorIds={feedAuthorIds(feed())}
+          authorIds={feedAuthorIds(feed(), [
+            ...(publicVideos() ?? []),
+            ...homeAuthors().split(",").map((authorId) => ({ authorId })),
+          ])}
           navigate={(href) =>
             location.assign(
               fragmentNavigationHref(href, new URL(location.href)),
@@ -2672,6 +2685,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           signIn={profileSignIn}
           logout={profileLogout}
           canSignIn={signInAvailable()}
+          publicVideo={boot()?.publicVideo === true}
           canSignOut={!!session() && !settling()}
           canGetHandle={canGetHandle(handleState())}
           getHandle={() => void handleStep.open("profile")}
@@ -2739,12 +2753,12 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                             refreshKey={videoFeedVersion()}
                             moderation={videoModeration()}
                             onRevoked={onVideoRemoved}
-                            onCount={setPublicVideoCount}
+                            onVideos={setPublicVideos}
                             reportUrl={reportUrl()}
                           />
                         </DeferredFeatureBoundary>
                       ),
-                      publicFeedCount: publicVideoCount(),
+                      publicVideos,
                     }
                   : {}),
               }}

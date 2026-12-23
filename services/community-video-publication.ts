@@ -15,6 +15,7 @@ import {
   executePosting,
   preparePosting,
   reconcilePosting,
+  requirePayable,
   type PostingPorts,
 } from "../packages/community/publication-posting.ts";
 import type { ExternalOperation } from "../packages/community/publication-store.ts";
@@ -109,12 +110,12 @@ type DispatchOperation = VideoOperation & {
 };
 const SEND_RETRY_MS = 120_000;
 
-async function prepare(
+function planned(
   record: MediaRecord,
-  journal: VideoJournal,
+  journal: Pick<VideoJournal, "postId" | "authorId">,
   manifest: PinIntent,
   ports: PostingPorts,
-) {
+): ExternalOperation {
   const request = {
     publication: {
       communityId: record.communityId,
@@ -125,7 +126,7 @@ async function prepare(
       manifestSha256: manifest.sha256,
     },
   };
-  const operation: ExternalOperation = {
+  return {
     operation_id: hashJson({
       postId: journal.postId,
       revision: ports.videoRevision,
@@ -139,6 +140,15 @@ async function prepare(
     provider_id: null,
     result_json: null,
   };
+}
+
+async function prepare(
+  record: MediaRecord,
+  journal: VideoJournal,
+  manifest: PinIntent,
+  ports: PostingPorts,
+) {
+  const operation = planned(record, journal, manifest, ports);
   const { operation_id, job_id, request_json, request_hash } = operation;
   return {
     operation_id,
@@ -304,6 +314,9 @@ export async function publishVideo(
     };
     const content = encode(videoManifest(record, config, identity));
     const manifest = await preparePin(content, "application/json");
+    // The community pays to store a video. With too little in the wallet for its
+    // post nothing is stored, and the sweep asks again until it is refilled.
+    await requirePayable(planned(record, identity, manifest, posting), posting);
     if (!journal) {
       journal = { ...identity, manifest };
       record = await repository.save(record, { videoPost: journal });

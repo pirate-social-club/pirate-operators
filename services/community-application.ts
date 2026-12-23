@@ -199,7 +199,7 @@ import {
 import { authenticatedRegistrationBlock } from "./community-registration-block.ts";
 import type { PublicResultStore } from "./public-result-store.ts";
 import { watchChain } from "./public-chain-watch.ts";
-import { clipRefusal, publicClip, publicClipFeed, type ReusedClips } from "./public-clips.ts";
+import { clipRefusal, hasClips, publicClip, publicClipFeed, type ReusedClips } from "./public-clips.ts";
 import { createPublicResults, publicConfiguration, publicSongFeed } from "./public-song-feed.ts";
 import { saveCheckedState } from "./public-checked-state.ts";
 import { openCheckedState } from "./public-state-opening.ts";
@@ -1504,6 +1504,11 @@ async function communityFetchBusiness(
         request.method === "GET" || request.method === "HEAD"
           ? /^\/api\/media\/([a-f0-9-]{36})\/playback$/.exec(url.pathname)?.[1]
           : undefined;
+      // The one video a shared link names, proved as it is for playback.
+      const linkedId =
+        request.method === "GET" && url.pathname === "/api/media/feed"
+          ? (url.searchParams.get("video") ?? undefined)
+          : undefined;
       const isPublicClip = (id: string) =>
         new MediaRepository(env.DB, context.communityId).isPublicClip(id);
       const publicRead =
@@ -1545,10 +1550,15 @@ async function communityFetchBusiness(
           },
           limit = Number(url.searchParams.get("limit") ?? 20);
         try {
-          if (clipId !== undefined) reused = await publicClip(clips, clipId, (ports.now ?? Date.now)());
-          // Only the first page is kept: cursors come from the reader.
-          else if (!url.searchParams.has("cursor") && Number.isInteger(limit) && limit >= 1 && limit <= 50)
-            reused = await publicClipFeed(clips, limit);
+          const oneId = clipId ?? linkedId;
+          if (oneId !== undefined) reused = await publicClip(clips, oneId, (ports.now ?? Date.now)());
+          // Only first pages are kept: a cursor comes from the reader. So does an
+          // author, and one without a video here takes no place.
+          else if (!url.searchParams.has("video") && !url.searchParams.has("cursor") && Number.isInteger(limit) && limit >= 1 && limit <= 50) {
+            const author = url.searchParams.get("author") ?? undefined;
+            if (author === undefined || (await hasClips(clips, author)))
+              reused = await publicClipFeed(clips, limit, author);
+          }
         } catch (error) {
           const refusal = clipRefusal(error);
           refusal.headers.set("server-timing", timing.header());

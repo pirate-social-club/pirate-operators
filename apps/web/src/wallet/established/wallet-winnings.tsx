@@ -180,13 +180,15 @@ export function WalletWinnings(props: WalletWinningsProps) {
     // Credits arrive in ID order. Keep the actions above the history.
     return [...rows].sort((a, b) => Number(b.canClaim) - Number(a.canClaim));
   };
+  const drawings = () =>
+    (props.drawings ?? []).filter((drawing) => drawingStatus(drawing) !== null);
   return (
     <Show
       when={
         failed() ||
         views().length > 0 ||
         notice().length > 0 ||
-        (props.drawings?.length ?? 0) > 0
+        drawings().length > 0
       }
     >
       <div
@@ -224,7 +226,7 @@ export function WalletWinnings(props: WalletWinningsProps) {
             </div>
           )}
         </For>
-        <For each={props.drawings ?? []}>
+        <For each={drawings()}>
           {(drawing) => (
             <Type variant="caption">
               {new Date(drawing.cutoffAt).toLocaleDateString()}:{" "}

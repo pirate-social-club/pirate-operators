@@ -16,8 +16,12 @@ export type ActivityRoute =
   | { kind: "study"; postId: string; lessonId?: string }
   | { kind: "sing"; postId: string };
 
+/** The video a shared link names. Home opens on it. */
+export const linkedVideo = (hash: string) =>
+  /^#video-([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/.exec(hash)?.[1];
+
 export function appView(hash: string): AppView {
-  if (!hash || hash === "#/") return "home";
+  if (!hash || hash === "#/" || linkedVideo(hash)) return "home";
   if (hash === "#/join") return "community";
   if (hash.startsWith("#song-")) return "song";
   const view = hash.slice(2);

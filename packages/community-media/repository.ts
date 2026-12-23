@@ -252,6 +252,18 @@ export class MediaRepository {
       .all<{ body: string }>();
     return rows.results.map((r) => JSON.parse(r.body) as MediaRecord);
   }
+  /** The account's own public videos that could not be posted. */
+  async failedVideos(accountId: string, limit: number): Promise<MediaRecord[]> {
+    const rows = await this.db
+      .prepare(
+        `SELECT body FROM community_media
+         WHERE community_id=? AND purpose='public-feed' AND state='failed' AND account_id=?
+         ORDER BY COALESCE(json_extract(body,'$.sealedAt'),json_extract(body,'$.createdAt')) DESC, id DESC LIMIT ?`,
+      )
+      .bind(this.communityId, accountId, limit)
+      .all<{ body: string }>();
+    return rows.results.map((r) => JSON.parse(r.body) as MediaRecord);
+  }
   async ownerVideos(
     accountId: string,
     limit: number,
@@ -268,6 +280,34 @@ export class MediaRepository {
       .bind(
         this.communityId,
         accountId,
+        cursor?.readyAt ?? Number.MAX_SAFE_INTEGER,
+        cursor?.id ?? "~",
+        limit,
+      )
+      .all<{ body: string }>();
+    return rows.results.map((r) => JSON.parse(r.body) as MediaRecord);
+  }
+  /** One author's posted videos, found by their account so that no other
+   * account's rows are read. A video without a public author has none here. */
+  async authorFeed(
+    authorId: string,
+    limit: number,
+    cursor?: { readyAt: number; id: string },
+  ): Promise<MediaRecord[]> {
+    const rows = await this.db
+      .prepare(
+        `SELECT body FROM community_media
+         WHERE community_id=? AND account_id=(SELECT account_id FROM community_accounts WHERE author_id=?)
+           AND +purpose='public-feed' AND +state='ready'
+           AND json_extract(body,'$.videoPost.authorId')=?
+           AND json_extract(body,'$.videoPost.transactionHash') IS NOT NULL
+           AND (ready_at, id) < (?, ?)
+         ORDER BY ready_at DESC, id DESC LIMIT ?`,
+      )
+      .bind(
+        this.communityId,
+        authorId,
+        authorId,
         cursor?.readyAt ?? Number.MAX_SAFE_INTEGER,
         cursor?.id ?? "~",
         limit,

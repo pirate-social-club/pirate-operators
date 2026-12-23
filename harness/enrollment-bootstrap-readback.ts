@@ -70,7 +70,7 @@ export async function inventory(io: BootstrapTransport, scope: Scope, policy: Ho
   const { prefix } = scope;
   async function pages(path: string, messages: null | [], id: string, valid: (row: Record<string, unknown>) => boolean) {
     const all: Record<string, unknown>[] = [];
-    for (let page = 1; ; page++) {
+    for (let page = 1, total: unknown; ; page++) {
       const response = await io.get(path + page);
       const rows = response.result, info = response.result_info;
       insist(Array.isArray(rows) && rows.length <= 100 && same(response.messages, messages) && record(info) &&
@@ -78,9 +78,11 @@ export async function inventory(io: BootstrapTransport, scope: Scope, policy: Ho
         !Object.hasOwn(info, "cursor") && !Object.hasOwn(info, "cursors") &&
         rows.every(row => record(row) && valid(row)), "bootstrap_inventory_incomplete");
       all.push(...rows);
-      const last = info.total_count === all.length, count = info.total_pages;
-      // A list that changes between two pages no longer adds up, and is refused.
-      insist((last || rows.length > 0 && Number(info.total_count) > all.length) && (!Object.hasOwn(info, "total_pages") ||
+      total ??= info.total_count;
+      const last = total === all.length, count = info.total_pages;
+      // Every page must give the first total. A Worker deleted between two pages
+      // moves the next one to a page already read, and the rest would still add up.
+      insist(info.total_count === total && (last || rows.length > 0 && Number(total) > all.length) && (!Object.hasOwn(info, "total_pages") ||
         (last ? count === page || !all.length && count === 0 : Number(count) > page)) &&
         new Set(all.map(row => row[id])).size === all.length, "bootstrap_inventory_incomplete");
       if (last) return all;
