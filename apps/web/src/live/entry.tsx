@@ -77,7 +77,8 @@ import {
   danceRoute,
   danceUrl,
 } from "../shell/routing.ts";
-import { CommunityPages } from "../shell/community-pages.tsx";
+import type { CommunityPagesProps } from "../shell/community-pages.tsx";
+import { SongPlaybackProvider } from "../shell/player/playback-context.tsx";
 import {
   acceptedJoin, createCommunityMembership, type MembershipState,
 } from "../shell/community-membership.ts";
@@ -93,6 +94,29 @@ import type {
 
 /** The server's code while a new community waits to open. */
 const NOT_OPEN = "community_registration_confirming";
+
+const loadCommunityPages = () => import("../shell/community-pages.tsx");
+const LazyCommunityPageRoutes = lazy(loadCommunityPages, {
+  export: "CommunityPageRoutes",
+});
+
+// Keep the same player when moving between a song and the video feed.
+function CommunityPages(props: CommunityPagesProps) {
+  return (
+    <SongPlaybackProvider scopeKey={props.communityId || "anonymous"}>
+      <Show
+        when={props.view === "home" && props.home}
+        fallback={
+          <DeferredFeatureBoundary feature="Community" asMain loadingFallback={null}>
+            <LazyCommunityPageRoutes {...props} />
+          </DeferredFeatureBoundary>
+        }
+      >
+        {props.home?.()}
+      </Show>
+    </SongPlaybackProvider>
+  );
+}
 
 const LazyLearningPageMount = lazy(() => import("./learning-pages.tsx"), {
   export: "LearningPageMount",
@@ -2177,6 +2201,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
             kept={keptVideos}
             transport={videoTransport}
             onShown={() => setHomeShown(true)}
+            onPlaybackReady={() => void loadCommunityPages().catch(() => undefined)}
             onVideo={(id) => { lastVideo = id; }}
             moreBelowHeader={!session() && signInAvailable()}
             moderation={videoModeration()}

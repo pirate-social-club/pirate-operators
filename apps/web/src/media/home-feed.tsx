@@ -24,6 +24,8 @@ export function HomeFeed(props: {
   onVideo?: (id: string) => void;
   /** The first video has a frame to show, or there is none to wait for. */
   onShown?: () => void;
+  /** Playback has started, or the feed has been empty for five seconds. */
+  onPlaybackReady?: () => void;
   moreBelowHeader?: boolean;
   moderation?: VideoModerationSession | null;
   onRevoked?: (id: string) => void;
@@ -76,6 +78,7 @@ export function HomeFeed(props: {
         kept={props.kept}
         onVideo={props.onVideo}
         onShown={props.onShown}
+        onPlaybackReady={props.onPlaybackReady}
         activities={(item) => {
           const postId = posts().get(item.songKey);
           return postId ? props.activities(postId) : [];

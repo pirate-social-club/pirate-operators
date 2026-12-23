@@ -121,6 +121,14 @@ function KaraokeDraw(props: { cutoffAt: number }) {
 
 /** Pure page assembly. Reference layout/markup lives in the copied components. */
 export function CommunityPages(props: CommunityPagesProps) {
+  return (
+    <SongPlaybackProvider scopeKey={props.communityId || "anonymous"}>
+      <CommunityPageRoutes {...props} />
+    </SongPlaybackProvider>
+  );
+}
+
+export function CommunityPageRoutes(props: CommunityPagesProps) {
   const projectPosts = createPostProjector();
   const posts = () => {
     if (!props.feed) return [];
@@ -314,7 +322,7 @@ export function CommunityPages(props: CommunityPagesProps) {
     </For>
   );
   return (
-    <SongPlaybackProvider scopeKey={props.communityId || "anonymous"}>
+    <>
       <Show when={props.view === "telegram"}>
         <DeferredFeatureBoundary
           feature="Telegram preview"
@@ -622,7 +630,7 @@ export function CommunityPages(props: CommunityPagesProps) {
           </a>
         </main>
       </Show>
-    </SongPlaybackProvider>
+    </>
   );
 }
 

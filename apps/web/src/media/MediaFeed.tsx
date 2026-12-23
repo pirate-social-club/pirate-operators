@@ -270,6 +270,8 @@ export function MediaFeed(props: {
   onVideo?: (id: string) => void;
   /** The first video has a frame to show, or there is none to wait for. */
   onShown?: () => void;
+  /** Playback has started, or the feed has been empty for five seconds. */
+  onPlaybackReady?: () => void;
   activities?: (item: MediaFeedItem) => readonly FeedActivity[];
   share: (item: MediaFeedItem) => FeedShare;
   onSong: (item: MediaFeedItem) => void;
@@ -548,6 +550,14 @@ export function MediaFeed(props: {
       if (shows) props.onShown?.();
     },
   );
+  createEffect(
+    () => !shown() && state() !== "loading" && props.onPlaybackReady,
+    (ready) => {
+      if (!ready) return;
+      const timer = setTimeout(ready, 5_000);
+      return () => clearTimeout(timer);
+    },
+  );
   // On any other video, a swipe reads on.
   const stuck = () =>
     reading() !== "now" &&
@@ -585,6 +595,11 @@ export function MediaFeed(props: {
     <main
       ref={(element) => {
         root = element;
+        if (props.onPlaybackReady)
+          element.addEventListener("playing", props.onPlaybackReady, {
+            capture: true,
+            once: true,
+          });
         // Neither of these bubbles.
         for (const kind of ["loadeddata", "error"])
           element.addEventListener(kind, onFirstFrame, true);
