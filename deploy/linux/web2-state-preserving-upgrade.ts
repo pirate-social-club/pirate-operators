@@ -6295,17 +6295,20 @@ async function runWeb2BackupRestore(
     await optionalWeb2Record<Web2RestoreCompletedReceipt>(restoreCompletedPath);
   // The service refuses to open the site while the journal exists. A person who
   // finished the upgrade and opened it has removed that journal. It is also gone
-  // when only the cleanup of a finished restore is left.
-  insist(!inputs.successorNeverOpened || !upgradeCompleted, "web2_restore_successor_was_opened", 409);
+  // when only the cleanup of a finished restore is left. A receipt beside a
+  // journal is an upgrade cut before its last step, which removes that journal.
+  const unopened = upgradeJournal?.phase === "starting" || upgradeJournal?.phase === "completed";
+  const opened = upgradeCompleted && !unopened;
+  insist(!inputs.successorNeverOpened || !opened, "web2_restore_successor_was_opened", 409);
   const neverOpened = () => inputs.successorNeverOpened === true &&
-    (upgradeJournal ? upgradeJournal.phase === "starting" : restoreJournal?.phase === "completed");
+    (upgradeJournal ? unopened : restoreJournal?.phase === "completed");
   // An archive would rewind order pins and consumed batches that remain spent on
   // chain. Decide from the installed policy, even without a successor's. Only an
-  // upgrade that never passed its check may go back, to the backup it made after
+  // upgrade whose journal is still there may go back, to the backup it made after
   // its stop: the service refuses to open the site while the journal exists, so
   // no order can be newer. A restore that began under this rule may finish.
-  insist(!selectsPaidLive(priorPolicy.live) || (!upgradeCompleted &&
-    (upgradeJournal ? upgradeJournal.phase === "starting" : Boolean(restoreJournal ?? existingRestoreCompleted))),
+  insist(!selectsPaidLive(priorPolicy.live) || (!opened &&
+    (upgradeJournal ? unopened : Boolean(restoreJournal ?? existingRestoreCompleted))),
     "web2_restore_paid_live_forward_only", 409);
 
   // Never take a path from one operation and a digest from another. An
@@ -7405,13 +7408,14 @@ async function runWeb2BackupRestore(
     }
   }
 
-  // Only an upgrade that was never completed. Its journal stays until the end.
-  if (!saved && !upgradeCompleted && upgradeJournal?.activationPin) {
+  // Its journal or its receipt stays until the end.
+  const undonePin = (upgradeCompleted ?? upgradeJournal)?.activationPin;
+  if (!saved && undonePin) {
     const controller = await createLocalController(priorPolicy.target, lease);
     try {
       const state = await controller.inspect(signal ?? AbortSignal.timeout(45_000));
       await reattestFirstGeneration({
-        forwardPin: upgradeJournal.activationPin, resumePin: restoreJournal.recoveryPin,
+        forwardPin: undonePin, resumePin: restoreJournal.recoveryPin,
         policy: inputs.priorPolicy, trust: inputs.trust, originalPlan,
         running: extractRunningContainerInstances(state.resources, "web2_restore_predecessor_not_running"),
         persist: async (pin) => {

@@ -24,7 +24,8 @@ import {
   VIDEO_CONSENT,
 } from "../packages/community-media/contracts.ts";
 import {
-  MAX_ATTEMPTS,
+  mayRetry,
+  startsAfresh,
   mediaText,
   NEW_CHOREOGRAPHY_CLIP_POLICY,
   UNSUBMITTED_TTL_MS,
@@ -369,6 +370,8 @@ export class CommunityMedia {
       // Recheck identity immediately before committing received bytes.
       await this.usable(receiving);
       const sealedAt = this.ports.now();
+      // Its author may already have been told that it ran out, and send it anew.
+      requireMedia(sealedAt < receiving.uploadExpiresAt, "media_upload_expired", 410);
       const queued = await this.ports.repository.save(receiving, {
         state: "queued",
         sourceKey,
@@ -407,7 +410,7 @@ export class CommunityMedia {
     }
     requireMedia(
       record.state === "failed" &&
-        record.attempts < MAX_ATTEMPTS &&
+        mayRetry(record) &&
         record.sourceKey,
       "media_retry_unavailable",
       409,
@@ -416,19 +419,28 @@ export class CommunityMedia {
       state: "queued",
       // A previously failed upload can acquire its first verified binding on retry.
       ...(!record.publicSong ? publicSongBinding(record, song) : {}),
+      ...(startsAfresh(record) ? { attempts: 0 } : {}),
       error: undefined,
     });
     await this.ports.enqueue(id).catch(() => {});
     return this.statusOf(queued);
   }
-  /** `unlessHeld`: a page that starts over lets go of an unfinished upload. The
-   * same video may have been finished in another tab since. */
-  async withdraw(id: string, actor: MediaActor, unlessHeld = false) {
+  /** With `unsent`, a private recording that a review already has is refused.
+   * `unlessHeld`: a page that starts over lets go of an unfinished upload, and
+   * the same video may have been finished in another tab since. The save below
+   * fails if either changes after this read. */
+  async withdraw(id: string, actor: MediaActor, only?: "unsent", unlessHeld = false) {
     const record = await this.owned(id, actor);
-    // The save below fails if the video moves on after this was read.
     requireMedia(
       !unlessHeld || !["queued", "processing", "publishing", "ready"].includes(record.state),
       "media_already_held",
+      409,
+    );
+    requireMedia(
+      only !== "unsent" ||
+        record.purpose !== "private-review" ||
+        !record.submissionId,
+      "media_submitted",
       409,
     );
     const removed = terminal(record)
@@ -479,7 +491,7 @@ export class CommunityMedia {
       error: record.error,
       canRetry:
         record.state === "failed" &&
-        record.attempts < MAX_ATTEMPTS &&
+        mayRetry(record) &&
         this.ports.now() < record.expiresAt,
       expiresAt: record.expiresAt,
       ...((expired || record.state === "expired") && record.sealedAt === undefined && !record.attempts

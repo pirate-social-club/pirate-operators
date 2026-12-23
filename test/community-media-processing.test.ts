@@ -14,6 +14,7 @@ import {
   mediaCommitValues,
 } from "../packages/community-media/repository.ts";
 import {
+  MediaError,
   sha256,
   SAMPLE_RATE,
   validateIntent,
@@ -51,6 +52,58 @@ test("processing failure retries are bounded; duplicate consumers and lost queue
     f.service.retry(item.id, actor),
     /media_retry_unavailable/,
   );
+});
+
+test("a stopped host uses up no try, but a recording that always interrupts comes to an end", async (t) => {
+  const f = await fixture(t),
+    item = await f.reserve(),
+    working = f.ports.processor!;
+  let failure = "media_render_timeout";
+  f.ports.processor = {
+    render: async () => {
+      throw new MediaError(failure, 503);
+    },
+  };
+  await f.service.upload(item.id, actor, f.source);
+  for (let n = 0; n < 2; n++)
+    await assert.rejects(f.service.process(item.id), /media_render_timeout/);
+  // Only the last try is left. The host stops the renderer, then the community.
+  failure = "media_renderer_interrupted";
+  await assert.rejects(f.service.process(item.id), /media_renderer_interrupted/);
+  failure = "media_renderer_unreachable";
+  for (let n = 0; n < 20; n++)
+    await assert.rejects(f.service.process(item.id), /media_renderer_unreachable/);
+  let record = await f.repository.get(item.id);
+  assert.equal(record.state, "queued");
+  await f.repository.save(record, {
+    state: "processing",
+    claim: "stopped_community",
+    leaseUntil: f.now(),
+    attempts: record.attempts + 1,
+  });
+  await f.service.recover();
+  assert.equal((await f.repository.get(item.id)).state, "queued");
+  f.ports.processor = working;
+  await f.service.process(item.id);
+  assert.equal((await f.repository.get(item.id)).state, "ready");
+
+  // The same loss again and again is the recording's own doing.
+  const bad = await f.reserve({ requestId: "request_0002" });
+  let renders = 0;
+  f.ports.processor = {
+    render: async () => {
+      renders++;
+      throw new MediaError("media_renderer_interrupted", 503);
+    },
+  };
+  await f.service.upload(bad.id, actor, f.source);
+  do {
+    await f.service.process(bad.id).catch(() => {});
+    record = await f.repository.get(bad.id);
+  } while (record.state === "queued" && renders < 20);
+  assert.equal(record.state, "failed");
+  assert.equal(record.error, "media_renderer_interrupted");
+  assert.equal(renders, 8);
 });
 
 test("withdrawal during processing cannot resurrect bytes or readiness", async (t) => {

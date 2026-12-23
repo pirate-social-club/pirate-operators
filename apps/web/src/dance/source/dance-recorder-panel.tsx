@@ -10,7 +10,7 @@ import {
   untrack,
 } from "solid-js";
 import type { SnapshotFrom } from "xstate";
-import { Button, MobilePageHeader, Spinner } from "../../design-system.ts";
+import { Button, MobilePageHeader, Modal, ModalContent, ModalTitle, Spinner } from "../../design-system.ts";
 import {
   assertCurrent,
   danceScopeKey,
@@ -23,6 +23,7 @@ import { createDanceRecorder } from "./dance-recorder.ts";
 import {
   createDanceJourneyActor,
   type DanceJourneyActor,
+  DanceDiscardError,
   type createDanceRecorderMachine,
 } from "./dance-recorder-machine.ts";
 import { OriginalVideoCaptureSurface } from "./video-original-audio-surface.tsx";
@@ -294,8 +295,23 @@ export function DanceRecorderPanel(props: {
   };
   /** The failure on screen: only where the one button answers it. */
   const failure = (): DanceFailure | undefined => {
-    if (!postingAllowed() || !matches("recovery") || missingOriginal()) return;
+    if (postingAllowed() && matches("alreadySent"))
+      return { tone: "calm", title: "That dance was already sent", line: "", action: "Continue" };
+    if (!postingAllowed() || !matches("recovery")) return;
     const error = state()?.context.error;
+    if (error instanceof DanceDiscardError)
+      return {
+        tone: "recoverable",
+        title: "Couldn’t discard this dance",
+        line:
+          error.cause instanceof Error && error.cause.message === "dance_open_elsewhere"
+            ? "It’s open in another tab."
+            : offline(error.cause)
+              ? CONNECTION_LOST.line
+              : "It’s still here. Try again.",
+        action: "Try again",
+      };
+    if (missingOriginal()) return;
     if (offline(error)) return CONNECTION_LOST;
     if (error instanceof MediaHttpError && error.code.startsWith("media_capacity_full"))
       return { tone: "recoverable", title: "Couldn’t save your dance", line: mediaErrorText(error.code), action: "Try again" };
@@ -305,6 +321,22 @@ export function DanceRecorderPanel(props: {
     if (error instanceof DanceOriginalHeldError) return OTHER_DANCE;
     return originalHoldCopy(error) ? undefined : captureFailure(error);
   };
+  const discardFailed = () =>
+    matches("recovery") && state()?.context.error instanceof DanceDiscardError;
+  /** A dance is in the way: one of another song, or this song's own that
+   * cannot simply go on. */
+  const canDiscard = () => {
+    if (!postingAllowed() || !matches("recovery") || discardFailed()) return false;
+    const error = state()?.context.error, kind = view()?.kind;
+    return (
+      error instanceof DanceOriginalHeldError ||
+      kind === "recovery" ||
+      kind === "upload_recovery" ||
+      (kind === "upload" && !finished()) ||
+      (finished() && !!error)
+    );
+  };
+  const [asking, setAsking] = createSignal(false, { ownedWrite: true });
   const connectionLost = () => !!state()?.matches({ processing: "interrupted" });
   const status = () => {
     if (state()?.matches({ processing: "resting" }))
@@ -317,6 +349,7 @@ export function DanceRecorderPanel(props: {
         saving: "Saving your recording…",
         uploading: "Uploading your recording…",
       }[state()!.context.stage];
+    if (matches("discarding")) return "Discarding…";
     if (matches("resuming")) return "Resuming your upload…";
     if (matches("recovery")) return errorMessage();
     if (matches("paused"))
@@ -412,7 +445,7 @@ export function DanceRecorderPanel(props: {
                             error
                             tone={shown.tone}
                             title={shown.title}
-                            description={shown.line}
+                            description={shown.line || undefined}
                           />
                         </div>
                       )}
@@ -428,7 +461,19 @@ export function DanceRecorderPanel(props: {
                     >
                       <Spinner label="Preparing recording" />
                     </Show>
-                    <Show when={matches("recovery")}>
+                    <Show when={matches("discarding")}>
+                      <Spinner label="Discarding" />
+                    </Show>
+                    <Show when={failure() && (discardFailed() || matches("alreadySent"))}>
+                      <Button
+                        onClick={() =>
+                          journey?.send({ type: discardFailed() ? "DISCARD" : "RETRY" })
+                        }
+                      >
+                        {failure()!.action}
+                      </Button>
+                    </Show>
+                    <Show when={matches("recovery") && !discardFailed()}>
                       <Show
                         when={
                           view()?.kind === "recovery" ||
@@ -474,6 +519,27 @@ export function DanceRecorderPanel(props: {
                         </Button>
                       </Show>
                     </Show>
+                    <Show when={canDiscard()}>
+                      <Button variant="outline" onClick={() => setAsking(true)}>
+                        Discard this dance
+                      </Button>
+                    </Show>
+                    <Modal open={asking() && canDiscard()} onOpenChange={setAsking}>
+                      <ModalContent class="flex max-w-[440px] flex-col gap-3" hideCloseButton>
+                        <ModalTitle>Discard this dance?</ModalTitle>
+                        <Button
+                          onClick={() => {
+                            setAsking(false);
+                            journey?.send({ type: "DISCARD" });
+                          }}
+                        >
+                          Discard
+                        </Button>
+                        <Button variant="outline" onClick={() => setAsking(false)}>
+                          Cancel
+                        </Button>
+                      </ModalContent>
+                    </Modal>
                     <Show
                       when={state()?.matches({
                         processing: "interrupted",

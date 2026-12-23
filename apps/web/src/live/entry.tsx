@@ -68,6 +68,7 @@ import { CommunityAppShell } from "./app-shell.tsx";
 import { safeAccountHandle } from "../shell/reference/profile-avatar.tsx";
 import { songArtworkSrc } from "../shell/song-artwork.ts";
 import { renewFeed } from "../shell/renew-feed.ts";
+import { authorJoinResolver, feedAuthorIds } from "../shell/decentralized-adapter.ts";
 import { createKeptFeed } from "../media/kept-feed.ts";
 import { OwnerVideos } from "../media/owner-videos.tsx";
 import { HomeWaiting } from "../media/home-waiting.tsx";
@@ -918,8 +919,15 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     }
     navigateInApp("/#/");
   }
-  /** `keep: false` is for a sign-in that has just replaced the old session. */
-  async function refreshSession({ keep = true } = {}) {
+  let newestRead: Promise<void> | undefined;
+  /** A later read takes the place of this one, so whoever waits, waits for it.
+   * `keep: false` is for a sign-in that has just replaced the old session. */
+  async function refreshSession(options?: { keep?: boolean }) {
+    let read = (newestRead = readSession(options));
+    await read;
+    while (read !== newestRead) await (read = newestRead);
+  }
+  async function readSession({ keep = true } = {}) {
     const request = ++sessionRead;
     const before = session();
     let next: CommunitySessionView | null = null;
@@ -2296,7 +2304,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         : []),
     ];
   };
-  const homePage = () => (
+  const homePage = (authors?: ShellIntegrations["postAuthors"]) => (
     <Show
       when={videoHome() ? boot()?.communityId : undefined}
       keyed
@@ -2315,6 +2323,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
             communityId={communityId}
             songs={feed()?.posts ?? []}
             livePosts={feed()?.livePosts}
+            nameOf={(authorId) => authorJoinResolver({ communityId }, authors?.())(authorId).handle}
+            communityName={name()}
             activities={feedActivities}
             navigate={navigateInApp}
             startAt={lastVideo}
@@ -2627,10 +2637,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
               ? `${session()?.csrf ?? "anonymous"}:${authorProfileRefresh()}`
               : (session()?.csrf ?? "anonymous")
           }
-          authorIds={[...new Set([
-            ...(feed()?.posts.map((song) => song.manifest.authorId) ?? []),
-            ...(publicVideos() ?? []).flatMap((video) => video.authorId ?? []),
-          ])].slice(0, 100)}
+          authorIds={feedAuthorIds(feed(), publicVideos())}
           navigate={(href) =>
             location.assign(
               fragmentNavigationHref(href, new URL(location.href)),
@@ -2655,7 +2662,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           {(authors) => (
             <CommunityPages
               view={view()}
-              home={fullScreenHome() ? homePage : undefined}
+              home={fullScreenHome() ? () => homePage(authors) : undefined}
               hash={fragment()}
               name={name()}
               avatarSrc={communityAvatar()}

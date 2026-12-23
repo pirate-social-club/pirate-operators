@@ -726,8 +726,11 @@ const COPIES: readonly Row[] = (() => {
     ["failed, song changed since", again, { retry: "409 media_song_revision_changed" }, "kept", "waits", "refused", "gone"],
     ["failed, signed out then", { ...again, ...hold }, {}, "kept", "waits", "sent", "gone"],
     ["failed, the same file would fail again", at("failed", { canRetry: true, error: "media_video_invalid" }), {}, "kept", "waits", "-", "gone"],
-    ["failed for good", at("failed"), {}, "kept", "waits", "-", "gone"],
-    ["failed for good, signed out then", { ...at("failed"), ...hold }, {}, "kept", "waits", "-", "gone"],
+    // The host's own fault never ends the tries: canRetry stays true for it.
+    ["failed three times, the host's fault", at("failed", { canRetry: true, error: "media_song_audio_unavailable" }), {}, "kept", "waits", "sent", "gone"],
+    ["failed, the host lost the file", at("failed", { canRetry: true, error: "media_source_missing" }), {}, "kept", "waits", "sent", "gone"],
+    ["failed for good, the recording's fault", at("failed", { error: "media_video_too_short" }), {}, "kept", "waits", "-", "gone"],
+    ["failed for good, signed out then", { ...at("failed", { error: "media_video_too_short" }), ...hold }, {}, "kept", "waits", "-", "gone"],
     ["retry, answer lost, still failed", { ...again, pending: "retry" }, {}, "kept", "waits", "sent", "gone"],
     ["retry, answer lost, host has it", { ...again, pending: "retry" }, { video: "queued" }, "song", "waits", "-", "-"],
     ["retry, signed out then", { ...again, pending: "retry", ...hold }, {}, "kept", "waits", "sent", "gone"],
@@ -804,7 +807,7 @@ test("no state of a stored copy is a dead end", { timeout: 20_000 }, async (t) =
             if (says.reserve) return refused(says.reserve);
             const { requestId } = JSON.parse(String(init!.body)) as MediaAttempt["intent"];
             // The same request answers as before; only a new one starts again.
-            if (!video || (requestId !== base.intent.requestId && ["expired, never arrived", "unknown"].includes(video)))
+            if (!video || (requestId !== base.intent.requestId && (["expired, never arrived", "unknown"].includes(video) || error === "media_source_missing")))
               video = "uploading";
             return answer();
           }

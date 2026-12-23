@@ -160,8 +160,17 @@ class Machine:
         return self.run([*node, file, *args], user=True, **options)
 
     def helper(self, action, **request):
-        out = self.release_tool("web2-upgrade-host-facts.ts", action, feed=json.dumps(request).encode())
+        try:
+            out = self.release_tool("web2-upgrade-host-facts.ts", action, feed=json.dumps(request).encode())
+        except KeyboardInterrupt:
+            self.clear_copies()  # The program was killed, perhaps while it copied the database.
+            raise
         return json.loads(out.stdout)
+
+    def clear_copies(self):
+        """What a killed look at the database left in /tmp. It would take the space
+        that the next one needs."""
+        self.as_service(["clear_copies", "/tmp"])
 
     def docker(self, *args, **options):
         return self.run([DOCKER, "--host", "unix://" + DOCKER_SOCKET, *args], **options)

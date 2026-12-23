@@ -54,6 +54,7 @@ import {
   createPublishingRenewal,
   type Web2PublishingRenewal,
 } from "./web2-publishing-renewal.ts";
+import { unusableRead } from "./web2-activation-setup.ts";
 import { createWeb2SigningJournal } from "./web2-signing-journal.ts";
 import { web2Wire } from "./web2-journal.ts";
 
@@ -253,14 +254,7 @@ export async function createWeb2PublishingSetup(
           409,
         );
       if (read.eligibility.status !== "available") {
-        const error = new CommunityError(
-          read.eligibility.reason === "safe_block_stale"
-            ? "web2_safe_block_stale"
-            : "web2_publishing_authority_unavailable",
-          503,
-        );
-        error.cause = read.eligibility;
-        throw error;
+        throw unusableRead(read.eligibility, "web2_publishing_authority_unavailable");
       }
       const rev1 = read.history[0];
       const matches = activePpRev

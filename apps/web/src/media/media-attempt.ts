@@ -132,13 +132,14 @@ export function mediaMaySendAgain(record: MediaAttempt | null): boolean {
       (!record.status || record.status.canRetry),
   );
 }
-/** The host never had this recording and will not take it under the old
- * reservation. The copy here is all there is, so it can go under a new one. */
+/** The host never had this recording, or lost it before it was posted, and will
+ * not take it under the old reservation. The copy here is all there is, so it can go under a new one. */
 export function mediaMaySendAnew(record: MediaAttempt | null): boolean {
   return Boolean(
     record &&
       !record.pending &&
       ((record.status?.state === "expired" && record.status.received === false) ||
+        (record.status?.state === "failed" && record.status.error === "media_source_missing") ||
         record.rejection === "media_upload_expired"),
   );
 }

@@ -8,6 +8,7 @@ import {
   projectSongPosts,
 } from "../src/shell/decentralized-adapter.ts";
 import { renewFeed, sameJson } from "../src/shell/renew-feed.ts";
+import type { ShellPublicVideo } from "../src/shell/interfaces.ts";
 
 const feed = {
   schema: "pirate.community-feed/1",
@@ -106,6 +107,34 @@ test("a feed read again keeps its unchanged songs, and only those", () => {
   const elsewhere = { ...read(song("0xa")), communityId: "0xother" };
   assert.equal(renewFeed(before, elsewhere), elsewhere);
   assert.equal(renewFeed(null, before), before);
+});
+
+test("a broadcast whose replay is over stands at its own time, and every other one first", () => {
+  const day = (n: number) => Date.UTC(2026, 11, n);
+  const song = (postId: string, at?: number) => ({
+    ...feed.posts[0]!,
+    manifest: { ...feed.posts[0]!.manifest, postId, ...(at ? { publishedAt: at / 1000 } : {}) },
+  });
+  const live = (postId: string, startedAtMs: number, state: "live" | "ended", replay?: "preparing" | "ended") => ({
+    schema: "pirate.community-live-post/1", postId, slug: postId, title: postId, state,
+    postUrl: `/posts/${postId}/`, startedAtMs, replayUntilMs: startedAtMs + 1, ...(replay ? { replay } : {}),
+  });
+  const read = {
+    ...feed,
+    posts: [song("new", day(9)), song("undated"), song("old", day(3))],
+    livePosts: [live("on", day(8), "live"), live("soon", day(7), "ended", "preparing"), live("watch", day(2), "ended"),
+      live("over", day(6), "ended", "ended"), live("oldest", day(1), "ended", "ended")],
+  } as unknown as Feed;
+  for (const posts of [projectSongPosts(read), createPostProjector()(read)])
+    assert.deepEqual(posts.map((post) => post.id), ["on", "soon", "watch", "new", "undated", "over", "old", "oldest"]);
+  const video = (id: string, readyAt: number) =>
+    ({ id, title: id, readyAt, picture: () => undefined, menuActions: () => [] }) as unknown as ShellPublicVideo;
+  assert.deepEqual(
+    createPostProjector()({ ...read, posts: [song("new", day(9)), song("old", day(3))] }, undefined, [
+      video("newest", day(10)), video("between", day(4)),
+    ]).map((post) => post.id),
+    ["on", "soon", "watch", "newest", "new", "over", "between", "old", "oldest"],
+  );
 });
 
 test("a song whose keys come in another order has not changed", () => {

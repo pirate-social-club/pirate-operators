@@ -316,8 +316,12 @@ export const CameraBusy: Story = {
 };
 export const CouldNotStart: Story = {
   name: "Couldn’t go live", globals: { viewport: { value: "livePhone" } }, args: { failure: "start" },
-  play: ending("start", "Couldn’t go live", "Try again in a moment.", "Try again"),
+  play: async (context) => {
+    await ending("start", "Couldn’t go live", "Try again in a moment.", "Try again")!(context);
+    await expect(context.canvasElement.querySelector('[data-status-glyph="failed"]')).toBeVisible();
+  },
 };
+export const CouldNotStartDesktop: Story = { ...CouldNotStart, name: "Couldn’t go live desktop", globals: { viewport: { value: "liveDesktop" } } };
 export const ConnectionLost: Story = {
   name: "Connection didn’t come back", globals: { viewport: { value: "livePhone" } }, args: { failure: "expired" },
   play: ending("expired", "Live ended", "The connection didn’t come back.", "Done"),

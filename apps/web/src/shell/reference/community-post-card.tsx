@@ -1,4 +1,4 @@
-import { livePostCard } from "../live-post-card.tsx";
+import { LivePostBody } from "../live-post-card.tsx";
 // Independently owned presentation from src/features/community/page-shell/page-shell.tsx @ c7cb87835a1858a1955c820b03d566365e6d42db
 // Exact extraction/adapter boundaries: docs/archive/lanes/v1/v1-shell-owner-correction-20261111.md.
 import { Show } from "solid-js";
@@ -106,7 +106,27 @@ export function CommunityPostCard(props: {
           />
         </div>
       </div>
-      <Show when={props.post.kind === "video"}>
+      <Show when={props.post.live}>
+        {(live) => (
+          <>
+            <Type class="break-words text-xl leading-7" variant="h3">
+              <Show when={props.titleHref} fallback={live().title}>
+                {(href) => (
+                  <a
+                    href={href()}
+                    rel={props.nativeNavigation ? "external" : undefined}
+                    class="hover:underline after:absolute after:inset-0 focus-visible:outline-none focus-visible:after:ring-2 focus-visible:after:ring-inset focus-visible:after:ring-ring"
+                  >
+                    {live().title}
+                  </a>
+                )}
+              </Show>
+            </Type>
+            <LivePostBody live={live()} />
+          </>
+        )}
+      </Show>
+      <Show when={props.post.kind === "video" && !props.post.live}>
         <Show when={props.post.body.trim()}>
           {(body) => (
             <Type variant="body">
@@ -141,9 +161,7 @@ export function CommunityPostCard(props: {
               class="relative z-10 aspect-[9/16] w-[252px] max-w-full overflow-hidden rounded-xl bg-muted"
               data-community-video={video().id}
             >
-              <Show when={video().live} fallback={video().video}>
-                {(live) => livePostCard(live())}
-              </Show>
+              {video().video}
             </div>
           )}
         </Show>

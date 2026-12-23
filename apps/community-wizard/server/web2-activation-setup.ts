@@ -60,6 +60,19 @@ import {
 import { checkedCommunityActivationBatch } from "../src/web2-moss-window.ts";
 import { resendActivationTransaction, retainActivationTransaction } from "./web2-activation-transaction.ts";
 
+/** Why a read of the community cannot be used now. A clock that stays behind
+ * the chain never clears by waiting, so it has its own name. */
+export function unusableRead(eligibility: { readonly reason?: string }, otherwise: string) {
+  const error = new CommunityError(
+    eligibility.reason === "safe_block_stale" ? "web2_safe_block_stale"
+      : eligibility.reason === "query_clock_behind_snapshot" ? "web2_server_clock_behind"
+      : otherwise,
+    503,
+  );
+  error.cause = eligibility;
+  return error;
+}
+
 export interface Web2ActivationSidecar {
   schema: "pirate.web2-activation-sidecar/1";
   communityId: Hex;
@@ -796,7 +809,8 @@ export async function createWeb2ActivationSetup(
         canonical(stable.config) === canonical(draft.configuration)) {
       const current = await readAt("latest", true);
       // A block ahead of this server's clock is no answer. It is asked again.
-      insist(current.eligibility.status === "available", "web2_activation_directory_unavailable", 503);
+      if (current.eligibility.status !== "available")
+        throw unusableRead(current.eligibility, "web2_activation_directory_unavailable");
       if (current.config.configurationRevision === 2 &&
           assertDirectoryRevision2(current, options.discover, draft, targets).blockNumber > stable.blockNumber)
         throw new CommunityError("web2_activation_safe_block_pending", 503);
@@ -813,14 +827,7 @@ export async function createWeb2ActivationSetup(
     insist(host && chain, "web2_activation_unavailable", 503);
     const read = await activationDirectory(draft, targets, { discover: saved });
     if (read.eligibility.status !== "available") {
-      const error = new CommunityError(
-        read.eligibility.reason === "safe_block_stale"
-          ? "web2_safe_block_stale"
-          : "web2_activation_directory_unavailable",
-        503,
-      );
-      error.cause = read.eligibility;
-      throw error;
+      throw unusableRead(read.eligibility, "web2_activation_directory_unavailable");
     }
     // An older view does not have the block that is asked about.
     insist(read.blockNumber >= from, "web2_activation_safe_block_pending", 503);
@@ -878,14 +885,7 @@ export async function createWeb2ActivationSetup(
     const profile = targets.profile;
     const read = await activationDirectory(draft, targets, { hash: normalizedTxHash });
     if (read.eligibility.status !== "available") {
-      const error = new CommunityError(
-        read.eligibility.reason === "safe_block_stale"
-          ? "web2_safe_block_stale"
-          : "web2_activation_directory_unavailable",
-        503,
-      );
-      error.cause = read.eligibility;
-      throw error;
+      throw unusableRead(read.eligibility, "web2_activation_directory_unavailable");
     }
     insist(
       read.blockNumber >= receipt.blockNumber,
@@ -1369,14 +1369,7 @@ export async function createWeb2ActivationSetup(
       }
       const read = await activationDirectory(draft, targets);
       if (read.eligibility.status !== "available") {
-        const error = new CommunityError(
-          read.eligibility.reason === "safe_block_stale"
-            ? "web2_safe_block_stale"
-            : "web2_activation_directory_unavailable",
-          503,
-        );
-        error.cause = read.eligibility;
-        throw error;
+        throw unusableRead(read.eligibility, "web2_activation_directory_unavailable");
       }
       insist(
         read.config.configurationRevision === 1 &&

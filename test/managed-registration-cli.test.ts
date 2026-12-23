@@ -181,11 +181,12 @@ function makeBaseInput(overrides?: {
         : {}),
       ...(overrides?.expiresAt !== undefined ? { expiresAt: overrides.expiresAt } : {}),
       limits: {
-        songs: overrides?.songs ?? 10,
-        pinAdds: 100,
-        pinBytes: overrides?.pinBytes ?? "1073741824",
-        recognitionRequests: 50,
-        postFeeWei: overrides?.postFeeWei ?? "10000000000000000",
+        // The largest limits that may be signed, as the guide shows them.
+        songs: overrides?.songs ?? 100_000,
+        pinAdds: 1_000_000,
+        pinBytes: overrides?.pinBytes ?? "109951162777600",
+        recognitionRequests: 1_000_000,
+        postFeeWei: overrides?.postFeeWei ?? "10000000000000000000",
       },
     },
     configurationSha256: hashText("k2-managed-registration-config-1"),
@@ -326,17 +327,17 @@ test("generate rejects public_fixture_key_forbidden on non-local RPC and cap exc
       },
       {
         name: "songs-cap-exceeded",
-        input: makeBaseInput({ songs: 101 }),
+        input: makeBaseInput({ songs: 100_001 }),
         expected: "invalid_integer",
       },
       {
         name: "pin-bytes-exceeded",
-        input: makeBaseInput({ pinBytes: String(10n * 1024n ** 3n + 1n) }),
+        input: makeBaseInput({ pinBytes: String(100n * 1024n ** 4n + 1n) }),
         expected: "owner_grant_exceeds_test_bounds",
       },
       {
         name: "post-fee-exceeded",
-        input: makeBaseInput({ postFeeWei: "100000000000000001" }),
+        input: makeBaseInput({ postFeeWei: "10000000000000000001" }),
         expected: "owner_grant_exceeds_test_bounds",
       },
     ];
