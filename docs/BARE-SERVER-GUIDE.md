@@ -933,7 +933,7 @@ Where the example shows a text for `policy`, `recognition` or `source`, put the 
 
 ### Publishing terms
 
-Every site needs these, for step 9. Write them now, as `TERMS`, and have the owner and reviewer accept them. The limits and quotas shown are the largest that are accepted. Keep them: signed terms cannot be raised later, and what protects the money is the small balance of the publisher wallet. The dates are examples. The command warns when a limit is enough for fewer than 1000 songs. [Publishing limits](self-hosting/publishing-limits.md) says what each one counts and what happens at its end.
+Every site needs these, for step 9. Write them now, as `TERMS`, and have the owner and reviewer accept them. The limits and quotas shown are the largest that are accepted. Signed terms cannot be changed later, so a small number stops the site one day. The small balance of the publisher wallet protects network fees only. Storage is billed by the pinning provider: every signed-in account can post up to 20 videos of 32 MiB a day, they are stored before the wallet is looked at, and `pinAdds` and `pinBytes` are the only totals. Decide on `pinBytes` with that in mind. The dates are examples. The command warns when a limit is enough for fewer than 1000 songs. [Publishing limits](self-hosting/publishing-limits.md) says what each one counts and what happens at its end.
 
 ```json
 {

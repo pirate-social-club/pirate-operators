@@ -62,8 +62,9 @@ export interface OwnerBudgetGrant {
 }
 /**
  * The most a signed grant may allow for its whole period. A number cannot be
- * raised once it is signed, so these are far above what a community uses. They
- * do not protect the money: the publisher wallet does, which holds little.
+ * raised once it is signed, so these are far above what a community uses. The
+ * small balance of the publisher wallet protects network fees only. Storage is
+ * billed by the pinning provider, and pinAdds and pinBytes are its only total.
  */
 export const OWNER_GRANT_MAXIMA = {
   songs: 100_000,
