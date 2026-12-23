@@ -75,6 +75,46 @@ test("a visitor can sign in from the wallet, and a member is never asked to", as
   await expect(member.locator("[data-member-wallet]")).toBeVisible();
 });
 
+// 6. Someone else signed in in another tab, and this one still hands out the
+//    first account's address. Or it does so because the check was not answered in
+//    time, or drops a member whose session merely could not be read.
+for (const how of ["coming back to the tab", "pressing Receive"] as const)
+  test(`another account's address is shown after ${how}`, async ({ page }) => {
+    await serveCommunity(page, true, false, false, "strict-origin", { songs: true });
+    await page.goto(origin + "/wallet");
+    const receive = page.getByRole("button", { name: "Receive", exact: true });
+    await expect(receive).toBeEnabled();
+    const known = await page.evaluate(async () => (await fetch("/api/session")).json());
+    const other = "0x" + "4".repeat(40);
+    const dialog = page.getByRole("dialog");
+    let reads = 0, answer: "none" | "other" = "none";
+    await page.route(origin + "/api/session", (route) => {
+      reads++;
+      return answer === "none" ? route.abort()
+        : route.fulfill({ json: { ...known, authorId: "someone-else", mossAddress: other, csrf: "other-csrf" } });
+    });
+    // A read that fails changes nothing.
+    await receive.click();
+    await expect(dialog.getByText(address, { exact: true })).toBeAttached();
+    await dialog.getByRole("button", { name: "Done", exact: true }).click();
+    await expect(dialog).toHaveCount(0);
+    expect(reads).toBeGreaterThan(0);
+    answer = "other";
+    if (how === "coming back to the tab") {
+      const before = reads;
+      await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+      await expect.poll(() => reads).toBeGreaterThan(before);
+    } else {
+      await receive.click();
+      await page.waitForTimeout(300);
+      await expect(page.getByText(address)).toHaveCount(0);
+      await expect(dialog).toHaveCount(0);
+    }
+    await receive.click();
+    await expect(dialog.getByText(other, { exact: true })).toBeAttached();
+    await expect(page.getByText(address)).toHaveCount(0);
+  });
+
 test("a community that cannot say whether it has rewards does not hide them", async ({ page }) => {
   await serveCommunity(page, true, false, false, "strict-origin", { songs: true });
   await page.route(origin + "/api/capabilities", (route) => route.fulfill({ status: 503, json: { error: "peer_unavailable" } }));

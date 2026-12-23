@@ -2145,6 +2145,10 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     if (!walletPage && dancing().kind !== "none" && boot() && !busy() &&
       !settling() && document.visibilityState !== "hidden") void refreshSession();
   };
+  const recheckWalletSession = async () => {
+    if (walletPage && session() && !busy() && !settling() &&
+      document.visibilityState !== "hidden") await refreshSession();
+  };
   const recheckRestoredHost = (event: PageTransitionEvent) => {
     if (event.persisted && boot() && broadcastHost()) void refreshSession();
   };
@@ -2152,11 +2156,17 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   window.addEventListener("focus", recheckDanceSession);
   window.addEventListener("pageshow", recheckDanceSession);
   document.addEventListener("visibilitychange", recheckDanceSession);
+  window.addEventListener("focus", recheckWalletSession);
+  window.addEventListener("pageshow", recheckWalletSession);
+  document.addEventListener("visibilitychange", recheckWalletSession);
   onCleanup(() => {
     window.removeEventListener("pageshow", recheckRestoredHost);
     window.removeEventListener("focus", recheckDanceSession);
     window.removeEventListener("pageshow", recheckDanceSession);
     document.removeEventListener("visibilitychange", recheckDanceSession);
+    window.removeEventListener("focus", recheckWalletSession);
+    window.removeEventListener("pageshow", recheckWalletSession);
+    document.removeEventListener("visibilitychange", recheckWalletSession);
   });
   const [chooseHandleLoaded, setChooseHandleLoaded] = createSignal(false);
   let handleReturnFocus: HTMLElement | undefined;
@@ -2419,6 +2429,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           canSignIn={signInAvailable()}
           busy={busy() || settling()}
           onSignIn={() => void startFreshSignIn()}
+          checkSession={recheckWalletSession}
         />
       </Show>
       <Show when={dancing().kind !== "none" && !boot() && error()}>

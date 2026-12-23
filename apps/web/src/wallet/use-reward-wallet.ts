@@ -158,6 +158,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     busySerial = 0,
     reloadingAccount = false,
     stopped = false,
+    readAgain = false,
     readRequest: AbortController | undefined,
     codeRequest: AbortController | undefined,
     pendingPopup: Window | null = null,
@@ -268,11 +269,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     setVerifyingCreditId(null);
     setVerifierOpened(false);
     setQr("");
-    if (deviceRunsVerifierApp()) {
-      setLocalizedNotice("verificationExpired");
-      return;
-    }
-    // Stay on the sheet. Only its New code button asks the server for another.
+    // Stay on the sheet. Only its button asks the server for another code.
     setLocalizedNotice("codeExpired");
     setPromptCreditId(creditId);
   }
@@ -380,12 +377,23 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
         setNotice(next.text, next.localized);
       }
     } finally {
-      if (ownsBusy()) setBusy(false);
+      if (ownsBusy()) {
+        setBusy(false);
+        if (readAgain) {
+          readAgain = false;
+          void Promise.resolve().then(() => run(refresh));
+        }
+      }
     }
   }
   async function run(action: () => Promise<void>) {
     if (busy() || !active()) return;
     await perform(action);
+  }
+  /** A read that is under way may have begun before what this one is for. */
+  function refreshAfterSend() {
+    if (busy()) readAgain = true;
+    else void run(refresh);
   }
   function creditFromUrl() {
     if (!active()) return null;
@@ -414,7 +422,6 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
       }
       if (
         currentVerification(serial) &&
-        !deviceRunsVerifierApp() &&
         isExpiredCodeError(error)
       ) {
         handleExpiredCode(creditId);
@@ -574,7 +581,6 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
           } catch (error) {
             if (
               currentVerification(serial) &&
-              !deviceRunsVerifierApp() &&
               isExpiredCodeError(error)
             ) {
               handleExpiredCode(creditId);
@@ -602,7 +608,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
             handleOpeningIntentRecovery(serial);
             return;
           }
-          if (next.state === "expired" && !deviceRunsVerifierApp()) {
+          if (next.state === "expired") {
             handleExpiredCode(creditId);
             return;
           }
@@ -790,6 +796,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     refreshFailed: () => active() && refreshFailed(),
     summary: () => (active() ? summary() : null),
     refresh,
+    refreshAfterSend,
     run,
     claim,
     verify,
