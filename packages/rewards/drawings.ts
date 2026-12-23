@@ -2,7 +2,7 @@ import { keccak256, parseTransaction, recoverTransactionAddress } from "viem";
 import { bytes32, CommunityError, hashJson, insist } from "../community/common.ts";
 import type { RewardOfferInput, RewardSources } from "./contracts.ts";
 import {
-  DRAWING_GAS, DRAWING_MAX_FEE_PER_GAS, DRAWING_REPLACEMENT_MAX_FEE_PER_GAS, type DrawingIntent, type DrawingSender,
+  DRAWING_GAS, DRAWING_MAX_FEE_PER_GAS, type DrawingIntent, type DrawingSender,
 } from "./drawing-sender.ts";
 import { anchorWallet, missedMarker, type AnchorSight, type ManagedAnchorReader } from "./group-anchors.ts";
 import { backing, reserveChange } from "./group-reserve.ts";
@@ -50,8 +50,7 @@ function drawingRound(cutoffAt: number, delayMs: number) {
 }
 
 /** Bind the returned bytes to this nonce and data before they become durable. */
-async function checkSigned(signed: { hash: string; raw: string }, wallet: string, nonce: string, data: string,
-  maxFee = DRAWING_MAX_FEE_PER_GAS) {
+async function checkSigned(signed: { hash: string; raw: string }, wallet: string, nonce: string, data: string) {
   const code = "reward_drawing_transaction";
   insist(typeof signed?.raw === "string" && /^0x02(?:[0-9a-f]{2}){1,512}$/.test(signed.raw), code, 503);
   const raw = signed.raw as `0x02${string}`;
@@ -67,15 +66,13 @@ async function checkSigned(signed: { hash: string; raw: string }, wallet: string
     tx.chainId === 6343 && BigInt(tx.nonce ?? 0) === BigInt(nonce) &&
     tx.to?.toLowerCase() === wallet && (tx.value ?? 0n) === 0n && tx.data === data &&
     !tx.accessList?.length && tx.gas !== undefined && tx.gas <= DRAWING_GAS &&
-    tx.maxFeePerGas !== undefined && tx.maxFeePerGas <= maxFee, code, 503);
+    tx.maxFeePerGas !== undefined && tx.maxFeePerGas <= DRAWING_MAX_FEE_PER_GAS, code, 503);
 }
 
 /**
  * One service-held sender, one drawing at a time. Every step derives from
  * stored rows and canonical chain reads, so any request may resume any
- * interruption. A nonce is signed once; recovery resends the stored bytes. The
- * one exception repeats a stored seal or marker at a higher fee cap, while the
- * base fee is above the first. Either may be mined: both carry the same data.
+ * interruption. A nonce is signed once; recovery resends the stored bytes.
  */
 export class ManagedDrawings {
   readonly store: RewardStore;
@@ -201,8 +198,8 @@ export class ManagedDrawings {
     }
     const second = await this.outcome(slot.seal_nonce);
     if (!second.proof) {
-      if (second.state === "absent" && (second.ours ? await this.raiseFee(slot.seal_nonce, terms)
-        : await this.signSecond(slot, terms, row, beforeMs, second.safeMs))) await this.send(slot.seal_nonce);
+      if (!second.ours && second.state === "absent" &&
+        await this.signSecond(slot, terms, row, beforeMs, second.safeMs)) await this.send(slot.seal_nonce);
       return;
     }
     // Whoever sent it, a timely transaction carrying the frozen commitment is
@@ -226,7 +223,7 @@ export class ManagedDrawings {
   }
 
   /** The seal, or the missed marker once no timely seal can exist. Called only
-   * for a nonce with nothing stored: a stored seal never becomes a marker. */
+   * for a nonce with nothing stored: a stored seal is resent, never replaced. */
   private async signSecond(slot: Slot, terms: Terms, row: OfferRow | null, beforeMs: number, safeMs: number) {
     const id = terms.offerId, nonce = slot.seal_nonce;
     const seal = row?.state === "closed" && this.now() < beforeMs;
@@ -248,48 +245,18 @@ export class ManagedDrawings {
     return true;
   }
 
-  /** Outbids our own stored seal or marker once the base fee has passed its cap.
-   * Without this the nonce, and the prize behind it, wait for the fee to fall. */
-  private async raiseFee(nonce: string, terms: Terms) {
-    const old = await this.stored(nonce);
-    if (!old || old.kind === "open" || !this.signer.outpriced ||
-      !await this.signer.outpriced({ hash: old.hash, raw: old.raw })) return false;
+  /** Signs and returns the insert. Its caller commits it before anything is sent. */
+  private async sign(kind: Kind, nonce: string, commitment: string, terms: Terms) {
+    const programId = this.store.program, { offerId } = terms;
     let signed;
     try {
-      signed = await this.prepare({ programId: this.store.program, offerId: old.offer_id, kind: old.kind,
-        nonce, commitment: old.commitment, terms, replaces: old.hash }, DRAWING_REPLACEMENT_MAX_FEE_PER_GAS);
-    } catch (error) {
-      // Another caller raised it first. Send what is stored now.
-      if ((await this.stored(nonce))?.hash !== old.hash) return true;
-      throw error;
-    }
-    await this.store.atomic(async () => ({ value: null, statements: [this.store.statement(
-      "UPDATE reward_drawing_intents SET hash=?,raw=? WHERE sender=? AND nonce=? AND hash=?",
-      signed.hash, signed.raw, this.wallet, nonce, old.hash,
-    )] }));
-    // The first hash leaves the table here, and may still be the one mined.
-    console.warn(JSON.stringify({ event: "reward_drawing_fee_raised", offerId: old.offer_id,
-      kind: old.kind, replaced: old.hash, hash: signed.hash }));
-    return true;
-  }
-
-  private async prepare(intent: DrawingIntent, maxFee?: bigint) {
-    let signed;
-    try {
-      signed = await this.signer.prepare(intent);
+      signed = await this.signer.prepare({ programId, offerId, kind, nonce, commitment, terms });
     } catch (error) {
       // Refusal codes are safe to show. Anything else may quote its input.
       if (error instanceof CommunityError) throw new CommunityError(error.code, error.status);
       throw new CommunityError("reward_drawing_prepare_failed", 503);
     }
-    await checkSigned(signed, this.wallet, intent.nonce, intent.commitment, maxFee);
-    return signed;
-  }
-
-  /** Signs and returns the insert. Its caller commits it before anything is sent. */
-  private async sign(kind: Kind, nonce: string, commitment: string, terms: Terms) {
-    const programId = this.store.program, { offerId } = terms;
-    const signed = await this.prepare({ programId, offerId, kind, nonce, commitment, terms });
+    await checkSigned(signed, this.wallet, nonce, commitment);
     return this.store.statement(
       `INSERT INTO reward_drawing_intents(sender,nonce,program_id,offer_id,kind,commitment,
         terms_json,hash,raw,prepared_at) VALUES(?,?,?,?,?,?,?,?,?,?)`,
@@ -302,7 +269,7 @@ export class ManagedDrawings {
   private async send(nonce: string) {
     const stored = await this.stored(nonce);
     insist(stored, "reward_drawing_intent_missing", 503);
-    await checkSigned(stored, this.wallet, nonce, stored.commitment, DRAWING_REPLACEMENT_MAX_FEE_PER_GAS);
+    await checkSigned(stored, this.wallet, nonce, stored.commitment);
     try {
       await this.signer.submit({ hash: stored.hash, raw: stored.raw });
     } catch (error) {
