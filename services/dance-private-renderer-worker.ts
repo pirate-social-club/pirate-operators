@@ -158,18 +158,19 @@ export default {
 
             // Prefer the host's verified sha256 cache; if absent, attach the
             // community's local R2 public-ipfs copy before falling back to IPFS.
+            // No answer here means that the host is away and nothing has begun.
             let attachedAudio: Uint8Array | null = null;
+            let hostCached = false;
+            try {
+              const head = await hostService.fetch(
+                `https://community-dance-renderer.internal/audio/${song.audioSha256}`,
+                { method: "HEAD" },
+              );
+              hostCached = head.ok;
+            } catch {
+              throw new MediaError("media_renderer_unreachable", 503);
+            }
             if (env.MEDIA) {
-              let hostCached = false;
-              try {
-                const head = await hostService.fetch(
-                  `https://community-dance-renderer.internal/audio/${song.audioSha256}`,
-                  { method: "HEAD" },
-                );
-                hostCached = head.ok;
-              } catch {
-                throw new MediaError("media_renderer_interrupted", 503);
-              }
               if (!hostCached) {
                 try {
                   const localCopy = await publicIpfsCache(env.MEDIA).read(
