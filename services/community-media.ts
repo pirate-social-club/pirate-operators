@@ -535,7 +535,8 @@ export class CommunityMedia {
     await this.presentable(record);
     const video = this.ports.video;
     requireMedia(video, "media_publication_unavailable", 503);
-    let refusal: unknown;
+    // More than one, because a post naming another song asks for it again.
+    const refusals = new Set<unknown>();
     const proved: { song?: PublishedMediaSong } = {};
     try {
       const published = await verifiedVideo(
@@ -554,7 +555,7 @@ export class CommunityMedia {
             proved.song = song;
             return song;
           } catch (error) {
-            refusal = error;
+            refusals.add(error);
             throw error;
           }
         },
@@ -562,8 +563,10 @@ export class CommunityMedia {
       requireMedia(proved.song, "media_unavailable", 410);
       return { song: proved.song, published };
     } catch (error) {
-      // The reader reports any song failure as its own. Keep the real refusal.
-      throw refusal ?? error;
+      // The song is proved beside the clip. Its refusal is the answer only when
+      // it was the reason, and no other cause is ever unwrapped.
+      const cause = (error as Error)?.cause;
+      throw refusals.has(cause) ? cause : error;
     }
   }
   async playbackRecord(id: string, actor: MediaActor | null) {

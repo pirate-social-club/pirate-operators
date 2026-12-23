@@ -61,22 +61,44 @@ export function publicationData(input: FirstPublication) {
     ],
   });
 }
-export async function verifiedPostsHead(
+/** Waits for every read, then reports the first failure in the order given, so
+ * reads that travel together refuse with the same reason as reads in turn. */
+export async function together<const T extends readonly unknown[]>(reads: T) {
+  const settled = await Promise.allSettled(reads);
+  for (const read of settled) if (read.status === "rejected") throw read.reason;
+  return settled.map((read) => (read as PromiseFulfilledResult<unknown>).value) as {
+    -readonly [K in keyof T]: Awaited<T[K]>;
+  };
+}
+/** The confirmed height. Nothing read at it counts until
+ * checkPostsDeployment has passed at that same height. */
+export async function confirmedPostsHeight(
   client: PublicClient,
   profile: PostsProfile,
   config: CommunityConfig,
 ) {
-  insist(
-    (await client.getChainId()) === 6343 &&
-      config.chainId === 6343 &&
-      config.postsContract === profile.address,
-    "wrong_posts_profile",
-    503,
-  );
-  const head = await client.getBlockNumber({ cacheTime: 0 });
+  const [, head] = await together([
+    client.getChainId().then((chainId) =>
+      insist(
+        chainId === 6343 &&
+          config.chainId === 6343 &&
+          config.postsContract === profile.address,
+        "wrong_posts_profile",
+        503,
+      ),
+    ),
+    client.getBlockNumber({ cacheTime: 0 }),
+  ]);
   insist(head >= profile.deploymentBlock + 1n, "posts_not_confirmed", 503);
-  const blockNumber = head - 1n;
-  const [code, directory] = await Promise.all([
+  return head - 1n;
+}
+export async function checkPostsDeployment(
+  client: PublicClient,
+  profile: PostsProfile,
+  config: CommunityConfig,
+  blockNumber: bigint,
+) {
+  const [code, directory] = await together([
     client.getCode({ address: profile.address, blockNumber }),
     client.readContract({
       address: profile.address,
@@ -95,6 +117,14 @@ export async function verifiedPostsHead(
     "posts_directory_changed",
     503,
   );
+}
+export async function verifiedPostsHead(
+  client: PublicClient,
+  profile: PostsProfile,
+  config: CommunityConfig,
+) {
+  const blockNumber = await confirmedPostsHeight(client, profile, config);
+  await checkPostsDeployment(client, profile, config, blockNumber);
   return blockNumber;
 }
 export function publicationEvent(

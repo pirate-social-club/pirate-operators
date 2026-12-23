@@ -15,7 +15,11 @@ import {
   type ConfigurationLog,
 } from "./directory-reader.ts";
 import { configurationLogPages } from "./directory-log-pages.ts";
-import type { ConfigurationEvidence } from "./directory-checkpoint.ts";
+import { proofsAtOnce } from "./chain.ts";
+import {
+  CONFIGURATION_PAGE_SIZE,
+  type ConfigurationEvidence,
+} from "./directory-checkpoint.ts";
 import type {
   Web2HistoryCheckpoint,
   Web2HistoryCheckpoints,
@@ -435,9 +439,25 @@ async function readDirectoryAtSafeHead(
     retained[0]!.blockNumber <= through
       ? retained[0]!
       : undefined;
-  let firstRetainedProof = firstRetained
+  const firstRetainedProof = firstRetained
     ? track(proveConfigurationLog(firstRetained))
     : undefined;
+  // A batching client proves a page of revisions at a time. They are still judged in order.
+  const revisionProofs = proofsAtOnce(client, CONFIGURATION_PAGE_SIZE);
+  function* provedInOrder(page: readonly ConfigurationLog[]) {
+    for (let at = 0; at < page.length; at += revisionProofs)
+      yield* page
+        .slice(at, at + revisionProofs)
+        .map(
+          (log) =>
+            [
+              log,
+              firstRetainedProof && log === firstRetained
+                ? firstRetainedProof
+                : track(proveConfigurationLog(log)),
+            ] as const,
+        );
+  }
   const pinned = [
     client.getCode({ address: p.directory, blockNumber: through }),
     client.readContract({ ...request, functionName: "getCommunity" }),
@@ -559,7 +579,7 @@ async function readDirectoryAtSafeHead(
     completeAtHead,
     cold,
   ))
-    for (const log of page) {
+    for (const [log, proof] of provedInOrder(page)) {
       insist(
         log.args.communityId === p.communityId &&
           log.args.revision ===
@@ -573,11 +593,6 @@ async function readDirectoryAtSafeHead(
         "configuration_history_conflict",
         503,
       );
-      const proof =
-        firstRetainedProof && log === firstRetained
-          ? firstRetainedProof
-          : proveConfigurationLog(log);
-      if (log === firstRetained) firstRetainedProof = undefined;
       const [receipt, historicalCode] = await proof;
       insist(
         historicalCode && keccak256(historicalCode) === p.directoryCodeHash,
