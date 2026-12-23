@@ -61,6 +61,19 @@ function projectLivePosts(feed: CommunityFeed): CommunityPost[] {
     },
   }));
 }
+/** Broadcasts come first, except one whose replay is over. That takes its own
+ * place in time among the songs, whose order stays the server's. */
+function withLivePosts(feed: CommunityFeed, songs: CommunityPost[]): CommunityPost[] {
+  const live = projectLivePosts(feed);
+  const over = live.filter((post) => post.live?.replay === "ended");
+  const posts = live.filter((post) => post.live?.replay !== "ended");
+  for (const song of songs) {
+    while (over[0] && song.publishedAt && over[0].publishedAt! >= song.publishedAt)
+      posts.push(over.shift()!);
+    posts.push(song);
+  }
+  return [...posts, ...over];
+}
 /** The manifest's own publish time, or none. */
 const songPublishedAt = (song: CommunityFeed["posts"][number]) =>
   song.manifest.publishedAt
@@ -89,7 +102,7 @@ export function projectSongPosts(
       readPlayback: async () => publicPlaybackAccess(song.audioUrl),
     };
   });
-  return [...projectLivePosts(feed), ...songPosts];
+  return withLivePosts(feed, songPosts);
 }
 
 /** Instance-scoped stable projector for one mounted shell. Referential
@@ -146,7 +159,7 @@ export function createPostProjector(): (
       projections.set(song, { post, last: join, setJoin });
       return post;
     });
-    return [...projectLivePosts(feed), ...songPosts];
+    return withLivePosts(feed, songPosts);
   };
 }
 
