@@ -147,6 +147,36 @@ test("Receive waits for the newest answer about who is signed in", async ({ page
   await expect(page.getByText(address)).toHaveCount(0);
 });
 
+// 8. The first answer names another account and the newer read fails. Then
+//    nobody knows whose address this is, and Receive must not show it.
+test("Receive stays closed when an answer named another account and the next one failed", async ({ page }) => {
+  await serveCommunity(page, true, false, false, "strict-origin", { songs: true });
+  await page.goto(origin + "/wallet");
+  const receive = page.getByRole("button", { name: "Receive", exact: true });
+  await expect(receive).toBeEnabled();
+  const known = await page.evaluate(async () => (await fetch("/api/session")).json());
+  const answers: ((other: boolean) => Promise<void>)[] = [];
+  await page.route(origin + "/api/session", (route) => {
+    answers.push((other) => other
+      ? route.fulfill({ json: { ...known, authorId: "someone-else", mossAddress: "0x" + "4".repeat(40), csrf: "other-csrf" } })
+      : route.fulfill({ status: 503, json: { error: "unavailable" } }));
+  });
+  await receive.click();
+  await expect.poll(() => answers.length).toBe(1);
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect.poll(() => answers.length).toBe(2);
+  await answers[0]!(true);
+  await answers[1]!(false);
+  await expect(page.getByText("Couldn’t check your account. Try again.")).toBeVisible();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  // It stays closed until an answer comes, and then the hub is the other one's.
+  await receive.click();
+  await expect.poll(() => answers.length).toBe(3);
+  await answers[2]!(false);
+  await page.waitForTimeout(300);
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+});
+
 test("a community that cannot say whether it has rewards does not hide them", async ({ page }) => {
   await serveCommunity(page, true, false, false, "strict-origin", { songs: true });
   await page.route(origin + "/api/capabilities", (route) => route.fulfill({ status: 503, json: { error: "peer_unavailable" } }));

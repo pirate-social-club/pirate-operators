@@ -120,6 +120,7 @@ export function LiveRewardWallet(props: LiveRewardWalletProps) {
               showChangeWalletAction={false}
               walletActionsPending={wallet.busy()}
               beforeOpen={props.checkSession}
+              accountInDoubt={props.accountInDoubt}
               onRefresh={() => void wallet.run(wallet.refresh)}
               chainSections={current().sections}
               renderReceiveSheet={(controls) => (

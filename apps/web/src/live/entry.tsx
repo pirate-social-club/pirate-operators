@@ -917,6 +917,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     navigateInApp("/#/");
   }
   let newestRead: Promise<void> | undefined;
+  let appliedRead = 0;
+  // An answer named another account, and no later one has said who it is.
+  const [accountInDoubt, setAccountInDoubt] = createSignal(false);
   /** A later read takes the place of this one, so whoever waits, waits for it.
    * `keep: false` is for a sign-in that has just replaced the old session. */
   async function refreshSession(options?: { keep?: boolean }) {
@@ -949,10 +952,17 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     } finally {
       clearTimeout(timer);
     }
-    if (request !== sessionRead) return;
+    if (request !== sessionRead) {
+      if (next && before && request > appliedRead &&
+        (next.authorId !== before.authorId || next.mossAddress !== before.mossAddress))
+        setAccountInDoubt(true);
+      return;
+    }
     // The member stays as they were, so a draft or a camera is not torn down.
     // The server still checks every request made with the session we hold.
     if (keep && unread && before) return;
+    appliedRead = request;
+    setAccountInDoubt(false);
     const ready = next !== null || confirmedAnonymous;
     if (!ready) {
       const pending = pendingLearning;
@@ -2449,6 +2459,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           onSignIn={() => void startFreshSignIn()}
           checkSession={recheckWalletSession}
         />
+          accountInDoubt={accountInDoubt()}
       </Show>
       <Show when={dancing().kind !== "none" && !boot() && error()}>
         <div class="live-study-overlay">

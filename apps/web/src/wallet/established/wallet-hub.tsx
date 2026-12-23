@@ -9,6 +9,7 @@ import {
   IconArrowDown,
   IconArrowUp,
   IconWallet,
+  toast,
   Type,
 } from "../../design-system.ts";
 import { buildWalletHubView } from "./wallet-hub-view-model.ts";
@@ -95,6 +96,9 @@ export function WalletHub(props: WalletHubProps) {
     setReceiveOpen(false);
     setSendOpen(false);
   });
+  createEffect(() => props.accountInDoubt, (doubt) => {
+    if (doubt) setReceiveOpen(false);
+  });
 
   // Another account replaces this whole hub, and then nothing opens. Without an
   // answer the last known account stays, and the sheet opens after a while.
@@ -115,7 +119,9 @@ export function WalletHub(props: WalletHubProps) {
       .then(() => {
         clearTimeout(limit);
         asking = false;
-        if (!gone) open();
+        if (gone) return;
+        if (props.accountInDoubt) toast.error("Couldn’t check your account. Try again.");
+        else open();
       });
   };
   const openReceive = () => checked(() => {
