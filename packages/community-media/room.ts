@@ -2,9 +2,9 @@
  * cannot see the disk, so the host answers on its private service socket. */
 export const MEDIA_ROOM_PATH = "/v1/media-room";
 
-/** Never filled with media: the database, its backup and an upgrade need it,
- * and so do the copies that accepted uploads are still converted into. */
-export const DISK_RESERVE = 5 * 1024 ** 3;
+/** Never filled with media: the database, its backup and an upgrade need it.
+ * Setup and an upgrade leave this much free as well. */
+export const DISK_RESERVE = 2 * 1024 ** 3;
 
 /** Bytes of room, or nothing if the host does not say. */
 export async function mediaRoom(

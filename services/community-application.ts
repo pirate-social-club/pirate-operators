@@ -3672,6 +3672,13 @@ async function maintainWeb2Community(
   // part before reporting failures to the persistent scheduler.
   const parts = await Promise.all([
     run("media", () => maintainWeb2Media(env, deployment, ports, config, provided)),
+    // Not work of its own: it fails while uploads are refused for want of space,
+    // so the operator hears of it as of any other fault.
+    run("media_space", async () => {
+      // Why there is no runtime is told by the job above, not as a full disk.
+      const runtime = await web2DanceRuntime(env, deployment, ports, config, provided).catch(() => null);
+      await runtime?.requireSpace();
+    }, () => ({ quick: 0, longestMs: 60_000 })),
     (async () => [
       ...await run("posts", async () => recoverCommunityJobs(env.DB, env.JOBS, ports.now?.(), installedPermissionValid(
         env.OWNER_GRANT_JSON, env.OWNER_AUTHORIZATION_JSON, ports.now?.() ?? Date.now()))),

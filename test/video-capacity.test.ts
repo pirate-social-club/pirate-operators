@@ -7,9 +7,11 @@ import { communityPinSocket } from "../deploy/linux/community-release-path.ts";
 import { listenCommunityRelease } from "../deploy/linux/community-release-socket.ts";
 import { readFilesystemSpace } from "../deploy/linux/web2-upgrade-space.ts";
 import { DISK_RESERVE, mediaRoom } from "../packages/community-media/room.ts";
+import { CommunityError } from "../packages/community/common.ts";
 import { VIDEO_CONSENT } from "../packages/community-media/contracts.ts";
-import { MediaError, PUBLIC_RETENTION_MS } from "../packages/community-media/validation.ts";
+import { MAX_MEDIA_BYTES, MediaError, PUBLIC_RETENTION_MS } from "../packages/community-media/validation.ts";
 import { songKeyOf } from "../packages/protocol/records.ts";
+import { ScheduledJobs } from "../services/scheduled-jobs.ts";
 import { publicIpfsCache, publicIpfsCacheKey } from "../services/public-ipfs-cache.ts";
 import { actor, fixture, reviewer } from "./community-media-fixture.ts";
 import { socketFetch } from "./fixtures/community-pin-socket.ts";
@@ -172,10 +174,13 @@ test("the disk limit counts what is on the disk at every stage, also in a commun
 // 2. Uploads accepted together promise the same free bytes twice.
 // 3. The disk fills up to the last byte and the site itself stops.
 // 4. A host that does not answer stops every upload, or lifts every limit.
+// 5. The copies still to be made of accepted uploads take the site's reserve.
+// 6. Uploads are refused and the operator never hears of it, or hears for ever.
 test("where the host knows its disk, dances fill the disk and not a fixed number", async (t) => {
   const f = await videos(t);
   f.ports.quota.bytesPerCommunity = 1;
-  let free: number | undefined = 2 * f.source.length;
+  const one = f.source.length + MAX_MEDIA_BYTES; // An upload and its copy.
+  let free: number | undefined = 2 * one;
   f.service.ports.room = async () => free;
   await f.publish("dance_video_1", true);
   await f.publish("dance_video_2", true);
@@ -190,6 +195,31 @@ test("where the host knows its disk, dances fill the disk and not a fixed number
   await assert.rejects(f.reserve(next), /^Error: media_capacity_full$/);
   f.ports.quota.bytesPerCommunity = 1024 ** 3;
   assert.equal((await f.reserve(next)).state, "uploading");
+});
+
+test("the operator hears that there is no room for videos until there is again", async (t) => {
+  const f = await videos(t);
+  let clock = 0, free: number | undefined = 3 * MAX_MEDIA_BYTES;
+  f.service.ports.room = async () => free;
+  const jobs = new ScheduledJobs(() => clock, () => {}),
+    look = async () => {
+      clock += 60_000;
+      await jobs.run("media_space", () => f.service.requireSpace(), () => ({ quick: 0, longestMs: 60_000 }));
+      return jobs.failing().map(({ job }) => job);
+    };
+  assert.deepEqual(await look(), []);
+  free = 0;
+  await assert.rejects(f.reserve({ ...upload, requestId: "no_room_left" }), /^Error: media_capacity_full$/);
+  await look();
+  assert.deepEqual(await look(), ["media_space"]);
+  free = 3 * MAX_MEDIA_BYTES;
+  assert.deepEqual(await look(), []);
+  // A host that does not say leaves the fixed limit, and that is told as well.
+  free = undefined;
+  assert.deepEqual(await look(), []);
+  f.ports.quota.bytesPerCommunity = 1;
+  await look();
+  assert.deepEqual(await look(), ["media_space"]);
 });
 
 test("the host answers with the free disk less a reserve for the site", async (t) => {
@@ -253,6 +283,9 @@ test("over the community's number for one day a video waits and goes later, olde
     assert.equal(videoPost, undefined);
   }
   assert.equal((await f.service.status(third.id, actor)).state, "processing");
+  const { items } = await f.service.ownerVideos(actor);
+  assert.deepEqual(items.filter((item) => item.waiting).map((item) => item.id).sort(),
+    waiting.map((item) => item.id).sort());
   assert.equal(f.objects.size, stored);
   const woken: string[] = [];
   f.ports.enqueue = async (id: string) => void woken.push(id);
@@ -279,6 +312,78 @@ test("over the community's number for one day a video waits and goes later, olde
   woken.length = 0;
   await f.service.recover();
   assert.deepEqual(woken, [third.id]);
+});
+
+// 7. A refusal of another class, such as a song that cannot be read, a wallet
+//    without money or storage that does not answer, is not seen as one.
+// 8. A refused video uses up a place though nothing was sent.
+// 9. One refused again and again is tried every minute, or never again.
+test("whatever refuses a waiting video, it goes behind the others and uses no place", async (t) => {
+  const f = await videos(t);
+  Object.assign(f.ports.quota, { perCommunityDaily: 1 });
+  await f.publish("first_day_1");
+  const { id } = await f.ready({ ...upload, requestId: "refused_video" });
+  f.setNow(f.now() + 1000);
+  const next = await f.ready({ ...upload, requestId: "next_video" });
+  const woken: string[] = [];
+  f.ports.enqueue = async (one: string) => void woken.push(one);
+  const wakes = async () => {
+    woken.length = 0;
+    await f.service.recover();
+    return [...woken];
+  };
+  f.setNow(f.now() + 86_400_000);
+  f.ports.quota = { ...f.ports.quota, perCommunityDaily: 2 } as typeof f.ports.quota;
+  const { song } = f.service.ports, video = f.service.ports.video!, { pin } = video;
+  const refuse = (error: Error) => () => {
+    f.service.ports.song = async () => { throw error; };
+  };
+  const rests: number[] = [];
+  for (const refused of [
+    refuse(new CommunityError("dance_song_not_found", 404)),
+    refuse(new CommunityError("catalog_pending", 503)),
+    refuse(new Error("fetch failed")),
+    () => { video.pin = async () => new Response(null, { status: 503 }); },
+    () => { video.pin = async () => { throw new Error("socket closed"); }; },
+  ]) {
+    assert.deepEqual(await wakes(), rests.length ? [next.id, id] : [id, next.id]);
+    refused();
+    await f.service.process(id);
+    Object.assign(f.service.ports, { song });
+    video.pin = pin;
+    const row = await f.repository.get(id);
+    assert.equal(row.state, "publishing");
+    assert.equal(row.storedAt, undefined);
+    rests.push(row.waitingSince! - f.now());
+    assert.deepEqual(await wakes(), [next.id]);
+    f.setNow(row.waitingSince!);
+  }
+  assert.deepEqual(rests, [1, 2, 4, 8, 16].map((minutes) => minutes * 60_000));
+  // Not one place was used: the next one takes the day's only one, and a day
+  // later this one goes.
+  f.ports.quota = { ...f.ports.quota, perCommunityDaily: 1 } as typeof f.ports.quota;
+  await f.service.process(next.id);
+  f.posts.mine();
+  await f.service.process(next.id);
+  assert.equal((await f.repository.get(next.id)).state, "ready");
+  assert.deepEqual(await wakes(), []);
+  f.setNow(f.now() + 86_400_000);
+  assert.ok((await wakes()).includes(id));
+  await f.service.process(id);
+  f.posts.mine();
+  await f.service.process(id);
+  assert.equal((await f.repository.get(id)).state, "ready");
+});
+
+test("a video that the storage has but not confirmed keeps its place", async (t) => {
+  const f = await videos(t);
+  Object.assign(f.ports.quota, { perCommunityDaily: 1 });
+  f.service.ports.video!.pin = async () => Response.json({}, { status: 202 });
+  const { id } = await f.ready({ ...upload, requestId: "pending_video" });
+  assert.equal((await f.repository.get(id)).storedAt, f.now());
+  const other = await f.ready({ ...upload, requestId: "other_video" });
+  assert.equal(other.waitingSince, f.now());
+  assert.equal(other.videoPost, undefined);
 });
 
 test("two new videos cannot both take the day's last place", async (t) => {

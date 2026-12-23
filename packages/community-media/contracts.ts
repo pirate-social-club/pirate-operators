@@ -168,9 +168,13 @@ export interface MediaRecord extends MediaBinding {
   rendition?: RenditionFacts;
   sealedAt?: number;
   readyAt?: number;
-  /** Since when it waits for its turn, on a day with too many new videos. */
+  /** Its place among those that wait, on a day with too many new videos. One
+   * that was refused at its turn gets a later time, before which it rests. */
   waitingSince?: number;
-  /** When its files were first sent to the owner's storage. */
+  /** How often it was refused at its turn. Each time it rests longer. */
+  missedTurns?: number;
+  /** When it took one of the day's places in the owner's storage. Given back if
+   * nothing was sent there. */
   storedAt?: number;
   /** Quick looks already requested for the sent public post. */
   receiptWakes?: number;
@@ -272,6 +276,8 @@ export interface OwnerVideoPage {
     createdAt: number;
     readyAt: number | null;
     durationMs: number | null;
+    /** Its turn has not come yet, on a day with too many new videos. */
+    waiting?: true;
   }>;
   cursor: string | null;
 }

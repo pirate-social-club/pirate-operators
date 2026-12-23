@@ -1182,6 +1182,7 @@ test("Web2 communityScheduled bounds live replay cleanup on total R2 delete outa
         ({
           communityId: cid,
           privateV2: { policyHash: dancePolicyHash },
+          requireSpace: async () => {},
           tick: async () => {
             danceTicks += 1;
           },

@@ -405,11 +405,23 @@ test("server-owned song projection proves verified post terms and refuses revisi
         currentConfiguration: async () => blocked.config,
       });
 
-    assert.equal((await blockedSong(blockedKey, 1)).allowsDerivatives, false);
     assert.equal(
       (await blockedByPostId(blocked.post.postId)).allowsDerivatives,
       false,
     );
+
+    // Older than the newest 100 is still there. Only its key is known, so the
+    // index has to name its post.
+    const newer = (from: number) => blocked.f.db
+      .prepare(`WITH RECURSIVE n(i) AS (SELECT ? UNION ALL SELECT i+1 FROM n WHERE i<?)
+        INSERT INTO public_post_revisions SELECT community_id,printf('0x%064x',i),revision,author_id,
+          configuration_revision,manifest_uri,manifest_sha256,manifest_json,block_number,block_hash,
+          transaction_hash,log_index+i,quarantined FROM public_post_revisions,n WHERE post_id=?`)
+      .bind(from, from + 99, blocked.post.postId)
+      .run();
+    assert.equal((await newer(1)).meta.changes, 100);
+    assert.equal((await blockedSong(blockedKey, 1)).title, "Locked derivative song");
+    assert.equal((await blockedSong(blockedKey, 1)).allowsDerivatives, false);
 
     await assert.rejects(song(allowedKey, 2), /dance_song_revision_changed/);
     await assert.rejects(song(h("wrong song"), 1), /dance_song_not_found/);

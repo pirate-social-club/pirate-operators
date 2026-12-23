@@ -377,6 +377,10 @@ export class CommunityPrivateDance {
     await finishPublicRemovals(this.media);
     await this.current?.();
   }
+  /** Fails while uploads are refused for want of space. */
+  requireSpace() {
+    return this.media.requireSpace();
+  }
   async tick() {
     await this.current?.();
     const previous = await this.db

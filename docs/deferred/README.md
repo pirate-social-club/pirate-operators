@@ -54,6 +54,8 @@ These are testnet research and expanded-release inputs. They establish no live d
 - [Wallet payments: known gaps for after launch](wallet-payments-after-launch.md)
 - [Lives that an old page left open](live-without-heartbeats.md)
 
+A community sends at most 200 new videos a day to its owner's storage, first come, first served. One account can post 20, so ten accounts can use up a day and everybody else's videos wait. There is no share per member. This is accepted for launch.
+
 These are supporting design inputs, not deployed service commitments.
 
 ## Reports

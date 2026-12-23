@@ -6,7 +6,7 @@ import {
   type MediaReviewWitness,
 } from "./contracts.ts";
 import { PUBLIC_CLIP as publication, UNFINISHED_PUBLIC_REMOVAL } from "./public-removal.ts";
-import { PUBLIC_RETENTION_MS, requireMedia } from "./validation.ts";
+import { MAX_MEDIA_BYTES, PUBLIC_RETENTION_MS, requireMedia } from "./validation.ts";
 
 /** A fixed predicate from the admitted runtime, never from browser input. */
 export interface MediaReservationFence {
@@ -28,18 +28,20 @@ const active = `(state NOT IN ('withdrawn','revoked','expired') OR ${erasing})`;
 const unfinished = `${active} AND (coalesce(${erasing},0) OR NOT (state='ready' AND
   (purpose='public-feed' OR json_extract(body,'$.submissionId') IS NOT NULL)))`;
 const waiting = "(state='publishing' AND json_extract(body,'$.waitingSince') IS NOT NULL)";
-/** Those that may be sent to storage now, oldest first. The rest wait. */
+/** Those that may be sent to storage now, oldest first. The rest wait. One that
+ * was refused rests until its time and holds up nobody. */
 const turns = (now: number, communityId: string, quota?: Partial<MediaQuota>) => {
   const limit = quota?.perCommunityDaily ?? defaultQuota.perCommunityDaily;
   requireMedia(Number.isSafeInteger(limit) && limit > 0, "media_quota_unconfigured", 503);
   const free = `max(0, ? - (SELECT count(*) FROM community_media
     WHERE community_id=? AND json_extract(body,'$.storedAt') > ?))`;
+  const due = `community_id=? AND ${waiting} AND json_extract(body,'$.waitingSince') <= ?`;
   return {
-    free,
-    freeValues: [limit, communityId, now - DAY_MS],
-    sql: `SELECT id FROM community_media WHERE community_id=? AND ${waiting}
+    /** Every waiting one has a place, and there is one more. */
+    spare: `(SELECT count(*) FROM community_media WHERE ${due}) < ${free}`,
+    sql: `SELECT id FROM community_media WHERE ${due}
       ORDER BY json_extract(body,'$.waitingSince'), id LIMIT ${free}`,
-    values: [communityId, limit, communityId, now - DAY_MS],
+    values: [communityId, now, limit, communityId, now - DAY_MS],
   };
 };
 /** The rule by which recoverCommunityMedia deletes the converted copy of a
@@ -58,6 +60,38 @@ const stored = `CASE WHEN json_extract(body,'$.sourceKey') IS NOT NULL
   + CASE WHEN json_extract(body,'$.renditionKey') IS NULL OR ${trimmed}
   THEN 0 ELSE coalesce(json_extract(body,'$.rendition.bytes'),0) END`;
 
+/** Each upload that is not converted yet can still get a copy of this size. */
+const unconverted = "state IN ('uploading','receiving','queued','processing')";
+function spaceLimit(
+  communityId: string,
+  sourceBytes: number,
+  now: number,
+  quota?: Partial<MediaQuota>,
+) {
+  const code = "media_capacity_full";
+  // The free space already misses what is stored, but not what was promised to
+  // uploads that have not arrived, nor the copies that are still to be made.
+  return quota?.room !== undefined
+    ? {
+        code,
+        sql: `(SELECT coalesce(sum(CASE WHEN state IN ('uploading','receiving')
+          THEN json_extract(body,'$.sourceBytes') ELSE 0 END + ?),0) FROM community_media
+          WHERE community_id=? AND ${unconverted}) + ? <= ?`,
+        values: [MAX_MEDIA_BYTES, communityId, sourceBytes + MAX_MEDIA_BYTES, quota.room],
+      }
+    : {
+        code,
+        sql: `(SELECT coalesce(sum(${stored}),0) FROM community_media
+          WHERE community_id=? AND ${active}) + ? <= ?`,
+        values: [
+          now - PUBLIC_RETENTION_MS,
+          communityId,
+          sourceBytes,
+          quota?.bytesPerCommunity ?? defaultQuota.bytesPerCommunity,
+        ],
+      };
+}
+
 /** Every upload and Dance release meets these limits in the statement that
  * records it. Each names its own refusal. None looks at a member's posted
  * videos beyond today's, and a community that is over a limit keeps all it has. */
@@ -73,7 +107,6 @@ export function mediaCapacity(record: MediaRecord, quota?: Partial<MediaQuota>) 
       503,
     );
   const { communityId, accountId, createdAt } = record;
-  const room = quota?.room;
   const count = (where: string) =>
     `(SELECT count(*) FROM community_media WHERE community_id=? AND ${where}) < ?`;
   const limits = [
@@ -88,24 +121,7 @@ export function mediaCapacity(record: MediaRecord, quota?: Partial<MediaQuota>) 
       sql: count(`${unfinished} AND NOT ${waiting}`),
       values: [communityId, perCommunity],
     },
-    // The free space already misses what is stored, but not what was promised to
-    // uploads that have not arrived.
-    room !== undefined ? {
-      code: "media_capacity_full",
-      sql: `(SELECT coalesce(sum(json_extract(body,'$.sourceBytes')),0) FROM community_media
-        WHERE community_id=? AND state IN ('uploading','receiving')) + ? <= ?`,
-      values: [communityId, record.sourceBytes, room],
-    } : {
-      code: "media_capacity_full",
-      sql: `(SELECT coalesce(sum(${stored}),0) FROM community_media
-        WHERE community_id=? AND ${active}) + ? <= ?`,
-      values: [
-        createdAt - PUBLIC_RETENTION_MS,
-        communityId,
-        record.sourceBytes,
-        bytesPerCommunity,
-      ],
-    },
+    spaceLimit(communityId, record.sourceBytes, createdAt, quota),
   ];
   // Every posted video is kept in storage that the community's owner pays for,
   // also one that was removed the same day. One that never got there is not.
@@ -267,10 +283,7 @@ export class MediaRepository {
     const turn = turns(now, this.communityId, quota);
     return record.waitingSince !== undefined
       ? { sql: `? IN (${turn.sql})`, values: [record.id, ...turn.values] }
-      : {
-          sql: `(SELECT count(*) FROM community_media WHERE community_id=? AND ${waiting}) < ${turn.free}`,
-          values: [this.communityId, ...turn.freeValues],
-        };
+      : { sql: turn.spare, values: turn.values };
   }
   async allowed(fence: MediaReservationFence) {
     return !!(await this.db
@@ -278,11 +291,16 @@ export class MediaRepository {
       .bind(...fence.values)
       .first());
   }
-  /** Waiting videos whose turn it is. */
-  async storageTurns(now: number, quota?: Partial<MediaQuota>) {
+  /** The first waiting videos whose turn it is. */
+  async storageTurns(now: number, most: number, quota?: Partial<MediaQuota>) {
     const { sql, values } = turns(now, this.communityId, quota);
-    const rows = await this.db.prepare(sql).bind(...values).all<{ id: string }>();
-    return new Set(rows.results.map((row) => row.id));
+    const rows = await this.db.prepare(`SELECT id FROM (${sql}) LIMIT ?`)
+      .bind(...values, most).all<{ id: string }>();
+    return rows.results.map((row) => row.id);
+  }
+  /** Whether an upload of this size still fits, by the limit that refuses it. */
+  hasSpace(sourceBytes: number, now: number, quota?: Partial<MediaQuota>) {
+    return this.allowed(spaceLimit(this.communityId, sourceBytes, now, quota));
   }
   async records(limit = 100, after = ""): Promise<MediaRecord[]> {
     const rows = await this.db
