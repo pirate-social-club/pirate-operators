@@ -153,6 +153,8 @@ describe("installed paid Live upgrade", { concurrency: 2 }, () => {
     const archiveFile = join(f.root, "release.tar"), list = join(f.root, "release.list");
     const builtArtifactsFile = join(f.root, "built-artifacts.json");
     await writeFile(list, paths.join("\n") + "\n");
+    // As in every real release: only its owner reads this file.
+    await chmod(join(release.root, "source/backend.ts"), 0o400);
     await promisify(execFile)("tar", ["--format=ustar", "-cf", archiveFile, "-C", release.root, "--transform=s,^,release/,", "-T", list]);
     await chmod(archiveFile, 0o600);
     await writeFile(builtArtifactsFile, JSON.stringify({
@@ -161,7 +163,8 @@ describe("installed paid Live upgrade", { concurrency: 2 }, () => {
     const shipped = await shipRelease(join(f.root, "shipment"), {
       archiveFile, builtArtifactsFile, sourceHead: release.sourceHead, sourceTree: release.sourceTree,
       imageId: release.imageId, root: release.root, lockfiles: { root: lock, web: lock, communityWizard: lock },
-      fileModesDigest: canonicalDigest(Object.fromEntries(paths.map(path => [path, path === "toolchain/node" ? "0555" : "0444"]))),
+      fileModesDigest: canonicalDigest(Object.fromEntries(paths.map(path =>
+        [path, path === "toolchain/node" ? "0555" : path === "source/backend.ts" ? "0400" : "0444"]))),
     });
 
     const now = Date.now(), prior = f.priorPolicy.body;
