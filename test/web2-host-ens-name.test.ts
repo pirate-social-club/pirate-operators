@@ -8,7 +8,7 @@ import test from "node:test";
 import { base36 } from "multiformats/bases/base36";
 import { CID } from "multiformats/cid";
 import { create as createDigest } from "multiformats/hashes/digest";
-import { encodeAbiParameters, zeroAddress, type Hex } from "viem";
+import { encodeAbiParameters, encodeErrorResult, parseAbi, toHex, type Hex } from "viem";
 import { encodeIpnsContenthash } from "../apps/community-wizard/server/ens-contenthash.ts";
 import { readEnsContent } from "../apps/community-wizard/server/ens-listener.ts";
 import { DEFAULT_ENS_RPC_URL, hostEnsName, siteKeyLabel } from "../deploy/linux/web2-host-ens-name.ts";
@@ -16,7 +16,11 @@ import { DEFAULT_ENS_RPC_URL, hostEnsName, siteKeyLabel } from "../deploy/linux/
 const key = (seed: number) =>
   CID.createV1(0x72, createDigest(0, Uint8Array.from([8, 1, 18, 32, ...Array(32).fill(seed)]))).toString(base36);
 const request = { installationId: "a-community-example", ensName: "community-test.eth" };
+const UNIVERSAL_RESOLVER = "0xeeeeeeee14d718c2b47d9923deab1335e144eeee";
 const RESOLVER = "0x231b0ee14048e9dccd1d247744d114a4eb5e8e63";
+// How ENS says that this one name has no resolver.
+const NOT_FOUND = encodeErrorResult({ abi: parseAbi(["error ResolverNotFound(bytes name)"]), errorName: "ResolverNotFound",
+  args: [toHex(Uint8Array.from([...request.ensName.split(".").flatMap(label => [label.length, ...new TextEncoder().encode(label)]), 0]))] });
 
 /** The real reader over a stand-in RPC. Null is a name without a resolver. */
 function reader(contenthash: Hex | null, chain = "0x1") {
@@ -24,11 +28,14 @@ function reader(contenthash: Hex | null, chain = "0x1") {
   const read: typeof readEnsContent = (input) => readEnsContent({ ...input, fetcher: async (raw, init) => {
     const call = new Request(raw, init), { id, method, params } = await call.json() as { id: number; method: string; params: [{ to: string }] };
     urls.push(call.url);
-    const result = method === "eth_chainId" ? chain
-      : method === "eth_getBlockByNumber" ? { number: "0x14d2000", hash: "0x" + "ab".repeat(32) }
-      : params[0].to.toLowerCase() === RESOLVER ? encodeAbiParameters([{ type: "bytes" }], [contenthash ?? "0x"])
-      : encodeAbiParameters([{ type: "address" }], [contenthash === null ? zeroAddress : RESOLVER]);
-    return Response.json({ jsonrpc: "2.0", id, result });
+    if (method === "eth_chainId") return Response.json({ jsonrpc: "2.0", id, result: chain });
+    if (method === "eth_getBlockByNumber")
+      return Response.json({ jsonrpc: "2.0", id, result: { number: "0x14d2000", hash: "0x" + "ab".repeat(32) } });
+    assert.equal(params[0].to.toLowerCase(), UNIVERSAL_RESOLVER);
+    if (contenthash === null)
+      return Response.json({ jsonrpc: "2.0", id, error: { code: 3, message: "execution reverted", data: NOT_FOUND } });
+    return Response.json({ jsonrpc: "2.0", id, result: encodeAbiParameters([{ type: "bytes" }, { type: "address" }],
+      [encodeAbiParameters([{ type: "bytes" }], [contenthash]), RESOLVER]) });
   } });
   return { read, urls };
 }
