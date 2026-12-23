@@ -14,8 +14,8 @@ type Story = StoryObj<typeof meta>;
 const act = () => {};
 const name = "example-club-name.eth";
 const content = `ipns://k51${"example".repeat(8)}`;
-const first = { name, onBack: act, onPublish: act, onCheckPublish: act };
-const published = { name, content, onBack: act, onCheck: act };
+const first = { name, onBack: act, onPublish: act, onCheckPublish: act, onConnectStorage: act, onRefresh: act };
+const published = { name, content, onBack: act, onCheck: act, onConnectStorage: act, onRefresh: act };
 
 export const LiveEns: Story = {
   name: "live-ens",
@@ -40,7 +40,7 @@ export const Unconfirmed: Story = {
 };
 export const DifferentKey: Story = {
   name: "ens-different-key",
-  render: () => <EnsPage {...first} blocked="key-mismatch" />,
+  render: () => <EnsPage {...first} publish={{ state: "failed", code: "ens_mirror_ipns_key_custody_conflict" }} />,
 };
 export const StorageMissing: Story = {
   name: "ens-storage-missing",
@@ -48,12 +48,20 @@ export const StorageMissing: Story = {
 };
 export const NameLimit: Story = {
   name: "ens-name-limit",
-  render: () => <EnsPage {...first} blocked="name-limit" />,
+  render: () => <EnsPage {...first} publish={{ state: "failed", code: "ens_mirror_ipns_quota_exceeded" }} />,
 };
 export const SetContent: Story = { name: "ens-set-content", render: () => <EnsPage {...published} /> };
 export const Waiting: Story = {
   name: "ens-waiting",
   render: () => <EnsPage {...published} check="missing" waiting />,
+};
+export const NotFoundYet: Story = {
+  name: "ens-not-found-yet",
+  render: () => <EnsPage {...published} check="missing" />,
+};
+export const NeedsUpdate: Story = {
+  name: "ens-needs-update",
+  render: () => <EnsPage {...first} blocked="update-pending" />,
 };
 export const PointsElsewhere: Story = {
   name: "ens-points-elsewhere",
@@ -65,7 +73,7 @@ export const Connected: Story = {
 };
 export const PublishUpdateBeforeCheck: Story = {
   name: "ens-publish-update-before-check",
-  render: () => <EnsPage {...published} check="missing" onPublish={act} waiting />,
+  render: () => <EnsPage {...published} onPublish={act} />,
 };
 export const PublishUpdate: Story = {
   name: "ens-publish-update",
@@ -78,7 +86,7 @@ export const RenewalFails: Story = {
       {...published}
       check="found"
       onPublish={act}
-      renewal="This name wasn’t renewed for two days. After seven days it stops opening your page. Choose Publish update. If that fails, ask the administrator of this server."
+      renewal="This name wasn’t renewed for two days."
     />
   ),
 };

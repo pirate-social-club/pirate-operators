@@ -10,10 +10,11 @@
 //     before this enrollment is armed and the page reads registration as open.
 //  3. The signers were never compared by a person, or the operator is never
 //     shown both addresses.
-//  4. The publishing limits are reported as compared before the page shows them.
-//  5. Approval 3 is released while the limits are not open, not valid now, or
-//     already approved.
-//  6. The limits, dates or request change after the comparison and setup goes on.
+//  4. Approval 3 is released although no person compared the publishing limits.
+//  5. Approval 3 is released while the limits are not delivered, not valid now,
+//     for someone else, or already prepared.
+//  6. The owner approves other limits, dates or another request than the ones
+//     that were compared, and setup goes on.
 //  7. The services may stop before the registration settles, or while a click
 //     could still prepare publishing.
 //  8. The site opens before the publisher is funded and the main unit runs, or
@@ -32,6 +33,7 @@ import {
   CODE,
   COMPARED,
   connectedView,
+  deliveredTerms,
   driveResult,
   HARD_STOP,
   nowSeconds,
@@ -110,7 +112,7 @@ test("no question accepts a hard stop that does not say the enrollment service i
 });
 
 test("a person must compare the signers, the limits and the batch before Approvals 1, 3 and 4", async (t) => {
-  for (const [step, field] of [["prepared", "signersCompared"], ["before-publishing-approval", "termsCompared"],
+  for (const [step, field] of [["prepared", "signersCompared"], ["before-publishing", "termsCompared"],
     ["before-activation", "batchCompared"]] as const) {
     const { [field]: _omitted, ...silent } = usual(step) as Row;
     for (const answer of [silent, { ...silent, [field]: false }])
@@ -118,36 +120,50 @@ test("a person must compare the signers, the limits and the batch before Approva
   }
 });
 
-test("the comparison is refused before the limits are open and accepted only while they are", async (t) => {
-  // The page shows no limits at the first question, so nobody can have compared them.
-  for (const termsCompared of [true, false])
-    assert.equal(await refusedAt(t, "before-publishing", () => {}, { ...usual("before-publishing") as Row, termsCompared }), "answer_refused");
-  for (const change of [
-    set({ publishing: null }), publish({ live: false }), publish({ authorized: true }), publish({ grantAttached: true }),
-    publish({ attached: true }), publish({ pending: true }), publish({ activationPending: true }), publish({ renewal: {} }),
-    publish({ selection: null }), publish({ authorization: null }), publish({ requestDigest: null }),
+test("Approval 3 is released only while the delivered limits are on the page and nothing is prepared", async (t) => {
+  const terms = (change: Row) => set({ publishingTerms: deliveredTerms(change) });
+  for (const [change, reason] of [
+    [set({ publishingDelivery: "waiting", publishingTerms: undefined }), "publishing_not_delivered"],
+    [set({ publishingDelivery: undefined }), "publishing_not_delivered"],
+    [set({ publishingTerms: undefined }), "publishing_not_delivered"],
+    [terms({ expiresAt: nowSeconds() - 1 }), "publishing_not_valid_now"],
+    [terms({ validFrom: nowSeconds() + 600 }), "publishing_not_valid_now"],
+    // The host's own clock decides when it is later.
+    [(w: World) => { w.hostTime = deliveredTerms().expiresAt; }, "publishing_not_valid_now"],
+    [terms({ ownerWallet: OTHER_ADDRESS }), "identity_mismatch"],
+    [terms({ communityId: "0x" + "c".repeat(64) }), "identity_mismatch"],
+    [terms({ destination: { ...deliveredTerms().destination, publisher: OTHER_ADDRESS } }), "identity_mismatch"],
+    [set({ publishing: preparedPublishing() }), "publishing_too_early"],
     // Nothing of the activation may have started.
-    (w: World) => { w.view.activation = { ...w.view.activation, prepared: true }; },
-    set({ busy: true }), set({ observation: { state: "starting" } }),
-  ]) assert.equal(await refusedAt(t, "before-publishing-approval", change), "setup_not_at_this_step");
-  // It can be given again once the owner has opened them.
-  const { rechecks } = await sit(t, [...upTo("before-publishing-approval"),
-    ["before-publishing-approval", { termsCompared: true }, set({ publishing: null })],
-    ["before-publishing-approval", { termsCompared: true }, set({ publishing: preparedPublishing() })],
+    [(w: World) => { w.view.activation = { ...w.view.activation, prepared: true }; }, "setup_not_at_this_step"],
+    [set({ busy: true }), "setup_not_at_this_step"], [set({ observation: { state: "starting" } }), "setup_not_at_this_step"],
+  ] as [(w: World) => void, string][]) assert.equal(await refusedAt(t, "before-publishing", change), reason);
+  // It can be given again once the delivery has arrived.
+  const { rechecks } = await sit(t, [...upTo("before-publishing"),
+    ["before-publishing", usual("before-publishing"), set({ publishingDelivery: "waiting", publishingTerms: undefined })],
+    ["before-publishing", usual("before-publishing"), set({ publishingDelivery: "ready", publishingTerms: deliveredTerms() })],
     ["before-activation", HARD_STOP]]);
-  assert.deepEqual(rechecks, ["setup_not_at_this_step"]);
+  assert.deepEqual(rechecks, ["publishing_not_delivered"]);
 });
 
 test("the approved limits, dates and request must be the ones that were compared", async (t) => {
-  const { selection, authorization } = preparedPublishing();
+  const { authorization, selection } = preparedPublishing();
+  const { limits, expiresAt } = deliveredTerms();
+  const other = (change: Row) => {
+    const { selection, authorization, requestDigest } = preparedPublishing(deliveredTerms(change));
+    return { selection, authorization, requestDigest };
+  };
   for (const step of ["before-activation", "setup-finished"])
     for (const change of [
-      { selection: { ...selection, grant: { ...selection.grant, policy: { maxUploads: 4 } } } },
-      { selection: { ...selection, selectionDigest: "0x" + "c".repeat(64) } },
-      { authorization: { ...authorization, expiresAt: authorization.expiresAt + 86_400 } },
+      // Another set of terms that agrees with itself.
+      other({ limits: { ...limits, songs: 4 } }), other({ expiresAt: expiresAt + 86_400 }), other({ ownerWallet: OTHER_ADDRESS }),
+      // The compared limits, with another date, owner or request beside them.
+      { authorization: { ...authorization, expiresAt: expiresAt + 86_400 } },
       { authorization: { ...authorization, ownerWallet: OTHER_ADDRESS } },
-      { requestDigest: "0x" + "c".repeat(64) },
+      { requestDigest: "0x" + "c".repeat(64) }, { selection: null }, { authorization: null }, { requestDigest: null },
     ]) assert.equal(await refusedAt(t, step, publish(change)), "publishing_terms_changed", step + JSON.stringify(change));
+  assert.equal(await refusedAt(t, "setup-finished", publish({ selection: { ...selection, selectionDigest: "0x" + "c".repeat(64) } })),
+    "publishing_terms_changed");
 });
 
 test("no approval is released while the host shows an identity outside the plan", async (t) => {
@@ -279,12 +295,12 @@ test("the operator's balance read must cover at least the recorded gas cost", as
 });
 
 test("the plan, the controller and the registration must stay the same across the restart", async (t) => {
-  for (const step of ["before-delivery", "before-publishing", "before-publishing-approval", "before-activation", "setup-finished"])
+  for (const step of ["before-delivery", "before-publishing", "before-activation", "setup-finished"])
     for (const change of [
       (w: World) => { w.view.installPlan = { ...w.view.installPlan, planDigest: "c".repeat(64) }; },
       select({ controller: OTHER_ADDRESS }),
     ]) assert.equal(await refusedAt(t, step, change), "identity_mismatch", step);
-  for (const step of ["before-publishing", "before-publishing-approval", "before-activation"])
+  for (const step of ["before-publishing", "before-activation"])
     assert.equal(await refusedAt(t, step, (w) => { w.view.enrollment.operations[0].transactionHash = "0x" + "8".repeat(64); }),
       "identity_mismatch", step);
 });

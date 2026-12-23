@@ -138,7 +138,6 @@ test("Status gives both Handshake records to copy and only the server's own redi
 
     await row.getByRole("button", { name: "Records for club.hns-test" }).click();
     await expect(heading(page, "Handshake records")).toBeVisible();
-    await expect(page.getByText(RUNNING)).toBeVisible();
     for (const [type, at, value] of [
       ["A", "club.hns-test", "203.0.113.10"],
       ["TLSA", "_443._tcp.club.hns-test", `3 1 1 ${SPKI}`],
@@ -161,7 +160,6 @@ test("Status gives both Handshake records to copy and only the server's own redi
     await expect(row).toContainText(NOT_RUNNING);
     await expect(page.getByText(RUNNING)).toHaveCount(0);
     await row.getByRole("button", { name: "Records for club.hns-test" }).click();
-    await expect(page.getByText(NOT_RUNNING)).toBeVisible();
     await expect(page.getByRole("region", { name: "TLSA record" })).toBeVisible();
 
     // Without a report, the page says neither.
@@ -208,7 +206,7 @@ for (const [title, handshake] of [
         await expect(row.getByRole("textbox")).toHaveCount(0);
       } else {
         await expect(row).toHaveCount(0);
-        await expect(page.getByText("No Handshake name.", { exact: true })).toBeVisible();
+        await expect(page.getByText("No Handshake TLD.", { exact: true })).toBeVisible();
       }
 
       await page.getByRole("button", { name: "Add domain", exact: true }).click();

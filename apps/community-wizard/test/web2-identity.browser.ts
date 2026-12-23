@@ -383,7 +383,7 @@ for (const width of [1280, 390])
         await expect(page.getByRole("checkbox")).toHaveCount(0);
         await button("Continue").click();
         await expect(page.getByRole("heading", { name: "Connect storage" })).toBeVisible();
-        await expect(page.getByRole("link", { name: "Open Filebase" })).toHaveAttribute(
+        await expect(page.getByRole("link", { name: "Filebase" })).toHaveAttribute(
           "href",
           "https://console.filebase.com/keys/api",
         );

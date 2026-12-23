@@ -317,7 +317,7 @@ export function checkHazardState(
 ): BlockedReason | null {
   if (heading === "Setup session ended") return "session_ended";
   if (heading === "Lost connection to your server") return "connection_lost";
-  if (heading === "Setup can’t continue") return "cant_continue";
+  if (heading === "Setup can’t continue" || heading === "This server isn’t ready") return "cant_continue";
   if (heading === "The registration service needs an update") return "registration_service_outdated";
   if (stoppedAlert || heading === "Setup stopped") return "setup_stopped";
   if (view.phase === "unknown" || view.approvalExpired) return "cant_continue";

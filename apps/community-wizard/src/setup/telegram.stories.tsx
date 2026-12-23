@@ -103,7 +103,7 @@ export const TelegramDisconnectError: Story = {
   render: () => (
     <TelegramBotPage
       deliveryOff
-      disconnectError="Couldn’t disconnect from Telegram. Try again."
+      disconnectFailed
       onBack={back}
       username={bot}
     />

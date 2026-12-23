@@ -22,17 +22,38 @@ export const ENS_BLOCKED: Record<EnsBlocked, string> = {
   "not-set-up": "This server isn’t set up for ENS.",
   "page-missing": "The page to publish isn’t ready on this server.",
   "update-pending": "Your community needs an update before you can publish.",
-  "storage-missing": "Storage isn’t connected. Connect it first.",
-  "storage-refused": "Filebase refused the key. Save a new one in Connect storage.",
-  "name-limit": "Filebase allows no further name on this plan.",
-  "key-mismatch": "Filebase holds a different key for this name. Don’t create a new one.",
+  "storage-missing": "Storage isn’t connected.",
+  "storage-refused": "Filebase refused the key.",
+  "name-limit": "Your Filebase plan has no names left.",
+  "key-mismatch": "This Filebase account didn’t publish this name.",
 };
 export const ENS_FAILED: Record<EnsPublishOutageCode, string> = {
   ens_mirror_storage_auth_failed: ENS_BLOCKED["storage-refused"],
   ens_mirror_ipns_quota_exceeded: ENS_BLOCKED["name-limit"],
-  ens_mirror_ipns_key_missing: "The key for this name is missing in Filebase. Don’t create a new one.",
+  ens_mirror_ipns_key_missing: ENS_BLOCKED["key-mismatch"],
   ens_mirror_ipns_key_custody_conflict: ENS_BLOCKED["key-mismatch"],
-  ens_mirror_publish_unavailable: "Couldn’t publish right now. Try again.",
+  ens_mirror_publish_unavailable: "Couldn’t publish right now.",
+};
+
+/** What gets the owner past a problem. `publish` is offered as well where the
+ * server would accept it. */
+export type EnsFix = "connect-storage" | "open-filebase" | "check-again" | "publish";
+export const ENS_BLOCKED_FIX: Record<EnsBlocked, EnsFix> = {
+  // The operator settles these three. A new read shows when that is done.
+  "not-set-up": "check-again",
+  "page-missing": "check-again",
+  "update-pending": "check-again",
+  "storage-missing": "connect-storage",
+  "storage-refused": "connect-storage",
+  "name-limit": "open-filebase",
+  "key-mismatch": "connect-storage",
+};
+export const ENS_FAILED_FIX: Record<EnsPublishOutageCode, EnsFix> = {
+  ens_mirror_storage_auth_failed: "connect-storage",
+  ens_mirror_ipns_quota_exceeded: "open-filebase",
+  ens_mirror_ipns_key_missing: "connect-storage",
+  ens_mirror_ipns_key_custody_conflict: "connect-storage",
+  ens_mirror_publish_unavailable: "publish",
 };
 
 export function ensContentValue(ipns: string): string {
@@ -53,19 +74,6 @@ export function ensMirrorIsConnected(view: Web2EnsMirrorView): boolean {
   );
 }
 
-/** What the owner can do when renewal keeps failing. The messages for a refused
- * key and for a full plan say what to change, or get it here. */
-const RENEWAL_HELP: Record<EnsPublishOutageCode, string> = {
-  ens_mirror_storage_auth_failed: "",
-  ens_mirror_ipns_quota_exceeded: "Change your Filebase plan or remove a name there.",
-  ens_mirror_ipns_key_missing: "Check that Connect storage has the key of the bucket that you published this name with.",
-  ens_mirror_ipns_key_custody_conflict:
-    "Check that Connect storage has the key of the bucket that you published this name with.",
-  ens_mirror_publish_unavailable:
-    "Check that you can sign in to Filebase, then choose Publish update. If that fails too, ask the administrator of this server.",
-};
-const SKIPPED_HELP = "Choose Publish update. If that fails, ask the administrator of this server.";
-
 /** One failure is often over at the next try, minutes later. */
 export function ensRenewalNeedsOwner(view: Web2EnsMirrorView): boolean {
   return Boolean(
@@ -73,23 +81,23 @@ export function ensRenewalNeedsOwner(view: Web2EnsMirrorView): boolean {
   );
 }
 
-/** The server renews the published page by itself. This names a problem, and
- * what to do about it once it does not pass by itself. `blocked` means that
- * the page already says why nothing can be published. */
-export function ensRenewalAlert(view: Web2EnsMirrorView, blocked = false): string | undefined {
+/** The server renews the published page by itself. This names a problem; the
+ * page offers what fixes it. */
+export function ensRenewalAlert(view: Web2EnsMirrorView): string | undefined {
   if (!view.published) return undefined;
   const code = view.renewal?.lastErrorCode;
   const reason =
     code === "ens_mirror_publish_unavailable"
-      ? "The last renewal failed. The server tries again."
+      ? ensRenewalNeedsOwner(view)
+        ? "Couldn’t renew it."
+        : "The last renewal failed. The server tries again."
       : code && ENS_FAILED[code];
-  const help = blocked || !ensRenewalNeedsOwner(view) ? undefined : code ? RENEWAL_HELP[code] : SKIPPED_HELP;
   const age = view.publishedStale
     ? "This name may no longer open your page."
     : view.renewalOverdue
-      ? "This name wasn’t renewed for two days. After seven days it stops opening your page."
+      ? "This name wasn’t renewed for two days."
       : undefined;
-  return [age, reason, help].filter(Boolean).join(" ") || undefined;
+  return [age, reason].filter(Boolean).join(" ") || undefined;
 }
 
 export interface EnsPublishInput {
@@ -105,6 +113,7 @@ export interface EnsPageState {
   check?: EnsCheckOutcome;
   blocked?: EnsBlocked;
   renewal?: string;
+  renewalFix?: EnsFix;
   /** Renewal does not recover by itself, so Status says so too. */
   attention?: true;
   /** Present only while there is something to publish and nothing blocks it. */
@@ -126,7 +135,8 @@ export function ensPageState(view: Web2EnsMirrorView | null | undefined): EnsPag
   const attention = ensRenewalNeedsOwner(view);
   // Publishing the same page again renews it at once.
   const due = !view.published || attention || view.published.rootCid !== page?.rootCid;
-  const renewal = ensRenewalAlert(view, Boolean(blocked));
+  const renewal = ensRenewalAlert(view);
+  const renewalCode = view.published && view.renewal?.lastErrorCode;
   return {
     name: view.ens,
     ...(view.ipns ? { content: ensContentValue(view.ipns) } : {}),
@@ -134,6 +144,7 @@ export function ensPageState(view: Web2EnsMirrorView | null | undefined): EnsPag
     ...(outcome && (outcome !== "found" || ensMirrorIsConnected(view)) ? { check: outcome } : {}),
     ...(blocked ? { blocked } : {}),
     ...(renewal ? { renewal } : {}),
+    ...(renewalCode ? { renewalFix: ENS_FAILED_FIX[renewalCode] } : {}),
     ...(attention ? { attention } : {}),
     ...(page && !blocked && due
       ? {

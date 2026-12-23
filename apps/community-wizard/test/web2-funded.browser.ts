@@ -463,7 +463,7 @@ test("funded enrollment observes registration and top-up to completion without a
     });
     await page.reload();
     await expect(heading("Setup can’t continue")).toBeVisible();
-    await expect(page.getByText("A network transaction failed.", { exact: true })).toBeVisible();
+    await expect(page.getByText("A transaction failed. Contact your server operator.", { exact: true })).toBeVisible();
     await expect(page.getByRole("button")).toHaveCount(0);
     await quietFor(4000);
     await page.unroute("**/api/web2/state");

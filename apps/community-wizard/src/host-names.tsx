@@ -32,7 +32,7 @@ function failure(error: unknown): HostNamesFailure {
   const code = safeErrorCode((error as { code?: unknown } | null)?.code);
   if (code) return MESSAGES[code] ?? { text: "Couldn’t save the names. Try again." };
   if (isWeb2SessionEnded(error)) return { text: "This session ended. Ask the administrator of this server for a new link." };
-  return { text: "Lost connection to your server. Run your ssh command again, then reload this page." };
+  return { text: "Lost connection to your server. Reconnect, then reload this page." };
 }
 
 async function call(path: "state" | "save" | "finish", csrf?: string, body?: Names): Promise<Snapshot> {

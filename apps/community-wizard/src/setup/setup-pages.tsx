@@ -2,11 +2,10 @@
 // errors by kind; the copy lives here so Storybook and the Wizard agree.
 // Reference: Paper "Proposed · Simple setup", flow and recovery rows.
 import { For, Show, createSignal } from "solid-js";
-import { IconGlobe, Type, cn } from "../design-system.ts";
+import { IconGlobe, cn } from "../design-system.ts";
 import {
   CopyButton,
   SetupAction,
-  SetupAlert,
   SetupField,
   SetupHeading,
   SetupKeyForm,
@@ -93,7 +92,7 @@ export function AddressesPage(props: AddressesPageProps) {
         )}
       </Show>
       <Show when={props.handshakeName === null}>
-        <p class="text-sm leading-5 text-muted-foreground">No Handshake name.</p>
+        <p class="text-sm leading-5 text-muted-foreground">No Handshake TLD.</p>
       </Show>
       <SetupAction disabled={!props.domain} label="Continue" onClick={props.onContinue} />
     </SetupShell>
@@ -126,8 +125,26 @@ export interface DnsRecordView {
   type: "TXT" | "A" | "AAAA" | "CNAME";
   name: string;
   value: string;
-  error?: "mismatch" | "changed" | "points-elsewhere";
+  /** The answer of the last check. Omit while there is none. */
+  status?: DnsRecordStatus;
 }
+
+export type DnsRecordStatus = "found" | "not-found" | "mismatch" | "changed" | "points-elsewhere";
+
+const RECORD_STATUSES: Record<DnsRecordStatus, string> = {
+  found: "Found",
+  "not-found": "Not found yet",
+  mismatch: "Doesn’t match",
+  changed: "Value changed",
+  "points-elsewhere": "Points elsewhere",
+};
+/** Read by RecordRow too, so a record and its card agree. */
+const recordStatusClass = (status: string) =>
+  status === RECORD_STATUSES.found
+    ? "text-success"
+    : status === RECORD_STATUSES["not-found"]
+      ? "text-warning"
+      : "text-destructive-text";
 
 export interface ConnectDomainPageProps {
   /** The domain being connected, such as songs.example.com. */
@@ -135,53 +152,44 @@ export interface ConnectDomainPageProps {
   /** Full record names as the server issues them. The zone is not known, so
    * names are never shortened. */
   records: DnsRecordView[];
-  notice?: "not-found" | "check-failed";
+  checkFailed?: boolean;
   checking?: boolean;
   onBack?: () => void;
   onCheck?: () => void;
 }
 
-const DOMAIN_NOTICES = {
-  "not-found": "Not found yet. It can take a few minutes.",
-  "check-failed": "Couldn’t check right now. Try again.",
-} as const;
-
 export function ConnectDomainPage(props: ConnectDomainPageProps) {
-  const recordError = (record: DnsRecordView) =>
-    record.error === "mismatch"
-      ? "Doesn’t match. Copy this value again."
-      : record.error === "changed"
-        ? "This value changed. Copy it again."
-        : record.error === "points-elsewhere"
-          ? `${props.domain} points somewhere else. Set it to this value.`
+  const has = (status: DnsRecordStatus) => props.records.some((record) => record.status === status);
+  const error = () =>
+    props.checkFailed
+      ? "Couldn’t check right now."
+      : has("mismatch")
+        ? "The marked value doesn’t match. Copy it again."
+        : has("changed")
+          ? "The marked value changed. Copy it again."
           : undefined;
   return (
     <SetupShell step="addresses">
       <SetupHeading
-        line="Add these records where you manage your domain. Wait a few minutes, then check."
+        error={error()}
+        line="Add these records where you manage your domain."
         onBack={props.onBack}
         title="Connect your domain"
       />
-      <Show when={props.notice}>{(notice) => <SetupAlert>{DOMAIN_NOTICES[notice()]}</SetupAlert>}</Show>
       <For each={props.records}>
         {(record) => (
           <section
             aria-label={`${record.type} record`}
             class={cn(
               "flex flex-col rounded-lg border px-3 py-1",
-              record.error ? "border-destructive" : "border-border",
+              record.status && record.status !== "found" && record.status !== "not-found"
+                ? "border-destructive"
+                : "border-border",
             )}
           >
-            <RecordRow label="Type" value={record.type} />
+            <RecordRow label="Type" status={record.status && RECORD_STATUSES[record.status]} value={record.type} />
             <RecordRow copy label="Name" value={record.name} wrap />
             <RecordRow copy label="Value" last value={record.value} />
-            <Show when={recordError(record)}>
-              {(message) => (
-                <p class="pb-2.5 text-sm leading-5 text-destructive-text" role="alert">
-                  {message()}
-                </p>
-              )}
-            </Show>
           </section>
         )}
       </For>
@@ -230,9 +238,11 @@ export function RecordRow(props: RecordRowProps) {
         </button>
       </Show>
       <Show when={props.status}>
-        <span class={cn("text-sm", props.status === "Found" ? "text-success" : "text-destructive-text")}>
-          {props.status}
-        </span>
+        {(status) => (
+          <span class={cn("text-sm", recordStatusClass(status()))} role="status">
+            {status()}
+          </span>
+        )}
       </Show>
       <Show when={props.copy}>
         <CopyButton class="contents" label={props.label.toLowerCase()} value={props.value} />
@@ -242,9 +252,9 @@ export function RecordRow(props: RecordRowProps) {
 }
 
 const STORAGE_ERRORS = {
-  rejected: "That key didn’t work. Copy the IPFS RPC API key, not an S3 key.",
+  rejected: "That key didn’t work. Copy it again.",
   unreachable: "Couldn’t reach Filebase. Try again.",
-  "saved-unchecked": "Key saved. Couldn’t reach Filebase. Check again.",
+  "saved-unchecked": "Key saved. Couldn’t reach Filebase.",
 } as const;
 
 export function StoragePage(
@@ -261,8 +271,11 @@ export function StoragePage(
         busy={props.busy}
         error={props.error === "rejected" ? STORAGE_ERRORS.rejected : undefined}
         label="Filebase key"
-        line="Create a bucket in Filebase. Under Access Keys, copy its IPFS RPC API key."
-        link={{ label: "Open Filebase", href: props.filebaseUrl ?? "https://console.filebase.com/keys/api" }}
+        line={{
+          before: "Create a bucket in ",
+          link: { label: "Filebase", href: props.filebaseUrl ?? "https://console.filebase.com/keys/api" },
+          after: ", then copy its key from Access Keys.",
+        }}
         note={props.error && props.error !== "rejected" ? STORAGE_ERRORS[props.error] : undefined}
         onAction={props.onContinue}
         onBack={props.onBack}
@@ -284,9 +297,19 @@ export function ConnectWalletPage(props: {
   onConnect?: () => void;
   onRetryPreflight?: () => void;
 }) {
+  const error = () =>
+    props.addressError ??
+    (props.preflight === "missing"
+      ? "Signing window is unavailable."
+      : props.preflight === "unavailable"
+        ? APPROVAL_ERRORS["signing-unavailable"]
+        : props.preflight === "idle" || props.preflight === "checking"
+          ? undefined
+          : props.error && CONNECT_ERRORS[props.error]);
   return (
     <SetupShell step="approve">
       <SetupHeading
+        error={error()}
         line="This wallet controls your community."
         onBack={props.connecting ? undefined : props.onBack}
         title="Connect your wallet"
@@ -298,7 +321,6 @@ export function ConnectWalletPage(props: {
           </p>
         )}
       </Show>
-      <Show when={props.addressError}>{(message) => <SetupAlert>{message()}</SetupAlert>}</Show>
       <Show
         when={props.preflight === "missing"}
         fallback={
@@ -309,7 +331,6 @@ export function ConnectWalletPage(props: {
                 when={props.preflight === "idle" || props.preflight === "checking"}
                 fallback={
                   <>
-                    <Show when={props.error}>{(error) => <SetupAlert>{APPROVAL_ERRORS[error()]}</SetupAlert>}</Show>
                     <a
                       class="self-start text-base font-semibold leading-6 text-primary-text underline-offset-4 hover:underline"
                       href="https://account.megaeth.com/"
@@ -328,12 +349,11 @@ export function ConnectWalletPage(props: {
               </Show>
             }
           >
-            <SetupAlert>{APPROVAL_ERRORS["signing-unavailable"]}</SetupAlert>
             <SetupAction label="Try again" onClick={props.onRetryPreflight} />
           </Show>
         }
       >
-        <SetupAlert>Signing window is unavailable.</SetupAlert>
+        <SetupAction label="Reload" onClick={() => window.location.reload()} />
       </Show>
     </SetupShell>
   );
@@ -359,29 +379,33 @@ export const APPROVALS = {
   activate: {
     title: "Turn on Study, Karaoke, and Dance",
     index: 4,
-    effect: "Lets this server save Study, Karaoke and Dance results. Your wallet becomes the Dance judge.",
+    effect: "Lets this server save Study, Karaoke and Dance results.",
   },
 } as const;
 
 export const APPROVAL_ERRORS = {
-  "not-finished": "Approval didn’t finish. Try again.",
-  "popup-blocked": "Allow pop-ups for this page, then try again.",
+  "not-finished": "Approval didn’t finish.",
+  "popup-blocked": "Allow pop-ups for this page, then approve again.",
   "signing-unavailable": "Signing window is unavailable. Try again.",
   "wrong-wallet": "Approve with the wallet you connected.",
   expired: "This approval expired. Approve again.",
 } as const;
 
+const CONNECT_ERRORS = {
+  "not-finished": "Connecting didn’t finish. Try again.",
+  "popup-blocked": "Allow pop-ups for this page, then connect again.",
+  "signing-unavailable": APPROVAL_ERRORS["signing-unavailable"],
+} as const;
+
 export interface ApprovalPageProps {
   kind: keyof typeof APPROVALS;
-  /** Total approval count shown in the heading line (3 by default, 4 when
+  /** Total approval count shown beside the title (3 by default, 4 when
    * post-enrollment Study, Karaoke, and Dance activation is enabled). */
   total?: number;
   /** What this approval covers, in plain words: Community, Address, Server, Publisher, Wallet. */
   rows: { label: string; value: string; detail?: string }[];
-  publishing?: "prepare" | "unavailable" | "expired" | "not-started" | {
-    window: ApprovalPageProps["rows"];
-    limits: ApprovalPageProps["rows"];
-  };
+  /** Publishing only: its dates and limits, under a closed Details line. */
+  terms?: { window: ApprovalPageProps["rows"]; limits: ApprovalPageProps["rows"] };
   error?: keyof typeof APPROVAL_ERRORS;
   approving?: boolean;
   onBack?: () => void;
@@ -391,54 +415,28 @@ export interface ApprovalPageProps {
 export function ApprovalPage(props: ApprovalPageProps) {
   const approval = () => APPROVALS[props.kind];
   const total = () => props.total ?? 3;
-  const terms = () => typeof props.publishing === "object" && props.publishing;
-  // At the button: a long review page leaves the title out of sight there.
-  const failed = () => (
-    <Show when={props.error}>{(error) => <SetupAlert>{APPROVAL_ERRORS[error()]}</SetupAlert>}</Show>
-  );
   return (
     <SetupShell step="approve">
       <SetupHeading
-        line={`Approval ${approval().index} of ${total()}`}
+        count={`${approval().index} of ${total()}`}
+        error={props.error && APPROVAL_ERRORS[props.error]}
+        line={approval().effect}
         onBack={props.onBack}
         title={approval().title}
       />
-      <Show
-        when={props.publishing !== "unavailable" && props.publishing !== "expired" && props.publishing !== "not-started"}
-        fallback={
-          <>
-            {failed()}
-            <SetupAlert>
-              {props.publishing === "expired"
-                ? "Publishing limits expired. Update the host publishing grant to continue."
-                : props.publishing === "not-started"
-                  ? "Publishing window has not started yet. Reload setup to check again."
-                  : "Publishing limits could not be verified for the current window. Reload setup to check again."}
-            </SetupAlert>
-          </>
-        }
-      >
-        <Type as="p" variant="body">{approval().effect}</Type>
-        <Show when={terms()} fallback={<ApprovalSummary rows={props.rows} />}>
-          {(review) => (
-            <div class="flex flex-col gap-4">
-              <section>
-                <h2 class="mb-1 text-base font-semibold">Approval</h2>
-                <ApprovalSummary compact rows={[...props.rows, ...review().window]} />
-              </section>
-              <section>
-                <h2 class="mb-1 text-base font-semibold">Limits</h2>
-                <ApprovalSummary compact rows={review().limits} />
-              </section>
+      <Show when={props.kind !== "publish"}>
+        <ApprovalSummary rows={props.rows} />
+      </Show>
+      <SetupAction label="Approve" loading={props.approving} onClick={props.onApprove} />
+      <Show when={props.terms}>
+        {(terms) => (
+          <details>
+            <summary class="cursor-pointer text-base font-semibold leading-6 text-muted-foreground">Details</summary>
+            <div class="pt-2">
+              <ApprovalSummary compact rows={[...props.rows, ...terms().window, ...terms().limits]} />
             </div>
-          )}
-        </Show>
-        {failed()}
-        <SetupAction
-          label={props.publishing === "prepare" ? "Review limits" : "Approve"}
-          loading={props.approving}
-          onClick={props.onApprove}
-        />
+          </details>
+        )}
       </Show>
     </SetupShell>
   );

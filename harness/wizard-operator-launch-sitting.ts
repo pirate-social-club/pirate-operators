@@ -11,7 +11,9 @@
 // enrollment approval have been read again.
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
+import { signingWire } from "../apps/community-wizard/src/web2-moss-window.ts";
 import { createJSON } from "../deploy/linux/backend-state.ts";
+import { ownerAuthorizationTypedData } from "../packages/community/owner-authorization-typed-data.ts";
 import { activationIdle } from "./wizard-driver-handoff.ts";
 import {
   LaunchStop,
@@ -82,15 +84,25 @@ const registered = (v: Row) => {
   return v.busy === false && operations.length === 1 && operations[0]!.kind === "registration" &&
     operations[0]!.state === "consumed" && v.observation?.state === "running";
 };
-/** The limits are open and valid now, and nothing about them has been approved or sent. */
-const termsShown = (v: Row) => {
-  const p = v.publishing;
-  return p?.live === true && !p.renewal && p.selection && p.authorization && p.requestDigest &&
-    [p.authorized, p.grantAttached, p.attached, p.activationPending, p.pending].every((started) => started === false);
-};
-/** The limits, the dates and the request that Approval 3 signs. */
-const termsOf = ({ publishing: p }: Row) =>
+/** Everything the publishing approval saved. */
+const savedPublishing = ({ publishing: p }: Row) =>
   digest({ selection: p.selection, authorization: p.authorization, requestDigest: p.requestDigest });
+/** Whether the saved approval carries exactly these terms, down to the request the owner signed. */
+function signedTerms(v: Row, terms: string | undefined): boolean {
+  const { selection, authorization, requestDigest } = v.publishing;
+  const grant = selection?.grant;
+  if (!grant || digest(grant) !== terms) return false;
+  const { communityId, ownerWallet, policy, validFrom, expiresAt } = grant;
+  const expected = { schema: "pirate.owner-publishing-authorization/2" as const, communityId, ownerWallet, policy, validFrom, expiresAt };
+  try {
+    return digest(authorization) === digest(expected) && requestDigest === digest(signingWire(ownerAuthorizationTypedData(expected, {
+      schema: "pirate.community-config/4", chainId: v.policy.chainId, communityId: v.selection.communityId,
+      directory: v.challenge.domain.verifyingContract,
+    })));
+  } catch {
+    return false;
+  }
+}
 const published = (v: Row) => {
   const p = v.publishing;
   return p?.live === true && p.authorized === true && p.attached === true && !p.pending;
@@ -99,7 +111,7 @@ const published = (v: Row) => {
 /**
  * The state each approval needs. The checks keep the enrollment that was offered,
  * the plan seen before the installation approval, the registration seen before
- * delivery and the terms compared before the publishing approval. `now` is never
+ * delivery and the terms delivered before the publishing approval. `now` is never
  * earlier than the host's own clock.
  */
 function setupChecks(launch: LaunchPlan) {
@@ -108,10 +120,20 @@ function setupChecks(launch: LaunchPlan) {
   let plan: string | undefined;
   let registration: string | undefined;
   let terms: string | undefined;
+  let saved: string | undefined;
   const same = (v: Row) => enrollmentRefusal(v, launch) ?? (approvedPlan(v) === plan ? null : "identity_mismatch");
   const settled = (v: Row) =>
     same(v) ?? (registration === undefined || digest(v.enrollment) === registration ? null : "identity_mismatch");
-  const sameTerms = (v: Row) => termsOf(v) === terms ? null : "publishing_terms_changed";
+  const sameTerms = (v: Row) => signedTerms(v, terms) ? null : "publishing_terms_changed";
+  /** Registered and running, with no publishing prepared. Holds before and after the restart. */
+  function delivery(v: Row) {
+    const refused = settled(v);
+    if (refused) return refused;
+    if (v.publishing !== null) return "publishing_too_early";
+    if (!registered(v) || !activationIdle(v)) return NOT_HERE;
+    registration = digest(v.enrollment);
+    return null;
+  }
 
   /** Connected, with the enrollment approval offered, unsigned and still valid. */
   function connected(v: Row, now: number): string | null {
@@ -171,34 +193,35 @@ function setupChecks(launch: LaunchPlan) {
       plan = approvedPlan(v);
       return null;
     },
-    /** Registered and running, with no publishing prepared. Holds before and after the restart. */
-    delivery(v: Row) {
-      const refused = settled(v);
+    delivery,
+    /**
+     * The delivered terms are the ones the page shows under Details, and they are
+     * valid now. The owner's one press fixes and signs them, so they are kept here.
+     */
+    publishing(v: Row, now: number) {
+      const refused = delivery(v);
       if (refused) return refused;
-      if (v.publishing !== null) return "publishing_too_early";
-      if (!registered(v) || !activationIdle(v)) return NOT_HERE;
-      registration = digest(v.enrollment);
+      const grant = v.publishingTerms;
+      if (v.publishingDelivery !== "ready" || !grant) return "publishing_not_delivered";
+      if (grant.communityId !== launch.communityId || grant.ownerWallet !== v.selection.controller ||
+          grant.destination?.publisher !== launch.publisher) return "identity_mismatch";
+      if (!(grant.validFrom <= now && now < grant.expiresAt)) return "publishing_not_valid_now";
+      terms = digest(grant);
       return null;
     },
-    /** The owner has opened the limits and nothing is approved. Keeps the terms that were compared. */
-    publishing(v: Row) {
-      const refused = settled(v);
-      if (refused) return refused;
-      if (!registered(v) || !activationIdle(v) || !termsShown(v)) return NOT_HERE;
-      terms = termsOf(v);
-      return null;
-    },
-    /** The compared terms are live and the owner has not sent the activation. */
+    /** The delivered terms are approved and live, and the owner has not sent the activation. */
     activation(v: Row) {
       const a = v.activation;
-      return settled(v) ?? (registered(v) && published(v) && a && a.live === false && a.confirmedOnChain === false &&
+      const refused = settled(v) ?? (registered(v) && published(v) && a && a.live === false && a.confirmedOnChain === false &&
         !a.transactionHash && !a.pending ? sameTerms(v) : NOT_HERE);
+      if (refused === null) saved = savedPublishing(v);
+      return refused;
     },
     /** The same end state as the stock driver's live check, with registration confirmed. */
     finished(v: Row) {
       const a = v.activation;
       return settled(v) ?? (registered(v) && published(v) && a?.live === true && a.confirmedOnChain === true && !a.pending
-        ? sameTerms(v) : "setup_not_finished");
+        ? sameTerms(v) ?? (savedPublishing(v) === saved ? null : "publishing_terms_changed") : "setup_not_finished");
     },
     /** For the operator's signer comparison, balance read and later arming. The host's publisher is already the planned one. */
     enrollment: (): Row => shown ? { enrollmentId: shown.approval.enrollmentId, controller: shown.controller,
@@ -316,12 +339,10 @@ export async function runLaunchSitting(options: {
       return setupState(setup.delivery);
     }, setup.timeLeft);
     await reconnect();
-    // Passing only permits the reviewer to invite the click on Review limits. The page
-    // shows no limits before it, so an answer that claims to have compared them is refused.
-    await confirm("before-publishing", (a) => allTrue(a, "deliveryRecorded", "agentStartedFirst") && !("termsCompared" in a),
-      () => setupState(setup.delivery));
-    // Approval 3 fixes the limits and dates. They are on the page now, so a person compares them with the accepted terms.
-    await confirm("before-publishing-approval", (a) => a.termsCompared === true, () => setupState(setup.publishing));
+    // One press fixes the limits and dates and asks for the signature. So a person compares
+    // the delivered ones with the accepted terms before the owner is invited to Approval 3.
+    await confirm("before-publishing", (a) => allTrue(a, "deliveryRecorded", "agentStartedFirst", "termsCompared"),
+      () => setupState(setup.publishing));
     // Passing only permits the reviewer to consider Approval 4, so its saved batch must already match the launch plan.
     await confirm("before-activation", (a) => allTrue(a, "attachPassed", "healthPassed", "batchCompared"),
       () => setupState(setup.activation));

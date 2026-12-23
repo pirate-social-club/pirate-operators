@@ -1567,6 +1567,7 @@ test("a returning Live host waits for interruption and explicitly resumes the or
   await expect(action).toBeEnabled({ timeout: 8000 });
   expect(writes).toEqual([]);
   await action.click();
-  await expect(panel.getByText("Couldn’t resume. Check your other page.")).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Couldn’t resume" })).toBeVisible();
+  await expect(page.getByText("Check your other page.")).toBeVisible();
   expect(writes).toEqual(["/api/live/broadcast/returning/resume"]);
 });

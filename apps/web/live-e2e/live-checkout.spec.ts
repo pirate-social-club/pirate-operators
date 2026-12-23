@@ -166,9 +166,10 @@ test("a paid host recovers the same reservation and waits for private readiness 
   await page.route(origin + "/api/live/payment-confirmation/" + handle,
     route => route.fulfill({status: 503, json: {}}), {times: 1});
   await button(page, "Go live").click();
-  await expect(page.getByRole("alert")).toContainText("Couldn’t check the purchase. Nothing started.");
+  await expect(page.getByRole("alert")).toContainText("Couldn’t check the purchase");
+  await expect(page.getByRole("alert")).toContainText("Nothing started.");
   expect(store.broadcasts.size).toBe(0);
-  await button(page, "Go live").click();
+  await button(page, "Try again").click();
   await expect.poll(() => store.broadcasts.size).toBe(1);
   expect(store.setups.size).toBe(1);
 });
@@ -604,7 +605,7 @@ test("an unsupported host can share a reservation but cannot start or spend it",
   await expect(start).toBeEnabled();
   const before = calls.length;
   await start.click();
-  await expect(page.getByRole("alert")).toContainText("This browser can’t stream video");
+  await expect(page.getByRole("alert")).toContainText("Can’t stream from this browser");
   await expect(page.getByRole("link", {name: "Purchase transaction"}))
     .toHaveAttribute("href", "https://gnosisscan.io/tx/" + purchase);
   await expect(start).toHaveCount(0);
@@ -630,11 +631,11 @@ test("after a takeover the old camera closes without ending the new host’s str
   await page.route(origin + "/api/live/broadcast/*/heartbeat", route =>
     route.fulfill({status: 409, json: {error: "live_capture_changed"}}));
   await button(page, "Go live").click();
-  await expect(page.getByRole("alert")).toContainText("This camera stopped broadcasting.");
+  await expect(page.getByRole("heading", {name: "Live on another screen"})).toBeVisible();
   await expect(page.getByText("You are live")).toHaveCount(0);
   await expect(button(page, "End live")).toHaveCount(0);
-  await expect(button(page, "Close")).toBeFocused();
-  await button(page, "Close").click();
+  await expect(button(page, "Done")).toBeFocused();
+  await button(page, "Done").click();
   await expect(button(page, "Post")).toBeVisible();
   expect(calls.filter(call => call.endsWith("/end"))).toEqual([]);
 });
@@ -651,7 +652,7 @@ test("a failed recorder download keeps the paid setup available after reload", a
   state.ready = true;
   await button(page, "Open camera").click();
   await button(page, "Go live").click();
-  await expect(page.getByRole("alert")).toContainText("reload this page");
+  await expect(page.getByRole("alert")).toContainText("Reload this page");
   await expect(button(page, "Go live")).toHaveCount(0);
   expect(store.broadcasts.size).toBe(0);
   await page.reload();

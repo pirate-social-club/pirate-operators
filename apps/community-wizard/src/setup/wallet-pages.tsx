@@ -1,8 +1,8 @@
 // The pages where the owner sees which wallet is connected and can change it.
 import { Show } from "solid-js";
-import { Button, Type } from "../design-system.ts";
+import { Button } from "../design-system.ts";
 import { APPROVALS, APPROVAL_ERRORS, ApprovalSummary, type ApprovalPageProps } from "./setup-pages.tsx";
-import { SetupAction, SetupAlert, SetupHeading, SetupShell } from "./setup-shell.tsx";
+import { SetupAction, SetupHeading, SetupShell } from "./setup-shell.tsx";
 
 /** Approval 1. The rows include the full address of the connected wallet. */
 export function RegisterApprovalPage(props: {
@@ -16,10 +16,13 @@ export function RegisterApprovalPage(props: {
 }) {
   return (
     <SetupShell step="approve">
-      <SetupHeading line={`Approval 1 of ${props.total}`} title={APPROVALS.register.title} />
-      <Type as="p" variant="body">{APPROVALS.register.effect}</Type>
+      <SetupHeading
+        count={`1 of ${props.total}`}
+        error={props.error && APPROVAL_ERRORS[props.error]}
+        line={APPROVALS.register.effect}
+        title={APPROVALS.register.title}
+      />
       <ApprovalSummary rows={props.rows} />
-      <Show when={props.error}>{(error) => <SetupAlert>{APPROVAL_ERRORS[error()]}</SetupAlert>}</Show>
       <div class="flex flex-wrap items-end justify-end gap-3">
         <Show when={props.onUseAnother}>
           <Button class="px-6" disabled={props.busy} onClick={props.onUseAnother} size="lg" variant="outline">
@@ -45,18 +48,16 @@ export function DifferentWalletPage(props: {
   return (
     <SetupShell step="approve">
       <SetupHeading
-        line="This wallet controls your community."
+        error={props.error ? APPROVAL_ERRORS[props.error] : "This server is set up for a different wallet."}
         onBack={props.busy ? undefined : props.onBack}
         title="Connect your wallet"
       />
-      <SetupAlert>This server is set up for a different wallet.</SetupAlert>
       <ApprovalSummary
         rows={[
           { label: "Connected wallet", value: props.connected },
           ...(props.required ? [{ label: "Wallet to use", value: props.required }] : []),
         ]}
       />
-      <Show when={props.error}>{(error) => <SetupAlert>{APPROVAL_ERRORS[error()]}</SetupAlert>}</Show>
       <Show when={props.onUseAnother}>
         <SetupAction label="Use another wallet" loading={props.busy} onClick={props.onUseAnother} />
       </Show>

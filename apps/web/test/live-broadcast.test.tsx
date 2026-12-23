@@ -211,7 +211,8 @@ function stubPhoneViewport() {
   }));
 }
 
-async function mountMobileLive(overrides: Partial<LiveBroadcastPorts> = {}, initialSetup?: LiveSetupView) {
+async function mountMobileLive(overrides: Partial<LiveBroadcastPorts> = {}, initialSetup?: LiveSetupView,
+  beforeStart?: (host: HTMLElement) => Promise<void>) {
   stubPhoneViewport();
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
   const frontVideo = new FakeTrack("video", "front");
@@ -224,7 +225,7 @@ async function mountMobileLive(overrides: Partial<LiveBroadcastPorts> = {}, init
   let failUpload!: (error: Error) => void;
   const session: LiveCaptureSession = {
     error: new Promise<void>((_, reject) => { failUpload = reject; }),
-    uploadedPaths: () => [],
+    uploadedPaths: () => ["live.m3u8"],
     bytesUploaded: () => 0,
     encoderStoppedAtMs: () => undefined,
     stop: stopCapture,
@@ -257,6 +258,7 @@ async function mountMobileLive(overrides: Partial<LiveBroadcastPorts> = {}, init
   title.value = "Mobile live";
   title.dispatchEvent(new Event("input", { bubbles: true }));
   await advance();
+  await beforeStart?.(host);
   const goLiveButton = [...host.querySelectorAll("button")].find(b => b.textContent?.trim() === "Go live")!;
   goLiveButton.click();
   await advance();
@@ -288,7 +290,7 @@ test("an unsupported recorder never creates a setup or starts a broadcast", asyn
   const createSetup = vi.fn(unavailable);
   const goLive = vi.fn(unavailable);
   const ui = await mountMobileLive({ checkCapture: unsupported, createSetup, goLive });
-  expect(ui.host.textContent).toContain("can’t stream video");
+  expect(ui.host.textContent).toContain("Can’t stream from this browser");
   expect(ui.goLiveButton.isConnected).toBe(false);
   expect(ui.host.textContent).toContain("Close");
   expect(createSetup).not.toHaveBeenCalled();
@@ -310,14 +312,17 @@ test("a recorder load failure is retryable and the check follows the selected ca
   const checkCapture = vi.fn<NonNullable<LiveBroadcastPorts["checkCapture"]>>()
     .mockRejectedValueOnce(new TypeError("fetch")).mockResolvedValue(undefined);
   const goLive = vi.fn(async () => ({ setup: sampleSetup, broadcast: sampleBroadcast }));
-  const ui = await mountMobileLive({ checkCapture, goLive });
-  expect(goLive).not.toHaveBeenCalled();
-  expect(ui.host.textContent).toContain("load the recorder");
   const rear = new FakeTrack("video", "rear");
-  ui.openPreview.mockResolvedValueOnce(fakeStream([rear]));
-  ui.flipButton().click();
-  await advance();
-  ui.goLiveButton.click();
+  const openPreview = vi.fn<LiveBroadcastPorts["openPreview"]>()
+    .mockResolvedValueOnce(fakeStream([new FakeTrack("video", "front"), new FakeTrack("audio", "mic")]))
+    .mockResolvedValue(fakeStream([rear]));
+  const ui = await mountMobileLive({ checkCapture, goLive, openPreview }, undefined, async (host) => {
+    host.querySelector<HTMLButtonElement>('button[aria-label="Flip camera"]')!.click();
+    await advance();
+  });
+  expect(goLive).not.toHaveBeenCalled();
+  expect(ui.host.textContent).toContain("Couldn’t go live");
+  [...ui.host.querySelectorAll("button")].find(b => b.textContent?.trim() === "Try again")!.click();
   await advance();
   expect(checkCapture.mock.calls[1]![0]!.getVideoTracks()[0]).toBe(rear);
   expect(goLive).toHaveBeenCalledTimes(1);
@@ -337,10 +342,9 @@ test("leaving during a recorder check cannot start a stream", async () => {
 test("when End fails the host can retry capture with the same setup", async () => {
   const goLive = vi.fn(async (_id: string) => ({ setup: sampleSetup, broadcast: sampleBroadcast }));
   const ui = await mountMobileLive({ goLive, startCapture: unavailable, endBroadcast: unavailable }, sampleSetup);
-  expect(ui.host.textContent).toContain("Try again here");
-  expect(ui.goLiveButton.disabled).toBe(false);
+  expect(ui.host.textContent).toContain("Couldn’t go live");
   Object.assign(ui.ports, { startCapture: ui.startCapture });
-  ui.goLiveButton.click();
+  [...ui.host.querySelectorAll("button")].find(b => b.textContent?.trim() === "Try again")!.click();
   await advance();
   expect(goLive.mock.calls).toEqual([[sampleSetup.id], [sampleSetup.id]]);
   expect(ui.startCapture).toHaveBeenCalledTimes(1);
@@ -516,7 +520,7 @@ test("an upload reporting takeover shuts the camera even if the next heartbeat i
   await advance();
   expect(ui.frontVideo.stopped).toBe(true);
   expect(ui.mic.stopped).toBe(true);
-  expect(ui.host.textContent).toContain("This camera stopped broadcasting");
+  expect(ui.host.textContent).toContain("Live on another screen");
   expect(ui.endBroadcast).not.toHaveBeenCalled();
 });
 
@@ -536,7 +540,7 @@ test("a late interrupted heartbeat cannot replace an acknowledged End", async ()
   finishEnd({ ...sampleBroadcast, state: "ended", endedAtMs: 2_000 });
   await advance();
   expect(ui.host.textContent).toContain("Live ended");
-  expect(ui.host.textContent).not.toContain("This camera stopped broadcasting");
+  expect(ui.host.textContent).not.toContain("This camera stopped");
 });
 
 test("a stopped camera removes the live indicator but retains the end action", async () => {
@@ -662,7 +666,7 @@ test("in-flight flip completion or error during End live or after authority loss
 
   ui3.heartbeat.mockRejectedValueOnce(new Error("live_capture_changed"));
   await advance(3_000);
-  expect(ui3.host.textContent).toContain("This camera stopped broadcasting.");
+  expect(ui3.host.textContent).toContain("Live on another screen");
 
   const lateRear3 = new FakeTrack("video", "late-auth-rear");
   resolveFlip3(fakeStream([lateRear3]));
@@ -670,7 +674,7 @@ test("in-flight flip completion or error during End live or after authority loss
 
   expect(lateRear3.stopped).toBe(true);
   expect(ui3.replaceVideoTrack).not.toHaveBeenCalled();
-  expect(ui3.host.textContent).toContain("This camera stopped broadcasting.");
+  expect(ui3.host.textContent).toContain("Live on another screen");
   expect(ui3.host.textContent).not.toContain("Couldn’t switch cameras.");
 
   unmount();
@@ -687,13 +691,13 @@ test("in-flight flip completion or error during End live or after authority loss
 
   ui4.heartbeat.mockRejectedValueOnce(new Error("live_capture_changed"));
   await advance(3_000);
-  expect(ui4.host.textContent).toContain("This camera stopped broadcasting.");
+  expect(ui4.host.textContent).toContain("Live on another screen");
 
   rejectReplace4(new Error("live_capture_closed"));
   await advance();
 
   expect(rear4.stopped).toBe(true);
-  expect(ui4.host.textContent).toContain("This camera stopped broadcasting.");
+  expect(ui4.host.textContent).toContain("Live on another screen");
   expect(ui4.host.textContent).not.toContain("Couldn’t switch cameras.");
 });
 
@@ -769,7 +773,7 @@ test("when neither camera can be opened in the preview, the kept microphone is s
   await advance();
 
   expect(openPreview).toHaveBeenCalledTimes(4); // initial + held attempt + retry + first camera again
-  expect(host.textContent).toContain("Camera or microphone is off.");
+  expect(host.textContent).toContain("Camera is off");
   expect(frontVideo.stopped).toBe(true);
   expect(mic.stopped).toBe(true);
 });
@@ -785,13 +789,13 @@ test("while broadcasting normally, a heartbeat returning live_broadcast_ended du
   ui.endButton().click();
   await advance(3_000);
   expect(ui.heartbeat).toHaveBeenCalledTimes(2);
-  expect(ui.host.textContent).not.toContain("This camera stopped broadcasting");
+  expect(ui.host.textContent).not.toContain("This camera stopped");
 
   finishEnd({ ...sampleBroadcast, state: "ended", endedAtMs: 2_000 });
   await advance();
   expect(ui.host.querySelector("[data-live-ended]")).toBeTruthy();
   expect(ui.host.textContent).toContain("Live ended");
-  expect(ui.host.textContent).not.toContain("This camera stopped broadcasting");
+  expect(ui.host.textContent).not.toContain("This camera stopped");
 });
 
 test("stop() failure with unacknowledged files skips endBroadcast, keeps heartbeats running, and succeeds on retry", async () => {
@@ -968,7 +972,68 @@ test("ordinary host deliberate End failure followed by clean second stop() and E
   expect(ui.host.textContent).not.toContain("incomplete");
 });
 
-test("endBroadcast returning endReason grace_expired closes the camera with the lost-camera message", async () => {
+// The server also answers "ended" when nothing was ever published. The post of
+// such a stream does not exist, and its storage was not used.
+const replayUntilMs = Date.UTC(2027, 0, 5, 12);
+const swarmEnd = (publication?: object) => ({
+  ...sampleBroadcast, mediaTransport: "swarm", state: "ended", endedAtMs: 2_000, replayUntilMs, ...(publication ? { publication } : {}),
+}) as LiveBroadcastView;
+const ending = (host: HTMLElement) => ({
+  text: host.querySelector("[data-live-ended]")?.textContent ?? "",
+  success: !!host.querySelector('[data-live-ended] [role="status"]'),
+  post: host.querySelector("[data-live-ended] a")?.getAttribute("href") ?? null,
+});
+
+test("a confirmed replay is the only ending with a success mark, a date and the post", async () => {
+  const ui = await mountMobileLive({ endBroadcast: async () => swarmEnd({ finalConfirmedAtMs: 3_000 }) });
+  ui.endButton().click();
+  await advance();
+  expect(ending(ui.host)).toMatchObject({ success: true, post: sampleBroadcast.postPath });
+  expect(ending(ui.host).text).toMatch(/Watch the replay until .*5/);
+});
+
+test("a stream that was never published ends without a replay or a post", async () => {
+  const ui = await mountMobileLive({ endBroadcast: async () => swarmEnd({}) });
+  ui.endButton().click();
+  await advance();
+  expect(ending(ui.host)).toMatchObject({ success: false, post: null });
+  expect(ending(ui.host).text).toContain("No replay was saved.");
+  expect(ending(ui.host).text).not.toContain("storage");
+});
+
+test("a paid stream that was never published starts again with the same storage", async () => {
+  const goLive = vi.fn(async () => ({ setup: sampleSetup, broadcast: sampleBroadcast }));
+  // Ending stopped the first camera, so starting again opens a new one.
+  const openPreview = vi.fn(async () => fakeStream([new FakeTrack("video", "front"), new FakeTrack("audio", "mic")]));
+  const ui = await mountMobileLive({ goLive, openPreview, endBroadcast: async () => swarmEnd({}) }, sampleSetup);
+  ui.endButton().click();
+  await advance();
+  expect(ending(ui.host)).toMatchObject({ success: false, post: null });
+  expect(ending(ui.host).text).toContain("You can use your storage again.");
+  const button = (label: string) => [...ui.host.querySelectorAll("button")].find(b => b.textContent?.trim() === label);
+  button("Start again")!.click();
+  await advance();
+  expect(openPreview).toHaveBeenCalledTimes(2);
+  button("Go live")!.click();
+  await advance();
+  expect(goLive.mock.calls).toEqual([[sampleSetup.id], [sampleSetup.id]]);
+  expect(ui.host.textContent).toContain("You are live");
+});
+
+test("an End reply that does not say what was published is checked before anything is promised", async () => {
+  const readBroadcast = vi.fn<LiveBroadcastPorts["readBroadcast"]>()
+    .mockRejectedValueOnce(new Error("offline")).mockResolvedValue(swarmEnd({ finalConfirmedAtMs: 3_000 }));
+  const ui = await mountMobileLive({ endBroadcast: async () => swarmEnd(), readBroadcast });
+  ui.endButton().click();
+  await advance();
+  expect(ending(ui.host)).toMatchObject({ success: false, post: null });
+  expect(ending(ui.host).text).toContain("Couldn’t check the replay.");
+  [...ui.host.querySelectorAll("button")].find(b => b.textContent?.trim() === "Check again")!.click();
+  await advance();
+  expect(ending(ui.host)).toMatchObject({ success: true, post: sampleBroadcast.postPath });
+});
+
+test("endBroadcast returning endReason grace_expired closes the camera and says the connection was lost", async () => {
   const ui = await mountMobileLive({
     endBroadcast: vi.fn(async () => ({
       ...sampleBroadcast,
@@ -984,7 +1049,7 @@ test("endBroadcast returning endReason grace_expired closes the camera with the 
   expect(ui.mic.stopped).toBe(true);
   expect(ui.host.querySelector("video")).toBeNull();
   expect(ui.host.querySelector("[data-live-ended]")).toBeNull();
-  expect(ui.host.textContent).toContain("This camera stopped broadcasting");
+  expect(ui.host.textContent).toContain("The connection didn’t come back.");
 });
 
 test("broadcasting holds a screen wake lock and releases it when the stream ends", async () => {
@@ -1097,6 +1162,6 @@ test("a browser with no camera access says so instead of failing while setup is 
   dispose = render(() => <LiveBroadcastFlow ports={ports} onClose={() => {}} />, host);
   await vi.waitFor(() => {
     flush();
-    expect(host.textContent).toContain("Camera or microphone is off.");
+    expect(host.textContent).toContain("Camera is off");
   });
 });

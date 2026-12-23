@@ -458,6 +458,7 @@ function expiredRestartHTTP() {
     }
     return committed;
   };
+  let retry: Promise<void> = Promise.resolve();
   vi.stubGlobal(
     "fetch",
     vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -511,6 +512,7 @@ function expiredRestartHTTP() {
         expect(starts[1]).toBe(starts[0]);
         // Model the producer's byRequest behavior: an unknown first commit is
         // acknowledged under the same request, never a second created lesson.
+        await retry;
         return response(commit());
       }
       throw new Error(`Unexpected request ${method} ${path}`);
@@ -551,6 +553,12 @@ function expiredRestartHTTP() {
           { status: 200 },
         ),
       );
+    },
+    /** The second start stays out until the returned release is called. */
+    holdRetry() {
+      const held = deferred<void>();
+      retry = held.promise;
+      return () => held.resolve();
     },
     refuseAccount() {
       cookieWallet = walletB;
@@ -641,9 +649,13 @@ test.each(["503", "committed-body-lost"] as const)(
     expect(host.querySelector('[aria-label="Expired Study session"]')).toBe(
       originalRegion,
     );
-    expect(originalRegion.textContent?.replace(/\s+/g, " ")).toContain(
-      "You finished 1 of 4 cards.",
-    );
+    // The error takes the one line under the heading. The ended lesson and its
+    // progress stay, and New lesson costs nothing that was earned.
+    const line = () => originalRegion.textContent?.replace(/\s+/g, " ");
+    const bar = () => host.querySelector('[role="progressbar"]');
+    expect(line()).not.toContain("You finished 1 of 4 cards.");
+    expect(bar()?.getAttribute("aria-valuenow")).toBe("1");
+    expect(bar()?.getAttribute("aria-valuemax")).toBe("4");
     expect(seen).toEqual([lessonA, lessonA, lessonA]);
     expect(JSON.stringify(api.expired)).toBe(api.expiredBytes);
     expect(api.starts).toHaveLength(1);
@@ -661,7 +673,16 @@ test.each(["503", "committed-body-lost"] as const)(
     expect(
       api.requests.some((request) => /enrollment|\/audio/.test(request.path)),
     ).toBe(false);
+    const release = api.holdRetry();
     await press(host, "New lesson");
+    await vi.waitFor(() => expect(api.starts).toHaveLength(2));
+    // With the error gone, the same lesson says its progress again.
+    expect(host.querySelector('[aria-label="Expired Study session"]')).toBe(
+      originalRegion,
+    );
+    expect(line()).toContain("You finished 1 of 4 cards.");
+    expect(originalRegion.querySelector('[role="alert"]')).toBeNull();
+    release();
     await vi.waitFor(() =>
       expect(host.textContent).toContain("Current account line"),
     );

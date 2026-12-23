@@ -158,7 +158,7 @@ test("setup requires a verified community speech key, recovers a lost reply acro
       timeout: lostReplyTimeoutMs,
     });
     expect(interceptedSaveReply).toBe(true);
-    await expect(page.getByText("Couldn’t confirm the key was saved. Check again.", { exact: true })).toBeVisible();
+    await expect(page.getByText("Couldn’t confirm the key was saved.", { exact: true })).toBeVisible();
     await expect(page.getByRole("button", { name: "Check again", exact: true })).toBeVisible();
     expect((await f.state()).speechCredential?.generation).toBe(1);
     expect((await page.content()).includes("sk_fixture_speech_alpha")).toBe(false);
@@ -172,7 +172,7 @@ test("setup requires a verified community speech key, recovers a lost reply acro
 
     await page.reload();
     await expect(heading("Connect speech")).toBeVisible();
-    await expect(page.getByText("Couldn’t confirm the key was saved. Check again.", { exact: true })).toBeVisible();
+    await expect(page.getByText("Couldn’t confirm the key was saved.", { exact: true })).toBeVisible();
     await page.getByRole("button", { name: "Check again", exact: true }).click();
     await expect(heading("Connect your wallet")).toBeVisible();
     expect(f.elevenlabs.calls.length).toBe(probesBeforeSave + probes.length);

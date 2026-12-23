@@ -40,7 +40,7 @@ export const LiveHandshakeNotRunning: Story = {
 };
 export const Records: Story = {
   name: "handshake-records",
-  render: () => <HandshakePage name={name} onBack={back} records={recordsFor(name)} redirectRunning />,
+  render: () => <HandshakePage name={name} onBack={back} records={recordsFor(name)} />,
 };
 export const RecordsLongName: Story = {
   name: "handshake-records-long-name",

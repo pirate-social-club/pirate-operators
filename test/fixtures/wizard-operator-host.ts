@@ -41,7 +41,7 @@ export const SCREENS = [
   { heading: "Domains", button: "Continue" },
   { heading: "Connect speech", label: "ElevenLabs key", button: "Save", action: "speech-save" },
   { heading: "Connect your wallet", button: "Connect wallet" },
-  { heading: "Turn on publishing", button: "Review limits" },
+  { heading: "Turn on publishing", button: "Approve" },
 ];
 export const NAME = 0;
 export const STORAGE = 1;

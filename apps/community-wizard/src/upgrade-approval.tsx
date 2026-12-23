@@ -42,7 +42,7 @@ function failure(error: unknown): Failure {
   const code = safeErrorCode((error as { code?: unknown } | null)?.code);
   if (code) return { text: MESSAGES[code] ?? "The approval was not saved. Try again.", code };
   if (isWeb2SessionEnded(error)) return { text: "This session ended. Open the page again with a new code." };
-  return { text: "Lost connection to your server. Run your ssh command again, then reload this page." };
+  return { text: "Lost connection to your server. Reconnect, then reload this page." };
 }
 
 async function call(path: "state" | "approve", csrf?: string, body?: unknown): Promise<Snapshot> {

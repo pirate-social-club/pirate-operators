@@ -1,5 +1,5 @@
 import type { JSX } from "@solidjs/web";
-import { createEffect, createSignal, onCleanup, Show } from "solid-js";
+import { createEffect, createSignal, Match, onCleanup, Show, Switch } from "solid-js";
 import {
   Button,
   FormNote,
@@ -22,6 +22,7 @@ import type {
   LiveSetupView,
 } from "../../../../packages/community/live.ts";
 import type { LiveCaptureSession, LiveUploadMetadata } from "./live-capture.ts";
+import { LiveEnding, lossEnding, type LiveEndingText } from "./live-broadcast-ending.tsx";
 import { LiveUploadRejected } from "./live-client.ts";
 import { acquireScreenWakeLock } from "../wake-lock.ts";
 
@@ -30,8 +31,30 @@ export class LiveStorageCheckFailed extends Error {}
 type HostPhase =
   | { phase: "preview" | "starting" }
   | { phase: "broadcasting" | "interrupted" | "ending"; broadcast: LiveBroadcastView; session: LiveCaptureSession; incomplete: boolean }
-  | { phase: "ended"; broadcast: LiveBroadcastView }
-  | { phase: "blocked"; message: string };
+  | { phase: "ended"; broadcast: LiveBroadcastView; incomplete: boolean; replay: Replay }
+  | { phase: "blocked"; ending: LiveEndingText };
+
+type Replay = "saved" | "none" | "unknown";
+/** An ended stream may never have been published, so ended alone promises nothing. */
+function replayOf(ended: LiveBroadcastView, uploaded: readonly string[]): Replay {
+  // The service itself keeps a local recording, once it has the playlist.
+  if (ended.mediaTransport !== "swarm") return uploaded.includes("live.m3u8") ? "saved" : "none";
+  // The answer to a repeated End does not say what was published.
+  if (!ended.publication) return "unknown";
+  return ended.publication.finalConfirmedAtMs === undefined ? "none" : "saved";
+}
+
+/** Before the live starts: what stopped it, and what Try again does. */
+type Stall = LiveEndingText & (
+  | { readonly retry: "camera" }
+  /** `host` is the live that this start knew of. */
+  | { readonly retry: "start"; readonly host: ActiveLiveHost | null });
+const sameHost = (a: ActiveLiveHost | null, b: ActiveLiveHost | null) =>
+  a?.id === b?.id && a?.revision === b?.revision && a?.interrupted === b?.interrupted;
+const CAMERA_OFF: Stall = {
+  title: "Camera is off", line: "Allow camera and microphone, then try again.", retry: "camera",
+};
+const errorCode = (failure: unknown) => failure instanceof Error ? failure.message : undefined;
 
 function lossOfControl(failure: unknown) {
   return failure instanceof Error &&
@@ -120,9 +143,15 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   };
   const [encoderStoppedAtMs, setEncoderStoppedAtMs] = createSignal<number>();
   const [error, setError] = createSignal("");
+  const [stall, setStall] = createSignal<Stall | null>(null);
+  function stallStart(host: ActiveLiveHost | null, ending: LiveEndingText) {
+    // The form shows this once a newer read changes what the host can do.
+    setError(`${ending.title}. ${ending.line}`);
+    setStall({ ...ending, retry: "start", host });
+  }
   const [confirmEnd, setConfirmEnd] = createSignal(false);
   let closeTrigger: HTMLButtonElement | undefined;
-  function leaveCamera(message: string) {
+  function leaveCamera(ending: LiveEndingText) {
     if (disposed || phase() === "blocked") return;
     stopRefreshing();
     stopPulses?.();
@@ -130,10 +159,10 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     stopTracks(stream()?.getTracks() ?? []);
     setStream(null);
     void capture()?.cancel().catch(() => undefined);
-    setHost({ phase: "blocked", message });
+    setHost({ phase: "blocked", ending });
   }
-  function lostCamera() {
-    leaveCamera("This camera stopped broadcasting. Close Live to check the stream.");
+  function lostCamera(reason?: string) {
+    leaveCamera(lossEnding(reason));
   }
   const [flipping, setFlipping] = createSignal(false);
   const [copied, setCopied] = createSignal(false);
@@ -163,7 +192,11 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       setError("This live can’t be resumed. Close the camera.");
       return;
     }
-    if (current !== undefined) setPrevious(current);
+    if (current !== undefined) {
+      setPrevious(current);
+      // A start that failed beside another live says nothing about this one.
+      setStall(stopped => stopped?.retry === "start" && !sameHost(stopped.host, current) ? null : stopped);
+    }
     if (current !== null) refreshTimer = setTimeout(refreshActive, 2_000);
   };
   void refreshActive();
@@ -188,7 +221,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
         if (endRequest && error instanceof Error && error.message === "live_broadcast_ended")
           await endRequest.catch(() => undefined);
         // A transient connection failure gets another tick inside the resume window.
-        if (!stopped && lossOfControl(error)) lostCamera();
+        if (!stopped && lossOfControl(error)) lostCamera(errorCode(error));
       } finally {
         pending = false;
       }
@@ -200,7 +233,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       setHost(state => state.phase === "broadcasting" ? { ...state, phase: "interrupted", incomplete: true } : state);
       setError("The live upload stopped. End the live.");
       void heartbeat?.(id, true).catch(failure => {
-        if (!disposed && phase() === "interrupted" && capture() === session && lossOfControl(failure)) lostCamera();
+        if (!disposed && phase() === "interrupted" && capture() === session && lossOfControl(failure)) lostCamera(errorCode(failure));
       });
     };
     const onTrackEnded = (event: Event) => {
@@ -237,7 +270,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     syncTracks(initialMedia);
     session.error.catch(failure => {
       if (disposed || phase() === "ending" || capture() !== session) return;
-      if (lossOfControl(failure)) lostCamera();
+      if (lossOfControl(failure)) lostCamera(errorCode(failure));
       else reportFailure();
     });
     if ([...watchedTracks].some(track => track.readyState === "ended")) reportFailure();
@@ -246,7 +279,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   // One request id per flow, so a retried Go live reuses the same setup.
   const setupRequestId = requestId();
 
-  void (async () => {
+  const openPreview = async () => {
     // With no camera access the port throws at once, while setup is still being
     // drawn and state may not be written. Ask a moment later.
     await Promise.resolve();
@@ -257,11 +290,13 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
         opened?.getTracks().forEach((track) => track.stop());
         return;
       }
+      setFacingMode("user");
       setStream(opened);
     } catch {
-      if (!disposed) setError("Camera or microphone is off. Allow it, then try again.");
+      if (!disposed) setStall(CAMERA_OFF);
     }
-  })();
+  };
+  void openPreview();
   createEffect(stream, (current) => {
     if (video) video.srcObject = current;
   });
@@ -421,7 +456,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
         // Nothing holds the kept microphone once the stream is cleared.
         stopTracks(existingAudioTracks);
         setStream(null);
-        setError("Camera or microphone is off. Allow it, then try again.");
+        setStall(CAMERA_OFF);
       }
     } finally {
       for (const track of previousVideoTracks) switchingVideoTracks.delete(track);
@@ -436,7 +471,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     const prior = previous();
     if (phase() !== "preview" || flipping() || (prior ? !prior.interrupted : !title().trim())) return;
     if (!currentStream) {
-      setError("Camera or microphone is off. Allow it, then try again.");
+      setStall(CAMERA_OFF);
       return;
     }
     stopRefreshing();
@@ -449,20 +484,22 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
         if (disposed) return;
         const reason = failure instanceof Error ? failure.message : "";
         if (reason === "live_recorder_load_failed") {
-          leaveCamera("Couldn’t load the recorder. Check your connection, reload this page and reopen Live."
-            + (props.initialSetup ? " Don’t pay again." : ""));
+          leaveCamera({
+            title: "Couldn’t load the recorder",
+            line: "Reload this page, then open Live." + (props.initialSetup ? " Don’t pay again." : ""),
+          });
           return;
         }
         if (reason === "live_capture_capability_unavailable") {
-          leaveCamera(props.initialSetup
-            ? "This browser can’t stream video. Open Live on another device with the same account. Don’t pay again."
-            : "This browser can’t stream video. Try another browser.");
+          leaveCamera({
+            title: "Can’t stream from this browser",
+            line: props.initialSetup ? "Open Live on another device with this account. Don’t pay again." : "Open Live on another device.",
+          });
           return;
         }
         setHost({ phase: "preview" });
-        setError(reason === "live_capture_requires_camera_and_microphone"
-          ? "The camera or microphone stopped. Close Live and open it again."
-          : "Couldn’t load the recorder. Check your connection and try again.");
+        if (reason === "live_capture_requires_camera_and_microphone") setStall(CAMERA_OFF);
+        else stallStart(prior, { title: "Couldn’t go live", line: "Check your connection, then try again." });
         void refreshActive();
         return;
       }
@@ -480,9 +517,10 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       }
       // A duplicate start can return the original broadcast even after End.
       if (started.state !== "live") {
-        leaveCamera(props.initialSetup
-          ? "This stream has ended. Don’t pay again."
-          : "This stream has ended. Close Live to start a new stream.");
+        leaveCamera({
+          title: "This stream has ended",
+          line: props.initialSetup ? "Don’t pay again." : "Close Live to start a new one.",
+        });
         return;
       }
       let session: LiveCaptureSession;
@@ -508,12 +546,13 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
         // If End was not confirmed, keep this page’s capture ID for retry.
         if (ended?.state !== "ended") {
           setHost({ phase: "preview" });
-          setError("Recording couldn’t start. Try again here.");
+          stallStart(prior, { title: "Couldn’t go live", line: "Try again on this page." });
           return;
         }
-        leaveCamera(props.initialSetup
-          ? "Recording couldn’t start. Don’t pay again."
-          : "Recording couldn’t start. Close Live and try again.");
+        leaveCamera({
+          title: "Recording couldn’t start",
+          line: props.initialSetup ? "Don’t pay again." : "Close Live, then try again.",
+        });
         return;
       }
       if (disposed) {
@@ -527,17 +566,46 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     } catch (failure) {
       if (disposed) return;
       if (!prior && lossOfControl(failure)) {
-        leaveCamera(props.initialSetup
-          ? "This camera can no longer start the stream. Don’t pay again."
-          : "This camera can no longer start the stream. Close Live and try again.");
+        leaveCamera({
+          title: "This camera can’t start the stream",
+          line: props.initialSetup ? "Don’t pay again." : "Close Live, then try again.",
+        });
         return;
       }
       setHost({ phase: "preview" });
-      setError(failure instanceof LiveStorageCheckFailed
-        ? "Couldn’t check the purchase. Nothing started. Try again."
-        : prior ? "Couldn’t resume. Check your other page." : "Couldn’t start the stream. Try again.");
+      stallStart(prior, failure instanceof LiveStorageCheckFailed
+        ? { title: "Couldn’t check the purchase", line: "Nothing started." }
+        : prior
+          ? { title: "Couldn’t resume", line: "Check your other page." }
+          : { title: "Couldn’t go live", line: "Try again in a moment." });
       if (!broadcast()) void refreshActive();
     }
+  };
+  const tryAgain = () => {
+    const stopped = stall();
+    if (!stopped) return;
+    setStall(null);
+    setError("");
+    if (stopped.retry === "start") return void goLive();
+    // A kept track of a camera that stopped would hold the device.
+    stopTracks(stream()?.getTracks() ?? []);
+    setStream(null);
+    void openPreview();
+  };
+  const readReplay = (id: string) =>
+    ports.readBroadcast(id).then(read => replayOf(read, []), (): Replay => "unknown");
+  const checkReplay = async (id: string) => {
+    const replay = await readReplay(id);
+    if (!disposed) setHost(state => state.phase === "ended" ? { ...state, replay } : state);
+  };
+  /** Nothing was published, so the same storage can carry a new stream. */
+  const startAgain = () => {
+    setEncoderStoppedAtMs(undefined);
+    setStall(null);
+    setError("");
+    setHost({ phase: "preview" });
+    void openPreview();
+    void refreshActive();
   };
   const endLive = async () => {
     const state = host();
@@ -574,16 +642,18 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       endRequest = ports.endBroadcast(current.id);
       const ended = await endRequest;
       if (disposed || phase() !== "ending") return;
-      if (ended.endReason === "grace_expired") return lostCamera();
+      if (ended.endReason === "grace_expired") return lostCamera(ended.endReason);
       if (ended.state !== "ended") throw new Error("live_end_unconfirmed");
       stopPulses?.();
       stopTracks(stream()?.getTracks() ?? []);
       setStream(null);
-      setHost({ phase: "ended", broadcast: ended });
-      if (incomplete) setError("The end of the recording may be incomplete.");
+      let replay = replayOf(ended, session.uploadedPaths());
+      if (replay === "unknown") replay = await readReplay(ended.id);
+      if (disposed) return;
+      setHost({ phase: "ended", broadcast: ended, incomplete, replay });
     } catch (failure) {
       if (disposed || phase() !== "ending") return;
-      if (lossOfControl(failure)) return lostCamera();
+      if (lossOfControl(failure)) return lostCamera(errorCode(failure));
       // Keep prior source-loss state only; a later End retries unacked files and rethrows any refused/encoder failure.
       setHost({ ...state, phase: "interrupted", incomplete: state.incomplete });
       setError(
@@ -715,26 +785,10 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       </Button>
     </section>
   );
-  const endedControls = (current: LiveBroadcastView, mobile: boolean) => (
-    <section aria-label="Live ended" class="grid gap-3" data-live-ended data-capture-encoder-stopped-at-ms={encoderStoppedAtMs() === undefined ? undefined : String(encoderStoppedAtMs())}>
-      <Type as="div" class={mobile ? "text-white" : undefined} variant="body-strong">Live ended</Type>
-      <Type as="p" class={mobile ? "text-white/80" : undefined} variant="caption">
-        The same post link now opens the replay while it remains available.
-      </Type>
-      <a class="break-all rounded-xl border border-border-soft bg-muted p-3 font-mono text-sm text-foreground underline" href={postHref(current)}>
-        {postHref(current)}
-      </a>
-      <Button class="h-12 w-full rounded-xl" onClick={props.onClose} type="button">
-        Done
-      </Button>
-    </section>
-  );
   const broadcastControls = (mobile: boolean) => {
     const current = broadcast();
     if (!current) return null;
-    return current.state === "live"
-      ? broadcastingControls(current, mobile)
-      : endedControls(current, mobile);
+    return broadcastingControls(current, mobile);
   };
 
   const mobileSurface = () => (
@@ -819,26 +873,85 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     </section>
   );
 
+  const ended = () => {
+    const state = host();
+    return state.phase === "ended" && state;
+  };
+  const stalled = () => {
+    const stopped = stall();
+    if (!stopped || phase() !== "preview") return false;
+    return (stopped.retry === "camera" || sameHost(stopped.host, previous())) && stopped;
+  };
   const blocked = () => {
     const state = host();
-    return state.phase === "blocked" && state.message;
+    return state.phase === "blocked" && state.ending;
   };
+  const watchUntil = (at: number) => new Date(at).toLocaleString([], {
+    day: "numeric", month: "short", hour: "2-digit", minute: "2-digit",
+  });
   return (
     <>
-      <Show when={blocked()} fallback={
+      <Switch fallback={
         <Show when={phone()} fallback={desktopSurface()}>{mobileSurface()}</Show>
       }>
-        {message => (
-          <section aria-label="Live" class="mx-auto grid w-full max-w-lg gap-4 rounded-2xl bg-card p-5 text-foreground">
-            <Type as="h2" variant="h2">Live</Type>
-            {warning(message())}
-            {props.purchaseLink?.()}
-            <Button ref={(button: HTMLElement) => queueMicrotask(() => {
-              if (button.isConnected) button.focus();
-            })} onClick={props.onClose} type="button">Close</Button>
-          </section>
-        )}
-      </Show>
+        <Match when={blocked()}>
+          {(ending) => (
+            <LiveEnding {...ending()} action={ending().action ?? "Close"} onAction={props.onClose}
+              onClose={props.onClose} phase={phase()} phone={phone()}>
+              {props.purchaseLink?.()}
+            </LiveEnding>
+          )}
+        </Match>
+        <Match when={ended()}>
+          {(state) => (
+            <div data-live-ended class="w-full" data-capture-encoder-stopped-at-ms={encoderStoppedAtMs() === undefined ? undefined : String(encoderStoppedAtMs())}>
+              <Switch>
+                <Match when={state().replay === "saved"}>
+                  <LiveEnding
+                    action="View post"
+                    href={postHref(state().broadcast)}
+                    line={`Watch the replay until ${watchUntil(state().broadcast.replayUntilMs)}.` +
+                      (state().incomplete ? " The end of the recording may be incomplete." : "")}
+                    onClose={props.onClose}
+                    phase={phase()}
+                    phone={phone()}
+                    title="Live ended"
+                    tone="done"
+                  />
+                </Match>
+                <Match when={state().replay === "none"}>
+                  <LiveEnding
+                    action={props.initialSetup ? "Start again" : "Close"}
+                    line={"No replay was saved." + (props.initialSetup ? " You can use your storage again." : "")}
+                    onAction={props.initialSetup ? startAgain : props.onClose}
+                    onClose={props.onClose}
+                    phase={phase()}
+                    phone={phone()}
+                    title="Live ended"
+                  />
+                </Match>
+                <Match when={state().replay === "unknown"}>
+                  <LiveEnding
+                    action="Check again"
+                    line="Couldn’t check the replay."
+                    onAction={() => void checkReplay(state().broadcast.id)}
+                    onClose={props.onClose}
+                    phase={phase()}
+                    phone={phone()}
+                    title="Live ended"
+                  />
+                </Match>
+              </Switch>
+            </div>
+          )}
+        </Match>
+        <Match when={stalled()}>
+          {(stopped) => (
+            <LiveEnding action="Try again" line={stopped().line} onAction={tryAgain} onClose={props.onClose}
+              phase={phase()} phone={phone()} title={stopped().title} />
+          )}
+        </Match>
+      </Switch>
       <Modal open={confirmEnd()} onOpenChange={setConfirmEnd}>
         <ModalContent
           aria-label="End live?"
@@ -851,15 +964,16 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
             }
           }}
         >
-          <ModalHeader>
+          <ModalHeader class="max-sm:pe-0 max-sm:text-center">
             <ModalTitle>End live?</ModalTitle>
-            <ModalDescription>This will stop broadcasting to everyone watching.</ModalDescription>
+            <ModalDescription>It stops for everyone.</ModalDescription>
           </ModalHeader>
-          <div class="grid gap-3 sm:grid-cols-2">
-            <Button type="button" variant="outline" onClick={() => setConfirmEnd(false)}>
+          {/* Keep going comes first, so opening this never puts focus on End live. */}
+          <div class="flex flex-col-reverse gap-3 sm:flex-row sm:justify-end">
+            <Button class="max-sm:h-12 max-sm:w-full" type="button" variant="outline" onClick={() => setConfirmEnd(false)}>
               Keep going
             </Button>
-            <Button type="button" disabled={busy()} onClick={() => {
+            <Button class="max-sm:h-12 max-sm:w-full" type="button" variant="destructive" disabled={busy()} onClick={() => {
               setConfirmEnd(false);
               void endLive();
             }}>
