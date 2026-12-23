@@ -74,13 +74,13 @@ export async function permissionGate(
   // Signed, so the nonce and the chain decide.
   if (publication && (publication.status !== "planned" || publication.prepared_json !== null)) return goOn();
   const own = operations.find((row) => row.step === step);
-  // An upload or a recognition request already on its way is still looked up under
-  // its own window, and an outcome already saved is still taken.
-  if (
-    permission === "ended" && !waiting && (step.startsWith("pin_") || step === "catalog_reserve") &&
-    ["running", "uncertain", "failed"].includes(own?.status ?? "")
-  )
-    return null;
+  // What is already on its way is still looked up under its own window, and an
+  // outcome already saved is still taken. The recognition service decides on its
+  // own, so its answer is asked for on every look, also while the song waits.
+  if (permission === "ended" && ["running", "uncertain", "failed"].includes(own?.status ?? "")) {
+    if (step === "catalog_reserve") return goOn();
+    if (!waiting && step.startsWith("pin_")) return null;
+  }
   // An upload prepared or sent before the renewal has money of its own to settle.
   const unsettled = operations.some((row) =>
     (permission === "revised" || row.step.startsWith("pin_")) &&
@@ -193,7 +193,7 @@ export function watchPermission(ports: FirstSongDriverPorts, driver: Publication
       // A thrown refusal stays an error, so the step keeps its diagnosis.
       const result = await throwing(operation.step, job, () => driver.reconcile(operation, job), false);
       if (!refused(operation.step, job, result)) {
-        // Asked once more and still undecided: nothing decides it before a renewal.
+        // Still undecided: it waits again and is asked for at the next look.
         if (operation.step === "catalog_reserve" && result.kind === "unknown" && job &&
           gatedSteps.has(job.phase) && permissionOf(ports, job) === "ended") ended.add(operation.step);
         return result;

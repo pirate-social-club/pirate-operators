@@ -195,14 +195,20 @@ test("the end at the last check before a recognition request sends none", { time
 });
 
 for (const [open, wanted] of [
-  ["whose recognition is undecided", (job: Job) => job.phase === "uncertain" && JSON.parse(job.progress_json).resumePhase === "catalog_reserve"],
+  ["whose recognition was answered but not read", (job: Job) => job.phase === "uncertain" && JSON.parse(job.progress_json).resumePhase === "catalog_reserve"],
   ["with nothing open", at("pin_audio")],
 ] as const) test(`a proven renewal ends a waiting song ${open}, and its author posts the same recording again`, { timeout: 300_000 }, async (t) => {
   const { f, owner, end, reached } = await setUp(t), { env } = f.application;
-  const jobId = await songUntil(f, owner, reached, wanted), jobs = env.JOBS;
+  const calls = pinCalls(f), jobId = await songUntil(f, owner, reached, wanted), jobs = env.JOBS;
   await until(end + 1000);
   await deliver(f, jobId);
-  await assertWaits(f, jobId, open === "with nothing open" ? "pin_audio" : "catalog_reserve");
+  if (open !== "with nothing open") {
+    // The answer from before the end is taken; its next step may not begin.
+    assert.deepEqual(await state(f, jobId), ["pin_audio", null]);
+    await deliver(f, jobId);
+  }
+  await assertWaits(f, jobId, "pin_audio");
+  assert.equal(calls.uploads, 0, "nothing is uploaded after the end");
   const woken: string[] = [];
   const sweep = async () => {
     woken.length = 0;

@@ -5,7 +5,9 @@ import type { ExternalOperation } from "../packages/community/publication-store.
 import { recoverCommunityJobs, runCommunityJob } from "../services/community-jobs.ts";
 import { permissionGate, watchPermission } from "../services/publication-permission-gate.ts";
 import type { PublicationDriver } from "../packages/community/publication.ts";
-import { submit } from "./recognition-reservation-helpers.ts";
+import { catalogObligation } from "../packages/community/catalog-outbox.ts";
+import { journalFault } from "./recognition-journal-fault.ts";
+import { rows, submit } from "./recognition-reservation-helpers.ts";
 import {
   endPermission, laterRound, loadJob, losePins, openUpload, operations, permissionFixture, renewPermission, round, songAt, waitingSong, waitingStates,
   type Fixture,
@@ -22,9 +24,9 @@ async function dueAt(f: Fixture, jobId: string) {
     .bind(jobId).first<{ due_at: number }>())!.due_at;
 }
 /** The author may not push a waiting song on: that would drop its code and wait. */
-async function assertNotResumable(f: Fixture, jobId: string, code: string) {
+async function assertNotResumable(f: Fixture, jobId: string, code: string, phase = "uncertain") {
   const app = f.apps[0]!, db = app.f.community.db, before = await loadJob(db, jobId);
-  assert.deepEqual([before.phase, before.error_code], ["uncertain", code], "only an uncertain song could be resumed at all");
+  assert.deepEqual([before.phase, before.error_code], [phase, code]);
   const session = await app.signIn(), remote = app.f.remoteRequests(), asked = { ...f.counts };
   const response = await session.write(`/api/jobs/${jobId}/resume`, "POST", "{}", { "content-type": "application/json" });
   assert.equal(response.status, 409);
@@ -207,7 +209,8 @@ for (const open of [false, true]) {
       if (open) {
         assert.notEqual(job.phase, "failed");
         assert.equal(job.error_code, "publication_upload_unclear");
-        await assertNotResumable(f, jobId, "publication_upload_unclear");
+        // Looked up after the end, it waits at its own step.
+        await assertNotResumable(f, jobId, "publication_upload_unclear", "catalog_reserve");
         assert.deepEqual(after, before);
       } else {
         assert.deepEqual([job.phase, job.error_code], ["failed", "publication_configuration_outdated"]);
@@ -322,6 +325,12 @@ for (const step of ["catalog_reserve", "pin_audio"] as const) {
       const again = (await submit(f)).jobId;
       let job = await loadJob(app.f.community.db, again);
       for (let i = 0; i < 45 && !["published", "held", "failed"].includes(job.phase); i++) job = await laterRound(t, f, again);
+      if (job.phase !== "published") {
+        const holder = (await rows(f.db, "shared_recognition_original_gate"))[0]?.reservation_id;
+        const old = (await catalogObligation(app.f.community.db, jobId)).reservation_id;
+        t.diagnostic(`the recognition queue is held by ${holder === old ? "the ended song" : String(holder)}, whose request is ${
+          String((await rows(f.db, "shared_recognition_reservations")).find((row) => row.reservation_id === holder)?.state)}`);
+      }
       assert.deepEqual([job.phase, job.error_code], ["published", null]);
     } finally {
       t.mock.timers.reset();
@@ -359,15 +368,17 @@ for (const door of ["a second worker", "the author's resume"] as const) {
   test(`a wait set between the check and the write is not cleared by ${door}`, async () => {
     const f = await permissionFixture();
     try {
-      const app = f.apps[0]!, db = app.f.community.db, { jobId } = await submit(f);
-      await app.deliver(jobId);
+      const app = f.apps[0]!, db = app.f.community.db, jobId = await songAt(f, "pin_audio");
+      losePins(f, "request");
+      await openUpload(f, jobId);
       const open = await loadJob(db, jobId), late = (app.f.grant.expiresAt + 1) * 1000;
-      assert.equal(open.phase, "uncertain", "its request is open and it could be resumed");
+      assert.equal(open.phase, "uncertain", "its upload is open and it could be resumed");
       const { write } = await app.signIn();
-      // The other worker's clock has passed the end; this one asked just before.
+      // The other worker already sees the renewal; this one asked just before.
       const wait = async () => {
+        await renewPermission(f);
         assert.deepEqual(await permissionGate({ ...app.f.ports, clock: { now: () => late } }, open, late),
-          { phase: "uncertain", code: "publication_permission_ended" });
+          { phase: "uncertain", code: "publication_upload_unclear" });
       };
       const remote = app.f.remoteRequests(), asked = { ...f.counts };
       const race = interrupted(db, "SET phase=?,due_at=?,error_code=NULL", wait);
@@ -380,7 +391,7 @@ for (const door of ["a second worker", "the author's resume"] as const) {
         try {
           const response = await write(`/api/jobs/${jobId}/resume`, "POST", "{}", { "content-type": "application/json" });
           assert.equal(response.status, 409);
-          assert.match(await response.text(), /"publication_permission_ended"/);
+          assert.match(await response.text(), /"publication_upload_unclear"/);
         } finally {
           app.env.DB = db;
         }
@@ -388,9 +399,48 @@ for (const door of ["a second worker", "the author's resume"] as const) {
       assert.ok(race.ran(), "the other worker really came between");
       const after = await loadJob(db, jobId);
       assert.deepEqual([after.phase, after.error_code, after.revision, after.lease_token, after.lease_until],
-        ["uncertain", "publication_permission_ended", open.revision, open.lease_token, open.lease_until]);
+        ["uncertain", "publication_upload_unclear", open.revision, open.lease_token, open.lease_until]);
       assert.equal(await dueAt(f, jobId), late + 15 * 60_000);
       assert.deepEqual([app.f.remoteRequests(), f.counts], [remote, asked], "no service is asked");
+    } finally {
+      await f.dispose();
+    }
+  });
+}
+
+// The same race with a second worker that really looks, parks and waits.
+for (const door of ["a second worker", "the author's resume"] as const) {
+  test(`a whole look of another worker between the check and the write is not undone by ${door}`, async () => {
+    const f = await permissionFixture();
+    try {
+      const app = f.apps[0]!, db = app.f.community.db, { jobId } = await submit(f);
+      await app.deliver(jobId);
+      const open = await loadJob(db, jobId), late = (app.f.grant.expiresAt + 1) * 1000;
+      assert.equal(open.phase, "uncertain", "its request is open and it could be resumed");
+      const { write } = await app.signIn();
+      const race = interrupted(db, "SET phase=?,due_at=?,error_code=NULL", async () => {
+        assert.equal(await runCommunityJob({ ...app.f.ports, clock: { now: () => late } }, { send: async () => {} }, jobId), "catalog_reserve");
+        const waits = await loadJob(db, jobId);
+        assert.deepEqual([waits.phase, waits.error_code], ["catalog_reserve", "publication_permission_ended"], "the other worker made it wait");
+      });
+      if (door === "a second worker") {
+        assert.equal(await runCommunityJob({ ...app.f.ports, db: race.db },
+          { send: async () => assert.fail("a waiting song is not woken") }, jobId), "catalog_reserve");
+      } else {
+        app.env.DB = race.db;
+        try {
+          const response = await write(`/api/jobs/${jobId}/resume`, "POST", "{}", { "content-type": "application/json" });
+          assert.equal(response.status, 409, await response.clone().text());
+          assert.match(await response.text(), /"publication_permission_ended"/);
+        } finally {
+          app.env.DB = db;
+        }
+      }
+      assert.ok(race.ran(), "the other worker really came between");
+      const after = await loadJob(db, jobId);
+      assert.deepEqual([after.phase, after.error_code, after.revision, after.lease_token],
+        ["catalog_reserve", "publication_permission_ended", open.revision + 1, null]);
+      assert.equal(await dueAt(f, jobId), late + 15 * 60_000);
     } finally {
       await f.dispose();
     }
@@ -572,3 +622,95 @@ for (const state of waitingStates)
       await f.dispose();
     }
   });
+
+// The provider's answer is saved before the end, but the service has not yet
+// decided. Afterwards it may send nothing, yet it can still use what it has.
+for (const [decision, renewed] of [["refused", false], ["accepted", false], ["refused", true]] as const) {
+  test(renewed
+    ? "a refusal that a renewal overtakes is not read yet"
+    : `a recognition ${decision} while the song waits is read at the next look`, async (t) => {
+    let identified = 0, armed = true;
+    let fault: ReturnType<typeof journalFault> | undefined;
+    const f = await permissionFixture({
+      serviceDatabase(db) {
+        fault ??= journalFault(db, (sql, values) => armed && (decision === "refused"
+          ? /UPDATE shared_recognition_original_calls SET state='received'/.test(sql)
+          : /INSERT INTO shared_recognition_events/.test(sql) && values.includes("receipt:verify")));
+        return fault.database;
+      },
+      wrapProvider: (inner) => ({
+        async request(request) {
+          if (new URL(request.url).pathname !== "/v1/identify") return inner.request(request);
+          identified++;
+          return decision === "refused"
+            ? Response.json({ status: { code: 0 }, metadata: { music: [{ acrid: "external-track" }] } })
+            : inner.request(request);
+        },
+      }),
+    });
+    try {
+      const app = f.apps[0]!, db = app.f.community.db, { jobId } = await submit(f);
+      await app.deliver(jobId);
+      const { reservation_id: id } = await catalogObligation(db, jobId);
+      const service = async () => {
+        await f.recoverShared();
+        for (let n = 0; n < 6 && f.wakes.length && !(armed && fault!.fired()); n++) await f.deliverShared();
+      };
+      for (let i = 0; i < 6 && !fault!.fired(); i++) await service();
+      assert.ok(fault!.fired(), "the provider answered and the service stopped before it decided");
+      armed = false;
+      f.wakes.length = 0;
+      f.restart();
+      const asked = identified;
+      const lookup = async () => (await rows(db, "spending_reservations"))
+        .filter((row) => row.reservation_id === hashJson({ purpose: "original-identification/1", reservationId: id }))
+        .map((row) => [row.asset, row.amount, row.status, row.actual]);
+      assert.deepEqual(await lookup(), [["recognition_requests", "1", "reserved", null]]);
+
+      endPermission(t, f);
+      const tried = await attempts(f, jobId);
+      for (let look = 1; look <= 3; look++) {
+        await app.deliver(jobId);
+        const job = await loadJob(db, jobId);
+        assert.deepEqual([job.phase, job.error_code], ["catalog_reserve", "publication_permission_ended"]);
+        assert.equal(await attempts(f, jobId), tried + look, "it really asked, also while it waited");
+        assert.equal(await dueAt(f, jobId), Date.now() + 15 * 60_000);
+        assert.ok(!(await swept(f, false)).includes(jobId), "not again before the wait is over");
+        t.mock.timers.tick(15 * 60_000);
+        assert.ok((await swept(f, false)).includes(jobId), "the minute sweep brings it back");
+      }
+      assert.equal(identified, asked, "looking sends no request");
+
+      if (decision === "refused") await f.runShared(id);
+      else for (let i = 0; i < 3; i++) await service();
+      if (renewed) await renewPermission(f);
+      await app.deliver(jobId);
+      const decided = await loadJob(db, jobId);
+      if (renewed) {
+        // Known and accepted for now: the renewal will look once more before it
+        // installs the new permission. Then this song must end as refused, with
+        // its charge settled, and this test has to say so.
+        assert.equal((await rows(f.db, "shared_recognition_reservations"))[0]!.state, "held", "the refusal is there");
+        assert.deepEqual([decided.phase, decided.error_code], ["failed", "publication_permission_renewed"]);
+        assert.deepEqual(await lookup(), [["recognition_requests", "1", "reserved", null]]);
+        assert.deepEqual([identified, app.f.posts.broadcasts()], [asked, 0], "nothing was sent or posted");
+        return;
+      }
+      if (decision === "refused") {
+        assert.deepEqual([decided.phase, decided.error_code], ["failed", "recognition_music_match"]);
+      } else {
+        assert.equal(decided.phase, "pin_audio", "the answer is taken");
+        await app.deliver(jobId);
+        const waits = await loadJob(db, jobId);
+        assert.deepEqual([waits.phase, waits.error_code], ["pin_audio", "publication_permission_ended"]);
+      }
+      assert.deepEqual(await lookup(), [["recognition_requests", "1", "settled", "1"]]);
+      assert.equal(identified, asked, "one request in total");
+      assert.equal((await rows(f.db, "shared_recognition_original_calls")).length, 1);
+      assert.equal(app.f.posts.broadcasts(), 0);
+    } finally {
+      t.mock.timers.reset();
+      await f.dispose();
+    }
+  });
+}

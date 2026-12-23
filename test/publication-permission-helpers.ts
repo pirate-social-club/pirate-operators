@@ -9,7 +9,8 @@ import { reservationFixture } from "./recognition-reservation-fixture.ts";
 import { submit } from "./recognition-reservation-helpers.ts";
 
 /** Every service on this path follows this process's clock, also when it moves. */
-export const permissionFixture = () => reservationFixture({ serviceNow: () => Date.now(), clientNow: () => Date.now() });
+export const permissionFixture = (options: Parameters<typeof reservationFixture>[0] = {}) =>
+  reservationFixture({ ...options, serviceNow: () => Date.now(), clientNow: () => Date.now() });
 export type Fixture = Awaited<ReturnType<typeof reservationFixture>>;
 
 export const loadJob = async (db: D1Database, id: string) =>
