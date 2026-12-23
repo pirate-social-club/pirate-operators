@@ -257,14 +257,9 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
   const operations: ComposerOperations = {
     async restore(signal) {
       try {
-        await controller.restore({ reconcileHeld: false });
+        await controller.openNew();
       } catch (error) {
         if (!controller.current) throw error;
-      }
-      // The last video is the host's now, so this one starts at its song.
-      if (mediaHeldByHost(controller.current)) {
-        await controller.release();
-        return { record: null, released: true, resume: false };
       }
       const record = controller.current;
       if (!signal.aborted && record) showFile(record.file);

@@ -572,29 +572,48 @@ test("a failure the same bytes would repeat asks for another video", async () =>
   assert.equal(mediaNeedsStartOver({ ...record, status: failed("media_render_timeout") }), false);
 });
 
-// The host has the whole video. Forgetting the copy here must send nothing: a
-// request to remove it would take down the post.
-test("a video the host holds is let go here without touching the host", { timeout: 2000 }, async () => {
-  for (const state of ["queued", "processing", "ready"] as const) {
-    const store = memory(await seed(null, state));
-    const lane = make(store, async () => { throw new Error("Nothing may be sent"); });
-    await assert.rejects(lane.restore());
-    await lane.release();
-    assert.equal(store.value(), null);
-  }
-  for (const record of [await seed(null, "failed"), await seed("upload"), await seed("withdraw", "ready")]) {
+// The host has the whole video, by an answer just received. Forgetting the copy
+// here must send nothing: a request to remove it would take down the post.
+test("opening a new video lets go of the last one only when the host says now that it holds it", { timeout: 2000 }, async () => {
+  const open = async (record: MediaAttempt, answer: () => Response) => {
     const store = memory(record);
-    const lane = make(store, async () => { throw new Error("offline"); });
-    await assert.rejects(lane.restore());
-    await assert.rejects(lane.release());
+    const lane = make(store, async (_url, init) => {
+      assert.equal(init?.method ?? "GET", "GET");
+      return answer();
+    });
+    return { store, lane, opened: await lane.openNew() };
+  };
+  const down = () => Response.json({ error: "media_service_unavailable" }, { status: 503 });
+  const signedOut = () => Response.json({ error: "media_authentication_required" }, { status: 401 });
+  for (const state of ["queued", "processing"] as const) {
+    const { store, opened } = await open(await seed(null, "queued"), () => Response.json(status(state)));
+    assert.deepEqual([store.value(), opened], [null, null]);
+  }
+  // Without an answer the copy stays, and the page is free for a new video.
+  for (const answer of [down, signedOut]) {
+    const { store, lane, opened } = await open(await seed(null, "queued"), answer);
+    assert.deepEqual([opened, lane.current], [null, null]);
     assert.ok(store.value());
   }
+  const held = await open({ ...(await seed(null, "queued")), authenticationHold: true }, down);
+  assert.equal(held.opened, null);
+  assert.ok(held.store.value());
+  // Failed since: it comes back with its reason.
+  const failed = await open(await seed(null, "queued"), () =>
+    Response.json(status("failed", { canRetry: true, error: "media_render_timeout" })));
+  assert.equal(failed.opened?.status?.state, "failed");
+  assert.ok(failed.store.value());
+  // One the host may not have is never let go.
+  const unsent = memory(await seed("upload"));
+  await assert.rejects(make(unsent, async () => down()).openNew());
+  assert.ok(unsent.value());
 });
 
 // Another tab's video is never taken for this one, also when this one is refused.
 test("a refused post after another tab's leaves nothing of that tab's video to send again", { timeout: 2000 }, async () => {
   const other = await seed(null, "queued"), store = memory(other), seen: (MediaAttempt | null)[] = [];
   const lane = make(store, async (url) => {
+    if (String(url).endsWith("/media-fixture")) return Response.json(status("processing"));
     assert.ok(String(url).includes("/capability"), "Nothing may be sent");
     return Response.json({
       version: "pirate.community-media/1",

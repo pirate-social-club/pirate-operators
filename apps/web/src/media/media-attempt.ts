@@ -110,13 +110,12 @@ export function mediaMaySendAgain(record: MediaAttempt | null): boolean {
       (!record.status || record.status.canRetry),
   );
 }
+const held = (status: MediaStatus | null | undefined) =>
+  ["queued", "processing", "ready"].includes(status?.state ?? "");
 /** The host has the whole video, so the author is done here. A later failure is
  * announced in Notifications. */
 export function mediaHeldByHost(record: MediaAttempt | null): boolean {
-  return Boolean(
-    record && !record.pending &&
-      ["queued", "processing", "ready"].includes(record.status?.state ?? ""),
-  );
+  return Boolean(record && !record.pending && held(record.status));
 }
 /** Presentation projection only; the copied XState chart still owns flow. */
 export function mediaNeedsStartOver(record: MediaAttempt | null): boolean {
@@ -537,6 +536,28 @@ export class MediaAttemptController {
       return this.record;
     });
   }
+  /** Open the page for a new video. The last one's copy is let go once the host
+   * says now that it holds it; a saved answer can be old, and the copy is what a
+   * failure is retried from. Without an answer it stays stored and Post asks
+   * again. Nothing is withdrawn: that would take down the post. */
+  openNew() {
+    return this.exclusive(async (active) => {
+      let answered = false;
+      // A reconnect hold is not retried here, as in an automatic restore.
+      if (this.record && !this.record.authenticationHold)
+        try {
+          await this.reconcile(active);
+          answered = true;
+        } catch (error) {
+          if (!mediaHeldByHost(this.record)) throw error;
+        }
+      if (!mediaHeldByHost(this.record)) return this.record;
+      active.assert();
+      if (answered) await this.ports.storage.remove();
+      this.forget(active);
+      return null;
+    });
+  }
   async begin(input: {
     file: File;
     rating: "general" | "adult_18";
@@ -550,13 +571,20 @@ export class MediaAttemptController {
     if (this.record)
       throw new Error("Resolve the retained video before starting another");
     return this.exclusive(async (active, stored) => {
-      // The host has that one, so its copy here is spare. Any other is all there
-      // is of a video, and stays.
-      if (mediaHeldByHost(stored)) await this.ports.storage.remove();
-      else if (stored)
-        throw new ShownError(
-          "Your last video isn’t finished. Open New video in another tab to finish it first.",
-        );
+      if (stored) {
+        // Only while the host says now that it has that one is its copy spare.
+        // Otherwise it is what the video is finished or retried from, and stays.
+        const id = mediaHeldByHost(stored) ? stored.status!.id : undefined;
+        const answer = id
+          ? await this.ports.client.status(id).catch(() => undefined)
+          : undefined;
+        active.assert();
+        if (answer?.id !== id || !held(answer))
+          throw new ShownError(
+            "Your last video isn’t finished. Open New video in another tab to finish it first.",
+          );
+        await this.ports.storage.remove();
+      }
       // Direct owner rights decision is a separate gate from technical upload
       // capability. No public consent or permission is inferred here.
       if (input.publicConsent !== true)
@@ -753,16 +781,5 @@ export class MediaAttemptController {
     if (!terminal(record.status) && !rejectedBeforeCommit)
       await this.withdraw();
     if (this.record) await this.discard();
-  }
-  /** Forget the copy here of a video the host holds. Nothing is sent: a
-   * withdrawal would take down the post. */
-  release() {
-    return this.exclusive(async (active) => {
-      if (!mediaHeldByHost(this.record))
-        throw new Error("The host does not hold this video");
-      active.assert();
-      await this.ports.storage.remove();
-      this.forget(active);
-    });
   }
 }
