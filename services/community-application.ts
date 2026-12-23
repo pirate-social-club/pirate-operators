@@ -2644,9 +2644,7 @@ async function communityFetchBusiness(
           const selected = requirePrivateRewards(env, privatePractice);
           if (selected.mode === "quicknet-6343") {
             validateWeb2RewardsPolicy(env, selected);
-            // This request just read config from the chain. Reward effects
-            // read it again through recheckAuthority.
-            await installedQuicknet(env, config, privatePractice, selected, ports);
+            await installedQuicknet(env, await configuration(true), privatePractice, selected, ports);
           }
           privateRewards = true;
         }

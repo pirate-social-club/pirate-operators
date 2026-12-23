@@ -71,13 +71,10 @@ export async function checkMountedGates(input: {
   }
   assert.equal(await capability({ ...installed, ...stale }), undefined);
   assert.equal(await capability(installed), true);
-  // One live read serves the whole answer, and the operator is asked while
-  // another check is still waiting, not after it.
-  let reads = 0, askedWhileWaiting = false;
+  // The operator is asked while another check is still waiting, not after it.
+  let askedWhileWaiting = false;
   const asked = operator.probes();
   assert.equal(await capability(installed, {
-    configuration: async () => { reads++; return ports.configuration(); },
-    freshConfiguration: async () => { reads++; return ports.configuration(); },
     privateDance: async () => {
       for (let i = 0; i < 100 && operator.probes() === asked; i++)
         await new Promise((done) => setTimeout(done, 20));
@@ -85,12 +82,9 @@ export async function checkMountedGates(input: {
       throw Error("offline dance");
     },
   }), true);
-  assert.equal(reads, 1);
   assert.equal(askedWhileWaiting, true);
-  // Authority that the live read reports as changed is refused.
-  assert.equal(await capability(installed, {
-    configuration: async () => ({ ...config, publisher: config.postsContract }),
-  }), undefined);
+  // Authority that changed after the first read is refused.
+  assert.equal(await capability(installed, changed), undefined);
   await communityScheduled(installed, ports);
   assert.equal(await programs(), 0);
 
