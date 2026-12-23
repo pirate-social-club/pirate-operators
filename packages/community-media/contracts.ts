@@ -127,6 +127,9 @@ export interface VideoJournal {
   /** Superseded private operations retained for fee and dispatch recovery. */
   hideHistory?: { operation: VideoOperation; reason: "unsent" | "reverted" }[];
   removed?: boolean;
+  /** The hide was signed for an earlier configuration, which the contract
+   * refuses. It is never sent again, and this removal stays unfinished. */
+  hideOutdated?: boolean;
   routinePending?: boolean;
 }
 

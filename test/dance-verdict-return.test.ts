@@ -1557,6 +1557,25 @@ test("verdict comparison under one shared offer: public-off pass, eligible publi
   assert.equal(byReview.get(takeD.capture.captureId)?.wallet, f.dancerD.wallet.toLowerCase());
   assert.equal(byReview.get(takeA.capture.captureId)?.publicationMode, "local-simulated-chain/1");
 
+  // Published verdicts stay readable when the saved policy is not this one.
+  const savedPolicy = await f.db
+    .prepare("SELECT body_json FROM dance_host_context")
+    .first<string>("body_json");
+  assert.ok(savedPolicy);
+  const savePolicy = (body: string) =>
+    f.db.prepare("UPDATE dance_host_context SET revision=revision+1,body_json=?").bind(body).run();
+  await savePolicy(JSON.stringify({ ...JSON.parse(savedPolicy), rubricText: "Another rubric." }));
+  const otherPolicyRes = await f.apiCall("/api/public/dance/verdicts", { user: null });
+  assert.equal(otherPolicyRes.status, 200);
+  assert.deepEqual(await otherPolicyRes.json(), publicPage);
+  const refusedCatalogue = await f.apiCall(
+    `/api/dance/catalogue?songKey=${encodeURIComponent(f.songKey)}`,
+    { user: f.dancerA },
+  );
+  assert.equal(refusedCatalogue.status, 409);
+  assert.deepEqual(await refusedCatalogue.json(), { error: "dance_private_policy_changed" });
+  await savePolicy(savedPolicy);
+
   // Wallet filter query works signed-out after restart.
   const filteredRes = await f.apiCall(
     `/api/public/dance/verdicts?wallet=${encodeURIComponent(f.dancerA.wallet)}`,

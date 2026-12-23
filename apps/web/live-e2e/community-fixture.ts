@@ -382,6 +382,14 @@ export async function serveCommunity(
         ...(options.membership === undefined ? {} : {membership: options.membership}),
       });
     }
+    if (path === "/api/live/posts")
+      return json({
+        schema: "pirate.community-live-posts/1",
+        communityId,
+        livePosts: liveFeedPosts(),
+      });
+    if (path === "/api/media/feed")
+      return json({ error: "not_found" }, 404);
     if (path === "/api/feed")
       return feedDown
         ? json({ error: "fixture_feed_unavailable" }, 503)
@@ -588,6 +596,17 @@ export async function serveCommunity(
       releases.push(row);
       byKey.set(key, row);
       return json({ submissionId, postId: row.postId, state: "reserved" }, 201);
+    }
+    const single = /^\/api\/uploads\/([^/]+)$/.exec(path);
+    if (single) {
+      expect(method).toBe("GET");
+      const row = releases.find((value) => value.submissionId === single[1]);
+      if (!row) return json({ error: "submission_not_found" }, 404);
+      return json({
+        submissionId: row.submissionId,
+        postId: row.postId,
+        state: row.sealed ? "sealed" : row.master ? "uploaded" : "reserved",
+      });
     }
     const upload =
       /^\/api\/uploads\/([^/]+)\/(audio|artwork|seal|stems)(?:\/(instrumental|vocals))?$/.exec(
@@ -933,6 +952,12 @@ export async function serveCommunity(
         expect(current()!.master).toBeTruthy();
       }
       current()!.phase = value;
+    },
+    /** The server deletes an old upload that was never sent for publishing. */
+    expireUpload() {
+      const row = releases.pop();
+      if (!row || row.sealed) throw new Error("No unfinished fixture upload");
+      byKey.delete(row.key);
     },
     publishedFacts(value: boolean) {
       exposePublished = value;

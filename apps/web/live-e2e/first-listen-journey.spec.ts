@@ -66,6 +66,7 @@ async function startFirstListenServer(options: {
   failCapabilities?: boolean;
   communityIdOverride?: string;
   fixtureBootstrap?: boolean;
+  publishedAt?: number;
 } = {}) {
   let origin = "";
   const audioBytes = makeWav(3);
@@ -82,6 +83,7 @@ async function startFirstListenServer(options: {
       rating: "general",
       declarationSource: "operator_declared",
       automatedContent: "deferred",
+      ...(options.publishedAt ? { publishedAt: options.publishedAt } : {}),
     },
     audioUrl: `/api/public/posts/${POST_ID}/audio`,
     postUrl: `/#song-${POST_ID}`,
@@ -837,6 +839,299 @@ test("switching tracks A -> B -> A plays A again and playback survives detail wi
   }
 });
 
+test("an open page reads its songs again only once they are 15 seconds old", async ({
+  page,
+}) => {
+  const srv = await startFirstListenServer();
+  const reads = () => srv.requests.filter((p) => p === "/api/feed").length;
+  try {
+    await page.clock.install();
+    await page.goto(srv.origin, { waitUntil: "domcontentloaded" });
+    await expect(page.locator("[data-community-post]")).toHaveCount(1);
+    await page.clock.runFor(10_000);
+    expect(reads()).toBe(0);
+    await page.clock.runFor(6_000);
+    await expect.poll(reads).toBe(1);
+  } finally {
+    await srv.close();
+  }
+});
+
+test("a broadcast shows without a song read, and no late answer of either takes back the other", async ({
+  page,
+}) => {
+  const srv = await startFirstListenServer();
+  const live = {
+    schema: "pirate.community-live-post/1",
+    postId: "0x" + "7".repeat(64),
+    slug: "on-now",
+    title: "On now",
+    state: "live",
+    postUrl: "/posts/on-now/",
+    startedAtMs: 1,
+    replayUntilMs: 2,
+  };
+  let on = false;
+  let liveReads = 0;
+  let liveOpen = 0;
+  let mostOpen = 0;
+  let songReads = 0;
+  let holdLive: Promise<void> | undefined;
+  let holdSongs: Promise<void> | undefined;
+  try {
+    await page.route("**/api/live/posts", async (route) => {
+      liveReads++;
+      mostOpen = Math.max(mostOpen, ++liveOpen);
+      const livePosts = on ? [live] : [];
+      await holdLive;
+      liveOpen--;
+      await route.fulfill({
+        json: {
+          schema: "pirate.community-live-posts/1",
+          communityId: COMMUNITY_ID,
+          livePosts,
+        },
+      });
+    });
+    await page.route("**/api/feed", async (route) => {
+      songReads++;
+      const response = await route.fetch();
+      const json = { ...(await response.json()), livePosts: on ? [live] : [] };
+      await holdSongs;
+      await route.fulfill({ response, json });
+    });
+    const card = page.getByRole("link", { name: "Live On now", exact: true });
+    // A second at a time: a read still on its way holds back the next one.
+    const nextLive = async () => {
+      const before = liveReads;
+      await expect.poll(async () => {
+        await page.clock.runFor(1_000);
+        return liveReads;
+      }).toBeGreaterThan(before);
+    };
+    await page.clock.install();
+    await page.goto(srv.origin, { waitUntil: "domcontentloaded" });
+    await expect(page.locator("[data-community-post]")).toHaveCount(1);
+    await expect(card).toHaveCount(0);
+
+    on = true;
+    await nextLive();
+    await expect(card).toBeVisible();
+    expect(songReads).toBe(0);
+
+    // A song read that began while it was on answers after it has ended.
+    let answer!: () => void;
+    holdSongs = new Promise((done) => (answer = done));
+    await page.clock.runFor(15_000);
+    await expect.poll(() => songReads).toBe(1);
+    on = false;
+    await nextLive();
+    await expect(card).toHaveCount(0);
+    const answered = page.waitForResponse("**/api/feed");
+    answer();
+    await answered;
+    await page.waitForTimeout(300);
+    await expect(card).toHaveCount(0);
+    await expect(page.locator("[data-community-post]")).toHaveCount(1);
+
+    // One that is slow to answer is waited for, not asked again.
+    let release!: () => void;
+    holdLive = new Promise((done) => (release = done));
+    await nextLive();
+    const waiting = liveReads;
+    await page.clock.runFor(6_000);
+    expect(liveReads).toBe(waiting);
+    release();
+    holdLive = undefined;
+    await nextLive();
+    expect(mostOpen).toBe(1);
+
+    // Out of sight nothing is read; coming back reads at once.
+    await page.evaluate(() => {
+      location.hash = "#/settings";
+    });
+    await page.clock.runFor(2_000);
+    await expect.poll(() => liveOpen).toBe(0);
+    const away = liveReads;
+    await page.clock.runFor(9_000);
+    expect(liveReads).toBe(away);
+    on = true;
+    await page.evaluate(() => {
+      location.hash = "#/";
+    });
+    await page.clock.runFor(1_100);
+    await expect(card).toBeVisible();
+  } finally {
+    await page.unrouteAll({ behavior: "wait" });
+    await srv.close();
+  }
+});
+
+test("a server without the broadcast read is asked once a minute, and its broadcasts come with the songs", async ({
+  page,
+}) => {
+  const srv = await startFirstListenServer();
+  let liveReads = 0;
+  const failures: string[] = [];
+  page.on("pageerror", (error) => failures.push(error.message));
+  try {
+    await page.route("**/api/live/posts", async (route) => {
+      liveReads++;
+      await route.fulfill({ status: 405, json: { error: "method_not_allowed" } });
+    });
+    await page.route("**/api/feed", async (route) => {
+      const response = await route.fetch();
+      await route.fulfill({
+        response,
+        json: {
+          ...(await response.json()),
+          livePosts: [{
+            schema: "pirate.community-live-post/1",
+            postId: "0x" + "7".repeat(64),
+            slug: "on-now",
+            title: "On now",
+            state: "live",
+            postUrl: "/posts/on-now/",
+            startedAtMs: 1,
+            replayUntilMs: 2,
+          }],
+        },
+      });
+    });
+    await page.clock.install();
+    await page.goto(srv.origin, { waitUntil: "domcontentloaded" });
+    await expect(page.locator("[data-community-post]")).toHaveCount(1);
+    await page.clock.runFor(1_100);
+    await expect.poll(() => liveReads).toBe(1);
+    await page.waitForTimeout(300);
+
+    await page.clock.runFor(16_000);
+    await expect(
+      page.getByRole("link", { name: "Live On now", exact: true }),
+    ).toBeVisible();
+    // Leaving and coming back does not ask such a server any sooner.
+    await page.evaluate(() => {
+      location.hash = "#/settings";
+    });
+    await page.clock.runFor(2_000);
+    await page.evaluate(() => {
+      location.hash = "#/";
+    });
+    await page.clock.runFor(10_000);
+    expect(liveReads).toBe(1);
+    await expect(page.locator("[data-community-post]")).not.toHaveCount(0);
+    await expect(page.getByText(/unavailable|try again/i)).toHaveCount(0);
+    expect(failures).toEqual([]);
+
+    await page.clock.runFor(40_000);
+    await expect.poll(() => liveReads).toBe(2);
+  } finally {
+    await page.unrouteAll({ behavior: "wait" });
+    await srv.close();
+  }
+});
+
+test("a failed broadcast read waits 15 seconds, and the next good one returns to the usual pace", async ({
+  page,
+}) => {
+  const srv = await startFirstListenServer();
+  let liveReads = 0;
+  let down = true;
+  try {
+    await page.route("**/api/live/posts", async (route) => {
+      liveReads++;
+      if (down)
+        return route.fulfill({ status: 503, json: { error: "unavailable" } });
+      await route.fulfill({
+        json: {
+          schema: "pirate.community-live-posts/1",
+          communityId: COMMUNITY_ID,
+          livePosts: [{
+            schema: "pirate.community-live-post/1",
+            postId: "0x" + "7".repeat(64),
+            slug: "on-now",
+            title: "On now",
+            state: "live",
+            postUrl: "/posts/on-now/",
+            startedAtMs: 1,
+            replayUntilMs: 2,
+          }],
+        },
+      });
+    });
+    await page.clock.install();
+    await page.goto(srv.origin, { waitUntil: "domcontentloaded" });
+    await expect(page.locator("[data-community-post]")).toHaveCount(1);
+    await page.clock.runFor(1_100);
+    await expect.poll(() => liveReads).toBe(1);
+    await page.waitForTimeout(300);
+
+    await page.clock.runFor(12_000);
+    await page.waitForTimeout(300);
+    expect(liveReads).toBe(1);
+    down = false;
+    await page.clock.runFor(5_000);
+    await expect.poll(() => liveReads).toBe(2);
+    await expect(
+      page.getByRole("link", { name: "Live On now", exact: true }),
+    ).toBeVisible();
+
+    await page.clock.runFor(4_000);
+    await expect.poll(() => liveReads).toBe(3);
+  } finally {
+    await page.unrouteAll({ behavior: "wait" });
+    await srv.close();
+  }
+});
+
+test("a broadcast read without an answer ends after 10 seconds and is asked again 15 seconds later", async ({
+  page,
+}) => {
+  const srv = await startFirstListenServer();
+  let liveReads = 0;
+  let release!: () => void;
+  const held = new Promise<void>((done) => (release = done));
+  try {
+    // The browser's own timeout does not follow the fake clock.
+    await page.addInitScript(() => {
+      AbortSignal.timeout = (ms) => {
+        const controller = new AbortController();
+        setTimeout(
+          () => controller.abort(new DOMException("Timed out", "TimeoutError")),
+          ms,
+        );
+        return controller.signal;
+      };
+    });
+    await page.route("**/api/live/posts", async (route) => {
+      liveReads++;
+      await held;
+      await route.abort().catch(() => undefined);
+    });
+    await page.clock.install();
+    await page.goto(srv.origin, { waitUntil: "domcontentloaded" });
+    await expect(page.locator("[data-community-post]")).toHaveCount(1);
+    await page.clock.runFor(1_100);
+    await expect.poll(() => liveReads).toBe(1);
+
+    await page.clock.runFor(8_000);
+    expect(liveReads).toBe(1);
+    await page.clock.runFor(3_000);
+    await page.waitForTimeout(300);
+    await page.clock.runFor(10_000);
+    await page.waitForTimeout(300);
+    expect(liveReads).toBe(1);
+    await expect(page.locator("[data-community-post]")).not.toHaveCount(0);
+
+    await page.clock.runFor(6_000);
+    await expect.poll(() => liveReads).toBe(2);
+  } finally {
+    release();
+    await page.unrouteAll({ behavior: "wait" });
+    await srv.close();
+  }
+});
+
 test("a song keeps playing under its own controls while the feed is read again", async ({
   page,
 }) => {
@@ -865,6 +1160,7 @@ test("a song keeps playing under its own controls while the feed is read again",
       route.fulfill({ body: makeWav(30), contentType: "audio/wav" }),
     );
 
+    await page.clock.install();
     await page.goto(srv.origin, { waitUntil: "domcontentloaded" });
     await page
       .getByRole("button", { name: `Play ${LONG_TITLE}`, exact: true })
@@ -881,13 +1177,17 @@ test("a song keeps playing under its own controls while the feed is read again",
       name: `Pause ${LONG_TITLE}`,
       exact: true,
     });
-    const start = reads;
-    await expect.poll(() => reads).toBeGreaterThan(start + 1);
+    for (let n = 0; n < 2; n++) {
+      const start = reads;
+      await page.clock.fastForward(15_000);
+      await expect.poll(() => reads).toBeGreaterThan(start);
+    }
     const before = await time();
     expect(before).toBeGreaterThan(0);
     await expect(pause).toBeVisible();
 
     posted = true;
+    await page.clock.fastForward(15_000);
     await expect(
       page.getByRole("button", { name: "Play Second song", exact: true }),
     ).toBeVisible();
@@ -938,6 +1238,11 @@ test("songs read before the ones on show never replace them", async ({
     page.evaluate((next) => {
       location.hash = next;
     }, hash);
+  /** Away for long enough that coming back reads the songs again. */
+  const leave = async () => {
+    await go("#/publish");
+    await page.clock.runFor(1_100);
+  };
   const second = page.getByRole("button", {
     name: "Play Second song",
     exact: true,
@@ -988,9 +1293,12 @@ test("songs read before the ones on show never replace them", async ({
 
     // A poll that began first answers after the page was loaded again.
     const oldPoll = (poll = read(1));
+    await page.clock.install();
     await page.goto(srv.origin, { waitUntil: "domcontentloaded" });
+    await expect(page.locator("[data-community-post]")).toHaveCount(1);
+    await page.clock.fastForward(15_000);
     await oldPoll.started.opened;
-    await go("#/publish");
+    await leave();
     const newLoad = (reload = read(2));
     newLoad.answer.open();
     await retry.click();
@@ -1000,13 +1308,14 @@ test("songs read before the ones on show never replace them", async ({
     const seen = polls;
     oldPoll.answer.open();
     // The next poll begins only once that one is done with.
+    await page.clock.fastForward(15_000);
     await expect.poll(() => polls).toBeGreaterThan(seen);
     await expect(second).toBeVisible();
 
     // The page was loaded again first, and answers after a poll.
     await page.reload({ waitUntil: "domcontentloaded" });
     await expect(page.locator("[data-community-post]")).toHaveCount(1);
-    await go("#/publish");
+    await leave();
     const oldLoad = (reload = read(1, "Renamed"));
     await retry.click();
     await oldLoad.started.opened;
@@ -1021,7 +1330,7 @@ test("songs read before the ones on show never replace them", async ({
     await expect(second).toBeVisible();
 
     // Another community always takes over, whatever was polled meanwhile.
-    await go("#/publish");
+    await leave();
     communityId = "0x" + "9".repeat(64);
     const move = (reload = read(1, "Elsewhere"));
     await retry.click();
@@ -1033,6 +1342,9 @@ test("songs read before the ones on show never replace them", async ({
     const last = polls;
     // Leave a real feed response pending across the community switch and teardown.
     poll = finalPoll;
+    // Leaving and coming back reads again, though this load is still open.
+    await leave();
+    await go("#/");
     await expect.poll(() => polls).toBeGreaterThan(last);
     await finalPoll.started.opened;
     move.answer.open();
@@ -1675,3 +1987,23 @@ for (const viewport of [
     }
   });
 }
+
+test("a song shows its publish age on the feed and its page, and none without a publish time", async ({ page }) => {
+  const publishedAt = Math.floor(Date.now() / 1000) - 2 * 3600 - 60;
+  for (const time of [publishedAt, undefined]) {
+    const srv = await startFirstListenServer({ signedIn: false, publishedAt: time });
+    try {
+      for (const path of ["/", `/#song-${POST_ID}`]) {
+        await page.goto(srv.origin + path);
+        const post = page.locator("[data-community-post]");
+        await expect(post.getByRole("button", { name: `Play ${LONG_TITLE}`, exact: true })).toBeVisible();
+        if (time) {
+          await expect(post.locator("time")).toHaveText("2h");
+          await expect(post.locator("time")).toHaveAttribute("datetime", new Date(time * 1000).toISOString());
+        } else await expect(post.locator("time")).toHaveCount(0);
+      }
+    } finally {
+      await srv.close();
+    }
+  }
+});

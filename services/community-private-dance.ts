@@ -1,5 +1,11 @@
 import type { Hex } from "viem";
-import { createDancePrivateCatalogue, type DancePrivatePolicyV2 } from "./dance-private-catalogue.ts";
+import {
+  activeCommunityAccount,
+  createDancePrivateCatalogue,
+  danceConfigurationFence,
+  publicClipController,
+  type DancePrivatePolicyV2,
+} from "./dance-private-catalogue.ts";
 import { DancePrivateReviewService } from "./dance-private-review.ts";
 import type { DancePrivateVerdictPublisher } from "./dance-private-verdict-publisher.ts";
 import type { DancePrivateActor } from "./dance-private-session.ts";
@@ -23,10 +29,12 @@ import { BoundMediaProcessor } from "../packages/community-media/processor-trans
 import { MediaRepository } from "../packages/community-media/repository.ts";
 import {
   DANCE_PRIVATE_MEDIA_POLICY,
+  type DanceFence,
   type DancePorts,
 } from "../packages/dance/contracts.ts";
 import { DanceStore } from "../packages/dance/store.ts";
-import { CommunityMedia } from "./community-media.ts";
+import { CommunityMedia, type PublicClipReuse } from "./community-media.ts";
+import { finishPublicRemovals } from "./community-media-maintenance.ts";
 import { communityMediaApi } from "./community-media-api.ts";
 import type { CommunityMediaPorts } from "./community-media-ports.ts";
 import { danceCommunityApi } from "./dance-community-api.ts";
@@ -74,6 +82,7 @@ export class CommunityPrivateDance {
   readonly source3?: DanceSource3Bindings;
   readonly current?: () => Promise<void>;
   readonly hasPublicPosting: boolean;
+  private readonly publicConfigurationFence?: () => Promise<DanceFence>;
   private readonly now?: () => number;
   private readonly verdictPublisher?: DancePrivateVerdictPublisher;
   constructor(input: {
@@ -84,6 +93,10 @@ export class CommunityPrivateDance {
     renderer: Pick<Fetcher, "fetch">;
     dance?: Omit<DancePorts, "media">;
     privateV2?: ReturnType<typeof createDancePrivateCatalogue>;
+    /** Marks the public-only runtime: public clips and published verdicts. */
+    publicConfigurationFence?: () => Promise<DanceFence>;
+    /** Who may take a public clip down there. */
+    publicVideoOperator?: ReturnType<typeof createDancePrivateCatalogue>["publicVideoOperator"];
     catalogue?: DanceSelectedCatalogue;
     source3?: DanceSource3Bindings;
     current?: () => Promise<void>;
@@ -104,7 +117,11 @@ export class CommunityPrivateDance {
     /** Local-verification-only opt-in for simulated verdict publication; never set in production wiring. */
     allowLocalSimulatedVerdictPublisher?: boolean;
   }) {
-    insist(input.dance || input.privateV2, "dance_runtime_unavailable", 503);
+    insist(
+      input.dance || input.privateV2 || input.publicConfigurationFence,
+      "dance_runtime_unavailable",
+      503,
+    );
     if (input.verdictPublisher) {
       insist(
         input.verdictPublisher.mode === "canonical-chain/1" ||
@@ -114,6 +131,7 @@ export class CommunityPrivateDance {
       );
     }
     this.privateV2 = input.privateV2;
+    this.publicConfigurationFence = input.publicConfigurationFence;
     this.db = input.db;
     this.communityId = input.communityId;
     this.catalogue = input.catalogue;
@@ -177,6 +195,14 @@ export class CommunityPrivateDance {
             now: input.now,
           });
         }
+        if (input.publicVideoOperator)
+          return DancePrivateReviewService.publicClipAuthority({
+            db: input.db,
+            communityId: input.communityId,
+            operator: input.publicVideoOperator,
+            actor,
+            media,
+          });
         if (!media.submissionId) return false;
         try {
           const review = await store.review(media.submissionId);
@@ -211,7 +237,27 @@ export class CommunityPrivateDance {
             !media.submissionId && input.preview(actor, media);
   }
 
-  async fetch(request: Request, context: AuthContext, headers: Headers) {
+  /** With `reuse`, a public clip is answered from proofs that were closed when
+   * they were made, so this answer has no chain read of its own to close. */
+  async fetch(
+    request: Request,
+    context: AuthContext,
+    headers: Headers,
+    reuse?: PublicClipReuse,
+  ) {
+    this.media.reuse = reuse;
+    try {
+      return await this.answer(request, context, headers, reuse);
+    } finally {
+      this.media.reuse = undefined;
+    }
+  }
+  private async answer(
+    request: Request,
+    context: AuthContext,
+    headers: Headers,
+    reuse?: PublicClipReuse,
+  ) {
     await this.current?.();
     insist(
       context.communityId === this.communityId,
@@ -225,6 +271,7 @@ export class CommunityPrivateDance {
         dance: this.legacyDance ?? undefined,
         catalogue: this.catalogue,
         privateV2: this.privateV2,
+        publicConfigurationFence: this.publicConfigurationFence,
         media: this.media,
         source3: this.source3,
         now: this.now,
@@ -256,8 +303,10 @@ export class CommunityPrivateDance {
             : await accountSession(r, this.db, context);
           const actor = { accountId: session.account_id };
           guardAccountId = actor.accountId;
+          const expectedAccount = r.headers.get("x-dance-account");
+          if (this.publicConfigurationFence && expectedAccount !== null)
+            insist(expectedAccount === actor.accountId, "dance_account_changed", 409);
           if (this.source3) {
-            const expectedAccount = r.headers.get("x-dance-account");
             if (expectedAccount !== null)
               insist(expectedAccount === actor.accountId, "dance_account_changed", 409);
             const pathname = new URL(r.url).pathname;
@@ -301,7 +350,7 @@ export class CommunityPrivateDance {
         }
       },
     });
-    await this.current?.();
+    if (!reuse) await this.current?.();
     return response;
   }
 
@@ -320,6 +369,12 @@ export class CommunityPrivateDance {
     await this.current?.();
   }
 
+  /** The only scheduled work that needs no Dance policy. */
+  async finishPublicRemovals() {
+    await this.current?.();
+    await finishPublicRemovals(this.media);
+    await this.current?.();
+  }
   async tick() {
     await this.current?.();
     const previous = await this.db
@@ -423,6 +478,49 @@ export class CommunityPrivateDance {
     }
     return null;
   }
+}
+
+/** What anyone may see, and taking it down again: the public feed, public clips
+ * and published verdicts. They were published under their own configuration
+ * revision and are proved against it, so a later revision without its Dance
+ * policy does not hide them. A clip that can be watched can be removed, by its
+ * author or the community's present controller. This runtime holds no policy and
+ * refuses everything private or new. */
+export function createPublicDanceRuntime(input: {
+  db: D1Database;
+  bucket: R2Bucket;
+  config: CommunityConfig;
+  song: CommunityMediaPorts["song"];
+  video: NonNullable<CommunityMediaPorts["video"]>;
+  /** Reads the chain, also when the rest of the request need not. */
+  freshConfiguration: () => Promise<CommunityConfig>;
+  current: () => Promise<void>;
+  now?: () => number;
+}) {
+  const { db, bucket, song, video, freshConfiguration, current, now } = input,
+    config = structuredClone(input.config);
+  const refuse = async (): Promise<never> => {
+    throw new CommunityError("dance_runtime_unavailable", 503);
+  };
+  return new CommunityPrivateDance({
+    db,
+    bucket,
+    communityId: config.communityId,
+    publicConfigurationFence: () => danceConfigurationFence(db, config),
+    publicVideoOperator: (actor) =>
+      publicClipController({ db, config, currentConfiguration: freshConfiguration }, actor),
+    active: (actor) => activeCommunityAccount(db, actor),
+    song,
+    // Showing and removing need the video port. Publishing is refused here too.
+    video: { ...video, publishingAvailable: () => false },
+    publicPosting: async () => SIGNED_IN_ACCOUNT_PUBLIC_POSTING,
+    current,
+    now,
+    renderer: { fetch: refuse },
+    reservation: refuse,
+    preview: async () => false,
+    enqueue: refuse,
+  });
 }
 
 /** Explicit fresh private profile. Same media service, tables, queue protocol,

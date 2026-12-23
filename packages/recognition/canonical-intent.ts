@@ -33,10 +33,11 @@ export interface CanonicalIntentPorts {
 export interface IntentAuthority { readonly config:CommunityConfig; readonly ownerRecord:string; readonly owner:OwnerAuthorization }
 /** A view of the ports for one request. Its first reconstruction proves the live
  * configuration and the controller's signature, and the rest reuse that proof.
+ * A queue delivery that has already proved both supplies them as `proved`.
  * Job, submission, account, obligation and sealed media are read every time.
  * Read through the original ports immediately before an effect. */
-export function sharedIntentAuthority<T extends CanonicalIntentPorts>(ports:T):T {
-  return Object.create(ports,{sharedAuthority:{value:{},enumerable:true}});
+export function sharedIntentAuthority<T extends CanonicalIntentPorts>(ports:T,proved?:IntentAuthority):T {
+  return Object.create(ports,{sharedAuthority:{value:proved?{proved}:{},enumerable:true}});
 }
 /** Unix seconds: new paid recognition requests may be sent only while validFrom <= now < expiresAt. */
 export interface RecognitionWindow { validFrom:number; expiresAt:number }

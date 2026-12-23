@@ -1,0 +1,226 @@
+import { CommunityError } from "../packages/community/common.ts";
+
+/** A verified public answer is used as it is for this long. */
+export const PUBLIC_RESULT_FRESH_MS = 15_000;
+/** After that it is still served, while one refresh runs, up to this age. */
+export const PUBLIC_RESULT_MAX_MS = 90_000;
+
+interface Entry {
+  readonly value: unknown;
+  /** When its verification began, so no answer is older than it claims. */
+  readonly verifiedAt: number;
+}
+
+/** What one verification may say about the answer it is replacing. */
+export interface PublicCheck {
+  /** The age of everything this check proves counts from here. */
+  readonly startedAt: number;
+  /** What this check returns is for its own request only. */
+  incomplete(): void;
+}
+
+/** A check that has not ended by now belongs to a request that went away, and
+ * a request that found no place for one by now is refused. */
+const LOST_MS = 60_000;
+const POLL_MS = 50;
+/** How long a request watches another one's check before it makes its own. */
+const PATIENCE_MS = 3_000;
+/** How long the scheduler waits for a running check before it leaves its own out. */
+const RENEW_WAIT_MS = 20_000;
+/** Checks of one answer at a time, so a burst cannot flood the chain service. */
+const MAX_CHECKS = 2;
+
+/** Fully verified answers to public, signed-out reads, in this process only.
+ *
+ * Holds what the chain said, never what the community's own database says:
+ * the caller checks removals and blocks there on every request. Never use it
+ * for posting, sign-in, member or private media, rewards, wallet or paid Live.
+ *
+ * The runtime ends a request's work when its visitor leaves, so no request ever
+ * waits on a promise another one started. It watches this memory instead. */
+export class PublicResultStore {
+  private readonly entries = new Map<string, Entry>();
+  private readonly running = new Map<string, Set<{ readonly startedAt: number }>>();
+  /** Nothing proved before this moment may be kept under the key again. */
+  private readonly floors = new Map<string, number>();
+  private readonly now: () => number;
+  readonly unreachable: (error: unknown) => boolean;
+  private readonly wait: (ms: number) => Promise<void>;
+  private readonly limit: number;
+  private readonly places: Readonly<Record<string, number>>;
+
+  constructor(options: {
+    now: () => number;
+    /** True only when the chain could not be asked. Every other failure is an
+     * answer, and drops what is held. */
+    unreachable: (error: unknown) => boolean;
+    wait?: (ms: number) => Promise<void>;
+    limit?: number;
+    /** Checks at a time over all keys that share the part before ":". */
+    places?: Readonly<Record<string, number>>;
+  }) {
+    this.now = options.now;
+    this.unreachable = options.unreachable;
+    this.wait = options.wait ?? ((ms) => new Promise((done) => setTimeout(done, ms)));
+    this.limit = options.limit ?? 1_024;
+    this.places = options.places ?? {};
+  }
+
+  /** `background` keeps a refresh alive after the response, as waitUntil does. */
+  async read<T>(
+    key: string,
+    verify: (check: PublicCheck) => Promise<T>,
+    background: (refresh: Promise<unknown>) => void,
+  ): Promise<T> {
+    const entry = this.held(key, PUBLIC_RESULT_MAX_MS);
+    if (entry) {
+      if (!this.held(key, PUBLIC_RESULT_FRESH_MS - 1)) background(this.refresh(key, verify));
+      return entry.value as T;
+    }
+    const since = this.now();
+    for (;;) {
+      const checks = this.checks(key);
+      const waited = this.now() - since;
+      if (
+        this.free(key) &&
+        (checks === 0 || (checks < MAX_CHECKS && waited >= PATIENCE_MS))
+      )
+        break;
+      if (waited > LOST_MS) throw new CommunityError("public_result_busy", 503);
+      await this.wait(POLL_MS);
+      const found = this.held(key, PUBLIC_RESULT_MAX_MS);
+      if (found) return found.value as T;
+    }
+    const answer = this.check(key, verify);
+    // Finish it for the others even if this visitor leaves.
+    background(answer.catch(() => {}));
+    return answer;
+  }
+
+  /** What would be served now, so the caller can compare it with its database.
+   * `younger` asks for an answer proved less than that long ago. */
+  peek<T>(key: string, younger = PUBLIC_RESULT_MAX_MS + 1) {
+    return this.held(key, younger - 1)?.value as T | undefined;
+  }
+
+  /** The scheduler's check: also of an answer that is still fresh, and after a
+   * running one, which may have left out what it found young enough. One check
+   * per tick: a failed one is not tried again before the next. */
+  async renew<T>(key: string, verify: (check: PublicCheck) => Promise<T>): Promise<T> {
+    const since = this.now();
+    while ((this.checks(key) || !this.free(key)) && this.now() - since <= RENEW_WAIT_MS)
+      await this.wait(POLL_MS);
+    await this.refresh(key, verify);
+    const entry = this.held(key, PUBLIC_RESULT_MAX_MS);
+    if (!entry) throw new CommunityError("public_result_busy", 503);
+    return entry.value as T;
+  }
+
+  /** Verifies again unless a check is running. Never rejects. */
+  async refresh<T>(key: string, verify: (check: PublicCheck) => Promise<T>): Promise<void> {
+    if (this.checks(key) || !this.free(key)) return;
+    try {
+      await this.check(key, verify);
+    } catch {
+      /* check() has already kept or dropped the answer. */
+    }
+  }
+
+  /** Forgets an answer and ignores any check of it still running. */
+  drop(key: string) {
+    this.refuse(key, this.now());
+    this.running.delete(key);
+  }
+
+  /** Keeps an answer that a check of something larger has proved on the way. */
+  put(key: string, value: unknown, verifiedAt: number) {
+    this.keep(key, { value, verifiedAt });
+  }
+
+  /** Forgets an answer that a check begun at `since` has refused. */
+  refuse(key: string, since: number) {
+    const entry = this.entries.get(key);
+    // A newer check knows better than one that began before it.
+    if (entry && entry.verifiedAt > since) return;
+    this.entries.delete(key);
+    for (const [other, floor] of this.floors)
+      if (this.now() - floor > PUBLIC_RESULT_MAX_MS + LOST_MS) this.floors.delete(other);
+    this.floors.set(key, Math.max(since, this.floors.get(key) ?? since));
+  }
+
+  /** Forgets every answer a check begun at `since` has found out of date. */
+  retire(stale: (value: unknown) => boolean, since: number) {
+    for (const [key, entry] of [...this.entries])
+      if (stale(entry.value)) this.refuse(key, since);
+  }
+
+  private async check<T>(key: string, verify: (check: PublicCheck) => Promise<T>): Promise<T> {
+    const run = { startedAt: this.now() };
+    const runs = this.running.get(key) ?? new Set<{ readonly startedAt: number }>();
+    this.running.set(key, runs.add(run));
+    const current = () => this.running.get(key)?.has(run) === true;
+    let complete = true;
+    try {
+      const value = await verify({
+        startedAt: run.startedAt,
+        incomplete: () => {
+          complete = false;
+        },
+      });
+      // Dropped while this ran: what it read may predate the reason.
+      if (complete && current())
+        this.keep(key, { value, verifiedAt: run.startedAt });
+      return value;
+    } catch (error) {
+      if (current() && !this.unreachable(error)) this.refuse(key, run.startedAt);
+      throw error;
+    } finally {
+      runs.delete(run);
+      if (!runs.size && this.running.get(key) === runs) this.running.delete(key);
+    }
+  }
+
+  /** How many checks of this answer run now. Forgets those that were lost. */
+  private checks(key: string) {
+    const runs = this.running.get(key);
+    if (!runs) return 0;
+    for (const run of runs) {
+      const age = this.now() - run.startedAt;
+      if (age < 0 || age > LOST_MS) runs.delete(run);
+    }
+    if (!runs.size) this.running.delete(key);
+    return runs.size;
+  }
+
+  /** Whether this kind of answer has a place for one more check. */
+  private free(key: string) {
+    const kind = key.split(":", 1)[0]!,
+      places = this.places[kind];
+    if (places === undefined) return true;
+    let used = 0;
+    for (const other of [...this.running.keys()])
+      if (other.split(":", 1)[0] === kind) used += this.checks(other);
+    return used < places;
+  }
+
+  /** A clock that went back proves nothing about age. */
+  private held(key: string, max: number) {
+    const entry = this.entries.get(key),
+      age = entry ? this.now() - entry.verifiedAt : -1;
+    return entry && age >= 0 && age <= max ? entry : undefined;
+  }
+
+  private keep(key: string, entry: Entry) {
+    // The second of two checks may end after a newer one.
+    const now = this.now();
+    for (const time of [this.entries.get(key)?.verifiedAt, this.floors.get(key)])
+      // A time still to come is from before the clock went back.
+      if (time !== undefined && time <= now && time > entry.verifiedAt) return;
+    this.entries.delete(key);
+    this.entries.set(key, entry);
+    for (const oldest of this.entries.keys()) {
+      if (this.entries.size <= this.limit) break;
+      this.entries.delete(oldest);
+    }
+  }
+}

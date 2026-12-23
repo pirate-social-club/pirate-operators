@@ -783,13 +783,20 @@ test("swiping away cancels pending retry on the previous video and plays the nex
   const video1 = host.querySelector<HTMLVideoElement>(
     `[data-media-post="${item1.id}"] video`,
   )!;
-  const video2 = host.querySelector<HTMLVideoElement>(
-    `[data-media-post="${item2.id}"] video`,
-  )!;
+  const second = () =>
+    host.querySelector<HTMLVideoElement>(
+      `[data-media-post="${item2.id}"] video`,
+    );
   installPausedGetter(video1, stateOf(video1));
-  installPausedGetter(video2, stateOf(video2));
 
   video1.dispatchEvent(new Event("loadedmetadata"));
+  await settle();
+  // The next one is asked for once this one has a frame to show.
+  expect(second()).toBeNull();
+  video1.dispatchEvent(new Event("loadeddata"));
+  await settle();
+  const video2 = second()!;
+  installPausedGetter(video2, stateOf(video2));
   video2.dispatchEvent(new Event("loadedmetadata"));
   await settle();
   expect(playUrls).toEqual([item1.playbackUrl]);

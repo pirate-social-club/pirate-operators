@@ -117,6 +117,7 @@ export async function web2SongChain(recognition: RecognitionProfile, options: {c
     logSearches: bigint[] = [],
     documentReads: string[] = [];
   let heldSafe: Hex | undefined, safeUnavailable = false;
+  let replyDelayMs = 0;
   let unavailable = false,
     loseBroadcastAck = false,
     dropBroadcast = false,
@@ -171,6 +172,7 @@ export async function web2SongChain(recognition: RecognitionProfile, options: {c
           if (call.method === "eth_getBlockByNumber" && String(call.params?.[0]) === "safe")
             call.params![0] = heldSafe;
         }
+        if (replyDelayMs) await new Promise((done) => setTimeout(done, replyDelayMs));
         const response = await fetch(direct, {
           method: "POST",
           headers: { "content-type": "application/json" },
@@ -461,6 +463,8 @@ export async function web2SongChain(recognition: RecognitionProfile, options: {c
       },
       broadcastAcknowledgementLost: () => broadcastAckLost,
       current: () => config,
+      /** Hold every RPC reply this long, as a remote node would. */
+      delayReplies: (ms: number) => { replyDelayMs = ms; },
       afterNextVerification:(action:()=>Promise<void>)=>{afterVerification=action;},
       unavailable: (value: boolean) => {
         unavailable = value;
@@ -525,10 +529,11 @@ export async function web2SongChain(recognition: RecognitionProfile, options: {c
         await rpc("anvil_mine", ["0x40", "0x0"]);
         return config;
       },
-      async nextRevision() {
+      async nextRevision(changes: Partial<Pick<typeof config, "publisher" | "publisherRevocations">> = {}) {
         config = validateWeb2Configuration(
           {
             ...config,
+            ...changes,
             configurationRevision: config.configurationRevision + 1,
             app: { ...config.app, label: "Updated title" },
           },
@@ -549,6 +554,47 @@ export async function web2SongChain(recognition: RecognitionProfile, options: {c
             uri: reference.uri,
           },
         ]);
+        await rpc("anvil_mine", ["0x40", "0x0"]);
+      },
+      /** Hands the community to another wallet, as the two of them would. */
+      async transferController(to: typeof web2Other) {
+        config = validateWeb2Configuration(
+          {
+            ...config,
+            configurationRevision: config.configurationRevision + 1,
+            controller: to.address.toLowerCase(),
+          },
+          profile,
+        );
+        const bytes = new TextEncoder().encode(canonical(config)),
+          reference = await preparePin(bytes, "application/json"),
+          next = {
+            controller: config.controller,
+            publisher: config.publisher,
+            operatorPayments: config.operatorPayments,
+            learningRecords: config.learningRecords,
+            sha256Digest: reference.sha256,
+            uri: reference.uri,
+          };
+        contents.set(reference.uri.slice(7), bytes);
+        await write("proposeControllerTransfer", [
+          config.communityId,
+          BigInt(config.configurationRevision - 1),
+          next,
+          (await client.getBlock()).timestamp + 3600n,
+        ]);
+        const hash = await createWalletClient({
+          chain: network,
+          transport: http(direct),
+          account: to,
+        }).writeContract({
+          address: directory.address,
+          abi: directoryArtifact.abi,
+          functionName: "acceptControllerTransfer",
+          args: [config.communityId, 1n, next],
+          gasPrice: 1000000n,
+        });
+        assert.equal((await client.waitForTransactionReceipt({ hash })).status, "success");
         await rpc("anvil_mine", ["0x40", "0x0"]);
       },
       async expireDiscovery() {

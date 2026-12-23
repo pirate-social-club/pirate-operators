@@ -125,3 +125,28 @@ test("the shipped command reports its own checks and hides everything else", { s
   mkdirSync(join(empty.dir, "shipment.json"));
   assert.deepEqual(empty.run("verify", empty.dir, sha("")), refused(coded("file_invalid")));
 });
+
+test("the times of the parts follow the receipt of import and check only", () => {
+  const times = (action: string, after = "pass", before = "pass") => {
+    const { status, stdout, stderr } = python(`import os
+sys.argv[1:] = [${JSON.stringify(action)}]
+def main():
+    with r.part("write_tree"): pass
+    print("receipt")
+    ${after}
+r.main = main
+${before}
+r.entry()`);
+    return { status, stdout, stderr };
+  };
+  for (const action of ["import", "check"]) {
+    const { stderr, ...rest } = times(action);
+    assert.deepEqual(rest, { status: 0, stdout: "receipt\n" });
+    assert.match(stderr, /^\{"part":"write_tree","elapsedMs":\d+\}\n$/);
+  }
+  // The guide runs this one in a terminal.
+  assert.deepEqual(times("verify"), { status: 0, stdout: "receipt\n", stderr: "" });
+  assert.equal(times("import", 'r.require(False, "image_id_mismatch")').stderr, coded("image_id_mismatch"));
+  // A published release stays a success if nobody can read the times.
+  assert.deepEqual(times("import", "pass", 'os.dup2(os.open("/dev/full", os.O_WRONLY), 2)'), { status: 0, stdout: "receipt\n", stderr: "" });
+});
