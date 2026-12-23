@@ -14,8 +14,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { communityScheduled } from "../services/community-application.ts";
-import { loadJob } from "../packages/community/publication-store.ts";
+import { loadJob, type PublicationJob } from "../packages/community/publication-store.ts";
 import { web2FirstSongFixture } from "./fixtures/web2-first-song.ts";
+
+const saved = async (db: D1Database, id: string) =>
+  await loadJob(db, id) as PublicationJob & { attempts: number; error_code: string | null };
 
 test("a song posted before the registration is safe says what it waits for and appears by itself", { timeout: 240_000 }, async (t) => {
   const f = await web2FirstSongFixture({ http: true, authorizationVersion: 2, nativeOriginal: true });
@@ -46,11 +49,11 @@ test("a song posted before the registration is safe says what it waits for and a
       if (!waited) {
         waited = true;
         assert.deepEqual(sent, [id], "the post started one job");
-        const first = await loadJob(db, id);
+        const first = await saved(db, id);
         // More deliveries than the installed queue makes for one message.
         for (let n = 0; n < 6; n++) await run();
         await assert.rejects(communityScheduled(env), /community_registration_confirming/);
-        const held = await loadJob(db, id);
+        const held = await saved(db, id);
         assert.deepEqual([held.phase, held.attempts, held.error_code], [first.phase, 0, null]);
         assert.deepEqual(f.effects, before, "nothing was sent, uploaded or pinned");
         const view = await answer(id);
@@ -93,7 +96,7 @@ test("a song posted before the owner's last approval ends with a reason and can 
       if (!early) {
         early = id;
         await run();
-        assert.equal((await loadJob(db, id)).attempts, 0, "it waits for the block");
+        assert.equal((await saved(db, id)).attempts, 0, "it waits for the block");
         // The approval changes the configuration. Then both become safe.
         await chain.nextRevision();
         chain.releaseSafe();

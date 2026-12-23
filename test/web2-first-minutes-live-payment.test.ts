@@ -17,11 +17,10 @@ test("paying for a livestream opens once the registration is safe, and says so u
   t.after(f.close);
   t.mock.method(console, "warn", () => {});
   const { env, db } = f.application, { chain } = f;
-  // The tables that every installation with Live has.
-  for (const name of ["0029_live", "0031_live_paid_orders"]) {
-    const sql = await readFile(new URL(`../apps/community-wizard/infra/migrations/${name}.sql`, import.meta.url), "utf8");
-    for (const part of sql.replace(/^\s*--.*$/gm, "").split(/;\s*(?=CREATE\s|$)/)) if (part.trim()) await db.prepare(part).run();
-  }
+  // The table that every installation with Live has besides the fixture's own.
+  const orderTable = await readFile(
+    new URL("../apps/community-wizard/infra/migrations/0031_live_paid_orders.sql", import.meta.url), "utf8");
+  for (const part of orderTable.replace(/--.*$/gm, "").split(";")) if (part.trim()) await db.prepare(part).run();
   await chain.holdSafe(BigInt(chain.enrolled.receipt.blockNumber) - 1n);
   const host = await f.login();
   Object.assign(env, {
