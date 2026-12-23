@@ -418,6 +418,103 @@ for (const change of ["delivered again", "prepared differently", "blocked window
   });
 }
 
+for (const outcome of ["preparation fails", "preparation is saved", "reply is lost", "another tab stops", "another tab finishes"] as const) {
+  test(`closing the wallet window on Approval 3 never strands the page (${outcome})`, async ({ page, context }) => {
+    test.setTimeout(180_000);
+    const previous = process.cwd();
+    process.chdir(fileURLToPath(new URL("../../../", import.meta.url)));
+    const f = await hostedWizardFixture({ publishing: true, grantPostFeeWei: "9007199254740993",
+      signingOrigin: "https://signing.fixture.example", scriptedInstallation: true });
+    const release = barrier(), sent = barrier();
+    try {
+      const signed: unknown[] = [];
+      await driveToPublishApproval(page, context, f, async (typed) => { signed.push(typed); });
+      const approve = (tab: Page) => tab.getByRole("button", { name: "Approve", exact: true });
+      await expect(approve(page)).toBeEnabled();
+      const elsewhere = outcome.startsWith("another tab");
+      const other = elsewhere ? await context.newPage() : undefined;
+      if (other) {
+        await other.goto(f.origin + "/?setup=linux-web2");
+        await expect(approve(other)).toBeEnabled();
+      }
+      const prepares: string[] = [];
+      page.on("request", (request) => {
+        if (new URL(request.url()).pathname.endsWith("/publishing-prepare")) prepares.push(request.method());
+      });
+      // The server answers "busy" for as long as somebody's preparation runs.
+      let running = elsewhere, dropped = 0;
+      await page.route("**/api/web2/state", async (route) => {
+        if (dropped-- > 0) return route.abort();
+        const response = await route.fetch();
+        const body = await response.json();
+        if (running) body.view.busy = true;
+        sent.resolve();
+        await route.fulfill({ response, json: body });
+      });
+      if (!elsewhere) await page.route("**/api/web2/publishing-prepare", async (route) => {
+        running = true;
+        sent.resolve();
+        await release.promise;
+        if (outcome === "reply is lost") {
+          // Saved, but the page never hears it, and the next read fails too.
+          await route.fetch();
+          dropped = 1;
+          await route.abort();
+          setTimeout(() => { running = false; }, 1_500);
+          return;
+        }
+        running = false;
+        if (outcome === "preparation fails") return route.fulfill({ status: 503, json: { error: "managed_inputs_unavailable" } });
+        await route.fulfill({ response: await route.fetch() });
+      });
+      const opening = page.waitForEvent("popup");
+      await approve(page).click();
+      const popup = await opening;
+      if (elsewhere) await sent.promise;
+      else await expect.poll(() => prepares.length).toBe(1);
+      await popup.close();
+      // The page notices a closed window within 100 ms.
+      await page.waitForTimeout(500);
+      await expect(page.getByRole("heading", { name: "Installing your community" })).toHaveCount(0);
+      // Another press waits for the first one.
+      await page.evaluate(() => {
+        for (const button of document.querySelectorAll("button")) if (button.textContent?.includes("Approve")) button.click();
+      });
+      expect(context.pages()).toHaveLength(elsewhere ? 2 : 1);
+      if (outcome === "another tab finishes") {
+        const authorized = other!.waitForResponse("**/api/web2/publishing-authorize");
+        await approve(other!).click();
+        expect((await authorized).status()).toBe(200);
+      }
+      running = elsewhere ? false : running;
+      release.resolve();
+      if (outcome === "another tab finishes") {
+        await expect(approve(page)).toHaveCount(0, { timeout: 15_000 });
+        await expect(page.getByRole("heading", { level: 1, name: "Setup stopped" })).toHaveCount(0);
+        expect(signed).toHaveLength(1);
+      } else {
+        await expect(page.getByText("Approval didn’t finish.", { exact: true })).toBeVisible({ timeout: 15_000 });
+        await expect(approve(page)).toBeEnabled();
+        expect(signed).toEqual([]);
+      }
+      if (outcome === "reply is lost") {
+        // What was saved is used, not prepared again.
+        const authorized = page.waitForResponse("**/api/web2/publishing-authorize");
+        await approve(page).click();
+        expect((await authorized).status()).toBe(200);
+        expect(signed).toHaveLength(1);
+      }
+      expect(prepares).toHaveLength(elsewhere ? 0 : 1);
+    } finally {
+      release.resolve();
+      // The page keeps reading its state until the end.
+      await page.unrouteAll({ behavior: "ignoreErrors" });
+      await f.close();
+      process.chdir(previous);
+    }
+  });
+}
+
 function barrier() {
   let resolve!: () => void;
   const promise = new Promise<void>(done => { resolve = done; });

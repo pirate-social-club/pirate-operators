@@ -92,11 +92,17 @@ export async function deliver(ctx: Context, records: Records) {
   await step("disarm", "repeat", ctx.close, evidence(path("closed")));
   await step("receiver", "repeat", () => remember(dir, "receiver", receiver), evidence(path("receiver")));
   await step("stage", "repeat", async () => {
+    // The owner's one press for approval 3 accepts and signs these terms, so they are compared before they reach the page.
+    const { limits, validFrom, expiresAt } = await source("terms");
+    const packed = object(object(object(object(object(packet.record).body).registration).body).grant);
+    check(hashJson({ limits: packed.limits, validFrom: packed.validFrom, expiresAt: packed.expiresAt }) ===
+      hashJson({ limits, validFrom, expiresAt }));
+    io.notice("The packet's limits and dates match the accepted terms. " + JSON.stringify({ limits, validFrom, expiresAt }));
     const result = await io.host(p, "stage", { receiver, packet });
     check(result.sealDigest === sealDigest && result.admitted === false);
   });
   await step("receipt", "repeat", async () => {
-    io.notice("Owner may select Review limits. Wait for the saved receipt before approval 3 in Turn on publishing.");
+    io.notice("Packet staged. The owner may press Approve once in Turn on publishing. The receipt follows that press.");
     for (;;) {
       const receipt = await io.host(p, "receipt", { receiver, packet });
       if (receipt.error === "install_receipt_unavailable") {
@@ -114,7 +120,7 @@ export async function deliver(ctx: Context, records: Records) {
   }, evidence(state("delivery")));
   const active = "web2-publishing-activation";
   await step("activation", "repeat", async () => {
-    io.notice("Receipt saved. Compare limits with the accepted terms before owner approval 3. Hold approval 4.");
+    io.notice("Receipt saved. Waiting for approval 3 and its attachment. Hold approval 4.");
     for (;;) {
       const records = await io.host(p, "activation");
       if (records.waiting === true) {
