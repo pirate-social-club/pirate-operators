@@ -1,7 +1,8 @@
 // Ends a song whose recording can no longer enter the catalog, so that it stops
 // nobody else's. Only a recording the worker itself has marked failed is ended.
 // A request without an answer becomes one after an hour, and only on a look at
-// which the provider answers and shows no finished file of this recording. The song's end and the gate are one
+// which the provider answers and shows no file of this recording, or one that it
+// has not finished in an hour of looks. The song's end and the gate are one
 // transaction. The provider's file is removed afterwards, by the worker.
 import { canonical, hashJson, hashText, object } from "../community/common.ts";
 import { gateEvent, hasGateHistory, logGateAlert, type RecognitionGateAlertSink } from "./gate-watch.ts";

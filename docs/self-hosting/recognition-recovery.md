@@ -81,7 +81,10 @@ failed. A request without an answer is not a failure by itself.
   then an operator can read back and adopt.
 - After an hour without an answer to the upload or to the check of the stored
   file, but only on a look at which the provider answers again and lists no
-  finished file of this recording. While the provider is down no song ends.
+  file of this recording. While the provider is down no song ends.
+- After an unanswered upload, when the provider has listed the file for an hour
+  without finishing it. The hour starts when this song first sees its file, and
+  starts again after an outage or any other gap of more than ten minutes.
 
 The check of a stored file only listens and changes nothing at the provider. If
 it got no usable answer and our finished file is listed, the service asks it

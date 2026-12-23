@@ -36,6 +36,9 @@ export const CHECK_REPEATS_AFTER_MS = 2 * 60_000;
  * check that was sent at the end of its lease is over by then. */
 export const EARLIER_CHECK_OVER_AFTER_MS = 150_000;
 export const CHECK_REPEATED = "verification_repeated";
+/** The service looks each minute. After a longer gap, such as an outage, nobody
+ * knows what the provider did meanwhile. */
+const LOOKS_UNBROKEN_MS = 10 * 60_000;
 export class RecognitionStore {
   readonly database: D1Database;
   readonly db: D1DatabaseSession;
@@ -382,17 +385,37 @@ export class RecognitionStore {
       .bind(token(), now + leaseMs, id, this.namespace, now, after ?? null, after ?? null)
       .first<Recording>();
   }
-  /** Whether the upload was sent an hour ago or more and got no usable answer. */
+  /** Whether this song's upload was sent an hour ago or more and got no usable
+   * answer. An earlier song of the same recording ended with "deleted". */
   async unansweredUpload(r: Recording) {
     const row = await this.database.withSession("first-primary")
       .prepare(
         `SELECT e.created_at AS sent, EXISTS(SELECT 1 FROM shared_recognition_events a WHERE a.recording_id=e.recording_id AND a.event_id>e.event_id
           AND a.kind='receipt:upload' AND json_extract(a.evidence_json,'$.receipt.status') BETWEEN 200 AND 299) AS answered
-        FROM shared_recognition_events e WHERE e.recording_id=? AND e.kind='upload_unknown' ORDER BY e.event_id DESC LIMIT 1`,
+        FROM shared_recognition_events e WHERE e.recording_id=? AND e.kind='upload_unknown'
+          AND e.event_id>COALESCE((SELECT max(event_id) FROM shared_recognition_events WHERE recording_id=? AND kind='deleted'),0)
+        ORDER BY e.event_id DESC LIMIT 1`,
       )
-      .bind(r.recording_id)
+      .bind(r.recording_id, r.recording_id)
       .first<{ sent: number; answered: number }>();
     return row !== null && row.answered === 0 && this.now() - row.sent >= UNANSWERED_ENDS_AFTER_MS;
+  }
+  /** Whether the provider has listed this song's own file for an hour without
+   * finishing it. The hour starts when this song first saw the file, and again
+   * after every gap in the looks. */
+  async neverFinished(r: Recording) {
+    const row = await this.database.withSession("first-primary")
+      .prepare(
+        `WITH own AS (SELECT event_id,kind,evidence_json,created_at FROM shared_recognition_events WHERE recording_id=?1 AND event_id>
+          COALESCE((SELECT max(event_id) FROM shared_recognition_events WHERE recording_id=?1 AND kind='deleted'),0)),
+        looks AS (SELECT created_at,created_at-lag(created_at) OVER (ORDER BY event_id) AS gap FROM own
+          WHERE kind='receipt:lookup' AND json_extract(evidence_json,'$.receipt.status') BETWEEN 200 AND 299)
+        SELECT min(created_at) AS seen,(SELECT max(created_at) FROM looks WHERE gap>?2) AS resumed
+        FROM own WHERE kind='processing' AND json_extract(evidence_json,'$.file') IS NOT NULL`,
+      )
+      .bind(r.recording_id, LOOKS_UNBROKEN_MS)
+      .first<{ seen: number | null; resumed: number | null }>();
+    return !!row?.seen && this.now() - Math.max(row.seen, row.resumed ?? 0) >= UNANSWERED_ENDS_AFTER_MS;
   }
   /** When a check without a usable answer is due again, from the journal alone.
    * The pause doubles with every send since the last answer that counted, up to

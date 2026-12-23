@@ -52,7 +52,7 @@ These are testnet research and expanded-release inputs. They establish no live d
 - [Supplemental song alignment](song-alignment.md)
 - [Portable storage boundary](storage-provider-boundary.md)
 - [Wallet payments: known gaps for after launch](wallet-payments-after-launch.md)
-- [Recognition: two stalls that remain](recognition-remaining-stalls.md)
+- [Recognition: stalls that remain](recognition-remaining-stalls.md)
 
 These are supporting design inputs, not deployed service commitments.
 ## Deferred Linux delivery acceptance
