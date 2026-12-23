@@ -1,5 +1,6 @@
 // The video home shows the broadcast that is on now, once, with the card and
-// address the Community feed uses. It never shows an ended one, and a broadcast
+// address the Community feed uses. It shows no ended one, except the replay of
+// one that ended while home was open, in its place. A broadcast
 // that starts must not move a viewer off the video they are watching.
 import { render } from "@solidjs/web";
 import { createSignal, flush } from "solid-js";
@@ -130,13 +131,22 @@ test("an active broadcast opens home once, at its Community address", async () =
   expect(page.seen).toEqual([]);
 });
 
-test("home never shows an ended broadcast, and drops one when it ends", async () => {
+test("the replay of a broadcast that ends takes its place, and home opens with no ended one", async () => {
   const page = await home({ live: [ended], videos: 1 });
   expect(page.links()).toEqual([]);
   await page.show([onAir, ended]);
   expect(page.links()).toHaveLength(1);
-  await page.show([{ ...onAir, state: "ended" }, ended]);
+  const over: PublicLivePostView = { ...onAir, state: "ended", endedAtMs: onAir.startedAtMs + 42 * 60_000 };
+  await page.show([{ ...over, replay: "preparing" }, ended]);
+  expect(page.order()).toEqual(["Harbor set", "Track 1"]);
   expect(page.links()).toEqual([]);
+  expect(page.host.textContent).toContain("Preparing the replay");
+  await page.show([over, ended]);
+  expect(page.order()).toEqual(["Harbor set", "Track 1"]);
+  expect(page.links().map((link) => [link.textContent, link.getAttribute("href")]))
+    .toEqual([["Watch replay", onAir.postUrl]]);
+  expect(page.host.textContent).toContain("Replay ready42 minutes");
+  await page.show([{ ...over, replay: "ended" }, ended]);
   expect(page.order()).toEqual(["Track 1"]);
 });
 

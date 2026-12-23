@@ -5,6 +5,7 @@ import clip2 from "../../node_modules/@pirate/web-solid-ui/src/patterns/engageme
 import { MEDIA_VERSION } from "../../../../packages/community-media/contracts.ts";
 import { FeedWithLivestream } from "../shell/your-livestream.tsx";
 import { CommunityAppShell } from "../live/app-shell.tsx";
+import type { PublicLivePostView } from "../api-contract.ts";
 import type { MediaClient, MediaFeedItem } from "./client.ts";
 import { HomeWaiting } from "./home-waiting.tsx";
 import { MediaFeed, type FeedActivity } from "./MediaFeed.tsx";
@@ -34,6 +35,7 @@ function Home(props: {
   signedIn?: boolean;
   onBrowse?: () => void;
   onResume?: () => void;
+  live?: PublicLivePostView;
 }) {
   return (
     <CommunityAppShell
@@ -53,6 +55,7 @@ function Home(props: {
       <FeedWithLivestream onResume={props.onResume}>
       <MediaFeed
         client={props.client}
+        live={props.live}
         activities={() => activities}
         onSong={fn()}
         share={() => ({ label: "Share song", open: fn() })}
@@ -109,6 +112,29 @@ export const YourLivestreamIsOn: Story = {
     const bar = within(await within(canvasElement).findByRole("region", { name: "Your livestream" }));
     await userEvent.click(bar.getByRole("button", { name: "Resume" }));
     await expect(args.onResume).toHaveBeenCalledOnce();
+  },
+};
+
+const onAir: PublicLivePostView = {
+  schema: "pirate.community-live-post/1",
+  postId: `0x${"b".repeat(64)}`,
+  slug: "friday-night-set",
+  title: "Friday night set",
+  state: "live",
+  postUrl: "/posts/friday-night-set/",
+  startedAtMs: 1_796_582_400_000,
+  replayUntilMs: 1_796_841_600_000,
+};
+const over: PublicLivePostView = { ...onAir, state: "ended", endedAtMs: onAir.startedAtMs + 42 * 60_000 };
+
+export const LiveNow: Story = { args: { live: onAir } };
+export const LiveReplayPreparing: Story = { args: { live: { ...over, replay: "preparing" } } };
+export const LiveReplayReady: Story = {
+  args: { live: over },
+  play: async ({ canvasElement }) => {
+    const card = within(await within(canvasElement).findByRole("article", { name: onAir.title }));
+    await expect(card.getByText("42 minutes")).toBeVisible();
+    await expect(card.getByRole("link", { name: "Watch replay" })).toHaveAttribute("href", onAir.postUrl);
   },
 };
 

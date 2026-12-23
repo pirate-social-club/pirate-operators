@@ -26,7 +26,7 @@ import {
 } from "../design-system.ts";
 import { ErrorState } from "../ui/error-state.tsx";
 import type { PublicLivePostView } from "../api-contract.ts";
-import { livePostCard } from "../shell/live-post-card.tsx";
+import { FeedLive } from "./feed-live.tsx";
 import {
   MediaHttpError,
   type MediaClient,
@@ -237,19 +237,6 @@ function FeedVideo(props: {
           <div class="shrink-0 pb-4">{rail()}</div>
         </Show>
       </div>
-    </article>
-  );
-}
-
-/** The broadcast that is on, in a video's place, with the Community card. */
-function FeedLive(props: { live: PublicLivePostView }) {
-  return (
-    <article
-      class="relative flex h-full w-full items-center justify-center bg-background"
-      aria-label={props.live.title}
-      data-live-post={props.live.postId}
-    >
-      <div class={frameClass}>{livePostCard(props.live)}</div>
     </article>
   );
 }
