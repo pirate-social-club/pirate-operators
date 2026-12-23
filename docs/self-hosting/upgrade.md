@@ -27,6 +27,8 @@ A site that runs can get a name only together with a new release. The command re
 sudo community-upgrade /srv/release-folder RELEASE_DIGEST --names
 ```
 
+If the command answers `usage`, it comes from an older release that does not know `--names`. Take the program from the new release as in [the first time](#the-first-time), and add `--names` to its last line.
+
 The command first opens a page for the names and prints `readThisFile`. That file holds the SSH command and the link for the owner. The page offers only the kind of name that the site does not have yet. It shows the records to set for a Handshake name at once. The site keeps running, and the command waits until the owner has pressed Finish. Then it prepares the upgrade and opens the page for the approval, which lists the new names. So the owner opens two links and signs once.
 
 If the page is closed early, the command ends with 3. A repeat opens it again, with or without `--names`. To change the names before the upgrade begins, repeat with `--names`. To leave them out, choose Continue without names there.
