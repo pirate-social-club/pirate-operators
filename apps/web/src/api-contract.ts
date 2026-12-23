@@ -166,6 +166,9 @@ export interface CommunityJobView {
   catalog?: {state:"pending"|"complete";stage:string};
   /** Finished steps of this job. Absent once it has stopped. */
   progress?: { completed: number; total: number };
+  /** The chain has confirmed this post. Never taken back. The community may not
+   * list the song yet: only the phase "published" says so. */
+  posted?: true;
   errorCode: string | null;
   resumable: boolean;
 }

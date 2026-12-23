@@ -33,6 +33,7 @@ Exit `0` emits a single allowlisted JSON report on stdout. Exit `1` emits a sani
 - Queue state: `stateRoots.jobs` workerd SQLite tables (`_cf_KV` keys `identity`, `stats`, `m:*`, `t:*`, `d:*` and `_cf_ALARM`) inspected via private copies only, without reading or emitting message bodies.
 - Owner windows: `web2-publishing-activation.json` grant window, `pin-journal.sqlite` `owner_budget_windows`, and optional Dance owner context expiry.
 - Removals of public videos: `publicRemovals.pending` counts videos that were withdrawn or revoked, whose files, pins or post are not all gone yet. `null` means unknown, never zero. Require `pending` to be `0` before a configuration change.
+- Posted songs that do not show: `unlistedPosts.count` counts songs whose post was confirmed on the chain at least 15 minutes ago and that the community does not list yet. `oldestConfirmedAt` is the oldest such time. `null` as the count means unknown, never zero. Their authors read "Posted". Do not post them again. Use `--job <id>` for one song.
 - Publication correlation (`--job <id>`): separates `configurationRevision`, `publicationRevision` (from catalog `intent_json` or publication result), and `jobRowRevision` (`publication_jobs.revision` row counter); derives the step sequence from the job's own captured policy (`jobSteps`); correlates `external_operations`, `external_operation_reconciliations`, `publication_catalog_obligations`, and `pin-journal.sqlite`; reports lease/due times and explains refusals or holds by `stage` and `field`.
 
 ## Read-only and fail-closed guarantees

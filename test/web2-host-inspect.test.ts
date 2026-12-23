@@ -435,6 +435,62 @@ test("unfinished removals of public videos are counted, and unknown is never zer
   }
 });
 
+test("a posted song that does not show after 15 minutes is counted, and unknown is never zero", async () => {
+  const fx = await createInstalledHostFixture(), minute = 60_000;
+  const inspect = () => inspectWeb2Host({ configurationFile: fx.configFile, now: () => fx.nowMs });
+  const change = (run: (db: DatabaseSync) => void) => {
+    const db = new DatabaseSync(fx.d1Path);
+    try {
+      run(db);
+    } finally {
+      db.close();
+    }
+  };
+  const song = (id: string, confirmedAt: number | null, options: { phase?: string; status?: string; step?: string; communityId?: string } = {}) => {
+    insertPublicationJob(fx.d1Path, {
+      id, updatedAt: fx.nowMs, phase: options.phase ?? "catalog_confirm", errorCode: "catalog_pending", communityId: options.communityId,
+    });
+    change((db) =>
+      db.prepare(
+        `INSERT INTO external_operations(operation_id, job_id, step, request_hash, request_json, status, started_at, completed_at)
+         VALUES(?,?,?,?,?,?,?,?)`,
+      ).run(`op-${id}`, id, options.step ?? "publication", "0x" + "74".repeat(32), "{}", options.status ?? "confirmed", 1, confirmedAt));
+  };
+  const lines = (report: Web2HostInspectionReport) => report.explanations.filter((e) => e.code === "posted_song_not_listed");
+  try {
+    // The fixture brings a song of its own, which is not what this counts.
+    change((db) => db.exec("DELETE FROM external_operations WHERE step='publication'"));
+    song("recent", fx.nowMs - 15 * minute + 1);
+    song("listed", fx.nowMs - 90 * minute, { phase: "published" });
+    song("not-confirmed", fx.nowMs - 90 * minute, { status: "uncertain" });
+    song("only-pinned", fx.nowMs - 90 * minute, { step: "pin_audio" });
+    song("foreign", fx.nowMs - 90 * minute, { communityId: "0x" + "ef".repeat(32) });
+    const clean = await inspect();
+    assert.deepEqual(clean.unlistedPosts, { count: 0, oldestConfirmedAt: null });
+    assert.deepEqual(lines(clean), []);
+
+    song("waits", fx.nowMs - 15 * minute);
+    song("waits-longer", fx.nowMs - 80 * minute, { phase: "uncertain" });
+    const report = await inspect();
+    assertNoSecrets(report);
+    assert.deepEqual(report.unlistedPosts, { count: 2, oldestConfirmedAt: fx.nowMs - 80 * minute });
+    assert.equal(lines(report).length, 1);
+    assert.match(lines(report)[0]!.explanation, /^2 posted songs are still not shown/);
+
+    song("no-time", null);
+    await assert.rejects(inspect(), (error: unknown) =>
+      error instanceof Web2HostInspectError && error.code === "sqlite_integrity_failed");
+    change((db) => db.exec("DELETE FROM external_operations WHERE job_id='no-time'"));
+
+    // Without a signed community the songs cannot be attributed.
+    await rm(join(fx.root, "binding", "web2-original.json"));
+    await rm(join(fx.root, "admission", "web2-host-admission.json"));
+    assert.deepEqual((await inspect()).unlistedPosts, { count: null, oldestConfirmedAt: null });
+  } finally {
+    await fx.cleanup();
+  }
+});
+
 test("refuses malformed or tampered custody and unreadable low balance jobs before any RPC", async () => {
   const refuses = async (fx: Awaited<ReturnType<typeof createInstalledHostFixture>>, code: string) => {
     let rpcCalled = false;

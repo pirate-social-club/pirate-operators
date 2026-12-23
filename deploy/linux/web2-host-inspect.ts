@@ -23,6 +23,7 @@ import {
   UNREGISTERED_OWNER_POLICY_VERSION,
 } from "../../packages/community/owner-policy.ts";
 import { jobSteps, type PublicationStep } from "../../packages/community/publication-store.ts";
+import { confirmedPost } from "../../packages/community/confirmed-post.ts";
 import { UNFINISHED_PUBLIC_REMOVAL } from "../../packages/community-media/public-removal.ts";
 import {
   privateDirectory,
@@ -59,6 +60,8 @@ const NONZERO_BYTES32_RE = /^0x(?!0{64}$)[0-9a-fA-F]{64}$/;
 const NONZERO_ADDRESS_RE = /^0x(?!0{40}$)[0-9a-fA-F]{40}$/;
 const RPC_UINT256_RE = /^0x(?:0|[1-9a-fA-F][0-9a-fA-F]{0,63})$/;
 const LOW_BALANCE_CODE = "publication_publisher_balance_low";
+/** Its author reads "Posted" and that it will show soon. After this time somebody should look. */
+const UNLISTED_POST_MS = 15 * 60_000;
 const SAFE_CODE_RE = /^[a-z0-9_]{1,100}$/;
 const SAFE_ID_RE = /^[A-Za-z0-9:_-]{1,200}$/;
 const KNOWN_PHASES = new Set([
@@ -917,6 +920,28 @@ async function inspectPublications(
   const lowBalanceJobIds = new Set<string>();
   let mediaTableRead = false;
   let pendingRemovals = 0;
+  let postsRead = false;
+  let unlistedPosts = 0;
+  let oldestUnlistedAt: number | null = null;
+
+  function collectUnlistedPosts(db: DatabaseSync) {
+    const rows = db.prepare(
+      `SELECT authority_json, (SELECT max(completed_at) FROM external_operations o
+         WHERE o.job_id=publication_jobs.job_id AND o.step='publication' AND o.status='confirmed') AS confirmed_at
+       FROM publication_jobs WHERE phase<>'published' AND ${confirmedPost("publication_jobs")}`,
+    ).all() as Array<{ authority_json: string; confirmed_at: number | null }>;
+    for (const row of rows) {
+      const auth = parseDbJsonObject(row.authority_json, "publication", "publication_jobs.authority_json");
+      if (typeof auth.communityId !== "string" || auth.communityId.toLowerCase() !== expectedCommunityId) continue;
+      if (!Number.isSafeInteger(row.confirmed_at) || row.confirmed_at! < 0) {
+        throw new Web2HostInspectError("sqlite_integrity_failed", "publication", "external_operations.completed_at",
+          "Confirmed post has an invalid completed_at.");
+      }
+      if (nowMs - row.confirmed_at! < UNLISTED_POST_MS) continue;
+      unlistedPosts++;
+      oldestUnlistedAt = Math.min(oldestUnlistedAt ?? row.confirmed_at!, row.confirmed_at!);
+    }
+  }
 
   function collectLowBalanceJobs(db: DatabaseSync) {
     const rows = db.prepare(
@@ -1169,6 +1194,10 @@ async function inspectPublications(
       }
       jobTableRead = true;
       if (expectedCommunityId !== null) collectLowBalanceJobs(db);
+      if (expectedCommunityId !== null && tables.has("external_operations")) {
+        collectUnlistedPosts(db);
+        postsRead = true;
+      }
       if (!jobId) return;
       const candidate = buildJobView(db, tables, jobId);
       if (candidate) {
@@ -1198,11 +1227,22 @@ async function inspectPublications(
       explanation: `${pendingRemovals} removal${pendingRemovals === 1 ? "" : "s"} of public videos unfinished. Do not change the configuration.`,
     });
   }
+  if (unlistedPosts > 0) {
+    explanations.push({
+      stage: "publication", field: "publication_jobs.phase", code: "posted_song_not_listed",
+      explanation: `${unlistedPosts} posted song${unlistedPosts === 1 ? " is" : "s are"} still not shown after 15 minutes. Do not post again.`,
+    });
+  }
   return {
     publications: { databasePresent: dbFiles.length > 0, totalJobs, countsByPhase },
     // Null means unknown, as below.
     publicRemovals: {
       pending: mediaTableRead ? pendingRemovals : null,
+    },
+    // Null means unknown, as below.
+    unlistedPosts: {
+      count: postsRead ? unlistedPosts : null,
+      oldestConfirmedAt: oldestUnlistedAt as number | null,
     },
     job: foundJob as ReturnType<typeof buildJobView> | null,
     // Null means unknown: no signed community to match, or no job table to read.
@@ -1435,7 +1475,7 @@ export async function inspectWeb2Host(options: InspectWeb2HostOptions) {
     );
   }
 
-  const { publications, publicRemovals, job, lowBalanceJobs } = await inspectPublications(
+  const { publications, publicRemovals, unlistedPosts, job, lowBalanceJobs } = await inspectPublications(
     policy.graph.stateRoots.database, jobId, communityId, nowMs, fundedPinStates, explanations, options.afterSnapshotCopyHook,
   );
 
@@ -1556,6 +1596,7 @@ export async function inspectWeb2Host(options: InspectWeb2HostOptions) {
     publisher: { address: publisherAddress, balance: publisherBalance, lowBalanceJobs },
     publications,
     publicRemovals,
+    unlistedPosts,
     job,
     ...(continuity !== undefined ? { continuity } : {}),
     ...(continuityDiff !== undefined ? { continuityDiff } : {}),
