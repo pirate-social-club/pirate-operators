@@ -17,8 +17,6 @@ import {
   type TrustAnchor,
 } from "./installed-records.ts";
 import {
-  acceptVerifiedArtifacts,
-  handOverVerifiedArtifacts,
   verifyWeb2BootstrapRelease,
   installedExecutionPaths,
   type Web2BootstrapRelease,
@@ -28,7 +26,7 @@ import { readConsumedWeb2Original, requiresWeb2RecoveryOriginal } from "./web2-r
 import type { HostedOriginPorts } from "../../apps/community-wizard/server/web2-hosted-origin.ts";
 import type { Journal } from "../../apps/community-wizard/server/web2-journal.ts";
 import { privateDirectory } from "./backend-state.ts";
-import { acceptStartHandover } from "./web2-start-handover.ts";
+import { acceptStartHandover, scopeAfterStart } from "./web2-start-handover.ts";
 import { readOwnerLinkRequest } from "./web2-owner-link.ts";
 import { assertSharedDirectories } from "./shared-ingress.ts";
 import { requireBootParent } from "./local-installation.ts";
@@ -307,12 +305,8 @@ export async function createWeb2BootstrapInstallation(
   // every release path with the check of the service start and read all bytes
   // only if one moved. Everything that writes, starts or activates reads all
   // release files itself, as does a service whose start handed no check over.
-  const observingScope = () => {
-    const scope = createInstalledArtifactVerificationScope();
-    if (verificationScope)
-      acceptVerifiedArtifacts(scope, handOverVerifiedArtifacts(verificationScope));
-    return scope;
-  };
+  const observingScope = () => verificationScope
+    ? scopeAfterStart(verificationScope) : createInstalledArtifactVerificationScope();
   const port: LinuxWeb2Installation = {
     handshakeRedirectServed: () => installation?.handshakeRedirectServed?.(),
     stateWriterConflicts: () => exclusive(() => binder.stateWriterConflicts()),
