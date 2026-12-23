@@ -155,7 +155,7 @@ class Machine(m.Host):
     def low_ports_restricted(self): return low
 s = m.Setup(Machine(), {"hostname": "${hostname}", "serverIpv4": "${serverIpv4}", "features": [], "drawingSender": False, "serviceUser": "u",
     "ports": {"front": ${front}, "inner": ${inner}, "upstream": 3}, "shipment": {"sha256": "1"}, **more})
-s.release, s.state = base / "release", base / "state"
+s.release, s.state, s.name = base / "release", base / "state", "site"
 s.done = {"verify": {"plans": "/p"}, "engine": {"daemonId": "e"}, "measure": {"network": "n", "config": {}}, "caddy": "c", "tools": "t",
           "identities": {}, **done}
 try:
