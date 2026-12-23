@@ -342,6 +342,27 @@ test("account change landing under an open Receive removes the old address and a
   for (const name of ["Receive", "Send", "Refresh balances"])
     expect(unloaded.buttons).not.toContain(name);
 });
+test("a refresh during a send keeps its screen and offers no second send", async ({ page }) => {
+  const errors = await fixture(page);
+  await page.getByRole("button", { name: "Send", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Send test USDm" });
+  await dialog.getByRole("button", { name: "Next", exact: true }).click();
+  await dialog.getByRole("button", { name: "Continue in wallet", exact: true }).click();
+  const check = dialog.getByText("Check your wallet for sends you approved.");
+  await expect(check).toBeVisible();
+  await expect.poll(() => count(page, "fixture_sends")).toBe(1);
+  const refresh = page.getByRole("button", { name: "Refresh balances" });
+  // Dispatched, so that a press outside the dialog is not what is tested here.
+  await page.evaluate(() => localStorage.setItem("fixture_hold_wallet", "true"));
+  await refresh.dispatchEvent("click");
+  await expect(refresh).toHaveText("Refreshing…");
+  await page.evaluate(() => (window as unknown as { releaseWalletRead(): void }).releaseWalletRead());
+  await expect(refresh).toHaveText("Refresh");
+  await expect(check).toBeVisible();
+  await expect(dialog.getByRole("button", { name: "Next", exact: true })).toHaveCount(0);
+  expect(await count(page, "fixture_sends")).toBe(1);
+  expect(errors).toEqual([]);
+});
 test("same-account refresh updates the balance on the same hub", async ({
   page,
 }) => {
