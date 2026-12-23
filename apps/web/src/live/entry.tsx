@@ -91,6 +91,7 @@ import { createHandleDisplayNameSync } from "../shell/profiles/handle-display-na
 import type {
   ShellFeatureContext,
   ShellIntegrations,
+  ShellPublicVideo,
 } from "../shell/interfaces.ts";
 import { DancePageLoading, danceLoadingKind } from "../dance/dance-page.tsx";
 
@@ -197,6 +198,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       createSignal<CommunityCapabilities | null>(null),
     [feed, setFeed] = createSignal<CommunityFeed | null>(null),
     [videoFeedVersion, setVideoFeedVersion] = createSignal(0),
+    [publicVideos, setPublicVideos] = createSignal<readonly ShellPublicVideo[] | undefined>(),
     [composerInitialVideo, setComposerInitialVideo] = createSignal<{
       readonly song: { readonly postId: string; readonly communityId: string };
       readonly danceIntent: "new_choreography";
@@ -2543,7 +2545,10 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
               ? `${session()?.csrf ?? "anonymous"}:${authorProfileRefresh()}`
               : (session()?.csrf ?? "anonymous")
           }
-          authorIds={feed()?.posts.map((song) => song.manifest.authorId) ?? []}
+          authorIds={[...new Set([
+            ...(feed()?.posts.map((song) => song.manifest.authorId) ?? []),
+            ...(publicVideos() ?? []).flatMap((video) => video.authorId ?? []),
+          ])].slice(0, 100)}
           navigate={(href) =>
             location.assign(
               fragmentNavigationHref(href, new URL(location.href)),
@@ -2618,9 +2623,11 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                             refreshKey={videoFeedVersion()}
                             moderation={videoModeration()}
                             onRevoked={onVideoRemoved}
+                            onVideos={setPublicVideos}
                           />
                         </DeferredFeatureBoundary>
                       ),
+                      publicVideos,
                     }
                   : {}),
               }}

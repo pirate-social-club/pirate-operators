@@ -3,7 +3,7 @@ import { createSignal } from "solid-js";
 import type { CommunityFeed } from "../api-contract.ts";
 import type { LibrarySong } from "./reference/your-songs-page.tsx";
 import type { CommunityPost } from "./reference/community-model.ts";
-import type { ShellIntegrations, ShellPostAuthors } from "./interfaces.ts";
+import type { ShellIntegrations, ShellPostAuthors, ShellPublicVideo } from "./interfaces.ts";
 import { publicPlaybackAccess } from "./playback-access.ts";
 import { activityUrl } from "./routing.ts";
 import { songArtworkSrc } from "./song-artwork.ts";
@@ -66,6 +66,22 @@ const songPublishedAt = (song: CommunityFeed["posts"][number]) =>
   song.manifest.publishedAt
     ? new Date(song.manifest.publishedAt * 1000).toISOString()
     : undefined;
+/** Puts the videos among the songs, newest first, and keeps each list's own
+ * order. A live post stays on top; a song without a time is an old one. */
+export function withVideosByTime(
+  posts: readonly CommunityPost[],
+  videos: readonly CommunityPost[],
+): CommunityPost[] {
+  const time = (post: CommunityPost) =>
+    post.live ? Infinity : post.publishedAt ? Date.parse(post.publishedAt) : -Infinity;
+  const merged: CommunityPost[] = [];
+  let next = 0;
+  for (const post of posts) {
+    while (next < videos.length && time(videos[next]!) > time(post)) merged.push(videos[next++]!);
+    merged.push(post);
+  }
+  return [...merged, ...videos.slice(next)];
+}
 /** Preserve server ordering. No rating, time, engagement or profile is inferred. */
 export function projectSongPosts(
   feed: CommunityFeed,
@@ -102,28 +118,64 @@ export function projectSongPosts(
 export function createPostProjector(): (
   feed: CommunityFeed,
   authors?: ShellPostAuthors,
+  videos?: readonly ShellPublicVideo[],
 ) => CommunityPost[] {
   const projections = new WeakMap<
     object,
     { post: CommunityPost; last: AuthorJoin; setJoin: (join: AuthorJoin) => void }
   >();
-  return (feed, authors) => {
-    const joinOf = authorJoinResolver(feed, authors);
-    const songPosts = feed.posts.map((song): CommunityPost => {
-      const join = joinOf(song.manifest.authorId);
-      const cached = projections.get(song);
-      if (cached) {
-        if (!sameJoin(cached.last, join)) {
-          cached.last = join;
-          cached.setJoin(join);
-        }
-        return cached.post;
+  const keep = (
+    source: object,
+    join: AuthorJoin,
+    build: (join: () => AuthorJoin) => CommunityPost,
+  ): CommunityPost => {
+    const cached = projections.get(source);
+    if (cached) {
+      if (!sameJoin(cached.last, join)) {
+        cached.last = join;
+        cached.setJoin(join);
       }
-      const [joinValue, setJoin] = createSignal<AuthorJoin>(join, {
-        equals: sameJoin,
-        ownedWrite: true,
-      });
-      const post: CommunityPost = {
+      return cached.post;
+    }
+    const [joinValue, setJoin] = createSignal<AuthorJoin>(join, {
+      equals: sameJoin,
+      ownedWrite: true,
+    });
+    const post = build(joinValue);
+    projections.set(source, { post, last: join, setJoin });
+    return post;
+  };
+  return (feed, authors, videos = []) => {
+    const joinOf = authorJoinResolver(feed, authors);
+    const videoPosts = videos.map((video) =>
+      keep(video, video.authorId ? joinOf(video.authorId) : {}, (joinValue) => ({
+        id: video.id,
+        kind: "video",
+        title: video.title,
+        body: "",
+        technicalAuthorId: video.authorId,
+        publishedAt: new Date(video.readyAt).toISOString(),
+        get authorHandle() {
+          return joinValue().handle;
+        },
+        get authorAvatarSrc() {
+          return joinValue().avatarSrc;
+        },
+        get authorHref() {
+          return joinValue().href;
+        },
+        get video() {
+          return video.picture();
+        },
+        get menuActions() {
+          return video.menuActions();
+        },
+        readPlayback: async () => {
+          throw new Error("Videos play in place");
+        },
+      })));
+    const songPosts = feed.posts.map((song) =>
+      keep(song, joinOf(song.manifest.authorId), (joinValue) => ({
         id: song.manifest.postId,
         kind: "song",
         title: song.manifest.title,
@@ -142,11 +194,8 @@ export function createPostProjector(): (
           return joinValue().href;
         },
         readPlayback: async () => publicPlaybackAccess(song.audioUrl),
-      };
-      projections.set(song, { post, last: join, setJoin });
-      return post;
-    });
-    return [...projectLivePosts(feed), ...songPosts];
+      })));
+    return withVideosByTime([...projectLivePosts(feed), ...songPosts], videoPosts);
   };
 }
 

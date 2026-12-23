@@ -704,7 +704,9 @@ export class CommunityMedia {
 
 const feedItem = (record: MediaRecord, title: string): MediaFeedPage["items"][number] => ({
   id: record.id,
-  ...(record.videoPost?.transactionHash ? { postId: record.videoPost.postId } : {}),
+  ...(record.videoPost?.transactionHash
+    ? { postId: record.videoPost.postId, authorId: record.videoPost.authorId }
+    : {}),
   songKey: record.songKey,
   songRevision: record.songRevision,
   title,
