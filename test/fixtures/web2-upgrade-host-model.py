@@ -6,21 +6,32 @@ does not, and either its own boot unit or the operator goes on.
 """
 import importlib.util
 import io
+import json
+import os
 from pathlib import Path
+import signal
+import subprocess
 import sys
+import tempfile
+import threading
+import time
 import unittest
 from unittest import mock
 
 LINUX = Path(__file__).resolve().parents[2] / "deploy/linux"
 sys.path.insert(0, str(LINUX / "web2-upgrade-host"))
+import account  # noqa: E402
+import base  # noqa: E402
 import host  # noqa: E402
 import owner  # noqa: E402
+import prepare  # noqa: E402
 import switch  # noqa: E402
 
 spec = importlib.util.spec_from_file_location("cli", LINUX / "web2-upgrade-host-cli.py")
 cli = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(cli)
 
+APPROVED = owner.Approved  # The other tests replace it.
 WEB, AGENT = "pirate-web2-site.service", "pirate-web2-agent-site.service"
 PLAN = {"web": WEB, "agent": AGENT, "old": {WEB: "web-1", AGENT: "agent-1"}, "new": {WEB: "web-2", AGENT: "agent-2"}}
 BEFORE = ["prepared", "staged", "stopping", "stopped", "backing_up", "backed_up", "retiring_prior", "retired_prior",
@@ -43,7 +54,7 @@ class Server:
         self.done["facts"] = self.facts
         self.done["candidate"] = {"restartDeadlineAt": 1234567890123}
         self.expired, self.refuse, self.lost_container, self.left = False, set(), False, []
-        self.live, self.payment, self.said = False, None, ""
+        self.live, self.payment, self.why, self.said, self.copies, self.late = None, None, None, "", 0, None
 
     def effect(self, name, change):
         self.count += 1
@@ -72,6 +83,7 @@ class Server:
 
     # What the command uses of Host.
     def open(self): pass
+    def clear_copies(self): pass
     def drop_stop_rule(self, unit): pass
     def repeat(self): return "the same command"
     def boot_unit(self): return "boot.service"
@@ -86,10 +98,13 @@ class Server:
     def owner_approved(self): return "owner" in self.done
     def verify_owner(self): pass
     check_rewards = host.Host.check_rewards
-    def helper(self, action, **_): return {"code": self.payment if action == "reward-payments" else None}
-    def check_live(self): switch.require(not self.live, "live_work_unfinished")
+    check_live = host.Host.check_live
+    def helper(self, action, **_):
+        self.copies += 1  # Each of these questions copies the database to /tmp.
+        return {"code": {"reward-payments": self.payment, "live-work": self.live}[action], **({"why": self.why} if self.why else {})}
     def check_docker(self): pass
     def check_space(self): pass
+    real_check_space = host.Host.check_space
     def reachable(self): return False  # As behind some routers.
     def site_answers(self): return WEB in self.running and self.lock == "service"
     def sync_enablement(self): self.effect("sync", lambda: None)
@@ -126,6 +141,8 @@ class Server:
 
     def terminate(self, unit):
         def change():
+            if unit == WEB and self.late and self.running.get(WEB) == "web-1":
+                self.live = self.late  # Someone went live after the last look and before the stop.
             self.running.pop(unit, None)
             if unit == WEB and self.lock == "service":
                 self.lock = None
@@ -136,7 +153,7 @@ class Server:
         self.effect("write " + unit, lambda: self.files.__setitem__(unit, data))
 
     def status(self):
-        state = self.moving or ("in_progress" if self.journal else "completed" if self.boot == 2 else "idle")
+        state = self.moving or ("in_progress" if self.journal not in (None, "completed") else "completed" if self.boot == 2 else "idle")
         return {"state": state, "activeGeneration": self.boot, "journalPhase": self.journal,
                 "forwardOnlyBoundaryCrossed": self.boot == 2 or self.journal == "starting"}
 
@@ -156,10 +173,11 @@ class Server:
             return False
         if action in ("rollback", "restore-backup"):
             moving = "rolling_back" if action == "rollback" else "restoring"
-            if self.moving not in (None, moving) or (self.journal == "starting") != (action == "restore-backup"):
+            if self.boot == 2 or self.moving not in (None, moving) or (self.journal == "starting") != (action == "restore-backup"):
                 return False
             self.effect(action + " begins", lambda: setattr(self, "moving", moving))
-            if self.lost_container and not flags:
+            assert action == "rollback" or "--successor-never-opened" in flags, "a job of the new version keeps the site down"
+            if self.lost_container and "--allow-absent-pre-swap-successor" not in flags:
                 return False
             def finish():
                 self.moving = self.journal = None
@@ -169,17 +187,21 @@ class Server:
         assert flags == ("--wait-for-chain-until", "1234567890123"), "the site would stay closed past the signed moment"
         if self.moving:
             return False
-        if self.boot == 2:
-            return True
         order = [*self.phases, "starting"]
-        for phase in order[order.index(self.journal) if self.journal else 0:]:
+        for phase in order[order.index(self.journal) if self.journal else 0:] if self.boot == 1 else []:
             self.effect("phase " + phase, lambda: setattr(self, "journal", phase))
             if phase == self.fail_at:
                 self.fail_at = phase if self.always else None
                 return False
         def complete():
-            self.boot, self.journal = 2, None
-        self.effect("completed", complete)
+            self.boot, self.journal = 2, "completed"
+        if self.boot == 1:
+            self.effect("phase completed", complete)
+        if self.journal and self.fail_at == "completed":
+            self.fail_at = "completed" if self.always else None
+            return False
+        if self.journal:
+            self.effect("journal removed", lambda: setattr(self, "journal", None))
         return True
 
 
@@ -200,7 +222,7 @@ def command(server, *flags):
 
 def command_into(out, server, *flags):
     with (mock.patch.object(host, "Host", lambda *_: server), mock.patch.object(owner, "Approved", Owner), mock.patch.object(cli.signal, "signal"),
-          mock.patch("sys.stdout", out), mock.patch("sys.stderr", io.StringIO())):
+          mock.patch("sys.stdout", out), mock.patch("sys.stderr", out)):
         return cli.upgrade(Path("/srv/release"), "0" * 64, set(flags), "site")
 
 
@@ -237,7 +259,7 @@ class Upgrade(unittest.TestCase):
     def test_a_power_cut_at_any_moment_needs_nobody(self):
         for phases in (BEFORE, ROTATED):
             self.every_cut(nobody, phases=phases)
-            for phase in [*phases, "starting"]:
+            for phase in [*phases, "starting", "completed"]:
                 self.every_cut(nobody, phases=phases, fail_at=phase)
             self.every_cut(nobody, phases=phases, fail_at="starting", always=True)
 
@@ -246,7 +268,7 @@ class Upgrade(unittest.TestCase):
             for _ in range(4):
                 if command(s) in (0, 4):
                     return
-        for phase in (None, "created", "starting"):
+        for phase in (None, "created", "starting", "completed"):
             self.every_cut(repeat, fail_at=phase)
         self.every_cut(repeat, fail_at="starting", always=True)
 
@@ -260,6 +282,41 @@ class Upgrade(unittest.TestCase):
         s.fail_at = None
         self.assertEqual(command(s), 0)  # A repeat asks the owner again.
         self.ends(s, 2)
+
+    def test_a_completed_upgrade_with_its_journal_is_not_done(self):
+        """The service refuses to start over the journal, and `done` ends every repeat."""
+        s = Server(fail_at="completed", always=True)
+        self.assertEqual(command(s), 5)
+        self.assertEqual((s.stage(), s.running.get(WEB), s.on, s.armed), ("held", None, set(), True))
+        s.always, s.fail_at = False, None
+        nobody(s)
+        self.ends(s, 2)
+
+    def test_a_person_who_was_cut_while_completing_it_by_hand_can_repeat(self):
+        s = Server(fail_at="created", always=True)
+        s.refuse.add("rollback")
+        self.assertEqual((command(s), s.stage()), (5, "undo"))
+        s.boot, s.journal, s.moving = 2, "completed", None
+        self.assertEqual((command(s), s.stage()), (5, "held"))
+        self.assertEqual(command(s), 0)
+        self.ends(s, 2)
+
+    def test_a_restore_that_a_person_gave_up_ends_with_a_repeat(self):
+        """Giving it up keeps the new version and the journal, which holds its work."""
+        for still_refused, code, generation in ((False, 4, 1), (True, 0, 2)):
+            with self.subTest(still_refused=still_refused):
+                s = Server(fail_at="starting", always=True)
+                s.refuse.add("restore-backup")
+                self.assertEqual(command(s), 5)
+                s.moving, s.always, s.fail_at = "restoring", False, None
+                self.assertEqual((command(s), s.moving), (5, "restoring"))
+                s.moving = None  # By hand: abort-restore-pre-swap.
+                if not still_refused:
+                    s.refuse.clear()
+                while (last := command(s)) == 5:
+                    pass
+                self.assertEqual(last, code)
+                self.ends(s, generation)
 
     def test_a_restore_that_lost_the_new_container_goes_on(self):
         s = Server(fail_at="starting", always=True)
@@ -288,15 +345,17 @@ class Upgrade(unittest.TestCase):
         self.ends(s, 1)
 
     def test_unfinished_live_work_costs_no_outage_and_no_approval(self):
-        s = Server()
-        s.live = True
-        self.assertEqual(command(s), 1)
-        self.assertNotIn("terminate " + WEB, s.trace)
-        self.assertTrue(s.owner_approved())
-        self.ends(s, 1)
-        s.live = False
-        self.assertEqual(command(s), 0)
-        self.ends(s, 2)
+        for code in ("web2_live_paid_capture_active", "web2_live_capture_active"):
+            with self.subTest(code=code):
+                s = Server()
+                s.live = code
+                self.assertEqual(command(s), 1)
+                self.assertNotIn("terminate " + WEB, s.trace)
+                self.assertTrue(s.owner_approved())
+                self.ends(s, 1)
+                s.live = None
+                self.assertEqual(command(s), 0)
+                self.ends(s, 2)
 
     def test_an_open_prize_payment_costs_no_outage_and_no_approval(self):
         s = Server()
@@ -305,9 +364,54 @@ class Upgrade(unittest.TestCase):
         self.assertNotIn("terminate " + WEB, s.trace)
         self.assertTrue(s.owner_approved())
         self.ends(s, 1)
-        s.payment = "web2_upgrade_reward_payment_state_unavailable"  # The tool decides.
+        s.payment = None
         self.assertEqual(command(s), 0)
-        self.assertIn("reward_payments_unknown", s.said)
+        self.ends(s, 2)
+
+    def test_a_state_that_cannot_be_read_costs_no_outage_and_no_approval(self):
+        for name, code in (("live", "web2_live_paid_state_unavailable"), ("live", "web2_live_state_unavailable"),
+                           ("payment", "web2_upgrade_reward_payment_state_unavailable")):
+            with self.subTest(code=code):
+                s = Server()
+                setattr(s, name, code)
+                # The operator reads the true reason.
+                for s.why, told in ((None, "may be damaged"), ("busy", "wrote to it during every try"), ("full", "no room")):
+                    self.assertEqual(command(s), 1)
+                    self.assertIn(told, s.said)
+                self.assertNotIn("terminate " + WEB, s.trace)
+                self.assertTrue(s.owner_approved())
+                self.ends(s, 1)
+
+    def test_every_disk_that_is_written_is_checked_before_the_stop(self):
+        gib, tight, left = 1024 ** 3, None, 1024 ** 2
+        size = {"/run/systemd/system": gib}  # A part of the memory.
+        names = ["/state/database", "/state/maintenance", "/state", "/binding", "/srv/release", "/docker", "/var/lib/pirate-web2-upgrade",
+                 "/var/lib/pirate-web2-setup", "/var/lib/pirate-web2-keys", "/etc/systemd/system", *size]
+        def disk(path):
+            if str(path) == tight:
+                return names.index(str(path)), left
+            return names.index(str(path)), size.get(str(path), 100 * gib)
+        s = Server()
+        s.facts.update(stateRoot="/state", databaseDirectory="/state/database", maintenanceDirectory="/state/maintenance", bindingDirectory="/binding",
+                       databaseCopies={"maintenance": 3, "database": 2})
+        s.done["place"] = {"root": "/srv/release"}
+        s.as_service, s.docker_folders = lambda args: str(gib).encode(), lambda: ["/docker"]
+        s.check_space = s.real_check_space
+        with mock.patch.object(base, "disk", disk):
+            for tight in names:
+                with self.subTest(full=tight):
+                    self.assertEqual(command(s), 1)
+                    self.assertEqual(s.copies, 0)
+                    self.assertNotIn("terminate " + WEB, s.trace)
+                    self.assertTrue(s.owner_approved())
+            # Room to go forward but not back: one byte less than 3 and 2 copies of 1 GiB.
+            for tight, copies in (("/state/maintenance", 3), ("/state/database", 2)):
+                left = (copies + 2) * gib + gib // 2 - 1
+                with self.subTest(nearly=tight):
+                    self.assertEqual(command(s), 1)
+                    self.assertNotIn("terminate " + WEB, s.trace)
+            left += 1
+            self.assertEqual(command(s), 0)
         self.ends(s, 2)
 
     def test_the_old_version_returns_with_the_reason(self):
@@ -318,6 +422,107 @@ class Upgrade(unittest.TestCase):
         self.ends(s, 1)
         self.assertIn('"reason": "web2_live_paid_capture_active"', s.said)
         self.assertIn("Repeat the command when it has ended", s.said)
+
+    def test_a_look_at_the_database_that_is_interrupted_leaves_no_copy(self):
+        """A real program that Ctrl-C does not reach, because it has its own session."""
+        h = host.Host("site", "a" * 64)
+        with tempfile.TemporaryDirectory() as folder:
+            program = ("import os, sys, time; os.mkdir(f'{sys.argv[1]}/pirate-web2-inspect-{os.getpid()}-abc123', 0o700); time.sleep(60)")
+            h.release_tool = lambda *_, feed: h.run([sys.executable, "-c", program, folder], feed=feed)
+            h.as_service = lambda args: account.files([args[0], folder])
+            def press():
+                for _ in range(1000):
+                    if os.listdir(folder):
+                        break
+                    time.sleep(0.01)
+                os.kill(os.getpid(), signal.SIGINT)
+            before = signal.signal(signal.SIGINT, signal.default_int_handler)
+            try:
+                with mock.patch.object(account, "UID", os.getuid()):
+                    threading.Thread(target=press).start()
+                    with self.assertRaises(KeyboardInterrupt):
+                        h.helper("live-work", service="/service.json")
+            finally:
+                signal.signal(signal.SIGINT, before)
+            self.assertEqual(os.listdir(folder), [])
+
+    def test_the_first_run_of_a_release_clears_what_another_one_left(self):
+        with tempfile.TemporaryDirectory() as folder:
+            gone = subprocess.Popen(["true"])
+            gone.wait()
+            os.mkdir(f"{folder}/pirate-web2-inspect-{gone.pid}-abc123", 0o700)
+            h = host.Host("site", "b" * 64)
+            h.save = lambda name, value: h.done.__setitem__(name, value)
+            h.installed_facts = lambda _: {"stateRoot": "/state", "priorRoot": "/srv/old", "bindingDirectory": "/binding", "maintenanceDirectory": folder}
+            # Not the /tmp of this computer.
+            h.as_service = lambda args: account.files([args[0], *(path for path in args[1:] if path != "/tmp")])
+            left = []
+            h.check_space = lambda: left.append(os.listdir(folder))
+            h.check_docker = h.check_live = h.check_rewards = lambda: None
+            h.done["release"] = {"root": "/srv/new", "planDirectory": "/binding"}
+            copy = prepare.Copy(h, None)
+            copy.service_file = lambda: "/service.json"
+            with mock.patch.object(account, "UID", os.getuid()):
+                copy.look()
+            self.assertEqual(left, [[]])  # Before the space is counted.
+
+    def test_a_changed_site_after_a_fallback_gets_a_new_folder_for_its_signed_records(self):
+        """The issuer signs one plan in a folder and refuses every other one there."""
+        site = {"stateRoot": "/state", "priorRoot": "/srv/old", "bindingDirectory": "/binding", "nextGeneration": 2, "telegram": None,
+                "priorExpiresAt": 1_900_000_000_000, "priorAdmissionExpiresAt": 1_900_000_000_000, "service": "/service.json"}
+        h = host.Host("site", "a" * 64)
+        h.save = lambda name, value: h.done.__setitem__(name, value)
+        h.installed_facts = lambda _: dict(site)
+        h.check_docker = h.check_space = h.check_live = h.check_rewards = h.clear_copies = lambda: None
+        h.done.update(release={"root": "/srv/new", "planDirectory": "/binding"}, place={"root": "/srv/new"}, verify={"imageId": "sha256:1"})
+        copy, clock, signed = APPROVED(h, None), 1_800_000_000, {}
+        copy.service_file = lambda: "/service.json"
+        def attempt():
+            """Up to the signature of the host, as the command and the issuer do it."""
+            copy.look()
+            h.step("measure", lambda: [])
+            h.step("window", copy.window)
+            h.step("candidate", lambda: copy.candidate({}))
+            chosen = h.done["candidate"]
+            plan = (h.done["window"]["issuedAt"], json.dumps(h.facts, sort_keys=True))
+            self.assertEqual(signed.setdefault(chosen["keys"], plan), plan, "web2_successor_issuer_refused")
+            return chosen["keys"]
+        with mock.patch("sys.stdout", io.StringIO()), mock.patch.object(prepare.time, "time", lambda: clock):
+            first = attempt()
+            h.save_stage("rolled_back")
+            clock += 60
+            self.assertEqual(attempt(), first)  # Nothing changed, so the host's signature still holds.
+            h.save_stage("rolled_back")
+            site["telegram"] = {"botId": "1", "generation": 1}
+            clock += 60
+            self.assertNotEqual(attempt(), first)
+            self.assertEqual(attempt(), h.done["candidate"]["keys"])
+
+    def test_a_live_that_began_just_before_the_stop_goes_on(self):
+        whole = Server()
+        whole.late = "web2_live_capture_active"
+        self.assertEqual(command(whole), 1)
+        self.assertIn("terminate " + WEB, whole.trace)
+        self.assertNotIn("disable " + WEB, whole.trace)
+        self.assertIn("Repeat the command when it has ended", whole.said)
+        self.assertTrue(whole.owner_approved())
+        self.ends(whole, 1)
+        whole.late = whole.live = None
+        self.assertEqual(command(whole), 0)  # The approval still holds.
+        self.ends(whole, 2)
+        whole = Server()
+        whole.late = "web2_live_capture_active"
+        command(whole)
+        for number in range(1, whole.count + 1):
+            for after in (False, True):
+                with self.subTest(cut=whole.trace[number - 1], after=after):
+                    s = Server(cut=number, after=after)
+                    s.late = whole.late
+                    with self.assertRaises(Cut):
+                        command(s)
+                    s.cut = None
+                    nobody(s)
+                    self.ends(s, 1)
 
     def test_an_old_service_that_keeps_its_lock_starts_again(self):
         s = Server()

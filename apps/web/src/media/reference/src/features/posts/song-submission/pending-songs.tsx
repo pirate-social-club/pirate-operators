@@ -13,7 +13,7 @@ import type { SongSubmissionView } from "../media-submission/projection.ts";
 import {
   SONG_FAILED_HEADING,
   SONG_ON_HOLD_HEADING,
-  SONG_ON_HOLD_TEXT,
+  songViewHoldText,
   SONG_PAUSED_HEADING,
   SONG_PAUSED_TEXT,
   SONG_POSTED_HEADING,
@@ -121,7 +121,7 @@ function attention(
     case "processing_failed":
       return {
         text: songOnHold(view)
-          ? `${SONG_ON_HOLD_HEADING}. ${SONG_ON_HOLD_TEXT}`
+          ? `${SONG_ON_HOLD_HEADING}. ${songViewHoldText(view)}`
           : failed
             ? `${SONG_FAILED_HEADING}. ${failed}`
             : `${SONG_UNCONFIRMED_HEADING}. ${SONG_UNKNOWN_END_TEXT}`,

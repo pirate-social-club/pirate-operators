@@ -13,14 +13,18 @@
 // 10. The SSH line for the owner has gaps, or names an address of nobody.
 // 11. The service account's helper follows a planted link or keeps half a file.
 // 12. The release is built for a folder that the command refuses.
+// 13. A full disk is noticed only after the stop, or leaves a partial copy.
+// 14. A repeat after a fallback meets signed records of another plan, for ever.
+// 15. An interrupted look at the database leaves a copy of it, or clearing one
+//     takes the copy of a process that still reads it, or follows a link.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { chmod, chown, copyFile, mkdir, mkdtemp, readFile, readlink, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { chmod, chown, copyFile, mkdir, mkdtemp, readdir, readFile, readlink, realpath, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { createServer } from "node:https";
 import type { AddressInfo } from "node:net";
-import { tmpdir } from "node:os";
+import { tmpdir, uptime } from "node:os";
 import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { pathToFileURL } from "node:url";
@@ -120,15 +124,38 @@ from pathlib import Path
 s = importlib.util.spec_from_file_location("cli", sys.argv[1]); m = importlib.util.module_from_spec(s); s.loader.exec_module(m)
 base = Path(sys.argv[2])
 m.LIBRARY, m.COMMAND = base / "library", base / "sbin/community-upgrade"
-print(m.install(base / "release", sys.argv[3]))`, join(linux, cli), base, pin]);
+print(m.install(base / "release", sys.argv[3]))
+# An older copy can have installed this release. The new one offers its own second command.
+m.OPEN = base / "sbin/community-open"
+m.os.geteuid = lambda: 0
+m.__file__ = str(m.LIBRARY / sys.argv[3] / m.NAME)
+m.upgrade = lambda *a: 0
+m.main([str(base / "release"), sys.argv[3]])`, join(linux, cli), base, pin]);
   const refused = (code: string, pin?: string) =>
     assert.rejects(install(pin), (error: { stderr: string }) => JSON.parse(error.stderr).error === code);
+
+  // A disk that is full while the program is copied: an answer, and nothing left.
+  await assert.rejects(run(python, ["-I", "-B", "-c", `
+import errno, importlib.util, os, sys
+from pathlib import Path
+s = importlib.util.spec_from_file_location("cli", sys.argv[1]); m = importlib.util.module_from_spec(s); s.loader.exec_module(m)
+base = Path(sys.argv[2])
+m.LIBRARY, m.COMMAND = base / "library", base / "sbin/community-upgrade"
+def full(path): raise OSError(errno.ENOSPC, "full")
+m.sync, m.os.geteuid = full, lambda: 0
+m.owned = lambda path: path
+m.main([str(base / "release"), sys.argv[3]])`, join(linux, cli), base, digest]), (error: { stderr: string }) => {
+    const { error: code, cause } = JSON.parse(error.stderr);
+    return code === "upgrade_program_not_installed" && cause === "ENOSPC";
+  });
+  assert.deepEqual(await readdir(join(base, "library")), []);
 
   await refused("release_digest_mismatch", "0".repeat(64));
   await assert.rejects(readlink(join(base, "sbin/community-upgrade")), { code: "ENOENT" });
   const target = join(base, "library", digest);
   assert.equal((await install()).stdout.trim(), join(target, cli));
   assert.equal(await readlink(join(base, "sbin/community-upgrade")), join(target, cli));
+  assert.equal(await readlink(join(base, "sbin/community-open")), join(target, "web2-upgrade-host/open.py"));
   assert.equal(await readFile(join(target, "web2-upgrade-host/base.py"), "utf8"), program["web2-upgrade-host/base.py"]);
   await assert.rejects(readFile(join(target, "web2-upgrade-host/extra.py")), { code: "ENOENT" });
 
@@ -212,4 +239,25 @@ test("the service account's helper replaces whole files and follows no link", as
   await helper("new", "put", join(dirname(file), "link"), sha256("new"));
   assert.equal(await readFile(outside, "utf8"), "kept");
   await assert.rejects(helper("", "get", file, "2"), /file_too_large/);
+
+  // The copies of the database, with the process in the name.
+  const gone = run("/usr/bin/true", []), dead = gone.child.pid!;
+  await gone;
+  const copy = async (name: string, hours = 0) => {
+    const path = join(home, "pirate-web2-inspect-" + name), then = Date.now() / 1000 - hours * 3600;
+    await mkdir(path, { mode: 0o700 });
+    await writeFile(join(path, "snapshot.sqlite"), "a member's row");
+    if (root) await chown(path, 1000, 1000);
+    await utimes(path, then, then);
+  };
+  await copy(`${dead}-abc123`);
+  await copy(`${process.pid}-abc123`);
+  await copy(`${process.pid}-before`, uptime() / 3600 + 1);  // Of another process, before the restart.
+  await copy("abc123", 5);  // As an earlier release named it.
+  await copy("def456");
+  await symlink(outside, join(home, `pirate-web2-inspect-${dead}-link00`));
+  await helper("", "clear_copies", home);
+  assert.deepEqual((await readdir(home)).filter(name => name.startsWith("pirate-")).sort(),
+    [`${process.pid}-abc123`, `${dead}-link00`, "def456"].map(name => "pirate-web2-inspect-" + name).sort());
+  assert.equal(await readFile(outside, "utf8"), "kept");
 });

@@ -31,6 +31,10 @@ export interface PairedOperatorInputs {
   /** True only if this service compared the HOME it received with its signed target and they matched. */
   serviceHomeMatched?:boolean;
   clock?:PairedOperatorClock;
+  /** Root's request for a fresh link (web2-owner-link.ts): the SHA-256 of its code. */
+  ownerLink?():string;
+  /** Setup is over: this service shows its first code nowhere, and only root gets a new one. */
+  siteRuns?:boolean;
   assertHeld():Promise<void>;
   /** Run host recovery after the Wizard validates its state, before either listener opens. */
   beforeListen?():Promise<void>;
@@ -48,19 +52,21 @@ const RETURNING_HTML =
   "<p>If you used this page before, your setup is saved. The setup service restarted or your session ended, so you need a new code. Ask the administrator of this server for it.</p>";
 const PAIRING_REQUIRED_HTML =
   '<!doctype html><meta name="viewport" content="width=device-width"><title>Connect this operator</title><main role="alert"><h1>Pairing code required</h1><p>Already connected in another browser? Continue there. Only one browser can be connected at a time, and a private window counts as another one.</p><p>Your community keeps running.</p>' + RETURNING_HTML +
-  '<p>If your first code expired before you connected, reopen the private setup file and use the last code. If you started setup in a terminal, type <code>pair</code> there to get a new code.</p><p><a href="/">Open pairing page</a></p></main>';
+  '<p>If your first code expired before you connected, reopen the private setup file and use the last code. If you started setup in a terminal, type <code>pair</code> there to get a new code. Once the site runs, the administrator runs <code>sudo community-open</code> on the server to get a new link.</p><p><a href="/">Open pairing page</a></p></main>';
 const PAIRING_FORM_HTML =
   '<form method="post" action="/pair"><label>Private operator pairing code <input name="code" type="password" autocomplete="off" required></label><button>Connect</button></form>';
 const refusedCodeHtml = (title: string, rest: string) =>
   `<!doctype html><meta name="viewport" content="width=device-width"><title>${title}</title><main role="alert"><h1>${title}</h1>${rest}</main>`;
 const OPEN_PAIRING_PAGE = '<p><a href="/">Open pairing page</a></p>';
-const REFUSED_CODE_HTML = {
+const FROM_SETUP = "If you started setup in a terminal, type <code>pair</code> there.</p>" + OPEN_PAIRING_PAGE;
+const FROM_ROOT = "<p>The administrator runs <code>sudo community-open</code> on the server to get a new link.</p>" + OPEN_PAIRING_PAGE;
+const refusedCodePages = (siteRuns: boolean) => ({
   wrong: refusedCodeHtml("That code didn’t work", "<p>Copy it again.</p>" + PAIRING_FORM_HTML),
   locked: refusedCodeHtml("Too many tries",
-    "<p>A new code is in your private setup file in 30 minutes. If you started setup in a terminal, type <code>pair</code> there.</p>" + OPEN_PAIRING_PAGE),
+    siteRuns ? FROM_ROOT : "<p>A new code is in your private setup file in 30 minutes. " + FROM_SETUP),
   expired: refusedCodeHtml("Code expired",
-    "<p>The latest code is in your private setup file. If you started setup in a terminal, type <code>pair</code> there.</p>" + OPEN_PAIRING_PAGE),
-};
+    siteRuns ? FROM_ROOT : "<p>The latest code is in your private setup file. " + FROM_SETUP),
+});
 /** A link can carry the code after #. The code leaves the address first, so a
  * reload never sends a used or wrong one again. */
 const PAIRING_LINK_SCRIPT =
@@ -102,7 +108,7 @@ function writeOperatorDenied(
   res: ServerResponse,
   origin: string,
   hostChecked: boolean,
-  refused: keyof typeof REFUSED_CODE_HTML | null = null,
+  refusedHtml: string | null = null,
 ) {
   if (res.headersSent) {
     res.destroy();
@@ -115,7 +121,7 @@ function writeOperatorDenied(
         "Cache-Control": "no-store",
         "Referrer-Policy": "same-origin",
       })
-      .end(refused ? REFUSED_CODE_HTML[refused] : PAIRING_REQUIRED_HTML);
+      .end(refusedHtml ?? PAIRING_REQUIRED_HTML);
     return;
   }
   res
@@ -129,7 +135,7 @@ export async function startPairedOperator(value:PairedOperatorInputs){
   const input={...value,pairingSecret:Buffer.from(value.pairingSecret)};
   assert(input.frontPort!==input.innerPort && input.pairingSecret.length===32);
   assert(input.setup===undefined || input.setup==="linux" || input.setup==="linux-web2" || input.setup==="web2-upgrade" || input.setup==="web2-names");
-  const clock=input.clock??defaultPairedOperatorClock;
+  const clock=input.clock??defaultPairedOperatorClock,refusedPages=refusedCodePages(input.siteRuns===true);
   let activeRuntime:PairedOperatorRuntime|undefined;
   let activeProxy:ReturnType<typeof createServer>|undefined;
   const sessionState=createPairedOperatorSession(input.pairingSecret,clock);
@@ -165,7 +171,21 @@ export async function startPairedOperator(value:PairedOperatorInputs){
     // no-referrer Chrome sends Origin:null and the exact-origin guard refuses.
     // same-origin still withholds referrers from every cross-origin destination.
     res.setHeader("Cache-Control","no-store");res.setHeader("Referrer-Policy","same-origin");
-    if(sessionState.canServePairingForm() && req.method==="GET" && new URL(req.url??"/",origin).pathname==="/"){
+    // Only says that root's request is there to read. Anybody on this server may
+    // say so: without a new request from root, nothing changes.
+    if(input.ownerLink && req.method==="POST" && req.url==="/owner-link"){
+      req.resume();
+      let answer:object|undefined;
+      try{
+        await input.assertHeld();
+        // Nothing may wait between reading the request and taking it.
+        const codeSha256=input.ownerLink();
+        answer={codeSha256,...sessionState.acceptOwnerLink(codeSha256)};
+      }catch{}
+      res.writeHead(answer?200:409,{"Content-Type":"application/json"}).end(JSON.stringify(answer??{error:"owner_link_refused"}));return;
+    }
+    // A link opens "/". The page of a browser that is still paired has a query.
+    if(sessionState.canServePairingForm() && (!sessionState.isPaired() || req.url==="/") && req.method==="GET" && new URL(req.url??"/",origin).pathname==="/"){
       res.setHeader("Content-Type","text/html; charset=utf-8");
       res.end('<!doctype html><meta name="viewport" content="width=device-width"><title>Connect this operator</title>'+RETURNING_HTML+PAIRING_FORM_HTML+PAIRING_LINK_SCRIPT);return;
     }
@@ -209,7 +229,7 @@ export async function startPairedOperator(value:PairedOperatorInputs){
   })().catch(()=>{
     // A code can also have expired, or been the last allowed one, just now.
     const refused=sessionState.pairingRefusal() ?? (wrongCode && sessionState.canServePairingForm() ? "wrong" : null);
-    writeOperatorDenied(req,res,origin,hostChecked,refused);
+    writeOperatorDenied(req,res,origin,hostChecked,refused && refusedPages[refused]);
   });});
   activeProxy=proxy;await new Promise<void>((resolve,reject)=>{proxy.once("error",reject);proxy.listen(input.frontPort,"127.0.0.1",resolve);});
   sessionState.activateInitialPairing();

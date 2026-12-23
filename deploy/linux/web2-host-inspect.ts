@@ -2,8 +2,8 @@
  * Reads private records and private DB+WAL snapshot copies only; never opens
  * original SQLite files through SQLite, never acquires leases, never mutates
  * state, and never contacts chain RPC unless explicit --chain-read is set. */
-import { constants } from "node:fs";
-import { chmod, lstat, mkdtemp, open, readdir, realpath, rm } from "node:fs/promises";
+import { constants, mkdtempSync, rmSync } from "node:fs";
+import { chmod, lstat, open, readdir, realpath, rm, statfs } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, normalize, relative } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -54,12 +54,15 @@ import {
 
 const EXPECTED_CHAIN_ID = 6343n;
 const MAX_RPC_RESPONSE_BYTES = 4 * 1024 * 1024;
-const MAX_SQLITE_SNAPSHOT_BYTES = 512 * 1024 * 1024;
+/** Left free beside a snapshot. `community-upgrade` leaves more, so what it accepts fits here. */
+const SNAPSHOT_SPACE_LEFT = 16n * 1024n * 1024n;
 const RPC_TIMEOUT_MS = 5_000;
 const NONZERO_BYTES32_RE = /^0x(?!0{64}$)[0-9a-fA-F]{64}$/;
 const NONZERO_ADDRESS_RE = /^0x(?!0{40}$)[0-9a-fA-F]{40}$/;
 const RPC_UINT256_RE = /^0x(?:0|[1-9a-fA-F][0-9a-fA-F]{0,63})$/;
-const LOW_BALANCE_CODE = "publication_publisher_balance_low";
+export const LOW_BALANCE_CODE = "publication_publisher_balance_low";
+export const LOW_BALANCE_JOBS_SQL = `SELECT job_id, authority_json, updated_at FROM publication_jobs
+       WHERE error_code=? AND phase NOT IN ('published','failed')`;
 /** Its author reads "Posted" and that it will show soon. After this time somebody should look. */
 const UNLISTED_POST_MS = 15 * 60_000;
 const SAFE_CODE_RE = /^[a-z0-9_]{1,100}$/;
@@ -310,8 +313,8 @@ async function copyBoundedFromFd(
       const { bytesRead } = await fh.read(chunk, 0, chunk.length, null);
       if (bytesRead === 0) break;
       total += BigInt(bytesRead);
-      if (total > BigInt(MAX_SQLITE_SNAPSHOT_BYTES)) {
-        throw new Web2HostInspectError("sqlite_snapshot_too_large", stage, field, `SQLite snapshot exceeded byte limit for ${field}.`);
+      if (total > expected.size) {
+        throw new Web2HostInspectError("unstable_sqlite_snapshot", stage, field, `SQLite source grew while it was copied for ${field}.`);
       }
       let written = 0;
       while (written < bytesRead) {
@@ -331,11 +334,35 @@ async function copyBoundedFromFd(
   }
 }
 
+const snapshots = new Set<string>();
+/** A signal ends this process without its `finally` blocks. */
+const clearSnapshots = (signal: NodeJS.Signals) => {
+  for (const folder of snapshots) rmSync(folder, { recursive: true, force: true });
+  for (const name of SIGNALS) process.off(name, clearSnapshots);
+  process.kill(process.pid, signal);
+};
+const SIGNALS = ["SIGINT", "SIGTERM"] as const;
+
+/** The name carries the process, so that `community-upgrade` can clear what a
+ * kill leaves. A program that handles the signal itself goes on and cleans up. */
+function snapshotFolder(parent: string) {
+  const folder = mkdtempSync(join(parent, `pirate-web2-inspect-${process.pid}-`));
+  snapshots.add(folder);
+  for (const name of SIGNALS) if (!process.listenerCount(name)) process.on(name, clearSnapshots);
+  return folder;
+}
+
+async function dropSnapshotFolder(folder: string) {
+  await rm(folder, { recursive: true, force: true });
+  snapshots.delete(folder);
+  if (!snapshots.size) for (const name of SIGNALS) process.off(name, clearSnapshots);
+}
+
 /** Read a private copy of a database and its log. The original is never opened
  * through SQLite, and a source that changes while it is copied is refused. */
 export async function withPrivateSqliteSnapshot<T>(
   sourcePath: string, stage: string, field: string, fn: (db: DatabaseSync) => T,
-  afterSnapshotCopyHook?: (sourcePath: string) => Promise<void>,
+  afterSnapshotCopyHook?: (sourcePath: string) => Promise<void>, parent = tmpdir(),
 ): Promise<T> {
   await requirePrivateDir(dirname(sourcePath), stage, field);
   const walPath = sourcePath + "-wal", journalPath = sourcePath + "-journal";
@@ -345,9 +372,13 @@ export async function withPrivateSqliteSnapshot<T>(
   if (beforeJournal && beforeJournal.size > 0n) {
     throw new Web2HostInspectError("unstable_sqlite_snapshot", stage, field, `Active rollback journal present for ${field}.`);
   }
-  const snapDir = await mkdtemp(join(tmpdir(), "pirate-web2-inspect-"));
-  await chmod(snapDir, 0o700);
+  const { bavail, bsize } = await statfs(parent, { bigint: true });
+  if (beforeMain!.size + (beforeWal?.size ?? 0n) + SNAPSHOT_SPACE_LEFT > bavail * bsize) {
+    throw new Web2HostInspectError("sqlite_snapshot_too_large", stage, field, `No room for a private copy of ${field} in ${parent}.`);
+  }
+  const snapDir = snapshotFolder(parent);
   try {
+    await chmod(snapDir, 0o700);
     const snapMain = join(snapDir, "snapshot.sqlite");
     await copyBoundedFromFd(sourcePath, snapMain, beforeMain!, stage, field);
     if (beforeWal) await copyBoundedFromFd(walPath, snapMain + "-wal", beforeWal, stage, field);
@@ -377,7 +408,7 @@ export async function withPrivateSqliteSnapshot<T>(
       throw new Web2HostInspectError("sqlite_integrity_failed", stage, field, `SQLite read failed for ${field}.`);
     } finally { db.close(); }
   } finally {
-    await rm(snapDir, { recursive: true, force: true });
+    await dropSnapshotFolder(snapDir);
   }
 }
 
@@ -944,10 +975,7 @@ async function inspectPublications(
   }
 
   function collectLowBalanceJobs(db: DatabaseSync) {
-    const rows = db.prepare(
-      `SELECT job_id, authority_json, updated_at FROM publication_jobs
-       WHERE error_code=? AND phase NOT IN ('published','failed')`,
-    ).all(LOW_BALANCE_CODE) as Array<{ job_id: string; authority_json: string; updated_at: number }>;
+    const rows = db.prepare(LOW_BALANCE_JOBS_SQL).all(LOW_BALANCE_CODE) as Array<{ job_id: string; authority_json: string; updated_at: number }>;
     for (const row of rows) {
       const auth = parseDbJsonObject(row.authority_json, "publisher", "publication_jobs.authority_json");
       if (typeof auth.communityId !== "string" || auth.communityId.toLowerCase() !== expectedCommunityId) continue;

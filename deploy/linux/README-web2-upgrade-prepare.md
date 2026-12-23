@@ -175,7 +175,8 @@ and is empty or holds only this community's own Telegram storage, for example
 after a rollback. Anything else stops the upgrade with
 `web2_telegram_state_root_foreign`.
 
-The owner connects the bot in the Wizard after the upgrade. On later upgrades
+The owner connects the bot in the Wizard after the upgrade. The administrator
+opens it with `sudo community-open`. On later upgrades
 omit `candidate.telegram`, because an enabled bot is inherited and this option
 refuses to replace it.
 

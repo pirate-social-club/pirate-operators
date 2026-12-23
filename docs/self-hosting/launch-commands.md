@@ -171,22 +171,24 @@ Write one private terms record when the owner and reviewer have accepted the val
 {
   "schema": "pirate.managed-launch-terms/1",
   "limits": {
-    "songs": 10,
-    "pinAdds": 100,
-    "pinBytes": "1073741824",
-    "recognitionRequests": 50,
-    "postFeeWei": "10000000000000000"
+    "songs": 100000,
+    "pinAdds": 1000000,
+    "pinBytes": "109951162777600",
+    "recognitionRequests": 1000000,
+    "postFeeWei": "10000000000000000000"
   },
   "validFrom": 1797900000,
   "expiresAt": 2113260000,
   "requestCap": 25,
-  "quotas": { "service": 1000, "community": 1000 }
+  "quotas": { "service": 1000000, "community": 1000000 }
 }
 ```
 
 ```bash
 node harness/launch-terms.ts record --terms "$TERMS" --terms-sha256 "$TERMS_SHA256"
 ```
+
+The limits and quotas above are the largest that are accepted. The report has a `warnings` list, with a line for each limit that is enough for fewer than 1000 songs. [Publishing limits](publishing-limits.md) explains them.
 
 Read the printed terms back to the reviewer and record `termsDigest`. The command checks the form of the record. It does not apply the product's maximums, which the registration command enforces when it signs.
 

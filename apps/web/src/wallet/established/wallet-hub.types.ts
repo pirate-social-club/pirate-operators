@@ -59,6 +59,8 @@ export interface WalletHubProps {
   assetsUnavailable?: boolean;
   walletAddress?: string | null;
   walletActionsPending?: boolean;
+  /** Runs before Receive or Send opens. */
+  beforeOpen?: () => Promise<void>;
   onChangeWallet?: () => void;
   totalBalanceUsd?: string | null;
   claimableDataWei?: string;

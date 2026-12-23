@@ -371,7 +371,11 @@ if (args[0] === "inspect") {
 }
 if (args[0] === "container" && args[1] === "create") {
   let name = "", hostname = "", user = "", entrypoint = "";
-  const labels = {}, mounts = [], logConfig = { Type: "json-file", Config: {} };
+  const labels = {}, mounts = [], logConfig = { Type: "json-file", Config: {} }, ports = {};
+  for (const [i, a] of args.entries()) if (a === "--publish") {
+    const [ip, host, inside] = args[i + 1].split(":");
+    (ports[inside + "/tcp"] ??= []).push({ HostIp: ip, HostPort: host });
+  }
   let i = 2;
   for (; i < args.length; i++) {
     const a = args[i];
@@ -435,6 +439,8 @@ if (args[0] === "container" && args[1] === "create") {
       PidMode: "",
       RestartPolicy: { Name: "no" },
       CapDrop: ["ALL"],
+      NetworkMode: args[args.indexOf("--network") + 1],
+      PortBindings: ports,
       LogConfig: logConfig,
     },
     Mounts: mounts,

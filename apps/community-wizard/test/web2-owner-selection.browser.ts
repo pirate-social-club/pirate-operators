@@ -644,6 +644,31 @@ test("Approval 4 is offered only while the chain has none, and one that took eff
     expect(context.pages()).toHaveLength(1);
     await skipTelegramStep(page);
     await expect(heading("Your community is live")).toBeVisible({ timeout: 15_000 });
+
+    // The wallet that pays for posts, as the real server reads it on this chain.
+    const { postingWallet } = await f.state();
+    expect(postingWallet?.address).toBe(selection!.publisher.toLowerCase());
+    const row = page.getByRole("region", { name: "Posting wallet", exact: true });
+    await expect(row).toContainText(postingWallet!.address);
+    await expect(row).toContainText(postingWallet!.balance!.low ? "Add funds" : "Enough for about");
+    await expect(row.getByRole("button", { name: "Copy address", exact: true })).toBeVisible();
+    // A read that failed says so and is never shown as an empty wallet. The
+    // next one, a minute later, comes without a reload.
+    let wallet: object = { ...postingWallet, balance: undefined };
+    await page.route("**/api/web2/state", async (route) => {
+      const body = await answer();
+      await route.fulfill({ json: { ...body, view: { ...body.view, postingWallet: wallet } } });
+    });
+    await page.clock.install();
+    await page.reload();
+    await expect(row).toContainText("Couldn’t read the balance.", { timeout: 15_000 });
+    wallet = { ...postingWallet, balance: { posts: 0, low: true, waitingSongs: 3 } };
+    await page.clock.runFor(63_000);
+    await expect(row).toContainText("Add funds. 3 songs are waiting.");
+    wallet = { ...postingWallet, balance: { posts: 25_252, low: false } };
+    await page.clock.runFor(63_000);
+    await expect(row).toContainText("Enough for about 25,000 posts");
+    await expect(row).not.toContainText("Add funds");
   } finally {
     await page.unrouteAll({ behavior: "ignoreErrors" });
     await f.close();
@@ -665,7 +690,7 @@ test("Approval 4 in two tabs is asked once: a lost confirmation is sent again, a
     const { selection } = await f.state();
     const batch = batchFor({ controller: selection!.controller.toLowerCase() as `0x${string}`, from: 1_800_000_000n });
     const sentHash = "0x" + "b".repeat(64), otherHash = "0x" + "c".repeat(64);
-    let recorded: string | null = null, live = false, settles = false, walletAsked = 0;
+    let recorded: string | null = null, live = false, settles = false, walletAsked = 0, walletHash = sentHash;
     let confirm: "lost" | "conflict" | "ok" = "lost";
     const asked: { action: string; hash?: string; tab: Page }[] = [];
     const answer = async () => {
@@ -699,7 +724,7 @@ test("Approval 4 in two tabs is asked once: a lost confirmation is sent again, a
     const penpal = await readFile(new URL(import.meta.resolve("penpal")), "utf8");
     await context.exposeBinding("wizardFixtureBatch", () => {
       walletAsked++;
-      return { status: "approved", receipt: { hash: sentHash } };
+      return { status: "approved", receipt: { hash: walletHash } };
     });
     await context.route("https://account.megaeth.com/**", (route) => {
       if (new URL(route.request().url()).pathname === "/fixture-penpal.mjs")
@@ -799,6 +824,31 @@ test("Approval 4 in two tabs is asked once: a lost confirmation is sent again, a
     settles = true;
     await expect(headingIn(page, next)).toBeVisible({ timeout: 30_000 });
     expect(walletAsked).toBe(3);
+
+    // The first transaction reaches the server only on the second try, and
+    // then fails on the chain. Another tab hears of it first, so this one is
+    // only told that setup moved on, and offers the approval again. The next
+    // transaction meets the same refusal and is sent again as well.
+    await second.close();
+    walletAnswers = true;
+    recorded = null; live = false; settles = false; confirm = "conflict";
+    await page.reload();
+    await expect(headingIn(page, approvalName)).toBeVisible({ timeout: 15_000 });
+    const earlier = confirms().length;
+    await initiateWindow("Approve");
+    await expect.poll(() => recorded, { timeout: 30_000 }).toBe(sentHash);
+    await page.route("**/api/web2/activation-reconcile", async (route) => {
+      recorded = null;
+      await route.fulfill(refuse("web2_revision_changed"));
+    }, { times: 1 });
+    await expect(approveIn(page)).toBeEnabled({ timeout: 30_000 });
+    walletHash = otherHash; confirm = "conflict";
+    await initiateWindow("Approve");
+    await expect.poll(() => recorded, { timeout: 30_000 }).toBe(otherHash);
+    settles = true;
+    await expect(headingIn(page, next)).toBeVisible({ timeout: 30_000 });
+    expect(confirms().slice(earlier).map((entry) => entry.hash)).toEqual([sentHash, sentHash, otherHash, otherHash]);
+    expect(walletAsked).toBe(5);
   } finally {
     await context.unrouteAll({ behavior: "ignoreErrors" });
     await page.unrouteAll({ behavior: "ignoreErrors" });

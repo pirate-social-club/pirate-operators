@@ -41,9 +41,9 @@ export function installedExecutionPaths(
     }),
     node: realpathSync(process.execPath),
     loader: fileURLToPath(import.meta.url),
-    backend: fileURLToPath(
-      new URL("./web2-kill-restart-backend.ts", import.meta.url),
-    ),
+    backend:
+      process.env.PIRATE_TEST_BACKEND ??
+      fileURLToPath(new URL("./web2-kill-restart-backend.ts", import.meta.url)),
   };
 }
 

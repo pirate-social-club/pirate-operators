@@ -67,6 +67,9 @@ export function pageGate(facts: PageFacts): PageGate {
     if (facts.session === "unavailable") return { kind: "failed", thing: THINGS[route] };
     if (!facts.signedIn) return { kind: "signed-out", page: route };
   }
+  // Whether anyone is signed in is not known, so this is no signed-out page.
+  if (route === "songs" && facts.session === "unavailable" && !facts.signedIn)
+    return { kind: "failed", thing: THINGS[route] };
   if (route === "order" && facts.session === "pending") return { kind: "loading" };
   if (facts.community === "loading" && NEEDS_COMMUNITY.has(route)) return { kind: "loading" };
   return { kind: "page" };
