@@ -198,7 +198,11 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       createSignal<CommunityCapabilities | null>(null),
     [feed, setFeed] = createSignal<CommunityFeed | null>(null),
     [videoFeedVersion, setVideoFeedVersion] = createSignal(0),
-    [publicVideos, setPublicVideos] = createSignal<readonly ShellPublicVideo[] | undefined>(),
+    [publicVideos, setPublicVideos] = createSignal<readonly ShellPublicVideo[] | undefined>(
+      undefined,
+      // Leaving the page takes them back, from its cleanup.
+      { ownedWrite: true },
+    ),
     [composerInitialVideo, setComposerInitialVideo] = createSignal<{
       readonly song: { readonly postId: string; readonly communityId: string };
       readonly danceIntent: "new_choreography";

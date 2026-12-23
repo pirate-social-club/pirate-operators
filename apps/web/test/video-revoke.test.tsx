@@ -99,9 +99,12 @@ function mountSection(options: {
   };
   const host = document.createElement("div");
   document.body.append(host);
-  const [videos, setVideos] = createSignal<readonly ShellPublicVideo[] | undefined>();
+  const [videos, setVideos] = createSignal<readonly ShellPublicVideo[] | undefined>(
+    undefined,
+    { ownedWrite: true },
+  );
   const project = createPostProjector();
-  const posts = () => project({ communityId, name: "", description: "", posts: [] }, undefined, videos());
+  const posts = () => project({ schema: "pirate.community-feed/1", communityId, posts: [] }, undefined, videos());
   dispose = render(
     () => (
       <>
@@ -133,11 +136,18 @@ function mountSection(options: {
   ];
   const askToRemove = async (index: number) => {
     await vi.waitFor(() => expect(menus()[index]).toBeDefined());
+    const key = (target: Element, name: string) => {
+      for (const type of ["keydown", "keyup"])
+        target.dispatchEvent(new KeyboardEvent(type, { key: name, bubbles: true, cancelable: true }));
+    };
     menus()[index]!.focus();
-    menus()[index]!.dispatchEvent(
-      new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true }),
+    key(menus()[index]!, "ArrowDown");
+    await vi.waitFor(() =>
+      expect(document.querySelector('[role="menuitem"]')?.textContent?.trim()).toBe("Remove video"),
     );
-    (await findButton("Remove video")).click();
+    // The menu takes the focus after its next paint.
+    await new Promise((settled) => setTimeout(settled, 100));
+    key(document.activeElement!, "Enter");
   };
   return {
     menus,

@@ -1300,6 +1300,7 @@ for (const [screen, viewport] of Object.entries(screens)) {
       const hour = 3_600_000, now = Date.now();
       const authorId = `0x${"c".repeat(64)}`;
       await using site = await home({
+        capabilities: { publicVideo: true },
         songTimes: [now - 2 * hour, now - 4 * hour].map((at) => Math.floor(at / 1000)),
         pages: [[
           { ...VIDEOS[0]!, readyAt: now - hour, authorId },
