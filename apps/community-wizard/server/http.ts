@@ -152,6 +152,7 @@ export function createWizardServer(
         await integrations.authorizeWeb2!(req, "read");
         await integrations.web2.refreshPublishingDelivery?.();
         await integrations.web2.refreshRegistrationService?.();
+        await integrations.web2.refreshPostingWallet?.();
         if (typeof integrations.web2.snapshotWithTime === "function") {
           const { view, serverTimeSeconds } = integrations.web2.snapshotWithTime();
           res.setHeader("X-Pirate-Server-Time-Seconds", String(serverTimeSeconds));
