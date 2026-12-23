@@ -359,3 +359,12 @@ test("a saved cover that changed on this device is not published", async () => {
   assert.equal(validCover(undefined) && validCover(one), true);
   assert.equal(validCover({ file: {} as File, sha256: "0x", stored: true }), false);
 });
+
+test("a chosen picture that can no longer be read is refused with a reason", async () => {
+  const gone = new File([new Uint8Array(jpeg)], "gone.jpg", { type: "image/jpeg" });
+  gone.slice = () => ({ arrayBuffer: () => Promise.reject(new Error("NotReadableError")) }) as unknown as Blob;
+  await assert.rejects(
+    prepareCover(gone),
+    (failure) => failure instanceof CoverError && failure.message === "That image didn’t work. Choose another.",
+  );
+});

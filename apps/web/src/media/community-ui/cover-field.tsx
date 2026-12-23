@@ -11,22 +11,30 @@ export function CoverField(props: {
   file: File | null;
   locked: boolean;
   onChange: (file: File | null) => void;
+  /** A chosen picture is still being made ready; the one before it is still in place. */
+  onPreparing: (preparing: boolean) => void;
 }) {
   const preview = createObjectUrl(() => props.file);
   const [error, setError] = createSignal<string | null>(null);
   let input: HTMLInputElement | undefined;
   let choice = 0;
-  onCleanup(() => choice++);
+  onCleanup(() => {
+    choice++;
+    props.onPreparing(false);
+  });
   async function choose(file: File | undefined) {
     if (!file || props.locked) return;
     const current = ++choice;
     setError(null);
+    props.onPreparing(true);
     try {
       const cover = await prepareCover(file);
       if (current === choice && !props.locked) props.onChange(cover);
     } catch (failure) {
       if (current === choice && failure instanceof CoverError)
         setError(failure.message);
+    } finally {
+      if (current === choice) props.onPreparing(false);
     }
   }
   return (
@@ -68,6 +76,7 @@ export function CoverField(props: {
               onClick={() => {
                 choice++;
                 setError(null);
+                props.onPreparing(false);
                 props.onChange(null);
               }}
               type="button"

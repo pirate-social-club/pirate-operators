@@ -38,6 +38,7 @@ export function SongStep(props: {
   controller: PostComposerController;
   runtime?: SongFlowRuntime;
   release?: CommunityReleaseUI;
+  onCoverPreparing?: (preparing: boolean) => void;
 }) {
   const controller = props.controller;
   const song = () => controller.song.state;
@@ -179,6 +180,7 @@ export function SongStep(props: {
           <CoverField
             file={song().coverUpload ?? null}
             locked={coverLocked()}
+            onPreparing={(preparing) => props.onCoverPreparing?.(preparing)}
             onChange={(file) =>
               controller.song.update((current) => ({
                 ...current,

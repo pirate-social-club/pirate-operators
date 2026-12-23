@@ -46,7 +46,10 @@ async function redraw(source: Blob): Promise<Blob | null> {
 
 /** A chosen picture, ready to upload. Throws `CoverError`. */
 export async function prepareCover(file: File, draw = redraw): Promise<File> {
-  const type = artworkType(new Uint8Array(await file.slice(0, 16).arrayBuffer()));
+  // A file that can no longer be read is refused like any other, not in silence.
+  const head = await file.slice(0, 16).arrayBuffer().catch(() => null);
+  if (!head) throw new CoverError(UNREADABLE);
+  const type = artworkType(new Uint8Array(head));
   if (!type) throw new CoverError(REFUSED);
   if (file.size > SOURCE_BYTES) throw new CoverError(TOO_LARGE);
   const drawn = await draw(file.slice(0, file.size, type)).catch(() => null);

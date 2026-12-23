@@ -190,6 +190,38 @@ for (const [width, height] of [[390, 844], [1280, 900]] as const)
     expect(kept.includes(location)).toBe(false);
   });
 
+test("Post waits while a newly chosen picture is still being prepared", async ({ page }) => {
+  const state = await composer(page);
+  const red = await picture(page, "image/png", "red", 400, 400);
+  const photo = await picture(page, "image/jpeg", "blue", 900, 600);
+  await page.getByLabel("Upload audio", { exact: true }).setInputFiles(song("first.mp3", tagged(await silence(), "First", red)));
+  await stems(page);
+  expect((await shown(page, preview)).color).toBe("red");
+  await expect(post(page)).toBeEnabled();
+  // Hold the picture's decoding, as a large photo on a slow phone would.
+  await page.evaluate(() => {
+    const decode = window.createImageBitmap.bind(window);
+    window.createImageBitmap = ((source: Blob) =>
+      new Promise((resolve) => {
+        (window as unknown as { release: () => void }).release = () => {
+          window.createImageBitmap = decode;
+          resolve(decode(source));
+        };
+      })) as typeof window.createImageBitmap;
+  });
+  await page.locator("#song-cover").setInputFiles({ name: "harbor.jpeg", mimeType: "image/jpeg", buffer: photo });
+  await expect(post(page)).toBeDisabled();
+  await page.evaluate(() => (window as unknown as { release: () => void }).release());
+  await expect.poll(async () => (await shown(page, preview)).color).toBe("blue");
+  await post(page).click();
+  await expect(page.locator('[data-posted-song-status="processing"]')).toBeVisible();
+  const sent = await page.evaluate(async (bytes) => {
+    const image = await createImageBitmap(new Blob([new Uint8Array(bytes)], { type: "image/jpeg" }));
+    return [image.width, image.height];
+  }, [...state.artwork()!]);
+  expect(sent).toEqual([900, 600]);
+});
+
 test("a song without a cover is posted without one", async ({ page }) => {
   const state = await composer(page);
   await page.getByLabel("Upload audio", { exact: true }).setInputFiles(song("plain.mp3", await silence()));

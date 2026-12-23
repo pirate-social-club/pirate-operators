@@ -3,7 +3,7 @@
 // and offers Stop. There is no review step.
 
 import type { JSX } from "@solidjs/web";
-import { Show } from "solid-js";
+import { createSignal, Show } from "solid-js";
 
 import {
   Button,
@@ -83,6 +83,11 @@ export function CommunitySongComposer(props: CommunitySongComposerProps) {
     );
   };
 
+  // Post waits for a chosen cover, or the one before it would be posted.
+  const [coverPreparing, setCoverPreparing] = createSignal(false, {
+    ownedWrite: true,
+  });
+
   const header = () => (
     <header
       class={
@@ -116,6 +121,7 @@ export function CommunitySongComposer(props: CommunitySongComposerProps) {
           controller={controller}
           runtime={props.songFlowRuntime}
           release={props.release}
+          onCoverPreparing={setCoverPreparing}
         />
       }
     >
@@ -170,7 +176,7 @@ export function CommunitySongComposer(props: CommunitySongComposerProps) {
         error={props.submit?.error ?? undefined}
         label={props.submit?.label ?? "Post"}
         loading={props.submit?.loading === true}
-        disabled={!complete() || !props.release.authorized() || props.submit?.disabled === true}
+        disabled={!complete() || coverPreparing() || !props.release.authorized() || props.submit?.disabled === true}
         onPost={() => props.submit?.onSubmit?.()}
       />
     </Show>
