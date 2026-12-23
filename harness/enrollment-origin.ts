@@ -62,6 +62,8 @@ type Binding = Awaited<ReturnType<typeof selection>>["binding"];
 type Pending = { nonce: number; requestHash: Hex };
 type Preview = { binding: Binding; before: WorkerState; pending: Pending | null; nonce: number; originalHash: Hex | null };
 type Safe = NonNullable<Awaited<ReturnType<typeof safeRegistration>>>;
+type Witness = Awaited<ReturnType<typeof includedRegistration>> &
+  { review: Hex; armedVersionId?: string; disarmedVersionId?: string };
 type Report = { binding: Binding; review: Hex; phase: string; pending: Pending | null; originalHash: Hex | null; registration?: Safe; inclusionFile?: string };
 
 export async function runOrigin(directory: string, input: unknown, io: OriginPorts,
@@ -128,29 +130,36 @@ export async function runOrigin(directory: string, input: unknown, io: OriginPor
     return { ...report(removed ? "closed" : "safe"), pending: state.pending, registration: safe };
   }
   if (action === "observe-inclusion") {
-    insist(!originalHash && started?.review === review && closing?.review === review &&
-      closed && !closed.armed && closed.versionId !== before.versionId, "verified_disarm_required");
+    // Readable while the service is still open, so that closing can run beside
+    // the next steps. A removal that has started must be verified first.
     const armed = await read<WorkerState>("armed");
-    insist(armed?.armed && armed.versionId !== closed.versionId && armed.versionId !== before.versionId,
+    insist(!originalHash && started?.review === review && armed?.armed && armed.versionId !== before.versionId,
       "verified_disarm_required");
-    await check(closed);
+    if (closing || closed) insist(closing?.review === review && closed && !closed.armed &&
+      closed.versionId !== before.versionId && closed.versionId !== armed.versionId, "verified_disarm_required");
+    const serving = closed ?? armed;
+    await check(serving);
     const state = await ledger(io, selected);
     const included = await includedRegistration(io, state, nonce);
     if (pending) insist(canonical(pending) === canonical(state.pending), "planned_original_changed");
-    await check(closed);
+    await check(serving);
     await remember("pending", { review, ...state.pending });
     await remember("original", { review, transactionHash: included.transactionHash });
     // Every witness is kept. A later one may only follow a replaced block of
-    // the same transaction. The last file is the current witness.
-    const witness = { review, ...included, disarmedVersionId: closed.versionId };
-    let name = "inclusion";
-    for (let n = 2, saved = await read<typeof witness>(name); saved && canonical(saved) !== canonical(witness); n++) {
-      insist(canonical({ ...saved, blockNumber: "", blockHash: "" }) === canonical({ ...witness, blockNumber: "", blockHash: "" }) &&
-        (await io.client.getBlock({ blockNumber: BigInt(saved.blockNumber) })).hash !== saved.blockHash,
+    // the same transaction. The last file is the current witness. It names the
+    // version that served when it was first read.
+    const witness: Witness = { review, ...included,
+      ...(closed ? { disarmedVersionId: closed.versionId } : { armedVersionId: armed.versionId }) };
+    const original = ({ blockNumber: _n, blockHash: _h, armedVersionId: _a, disarmedVersionId: _d, ...rest }: Witness) => canonical(rest);
+    let name = "inclusion", saved = await read<Witness>(name);
+    for (let n = 2; saved; n++) {
+      insist(original(saved) === original(witness), "origin_evidence_changed");
+      if (saved.blockHash === witness.blockHash && saved.blockNumber === witness.blockNumber) break;
+      insist((await io.client.getBlock({ blockNumber: BigInt(saved.blockNumber) })).hash !== saved.blockHash,
         "origin_evidence_changed");
-      saved = await read<typeof witness>(name = "inclusion-" + n);
+      saved = await read<Witness>(name = "inclusion-" + n);
     }
-    await remember(name, witness);
+    if (!saved) await remember(name, witness);
     return { ...report("included"), pending: state.pending, inclusionFile: name + ".json" };
   }
   if (originalHash) {
@@ -188,11 +197,13 @@ export async function runOrigin(directory: string, input: unknown, io: OriginPor
   if (action === "disarm") {
     // Containment must remain available even with no RPC, no D1 or an
     // expired installation. Never report registration merely from removal.
-    if (!closing) {
+    // Removing the key again is harmless. If an earlier removal never reached
+    // the service, the same version still serves with the key.
+    if (!closing || canonical(await io.inspect()) === canonical(armed)) {
       await check(armed);
       await io.change(false, armed, async () => {
         await check(armed!);
-        await createJSON(directory, "disarm-intent", { review });
+        if (!closing) await createJSON(directory, "disarm-intent", { review });
       });
     }
     insist((await read<{ review: string }>("disarm-intent"))?.review === review, "missing_disarm_intent");

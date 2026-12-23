@@ -1,6 +1,6 @@
 // The stock Worker owns all preparation, signing, dispatch and settlement.
 // Read its primary ledger without copying raw originals into operator evidence.
-import { keccak256, type Hex, type PublicClient } from "viem";
+import { type Hex, type PublicClient } from "viem";
 import { canonical, hashJson, insist, integer, object } from "../packages/community/common.ts";
 import { parseEnrollment, policyDocument, policyHash, safeView, setupView, assertFreshBlock, wei, type HostedPolicy } from "../packages/community/hosted-enrollment.ts";
 import { directoryV3Abi } from "../packages/community/web2-directory.ts";
@@ -88,33 +88,31 @@ export async function preflight(io: LedgerPorts, selected: Selected, current: Aw
   insist(current.competing === 0, "other_registration_pending");
   insist(current.covered && (!current.prepared || current.prepared.expiresAt > now()), "registration_budget_or_expiry");
   insist(["unprepared", "prepared", "planned"].includes(current.state), "observe_original_only");
-  const safe = await safeView(client, p, now);
-  const latest = await client.getBlock({ blockTag: "latest" });
+  // The newest block is enough. A replaced block shows in the inclusion check
+  // after the registration, and settlement still needs a safe block.
+  const head = await setupView(client, p, now), blockNumber = head.number;
   const sender = p.registrar, to = p.deployment.directory;
   const nonce = await client.getTransactionCount({ address: sender, blockTag: "pending" });
-  insist(latest.number >= safe.number && (current.previous === null || Number(current.previous) < nonce)
+  insist((current.previous === null || Number(current.previous) < nonce)
     && (!current.pending || current.pending.nonce === nonce), "registration_nonce_changed");
-  for (const block of [safe, latest]) {
-    const blockNumber = block.number;
-    const [permission, code, balance, count, simulation] = await Promise.all([
-      client.readContract({ address: to, abi: directoryV3Abi, functionName: "registrarPermission", blockNumber }),
-      client.getCode({ address: to, blockNumber }), client.getBalance({ address: sender, blockNumber }),
-      client.getTransactionCount({ address: sender, blockNumber }),
-      client.call({ account: sender, to, data: plan.data, gas: wei(p.registrationGas), value: 0n, blockNumber }),
-    ]);
-    insist(code && keccak256(code) === p.deployment.directoryCodeHash && permission.account.toLowerCase() === sender &&
-      permission.revision === plan.registrarRevision && permission.totalRegistered < permission.totalLimit &&
-      permission.validUntil > BigInt(now()) && count === nonce && balance >= current.bound &&
-      block.baseFeePerGas !== null && block.baseFeePerGas <= wei(p.maxFeePerGas) &&
-      simulation.data === plan.profile.communityId, "registrar_not_ready");
-    insist(block.timestamp <= BigInt(now()) && BigInt(now()) - block.timestamp <= BigInt(p.maxSafeBlockAgeSeconds)
-      && (await client.getBlock({ blockNumber })).hash === block.hash, "registrar_view_changed");
-  }
+  const [permission, balance, count, simulation] = await Promise.all([
+    client.readContract({ address: to, abi: directoryV3Abi, functionName: "registrarPermission", blockNumber }),
+    client.getBalance({ address: sender, blockNumber }),
+    client.getTransactionCount({ address: sender, blockNumber }),
+    client.call({ account: sender, to, data: plan.data, gas: wei(p.registrationGas), value: 0n, blockNumber }),
+  ]);
+  insist(permission.account.toLowerCase() === sender &&
+    permission.revision === plan.registrarRevision && permission.totalRegistered < permission.totalLimit &&
+    permission.validUntil > BigInt(now()) && count === nonce && balance >= current.bound &&
+    head.baseFeePerGas !== null && head.baseFeePerGas <= wei(p.maxFeePerGas) &&
+    simulation.data === plan.profile.communityId, "registrar_not_ready");
+  assertFreshBlock(head, p, now());
+  insist((await client.getBlock({ blockNumber })).hash === head.hash, "registrar_view_changed");
   return nonce;
 }
 
-// After verified removal, a registration can unblock installation without
-// releasing its D1 reservation. The ordinary observer still owns closure.
+// An included registration can unblock installation without releasing its D1
+// reservation. The ordinary observer still owns closure.
 export async function includedRegistration(io: LedgerPorts, current: Awaited<ReturnType<typeof ledger>>, nonce: number) {
   const tx = current.original;
   insist(tx && tx.nonce === nonce && current.competing === 0 &&

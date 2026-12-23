@@ -2,8 +2,9 @@
 // Wizard Alchemy dependency closure in the reviewed package and recheck it before use.
 import { createHash } from "node:crypto";
 import { lstatSync, readFileSync, readdirSync, realpathSync } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join, relative, resolve, sep } from "node:path";
+import { readPrivateText } from "../deploy/linux/installed-records.ts";
 import { insist, object } from "../packages/community/common.ts";
 import type { ManagedPackageDependencyInput } from "./managed-package.ts";
 
@@ -46,17 +47,50 @@ function inventory(folders: Set<string>, fixed: string[]) {
   return [...files].sort();
 }
 
-// Read and hash every file, in the order given. Eight reads run at once, the
-// bound of the installed release check (deploy/linux/installed-release.ts), so
-// open files and buffers stay few. Every read ends before this returns or
-// refuses. Nothing is cached or skipped.
-async function digests(paths: string[]) {
-  const found = new Array<string>(paths.length);
-  let next = 0;
+// One setup starts about twenty commands, and each needs these digests. The
+// first one leaves them in this user's memory folder, which only the user can
+// open and which ends with the login. A file counts as unchanged only with the
+// same device, inode, size, and change times. No program can set the last of
+// these back. Without the folder, every file is read again.
+type Reading = Record<string, [identity: string, sha256: string]>;
+const readingFile = (modules: string) =>
+  `/run/user/${process.getuid?.()}/pirate-dependencies-${digest(Buffer.from(modules)).slice(0, 32)}.json`;
+/** A change this shortly before the reading could share its clock tick. */
+const SETTLED_NS = 2_000_000_000n;
+
+async function savedReading(file: string): Promise<Reading> {
+  try { return object(JSON.parse(await readPrivateText(file, 16 * 1024 ** 2))) as Reading; }
+  catch { return {}; }
+}
+
+async function saveReading(file: string, reading: Reading) {
+  const temporary = `${file}.${process.pid}`;
+  try {
+    await writeFile(temporary, JSON.stringify(reading), { mode: 0o600, flag: "wx" });
+    await rename(temporary, file);
+  } catch { await rm(temporary, { force: true }).catch(() => {}); }
+}
+
+// Hash every file, in the order given. Eight reads run at once, the bound of
+// the installed release check (deploy/linux/installed-release.ts), so open
+// files and buffers stay few. Every read ends before this returns or refuses.
+async function digests(paths: string[], modules: string) {
+  const found = new Array<string>(paths.length), file = readingFile(modules);
+  const saved = await savedReading(file), reading: Reading = {};
+  let next = 0, added = false;
   const readers = await Promise.allSettled(Array.from({ length: Math.min(8, paths.length) }, async () => {
-    for (let i = next++; i < paths.length; i = next++) found[i] = digest(await readFile(paths[i]!));
+    for (let i = next++; i < paths.length; i = next++) {
+      const path = paths[i]!, key = relative(modules, path), now = BigInt(Date.now()) * 1_000_000n;
+      const { dev, ino, size, mtimeNs, ctimeNs } = lstatSync(path, { bigint: true });
+      const identity = [dev, ino, size, mtimeNs, ctimeNs].join(":"), before = Object.hasOwn(saved, key) ? saved[key]! : undefined;
+      const known = before?.[0] === identity && /^[0-9a-f]{64}$/.test(before[1]);
+      found[i] = known ? before[1] : digest(await readFile(path));
+      if (known || ctimeNs + SETTLED_NS < now) reading[key] = [identity, found[i]!];
+      if (!known && reading[key]) added = true;
+    }
   }));
   for (const reader of readers) if (reader.status === "rejected") throw reader.reason;
+  if (added) await saveReading(file, reading);
   return found;
 }
 
@@ -100,7 +134,7 @@ export async function ownedManagedPackageDependencies(directory = resolve("apps/
     visit(name, directory);
   }
   const paths = inventory(folders, fixed);
-  const hashes = await digests(paths);
+  const hashes = await digests(paths, modules);
   const files = paths.map((path, i) => {
     const sha256 = hashes[i]!;
     insist(!inputs.has(path) || inputs.get(path) === sha256, "owned_dependency_input_changed");
@@ -112,7 +146,7 @@ export async function ownedManagedPackageDependencies(directory = resolve("apps/
     lockSha256: inputs.get(lock)!, installedLockSha256: inputs.get(installed)!, treeSha256 });
 
   // Reuse the parsed graph only while the same resolution (including missing
-  // optional peers), file set and every byte still match the original selection.
+  // optional peers), file set and every file still match the original selection.
   return Object.freeze({ modules, provenance, async verify() {
     try {
       const changed = "owned_dependency_input_changed";
@@ -120,7 +154,7 @@ export async function ownedManagedPackageDependencies(directory = resolve("apps/
       for (const { from, name, folder } of lookups) insist(resolveFolder(directory, name, from) === folder, changed);
       const current = inventory(folders, fixed);
       insist(current.length === paths.length && current.every((path, i) => path === paths[i]), changed);
-      const hashes = await digests(current);
+      const hashes = await digests(current, modules);
       insist(hashes.every((sha256, i) => sha256 === files[i]!.sha256), changed);
     } catch { insist(false, "owned_dependency_input_changed"); }
   } });
