@@ -4,6 +4,7 @@
 // 2. Someone edits the public release, and the server uses the other files.
 // 3. A repeat needs the network although every file is there.
 // 4. A dead line keeps the command waiting for ever.
+//    A TLS or connection error counts as final, or is repeated without a pause.
 // 5. A redirect leaves HTTPS, or another account can change the folder.
 // 6. `community-upgrade` with a commit starts a program from another place than that release.
 import assert from "node:assert/strict";
@@ -12,7 +13,7 @@ import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:https";
-import type { AddressInfo } from "node:net";
+import { type AddressInfo, connect, createServer as createTcpServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -85,7 +86,7 @@ ${code}`, linux, base, `https://localhost:${port}`, ...args],
   const download = (...args: string[]) => start("sys.exit(d.main(args))", args.length ? args : [commit, digest]);
   const refused = (code: string, ...args: string[]) =>
     assert.rejects(download(...args), (error: { stderr: string }) => JSON.parse(error.stderr).error === code);
-  return { base, home, folder, files, index, digest, offered, asked, line, list, stop, start, download, refused };
+  return { base, home, folder, files, index, digest, offered, asked, line, list, port, stop, start, download, refused };
 }
 
 test("a broken line goes on where it stopped, and a complete folder needs no network", async t => {
@@ -111,6 +112,49 @@ test("a dead line ends the command, and a repeat keeps what is there", async t =
   r.asked.length = 0;
   await r.download();
   assert(r.asked.every(row => row.startsWith("image.tar bytes=1")), r.asked.join());
+});
+
+test("TLS and connection errors are tried again after a growing pause", async t => {
+  const r = await publicRelease(t);
+  // A bad network in front of the server. Each fault takes one connection.
+  const faults = ["reset", "no TLS", "silence"];
+  let damaged = false;
+  const network = createTcpServer(client => {
+    client.on("error", () => {});
+    const fault = faults.shift();
+    if (fault === "reset") return void client.resetAndDestroy();
+    if (fault === "no TLS") return void client.end("not a TLS answer");
+    if (fault === "silence") return;
+    const server = connect(r.port, "localhost");
+    server.on("error", () => client.destroy()).on("end", () => client.end());
+    client.on("close", () => server.destroy());
+    client.pipe(server);
+    let passed = 0;
+    server.on("data", data => {
+      passed += data.length;
+      // Only image.tar is this long. Two more faults follow the damaged byte.
+      if (!damaged && passed > 1_500_000) {
+        damaged = true;
+        data[data.length - 1] ^= 1;
+        faults.push("silence", "reset");
+      }
+      client.write(data);
+    });
+  }).listen(0, "localhost");
+  t.after(() => network.close());
+  await once(network, "listening");
+  const { stdout } = await r.start(`
+import json
+pauses, d.WAIT = [], 1
+time.sleep = pauses.append
+d.RELEASES = f"https://localhost:{args.pop()}/release-"
+code = d.main(args)
+print(json.dumps(pauses))
+sys.exit(code)`, [commit, r.digest, String((network.address() as AddressInfo).port)]);
+  assert(damaged);
+  // New bytes start the pauses again from the shortest.
+  assert.deepEqual(JSON.parse(stdout.trim().split("\n").at(-1)!), [2, 4, 8, 1, 2, 4]);
+  assert(r.files["image.tar"].equals(await readFile(join(r.folder, "image.tar"))));
 });
 
 test("whoever edits the public release cannot change what the server accepts", async t => {

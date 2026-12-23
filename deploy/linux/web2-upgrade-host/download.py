@@ -34,6 +34,7 @@ INDEX = "shipment.json"
 FILES = {"release-primary.tar", "image.tar", "release-build-manifest.json", "bootstrap-body.json", "web2-release-shipment-cli.py"}
 MIB = 1024 ** 2
 SPACE_LEFT = 1024 * MIB  # For everything else on this disk.
+WAIT = 60  # Seconds without an answer.
 TRIES = 8  # In a row, without one new byte.
 DISK = {errno.ENOSPC, errno.EDQUOT, errno.EROFS, errno.EACCES, errno.EPERM, errno.EFBIG}
 AGAIN = "Repeat the same command. It goes on where it stopped."
@@ -75,7 +76,7 @@ def receive(opener, url, part, size, name):
     """One request. It adds to what is there, if the server allows that."""
     have = length(part)
     request = urllib.request.Request(url, headers={"User-Agent": "release-download", **({"Range": f"bytes={have}-"} if have else {})})
-    with opener.open(request, timeout=60) as reply, open(part, "ab" if have and reply.status == 206 else "wb") as out:
+    with opener.open(request, timeout=WAIT) as reply, open(part, "ab" if have and reply.status == 206 else "wb") as out:
         told = time.monotonic()
         while chunk := reply.read(MIB):
             if out.tell() + len(chunk) > size:
@@ -99,12 +100,13 @@ def fetch(opener, url, target, pin, size=None):
         before = length(part)
         try:
             receive(opener, url, part, limit, name)
-            if size is None:
+            if size is None or length(part) == size:
                 break
         except (OSError, http.client.HTTPException) as error:
             if isinstance(error, urllib.error.HTTPError) and error.code == 404:
                 raise Refused("release_not_found", file=name, next="Compare the commit with the one that you were given.") from None
-            if isinstance(error, OSError) and error.errno in DISK:
+            # A TLS error has numbers of its own, and its 1 is not EPERM.
+            if isinstance(error, OSError) and not isinstance(error, ssl.SSLError) and error.errno in DISK:
                 raise Refused("download_not_saved", file=name, cause=errno.errorcode[error.errno], next=AGAIN) from None
             cause = getattr(error, "code", None) or type(getattr(error, "reason", error)).__name__
             if size is None:
