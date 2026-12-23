@@ -614,7 +614,8 @@ export async function goldskyVideo(
   return null;
 }
 
-export async function verifiedVideo(
+/** The published bytes of a clip, and the block this was proved at. */
+export async function verifiedVideoAt(
   record: MediaRecord,
   config: CommunityConfig,
   reads: PublicReadPorts,
@@ -626,7 +627,7 @@ export async function verifiedVideo(
     "video_post_missing",
     503,
   );
-  const { results } = await readBatch(
+  const { head, results } = await readBatch(
     [{ transactionHash: journal.transactionHash, postId: journal.postId }],
     config,
     reads,
@@ -646,7 +647,8 @@ export async function verifiedVideo(
   )
     throw new CommunityError(result.reason, 503);
   insist(
-    result.kind === "upsert" &&
+    head &&
+      result.kind === "upsert" &&
       canonical(result.video) ===
         canonical(videoManifest(record, config, journal)) &&
       journal.video.byteLength === record.rendition?.bytes &&
@@ -654,5 +656,8 @@ export async function verifiedVideo(
     "video_post_unavailable",
     503,
   );
-  return journal.video;
+  return { video: journal.video, head };
+}
+export async function verifiedVideo(...args: Parameters<typeof verifiedVideoAt>) {
+  return (await verifiedVideoAt(...args)).video;
 }

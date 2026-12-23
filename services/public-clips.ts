@@ -59,6 +59,25 @@ const keys = (communityId: string) => ({
 const same = (known: Refused | undefined, record: MediaRecord, songs: string) =>
   known !== undefined && known.songs === songs && known.record === canonical(record);
 
+/** Of these rows, the ones the chain has proved exactly as they are now, with
+ * the proofs that may still be served. */
+export function heldClips(
+  store: PublicResultStore,
+  communityId: string,
+  rows: readonly MediaRecord[],
+  songs: string,
+) {
+  const key = keys(communityId);
+  return rows.flatMap((record) => {
+    const proof = store.peek<Proof>(key.clip(record.id));
+    return proof && same(proof, record, songs) ? [{ record, proof }] : [];
+  });
+}
+
+/** Whether the chain has refused this clip and not proved it again since. */
+export const clipRefused = (store: PublicResultStore, communityId: string, id: string) =>
+  store.refused(keys(communityId).clip(id));
+
 /** The first page of the public clip feed. Which clips it lists is read from
  * the community's database on every call; the store only says which of them the
  * chain has proved, each up to 90 s after its own proof. */

@@ -1,6 +1,7 @@
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import { songArtworkUrl } from "../packages/community/song-artwork.ts";
-import { publicSongViews, type PublicReadPorts } from "./community-public.ts";
+import type { VideoHead } from "../packages/community-media/video-post.ts";
+import { publicSongViewsAt, type publicSongViews, type PublicReadPorts } from "./community-public.ts";
 import { chainUnreachable, reported, watched } from "./public-chain-watch.ts";
 import { PublicResultStore, type PublicCheck } from "./public-result-store.ts";
 import { retireOtherConfigurations, settledSongs, localSongs } from "./public-result-local.ts";
@@ -20,11 +21,14 @@ export const createPublicResults = (
 
 interface KeptConfiguration {
   readonly config: CommunityConfig;
+  /** The Directory block it was read at. */
+  readonly block?: VideoHead;
 }
 interface ConfigurationInput {
   store: PublicResultStore;
   communityId: string;
   configuration: () => Promise<CommunityConfig>;
+  reads?: Pick<PublicReadPorts, "configurationBlock">;
   background: (refresh: Promise<unknown>) => void;
   /** The scheduler asks, and proves the answer again even if it is fresh. */
   renew?: boolean;
@@ -37,10 +41,12 @@ async function openingConfiguration(input: ConfigurationInput, check: PublicChec
   const { store } = input,
     key = configurationKey(input.communityId);
   try {
-    const config = await input.configuration();
+    const config = await input.configuration(),
+      block = await input.reads?.configurationBlock?.(),
+      kept: KeptConfiguration = { config, block };
     retireOtherConfigurations(store, config, check.startedAt);
-    store.put(key, { config } satisfies KeptConfiguration, check.startedAt);
-    return config;
+    store.put(key, kept, check.startedAt);
+    return kept;
   } catch (error) {
     if (!store.unreachable(error)) store.refuse(key, check.startedAt);
     throw error;
@@ -51,9 +57,7 @@ async function openingConfiguration(input: ConfigurationInput, check: PublicChec
  * chain. Every check of the songs renews it on the way. */
 export async function publicConfiguration(input: ConfigurationInput): Promise<CommunityConfig> {
   const key = configurationKey(input.communityId),
-    prove = async (check: PublicCheck): Promise<KeptConfiguration> => ({
-      config: await openingConfiguration(input, check),
-    });
+    prove = (check: PublicCheck) => openingConfiguration(input, check);
   const { config } = await (input.renew
     ? input.store.renew(key, prove)
     : input.store.read(key, prove, input.background)
@@ -68,6 +72,19 @@ interface SongFeed {
   readonly posts: Awaited<ReturnType<typeof publicSongViews>>;
   /** The song rows of the community's own database these posts came from. */
   readonly songs: string;
+  /** The block they were proved at. */
+  readonly block?: VideoHead;
+}
+const songsKey = (communityId: string) => `songs:${communityId}`;
+
+/** What the feed has proved and may still serve. `refused` when the last word
+ * on it was a refusal, and undefined when it has only run out. */
+export function heldSongs(store: PublicResultStore, communityId: string) {
+  const keys = [configurationKey(communityId), songsKey(communityId)] as const;
+  if (keys.some((key) => store.refused(key))) return "refused" as const;
+  const opening = store.peek<KeptConfiguration>(keys[0]),
+    feed = store.peek<SongFeed>(keys[1]);
+  return opening && feed ? { opening, feed } : undefined;
 }
 
 /** The songs of the public feed. What the chain proved may be reused; the
@@ -77,18 +94,18 @@ export async function publicSongFeed(
   input: ConfigurationInput & { db: D1Database; reads: PublicReadPorts },
 ) {
   const { store, db, communityId, reads } = input,
-    key = `songs:${communityId}`;
+    key = songsKey(communityId);
   const held = store.peek<SongFeed>(key);
   const current = held !== undefined && held.songs === (await localSongs(db, communityId));
   if (held && !current) store.drop(key);
   const prove = async (check: PublicCheck): Promise<SongFeed> => {
-    const config = await openingConfiguration(input, check);
-    const { value: posts, songs, settled } = await settledSongs(db, communityId, () =>
+    const { config } = await openingConfiguration(input, check);
+    const { value, songs, settled } = await settledSongs(db, communityId, () =>
       // Covers are the community's own data and are added on every call.
-      watched(() => publicSongViews(db, config, { ...reads, artwork: undefined })),
+      watched(() => publicSongViewsAt(db, config, { ...reads, artwork: undefined }, true)),
     );
     if (!settled) check.incomplete();
-    return { config, posts, songs };
+    return { config, posts: value.views, songs, block: value.block };
   };
   const ask = () =>
     (input.renew ? store.renew(key, prove) : store.read(key, prove, input.background)).catch(
