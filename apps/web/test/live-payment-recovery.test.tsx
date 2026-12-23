@@ -244,7 +244,7 @@ test("a phone that hides the page behind its wallet does not end the looking", a
   } finally {
     Reflect.deleteProperty(document, "visibilityState");
   }
-  script[confirmPath] = [[200, { handle, chainId: 100, phase: "preparing", tx: purchaseHash }]];
+  script[confirmPath] = [[200, { handle, chainId: 100, phase: "preparing", tx: purchaseHash, validUntilMs: Date.now() + 60_000 }]];
   document.dispatchEvent(new Event("visibilitychange"));
   await appears(() => ui.statuses().includes("Preparing storage. Payment confirmed."), "the service's answer");
   expect(wallet.sends).toEqual([]);
