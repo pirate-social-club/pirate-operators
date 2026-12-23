@@ -29,12 +29,12 @@ With that key, the contract deployment and the server setup start together.
 | Registration service | At once | The reviewed policy |
 | Account funding | When setup prints `awaiting_services` | Addresses created on the server |
 | Live writer admission | When setup prints `awaiting_services` | The token digest and feed address from the server |
-| ENS listener archive, with `apps/web/scripts/check-listener-publication.ts`. Only for an ENS mirror | At once | The release commit, the hostname and the community key. It needs a clean checkout of that commit, so the release builder can make it beside the shipment |
+| ENS listener archive, with `apps/web/scripts/check-listener-publication.ts`. Only for an ENS mirror set up by hand | At once | The release commit, the hostname and the community key. It needs a clean checkout of that commit, so the release builder can make it beside the shipment |
 | ENS mirror admission, with `deploy/linux/web2-ens-mirror-admission-issuer.ts` | When setup prints `awaiting_services` | The archive, its receipt and the host issuer |
 | Services file | When all of the above that you selected is ready | Dance's verified deployment block and runtime hash |
 | Recognition check | When the services file is ready | The recognition binding and the provider access key |
 | Approval of the commitment | When setup prints `awaiting_review` | The services file and the recognition check |
-| ENS archive pin in the Filebase bucket, and its IPNS record | When the site is live | “Publish listener” in the Wizard, and the storage token on the server. No command above pins it |
+| ENS archive pin in the Filebase bucket, and its IPNS record | When the site is live | Publish in the Wizard, with the key from Connect storage or a token file on the server. No command above pins it |
 
 No contract depends on a server key, address or certificate. If you leave `communityKey` out of the choices, the server creates one, and the contracts must wait until setup prints it.
 
@@ -80,7 +80,8 @@ Stop if any of the three digests differs.
 | `serviceUser` | The service account. Default `pirate`. It must have user and group ID 1000. If the server already has such an account, name it |
 | `recognition` | Paths of the recognition binding and the private key file. See step 5 |
 | `caddy` | Path of the pinned Caddy program. It must be a regular file, not a link. Without it, setup downloads the pinned release from GitHub |
-| `ensMirrorAdmissionFile` | Path of the signed ENS mirror admission on the server. See [ENS mirror](#ens-mirror-from-the-first-day) |
+| `ensName`, `ensKey`, `ensRpcUrl` | The ENS name of the site. Setup makes and signs its page. See [ENS name](../BARE-SERVER-GUIDE.md#ens-name) |
+| `ensMirrorAdmissionFile` | Path of an ENS mirror admission that you sign yourself. Not together with `ensName`. See [ENS mirror](#ens-mirror-from-the-first-day) |
 | `ports` | `front`, `inner` and `upstream`. Defaults 8789, 8790 and 29443 |
 | `hnsHostname` | One Handshake name of two labels, such as `club.example-name`, that redirects to `hostname`. See below |
 
@@ -133,9 +134,9 @@ Everything in it is public. Setup refuses a field that the server decides, and a
 
 ### ENS mirror from the first day
 
-Leave this out unless the community has an ENS mirror. Without both fields setup behaves as before. With them, the first signed policy already names the archive, so the daily renewal of the IPNS key needs no upgrade first.
+Use `ensName` for a new site. Setup then does all of this itself, as [the guide](../BARE-SERVER-GUIDE.md#ens-name) describes. This section is the way by hand, with an archive that you build and an admission that you sign. Without both fields setup behaves as before. With them, the first signed policy already names the archive, so the daily renewal of the IPNS key needs no upgrade first.
 
-At `awaiting_services` the host issuer exists. [The guide](../BARE-SERVER-GUIDE.md#archive-and-admission-for-an-ens-mirror) shows how to build the checked listener archive. Put it and its receipt in a private folder of the service account, outside the issuer folder, and sign the admission as that account. `RELEASE` is the installed release and `KEYS` is `/var/lib/pirate-web2-keys/SITE`.
+At `awaiting_services` the host issuer exists. [Build and check the archive](#build-and-check-the-archive) first. Put it and its receipt in a private folder of the service account, outside the issuer folder, and sign the admission as that account. `RELEASE` is the installed release and `KEYS` is `/var/lib/pirate-web2-keys/SITE`.
 
 ```sh
 sudo install -d -m 700 -o "$SERVICE_USER" -g "$SERVICE_USER" "$KEYS/ens"
@@ -159,9 +160,37 @@ Keep the admission and the archive in place and unchanged afterwards. If the adm
 
 The line `ens_mirror_state_created` is normal at the first start. Later it means that the saved mirror state was lost. Nothing is renewed until the operator confirms the publication in the Wizard again.
 
-An ENS name that already points to `ipns://<key>` needs no change and no Ethereum transaction. With `--allow-create false` and `--expected-ipns`, the publisher only changes the CID behind that key. Setup itself publishes nothing. The first publication is an explicit confirmation in the Wizard and needs the storage token that [listener publication](listener-publication.md#optional-ens-mirror-host-setup) describes. Renewal starts after it.
+An ENS name that already points to `ipns://<key>` needs no change and no Ethereum transaction. With `--allow-create false` and `--expected-ipns`, the publisher only changes the CID behind that key. Setup itself publishes nothing. The first publication is a click on Publish in the Wizard. It uses the key from Connect storage, or a token file as [listener publication](listener-publication.md#optional-ens-mirror-host-setup) describes. Renewal starts after it.
 
 For a rehearsal, never use the IPNS key, key label or storage token of a live name. Use a separate key and a token that cannot reach the live one, or install no token. The program cannot know that a host is a rehearsal. The review in step 6 shows `ensMirror` with `keyLabel` and `expectedIpns`, and the reviewer must compare them with the launch record. The commitment covers `mirrors` and the digest of the admission file, shown as `admissionSha256`. The key label and IPNS key are inside that file.
+
+#### Build and check the archive
+
+Build it from a clean checkout of the release commit. That needs Git, Node 24 and the locked dependencies, installed as in the [builder document](../BARE-SERVER-BUILDER.md#build-the-release). `ARCHIVE_DIR` is a new folder and `RECEIPT` a new file, both absolute paths outside the checkout. The archive is `car/site.car` in that folder.
+
+```sh
+cd "$CHECKOUT/apps/web" &&
+  node scripts/check-listener-publication.ts --source-commit "$SOURCE_HEAD" \
+    --canonical-origin "https://$SITE_HOSTNAME" --expected-community-id "$COMMUNITY_ID" \
+    --out-dir "$ARCHIVE_DIR" > "$RECEIPT" &&
+  sha256sum "$ARCHIVE_DIR/car/site.car" &&
+  jq '{sourceCommit, rootCid, carSha256}' "$RECEIPT"
+```
+
+The archive depends only on the release commit, the hostname and the community ID, which is calculated from `communityKey`. All three are known before the release is built, so the release builder makes it and you need no checkout. You receive `site.car` and `receipt.json` outside the shipment folder, because a seventh file there is refused.
+
+Compare them before you sign. `SOURCE_HEAD` is the `sourceHead` of the release, and `SITE_HOSTNAME` and `COMMUNITY_ID` are the values you already use. `ROOT_CID` and `CAR_SHA256` are the values that the release builder sent by another route.
+
+```sh
+printf '%s  site.car\n' "$CAR_SHA256" | sha256sum --check --strict - &&
+  jq -e --arg origin "https://$SITE_HOSTNAME" --arg community "$COMMUNITY_ID" --arg commit "$SOURCE_HEAD" \
+    --arg root "$ROOT_CID" --arg car "$CAR_SHA256" \
+    '.schema == "pirate.listener-offline-check/1" and .canonicalOrigin == $origin and
+     (.expectedCommunityId | ascii_downcase) == ($community | ascii_downcase) and
+     .sourceCommit == $commit and .rootCid == $root and .carSha256 == $car' receipt.json
+```
+
+It must print `site.car: OK` and `true`. Otherwise stop and ask for the right archive.
 
 ## 5. Check the recognition key
 
