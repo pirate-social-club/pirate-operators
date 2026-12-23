@@ -1,7 +1,7 @@
 import { createEffect, createSignal, onCleanup, untrack } from "solid-js";
 import { isServer } from "@solidjs/web";
 import { createActor } from "xstate";
-import type { MediaClient } from "./client.ts";
+import { mediaErrorText, type MediaClient } from "./client.ts";
 import { ShownError } from "../ui/readable-error.ts";
 import {
   MEDIA_VERSION,
@@ -595,7 +595,7 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
           : stopped()
             ? "Stopped. Your video is saved here."
           : noRoom()
-            ? "There’s no room for another video. Remove one in Settings, or try later."
+            ? mediaErrorText(record()!.rejection!)
           : record()?.pending
             ? snapshot().matches("submitting")
               ? "Uploading video…"

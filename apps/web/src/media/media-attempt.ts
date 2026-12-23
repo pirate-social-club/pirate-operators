@@ -58,7 +58,7 @@ const definitive = (error: unknown) =>
 /** The host answers this only after finding nothing kept for the request, so it
  * settles the reservation, also one whose earlier answer was lost. */
 const noRoom = (error: unknown) =>
-  error instanceof MediaHttpError && error.code === "media_capacity_full";
+  error instanceof MediaHttpError && error.code.startsWith("media_capacity_full");
 const terminal = (status: MediaStatus | null) =>
   status && ["withdrawn", "revoked", "expired"].includes(status.state);
 
@@ -88,7 +88,7 @@ interface OperationFence {
 /** Refused for want of room. The video is kept and can be sent again. */
 export function mediaHasNoRoom(record: MediaAttempt | null): boolean {
   return Boolean(
-    record?.rejection === "media_capacity_full" && !record.pending && !record.status,
+    record?.rejection?.startsWith("media_capacity_full") && !record.pending && !record.status,
   );
 }
 /** Presentation projection only; the copied XState chart still owns flow. */
