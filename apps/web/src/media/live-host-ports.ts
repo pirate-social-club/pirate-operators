@@ -13,6 +13,14 @@ export function browserLivePorts(csrf: () => string): LiveBroadcastPorts {
           frameRate: { ideal: 30, max: 30 },
         },
         audio: options?.audio ?? true,
+      }).catch(async (failure: unknown) => {
+        // The browser gives one name for both devices. Its list tells which.
+        if (failure instanceof DOMException && failure.name === "NotFoundError") {
+          const devices = await navigator.mediaDevices.enumerateDevices?.().catch(() => []) ?? [];
+          if (devices.some(({ kind }) => kind === "videoinput") && !devices.some(({ kind }) => kind === "audioinput"))
+            throw new Error("live_no_microphone");
+        }
+        throw failure;
       }),
     ...liveClient(csrf),
     checkCapture: async (stream) => {
