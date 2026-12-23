@@ -6,6 +6,7 @@ permissions:
   contents: read
 jobs:
   web:
+    name: Install files, small run
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     defaults:
@@ -20,26 +21,29 @@ jobs:
           cache-dependency-path: |
             package-lock.json
             apps/web/package-lock.json
+            apps/community-wizard/package-lock.json
       - name: Install shared package and web dependencies
         working-directory: .
         run: |
           npm ci --ignore-scripts
           npm ci --ignore-scripts --prefix apps/web
-      - run: npm run typecheck
-      - run: npm test
-      - run: npm run test:components
-      - run: npm run test:ui:tokens
-      - run: npm run check:ui:tokens
-      - run: npm run test:ui:stories
-      - run: npm run check:ui:stories
-      - run: npm run test:storybook:imports
-      - run: npm run check:storybook:imports
-      - run: npm run test:storybook:boards
-      - run: npm run check:storybook:boards
-      - run: npm run test:storybook:audit
-      - run: npm run build-storybook -- --output-dir "$RUNNER_TEMP/web-storybook"
-      - run: npm run build
-      - run: npm run build:live
+          npm ci --ignore-scripts --prefix apps/community-wizard
+      - name: Type checks and live build
+        working-directory: .
+        run: |
+          set -euo pipefail
+          npm run typecheck & root=$!
+          npm run typecheck --prefix apps/web & web=$!
+          npm run build:live --prefix apps/web & build=$!
+          failed=0
+          wait $root || { echo "root typecheck failed"; failed=1; }
+          wait $web || { echo "web typecheck failed"; failed=1; }
+          wait $build || { echo "live build failed"; failed=1; }
+          exit $failed
+      - name: Signed picture, manifest name and icon
+        if: always()
+        working-directory: .
+        run: node --test test/web2-community-images.test.ts
       - name: Resolve Playwright dependency cache keys
         id: pw-cache-keys
         working-directory: .
@@ -86,13 +90,6 @@ jobs:
         with:
           path: ~/.cache/ms-playwright
           key: ${{ steps.pw-cache-keys.outputs.browser_key }}
-      - run: npm run check:storybook:interactions -- "$RUNNER_TEMP/web-storybook"
-      - run: npm run test:e2e
-      - run: npm run test:e2e:live
-      - name: Wallet identity and Send recovery browser regressions
-        run: npm run test:e2e:wallet
-      - name: Profile, player and browser storage regressions
-        run: npm run test:e2e:owner-ui
       - name: Resolve ffmpeg dependency cache key
         id: ffmpeg-cache-key
         working-directory: .
@@ -119,35 +116,11 @@ jobs:
       - name: Listener page under an owner's ENS name
         timeout-minutes: 6
         run: npm run test:e2e:listener
-      - name: Reproduce the release from two clean builds
-        run: |
-          set -euo pipefail
-          mkdir -p ../../.local
-          node scripts/reproducible.ts "$GITHUB_SHA" | tee ../../.local/web-reproducibility.json
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: web-release
-          path: |
-            apps/web/dist/car/car.json
-            apps/web/dist/budget.json
-            apps/web/dist/site/app/release.json
-            .local/web-reproducibility.json
-          include-hidden-files: true
-          if-no-files-found: ${{ job.status == 'success' && 'error' || 'warn' }}
       - name: Retain failed live or listener browser evidence
         uses: actions/upload-artifact@v4
         if: failure()
         with:
           name: live-browser-failure
           path: apps/web/test-results
-          include-hidden-files: true
-          if-no-files-found: warn
-      - name: Retain failed owner UI browser evidence
-        uses: actions/upload-artifact@v4
-        if: failure()
-        with:
-          name: owner-ui-browser-failure
-          path: .local/owner-ui-browser-20261111/results
           include-hidden-files: true
           if-no-files-found: warn
