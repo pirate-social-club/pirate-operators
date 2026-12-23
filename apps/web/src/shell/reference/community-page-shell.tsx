@@ -406,10 +406,10 @@ export function CommunityPageShell(props: CommunityPageShellProps) {
     ) => (
       <CommunityPostCard
         actions={actions}
-        menuActions={menuActions}
+        menuActions={menuActions ?? post.menuActions}
         communityId={props.community.id}
         post={post}
-        titleHref={post.live?.postUrl ?? `/#song-${post.id}`}
+        titleHref={post.live?.postUrl ?? (post.kind === "video" ? undefined : `/#song-${post.id}`)}
         nativeNavigation
       />
     );

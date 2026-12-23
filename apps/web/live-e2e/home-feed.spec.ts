@@ -43,7 +43,9 @@ const VIDEOS = [1, 2, 3, 4, 5, 6].map((n) => ({
 interface Home {
   publicVideo?: boolean;
   /** The feed, a page at a time. */
-  pages?: (typeof VIDEOS)[];
+  pages?: ((typeof VIDEOS)[number] & { authorId?: string })[][];
+  /** When each song was published, in seconds. */
+  songTimes?: number[];
   signedIn?: boolean;
   sessionWallet?: string;
   controller?: string;
@@ -121,10 +123,11 @@ async function home(options: Home = {}) {
         communityId: COMMUNITY,
         name: "Harbor Sound",
         description: "",
-        posts: SONGS.map((song) => ({
+        posts: SONGS.map((song, index) => ({
           manifest: {
             schema: "pirate.community-post/4",
             ...song,
+            ...(options.songTimes ? { publishedAt: options.songTimes[index] } : {}),
             authorId: `0x${"c".repeat(64)}`,
             language: "en",
             rating: "general",
@@ -1284,11 +1287,43 @@ for (const [screen, viewport] of Object.entries(screens)) {
       await page.keyboard.press("Escape");
 
       await page.goto(`${site.origin}/#/community`);
-      await expect(page.locator('[data-public-video-feed="ready"]')).toBeVisible();
+      await expect(page.locator("[data-community-video]").first()).toBeVisible();
       await expect(
-        page.getByRole("button", { name: "Remove video" }),
+        page.getByRole("button", { name: "Post options" }),
       ).toHaveCount(0);
       expect(site.revokes).toEqual([]);
+    });
+
+    test("the community lists songs and videos together, newest first, each with its author and age", async ({
+      page,
+    }) => {
+      const hour = 3_600_000, now = Date.now();
+      const authorId = `0x${"c".repeat(64)}`;
+      await using site = await home({
+        songTimes: [now - 2 * hour, now - 4 * hour].map((at) => Math.floor(at / 1000)),
+        pages: [[
+          { ...VIDEOS[0]!, readyAt: now - hour, authorId },
+          { ...VIDEOS[1]!, readyAt: now - 3 * hour, authorId },
+        ]],
+      });
+      await page.goto(`${site.origin}/#/community`);
+      const posts = page.getByRole("main", { name: "Community feed" }).getByRole("article");
+      await expect(posts).toHaveCount(4);
+      await expect(posts.locator("time")).toHaveText(["1h", "2h", "3h", "4h"]);
+      expect(
+        await posts.evaluateAll((all) => all.map((post) => post.getAttribute("data-community-post"))),
+      ).toEqual([VIDEOS[0]!.id, SONGS[0]!.postId, VIDEOS[1]!.id, SONGS[1]!.postId]);
+      // The same author reads the same on a video as on a song.
+      const name = await posts.nth(1).getByText(/^User [A-Z0-9]{6}$/).innerText();
+      await expect(posts.nth(0).getByText(name, { exact: true })).toBeVisible();
+      await expect(page.getByText("Reference dances")).toHaveCount(0);
+
+      await posts.nth(0).getByRole("button", { name: `Play ${VIDEOS[0]!.title}`, exact: true }).click();
+      await expect
+        .poll(() => posts.nth(0).locator("video").evaluate((video: HTMLVideoElement) => video.currentTime))
+        .toBeGreaterThan(0.2);
+      await page.getByRole("tab", { name: "Songs", exact: true }).click();
+      await expect(posts).toHaveCount(2);
     });
 
     test("controller confirms video revoke in Home feed and sees refreshed feed", async ({
@@ -1361,14 +1396,15 @@ for (const [screen, viewport] of Object.entries(screens)) {
             : undefined,
       });
       await page.goto(`${site.origin}/#/community`);
-      const section = page.locator('[data-public-video-feed="ready"]');
-      await expect(section).toBeVisible();
+      const card = (index: number) =>
+        page.locator(`[data-community-post="${VIDEOS[index]!.id}"]`);
+      const remove = async (index: number) => {
+        await card(index).getByRole("button", { name: "Post options" }).click();
+        await page.getByRole("menuitem", { name: "Remove video", exact: true }).click();
+      };
 
       // Own-video refusal (403) shows safe error without raw code and keeps video visible.
-      await section
-        .locator(`[data-media-post="${VIDEOS[0]!.id}"]`)
-        .getByRole("button", { name: "Remove video", exact: true })
-        .click();
+      await remove(0);
       const dialog = page.getByRole("dialog");
       await expect(dialog).toBeVisible();
       await dialog
@@ -1379,26 +1415,17 @@ for (const [screen, viewport] of Object.entries(screens)) {
       await expect(alert).toContainText(/another member/i);
       await expect(alert).not.toContainText("media_review_forbidden");
       await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
-      await expect(
-        section.locator(`[data-media-post="${VIDEOS[0]!.id}"]`),
-      ).toBeVisible();
+      await expect(card(0)).toBeVisible();
 
       // Another member's video succeeds with 204 and disappears after refresh.
-      await section
-        .locator(`[data-media-post="${VIDEOS[1]!.id}"]`)
-        .getByRole("button", { name: "Remove video", exact: true })
-        .click();
+      await remove(1);
       await expect(dialog).toBeVisible();
       await dialog
         .getByRole("button", { name: "Confirm removal", exact: true })
         .click();
       await expect(dialog).toBeHidden();
-      await expect(
-        section.locator(`[data-media-post="${VIDEOS[1]!.id}"]`),
-      ).toHaveCount(0);
-      await expect(
-        section.locator(`[data-media-post="${VIDEOS[0]!.id}"]`),
-      ).toBeVisible();
+      await expect(card(1)).toHaveCount(0);
+      await expect(card(0)).toBeVisible();
     });
   });
 }
