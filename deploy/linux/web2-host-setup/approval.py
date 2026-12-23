@@ -7,6 +7,7 @@ import subprocess
 import time
 
 from web2_host_setup_base import Stop, require
+from web2_host_setup_choices import KEY_AGAIN
 from web2_host_setup_record import Record
 
 
@@ -18,7 +19,7 @@ class ApprovalSteps(Record):
         if self.done.get("recognition", {}).get("checkedSha256") == pin:
             return
         if self.key is None:
-            raise Stop("awaiting_recognition_check", 3)
+            raise Stop("awaiting_recognition_check", 3, **KEY_AGAIN)
         self.done.pop("recognition", None)
         self.step("recognition", self.recognition_check)
         require(self.done["recognition"]["checkedSha256"] == pin, "recognition_checked_another_file")

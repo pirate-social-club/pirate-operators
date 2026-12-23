@@ -961,7 +961,7 @@ sudo /usr/bin/python3 -I -B web2-host-setup-cli.py choices.json
 
 | It stops with | What to do |
 | --- | --- |
-| `awaiting_recognition_check` | There was no key file. Send the key again and rerun |
+| `awaiting_recognition_check` | There was no key file. Every run removes it, also one that stops. Send the key again and rerun |
 | `host_setup_recognition_access_key_raw_sha256`, `host_setup_recognition_access_key_mismatch` | The binding has the wrong key digest. Make the binding, the evidence, the profile and `services.json` again |
 | `preflight_refused` | Correct the listed check and rerun. The missing storage and speech keys are expected and are not listed |
 | `waiting_for_current_block` | The newest block is too old. Rerun after a minute |

@@ -29,13 +29,13 @@ FOLDER = "web2-host-setup"
 PARTS = {
     "base": "acb14b3a131d5a824a61c727ad0237039ab8ce89aff431a26cbd415bc211a302",
     "download": "81b9e3a8c546c00c100797a4308d127c5c5017317e5b78160c57dacb312be6d8",
-    "choices": "ff17812680b4f9fdd9fd3ee866e66e2866b3355e4a9ee038a8bc724a528d671f",
+    "choices": "ad729696628af1f247b4a5c286591818f05d97988ded32d18da88748b476df28",
     "host": "0ec3e422fd38eafe14f2ecfcefe1335e6a636a8b816475bf812366158f8fcc9c",
     "record": "a55451532cd2dbb8716663f8e0ec8f6b8649c7c21a26d4103de5716aa3280321",
     "space": "cff3945380a5f263b9c055ab09224b318b17eba7de4663dc9a79814e7a062c9d",
     "release": "c87fce6d7e1e9eb04866d89c721530af11678289dd4a67ba80c2cc323d3c2653",
     "compose": "9ee1b0455fe330596be9411a7b74d3ec1d989f38fcaf14b395a7d9b46948a3c3",
-    "approval": "e31fef4e00cebfe610b5f1f65761e5cb0143f6b7957f5709926775f26a9adb4e",
+    "approval": "eff081d31d6687277ddab153f51bd30c2de980cae6dd03c6193cb8a7837cd53e",
     "units": "ec965a0874dc8e43c92b762034712a58b37ea3470706dc46b3c805eca0750d2f",
     "attended": "dcab3536a50c975b67b2ae02a26076a975c1cf1a33bcbf8b2453426c97bc2e73",
 }
@@ -65,7 +65,7 @@ load(Path(__file__).resolve().parent / FOLDER)
 from web2_host_setup_approval import ApprovalSteps  # noqa: E402
 from web2_host_setup_attended import AttendedSteps  # noqa: E402
 from web2_host_setup_base import Stop, require, sha256  # noqa: E402
-from web2_host_setup_choices import load_choices, pinned, service_user, take_key  # noqa: E402
+from web2_host_setup_choices import KEY_AGAIN, load_choices, pinned, service_user, take_key  # noqa: E402
 from web2_host_setup_compose import ComposeSteps  # noqa: E402
 from web2_host_setup_host import Host  # noqa: E402
 from web2_host_setup_release import ReleaseSteps  # noqa: E402
@@ -161,6 +161,7 @@ class Setup(ReleaseSteps, ComposeSteps, ApprovalSteps, AttendedSteps):
 
 
 def main(args, host):
+    key = setup = None
     try:
         # Hold signals until the key file is gone. Every later exit, including
         # one that nothing can catch, then finds no key on the disk.
@@ -176,9 +177,13 @@ def main(args, host):
             approve = pinned(args[2])
         else:
             require(len(args) == 1 or stopping, "usage: web2-host-setup-cli.py CHOICES [--approve DIGEST | --stop-attended]")
-        Setup(host, choices, approve, key).main(stopping)
+        setup = Setup(host, choices, approve, key)
+        setup.main(stopping)
         return 0
     except Stop as stop:
+        # The key of this run is gone, and no recorded check makes it unnecessary.
+        if key is not None and not (setup and {"recognition", "signed"} & setup.done.keys()):
+            stop.report.update(KEY_AGAIN)
         print(json.dumps(stop.report), file=sys.stdout if stop.status == 3 else sys.stderr, flush=True)
         return stop.status
     except subprocess.TimeoutExpired:

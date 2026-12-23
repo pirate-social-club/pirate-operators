@@ -1535,7 +1535,7 @@ After the first run, only `services`, `recognition`, `caddy` and, until the revi
 | `host_setup_drawing_sender_unsupported_by_release` | The release was built without `drawingSender`. No key was made |
 | `command_failed` | A release command refused. `command` names it and `reason` has its code |
 | `host_setup_recognition_identify_host_mismatch` | The binding is for another provider host |
-| `recognition_credentials_not_private` | The key file must be a regular file with mode `0600`. It was removed |
+| `recognition_credentials_not_private` | The key file must be a regular file with mode `0600`. It was removed, so send it again |
 | `inputs_changed_after_prepare` | The services file changed after the review began |
 | `host_not_ready` | The units were not accepted. The reasons are listed |
 | `attended_service_stopped`, `attended_stop_failed`, `attended_not_released` | Follow [After an unclean exit](#after-an-unclean-exit) |

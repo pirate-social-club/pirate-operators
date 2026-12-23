@@ -568,8 +568,11 @@ test("setup removes the provider key file on every exit", async t => {
     return { code, killed, output };
   };
   assert.deepEqual(await attempt("finish"), { code: 0, killed: null, output: "" });
-  assert.equal((await attempt("pause")).code, 3);
-  assert.equal((await attempt("refusal")).code, 1);
+  // A run that stops says that the key has to be sent again.
+  const again = { recognitionKey: "Every run removes recognition-key.json, also one that stops. Send the key again, then run setup again." };
+  const paused = await attempt("pause"), refused = await attempt("refusal");
+  assert.deepEqual([paused.code, JSON.parse(paused.output)], [3, { status: "some_pause", ...again }]);
+  assert.deepEqual([refused.code, JSON.parse(refused.output)], [1, { error: "some_refusal", ...again }]);
   assert.deepEqual(await attempt("crash"), { code: 1, killed: null, output: '{"error": "setup_failed", "type": "ValueError"}\n' });
   if (process.getuid!() !== 0) assert.match((await attempt("root")).output, /root_required/); // The unmodified program.
   for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"] as const) for (const way of ["reading", "running"]) {

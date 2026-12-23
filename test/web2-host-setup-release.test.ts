@@ -134,23 +134,24 @@ test("the six release files alone take a bare host to the attended Wizard", { ti
 
   // Nothing is prepared or signed until the provider key matches the profile.
   const journal = join(host, "s/a-example/steps.json");
+  const again = { recognitionKey: "Every run removes recognition-key.json, also one that stops. Send the key again, then run setup again." };
   const unsigned = async () => {
     const done = JSON.parse(await readFile(journal, "utf8"));
     for (const step of ["recognition", "attempts", "prepare", "signed"]) assert(!(step in done), step);
     assert.deepEqual(await readdir(join(host, "k/a-example/signed")), []);
   };
   const unchecked = await setup({ services: complete.services });
-  assert.deepEqual([unchecked.code, unchecked.last], [3, { status: "awaiting_recognition_check" }]);
+  assert.deepEqual([unchecked.code, unchecked.last], [3, { status: "awaiting_recognition_check", ...again }]);
   await unsigned();
   await giveKey(0o640);
-  assert.deepEqual((await setup(complete)).error, { error: "recognition_credentials_not_private" });
+  assert.deepEqual((await setup(complete)).error, { error: "recognition_credentials_not_private", ...again });
   await keyGone();
   // The digest of the key alone, in an otherwise consistent set of files.
   const raw = recognitionBinding({ accessKeySha256: hashText(recognitionKey) });
   const rawFiles = { services: join(host, "raw-services.json"), binding: join(host, "raw-binding.json") };
   await writeFile(rawFiles.services, JSON.stringify({ ...published, recognition: recognitionProfileFor(raw) }));
   await writeFile(rawFiles.binding, JSON.stringify(raw));
-  const refusal = (reason: string) => ({ error: "command_failed", command: "web2-host-compose-cli.ts", exit: 1, reason });
+  const refusal = (reason: string) => ({ error: "command_failed", command: "web2-host-compose-cli.ts", exit: 1, reason, ...again });
   const rawServices = { file: rawFiles.services, sha256: hash(await readFile(rawFiles.services)) };
   await giveKey();
   assert.deepEqual((await setup({ services: rawServices, recognition: { binding: rawFiles.binding, credentials } })).error,

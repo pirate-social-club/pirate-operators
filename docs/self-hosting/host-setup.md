@@ -189,7 +189,7 @@ Setup repeats the check on the server, on the composed file. Add both paths to t
 
 The credentials file must be named `recognition-key.json` and have mode 0600. Setup reads it once at the start of the run and removes it before anything else, so no exit leaves it behind: a finished run, a refusal, a signal or a crash. Keep it in `/dev/shm`, because removing a file does not wipe a disk. Setup passes the key to the check through a pipe and does not copy it.
 
-Create the file immediately before the run that needs it, and again after a refusal. The result is recorded for that composed file, so later runs do not need the key. Setup does not touch the file if it refuses the choices themselves or is killed before it has started. Remove the file yourself then. The output has digests only. `identifyHostChecked` is `false` if `host` was left out.
+Create the file immediately before the run that needs it, and again after a refusal. A run that stops and still needs the key says so in `recognitionKey`. The result is recorded for that composed file, so later runs do not need the key. Setup does not touch the file if it refuses the choices themselves or is killed before it has started. Remove the file yourself then. The output has digests only. `identifyHostChecked` is `false` if `host` was left out.
 
 ## 6. Approve
 
@@ -275,7 +275,7 @@ Output is one line of JSON. Exit code 3 is a normal pause and 1 is a refusal.
 | `command_failed` | A release command refused. `command` names it and `reason` gives its code |
 | `preflight_refused` | The listed check failed. Correct it and run again |
 | `waiting_for_current_block` | The newest block is too old. Run again later |
-| `awaiting_recognition_check` | Nothing is signed yet, and this run had no key file. Do step 5 |
+| `awaiting_recognition_check` | Nothing is signed yet, and this run had no key file. Every run removes it, also one that stops. Send the key again and rerun |
 | `host_setup_recognition_access_key_raw_sha256` | The binding has the SHA-256 of the key alone. Make the binding, profile and services file again with `hashJson({ accessKey })` |
 | `host_setup_recognition_access_key_mismatch` | The binding is for another key |
 | `host_setup_recognition_identify_host_mismatch` | The binding is for another provider host |

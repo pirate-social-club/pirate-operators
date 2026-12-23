@@ -11,6 +11,7 @@ from web2_host_setup_download import https
 
 FEATURES = ("study", "karaoke", "dance", "live", "rewards", "telegram")
 KEY_FILE = "recognition-key.json"
+KEY_AGAIN = {"recognitionKey": "Every run removes " + KEY_FILE + ", also one that stops. Send the key again, then run setup again."}
 
 
 def closed(value, required, optional=()):
@@ -99,9 +100,9 @@ def take_key(path, limit=16 * 1024):
         return None
     try:
         require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and not info.st_mode & 0o077 and info.st_size <= limit,
-                "recognition_credentials_not_private")
+                "recognition_credentials_not_private", **KEY_AGAIN)
         with open(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC), "rb") as f:
-            require(os.path.samestat(os.fstat(f.fileno()), info), "recognition_credentials_not_private")
+            require(os.path.samestat(os.fstat(f.fileno()), info), "recognition_credentials_not_private", **KEY_AGAIN)
             return f.read(limit)
     finally:
         try:
