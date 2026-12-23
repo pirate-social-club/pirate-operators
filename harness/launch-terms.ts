@@ -2,6 +2,7 @@
 // either is signed. Reads private files only. The stock signers enforce the
 // product's maximums and authenticate the registration.
 import { amount, bytes32, canonical, exact, hashJson, insist, integer, object } from "../packages/community/common.ts";
+import { OWNER_POST_FEE_WEI } from "../packages/release/owner-grant.ts";
 import { options, pinnedJSON, report } from "./launch-cli.ts";
 
 const count = (value: unknown) => integer(value, 1, Number.MAX_SAFE_INTEGER);
@@ -32,6 +33,21 @@ export async function termsFrom(path: string, sha256: string) {
   return { terms, digest: hashJson(terms) };
 }
 type Terms = Awaited<ReturnType<typeof termsFrom>>["terms"];
+
+/** Below this the site would stop too early, and nothing raises signed terms. */
+const FEW_SONGS = 1000n;
+/** How many songs each limit is enough for, if songs were all that used it. A
+ * song is at most 25 MiB, is stored as three files, is identified once, and
+ * needs four recognition requests when nothing has to be repeated. */
+export function lowLimits({ limits, quotas }: Terms) {
+  const enough: [string, bigint][] = [
+    ["songs", BigInt(limits.songs)], ["pinAdds", BigInt(limits.pinAdds) / 3n], ["pinBytes", BigInt(limits.pinBytes) / (25n * 1024n ** 2n)],
+    ["recognitionRequests", BigInt(limits.recognitionRequests)], ["postFeeWei", BigInt(limits.postFeeWei) / OWNER_POST_FEE_WEI],
+    ["quotas.service", BigInt(quotas.service) / 4n], ["quotas.community", BigInt(quotas.community) / 4n],
+  ];
+  return enough.filter(([, songs]) => songs < FEW_SONGS).map(([name, songs]) =>
+    `${name} is enough for about ${songs} songs. After that the site publishes nothing more, and signed terms cannot be raised.`);
+}
 
 async function acceptedTerms(args: { terms: string; "terms-sha256": string; "terms-digest": string }) {
   const accepted = await termsFrom(args.terms, args["terms-sha256"]);
@@ -86,5 +102,5 @@ if (import.meta.main) await report(async () => {
   insist(command === "record", "launch_arguments_invalid");
   const args = options(rest, ["terms", "terms-sha256"]);
   const { terms, digest } = await termsFrom(args.terms, args["terms-sha256"]);
-  return { ok: true, termsDigest: digest, terms, windowSeconds: terms.expiresAt - terms.validFrom };
+  return { ok: true, termsDigest: digest, terms, windowSeconds: terms.expiresAt - terms.validFrom, warnings: lowLimits(terms) };
 });

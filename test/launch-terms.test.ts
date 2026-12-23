@@ -3,6 +3,7 @@
 // from hand-written canonical text.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { launchFiles, refused, runLaunch } from "./fixtures/launch-cli.ts";
 import { renewalFixture } from "./fixtures/web2-publishing-renewal.ts";
@@ -27,7 +28,18 @@ test("the terms record has one digest and refuses an incomplete or loose record"
   };
   const accepted = await record(terms);
   assert.equal(accepted.code, 0, accepted.stderr);
-  assert.deepEqual(JSON.parse(accepted.stdout), { ok: true, termsDigest: digest, terms, windowSeconds: 315_360_000 });
+  const { warnings, ...recorded } = JSON.parse(accepted.stdout);
+  assert.deepEqual(recorded, { ok: true, termsDigest: digest, terms, windowSeconds: 315_360_000 });
+  // Every limit of these terms is small, and each is named with the songs it is enough for.
+  assert.deepEqual(warnings.map((line: string) => /^(\S+) is enough for about (\d+) songs/.exec(line)?.slice(1)), [["songs", "2"], ["pinAdds", "3"],
+    ["pinBytes", "0"], ["recognitionRequests", "8"], ["postFeeWei", "3"], ["quotas.service", "250"], ["quotas.community", "125"]]);
+  // People copy the examples, so a site made from one must not stop early.
+  for (const [guide, title] of [["docs/BARE-SERVER-GUIDE.md", "### Publishing terms"], ["docs/self-hosting/launch-commands.md", "## Launch terms"]] as const) {
+    const example = (await readFile(guide, "utf8")).split(title + "\n")[1]!.split("```json\n")[1]!.split("```")[0]!;
+    const copied = await record(JSON.parse(example));
+    assert.equal(copied.code, 0, guide + copied.stderr);
+    assert.deepEqual(JSON.parse(copied.stdout).warnings, [], guide);
+  }
 
   const { quotas: _quotas, ...withoutQuotas } = terms;
   for (const [value, code] of [

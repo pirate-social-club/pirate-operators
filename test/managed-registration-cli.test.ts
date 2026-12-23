@@ -326,17 +326,17 @@ test("generate rejects public_fixture_key_forbidden on non-local RPC and cap exc
       },
       {
         name: "songs-cap-exceeded",
-        input: makeBaseInput({ songs: 101 }),
+        input: makeBaseInput({ songs: 100_001 }),
         expected: "invalid_integer",
       },
       {
         name: "pin-bytes-exceeded",
-        input: makeBaseInput({ pinBytes: String(10n * 1024n ** 3n + 1n) }),
+        input: makeBaseInput({ pinBytes: String(100n * 1024n ** 4n + 1n) }),
         expected: "owner_grant_exceeds_test_bounds",
       },
       {
         name: "post-fee-exceeded",
-        input: makeBaseInput({ postFeeWei: "100000000000000001" }),
+        input: makeBaseInput({ postFeeWei: "10000000000000000001" }),
         expected: "owner_grant_exceeds_test_bounds",
       },
     ];

@@ -10,7 +10,7 @@ import { parsePlan, pinProblems, planFields, planProblems, sha, sources, type Br
 import { learningContract, rolesOf, windowOpen } from "./launch-break-rules.ts";
 import { fixedCode, pinnedJSON } from "./launch-cli.ts";
 import { associationEvidence, catalogBinding } from "./launch-journal-values.ts";
-import { termsFrom } from "./launch-terms.ts";
+import { lowLimits, termsFrom } from "./launch-terms.ts";
 
 type Row = Record<string, unknown>;
 /** The first two exist only after approval 1. The program writes them. */
@@ -62,7 +62,7 @@ const release: Record<string, Problem> = {
   break_tools_files_changed: { what: "tools folder", reason: "holds a file that differs from SHA256SUMS. Unpack the archive again" },
 };
 
-export async function checkInputs(file: string, lookFile: string, io: Pick<Ports, "release">): Promise<Problem[]> {
+export async function checkInputs(file: string, lookFile: string, io: Pick<Ports, "release" | "notice">): Promise<Problem[]> {
   const problems: Problem[] = [];
   const bad = (what: string, reason: string) => { problems.push({ what, reason }); };
   /** The value, or undefined after naming the problem. */
@@ -130,7 +130,7 @@ export async function checkInputs(file: string, lookFile: string, io: Pick<Ports
   });
   await about("terms", "is not a terms file as step 5 of the guide describes it", async () => {
     const { path, sha256 } = pins.terms as { path: string; sha256: string };
-    await termsFrom(path, sha256);
+    for (const line of lowLimits((await termsFrom(path, sha256)).terms)) io.notice("Warning. pins.terms: " + line);
   });
   await about("terms", "has a period that has not begun, or that ends within 16 minutes", row => windowOpen(row));
   await about("others", "must hold otherCatalogs with a list, and nothing else", row => { exact(row, ["otherCatalogs"]); insist(Array.isArray(row.otherCatalogs), "different"); });

@@ -49,10 +49,17 @@ async function prepared(t: TestContext, edit: (c: Case) => void = () => {}, afte
   await after(c);
   return c;
 }
-const check = (c: Case, release: () => Promise<string> = async () => listSha256) => checkInputs(c.at("settings"), c.at("look"), { release });
+const notices: string[] = [];
+const check = (c: Case, release: () => Promise<string> = async () => listSha256) => checkInputs(c.at("settings"), c.at("look"), { release, notice: line => { notices.push(line); } });
 
 test("a complete set of settings and files passes, also without learning", async t => {
   assert.deepEqual(await check(await prepared(t)), []);
+  // Terms for two songs are accepted, and the owner is told what they mean.
+  assert(notices.some(line => /^Warning\. pins\.terms: songs is enough for about 2 songs/.test(line)), notices.join("\n"));
+  notices.length = 0;
+  const large = { songs: 100_000, pinAdds: 1_000_000, pinBytes: "109951162777600", recognitionRequests: 100_000, postFeeWei: "10000000000000000000" };
+  assert.deepEqual(await check(await prepared(t, c => { Object.assign(c.files.terms, { limits: large, quotas: { service: 1_000_000, community: 1_000_000 } }); })), []);
+  assert.deepEqual(notices, []);
   assert.deepEqual(await check(await prepared(t, c => { delete c.files.services.learning; })), []);
 });
 
