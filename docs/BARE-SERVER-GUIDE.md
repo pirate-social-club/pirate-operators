@@ -390,7 +390,7 @@ A community with a Handshake or ENS name can add these fields here. Leave them o
 
 ### ENS name
 
-Skip this without an ENS name. It needs a release built from a commit that contains pull request #389. An older setup does not know `ensName`. Nobody has set up an ENS name this way on a server yet.
+Skip this without an ENS name. It works only if your release contains the ENS page. Ask the release builder first, because most releases do not have it yet. Without it, setup stops with `host_setup_ens_page_not_in_release` before the policy is signed. An older setup does not know `ensName` at all. Nobody has set up an ENS name this way on a server yet.
 
 1. The operator puts `ensName` in `choices.json` before the first run of setup.
 2. The owner opens the Wizard and pastes their Filebase key under Connect storage, as for every site. It also publishes the name.
@@ -408,7 +408,7 @@ Setup stops in two cases before the policy is signed.
 | `ens_name_unread` | The Ethereum address gave no answer. Run setup again, or remove `ensName` from `choices.json` |
 | `ens_key_not_named`, `ens_key_differs` | The name already uses the IPNS key in the message. To keep it, add `ensKey` with exactly that key. Otherwise remove `ensName`. Setup never makes a second key for such a name |
 
-`host_setup_ens_page_not_in_release` means that the release has no page for ENS. Ask the release builder for one that has it.
+If setup says `host_setup_ens_page_not_in_release`, remove `ensName` from `choices.json` and run setup again, or ask the release builder for a release with the ENS page.
 
 Filebase allows one IPNS name on its free plan. When the limit is reached, Publish says so and creates nothing.
 

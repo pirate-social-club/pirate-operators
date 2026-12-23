@@ -104,7 +104,9 @@ Build with Node 24.18.1 on x86-64 Linux from a clean checkout of the reviewed co
 
 `BUILD_CONFIG` is a private file, mode `0600`, in a directory with mode `0700`. This one selects Live and all three activities. The example in [`deploy/linux/README-web2-release-build.md`](../deploy/linux/README-web2-release-build.md) selects neither.
 
-`listenerBundle` is the page that opens under an ENS name. Build it first from the same clean commit, into a new folder outside the checkout. Leave the field out if no site needs an ENS name. Setup then refuses `ensName` with `host_setup_ens_page_not_in_release`.
+`listenerBundle` is the page that opens under an ENS name. Build it first from the same clean commit, into a new folder outside the checkout. The example leaves it out. Setup then refuses `ensName` with `host_setup_ens_page_not_in_release`.
+
+Warning: do NOT set `listenerBundle` for a release that must upgrade an installed site. The upgrade check does not know these files yet and refuses the release. Use the field only for a new server that needs an ENS name. It goes next to `wizardDist` and names the folder below.
 
 ```sh
 cd "$CHECKOUT/apps/web" && npm run build:listener-bundle -- --source-commit "$HEAD" --out-dir "$LISTENER_BUNDLE"
@@ -122,7 +124,6 @@ cd "$CHECKOUT/apps/web" && npm run build:listener-bundle -- --source-commit "$HE
     "backend": "<checkout>/backend-production-web2.ts",
     "assets": "apps/web/dist/live",
     "wizardDist": "<checkout>/apps/community-wizard/dist",
-    "listenerBundle": "<new folder for the ENS page>",
     "workerd": "<reviewed workerd binary>",
     "workerdSha256": "<64 hex>",
     "schema": "<matching workerd.capnp>",
