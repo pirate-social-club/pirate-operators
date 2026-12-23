@@ -486,6 +486,9 @@ export const NextAfterUpload: Story = {
   ...phone,
   render: () => <SavedPost saved={{}} answers={[{ body: PAUSED }]} />,
   play: async ({ canvasElement }) => {
+    await waitFor(() =>
+      expect(canvasElement.querySelector("[data-song-choice-screen]")).not.toHaveAttribute("aria-hidden"),
+    );
     await expect(await within(canvasElement).findByText("North Pier")).toBeInTheDocument();
     await expect(title(canvasElement)).toBe("Song");
   },

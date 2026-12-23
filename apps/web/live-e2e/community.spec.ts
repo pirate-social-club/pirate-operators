@@ -1309,6 +1309,8 @@ test("an anonymous Study deep link survives sign-in; malformed and missing song 
     page.getByRole("heading", { name: "This post is gone" }),
   ).toBeVisible();
   // A deleted song keeps a well-formed link, which no longer names its kind.
+  await page.route("**/api/public/live/*", (route) =>
+    route.fulfill({ status: 404, json: { error: "live_broadcast_not_found" } }));
   await page.goto(new URL(state.url).origin + "/#song-0x" + "de".repeat(32));
   await expect(
     page.locator("[data-live-watch]").getByRole("heading", { name: "This post is gone" }),

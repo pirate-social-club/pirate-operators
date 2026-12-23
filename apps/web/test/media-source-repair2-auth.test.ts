@@ -6,9 +6,11 @@ import { transform } from "esbuild";
 import { createActor, waitFor, type ActorRefFrom } from "xstate";
 import {
   MediaAttemptController,
+  mediaHeldByHost,
+  mediaMaySendAgain,
   mediaNeedsStartOver,
 } from "../src/media/media-attempt.ts";
-import { mediaClient } from "../src/media/client.ts";
+import { mediaClient, mediaReason } from "../src/media/client.ts";
 import { createMediaOwnerLifetime } from "../src/media/media-owner-lifetime.ts";
 // Import the actual device controller normally, before the Solid-only harness.
 import { VideoComposerMedia } from "../src/media/reference/src/features/posts/video-submission/video-composer-media.ts";
