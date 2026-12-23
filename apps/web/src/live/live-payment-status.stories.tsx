@@ -120,7 +120,6 @@ function RecordedPurchase(props: { failFirstRead?: boolean; failVerification?: b
     throw new Error("This example only reads and verifies a recorded purchase.");
   };
   let attempts = 0;
-  let checks = 0;
   const client: LiveCheckout = {
     create: unexpected,
     reserve: unexpected,
@@ -133,7 +132,7 @@ function RecordedPurchase(props: { failFirstRead?: boolean; failVerification?: b
     },
     confirm: async (order, hash) => {
       if (order !== handle || hash !== purchase) return unexpected();
-      if (props.failVerification && checks++ === 0) throw new CheckoutUnavailable(503);
+      if (props.failVerification) throw new CheckoutUnavailable(404);
       return { phase: "ready", tx: purchase, validUntilMs: Date.now() + 60_000 };
     },
   };
@@ -243,9 +242,6 @@ export const VerifyPurchase: StoryObj<typeof meta> = {
     const canvas = within(canvasElement);
     const link = canvas.getByRole("textbox", { name: "Payment link" });
     await expect(link).toHaveValue(location.origin + "/#/live-payment/" + handle);
-    await expect(await canvas.findByText("Purchase recorded. Don’t pay again.")).toBeVisible();
-    await expect(canvas.queryByRole("button", { name: "Open camera" })).toBeNull();
-    await userEvent.click(canvas.getByRole("button", { name: "Verify purchase" }));
     await expect(await canvas.findByText("Storage is ready.")).toBeVisible();
     await expect(canvas.getByRole("link", { name: /Purchase transaction/ })).toHaveAttribute(
       "href", "https://gnosisscan.io/tx/" + purchase,
@@ -260,22 +256,20 @@ export const RetryOrder: StoryObj<typeof meta> = {
     const canvas = within(canvasElement);
     await expect(await canvas.findByRole("alert")).toHaveTextContent("Payment details are unavailable.");
     await userEvent.click(canvas.getByRole("button", { name: "Try again" }));
-    await expect(await canvas.findByRole("button", { name: "Verify purchase" })).toBeEnabled();
+    await expect(await canvas.findByText("Storage is ready.")).toBeVisible();
     await expect(canvas.queryByRole("alert")).toBeNull();
-    await expect(canvas.queryByRole("button", { name: "Open camera" })).toBeNull();
   },
 };
 
+/** The service refuses to say more: only then is there a button. */
 export const VerificationFailed: StoryObj<typeof meta> = {
   args: { failVerification: true },
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
-    const verify = await canvas.findByRole("button", { name: "Verify purchase" });
-    await userEvent.click(verify);
     await expect(await canvas.findByRole("alert")).toHaveTextContent(
-      "We couldn’t check the purchase. Verify it again before making another payment.",
+      "Couldn’t find this purchase for your account. Check the link and account.",
     );
-    await expect(verify).toBeEnabled();
+    await expect(canvas.getByRole("button", { name: "Check again" })).toBeEnabled();
     await expect(canvas.queryByRole("button", { name: "Open camera" })).toBeNull();
   },
 };
@@ -287,7 +281,7 @@ export const SubmittedAfterReload: StoryObj<typeof meta> = {
     const canvas = within(canvasElement);
     await userEvent.click(await canvas.findByRole("button", { name: "Review wallet order" }));
     await expect(
-      await canvas.findByText("This browser already submitted a purchase. Don’t pay again."),
+      await canvas.findByText("Not found yet. Don’t pay again."),
     ).toBeVisible();
     await expect(canvas.getByRole("link", { name: /Purchase transaction/ })).toHaveAttribute(
       "href", "https://gnosisscan.io/tx/" + purchase,
@@ -308,7 +302,7 @@ export const MinedReceipt: StoryObj<typeof meta> = {
     await userEvent.click(await canvas.findByRole("button", { name: "Review wallet order" }));
     await userEvent.click(await canvas.findByRole("button", { name: "Connect wallet" }));
     await userEvent.click(await canvas.findByRole("button", { name: "Check wallet" }));
-    await expect(await canvas.findByText("Purchase mined. Verify it to confirm storage.")).toBeVisible();
+    await expect(await canvas.findByText("Purchase mined. Don’t pay again.")).toBeVisible();
     await expect(canvas.queryByText("This browser already submitted a purchase. Don’t pay again.")).toBeNull();
     await expect(canvas.getByRole("link", { name: /Purchase transaction/ })).toHaveAttribute(
       "href", "https://gnosisscan.io/tx/" + purchase,
@@ -316,7 +310,7 @@ export const MinedReceipt: StoryObj<typeof meta> = {
     await expect(canvas.queryByRole("button", { name: "Approve xBZZ" })).toBeNull();
     await expect(canvas.queryByRole("button", { name: "Buy storage" })).toBeNull();
     await expect(canvas.queryByRole("button", { name: "Open camera" })).toBeNull();
-    await expect(canvas.getByRole("button", { name: "Verify purchase" })).toBeEnabled();
+    await expect(canvas.queryByRole("button", { name: "Verify purchase" })).toBeNull();
   },
 };
 
@@ -337,7 +331,7 @@ export const RevertedReceipt: StoryObj<typeof meta> = {
     );
     await expect(canvas.queryByRole("button", { name: "Approve xBZZ" })).toBeNull();
     await expect(canvas.queryByRole("button", { name: "Buy storage" })).toBeNull();
-    await expect(canvas.getByRole("button", { name: "Verify purchase" })).toBeEnabled();
+    await expect(canvas.getByRole("button", { name: "Check again" })).toBeEnabled();
   },
 };
 

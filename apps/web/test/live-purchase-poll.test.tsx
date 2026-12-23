@@ -1,4 +1,5 @@
-// One press of Verify purchase follows the same confirmation for a short, bounded time.
+// Before a payment is known, one press looks for a short, bounded time. Once the
+// service has seen one, the page follows it by itself until it is ready.
 // Only HTTP replies and time are simulated. The order view and its client are real.
 import { render } from "@solidjs/web";
 import { createSignal, flush } from "solid-js";
@@ -85,7 +86,7 @@ test("one press follows a purchase to ready without offering payment again", asy
   release();
   await page.pass(0);
   expect(page.text()).toMatch(/Preparing storage/);
-  await page.pass(4_000);
+  await page.pass(5_000);
   expect(page.button("Open camera")).toBeDefined();
   await page.pass(30_000);
   expect(page.reads.map(read => read.call)).toEqual(Array(4).fill(confirmation));
