@@ -5,7 +5,8 @@
  *    and returns.
  * 2. The same after a restore, where the receipts can already name the new version.
  * 3. A cut between the two receipts leaves one of each, and the repeat of the way
- *    back or the next upgrade refuses. */
+ *    back or the next upgrade refuses.
+ * 4. The same after a restore by hand of an upgrade that was finished. */
 import assert from "node:assert/strict";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -82,5 +83,11 @@ test("generation 1 can be upgraded after an upgrade that went back", async (t) =
   await restore();
   await follows(returned);
 
+  assert.equal((await upgrade()).generation, 2);
+
+  // A person goes back after the upgrade was finished, and upgrades again.
+  const finished = (await container()).Id;
+  await restore();
+  await follows(finished);
   assert.equal((await upgrade()).generation, 2);
 });
