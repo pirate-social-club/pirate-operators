@@ -103,6 +103,20 @@ export async function communityRuntime(
   }
 }
 
+/** Every installed database has this table too. The public song list reads it. */
+export async function applyCatalogObligations(db: D1Database) {
+  const sql = await readFile(new URL("../packages/community/catalog-obligation.sql", import.meta.url), "utf8");
+  await runRetainedBatch(
+    db,
+    sql
+      .replace(/^--.*$/gm, "")
+      .split(/;\s*(?=CREATE\s|$)/)
+      .map((part) => part.trim())
+      .filter(Boolean)
+      .map((part) => db.prepare(part)),
+  );
+}
+
 async function apply(db: D1Database, name: string) {
   const statements = await migrationStatements(name);
   await runRetainedBatch(

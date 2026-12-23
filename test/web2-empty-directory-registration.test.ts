@@ -25,7 +25,7 @@ import { communityIpfsTransport } from "../services/community-deployment-profile
 import linuxApplication from "../services/linux-community.ts";
 import { hostedFixture } from "./fixtures/hosted-community-enrollment.ts";
 import { ingressFixture } from "./fixtures/linux-web2-installation.ts";
-import { communityRuntime } from "./community-runtime.ts";
+import { applyCatalogObligations, communityRuntime } from "./community-runtime.ts";
 
 // A controller-authorized installation must be publicly readable before the
 // first registration receipt exists. The registrar transport below is only a
@@ -38,6 +38,7 @@ test(
     const hosted = await hostedFixture({ challengeSeconds: 20 }, { chainId: 6343 });
     const ingress = await ingressFixture();
     const runtime = await communityRuntime();
+    await applyCatalogObligations(runtime.db);
     let edge: Awaited<ReturnType<typeof startPublicIngress>> | undefined;
     t.after(async () => {
       hosted.state.readInstallation = undefined;

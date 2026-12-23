@@ -15,7 +15,7 @@ import {
 import { initializeWeb2NativeOriginal } from "../packages/community/web2-native-business-binding.ts";
 import { nativeCanonical, nativeDigest } from "../packages/community/native-business-binding.ts";
 import linuxApplication from "../services/linux-community.ts";
-import { communityRuntime } from "./community-runtime.ts";
+import { applyCatalogObligations, communityRuntime } from "./community-runtime.ts";
 import {
   chmod,
   lstat,
@@ -1489,6 +1489,7 @@ export async function createInstallationHarness(
   });
 
   const runtime = options.application && await communityRuntime();
+  if (runtime) await applyCatalogObligations(runtime.db);
   if (runtime) {
     t.after(() => runtime.dispose());
     const original = nativeCanonical({
