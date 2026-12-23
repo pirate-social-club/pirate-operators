@@ -24,7 +24,7 @@ const LEFT_OUT: [pattern: RegExp, reason: string][] = [
 ];
 const OBJECTS = "data/objects";
 const SQLITE = Buffer.from("SQLite format 3\0");
-const ROUNDS = 8;
+const ROUNDS = 20;
 
 export class CopyRefused extends Error {
   readonly detail: Record<string, unknown>;
@@ -180,29 +180,31 @@ export async function writeCommunityCopy(input: {
     for (const [name, body] of Object.entries(input.extra ?? {})) { await writer.file(name, body.length, [body]); count++; }
     for (const row of files) await addFile(row.name, row.path);
 
-    // The store writes an object's bytes before its row and removes them after it,
-    // and never changes them. So copy what the index names, then read it again,
-    // until it names nothing new. That last index goes into the copy.
+    // The store writes an object's bytes before its row, removes them after it and
+    // never changes them. So an index is whole once every file that it names is
+    // copied, whatever the site adds meanwhile. Only a file that the site removed
+    // before its turn asks for a newer index, and each round has less to copy.
     const copied = new Set<string>();
     for (let round = 1; ; round++) {
-      const wanted = new Map<string, string>();
+      const wanted = new Set<string>();
       await room(indexes);
       for (const [number, row] of indexes.entries()) {
         const copy = join(work, `index-${number}`);
         await rm(copy, { force: true });
         await snapshotDatabase(row.path, copy);
-        for (const id of blobIds(copy)) if (!copied.has(id)) wanted.set(id, row.name);
+        for (const id of blobIds(copy)) if (!copied.has(id)) wanted.add(id);
       }
-      if (!wanted.size) break;
-      if (round > ROUNDS) throw new CopyRefused("copy_media_unsettled", { objects: wanted.size });
-      for (const id of wanted.keys()) {
+      for (const id of wanted) {
         for (const folder of blobFolders) {
           try { await add(`state/${folder.slice(state.length + 1)}/${id}`, join(folder, id)); }
           catch (error) { if (absent(error)) continue; throw error; }
           copied.add(id);
+          wanted.delete(id);
           break;
         }
       }
+      if (!wanted.size) break;
+      if (round === ROUNDS) throw new CopyRefused("copy_media_unsettled", { objects: wanted.size });
     }
     for (const [number, row] of indexes.entries()) await add(row.name, join(work, `index-${number}`));
     return await writer.finish({ files: count, databases: databases.length, objects: copied.size, leftOut });

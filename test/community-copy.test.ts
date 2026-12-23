@@ -107,7 +107,7 @@ ${line}
   await call(live, "/begin");
   let writing = true, written = 0, media = 0;
   const writers = [0, 1, 2].map(async () => { while (writing) { await call(live, "/write"); written++; } });
-  writers.push((async () => { while (writing) await call(live, `/media?n=${media++}`); })());
+  for (let i = 0; i < 3; i++) writers.push((async () => { while (writing) await call(live, `/media?n=${media++}`); })());
   while (written < 20 || media < 60) await new Promise(done => setTimeout(done, 20));
   const before = written;
   const done = await run(await ssh("ssh-good", "copy")) as { copy: string; objects: number; leftOut: { path: string; reason: string }[] };
@@ -198,7 +198,7 @@ test("the server's script finds the installation, takes its lock and works as th
   await mkdir(join(release, "toolchain/node_modules/tsx"), { recursive: true });
   await symlink(process.execPath, join(release, "toolchain/node"));
   await symlink(join(root, "apps/community-wizard/node_modules/tsx/dist"), join(release, "toolchain/node_modules/tsx/dist"));
-  await symlink(root, join(release, "source"));
+  await mkdir(join(release, "source"));
   await mkdir(join(folder, "units"));
   await writeFile(join(folder, "units", `pirate-web2-${SITE}.service`),
     `[Service]\nUser=${user}\nExecStart=${release}/toolchain/node --import x ${release}/source/deploy/linux/web2-service-boot.ts ${service}\n`);
@@ -213,6 +213,7 @@ exec unshare --mount bash -ec '
   mount --bind ${folder}/setup /var/lib/pirate-web2-setup
   mount --bind ${folder}/keys /var/lib/pirate-web2-keys
   mount --bind ${folder}/units /etc/systemd/system
+  mount --bind ${root} ${release}/source
   eval "$COMMAND"'
 `, { mode: 0o700 });
   const { privateKey, publicKey } = await createKey(join(folder, "copy-key"));

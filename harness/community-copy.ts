@@ -84,7 +84,8 @@ export async function pull(input: { server: string; site: string; publicKeyFile:
     let answer: Record<string, unknown> = {};
     try { answer = JSON.parse(said.trim().split("\n").at(-1)!) as Record<string, unknown>; } catch { /* SSH or sudo said it. */ }
     if (typeof answer.error === "string") throw new Refused(answer.error, answer);
-    if (incomplete && (incomplete as NodeJS.ErrnoException).code) throw incomplete; // This disk, not the copy.
+    // A system code such as ENOSPC is about this disk, not the copy.
+    if (/^E[A-Z0-9]+$/.test((incomplete as NodeJS.ErrnoException | undefined)?.code ?? "")) throw incomplete;
     check(!incomplete && code === 0 && answer.status === "copied" && header, "copy_incomplete", { server: said.trim().slice(-500) });
     check(header.site === site && header.recipient === recipientOf(publicKey), "copy_not_the_one_asked_for");
     await file.sync();
