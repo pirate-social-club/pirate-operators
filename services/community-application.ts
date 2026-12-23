@@ -2637,10 +2637,24 @@ async function communityFetchBusiness(
           /* Fail closed when Dance inputs do not verify. */
         }
       };
+      let privateRewards=false;
+      const checkRewards = async () => {
+        if (!web2 || !privatePractice?.activities.rewards) return;
+        try {
+          const selected = requirePrivateRewards(env, privatePractice);
+          if (selected.mode === "quicknet-6343") {
+            validateWeb2RewardsPolicy(env, selected);
+            await installedQuicknet(env, await configuration(true), privatePractice, selected, ports);
+          }
+          privateRewards = true;
+        }
+        catch { /* Fail closed when Web2 rewards runtime inputs do not verify. */ }
+      };
       const [, , creatorConnection] = await Promise.all([
         checkRelease(),
         checkDance(),
         creatorAvailable(config),
+        checkRewards(),
       ]);
       let privateStudy=false;
       if(web2 && privatePractice?.activities.study) {
@@ -2651,18 +2665,6 @@ async function communityFetchBusiness(
       if(web2 && privatePractice?.activities.karaoke) {
         try { requirePrivateKaraoke(env,config,privatePractice); privateKaraoke=true; }
         catch { /* Fail closed when private Karaoke runtime inputs do not verify. */ }
-      }
-      let privateRewards=false;
-      if(web2 && privatePractice?.activities.rewards) {
-        try {
-          const selected = requirePrivateRewards(env, privatePractice);
-          if (selected.mode === "quicknet-6343") {
-            validateWeb2RewardsPolicy(env, selected);
-            await installedQuicknet(env, await configuration(true), privatePractice, selected, ports);
-          }
-          privateRewards = true;
-        }
-        catch { /* Fail closed when Web2 rewards runtime inputs do not verify. */ }
       }
       const capabilities: CommunityCapabilities = {
         ...(web2 ? {membership: false} : {}),

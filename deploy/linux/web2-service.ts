@@ -266,6 +266,7 @@ export async function createWeb2BootstrapInstallation(
     inputs,
     wizardDirectory,
     verificationScope,
+    signal,
   );
   let installation: Web2InstalledService | undefined,
     closed = false,

@@ -916,7 +916,7 @@ async function launch(
         JSON.stringify(identity) + "\n",
       );
       progress.step = "initialize-request";
-      const reply = await initializeWeb2Socket(socket);
+      const reply = await initializeWeb2Socket(socket, terminal);
       progress.step = "initialize-reply";
       assert(
         reply.initialized === true &&
