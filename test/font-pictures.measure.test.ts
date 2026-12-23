@@ -25,7 +25,7 @@ const TEXT: [string, string, string[]][] = [
   ["Arabic", "أغنية جديدة من القاهرة ١٢٣", [CORE]],
   ["Hebrew", "שיר חדש מתל אביב 12", [CORE]],
 ];
-/** Hinting off draws the outlines as they are, as phones do. "full" is this Linux Chrome's own setting: reported, not judged. */
+/** On a display of scale 2 Chrome turns hinting off and draws the outlines as they are. "full" is a plain Linux display: reported, not judged. */
 for (const hinting of ["none", "full"]) test(`text looks the same, hinting ${hinting}`, { timeout: 300_000 }, async (t) => {
   const asked: string[] = [];
   const server = http.createServer((q, r) => {
@@ -37,7 +37,7 @@ for (const hinting of ["none", "full"]) test(`text looks the same, hinting ${hin
     r.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(`<!doctype html><link rel=stylesheet href="/${url.searchParams.get("css")}.css"><style>p{margin:2px;width:760px}</style>${rows.join("")}`);
   });
   await new Promise<void>((ok) => server.listen(0, "127.0.0.1", ok)); t.after(() => server.close());
-  const at = `http://127.0.0.1:${(server.address() as any).port}`, browser = await chromium.launch({ channel: "chrome", args: [`--font-render-hinting=${hinting}`] }); t.after(() => browser.close());
+  const at = `http://127.0.0.1:${(server.address() as any).port}`, browser = await chromium.launch({ channel: "chrome", args: hinting === "none" ? ["--force-device-scale-factor=2", "--font-render-hinting=none"] : [] }); t.after(() => browser.close());
   const wrong: string[] = [];
   for (const [n, [name, , files]] of TEXT.entries()) {
     const shots: Buffer[] = [], got: string[][] = [], widths: string[] = [];

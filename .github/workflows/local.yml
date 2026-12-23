@@ -20,67 +20,8 @@ jobs:
             package-lock.json
             apps/web/package-lock.json
             apps/community-wizard/package-lock.json
-      - uses: foundry-rs/foundry-toolchain@v1
-        with:
-          version: v1.9.0
-      - name: Dependencies and contracts
-        run: |
-          npm ci --ignore-scripts
-          npm ci --ignore-scripts --prefix apps/web & a=$!
-          npm ci --ignore-scripts --prefix apps/community-wizard & b=$!
-          forge build & c=$!
-          wait "$a"; wait "$b"; wait "$c"
-      - name: The page with the new and the old font rule, and the setup app
-        run: |
-          npm run build --prefix apps/community-wizard & w=$!
-          npm run build:live --prefix apps/web
-          cp -r apps/web/dist/live "$RUNNER_TEMP/after"
-          cp apps/web/src/styles/fonts.css "$RUNNER_TEMP/new.css"
-          cp test/fixtures/fonts-before.css apps/web/src/styles/fonts.css
-          wait "$w"
-          cat apps/web/src/styles/fonts.css
-          npm run build:live --prefix apps/web
-          cp -r apps/web/dist/live "$RUNNER_TEMP/before"
-          cp "$RUNNER_TEMP/new.css" apps/web/src/styles/fonts.css
-          rm -rf apps/web/dist/live; cp -r "$RUNNER_TEMP/after" apps/web/dist/live
-          ls -l "$RUNNER_TEMP"/{before,after}/app/assets/*.woff2 apps/community-wizard/dist/assets/*.woff2
+      - run: npm ci --ignore-scripts --prefix apps/web
       - name: Text looks the same
-        if: always()
-        run: node --test --test-reporter=spec test/font-pictures.measure.test.ts
-      - name: Tools for shaping and clips
-        if: always()
         run: |
           google-chrome-stable --version
-          command -v ffmpeg || { sudo apt-get update -q; sudo apt-get install -yq ffmpeg; }
-          sudo modprobe sch_netem || { sudo apt-get update -q; sudo apt-get install -yq "linux-modules-extra-$(uname -r)"; sudo modprobe sch_netem; }
-          sudo ip link set lo mtu 1500
-          sudo ethtool -K lo tso off gso off gro off
-          sudo sysctl -w net.ipv4.tcp_no_metrics_save=1
-          mkdir -p "$RUNNER_TEMP/clips" "$RUNNER_TEMP/certs"
-          openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=web2.community.example -keyout "$RUNNER_TEMP/certs/key.pem" -out "$RUNNER_TEMP/certs/cert.pem" 2>/dev/null
-          # 12 s, 720 by 1280, the renderer's own settings but for the fixed rate: light as today's live clip, heavy as a busy phone video.
-          for w in light:285k heavy:2400k; do for n in 1 2 3 4; do
-            ffmpeg -hide_banner -loglevel error -y -f lavfi -i "testsrc2=s=720x1280:r=30,hue=h=$((n*60)),noise=alls=12:allf=t" -f lavfi -i "sine=frequency=$((200*n)):sample_rate=48000" -t 12 \
-              -c:v libx264 -preset veryfast -b:v "${w#*:}" -maxrate "${w#*:}" -bufsize 1M -pix_fmt yuv420p -r 30 -c:a aac -b:a 128k -ac 2 -movflags +faststart "$RUNNER_TEMP/clips/${w%%:*}-$n.mp4"
-          done; done
-          ls -l "$RUNNER_TEMP/clips"
-      - name: Measure
-        if: always()
-        run: |
-          mkdir -p "$RUNNER_TEMP/shots"
-          for f in before after; do
-            FONT=$f DIST="$RUNNER_TEMP/$f" SHOTS="$RUNNER_TEMP/shots" NODE_OPTIONS="--require $PWD/harness/ci/miniflare-sync-wait.cjs" CLIPS_DIR="$RUNNER_TEMP/clips" CERTS="$RUNNER_TEMP/certs" node --test --test-concurrency=1 --test-reporter=spec test/phone-playback.measure.test.ts
-          done
-          for w in light heavy; do cmp "$RUNNER_TEMP/shots/home-$w-before.png" "$RUNNER_TEMP/shots/home-$w-after.png" && echo "HOME $w same picture" || echo "HOME $w differs"; done
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: shots
-          path: ${{ runner.temp }}/shots
-          if-no-files-found: ignore
-      - name: The two tests that name the font
-        if: always()
-        run: |
-          (cd apps/web && npx playwright install chromium)
-          (cd apps/community-wizard && npx playwright install chromium && npm run test:browser -- -g "community app's typeface")
-          (cd apps/web && npx playwright test --config playwright.live.config.ts --project live -g "loads WOFF2 font")
+          node --test --test-reporter=spec test/font-pictures.measure.test.ts
