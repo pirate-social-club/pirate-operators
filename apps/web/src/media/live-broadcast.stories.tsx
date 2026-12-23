@@ -71,7 +71,7 @@ function ports(): LiveBroadcastPorts {
   };
 }
 
-type Failure = "encoder" | "no-replay" | "takeover" | "expired" | "ended" | "camera" | "start";
+type Failure = "reconnecting" | "encoder" | "no-replay" | "takeover" | "expired" | "ended" | "camera" | "start";
 function LiveBroadcastFixture(props: { failure?: Failure; paid?: boolean }) {
   return (
     <main class="min-h-dvh w-full bg-background text-foreground md:grid md:place-items-center md:p-8">
@@ -92,6 +92,7 @@ function LiveBroadcastFixture(props: { failure?: Failure; paid?: boolean }) {
             if (props.failure === "encoder") throw new Error("live_capture_capability_unavailable");
           },
           heartbeat: async () => {
+            if (props.failure === "reconnecting") throw new Error("offline");
             if (props.failure === "takeover") throw new Error("live_capture_changed");
             if (props.failure === "expired") throw new Error("live_capture_expired");
             if (props.failure === "ended") throw new Error("live_broadcast_ended");
@@ -219,6 +220,18 @@ const ending = (failure: Failure, title: string, line: string, action: string): 
 const phone = { viewport: { value: "livePhone" } };
 const desktop = { viewport: { value: "liveDesktop" } };
 
+export const Reconnecting: Story = {
+  name: "Reconnecting", globals: phone, args: { failure: "reconnecting" },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    const start = await canvas.findByRole("button", { name: "Go live" });
+    await waitFor(() => expect(start).toBeEnabled());
+    await userEvent.click(start);
+    await expect((await canvas.findAllByText("Reconnecting"))[0]).toBeVisible();
+    await expect(canvas.queryByText("You are live")).toBeNull();
+  },
+};
+export const ReconnectingDesktop: Story = { ...Reconnecting, name: "Reconnecting desktop", globals: desktop };
 export const EndConfirm: Story = {
   name: "End live?",
   globals: phone,

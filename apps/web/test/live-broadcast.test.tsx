@@ -524,6 +524,28 @@ test("an upload reporting takeover shuts the camera even if the next heartbeat i
   expect(ui.endBroadcast).not.toHaveBeenCalled();
 });
 
+for (const [answer, shown] of [
+  [undefined, "You are live"],
+  ["live_capture_changed", "Live on another screen"],
+  ["live_capture_expired", "The connection didn’t come back."],
+  ["live_broadcast_ended", "This camera stopped"],
+] as const) test(`a failed heartbeat shows Reconnecting until the server answers (${answer ?? "success"})`, async () => {
+  const ui = await mountMobileLive();
+  expect(ui.host.textContent).not.toContain("Reconnecting");
+  ui.heartbeat.mockRejectedValueOnce(new Error("offline")).mockRejectedValueOnce(new DOMException("timed out", "TimeoutError"));
+  if (answer) ui.heartbeat.mockRejectedValue(new Error(answer));
+  for (let failed = 0; failed < 2; failed++) {
+    await advance(3_000);
+    expect(ui.host.textContent).toContain("Reconnecting");
+    expect(ui.host.textContent).not.toContain("You are live");
+    expect(ui.frontVideo.stopped).toBe(false);
+  }
+  await advance(3_000);
+  expect(ui.host.textContent).toContain(shown);
+  expect(ui.host.textContent).not.toContain("Reconnecting");
+  expect(ui.frontVideo.stopped).toBe(!!answer);
+});
+
 test("a late interrupted heartbeat cannot replace an acknowledged End", async () => {
   let rejectHeartbeat!: (failure: Error) => void;
   let finishEnd!: (view: LiveBroadcastView) => void;

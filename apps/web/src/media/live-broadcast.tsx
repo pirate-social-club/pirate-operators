@@ -12,6 +12,7 @@ import {
   ModalDescription,
   ModalHeader,
   ModalTitle,
+  Spinner,
   Type,
 } from "../design-system.ts";
 import { createPhoneLayout } from "./reference/src/features/shell/composing-surface.tsx";
@@ -167,6 +168,8 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   const [flipping, setFlipping] = createSignal(false);
   const [copied, setCopied] = createSignal(false);
   const [micOn, setMicOn] = createSignal(true);
+  /** From the first failed heartbeat until one succeeds. */
+  const [reconnecting, setReconnecting] = createSignal(false);
   let video: HTMLVideoElement | undefined;
   let disposed = false;
   const [previous, setPrevious] = createSignal<ActiveLiveHost | null>(props.resumeHost ?? null);
@@ -214,6 +217,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       pending = true;
       try {
         await heartbeat(id, false);
+        if (!stopped) setReconnecting(false);
       } catch (error) {
         // A heartbeat can see our committed End before its HTTP reply arrives.
         // Let that reply finish first. Capture replacement and expiry still
@@ -221,7 +225,9 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
         if (endRequest && error instanceof Error && error.message === "live_broadcast_ended")
           await endRequest.catch(() => undefined);
         // A transient connection failure gets another tick inside the resume window.
-        if (!stopped && lossOfControl(error)) lostCamera(errorCode(error));
+        if (stopped) return;
+        if (lossOfControl(error)) lostCamera(errorCode(error));
+        else setReconnecting(true);
       } finally {
         pending = false;
       }
@@ -258,6 +264,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     };
     const stop = () => {
       stopped = true;
+      setReconnecting(false);
       clearInterval(timer);
       for (const track of watchedTracks) track.removeEventListener("ended", onTrackEnded);
       watchedTracks.clear();
@@ -757,12 +764,20 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     setCopied(copiedValue);
     if (copiedValue) setTimeout(() => !disposed && setCopied(false), 2_000);
   };
+  const reconnectingMark = () => (
+    <Show when={phase() === "broadcasting" && reconnecting()}>
+      <div role="status" class="inline-flex items-center gap-2.5 rounded-full bg-black/60 px-3 py-1.5 text-sm font-semibold leading-5 text-white">
+        <Spinner decorative />
+        Reconnecting
+      </div>
+    </Show>
+  );
   const broadcastingControls = (current: LiveBroadcastView, mobile: boolean) => (
     <section aria-label="Broadcasting" class="grid gap-3" data-live-broadcasting>
       <Show when={phase() === "broadcasting"}>
         <div class="flex items-center gap-2">
           <span class="size-2.5 rounded-full bg-red-500" aria-hidden="true" />
-          <Type as="div" class={mobile ? "text-white" : undefined} variant="body-strong">You are live</Type>
+          <Type as="div" class={mobile ? "text-white" : undefined} variant="body-strong">{reconnecting() ? "Reconnecting" : "You are live"}</Type>
         </div>
         <Type as="p" class={mobile ? "text-white/80" : undefined} variant="caption">
           Signed-out viewers can watch at this post link while you are live.
@@ -803,7 +818,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       <div class="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/70 via-black/10 to-black/20" aria-hidden="true" />
       <header class="absolute inset-x-0 top-0 z-20 grid grid-cols-[3rem_1fr_3rem] items-center px-2 pt-[calc(env(safe-area-inset-top)+1rem)]">
         <div class="justify-self-start self-start">{closeButton(true)}</div>
-        <div />
+        <div class="justify-self-center self-start pt-1">{reconnectingMark()}</div>
         <div class="flex flex-col items-center gap-2 justify-self-end">
           {flipButton()}
           {micButton(true)}
@@ -833,6 +848,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   const desktopCamera = () => (
     <div class="relative aspect-video overflow-hidden rounded-xl bg-neutral-900">
       <video autoplay class="h-full w-full object-cover" muted playsinline ref={setVideoElement} />
+      <div class="absolute left-3 top-4">{reconnectingMark()}</div>
       <div class="absolute right-3 top-3">{micButton(true)}</div>
     </div>
   );
