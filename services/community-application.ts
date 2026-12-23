@@ -409,7 +409,7 @@ export interface CommunityDependencies {
    * public clip, the public feed or the published verdicts. The opening check does
    * not read it from the chain again, and the runtime serves those alone, with
    * the removal of public clips, without the Dance policy. */
-  privateDance?(config: CommunityConfig, opened?: boolean): CommunityPrivateDance | Promise<CommunityPrivateDance>;
+  privateDance?(config: CommunityConfig, opened?: boolean, justRead?: boolean): CommunityPrivateDance | Promise<CommunityPrivateDance>;
 }
 export function communityPrivateDanceDefaults(
   env: CommunityEnv,
@@ -805,7 +805,7 @@ function web2PrivateDanceV2Factory(
   freshConfig: () => Promise<CommunityConfig>,
   now?: () => number,
 ) {
-  return async (config: CommunityConfig, opened = false) => {
+  return async (config: CommunityConfig, opened = false, justRead = false) => {
     const currentProfile = communityPrivatePractice(env, deployment);
     insist(
       currentProfile?.activities.dance?.kind === "private-v2" &&
@@ -821,7 +821,9 @@ function web2PrivateDanceV2Factory(
     const checkedConfig = opened
       ? async () => structuredClone(captured)
       : freshConfig;
-    let opening = opened;
+    // The first check may stand on the caller's own read of a moment ago. Every
+    // later one, and the closing one, reads again.
+    let opening = opened || justRead;
     const current = async () => {
       const liveProfile = communityPrivatePractice(env, deployment);
       insist(
@@ -1465,7 +1467,8 @@ async function communityFetchBusiness(
           409,
         );
       }
-      const runtime = await ports.privateDance(currentConfig, withoutPolicy);
+      const runtime = await ports.privateDance(currentConfig, withoutPolicy,
+        privateDanceV2Route && !publicRead && url.pathname.startsWith("/api/media"));
       if (privateDanceV2Route && !withoutPolicy) {
         insist(
           runtime.privateV2 &&
