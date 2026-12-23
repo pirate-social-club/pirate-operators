@@ -31,7 +31,7 @@ const MESSAGES: Record<string, string> = {
 /** The MOSS window: open and awaited, or closed without a signature. */
 const MOSS_LINES = {
   waiting: "Finish in the MOSS window.",
-  closed: "The MOSS window closed. Nothing was approved.",
+  closed: "The MOSS window closed. Try again.",
 } as const;
 
 function failure(error: unknown): Failure {

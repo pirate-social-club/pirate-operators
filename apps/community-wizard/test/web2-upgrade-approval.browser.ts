@@ -100,7 +100,7 @@ test("the upgrade page says at its button what became of the MOSS window", async
   await page.goto(origin + "/?setup=web2-upgrade");
   const button = page.getByRole("button", { name: "Approve with MOSS" });
   const waiting = page.getByText("Finish in the MOSS window.", { exact: true });
-  const closed = page.getByText("The MOSS window closed. Nothing was approved.", { exact: true });
+  const closed = page.getByText("The MOSS window closed. Try again.", { exact: true });
   const alert = page.getByRole("alert");
   await button.evaluate((node) => node.scrollIntoView({ block: "end" }));
   const top = () => button.evaluate((node) => node.getBoundingClientRect().top + window.scrollY);
