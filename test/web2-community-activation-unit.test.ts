@@ -613,6 +613,20 @@ test("/operator-signing community-activation batch validator and createWeb2Walle
     { address: directory, data: call0Data, value: "0" },
     { address: danceVerdicts, data: ownerCmd.data.toLowerCase(), value: "0" },
   ]);
+
+  // A refusal in MOSS is reported as that, also when MOSS signs out with it.
+  let signedOut = false;
+  const refused = createWeb2Wallet(async () => ({
+    initialise: async () => undefined,
+    connect: async () => (signedOut ? { status: "disconnected", network: "testnet" } : { address: controller, network: "testnet" }),
+    signData: async () => ({ status: "cancelled" }),
+    callContract: async () => {
+      signedOut = true;
+      return { status: "cancelled" };
+    },
+  }));
+  assert.deepEqual(await refused.sendActivationBatch!({ expectedController: controller, requestDigest, data: validBatch }),
+    { status: "cancelled" });
 });
 
 test("preassigned communityKey: consumed at prepare and refused if already registered", async () => {
