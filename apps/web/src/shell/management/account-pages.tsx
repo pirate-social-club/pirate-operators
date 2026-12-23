@@ -158,7 +158,7 @@ export function PaymentCheck(props: {
           page
           tone="calm"
           title={`${props.amount} left the payout account`}
-          description={problem() ? undefined : `To ${props.to}. Was this for a winner?`}
+          description={props.state.result === "short" ? undefined : `To ${props.to}. Was this for a winner?`}
         >
           <Show when={problem()}>
             {(line) => <p role="alert" class="text-destructive-text">{line()}</p>}

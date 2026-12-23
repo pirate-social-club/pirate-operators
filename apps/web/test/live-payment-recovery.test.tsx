@@ -707,7 +707,8 @@ test("a released order on the paid host preserves the browser streaming warning 
       ["GET /api/live/setup/" + setupId + "/payment-link"]: [[200, { sponsorUrl: "/api/public/live-payment/" + handle }]],
       ["GET /api/public/live-payment/" + handle]: [[200, { funding: publicFunding }]],
       [confirmPath]: [[200, { handle, chainId: 100, phase: "released", tx: purchaseHash, validUntilMs: Date.now() + 60_000 }]],
-      "POST /api/live/setup": [[200, { setup: nextSetup, reservationPath: "/api/live/setup/reserve/" + "5".repeat(64) }]],
+      // The first read of the new setup fails, so the notice must stay beside it.
+      "POST /api/live/setup": [[503, {}], [200, { setup: nextSetup, reservationPath: "/api/live/setup/reserve/" + "5".repeat(64) }]],
     },
   );
 
@@ -720,9 +721,28 @@ test("a released order on the paid host preserves the browser streaming warning 
   input.dispatchEvent(new InputEvent("input", { bubbles: true }));
   flush();
   await ui.click("Create invitation");
+  await appears(() => ui.root.querySelector('[role="alert"]'), "the invitation failed");
+  expect(ui.text()).toContain(releaseCopy);
+  expect(ui.text()).toContain(captureWarning);
+  await ui.click("Create invitation");
   await appears(() => ui.button("Reserve for myself"), "new invitation created");
   expect(ui.text()).not.toContain(releaseCopy);
   expect(ui.text()).toContain(captureWarning);
+});
+
+test("a failed read after a release still says the payment is recorded", async () => {
+  const setup = { id: setupId, communityId: community, title: "Studio stream", createdAtMs: 1 };
+  const ui = mountView(
+    () => <LiveBroadcastMount csrf={() => "csrf"} host={{ mossAddress: payer, livePaid: true }} onClose={() => {}} />,
+    {
+      "GET /api/live/reserved-setup": [[200, { setupId }], [503, {}]],
+      ["GET /api/live/setup/" + setupId]: [[200, { setup }]],
+      ["GET /api/live/setup/" + setupId + "/payment-link"]: [[200, { sponsorUrl: "/api/public/live-payment/" + handle }]],
+      [confirmPath]: [[200, { handle, chainId: 100, phase: "released", tx: purchaseHash, validUntilMs: Date.now() + 60_000 }]],
+    },
+  );
+  await appears(() => ui.text().includes("Couldn’t check live storage."), "the read failed");
+  expect(ui.text()).toContain("Your payment is still recorded.");
 });
 
 test("setup check probes bitrateMode constant and latencyMode realtime, and unpaid hosts show the setup warning too", async () => {

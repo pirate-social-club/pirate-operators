@@ -66,13 +66,18 @@ test("the operator corrects the title, and a refusal keeps the dialog open", asy
 });
 
 test("the operator withdraws the song and lands on a feed without it", async ({ page }) => {
-  const { calls } = await serveOperator(page, true);
+  const { saved, calls } = await serveOperator(page, true);
   await menu(page).click();
   await page.getByRole("menuitem", { name: "Withdraw song" }).click();
   const dialog = page.getByRole("dialog", { name: "Withdraw song" });
+  saved.refuse = true;
+  await dialog.getByRole("button", { name: "Withdraw" }).click();
+  await expect(dialog.getByRole("alert")).toBeVisible();
+  await expect(dialog.getByText(/“Published fixture song” leaves this site/)).toBeVisible();
+  saved.refuse = false;
   await dialog.getByRole("button", { name: "Withdraw" }).click();
   await expect(dialog).toHaveCount(0);
   await expect(page).toHaveURL(`${origin}/#/`);
   await expect(page.getByText("Published fixture song")).toHaveCount(0);
-  expect(calls).toEqual([{ path: "withdraw", csrf: "fixture-csrf", body: {} }]);
+  expect(calls).toEqual(Array(2).fill({ path: "withdraw", csrf: "fixture-csrf", body: {} }));
 });

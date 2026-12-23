@@ -303,6 +303,8 @@ test("network failure or unexpected 200 status shows safe error without removing
       const alert = document.querySelector('[role="alert"]');
       expect(alert?.textContent).toBeTruthy();
       expect(alert?.textContent).not.toContain("sensitive upstream");
+      // The button can be pressed again, so what it does stays said.
+      expect(document.querySelector('[role="dialog"]')?.textContent).toMatch(/Harbor Signal.*undo this/s);
     });
     expect(host.querySelector(`[data-media-post="${video1.id}"]`)).toBeTruthy();
   }

@@ -294,7 +294,7 @@ function WalletSteps(props: Pick<PayerProps, "open" | "canPay" | "canCheck" | "s
         </Button>
       }>
         {fee => <>
-          <Show when={notice() ? undefined : fee.replaces}>
+          <Show when={fee.replaces}>
             {current => <p class="[overflow-wrap:anywhere]">This wallet currently allows {formatUnits(current(), 16)} xBZZ for storage
               purchases. Approving changes it to exactly {props.order.funding.amountDisplay}.</p>}
           </Show>

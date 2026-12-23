@@ -43,18 +43,22 @@ const winners = (patch: Partial<Extract<RewardTask, { kind: "winners" }>> = {}) 
 
 /** Calls that wait until the test answers them. */
 function waiting<T>() {
-  const out: { readonly id: string; readonly answer: (value: T) => void }[] = [];
+  const out: { readonly id: string; readonly answer: (value: T) => void; readonly fail: () => void }[] = [];
   let most = 0;
   const open = new Map<string, number>();
   const call = vi.fn((id: string) => {
     open.set(id, (open.get(id) ?? 0) + 1);
     most = Math.max(most, open.get(id)!);
-    return new Promise<T>((resolve) => {
+    return new Promise<T>((resolve, reject) => {
       out.push({
         id,
         answer: (value) => {
           open.set(id, open.get(id)! - 1);
           resolve(value);
+        },
+        fail: () => {
+          open.set(id, open.get(id)! - 1);
+          reject(new Error("offline"));
         },
       });
     });
@@ -65,6 +69,10 @@ function waiting<T>() {
     most: () => most,
     async answer(value: T, index = out.length - 1) {
       out[index]!.answer(value);
+      await settle();
+    },
+    async fail() {
+      out.at(-1)!.fail();
       await settle();
     },
   };
@@ -313,6 +321,20 @@ test.each(["tickets", "prize"] as const)("%s refused in the wallet says so and c
   expect(wallet.pay.most()).toBe(1);
 });
 
+test("a failed cancel leaves the wrong account named beside Try again", async () => {
+  const wallet = await mount([winners()]);
+  await openWinners();
+  await press("Approve in wallet");
+  await wallet.pay.answer("cancelled");
+  await press("Approve in wallet");
+  await wallet.pay.answer("wrong_account");
+  await press("Cancel");
+  await wallet.cancelling.fail();
+  expect(text()).toContain("Couldn’t cancel. Try again.");
+  expect(text()).toContain("Wrong account. Open the payout account in your wallet.");
+  expect(disabled("Try again", "Cancel")).toEqual([false, false]);
+});
+
 test("a payment check answers once, and leaves the screen that is showing it", async () => {
   const wallet = await mount([], MONEY_TASKS);
   await press(/Check a payment/);
@@ -325,6 +347,19 @@ test("a payment check answers once, and leaves the screen that is showing it", a
   expect(button(/Add gas/)).not.toBeNull();
   expect(button(/Check a payment/)).toBeNull();
   expect(wallet.answering.call).toHaveBeenCalledTimes(1);
+});
+
+test("an answer that was not saved keeps the question with its buttons", async () => {
+  const wallet = await mount([], MONEY_TASKS);
+  await press(/Check a payment/);
+  await press("Yes");
+  await wallet.answering.fail();
+  expect(text()).toContain("Couldn’t save. Choose again.");
+  expect(text()).toContain("To 0x9a27…3f2e. Was this for a winner?");
+  expect(disabled("Yes", "No")).toEqual([false, false]);
+  await press("No");
+  await wallet.answering.answer("cleared");
+  expect(button(/Check a payment/)).toBeNull();
 });
 
 test("a late answer to a payment check closes no other screen", async () => {

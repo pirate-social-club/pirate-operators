@@ -232,16 +232,12 @@ export function VideoRevokeDialog(props: {
       <ModalContent closeButtonDisabled={props.pending}>
         <ModalHeader>
           <ModalTitle>Remove video</ModalTitle>
-          <Show
-            when={props.error}
-            fallback={
-              <ModalDescription>
-                Remove “{props.target?.title ?? "this video"}” from this community?
-                It will disappear from the feed and can no longer be played here.
-                You can’t undo this.
-              </ModalDescription>
-            }
-          >
+          <ModalDescription>
+            Remove “{props.target?.title ?? "this video"}” from this community?
+            It will disappear from the feed and can no longer be played here.
+            You can’t undo this.
+          </ModalDescription>
+          <Show when={props.error}>
             <Type role="alert" class="text-destructive-text">
               {props.error}
             </Type>
