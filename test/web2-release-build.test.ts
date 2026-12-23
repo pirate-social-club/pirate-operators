@@ -194,7 +194,9 @@ async function createSyntheticReleaseBuildFixture() {
     tamperSecondInventorySha?: boolean;
     normalizedInputDriftOnly?: boolean;
     /** The built .eth page, and whether its recorded digest is wrong. */
-    listener?: "carried" | "changed";
+    /** carried and changed list the page; unlisted has it without a list; empty
+     * has a list but no page. */
+    listener?: "carried" | "changed" | "unlisted" | "empty";
   }) => {
     let calls = 0;
     const seenCalls: Array<{
@@ -277,7 +279,7 @@ async function createSyntheticReleaseBuildFixture() {
           content: Buffer.from("<!doctype html>\n"),
           mode: 0o444,
         },
-        ...(overrides?.listener
+        ...(overrides?.listener && overrides.listener !== "empty"
           ? [{ rel: "listener/inventory.json", content: Buffer.from("{}\n"), mode: 0o444 }]
           : []),
         {
@@ -358,7 +360,8 @@ async function createSyntheticReleaseBuildFixture() {
             sha256: files["wizard/index.html"]!,
           },
         ],
-        ...(overrides?.listener
+        ...(overrides?.listener === "empty" ? { listenerFiles: [] } : {}),
+        ...(overrides?.listener === "carried" || overrides?.listener === "changed"
           ? {
               listenerFiles: [
                 {
@@ -794,14 +797,14 @@ describe("Offline paired Web2 release build comparator and OCI recipe runner", (
     );
 
     // The .eth page is optional. A carried one must have its recorded bytes.
-    for (const listener of ["carried", "changed"] as const) {
+    for (const listener of ["carried", "changed", "unlisted", "empty"] as const) {
       const fxPage = await createSyntheticReleaseBuildFixture();
       t.after(() => fxPage.cleanup());
       const built = buildAndVerifyWeb2Release(fxPage.configFile, {
         builder: fxPage.makeSyntheticBuilder({ listener }).builder,
       });
       if (listener === "carried") await built;
-      else await assert.rejects(() => built, /web2_release_build_inventory_disk_mismatch/);
+      else await assert.rejects(() => built, /web2_release_build_inventory_disk_mismatch/, listener);
     }
 
     // 3. Wrong release-tree mode (source/backend.ts 0444 instead of 0400).
