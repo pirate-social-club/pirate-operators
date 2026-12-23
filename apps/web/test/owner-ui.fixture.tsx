@@ -188,7 +188,7 @@ function DancePrivateEntryCases() {
     setStatus("running");
     try {
       const scenario = query.get("scenario");
-      if (!["private", "legacy", "malformed", "denied", "profile-change"].includes(scenario ?? ""))
+      if (!["private", "legacy", "malformed", "denied", "profile-change", "try-again"].includes(scenario ?? ""))
         throw Error("Exact normal private entry scenario required");
       const value = await runDancePrivateNormalEntryBrowserCase(root!, scenario as PrivateDanceEntryScenario);
       setDetail(JSON.stringify(value)); setStatus("passed");
