@@ -171,15 +171,44 @@ jobs:
           include-hidden-files: true
           if-no-files-found: ${{ job.status == 'success' && 'error' || 'warn' }}
 
+  fresh-setup:
+    # The root shards run as root and skip this test: it needs an ordinary account.
+    name: Fresh setup as an ordinary user
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            apps/community-wizard/package-lock.json
+      - name: Install dependencies
+        run: |
+          npm ci --ignore-scripts
+          npm ci --ignore-scripts --prefix apps/community-wizard
+      - name: Set up a bare host from the six release files
+        run: |
+          set -euo pipefail
+          test "$(id -u)" -ne 0
+          node --test --test-reporter=tap test/web2-host-setup-release.test.ts | tee "$RUNNER_TEMP/fresh-setup.tap"
+          # A skipped test also exits 0, so require the pass itself.
+          grep -qx '# pass 1' "$RUNNER_TEMP/fresh-setup.tap"
+          grep -qx '# skipped 0' "$RUNNER_TEMP/fresh-setup.tap"
+
   local:
     if: always()
-    needs: [root-tests, offline-acceptance]
+    needs: [root-tests, offline-acceptance, fresh-setup]
     runs-on: ubuntu-24.04
     steps:
-      - name: Require every root shard and offline acceptance
+      - name: Require every root shard, offline acceptance and the fresh setup
         env:
           ROOT_TESTS_RESULT: ${{ needs.root-tests.result }}
           ACCEPTANCE_RESULT: ${{ needs.offline-acceptance.result }}
+          FRESH_SETUP_RESULT: ${{ needs.fresh-setup.result }}
         run: |
           test "$ROOT_TESTS_RESULT" = success
           test "$ACCEPTANCE_RESULT" = success
+          test "$FRESH_SETUP_RESULT" = success
