@@ -1,0 +1,431 @@
+// The saved public page, opened by the next process after a restart. Over the
+// real installed routes and a local chain, on a fake clock for the reuse only.
+// Guarded here, written before the code: a clip refused while the state was
+// being written or just before a crash, a clip carried along with an older
+// block, a chain that does not answer, a configuration or block that changed
+// meanwhile, a first save that writes fewer clips, and a saved page that is
+// served without the full check behind it.
+import assert from "node:assert/strict";
+import test from "node:test";
+import { encodeFunctionData, keccak256, type Hex } from "viem";
+import { postsAbi } from "../packages/community/post-chain.ts";
+import { directoryV3Abi } from "../packages/community/web2-directory.ts";
+import { openPublicPage } from "../services/community-application.ts";
+import { loadCheckedState, saveCheckedState, type CheckedState } from "../services/public-checked-state.ts";
+import type { PublicResultStore } from "../services/public-result-store.ts";
+import { createPublicResults } from "../services/public-song-feed.ts";
+import { publishedClips } from "./fixtures/published-clips.ts";
+import { web2Admin, web2Other, web2Publisher } from "./fixtures/web2-first-song-chain.ts";
+
+const MINUTE = 60_000;
+
+test("a restart opens on the saved page only as far as the chain confirms it", { timeout: 420_000 }, async (t) => {
+  const { f, ids, renewPolicy } = await publishedClips(4);
+  t.after(f.close);
+  const { env, db } = f.application,
+    { communityId, postsContract, configurationRevision } = f.application.configuration(),
+    bucket = env.MEDIA,
+    key = `public-checked-state/v1/${communityId}.json`;
+  let now = Date.now(),
+    refreshes: Promise<unknown>[] = [],
+    store!: PublicResultStore;
+  /** A new process: nothing in memory, the saved file still there. */
+  const restart = () => {
+      store = createPublicResults(() => now);
+      env.PUBLIC_RESULTS = store;
+    },
+    settle = async () => {
+      await Promise.allSettled(refreshes);
+      refreshes = [];
+    },
+    check = async () => {
+      for (const path of ["/api/feed", "/api/media/feed"])
+        assert.equal((await f.application.fetch(path)).status, 200);
+      await settle();
+    },
+    save = (target: R2Bucket = bucket) =>
+      saveCheckedState({ store, db, bucket: target, communityId, now: () => now, patience: 20 }),
+    file = async () => {
+      const state = await loadCheckedState(bucket, communityId, () => {});
+      assert.ok(state);
+      return state;
+    },
+    write = (state: CheckedState) => bucket.put(key, JSON.stringify(state)),
+    listed = (state: CheckedState) => state.clips.map((clip) => clip.id),
+    /** What a visitor gets from memory alone. */
+    fromMemory = async () => {
+      f.chain.unavailable(true);
+      try {
+        const songs = await f.application.fetch("/api/feed"),
+          clips = await f.application.fetch("/api/media/feed"),
+          profile = await f.application.fetch("/.well-known/pirate-client.json"),
+          status = [songs.status, clips.status, profile.status];
+        return {
+          status,
+          songs: songs.ok ? ((await songs.json()) as { posts: unknown[] }).posts.length : undefined,
+          clips: clips.ok ? ((await clips.json()) as { items: { id: string }[] }).items.map(({ id }) => id) : undefined,
+        };
+      } finally {
+        await settle();
+        f.chain.unavailable(false);
+      }
+    },
+    refused = async () => {
+      const { status } = await fromMemory();
+      assert.ok(status.every((code) => code >= 500), `nothing may be served: ${status}`);
+    };
+  /** Runs `work` while the chain service answers from a node that knows no block
+   * after `height`: for state only, or, if `whole`, for the newest block too. */
+  const lagging = async <T>(height: bigint, whole: boolean, work: () => Promise<T>) => {
+    interface Call { id: number; method: string; params: unknown[] }
+    interface Answer { id: number }
+    const real = globalThis.fetch;
+    let changed = 0;
+    globalThis.fetch = async (target, init) => {
+      const body = typeof init?.body === "string" ? (JSON.parse(init.body) as Call | Call[]) : [],
+        calls = Array.isArray(body) ? body : [body],
+        lost = new Set<number>();
+      for (const call of calls) {
+        if (whole && call.method === "eth_getBlockByNumber" && call.params[0] === "latest")
+          call.params[0] = `0x${height.toString(16)}`;
+        // State is asked for by the hash of a block. This node may not have it.
+        else if (!whole && call.method === "eth_call") lost.add(call.id);
+        else continue;
+        changed++;
+      }
+      if (!calls.length) return real(target, init);
+      const answer = await real(target, { ...init, body: JSON.stringify(body) }),
+        given = (await answer.json()) as Answer | Answer[],
+        fail = (item: Answer) =>
+          lost.has(item.id) ? { jsonrpc: "2.0", id: item.id, error: { code: -32000, message: "header not found" } } : item;
+      return Response.json(Array.isArray(given) ? given.map(fail) : fail(given), { status: answer.status });
+    };
+    try {
+      const result = await work();
+      assert.ok(changed > 0, "the node was asked");
+      return result;
+    } finally {
+      globalThis.fetch = real;
+    }
+  };
+  const send = async (from: typeof web2Publisher, to: Hex, data: Hex) => {
+    const hash = await f.chain.client.sendRawTransaction({
+      serializedTransaction: await from.signTransaction({
+        chainId: 6343,
+        type: "eip1559",
+        nonce: await f.chain.client.getTransactionCount({ address: from.address, blockTag: "pending" }),
+        gas: 1_000_000n,
+        maxFeePerGas: 10_000_000_000n,
+        maxPriorityFeePerGas: 0n,
+        to,
+        data,
+      }),
+    });
+    assert.equal((await f.chain.client.waitForTransactionReceipt({ hash })).status, "success");
+    await f.chain.rpc("anvil_mine", ["0x2", "0x0"]);
+  };
+  /** Hides a published clip on the chain alone, as its community's publisher. */
+  const hide = async (id: string) => {
+    const row = await db.prepare("SELECT body FROM community_media WHERE id=?").bind(id).first<{ body: string }>(),
+      { videoPost } = JSON.parse(row!.body) as {
+        videoPost: { postId: Hex; authorId: Hex; manifest: { sha256: Hex; uri: string } };
+      };
+    await send(web2Publisher, postsContract, encodeFunctionData({
+      abi: postsAbi,
+      functionName: "publishRevision",
+      args: [communityId, videoPost.postId, 1n, BigInt(configurationRevision),
+        videoPost.authorId, 1, videoPost.manifest.sha256, videoPost.manifest.uri],
+    }));
+  };
+  await check(); // Bring the song index up to the chain first.
+  env.LIVE_WAIT_UNTIL = (work) => { refreshes.push(work); };
+  restart();
+  await check();
+  assert.equal(await save(), "saved");
+  const first = await file();
+  assert.deepEqual(listed(first), ids);
+
+  await t.test("without an opening a restart has nothing to serve", async () => {
+    restart();
+    await refused();
+  });
+
+  await t.test("the page is served from the saved state, and the full check runs behind the first answer", async () => {
+    restart();
+    assert.equal(await openPublicPage(env), "opened");
+    assert.deepEqual(await fromMemory(), { status: [200, 200, 200], songs: 1, clips: ids });
+    assert.equal(await save(), "unchanged", "what was only opened is not saved as proved");
+    assert.deepEqual(await file(), first);
+    await f.chain.rpc("anvil_mine", ["0x1", "0x0"]);
+    assert.equal((await f.application.fetch("/api/feed")).status, 200);
+    assert.equal((await f.application.fetch("/api/media/feed")).status, 200);
+    assert.ok(refreshes.length >= 2, "both checks have started");
+    await settle();
+    assert.equal(await save(), "saved", "now it is this process's own proof");
+    const clips = (await file()).clips;
+    assert.deepEqual(clips.map((clip) => clip.id), ids);
+    assert.ok(clips.every((clip, index) => BigInt(clip.block.number) > BigInt(first.clips[index]!.block.number)));
+  });
+
+  await t.test("a visitor who comes during the opening gets the opened page", async () => {
+    restart();
+    const opening = openPublicPage(env),
+      answers = await Promise.all(["/api/feed", "/api/media/feed"].map((path) => f.application.fetch(path)));
+    assert.equal(await opening, "opened");
+    assert.deepEqual(answers.map(({ status }) => status), [200, 200]);
+    assert.deepEqual(((await answers[1]!.json()) as { items: { id: string }[] }).items.map(({ id }) => id), ids);
+    await settle();
+  });
+
+  await t.test("a saved state without songs opens no empty feed", async () => {
+    const good = await file();
+    await write({ ...good, songs: { ...good.songs, posts: [] } });
+    restart();
+    assert.equal(await openPublicPage(env), "nothing");
+    await refused();
+    await write(good);
+  });
+
+  await t.test("a clip whose block this node does not have yet is left out but not forgotten", async () => {
+    const good = await file(),
+      ahead = { number: "9000000000", hash: `0x${"ab".repeat(32)}` as Hex };
+    await write({ ...good, clips: [{ ...good.clips[0]!, block: ahead }, ...good.clips.slice(1)] });
+    restart();
+    assert.equal(await openPublicPage(env), "opened");
+    assert.deepEqual((await fromMemory()).clips, ids.slice(1));
+    await check();
+    store.drop(`playback:${communityId}:${ids[0]}`);
+    assert.equal(await save(), "saved");
+    assert.deepEqual(listed(await file()), ids);
+    await write(good);
+  });
+
+  await t.test("without its full check an opened page is gone after 45 s", async () => {
+    restart();
+    assert.equal(await openPublicPage(env), "opened");
+    now += 45_001;
+    await refused();
+  });
+
+  await t.test("the first save does not write fewer clips than are known", async () => {
+    restart();
+    assert.equal(await openPublicPage(env), "opened");
+    await check();
+    // As if the chain could not be asked about these two.
+    for (const id of ids.slice(0, 2)) store.drop(`playback:${communityId}:${id}`);
+    assert.equal(await save(), "saved");
+    assert.deepEqual(listed(await file()), ids);
+    // Also when the opening itself had no answer.
+    restart();
+    f.chain.unavailable(true);
+    assert.equal(await openPublicPage(env), "nothing");
+    f.chain.unavailable(false);
+    await check();
+    store.drop(`playback:${communityId}:${ids[0]}`);
+    assert.equal(await save(), "saved");
+    assert.deepEqual(listed(await file()), ids);
+  });
+
+  await t.test("no restart makes a clip younger that is only carried along", async () => {
+    const before = await file(),
+      old = { ...before.clips[0]!, provedAt: now - 61 * MINUTE };
+    await write({ ...before, clips: [old, ...before.clips.slice(1)] });
+    restart();
+    assert.equal(await openPublicPage(env), "opened");
+    await check();
+    store.drop(`playback:${communityId}:${ids[0]}`);
+    assert.equal(await save(), "saved");
+    assert.deepEqual(listed(await file()), ids.slice(1));
+    await write(before);
+  });
+
+  await t.test("a chain that does not answer opens nothing and leaves the saved state", async () => {
+    const before = await file();
+    restart();
+    f.chain.unavailable(true);
+    assert.equal(await openPublicPage(env), "nothing");
+    assert.equal(await save(), "unchanged");
+    f.chain.unavailable(false);
+    await refused();
+    assert.deepEqual(await file(), before);
+  });
+
+  await t.test("a chain whose newest block is too old opens nothing", async () => {
+    restart();
+    const limit = Number(f.application.deployment.freshness.maxSafeBlockAgeSeconds) * 1_000;
+    assert.equal(await openPublicPage(env, () => Date.now() + limit + MINUTE), "nothing");
+    await refused();
+  });
+
+  await t.test("a block the chain no longer has ends what was proved at it, and only that", async () => {
+    const good = await file(),
+      hash = `0x${"ab".repeat(32)}` as Hex,
+      open = async (state: CheckedState) => {
+        await write(state);
+        restart();
+        return openPublicPage(env);
+      };
+    assert.equal(await open({ ...good, songs: { ...good.songs, block: { ...good.songs.block, hash } } }), "nothing");
+    await refused();
+    assert.equal(
+      await open({ ...good, configuration: { ...good.configuration, block: { ...good.configuration.block, hash } } }),
+      "nothing",
+    );
+    await refused();
+    // A height of its own, so that no other entry names the same block.
+    const number = (BigInt(good.clips[0]!.block.number) - 1n).toString();
+    assert.equal(
+      await open({ ...good, clips: [{ ...good.clips[0]!, block: { number, hash } }, ...good.clips.slice(1)] }),
+      "opened",
+    );
+    assert.deepEqual((await fromMemory()).clips, ids.slice(1));
+    await write(good);
+  });
+
+  await t.test("a clip that is withdrawn here after the opening is gone from the next request on", async () => {
+    restart();
+    assert.equal(await openPublicPage(env), "opened");
+    const id = ids[3]!,
+      row = (await db.prepare("SELECT state,body FROM community_media WHERE id=?").bind(id).first<{ state: string; body: string }>())!;
+    await db.prepare("UPDATE community_media SET state='withdrawn',body=json_set(body,'$.state','withdrawn') WHERE id=?").bind(id).run();
+    assert.deepEqual((await fromMemory()).clips, ids.slice(0, 3));
+    await db.prepare("UPDATE community_media SET state=?,body=? WHERE id=?").bind(row.state, row.body, id).run();
+  });
+
+  // The full check reads the listing and the verification but refuses no public
+  // page for them. So they do not end a saved one either. Only a configuration
+  // does, and every change of owner, publisher or address publishes one.
+  await t.test("a withdrawn listing or verification refuses neither the full check nor the saved page", async () => {
+    const { directory } = f.application.deployment.directoryProfile as { directory: Hex },
+      reason = `0x${"01".repeat(32)}` as Hex,
+      admin = (data: Hex) => send(web2Admin, directory, data);
+    await f.chain.expireDiscovery(); // Gives every role to the same account, and one verification.
+    const { listingRevision } = await f.chain.client.readContract({
+        address: directory, abi: directoryV3Abi, functionName: "getCommunity", args: [communityId],
+      }),
+      changes: Record<string, Hex> = {
+        listed: encodeFunctionData({ abi: directoryV3Abi, functionName: "setListed", args: [communityId, listingRevision, true, reason] }),
+        "no longer listed": encodeFunctionData({ abi: directoryV3Abi, functionName: "setListed", args: [communityId, listingRevision + 1n, false, reason] }),
+        "verification revoked": encodeFunctionData({ abi: directoryV3Abi, functionName: "revokeWeb2", args: [communityId, 1n, reason] }),
+        "name revoked": encodeFunctionData({ abi: directoryV3Abi, functionName: "revokeHns", args: [communityId, 0n, reason] }),
+        "registry admitted": encodeFunctionData({ abi: directoryV3Abi, functionName: "admitRegistry", args: [directory, {
+          runtimeCodeHash: keccak256((await f.chain.client.getCode({ address: directory }))!),
+          sourceCommit: `0x${"01".repeat(20)}`,
+          abiSha256: reason,
+        }] }),
+        "all verifications invalidated": encodeFunctionData({ abi: directoryV3Abi, functionName: "invalidateWeb2Proofs", args: [web2Other.address] }),
+      };
+    // Changes other fields of the same row as the configuration.
+    const attach = async () => {
+      const { timestamp } = await f.chain.client.getBlock(),
+        { controllerRevision } = await f.chain.client.readContract({
+          address: directory, abi: directoryV3Abi, functionName: "getOrigin", args: [communityId],
+        });
+      return encodeFunctionData({ abi: directoryV3Abi, functionName: "attachHns", args: [communityId, "example", 1n, {
+        registry: directory,
+        namespaceId: await f.chain.client.readContract({
+          address: directory, abi: directoryV3Abi, functionName: "namespaceIdFor", args: ["example"],
+        }),
+        namespaceAuthorizationHash: reason,
+        namespaceAuthorizationRevision: 1n,
+        controllerRevision,
+        hnsHeight: 1n,
+        hnsBlockHash: reason,
+        observedAt: timestamp,
+        validUntil: timestamp + 3_600n,
+        evidenceSha256: reason,
+      }] });
+    };
+    for (const [name, change] of Object.entries({ ...changes, "name attached": attach })) {
+      await admin(typeof change === "string" ? change : await change());
+      restart();
+      assert.equal(await openPublicPage(env), "opened", name);
+      restart();
+      await check(); // The full check answers 200 as well.
+    }
+  });
+
+  // From here on clips are hidden for good.
+  await t.test("a clip refused while the state is written is not shown after a crash before the next tick", async () => {
+    await check();
+    now += 10 * MINUTE;
+    await check();
+    let open!: () => void;
+    const opened = new Promise<void>((done) => { open = done; }),
+      hanging = new Proxy(bucket, {
+        get(real, name) {
+          const value: unknown = Reflect.get(real, name);
+          if (typeof value !== "function") return value;
+          return name === "put"
+            ? async (...args: unknown[]) => { await opened; return Reflect.apply(value, real, args) as unknown; }
+            : value.bind(real);
+        },
+      });
+    assert.equal(await save(hanging), "late");
+    const behind = await f.chain.client.getBlockNumber({ cacheTime: 0 });
+    await hide(ids[0]!);
+    store.refuse(`playback:${communityId}:${ids[0]}`, now);
+    open();
+    for (let turn = 0; (await file()).savedAt !== now; turn++) {
+      assert.ok(turn < 250, "written within 5 s");
+      await new Promise((done) => setTimeout(done, 20));
+    }
+    assert.ok(listed(await file()).includes(ids[0]!), "the file still names it");
+    restart();
+    assert.equal(await lagging(behind, false, () => openPublicPage(env)), "nothing", "a node without the block");
+    await refused();
+    restart();
+    assert.equal(await openPublicPage(env), "opened");
+    assert.deepEqual((await fromMemory()).clips, ids.slice(1));
+    f.chain.unavailable(true);
+    const playback = await f.application.fetch(`/api/media/${ids[0]}/playback`);
+    f.chain.unavailable(false);
+    await settle();
+    assert.notEqual(playback.status, 200);
+    await check();
+    assert.equal(await save(), "saved");
+    assert.deepEqual(listed(await file()), ids.slice(1));
+  });
+
+  await t.test("a clip carried along is judged from its own older block, not from the newest", async () => {
+    const older = (await file()).clips.find((clip) => clip.id === ids[1])!;
+    await hide(ids[1]!);
+    now += 91_000;
+    await check();
+    assert.equal(await save(), "saved");
+    const newer = await file();
+    assert.deepEqual(listed(newer), ids.slice(2));
+    assert.ok(BigInt(newer.songs.block.number) > BigInt(older.block.number) + 1n);
+    // It was hidden between the two blocks: after the clip's, before the songs'.
+    await write({ ...newer, clips: [older, ...newer.clips] });
+    restart();
+    const before = BigInt(newer.songs.block.number) - 1n;
+    assert.equal(await lagging(before, true, () => openPublicPage(env)), "nothing", "a service behind the saved state");
+    await refused();
+    restart();
+    assert.equal(await openPublicPage(env), "opened");
+    assert.deepEqual((await fromMemory()).clips, ids.slice(2));
+  });
+
+  await t.test("a configuration changed meanwhile opens nothing", async () => {
+    await check();
+    assert.notEqual(await save(), "failed");
+    await f.chain.nextRevision();
+    restart();
+    assert.equal(await openPublicPage(env), "nothing");
+    await refused();
+  });
+
+  await t.test("a change of owner opens nothing", async () => {
+    renewPolicy();
+    restart();
+    await check();
+    assert.equal(await save(), "saved");
+    restart();
+    assert.equal(await openPublicPage(env), "opened", "the new configuration is saved and confirmed");
+    await f.chain.transferController(web2Other);
+    restart();
+    assert.equal(await openPublicPage(env), "nothing");
+    await refused();
+  });
+});
