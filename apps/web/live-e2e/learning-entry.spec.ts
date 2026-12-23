@@ -218,13 +218,13 @@ for (const [name, parameter] of [["Study", "study"], ["Karaoke", "sing"]] as con
     await openSong(page);
     const songUrl = page.url();
     const historyLength = await page.evaluate(() => history.length);
-    const dialog = page.getByRole("dialog", { name: "Sign in" });
+    const dialog = page.getByRole("dialog", { name: "Couldn’t sign in" });
     await expect(page.getByRole("button", { name: "Sign in", exact: true }).first()).toBeEnabled();
     await activityLink(page, name).click();
-    await expect(dialog.getByRole("alert")).toHaveText("Couldn’t sign in. Try again.");
+    await expect(dialog.getByRole("alert")).toHaveText("Couldn’t sign in");
     await expect(page).toHaveURL(songUrl);
 
-    await dialog.getByRole("button", { name: "Continue", exact: true }).click();
+    await dialog.getByRole("button", { name: "Try again", exact: true }).click();
     if (name === "Study") await readyStudy(page);
     else await expect(startKaraoke(page)).toBeEnabled();
     expect(new URL(page.url()).searchParams.get(parameter)).toBe(fixture.postId);
@@ -244,11 +244,11 @@ test("dismissing failed sign-in drops Study before a later header sign-in", asyn
   await openSong(page);
   const songUrl = page.url();
   const headerSignIn = page.getByRole("button", { name: "Sign in", exact: true }).first();
-  const dialog = page.getByRole("dialog", { name: "Sign in" });
+  const dialog = page.getByRole("dialog", { name: "Couldn’t sign in" });
   await expect(headerSignIn).toBeEnabled();
   await activityLink(page, "Study").click();
-  await expect(dialog.getByRole("alert")).toHaveText("Couldn’t sign in. Try again.");
-  await dialog.getByRole("button", { name: "Continue", exact: true }).press("Escape");
+  await expect(dialog.getByRole("alert")).toHaveText("Couldn’t sign in");
+  await dialog.getByRole("button", { name: "Try again", exact: true }).press("Escape");
   await expect(dialog).toBeHidden();
 
   await headerSignIn.click();
@@ -271,12 +271,12 @@ test("retrying a failed session read after verification opens the chosen Study s
     route.fulfill({ status: 503, json: { error: "fixture_session_unavailable" } }),
     { times: 1 },
   );
-  const dialog = page.getByRole("dialog", { name: "Sign in" });
+  const dialog = page.getByRole("dialog", { name: "Couldn’t sign in" });
   await activityLink(page, "Study").click();
-  await expect(dialog.getByRole("alert")).toHaveText("Couldn’t sign in. Try again.");
+  await expect(dialog.getByRole("alert")).toHaveText("Couldn’t sign in");
   await expect(page).toHaveURL(songUrl);
 
-  await dialog.getByRole("button", { name: "Continue", exact: true }).click();
+  await dialog.getByRole("button", { name: "Try again", exact: true }).click();
   await readyStudy(page);
   expect(new URL(page.url()).searchParams.get("study")).toBe(fixture.postId);
   expect(fixture.signInRequests).toEqual(["/api/auth/challenge", "/api/auth/verify"]);
@@ -290,24 +290,24 @@ test("Escape cancels a failed sign-in retry while the session recheck is pending
   await openSong(page);
   const songUrl = page.url();
   const headerSignIn = page.getByRole("button", { name: "Sign in", exact: true }).first();
-  const dialog = page.getByRole("dialog", { name: "Sign in" });
-  const continueButton = dialog.getByRole("button", { name: "Continue", exact: true });
+  const dialog = page.getByRole("dialog", { name: "Couldn’t sign in" });
+  const retryButton = dialog.getByRole("button", { name: "Try again", exact: true });
   await expect(headerSignIn).toBeEnabled();
   await page.route(sessionUrl, (route) =>
     route.fulfill({ status: 503, json: { error: "fixture_session_unavailable" } }),
     { times: 1 },
   );
   await activityLink(page, "Study").click();
-  await expect(dialog.getByRole("alert")).toHaveText("Couldn’t sign in. Try again.");
+  await expect(dialog.getByRole("alert")).toHaveText("Couldn’t sign in");
   expect(connections).toBe(1);
   expect(fixture.signInRequests).toEqual(["/api/auth/challenge", "/api/auth/verify"]);
 
   const release = await holdSession(page, 401);
   try {
     const recheck = page.waitForRequest(sessionUrl);
-    await continueButton.click();
+    await retryButton.click();
     await recheck;
-    await continueButton.press("Escape");
+    await retryButton.press("Escape");
     await expect(dialog).toBeHidden();
     await expect.soft(headerSignIn).toBeEnabled({ timeout: 1000 });
 
