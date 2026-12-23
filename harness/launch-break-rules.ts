@@ -1,6 +1,6 @@
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { exact, hashJson, insist, object, bytes32 } from "../packages/community/common.ts";
+import { canonical, exact, hashJson, insist, object, bytes32 } from "../packages/community/common.ts";
 import { canonicalDigest } from "../deploy/linux/installed-records.ts";
 import { alchemyRuntimeBindings } from "./alchemy-runtime-bindings.ts";
 import { check, fresh, type BreakPlan, type Context } from "./launch-break-inputs.ts";
@@ -52,6 +52,26 @@ export function assertVacant(plan: ReturnType<typeof resourcesFor>, account: Row
       item.type.endsWith(".Queue") ? "queues" : "workers"];
     check(Array.isArray(list) && list.every(x => typeof x === "string" && x && x !== item.name));
   }
+}
+
+/** Whether the account still has the Workers and queues of a saved inventory.
+ * A Worker that was deployed again has another time. */
+export function sameAccount(inventory: Row, live: Row) {
+  const { reads } = inventory;
+  check(Array.isArray(reads));
+  const listed = (path: string): Row[] => {
+    const replies = reads.map(object).filter((read: Row) => new URL(String(read.url)).pathname.endsWith(path));
+    check(replies.length > 0);
+    return replies.flatMap((read: Row) => {
+      const { result } = object(read.response);
+      check(Array.isArray(result));
+      return result.map(object);
+    });
+  };
+  const workers = (rows: Row[]) => rows.map(row => canonical([row.name, row.deployed_on ?? null])).sort();
+  check(Array.isArray(live.deployed) && Array.isArray(object(live.names).queues));
+  return canonical([workers(listed("/workers/workers")), listed("/queues").map(row => String(row.queue_name)).sort()]) ===
+    canonical([workers(live.deployed.map(object)), [...object(live.names).queues as string[]].sort()]);
 }
 
 export const migrations = {

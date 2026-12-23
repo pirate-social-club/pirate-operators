@@ -128,7 +128,6 @@ export async function claimBrowserReward(input: {
       assert.ok(telegramSongLink === origin + "/#song-" + postId);
       await navigate(telegramSongLink);
       await page.getByRole("heading", { name: title, level: 1, exact: true }).waitFor();
-      await page.getByRole("button", { name: /^Rewards, \d+ activit(y|ies)$/ }).click();
       const nav = page.getByRole("navigation", { name: "Song activities", exact: true });
       const study = nav.getByRole("link", { name: "Study", exact: true });
       const sing = nav.getByRole("link", { name: "Karaoke", exact: true });
@@ -199,14 +198,21 @@ export async function claimBrowserReward(input: {
       console.log(JSON.stringify({ event: "paired-browser-dance", postId, verdict, visibility: "private" }));
     }
     await load();
-    await visible("Held for you");
+    await pool.getByText(/^Claim within 30 days/).waitFor({ state: "visible" });
     console.log(JSON.stringify({ event: "paired-browser-credit", state: "unclaimed" }));
+    // The sheet names the amount and the wallet before anything is claimed.
+    await button.click();
+    const sheet = page.getByRole("dialog", {
+      name: "Claim " + formatUnits(BigInt(credit.amount_atomic), credit.token_decimals) + " test USDm", exact: true,
+    });
+    await sheet.getByText(/^Pays to .+’s wallet\.$/).waitFor({ state: "visible" });
+    assert.ok(claims === 0 && intents === 0);
     // This browser is a computer: Claim itself asks for the QR code.
     const [first, intent, pending] = await Promise.all([
       reply<Claim>(url => url === claim),
       reply<VerificationIntent>(url => url === open),
       reply<VerificationIntent>(url => url.startsWith(poll)),
-      button.click(),
+      sheet.getByRole("button", { name: "Claim", exact: true }).click(),
     ]);
     assert.ok(first.outcome === "verification_missing" && first.credit.credit_id === credit.credit_id);
     assert.ok(intent.state === "pending" && intent.launch_url && pending.intent_id === intent.intent_id && pending.state === "pending");

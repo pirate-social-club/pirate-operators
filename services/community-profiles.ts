@@ -253,6 +253,7 @@ export async function communityProfilesApi(
             title: manifest.title,
             language: manifest.language,
             rating: manifest.rating,
+            ...(manifest.publishedAt ? { publishedAt: manifest.publishedAt } : {}),
           },
           audioUrl: post.audioUrl,
           postUrl: post.postUrl,

@@ -539,6 +539,49 @@ export const UploadRanOut: Story = {
   },
 };
 
+const removed = fn();
+/** The saved copy is damaged, or of another version of the page. */
+export const LastVideoUnreadable: Story = {
+  name: "The last video can’t be opened",
+  ...phone,
+  render: () => {
+    let gone = false;
+    return (
+      <VideoPost
+        ports={{
+          ...ports(),
+          storage: {
+            exclusive: (work) => work(),
+            load: async () => (gone ? null : { ...(await savedTake()), intentDigest: "of other bytes" }),
+            save: async () => {},
+            remove: async () => {
+              removed();
+              gone = true;
+            },
+          },
+        }}
+      />
+    );
+  },
+  play: async ({ canvasElement }) => {
+    removed.mockClear();
+    const page = within(canvasElement.ownerDocument.body);
+    await userEvent.click(await button(canvasElement, "Start over"));
+    await expect(page.getByText("Your last video can’t be opened here.")).toBeInTheDocument();
+    await expect(title(canvasElement)).toBeUndefined();
+    await userEvent.click(await page.findByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(page.queryByRole("dialog")).toBeNull());
+    await expect(removed).not.toHaveBeenCalled();
+    await userEvent.click(await button(canvasElement, "Start over"));
+    await userEvent.click(await page.findByRole("button", { name: "Delete video" }));
+    await waitFor(() =>
+      expect(canvasElement.querySelector("[data-song-choice-screen]")).not.toHaveAttribute("aria-hidden"),
+    );
+    await expect(title(canvasElement)).toBe("Song");
+    await expect(removed).toHaveBeenCalledTimes(1);
+  },
+};
+
 /** The host says why; the member can choose better. */
 export const FailedWithReason: Story = {
   name: "Failed, with the reason",

@@ -11,6 +11,7 @@ import { comparisons, learningContract, migrations, rolesOf, verifyHost, verifyS
 import { freshLook, recordLook, validateLook } from "./launch-break-approvals.ts";
 import { registrationWindow, type RegistrationWindow } from "./launch-registration-window.ts";
 import { deliver } from "./launch-break-delivery.ts";
+import { earlyEvidence } from "./launch-break-dispatch.ts";
 
 const section = "Approval 2, Install on this server";
 export const closeRegistration = section + '. To close registration from the operator tools, use ' +
@@ -110,6 +111,7 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
     const audit = comparisons(dir);
     io.notice("Operator account ID not compared. Verify the reviewed CLI profile and administrator statement.");
     await verifySelection(ctx, binding, selection, audit);
+    let early: ReturnType<typeof earlyEvidence> = Promise.resolve(null);
     try {
     await step("registration", "repeat", async () => {
       for (let n = 0, answered = false; ; n++) {
@@ -162,6 +164,7 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
     // Steps report a failure. The last one waits for the result.
     close().catch(() => {});
     for (const key of sources) if (key !== "workers") await source(key);
+    if (!await exists("started-inventory-to-dispatch")) early = earlyEvidence(ctx);
     await step("export", "repeat", async () => {
       const previous = await lstat(path("records")).catch(e => { if (e.code !== "ENOENT") throw e; });
       if (previous) await rename(path("records"), path(fresh() + "-previous-export"));
@@ -314,12 +317,13 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
       await mkdir(join(dir, "state"), { mode: 0o700, recursive: true });
     }, evidence(path("profile"), path("draft")));
     await privateDirectory(join(dir, "state"));
-    await deliver(ctx, { proof, custody, reference, install, tx: bytes32(tx), hostTrust: object(selection.trust) });
+    await deliver(ctx, { proof, custody, reference, install, tx: bytes32(tx), hostTrust: object(selection.trust), early });
     await leftKey();
     } catch (error) {
       await leftKey().catch(() => {});
       throw error;
     } finally {
+      await early;
       // Also after an error. A stopped run must not leave the service open.
       if (open) await close().catch(() => {});
       if (!opened) service.stop();

@@ -221,7 +221,7 @@ test("the names of an account are read to the last page of every list", async ()
   // R2 gives at most 20 buckets here, whatever the request asks for, and a cursor while there are more.
   const account = (edit: (reply: any, cursor: string | null) => void = () => {}) => provider((url) => {
     const { pathname, searchParams } = new URL(url), path = pathname.split("/accounts/" + accountId)[1]!, page = Number(searchParams.get("page"));
-    if (path === "/workers/workers") return listed(base + path, all.workers.map((name) => ({ name })), page);
+    if (path === "/workers/workers") return listed(base + path, all.workers.map((name) => ({ name, deployed_on: name === "worker-000" ? null : "2026-12-23" })), page);
     if (path === "/queues") return listed(base + path, all.queues.map((queue_name) => ({ queue_name })), page);
     if (path === "/d1/database") return listed(base + path, all.databases.map((name) => ({ name })), page);
     assert.equal(path, "/r2/buckets");
@@ -232,7 +232,8 @@ test("the names of an account are read to the last page of every list", async ()
     return { url, response };
   });
   const good = account();
-  assert.deepEqual(await captureNames(accountId, good.ports), all);
+  assert.deepEqual(await captureNames(accountId, good.ports), { names: all,
+    deployed: all.workers.map((name) => ({ name, deployed_on: name === "worker-000" ? null : "2026-12-23" })) });
   assert.equal(good.requests.filter((r) => r.url.includes("/r2/buckets")).length, 3);
 
   for (const edit of [

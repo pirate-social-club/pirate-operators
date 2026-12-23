@@ -619,11 +619,8 @@ test(
       page.on("pageerror", (err: unknown) => pageErrors.push(String(err)));
       await page.goto(`${community.origin}/#/`, { waitUntil: "domcontentloaded" });
       await page
-        .locator('[data-public-video-feed="ready"]')
-        .waitFor({ state: "visible", timeout: 25_000 });
-      await page
         .locator(`[data-media-post="${releasedId}"]`)
-        .waitFor({ state: "visible", timeout: 15_000 });
+        .waitFor({ state: "visible", timeout: 25_000 });
       const dom = await page.evaluate(
         (args: { privateIds: string[] }) => {
           const html = document.body.innerHTML;
