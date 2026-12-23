@@ -66,6 +66,8 @@ export async function communityReleaseApi(
   ready: () => Promise<ReleaseRuntime>,
   reply: (body: unknown, status?: number) => Response,
   recoverOriginal:()=>Promise<ReleaseRuntime> = ready,
+  /** Whether jobs wait until this new community is in a safe block. */
+  awaitsSafe: () => Promise<boolean> = async () => false,
 ) {
   const url = new URL(request.url),
     upload = /^\/api\/uploads\/([a-f0-9-]{36})\/(audio|artwork|seal)$/.exec(
@@ -159,7 +161,7 @@ export async function communityReleaseApi(
     const id = text(decodeURIComponent(job[1]!), 128);
     insist(/^[A-Za-z0-9:_-]+$/.test(id), "invalid_job_identity", 400);
     const owned = await env.DB.prepare(
-      `SELECT j.job_id,j.submission_id,s.post_id,s.metadata_json,j.phase,j.error_code,j.authority_json,j.progress_json,
+      `SELECT j.job_id,j.submission_id,s.post_id,s.metadata_json,j.phase,j.error_code,j.attempts,j.authority_json,j.progress_json,
         ${confirmedPost("j")} AS on_chain FROM publication_jobs j JOIN media_submissions s ON s.submission_id=j.submission_id WHERE j.job_id=? AND s.account_id=?`,
     )
       .bind(id, session.account_id)
@@ -170,6 +172,7 @@ export async function communityReleaseApi(
         metadata_json:string;
         phase: string;
         error_code: string | null;
+        attempts: number;
         authority_json: string;
         progress_json: string;
         on_chain: number;
@@ -206,13 +209,15 @@ export async function communityReleaseApi(
     // Posted under an earlier configuration, with its catalogue entry still
     // open: saved, not shown yet, and never to be posted again.
     const posted = (!obligation || obligation.state!=="complete") && await isOutdatedPosted(env.DB,id);
+    // Asked only while nothing has started the song: usually that is seconds.
+    const waitsForBlock = !owned.attempts && !owned.error_code && await awaitsSafe().catch(() => false);
     const view: CommunityJobView = {
       schema: "pirate.publication-job-view/1",
       jobId: owned.job_id,
       submissionId: owned.submission_id,
       postId: owned.post_id,
       phase: owned.phase,
-      errorCode: posted ? OUTDATED_POSTED : owned.error_code ?? (obligation && obligation.state!=="complete" ? "catalog_pending" : null),
+      errorCode: waitsForBlock ? "community_registration_confirming" : posted ? OUTDATED_POSTED : owned.error_code ?? (obligation && obligation.state!=="complete" ? "catalog_pending" : null),
       ...(obligation ? {catalog:{state:obligation.state==="complete" ? "complete" as const : "pending" as const,stage:obligation.state}} : {}),
       ...(progress ? { progress } : {}),
       ...(owned.on_chain ? { posted: true as const } : {}),

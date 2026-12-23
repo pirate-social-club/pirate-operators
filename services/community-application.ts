@@ -389,6 +389,8 @@ export interface CommunityDependencies {
     ports: AuthorityRecoveryPorts;
   };
   configuration(): Promise<CommunityConfig>;
+  /** Whether this community is in a block that is not safe yet, so that no job may start. */
+  awaitsSafe?(): Promise<boolean>;
   /** The configuration at a safe block alone, for signed evidence. */
   settledConfiguration?(): Promise<CommunityConfig>;
   verifyLogin: VerifyLogin;
@@ -1112,6 +1114,7 @@ function dependencies(
     async configuration() {
       return (await configurationHistory()).at(-1)!;
     },
+    awaitsSafe: async () => !!(await loadHistorySnapshot()).provisional,
     settledConfiguration: async () => (await readSettledSnapshot()).history.at(-1)!,
     publicReads: ordinaryPublicReads,
     async verifyLogin(address, proof, signature) {
@@ -2415,6 +2418,7 @@ async function communityFetchBusiness(
         if(web2) insist(canonical(await configuration(true))===canonical(config),"community_authority_changed",409);
         return {config,ports:runtime};
       },
+      async () => !!(await ports.awaitsSafe?.()),
     );
     if (release) return release;
     // A loopback challenge can prove that a just restarted process loaded

@@ -1714,7 +1714,7 @@ It must report `closed`. Until then no other community can be registered with th
 ## Use the permanent site
 
 1. Open the public address in a new tab and check the certificate and the name.
-2. The owner signs in there with the controller wallet. This sign-in is separate from the Wizard. It works as soon as the site is open. Publishing a song still waits until the registration and approval 4 are safe, 2 to 10 minutes in samples. Posting before that was not tested, so wait for `closed` first.
+2. The owner signs in there with the controller wallet. This sign-in is separate from the Wizard. It works as soon as the site is open. A song can be posted at once. Until the registration and approval 4 are safe, 2 to 10 minutes in samples, it says “Waiting for the network to confirm this new community.” Then it goes on by itself, within about a minute. Never post it a second time.
 3. Use music you have the right to publish. Add the full MP3 mix, the instrumental and the vocals in their own fields, enter a title, review and choose Post once. Keep the post’s address.
 4. Open that address in a second browser. Play the song and move to another place in it. The home page alone proves nothing.
 5. Open `/health?firstSong=wait` on the site. `firstSong` should become `ready`. The time for a first song was not measured. Look once a minute. A song check without a usable answer is repeated after 1, 2, 4, 8, 16 and 30 minutes and then hourly, for about a day. After one hour, tell the operator and do not post again.
