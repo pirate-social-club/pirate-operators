@@ -85,7 +85,7 @@ failed. A request without an answer is not a failure by itself.
 
 The check of a stored file only listens and changes nothing at the provider. If
 it got no usable answer and our finished file is listed, the service asks it
-again after 2, 4, 8, 16 and 32 minutes and then every hour, without an end. A
+again after 2.5, 4, 8, 16 and 32 minutes and then every hour, without an end. A
 check that was never answered goes on under its first charge. An answer about
 the request or our own access, such as a used-up limit, counts as no answer.
 

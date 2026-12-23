@@ -147,7 +147,7 @@ test("quick verifications stop after five more and the minute cron goes on alone
 });
 
 // Changed: an unclear check used to stay so for good. It is now asked again
-// after two minutes, then with growing pauses up to an hour.
+// once the earlier request is surely over, then with growing pauses up to an hour.
 test("a rejection is final, and a lost check is asked again with growing pauses under its first charge", async (t) => {
   const rejected = await song(t, () => answer(0, "someone-else"));
   await rejected.until(180);
@@ -155,12 +155,12 @@ test("a rejection is final, and a lost check is asked again with growing pauses 
   const lost = await song(t, () => null);
   await lost.until(5 * 3600);
   const minutes = lost.paid.map((at) => at / 60);
-  assert.deepEqual([minutes, await lost.state()], [[0, 2, 6, 14, 30, 62, 122, 182, 242], "verification_unknown"]);
+  assert.deepEqual([minutes, await lost.state()], [[0, 3, 7, 15, 31, 63, 123, 183, 243], "verification_unknown"]);
   assert.equal(lost.charged.size, 1);
   // The answer comes at the second repeat.
   const late = await song(t, (seconds) => (seconds < 300 ? null : answer(0, MATCH)));
   await late.until(3600);
-  assert.deepEqual([late.paid, await late.state(), late.charged.size], [[0, 120, 360], "ready", 1]);
+  assert.deepEqual([late.paid, await late.state(), late.charged.size], [[0, 180, 420], "ready", 1]);
   // Inconclusive first, then unclear: the earlier answer earns nothing more.
   const both = await song(t, (seconds) => (seconds === 0 ? answer(1001) : null));
   await both.until(180);

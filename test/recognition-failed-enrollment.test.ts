@@ -162,12 +162,13 @@ test("an upload without an answer ends its song after an hour, once the provider
     assert.notEqual((await drive(s.f, song.jobId, 0, 3)).phase, "failed");
     assert.deepEqual([(await recording(s)).state, await s.gate(), await resolved(s)], ["upload_unknown", song.id, []]);
     s.f.flags.outage = false;
+    // The next song's lookup hears the file before the listing shows it.
+    s.identify.push(own("custom-71", String(late!.title)));
     await ended(s, song);
     assert.deepEqual(await resolved(s), [["catalog_unanswered", "service"]]);
     assert.equal(s.alerts.filter(a => a.status === "file_left").length, 1);
-    // The file turns up now. The next song sounds like it, and is not stopped.
+    // The file turns up now.
     s.f.files.set("late", late as never);
-    s.identify.push(own("custom-71", String(late!.title)));
     assert.equal((await drive(s.f, other.jobId, 1)).phase, "published");
     s.clock.offset += minutes(11);
     await s.f.recoverShared();
@@ -229,7 +230,7 @@ for (const [name, first] of [
   ["no answer", () => new Error("simulated lost check")],
   ["a server error", () => html(503)],
   ["an answer about our own access", () => Response.json({ status: { code: 3003 } })],
-] as const) test(`a check with ${name} is asked again after two minutes while the file is listed, and the song is published`, { timeout: 300_000 }, async () => {
+] as const) test(`a check with ${name} is asked again after some minutes while the file is listed, and the song is published`, { timeout: 300_000 }, async () => {
   const s = await stallFixture({ second: true });
   try {
     s.identify.push(heard(), first(), first());

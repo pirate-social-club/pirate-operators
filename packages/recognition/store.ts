@@ -30,9 +30,11 @@ const QUICK_VERIFICATIONS = 5;
 /** A song whose upload or check got no answer ends after this long, on a look
  * at which the provider answers and shows no finished file. */
 export const UNANSWERED_ENDS_AFTER_MS = 60 * 60_000;
-/** The first repeat of a check without a usable answer. No shorter than the
- * claim lease, so the earlier request is over. */
+/** The pause after a check without a usable answer. It doubles each time. */
 export const CHECK_REPEATS_AFTER_MS = 2 * 60_000;
+/** No repeat sooner: the claim lease of 120 s and the request's own 30 s. A
+ * check that was sent at the end of its lease is over by then. */
+export const EARLIER_CHECK_OVER_AFTER_MS = 150_000;
 export const CHECK_REPEATED = "verification_repeated";
 export class RecognitionStore {
   readonly database: D1Database;
@@ -410,7 +412,7 @@ export class RecognitionStore {
       .first<{ sends: number | null; sent: number | null; looked: number | null }>();
     if (!row?.sent) return { due: false, anHour: false };
     const now = this.now(),
-      pause = Math.min(UNANSWERED_ENDS_AFTER_MS, CHECK_REPEATS_AFTER_MS * 2 ** Math.min(10, Math.max(0, (row.sends ?? 1) - 1)));
+      pause = Math.min(UNANSWERED_ENDS_AFTER_MS, Math.max(EARLIER_CHECK_OVER_AFTER_MS, CHECK_REPEATS_AFTER_MS * 2 ** Math.min(10, Math.max(0, (row.sends ?? 1) - 1))));
     return { due: now - Math.max(row.sent, row.looked ?? 0) >= pause, anHour: now - row.sent >= UNANSWERED_ENDS_AFTER_MS };
   }
   async requireClaim(r: Recording) {
