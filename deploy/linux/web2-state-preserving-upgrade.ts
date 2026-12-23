@@ -2797,16 +2797,16 @@ async function reclaimMaintenanceGuardForRetry(
   });
 }
 
-/** The containers of an upgrade that has its receipt. Docker never restarts them,
- * so after a power cut they are stopped and only this operation can start them.
- * It starts the existing ones and never creates one. */
-async function runningCompletedSuccessor(
+/** The containers of a version that this operation already started once. Docker
+ * never restarts them, so after a power cut they are stopped and only this
+ * operation can start them. It starts the existing ones and never creates one. */
+async function runningStartedContainers(
   controller: Awaited<ReturnType<typeof createLocalController>>,
   beforeStart: () => Promise<void>,
   checkCurrent: () => Promise<void>,
   signal?: AbortSignal,
+  refusal = "web2_upgrade_completed_container_not_running",
 ): Promise<ContainerInstance[]> {
-  const refusal = "web2_upgrade_completed_container_not_running";
   let { resources } = await controller.inspect(signal ?? AbortSignal.timeout(45_000));
   assert(resources.every((row) => row.actual), refusal);
   if (!resources.every((row) => row.actual.State.Running === true)) {
@@ -3369,7 +3369,7 @@ async function runWeb2StatePreservingUpgrade(
       );
       let completedRunning: ContainerInstance[] = [];
       try {
-        completedRunning = await runningCompletedSuccessor(
+        completedRunning = await runningStartedContainers(
           successorController,
           () => danceRenderer.require(captured.successorPolicy, captured.trust),
           checkLeaseAndSignal,
@@ -4457,7 +4457,7 @@ async function runWeb2StatePreservingUpgrade(
     } else {
       // Tail recovery when journal.phase === "completed" was persisted before
       // durable receipt/cleanup finished.
-      successorRunning = await runningCompletedSuccessor(
+      successorRunning = await runningStartedContainers(
         successorController,
         () => danceRenderer.require(captured.successorPolicy, captured.trust),
         checkLive,
@@ -5401,7 +5401,7 @@ async function recoverCompletedWeb2Upgrade(
   );
   let completedRunning: ContainerInstance[] = [];
   try {
-    completedRunning = await runningCompletedSuccessor(
+    completedRunning = await runningStartedContainers(
       successorController,
       async () => {
         await inputs.openTelegram?.();
@@ -7241,6 +7241,20 @@ async function runWeb2BackupRestore(
         pendingAlarms: queueBeforeStart.pendingAlarms,
       },
     });
+  } else {
+    // An earlier run started the predecessor and was cut before it could finish.
+    const priorController = await createLocalController(priorPolicy.target, lease);
+    try {
+      await runningStartedContainers(
+        priorController,
+        () => danceRenderer.require(inputs.priorPolicy, inputs.trust),
+        checkLive,
+        signal,
+        "web2_restore_predecessor_not_running",
+      );
+    } finally {
+      await priorController.dispose();
+    }
   }
 
   // Phase 7: verify the restored predecessor serves the original session,

@@ -45,10 +45,12 @@ Before the site stops, repeat the same command. It goes on where it was. After t
 | Exit code | Meaning |
 | --- | --- |
 | 0 | The new version runs, or `--check` passed |
-| 1 | Refused. The site still runs. Read `error` and `next` |
+| 1 | Refused. This run stopped nothing. Read `error` and `next`. With `upgrade_already_running`, another run is at work, and the site may be down until it ends |
 | 3 | The owner's page was closed. Repeat the command to open it again |
 | 4 | The old version is back. A repeat asks the owner again |
 | 5 | The site may be down. Read the message and repeat the command |
+
+The way back waits while the new version still has jobs in its queue, because going back would lose them. The command then ends with 5 and `going_back_incomplete`. A repeat first tries the new version again, which can finish those jobs.
 
 ## What it does not do
 

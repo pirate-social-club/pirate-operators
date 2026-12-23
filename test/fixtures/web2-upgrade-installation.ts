@@ -1008,7 +1008,8 @@ export async function runOperatorCli(
     | "rollback"
     | "status"
     | "restore-backup"
-    | "abort-restore-pre-swap",
+    | "abort-restore-pre-swap"
+    | "release-control",
   extraArgs: string[] = [],
 ): Promise<{
   exitCode: number;
