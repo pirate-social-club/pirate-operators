@@ -652,9 +652,10 @@ export async function goldskyVideo(
   return null;
 }
 
-/** Proves a record's published video and its song. When the song was the reason
- * to refuse, the error carries the song's own error as its cause. */
-export async function verifiedVideo(
+/** Proves a record's published video and its song, and names the block this was
+ * proved at. When the song was the reason to refuse, the error carries the
+ * song's own error as its cause. */
+export async function verifiedVideoAt(
   record: MediaRecord,
   config: CommunityConfig,
   reads: PublicReadPorts,
@@ -670,7 +671,7 @@ export async function verifiedVideo(
     key: record.songKey,
     revision: record.songRevision,
   };
-  const { results } = await readBatch(
+  const { head, results } = await readBatch(
     [{ transactionHash: journal.transactionHash, postId: journal.postId }],
     config,
     reads,
@@ -697,7 +698,8 @@ export async function verifiedVideo(
   )
     throw refused(result.reason);
   insist(
-    result.kind === "upsert" &&
+    head &&
+      result.kind === "upsert" &&
       canonical(result.video) ===
         canonical(videoManifest(record, config, journal)) &&
       journal.video.byteLength === record.rendition?.bytes &&
@@ -705,5 +707,8 @@ export async function verifiedVideo(
     "video_post_unavailable",
     503,
   );
-  return journal.video;
+  return { video: journal.video, head };
+}
+export async function verifiedVideo(...args: Parameters<typeof verifiedVideoAt>) {
+  return (await verifiedVideoAt(...args)).video;
 }
