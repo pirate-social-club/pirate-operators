@@ -134,7 +134,7 @@ test("a refused Telegram save shows the runner's own error through the real HTTP
   const failed = await refused();
   assert.equal(failed.settled, false);
   assert.equal(failed.code, undefined);
-  assert.match(failed.message, /^This step did not complete\./);
+  assert.match(failed.message, /^This step didn’t finish\./);
 });
 
 test("a lost Telegram reply is neither saved nor refused until it is checked", () => {

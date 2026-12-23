@@ -72,6 +72,7 @@ jobs:
           npx tsc --noEmit > "$RUNNER_TEMP/root-types.log" 2>&1 & types=$!
           forge build > /dev/null
           (cd apps/community-wizard && npm run build > /dev/null)
+          sudo apt-get install -y -q ffmpeg > /dev/null
           bad=0
           timeout 1500 node --test --test-concurrency=2 $ROOT > "$RUNNER_TEMP/root-tests.log" 2>&1 || { bad=1; echo ROOT TESTS FAILED; }
           tail -150 "$RUNNER_TEMP/root-tests.log"

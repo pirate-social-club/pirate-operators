@@ -251,7 +251,8 @@ test.describe("Telegram step", () => {
           }),
         { times: 1 },
       );
-      await w.save(bot.token);
+      // The token is still in its field.
+      await button("Try again").click();
       await w.expectStillConnecting("The service refused this address.");
       await expect(page.locator('[data-error-code="origin_not_admitted"]')).toBeVisible();
       await w.checkLayout("telegram-step-refused", (name) => info.outputPath(name));
