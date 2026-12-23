@@ -5,6 +5,7 @@
  * redacts top-level errors so untrusted paths or bodies are never emitted. */
 import assert from "node:assert/strict";
 import { pathToFileURL } from "node:url";
+import type { InstalledArtifactVerificationScope } from "./installed-release.ts";
 import {
   runWeb2HostProvision,
   type Web2HostProvisionOptions,
@@ -123,6 +124,7 @@ export async function runWeb2HostProvisionCli(
   io: {
     stdout?: (line: string) => void;
     stderr?: (line: string) => void;
+    verificationScope?: InstalledArtifactVerificationScope;
   } = {},
 ) {
   const writeOut = io.stdout ?? ((line: string) => process.stdout.write(line));
@@ -132,7 +134,7 @@ export async function runWeb2HostProvisionCli(
     const result = await runWeb2HostProvision(
       parsed.configFile,
       parsed.action,
-      parsed.options,
+      { ...parsed.options, ...(io.verificationScope ? { verificationScope: io.verificationScope } : {}) },
     );
     writeOut(JSON.stringify(result) + "\n");
     return { ok: true as const, result };

@@ -20,7 +20,7 @@ import {
   type SignedRecord,
   type TrustAnchor,
 } from "./installed-records.ts";
-import { verifyWeb2BootstrapRelease, type Web2BootstrapRelease } from "./installed-release.ts";
+import { verifyWeb2BootstrapRelease, type InstalledArtifactVerificationScope, type Web2BootstrapRelease } from "./installed-release.ts";
 import {
   defaultOwnerWindowMs,
   runWeb2HostProvision,
@@ -50,6 +50,7 @@ export interface SignWeb2HostProvisionInput {
   bootstrapOutFile: string;
   bindingPolicyOutFile: string;
   now?: () => number;
+  verificationScope?: InstalledArtifactVerificationScope;
 }
 
 const KEY_FILE = "issuer-ed25519.pkcs8.der";
@@ -453,7 +454,7 @@ export async function signWeb2HostProvisionAttempt(input: SignWeb2HostProvisionI
   }
 
   // 7. Verify full bootstrap release inventory BEFORE writing either output file
-  await verifyWeb2BootstrapRelease(signedByKind.bootstrap as SignedRecord<Web2BootstrapRelease>, issuer.trust);
+  await verifyWeb2BootstrapRelease(signedByKind.bootstrap as SignedRecord<Web2BootstrapRelease>, issuer.trust, input.verificationScope);
 
   // 8. Write newly signed outputs exclusively (never overwriting)
   const statuses: Record<Web2ProvisionSignatureKind, "created" | "reused"> = {

@@ -18,6 +18,11 @@ RECEIVER = "web2-release-shipment-cli.py"
 PART = re.compile(rb'^\{"part":"([a-z_]{2,40})","elapsedMs":([0-9]{1,9})\}$', re.M)
 TREE = re.compile(rb'^\{"event":"installed-artifact-verification",[^\n]*"phase":"end",[^\n]*"elapsedMs":([0-9]{1,9})[.,]', re.M)
 
+# From signing to `ready`, these run in one process with one check of the installed
+# release. web2-host-session-cli.ts says why that is enough and refuses all others.
+SESSION = {"web2-host-issuer-cli.ts": ("sign",), "web2-host-provision-cli.ts": ("verify-shutdown", "provision"),
+           "web2-host-agent-cli.ts": ("emit-unit", "verify-unit")}
+
 
 class Record:
     def __init__(self, host, choices, approve=None, key=None):
@@ -29,6 +34,7 @@ class Record:
         self.run_dir = host.runtime / ("pirate-" + hashlib.sha256(self.id.encode()).hexdigest()[:12])
         self.units = {"web": f"pirate-web2-{self.id}.service", "agent": f"pirate-web2-agent-{self.id}.service"}
         self.done, self.lock, self.here = {}, threading.Lock(), threading.local()
+        self.session = None  # Never recorded, so a continued setup checks the release again.
 
     def directory(self, path, private=True, mode=None):
         """Private folders belong to the service account, all others to root."""
@@ -125,9 +131,22 @@ class Record:
             step.result()
 
     def node(self, script, *args, installed=False, allow=(0,), feed=None):
+        args = [*map(str, args)]
         prefix, linux = self.h.tools(self.release if installed else Path(self.done["tools"]))
-        status, text = self.measured(script, [*prefix, str(linux / script), *map(str, args)], allow=allow, feed=feed)
+        if installed and script in SESSION and args[args.index("--action") + 1] in SESSION[script]:
+            if self.session is None:
+                self.session = self.h.converse([*prefix, str(linux / "web2-host-session-cli.ts")])
+            began = time.monotonic()
+            text, heard = self.h.exchange(self.session, script, args)
+            self.parts(script, began, heard)
+            return json.loads(text)
+        status, text = self.measured(script, [*prefix, str(linux / script), *args], allow=allow, feed=feed)
         return (status, text) if len(allow) > 1 else json.loads(text)
+
+    def end_session(self):
+        child, self.session = self.session, None
+        if child is not None:
+            self.h.hang_up(child)
 
     def docker(self, *args, **options):
         return self.h.root([self.h.docker, "--host", "unix://" + self.h.socket, *args], **options)

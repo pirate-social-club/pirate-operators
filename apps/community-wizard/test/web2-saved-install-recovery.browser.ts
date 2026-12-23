@@ -687,12 +687,12 @@ test("failed registration-status read then Try again sends no redeem", async ({
       }
     });
 
-    // Fail the first read-only registration-status check so register-status
-    // lands on Setup stopped.
-    let failStatusOnce = true;
+    // The read-only status check fails until the page gives up after a minute
+    // and lands on Setup stopped.
+    let failStatus = true, failedReads = 0;
     await page.route("**/api/web2/registration-status", async (route) => {
-      if (failStatusOnce) {
-        failStatusOnce = false;
+      if (failStatus) {
+        failedReads++;
         await route.fulfill({
           status: 503,
           contentType: "application/json",
@@ -708,8 +708,13 @@ test("failed registration-status read then Try again sends no redeem", async ({
 
     const heading = (name: string) =>
       page.getByRole("heading", { level: 1, name, exact: true });
+    await context.clock.install();
     await page.goto(f.origin + "/?setup=linux-web2");
+    await expect.poll(() => failedReads, { timeout: 15_000 }).toBeGreaterThanOrEqual(2);
+    await expect(heading("Registering your community")).toBeVisible();
+    await context.clock.setSystemTime((await page.evaluate(() => Date.now())) + 61_000);
     await expect(heading("Setup stopped")).toBeVisible({ timeout: 15_000 });
+    failStatus = false;
     await expect(
       page.locator('[data-error-code="hosted_status_unavailable"]'),
     ).toBeVisible();
@@ -736,6 +741,73 @@ test("failed registration-status read then Try again sends no redeem", async ({
     expect(posts.filter((a) => a === "redeem")).toHaveLength(0);
     expect(f.redeemDeliveries()).toBe(0);
     expect(f.broadcasts()).toBe(broadcastsBefore);
+  } finally {
+    await f.close();
+    process.chdir(previous);
+  }
+});
+
+test("a recorded registration is found after two failed status reads and nothing is sent again", async ({
+  page,
+  context,
+}) => {
+  test.setTimeout(120_000);
+  const previous = process.cwd();
+  process.chdir(fileURLToPath(new URL("../../../", import.meta.url)));
+  const f = await hostedWizardFixture({ scriptedInstallation: true });
+  try {
+    await f.send("prepare", f.prepareInput);
+    let view = await f.send("resume-prepare", {});
+    await f.send("authorize", { signature: await f.sign(view.challenge) });
+    view = await f.send("installation-prepare", {});
+    const plan = view.installPlan!;
+    // The registrar records and sends the registration. Only its reply is lost.
+    f.dropRedeemReply();
+    await f.send("install", {
+      planId: plan.planId,
+      planDigest: plan.planDigest,
+      approved: true,
+      installationSignature: await f.sign(view.installationChallenge),
+    }).catch(() => undefined);
+    const before = await f.state();
+    expect(before.registrationRetryRequired).toBe(true);
+    expect(before.enrollment?.operations ?? []).toHaveLength(0);
+    expect(f.redeemDeliveries()).toBe(1);
+    const broadcasts = f.broadcasts();
+    expect(broadcasts).toBe(1);
+
+    await context.addCookies([
+      { name: "wizard_fixture", value: "paired", url: f.origin },
+    ]);
+    const posts: string[] = [];
+    page.on("request", (req) => {
+      const { pathname } = new URL(req.url());
+      if (pathname.startsWith("/api/web2/") && req.method() === "POST")
+        posts.push(pathname.slice("/api/web2/".length));
+    });
+    let failures = 0;
+    await page.route("**/api/web2/registration-status", async (route) => {
+      if (failures === 2) return route.continue();
+      failures++;
+      await route.fulfill({
+        status: 503,
+        contentType: "application/json",
+        body: JSON.stringify({
+          code: "hosted_status_unavailable",
+          error: "Registration status is temporarily unavailable.",
+        }),
+      });
+    });
+    await page.goto(f.origin + "/?setup=linux-web2");
+    await expect
+      .poll(async () => (await f.state()).enrollment?.operations.some((op) => op.kind === "registration") ?? false, { timeout: 30_000 })
+      .toBe(true);
+    expect(failures).toBe(2);
+    expect(posts.slice(0, 3)).toEqual(["registration-status", "registration-status", "registration-status"]);
+    await expect(page.getByRole("heading", { level: 1, name: "Setup stopped", exact: true })).toHaveCount(0);
+    expect(posts.filter((action) => ["redeem", "install"].includes(action))).toHaveLength(0);
+    expect(f.redeemDeliveries()).toBe(1);
+    expect(f.broadcasts()).toBe(broadcasts);
   } finally {
     await f.close();
     process.chdir(previous);
