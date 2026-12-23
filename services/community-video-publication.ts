@@ -248,8 +248,24 @@ export async function publishVideo(
   );
   const posting = videoPosting(service, () => record, 1),
     config = posting.config;
-  await current(service, record);
   let journal = record.videoPost;
+  if (
+    journal &&
+    !journal.transactionHash &&
+    journal.configurationRevision < config.configurationRevision
+  ) {
+    // The contract refuses it now, so nothing here may send it. Bytes that may
+    // be out are freeOutdatedNonce's to finish. Without them it simply ends.
+    const signed: DispatchOperation | undefined = journal.operation;
+    insist(!signed || signed.retryAt === null, "video_transaction_pending", 503);
+    await repository.save(record, {
+      state: "expired",
+      erasePending: true,
+      error: "publication_configuration_outdated",
+    });
+    return;
+  }
+  await current(service, record);
   if (!journal?.operation) {
     const object = await bucket.get(record.renditionKey);
     requireMedia(

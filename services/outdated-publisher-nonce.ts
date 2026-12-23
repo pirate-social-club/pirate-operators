@@ -37,6 +37,7 @@ import {
 } from "../packages/community/publication-store.ts";
 import { isPriorBudgetPeriod, ownerBudgetKey } from "../packages/release/owner-grant.ts";
 import { settleBudget } from "../packages/community/budgets.ts";
+import { outdatedPosted } from "../packages/community/outdated-posted.ts";
 import { publisherNonce } from "../packages/community/publisher-nonce.ts";
 import {
   resendDecision,
@@ -47,10 +48,6 @@ import { danceCommand } from "../packages/dance-chain/v2/wire.ts";
 import { dancePayloads } from "../packages/dance-chain/v2/wire-shapes.ts";
 import type { PostingPorts } from "../packages/community/publication-posting.ts";
 
-export const OUTDATED_POSTED = "publication_outdated_posted";
-/** Marks a song that was posted under an earlier configuration although its
- * confirmation got lost. It shows only once its catalogue entry is finished. */
-export const outdatedPosted = (operationId: string) => `outdated-posted:${operationId}`;
 /** Ends a song that was signed for an earlier configuration and never posted. */
 export const OUTDATED_SONG = "publication_configuration_outdated";
 /** The same bytes go out again after two to four minutes at the earliest. */
@@ -132,11 +129,30 @@ async function outdatedPosts(ports: PostingPorts) {
 }
 
 /** A site without videos or Dance may not have their tables. */
+/** A song can be posted and confirmed in the ordinary way and still have an open
+ * catalogue entry when the configuration changes. Its author is told the same. */
+async function markPostedSongs(ports: PostingPorts) {
+  if (!(await tables(ports)).has("publication_catalog_obligations")) return;
+  const { communityId, configurationRevision } = ports.config;
+  await ports.db
+    .prepare(
+      `INSERT INTO transaction_guards(guard_id,valid)
+       SELECT ?||e.operation_id,1
+       FROM external_operations e JOIN publication_catalog_obligations o ON o.job_id=e.job_id
+       WHERE e.step='publication' AND e.status='confirmed' AND o.state<>'complete'
+         AND json_extract(e.request_json,'$.publication.communityId')=?
+         AND json_extract(e.request_json,'$.publication.configurationRevision')<?
+       ON CONFLICT DO NOTHING`,
+    )
+    .bind(outdatedPosted(""), communityId, configurationRevision)
+    .run();
+}
+
 async function tables(ports: PostingPorts) {
   const { results } = await ports.db
     .withSession("first-primary")
     .prepare(
-      "SELECT name FROM sqlite_schema WHERE type='table' AND name IN ('community_media','dance_transaction_attempts')",
+      "SELECT name FROM sqlite_schema WHERE type='table' AND name IN ('community_media','dance_transaction_attempts','publication_catalog_obligations')",
     )
     .all<{ name: string }>();
   return new Set(results.map((row) => row.name));
@@ -569,6 +585,7 @@ export async function freeOutdatedNonce(
   const { client, config } = ports;
   const errors: unknown[] = [];
   const posts: { post: StoredPost; tx: StoredTransaction }[] = [];
+  await markPostedSongs(ports).catch((error: unknown) => errors.push(error));
   for (const post of await outdatedPosts(ports)) {
     try {
       const tx = await stored(post, ports, danceVerifier);

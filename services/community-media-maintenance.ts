@@ -109,7 +109,12 @@ async function awaitsOutdatedReceipt(service: CommunityMedia, record: MediaRecor
   const operation = record.videoPost?.operation as
     | (VideoOperation & { retryAt?: number | null })
     | undefined;
-  if (record.state !== "publishing" || !operation?.prepared_json || operation.retryAt === null)
+  if (
+    record.state !== "publishing" ||
+    !operation?.prepared_json ||
+    operation.retryAt === null ||
+    record.videoPost?.transactionHash
+  )
     return false;
   const config = await service.ports.video?.currentConfiguration();
   return !!config && record.videoPost!.configurationRevision < config.configurationRevision;
@@ -123,12 +128,13 @@ export async function recoverCommunityMedia(
   const wakes: string[] = [];
   const disposable = new Set<string>();
   for (let record of records) {
+    // Nobody but freeOutdatedNonce may touch it, so it is not woken either.
+    if (await awaitsOutdatedReceipt(service, record)) continue;
     if (
       !terminal(record) &&
       (service.ports.now() >= record.expiresAt ||
         (["uploading", "receiving"].includes(record.state) &&
-          service.ports.now() >= record.uploadExpiresAt)) &&
-      !(await awaitsOutdatedReceipt(service, record))
+          service.ports.now() >= record.uploadExpiresAt))
     ) {
       const saved = await saveRecovery(service, record, {
         state: "expired",

@@ -12,6 +12,7 @@
 // - a removed clip is still shown because a later step of the removal failed;
 // - that later step is never tried again, or its retry touches any other clip;
 // - a clip whose confirmation got lost is hidden by its deadline although it was posted;
+// - the ordinary worker sends its old bytes, or bytes that were never sent;
 // - one that was refused stays in publishing, keeps its fee or is asked about for ever;
 // - a hide signed for the old revision, which the contract refuses, is sent or paid for.
 import assert from "node:assert/strict";
@@ -458,8 +459,9 @@ for (const [fate, sends] of [
   });
 
 // A clip that was on its way when the revision changed, long past its deadline.
-for (const posted of [true, false])
-  test(`a lost clip that was ${posted ? "" : "not "}posted ends by its receipt, not its deadline`, { timeout: 240_000 }, async (t) => {
+for (const fate of ["posted", "refused", "never sent"] as const)
+  test(`a clip of the earlier revision that was ${fate} comes to its proven end`, { timeout: 240_000 }, async (t) => {
+    const posted = fate === "posted", sends = fate === "refused" ? 1 : 0;
     const clips = await publishedClips(1),
       { f, ids } = clips,
       [id] = ids as [string],
@@ -508,6 +510,12 @@ for (const posted of [true, false])
     await f.chain.nextRevision();
     clips.renewPolicy();
     const late = { ...lost, expiresAt: Date.now() - 1_000 };
+    if (fate === "never sent") {
+      // The process ended between signing and the last write before a send.
+      late.videoPost.operation.retryAt = null;
+      await db.prepare("DELETE FROM transaction_guards WHERE guard_id LIKE 'publisher:%' AND guard_id LIKE ?")
+        .bind("%" + replay.transactionHash).run();
+    }
     await store(late);
 
     f.chain.unavailable(true);
@@ -516,7 +524,10 @@ for (const posted of [true, false])
     f.chain.unavailable(false);
 
     const sent = f.chain.effects.broadcasts;
-    if (!posted) {
+    waiting.push({ kind: "community-media/1", communityId: ready.communityId, mediaId: id });
+    await work();
+    assert.equal(f.chain.effects.broadcasts, sent, "the ordinary worker never sends the old bytes");
+    if (fate === "refused") {
       // The first pass only sends the old bytes. Their receipt is not confirmed.
       await pass();
       assert.equal((await recordOf(clips, id)).state, "publishing", "the deadline does not end it");
@@ -528,25 +539,27 @@ for (const posted of [true, false])
       if (posted) assert.notEqual(after.state, "expired");
     }
     assert.equal(after.state, posted ? "ready" : "expired");
-    assert.equal(
-      posted ? after.videoPost.transactionHash : after.videoPost.operation.revertedHash,
-      replay.transactionHash,
-    );
+    assert.equal(after.videoPost.transactionHash, posted ? replay.transactionHash : undefined);
+    assert.equal(after.videoPost.operation.revertedHash, sends ? replay.transactionHash : undefined);
     assert.equal(after.videoPost.hide, undefined);
-    assert.equal(f.chain.effects.broadcasts - sent, posted ? 0 : 1);
-    const receipt = await f.chain.client.getTransactionReceipt({ hash: replay.transactionHash });
-    assert.equal(receipt.status, posted ? "success" : "reverted");
+    assert.equal(f.chain.effects.broadcasts - sent, sends);
+    let cost = "0";
+    if (fate === "never sent")
+      await assert.rejects(f.chain.client.getTransaction({ hash: replay.transactionHash }));
+    else {
+      const receipt = await f.chain.client.getTransactionReceipt({ hash: replay.transactionHash });
+      assert.equal(receipt.status, posted ? "success" : "reverted");
+      cost = (receipt.gasUsed * receipt.effectiveGasPrice).toString();
+    }
     const fee = await db
       .prepare("SELECT status,actual FROM spending_reservations WHERE reservation_id=?")
       .bind(lost.videoPost.operation.operation_id + ":fee").first();
-    assert.deepEqual({ ...fee }, {
-      status: "settled", actual: (receipt.gasUsed * receipt.effectiveGasPrice).toString(),
-    });
+    assert.deepEqual({ ...fee }, { status: "settled", actual: cost });
     assert.deepEqual(await feed(clips), [200, posted ? [id] : []]);
 
     await pass();
     assert.deepEqual(await recordOf(clips, id), after, "a second pass changes nothing");
-    assert.equal(f.chain.effects.broadcasts - sent, posted ? 0 : 1);
+    assert.equal(f.chain.effects.broadcasts - sent, sends);
   });
 
 test("after the community changes hands the former owner removes nothing, the new one does", { timeout: 180_000 }, async (t) => {

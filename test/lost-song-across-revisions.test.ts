@@ -4,12 +4,14 @@
 // - its nonce stays taken, so nobody can post on the site any more;
 // - it is posted all the same, or signed again without its author;
 // - it is closed before a receipt proves that it was refused, or its fee stays held;
+// - its author is told that it was posted before a receipt says so, or a song that
+//   was posted ends as failed later and is offered for a second post;
 // - its author is refused the same recording because of their own lost song;
 // - it is sent without a valid permission, on the word of a node that lags
 //   behind, twice by two workers, or again at once after a restart.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { communityScheduled } from "../services/community-application.ts";
+import { communityQueue, communityScheduled } from "../services/community-application.ts";
 import { firstSongRuntime } from "../services/first-song-runtime.ts";
 import { freeOutdatedNonce } from "../services/outdated-publisher-nonce.ts";
 import { web2FirstSongFixture } from "./fixtures/web2-first-song.ts";
@@ -158,7 +160,17 @@ for (const fate of ["posted late", "never claimed its nonce"] as const)
         .prepare("DELETE FROM transaction_guards WHERE guard_id LIKE ?")
         .bind("publisher:%" + replay.transactionHash)
         .run();
+    const told = async () => {
+      const response = await f.application.fetch(`/api/jobs/${lost.jobId}`, { headers: { cookie: author.cookie } });
+      assert.equal(response.status, 200, await response.clone().text());
+      const { errorCode, resumable } = (await response.json()) as Record<string, unknown>;
+      return [errorCode, resumable];
+    };
     await f.chain.nextRevision();
+    f.chain.unavailable(true);
+    await assert.rejects(communityScheduled(env));
+    f.chain.unavailable(false);
+    assert.notEqual((await told())[0], "publication_outdated_posted", "a silent chain proves nothing");
     const sent = f.chain.effects.broadcasts;
     for (let run = 0; run < 5 && (await read()).fee !== "settled"; run++) {
       await communityScheduled(env).catch(() => {});
@@ -172,12 +184,64 @@ for (const fate of ["posted late", "never claimed its nonce"] as const)
     assert.equal(after.actual, (receipt.gasUsed * receipt.effectiveGasPrice).toString());
     assert.equal(after.provider_id, replay.transactionHash);
     assert.equal(after.status, late ? "confirmed" : "failed");
-    // A song that was posted must never be offered for a second post.
-    const told = await f.application.fetch(`/api/jobs/${lost.jobId}`, { headers: { cookie: author.cookie } });
-    assert.equal(told.status, 200, await told.clone().text());
-    const { errorCode, resumable } = (await told.json()) as Record<string, unknown>;
-    assert.deepEqual([errorCode, resumable],
-      [late ? "publication_outdated_posted" : "publication_configuration_outdated", false]);
-    if (late) assert.notEqual(after.phase, "failed");
-    else assert.deepEqual([after.phase, after.error_code], ["failed", "publication_configuration_outdated"]);
+    if (!late) {
+      assert.deepEqual([after.phase, after.error_code], ["failed", "publication_configuration_outdated"]);
+      assert.deepEqual(await told(), ["publication_configuration_outdated", false]);
+      return;
+    }
+    // A song that was posted must never be offered for a second post, whatever
+    // the worker, the schedule or its author's own request do afterwards.
+    const posted = ["publication_outdated_posted", false];
+    assert.deepEqual(await told(), posted);
+    const woken: unknown[] = [];
+    env.JOBS = { send: async (job: unknown) => void woken.push(job) } as unknown as typeof env.JOBS;
+    for (let run = 0; run < 3; run++) {
+      const resume = await author.write(`/api/jobs/${lost.jobId}/resume`, "POST", "{}", { "content-type": "application/json" });
+      assert.equal(resume.status, 409);
+      await communityQueue(
+        { messages: [{ body: { jobId: lost.jobId }, ack() {}, retry() {} }] } as never,
+        env,
+      );
+      await communityScheduled(env).catch(() => {});
+      const now = await read();
+      assert.notEqual(now.phase, "failed");
+      assert.deepEqual([now.status, now.provider_id], ["confirmed", replay.transactionHash]);
+      assert.deepEqual(await told(), posted);
+    }
+    assert.equal(f.chain.effects.broadcasts, sent);
+    // Woken every minute, ten such songs would leave no turn to anybody else.
+    assert.deepEqual(woken.filter((job) => (job as { jobId?: string }).jobId === lost.jobId), []);
   });
+
+test("a posted song whose catalogue entry is open is explained after a new revision", { timeout: 240_000 }, async (t) => {
+  const f = await web2FirstSongFixture({ http: true, authorizationVersion: 2 });
+  t.after(f.close);
+  const { env, db } = f.application,
+    author = await f.login();
+  f.chain.dropNextBroadcast();
+  const { jobId } = await f.publish(author, { stopWhenPostUnconfirmed: true }),
+    signed = await db
+      .prepare("SELECT prepared_json FROM external_operations WHERE job_id=? AND step='publication'")
+      .bind(jobId)
+      .first<string>("prepared_json"),
+    told = async () => {
+      const response = await f.application.fetch(`/api/jobs/${jobId}`, { headers: { cookie: author.cookie } });
+      assert.equal(response.status, 200, await response.clone().text());
+      const { phase, errorCode } = (await response.json()) as Record<string, unknown>;
+      return [phase, errorCode];
+    };
+  // It arrives after all, and the worker confirms it under its own configuration.
+  await f.chain.client.sendRawTransaction({ serializedTransaction: JSON.parse(signed!).replay.signedTransaction });
+  await f.chain.rpc("anvil_mine", ["0x40", "0x0"]);
+  await author.write(`/api/jobs/${jobId}/resume`, "POST", "{}", { "content-type": "application/json" });
+  await communityQueue({ messages: [{ body: { jobId }, ack() {}, retry() {} }] } as never, env);
+  assert.deepEqual(await told(), ["catalog_confirm", "catalog_pending"]);
+  await communityScheduled(env).catch(() => {});
+  assert.deepEqual(await told(), ["catalog_confirm", "catalog_pending"], "nothing is outdated yet");
+
+  await f.chain.nextRevision();
+  for (let run = 0; run < 2; run++) {
+    await communityScheduled(env).catch(() => {});
+    assert.equal((await told())[1], "publication_outdated_posted");
+  }
+});
