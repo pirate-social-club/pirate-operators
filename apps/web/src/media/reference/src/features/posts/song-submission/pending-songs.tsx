@@ -16,10 +16,13 @@ import type {
 import {
   SONG_ON_HOLD_HEADING,
   SONG_ON_HOLD_TEXT,
+  SONG_PAUSED_HEADING,
+  SONG_PAUSED_TEXT,
   SONG_SAVED_HEADING,
   SONG_SAVED_TEXT,
   songFailureMessage,
   songOnHold,
+  songPaused,
   songSaved,
 } from "./song-failure.ts";
 import type { SongSubmissionItem } from "./song-submission-store.tsx";
@@ -58,8 +61,6 @@ export const FEE_WAIT_PROCESSING_TEXT = "Waiting for lower fees.";
 
 export const FUNDS_WAIT_PROCESSING_TEXT = "Waiting for publishing funds.";
 
-export const PERMISSION_WAIT_PROCESSING_TEXT = "Posting is paused in this community.";
-
 /** What a processing song is waiting for, or null when it is not waiting. */
 export function songWaitText(view: SongSubmissionView): string | null {
   if (view.status !== "processing") return null;
@@ -68,8 +69,6 @@ export function songWaitText(view: SongSubmissionView): string | null {
       return FEE_WAIT_PROCESSING_TEXT;
     case "publication_publisher_balance_low":
       return FUNDS_WAIT_PROCESSING_TEXT;
-    case "publication_permission_ended":
-      return PERMISSION_WAIT_PROCESSING_TEXT;
     default:
       return null;
   }
@@ -156,6 +155,8 @@ function attention(
 ): { readonly text: string; readonly tone: "status" | "alert" } | null {
   if (songSaved(view))
     return { text: `${SONG_SAVED_HEADING}. ${SONG_SAVED_TEXT}`, tone: "status" };
+  if (songPaused(view))
+    return { text: `${SONG_PAUSED_HEADING}. ${SONG_PAUSED_TEXT}`, tone: "status" };
   switch (view.status) {
     case "manual_review":
       // Never reached here: a held song is reported as failed.
@@ -220,7 +221,8 @@ export function PendingSongs(props: PendingSongsProps): JSX.Element {
           const view = item().view;
           return view.status === "processing_failed" && view.retryable;
         };
-        const publishing = () => songPublishing(item().view) && !songSaved(item().view);
+        const publishing = () =>
+          songPublishing(item().view) && !songSaved(item().view) && !songPaused(item().view);
         const note = () => attention(item().view);
         const author = () => item().authorHandle ?? "You";
         // The card is named by its title and described by its status, and the

@@ -7,6 +7,7 @@ import {
   Card,
   IconButton,
   IconCheckCircle,
+  IconClock,
   IconWarningCircle,
   IconX,
   Spinner,
@@ -25,10 +26,13 @@ import {
 import {
   SONG_ON_HOLD_HEADING,
   SONG_ON_HOLD_TEXT,
+  SONG_PAUSED_HEADING,
+  SONG_PAUSED_TEXT,
   SONG_SAVED_HEADING,
   SONG_SAVED_TEXT,
   songFailureMessage,
   songOnHold,
+  songPaused,
   songSaved,
 } from "./song-failure.ts";
 import type { SongSubmissionItem } from "./song-submission-store.tsx";
@@ -185,6 +189,14 @@ export function PostedSong(props: PostedSongProps): JSX.Element {
             <IconCheckCircle aria-hidden="true" class="size-14 text-muted-foreground" />,
             SONG_SAVED_HEADING,
             SONG_SAVED_TEXT,
+            "status",
+          )}
+        </Match>
+        <Match when={songPaused(view())}>
+          {state(
+            <IconClock aria-hidden="true" class="size-14 text-muted-foreground" />,
+            SONG_PAUSED_HEADING,
+            SONG_PAUSED_TEXT,
             "status",
           )}
         </Match>

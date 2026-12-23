@@ -604,16 +604,26 @@ describe("what the form says and offers", () => {
     expect(server.jobs()).toBe(2);
   });
 
-  test("a song waiting for a renewed permission says so and offers no second post", async () => {
-    const { server, open } = setup();
-    const page = open();
+  test("a song paused by an ended permission promises nothing and is read until it ends", async () => {
+    const { server, store } = setup();
+    const page = tab(server, store, { observeIntervalMs: 20 });
+    tabs.push(page);
     await page.fill("Waiting");
     server.state.errorCode = "publication_permission_ended";
     await page.tap("Post");
-    await until(() => page.text().includes("Posting is paused in this community."), "the wait");
-    expect(page.text()).toContain("You can leave this page.");
+    await until(() => page.text().includes("You may have to post this song again."), "the pause");
+    expect(page.text()).toContain("Posting is paused");
+    expect(page.text()).not.toContain("You can leave this page.");
+    expect(page.host.querySelector('[role="progressbar"]')).toBeNull();
+    expect(page.host.querySelector('[aria-busy="true"]')).toBeNull();
     expect(page.button("Start again")).toBeUndefined();
     expect(page.button("Post another song")).toBeUndefined();
+    // After the renewal the server ends the song, and only then it can be posted again.
+    server.state.phase = "failed";
+    server.state.errorCode = "publication_permission_renewed";
+    await until(() => page.button("Start again"), "the end");
+    expect(page.text()).toContain("Posting was paused. Nothing was published.");
+    expect(server.publishes()).toBe(1);
   });
 
   for (const [code, words] of [

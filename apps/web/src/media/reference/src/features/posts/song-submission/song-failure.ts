@@ -59,3 +59,14 @@ export function songSavedOnServer(job: { readonly phase: string; readonly errorC
 export function songSaved(view: SongSubmissionView): boolean {
   return view.status === "processing" && view.reasonCode === SAVED_CODE;
 }
+
+// The community's permission to post ran out while this song was on its way.
+// The server lets it wait, and ends it as failed with
+// publication_permission_renewed once the permission is renewed, so nothing
+// here may promise that it goes on. The page keeps reading it until then.
+export const SONG_PAUSED_HEADING = "Posting is paused";
+export const SONG_PAUSED_TEXT = "You may have to post this song again.";
+
+export function songPaused(view: SongSubmissionView): boolean {
+  return view.status === "processing" && view.reasonCode === "publication_permission_ended";
+}

@@ -2,8 +2,10 @@ import type { Meta, StoryObj } from "storybook-solidjs-vite";
 import { expect, fn, userEvent, waitFor, within } from "storybook/test";
 import { canvasStream, captureDouble, storyGuide } from "../../test/media-reference/story-doubles.ts";
 import { toneWavUrl } from "../../test/media-reference/story-fixtures-media.ts";
-import { mediaClient } from "./client.ts";
+import { VIDEO_CONSENT, type MediaIntent, type MediaStatus } from "../../../../packages/community-media/contracts.ts";
+import { mediaClient, type MediaClient } from "./client.ts";
 import { CommunityPostComposer } from "./community-post-composer.tsx";
+import { digestBytes, MEDIA_ATTEMPT_VERSION, type MediaAttempt } from "./media-attempt.ts";
 import type { VideoComposerPorts } from "./video-flow.ts";
 
 /**
@@ -88,21 +90,71 @@ const device = (phone: boolean) => () => {
   };
 };
 
-function VideoPost(props: { song?: boolean }) {
+const ACCOUNT = "22222222-2222-4222-8222-222222222222";
+
+/** A take the server already has, waiting because posting is paused. */
+const PAUSED: MediaStatus = {
+  id: "33333333-3333-4333-8333-333333333333",
+  state: "processing",
+  purpose: "public-feed",
+  error: "publication_permission_ended",
+  canRetry: false,
+  expiresAt: 4_102_444_800_000,
+};
+
+async function savedTake(): Promise<MediaAttempt> {
+  const bytes = new Uint8Array(8);
+  const intent: MediaIntent = {
+    requestId: "44444444-4444-4444-8444-444444444444",
+    songKey: "midnight-waves",
+    songRevision: 1,
+    recordingSha256: await digestBytes(bytes),
+    bytes: bytes.length,
+    startSample: 0,
+    durationSamples: 12 * 48_000,
+    purpose: "public-feed",
+    publicConsent: true,
+    publicationConsent: VIDEO_CONSENT,
+  };
+  return {
+    version: MEDIA_ATTEMPT_VERSION,
+    accountId: ACCOUNT,
+    communityId: COMMUNITY,
+    file: new File([bytes], "take.mp4", { type: "video/mp4" }),
+    rating: "general",
+    song: {
+      communityId: COMMUNITY,
+      songKey: intent.songKey,
+      songRevision: intent.songRevision,
+      audioSha256: "a".repeat(64),
+      durationSamples: SONG_MS * 48,
+      title: SONGS[0]!.title,
+    },
+    intent,
+    intentDigest: await digestBytes(new TextEncoder().encode(JSON.stringify(intent))),
+    status: PAUSED,
+    pending: null,
+  };
+}
+
+function VideoPost(props: { song?: boolean; ports?: VideoComposerPorts; client?: MediaClient }) {
   return (
     <main class="mx-auto min-h-screen max-w-2xl bg-background text-foreground">
       <CommunityPostComposer
         open
         onOpenChange={fn()}
         community={{ id: COMMUNITY, name: "Harbor Collective" }}
-        accountId="22222222-2222-4222-8222-222222222222"
-        client={mediaClient(
-          () => "story",
-          async () => {
-            throw new Error("Stories send nothing.");
-          },
-        )}
-        video={ports()}
+        accountId={ACCOUNT}
+        client={
+          props.client ??
+          mediaClient(
+            () => "story",
+            async () => {
+              throw new Error("Stories send nothing.");
+            },
+          )
+        }
+        video={props.ports ?? ports()}
         initialMode="video"
         initialVideo={props.song ? { song: { postId: SONGS[0]!.postId, communityId: COMMUNITY } } : undefined}
       />
@@ -197,5 +249,24 @@ export const ChooseFileComputer: Story = {
   play: async ({ canvasElement }) => {
     await userEvent.click(await button(canvasElement, "Next"));
     await button(canvasElement, "Choose a video");
+  },
+};
+
+/** Uploaded while the community's permission to post had run out. */
+export const UploadedPostingPaused: Story = {
+  name: "Uploaded, posting paused",
+  ...phone,
+  render: () => (
+    <VideoPost
+      ports={{ ...ports(), storage: { exclusive: (work) => work(), load: savedTake, save: async () => {}, remove: async () => {} } }}
+      client={mediaClient(
+        () => "story",
+        async () => new Response(JSON.stringify(PAUSED), { headers: { "content-type": "application/json" } }),
+      )}
+    />
+  ),
+  play: async ({ canvasElement }) => {
+    await button(canvasElement, "Home");
+    await expect(within(canvasElement).getByText("Posting is paused.")).toBeInTheDocument();
   },
 };

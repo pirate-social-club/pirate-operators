@@ -30,7 +30,7 @@ export async function until(check: () => unknown, what = "condition") {
 export function tab(
   server: ReturnType<typeof service>,
   store: ReturnType<typeof browser>,
-  options: { video?: boolean; liveHost?: boolean } = {},
+  options: { video?: boolean; liveHost?: boolean; observeIntervalMs?: number } = {},
 ) {
   const host = document.createElement("div");
   document.body.append(host);
@@ -47,7 +47,7 @@ export function tab(
       refreshFeed: async () => {},
       transport: server.transport,
       platform: store.platform,
-      observeIntervalMs: 60_000,
+      observeIntervalMs: options.observeIntervalMs ?? 60_000,
     });
     return (
       <CommunityComposerHost

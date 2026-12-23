@@ -593,7 +593,11 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
                 : record()?.rejection
                   ? "That video didn’t work. Choose another."
                   : completedUpload()
-                    ? "Your video has uploaded."
+                    ? // The server holds it until the permission is renewed.
+                      record()?.status?.error === "publication_permission_ended" &&
+                      record()?.status?.state !== "ready"
+                      ? "Posting is paused."
+                      : "Your video has uploaded."
                     : busy()
                       ? "Uploading video…"
                       : "That didn’t work. Try again.",
