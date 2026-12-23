@@ -296,7 +296,9 @@ async function runLeasedJob(
     // Stale or duplicate wake for an already-superseded job revision.
     return saved.phase;
   }
-  if (await isOutdatedPosted(ports.db, id)) return saved.phase;
+  // Only a song that got as far as its publication can have been posted.
+  if (["publication", "catalog_confirm", "uncertain"].includes(saved.phase) && await isOutdatedPosted(ports.db, id))
+    return saved.phase;
   if (saved.phase === "uncertain") {
     const owner = await ports.db
       .prepare("SELECT account_id FROM media_submissions WHERE submission_id=?")

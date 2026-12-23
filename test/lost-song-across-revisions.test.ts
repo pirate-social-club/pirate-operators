@@ -157,8 +157,8 @@ for (const fate of ["posted late", "never claimed its nonce"] as const)
       await f.chain.mine({ method: "anvil_mine", params: ["0x40", "0x0"] });
     } else
       await db
-        .prepare("DELETE FROM transaction_guards WHERE guard_id LIKE ?")
-        .bind("publisher:%" + replay.transactionHash)
+        .prepare("DELETE FROM transaction_guards WHERE guard_id LIKE 'publisher:%' AND substr(guard_id,-66)=?")
+        .bind(replay.transactionHash)
         .run();
     const told = async () => {
       const response = await f.application.fetch(`/api/jobs/${lost.jobId}`, { headers: { cookie: author.cookie } });

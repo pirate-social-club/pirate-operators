@@ -95,7 +95,7 @@ for (const [name, code, status] of [
         }),
         hash = keccak256(raw);
       await db.batch([
-        publisherNonce(db, address, nonce).claim(hash, "exclusive"),
+        publisherNonce(db.withSession("first-primary"), address, nonce).claim(hash, "exclusive"),
         db.prepare(
           `INSERT INTO dance_outbox(command_id,community_id,subject_id,kind,payload_json,local_integrity_hash,status)
            VALUES(?,?,?,'canonical_v2',?,?,'unknown')`,
