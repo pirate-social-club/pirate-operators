@@ -78,3 +78,44 @@ test.each(Object.entries(stories).filter(([name]) => name !== "default"))("%s re
   const headings = [...host.querySelectorAll("h1")].filter((each) => !each.closest('[aria-hidden="true"]'));
   expect(headings.map((each) => each.textContent?.trim())).toEqual([HEADINGS[name]]);
 }, 20_000);
+
+test("the song is read and decoded once, however often its start changes", async () => {
+  let decodes = 0;
+  vi.stubGlobal("OfflineAudioContext", class {
+    async decodeAudioData() {
+      decodes += 1;
+      return { duration: 214, numberOfChannels: 1, getChannelData: () => new Float32Array(2_140).fill(0.5) };
+    }
+  });
+  const bytes = vi.fn(async () => new ArrayBuffer(8));
+  const original = Object.getOwnPropertyDescriptor(Blob.prototype, "arrayBuffer");
+  Object.defineProperty(Blob.prototype, "arrayBuffer", { configurable: true, value: bytes });
+  disposers.push(() => {
+    if (original) Object.defineProperty(Blob.prototype, "arrayBuffer", original);
+    else delete (Blob.prototype as { arrayBuffer?: unknown }).arrayBuffer;
+  });
+  const story = stories.ChooseStart as unknown as {
+    beforeEach: () => () => void;
+    render: () => ReturnType<typeof document.createElement>;
+    play: (context: { canvasElement: HTMLElement }) => Promise<void>;
+  };
+  const restore = story.beforeEach();
+  disposers.push(restore);
+  const host = document.createElement("div");
+  document.body.append(host);
+  disposers.push(render(() => story.render(), host));
+  await story.play({ canvasElement: host });
+
+  const track = host.querySelector<HTMLElement>("[data-song-track]")!;
+  const next = () => [...host.querySelectorAll("button")].find((each) => each.textContent?.trim() === "Next")!;
+  for (let move = 1; move <= 4; move += 1) {
+    track.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true }));
+    // The new part is checked, and its answer brings the song's timing again.
+    await vi.waitFor(() => expect(next().disabled).toBe(true));
+    await vi.waitFor(() => expect(next().disabled).toBe(false), { timeout: 3_000 });
+    expect(track.getAttribute("aria-valuenow")).toBe(String(31 + move));
+    expect(track.dataset.songTrack).toBe("drawn");
+  }
+  expect(decodes).toBe(1);
+  expect(bytes).toHaveBeenCalledTimes(1);
+}, 20_000);
