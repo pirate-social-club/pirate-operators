@@ -19,7 +19,7 @@ export type { DrawingIntent, DrawingSender } from "./drawing-contracts.ts";
 // Signed RLP in reward_drawing_intents stores these fields with every intent.
 // Keep old policies readable when adding a new policy for fresh signatures.
 const feesV1 = { gas: 150_000n, maxFeePerGas: 30_000_000n, maxPriorityFeePerGas: 0n } as const;
-// Ten times the usual cap, only to outbid a stored seal or marker that the base
+// Ten times the usual cap, only to outbid a stored transaction that the base
 // fee has passed. The tip is one wei because some nodes refuse an equal tip.
 const replacementFees = { gas: 150_000n, maxFeePerGas: 300_000_000n, maxPriorityFeePerGas: 1n } as const;
 interface Fees { gas: bigint; maxFeePerGas: bigint; maxPriorityFeePerGas: bigint }
@@ -139,11 +139,11 @@ export function drawingAuthority(db: D1Database, profile: RewardsProfile) {
     insist(terms.opensAt < terms.cutoffAt, "drawing_terms_required", 409);
     // A dropped send can disappear from the pending nonce. Only the durable
     // bytes may be sent if the nonce already belongs to an intent, unless this
-    // is the same seal or marker again at a higher fee.
+    // is the same call again at a higher fee.
     const signed = await store.statement(
       "SELECT hash,kind,commitment FROM reward_drawing_intents WHERE sender=? AND nonce=?", wallet, intent.nonce,
     ).first<{ hash: string; kind: string; commitment: string }>();
-    insist(intent.replaces === undefined ? !signed : signed && intent.kind !== "open" &&
+    insist(intent.replaces === undefined ? !signed : signed &&
       signed.hash === intent.replaces && signed.kind === intent.kind && signed.commitment === intent.commitment,
       "drawing_intent_stored", 409);
     const slot = await store.statement(
@@ -170,7 +170,8 @@ export function drawingAuthority(db: D1Database, profile: RewardsProfile) {
         ).first(), "drawing_slot", 409);
         insist(amount(intent.nonce) > amount(slot.seal_nonce), "drawing_nonce", 409);
       }
-      return { beforeMs: terms.opensAt };
+      // An opening already stored must spend its nonce even after opensAt.
+      return intent.replaces === undefined ? { beforeMs: terms.opensAt } : { afterMs: 0 };
     }
 
     insist(slot && slot.program_id === store.program && slot.offer_id === intent.offerId &&
@@ -298,7 +299,7 @@ export function drawingSender(
         insist(typeof latest.baseFeePerGas === "bigint" && latest.baseFeePerGas <= fees.maxFeePerGas,
           "drawing_fee_ceiling", 503);
         const { balance, cost } = await budget(tx, latest.number);
-        insist(balance >= (input.kind === "open" ? 3n : 1n) * cost,
+        insist(balance >= (input.kind === "open" && !replacing ? 3n : 1n) * cost,
           "drawing_balance_low", 503);
         const estimate = BigInt(await client.request({ method: "eth_estimateGas",
           params: [{ from: wallet, to: wallet, value: "0x0", data: tx.data }] }));

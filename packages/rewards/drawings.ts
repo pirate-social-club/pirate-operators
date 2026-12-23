@@ -74,7 +74,7 @@ async function checkSigned(signed: { hash: string; raw: string }, wallet: string
  * One service-held sender, one drawing at a time. Every step derives from
  * stored rows and canonical chain reads, so any request may resume any
  * interruption. A nonce is signed once; recovery resends the stored bytes. The
- * one exception repeats a stored seal or marker at a higher fee cap, while the
+ * one exception repeats a stored transaction at a higher fee cap, while the
  * base fee is above the first. Either may be mined: both carry the same data.
  */
 export class ManagedDrawings {
@@ -190,7 +190,11 @@ export class ManagedDrawings {
     if (!row) {
       // Even after opensAt the opening nonce must be spent to free the pair.
       const first = await this.outcome(slot.opening_nonce);
-      if (!first.proof) return;
+      if (!first.proof) {
+        if (first.state === "absent" && first.ours && await this.raiseFee(slot.opening_nonce, terms))
+          await this.send(slot.opening_nonce);
+        return;
+      }
       if (this.now() <= terms.opensAt && first.ours && first.proof.status === "0x1")
         await this.offers.attach({ ...terms, purchaseHash: first.proof.transactionHash });
       if (this.now() < beforeMs) return;
@@ -222,7 +226,9 @@ export class ManagedDrawings {
     if (seen.state !== "foreign") return { ...seen, ours: !!stored };
     const hash = await this.source.spender(nonce);
     insist(hash, "reward_anchor_history", 503);
-    return { ...await this.source.sight(nonce, hash), ours: hash === stored?.hash };
+    const spent = await this.source.sight(nonce, hash);
+    // Bytes we outbid carry the same data, and still count when they are mined.
+    return { ...spent, ours: !!stored && (hash === stored.hash || spent.anchor === stored.commitment) };
   }
 
   /** The seal, or the missed marker once no timely seal can exist. Called only
@@ -248,11 +254,11 @@ export class ManagedDrawings {
     return true;
   }
 
-  /** Outbids our own stored seal or marker once the base fee has passed its cap.
+  /** Outbids our own stored transaction once the base fee has passed its cap.
    * Without this the nonce, and the prize behind it, wait for the fee to fall. */
   private async raiseFee(nonce: string, terms: Terms) {
     const old = await this.stored(nonce);
-    if (!old || old.kind === "open" || !this.signer.outpriced ||
+    if (!old || !this.signer.outpriced ||
       !await this.signer.outpriced({ hash: old.hash, raw: old.raw })) return false;
     let signed;
     try {
@@ -353,7 +359,8 @@ export class ManagedDrawings {
     const first = await this.stored(slot.opening_nonce), second = await this.stored(slot.seal_nonce);
     let spent = false;
     try {
-      const seen = [await this.source.sight(slot.opening_nonce, first?.hash),
+      // An attached opening is known by its own hash, which may be one we outbid.
+      const seen = [await this.source.sight(slot.opening_nonce, row?.purchase_hash ?? first?.hash),
         await this.source.sight(slot.seal_nonce, second?.hash)];
       // Ticks try to dispose of it too, but the operator should know at once.
       if (seen.some((x) => x.state === "foreign")) return { ...base, ...blocked,

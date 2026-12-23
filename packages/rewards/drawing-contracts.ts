@@ -10,7 +10,7 @@ export interface DrawingIntent {
   /** Always required. They must hash to the opening commitment, so the time
    * bounds come from the drawing itself and never from the caller's word. */
   terms: Omit<RewardOfferInput, "purchaseHash">;
-  /** The stored seal or marker, by hash, that these same bytes outbid. Set only
+  /** The stored transaction, by hash, that this same call outbids. Set only
    * when outpriced says the network cannot include it at its own fee. */
   replaces?: string;
 }
