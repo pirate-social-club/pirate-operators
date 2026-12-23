@@ -27,6 +27,7 @@ import type { HostedOriginPorts } from "../../apps/community-wizard/server/web2-
 import type { Journal } from "../../apps/community-wizard/server/web2-journal.ts";
 import { privateDirectory } from "./backend-state.ts";
 import { acceptStartHandover } from "./web2-start-handover.ts";
+import { readOwnerLinkRequest } from "./web2-owner-link.ts";
 import { assertSharedDirectories } from "./shared-ingress.ts";
 import { requireBootParent } from "./local-installation.ts";
 import {
@@ -822,6 +823,7 @@ export async function launchWeb2LocalInstallation(
       serviceHomeMatched: guarded.homeMatched,
       pairingSecret: secret,
       pairingNonceDirectory: runtime.pairingNonceDirectory,
+      ownerLink: () => readOwnerLinkRequest(runtime.installationId),
       assertHeld: () => inputs.binding.lease.assertHeld(),
       beforeListen: () =>
         installation.resumeOriginal(hadRenewalCutover ? undefined : startupScope),

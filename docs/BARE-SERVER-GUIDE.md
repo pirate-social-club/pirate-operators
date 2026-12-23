@@ -405,7 +405,7 @@ Skip this without an ENS name. Ask the release builder first whether your releas
 
 1. The owner enters the name on [the names page](#choose-the-names).
 2. The owner opens the Wizard and pastes their Filebase key under Connect storage, as for every site. It also publishes the name.
-3. When the site is live, the owner opens the name on the Status page and chooses Publish.
+3. When the permanent site runs, the administrator [opens the setup page again](#open-the-setup-page-again). The owner opens the name on the Status page and chooses Publish.
 4. The owner copies the value from that page and sets it in the ENS app as the Content record of the name. This costs a small Ethereum fee, once. Then they choose Check once. The page keeps looking by itself until it says Connected. If it stops, the Check button is back.
 
 Setup makes the page and signs it. It publishes nothing and never changes the ENS name. The server renews the page every day and needs no further Ethereum fee. New songs and pictures appear by themselves, because the page reads the site each time it opens. If renewal keeps failing, the name’s row on Status says “Needs attention”, and its page says what the owner can do. That is after three failures in a row, or after two days without a renewal. A published page works for seven days without one.
@@ -422,7 +422,7 @@ Setup stops in these cases before the policy is signed. To go on without the nam
 
 Filebase allows one IPNS name on its free plan. When the limit is reached, Publish says so and creates nothing.
 
-The site makes its IPNS key once, in the Filebase account of the first Publish. With any other account the page says “This Filebase account didn’t publish this name.”, and the owner connects the first one again. If that account or its key is lost for good, the site cannot publish this name any more. Ask the release builder, and delete nothing.
+The site makes its IPNS key once, in the Filebase account of the first Publish. With any other account the page says “This Filebase account didn’t publish this name.”, and the owner connects the first one again under Storage on Status, after `sudo community-open`. If that account or its key is lost for good, the site cannot publish this name any more. Ask the release builder, and delete nothing.
 
 Never use one Filebase bucket for a test server and a live name. The key of a bucket can publish every name in it. A test server needs its own bucket and its own key, as [listener publication](self-hosting/listener-publication.md#optional-ens-mirror-host-setup) describes.
 
@@ -1119,7 +1119,7 @@ The owner does this in the browser, except where another role is named.
 6. Once both records resolve, choose Check. Afterwards remove only the TXT record.
 7. When the check succeeds, the page returns to Addresses and shows your domain. Choose Continue there. In “Connect speech”, paste the ElevenLabs key and choose Save. It needs the Speech to Text, Forced Alignment and User read permissions.
 
-   Both key checks together took 5 seconds in the recorded run. If one shows no result after 2 minutes, choose “Check again” or “Check saved key” once. Do not paste a key again before that. The storage check proves access to the pin list only. The first song proves a real upload.
+   Both key checks together took 5 seconds in the recorded run. If one shows no result after 2 minutes, choose “Check again” or “Check saved key” once. Do not paste a key again before that. The storage check proves access to the pin list only. The first song proves a real upload. To replace a key once the site runs, [open the setup page again](#open-the-setup-page-again) and choose Replace on Status.
 
 8. Before Connect wallet, the administrator repeats the server checks for lifetimes, signing, enrollment, the chain and DNS. Leave the owner’s session in the paired browser. Never copy or send a session cookie.
 
@@ -1701,6 +1701,29 @@ The recorded site answered 48 seconds after the start. If it does not answer wit
 
 A healthy answer has `"infrastructure":"provisioned"` and `"signIn":"available"`. `firstSong` is `not_ready` until a song is published. Save the [evidence of the run](BARE-SERVER-REFERENCE.md#keep-evidence-of-the-run) the same day.
 
+### Open the setup page again
+
+The owner needs the Wizard again to connect a Telegram bot, publish the `.eth` name or replace a storage or speech key. The permanent service shows its code nowhere, and a restart or an upgrade ends every earlier session. The administrator opens the page at any time, as often as needed:
+
+```sh
+sudo community-open
+```
+
+The site keeps running. The command prints the `ssh` line and `readThisFile`. Only root can read that file, so open it with `sudo cat`. It holds the same `ssh` line and a link. Send both to the owner privately. The owner runs the line on their own computer, leaves it running, and pastes the link into the address bar of a new tab. The Wizard opens on the Status page.
+
+The link works once and for 24 hours, or until the site restarts. A new link ends an earlier unused one. A browser that is connected stays connected until the link is used, because only one browser can be connected at a time. Add `--site NAME` if the server has more than one community.
+
+| Error | What to do |
+| --- | --- |
+| `site_not_running` | Start the site, or wait until it has started, and repeat |
+| `port_not_held_by_site` | No link was made, because another program listens on the port of the setup page. During setup, use the link that setup gave. Otherwise find it with `sudo ss -ltnp`, stop it, start the site and repeat |
+| `version_cannot_open_the_page` | The running version is older than this command. Upgrade first |
+| `site_refused` | Repeat once. If it stays, read `sudo journalctl --no-pager -n 100 -u "$WEB_UNIT"` |
+
+### Connect a Telegram bot
+
+Only for a site that was set up with `telegram`. When the site is live, the administrator [opens the setup page](#open-the-setup-page-again) for the owner. On Status, the owner chooses the Telegram row, pastes the token of the bot and saves it. The same row replaces or disconnects the bot later.
+
 ### Clean up after the site is open
 
 Two things remain. Neither holds up the site.
@@ -1805,7 +1828,7 @@ When a reply is lost, keep the original operation and look up its state. Do not 
 
 | What you see | What to do |
 | --- | --- |
-| “Pairing code required” | Use the table in “Open the Wizard”. On `200` and `0`, open the current link again |
+| “Pairing code required” | Use the table in “Open the Wizard”. On `200` and `0`, open the current link again. Once the permanent site runs, the administrator runs [`sudo community-open`](#open-the-setup-page-again) |
 | “Setup stopped” with your progress saved | The page no longer checks. The operator runs `setup` and `prompt`. Then choose “Try again” |
 | “The network replaced a block that this installation was checked against.” | Choose “Try again” once. Then stop, keep all records and call the reviewer |
 | “The registration service needs an update” | The registration service is too old to say whether it is open. Tell the operator, who has the person who runs that service update it. Leave the page open. It continues by itself afterwards |
