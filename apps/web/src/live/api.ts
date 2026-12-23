@@ -70,6 +70,10 @@ export async function get<T>(
         }
       : {}),
   });
+  return readAnswer<T>(response);
+}
+
+export async function readAnswer<T>(response: Response): Promise<T> {
   if (!response.ok) {
     rejectAuthentication(response);
     const error = (await response.json().catch(() => ({}))) as {

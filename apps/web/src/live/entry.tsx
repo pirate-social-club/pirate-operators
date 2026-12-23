@@ -35,6 +35,7 @@ import {
 } from "../ui/deferred-feature-boundary.tsx";
 import {
   CommunityRequestError,
+  readAnswer,
   switchDanceForSong,
   get,
   post,
@@ -1430,6 +1431,16 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   // Owner-only publishing has no creator connection step. Preserved creator
   // connection routes stay on the server for the deferred integration.
 
+  const startup = window as Window & {
+    homeStart?: {
+      at: number;
+      feed: Promise<Response>;
+      config: Promise<Response>;
+      community: Promise<Response>;
+    };
+  };
+  const reads = startup.homeStart;
+  delete startup.homeStart;
   // Home's list and its code are asked for beside the settings, not after
   // them. Nothing of the list is shown until the settings say it may be.
   if (
@@ -1437,15 +1448,23 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     location.pathname === "/" && view() === "home"
   ) {
     void import("../media/home-feed.tsx").catch(() => undefined);
-    const answer = fetch("/api/media/feed", { credentials: "same-origin" });
-    answer.catch(() => undefined);
-    earlyVideos = { answer, at: performance.now() };
+    if (reads && performance.now() - reads.at < 30_000) {
+      earlyVideos = { answer: reads.feed, at: reads.at };
+      earlyPublic = [
+        reads.config.then(readAnswer<CommunityClientConfig>),
+        reads.community.then(readAnswer<PublicCommunityPayload>),
+      ];
+    } else {
+      const answer = fetch("/api/media/feed", { credentials: "omit", cache: "no-store" });
+      answer.catch(() => undefined);
+      earlyVideos = { answer, at: performance.now() };
+    }
   }
   // Home shows nothing until the settings and the community are in, so these
   // leave now too, not once the page is built. The first refresh awaits them
   // and reports a failure; the wallet page does not wait for them.
   if (!walletPage) {
-    earlyPublic = readPublic();
+    earlyPublic ??= readPublic();
     for (const answer of earlyPublic) answer.catch(() => undefined);
   }
   // Initial boot does not hold the user-action busy flag so startup never spins Post.

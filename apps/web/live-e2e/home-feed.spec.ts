@@ -274,6 +274,28 @@ for (const [screen, viewport] of Object.entries(screens)) {
   test.describe(screen, () => {
     test.use({ viewport });
 
+    test("Home starts its public reads before the app downloads and uses each once", async ({ page }) => {
+      await using site = await home({ signedIn: true });
+      await page.context().addCookies([{ url: site.origin, name: "visitor", value: "present" }]);
+      let release!: () => void;
+      const held = new Promise<void>((done) => { release = done; });
+      await page.route(/\/app\/assets\/index-[^/]+\.js$/, async route => {
+        await held;
+        await route.continue();
+      });
+      const feed = page.waitForRequest(req => req.url() === site.origin + "/api/media/feed", { timeout: 5000 });
+      try {
+        await page.goto(site.origin, { waitUntil: "commit" });
+        expect(await (await feed).headerValue("cookie")).toBeNull();
+        await expect.poll(() => site.requests.includes("/api/public/community")).toBe(true);
+      } finally {
+        release();
+      }
+      await plays(page, 1).toBe(true);
+      for (const path of ["/api/media/feed", "/api/public/community", "/.well-known/pirate-client.json"])
+        expect(site.requests.filter(request => request === path)).toHaveLength(1);
+    });
+
     test("Home fills the screen with the community's videos and plays them one at a time", async ({
       page,
     }) => {
