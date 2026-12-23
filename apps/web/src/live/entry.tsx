@@ -1909,8 +1909,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     ownerKey: null, join: null, joining: false, joinUncertain: false, error: null,
   }, { ownedWrite: true });
   let joinIntent = 0;
+  // As with Sign in, only the community's own no takes Join away.
   const membershipSupported = () =>
-    Boolean(boot() && capabilities() !== null && capabilities()?.membership !== false);
+    Boolean(boot() && capabilitiesReady() && capabilities()?.membership !== false);
   const memberIdentity = () => {
     const config = boot(), current = settling() ? null : session();
     return membershipSupported() && !walletPage && config && current ? {
@@ -1941,7 +1942,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     if (!membershipSupported() || walletPage || busy() || settling() || practiceOpen() || !boot()) return;
     const community = boot()!.communityId, intent = ++joinIntent;
     if (!session()) {
-      if (capabilities()?.signIn !== true) return;
+      if (!signInPossible()) return;
       await startFreshSignIn();
     }
     if (intent !== joinIntent || boot()?.communityId !== community || !session()) return;
@@ -1950,7 +1951,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   }
   const shellMembership = () => {
     // Without a way to sign in there is no Join to press.
-    if (!membershipSupported() || (!session() && capabilities()?.signIn !== true)) return undefined;
+    if (!membershipSupported() || (!session() && !signInPossible())) return undefined;
     const current = memberView(), joined = acceptedJoin(current);
     const blocked = current.join?.state === "blocked" ? current.join : undefined;
     return {

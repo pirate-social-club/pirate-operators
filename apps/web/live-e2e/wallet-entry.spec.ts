@@ -125,3 +125,15 @@ test("Your songs says so when nobody can tell who is signed in, and Try again as
   await expect(main.getByText("Couldn’t load your songs", { exact: true })).toHaveCount(0);
   await expect(main.getByRole("button", { name: "Sign in", exact: true })).toHaveCount(0);
 });
+
+test("a visitor can still press Join when nobody can say what the community offers", async ({ page }) => {
+  await serveCommunity(page, false, false, false, "strict-origin", { songs: true });
+  await page.route(origin + "/api/capabilities", (route) => route.fulfill({ status: 503, json: { error: "peer_unavailable" } }));
+  const answered = page.waitForResponse(origin + "/api/capabilities");
+  await page.goto(origin + "/#/community");
+  await answered;
+  const join = page.getByRole("button", { name: "Join", exact: true }).first();
+  await expect(join).toBeEnabled();
+  await join.click();
+  await expect(page.locator("[data-sign-in-state]").first()).toBeVisible();
+});
