@@ -104,13 +104,14 @@ for (const [name, phase] of [
     const code = phase === "failed" ? "publication_configuration_outdated" : "publication_outdated_posted",
       answer = async () =>
         (await (await f.application.fetch(`/api/jobs/${song.jobId}`, { headers: { cookie: author.cookie } })).json()) as
-          { phase: string; errorCode: string | null; resumable: boolean };
+          { phase: string; errorCode: string | null; resumable: boolean; posted?: unknown };
     for (let run = 0; run < 5 && (await answer()).errorCode !== code; run++) {
       await communityScheduled(env).catch(() => {});
       await mine();
     }
     const real = await answer();
     assert.deepEqual([real.phase, real.errorCode, real.resumable], [phase, code, false], "the case this test is about");
+    assert.equal(real.posted, phase === "failed" ? undefined : true, "posted only if the chain has it");
 
     const { controller, asked, saved } = await page(f, author, song as never);
     const view = await controller.observe();
