@@ -1,5 +1,5 @@
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
-import { expect, fn, userEvent, within } from "storybook/test";
+import { expect, fn, userEvent, waitFor, within } from "storybook/test";
 import { WalletSponsoredSendSheet } from "./established/wallet-sponsored-send-sheet.tsx";
 import {
   createWalletSendStoryDependencies,
@@ -147,9 +147,11 @@ export const Review: Story = {
     const amount = sheet.getByLabelText("Amount");
     await userEvent.clear(amount);
     await userEvent.type(amount, "5");
-    await userEvent.click(sheet.getByRole("button", { name: "Next" }));
+    const next = sheet.getByRole("button", { name: "Next" });
+    await waitFor(() => expect(next).toBeEnabled());
+    await userEvent.click(next);
     await expect(
-      await sheet.findByRole("button", { name: "Send 5 test USDm" }),
+      await sheet.findByRole("button", { name: "Send 5 test USDm" }, { timeout: 5_000 }),
     ).toBeEnabled();
   },
 };

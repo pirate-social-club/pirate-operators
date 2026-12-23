@@ -47,9 +47,26 @@ async function storageSlot(orderId: string, payerAddress: string) {
   return "pirate.live-payment.v1." + Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
 }
 
+// Hashing runs outside the fake clock. The clock stands still until it is done,
+// or a long wait would run past looks the page would have made.
+let hashing = 0;
+const digest = crypto.subtle.digest.bind(crypto.subtle);
+crypto.subtle.digest = async (...input: Parameters<typeof digest>) => {
+  hashing++;
+  try { return await digest(...input); }
+  finally { hashing--; }
+};
+async function idle() {
+  for (let quiet = 0; quiet < 5; quiet = hashing ? 0 : quiet + 1)
+    await new Promise<void>(resolve => setImmediate(resolve));
+}
+
 async function advance(ms = 0) {
-  await vi.advanceTimersByTimeAsync(ms);
-  for (let i = 0; i < 5; i++) await new Promise<void>(resolve => setImmediate(resolve));
+  for (let left = ms; left > 0; left -= 5_000) {
+    await vi.advanceTimersByTimeAsync(Math.min(left, 5_000));
+    await idle();
+  }
+  await idle();
   await vi.advanceTimersByTimeAsync(0);
   flush();
 }
@@ -661,14 +678,13 @@ test("the page's own looking never disturbs the wallet, and a payment made elsew
   await appears(() => ui.button("Pay 6.08 xBZZ"), "second step");
 
   // The offer stays while the page looks, and the fee renews without a request.
-  // Hashing needs real time, so the clock never jumps past the page's next look.
-  for (let passed = 0; passed < 125; passed += 5) await advance(5_000);
+  await advance(125_000);
   await appears(() => ui.button("Pay 6.08 xBZZ")?.disabled === false, "offer renewed");
   expect(wallet.methods.filter(method => method === "eth_requestAccounts")).toHaveLength(1);
   expect(wallet.sends).toEqual([]);
 
   phase = "preparing";
-  for (let passed = 0; passed < 30; passed += 5) await advance(5_000);
+  await advance(20_000);
   await appears(() => ui.line() === preparing, "paid elsewhere");
   expectNothingToPay(ui.button);
   expect(wallet.sends).toEqual([]);
