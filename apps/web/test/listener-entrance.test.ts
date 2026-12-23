@@ -143,13 +143,13 @@ test("canonical URL helpers resolve onto canonicalOrigin and prevent network-pat
   );
 });
 
-test("meta CSP excludes frame-ancestors and scopes connect-src and media-src to canonicalOrigin", () => {
+test("meta CSP excludes frame-ancestors and scopes connect-src, media-src and img-src to canonicalOrigin", () => {
   const csp = listenerContentSecurityPolicy(canonicalOrigin);
   assert.equal(csp.includes("frame-ancestors"), false);
   assert.match(csp, /script-src 'self'(?:;| )/);
   assert.match(csp, /connect-src 'self' https:\/\/community\.example(?:;|$)/);
   assert.match(csp, /media-src 'self' https:\/\/community\.example(?:;|$)/);
-  assert.match(csp, /img-src 'self' data:(?:;|$)/);
+  assert.match(csp, /img-src 'self' data: https:\/\/community\.example(?:;|$)/);
 });
 
 test("fetchListenerCommunity omits credentials, skips session/capabilities, skips authors on empty feed, and separates outage from empty feed", async () => {
@@ -164,6 +164,7 @@ test("fetchListenerCommunity omits credentials, skips session/capabilities, skip
   }> = [];
   let invalidAuthor = false;
   let feedMode: "empty" | "song" | "outage" = "empty";
+  let artworkPath = `/api/public/posts/${postId}/artwork`;
 
   const mockFetch: typeof fetch = async (input, init) => {
     const url =
@@ -198,6 +199,8 @@ test("fetchListenerCommunity omits credentials, skips session/capabilities, skip
         lang: "en",
         dir: "ltr",
         revision: 1,
+        avatarUrl: "/api/public/community/avatar.jpg",
+        coverUrl: "https://outside.invalid/cover.jpg",
         posts: [],
       });
     }
@@ -227,6 +230,7 @@ test("fetchListenerCommunity omits credentials, skips session/capabilities, skip
                   postUrl: "//outside.invalid/other",
                   transactionHash: "0x" + "5".repeat(64),
                   lyricsText: "First line",
+                  artworkUrl: artworkPath,
                 },
               ],
       });
@@ -293,6 +297,16 @@ test("fetchListenerCommunity omits credentials, skips session/capabilities, skip
   assert.ok(
     calls.every((c) => c.credentials === "omit" && c.redirect === "error"),
   );
+  // Pictures come only from the community's own addresses.
+  assert.equal(withSong.community.avatarUrl, `${canonicalOrigin}/api/public/community/avatar.jpg`);
+  assert.equal(withSong.community.coverUrl, undefined);
+  assert.equal(withSong.feed.posts[0]?.artworkUrl, canonicalOrigin + artworkPath);
+  for (const other of [`https://outside.invalid${artworkPath}`, `/api/public/posts/${"0x" + "9".repeat(64)}/artwork`]) {
+    artworkPath = other;
+    const shown = await fetchListenerCommunity(config, mockFetch);
+    assert.equal(shown.feed.posts.length, 1);
+    assert.equal(shown.feed.posts[0]?.artworkUrl, undefined);
+  }
   invalidAuthor = true;
   const withoutAuthor = await fetchListenerCommunity(config, mockFetch);
   assert.equal(withoutAuthor.authors, undefined);

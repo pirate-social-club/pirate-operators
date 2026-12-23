@@ -2242,7 +2242,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                     </Show>
                     <Show when={ensPage()}>
                       {(ens) => (
-                        <EnsRow check={ens().check} content={ens().content} name={ens().name} onOpen={openEns} />
+                        <EnsRow attention={ens().attention} check={ens().check} content={ens().content} name={ens().name} onOpen={openEns} />
                       )}
                     </Show>
                   </StatusPage>

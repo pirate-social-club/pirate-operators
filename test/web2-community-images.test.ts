@@ -196,6 +196,9 @@ test("installed Web2 community exposes only the images approved for this draft",
         assert.equal(photo.headers.get("x-content-type-options"), "nosniff");
         assert.equal(photo.headers.get("cache-control"), "no-store");
         assert.equal(photo.headers.get("content-type"), "image/jpeg");
+        // The .eth page reads it from another origin.
+        assert.equal(photo.headers.get("access-control-allow-origin"), "*");
+        assert.equal(photo.headers.get("access-control-allow-credentials"), null);
         assert.equal(Buffer.from(await photo.arrayBuffer()).toString("base64"), jpeg);
       }
     }

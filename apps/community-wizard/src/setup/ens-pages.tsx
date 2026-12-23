@@ -23,10 +23,12 @@ export interface EnsNameProps {
   content?: string;
   /** The last read of the name's Content record. */
   check?: EnsCheckOutcome | null;
+  /** Renewal keeps failing. The page says what to do. */
+  attention?: boolean;
 }
 
 const statusText = (props: EnsNameProps) =>
-  !props.content ? "Not published" : props.check === "found" ? "Connected" : "Published";
+  !props.content ? "Not published" : props.attention ? "Needs attention" : props.check === "found" ? "Connected" : "Published";
 
 /** One row on Status that opens the page. */
 export function EnsRow(props: EnsNameProps & { onOpen?: () => void }) {
@@ -70,7 +72,7 @@ export function EnsPage(
     const code = failure();
     if (code) return ENS_FAILED[code];
     if (unconfirmed()) return "Couldn’t confirm that it was published.";
-    return props.blocked ? ENS_BLOCKED[props.blocked] : props.renewal;
+    return [props.renewal, props.blocked && ENS_BLOCKED[props.blocked]].filter(Boolean).join(" ") || undefined;
   };
   return (
     <SetupShell>
