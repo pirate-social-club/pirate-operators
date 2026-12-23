@@ -835,6 +835,46 @@ test(
 );
 
 test(
+  "a new video is uploaded straight after its reservation; a lost upload reply is still asked about first",
+  { timeout: 2000 },
+  async () => {
+    const fresh = await seed();
+    const store = memory(fresh);
+    await store.storage.remove();
+    const order: string[] = [];
+    let lose = true;
+    const lane = make(store, async (url, init) => {
+      const method = init?.method ?? "GET";
+      order.push(method);
+      if (String(url).includes("/capability"))
+        return Response.json({
+          version: "pirate.community-media/1",
+          publicPosting: { allowed: true, reason: "fixture_policy" },
+          privateReview: { allowed: false, reason: "fixture_policy" },
+        });
+      if (method === "PUT" && lose) {
+        lose = false;
+        throw new TypeError("lost reply");
+      }
+      return Response.json(status(method === "PUT" ? "queued" : "uploading"));
+    });
+    await lane.begin({
+      file: fresh.file,
+      rating: "general",
+      song: fresh.song,
+      startSample: 48000,
+      durationSamples: 480000,
+      publicConsent: true,
+    });
+    await assert.rejects(lane.submit());
+    assert.deepEqual(order, ["GET", "POST", "PUT"]);
+    // The state is no longer known, so it is read before anything is sent.
+    assert.equal((await lane.submit())?.state, "queued");
+    assert.deepEqual(order, ["GET", "POST", "PUT", "GET", "PUT"]);
+  },
+);
+
+test(
   "positive retryable failure keeps the existing resume path and never becomes a publication receipt",
   { timeout: 2000 },
   async () => {

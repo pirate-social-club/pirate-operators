@@ -198,6 +198,8 @@ async function readyToPost(t: TestContext) {
   app.queue.length = 0;
   let now = Date.now() + 1000;
   ports.clock = { now: () => now };
+  // Nothing is mined during the first run unless a test says so.
+  ports.receiptPause = async () => {};
   const pending: (PublicationWakeMessage & { delay: number })[] = [];
   const jobs: PublicationWakeQueue = {
     async send(message, options) {
@@ -351,6 +353,19 @@ test("the quick check and a subsequent cron tick cannot replay during propagatio
   s.advance(60_000);
   await s.cron();
   assert.equal(await s.deliver(s.pending.shift()!), "catalog_confirm");
+  assert.equal(s.posts.broadcasts(), 1);
+});
+
+test("a posting mined just after its send is confirmed by the run that sent it", async (t) => {
+  const s = await readyToPost(t);
+  let looks = 0;
+  s.ports.receiptPause = async () => {
+    if (++looks === 2) s.posts.mine();
+  };
+  assert.equal(await s.start(), "catalog_confirm");
+  assert.equal(looks, 2);
+  assert.equal((await s.operation()).status, "confirmed");
+  assert.deepEqual(s.pending.map((wake) => wake.delay), [0]);
   assert.equal(s.posts.broadcasts(), 1);
 });
 

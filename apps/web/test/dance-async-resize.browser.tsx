@@ -50,7 +50,7 @@ export async function runDanceAsyncResizeBrowserCase(
     // the actual now-desktop window after its pending await.
     port("release");
     await until(() => scenario === "submission"
-      ? host.textContent?.includes("Your submission needs confirmation. Resume to continue.") === true
+      ? host.textContent?.includes("Couldn’t confirm it was sent") === true
       : !!host.querySelector('[data-dance-recorder="recovery"]'));
     port("inspect");
     await until(() => !!host.querySelector("[data-async-snapshot]")?.textContent);

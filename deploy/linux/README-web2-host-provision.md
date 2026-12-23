@@ -134,6 +134,8 @@ The running control service follows a restarted key agent by itself. Do not rest
 
 A request made while no agent is listening fails, and a later one succeeds. A socket that fails any check is refused with `key_agent_changed` or a channel error, and is checked again on the next request. The agent itself must be from a release that supports this exchange. The upgrade CLI does not follow a restarted agent.
 
+A stopping agent refuses new requests at once and lets those in progress finish for up to 30 seconds. Then it aborts them, so that nothing more is signed or written, and allows 10 seconds for a write that has already begun. It releases its lock only when no request is running. Otherwise it exits with `key_agent_stop_incomplete` and leaves the lock, which the next start takes over.
+
 If the agent dies, its replacement can reclaim its own lease after proving that the previous process is gone. With the lease held, it replaces a leftover socket only if the service user owns it, a connection is refused and the socket is unchanged on a second check. If the agent reports `web2_agent_socket_exists`, keep the file and inspect the owner and listener before retrying.
 
 ## Docker Socket Group

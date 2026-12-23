@@ -117,6 +117,8 @@ export async function fixture(
     enqueue: async (_id: string) => {
       sends++;
     },
+    // Mining is explicit here, so waiting for it in real time shows nothing.
+    receiptPause: async () => {},
   };
   const service = new CommunityMedia(ports);
   const intent: MediaIntent = {

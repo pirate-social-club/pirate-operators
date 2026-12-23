@@ -168,6 +168,8 @@ export interface MediaRecord extends MediaBinding {
   readyAt?: number;
   /** Quick looks already requested for the sent public post. */
   receiptWakes?: number;
+  /** Quick looks already requested for pins that were not confirmed yet. */
+  pinWakes?: number;
   error?: string;
   erasePending?: boolean;
   submissionId?: string;

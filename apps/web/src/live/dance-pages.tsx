@@ -22,6 +22,7 @@ export function DancePageMount(props: {
   onSignIn(): void;
   onReview(review: AnyDanceReview): void;
   onManage(reviewId: string): void;
+  onTryAgain?(review: AnyDanceReview): void;
   onAccessLost(): void;
 }) {
   const snapshot = createMemo(() => {
@@ -91,6 +92,10 @@ export function DancePageMount(props: {
               props.onReview(review);
           }}
           onManage={id => { if (owns()) props.onManage(id); }}
+          onTryAgain={props.onTryAgain ? review => {
+            if (owns() && review.capture.communityId === owner.communityId)
+              props.onTryAgain!(review);
+          } : undefined}
           onAccessLost={() => {
             // Planned mask/disposal has current() === null. Its old callback
             // cannot sign out a successor. Real denial retains this generation.
