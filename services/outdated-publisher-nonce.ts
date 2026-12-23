@@ -25,7 +25,7 @@ import type { PostingPorts } from "../packages/community/publication-posting.ts"
 export const OUTDATED_SONG = "publication_configuration_outdated";
 const RESEND_MS = 120_000;
 
-interface StoredPost {
+export interface StoredPost {
   kind: "song" | "video_create" | "video_hide";
   /** The song's job or the video. */
   id: string;
@@ -72,7 +72,7 @@ async function outdatedPosts(ports: PostingPorts) {
   return [...songs.results, ...videos.results];
 }
 
-async function stored(post: StoredPost, ports: PostingPorts) {
+export async function stored(post: StoredPost, ports: PostingPorts) {
   const { replay, payload } = JSON.parse(post.prepared_json) as {
     replay: { signedTransaction: TransactionSerializedLegacy; transactionHash: Hex };
     payload: { maximumFee: string; nonceGuard?: boolean };
@@ -225,6 +225,84 @@ async function closeSong(
   ]);
 }
 
+/** The only place that sends the stored bytes of a post outside its ordinary
+ * run. The caller decides why they may go out again. This decides whether they
+ * can: they own the open nonce, their fee is held, and the chain and the node
+ * know nothing of them. Never signs, and never sends twice in one interval. */
+export async function resendStored(
+  post: StoredPost,
+  tx: Awaited<ReturnType<typeof stored>>,
+  ports: PostingPorts,
+  head: bigint,
+  now: number,
+) {
+  const { client, db } = ports;
+  const address = ports.config.publisher;
+  const [confirmed, latest, pending] = await Promise.all([
+    client.getTransactionCount({ address, blockNumber: head }),
+    client.getTransactionCount({ address, blockTag: "latest" }),
+    client.getTransactionCount({ address, blockTag: "pending" }),
+  ]);
+  if (
+    tx.from !== address ||
+    confirmed !== tx.nonce ||
+    latest !== tx.nonce ||
+    pending !== tx.nonce
+  )
+    return;
+  const owner = await publisherNonce(
+    db.withSession("first-primary"),
+    address,
+    tx.nonce,
+  ).owner();
+  if (owner !== tx.hash) return;
+  insist((await recordsOf(ports, tx.hash)) === 1, "publication_nonce_record_ambiguous", 503);
+  if ((await heldFee(post, ports, tx.maximumFee))?.status !== "reserved") return;
+  if (await receiptOf(ports, tx.hash)) return;
+  try {
+    await client.getTransaction({ hash: tx.hash });
+    return; // The node still has it.
+  } catch (error) {
+    if (!(error instanceof TransactionNotFoundError)) throw error;
+  }
+  const line = {
+    kind: post.kind,
+    id: post.id,
+    transactionHash: tx.hash,
+    nonce: tx.nonce,
+  };
+  const { baseFeePerGas } = await client.getBlock({ blockTag: "latest" });
+  if (baseFeePerGas && baseFeePerGas > tx.gasPrice) {
+    // A dearer transaction would need a second owner for this nonce.
+    console.warn(JSON.stringify({
+      event: "publication_nonce_blocked",
+      code: "publication_nonce_fee_too_low",
+      ...line,
+      gasPrice: tx.gasPrice.toString(),
+      baseFee: baseFeePerGas.toString(),
+    }));
+    return;
+  }
+  // Written before the send, so neither a restart nor a second worker
+  // sends it again in the same interval.
+  const mark = `outdated-resend:${tx.hash}:`;
+  const slot = Math.floor(now / RESEND_MS);
+  const claimed = await db
+    .prepare(
+      `INSERT INTO transaction_guards(guard_id,valid) SELECT ?,1
+       WHERE NOT EXISTS(SELECT 1 FROM transaction_guards WHERE guard_id IN (?,?))`,
+    )
+    .bind(mark + slot, mark + slot, mark + (slot - 1))
+    .run();
+  if (claimed.meta.changes !== 1) return;
+  console.warn(JSON.stringify({ event: "publication_nonce_released", ...line }));
+  try {
+    await client.sendRawTransaction({ serializedTransaction: tx.raw });
+  } catch {
+    /* The next run reads what became of this hash. */
+  }
+}
+
 /** A nonce belongs to one signed transaction for ever. If that one was lost and
  * the configuration then changed, nobody can post any more: it cannot succeed,
  * and nothing else may use its nonce. Sending the same bytes again lets the
@@ -232,7 +310,7 @@ async function closeSong(
 export async function freeOutdatedNonce(ports: PostingPorts, clock = Date.now) {
   const posts = await outdatedPosts(ports);
   if (!posts.length) return;
-  const { client, config, db } = ports;
+  const { client, config } = ports;
   const now = clock();
   const head = await verifiedPostsHead(client, ports.profile, config);
   const community = await client.readContract({
@@ -243,76 +321,13 @@ export async function freeOutdatedNonce(ports: PostingPorts, clock = Date.now) {
     blockNumber: head,
   });
   const present = BigInt(community.configurationRevision);
-  const address = config.publisher;
-  const [confirmed, latest, pending] = await Promise.all([
-    client.getTransactionCount({ address, blockNumber: head }),
-    client.getTransactionCount({ address, blockTag: "latest" }),
-    client.getTransactionCount({ address, blockTag: "pending" }),
-  ]);
   const errors: unknown[] = [];
   for (const post of posts) {
     try {
       const tx = await stored(post, ports);
       if (tx.revision >= present) continue;
       if (post.kind === "song") await closeSong(post, tx, ports, head, now);
-      if (
-        tx.from !== address ||
-        confirmed !== tx.nonce ||
-        latest !== tx.nonce ||
-        pending !== tx.nonce
-      )
-        continue;
-      const owner = await publisherNonce(
-        db.withSession("first-primary"),
-        address,
-        tx.nonce,
-      ).owner();
-      if (owner !== tx.hash) continue;
-      insist((await recordsOf(ports, tx.hash)) === 1, "publication_nonce_record_ambiguous", 503);
-      if ((await heldFee(post, ports, tx.maximumFee))?.status !== "reserved") continue;
-      if (await receiptOf(ports, tx.hash)) continue;
-      try {
-        await client.getTransaction({ hash: tx.hash });
-        continue; // The node still has it.
-      } catch (error) {
-        if (!(error instanceof TransactionNotFoundError)) throw error;
-      }
-      const line = {
-        kind: post.kind,
-        id: post.id,
-        transactionHash: tx.hash,
-        nonce: tx.nonce,
-      };
-      const { baseFeePerGas } = await client.getBlock({ blockTag: "latest" });
-      if (baseFeePerGas && baseFeePerGas > tx.gasPrice) {
-        // A dearer transaction would need a second owner for this nonce.
-        console.warn(JSON.stringify({
-          event: "publication_nonce_blocked",
-          code: "publication_nonce_fee_too_low",
-          ...line,
-          gasPrice: tx.gasPrice.toString(),
-          baseFee: baseFeePerGas.toString(),
-        }));
-        continue;
-      }
-      // Written before the send, so neither a restart nor a second worker
-      // sends it again in the same interval.
-      const mark = `outdated-resend:${tx.hash}:`;
-      const slot = Math.floor(now / RESEND_MS);
-      const claimed = await db
-        .prepare(
-          `INSERT INTO transaction_guards(guard_id,valid) SELECT ?,1
-           WHERE NOT EXISTS(SELECT 1 FROM transaction_guards WHERE guard_id IN (?,?))`,
-        )
-        .bind(mark + slot, mark + slot, mark + (slot - 1))
-        .run();
-      if (claimed.meta.changes !== 1) continue;
-      console.warn(JSON.stringify({ event: "publication_nonce_released", ...line }));
-      try {
-        await client.sendRawTransaction({ serializedTransaction: tx.raw });
-      } catch {
-        /* The next run reads what became of this hash. */
-      }
+      await resendStored(post, tx, ports, head, now);
     } catch (error) {
       errors.push(error);
     }
