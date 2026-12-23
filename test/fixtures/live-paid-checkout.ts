@@ -393,7 +393,8 @@ export async function checkPaidOrders(
           observed.push(pinned);
           const paidTx = q.order === hash("d") ? hash("a") : q.order === hash("f") ? hash("b") : tx;
           if (issuer === "down") throw new Error("live_order_unavailable");
-          if (finalized === 0) return null;
+          // Order e is reserved and never paid.
+          if (finalized === 0 || q.order === hash("e")) return null;
           const { bee, ...chain } = snapshot(q, now, finalized, syncedBlock, paidTx, ttl);
           if (issuer === "missing") return { ...chain, observedAt: 0 };
           return { ...chain, bee: { ...bee, healthy: issuer === "up" } };
@@ -700,6 +701,22 @@ export async function checkPaidOrders(
     const lateUrl = ((await (await post(lateLink, host)).json()) as { sponsorUrl: string }).sponsorUrl;
     const confirmLate = "/api/live/payment-confirmation/" + lateUrl.split("/").at(-1);
     now += 30_001;
+    // Mined before the price expired, but nobody has pressed Verify. The host
+    // still finds this order, and nobody can reserve and pay for another.
+    finalized = 19;
+    const second = await post(fresh.reservationPath, host, undefined, quoteFor("e"));
+    assert.equal(second.status, 409);
+    assert.deepEqual(await second.json(), { error: "live_reservation_unavailable" });
+    assert.deepEqual(await privateReply(await call(reservedPath, host)), { setupId: late.setup.id });
+    assert.deepEqual(await privateReply(await call(lateLink, host)), { sponsorUrl: lateUrl });
+    assert.equal((await rows()).length, 2);
+    // An outage never looks like an empty account.
+    issuer = "down";
+    assert.equal((await call(reservedPath, host)).status, 503);
+    assert.equal((await post(fresh.reservationPath, host, undefined, quoteFor("e"))).status, 503);
+    issuer = "up";
+    // Before it is mined there is nothing to find, and the next order may proceed.
+    finalized = 0;
     assert.equal((await post(fresh.reservationPath, host, undefined, quoteFor("e"))).status, 200);
     assert.deepEqual(await privateReply(await call(reservedPath, host)), { setupId: fresh.setup.id });
     const freshLink = setup + "/" + fresh.setup.id + "/payment-link";
@@ -710,6 +727,10 @@ export async function checkPaidOrders(
     const closed = await call(freshReview, host);
     writer = createSwarmLiveTransport(db, env.MEDIA, config, { recoverOnStart: false });
     assert.equal((await call(freshReview, host)).status, 200);
+    // The older payment is mined while the newer one is still unpaid.
+    finalized = 19;
+    assert.equal((await call(freshReview, host)).status, 404);
+    finalized = 20;
     assert.equal((await post(confirmLate, sponsor)).status, 200);
     await installed.superseded(freshReview, host);
     const superseded = await call(freshReview, host);

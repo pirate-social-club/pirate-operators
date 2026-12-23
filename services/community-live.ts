@@ -199,12 +199,41 @@ async function releasedOrders(
   return names;
 }
 
+// A payment can be mined just before its price expires, with nobody left to press
+// Verify. Read the chain for expired orders before offering to pay again. Once a
+// day has passed, the last block an order accepts is long final, so an empty
+// reading is the last one.
+const UNPAID_AFTER_MS = 24 * 60 * 60 * 1000;
+async function latePayment(
+  env: LiveEnv, communityId: string, accountId: string, hostWallet: string, owner: string, now: () => number,
+  reader: LiveStartAdmission,
+) {
+  const { results } = await env.DB.prepare(`SELECT setup_id, nonce, expires_ms FROM live_paid_orders
+    WHERE community_id=? AND account_id=? AND host_wallet=? AND owner=? AND tx IS NULL AND expires_ms<=?
+    ORDER BY expires_ms, setup_id`)
+    .bind(communityId, accountId, hostWallet, owner, now())
+    .all<{ setup_id: string; nonce: string; expires_ms: number }>();
+  const found = await Promise.all(results.map(async ({ setup_id: setupId, nonce: order, expires_ms }) => {
+    const unpaid = `live/${communityId}/unpaid-order/${hashJson(order).slice(2)}.json`;
+    if (await env.MEDIA.head(unpaid)) return null;
+    const readAt = now();
+    const result = await reader.confirm?.({ communityId, setupId, accountId, hostWallet }, order, hostWallet, accountId);
+    // An outage proves nothing. Never answer it with an offer to pay.
+    insist(result, "live_payment_unavailable", 503);
+    if ("tx" in result) return { setupId, order };
+    if (readAt > expires_ms + UNPAID_AFTER_MS) await writeJson(env.MEDIA, unpaid, { setupId, order, readAt });
+    return null;
+  }));
+  return found.find(row => row !== null) ?? null;
+}
+
 // The authenticated binding is the only selector. A pinned purchase survives
 // quote expiry, but a released order or a setup already used for a broadcast
 // cannot be selected.
 async function currentReservedSetup(
   env: LiveEnv, communityId: string, accountId: string, hostWallet: string, owner: string, now: () => number,
-) {
+  reader?: LiveStartAdmission,
+): Promise<{ setupId: string; order: string; unpurchased: boolean } | null> {
   const released = JSON.stringify(await releasedOrders(env, communityId, accountId, hostWallet, owner));
   // Finality can arrive after a reservation has expired. Recover the oldest
   // unspent purchase first, with the active unpaid reservation last.
@@ -220,6 +249,13 @@ async function currentReservedSetup(
       .first<{setup_id: string; nonce: string; tx: string | null}>();
   }
   const row = await next();
+  if (!row && reader) {
+    const late = await latePayment(env, communityId, accountId, hostWallet, owner, now, reader);
+    // A final payment is now recorded and selected as usual. Until then, keep
+    // showing the order it belongs to.
+    return late && (await currentReservedSetup(env, communityId, accountId, hostWallet, owner, now) ??
+      { ...late, unpurchased: false });
+  }
   if (!row || typeof row.setup_id !== "string" || !/^[a-f0-9-]{36}$/.test(row.setup_id)) return null;
   const setupId = row.setup_id;
   const setup = validSetup(await readJson<StoredLiveSetup>(env.MEDIA, key(communityId, setupId)));
@@ -743,6 +779,7 @@ export async function communityLiveApi(
       const { ports } = await authority();
       const available = () => livePaidWriterMatches(ports.liveTransport, env, owner);
       insist(available(), "live_payment_unavailable", 503);
+      if (paidStart && await latePayment(env, context.communityId, link.accountId, host, owner, now, paidStart)) return false;
       if (paidStart?.canOffer && !await paidStart.canOffer(binding, order)) return false;
       if (!await current()) return false;
       insist(available(), "live_payment_unavailable", 503);
@@ -782,7 +819,14 @@ export async function communityLiveApi(
     await reserveLiveOrder(env.DB, owner, {
       communityId: context.communityId, setupId, accountId: setup.accountId, hostWallet,
     }, payer, orderQuote, eligible, now,
-    () => releasedOrders(env, context.communityId, setup.accountId, hostWallet, owner, paidStart)).catch(error => {
+    async () => {
+      const scope = [env, context.communityId, setup.accountId, hostWallet, owner] as const;
+      const released = await releasedOrders(...scope, paidStart);
+      // The insert itself refuses beside a known order. Only an expired one needs the chain.
+      if (paidStart && !await currentReservedSetup(...scope, now))
+        insist(!await latePayment(...scope, now, paidStart), "live_reservation_unavailable", 409);
+      return released;
+    }).catch(error => {
       if (error instanceof CommunityError) throw error;
       throw new CommunityError("live_order_unavailable", 503);
     });
@@ -801,7 +845,7 @@ export async function communityLiveApi(
     insist(!url.search && request.body === null, "invalid_request", 400);
     const session = await accountSession(request, env.DB, context);
     insist(session.wallet.toLowerCase() === host, "live_payment_not_found", 404);
-    const current = await currentReservedSetup(env, context.communityId, session.account_id, host, owner, now)
+    const current = await currentReservedSetup(env, context.communityId, session.account_id, host, owner, now, paidStart)
       .catch(() => { throw new CommunityError("live_payment_unavailable", 503); });
     const setupId = current?.setupId ?? null;
     let payload: { setupId: string | null } | { sponsorUrl: string } = { setupId };
@@ -1044,7 +1088,7 @@ export async function communityLiveApi(
         .catch(() => { throw new CommunityError("live_payment_unavailable", 503); });
       insist(issued, "live_payment_not_found", 404);
       const current = await currentReservedSetup(env, context.communityId, session.account_id,
-        binding.hostWallet, paidStart.owner, now)
+        binding.hostWallet, paidStart.owner, now, paidStart)
         .catch(() => { throw new CommunityError("live_payment_unavailable", 503); });
       insist(current?.setupId === id && current.order === issued.link.order, "live_payment_not_found", 404);
       // Eligibility can change while the reservation and setup are being read.
