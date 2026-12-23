@@ -31,7 +31,7 @@ import { hashJson } from "../packages/community/common.ts";
 import { applyWeb2LiveToGraph, requireLiveContinuity, verifyLiveSigningPolicy } from "../deploy/linux/web2-live-release.ts";
 import { validateWeb2PolicyFeatures, type Web2RuntimeBindingPolicy } from "../deploy/linux/web2-runtime-binding.ts";
 import { privateDirectories } from "./fixtures/private-directories.ts";
-import { madeUpMigration, reviewMadeUpMigration } from "./fixtures/web2-next-migration.ts";
+import { makeUpMigration } from "./fixtures/web2-next-migration.ts";
 
 const feedKey = "33".repeat(32);
 const feedOwner = privateKeyToAccount(`0x${feedKey}`).address.slice(2).toLowerCase();
@@ -126,9 +126,10 @@ test("a committed paid successor still needs the exact executable paid ledger", 
   await assert.rejects(check([...rows.slice(0, -1), { ...rows[2]!, statements: ["SELECT 1;"] }]),
     /web2_live_paid_ledger_required/);
   // A migration of a later release passes once it is reviewed, and not before.
-  const later = [...rows, madeUpMigration];
+  const { migration, review } = makeUpMigration("live_paid_orders");
+  const later = [...rows, migration];
   await assert.rejects(check(later), /web2_live_paid_ledger_required/);
-  reviewMadeUpMigration(t);
+  t.after(review());
   await check(later);
   await check(rows);
   await assert.rejects(check(rows, later), /web2_live_paid_ledger_required/);

@@ -334,11 +334,12 @@ export async function upgradeWeb2Schema(
       .map((entry) => `AND (SELECT count(*) FROM ${entry.table})=${entry.count}`)
       .join(" ");
     const allowedAltered = new Set(transition.allowedAlteredTables);
-    const added = new Map<string, string>();
+    const added = new Map<string, string>(), rebuilt = new Set<string>();
     for (const { name } of transition.appended) {
       const { alters, adds } = REVIEWED_APPEND_ONLY_MIGRATIONS.find((row) => row.name === name)!;
       if (alters && adds) added.set(alters, (added.get(alters) ?? "") + adds.map((column) => ", " + column).join(""));
-      else if (alters && alters !== "study_attempts") throw Error("web2_upgrade_unreviewed_migration_append_profile");
+      else if (alters === "study_attempts") rebuilt.add(alters);
+      else if (alters) throw Error("web2_upgrade_unreviewed_migration_append_profile");
     }
     const excludeAllowedAlteredSql = transition.allowedAlteredTables
       .map(
@@ -348,15 +349,18 @@ export async function upgradeWeb2Schema(
       .join(" ");
     const verifyAllowedAlteredSql = [
       // The table is the old one with exactly these columns. SQLite writes them
-      // after the last column, before any constraint of the table.
+      // after the last column, before any constraint of the table. A table that
+      // an earlier migration of this same step made or rebuilt has no old text
+      // to compare with. Its statements are pinned.
       ...[...added].map(([table, columns]) => {
         const text = columns.replaceAll("'", "''");
-        return `AND EXISTS(
+        return `AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='${table}' AND instr(sql,'${text}')>0)` +
+          (rebuilt.has(table) ? "" : ` AND NOT EXISTS(
               SELECT 1 FROM json_each((SELECT schema_json FROM _pirate_web2_schema WHERE singleton=1)) AS p
               JOIN sqlite_schema AS s ON s.type='table' AND s.name='${table}'
               WHERE json_extract(p.value,'$[0]')='table' AND json_extract(p.value,'$[1]')=s.name
-                AND instr(s.sql,'${text}')>0 AND replace(s.sql,'${text}','')=json_extract(p.value,'$[3]')
-            )`;
+                AND replace(s.sql,'${text}','') IS NOT json_extract(p.value,'$[3]')
+            )`);
       }),
       ...(allowedAltered.has("reward_inventory")
         ? [
