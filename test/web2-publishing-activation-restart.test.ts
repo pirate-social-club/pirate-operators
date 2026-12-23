@@ -95,7 +95,10 @@ import {
   availablePorts,
   installationAuthorityFixture,
 } from "./fixtures/linux-web2-installation.ts";
-import { holdDistinctLoopbackPorts } from "./fixtures/distinct-loopback-ports.ts";
+import {
+  holdDistinctLoopbackPorts,
+  leaseDistinctLoopbackPorts,
+} from "./fixtures/distinct-loopback-ports.ts";
 import {
   extractNonSecretErrorId,
   waitForUpstreamReady,
@@ -1010,7 +1013,13 @@ export async function createInstallationHarness(
   const upAddr = upstreamServer.address();
   assert(upAddr && typeof upAddr !== "string");
 
-  const [httpsPort, httpPort] = await availablePorts(2, [upAddr.port]);
+  // The ingress starts seconds later. Reserve its ports until the test ends, so
+  // that a parallel test file cannot listen on them first.
+  const ingressPorts = await leaseDistinctLoopbackPorts(2, {
+    exclude: [upAddr.port],
+  });
+  t.after(() => ingressPorts.release());
+  const [httpsPort, httpPort] = ingressPorts.ports;
   const origin = `https://community.test:${httpsPort}`;
   // Align draft origin to our loopback HTTPS test port.
   const draft = structuredClone(auth.draft);
@@ -2102,7 +2111,10 @@ test(
     const openPairedWithResume = async (
       opened: Awaited<ReturnType<typeof h.openService>>,
     ) => {
-      const [frontPort, innerPort] = await availablePorts(2);
+      // Both listen only after beforeListen has resumed the installation.
+      const operatorPorts = await leaseDistinctLoopbackPorts(2);
+      t.after(() => operatorPorts.release());
+      const [frontPort, innerPort] = operatorPorts.ports;
       return startPairedOperator({
         installationId: h.installationId,
         frontPort,
