@@ -2,8 +2,8 @@ import { canonical, hashJson, hashText, insist } from '../packages/community/com
 
 export function preparedDeliveryModule(original: string, kind: 'publishing' | 'recognition', publishing: unknown, recognition: unknown) {
   const identity = kind === 'publishing'
-    ? { digest: '0x3e48607de94aa16aa2e7d7604490d97e45a87025f07529b94ade4a3463203e37', name: 'aot' }
-    : { digest: '0x0f0a359768aa248172c1539d72ca479ca690ba077f619baf3e21fabb07adf07b', name: 'Oue' };
+    ? { digest: '0x72ead3dcc3a943e9e4cda8e4a69752cd2d46837fa60042bfd2801f3acd855945', name: 'hot' }
+    : { digest: '0x7a49170d9d2202d4ab286616d78465d8b63577f461ac2a21d5e46c9624f1a833', name: 'jue' };
   insist(hashText(original) === identity.digest, 'reviewed_application_bundle_changed');
   const configuration: Record<string,string> = { MANAGED_PUBLISHING_CONFIGURATION_JSON: canonical(publishing) };
   if (kind === 'recognition') configuration.RECOGNITION_CONFIGURATION_JSON = canonical(recognition);
