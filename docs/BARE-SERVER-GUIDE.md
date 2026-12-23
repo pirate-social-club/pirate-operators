@@ -1711,11 +1711,12 @@ sudo community-open
 
 The site keeps running. The command prints the `ssh` line and `readThisFile`. Only root can read that file, so open it with `sudo cat`. It holds the same `ssh` line and a link. Send both to the owner privately. The owner runs the line on their own computer, leaves it running, and pastes the link into the address bar of a new tab. The Wizard opens on the Status page.
 
-The link works once and for 24 hours, or until the site restarts. A new link ends an earlier unused one. A browser that is connected stays connected until the link is used, because only one browser can be connected at a time. After ten wrong codes, run the command again. Add `--site NAME` if the server has more than one community.
+The link works once and for 24 hours, or until the site restarts. A new link ends an earlier unused one. A browser that is connected stays connected until the link is used, because only one browser can be connected at a time. Add `--site NAME` if the server has more than one community.
 
 | Error | What to do |
 | --- | --- |
 | `site_not_running` | Start the site, or wait until it has started, and repeat |
+| `port_not_held_by_site` | No link was made, because another program listens on the port of the setup page. During setup, use the link that setup gave. Otherwise find it with `sudo ss -ltnp`, stop it, start the site and repeat |
 | `version_cannot_open_the_page` | The running version is older than this command. Upgrade first |
 | `site_refused` | Repeat once. If it stays, read `sudo journalctl --no-pager -n 100 -u "$WEB_UNIT"` |
 

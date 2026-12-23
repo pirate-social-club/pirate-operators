@@ -8,17 +8,21 @@
 // 5. Asking, or somebody who only looks at the page, disconnects the paired browser.
 // 6. Two browsers are connected after the link was used.
 // 7. A stopped site or an older version looks like a success.
+// 8. Another program that took the port of a stopped site gets the owner's link.
+// 9. Wrong codes from another account end a fresh link.
+// 10. A question that was held up brings an earlier link back.
+// 11. A killed command leaves a request that is accepted later.
 // The real service and the real program run in an own mount namespace, with an own
-// /run and an own folder of units. As root, as in CI, the service is another account.
+// /run and an own folder of units. As root, as in CI, the service is another account
+// in a real control group. An ordinary account gets a folder that looks like one.
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { chmod, chown, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
-import { createServer } from "node:http";
-import type { AddressInfo } from "node:net";
+import { chmod, chown, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, rmdir, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createInterface } from "node:readline";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -29,6 +33,18 @@ import { pairBrowser } from "./fixtures/wizard-pairing.ts";
 
 const INSIDE = "PIRATE_OWNER_LINK_ACCOUNT", SITE = "pairing-renewal"; // The site of the fixture service.
 const program = fileURLToPath(new URL("../deploy/linux/web2-upgrade-host/open.py", import.meta.url));
+/** Listens in place of the service. It says what it can see of the request. */
+const LISTENER = `const { createServer } = require("node:http"), { readFileSync, statSync } = require("node:fs");
+const [how, port, request] = process.argv.slice(1);
+const server = createServer((_, reply) => {
+  const info = statSync(request);
+  console.log(JSON.stringify([info.uid, info.gid, info.mode & 0o777]));
+  if (how === "silent") return;
+  if (how === "older") return reply.writeHead(403).end("{}");
+  const { codeSha256 } = JSON.parse(readFileSync(request, "utf8"));
+  if (how === "leaves") server.close();
+  reply.end(JSON.stringify({ codeSha256, expiresAt: Date.now() + 1000 }));
+}).listen(Number(port), "127.0.0.1", () => console.log("listening"));`;
 const here = `/run/pirate-web2-open/${SITE}`;
 
 process.umask(0o022);
@@ -38,7 +54,8 @@ if (process.env[INSIDE] === undefined) {
     const env: NodeJS.ProcessEnv = { ...process.env, [INSIDE]: JSON.stringify(account) };
     delete env.NODE_TEST_CONTEXT; // This run reports for itself.
     await promisify(execFile)("unshare", [root ? "-m" : "-rm", "sh", "-c",
-      'mount -t tmpfs -o mode=755 none /run && mount -t tmpfs -o mode=755 none /etc/systemd/system && exec "$@"', "sh",
+      'mount -t tmpfs -o mode=755 none /run && mount -t tmpfs -o mode=755 none /etc/systemd/system && ' +
+        (root ? "" : "mount -t tmpfs none /sys/fs/cgroup && ") + 'exec "$@"', "sh",
       process.execPath, fileURLToPath(import.meta.url)], { env, maxBuffer: 1 << 24 })
       .catch((error: { stdout: string; stderr: string }) => assert.fail(error.stdout + error.stderr));
   });
@@ -54,6 +71,15 @@ if (process.env[INSIDE] === undefined) {
       base, String(front), String(inner), "50"], { stdio: ["ignore", "ignore", "pipe", "ipc"], ...account });
     const exited = once(service, "exit");
     t.after(() => { if (service.exitCode === null) service.kill("SIGKILL"); });
+    // Only systemd puts processes there. What is not in it is not the site.
+    const group = `/sys/fs/cgroup/system.slice/pirate-web2-${SITE}.service`;
+    await mkdir(group, { recursive: true });
+    if (account) t.after(async () => {
+      for (const end = performance.now() + 5_000; ; await new Promise((resolve) => setTimeout(resolve, 25)))
+        try { return await rmdir(group); } catch (error) { if (performance.now() > end) throw error; }
+    });
+    const admit = (pid: number) => writeFile(join(group, "cgroup.procs"), `${pid}\n`);
+    await admit(service.pid!);
     let journal = "";
     service.stderr!.setEncoding("utf8").on("data", (text) => { journal += text; });
     const status = async (path = "/", cookie = "") =>
@@ -115,7 +141,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")`, program];
     // A paired browser stays connected until the link is used, whoever looks or guesses.
     const third = await link();
     assert.equal(await status("/"), 200);
-    assert.equal(await pair("A".repeat(43)), 403);
+    for (let guess = 0; guess < 25; guess++) assert.equal(await pair("A".repeat(43)), 403);
+    assert.equal(await status("/"), 200, "wrong codes must not end the link");
     assert.equal(await status(page, browser), 200);
     assert.match(await (await fetch(origin + page, { headers: { cookie: browser } })).text(), /^\{\}$/, "its page is the Wizard, not the form");
     const other = await pair(third) as string;
@@ -133,17 +160,28 @@ runpy.run_path(sys.argv[0], run_name="__main__")`, program];
       assert.equal(await pair(mine), 403, why);
       assert.equal(await status(page, other), 200, why);
     };
+    const put = async (text: string) => {
+      await writeFile(request, text);
+      await chown(request, 0, account?.gid ?? 0);
+      await chmod(request, 0o640);
+    };
     await refused("no request");
-    await writeFile(request, body(third));
+    await put(body(third));
     assert.equal(await knock(), 200);
     assert.equal(await status("/"), 403, "a request that was used must not open the page again");
     assert.equal(await pair(third), 403);
-    await writeFile(request, body(mine, "other-site"));
+    await put(body(mine, "other-site"));
     await refused("another site");
-    await writeFile(request, body(mine));
-    await chmod(request, 0o666);
+    await put(body(mine));
+    await chmod(request, 0o660);
     await refused("a file that others can write");
     await chmod(request, 0o644);
+    await refused("a file that everybody can read");
+    await chmod(request, 0o640);
+    const old = Date.now() / 1000 - 61;
+    await utimes(request, old, old);
+    await refused("a request that a killed command left");
+    await utimes(request, Date.now() / 1000, Date.now() / 1000);
     await chmod(here, 0o777);
     await refused("a folder that others can write");
     await chmod(here, 0o755);
@@ -154,7 +192,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")`, program];
     if (account) {
       await chown(request, account.uid, account.gid);
       await refused("a file of the service account");
-      await chown(request, 0, 0);
+      await chown(request, 0, account.gid);
       await chown(here, account.uid, account.gid);
       await refused("a folder of the service account");
       assert.equal((await open()).error, "directory_unsafe");
@@ -163,25 +201,62 @@ runpy.run_path(sys.argv[0], run_name="__main__")`, program];
       await rm(request);
       for (const act of [`echo > ${request}`, `cat ${here}/owner-access.txt`])
         await assert.rejects(promisify(execFile)("sh", ["-c", act], account), /[Pp]ermission denied/);
-      await writeFile(request, body(mine));
+      await put(body(mine));
     }
     // The same file is accepted when nothing is wrong with it.
     assert.equal(await knock(), 200);
     assert.equal(typeof await pair(mine), "string");
 
+    // A question that was held up while root made a new link does not bring the earlier one back.
+    const tell = (message: object) => { service.send(message); return once(service, "message"); };
+    const earlier = "C".repeat(42) + "A";
+    await put(body(earlier));
+    await tell({ holdLease: true, letThrough: 1 });
+    const waiting = once(service, "message"), late = knock();
+    assert.deepEqual((await waiting)[0], { leaseWaiting: true });
+    await tell({ holdLease: false });
+    const newest = await link();
+    await tell({ release: true });
+    assert.equal(await late, 409);
+    assert.equal(await pair(earlier), 403);
+    assert.equal(typeof await pair(newest), "string");
+
     // Nothing that is not a success looks like one.
     assert.equal((await open("--site", "unknown")).error, "site_not_found");
-    const older = createServer((_request, reply) => reply.writeHead(403).end('{"error":"operator_authorization_required"}')).listen(0, "127.0.0.1");
-    await once(older, "listening");
-    await writeFile(join(base, "older-profile.json"), JSON.stringify({ frontPort: (older.address() as AddressInfo).port }), { mode: 0o644 });
-    await writeFile(join(base, "older.json"), JSON.stringify({ runtimeProfileFile: join(base, "older-profile.json") }), { mode: 0o644 });
-    await unit(join(base, "older.json"));
-    assert.equal((await open()).error, "version_cannot_open_the_page");
-    older.close();
-    await unit(join(base, "web2-local-installation.json"));
     service.kill("SIGTERM");
     assert.deepEqual(await exited, [0, null]);
     assert.equal((await open()).error, "site_not_running");
+    // Other programs on the same port, with the account of the service.
+    const listen = async (how: string, inUnit: boolean) => {
+      const child = spawn(process.execPath, ["-e", LISTENER, how, String(front), request], { stdio: ["ignore", "pipe", "inherit"], ...account });
+      t.after(() => { if (child.exitCode === null) child.kill("SIGKILL"); });
+      const lines = createInterface({ input: child.stdout! })[Symbol.asyncIterator]();
+      assert.equal((await lines.next()).value, "listening");
+      if (inUnit) await admit(child.pid!);
+      const gone = once(child, "exit");
+      return { asked: async () => JSON.parse((await lines.next()).value as string) as unknown,
+        async end() { child.kill("SIGKILL"); await gone; } };
+    };
+    const before = await readFile(join(here, "owner-access.txt"), "utf8");
+    const thief = await listen("answers", false);
+    assert.equal((await open()).error, "port_not_held_by_site");
+    await thief.end();
+    // It answers well, but no longer holds the port when the link would be written.
+    const leaves = await listen("leaves", true);
+    assert.equal((await open()).error, "site_not_running");
+    assert.deepEqual(await leaves.asked(), [0, account?.gid ?? 0, 0o640], "only root and the service read the request");
+    await leaves.end();
+    const older = await listen("older", true);
+    assert.equal((await open()).error, "version_cannot_open_the_page");
+    await older.end();
+    const silent = await listen("silent", true);
+    const killed = spawn("/usr/bin/python3", ["-I", "-B", ...start], { stdio: "ignore", env: { PATH: "/usr/bin:/bin" } });
+    await silent.asked();
+    killed.kill("SIGHUP");
+    await once(killed, "exit");
+    await silent.end();
+    assert.deepEqual((await readdir(here)).sort(), ["lock", "owner-access.txt"], "a hangup must remove the request");
+    assert.equal(await readFile(join(here, "owner-access.txt"), "utf8"), before, "no link without the site");
     for (const code of codes) assert(!outputs.includes(code) && !journal.includes(code), "a code was printed");
   });
 }

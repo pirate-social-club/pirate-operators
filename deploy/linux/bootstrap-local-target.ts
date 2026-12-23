@@ -32,7 +32,7 @@ export interface PairedOperatorInputs {
   serviceHomeMatched?:boolean;
   clock?:PairedOperatorClock;
   /** Root's request for a fresh link (web2-owner-link.ts): the SHA-256 of its code. */
-  ownerLink?():Promise<string>;
+  ownerLink?():string;
   assertHeld():Promise<void>;
   /** Run host recovery after the Wizard validates its state, before either listener opens. */
   beforeListen?():Promise<void>;
@@ -160,8 +160,9 @@ export async function startPairedOperator(value:PairedOperatorInputs){
       req.resume();
       let answer:object|undefined;
       try{
-        const codeSha256=await input.ownerLink();
         await input.assertHeld();
+        // Nothing may wait between reading the request and taking it.
+        const codeSha256=input.ownerLink();
         answer={codeSha256,...sessionState.acceptOwnerLink(codeSha256)};
       }catch{}
       res.writeHead(answer?200:409,{"Content-Type":"application/json"}).end(JSON.stringify(answer??{error:"owner_link_refused"}));return;

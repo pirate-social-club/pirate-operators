@@ -9,8 +9,10 @@ and an earlier unused link ends. Repeat it as often as needed.
 --site is needed only if the server has more than one community.
 
 This program makes the code. The service gets only its SHA-256, in a file that only
-root can write (web2-owner-link.ts). The code itself stands in one file that only
-root can read. It never reaches an argument, this output or the journal.
+root can write and only the service can read (web2-owner-link.ts). The code itself
+stands in one file that only root can read. It never reaches an argument, this output
+or the journal. The link is written only while the process that listens for it belongs
+to the site's unit.
 
 Host setup and `community-upgrade` install this one file, so it uses no other part.
 """
@@ -24,6 +26,7 @@ from pathlib import Path
 import pwd
 import re
 import secrets
+import signal
 import stat
 import subprocess
 import sys
@@ -31,6 +34,7 @@ from datetime import datetime, timezone
 
 SYSTEM, RUN = Path("/etc/systemd/system"), Path("/run/pirate-web2-open")
 SCHEMA = "pirate.web2-owner-link/1"
+GROUPS = Path("/sys/fs/cgroup/system.slice")
 SITE = "[a-z0-9][a-z0-9-]{0,99}"
 USAGE = "community-open [--site NAME]"
 # The service account can change these files, so it reads them itself.
@@ -65,8 +69,8 @@ def only_site():
     return names[0]
 
 
-def front_port(site):
-    """Where the page listens, from the unit that only root can change."""
+def installed(site):
+    """The account of the site and where its page listens, from the unit that only root can change."""
     try:
         text = (SYSTEM / f"pirate-web2-{site}.service").read_text()
     except FileNotFoundError:
@@ -80,7 +84,32 @@ def front_port(site):
                           user=account.pw_uid, group=account.pw_gid, extra_groups=[])
     require(done.returncode == 0 and re.fullmatch(rb"[1-9][0-9]{0,4}\n", done.stdout) and int(done.stdout) < 65536,
             "site_configuration_unreadable")
-    return int(done.stdout)
+    return account, int(done.stdout)
+
+
+def require_site_listens(site, port):
+    """Any account can take the port while the site does not hold it. So the socket
+    must belong to a process of the site's unit, where only systemd puts processes."""
+    here = f"{int.from_bytes(bytes([127, 0, 0, 1]), sys.byteorder):08X}:{port:04X}"
+    rows = [row.split() for row in Path("/proc/net/tcp").read_text().splitlines()[1:]]
+    sockets = {f"socket:[{row[9]}]" for row in rows if row[1] == here and row[3] == "0A"}
+    held = set()
+    try:
+        for process in (GROUPS / f"pirate-web2-{site}.service/cgroup.procs").read_text().split():
+            try:
+                for entry in os.scandir(f"/proc/{process}/fd"):
+                    try:
+                        held.add(os.readlink(entry.path))
+                    except OSError:
+                        pass  # Closed since the listing.
+            except OSError:
+                pass  # Ended since the listing.
+    except OSError:
+        pass  # The unit is not active.
+    require(sockets, "site_not_running", next="Start the site, or wait until it has started, and repeat the command.")
+    require(sockets <= held, "port_not_held_by_site", port=port,
+            next="Another program listens on the port of the setup page. During setup, use the link that setup gave. "
+                 "Otherwise stop that program, start the site and repeat the command.")
 
 
 def ssh_command(port):
@@ -111,12 +140,14 @@ def own(path):
     require(stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and stat.S_IMODE(info.st_mode) == 0o755, "directory_unsafe", path=str(path))
 
 
-def write(path, text, mode):
+def write(path, text, mode, group=0):
     """The whole file or none. /run is in memory, so nothing needs to reach a disk."""
     draft = path.with_name(f".{path.name}.write")
     draft.unlink(missing_ok=True)  # From a run that was killed.
-    fd = os.open(draft, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
+    fd = os.open(draft, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "w") as f:
+        os.fchown(fd, 0, group)
+        os.fchmod(fd, mode)
         f.write(text)
     os.replace(draft, path)
 
@@ -147,7 +178,7 @@ def ask(port, digest):
 
 def open_page(site):
     site = site or only_site()
-    port, folder = front_port(site), RUN / site
+    (account, port), folder = installed(site), RUN / site
     own(RUN)
     own(folder)
     lock = os.open(folder / "lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
@@ -157,11 +188,13 @@ def open_page(site):
         code = secrets.token_bytes(32)
         digest, text = hashlib.sha256(code).hexdigest(), base64.urlsafe_b64encode(code).decode().rstrip("=")
         command, complete = ssh_command(port)
-        write(request, json.dumps({"schema": SCHEMA, "installationId": site, "codeSha256": digest}), 0o644)
+        require_site_listens(site, port)
+        write(request, json.dumps({"schema": SCHEMA, "installationId": site, "codeSha256": digest}), 0o640, account.pw_gid)
         try:
             until = ask(port, digest)
         finally:
             request.unlink()
+        require_site_listens(site, port)  # Still, so the owner's link leads to the site.
         write(access, "\n".join([
             "Run this on the owner's computer" + (":" if complete else ", replacing the marked parts with how you reach this server:"),
             "  " + command,
@@ -179,6 +212,8 @@ def main(argv):
         site = arguments(argv)
         require(os.geteuid() == 0, "run_as_root", next=f"sudo {USAGE}")
         os.umask(0o022)
+        for number in (signal.SIGHUP, signal.SIGTERM):
+            signal.signal(number, lambda *_: sys.exit(1))  # The request is removed on the way out.
         print(json.dumps(open_page(site)))
         return 0
     except Stop as stop:

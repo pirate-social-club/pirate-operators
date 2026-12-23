@@ -9,7 +9,7 @@ from web2_host_setup_record import Record
 # `community-open`, which root runs. The service account can change the installed
 # release, so root takes the file only with these bytes.
 OPEN = "source/deploy/linux/web2-upgrade-host/open.py"
-OPEN_SHA256 = "aa007520dfb10f6f6557155e4c1f73b2ddee3cdedbe790994406d004541ac869"
+OPEN_SHA256 = "056e0f188a4814c5c493791dcedb6e5297500898fcb2f547b156541d9cf6bf17"
 
 
 class UnitSteps(Record):

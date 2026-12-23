@@ -43,6 +43,9 @@ export function createPairedOperatorSession(
   let pairingExpiresAt: number | null = null;
   let pairingGeneration = 1;
   let pairingAttempts = 0;
+  // The limit would let any account on this server end root's link, and against
+  // 256 random bits it protects nothing.
+  let attemptsLimited = true;
   let pairingTimer: ReturnType<typeof setTimeout> | undefined;
   // When a new code is due. Unlike pairingExpiresAt, it survives
   // clearPairing, so renewal still works after a request cleared the code.
@@ -127,8 +130,9 @@ export function createPairedOperatorSession(
   }
 
   /** The code with this SHA-256 replaces any earlier one. */
-  function acceptPairing(digest: Buffer): number {
+  function acceptPairing(digest: Buffer, limited = true): number {
     clearPairing();
+    attemptsLimited = limited;
     pairing = digest;
     pairingAttempts = 0;
     pairingExpiresAt = pairingWindowEndsAt = clock.now() + PAIRING_CODE_TTL_MS;
@@ -171,7 +175,7 @@ export function createPairedOperatorSession(
         pairing !== null &&
         pairingExpiresAt !== null &&
         clock.now() < pairingExpiresAt &&
-        pairingAttempts < MAX_PAIRING_ATTEMPTS
+        (!attemptsLimited || pairingAttempts < MAX_PAIRING_ATTEMPTS)
       );
     },
 
@@ -182,11 +186,11 @@ export function createPairedOperatorSession(
           pairingActivated &&
           pairing !== null &&
           pairingExpiresAt !== null &&
-          ++pairingAttempts <= MAX_PAIRING_ATTEMPTS &&
+          (!attemptsLimited || ++pairingAttempts <= MAX_PAIRING_ATTEMPTS) &&
           clock.now() < pairingExpiresAt,
         "pairing_denied",
       );
-      if (pairingAttempts === MAX_PAIRING_ATTEMPTS)
+      if (attemptsLimited && pairingAttempts === MAX_PAIRING_ATTEMPTS)
         pairingWindowEndsAt = Math.min(pairingWindowEndsAt!, clock.now() + PAIRING_LOCKOUT_MS);
       return { generation: pairingGeneration };
     },
@@ -320,7 +324,7 @@ export function createPairedOperatorSession(
     acceptOwnerLink(codeSha256: string): { expiresAt: number } {
       assert(!closed && pairingActivated, "operator_proxy_closed");
       if (ownerLink?.codeSha256 !== codeSha256)
-        ownerLink = { codeSha256, expiresAt: acceptPairing(Buffer.from(codeSha256, "hex")) };
+        ownerLink = { codeSha256, expiresAt: acceptPairing(Buffer.from(codeSha256, "hex"), false) };
       return { expiresAt: ownerLink.expiresAt };
     },
 
