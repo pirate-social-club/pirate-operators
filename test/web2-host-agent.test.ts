@@ -28,13 +28,15 @@
  * 9. Hangup: a closed terminal ends the agent without cleanup.
  * 10. Slow disk: checking the release outlasts the start limit of systemd, or a
  *    stop during the check is ignored until the process is killed.
+ * 11. Stop during a signing: the lock is released while the request still runs,
+ *    the stop outlasts systemd's limit, or something is signed after it.
  */
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { constants } from "node:fs";
-import { access, chmod, copyFile, link, lstat, mkdir, mkdtemp, readdir, readFile, rm, symlink, truncate, unlink, writeFile } from "node:fs/promises";
+import { access, chmod, copyFile, link, lstat, mkdir, mkdtemp, readdir, readFile, readlink, rename, rm, symlink, truncate, unlink, writeFile } from "node:fs/promises";
 import { tmpdir, userInfo } from "node:os";
 import { createServer } from "node:net";
 import { dirname, join } from "node:path";
@@ -1046,4 +1048,54 @@ while True: print(s.recv(4096).decode(), flush=True)`, socket], { stdio: ["ignor
   assert.doesNotMatch(received, /READY=1/);
   process.emit("SIGTERM");
   assert.deepEqual(await running, { ok: true, result: { stopped: true } });
+});
+
+test("SIGTERM during an endless signing keeps the lock, then aborts it in time for systemd", { timeout: 120_000 }, async (t) => {
+  const f = await createAgentFixture(t);
+  const agent = await serve(t, f);
+  assert.equal(agent.child.exitCode, null, agent.errors());
+  // The agent checks the release again before it signs. Give it an endless file.
+  const file = join(f.bootstrapBody.root, "workerd"), original = join(f.root, "workerd");
+  const mode = (await lstat(dirname(file))).mode & 0o777;
+  await chmod(dirname(file), 0o755);
+  await rename(file, original);
+  await writeFile(file, "");
+  await truncate(file, 256 * 1024 ** 3);
+  await chmod(file, 0o444);
+  await chmod(dirname(file), mode);
+  const client = await createManagedKeyClient({
+    socket: f.config.socket, installationId: f.config.installationId, authenticationKey: f.authKeyBytes,
+    lease: { assertHeld: async () => {} } as never, web2SigningDirectory: f.config.web2SigningDirectory,
+  });
+  t.after(() => client.dispose());
+  const refused = assert.rejects(client.signWeb2Record({ purpose: "full-release", generation: 1, body: {
+    ...f.bootstrapBody, schema: "pirate.complete-linux-web2-release/1",
+    requiredRoles: f.policyBody.graph.requiredRoles, graph: f.policyBody.graph,
+  } }), /key_channel_/);
+  const descriptors = `/proc/${agent.child.pid}/fd`;
+  const reading = async () => (await Promise.all((await readdir(descriptors))
+    .map((name) => readlink(join(descriptors, name)).catch(() => "")))).includes(file);
+  while (!(await reading())) {
+    assert.equal(agent.child.exitCode, null, agent.errors());
+    await delay(20);
+  }
+  // The next start finds a good release. The signing still reads the endless file.
+  await chmod(dirname(file), 0o755);
+  await rename(original, file);
+  await chmod(dirname(file), mode);
+
+  const held = await identity(lockFile(f)), began = performance.now();
+  agent.child.kill("SIGTERM");
+  await refusesToServe(t, f, "web2_service_control_owner_still_active");
+  assert.equal(agent.child.exitCode, null, "the signing is still running");
+  assert.deepEqual(await identity(lockFile(f)), held);
+  assert.deepEqual(await agent.exited, [0, null], agent.errors());
+  const seconds = (performance.now() - began) / 1000;
+  assert(seconds > 25 && seconds < 60, String(seconds));
+  await refused;
+  assert.deepEqual((await readdir(f.config.web2SigningDirectory)).filter((name) => !name.startsWith("web2-intent-")), []);
+  const next = await serve(t, f);
+  assert.equal(next.child.exitCode, null, next.errors());
+  assert((await mediaKey(f)).equals(f.mediaKeyBytes));
+  assert.deepEqual(await next.end("SIGTERM"), [0, null]);
 });

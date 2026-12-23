@@ -11,8 +11,10 @@ import {
   processIdentity,
   type OperationLease,
 } from "../deploy/linux/backend-state.ts";
+import { verifyRecord, type SignedRecord } from "../deploy/linux/installed-records.ts";
 import {
   createManagedKeyClient,
+  MANAGED_KEY_AGENT_STOP_MS,
   MANAGED_KEY_CHANNEL_TIMEOUT_MS,
   startManagedKeyAgent,
   type ManagedKeyChannelClock,
@@ -546,4 +548,109 @@ test("the attachment request reveals no key and accepts no other form", { timeou
   });
   for (const changes of [{ ref: "master" }, { generation: 2 }, { body: {} }])
     assert.equal(await sendRawPacket(f.socket, request(changes)), null);
+});
+
+// Ways a stop could go wrong, each covered below or in web2-host-agent.test.ts:
+//  1. close() returns while a request still signs or writes.
+//  2. A request that arrives during the stop is served.
+//  3. A request that does not end holds the stop for ever.
+//  4. A request aborted at the limit signs, writes or answers afterwards.
+//  5. close() succeeds, so that custody is released, while a request still runs.
+//  6. The stop outlasts the time that systemd allows.
+async function slowSigning(t: TestContext) {
+  const virtual = createVirtualClock();
+  const f = await createChannelFixture({ clock: virtual.clock });
+  const directory = join(f.root, "signing");
+  await mkdir(directory, { mode: 0o700 });
+  let entered!: () => void, release!: () => void;
+  const signing = new Promise<void>((resolve) => { entered = resolve; });
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const pins = { hostFingerprint: "host", releaseArtifactDigest: "0x" + "11".repeat(32), targetDigest: "22".repeat(32) };
+  await f.stopAgent();
+  await f.startAgent({ web2Signing: {
+    directory, admissions: [{ purpose: "host-admission", generation: 1, ...pins }],
+    beforeSign: async () => { entered(); await gate; },
+  } });
+  const client = await createManagedKeyClient({ socket: f.socket, installationId: f.installationId,
+    authenticationKey: f.authenticationKey, lease: f.lease, web2SigningDirectory: directory, clock: virtual.clock });
+  t.after(async () => {
+    release();
+    client.dispose();
+    await f.close();
+  });
+  const body = { schema: "pirate.linux-web2-host-admission/1", installationId: f.installationId, directoryInstallationId: "d",
+    communityId: "c", generation: 1, issuedAt: 1, expiresAt: 2, ...pins, draftDigest: "d", revokedPlanIds: [] };
+  const signed = client.signWeb2Record({ purpose: "host-admission", generation: 1, body });
+  signed.catch(() => {});
+  await signing;
+  const turns = async () => { for (let i = 0; i < 20; i++) await new Promise((resolve) => setImmediate(resolve)); };
+  const stop = () => {
+    const state = { outcome: "waiting", done: f.stopAgent() };
+    state.done.then(() => { state.outcome = "stopped"; }, (error) => { state.outcome = error.message; });
+    return state;
+  };
+  return { ...f, body, client, directory, release, signed, stop, turns, virtual,
+    records: async () => (await readdir(directory)).filter((name) => !name.startsWith("web2-intent-")),
+    used: async () => (await readdir(f.agentDirectory)).filter((name) => name.startsWith("used-")).length };
+}
+
+test("a stop lets a slow signing finish and serves nothing new", { timeout: 20_000 }, async (t) => {
+  const f = await slowSigning(t);
+  // This one is connected before the stop and has not asked for anything yet.
+  const early = connect(f.socket);
+  await new Promise<void>((resolve) => early.once("connect", resolve));
+  await f.turns();
+  const answers: Buffer[] = [];
+  early.on("data", (chunk) => answers.push(chunk));
+  early.on("error", () => {});
+  const dropped = new Promise<void>((resolve) => early.once("close", () => resolve()));
+  const used = await f.used();
+
+  const stop = f.stop();
+  early.write(JSON.stringify(signPacket(f.authenticationKey, { installationId: f.installationId, action: "key", ref: "master",
+    generation: 1, body: null, nonce: randomBytes(24).toString("hex"), expiresAt: f.virtual.clock.now() + 1_000 })) + "\n");
+  await dropped;
+  await assert.rejects(f.client.withKey("master", 1, async () => {}));
+  assert.deepEqual(answers, []);
+  assert.equal(await f.used(), used);
+  f.virtual.advanceBy(MANAGED_KEY_AGENT_STOP_MS.finish - 1);
+  await f.turns();
+  assert.equal(stop.outcome, "waiting");
+
+  f.release();
+  assert.deepEqual(verifyRecord(await f.signed as SignedRecord<typeof f.body>, f.trust), f.body);
+  await stop.done;
+  assert.equal((await f.records()).length, 1);
+  assert.equal(f.virtual.pendingCount(), 0);
+});
+
+test("a signing aborted at the limit of a stop leaves no signature behind", { timeout: 20_000 }, async (t) => {
+  const f = await slowSigning(t);
+  const stop = f.stop();
+  await f.turns();
+  f.virtual.advanceBy(MANAGED_KEY_AGENT_STOP_MS.finish);
+  await assert.rejects(f.signed, /key_channel_/);
+  await f.turns();
+  // Aborted, but still running: custody must not be released yet.
+  assert.equal(stop.outcome, "waiting");
+  f.release();
+  await stop.done;
+  assert.deepEqual(await f.records(), []);
+});
+
+test("a stop fails in time if a request never ends, and that request can sign nothing later", { timeout: 20_000 }, async (t) => {
+  const { finish, abort } = MANAGED_KEY_AGENT_STOP_MS;
+  // The unit sets no limit of its own, so the one of systemd applies.
+  assert(finish + abort <= 60_000);
+  const f = await slowSigning(t);
+  const stop = f.stop();
+  await f.turns();
+  f.virtual.advanceBy(finish);
+  await f.turns();
+  f.virtual.advanceBy(abort);
+  await assert.rejects(stop.done, /key_agent_stop_incomplete/);
+  f.release();
+  // A second attempt waits for that request, and then it is safe.
+  await f.stopAgent();
+  assert.deepEqual(await f.records(), []);
 });

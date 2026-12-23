@@ -175,4 +175,7 @@ export async function runWeb2HostAgentCli(
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const outcome = await runWeb2HostAgentCli(process.argv.slice(2));
   if (!outcome.ok) process.exitCode = 1;
+  // A request would not end, so the lock stays. Only the end of this process
+  // proves that nothing more happens, and lets the next start take the lock.
+  if (!outcome.ok && outcome.error === "key_agent_stop_incomplete") process.exit(1);
 }

@@ -22,6 +22,10 @@ import { assertNoDirectLiveGraphBindings, requireLiveGraph, verifyLiveSigningPol
  * Full-release and application-release signing re-verify the installed release
  * inventory inside one exchange, which can exceed 5 s on warm or cold cache. */
 export const MANAGED_KEY_CHANNEL_TIMEOUT_MS = 60_000;
+/** A stopping agent lets requests in progress finish for this long. Then it
+ * aborts them and waits for a write that has already begun. The sum stays well
+ * under the 90 seconds after which systemd kills the unit. */
+export const MANAGED_KEY_AGENT_STOP_MS = { finish: 30_000, abort: 10_000 } as const;
 export interface ManagedKeyChannelClock {
   now?: () => number;
   setTimeout?: (callback: () => void, ms: number) => unknown;
@@ -83,7 +87,8 @@ const handoffName=(kind:"intent"|"signed"|"transaction",digest:string)=>{
   assert(/^[a-f0-9]{64}$/.test(digest),"web2_signing_handoff_digest_invalid");
   return `web2-${kind}-${digest}.json`;
 };
-async function retainCanonical(directory:string,kind:"intent"|"signed"|"transaction",body:unknown) {
+async function retainCanonical(directory:string,kind:"intent"|"signed"|"transaction",body:unknown,
+  /** Throws if the record may no longer be published. */ proceed?:()=>void) {
   await privateDirectory(directory);
   const digest=kind==="transaction" ? keccak256(body as Hex).slice(2) : canonicalDigest(body),bytes=Buffer.from(canonicalProfile(body)+"\n");
   assert(bytes.length<=16*1024**2,"web2_signing_handoff_limit");
@@ -94,10 +99,12 @@ async function retainCanonical(directory:string,kind:"intent"|"signed"|"transact
     finally{await existing.close();}
   } catch(error) {
     if((error as NodeJS.ErrnoException).code!=="ENOENT")throw error;
+    proceed?.();
     const temporary=join(directory,`.${kind}-${process.pid}-${randomBytes(12).toString("hex")}.tmp`);
     const file=await open(temporary,constants.O_CREAT|constants.O_EXCL|constants.O_WRONLY|constants.O_NOFOLLOW,0o600);
     try{await file.writeFile(bytes);await file.sync();}finally{await file.close();}
     try {
+      proceed?.();
       await link(temporary,path);
     } catch(linkError) {
       try{await unlink(temporary);}catch{}
@@ -272,12 +279,26 @@ export async function startManagedKeyAgent(input:{
     }
   }
   const key=Buffer.from(input.authenticationKey),nonces=new Set<string>();
-  const server=createServer(socket=>{void(async()=>{
-    const packet=await exchange(socket,undefined,input.clock);await input.lease.assertHeld();const r=packet.request;
+  const stop=new AbortController(),connections=new Set<Socket>(),arriving=new Set<Socket>(),requests=new Set<Promise<void>>();
+  let closing=false;
+  /** Checked right before each key read, signature, write and answer. */
+  const proceed=()=>assert(!stop.signal.aborted,"key_agent_stopped");
+  const server=createServer(socket=>{
+    if(closing){socket.destroy();return;}
+    connections.add(socket);arriving.add(socket);
+    socket.once("close",()=>{connections.delete(socket);arriving.delete(socket);});
+    void exchange(socket,undefined,input.clock).then(packet=>{
+      arriving.delete(socket);assert(!closing,"key_agent_stopped");
+      const request:Promise<void>=serve(socket,packet).catch(()=>{socket.destroy();}).finally(()=>{requests.delete(request);});
+      requests.add(request);
+    }).catch(()=>socket.destroy());
+  });
+  async function serve(socket:Socket,packet:any) {
+    await input.lease.assertHeld();const r=packet.request;
     assert(authentic(packet.mac,mac(key,r)) && r.installationId===input.installationId &&
       r.expiresAt>=now() && r.expiresAt<=now()+MANAGED_KEY_CHANNEL_TIMEOUT_MS && /^[a-f0-9]{48}$/.test(r.nonce) &&
       !nonces.has(r.nonce),"key_agent_request_denied");
-    assert(nonces.size<10000,"key_agent_session_limit");nonces.add(r.nonce);
+    assert(nonces.size<10000,"key_agent_session_limit");nonces.add(r.nonce);proceed();
     await createJSON(input.directory,"used-"+hash(r.nonce),{installationId:r.installationId,nonce:r.nonce,expiresAt:r.expiresAt});
     let value:unknown;
     if(r.action==="attach") {
@@ -291,7 +312,7 @@ export async function startManagedKeyAgent(input:{
         assert(selected.attended&&r.ref==="service-auth"&&r.generation===1&&typeof r.body==="string"&&
           /^0x[0-9a-f]{64}$/.test(r.body),"key_ref_denied");
       }
-      const file=await privateFile(selected.path,8192);
+      proceed();const file=await privateFile(selected.path,8192);
       const bytes=await file.readFile().finally(()=>file.close());
       try {
         assert(bytes.length===selected.bytes);
@@ -306,8 +327,8 @@ export async function startManagedKeyAgent(input:{
     } else if(r.action==="sign-profile") {
       assert(r.ref==="profile" && r.body.installationId===input.installationId &&
         r.body.generation===r.generation && input.permittedProfileDigests.has(canonicalDigest(r.body.profile)),"profile_signing_denied");
-      const file=await privateFile(input.signingKeyFile,8192);const bytes=await file.readFile();await file.close();
-      try {value=signRecord(r.body,input.trust,bytes);} finally {bytes.fill(0);}
+      proceed();const file=await privateFile(input.signingKeyFile,8192);const bytes=await file.readFile();await file.close();
+      try {proceed();value=signRecord(r.body,input.trust,bytes);} finally {bytes.fill(0);}
     } else {
       assert(r.action==="sign-web2-record" && r.ref==="host-issuer" && web2,"web2_record_signing_denied");
       const envelope=r.body as Record<string,unknown>;
@@ -324,7 +345,7 @@ export async function startManagedKeyAgent(input:{
         assert(admission.purpose===envelope.purpose && body.schema==="pirate.complete-linux-web2-release/1" &&
           graph?.installationId===input.installationId && graph.durableScope===admission.durableScope,"web2_record_signing_denied");
         const bootstrapRecord=await readPrivateJSON<SignedRecord<any>>(admission.bootstrapFile,16*1024**2),
-          bootstrap=await verifyWeb2BootstrapRelease(bootstrapRecord,input.trust);
+          bootstrap=await verifyWeb2BootstrapRelease(bootstrapRecord,input.trust,undefined,stop.signal);
         if(web2.bootstrapDigest)assert(canonicalDigest(bootstrapRecord)===web2.bootstrapDigest,"web2_agent_bootstrap_changed");
         if(envelope.purpose==="full-release"){
           exactKeys(body,["schema","sourceHead","sourceTree","root","sourceRoot","execution","files","sourceHashes","requiredRoles","graph","artifactDigest","sourceDigest","imageId"]);
@@ -389,23 +410,43 @@ export async function startManagedKeyAgent(input:{
           web2PrivatePracticeActivationBody(body,plan,expectedTemplate);
         }
       }
-      const file=await privateFile(input.signingKeyFile,8192);const bytes=await file.readFile();await file.close();
+      proceed();const file=await privateFile(input.signingKeyFile,8192);const bytes=await file.readFile();await file.close();
       let signed:unknown;
       try {
         await web2.beforeSign?.(admission.generation,body);
-        signed=signRecord(body,input.trust,bytes);
+        proceed();signed=signRecord(body,input.trust,bytes);
       } finally {bytes.fill(0);}
-      const retained=await retainCanonical(web2.directory,"signed",signed);
+      const retained=await retainCanonical(web2.directory,"signed",signed,proceed);
       value={schema:"pirate.web2-signed-envelope/1",purpose:envelope.purpose,generation:envelope.generation,
         candidateDigest:envelope.candidateDigest,recordDigest:retained.digest,recordByteLength:retained.byteLength};
     }
     const response={requestNonce:r.nonce,installationId:input.installationId,expiresAt:r.expiresAt,value};
-    socket.end(JSON.stringify({...response,mac:mac(key,response)})+"\n");
-  })().catch(()=>socket.destroy());});
+    proceed();socket.end(JSON.stringify({...response,mac:mac(key,response)})+"\n");
+  }
   await new Promise<void>((resolve,reject)=>{server.once("error",reject);server.listen(input.socket,resolve);});
   await chmod(input.socket,0o600);const identity=await lstat(input.socket);
+  async function endsWithin(work:Promise<void>,ms:number) {
+    let timer:unknown;
+    const late=new Promise<false>(resolve=>{timer=(input.clock?.setTimeout??((cb:()=>void,n:number)=>setTimeout(cb,n)))(()=>resolve(false),ms);});
+    try{return await Promise.race([work.then(()=>true as const),late]);}
+    finally{(input.clock?.clearTimeout??((handle:unknown)=>clearTimeout(handle as ReturnType<typeof setTimeout>)))(timer);}
+  }
+  let serverClosed:Promise<void>|undefined;
+  /** Resolves only when no request is running. A caller may release custody
+   * then, and must keep it if this fails. */
   return {async close(){
-    await new Promise<void>((resolve,reject)=>server.close(e=>e?reject(e):resolve()));key.fill(0);
+    closing=true;
+    serverClosed??=new Promise<void>((resolve,reject)=>server.close(e=>e?reject(e):resolve()));
+    for(const socket of arriving)socket.destroy(new Error("key_agent_stopped"));
+    const ended=Promise.all([...requests,serverClosed]).then(()=>{});ended.catch(()=>{});
+    if(!await endsWithin(ended,MANAGED_KEY_AGENT_STOP_MS.finish)) {
+      stop.abort(new Error("key_agent_stopped"));
+      for(const socket of connections)socket.destroy();
+      if(!await endsWithin(ended,MANAGED_KEY_AGENT_STOP_MS.abort)) {
+        key.fill(0);throw new Error("key_agent_stop_incomplete");
+      }
+    }
+    key.fill(0);
     try {const actual=await lstat(input.socket);assert(actual.dev===identity.dev && actual.ino===identity.ino,"key_socket_custody_changed");}
     catch(error){if((error as NodeJS.ErrnoException).code!=="ENOENT")throw error;}
     // Socket retention and operation custody remain for the independent owner.
