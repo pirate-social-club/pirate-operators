@@ -2,6 +2,7 @@ import { privateHeaders } from "../packages/telegram/security.ts";
 import type { TelegramBot, UpdateReceipt } from "./telegram-bot.ts";
 import {
   isTerminalOutboxRow,
+  LOST_REPLY,
   type TelegramOutbound,
 } from "./telegram-outbox.ts";
 import { TelegramManagedPublication } from "./telegram-managed-publication.ts";
@@ -13,6 +14,7 @@ import {
 } from "../packages/telegram/contracts.ts";
 import type { TelegramStudyWork } from "../packages/telegram/work.ts";
 import type { TelegramTransition } from "../packages/telegram/transitions.ts";
+import { laterToken } from "./telegram-token-change.ts";
 import { transitionKey } from "./telegram-transition-store.ts";
 
 const MIN_ALARM_DELAY_MS = 1000;
@@ -20,6 +22,7 @@ const RECOVERY_ALARM_DELAY_MS = 15_000;
 const MAX_ALARM_DELAY_MS = 3600_000;
 const OVERFLOW_ALARM_CAP_MS = 5_000;
 const DUE_SCAN_LIMIT = 1000;
+const NEW_TOKEN_CHECK_MS = 300_000;
 
 /** The coordinator supplies a durable earliest-deadline alarm/queue. An in-memory
  * timer or waitUntil alone does not meet this contract. No paid work runs in ACK. */
@@ -105,6 +108,12 @@ export function telegramRuntime(
     }
     if (jobEntries.length === DUE_SCAN_LIMIT) {
       consider(currentNow + OVERFLOW_ALARM_CAP_MS);
+    }
+
+    for (const { value } of store.entries<ChatActor>(LOST_REPLY, DUE_SCAN_LIMIT)) {
+      if (laterToken(bot.scope, value)) return currentNow;
+      // Look now and then whether the bot has a new token.
+      if (sameScope(value, bot.scope)) consider(currentNow + NEW_TOKEN_CHECK_MS);
     }
 
     const outboxEntries = store.entries<ChatActor>(
