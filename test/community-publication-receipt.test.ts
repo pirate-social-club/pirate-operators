@@ -656,13 +656,17 @@ test("direct-path ambiguous failure after /api/v0/add dispatch never restores pr
     community: { db },
   } = app.f;
   const originalPinTransport = managed.service.pinTransport!;
-  let audioAddAttempts = 0;
+  /** How often each file was sent, by its own bytes. */
+  const sent = new Map<string, number>();
   managed.service.pinTransport = async (request) => {
     if (new URL(request.url).pathname === "/api/v0/add") {
-      audioAddAttempts++;
-      if (audioAddAttempts === 1) {
-        throw new Error("simulated_ambiguous_post_dispatch_loss");
-      }
+      const file = (await request.clone().formData()).get("file") as File;
+      const audio = file.type === "audio/mpeg";
+      const digest = Buffer.from(await crypto.subtle.digest("SHA-256", await file.arrayBuffer())).toString("hex");
+      const key = `${audio ? "audio" : "json"}:${digest}`;
+      sent.set(key, (sent.get(key) ?? 0) + 1);
+      // Every send of the audio is lost, so a second one could not hide.
+      if (audio) throw new Error("simulated_ambiguous_post_dispatch_loss");
     }
     return originalPinTransport(request);
   };
@@ -681,15 +685,22 @@ test("direct-path ambiguous failure after /api/v0/add dispatch never restores pr
   ).results.map((r) => r.state);
   assert.ok(pinStates.includes("uncertain"));
   assert.equal(pinStates.includes("prepared"), false);
-  // First add failed ambiguously and was never re-attempted; companion lyrics
-  // may have sent its own single add, so total adds across all roles stay <= 2.
-  assert.ok(audioAddAttempts >= 1 && audioAddAttempts <= 2, `unexpected adds=${audioAddAttempts}`);
-  const addsBeforeRetry = audioAddAttempts;
+  // The audio failed ambiguously and was never sent again. The lyrics and the
+  // manifest that names both go beside it, each with a single add of its own.
+  assert.deepEqual([...sent.keys()].map((key) => key.split(":")[0]).sort(), ["audio", "json", "json"]);
+  assert.deepEqual([...sent.values()], [1, 1, 1], "no file is sent twice");
+  const posting = await db
+    .prepare("SELECT prepared_json FROM external_operations WHERE job_id=? AND step='publication'")
+    .bind(jobId)
+    .first<{ prepared_json: string | null }>();
+  // Its row is written when signing starts.
+  assert.equal(posting, null, "nothing is signed");
+  const before = [...sent];
   for (let i = 0; i < 3; i++) {
     await f.recoverShared();
     for (let n = 0; n < 6 && f.wakes.length; n++) await f.deliverShared();
     posts.mine();
     assert.equal(await app.deliver(jobId), "ack");
   }
-  assert.equal(audioAddAttempts, addsBeforeRetry);
+  assert.deepEqual([...sent], before, "a later delivery sends nothing");
 });
