@@ -1048,8 +1048,10 @@ test("a status question makes a song ready only on a live answer", { timeout: 12
   assert.equal((await read()).state, "enrollment_pending");
   assert.deepEqual(await gate(h), held);
   h.setConfig(h.web2Config);
+  h.resetCounters();
   assert.equal((await h.send("/v1/reservations/status", await h.wire(song.jobId, "intent_status"))).status, 200);
   assert.equal((await read()).state, "ready");
+  assert.equal(h.configReads, 2, "one live look before the write and one in the receipt fence");
 });
 
 test("a recording that becomes ready after a status question makes its song ready at the next scheduler run", { timeout: 120000 }, async (t) => {

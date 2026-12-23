@@ -308,6 +308,8 @@ export function canonicalCommunityClient(
         return {
           config: opening,
           community,
+          openedLive: purpose !== "plan" ||
+            !(inputs.planningConfiguration || inputs.chain.ownerVerification?.planning),
           async verifyFreshAuthority() {
             const recheckStarted = Date.now();
             let fresh: CommunityConfig;
