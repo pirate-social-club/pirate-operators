@@ -177,9 +177,9 @@ test("where the host knows its disk, dances fill the disk and not a fixed number
   f.ports.quota.bytesPerCommunity = 1;
   let free: number | undefined = 2 * f.source.length;
   f.service.ports.room = async () => free;
-  await f.publish("dance_1", true);
-  await f.publish("dance_2", true);
-  await f.publish("dance_3", true);
+  await f.publish("dance_video_1", true);
+  await f.publish("dance_video_2", true);
+  await f.publish("dance_video_3", true);
   await f.reserve({ ...upload, requestId: "arriving_1" });
   await f.reserve({ ...upload, requestId: "arriving_2" });
   const next = { ...upload, requestId: "arriving_3" };
@@ -225,6 +225,75 @@ test("twenty videos a day for one member, removed ones included and failed ones 
   await f.service.reserve({ accountId: "another-learner" }, { ...f.intent, ...next });
   f.setNow(f.now() + 86_400_000);
   assert.equal((await f.reserve(next)).state, "uploading");
+});
+
+// Ways a day's number of videos can go wrong:
+// 1. A video over it is refused or lost, or never goes.
+// 2. A later one goes first, so the oldest waits for ever.
+// 3. Two workers both take the last place.
+// 4. Removing a stored video gives its place back, and the bill still grows.
+// 5. Waiting videos fill the community's number of unfinished ones.
+// 6. One that may no longer be posted holds up all behind it.
+test("over the community's number for one day a video waits and goes later, oldest first", async (t) => {
+  const f = await videos(t);
+  Object.assign(f.ports.quota, { perCommunityDaily: 1, perCommunity: 1 });
+  const first = await f.publish("first_day_1");
+  await f.service.withdraw(first.id, actor);
+  f.posts.mine();
+  await f.service.recover();
+  const stored = f.objects.size;
+  const waiting = [];
+  for (const requestId of ["waiting_1", "waiting_2", "waiting_3"]) {
+    f.setNow(f.now() + 1000);
+    waiting.push(await f.ready({ ...upload, requestId }));
+  }
+  const [oldest, second, third] = waiting;
+  for (const { state, videoPost } of waiting) {
+    assert.equal(state, "publishing");
+    assert.equal(videoPost, undefined);
+  }
+  assert.equal((await f.service.status(third.id, actor)).state, "processing");
+  assert.equal(f.objects.size, stored);
+  const woken: string[] = [];
+  f.ports.enqueue = async (id: string) => void woken.push(id);
+  await f.service.recover();
+  assert.deepEqual(woken, []);
+
+  // The next day only the oldest goes, also when all are tried at once.
+  f.setNow(f.now() + 86_400_000);
+  await f.service.recover();
+  assert.deepEqual(woken, [oldest.id]);
+  await Promise.all([third, second, oldest].map(({ id }) => f.service.process(id)));
+  f.posts.mine();
+  await f.service.process(oldest.id);
+  const posted = await f.repository.get(oldest.id);
+  assert.equal(posted.state, "ready");
+  assert.equal(posted.error, undefined);
+  assert.equal((await f.repository.get(second.id)).videoPost, undefined);
+
+  // The second may not be posted any more. It goes to the back of the row.
+  f.setNow(f.now() + 86_400_000);
+  f.revokePublic();
+  await f.service.process(second.id);
+  f.allowPublic();
+  woken.length = 0;
+  await f.service.recover();
+  assert.deepEqual(woken, [third.id]);
+});
+
+test("two new videos cannot both take the day's last place", async (t) => {
+  const f = await videos(t);
+  Object.assign(f.ports.quota, { perCommunityDaily: 1 });
+  const ids: string[] = [];
+  for (const requestId of ["race_video_1", "race_video_2"]) {
+    const { id } = await f.reserve({ ...upload, requestId });
+    await f.service.upload(id, actor, f.source);
+    ids.push(id);
+  }
+  await Promise.all(ids.map((id) => f.service.process(id)));
+  const rows = await Promise.all(ids.map((id) => f.repository.get(id)));
+  assert.equal(rows.filter((row) => row.videoPost).length, 1);
+  assert.ok(rows.every((row) => row.state === "publishing" || row.state === "ready"));
 });
 
 test("community and byte ceilings apply independently, including competing intents and released copies", async (t) => {

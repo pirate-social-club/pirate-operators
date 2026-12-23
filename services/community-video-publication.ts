@@ -33,6 +33,7 @@ import {
   type VideoRole,
 } from "../packages/community-media/video-pin.ts";
 import {
+  MediaError,
   requireMedia,
   terminal,
 } from "../packages/community-media/validation.ts";
@@ -271,7 +272,30 @@ export async function publishVideo(
     });
     return;
   }
-  await current(service, record);
+  // Every new video costs the community's owner storage. Over the day's number
+  // it keeps its place here and goes later, oldest first.
+  const turn = journal
+    ? undefined
+    : repository.storageTurn(record, service.ports.now(), service.ports.quota);
+  if (turn && !(await repository.allowed(turn))) {
+    if (record.waitingSince === undefined)
+      await repository.save(record, {
+        waitingSince: service.ports.now(),
+        error: "media_waiting_for_storage",
+      });
+    return;
+  }
+  try {
+    await current(service, record);
+  } catch (error) {
+    // One that may not be posted now, such as a removed member's, must not
+    // hold up the others.
+    if (record.waitingSince !== undefined && error instanceof MediaError && error.status < 500)
+      await repository
+        .save(record, { waitingSince: service.ports.now() })
+        .catch(() => {});
+    throw error;
+  }
   if (!journal?.operation) {
     const object = await bucket.get(record.renditionKey);
     requireMedia(
@@ -306,7 +330,16 @@ export async function publishVideo(
     const manifest = await preparePin(content, "application/json");
     if (!journal) {
       journal = { ...identity, manifest };
-      record = await repository.save(record, { videoPost: journal });
+      record = await repository.save(
+        record,
+        {
+          videoPost: journal,
+          storedAt: service.ports.now(),
+          waitingSince: undefined,
+          ...(record.waitingSince === undefined ? {} : { error: undefined }),
+        },
+        turn,
+      );
     }
     insist(
       canonical(journal) === canonical({ ...identity, manifest }),

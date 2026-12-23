@@ -154,6 +154,7 @@ export async function recoverCommunityMedia(
   const records = await service.ports.repository.records(100, after);
   const wakes: string[] = [];
   const disposable = new Set<string>();
+  let turns: Set<string> | undefined;
   for (let record of records) {
     // Nobody but freeOutdatedNonce may touch it, so it is not woken either.
     if (await awaitsOutdatedReceipt(service, record)) continue;
@@ -214,6 +215,14 @@ export async function recoverCommunityMedia(
       });
       if (!saved) continue;
       record = saved;
+    }
+    // Until its turn comes there is nothing to do for a video that waits.
+    if (record.state === "publishing" && record.waitingSince !== undefined) {
+      turns ??= await service.ports.repository.storageTurns(
+        service.ports.now(),
+        service.ports.quota,
+      );
+      if (!turns.has(record.id)) continue;
     }
     if (
       record.state === "queued" ||

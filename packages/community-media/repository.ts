@@ -18,6 +18,7 @@ const defaultQuota = {
   perAccount: 5,
   perCommunity: 100,
   perAccountDaily: 20,
+  perCommunityDaily: 200,
   bytesPerCommunity: 4 * 1024 * 1024 * 1024,
 };
 const erasing = "json_extract(body,'$.erasePending')=1";
@@ -26,6 +27,21 @@ const active = `(state NOT IN ('withdrawn','revoked','expired') OR ${erasing})`;
  * can do nothing more about them. A removal holds its place until it is done. */
 const unfinished = `${active} AND (coalesce(${erasing},0) OR NOT (state='ready' AND
   (purpose='public-feed' OR json_extract(body,'$.submissionId') IS NOT NULL)))`;
+const waiting = "(state='publishing' AND json_extract(body,'$.waitingSince') IS NOT NULL)";
+/** Those that may be sent to storage now, oldest first. The rest wait. */
+const turns = (now: number, communityId: string, quota?: Partial<MediaQuota>) => {
+  const limit = quota?.perCommunityDaily ?? defaultQuota.perCommunityDaily;
+  requireMedia(Number.isSafeInteger(limit) && limit > 0, "media_quota_unconfigured", 503);
+  const free = `max(0, ? - (SELECT count(*) FROM community_media
+    WHERE community_id=? AND json_extract(body,'$.storedAt') > ?))`;
+  return {
+    free,
+    freeValues: [limit, communityId, now - DAY_MS],
+    sql: `SELECT id FROM community_media WHERE community_id=? AND ${waiting}
+      ORDER BY json_extract(body,'$.waitingSince'), id LIMIT ${free}`,
+    values: [communityId, limit, communityId, now - DAY_MS],
+  };
+};
 /** The rule by which recoverCommunityMedia deletes the converted copy of a
  * posted video. The record keeps its key, so the rule is repeated here. */
 const trimmed = `(state='ready' AND ${publication}
@@ -68,7 +84,8 @@ export function mediaCapacity(record: MediaRecord, quota?: Partial<MediaQuota>) 
     },
     {
       code: "media_capacity_full_community",
-      sql: count(unfinished),
+      // One that waits for its turn is not refused, and does not refuse others.
+      sql: count(`${unfinished} AND NOT ${waiting}`),
       values: [communityId, perCommunity],
     },
     // The free space already misses what is stored, but not what was promised to
@@ -217,12 +234,13 @@ export class MediaRepository {
   async save(
     before: MediaRecord,
     changes: Partial<MediaRecord>,
+    fence?: MediaReservationFence,
   ): Promise<MediaRecord> {
     const next = { ...before, ...changes, revision: before.revision + 1 };
     const result = await this.db
       .prepare(
         `UPDATE community_media SET revision=?,state=?,expires_at=?,ready_at=?,body=?
-      WHERE id=? AND community_id=? AND revision=?`,
+      WHERE id=? AND community_id=? AND revision=?${fence ? ` AND (${fence.sql})` : ""}`,
       )
       .bind(
         next.revision,
@@ -233,10 +251,38 @@ export class MediaRepository {
         before.id,
         this.communityId,
         before.revision,
+        ...(fence?.values ?? []),
       )
       .run();
     requireMedia(result.meta.changes === 1, "media_state_changed", 409);
     return next;
+  }
+  /** Whether a video may be sent to storage today. One that has not waited yet
+   * goes behind all that do. */
+  storageTurn(
+    record: MediaRecord,
+    now: number,
+    quota?: Partial<MediaQuota>,
+  ): MediaReservationFence {
+    const turn = turns(now, this.communityId, quota);
+    return record.waitingSince !== undefined
+      ? { sql: `? IN (${turn.sql})`, values: [record.id, ...turn.values] }
+      : {
+          sql: `(SELECT count(*) FROM community_media WHERE community_id=? AND ${waiting}) < ${turn.free}`,
+          values: [this.communityId, ...turn.freeValues],
+        };
+  }
+  async allowed(fence: MediaReservationFence) {
+    return !!(await this.db
+      .prepare(`SELECT 1 AS allowed WHERE ${fence.sql}`)
+      .bind(...fence.values)
+      .first());
+  }
+  /** Waiting videos whose turn it is. */
+  async storageTurns(now: number, quota?: Partial<MediaQuota>) {
+    const { sql, values } = turns(now, this.communityId, quota);
+    const rows = await this.db.prepare(sql).bind(...values).all<{ id: string }>();
+    return new Set(rows.results.map((row) => row.id));
   }
   async records(limit = 100, after = ""): Promise<MediaRecord[]> {
     const rows = await this.db

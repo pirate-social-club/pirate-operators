@@ -168,6 +168,10 @@ export interface MediaRecord extends MediaBinding {
   rendition?: RenditionFacts;
   sealedAt?: number;
   readyAt?: number;
+  /** Since when it waits for its turn, on a day with too many new videos. */
+  waitingSince?: number;
+  /** When its files were first sent to the owner's storage. */
+  storedAt?: number;
   /** Quick looks already requested for the sent public post. */
   receiptWakes?: number;
   /** Quick looks already requested for pins that were not confirmed yet. */
@@ -228,6 +232,8 @@ export interface MediaQuota {
   perCommunity: number;
   /** Videos one member may post in 24 hours. */
   perAccountDaily?: number;
+  /** Videos this community sends to its owner's storage in 24 hours. */
+  perCommunityDaily?: number;
   bytesPerCommunity: number;
   /** What the disk can still take. Known, it replaces bytesPerCommunity. */
   room?: number;
