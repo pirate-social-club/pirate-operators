@@ -137,6 +137,8 @@ test("a send without an answer is never called unsent, and can be checked", asyn
   await vi.waitFor(() => expect(heading()).toContain("Checking this send"));
   expect(offers()).toEqual([]);
 
+  // Let the question from the press end first.
+  await look();
   // The answer comes without a press.
   online = settled = true;
   await look();
