@@ -127,6 +127,12 @@ export const PublishApprovalExpired: Story = {
   name: "publish-approval-expired",
   render: () => <ApprovalPage error="expired" kind="publish" rows={publishRows} />,
 };
+export const PublishingExpired: Story = {
+  name: "publishing-expired", render: () => <StatusPage kind="publishing-expired" />,
+};
+export const PublishingUnavailable: Story = {
+  name: "publishing-unavailable", render: () => <StatusPage kind="publishing-unavailable" />,
+};
 export const Stopped: Story = { name: "stopped", render: () => <StatusPage kind="stopped" /> };
 export const ConnectionLost: Story = {
   name: "connection-lost",

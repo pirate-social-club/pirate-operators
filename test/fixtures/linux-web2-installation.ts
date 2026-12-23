@@ -382,12 +382,15 @@ export async function operatorSigningFixture(
     catch(error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
     return {selectionDigest:digest,grantDigest:selected.grant.sha256,admissionReference:selected.admissionReference,state:unknown ? "unknown" as const : exists ? "attached" as const : "absent" as const};
   }
-  const grants: import("../../deploy/linux/web2-operator-inputs.ts").ManagedOwnerGrantPort = {
-    async prepare(scope: Scope) {
+  function terms(scope: Pick<Scope,"communityId"|"origin"|"ownerWallet"|"policy"|"chainId"|"postsContract"|"publisher">) {
       const body = {schema:"pirate.owner-publishing-grant/1" as const,communityId:scope.communityId,communityOrigin:scope.origin,
         ownerWallet:scope.ownerWallet,policy:scope.policy,destination:{chainId:scope.chainId,postsContract:scope.postsContract,publisher:scope.publisher},
         validFrom:from,expiresAt:until,limits:{songs:3,pinAdds:15,pinBytes:"67108864",recognitionRequests:12,postFeeWei:options.grantPostFeeWei ?? "90000000000000"}};
-      const grant = validateOwnerGrant({...body,sha256:ownerGrantDigest(body as import("../../packages/release/owner-grant.ts").OwnerBudgetGrant)});
+      return validateOwnerGrant({...body,sha256:ownerGrantDigest(body as import("../../packages/release/owner-grant.ts").OwnerBudgetGrant)});
+  }
+  const grants: import("../../deploy/linux/web2-operator-inputs.ts").ManagedOwnerGrantPort = {
+    async prepare(scope: Scope) {
+      const grant = terms(scope);
       const value = {schema:"pirate.web2-configured-owner-grant/1" as const,scope,grant,admissionReference:"explicit-local-fixture-admission"};
       const next = {...value,selectionDigest:hashJson(value)};
       if (!selected) selected=next;
@@ -407,6 +410,6 @@ export async function operatorSigningFixture(
       return observation(digest);
     },
   };
-  return {publisher,grants,attachmentUnknown:(value:boolean)=>{unknown=value;},custodyUnavailable:()=>{custodyUnavailable=true;},waitForGrantExpiry:async()=>{const delay=until*1000-Date.now()+30;if(delay>0)await new Promise(resolve=>setTimeout(resolve,delay));},loseAttachmentReply:(outcome:"before"|"after"="after")=>{loseReply=outcome;},attachmentEffects:()=>effects,
+  return {publisher,grants,terms,attachmentUnknown:(value:boolean)=>{unknown=value;},custodyUnavailable:()=>{custodyUnavailable=true;},waitForGrantExpiry:async()=>{const delay=until*1000-Date.now()+30;if(delay>0)await new Promise(resolve=>setTimeout(resolve,delay));},loseAttachmentReply:(outcome:"before"|"after"="after")=>{loseReply=outcome;},attachmentEffects:()=>effects,
     changeGrantSelection:(_kind:"publisher")=>{wrongPublisher=true;}};
 }

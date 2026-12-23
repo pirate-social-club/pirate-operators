@@ -6,7 +6,7 @@ import { dirname, isAbsolute, resolve } from "node:path";
 import type { Hex } from "viem";
 import { canonical, exact, hashJson, hashText, insist, object } from "../../packages/community/common.ts";
 import { managedDigest, type ManagedPublishingRegistration } from "../../packages/release/managed-publishing-admission.ts";
-import { requireOwnerGrantTime } from "../../packages/release/owner-grant.ts";
+import { requireOwnerGrantTime, type OwnerBudgetGrant } from "../../packages/release/owner-grant.ts";
 import { privateDirectory, type OperationLease } from "./backend-state.ts";
 import { canonicalPublicKeyIdentity, readPrivateJSON, readPrivateText, type SignedRecord, type TrustAnchor } from "./installed-records.ts";
 import { preflightDestination, recordBytes, remember } from "./web2-managed-record.ts";
@@ -82,11 +82,17 @@ async function pendingImport(gate: AttendedGate, installationId: string) {
 export async function firstImport(gate: AttendedGate, installationId: string) {
   if (!await exists(gate.managedInputsFile)) return pendingImport(gate, installationId);
 }
-/** What the paired page may show. It reads only. A packet that cannot be
- * authenticated throws, and every check runs again when it is admitted. */
-export async function publishingDelivery(gate: AttendedGate, installationId: string): Promise<"waiting" | "ready"> {
-  if (await exists(gate.managedInputsFile)) return "ready";
-  return await pendingImport(gate, installationId) ? "ready" : "waiting";
+/** The limits and dates in the record this host already holds. It reads only. */
+export async function installedPublishingTerms(gate: AttendedGate, installationId: string): Promise<OwnerBudgetGrant> {
+  const record = await readPrivateJSON<Request["packet"]["record"]>(gate.managedInputsFile, bound);
+  return authenticateInstalledWeb2ManagedServiceInputs(record, gate.inputsTrust, installationId).r.grant;
+}
+/** What the paired page may show: the delivered limits and dates, or that none
+ * have arrived. It reads only, and accepts and saves nothing. A packet that
+ * cannot be authenticated throws, and every check runs again when it is admitted. */
+export async function publishingDelivery(gate: AttendedGate, installationId: string): Promise<"waiting" | OwnerBudgetGrant> {
+  if (await exists(gate.managedInputsFile)) return installedPublishingTerms(gate, installationId);
+  return (await pendingImport(gate, installationId))?.r.grant ?? "waiting";
 }
 type Import = NonNullable<Awaited<ReturnType<typeof pendingImport>>>;
 

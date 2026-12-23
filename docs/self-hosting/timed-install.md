@@ -203,10 +203,9 @@ The owner runs `ssh -N -L "$PORT:127.0.0.1:$PORT" <their login>`, with the port 
 | `13-approval-1` | wallet connected | approval 1 given |
 | `15-approval-2` | approval 2 offered | approval 2 given |
 | `16-registration` | approval 2 given | “Waiting for publishing” |
-| `20-review-limits` | “Review limits” chosen | dates and limits show |
 | `21-approval-3` | approval 3 given | the page offers approval 4, or is finished |
 
-Between approval 1 and approval 2 the program opens the registration, and the page offers approval 2 by itself. After approval 2 the program closes it, signs, deploys and delivers. The page then offers “Review limits”. Nobody types a command in between. If the program stops, start the same command again.
+Between approval 1 and approval 2 the program opens the registration, and the page offers approval 2 by itself. After approval 2 the program closes it, signs, deploys and delivers. The page then offers approval 3. Nobody types a command in between. If the program stops, start the same command again.
 
 It ends with “Publishing health confirmed”. Do approval 4 next, unless the site has songs only. The administrator:
 
