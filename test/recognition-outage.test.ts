@@ -41,7 +41,7 @@ async function pass(s: StallFixture, id: string, total: number) {
 
 /** The community shows its creator that the audio could not be checked. */
 async function creatorIsTold(s: StallFixture, song: Awaited<ReturnType<StallFixture["song"]>>) {
-  const job = await drive(s.f, song.jobId, 0, 5);
+  const job = await drive(s.f, song.jobId, 0, 5) as Awaited<ReturnType<typeof drive>> & { error_code: string | null };
   assert.deepEqual([job.phase, job.error_code], ["failed", "recognition_original_unresolved"]);
 }
 
@@ -141,7 +141,7 @@ test("audio without a fingerprint ends its own song and stops nobody", { timeout
   } finally { await s.f.dispose(); }
 });
 
-const endPermission = (s: StallFixture, community: string) =>
+const endPermission = (s: StallFixture, community: `0x${string}`) =>
   s.f.grants.set(community, { ...s.f.grants.get(community)!, expiresAt: Math.floor(s.now() / 1000) });
 
 test("a repeat that cannot be sent leaves the gate free, and its song ends after a week", { timeout: 120_000 }, async () => {

@@ -114,7 +114,7 @@ for (const [name, phase] of [
 
     const { controller, asked, saved } = await page(f, author, song as never);
     const view = await controller.observe();
-    assert.equal(view.submissionId, song.submissionId);
+    assert.equal("submissionId" in view && view.submissionId, song.submissionId);
     if (phase === "failed") {
       assert.equal(view.status, "processing_failed");
       assert.equal("reasonCode" in view && view.reasonCode, code);

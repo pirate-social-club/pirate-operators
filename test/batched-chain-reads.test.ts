@@ -177,7 +177,7 @@ test("a read whose caller left before the batch went out is not sent", async () 
   const left = assert.rejects(ask(3, later.signal), /caller left/), stayed = ask(4);
   later.abort(new Error("caller left"));
   await left;
-  assert.equal((await (await stayed).json()).result, "0x4");
+  assert.equal((await (await stayed).json() as { result: unknown }).result, "0x4");
   assert.deepEqual(sent.map((body) => JSON.parse(body).id), [4]);
 });
 
@@ -235,7 +235,7 @@ test("an endpoint that refuses batches gets single reads, a few at a time, and n
     });
     const ask = async (id: number) => (await (await send("http://node.invalid", {
       method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id, method: "eth_getBalance", params: [account(id)] }),
-    })).json()).result;
+    })).json() as { result: unknown }).result;
     const ids = Array.from({ length: 15 }, (_, n) => n + 1), wanted = ids.map((id) => `0x${id.toString(16)}`);
     assert.deepEqual(await Promise.all(ids.map(ask)), wanted);
     assert.deepEqual(await Promise.all(ids.map(ask)), wanted);
