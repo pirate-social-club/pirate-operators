@@ -960,12 +960,15 @@ test("swiping to the next For You video when unmuted autoplay is refused falls b
   const video1 = host.querySelector<HTMLVideoElement>(
     `[data-media-post="${item1.id}"] video`,
   )!;
+  installPausedGetter(video1, stateOf(video1));
+  video1.dispatchEvent(new Event("loadedmetadata"));
+  // The next one is asked for once this one has a frame to show.
+  video1.dispatchEvent(new Event("loadeddata"));
+  await settle();
   const video2 = host.querySelector<HTMLVideoElement>(
     `[data-media-post="${item2.id}"] video`,
   )!;
-  installPausedGetter(video1, stateOf(video1));
   installPausedGetter(video2, stateOf(video2));
-  video1.dispatchEvent(new Event("loadedmetadata"));
   video2.dispatchEvent(new Event("loadedmetadata"));
   await settle();
 
