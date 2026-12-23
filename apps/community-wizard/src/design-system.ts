@@ -13,6 +13,7 @@ export {
   IconArrowLeft,
   IconCheck,
   IconCheckCircle,
+  IconClock,
   IconCopy,
   IconGlobe,
   IconImage,

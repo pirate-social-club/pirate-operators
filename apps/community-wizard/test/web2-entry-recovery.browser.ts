@@ -68,8 +68,7 @@ test.describe("Wizard entry fast path and session/transport recovery", () => {
 
       await page.reload();
       await expect(heading("Setup session ended")).toBeVisible();
-      await expect(page.getByText("Your community keeps running.", { exact: true })).toBeVisible();
-      await expect(page.getByText("You’re signed out of setup. Contact your operator to continue.", { exact: true })).toBeVisible();
+      await expect(page.getByText("Ask your server operator to restart setup.", { exact: true })).toBeVisible();
       await expect(page.locator("body")).not.toContainText("private foreground terminal");
       await expect(reloadButton).toBeVisible();
       expect(await page.locator("body").innerText()).not.toContain("operator_authorization_required");
@@ -127,8 +126,7 @@ test.describe("Wizard entry fast path and session/transport recovery", () => {
 
       await page.goto(f.origin + "/");
       await expect(heading("Setup session ended")).toBeVisible();
-      await expect(page.getByText("Your community keeps running.", { exact: true })).toBeVisible();
-      await expect(page.getByText("You’re signed out of setup. Contact your operator to continue.", { exact: true })).toBeVisible();
+      await expect(page.getByText("Ask your server operator to restart setup.", { exact: true })).toBeVisible();
       await expect(page.locator("body")).not.toContainText("private foreground terminal");
       await expect(reloadButton).toBeVisible();
       await expect(page.getByRole("navigation", { name: "Hosting setup" })).toHaveCount(0);
@@ -143,7 +141,7 @@ test.describe("Wizard entry fast path and session/transport recovery", () => {
       await context.clearCookies();
       await page.reload();
       await expect(heading("Setup session ended")).toBeVisible();
-      await expect(page.getByText("Your community keeps running.", { exact: true })).toBeVisible();
+      await expect(page.getByText("Ask your server operator to restart setup.", { exact: true })).toBeVisible();
       await expect(page.getByRole("navigation", { name: "Hosting setup" })).toHaveCount(0);
       expect(legacyStateGets).toBe(0);
 
@@ -193,7 +191,7 @@ test.describe("Wizard entry fast path and session/transport recovery", () => {
       await page.route("**/api/web2/state", abortHandler);
       await page.goto(f.origin + "/?setup=linux-web2");
       await expect(heading("Lost connection to your server")).toBeVisible();
-      await expect(page.getByText("Run your ssh command again, then reload this page.", { exact: true })).toBeVisible();
+      await expect(page.getByText("Reconnect, then reload this page.", { exact: true })).toBeVisible();
       await expect(reloadButton).toBeVisible();
       await checkMobileAndDesktopLayout(page, "linux-web2-connection-lost");
 
@@ -205,7 +203,7 @@ test.describe("Wizard entry fast path and session/transport recovery", () => {
       await page.route("**/api/linux/state", abortHandler);
       await page.goto(f.origin + "/");
       await expect(heading("Lost connection to your server")).toBeVisible();
-      await expect(page.getByText("Run your ssh command again, then reload this page.", { exact: true })).toBeVisible();
+      await expect(page.getByText("Reconnect, then reload this page.", { exact: true })).toBeVisible();
       await expect(reloadButton).toBeVisible();
       await expect(page.getByRole("navigation", { name: "Hosting setup" })).toHaveCount(0);
       expect(legacyStateGets).toBe(0);

@@ -90,7 +90,7 @@ Preflight, inspection and Dance verification are operator commands. The Wizard d
 | --- | --- | --- |
 | Setup preflight | Connect your wallet | The owner connects |
 | Dance contract `verify` | Connect your wallet | The owner connects |
-| `deploy`, `recover`, `init` or `seal` | You can leave now | Finish delivery. The page then shows Turn on publishing, and the owner reviews the limits for Approval 3 |
+| `deploy`, `recover`, `init` or `seal` | Waiting for publishing | Finish delivery. The page then shows Turn on publishing, with the limits under Details, and the owner gives Approval 3 |
 | `attach` or `health` | Turn on Study, Karaoke, and Dance | The owner gives Approval 4 |
 
 The signed host policy names both contracts, so finish Dance verification before the owner connects. The Wizard also checks the two contracts, and for a first installation that check reads the current block. It can pass while `verify` still waits, and it does not replace `verify`.
@@ -112,7 +112,7 @@ If the owner must reload during a wait, the page first shows “Picking up where
 | Setup stopped | Registration was not confirmed. | The page stopped checking. Try again continues the original registration |
 | Setup stopped | The network is still confirming activation. | The page stopped checking. Try again checks the saved transaction for another 15 minutes |
 
-“Setup stopped” always adds “Your progress is saved.” It explains the reason in plain words and does not print an error code. The server’s reply still contains the code for the reviewer.
+“Setup stopped” gives the reason in plain words, or “Your progress is saved.” when there is none. It does not print an error code. The server’s reply still contains the code for the reviewer.
 
 Visitors to the public site can see “The network is confirming this community’s registration. Try again shortly.” while the registration is included but not safe.
 

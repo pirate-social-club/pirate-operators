@@ -28,8 +28,8 @@ const MESSAGES = {
   empty: "Enter a key.",
   "not-saved": "Not saved. Enter the key again.",
   unreachable: "Couldn’t reach ElevenLabs. Try again.",
-  "saved-unchecked": "Key saved. Couldn’t reach ElevenLabs to check it. Try again.",
-  unconfirmed: "Couldn’t confirm the key was saved. Check again.",
+  "saved-unchecked": "Key saved. Couldn’t reach ElevenLabs.",
+  unconfirmed: "Couldn’t confirm the key was saved.",
 } as const;
 
 const sentenceList = (names: string[]) =>

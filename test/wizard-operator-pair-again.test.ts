@@ -188,7 +188,7 @@ test("real Chromium pairs again after the real pairing service restarts, in the 
   const [frontPort, innerPort] = [await freePort(), await freePort()];
   const origin = "http://127.0.0.1:" + frontPort;
   const posts: string[] = [];
-  const html = `<!doctype html><h1>Turn on publishing</h1><button>Review limits</button><script>
+  const html = `<!doctype html><h1>Turn on publishing</h1><button>Approve</button><script>
     const post = (action) => fetch("/api/web2/" + action, { method: "POST", body: "{}" });
     post("signing-preflight");
     document.querySelector("button").onclick = () => post("publishing-prepare");</script>`;
@@ -231,7 +231,7 @@ test("real Chromium pairs again after the real pairing service restarts, in the 
   };
   assert.equal(await status(), 200);
 
-  const review = page.getByRole("button", { name: "Review limits", exact: true });
+  const review = page.getByRole("button", { name: "Approve", exact: true });
   await pairing.lock();
   await review.click();
   await first.operator.close();

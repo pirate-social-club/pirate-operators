@@ -2,11 +2,12 @@
 // title, one line and at most one button. Setup waits may also list their
 // real steps (owner ruling 2026-12-06), from durable runner facts only; see
 // setup-progress.ts.
-import { createEffect, createSignal, For, Show } from "solid-js";
+import { createEffect, createSignal, For, Match, Show, Switch } from "solid-js";
 import {
   Button,
   IconCheck,
   IconCheckCircle,
+  IconClock,
   IconWarningCircle,
   Spinner,
   Type,
@@ -129,40 +130,70 @@ export function WaitPage(props: WaitPageProps) {
   );
 }
 
-const FIRST_SONG = "Your first song needs three MP3 files: the full song, the instrumental and the vocals.";
-
-/** The owner's break before approval 3, while the operator delivers publishing. */
-export function PublishingGapPage(props: { reconnecting?: boolean }) {
+/** Before approval 3, until the operator has delivered publishing. */
+export function PublishingWaitPage(props: { reconnecting?: boolean }) {
   return (
     <SetupShell>
-      <section aria-live="polite" class="flex flex-col items-center gap-5">
-        <IconCheckCircle class="size-14 text-success" />
-        <StateText line="Your operator will tell you when approval 3 is ready. Come back in this browser." title="You can leave now" />
-        <Type as="p" class="text-center text-sm text-muted-foreground" variant="body">
-          {props.reconnecting ? "Reconnecting. Your setup is saved." : "Preparing publishing"}
-        </Type>
-        <Type as="p" class="text-center" variant="body">{FIRST_SONG}</Type>
+      <section aria-busy="true" aria-live="polite" class="flex flex-col items-center gap-5">
+        <Spinner class="size-14 text-primary" />
+        <StateText
+          line={
+            props.reconnecting
+              ? "Reconnecting. Your setup is saved."
+              : "Your server operator turns it on. You can leave this page."
+          }
+          title="Waiting for publishing"
+        />
       </section>
     </SetupShell>
   );
 }
 
-type StatusKind = "live" | "stopped" | "cant-continue" | "transaction-failed" | "connection-lost" | "session-ended";
+type StatusKind = "live" | "stopped" | "publishing-expired" | "publishing-unavailable" | "cant-continue" | "transaction-failed" | "connection-lost" | "session-ended";
 
-const STATUSES: Record<Exclude<StatusKind, "live">, { title: string; line: string; detail?: string; action?: string }> = {
+interface Status {
+  title: string;
+  line: string;
+  /** Colour of the mark. Red when it is not given. */
+  mark?: string;
+  /** A warning mark when it is not given. */
+  icon?: "clock" | "question";
+  action?: "Try again" | "Reload" | "Check again";
+}
+
+const STATUSES: Record<Exclude<StatusKind, "live">, Status> = {
   stopped: { title: "Setup stopped", line: "Your progress is saved.", action: "Try again" },
-  "cant-continue": { title: "Setup can’t continue", line: "This server can’t install communities." },
+  "cant-continue": {
+    title: "This server isn’t ready",
+    line: "Ask your server operator to finish setting it up.",
+    mark: "text-warning",
+    action: "Reload",
+  },
+  "publishing-expired": {
+    title: "Publishing has expired",
+    line: "Ask your server operator to renew it.",
+    mark: "text-muted-foreground",
+    icon: "clock",
+    action: "Check again",
+  },
+  "publishing-unavailable": {
+    title: "Couldn’t check publishing",
+    line: "Your setup is saved.",
+    mark: "text-warning",
+    icon: "question",
+    action: "Check again",
+  },
   // Final: a reverted network transaction does not change by retrying.
-  "transaction-failed": { title: "Setup can’t continue", line: "A network transaction failed." },
+  "transaction-failed": { title: "Setup can’t continue", line: "A transaction failed. Contact your server operator." },
   "connection-lost": {
     title: "Lost connection to your server",
-    line: "Run your ssh command again, then reload this page.",
+    line: "Reconnect, then reload this page.",
     action: "Reload",
   },
   "session-ended": {
     title: "Setup session ended",
-    line: "Your community keeps running.",
-    detail: "You’re signed out of setup. Contact your operator to continue.",
+    line: "Ask your server operator to restart setup.",
+    mark: "text-muted-foreground",
     action: "Reload",
   },
 };
@@ -175,11 +206,31 @@ export interface StatusPageProps {
   href?: string;
   /** Stopped only: validated runner code. Kept as an attribute, never printed. */
   code?: string;
-  /** Stopped only: runner correction or pending-step message. */
+  /** Stopped only: runner correction or pending-step message, in place of the line. */
   detail?: string;
+  /** Omit it for Reload, which then loads this page again. */
   onAction?: () => void;
   /** Live only: rows below, such as Telegram. */
   children?: JSX.Element;
+}
+
+function QuestionCircle(props: { class?: string }) {
+  return (
+    <svg
+      aria-hidden="true"
+      class={props.class}
+      fill="none"
+      stroke="currentColor"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      stroke-width="1.5"
+      viewBox="0 0 24 24"
+    >
+      <circle cx="12" cy="12" r="9" />
+      <path d="M9.5 9.5a2.5 2.5 0 1 1 3.6 2.2c-.7.4-1.1.9-1.1 1.8" />
+      <path d="M12 16.5h.01" />
+    </svg>
+  );
 }
 
 export function StatusPage(props: StatusPageProps) {
@@ -200,9 +251,6 @@ export function StatusPage(props: StatusPageProps) {
             <>
               <IconCheckCircle class="size-14 text-success" />
               <StateText line={props.domain} title="Your community is live" />
-              <Type as="p" class="text-center text-sm text-muted-foreground" variant="body">
-                Post when your operator says the site is ready. {FIRST_SONG}
-              </Type>
               <div class="flex justify-center pt-2">
                 <a class={cn(buttonVariants({ size: "lg" }), "px-7")} href={props.href ?? `https://${props.domain}`}>
                   Open community
@@ -213,19 +261,23 @@ export function StatusPage(props: StatusPageProps) {
         >
           {(status) => (
             <>
-              <IconWarningCircle class="size-14 text-destructive-text" />
-              <StateText line={status().line} title={status().title} />
-              <Show when={stopped()?.detail ?? status().detail}>
-                {(detail) => (
-                  <Type as="p" class="max-w-md text-center text-sm text-muted-foreground" variant="body">
-                    {detail()}
-                  </Type>
-                )}
-              </Show>
+              <Switch fallback={<IconWarningCircle class={cn("size-14", status().mark ?? "text-destructive-text")} />}>
+                <Match when={status().icon === "clock"}>
+                  <IconClock class={cn("size-14", status().mark)} />
+                </Match>
+                <Match when={status().icon === "question"}>
+                  <QuestionCircle class={cn("size-14", status().mark)} />
+                </Match>
+              </Switch>
+              <StateText line={stopped()?.detail ?? status().line} title={status().title} />
               <Show when={status().action}>
                 {(action) => (
                   <div class="flex justify-center pt-2">
-                    <Button class="px-7" onClick={props.onAction} size="lg">
+                    <Button
+                      class="px-7"
+                      onClick={props.onAction ?? (action() === "Reload" ? () => window.location.reload() : undefined)}
+                      size="lg"
+                    >
                       {action()}
                     </Button>
                   </div>

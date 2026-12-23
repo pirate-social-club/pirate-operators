@@ -1,6 +1,6 @@
 import { test, expect, type Page } from "@playwright/test";
 import { hashJson } from "../../../packages/community/common.ts";
-import type { Web2WizardView } from "../src/web2-api.ts";
+import type { OwnerBudgetGrant } from "../../../packages/release/owner-grant.ts";
 import { fileURLToPath } from "node:url";
 import { mkdtemp, readFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -86,23 +86,25 @@ async function driveToPublishApproval(
   return { heading, initiateWindow };
 }
 
-async function expectTerms(page: Page, view: Web2WizardView) {
-  const { authorization, selection, typedData } = view.publishing!;
+/** Prepares approval 3 as another tab would, and opens the page on it. */
+async function openPrepared(page: Page, f: Awaited<ReturnType<typeof hostedWizardFixture>>) {
+  await f.send("publishing-prepare", { ownerWallet: f.prepareInput.controller, rolesReviewed: true });
+  await page.reload();
+}
+
+/** Opens Details, which starts closed, and reads every limit and date. */
+async function expectTerms(page: Page, grant: OwnerBudgetGrant) {
+  const details = page.locator("main details");
+  if (!(await details.evaluate((element) => (element as HTMLDetailsElement).open))) await details.locator("summary").click();
   const instant = (seconds: number) => new Date(seconds * 1000).toISOString().slice(0, 19).replace("T", " ") + " UTC";
-  expect(typedData.message).toMatchObject({
-    validFrom: String(selection.grant.validFrom), expiresAt: String(selection.grant.expiresAt),
-  });
-  await expect(page.getByText("Approval", { exact: true })).toBeVisible();
-  await expect(page.getByText("Limits", { exact: true })).toBeVisible();
-  await expect(page.getByText("Wallet authorization", { exact: true })).toHaveCount(0);
-  await expect(page.getByText("Managed grant limits", { exact: true })).toHaveCount(0);
   await expect(page.locator("main dt")).toHaveText([
     "Owner", "Publisher", "Starts", "Ends", "Songs",
     "Storage", "Uploads", "Song checks", "Post fees",
   ]);
   const values = page.locator("main dd");
+  await expect(values.first()).toBeVisible();
   await expect(values).toHaveText([
-    authorization.ownerWallet, "This server", instant(authorization.validFrom), instant(authorization.expiresAt),
+    grant.ownerWallet, "This server", instant(grant.validFrom), instant(grant.expiresAt),
     "3", "0.0625 GiB", "15", "12", "0.009007199254740993 ETH",
   ]);
   await expect(values.nth(5)).toHaveAttribute("title", "67108864 bytes");
@@ -160,8 +162,24 @@ test("fresh-install publishing approval omits editable owner input and binds con
     await expect(page.getByLabel("Publishing owner wallet")).toHaveCount(0);
     expect(prepareBodies).toHaveLength(0);
 
+    // Everything the owner can read here comes from a plain read. Opening the
+    // page twice has prepared nothing and opened no window.
     const approve = page.getByRole("button", { name: "Approve", exact: true });
-    await expect(approve).toHaveCount(0);
+    await expect(approve).toBeEnabled();
+    await expect(page.locator("main details")).not.toHaveAttribute("open", "");
+    const offered = await fDefault.state();
+    expect(offered.publishing).toBeNull();
+    const terms = offered.publishingTerms!;
+    await expectTerms(page, terms);
+    for (const [width, height, rail] of [[1440, 900, true], [390, 844, false]] as const) {
+      await page.setViewportSize({ width, height });
+      expect(await page.evaluate(setupLayoutProblems, { rail })).toEqual([]);
+    }
+    expect(prepareBodies).toHaveLength(0);
+    expect(ctx.pages()).toHaveLength(1);
+
+    // One press reserves the window and fixes the limits. Until the server has
+    // answered, the window holds no request.
     let unblock!: () => void;
     const waiting = new Promise<void>(resolve => { unblock = resolve; });
     await page.route("**/api/web2/publishing-prepare", async route => {
@@ -169,32 +187,22 @@ test("fresh-install publishing approval omits editable owner input and binds con
       await waiting;
       await route.fulfill({ response });
     }, { times: 1 });
-    await page.getByRole("button", { name: "Review limits" }).click();
-    await expect.poll(async () => Boolean((await fDefault.state()).publishing)).toBe(true);
-    await expect(approve).toHaveCount(0);
-    await expect(page.getByText("Songs", { exact: true })).toHaveCount(0);
-    unblock();
-    await expect(approve).toBeEnabled();
-    const reviewed = await fDefault.state();
-    await expectTerms(page, reviewed);
-    expect(signed).toHaveLength(0);
-    expect(authorizations).toHaveLength(0);
-    for (const [width, height, rail] of [[1440, 900, true], [390, 844, false]] as const) {
-      await page.setViewportSize({ width, height });
-      expect(await page.evaluate(setupLayoutProblems, { rail })).toEqual([]);
-    }
-
-    // The driver remounts the previously prepared original with POSTs closed.
-    await page.reload();
-    await expectTerms(page, reviewed);
-    await expect(approve).toBeEnabled();
-    expect(prepareBodies).toHaveLength(1);
     const signing = initiateWindow("Approve");
+    await expect.poll(async () => Boolean((await fDefault.state()).publishing)).toBe(true);
+    expect(ctx.pages().at(-1)!.url()).toBe("about:blank");
+    expect(signed).toHaveLength(0);
+    unblock();
     await expect.poll(() => signed.length).toBe(1);
-    await expectTerms(page, reviewed);
+    const reviewed = await fDefault.state();
+    expect(reviewed.publishing!.selection.grant).toEqual(terms);
+    expect(reviewed.publishingTerms).toBeUndefined();
+    expect(reviewed.publishing!.typedData.message).toMatchObject({
+      validFrom: String(terms.validFrom), expiresAt: String(terms.expiresAt),
+    });
+    await expectTerms(page, terms);
     expect(signed).toEqual([reviewed.publishing!.typedData]);
     expect(authorizations).toHaveLength(0);
-    expect((await fDefault.state()).publishing).toEqual(reviewed.publishing);
+    expect(prepareBodies).toHaveLength(1);
     release();
     await signing;
     await skipTelegramStep(page);
@@ -247,11 +255,10 @@ for (const change of ["revision", "limits", "expiry", "invalid grant", "wrong wi
       page.on("request", req => {
         if (req.method() === "POST" && req.url().endsWith("/api/web2/publishing-authorize")) posts++;
       });
-      await expect(approve).toHaveCount(0);
-      await page.getByRole("button", { name: "Review limits" }).click();
+      await openPrepared(page, f);
       await expect(approve).toBeEnabled();
       const reviewed = await f.state();
-      await expectTerms(page, reviewed);
+      await expectTerms(page, reviewed.publishing!.selection.grant);
       expect(reviewed.publishing?.authorized).toBe(false);
       expect(popups).toHaveLength(0);
 
@@ -288,7 +295,8 @@ for (const change of ["revision", "limits", "expiry", "invalid grant", "wrong wi
         await expect(heading("Setup stopped")).toBeVisible();
       } else {
         if (change !== "expiry") await page.reload();
-        await expect(page.getByRole("alert")).toContainText("Publishing limits");
+        await expect(heading(change === "expiry" ? "Publishing has expired" : "Couldn’t check publishing")).toBeVisible();
+        await expect(page.getByRole("button", { name: "Check again", exact: true })).toBeVisible();
         await expect(approve).toHaveCount(0);
       }
       await expect(page.getByText("Songs", { exact: true })).toHaveCount(0);
@@ -301,6 +309,206 @@ for (const change of ["revision", "limits", "expiry", "invalid grant", "wrong wi
       expect(posts).toBe(0);
       expect((await f.state()).publishing?.authorized).toBe(false);
     } finally {
+      await f.close();
+      process.chdir(previous);
+    }
+  });
+}
+
+test("two tabs on Approval 3 prepare one thing and ask for one signature each", async ({ page, context }) => {
+  test.setTimeout(180_000);
+  const previous = process.cwd();
+  process.chdir(fileURLToPath(new URL("../../../", import.meta.url)));
+  const f = await hostedWizardFixture({ publishing: true, grantPostFeeWei: "9007199254740993",
+    signingOrigin: "https://signing.fixture.example", scriptedInstallation: true });
+  try {
+    const signed: unknown[] = [];
+    const { heading } = await driveToPublishApproval(page, context, f, async (typed) => { signed.push(typed); });
+    const other = await context.newPage();
+    await other.goto(f.origin + "/?setup=linux-web2");
+    const approve = (tab: Page) => tab.getByRole("button", { name: "Approve", exact: true });
+    await expect(approve(other)).toBeEnabled();
+    expect((await f.state()).publishing).toBeNull();
+    const { publishingTerms: terms, revision } = await f.state();
+
+    // Both read the page before either pressed. This tab's request to prepare
+    // arrives after the other tab's was saved.
+    const replies: number[] = [];
+    await page.route("**/api/web2/publishing-prepare", async (route) => {
+      await f.send("publishing-prepare", { ownerWallet: f.prepareInput.controller, rolesReviewed: true });
+      const response = await route.fetch();
+      replies.push(response.status());
+      await route.fulfill({ response });
+    });
+    const authorized = page.waitForResponse("**/api/web2/publishing-authorize");
+    await approve(page).click();
+    expect((await authorized).status()).toBe(200);
+    expect(replies).toEqual([409]);
+    const saved = await f.state();
+    expect(saved.revision).toBeGreaterThan(revision);
+    expect(saved.publishing).toMatchObject({ authorized: true, selection: { grant: terms } });
+    expect(signed).toEqual([saved.publishing!.typedData]);
+    await skipTelegramStep(page);
+    await expect(heading("Your community is live")).toBeVisible({ timeout: 15_000 });
+
+    // The tab left behind moves on without asking for a second signature.
+    const posts: string[] = [];
+    other.on("request", (request) => { if (request.method() === "POST") posts.push(new URL(request.url()).pathname); });
+    await approve(other).click();
+    await expect(approve(other)).toHaveCount(0, { timeout: 15_000 });
+    await expect(other.getByRole("heading", { level: 1, name: "Setup stopped" })).toHaveCount(0);
+    expect(posts.filter((path) => path.includes("publishing-"))).toEqual([]);
+    expect(signed).toHaveLength(1);
+    expect(f.attachmentEffects()).toBe(1);
+  } finally {
+    await f.close();
+    process.chdir(previous);
+  }
+});
+
+for (const change of ["delivered again", "prepared differently", "blocked window"] as const) {
+  test(`one press on Approval 3 signs only the terms on the page (${change})`, async ({ page, context }) => {
+    test.setTimeout(180_000);
+    const previous = process.cwd();
+    process.chdir(fileURLToPath(new URL("../../../", import.meta.url)));
+    const f = await hostedWizardFixture({ publishing: true, grantPostFeeWei: "9007199254740993",
+      signingOrigin: "https://signing.fixture.example", scriptedInstallation: true });
+    try {
+      const signed: unknown[] = [];
+      const { heading } = await driveToPublishApproval(page, context, f, async (typed) => { signed.push(typed); });
+      const approve = page.getByRole("button", { name: "Approve", exact: true });
+      await expect(approve).toBeEnabled();
+      const posts: string[] = [];
+      let navigations = 0;
+      page.on("request", (request) => {
+        if (request.method() === "POST") posts.push(new URL(request.url()).pathname.split("/").pop()!);
+      });
+      context.on("request", (request) => {
+        if (request.isNavigationRequest() && new URL(request.url()).pathname === "/operator-signing") navigations++;
+      });
+      const raised = (grant: OwnerBudgetGrant) => {
+        grant.limits.songs = 4;
+        const { sha256: _old, ...unsigned } = grant;
+        grant.sha256 = hashJson(unsigned);
+      };
+      if (change === "blocked window") await page.evaluate(() => { window.open = () => null; });
+      else await page.route(change === "delivered again" ? "**/api/web2/state" : "**/api/web2/publishing-prepare", async (route) => {
+        const response = await route.fetch();
+        const body = await response.json();
+        const view = body.view;
+        raised(change === "delivered again" ? view.publishingTerms : view.publishing.selection.grant);
+        await route.fulfill({ response, json: body });
+      }, { times: 1 });
+      await approve.click();
+      if (change === "blocked window") {
+        await expect(page.getByText("Allow pop-ups for this page, then approve again.", { exact: true })).toBeVisible();
+        await expect(approve).toBeEnabled();
+      } else await expect(heading("Setup stopped")).toBeVisible();
+      expect(posts).toEqual(change === "prepared differently" ? ["publishing-prepare"] : []);
+      expect(navigations).toBe(0);
+      expect(signed).toEqual([]);
+      expect(context.pages()).toHaveLength(1);
+      const { publishing } = await f.state();
+      if (change === "prepared differently") expect(publishing?.authorized).toBe(false);
+      else expect(publishing).toBeNull();
+    } finally {
+      await f.close();
+      process.chdir(previous);
+    }
+  });
+}
+
+for (const outcome of ["preparation fails", "preparation is saved", "reply is lost", "another tab stops", "another tab finishes"] as const) {
+  test(`closing the wallet window on Approval 3 never strands the page (${outcome})`, async ({ page, context }) => {
+    test.setTimeout(180_000);
+    const previous = process.cwd();
+    process.chdir(fileURLToPath(new URL("../../../", import.meta.url)));
+    const f = await hostedWizardFixture({ publishing: true, grantPostFeeWei: "9007199254740993",
+      signingOrigin: "https://signing.fixture.example", scriptedInstallation: true });
+    const release = barrier(), sent = barrier();
+    try {
+      const signed: unknown[] = [];
+      await driveToPublishApproval(page, context, f, async (typed) => { signed.push(typed); });
+      const approve = (tab: Page) => tab.getByRole("button", { name: "Approve", exact: true });
+      await expect(approve(page)).toBeEnabled();
+      const elsewhere = outcome.startsWith("another tab");
+      const other = elsewhere ? await context.newPage() : undefined;
+      if (other) {
+        await other.goto(f.origin + "/?setup=linux-web2");
+        await expect(approve(other)).toBeEnabled();
+      }
+      const prepares: string[] = [];
+      page.on("request", (request) => {
+        if (new URL(request.url()).pathname.endsWith("/publishing-prepare")) prepares.push(request.method());
+      });
+      // The server answers "busy" for as long as somebody's preparation runs.
+      let running = elsewhere, dropped = 0;
+      await page.route("**/api/web2/state", async (route) => {
+        if (dropped-- > 0) return route.abort();
+        const response = await route.fetch();
+        const body = await response.json();
+        if (running) body.view.busy = true;
+        sent.resolve();
+        await route.fulfill({ response, json: body });
+      });
+      if (!elsewhere) await page.route("**/api/web2/publishing-prepare", async (route) => {
+        running = true;
+        sent.resolve();
+        await release.promise;
+        if (outcome === "reply is lost") {
+          // Saved, but the page never hears it, and the next read fails too.
+          await route.fetch();
+          dropped = 1;
+          await route.abort();
+          setTimeout(() => { running = false; }, 1_500);
+          return;
+        }
+        running = false;
+        if (outcome === "preparation fails") return route.fulfill({ status: 503, json: { error: "managed_inputs_unavailable" } });
+        await route.fulfill({ response: await route.fetch() });
+      });
+      const opening = page.waitForEvent("popup");
+      await approve(page).click();
+      const popup = await opening;
+      if (elsewhere) await sent.promise;
+      else await expect.poll(() => prepares.length).toBe(1);
+      await popup.close();
+      // The page notices a closed window within 100 ms.
+      await page.waitForTimeout(500);
+      await expect(page.getByRole("heading", { name: "Installing your community" })).toHaveCount(0);
+      // Another press waits for the first one.
+      await page.evaluate(() => {
+        for (const button of document.querySelectorAll("button")) if (button.textContent?.includes("Approve")) button.click();
+      });
+      expect(context.pages()).toHaveLength(elsewhere ? 2 : 1);
+      if (outcome === "another tab finishes") {
+        const authorized = other!.waitForResponse("**/api/web2/publishing-authorize");
+        await approve(other!).click();
+        expect((await authorized).status()).toBe(200);
+      }
+      running = elsewhere ? false : running;
+      release.resolve();
+      if (outcome === "another tab finishes") {
+        await expect(approve(page)).toHaveCount(0, { timeout: 15_000 });
+        await expect(page.getByRole("heading", { level: 1, name: "Setup stopped" })).toHaveCount(0);
+        expect(signed).toHaveLength(1);
+      } else {
+        await expect(page.getByText("Approval didn’t finish.", { exact: true })).toBeVisible({ timeout: 15_000 });
+        await expect(approve(page)).toBeEnabled();
+        expect(signed).toEqual([]);
+      }
+      if (outcome === "reply is lost") {
+        // What was saved is used, not prepared again.
+        const authorized = page.waitForResponse("**/api/web2/publishing-authorize");
+        await approve(page).click();
+        expect((await authorized).status()).toBe(200);
+        expect(signed).toHaveLength(1);
+      }
+      expect(prepares).toHaveLength(elsewhere ? 0 : 1);
+    } finally {
+      release.resolve();
+      // The page keeps reading its state until the end.
+      await page.unrouteAll({ behavior: "ignoreErrors" });
       await f.close();
       process.chdir(previous);
     }
@@ -410,7 +618,7 @@ for (const scenario of ["slow", "denied", "changed", "driver denied", "driver dr
       expect(child.isClosed()).toBe(false);
       expect(handoff.spent()).toBe(false);
       expect([...prompts, ...notices, ...signed, ...posts]).toEqual([]);
-      await expectTerms(page, original);
+      await expectTerms(page, original.publishing!.selection.grant);
       if (scenario === "closed") await child.close();
       if (scenario === "replaced") await child.goto("about:blank#replaced");
       if (scenario === "second child") {
@@ -424,7 +632,7 @@ for (const scenario of ["slow", "denied", "changed", "driver denied", "driver dr
       if (reached) {
         await expect.poll(() => signed.length, { timeout: 15_000 }).toBe(1);
         await expect.poll(() => notices).toEqual([signingOrigin + "/operator-signing?openerOrigin=" + encodeURIComponent(f.origin)]);
-        await expectTerms(page, original);
+        await expectTerms(page, original.publishing!.selection.grant);
         expect(await page.evaluate(setupLayoutProblems, { rail: true })).toEqual([]);
         expect(signed).toEqual([original.publishing!.typedData]);
         expect(prompts).toEqual([true]);
@@ -501,13 +709,9 @@ for (const skewMinutes of [-2, 2] as const) {
       await page.clock.setFixedTime(Date.now() + skewMinutes * 60_000);
       const { heading, initiateWindow } = await driveToPublishApproval(page, ctx, f);
       const approve = page.getByRole("button", { name: "Approve", exact: true });
-      await expect(approve).toHaveCount(0);
-      await page.getByRole("button", { name: "Review limits" }).click();
       await expect(approve).toBeEnabled();
-      const reviewed = await f.state();
-      await expectTerms(page, reviewed);
+      await expectTerms(page, (await f.state()).publishingTerms!);
       await page.reload();
-      await expectTerms(page, reviewed);
       await expect(approve).toBeEnabled();
       await initiateWindow("Approve");
       await skipTelegramStep(page);
@@ -549,8 +753,7 @@ test("Approval 3 expired unauthorized preparation shows honest expired refusal o
   try {
     const { heading } = await driveToPublishApproval(page, ctx, f);
     const approve = page.getByRole("button", { name: "Approve", exact: true });
-    await page.getByRole("button", { name: "Review limits" }).click();
-    await expect.poll(async () => Boolean((await f.state()).publishing)).toBe(true);
+    await openPrepared(page, f);
     await f.waitForGrantExpiry();
     const afterExpiry = await f.state();
     expect(afterExpiry.publishing).toMatchObject({
@@ -563,23 +766,17 @@ test("Approval 3 expired unauthorized preparation shows honest expired refusal o
     });
     const postsBeforeReload = posts.length;
     await page.reload();
-    await expect(heading("Turn on publishing")).toBeVisible();
-    await expect(page.getByRole("alert")).toContainText(
-      "Publishing limits expired. Update the host publishing grant to continue.",
-    );
+    await expect(heading("Publishing has expired")).toBeVisible();
+    await expect(page.getByRole("alert")).toContainText("Ask your server operator to renew it.");
     await expect(approve).toHaveCount(0);
-    await expect(page.getByRole("button", { name: "Review limits", exact: true })).toHaveCount(0);
     const main = page.getByRole("main");
     await expect(main.getByText("Songs", { exact: true })).toHaveCount(0);
     await expect(main.getByText("Storage", { exact: true })).toHaveCount(0);
     await expect(main.getByText("Limits", { exact: true })).toHaveCount(0);
     expect(posts.slice(postsBeforeReload)).toEqual([]);
-    for (const [width, height, rail] of [
-      [1440, 900, true],
-      [390, 844, false],
-    ] as const) {
+    for (const [width, height] of [[1440, 900], [390, 844]] as const) {
       await page.setViewportSize({ width, height });
-      expect(await page.evaluate(setupLayoutProblems, { rail }), `expired-reload at ${width}`).toEqual([]);
+      expect(await page.evaluate(setupLayoutProblems, { rail: false }), `expired-reload at ${width}`).toEqual([]);
     }
   } finally {
     await ctx.close();

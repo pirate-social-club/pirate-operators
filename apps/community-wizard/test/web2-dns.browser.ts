@@ -85,7 +85,7 @@ test("operator saves storage with lost-reply recovery, then proves DNS control b
 
     // The exact TXT challenge and the routing record appear, unverified.
     await expect(heading("Connect your domain")).toBeVisible();
-    await expect(page.getByText("Add these records where you manage your domain. Wait a few minutes, then check.", { exact: true })).toBeVisible();
+    await expect(page.getByText("Add these records where you manage your domain.", { exact: true })).toBeVisible();
     const first = (await f.state()).dns!.challenge!;
     expect(first.txtName).toBe("_pirate-challenge.songs.example.com");
     expect(first.value).toMatch(/^pirate-verify=[0-9a-f-]{36}$/);
@@ -114,7 +114,7 @@ test("operator saves storage with lost-reply recovery, then proves DNS control b
     // never a verification.
     f.dnsAnswers.txt.set(first.txtName, ["pirate-verify=previous-code"]);
     await page.getByRole("button", { name: "Check", exact: true }).click();
-    await expect(txtCard).toContainText("Doesn’t match. Copy this value again.");
+    await expect(txtCard).toContainText("Doesn’t match");
     await expect(heading("Connect your domain")).toBeVisible();
     expect((await f.state()).dns?.control).toBe("mismatch");
 
@@ -145,7 +145,7 @@ test("operator saves storage with lost-reply recovery, then proves DNS control b
     await expect(txtCard).toContainText(second.challenge!.value);
     f.dnsAnswers.txt.set("_pirate-challenge.listen.music.example.com", [first.value]);
     await page.getByRole("button", { name: "Check", exact: true }).click();
-    await expect(txtCard).toContainText("Doesn’t match. Copy this value again.");
+    await expect(txtCard).toContainText("Doesn’t match");
     f.dnsAnswers.txt.set("_pirate-challenge.listen.music.example.com", [second.challenge!.value]);
     await page.getByRole("button", { name: "Check", exact: true }).click();
     await expect(heading("Addresses")).toBeVisible();

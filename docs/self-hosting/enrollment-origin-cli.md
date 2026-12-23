@@ -94,7 +94,7 @@ The CLI never calls prepare, redeem or a top-up endpoint.
 4. Run `node harness/enrollment-origin-cli.ts disarm "$REQUEST" "$REVIEW"`
    as soon as the original registration is included or whenever containment is required.
    The Wizard shows inclusion by moving from “Registering your community”
-   to “You can leave now”, or to “Turn on publishing” when publishing is
+   to “Waiting for publishing”, or to “Turn on publishing” when publishing is
    already delivered. A funded installation shows “Waiting for the
    network before funding fees.” instead.
    This removes the registrar key and its end time even if RPC or D1 reads are down.
