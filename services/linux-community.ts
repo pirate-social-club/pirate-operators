@@ -8,6 +8,7 @@ import {
 import { readCommunityDeploymentProfile, isWeb2Deployment, type CommunityDeploymentProfile } from "./community-deployment-profile.ts";
 import { canonical, CommunityError, insist } from "../packages/community/common.ts";
 import { TelegramError } from "../packages/telegram/contracts.ts";
+import { telegramAlarmScheduler } from "./telegram-alarm.ts";
 import type { CommunityQueueJob } from "./community-private-dance.ts";
 import {nativeDigest} from "../packages/community/native-business-binding.ts";
 import { warmAfterFirstAnswer, warmBesideOpening, warmPublicResults } from "./public-result-warmup.ts";
@@ -115,6 +116,13 @@ export class TelegramSignupFreeState {
     }
   }
   async alarm(): Promise<void> {
-    await (await this.ready()).alarm();
+    let implementation: TelegramSignupFreeStateImplementation;
+    try {
+      implementation = await this.ready();
+    } catch (error) {
+      await telegramAlarmScheduler(this.ctx.storage)(Date.now() + 15_000);
+      throw error;
+    }
+    await implementation.alarm();
   }
 }

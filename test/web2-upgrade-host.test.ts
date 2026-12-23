@@ -121,7 +121,13 @@ from pathlib import Path
 s = importlib.util.spec_from_file_location("cli", sys.argv[1]); m = importlib.util.module_from_spec(s); s.loader.exec_module(m)
 base = Path(sys.argv[2])
 m.LIBRARY, m.COMMAND = base / "library", base / "sbin/community-upgrade"
-print(m.install(base / "release", sys.argv[3]))`, join(linux, cli), base, pin]);
+print(m.install(base / "release", sys.argv[3]))
+# An older copy can have installed this release. The new one offers its own second command.
+m.OPEN = base / "sbin/community-open"
+m.os.geteuid = lambda: 0
+m.__file__ = str(m.LIBRARY / sys.argv[3] / m.NAME)
+m.upgrade = lambda *a: 0
+m.main([str(base / "release"), sys.argv[3]])`, join(linux, cli), base, pin]);
   const refused = (code: string, pin?: string) =>
     assert.rejects(install(pin), (error: { stderr: string }) => JSON.parse(error.stderr).error === code);
 
@@ -146,6 +152,7 @@ m.main([str(base / "release"), sys.argv[3]])`, join(linux, cli), base, digest]),
   const target = join(base, "library", digest);
   assert.equal((await install()).stdout.trim(), join(target, cli));
   assert.equal(await readlink(join(base, "sbin/community-upgrade")), join(target, cli));
+  assert.equal(await readlink(join(base, "sbin/community-open")), join(target, "web2-upgrade-host/open.py"));
   assert.equal(await readFile(join(target, "web2-upgrade-host/base.py"), "utf8"), program["web2-upgrade-host/base.py"]);
   await assert.rejects(readFile(join(target, "web2-upgrade-host/extra.py")), { code: "ENOENT" });
 

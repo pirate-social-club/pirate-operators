@@ -223,8 +223,11 @@ export const PUBLIC_POSTING_UNDECIDED: MediaCapability = Object.freeze({
   reason: "owner_decision_pending",
 });
 export interface MediaQuota {
+  /** Unfinished videos, of one member and of the community. */
   perAccount: number;
   perCommunity: number;
+  /** Videos one member may post in 24 hours. */
+  perAccountDaily?: number;
   bytesPerCommunity: number;
 }
 export interface MediaStatus {

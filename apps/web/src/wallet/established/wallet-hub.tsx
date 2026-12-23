@@ -85,14 +85,16 @@ export function WalletHub(props: WalletHubProps) {
   });
   const [sendOpen, setSendOpen] = createSignal(false, { ownedWrite: true });
 
-  createEffect(
+  // An effect runs again for an equal value, and each new balance gives one: the
+  // memo keeps that from closing a send that is under way.
+  const identity = createMemo(
     () =>
       `${props.walletAddress ?? ""}:${props.chainSections.map((section) => section.title).join(",")}`,
-    () => {
-      setReceiveOpen(false);
-      setSendOpen(false);
-    },
   );
+  createEffect(identity, () => {
+    setReceiveOpen(false);
+    setSendOpen(false);
+  });
 
   const openReceive = () => {
     if (props.renderReceiveSheet) setReceiveOpen(true);

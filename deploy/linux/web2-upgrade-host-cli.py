@@ -32,6 +32,7 @@ import sys
 import tarfile
 
 LIBRARY, COMMAND = Path("/usr/local/lib/community-upgrade"), Path("/usr/local/sbin/community-upgrade")
+OPEN = COMMAND.with_name("community-open")  # web2-upgrade-host/open.py
 SOURCE = "source/deploy/linux/"
 NAME = "web2-upgrade-host-cli.py"
 ROUNDS = 6  # What the boot unit tries after one start of the server.
@@ -160,13 +161,17 @@ def install(folder, digest):
     # The next upgrade starts with this copy. The command comes last, but a repeat
     # through the old one works too.
     os.rename(stage, target)
-    link = COMMAND.with_name("." + COMMAND.name)
-    link.unlink(missing_ok=True)
-    link.symlink_to(target / NAME)
-    os.replace(link, COMMAND)
+    point(COMMAND, target / NAME)
     for path in (LIBRARY, LIBRARY.parent, COMMAND.parent):
         sync(path)
     return target / NAME
+
+
+def point(command, program):
+    link = command.with_name("." + command.name)
+    link.unlink(missing_ok=True)
+    link.symlink_to(program)
+    os.replace(link, command)
 
 
 def only_site(system):
@@ -268,6 +273,8 @@ def main(argv):
             refuse("upgrade_program_not_installed", folder=str(LIBRARY), cause=errno.errorcode.get(error.errno, type(error).__name__),
                    next="The site keeps running. Look at the free space of that disk, then repeat the command.")
         os.execv("/usr/bin/python3", ["/usr/bin/python3", "-I", "-B", str(program), *argv])
+    # Here and not in `install`, which can be the one of an older release.
+    point(OPEN, LIBRARY / digest / "web2-upgrade-host/open.py")
     try:
         return upgrade(folder, digest, flags, site)
     except Exception as error:

@@ -22,7 +22,7 @@ function quotasFrom(value: unknown) {
   return { service: count(v.service), community: count(v.community) };
 }
 
-async function termsFrom(path: string, sha256: string) {
+export async function termsFrom(path: string, sha256: string) {
   const v = await pinnedJSON(path, sha256);
   exact(v, ["schema", "limits", "validFrom", "expiresAt", "requestCap", "quotas"]);
   insist(v.schema === "pirate.managed-launch-terms/1", "terms_schema_invalid");
@@ -79,7 +79,7 @@ async function recognition(argv: string[]) {
     compared: ["quotas", "limits", "validFrom", "expiresAt", "requestCap"], notInThisFile: [] };
 }
 
-await report(async () => {
+if (import.meta.main) await report(async () => {
   const [command, ...rest] = process.argv.slice(2);
   if (command === "registration") return registration(rest);
   if (command === "recognition") return recognition(rest);

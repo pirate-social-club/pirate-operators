@@ -13,9 +13,10 @@ import { check, fresh } from "./launch-break-inputs.ts";
 import { setTimeout } from "node:timers/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { bytes32, hashText, hashJson, insist, object } from "../packages/community/common.ts";
+import { bytes32, CommunityError, hashText, hashJson, insist, object } from "../packages/community/common.ts";
 import { infisicalTarget } from "../packages/community/infisical-target.ts";
 import { infisicalRoleStore, postOnce } from "./create-install-roles.ts";
+import { isCode } from "./launch-cli.ts";
 import { openInfisicalCli } from "./launch-deploy.ts";
 import { clearLeftKey } from "./launch-key-custody.ts";
 import { preflightManagedInfisicalGate } from "./managed-gate-lifetime.ts";
@@ -36,15 +37,18 @@ function environment() {
 
 const waits = new Set<string>([...unanswered, ...unopened, "registration_inclusion_unconfirmed", "registration_export_observation_changed",
   "install_receipt_unavailable"]);
-/** Refusals that the guide explains. They stop the program under their own name. */
-const explained = new Set<unknown>(["enrollment_change_interrupted"]);
 export function lostRead(result: { status: number | null; signal: string | null; stdout: string; error?: Error }) {
   return result.status === 255 || (result.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT" ||
     (result.status === 0 && !result.stdout?.trim() && !result.signal);
 }
-// Never relay a child stream, argv, SDK exception or provider message.
+/** The last line of a stream, if it is the JSON object of our own commands. */
+const lastReply = (text: string) => {
+  try { return object(JSON.parse(text.trim().split("\n").at(-1)!)); } catch { return {}; }
+};
+// Never relay a child stream, argv, SDK exception or provider message. Only a
+// code of ours passes, under the name of the command that gave it.
 // Not synchronous, because closing the registration runs beside other commands.
-async function invoke(program: string, args: string[], env: NodeJS.ProcessEnv, input = "", readOnly = false) {
+async function invoke(who: string, program: string, args: string[], env: NodeJS.ProcessEnv, input = "", readOnly = false) {
   const result = await new Promise<{ status: number | null; signal: string | null; stdout: string; stderr: string; error?: Error }>(done => {
     const child = execFile(program, args, { encoding: "utf8", env, timeout: readOnly ? 60000 : 30 * 60_000,
       maxBuffer: 16 * 1024 ** 2, cwd: process.cwd() }, (error, stdout, stderr) => {
@@ -59,11 +63,18 @@ async function invoke(program: string, args: string[], env: NodeJS.ProcessEnv, i
   });
   if (readOnly && lostRead(result))
     return { connectionLost: true };
-  insist(!result.error && !result.signal, "break_interrupted");
-  if (result.status === 0) return object(JSON.parse(result.stdout));
-  const error = object(JSON.parse(result.stderr.trim() || result.stdout)).error;
-  insist(typeof error === "string" && waits.has(error), explained.has(error) ? String(error) : "break_child_refused");
-  return { error };
+  if (result.error || result.signal) {
+    terminal.notice(who + " was stopped before it answered.");
+    throw new CommunityError("break_interrupted");
+  }
+  if (result.status === 0) try { return object(JSON.parse(result.stdout)); }
+  catch { throw new CommunityError("break_child_reply_unreadable"); }
+  const reply = [result.stderr, result.stdout].map(lastReply).find(row => row.error !== undefined) ?? {};
+  if (waits.has(String(reply.error))) return { error: reply.error };
+  // `stockCode` is the refusal of the command that a command of ours ran.
+  const codes = [reply.error, reply.stockCode].filter(isCode);
+  terminal.notice(who + " refused" + (codes.length ? ": " + codes.join(", ") : " and gave no reason that can be shown") + ".");
+  throw new CommunityError(codes[0] ?? "break_child_refused");
 }
 
 // All remote programs are fixed. The alias must already have a trusted host
@@ -118,12 +129,12 @@ export const terminal: Ports = {
     this.notice(JSON.stringify(values));
   },
   async release(plan) {
-    check(environment().INFISICAL_PROFILE === plan.operatorProfile);
-    check(process.cwd() === folder && await realpath(folder) === folder && process.execPath === join(folder, "bin/node"));
+    insist(environment().INFISICAL_PROFILE === plan.operatorProfile, "break_profile_mismatch");
+    insist(process.cwd() === folder && await realpath(folder) === folder && process.execPath === join(folder, "bin/node"), "break_tools_folder_required");
     const digest = hash(await readFile(join(folder, "SHA256SUMS")));
     const result = spawnSync("/usr/bin/sha256sum", ["--check", "--strict", "--quiet", "SHA256SUMS"],
       { cwd: folder, env: {}, timeout: 600000, stdio: "ignore" });
-    check(result.status === 0);
+    insist(result.status === 0, "break_tools_files_changed");
     await loadWorkerBuild(plan.pins.workers);
     return digest;
   },
@@ -167,10 +178,11 @@ export const terminal: Ports = {
       const read = await openInfisicalCli("https://app.infisical.com", env);
       const value = await read({ projectId: capture.automationProject, secretName,
         secretPath: "/services/" + capture.prefix + "/automation", environment: "staging" });
-      return invoke(process.execPath, [join(folder, "harness/launch-evidence-capture.ts"), ...args],
+      return invoke(name + " " + args[0], process.execPath, [join(folder, "harness/launch-evidence-capture.ts"), ...args],
         { PATH: "/usr/bin:/bin", [secretName]: value });
     }
-    return invoke(process.execPath, [join(folder, "harness/" + name + ".ts"), ...args], env);
+    const action = args[args.indexOf("--action") + 1]!;
+    return invoke(name + (/^[a-z-]{1,40}$/.test(action) && !action.startsWith("-") ? " " + action : ""), process.execPath, [join(folder, "harness/" + name + ".ts"), ...args], env);
   },
   leftKey: () => clearLeftKey(),
   guard(request, review, closeAtMs, log) {
@@ -240,7 +252,7 @@ umask 077
 test "$SITE" = ${quote(plan.site)}
 test "$STATE" = ${quote(plan.state)}
 ${command}`;
-    const result = await invoke("/usr/bin/ssh", ["-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
+    const result = await invoke("The server (" + action + ")", "/usr/bin/ssh", ["-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
       "-oClearAllForwardings=yes", "-oForwardAgent=no", "-oConnectTimeout=15", "-oServerAliveInterval=5", "-oServerAliveCountMax=3", "--", plan.admin,
       "/bin/bash -c " + quote(script)], env, action === "stage" && data
         ? JSON.stringify(data.receiver) + "\n" + JSON.stringify(data.packet) + "\n" : "", action !== "stage");

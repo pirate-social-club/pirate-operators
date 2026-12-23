@@ -1,0 +1,151 @@
+// Everything about the settings of launch-setup.ts and their files that can be
+// known without the server, before the owner's page is open. It names each
+// setting or file that is wrong, with the reason, and never prints a value.
+import { isAbsolute } from "node:path";
+import { privateDirectory } from "../deploy/linux/backend-state.ts";
+import { bytes32, canonical, exact, hashJson, insist, object } from "../packages/community/common.ts";
+import { parseRolePlan } from "./create-install-roles.ts";
+import { freshLook, validateLook } from "./launch-break-approvals.ts";
+import { parsePlan, pinProblems, planFields, planProblems, sha, sources, type BreakPlan, type Ports, type Problem } from "./launch-break-inputs.ts";
+import { learningContract, rolesOf, windowOpen } from "./launch-break-rules.ts";
+import { fixedCode, pinnedJSON } from "./launch-cli.ts";
+import { associationEvidence, catalogBinding } from "./launch-journal-values.ts";
+import { termsFrom } from "./launch-terms.ts";
+
+type Row = Record<string, unknown>;
+/** The first two exist only after approval 1. The program writes them. */
+const later = ["request", "credential"] as const;
+const approvedKeys = ["origin", "controller", "publisher", "communityKey"] as const;
+
+export function parseSettings(value: Row) {
+  const { schema, directory, approved, pins, ...common } = value;
+  insist(schema === "pirate.launch-setup/1" && typeof directory === "string" && isAbsolute(directory), "setup_settings_invalid");
+  exact(object(approved), [...approvedKeys]);
+  const { complete, ...known } = object(pins), given = object(approved);
+  insist(approvedKeys.every(key => typeof given[key] === "string" && given[key]), "setup_settings_invalid");
+  // A wallet may show an address in mixed case. The Wizard keeps it in lower case.
+  const values: Row = Object.fromEntries(approvedKeys.map(key =>
+    [key, String(given[key]).replace(/^0x[0-9a-fA-F]{40}$/, address => address.toLowerCase())]));
+  const empty = { path: "/later", sha256: "0".repeat(64) };
+  /** The plan of the handoff, with the values that only the owner's approval supplies. */
+  const plan = (own: { name: string; review: string; request: unknown; credential: unknown }): BreakPlan =>
+    parsePlan({ ...common, schema: "pirate.launch-break/1", name: own.name, review: own.review,
+      pins: { ...known, request: own.request, credential: own.credential } });
+  insist(later.every(key => !Object.hasOwn(known, key)), "setup_settings_invalid");
+  // Refuse a wrong setting now and not after approval 1.
+  const early = plan({ name: "-", review: "0x" + "1".repeat(64), request: empty, credential: empty });
+  exact(object(complete), ["path", "sha256"]);
+  return { directory, approved: values, complete: complete as { path: string; sha256: string }, plan, early };
+}
+
+const own = planFields.filter(name => name !== "name" && name !== "review");
+const pinned = ["complete", ...sources.filter(key => !later.some(name => name === key))];
+const record = (value: unknown): value is Row => value !== null && typeof value === "object" && !Array.isArray(value);
+/** Only a name that could be a setting is repeated. */
+const unknown = (value: Row, known: readonly string[], inside = "") => Object.keys(value).filter(key => !known.includes(key))
+  .map(key => ({ what: /^[A-Za-z]{1,40}$/.test(key) ? inside + key : inside + "(an unknown name)", reason: "is not a setting of this program" }));
+
+const notCanonical = "must be the real path, without .., a double slash or a symbolic link";
+const files: Record<string, string> = {
+  launch_file_missing: "names a file that does not exist",
+  backend_file_not_canonical: "path " + notCanonical,
+  backend_private_file_required: "must be an ordinary file of your own that nobody else can read (mode 0600) and that has no second name",
+  backend_file_changed: "is too large, or changed while it was read",
+  launch_input_digest_mismatch: "has another SHA-256 than the settings say, so the file changed after the settings were written",
+  launch_input_invalid_json: "is not a file with one JSON object",
+};
+/** What `release` of the terminal refuses. Anything else is about the Worker file. */
+const release: Record<string, Problem> = {
+  break_clean_environment_required: { what: "environment", reason: "holds other variables than clean_env passes, or no INFISICAL_PROFILE" },
+  break_profile_mismatch: { what: "operatorProfile", reason: "is not the INFISICAL_PROFILE of this shell" },
+  break_tools_folder_required: { what: "tools folder", reason: "must be the current folder, and the command must run with its own bin/node" },
+  break_tools_files_changed: { what: "tools folder", reason: "holds a file that differs from SHA256SUMS. Unpack the archive again" },
+};
+
+export async function checkInputs(file: string, lookFile: string, io: Pick<Ports, "release">): Promise<Problem[]> {
+  const problems: Problem[] = [];
+  const bad = (what: string, reason: string) => { problems.push({ what, reason }); };
+  /** The value, or undefined after naming the problem. */
+  async function step<T>(what: string, reason: string | Record<string, string>, run: () => T | Promise<T>): Promise<T | undefined> {
+    try { return await run(); }
+    catch (error) { bad(what, typeof reason === "string" ? reason : reason[fixedCode(error)] ?? "cannot be read"); }
+  }
+  const look = await step("administrator statement", files, async () => pinnedJSON(lookFile, await sha(lookFile)));
+  const pin = await step("settings file", files, () => sha(file));
+  const v = pin && await step("settings file", files, () => pinnedJSON(file, pin));
+  if (!pin || !v) return problems;
+
+  if (look) {
+    if (look.pin !== pin) bad("administrator statement", "has another pin than the SHA-256 of the settings file, so it is for other settings");
+    else {
+      const seen = await step("administrator statement", "is not a first statement as docs/self-hosting/launch-break.md describes it", () => validateLook(look, pin, 1, null, 0));
+      if (seen) await step("administrator statement", "is older than 22 hours", () => freshLook(seen, true));
+    }
+  }
+  if (v.schema !== "pirate.launch-setup/1") bad("schema", "must be pirate.launch-setup/1");
+  problems.push(...planProblems(v, own), ...unknown(v, ["schema", "directory", "approved", "pins", ...own]));
+  if (typeof v.directory !== "string" || !isAbsolute(v.directory)) bad("directory", "must be an absolute path");
+  else await step("directory", { launch_file_missing: "does not exist. Make it first, with mode 0700", backend_path_not_canonical: notCanonical,
+    backend_private_directory_required: "must be a folder of your own that nobody else can open (mode 0700)" }, () => privateDirectory(String(v.directory)));
+
+  const approved = record(v.approved) ? v.approved : {}, pins = record(v.pins) ? v.pins : {};
+  const forms = { origin: [(x: string) => x.startsWith("https://") && URL.parse(x)?.origin === x, "must be an https address without a path or a slash at the end"],
+    controller: [(x: string) => /^0x[0-9a-fA-F]{40}$/.test(x), "must be a wallet address"], publisher: [(x: string) => /^0x[0-9a-fA-F]{40}$/.test(x), "must be a wallet address"],
+    communityKey: [(x: string) => /^0x[0-9a-f]{64}$/.test(x), "must be 0x and 64 small hex digits"] } as const;
+  for (const key of approvedKeys) {
+    const value = approved[key], [valid, reason] = forms[key];
+    if (typeof value !== "string" || !valid(value)) bad("approved." + key, value === undefined ? "is missing" : reason);
+  }
+  problems.push(...unknown(approved, approvedKeys, "approved."), ...unknown(pins, pinned, "pins."));
+
+  const wrong = pinProblems(pins, pinned), got: Record<string, Row | undefined> = {};
+  problems.push(...wrong);
+  for (const key of pinned) {
+    if (wrong.some(row => row.what === "pins." + key)) continue;
+    const { path, sha256 } = pins[key] as { path: string; sha256: string };
+    // The Worker file is larger than the others may be.
+    if (key === "workers") await step("pins.workers", files, async () => insist(await sha(path) === sha256, "launch_input_digest_mismatch"));
+    else got[key] = await step("pins." + key, files, () => pinnedJSON(path, sha256));
+  }
+  /** Runs when the file could be read, and nothing is wrong with the others that it is compared with. */
+  const about = async (key: string, reason: string, run: (...rows: Row[]) => unknown, ...needs: string[]) => {
+    const rows = [key, ...needs].map(name => got[name]);
+    if (rows.every(row => row !== undefined) && !problems.some(({ what }) => needs.some(name => what === "pins." + name))) await step("pins." + key, reason, () => run(...rows));
+  };
+  const same = (a: unknown, b: unknown) => insist(canonical(a) === canonical(b), "different");
+  await about("complete", "is not complete.json of the registration service", row => { insist(typeof row.deployment === "string", "different"); object(row.target); });
+  await about("policy", "is not a registration policy: it has no noticeSha256", row => bytes32(row.noticeSha256));
+  await about("rolePlan", "is not a role plan as docs/create-install-roles.md describes it", row => same(parseRolePlan(row), row));
+  await about("rolePlan", "names another prefix, project, Infisical site or environment than the settings", row =>
+    insist(problems.some(({ what }) => ["prefix", "projectId", "automationProject"].includes(what)) || rolesOf(v as unknown as BreakPlan, row), "different"));
+  await about("identities", "was not made from this rolePlan", (row, plan) => insist(row.schema === "pirate.install-role-identities/1" && row.approval === hashJson(plan), "different"), "rolePlan");
+  for (const [key, role] of [["serviceTrust", "serviceIssuer"], ["inputsTrust", "managedInputs"]] as const)
+    await about(key, `is not the public key of ${role} in identities`, (row, saved) => same(row, object(object(saved!.roles)[role]).trust), "identities");
+  await about("services", "has no recognition section, or a learning section without a contract", row => { object(row.recognition); learningContract(row); });
+  await about("binding", "is not a finished recognition binding with its evidence digest", row => catalogBinding(row, "required"));
+  await about("catalog", "is not the evidence that the binding names, or the catalog was not empty", (_, binding) =>
+    associationEvidence(binding, (pins.catalog as { path: string }).path, "required"), "binding");
+  await about("values", "is not a file of launch-journal-values.ts init-epoch", row => {
+    for (const service of ["publishing", "recognition"]) for (const key of ["epoch", "restoreAnchorSha256"]) bytes32(object(row[service])[key]);
+  });
+  await about("terms", "is not a terms file as step 5 of the guide describes it", async () => {
+    const { path, sha256 } = pins.terms as { path: string; sha256: string };
+    await termsFrom(path, sha256);
+  });
+  await about("terms", "has a period that has not begun, or that ends within 16 minutes", row => windowOpen(row));
+  await about("others", "must hold otherCatalogs with a list, and nothing else", row => { exact(row, ["otherCatalogs"]); insist(Array.isArray(row.otherCatalogs), "different"); });
+  await about("release", "is not a release build manifest", row => insist(row.schema === "pirate.linux-web2-release-build-manifest/1" && row.profile === "web2-first-song/1" &&
+    [row.sourceHead, row.sourceTree].every(x => typeof x === "string" && /^[0-9a-f]{40}$/.test(x)) && bytes32(row.artifactDigest) && bytes32(row.sourceDigest), "different"));
+  await about("tools", "is not the report of the operator tools archive", row => insist(row.schema === "pirate.operator-tools/1" && typeof row.listSha256 === "string", "different"));
+  await about("tools", "is of another release than pins.release", (row, manifest) => same([row.sourceHead, row.sourceTree], [manifest!.sourceHead, manifest!.sourceTree]), "release");
+
+  // Last, because it reads every file of the tools folder.
+  if (!problems.length) try {
+    const digest = await io.release(parseSettings(v).early);
+    if (digest !== got.tools!.listSha256) bad("pins.tools", "is not the report of the tools folder that this command runs from");
+  } catch (error) {
+    const { what, reason } = release[fixedCode(error)] ?? { what: "pins.workers", reason: "is not the Worker file of this release" };
+    bad(what, reason);
+  }
+  return problems;
+}

@@ -42,7 +42,9 @@ async function wallet() {
   return (await import("@megaeth-labs/wallet-sdk")).mega;
 }
 /** Raised only while connecting, before any payment attempt is dispatched. */
-export class RewardWalletAccountError extends Error {
+/** The wallet could not be opened, so nothing was sent. The text says why. */
+export class RewardWalletNotReadyError extends Error {}
+export class RewardWalletAccountError extends RewardWalletNotReadyError {
   constructor(expected: string) {
     super(
       `Open account ${expected} in your wallet.`,
@@ -65,7 +67,7 @@ export async function connectRewardWallet(
     ? moss.connect({ address: hint })
     : moss.connect());
   if (account.network !== "testnet")
-    throw Error("Switch your wallet to the MegaETH test network.");
+    throw new RewardWalletNotReadyError("Switch your wallet to the MegaETH test network.");
   if (account.address?.toLowerCase() !== expected.toLowerCase())
     throw new RewardWalletAccountError(expected);
   return moss;
