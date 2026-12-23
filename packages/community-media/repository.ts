@@ -206,6 +206,18 @@ export class MediaRepository {
       .all<{ body: string }>();
     return rows.results.map((r) => JSON.parse(r.body) as MediaRecord);
   }
+  /** The account's own public videos that could not be posted. */
+  async failedVideos(accountId: string, limit: number): Promise<MediaRecord[]> {
+    const rows = await this.db
+      .prepare(
+        `SELECT body FROM community_media
+         WHERE community_id=? AND purpose='public-feed' AND state='failed' AND account_id=?
+         ORDER BY COALESCE(json_extract(body,'$.sealedAt'),json_extract(body,'$.createdAt')) DESC, id DESC LIMIT ?`,
+      )
+      .bind(this.communityId, accountId, limit)
+      .all<{ body: string }>();
+    return rows.results.map((r) => JSON.parse(r.body) as MediaRecord);
+  }
   async ownerVideos(
     accountId: string,
     limit: number,
