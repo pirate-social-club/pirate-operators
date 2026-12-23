@@ -480,6 +480,122 @@ describe("what the form says and offers", () => {
     expect(server.publishes()).toBe(1);
   });
 
+  test("the author's own cover outlives Edit song, a reload and another recording", async () => {
+    drawsPictures();
+    const { server, store, open, shut } = setup();
+    const first = open();
+    await first.fill("Own cover");
+    first.choose("Upload cover art", picture());
+    await until(() => first.button("Replace cover art"), "the cover");
+    server.fail("vocals", 503);
+    await first.tap("Post");
+    await until(() => first.alert(), "the failure");
+    await first.tap("Edit song");
+    await until(() => edited(store) && !first.button("Edit song"), "the open form");
+    const another = async (page: typeof first, name: string) => {
+      page.press("Remove audio");
+      page.choose("Upload audio", mp3(name));
+      await until(() => page.text().includes(name + ".mp3") && !page.button("Post")!.disabled, name);
+      expect(page.button("Replace cover art"), name).toBeDefined();
+    };
+    await another(first, "second-take");
+    shut(first);
+    const second = open();
+    await until(() => second.title() === "Own cover", "the form after a reload");
+    await another(second, "third-take");
+    await second.tap("Post");
+    await until(() => second.posted(), "the posted song");
+    const posted = store.saved() as CommunitySongDraft;
+    expect(posted.files.audio.name).toBe("third-take.mp3");
+    expect(server.requests).toContain(`PUT /api/uploads/${posted.submissionId}/artwork`);
+  });
+
+  /** Two tabs show the same song, whose upload failed. */
+  async function failedInTwoTabs(title: string) {
+    const made = setup();
+    const first = made.open();
+    await first.fill(title);
+    made.server.fail("vocals", 503);
+    await first.tap("Post");
+    await until(() => first.alert(), "the failure");
+    const second = made.open();
+    await until(() => second.button("Edit song") && !second.button("Edit song")!.disabled, "the other tab");
+    return { ...made, first, second };
+  }
+
+  test("Edit song says when another tab posted and left the song, and starts a clean form", async () => {
+    const { server, store, first, second } = await failedInTwoTabs("Posted elsewhere");
+    server.state.phase = "published";
+    await first.tap("Try again");
+    await until(() => first.host.querySelector('a[href^="/#song-"]'), "the posted song");
+    await first.reopen();
+    await until(() => !store.saved(), "the posted song to be cleared");
+    await second.tap("Edit song");
+    await until(() => second.alert() === "This song was finished in another tab.", "the answer");
+    expect(second.title()).toBe("");
+    expect(second.text()).not.toContain("master.mp3");
+    expect(second.button("Edit song")).toBeUndefined();
+    expect(server.jobs()).toBe(1);
+    // The clean form is an ordinary one.
+    await second.fill("Something new");
+    await second.tap("Post");
+    await until(() => second.posted(), "the new song");
+    expect(server.jobs()).toBe(2);
+    expect(server.uploads).toHaveLength(2);
+  });
+
+  test("Edit song shows a song that another tab has posted and still shows", async () => {
+    const { server, first, second } = await failedInTwoTabs("Still there");
+    await first.tap("Try again");
+    await until(() => first.posted(), "the posted song");
+    await second.tap("Edit song");
+    await until(() => second.posted(), "the same song in the other tab");
+    expect(second.button("Post")).toBeUndefined();
+    expect(server.jobs()).toBe(1);
+    expect(server.uploads).toHaveLength(1);
+  });
+
+  test("Edit song leaves the newer song of another tab as it is", async () => {
+    const { server, store, first, second } = await failedInTwoTabs("Before");
+    await first.tap("Edit song");
+    await until(() => edited(store) && !first.button("Edit song"), "the open form");
+    first.type("song-track-title", "After");
+    server.fail("vocals", 503);
+    await first.tap("Post");
+    await until(() => first.alert(), "the second failure");
+    const newer = store.saved() as CommunitySongDraft;
+    await second.tap("Edit song");
+    await until(() => second.alert() === "This song was changed in another tab.", "the answer");
+    expect(second.title()).toBe("After");
+    expect((store.saved() as CommunitySongDraft).requestId).toBe(newer.requestId);
+    await first.tap("Try again");
+    await until(() => first.posted(), "the newer song");
+    expect(server.jobs()).toBe(1);
+  });
+
+  test("leaving a posted song in one tab keeps the next song of another tab", async () => {
+    const { server, store, open } = setup();
+    const first = open();
+    await first.fill("Posted in both");
+    server.state.phase = "published";
+    await first.tap("Post");
+    await until(() => first.host.querySelector('a[href^="/#song-"]'), "the posted song");
+    const second = open();
+    await until(() => second.host.querySelector('a[href^="/#song-"]'), "the same song in the other tab");
+    await first.reopen();
+    await until(() => !store.saved() && first.title() === "", "the empty form");
+    await first.fill("The next one");
+    server.state.phase = "failed";
+    server.state.errorCode = "publication_configuration_outdated";
+    await first.tap("Post");
+    await until(() => first.posted(), "the failed song");
+    await until(() => (store.saved() as CommunitySongDraft | null)?.job?.phase === "failed", "the saved failure");
+    const next = store.saved() as CommunitySongDraft;
+    await second.reopen();
+    await until(() => second.posted() || second.title() !== undefined, "the other tab again");
+    expect((store.saved() as CommunitySongDraft | null)?.requestId).toBe(next.requestId);
+  });
+
   test("a song open for editing in two tabs is posted once", async () => {
     const { server, store, open } = setup();
     const first = open();

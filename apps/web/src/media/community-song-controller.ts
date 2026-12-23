@@ -39,6 +39,7 @@ import {
   savedCover,
   storeCover,
   validCover,
+  type CoverSource,
   type SavedCover,
 } from "./community-song-cover.ts";
 
@@ -68,6 +69,7 @@ export interface SongReleaseInput {
   instrumental: File;
   vocals: File;
   cover?: File | null;
+  coverSource?: CoverSource;
   allowsDerivatives?: boolean | null;
 }
 export type SongCommand =
@@ -753,7 +755,7 @@ export class CommunitySongController {
     if (!this.record || this.record.editing) {
       if (!input) throw new SongFormError("Add the full song, instrumental and vocals.");
       const captured = await this.capture(input);
-      const cover = await savedCover(undefined, input.cover);
+      const cover = await savedCover(undefined, input.cover, input.coverSource);
       this.assertActive();
       await this.save({
         version: "pirate.community-song-draft/1",
@@ -777,7 +779,7 @@ export class CommunitySongController {
         throw new SongFormError(
           "Finish your saved song, or edit it.",
         );
-      const cover = await savedCover(this.record.cover, input.cover);
+      const cover = await savedCover(this.record.cover, input.cover, input.coverSource);
       if (cover !== this.record.cover && !this.record.jobId)
         await this.save({ ...this.record, cover });
     }
@@ -1040,10 +1042,14 @@ export class CommunitySongController {
   }
   /** Edit song: give up what was sent, and keep what the form holds, so that a
    * reload finds it. Only for a song that was never sent to be published, or
-   * that ended with a reason proving it was not. */
-  edit(cover: File | null | undefined) {
+   * that ended with a reason proving it was not. Another tab may have finished
+   * with it since, or saved a newer song: neither is this tab's to edit. */
+  edit(cover: File | null | undefined, source?: CoverSource) {
+    const held = this.record;
     return this.exclusive(async () => {
-      if (!this.record) return;
+      if (!this.record) throw new SavedCopyGone();
+      if (held && held.requestId !== this.record.requestId)
+        throw new SongFormError("This song was changed in another tab.");
       const { submissionId, postId, jobId, job, cover: before, ...kept } = this.record;
       const refused =
         !!job && ["held", "failed"].includes(job.phase) && job.posted !== true &&
@@ -1051,7 +1057,7 @@ export class CommunitySongController {
       // A publish request whose reply was lost may still post the song.
       if (jobId ? !refused : kept.pending === "seal")
         throw new SongFormError("This song was already sent.");
-      const chosen = await savedCover(undefined, cover);
+      const chosen = await savedCover(undefined, cover, source);
       await this.save({
         ...kept,
         requestId: crypto.randomUUID(),
@@ -1064,8 +1070,11 @@ export class CommunitySongController {
     });
   }
   close() {
+    const held = this.record;
     return this.exclusive(async () => {
       const draft = this.require();
+      // Another tab's newer song stays where it is.
+      if (held && held.requestId !== draft.requestId) throw new SavedCopyGone();
       const ended =
         !!draft.job && ["held", "failed", "published"].includes(draft.job.phase) && !draft.pending;
       // A song that is already on the chain needs nothing more from this browser.

@@ -201,6 +201,7 @@ function CommunityHostView(
     instrumental: r.song().instrumentalAudioUpload!,
     vocals: r.song().vocalAudioUpload!,
     cover: acceptsCover(policy()) ? r.song().coverUpload : null,
+    coverSource: r.song().coverSource,
     // Every song can be used in members' videos and dances; there is no
     // setting to choose. A draft saved before this change keeps its saved
     // terms, because the controller refuses to resume a saved release whose

@@ -2,6 +2,7 @@ import {
   createEffect,
   createRoot,
   createSignal,
+  flush,
   getOwner,
   onCleanup,
 } from "solid-js";
@@ -169,6 +170,7 @@ export function createCommunityComposerRuntime(
           vocalAudioUpload: next.files.vocals,
           coverUpload: next.cover?.file ?? null,
           coverLabel: next.cover?.file?.name,
+          coverSource: next.cover?.file ? next.cover.source : undefined,
         });
         setLyrics(next.body.lyrics);
       }
@@ -595,6 +597,7 @@ export function createCommunityComposerRuntime(
       closeSaved: () =>
         run(async () => {
           const c = requireController(),
+            held = latest?.requestId,
             id = latest?.submissionId,
             sent = !!latest?.jobId,
             job = latest?.job,
@@ -604,8 +607,25 @@ export function createCommunityComposerRuntime(
                 songFailureSentence(job?.errorCode) !== null);
           removing = true;
           try {
-            if (keep) await c.edit(song().coverUpload);
+            if (keep) await c.edit(song().coverUpload, song().coverSource);
             else await c.close();
+          } catch (failure) {
+            removing = false;
+            const now = c.current;
+            // Another tab was faster. What it left is shown, or an empty form.
+            if (active() && (now?.requestId !== held || (now?.jobId && !sent))) {
+              if (id) {
+                observer.dismiss(id);
+                jobs.delete(id);
+              }
+              setSelectedId(undefined);
+              setSong({});
+              setLyrics("");
+              flush();
+              receive(now);
+              setDraftVersion((value) => value + 1);
+            }
+            throw failure;
           } finally {
             removing = false;
           }
@@ -620,6 +640,9 @@ export function createCommunityComposerRuntime(
             setLyrics("");
           }
           setDraftVersion((value) => value + 1);
+        }).catch((failure) => {
+          if (active() && latest?.jobId && !selectedId()) void reconcile().catch(() => {});
+          throw failure;
         }),
       stopUpload: () => {
         owner.assert();
