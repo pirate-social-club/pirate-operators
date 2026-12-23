@@ -294,6 +294,7 @@ export async function createWeb2BootstrapInstallation(
     }
   }
   const port: LinuxWeb2Installation = {
+    handshakeRedirectServed: () => installation?.handshakeRedirectServed?.(),
     stateWriterConflicts: () => exclusive(() => binder.stateWriterConflicts()),
     checkRegisteredApproval: (selection, commitment) =>
       exclusive(async () => {

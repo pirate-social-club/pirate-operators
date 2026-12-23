@@ -242,6 +242,7 @@ function captureNotices(t: TestContext) {
 test("an early Caddy exit costs only the redirect, and a slow Caddy costs nothing", { timeout: 60000 }, async (t) => {
   const f = await ingressFixture(), logged = captureNotices(t);
   const pids: number[] = [];
+  let served: boolean | undefined;
   /** Caddy behind a script that acts only on the shared configuration. */
   const start = async (label: string, shared: string, assertCurrent = () => f.lease.assertHeld()) => {
     const executable = join(f.root, label);
@@ -258,18 +259,24 @@ test("an early Caddy exit costs only the redirect, and a slow Caddy costs nothin
     }, assertCurrent);
     try {
       await f.ready();
+      served = edge.servesRedirect();
       return await f.call("/", { servername: hnsRedirect.hnsHostname, ca: await readFile(hnsRedirect.tlsCertFile),
         headers: { Host: hnsRedirect.hnsHostname + ":" + f.ingress.httpsPort } }).then(reply => reply.status, () => null);
-    } finally { await edge.stop(); }
+    } finally {
+      await edge.stop();
+      assert.equal(edge.servesRedirect(), false, "a stopped ingress serves nothing");
+    }
   };
   try {
     assert.equal(await start("early-exit", "sleep 0.3; exit 1"), null);
+    assert.equal(served, false);
     assert.deepEqual(logged, [{ level: "error", event: "hns_redirect_disabled", hnsHostname: "club.hns-test",
       reason: "ingress_start_failed", action: "continue_without_redirect" }]);
     assert.equal(pids.length, 2);
     assert.equal(await processIdentity(pids[0]!), null);
 
     assert.equal(await start("slow", "sleep 6"), 302);
+    assert.equal(served, true);
     assert.deepEqual([logged, pids.length], [[], 1]);
 
     let checks = 0;

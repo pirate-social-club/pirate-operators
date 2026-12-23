@@ -22,6 +22,7 @@ import { readConfirmedPendingPrivatePracticeActivation } from "./web2-pending-pr
 import { memoryIpfsCache, type IpfsTransport } from "../../packages/community/ipfs.ts";
 import { communityIpfsTransport } from "../../services/community-deployment-profile.ts";
 import { createWeb2DnsSetup, type DnsResolver } from "../../apps/community-wizard/server/web2-dns-setup.ts";
+import { handshakeRecords } from "../../apps/community-wizard/server/web2-handshake-records.ts";
 import { ownHostedOriginPorts, requireHostedOriginPorts } from "../../apps/community-wizard/server/web2-hosted-origin.ts";
 import { createWeb2WizardRuntime } from "../../apps/community-wizard/server/web2-runtime.ts";
 import { createWeb2PublishingSetup } from "../../apps/community-wizard/server/web2-publishing-setup.ts";
@@ -1029,9 +1030,11 @@ export async function createProductionWeb2BootstrapInputs(
                 : {}),
             }))
           : undefined;
+        const redirect = bindingPolicy.ingress?.hnsRedirect;
         let pins: Awaited<ReturnType<typeof openWeb2ConfigurationPins>> | undefined;
         const runtime = await createWeb2WizardRuntime({ ...cfg.wizard, policy, ...input, mediaStorage, speechCredential, telegram, dns, hostedOrigin: named, hostInstallationId: cfg.installationId,
           ensMirror: ensMirror ?? undefined,
+          ...(named ? {} : { handshake: redirect ? handshakeRecords(redirect, cfg.dns.serverIpv4) : null }),
           custody: { assertHeld: () => lease.assertHeld() }, publisherProof, signingOrigin: cfg.signingOrigin, publishing,
           // Only a first-generation installation receives publishing in a later delivery.
           ...(policyCustody && bindingPolicy.generation === 1

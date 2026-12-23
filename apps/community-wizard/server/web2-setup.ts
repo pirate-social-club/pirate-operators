@@ -64,6 +64,7 @@ import type {
   Web2EnsMirrorSetup,
   Web2EnsMirrorView,
 } from "./web2-ens-mirror.ts";
+import type { Web2HandshakeRecords, Web2HandshakeView } from "./web2-handshake-records.ts";
 import type { CommunityMediaStorage } from "../../../deploy/linux/community-media-storage.ts";
 import type { CommunitySpeechCredential } from "../../../deploy/linux/community-speech-credential.ts";
 import type {
@@ -237,6 +238,9 @@ export interface Web2WizardView {
   /** Optional additive ENS listener mirror state for verified ordinary Web2
    * communities. Null when no signed ENS mirror admission is configured. */
   ensMirror: Web2EnsMirrorView | null;
+  /** The Handshake name of the signed policy. Null when it has none, absent
+   * where the community uses a hosted address. */
+  handshake?: Web2HandshakeView | null;
   identity?: CommunityIdentity;
   /** A retained choice can still be awaiting allocation. Only selection.origin
    * is the authenticated application origin. */
@@ -311,6 +315,8 @@ export interface Web2SetupInputs {
   telegram?: Web2TelegramSetup;
   /** Optional additive ENS listener mirror adapter (ordinary Web2 only). */
   ensMirror?: Web2EnsMirrorSetup;
+  /** From the signed policy, never from the browser. */
+  handshake?: Web2HandshakeRecords | null;
   dns?: Web2DnsSetup;
   /** Trusted host adapters, never supplied by the paired browser. */
   hostedOrigin?: HostedOriginPorts;
@@ -568,6 +574,11 @@ export async function createWeb2Setup(
   let telegramCache: Web2TelegramBotView | null = input.telegram
     ? await input.telegram.read()
     : null;
+  function handshakeView(name: Web2HandshakeRecords | null): Web2HandshakeView | null {
+    if (!name) return null;
+    const redirectRunning = input.installation?.handshakeRedirectServed?.();
+    return { ...name, ...(redirectRunning === undefined ? {} : { redirectRunning }) };
+  }
   function ensMirrorSelection(): Web2EnsMirrorSelection | null {
     if (input.hostedOrigin || journal.hostedOrigin) return null;
     if (!journal.request || !journal.plan) return null;
@@ -852,6 +863,7 @@ export async function createWeb2Setup(
         input.ensMirror && ensMirrorCache
           ? input.ensMirror.syncView(ensMirrorCache, ensMirrorSelection())
           : ensMirrorCache,
+      ...(input.handshake === undefined ? {} : { handshake: handshakeView(input.handshake) }),
       ...(!journal.request && journal.identity ? { identity: journal.identity } : {}),
       communityAddress: journal.hostedOrigin?.binding.communityAddress ?? null,
       ...(requiredController ? { requiredController } : {}),

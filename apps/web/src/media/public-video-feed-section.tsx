@@ -7,6 +7,26 @@ import {
   type VideoModerationSession,
 } from "./video-moderation.tsx";
 
+function ReferenceVideo(props: { readonly item: MediaFeedItem }) {
+  let video: HTMLVideoElement | undefined;
+  // Out of the page alone, it would go on downloading.
+  onCleanup(() => {
+    video?.removeAttribute("src");
+    video?.load();
+  });
+  return (
+    <video
+      ref={(element) => { video = element; }}
+      aria-label={`Reference dance for ${props.item.title}`}
+      class="w-full rounded-md bg-muted"
+      controls
+      playsinline
+      preload="metadata"
+      src={props.item.playbackUrl}
+    />
+  );
+}
+
 /** Signed-out public reference-video feed section inside CommunityPageShell.
  * Uses credentials: "omit" so public visibility never depends on an author session. */
 export function PublicVideoFeedSection(props: {
@@ -20,15 +40,20 @@ export function PublicVideoFeedSection(props: {
     (props.transport ?? fetch)(input, init);
   let alive = true;
   let loadGeneration = 0;
+  let reading: AbortController | undefined;
   onCleanup(() => {
     alive = false;
+    reading?.abort();
   });
   async function load() {
     const gen = ++loadGeneration;
+    reading?.abort();
+    reading = new AbortController();
     try {
       const response = await transport("/api/media/feed", {
         credentials: "omit",
         cache: "no-store",
+        signal: reading.signal,
       });
       if (!response.ok) return;
       const page = (await response.json()) as MediaFeedPage;
@@ -86,14 +111,7 @@ export function PublicVideoFeedSection(props: {
                       </Button>
                     </Show>
                   </div>
-                  <video
-                    aria-label={`Reference dance for ${item.title}`}
-                    class="w-full rounded-md bg-muted"
-                    controls
-                    playsinline
-                    preload="metadata"
-                    src={item.playbackUrl}
-                  />
+                  <ReferenceVideo item={item} />
                 </CardContent>
               </Card>
             )}
