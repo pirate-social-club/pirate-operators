@@ -644,6 +644,31 @@ test("Approval 4 is offered only while the chain has none, and one that took eff
     expect(context.pages()).toHaveLength(1);
     await skipTelegramStep(page);
     await expect(heading("Your community is live")).toBeVisible({ timeout: 15_000 });
+
+    // The wallet that pays for posts, as the real server reads it on this chain.
+    const { postingWallet } = await f.state();
+    expect(postingWallet?.address).toBe(selection!.publisher.toLowerCase());
+    const row = page.getByRole("region", { name: "Posting wallet", exact: true });
+    await expect(row).toContainText(postingWallet!.address);
+    await expect(row).toContainText(postingWallet!.balance!.low ? "Add funds" : "Enough for about");
+    await expect(row.getByRole("button", { name: "Copy address", exact: true })).toBeVisible();
+    // A read that failed says so and is never shown as an empty wallet. The
+    // next one, a minute later, comes without a reload.
+    let wallet: object = { ...postingWallet, balance: undefined };
+    await page.route("**/api/web2/state", async (route) => {
+      const body = await answer();
+      await route.fulfill({ json: { ...body, view: { ...body.view, postingWallet: wallet } } });
+    });
+    await page.clock.install();
+    await page.reload();
+    await expect(row).toContainText("Couldn’t read the balance.", { timeout: 15_000 });
+    wallet = { ...postingWallet, balance: { posts: 0, low: true, waitingSongs: 3 } };
+    await page.clock.runFor(63_000);
+    await expect(row).toContainText("Add funds. 3 songs are waiting.");
+    wallet = { ...postingWallet, balance: { posts: 25_252, low: false } };
+    await page.clock.runFor(63_000);
+    await expect(row).toContainText("Enough for about 25,000 posts");
+    await expect(row).not.toContainText("Add funds");
   } finally {
     await page.unrouteAll({ behavior: "ignoreErrors" });
     await f.close();
