@@ -257,7 +257,8 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
     const originalBeforeRestart = new Map<string, string>(),
       wakes: RecognitionWake[] = [],
       jobs: Array<{ jobId: string }> = [],
-      files = new Map<string, Record<string, unknown>>();
+      files = new Map<string, Record<string, unknown>>(),
+      sentPins: Array<{ uri: string; type: string; text: string }> = [];
     const pinTransport = async (request: Request) => {
       const url = new URL(request.url);
       if (url.pathname === "/api/v0/add") {
@@ -269,6 +270,7 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
             file.type as "audio/mpeg" | "application/json",
           );
         c.effects.pinAdds++;
+        sentPins.push({ uri: intent.uri, type: file.type, text: file.type === "application/json" ? new TextDecoder().decode(bytes) : "" });
         c.contents.set(intent.uri.slice(7), bytes);
         if (losePinAck === "any" || (losePinAck === "audio" && file.type === "audio/mpeg")) {
           losePinAck = undefined;
@@ -1195,6 +1197,8 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
         managedEnv.DIRECTORY_PROFILES_JSON = JSON.stringify([deployment]);
       },
       /** Audio and lyrics are sent side by side, so "any" loses whichever is first. */
+      /** Every file sent to the pin provider, in order, a lost answer included. */
+      sentPins: () => sentPins.map((pin) => ({ ...pin })),
       loseNextPinAcknowledgement(file: "any" | "audio" = "any") {
         losePinAck = file;
       },
