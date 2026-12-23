@@ -17,6 +17,7 @@ import {
   createOriginMirrorAdmissionVerifier,
   createWeb2EnsMirrorSetup,
   IPNS_PUBLISH_TTL_SECONDS,
+  IPNS_REFRESH_INTERVAL_SECONDS,
   type CheckedListenerReceipt,
   type Web2EnsMirrorOutcome,
   type Web2EnsMirrorSelection,
@@ -462,15 +463,28 @@ test("Status publishes the ENS name set on the server with one click, shows Cont
     expect(tokenReads).toBe(1);
     expect(sentPublishes()).toBe(3);
 
-    // 9. A restart keeps it. An expired publication does not.
+    // 9. A restart keeps it. Two days without a renewal ask for the owner, and
+    // publishing the same page again ends that. An expired publication does not
+    // stay connected.
     ensMirror = await makeEnsMirror();
     ensMirrorCache = await ensMirror.read(selection);
     await page.reload();
     await expect(row).toContainText("Connected");
+    nowSec += 2 * IPNS_REFRESH_INTERVAL_SECONDS;
+    ensMirrorCache = await ensMirror.read(selection);
+    await page.reload();
+    await expect(row).toContainText("Needs attention");
+    await open();
+    await expect(page.getByText("This name wasn’t renewed for two days.")).toBeVisible();
+    const again = await clickAndRead("ens-publish", page.getByRole("button", { name: "Publish update", exact: true }));
+    expect(again.status).toBe(200);
+    await expect(page.getByText("This name wasn’t renewed for two days.")).toHaveCount(0);
+    await back();
+    await expect(row).toContainText("Connected");
     nowSec += IPNS_PUBLISH_TTL_SECONDS + 1;
     ensMirrorCache = await ensMirror.read(selection);
     await page.reload();
-    await expect(row).toContainText("Published");
+    await expect(row).toContainText("Needs attention");
     await expect(row).not.toContainText("Connected");
     await open();
     await expect(page.getByText("This name may no longer open your page.")).toBeVisible();
