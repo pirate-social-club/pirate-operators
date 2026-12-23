@@ -395,6 +395,13 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
       !current.installationUnconfirmed && installRunning();
   }
 
+  /** A timer can fire before the page has noticed that the session ended, such
+   * as after a computer's sleep. Then nothing more is asked. */
+  const sessionOver = () => {
+    const anchor = sessionAnchor();
+    return anchor !== null && remainingSessionSeconds(anchor) <= 0;
+  };
+
   /** Runs one server step. Unknown failures stop setup; a lost transport
    * shows the connection page; an ended pairing shows the session page. */
   async function perform(
@@ -408,6 +415,11 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   ) {
     const { readOnly, transient, recovery } = options;
     if (busy() || (!readOnly && view()?.busy)) return false;
+    if (sessionOver()) {
+      setToken("");
+      setFailure({ kind: "session-ended" });
+      return false;
+    }
     setBusy(true);
     try {
       setSnapshot(await work());
@@ -522,7 +534,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
       if (!poll) return;
       let cancelled = false;
       const timer = window.setInterval(() => {
-        if (!cancelled && !busy()) {
+        if (!cancelled && !busy() && !sessionOver()) {
           const previousFailure = failure();
           void api
             .state()
@@ -1949,7 +1961,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     let latest = 0;
     let reading = false;
     const read = async () => {
-      if (busy()) return;
+      if (busy() || sessionOver()) return;
       const turn = ++latest;
       reading = true;
       try {
