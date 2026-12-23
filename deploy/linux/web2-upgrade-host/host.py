@@ -265,6 +265,9 @@ class Host(Machine):
     def boot_unit(self):
         return f"community-upgrade-{self.id}.service"
 
+    def site_answers(self):
+        return site_ok(self.facts["origin"])
+
     def arm(self):
         """Only what the owner has signed goes on, so it never opens a page. Exit 1
         and 4 mean that the old site runs."""

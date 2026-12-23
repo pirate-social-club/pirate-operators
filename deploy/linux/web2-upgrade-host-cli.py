@@ -8,7 +8,7 @@ from the release page. --check prepares and shows the upgrade and stops nothing.
 --site is needed only if the server has more than one community.
 
 Repeat the same command after any interruption. Exit codes: 0 done, 1 refused and
-the site still runs, 3 waiting for the owner, 4 the old version is back, 5 the
+this run stopped nothing, 3 waiting for the owner, 4 the old version is back, 5 the
 site may be down: read the message and repeat.
 
 Any copy of this file may start. It checks the release against the digest, takes
@@ -161,7 +161,7 @@ def only_site(system):
 def upgrade(folder, digest, flags, site):
     sys.path.insert(0, str(Path(__file__).resolve().parent / "web2-upgrade-host"))
     from base import PYTHON, SYSTEM, Stop, say
-    from host import Host, site_ok
+    from host import Host
     from owner import Approved
     from switch import Switch
     site = site or only_site(SYSTEM)
@@ -169,7 +169,7 @@ def upgrade(folder, digest, flags, site):
     h = Host(site, digest, command)
 
     def finish(stage):
-        ok = site_ok(h.facts["origin"])
+        ok = h.site_answers()
         say(status=stage, siteOk=ok, receipts=str(h.state / "receipts.jsonl"),
             **({"next": "The old version is back with its data. A repeat asks the owner for a new approval."} if stage == "rolled_back" else {}))
         return 5 if not ok else 0 if stage == "done" else 4
