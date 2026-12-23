@@ -67,6 +67,7 @@ import { songArtworkSrc } from "../shell/song-artwork.ts";
 import { renewFeed } from "../shell/renew-feed.ts";
 import { createKeptFeed } from "../media/kept-feed.ts";
 import { OwnerVideos } from "../media/owner-videos.tsx";
+import { offerFirstVideo } from "../media/first-video.ts";
 import { HomeWaiting } from "../media/home-waiting.tsx";
 import type { FeedActivity } from "../media/MediaFeed.tsx";
 import {
@@ -256,7 +257,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   });
   let sessionRead = 0;
   let bootGeneration = 0;
-  let earlyVideos: { answer: Promise<Response>; at: number } | undefined;
+  let earlyVideos: { answer: Promise<Response>; at: number; video?: HTMLVideoElement; claim?: () => void } | undefined;
   /** The settings and the community, asked for while the page was built. */
   let earlyPublic: ReturnType<typeof readPublic> | undefined;
   /** The first list may be on its way already. It is used once, soon, and
@@ -265,8 +266,10 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     if (input === "/api/media/feed") {
       const early = earlyVideos;
       earlyVideos = undefined;
-      if (early && bootGeneration === 1 && performance.now() - early.at < 30_000)
+      if (early && bootGeneration === 1 && performance.now() - early.at < 30_000) {
+        if (early.video && early.claim) offerFirstVideo(early.video, early.claim);
         return early.answer;
+      }
     }
     return fetch(input, init);
   };
@@ -1435,6 +1438,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     homeStart?: {
       at: number;
       feed: Promise<Response>;
+      video?: HTMLVideoElement;
+      claim?: () => void;
       config: Promise<Response>;
       community: Promise<Response>;
     };
@@ -1449,7 +1454,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   ) {
     void import("../media/home-feed.tsx").catch(() => undefined);
     if (reads && performance.now() - reads.at < 30_000) {
-      earlyVideos = { answer: reads.feed, at: reads.at };
+      earlyVideos = { answer: reads.feed, at: reads.at, video: reads.video, claim: reads.claim };
       earlyPublic = [
         reads.config.then(readAnswer<CommunityClientConfig>),
         reads.community.then(readAnswer<PublicCommunityPayload>),

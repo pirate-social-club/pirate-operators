@@ -1,6 +1,7 @@
 // URL-only feed surface adapted from @pirate/web-solid-ui c7cb8783,
 // patterns/engagement/vertical-feed/video-player.tsx.
 import { createEffect, createSignal, flush, onCleanup, Show, untrack } from "solid-js";
+import { takeFirstVideo } from "./first-video.ts";
 import { IconPlay, Spinner, cn } from "../design-system.ts";
 
 interface Props {
@@ -18,7 +19,13 @@ interface Props {
 const retryDelays = [100, 250];
 
 export function FeedVideoPlayer(props: Props) {
-  let video!: HTMLVideoElement;
+  const early = takeFirstVideo(untrack(() => props.videoUrl));
+  const video = early ?? document.createElement("video");
+  video.className = "absolute inset-0 z-20 h-full w-full object-cover";
+  video.loop = true;
+  video.playsInline = true;
+  video.tabIndex = -1;
+  video.muted = untrack(() => props.isMuted);
   const [loading, setLoading] = createSignal(true, { ownedWrite: true });
   const [failed, setFailed] = createSignal(false, { ownedWrite: true });
   let generation = 0;
@@ -92,10 +99,29 @@ export function FeedVideoPlayer(props: Props) {
     }
   }
 
+  const loaded = () => {
+    ready = true;
+    setLoading(false);
+    if (props.isPlaying) void play();
+  };
+  const failedLoad = () => {
+    ready = false;
+    cancel();
+    setFailed(true);
+    setLoading(false);
+  };
+  video.onloadedmetadata = loaded;
+  video.onerror = failedLoad;
+  createEffect(() => props.priorityLoad, priority => { video.preload = priority ? "auto" : "metadata"; });
   createEffect(() => props.isMuted, muted => { video.muted = muted; });
   createEffect(() => props.videoUrl, (url, before) => {
     // A list that is read again brings the same video in a new object. Only one
     // that failed is loaded again.
+    if (early && video.getAttribute("src") === url && !untrack(failed)) {
+      if (video.error) failedLoad();
+      else if (video.readyState >= 1) loaded();
+      return;
+    }
     if (url === before && !untrack(failed)) return;
     cancel();
     ready = false;
@@ -119,23 +145,7 @@ export function FeedVideoPlayer(props: Props) {
           </div>
         )}
       </Show>
-      <video
-        ref={el => { video = el; el.muted = untrack(() => props.isMuted); }}
-        class="absolute inset-0 z-20 h-full w-full object-cover"
-        loop playsinline tabindex={-1}
-        preload={props.priorityLoad ? "auto" : "metadata"}
-        onLoadedMetadata={() => {
-          ready = true;
-          setLoading(false);
-          if (props.isPlaying) void play();
-        }}
-        onError={() => {
-          ready = false;
-          cancel();
-          setFailed(true);
-          setLoading(false);
-        }}
-      />
+      {video}
       <button
         type="button"
         disabled={failed()}
