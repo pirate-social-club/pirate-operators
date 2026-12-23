@@ -4,6 +4,7 @@
 // Lessons are scoped by account and Study routes enforce x-study-account the
 // way services/study-community-api.ts does. Server cryptography, D1 and the
 // real lesson service have their own tests.
+import { openingAnswer } from "./capabilities-fixture.ts";
 import { expect, type Page } from "@playwright/test";
 import { readFile } from "node:fs/promises";
 import { extname, resolve } from "node:path";
@@ -133,8 +134,8 @@ export async function serveAccounts(page: Page) {
         communityId: song.communityId,
         name: "Study account fixture",
       });
-    if (path === "/api/capabilities")
-      return json({
+    if (path === "/api/capabilities" || path === "/api/capabilities/opening") {
+      const full = {
         schema: "pirate.community-capabilities/1",
         signIn: true,
         creatorConnection: false,
@@ -143,7 +144,9 @@ export async function serveAccounts(page: Page) {
         learningServiceMode: "internal",
         study: true,
         policyVersion: "fixture",
-      });
+      };
+      return json(path.endsWith("/opening") ? openingAnswer(full) : full);
+    }
     // Membership is independent of the Study/publication behavior under test.
     // Only its authenticated read is simulated; no join or name is accepted.
     if (path === "/api/community/join") {
@@ -311,9 +314,6 @@ export async function serveAccounts(page: Page) {
       }
       return json(entry.lesson);
     }
-    // The quick first answer is optional: without it the page waits for the full one.
-    if (path === "/api/capabilities/opening")
-      return route.fulfill({ status: 404, body: "not_found" });
     // The .pirate handle route is not mounted yet; the worker's plain 404
     // keeps the handle step off (apps/web/src/shell/pirate-names.ts).
     if (path === "/api/pirate-names/mine")

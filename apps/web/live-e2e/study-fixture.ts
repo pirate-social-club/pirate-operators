@@ -1,3 +1,4 @@
+import { openingAnswer } from "./capabilities-fixture.ts";
 import {
   fixtureOwner,
   fixtureProfile,
@@ -165,8 +166,8 @@ export async function serveStudy(
         communityId: song.communityId,
         name: "Study browser fixture",
       });
-    if (path === "/api/capabilities")
-      return json({
+    if (path === "/api/capabilities" || path === "/api/capabilities/opening") {
+      const full = {
         schema: "pirate.community-capabilities/1",
         signIn: true,
         creatorConnection: false,
@@ -182,7 +183,9 @@ export async function serveStudy(
         study: options.available !== false,
         ...(options.rewardOffers ? { rewards: true } : {}),
         policyVersion: "fixture",
-      });
+      };
+      return json(path.endsWith("/opening") ? openingAnswer(full) : full);
+    }
     if (path === "/api/rewards/offers") {
       counts.rewardOfferRequests++;
       // A hung optional request is never fulfilled; Study must not wait for it.
@@ -380,9 +383,6 @@ export async function serveStudy(
       authenticated = false;
       return json({ signedOut: true });
     }
-    // The quick first answer is optional: without it the page waits for the full one.
-    if (path === "/api/capabilities/opening")
-      return route.fulfill({ status: 404, body: "not_found" });
     // The .pirate handle route is not mounted yet; the worker's plain 404
     // keeps the handle step off (apps/web/src/shell/pirate-names.ts).
     if (path === "/api/pirate-names/mine")

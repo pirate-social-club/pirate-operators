@@ -1,4 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
+import { holdFullAnswer } from "./capabilities-fixture.ts";
 import {
   catalogPostId,
   communityId,
@@ -281,3 +282,42 @@ test("a second song waits while the first is saved, without showing its progress
     secondPostId,
   ]);
 });
+
+// The Dance page opens on the quick answer. The full one must not mount it
+// again: a recording in progress lives in that page.
+for (const late of ["equal", "another size limit", "failed"] as const)
+  test(`an open Dance page stays when the full answer comes late: ${late}`, async ({ page }) => {
+    await serveCommunity(page, true, false, true, "strict-origin", {
+      songs: true,
+      membership: false,
+      danceBootstrap: true,
+      getDanceCapability: () => danceCapabilityV2,
+    });
+    // Only whether the page stays is under test here, not what it reads.
+    const reads: string[] = [];
+    await page.route(`${origin}/api/dance/**`, (route) => {
+      reads.push(new URL(route.request().url()).pathname);
+      return route.fulfill({ status: 503, json: { error: "fixture_outage" } });
+    });
+    const release = await holdFullAnswer(page, origin, () =>
+      late === "failed"
+        ? { status: 503, json: { error: "peer_unavailable" } }
+        : { json: {
+            schema: "pirate.community-capabilities/1", signIn: true, creatorConnection: false,
+            upload: true, publication: true, rewards: false, study: false, membership: false,
+            policyVersion: "fixture",
+            dance: late === "equal" ? danceCapabilityV2
+              : { ...danceCapabilityV2, media: { ...danceCapabilityV2.media, maximumBytes: 40 * 1024 * 1024 } },
+          } });
+    await page.goto(`${origin}/dance/${communityId}/posts/${catalogPostId}`);
+    const dance = page.locator("[data-dance-normal-entry]");
+    await expect.poll(() => reads.length).toBeGreaterThan(0);
+    await expect(dance.getByRole("alert")).toBeVisible();
+    await dance.getByRole("main").evaluate((node) => { node.setAttribute("data-first-mount", ""); });
+    const before = reads.length;
+
+    await release();
+    await page.waitForTimeout(1000);
+    await expect(dance.locator("[data-first-mount]")).toHaveCount(1);
+    expect(reads).toHaveLength(before);
+  });

@@ -19,6 +19,7 @@ import { toast } from "../design-system.ts";
 import { pauseMedia } from "../shell/player/media-state.ts";
 import { ErrorState } from "../ui/error-state.tsx";
 import { CouldNotLoad, CouldNotRefresh, NotOpenYet } from "../ui/page-states.tsx";
+import { sameValues } from "./same-values.ts";
 import { GateState } from "./gate-state.tsx";
 import { pageGate, type PageRoute } from "./page-state.ts";
 import { forgetNotOpen, watchForOpening } from "./open-watch.ts";
@@ -388,6 +389,18 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   );
   const practiceOpen = () =>
     singing() !== null || studying() !== null || opening() || dancing().kind !== "none";
+  /** What an open Study, Karaoke or Dance runs with. A full answer that fails
+   * says nothing about it, so a take in progress keeps what it opened with. The
+   * server still decides about every step. */
+  const activity = createMemo<{ community: string | undefined; caps: CommunityCapabilities } | null>(
+    (held) => {
+      const community = boot()?.communityId, caps = shownCapabilities();
+      if (caps) return { community, caps };
+      return held && held.community === community && practiceOpen() ? held : null;
+    },
+    { equals: (before, after) => sameValues(before, after) },
+  );
+  const activityCapabilities = () => activity()?.caps ?? null;
   let lastLocation = location.href;
   let pendingLearning: { href: string; from: string } | undefined;
   let pendingSignInLearning: { href: string; from: string } | undefined;
@@ -2374,10 +2387,10 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
               route={dancing()}
               session={danceSession}
               capability={selectedDanceCapability(
-                shownCapabilities(),
+                activityCapabilities(),
                 boot()?.communityId ?? "",
               )}
-              loading={!boot() || !canShow() || sessionStatus() === "pending"}
+              loading={!boot() || (!canShow() && !activityCapabilities()) || sessionStatus() === "pending"}
               onCreateDance={
                 videoPublishing() ? openNewDanceComposer : undefined
               }
@@ -2450,12 +2463,12 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
             account={learningAccount()}
             csrf={session()?.csrf ?? ""}
             wallet={mossWallet}
-            serviceMode={shownCapabilities()?.learningServiceMode}
+            serviceMode={activityCapabilities()?.learningServiceMode}
             privateKaraoke={
-              shownCapabilities()?.membership === false &&
-              shownCapabilities()?.learningServiceMode === "internal"
+              activityCapabilities()?.membership === false &&
+              activityCapabilities()?.learningServiceMode === "internal"
             }
-            studyRuntime={shownCapabilities()?.studyRuntime}
+            studyRuntime={activityCapabilities()?.studyRuntime}
             signInPermission={learningPermission()}
             actions={actionOwner}
             historyGeneration={historyGeneration()}
