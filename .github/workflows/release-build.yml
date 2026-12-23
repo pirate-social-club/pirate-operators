@@ -7,16 +7,13 @@ on:
       commit:
         description: Full merge commit on main. Empty means the newest one.
         required: false
-  # Trial only.
-  push:
-    branches: [chore/build-on-github-20261223]
 permissions:
   contents: read
 # One release at a time. A later one waits.
 concurrency:
   group: release-build
 env:
-  COMMIT: ${{ inputs.commit || '21e0b07709778e9ef122179c999d25ec7666609c' }}
+  COMMIT: ${{ inputs.commit || github.sha }}
 jobs:
   release:
     runs-on: ubuntu-24.04
