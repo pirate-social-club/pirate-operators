@@ -592,7 +592,7 @@ Create exactly three account-owned API tokens for one account. Cloudflare calls 
 
 The account needs three things first. It needs an R2 subscription, [as Cloudflare says](https://developers.cloudflare.com/r2/get-started/), and a `workers.dev` name, which you can see and change under “Workers & Pages”. It also needs the Workers Paid plan: the three Workers are set to 30 seconds of processor time per request, the [Free plan allows 10 milliseconds](https://developers.cloudflare.com/workers/platform/limits/#cpu-time), and only the paid plan lets you raise it. An installation on the Free plan has not been tried.
 
-Count the Workers in the account before you start. The registration command in this step refuses an account with 99 or more. One installation adds three, one here and two in step 9.
+One installation adds three Workers to the account, one here and two in step 9.
 
 The creation and automation tokens need an expiry date, or they are refused. Let both last 60 days, and the machine identity below as well, so that a pause in setup does not end them. Record the 32-character ID of each, which is not the token. The two IDs must differ and become `bootstrapTokenId` and `cloudTokenId`. No setup command changes DNS. If your domain is at Cloudflare, add its records by hand. If a command is refused for a missing permission, stop and tell the reviewer. Do not widen a token, and do not try a second `deploy`.
 
@@ -1822,7 +1822,7 @@ When a reply is lost, keep the original operation and look up its state. Do not 
 | The server rebooted, or setup says `controller_already_running` before the end | The permanent unit runs in place of the setup service. Follow the two cases before “Open the Wizard” |
 | The setup service ended unexpectedly, or a service does not start because something exists or is in use | Delete nothing. The permanent unit repairs an ordinary crash by itself. Read [After an unclean exit](BARE-SERVER-REFERENCE.md#after-an-unclean-exit) |
 | `recognition_provider_binding_changed` | Stop and keep the records. Do not change the binding or the profile |
-| `bootstrap_inventory_full`, or `bootstrap_inventory_incomplete` with 100 or more Workers in the account | The Cloudflare account has too many Workers for the registration command, which reads one page of the list. `plan` created nothing. Ask the owner of the account which Workers may be deleted, until fewer than 99 are left, or use another account with new tokens. Then run `plan` again. With fewer than 100 Workers, `bootstrap_inventory_incomplete` has another cause: give it to the reviewer |
+| `bootstrap_inventory_incomplete` | The list of Workers or databases was not complete, or changed while it was read. `plan` created nothing. Run it once more, and give a second refusal to the reviewer |
 | `web2_service_home_mismatch` | `HOME` differs from the signed value. Correct the unit, not the policy |
 | A setup command stops with a code that is not on this page | Nothing was approved by that. Give the code and the last step’s name to the reviewer |
 
