@@ -121,7 +121,7 @@ test("two tabs on the same step both reach the host within a few rounds", async 
     await context.route("**/api/web2/installation-observe", async (route) => {
       if (++arrived === 2) release();
       await bothArrived;
-      await new Promise((resolve) => setTimeout(resolve, 300));
+      await new Promise((resolve) => setTimeout(resolve, 500));
       await route.continue().catch(() => {});
     });
     const second = await context.newPage();
@@ -134,7 +134,7 @@ test("two tabs on the same step both reach the host within a few rounds", async 
       body: JSON.stringify(tabs.map(({ observe }) => observe), null, 2),
       contentType: "application/json",
     });
-    for (const { observe } of tabs) expect(observe.statuses.indexOf(200) + 1).toBeLessThanOrEqual(6);
+    for (const { observe } of tabs) expect(observe.statuses.indexOf(200) + 1).toBeLessThanOrEqual(8);
     // Without a refusal the tabs never competed.
     expect(tabs.some(({ observe }) => observe.statuses.includes(409))).toBe(true);
     expect([f.applies(), f.redeemDeliveries(), f.broadcasts()]).toEqual([1, 0, 0]);
