@@ -1857,6 +1857,67 @@ test("paid grace expiry: a newer playlist whose feed write may have landed still
   assert.equal(f.bee.wire.length,2);
 });
 
+test("paid grace expiry: a segment that never arrived ends the replay there instead of losing it",async t=>{
+  const f=await crossing(t);
+  // Segment 3 reached Bee while segment 2 was still uploading.
+  await f.db.prepare("UPDATE live_swarm_publication_events SET status='uploading',reference=NULL "+
+    "WHERE community_id=? AND broadcast_id=? AND path=?").bind(...f.scope,segment(2)).run();
+  await f.interrupt(41_000);
+  await f.worker().recover();
+  assert.equal((await f.state()).current.replayPending,undefined,"the confirmed recording was not recovered");
+  assert.deepEqual(f.bee.history,[render(manifest(1)),render(manifest(1,true))]);
+  assert.deepEqual(await f.worker().readPlaylist(f.view),bytes(render(manifest(1,true))));
+});
+
+for (const saved of ["never sent","sent and dropped","sent with a lost reply"] as const) {
+  test("paid grace expiry: a feed write "+saved+" is settled, then the replay closes",async t=>{
+    const {f,forward,commits,source}=await lostHandoff(t);
+    commits();
+    if(saved==="never sent") await f.db.prepare("UPDATE live_swarm_publication_events SET error='swarm_paid_soc_unsent' "+
+      "WHERE community_id=? AND broadcast_id=? AND status='uploading' AND kind='playlist'").bind(...f.scope).run();
+    if(saved==="sent with a lost reply") {
+      // The resend commits on Bee. Only its reply is lost.
+      f.bee.control.soc=async(_signal,commit)=>{await commit();throw new TypeError("fixture lost reply");};
+      await forward();
+      await f.recoverScheduled();
+      commits();
+      assert.equal(f.bee.feeds.length,2);
+      assert.equal((await snapshots(f)).at(-1)!.status,"uploading");
+    }
+    await f.interrupt(41_000);
+    await f.worker().recover();
+    assert.equal((await f.state()).admission,"ended");
+    if(saved==="sent and dropped") {
+      assert.equal((await f.state()).current.replayPending,true);
+      assert.equal(f.bee.wire.length,2,"sent again before the first request had its quiet period");
+      await forward();
+      await f.worker().recover();
+    }
+    assert.equal((await f.state()).current.replayPending,undefined,"the replay never closed");
+    const closed=render(manifest(2,true));
+    assert.deepEqual(f.bee.history,[render(manifest(1)),render(source),closed]);
+    assert.deepEqual(await f.worker().readPlaylist(f.view),bytes(closed));
+    assert.deepEqual((await snapshots(f)).map(row=>[row.status,row.feedIndex]),
+      [["confirmed",index(0)],["confirmed",index(1)],["confirmed",index(2)]]);
+    const writes=f.bee.wire.length;
+    await f.worker().recover();
+    assert.equal(f.bee.wire.length,writes);
+  });
+}
+
+test("paid replay deadline: a feed write that never settled is closed with its lost replay",async t=>{
+  const {f,forward}=await lostHandoff(t);
+  await f.interrupt(41_000);
+  await f.worker().recover();
+  assert.equal((await f.state()).current.replayPending,true);
+  await forward(73*3_600_000);
+  await f.worker().recover();
+  const current=(await f.state()).current as LiveBroadcastView & {replayLostAtMs?:number};
+  assert.equal(current.replayPending,undefined);
+  assert.ok(current.replayLostAtMs);
+  assert.deepEqual((await snapshots(f)).map(row=>row.status),["confirmed","skipped"]);
+});
+
 type ClosingIntent = {index:string;hash:string;reference?:string;sentAtMs?:number;resends?:number;nextAtMs?:number;stoppedAtMs?:number};
 // The process stops after the closing intent commits. With "before upload"
 // nothing reached Bee; with "after upload" Bee has the bytes, the reply is lost.

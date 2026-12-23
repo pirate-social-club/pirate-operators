@@ -1804,6 +1804,8 @@ export function createSwarmLiveTransport(
       broadcast.communityId, broadcast.id, rows.at(-1)?.sequence ?? 0);
     // Reserve the replay object key before a delayed PUT can allocate it.
     // Work still waiting for missing media must not keep a dead host active.
+    // Keep a playlist that holds a feed slot: its write may already be public,
+    // so finishExpired settles that exact slot before it closes the replay.
     const terminal = `EXISTS (SELECT 1 FROM live_broadcasts WHERE community_id=? AND broadcast_id=?
       AND admission_state IN ('ended','unpublished') AND revision=? AND broadcast_json=?)`;
     const args = [broadcast.communityId, broadcast.id];
@@ -1813,7 +1815,8 @@ export function createSwarmLiveTransport(
         WHERE community_id=? AND broadcast_id=? AND next_sequence=? AND ${terminal}`)
         .bind(...args, state.nextSequence, ...args, revision + 1, JSON.stringify(ended)),
       db.prepare(`UPDATE live_swarm_publication_events SET status='skipped',error='live_grace_expired'
-        WHERE community_id=? AND broadcast_id=? AND status IN ('pending','uploading') AND ${terminal}`)
+        WHERE community_id=? AND broadcast_id=? AND feed_index IS NULL
+          AND (status IN ('pending','uploading') OR (kind='media' AND status='failed')) AND ${terminal}`)
         .bind(...args, ...args, revision + 1, JSON.stringify(ended)),
     ]);
     if (result.meta.changes && admitted) await finishExpired(ended, revision + 1);
@@ -1857,7 +1860,11 @@ export function createSwarmLiveTransport(
     const rewritten = rewritePlaylist(original, referenceFor, state.gatewayUrl);
     const alreadyClosed = original.split(/\r?\n/).some(line => line.trim() === "#EXT-X-ENDLIST");
     // Only append an unbroken suffix. A replacement init, duplicate path,
-    // missing timing or sequence gap must leave the replay unavailable.
+    // missing timing or unexplained gap must leave the replay unavailable.
+    // A file the journal received but never delivered ends the suffix there.
+    const undelivered = (path: string) => rows.some(row => row.kind === "media" && row.path === path) &&
+      !media.some(row => row.path === path);
+    let appended = 0;
     let suffix = "";
     const later = crossed.concat(media.filter(row => row.sequence > prior.sequence));
     const part = broadcast.hostCapture?.continuation;
@@ -1866,7 +1873,9 @@ export function createSwarmLiveTransport(
     const target = Number(/^#EXT-X-TARGETDURATION:(\d+)\r?$/m.exec(original)?.[1]);
     if (tail.length && (alreadyClosed || !Number.isSafeInteger(target) || target < 1)) return;
     for (const [offset, row] of tail.entries()) {
-      if (row.path !== `segment-${segments.length + offset + 1}.m4s` || !row.reference) return;
+      const expected = `segment-${segments.length + offset + 1}.m4s`;
+      if (row.path !== expected && undelivered(expected)) break;
+      if (row.path !== expected || !row.reference) return;
       const meta = await bucket.head(versionKey(broadcast.communityId, broadcast.id, row));
       if (row.sequence < prior.sequence && meta?.customMetadata?.orderedsegment !== "1") return;
       const timing = segmentTiming(meta?.customMetadata?.segmenttiming ?? "");
@@ -1876,12 +1885,14 @@ export function createSwarmLiveTransport(
       if (part && prior.sequence < part.firstSequence && row.sequence >= part.firstSequence &&
           init?.path !== `init-r${part.revision}.m4s`) return;
       if (init && init.sequence > (tail[offset - 1]?.sequence ?? prior.sequence)) {
+        if (undelivered(init.path)) break;
         if (init.status !== "confirmed" || !init.reference) return;
         suffix += `#EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI="${init.path}"\n`;
       }
       suffix += `#EXTINF:${timing.duration},\n#EXT-X-PROGRAM-DATE-TIME:${timing.date}\n${row.path}\n`;
+      appended++;
     }
-    return { state, rows, prior, original, rewritten, alreadyClosed, suffix, later, offset: segments.length + tail.length };
+    return { state, rows, prior, original, rewritten, alreadyClosed, suffix, later, offset: segments.length + appended };
   }
 
   async function resume(broadcast: Recoverable, revision: number, captureId: string) {
@@ -2041,16 +2052,22 @@ export function createSwarmLiveTransport(
     AND ${deadline} BETWEEN 1 AND 8640000000000000 AND ${deadline}=CAST(${deadline} AS INTEGER),0)`;
   async function settleExpiredReplays() {
     const now = Date.now();
-    const lost = await db.prepare(
+    const due = `admission_state='ended' AND json_valid(broadcast_json) AND json_extract(broadcast_json,'$.replayPending')=1
+         AND ${validDeadline} AND ${deadline}<=?`;
+    // Nothing settles a feed write after this. Close it together with its replay.
+    const [, lost] = await db.batch<Record<string, unknown>>([db.prepare(
+      `UPDATE live_swarm_publication_events SET status='skipped', error='live_replay_lost'
+       WHERE status IN ('pending','uploading') AND (community_id,broadcast_id) IN
+         (SELECT community_id,broadcast_id FROM live_broadcasts WHERE ${due})`,
+    ).bind(now), db.prepare(
       `UPDATE live_broadcasts SET broadcast_json=json_set(json_remove(broadcast_json,'$.replayPending'),'$.replayLostAtMs',?),
          revision=revision+1, updated_at_ms=?
-       WHERE admission_state='ended' AND json_valid(broadcast_json) AND json_extract(broadcast_json,'$.replayPending')=1
-         AND ${validDeadline} AND ${deadline}<=?
+       WHERE ${due}
        RETURNING broadcast_id AS broadcastId, json_extract(broadcast_json,'$.replayUntilMs') AS replayUntilMs,
          json_extract(broadcast_json,'$.recovery.intent.resends') AS resends,
          json_extract(broadcast_json,'$.recovery.intent.stoppedAtMs') AS stoppedAtMs`,
-    ).bind(now, now, now).all<Record<string, unknown>>();
-    for (const row of lost.results) console.error(JSON.stringify({ level: "error", event: "live_replay_lost", ...row }));
+    ).bind(now, now, now)]);
+    for (const row of lost!.results) console.error(JSON.stringify({ level: "error", event: "live_replay_lost", ...row }));
   }
 
   async function finishExpired(broadcast: Recoverable, revision: number) {
@@ -2065,7 +2082,23 @@ export function createSwarmLiveTransport(
       if (current === undefined) return;
       revision = current;
     }
-    const snapshot = await recordingBoundary(broadcast, boundary.source);
+    let rows = await events(broadcast);
+    if (!boundary.intent && unresolvedFeedIntent(rows)) {
+      // The usual feed rules apply: read the exact slot first, and repeat only
+      // the same bytes after the quiet period. Nothing else is left to publish.
+      await reopenFeedIntent(broadcast, `EXISTS (SELECT 1 FROM live_swarm_publications p
+        WHERE p.community_id=? AND p.broadcast_id=? AND p.final_sequence IS NULL)`, [broadcast.communityId, broadcast.id]);
+      const runtime = runtimeFor(broadcast);
+      await pump(broadcast, runtime);
+      await waitForRuntime(runtime);
+      rows = await events(broadcast);
+      if (unresolvedFeedIntent(rows) || expired()) return;
+    }
+    // A write settled after expiry is the newest recording. It is settled before
+    // the closing intent is saved, so later turns select the same source.
+    const source = rows.findLast(row => row.kind === "playlist" && row.status === "confirmed" &&
+      row.sequence < boundary.closing)?.sequence ?? boundary.source;
+    const snapshot = await recordingBoundary(broadcast, source);
     if (!snapshot) return;
     const { state, prior, original, rewritten, alreadyClosed, suffix, later } = snapshot;
     const close = (text: string, extra: string) =>
