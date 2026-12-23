@@ -691,8 +691,11 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     setToken("");
     setStorageError(undefined);
     setStorageCheckError(undefined);
-    if (continuation()) setStorageDetour(false);
-    else
+    if (continuation()) {
+      resetAttempts();
+      setFailure(null);
+      setStorageDetour(false);
+    } else
       go(
         afterStorage({
           address: Boolean(supportedDraft()) || (dnsVerified() && dns()?.selection?.name === communityName()),
@@ -1921,7 +1924,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                 <StoragePage
                   busy={busy() || Boolean(view()?.busy)}
                   error={storagePageError()}
-                  onBack={() => {
+                  onBack={view()?.approvalBlock === "web2_storage_check_required" ? undefined : () => {
                     if (storageDetour()) {
                       setToken("");
                       setStorageError(undefined);

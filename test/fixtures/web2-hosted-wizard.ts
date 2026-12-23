@@ -523,6 +523,7 @@ export async function hostedWizardFixture(
     }
     const fixtureMedia = options.productionEntry ? undefined : await openFixtureMedia();
     const filebase = {
+      unavailable: false,
       accepted: new Map<string, number>(),
       calls: [] as Array<{ method: string; path: string; authorization: string | null }>,
     };
@@ -535,6 +536,7 @@ export async function hostedWizardFixture(
         authorization,
       });
       const token = authorization?.startsWith("Bearer ") ? authorization.slice(7) : "";
+      if (filebase.unavailable) return new Response("unavailable", { status: 503 });
       if (!filebase.accepted.has(token))
         return new Response("refused", { status: 401 });
       const pins: Record<string, { Type: string }> = {};

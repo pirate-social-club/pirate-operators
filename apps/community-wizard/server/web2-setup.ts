@@ -1055,7 +1055,7 @@ export async function createWeb2Setup(
       try {
         await requireActivationCommunity();
         await requireFreeStateStorage();
-        if (action === "authorize" || action === "approval-renew" ||
+        if ((action === "authorize" && !journal.controllerSignature) || action === "approval-renew" ||
             (action === "redeem" && !journal.controllerSignature && Object.hasOwn(body, "signature")))
           await requireApprovalInputs();
       } finally {

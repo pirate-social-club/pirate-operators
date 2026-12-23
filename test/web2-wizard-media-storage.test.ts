@@ -225,5 +225,9 @@ test("approval one requires both current observations and this start's HOME on t
   assert.deepEqual((await f.state()).challenge, ready.challenge);
   const approved = await f.send("authorize", proof);
   assert.equal(approved.controllerAuthorized, true);
+  f.filebase.unavailable = true;
+  const stale = await f.send("storage-check", {});
+  assert.equal(stale.mediaStorage?.observation?.outcome, "unavailable");
+  assert.equal((await f.send("authorize", proof)).controllerAuthorized, true);
   assert.equal(await f.preparationCount(), 1);
 });
