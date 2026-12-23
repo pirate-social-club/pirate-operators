@@ -2073,8 +2073,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   };
   const videoHome = () => boot()?.publicVideo === true;
   // Only the first answer is waited for here: a community that could not be
-  // read shows its own page, which says so and can try again.
-  const homeWaiting = () => !boot() && bootPending() && bootGeneration === 1;
+  // read shows its own page, which says so and can try again. The page is built
+  // before the first read starts, so no read yet counts as waiting for it.
+  const homeWaiting = () => !boot() && bootPending() && bootGeneration <= 1;
   const fullScreenHome = () =>
     !walletPage && !practiceOpen() && view() === "home" &&
     (videoHome() || homeWaiting());
