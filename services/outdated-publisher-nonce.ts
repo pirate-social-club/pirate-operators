@@ -28,6 +28,7 @@ import {
   verifiedPostsHead,
   type FirstPublication,
 } from "../packages/community/post-chain.ts";
+import type { VideoOperation } from "../packages/community-media/contracts.ts";
 import { MediaRepository } from "../packages/community-media/repository.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import {
@@ -46,6 +47,10 @@ import { danceCommand } from "../packages/dance-chain/v2/wire.ts";
 import { dancePayloads } from "../packages/dance-chain/v2/wire-shapes.ts";
 import type { PostingPorts } from "../packages/community/publication-posting.ts";
 
+export const OUTDATED_POSTED = "publication_outdated_posted";
+/** Marks a song that was posted under an earlier configuration although its
+ * confirmation got lost. It shows only once its catalogue entry is finished. */
+export const outdatedPosted = (operationId: string) => `outdated-posted:${operationId}`;
 /** Ends a song that was signed for an earlier configuration and never posted. */
 export const OUTDATED_SONG = "publication_configuration_outdated";
 /** The same bytes go out again after two to four minutes at the earliest. */
@@ -83,6 +88,8 @@ async function outdatedPosts(ports: PostingPorts) {
     )
     .bind(communityId, configurationRevision)
     .all<StoredPost>();
+  // An explicit null proves that a video's bytes never reached the send. The
+  // video's own steps end such a post, and it owns no nonce.
   const video = (key: "operation" | "hide", open: string) =>
     `SELECT 'video_${key === "hide" ? "hide" : "create"}' AS kind,id,
        json_extract(body,'$.videoPost.${key}.operation_id') AS operation_id,
@@ -92,13 +99,14 @@ async function outdatedPosts(ports: PostingPorts) {
        AND json_type(body,'$.videoPost.${key}.prepared_json')='text' AND ${open}
        AND json_extract(json_extract(body,'$.videoPost.${key}.prepared_json'),
          '$.replay.kind')='same_signed_transaction'
+       AND json_type(body,'$.videoPost.${key}.retryAt') IS NOT 'null'
        AND json_extract(json_extract(body,'$.videoPost.${key}.request_json'),
          '$.publication.configurationRevision')<?`;
   const posts = [...songs.results];
   if (present.has("community_media")) {
     const videos = await db
       .prepare(
-        `${video("operation", "json_extract(body,'$.videoPost.transactionHash') IS NULL")}
+        `${video("operation", "json_extract(body,'$.videoPost.transactionHash') IS NULL AND json_extract(body,'$.videoPost.operation.revertedHash') IS NULL")}
          UNION ALL
          ${video("hide", "json_extract(body,'$.videoPost.removed') IS NOT 1")}`,
       )
@@ -341,8 +349,9 @@ async function closeDance(post: StoredPost, tx: StoredTransaction, ports: Postin
     report("dance_command_outdated", post, tx, { refused: end.refused, cost: end.cost.toString() });
 }
 
-/** A video that was still being published. Refused, it ends like one whose time
- * ran out, and the sweep clears its files. A hide has its own way to its end. */
+/** Refused, a video that was still being published ends like one whose time ran
+ * out, and the sweep clears its files. Posted, it no longer has a deadline, and
+ * its own next step checks it and shows it. A hide has its own way to its end. */
 async function closeVideo(
   post: StoredPost,
   tx: StoredTransaction,
@@ -355,10 +364,23 @@ async function closeVideo(
   if (journal?.operation?.operation_id !== post.operation_id || journal.transactionHash) return;
   await settle(post, tx, ports, end.cost);
   if (!end.refused) {
-    await media.save(record, { videoPost: { ...journal, transactionHash: tx.hash } });
+    await media.save(record, {
+      videoPost: { ...journal, transactionHash: tx.hash },
+      ...(record.state === "publishing" ? { expiresAt: Number.MAX_SAFE_INTEGER } : {}),
+    });
     report("publication_outdated_posted", post, tx);
-  } else if (record.state === "publishing")
-    await media.save(record, { state: "expired", erasePending: true, error: OUTDATED_SONG });
+  } else {
+    const refused: VideoOperation & { revertedHash: Hex } = {
+      ...journal.operation,
+      revertedHash: tx.hash,
+    };
+    await media.save(record, {
+      videoPost: { ...journal, operation: refused },
+      ...(record.state === "publishing"
+        ? { state: "expired" as const, erasePending: true, error: OUTDATED_SONG }
+        : {}),
+    });
+  }
 }
 
 /** A song is not signed again: its author agreed under the old configuration.
@@ -392,6 +414,10 @@ async function closeSong(
     );
     if (!value) return;
     await settle(post, tx, ports, cost);
+    await ports.db
+      .prepare("INSERT INTO transaction_guards(guard_id,valid) VALUES(?,1) ON CONFLICT DO NOTHING")
+      .bind(outdatedPosted(post.operation_id))
+      .run();
     await confirmOperation(ports.db, row, value, tx.hash, now);
     report("publication_outdated_posted", post, tx);
     return;

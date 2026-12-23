@@ -39,6 +39,7 @@ import {
 } from "./first-song-driver.ts";
 
 import type { PublicationWakeQueue } from "./community-jobs.ts";
+import { OUTDATED_POSTED, outdatedPosted } from "./outdated-publisher-nonce.ts";
 import { requireCuratedOwner } from "../packages/community/curated-amendment.ts";
 import { requireAuthorizedOwner, requireOwnerIdentity } from "../packages/community/owner-authorization.ts";
 import {
@@ -195,16 +196,21 @@ export async function communityReleaseApi(
     const refused=owned.phase==="failed" && owned.error_code!==null && originalRefusals.includes(owned.error_code);
     const obligation=!refused && JSON.parse(owned.metadata_json).acceptedPolicy===CATALOG_OWNER_POLICY_VERSION ? await catalogObligation(env.DB,id) : null;
     const progress = jobProgress(owned);
+    // Posted under an earlier configuration, with its catalogue entry still
+    // open: saved, not shown yet, and never to be posted again.
+    const posted = obligation && obligation.state!=="complete" && await env.DB.prepare(
+      "SELECT 1 AS found FROM external_operations e JOIN transaction_guards g ON g.guard_id=?||e.operation_id WHERE e.job_id=? AND e.step='publication' AND e.status='confirmed'")
+      .bind(outdatedPosted(""),id).first();
     const view: CommunityJobView = {
       schema: "pirate.publication-job-view/1",
       jobId: owned.job_id,
       submissionId: owned.submission_id,
       postId: owned.post_id,
       phase: owned.phase,
-      errorCode: owned.error_code ?? (obligation && obligation.state!=="complete" ? "catalog_pending" : null),
+      errorCode: posted ? OUTDATED_POSTED : owned.error_code ?? (obligation && obligation.state!=="complete" ? "catalog_pending" : null),
       ...(obligation ? {catalog:{state:obligation.state==="complete" ? "complete" as const : "pending" as const,stage:obligation.state}} : {}),
       ...(progress ? { progress } : {}),
-      resumable: owned.phase === "uncertain",
+      resumable: owned.phase === "uncertain" && !posted,
     };
     return reply(view);
   }

@@ -305,11 +305,15 @@ export async function publishVideo(
     };
     record = await repository.save(record, { videoPost: journal });
   }
-  const sending = record;
-  const sent = await times.measure("publication", () =>
-    dispatch(service, sending, posting));
-  record = sent.record;
-  journal = { ...record.videoPost!, transactionHash: sent.transactionHash };
+  // freeOutdatedNonce found the receipt of a post signed for an earlier
+  // configuration. It is only checked and shown, never sent.
+  if (!journal.transactionHash) {
+    const sending = record;
+    const sent = await times.measure("publication", () =>
+      dispatch(service, sending, posting));
+    record = sent.record;
+    journal = { ...record.videoPost!, transactionHash: sent.transactionHash };
+  }
   const published = { ...record, videoPost: journal };
   await times.measure("verify", () =>
     verifiedVideo(published, config, video.reads, service.ports.song));

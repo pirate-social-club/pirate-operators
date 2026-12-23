@@ -136,7 +136,8 @@ for (const fate of ["posted late", "never claimed its nonce"] as const)
     t.mock.method(console, "warn", () => {});
     const { env, db } = f.application;
     f.chain.dropNextBroadcast();
-    const lost = await f.publish(await f.login(), { stopWhenPostUnconfirmed: true }),
+    const author = await f.login();
+    const lost = await f.publish(author, { stopWhenPostUnconfirmed: true }),
       read = async () =>
         (await db
           .prepare(
@@ -172,6 +173,11 @@ for (const fate of ["posted late", "never claimed its nonce"] as const)
     assert.equal(after.provider_id, replay.transactionHash);
     assert.equal(after.status, late ? "confirmed" : "failed");
     // A song that was posted must never be offered for a second post.
+    const told = await f.application.fetch(`/api/jobs/${lost.jobId}`, { headers: { cookie: author.cookie } });
+    assert.equal(told.status, 200, await told.clone().text());
+    const { errorCode, resumable } = (await told.json()) as Record<string, unknown>;
+    assert.deepEqual([errorCode, resumable],
+      [late ? "publication_outdated_posted" : "publication_configuration_outdated", false]);
     if (late) assert.notEqual(after.phase, "failed");
     else assert.deepEqual([after.phase, after.error_code], ["failed", "publication_configuration_outdated"]);
   });

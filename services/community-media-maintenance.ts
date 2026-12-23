@@ -4,6 +4,7 @@ import { publicIpfsCacheKey } from "./public-ipfs-cache.ts";
 import {
   VIDEO_CONSENT,
   type MediaRecord,
+  type VideoOperation,
 } from "../packages/community-media/contracts.ts";
 import {
   MAX_ATTEMPTS,
@@ -102,6 +103,18 @@ async function saveRecovery(
   }
 }
 
+/** A video that may have been sent under an earlier configuration is ended by
+ * its receipt (freeOutdatedNonce) and never by its deadline: it may be posted. */
+async function awaitsOutdatedReceipt(service: CommunityMedia, record: MediaRecord) {
+  const operation = record.videoPost?.operation as
+    | (VideoOperation & { retryAt?: number | null })
+    | undefined;
+  if (record.state !== "publishing" || !operation?.prepared_json || operation.retryAt === null)
+    return false;
+  const config = await service.ports.video?.currentConfiguration();
+  return !!config && record.videoPost!.configurationRevision < config.configurationRevision;
+}
+
 export async function recoverCommunityMedia(
   service: CommunityMedia,
   after = "",
@@ -114,7 +127,8 @@ export async function recoverCommunityMedia(
       !terminal(record) &&
       (service.ports.now() >= record.expiresAt ||
         (["uploading", "receiving"].includes(record.state) &&
-          service.ports.now() >= record.uploadExpiresAt))
+          service.ports.now() >= record.uploadExpiresAt)) &&
+      !(await awaitsOutdatedReceipt(service, record))
     ) {
       const saved = await saveRecovery(service, record, {
         state: "expired",
