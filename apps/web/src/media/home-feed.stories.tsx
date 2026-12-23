@@ -3,6 +3,8 @@ import { expect, fn, userEvent, within } from "storybook/test";
 import clip1 from "../../node_modules/@pirate/web-solid-ui/src/patterns/engagement/vertical-feed/fixtures/clip-1.mp4?url";
 import clip2 from "../../node_modules/@pirate/web-solid-ui/src/patterns/engagement/vertical-feed/fixtures/clip-2.mp4?url";
 import { MEDIA_VERSION } from "../../../../packages/community-media/contracts.ts";
+import { Show } from "solid-js";
+import { YourLivestreamOverFeed } from "../shell/your-livestream.tsx";
 import { CommunityAppShell } from "../live/app-shell.tsx";
 import type { MediaClient, MediaFeedItem } from "./client.ts";
 import { HomeWaiting } from "./home-waiting.tsx";
@@ -32,6 +34,7 @@ function Home(props: {
   client: Pick<MediaClient, "feed">;
   signedIn?: boolean;
   onBrowse?: () => void;
+  onResume?: () => void;
 }) {
   return (
     <CommunityAppShell
@@ -48,6 +51,10 @@ function Home(props: {
       accountHandle={props.signedIn ? "harbor.8s28" : undefined}
       onSignIn={fn()}
     >
+      <div class="relative">
+      <Show when={props.onResume}>
+        {(resume) => <YourLivestreamOverFeed onResume={() => resume()()} />}
+      </Show>
       <MediaFeed
         client={props.client}
         activities={() => activities}
@@ -56,6 +63,7 @@ function Home(props: {
         onBrowse={props.onBrowse ?? fn()}
         moreBelowHeader={!props.signedIn}
       />
+      </div>
     </CommunityAppShell>
   );
 }
@@ -96,6 +104,17 @@ export const Videos: Story = {
 };
 
 export const SignedIn: Story = { args: { signedIn: true } };
+
+/** Only the host sees the way back to a broadcast that is still on. */
+export const YourLivestreamIsOn: Story = {
+  name: "Your livestream",
+  args: { signedIn: true, onResume: fn() },
+  play: async ({ args, canvasElement }) => {
+    const bar = within(await within(canvasElement).findByRole("region", { name: "Your livestream" }));
+    await userEvent.click(bar.getByRole("button", { name: "Resume" }));
+    await expect(args.onResume).toHaveBeenCalledOnce();
+  },
+};
 
 export const NoVideos: Story = {
   args: { client: answering([]), onBrowse: fn() },
