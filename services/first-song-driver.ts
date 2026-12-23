@@ -405,9 +405,12 @@ export function firstSongDriver(
       );
     },
     /** Lyrics and audio are sealed together and neither pin reads the other's
-     * result. The manifest names both, so it stays last. */
+     * result. An owner song's manifest names both by addresses that follow from
+     * their bytes, so it waits for neither. A registered song's manifest names
+     * its registration and stays last. */
     companions(step) {
-      return step === "pin_audio" ? ["pin_lyrics"] : [];
+      if (step !== "pin_audio") return [];
+      return ports.release.ownerGrant ? ["pin_lyrics", "pin_manifest"] : ["pin_lyrics"];
     },
     async prepare(operation,job) {
       const input = await load(operation);

@@ -55,8 +55,8 @@ test("posting a song stays within its chain read budget", { timeout: 180000 }, a
   const calls = (rows: typeof deliveries) => rows.reduce((n, d) => n + d.calls.length, 0);
 
   const pins = of("pin_audio", "pin_lyrics", "pin_manifest");
-  assert.deepEqual(pins.map((d) => `${d.step} -> ${d.next}`), ["pin_audio -> pin_manifest", "pin_manifest -> publication"],
-    "the lyrics are validated once, beside the audio");
+  assert.deepEqual(pins.map((d) => `${d.step} -> ${d.next}`), ["pin_audio -> publication"],
+    "lyrics and manifest are validated once, beside the audio");
   assert.ok(calls(pins) <= 950, `three pins made ${calls(pins)} RPC calls`);
 
   const [send, ...rechecks] = of("publication");
@@ -158,8 +158,8 @@ test("a change after a delivery opened stops every effect, and the song still po
   // Each is made at the last moment before the proof that the effect rests on.
   const planned: Array<[step: string, change: string]> = [
     ["catalog_reserve", "dispatch"],
-    ["pin_audio", "add"], // audio and lyrics, side by side
-    ["pin_manifest", "add"],
+    ["pin_audio", "add"], // all three files, side by side
+    ["pin_manifest", "add"], // refused with them, so sent in its own step
     ["publication", "dispatch"],
     ["publication", "broadcast: configuration"],
     ["publication", "broadcast: stale safe block"],

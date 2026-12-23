@@ -216,11 +216,16 @@ function wrapPublicationStepDb(
   return wrap(db);
 }
 
-async function lyricsStillConfirmed(db: D1Database, jobId: string, pin: ValidatedPin) {
+/** The pins that may run beside the audio, in the order their steps follow. */
+const besideAudio = ["pin_lyrics", "pin_manifest"] as const;
+type BesideAudio = (typeof besideAudio)[number];
+const isBesideAudio = (step: string): step is BesideAudio =>
+  (besideAudio as readonly string[]).includes(step);
+async function stillConfirmed(db: D1Database, jobId: string, step: BesideAudio, pin: ValidatedPin) {
   return !!(await db
     .withSession("first-primary")
     .prepare(
-      `SELECT operation_id FROM external_operations WHERE job_id=? AND step='pin_lyrics'
+      `SELECT operation_id FROM external_operations WHERE job_id=? AND step='${step}'
        AND status='confirmed' AND operation_id=? AND result_json=? AND provider_id=?`,
     )
     .bind(jobId, pin.operation_id, pin.result_json, pin.provider_id)
@@ -417,7 +422,7 @@ async function runLeasedJob(
   let pinStatusOnly = false;
   let pinChecks = 0;
   let pinCheckRecorded: PinStatusCheck | null = null;
-  let validatedLyrics: ValidatedPin | null = null;
+  const validatedBeside = new Map<BesideAudio, ValidatedPin>();
   function requireOriginal(operation: ExternalOperation) {
     insist(
       receiptBinding === undefined ||
@@ -639,40 +644,48 @@ async function runLeasedJob(
       await baseDriver.validate(operation, result, job);
       if (
         opening &&
-        operation.step === "pin_lyrics" &&
+        isBesideAudio(operation.step) &&
         job?.phase === "pin_audio" &&
         result.kind === "confirmed"
       ) {
-        validatedLyrics = {
+        validatedBeside.set(operation.step, {
           operation_id: operation.operation_id,
           result_json: canonical(result.value),
           provider_id: result.providerId,
-        };
+        });
       }
       if (
         pinStatusOnly &&
         job &&
-        operation.step === "pin_audio" &&
-        job.phase === "pin_audio" &&
+        isPinStep(operation.step) &&
+        operation.step === job.phase &&
         result.kind === "confirmed"
       ) {
-        const companion = await ports.db
-          .withSession("first-primary")
-          .prepare(
-            "SELECT * FROM external_operations WHERE job_id=? AND step='pin_lyrics' AND status IN ('running','uncertain') AND prepared_json IS NOT NULL",
-          )
-          .bind(job.job_id)
-          .first<ExternalOperation>();
-        if (companion) {
-          job.progress_json = canonical({
-            ...object(JSON.parse(job.progress_json)),
-            pinCheck: {
-              step: "pin_lyrics",
-              binding: operationBinding(companion),
-              checks: 1,
-              revision: job.revision + 1,
-            },
-          });
+        // The next file still in flight beside this one is only asked about
+        // too. Each confirmed step in between adds one revision.
+        const rest = besideAudio.slice((besideAudio as readonly string[]).indexOf(operation.step) + 1);
+        for (const [passed, step] of rest.entries()) {
+          const companion = await ports.db
+            .withSession("first-primary")
+            .prepare("SELECT * FROM external_operations WHERE job_id=? AND step=?")
+            .bind(job.job_id, step)
+            .first<ExternalOperation>();
+          if (companion?.status === "confirmed") continue;
+          if (
+            companion?.prepared_json &&
+            (companion.status === "running" || companion.status === "uncertain")
+          ) {
+            job.progress_json = canonical({
+              ...object(JSON.parse(job.progress_json)),
+              pinCheck: {
+                step,
+                binding: operationBinding(companion),
+                checks: 1,
+                revision: job.revision + 1 + passed,
+              },
+            });
+          }
+          break;
         }
       }
     },
@@ -703,23 +716,25 @@ async function runLeasedJob(
     const waits = await paused();
     if (waits !== null) return waits;
   }
-  const audioJob = leasedJob as PublicationJob | null;
-  const lyrics = validatedLyrics as ValidatedPin | null;
-  if (
-    audioJob &&
-    lyrics &&
-    committedTransition &&
-    phase === "pin_lyrics" &&
-    (ports.clock?.now() ?? Date.now()) < audioJob.lease_until &&
-    (await lyricsStillConfirmed(ports.db, id, lyrics).catch(() => false))
-  ) {
-    // This delivery validated these lyrics a moment ago, so moving past them
-    // needs no second proof or download. The step may only accept that exact
+  for (const step of besideAudio) {
+    const priorJob = leasedJob as PublicationJob | null;
+    const pin = validatedBeside.get(step);
+    if (
+      !priorJob ||
+      !pin ||
+      !committedTransition ||
+      phase !== step ||
+      (ports.clock?.now() ?? Date.now()) >= priorJob.lease_until ||
+      !(await stillConfirmed(ports.db, id, step, pin).catch(() => false))
+    )
+      break;
+    // This delivery validated this pin a moment ago, so moving past it needs
+    // no second proof or download. The step may only accept that exact
     // result. It takes its own lease, and reads the sealed job again.
     const refuse = async (): Promise<never> => {
       throw new CommunityError("pin_operation_changed", 409);
     };
-    const next = await takeStep(audioJob.revision + 1, {
+    const next = await takeStep(priorJob.revision + 1, {
       ...trackedDriver,
       companions: () => [],
       prepare: refuse,
@@ -728,9 +743,9 @@ async function runLeasedJob(
       async validate(operation) {
         insist(
           operation.status === "confirmed" &&
-            operation.operation_id === lyrics.operation_id &&
-            operation.result_json === lyrics.result_json &&
-            operation.provider_id === lyrics.provider_id,
+            operation.operation_id === pin.operation_id &&
+            operation.result_json === pin.result_json &&
+            operation.provider_id === pin.provider_id,
           "pin_operation_changed",
           409,
         );
@@ -742,10 +757,10 @@ async function runLeasedJob(
     );
     if (next !== null && committedTransition) phase = next;
     else {
-      // Leave the lyrics to their own delivery, as if this was never tried. A
+      // Leave this pin to its own delivery, as if this was never tried. A
       // lease this attempt still holds would make that delivery find it busy.
       const held = leasedJob as PublicationJob | null;
-      if (held && held.lease_token !== audioJob.lease_token) {
+      if (held && held.lease_token !== priorJob.lease_token) {
         await ports.db
           .prepare(
             "UPDATE publication_jobs SET lease_token=NULL,lease_until=0 WHERE job_id=? AND revision=? AND lease_token=?",
@@ -753,8 +768,9 @@ async function runLeasedJob(
           .bind(id, held.revision, held.lease_token)
           .run();
       }
-      leasedJob = audioJob;
+      leasedJob = priorJob;
       committedTransition = true;
+      break;
     }
   }
   if (!leasedJob || !committedTransition) {
