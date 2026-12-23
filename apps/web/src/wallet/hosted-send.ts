@@ -2,12 +2,16 @@ import type { RewardWalletView } from "../../../../packages/rewards/contracts.ts
 import { parseRewardTransactionResult } from "../../../../packages/rewards/transaction-result.ts";
 import {
   connectRewardWallet,
-  RewardWalletNotReadyError,
+  RewardWalletAccountError,
   type RewardMoss,
   type RewardWalletOutcome,
 } from "../live/reward-wallet.ts";
-import { holdWallet } from "./wallet-lock.ts";
+import { holdWallet, WalletBusyError } from "./wallet-lock.ts";
 
+export interface HostedSendOutcome extends RewardWalletOutcome {
+  /** The wallet ended on another account, so nobody can say which one sent. */
+  accountChanged?: true;
+}
 export interface SendLock {
   exclusive<T>(key: string, work: () => Promise<T>): Promise<T>;
 }
@@ -38,11 +42,11 @@ export function browserSendLock(): SendLock {
           "pirate.wallet-navigation/1:" + key,
           { ifAvailable: true },
           async (lock) => {
-            if (!lock) throw new RewardWalletNotReadyError("Your wallet is still open for another send.");
+            if (!lock) throw new WalletBusyError();
             return work();
           },
         );
-      if (inFlight.has(key)) throw new RewardWalletNotReadyError("Your wallet is still open for another send.");
+      if (inFlight.has(key)) throw new WalletBusyError();
       inFlight.add(key);
       try {
         return await work();
@@ -61,26 +65,43 @@ export async function sendHostedReward(
   signal?: AbortSignal,
   /** Called right before the wallet is asked: from here a send may leave. */
   asking?: () => void,
-): Promise<RewardWalletOutcome> {
-  return lock.exclusive(rewardWalletIdentity(view), () => holdWallet("shared", async () => {
+): Promise<HostedSendOutcome> {
+  // Alone until the wallet answers: a sign-in in another tab would change the
+  // account under this send.
+  return lock.exclusive(rewardWalletIdentity(view), () => holdWallet("exclusive", async () => {
     const moss = await connectRewardWallet(view.address, load);
+    const account = async () => {
+      const now = await moss.status();
+      if (now.status !== "connected") return "unknown";
+      return now.network === "testnet" &&
+        now.address?.toLowerCase() === view.address.toLowerCase()
+        ? "same"
+        : "changed";
+    };
+    if ((await account()) !== "same")
+      throw new RewardWalletAccountError(view.address);
     if (signal?.aborted) throw Error("Send was closed before opening.");
     if (!moss.send)
       throw Error("Open your wallet to continue.");
     asking?.();
-    let result: unknown;
+    let result: unknown, answered = true;
     try {
       result = await moss.send({ token: view.token as `0x${string}` });
     } catch {
-      return { outcome: "unknown" };
+      answered = false;
     }
+    // It can still change inside the wallet, which no lock prevents.
+    const after = await account().catch(() => "unknown" as const);
+    if (after === "changed") return { outcome: "unknown", accountChanged: true };
+    if (!answered) return { outcome: "unknown" };
     const parsed = parseRewardTransactionResult(result, {
       network: "testnet",
       expectedAccountVerified: true,
     });
     return {
       outcome:
-        parsed.outcome === "cancelled" && parsed.hash
+        (parsed.outcome === "cancelled" && parsed.hash) ||
+        (parsed.outcome === "approved" && after !== "same")
           ? "unknown"
           : parsed.outcome,
       ...(parsed.hash ? { hash: parsed.hash } : {}),

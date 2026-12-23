@@ -1,4 +1,5 @@
 import type { RewardWalletOutcome } from "../live/reward-wallet.ts";
+import type { HostedSendOutcome } from "./hosted-send.ts";
 import type { WalletSendIntentV1, WalletSendQuoteV1 } from "./contracts.ts";
 
 /** Pure service boundary for the ported Flows/Wallet/Send composition, never an auth store. */
@@ -95,7 +96,7 @@ export interface WalletSponsoredSendDependencies {
   /** Hosted MOSS owns recipient, amount, Max, fees and its own durable transaction history. */
   hosted?: {
     /** `asking` is called right before the wallet is asked to send. */
-    open(signal: AbortSignal, asking?: () => void): Promise<RewardWalletOutcome>;
+    open(signal: AbortSignal, asking?: () => void): Promise<HostedSendOutcome>;
     /** When this browser asked for a send whose result is not known. */
     asked(): number | null;
     putAway(): void;
@@ -109,4 +110,11 @@ export interface WalletSponsoredSendDependencies {
   reload?: () => void;
 }
 export class WalletPortResponseValidationError extends Error {}
-export class WalletPortInputError extends Error {}
+export class WalletPortInputError extends Error {
+  /** Only a reload of this page helps. */
+  readonly reload: boolean;
+  constructor(message: string, reload = false) {
+    super(message);
+    this.reload = reload;
+  }
+}

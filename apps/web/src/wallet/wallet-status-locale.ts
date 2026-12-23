@@ -25,8 +25,6 @@ const walletEn = {
     "Couldn’t check your scan. Your winnings are held. Press Check palm scan.",
   subjectConflict:
     "This palm is linked to another account. Your winnings are held.",
-  verificationExpired:
-    "Code expired. Your winnings are held. Press Claim again.",
   palmLinkIncomplete:
     "This palm verification link is incomplete. Press Claim to start again.",
   palmClaimNotReady:
@@ -58,8 +56,6 @@ const walletAr: MessageCatalog<WalletStatusKey> = {
     "تعذّر التحقّق من المسح. مكافأتك محفوظة. اضغط على Check palm scan.",
   subjectConflict:
     "راحة اليد هذه مرتبطة بحساب آخر. مكافأتك محفوظة.",
-  verificationExpired:
-    "انتهت صلاحية الرمز. مكافأتك محفوظة. اضغط على Claim مرة أخرى.",
   palmLinkIncomplete:
     "رابط التحقّق براحة اليد غير مكتمل. اضغط على Claim للبدء من جديد.",
   palmClaimNotReady:

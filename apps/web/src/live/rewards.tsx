@@ -140,6 +140,7 @@ export function LiveRewardWallet(props: LiveRewardWalletProps) {
               rewardsSummary={current().rewards}
               showChangeWalletAction={false}
               walletActionsPending={wallet.busy()}
+              beforeOpen={props.checkSession}
               onRefresh={() => void wallet.run(wallet.refresh)}
               chainSections={current().sections}
               renderReceiveSheet={(controls) => (
@@ -158,7 +159,7 @@ export function LiveRewardWallet(props: LiveRewardWalletProps) {
                       view={wallet.view()!}
                       adapter={props.sendAdapter}
                       send={props.send}
-                      onConfirmed={() => void wallet.run(wallet.refresh)}
+                      onConfirmed={wallet.refreshAfterSend}
                       onClose={() => controls.onOpenChange(false)}
                     />
                   </Show>

@@ -36,7 +36,7 @@ import {
 import { checkRecipient } from "./winnings-send-model.ts";
 import { sameSendQuote, sendUnsettled } from "../quoted-send.ts";
 import type { WalletSendQuoteV1 } from "../contracts.ts";
-import type { RewardWalletOutcome } from "../../live/reward-wallet.ts";
+import type { HostedSendOutcome } from "../hosted-send.ts";
 import { checkUntilAnswered, type Checking } from "../../../../../packages/page/check-until-answered.ts";
 export type { WalletSponsoredSendDependencies } from "../sponsored-send-ports.ts";
 type Sender = Readonly<{ address: string }>;
@@ -162,7 +162,7 @@ function SponsoredSendSheet(
   const USDC = network.token;
   const DECIMALS = network.decimals;
   const [quote, setQuote] = createSignal<WalletSendQuoteV1>();
-  const [hostedOutcome, setHostedOutcome] = createSignal<RewardWalletOutcome>();
+  const [hostedOutcome, setHostedOutcome] = createSignal<HostedSendOutcome>();
   /** The wallet has been asked in this sheet, and may send from then on. */
   const [hostedAsked, setHostedAsked] = createSignal(false);
   const [earlierSend, setEarlierSend] = createSignal(dependencies.hosted?.asked() ?? null);
@@ -192,6 +192,10 @@ function SponsoredSendSheet(
   const [submitting, setSubmitting] = createSignal(false);
   const [error, setError] = createSignal("");
   const [reloadRequired, setReloadRequired] = createSignal(false);
+  /** An earlier send left in this tab still has the wallet. */
+  const [heldHere, setHeldHere] = createSignal(false);
+  const reload = () =>
+    dependencies.reload ? dependencies.reload() : window.location.reload();
   const [returnConflict, setReturnConflict] = createSignal(false);
   let returnChecked = false;
   const [idempotencyKey, setIdempotencyKey] = createSignal(
@@ -268,6 +272,7 @@ function SponsoredSendSheet(
     if (busy() || !alive) return;
     setBusy(true);
     setError("");
+    setHeldHere(false);
     try {
       await operation();
     } catch (cause) {
@@ -276,6 +281,7 @@ function SponsoredSendSheet(
           versionMismatch();
         else if (cause instanceof WalletPortInputError) {
           setError(cause.message);
+          setHeldHere(cause.reload);
           // After a visit to the wallet the form would offer a second send.
           if (hostedOutcome() === undefined) setStep("details");
         } else {
@@ -818,13 +824,7 @@ function SponsoredSendSheet(
               </Type>
             </Show>
             <Show when={reloadRequired()}>
-              <Button
-                onClick={() =>
-                  dependencies.reload
-                    ? dependencies.reload()
-                    : window.location.reload()
-                }
-              >
+              <Button onClick={reload}>
                 Reload wallet
               </Button>
             </Show>
@@ -916,9 +916,16 @@ function SponsoredSendSheet(
                   </Type>
                 </Show>
               </Show>
-              <Button disabled={busy()} onClick={() => void begin()}>
-                Next
-              </Button>
+              <Show
+                when={heldHere()}
+                fallback={
+                  <Button disabled={busy()} onClick={() => void begin()}>
+                    Next
+                  </Button>
+                }
+              >
+                <Button onClick={reload}>Reload</Button>
+              </Show>
               <Show when={dependencies.hosted}>
                 {/* The wallet may never answer. Nothing was asked of it yet. */}
                 <Show
@@ -1116,7 +1123,9 @@ function SponsoredSendSheet(
               <Show when={dependencies.hosted}>
                 <Type role="status">
                   {!submitting()
-                    ? "Check your wallet for sends you approved."
+                    ? hostedOutcome()?.accountChanged
+                      ? "The account in your wallet changed. Check both accounts for this send."
+                      : "Check your wallet for sends you approved."
                     : hostedAsked()
                       ? "Your wallet may still send after you close this."
                       : "Opening your wallet."}

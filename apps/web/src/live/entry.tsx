@@ -58,7 +58,7 @@ import { createLearningActionState } from "./learning-action-owner.ts";
 import { PracticeOpening } from "./practice-opening.tsx";
 import { practiceReadSignal, readBudgetMs } from "./practice-read.ts";
 import { ShownError } from "../ui/readable-error.ts";
-import { holdWallet } from "../wallet/wallet-lock.ts";
+import { holdWallet, WalletBusyError } from "../wallet/wallet-lock.ts";
 import { StudyAuthRequiredState, StudyRouteLoadingState } from "../study/presentation/studying-route-states.tsx";
 import { KaraokeRouteLoadingState } from "../karaoke/route-states.tsx";
 import type { RewardAvailableOffers } from "../../../../packages/rewards/contracts.ts";
@@ -1447,7 +1447,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         pendingSignInLearning = undefined;
         return;
       }
-      setSignInSheet("failed");
+      setSignInSheet(
+        !(failure instanceof WalletBusyError) ? "failed" : failure.here ? "held" : "busy",
+      );
       return;
     } finally {
       if (signInGuard.isActive(attempt)) {
@@ -2143,6 +2145,10 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     if (!walletPage && dancing().kind !== "none" && boot() && !busy() &&
       !settling() && document.visibilityState !== "hidden") void refreshSession();
   };
+  const recheckWalletSession = async () => {
+    if (walletPage && session() && !busy() && !settling() &&
+      document.visibilityState !== "hidden") await refreshSession();
+  };
   const recheckRestoredHost = (event: PageTransitionEvent) => {
     if (event.persisted && boot() && broadcastHost()) void refreshSession();
   };
@@ -2150,11 +2156,17 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   window.addEventListener("focus", recheckDanceSession);
   window.addEventListener("pageshow", recheckDanceSession);
   document.addEventListener("visibilitychange", recheckDanceSession);
+  window.addEventListener("focus", recheckWalletSession);
+  window.addEventListener("pageshow", recheckWalletSession);
+  document.addEventListener("visibilitychange", recheckWalletSession);
   onCleanup(() => {
     window.removeEventListener("pageshow", recheckRestoredHost);
     window.removeEventListener("focus", recheckDanceSession);
     window.removeEventListener("pageshow", recheckDanceSession);
     document.removeEventListener("visibilitychange", recheckDanceSession);
+    window.removeEventListener("focus", recheckWalletSession);
+    window.removeEventListener("pageshow", recheckWalletSession);
+    document.removeEventListener("visibilitychange", recheckWalletSession);
   });
   const [chooseHandleLoaded, setChooseHandleLoaded] = createSignal(false);
   let handleReturnFocus: HTMLElement | undefined;
@@ -2417,6 +2429,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           canSignIn={signInAvailable()}
           busy={busy() || settling()}
           onSignIn={() => void startFreshSignIn()}
+          checkSession={recheckWalletSession}
         />
       </Show>
       <Show when={dancing().kind !== "none" && !boot() && error()}>

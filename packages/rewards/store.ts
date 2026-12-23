@@ -18,8 +18,13 @@ export interface CreditRow {
   claim_state: "unclaimed" | "accepted" | "subject_conflict";
   payment_id: string | null;
   payment_state: RewardPayment["state"] | null;
+  /** What the wallet was last opened for: to pay, or to cancel the payment. */
+  payment_action?: "pay" | "cancel" | null;
   claim_start_at?: number | null;
 }
+/** Needs the payment as `p`. */
+export const PAYMENT_ACTION = `(SELECT a.action FROM reward_payment_attempts a
+  WHERE a.payment_id=p.payment_id AND a.attempt_id=p.latest_attempt_id) AS payment_action`;
 export interface OfferRow {
   offer_id: string;
   drawing_id: string;
@@ -209,7 +214,7 @@ export class RewardStore {
     limit = 100,
   ): Promise<CreditRow[]> {
     const rows = await this.statement(
-      `SELECT c.*,p.state AS payment_state,o.${this.claimStartColumn} AS claim_start_at FROM reward_credits c
+      `SELECT c.*,p.state AS payment_state,${PAYMENT_ACTION},o.${this.claimStartColumn} AS claim_start_at FROM reward_credits c
       JOIN reward_offers o ON o.program_id=c.program_id AND o.offer_id=c.offer_id
       LEFT JOIN reward_payments p ON p.payment_id=c.payment_id
       WHERE c.program_id=? AND c.account_id=? AND c.credit_id>? ORDER BY c.credit_id LIMIT ?`,
@@ -260,10 +265,11 @@ export class RewardStore {
         payout_status:
           row.payment_state === "confirmed"
             ? "confirmed"
-            : row.payment_state === "submitted"
+            : row.payment_state === "submitted" && row.payment_action !== "cancel"
               ? "sending"
               : // Opened in a wallet: it may be out, whether or not an answer came.
-                row.payment_state === "awaiting_signature" ||
+                row.payment_state === "submitted" ||
+                  row.payment_state === "awaiting_signature" ||
                   row.payment_state === "review_required"
                 ? "unconfirmed"
                 : "awaiting_payment",

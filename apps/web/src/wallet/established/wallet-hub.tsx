@@ -1,5 +1,5 @@
 // Independently ported 2026-11-11; exact source/blob and adaptations: docs/archive/lanes/v1/v1-wallet-owner-parity-20261111.md.
-import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js";
 
 import {
   Button,
@@ -96,14 +96,36 @@ export function WalletHub(props: WalletHubProps) {
     setSendOpen(false);
   });
 
-  const openReceive = () => {
+  // Another account replaces this whole hub, and then nothing opens. Without an
+  // answer the last known account stays, and the sheet opens after a while.
+  let asking = false, gone = false;
+  onCleanup(() => { gone = true; });
+  const checked = (open: () => void) => {
+    if (!props.beforeOpen) return open();
+    if (asking) return;
+    asking = true;
+    let limit: ReturnType<typeof setTimeout> | undefined;
+    void Promise.race([
+      props.beforeOpen(),
+      new Promise<void>((resolve) => { limit = setTimeout(resolve, 5_000); }),
+    ])
+      .catch(() => {})
+      // The new account is drawn before this looks whether the hub is gone.
+      .then(() => new Promise((resolve) => setTimeout(resolve)))
+      .then(() => {
+        clearTimeout(limit);
+        asking = false;
+        if (!gone) open();
+      });
+  };
+  const openReceive = () => checked(() => {
     if (props.renderReceiveSheet) setReceiveOpen(true);
     view().actions.receive.onSelect?.();
-  };
-  const openSend = () => {
+  });
+  const openSend = () => checked(() => {
     if (props.renderSendSheet) setSendOpen(true);
     view().actions.send.onSelect?.();
-  };
+  });
   const receiveSheet = createMemo(() =>
     props.renderReceiveSheet?.({
       open: receiveOpen(),

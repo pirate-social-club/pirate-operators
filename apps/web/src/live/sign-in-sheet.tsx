@@ -1,13 +1,20 @@
 import { createMemo, Show } from "solid-js";
-import { Button, Modal, ModalContent, ModalTitle } from "../design-system.ts";
+import { Button, Modal, ModalContent, ModalDescription, ModalTitle } from "../design-system.ts";
 import { StatusGlyph } from "../ui/error-state.tsx";
 
-export type SignInSheetState = "working" | "failed" | "unavailable";
+export type SignInSheetState = "working" | "failed" | "unavailable" | "busy" | "held";
 
 const headings: Record<SignInSheetState, string> = {
   working: "Signing in…",
   failed: "Couldn’t sign in",
   unavailable: "Can’t sign in right now",
+  busy: "Couldn’t sign in",
+  held: "Couldn’t sign in",
+};
+/** Another use of the wallet has not ended, in another tab or in this one. */
+const reasons: Partial<Record<SignInSheetState, string>> = {
+  busy: "Your wallet is busy in another tab.",
+  held: "Reload this page to use your wallet again.",
 };
 
 export interface SignInSheetProps {
@@ -29,6 +36,7 @@ export function SignInSheet(props: SignInSheetProps) {
   // The last state stays drawn while the sheet moves out of view.
   const state = createMemo<SignInSheetState>((last) => props.state ?? last ?? "working");
   const working = () => state() === "working";
+  const retries = () => state() === "failed" || state() === "busy";
 
   return (
     <Modal
@@ -55,18 +63,21 @@ export function SignInSheet(props: SignInSheetProps) {
           <ModalTitle class="mt-4 text-center text-xl font-semibold leading-7">
             {headings[state()]}
           </ModalTitle>
+          <Show when={reasons[state()]}>
+            {(reason) => <ModalDescription class="text-center">{reason()}</ModalDescription>}
+          </Show>
         </div>
         <Show when={!working()}>
           <Button
             class="mt-6 w-full shrink-0"
             size="lg"
             onClick={() => {
-              if (state() === "failed") props.onRetry?.();
+              if (retries()) props.onRetry?.();
               else if (props.onReload) props.onReload();
               else location.reload();
             }}
           >
-            {state() === "failed" ? "Try again" : "Reload"}
+            {retries() ? "Try again" : "Reload"}
           </Button>
         </Show>
       </ModalContent>

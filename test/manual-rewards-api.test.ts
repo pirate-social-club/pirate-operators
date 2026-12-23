@@ -255,6 +255,15 @@ test("actual account cookies, Origin and CSRF protect credits, verification inte
     const again = { action: "pay", attemptId: "attempt_002" };
     assert.equal((await call(2, base + "/dispatch", "POST", again)).status, 200);
     assert.equal(await payout(), "unconfirmed");
+    // The payout account cancels it. That moves no money to the member.
+    const cancel = { action: "cancel", attemptId: "attempt_003" };
+    assert.equal((await call(2, base + "/outcome", "POST", { attemptId: "attempt_002", outcome: "unknown" })).status, 200);
+    assert.equal((await call(2, base + "/dispatch", "POST", cancel)).status, 200);
+    const cancelling = (await (
+      await call(2, base + "/outcome", "POST", { attemptId: "attempt_003", outcome: "approved", hash: rewardHash(251) })
+    ).json()) as RewardPayment;
+    assert.equal(cancelling.state, "submitted");
+    assert.equal(await payout(), "unconfirmed");
     assert.equal((await call(2, base + "/cancel", "POST")).status, 409);
     f.guard(prepared, rewardHash(251));
     assert.equal(

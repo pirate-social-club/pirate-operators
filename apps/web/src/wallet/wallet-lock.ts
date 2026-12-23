@@ -1,4 +1,22 @@
+import { ShownError } from "../ui/readable-error.ts";
+
 const name = "pirate.wallet-account/1";
+/** The wallet could not be opened, so nothing was sent. The text says why. */
+export class RewardWalletNotReadyError extends ShownError {}
+/** How many uses of the wallet in this tab have not ended. */
+let open = 0;
+/**
+ * Another use of the wallet has not ended. A wallet that never answers keeps
+ * it for as long as its tab lives, so only a reload of that tab frees it.
+ */
+export class WalletBusyError extends RewardWalletNotReadyError {
+  readonly here = open > 0;
+  constructor() {
+    super(open > 0
+      ? "Reload this page to use your wallet again."
+      : "Your wallet is busy in another tab.");
+  }
+}
 /**
  * One origin has one connected wallet account, shared by every tab. A payment
  * holds the wallet alone from its account check until the wallet replies. All
@@ -16,8 +34,13 @@ export async function holdWallet<T>(
     { mode, ifAvailable: true },
     async (lock) => {
       if (!lock)
-        throw Error("Your wallet is already open. Finish there, then try again.");
-      return work();
+        throw new WalletBusyError();
+      open++;
+      try {
+        return await work();
+      } finally {
+        open--;
+      }
     },
   );
 }
