@@ -2,6 +2,7 @@ import type { AcceptedIntent } from "./intent.ts";
 import { sha256 } from "viem";
 import {
   bytes32,
+  CommunityError,
   exact,
   insist,
   integer,
@@ -76,6 +77,15 @@ export function catalogVerification(
   };
 }
 
+/** A saved answer read again, or null when it says nothing about the song. */
+export function savedVerification(r: Recording, value: unknown): Verification | null {
+  try {
+    return verificationFromReceipt(r, value);
+  } catch (error) {
+    if (error instanceof CommunityError && ["provider_unavailable", "invalid_provider_response", "invalid_object", "recognition_candidates_invalid", "recognition_verification_unusable"].includes(error.code)) return null;
+    throw error;
+  }
+}
 export function verificationFromReceipt(
   r: Recording,
   value: unknown,
@@ -94,7 +104,8 @@ export function verificationFromReceipt(
   // A known no-match is inconclusive here and can retry under the quota port.
   if (status.code === 2004 || status.code === 1001)
     return { outcome: "waiting" };
-  if (status.code !== 0) return { outcome: "rejected" };
+  // Any other code is about the request or our account, not about the song.
+  insist(status.code === 0, "recognition_verification_unusable", 503);
   const metadata = object(providerJson(receipt).metadata),
     retained: { kind: string; id: string }[] = [];
   for (const kind of ["music", "custom_files"]) {

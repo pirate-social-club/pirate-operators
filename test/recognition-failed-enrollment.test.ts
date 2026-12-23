@@ -200,24 +200,44 @@ test("a file that turns up after its song was posted again is told apart from th
   } finally { await s.f.dispose(); }
 });
 
-for (const [name, finished] of [["no file", false], ["a finished file", true]] as const)
-  test(`a check without an answer, an hour later and with ${name} listed, ${finished ? "keeps waiting" : "ends its song"}`, { timeout: 300_000 }, async () => {
-    const s = await stallFixture();
-    try {
-      s.identify.push(heard(), new Error("simulated lost check"));
-      const song = await s.song();
-      await drive(s.f, song.jobId, 0, 3);
-      assert.equal((await recording(s)).state, "verification_unknown");
-      if (!finished) s.f.files.clear();
-      s.clock.offset += minutes(55);
-      assert.notEqual((await drive(s.f, song.jobId, 0, 2)).phase, "failed");
-      s.clock.offset += minutes(6);
-      if (!finished) return await ended(s, song);
-      const lookups = s.f.counts.lookups;
-      assert.notEqual((await drive(s.f, song.jobId, 0, 5)).phase, "failed");
-      assert.deepEqual([(await recording(s)).state, s.sent.deletes, s.f.counts.lookups - lookups], ["verification_unknown", 0, 1], "one look an hour");
-    } finally { await s.f.dispose(); }
-  });
+test("a check without an answer ends its song after an hour when no file of it is listed", { timeout: 300_000 }, async () => {
+  const s = await stallFixture();
+  try {
+    s.identify.push(heard(), new Error("simulated lost check"));
+    const song = await s.song();
+    await drive(s.f, song.jobId, 0, 3);
+    assert.equal((await recording(s)).state, "verification_unknown");
+    s.f.files.clear();
+    s.clock.offset += minutes(55);
+    assert.notEqual((await drive(s.f, song.jobId, 0, 2)).phase, "failed");
+    s.clock.offset += minutes(6);
+    await ended(s, song);
+    assert.equal(s.sent.identifies, 2, "nothing is checked without a file");
+  } finally { await s.f.dispose(); }
+});
+
+for (const [name, first] of [
+  ["no answer", () => new Error("simulated lost check")],
+  ["a server error", () => html(503)],
+  ["an answer about our own access", () => Response.json({ status: { code: 3003 } })],
+] as const) test(`a check with ${name} is asked again after two minutes while the file is listed, and the song is published`, { timeout: 300_000 }, async () => {
+  const s = await stallFixture({ second: true });
+  try {
+    s.identify.push(heard(), first(), first());
+    const song = await s.song();
+    await s.f.runShared(song.id);
+    const other = await s.song(1, "distinct");
+    await drive(s.f, song.jobId, 0, 4);
+    assert.deepEqual([(await recording(s)).state, s.sent.identifies], ["verification_unknown", 2]);
+    s.clock.offset += minutes(3);
+    await drive(s.f, song.jobId, 0, 3);
+    assert.deepEqual([(await recording(s)).state, s.sent.identifies], ["verification_unknown", 3], "once, then a longer pause");
+    s.clock.offset += minutes(5);
+    assert.equal((await drive(s.f, song.jobId, 0)).phase, "published");
+    assert.equal((await drive(s.f, other.jobId, 1)).phase, "published");
+    assert.deepEqual([s.sent.uploads, s.sent.deletes, await resolved(s)], [2, 0, []]);
+  } finally { await s.f.dispose(); }
+});
 
 test("a second member can post the same audio once the first song has ended without being public", { timeout: 300_000 }, async () => {
   const s = await stallFixture({ second: true });

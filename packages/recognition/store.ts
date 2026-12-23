@@ -30,6 +30,10 @@ const QUICK_VERIFICATIONS = 5;
 /** A song whose upload or check got no answer ends after this long, on a look
  * at which the provider answers and shows no finished file. */
 export const UNANSWERED_ENDS_AFTER_MS = 60 * 60_000;
+/** The first repeat of a check without a usable answer. No shorter than the
+ * claim lease, so the earlier request is over. */
+export const CHECK_REPEATS_AFTER_MS = 2 * 60_000;
+export const CHECK_REPEATED = "verification_repeated";
 export class RecognitionStore {
   readonly database: D1Database;
   readonly db: D1DatabaseSession;
@@ -376,22 +380,38 @@ export class RecognitionStore {
       .bind(token(), now + leaseMs, id, this.namespace, now, after ?? null, after ?? null)
       .first<Recording>();
   }
-  /** Whether this upload or check was sent an hour ago or more and has no
-   * usable answer. `looked`: nor has the provider's listing been read since. */
-  async unanswered(r: Recording, kind: "upload" | "verification", looked = false) {
-    const at = this.now() - UNANSWERED_ENDS_AFTER_MS,
-      row = await this.database.withSession("first-primary")
-        .prepare(
-          `SELECT e.created_at AS sent,
-          EXISTS(SELECT 1 FROM shared_recognition_events a WHERE a.recording_id=e.recording_id AND a.event_id>e.event_id
-            AND a.kind=? AND json_extract(a.evidence_json,'$.receipt.status') BETWEEN 200 AND 299) AS answered,
-          EXISTS(SELECT 1 FROM shared_recognition_events l WHERE l.recording_id=e.recording_id AND l.kind='receipt:lookup' AND l.created_at>?
-            AND json_extract(l.evidence_json,'$.receipt.status') BETWEEN 200 AND 299) AS seen
-          FROM shared_recognition_events e WHERE e.recording_id=? AND e.kind=? ORDER BY e.event_id DESC LIMIT 1`,
-        )
-        .bind(kind === "upload" ? "receipt:upload" : "receipt:verify", at, r.recording_id, `${kind}_unknown`)
-        .first<{ sent: number; answered: number; seen: number }>();
-    return row !== null && row.sent <= at && row.answered === 0 && !(looked && row.seen === 1);
+  /** Whether the upload was sent an hour ago or more and got no usable answer. */
+  async unansweredUpload(r: Recording) {
+    const row = await this.database.withSession("first-primary")
+      .prepare(
+        `SELECT e.created_at AS sent, EXISTS(SELECT 1 FROM shared_recognition_events a WHERE a.recording_id=e.recording_id AND a.event_id>e.event_id
+          AND a.kind='receipt:upload' AND json_extract(a.evidence_json,'$.receipt.status') BETWEEN 200 AND 299) AS answered
+        FROM shared_recognition_events e WHERE e.recording_id=? AND e.kind='upload_unknown' ORDER BY e.event_id DESC LIMIT 1`,
+      )
+      .bind(r.recording_id)
+      .first<{ sent: number; answered: number }>();
+    return row !== null && row.answered === 0 && this.now() - row.sent >= UNANSWERED_ENDS_AFTER_MS;
+  }
+  /** When a check without a usable answer is due again, from the journal alone.
+   * The pause doubles with every send since the last answer that counted, up to
+   * an hour, and runs from the later of the send and a listing read after it. */
+  async repeatCheck(r: Recording): Promise<{ due: boolean; anHour: boolean }> {
+    const row = await this.database.withSession("first-primary")
+      .prepare(
+        `WITH since AS (SELECT event_id,kind,evidence_json,created_at FROM shared_recognition_events WHERE recording_id=?1 AND event_id>
+          COALESCE((SELECT max(event_id) FROM shared_recognition_events WHERE recording_id=?1 AND kind='processing'
+            AND COALESCE(json_extract(evidence_json,'$.reason'),'')<>'${CHECK_REPEATED}'),0))
+        SELECT sum(kind='verification_unknown')-sum(kind='verify_released') AS sends,
+          max(CASE WHEN kind='verification_unknown' THEN created_at END) AS sent,
+          max(CASE WHEN kind='receipt:lookup' AND json_extract(evidence_json,'$.receipt.status') BETWEEN 200 AND 299 THEN created_at END) AS looked
+        FROM since`,
+      )
+      .bind(r.recording_id)
+      .first<{ sends: number | null; sent: number | null; looked: number | null }>();
+    if (!row?.sent) return { due: false, anHour: false };
+    const now = this.now(),
+      pause = Math.min(UNANSWERED_ENDS_AFTER_MS, CHECK_REPEATS_AFTER_MS * 2 ** Math.min(10, Math.max(0, (row.sends ?? 1) - 1)));
+    return { due: now - Math.max(row.sent, row.looked ?? 0) >= pause, anHour: now - row.sent >= UNANSWERED_ENDS_AFTER_MS };
   }
   async requireClaim(r: Recording) {
     const live = await this.get(r.recording_id);

@@ -81,9 +81,13 @@ failed. A request without an answer is not a failure by itself.
   then an operator can read back and adopt.
 - After an hour without an answer to the upload or to the check of the stored
   file, but only on a look at which the provider answers again and lists no
-  finished file of this recording. While the provider is down no song ends. If a
-  finished file is listed and only its check has no answer, the song keeps the
-  gate: read back and adopt.
+  finished file of this recording. While the provider is down no song ends.
+
+The check of a stored file only listens and changes nothing at the provider. If
+it got no usable answer and our finished file is listed, the service asks it
+again after 2, 4, 8, 16 and 32 minutes and then every hour, without an end. A
+check that was never answered goes on under its first charge. An answer about
+the request or our own access, such as a used-up limit, counts as no answer.
 
 If exactly one of several files carries the recording's own marker, the service
 uses that one and nothing ends.
@@ -286,7 +290,6 @@ pending, and nothing is published in either case.
 
 These stay held, and every community waits, until a reviewed repair:
 
-- A finished file whose check has no answer, until an operator adopts it.
 - A single file with the title but another marker.
 - A match against a recording the service does not know, or no match for audio
   that another creator has public, or had public before.

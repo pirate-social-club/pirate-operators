@@ -12,11 +12,12 @@ import {
 import {
   exactCatalogFile,
   type CatalogFile,
+  type CatalogLookup,
   type RecognitionCatalog,
   type Recording,
   type VerifiedPublication,
 } from "./model.ts";
-import { RecognitionStore } from "./store.ts";
+import { CHECK_REPEATED, RecognitionStore } from "./store.ts";
 import {
   endedRecording,
   FILE_LEFT,
@@ -325,7 +326,7 @@ export async function advanceEnrollment(
         });
         return "failed";
       }
-      if (found.outcome === "none" && r.state === "upload_unknown" && await store.unanswered(r, "upload"))
+      if (found.outcome === "none" && r.state === "upload_unknown" && await store.unansweredUpload(r))
         return await unanswered();
       if (found.outcome === "retryable" || r.state === "upload_unknown")
         return "waiting";
@@ -396,21 +397,28 @@ export async function advanceEnrollment(
       outcome = "ready";
       return "ready" as const;
     };
+    let found: CatalogLookup | undefined;
+    const look = async () => {
+      const lookupStarted = store.now();
+      const listed = await deps.catalog.find(r!, signal, beforeSend("lookup"));
+      stages.lookupMs += Math.max(0, store.now() - lookupStarted);
+      return listed;
+    };
     if (r.state === "verification_unknown") {
       const retained = await deps.recoverVerification(r);
       if (retained) return await finishVerification(retained);
-      // The listing is read once an hour. A finished file proves nothing about
-      // the check, so then the song keeps waiting.
-      if (!(await store.unanswered(r, "verification", true))) return "waiting";
-      const found = await deps.catalog.find(r, signal, beforeSend("lookup"));
-      if (found.outcome === "none" || (found.outcome === "exact" && found.file.state !== "ready"))
-        return await unanswered();
-      return "waiting";
+      // The check only listens, so it is asked again, without an end, while our
+      // finished file is listed. Without one the song ends after an hour.
+      const again = await store.repeatCheck(r);
+      if (!again.due) return "waiting";
+      found = await look();
+      if (found.outcome === "none" || (found.outcome === "exact" && found.file.state === "processing"))
+        return again.anHour ? await unanswered() : "waiting";
+      if (found.outcome !== "exact") return "waiting";
+      r = await store.transition(r, "processing", { reason: CHECK_REPEATED });
     }
     if (r.state !== "processing") return "waiting";
-    const lookupStarted = store.now();
-    const found = await deps.catalog.find(r, signal, beforeSend("lookup"));
-    stages.lookupMs += Math.max(0, store.now() - lookupStarted);
+    found ??= await look();
     if (found.outcome !== "exact") return "waiting";
     insist(
       found.file.fileId === r.provider_file_id &&
@@ -420,7 +428,7 @@ export async function advanceEnrollment(
       409,
     );
     if (found.file.state === "processing")
-      return await store.unanswered(r, "upload") ? await unanswered() : "waiting";
+      return await store.unansweredUpload(r) ? await unanswered() : "waiting";
     if (found.file.state === "error") {
       r = await store.transition(r, "failed", {
         reason: "catalog_processing_failed",

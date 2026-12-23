@@ -7,7 +7,7 @@ import { readMp3Probe, readMp3FrameWindow } from "../packages/moderation/mp3-win
 import type { AcrCredentials } from "../packages/moderation/acrcloud.ts";
 import type { ProviderDeadlineTimer, ProviderTransport } from "../packages/moderation/provider-http.ts";
 import { acrCatalog } from "../packages/recognition/catalog-provider.ts";
-import { catalogVerification, verificationFromReceipt } from "../packages/recognition/verification.ts";
+import { catalogVerification, savedVerification } from "../packages/recognition/verification.ts";
 import { originalIdentification } from "../packages/recognition/original-identification.ts";
 import { RecognitionStore } from "../packages/recognition/store.ts";
 import { recognitionEffectBudget } from "../packages/recognition/effect-budget.ts";
@@ -242,7 +242,7 @@ export function sharedRecognitionRuntime(inputs:SharedRecognitionRuntimeInputs) 
       timing:inputs.timingDiagnostics,gateAlerts:inputs.gateAlerts,leaseMs:inputs.enrollmentLeaseMs,
       authorizeSource:async p=>{await source(p);},
       authorizeUpload:async p=>inside(await ownerAndGrant(p)),
-      recoverVerification:async r=>{const receipt=await store().verificationReceipt(r);return receipt?verificationFromReceipt(r,receipt):null;},
+      recoverVerification:async r=>{const receipt=await store().verificationReceipt(r);return receipt?savedVerification(r,receipt):null;},
       authorizeEffect:authorizeEffectWith(community)},
     reservations:{db:inputs.db,profile,signer:inputs.signer,now,loadAuthority,beginAttempt:beginReservationAttempt,diagnostics:inputs.diagnostics,
       timingDiagnostics:inputs.reservationTimingDiagnostics,gateAlerts:inputs.gateAlerts,requestBudgetMs:inputs.reservationRequestBudgetMs,statusHoldMs:inputs.statusHoldMs,
