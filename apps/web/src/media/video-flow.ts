@@ -449,6 +449,10 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
     );
   const finalizing = () => inCapture("finalizing");
   const selection = () => model().selection;
+  const uploading = () =>
+    snapshot().matches("submitting") ||
+    (snapshot().matches("restoring") && record()?.pending === "upload");
+  const stopped = () => Boolean(record()?.stopped) && !busy();
   const completedUpload = () =>
     ["queued", "processing", "ready"].includes(record()?.status?.state ?? "") &&
     !record()?.pending;
@@ -573,12 +577,18 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
     otherDestination: () => false,
     reviewVisible: () => file() !== null && !record(),
     uploadUnconfirmed: () => Boolean(record()?.pending),
+    uploading,
+    stopped,
+    // The stop is saved before the status read, so a failed read changes nothing.
+    stopUpload: () => void controller.stop().catch(() => {}),
     completedUpload,
     statusText: () =>
       record()?.authenticationHold
         ? "Reconnect your community account before continuing."
         : record()?.pending === "withdraw"
           ? "This video is being withdrawn. Playback is unavailable."
+          : stopped()
+            ? "Stopped. Your video is saved here."
           : record()?.pending
             ? snapshot().matches("submitting")
               ? "Uploading video…"

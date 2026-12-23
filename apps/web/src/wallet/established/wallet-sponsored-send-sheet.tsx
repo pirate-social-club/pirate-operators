@@ -21,6 +21,7 @@ import {
   TextFieldLabel,
   Type,
 } from "../../design-system.ts";
+import { ErrorState, type ErrorStateTone } from "../../ui/error-state.tsx";
 import {
   WalletPortResponseValidationError as ApiClientResponseValidationError,
   WalletPortInputError,
@@ -44,6 +45,47 @@ type Step =
   | "verification"
   | "review"
   | "status";
+
+type SendResult = Readonly<{
+  tone: ErrorStateTone;
+  title: string;
+  line: string;
+  final?: true;
+}>;
+
+const short = (address: string) =>
+  `${address.slice(0, 6)}…${address.slice(-4)}`;
+
+/** Paper Flows/Wallet/Send: what one recorded send looks like now. */
+function sendResult(
+  current: WalletSponsoredSendRecord,
+  amount: string,
+): SendResult {
+  const line = `${amount} to ${short(current.recipient_address)}`;
+  const { attempts, everDispatched } = current.intent.payment;
+  switch (current.status) {
+    case "confirmed":
+      return { tone: "done", title: "Sent", line, final: true };
+    case "cancelled":
+      return { tone: "calm", title: "Send cancelled", line: "Nothing was sent.", final: true };
+    case "reverted":
+      return { tone: "failed", title: "Send failed", line: `Your ${amount} didn’t move.`, final: true };
+    case "abandoned":
+      return { tone: "calm", title: "Not sent", line: "This send expired. Nothing was sent.", final: true };
+    case "submitted":
+      return { tone: "waiting", title: "Sending", line };
+  }
+  if (!everDispatched)
+    return { tone: "recoverable", title: "Not sent", line: `${line}. Nothing was sent.` };
+  // One attempt without a definite refusal may still have reached the network.
+  if (attempts.length > 0 && attempts.every((each) => each.outcome === "cancelled"))
+    return { tone: "recoverable", title: "Not sent", line: "You declined. Nothing was sent." };
+  return {
+    tone: "uncertain",
+    title: "Couldn’t confirm the send",
+    line: "Don’t start a new send until this is checked.",
+  };
+}
 
 type WalletSponsoredSendSheetProps = Readonly<{
   accountId: string;
@@ -594,6 +636,19 @@ function SponsoredSendSheet(
         if (alive) setRecord(next);
       } else await refresh();
     });
+  const balanceText = () =>
+    `Balance ${balance() === undefined ? "unavailable" : format(balance()!)}`;
+  const cancelSend = () =>
+    run(async () => {
+      const current = record()!;
+      if (!current.intent.payment.everDispatched) {
+        const next = await dependencies.data.cancel(current.send_id);
+        if (alive) setRecord(next);
+      } else await authorize(current, "cancel");
+    });
+  /** The dialog keeps one name; these steps show their own heading. */
+  const ownHeading = () =>
+    step() === "review" || (step() === "status" && record() !== null);
   return (
     <Modal
       open
@@ -607,8 +662,17 @@ function SponsoredSendSheet(
         mobileSide="bottom"
       >
         <ModalHeader class="text-start">
-          <ModalTitle>Send {network.symbol}</ModalTitle>
-          <ModalDescription>{network.feeDescription}</ModalDescription>
+          <ModalTitle class={ownHeading() ? "sr-only" : undefined}>
+            Send {network.symbol}
+          </ModalTitle>
+          <Show when={step() === "review"}>
+            <Type as="h2" variant="h3">
+              Review
+            </Type>
+          </Show>
+          <Show when={dependencies.hosted}>
+            <ModalDescription>{network.feeDescription}</ModalDescription>
+          </Show>
         </ModalHeader>
         <Show when={error()}>
           {(message) => (
@@ -656,10 +720,9 @@ function SponsoredSendSheet(
           </Match>
           <Match when={step() === "details"}>
             <div class="flex flex-col gap-4">
-              <Type class="text-sm">
-                Wallet balance:{" "}
-                {balance() === undefined ? "unavailable" : format(balance()!)}
-              </Type>
+              <Show when={dependencies.hosted}>
+                <Type class="text-sm">{balanceText()}</Type>
+              </Show>
               <Show when={!dependencies.hosted}>
                 <TextField
                   value={recipient()}
@@ -668,7 +731,7 @@ function SponsoredSendSheet(
                     touched() && !recipientCheck().ok ? "invalid" : "valid"
                   }
                 >
-                  <TextFieldLabel>Send to</TextFieldLabel>
+                  <TextFieldLabel>To</TextFieldLabel>
                   <TextFieldInput
                     placeholder="0x…"
                     autocomplete="off"
@@ -690,25 +753,41 @@ function SponsoredSendSheet(
                     touched() && !amountCheck().ok ? "invalid" : "valid"
                   }
                 >
-                  <TextFieldLabel>Amount ({network.symbol})</TextFieldLabel>
-                  <TextFieldInput inputmode="decimal" autocomplete="off" />
+                  <div class="flex items-baseline justify-between gap-3">
+                    <TextFieldLabel>Amount</TextFieldLabel>
+                    <span class="text-sm text-muted-foreground">
+                      {balanceText()}
+                    </span>
+                  </div>
+                  <div class="relative">
+                    <TextFieldInput
+                      class="pe-40"
+                      inputmode="decimal"
+                      autocomplete="off"
+                    />
+                    <div class="absolute inset-y-0 end-1 flex items-center gap-1">
+                      <span class="text-sm text-muted-foreground">
+                        {network.symbol}
+                      </span>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        disabled={busy()}
+                        onClick={() => void max()}
+                      >
+                        Max
+                      </Button>
+                    </div>
+                  </div>
                 </TextField>
                 <Show when={touched() && !amountCheck().ok}>
                   <Type role="alert" class="text-sm text-destructive-text">
                     {amountCheck().ok ? "" : amountCheck().message}
                   </Type>
                 </Show>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  disabled={busy()}
-                  onClick={() => void max()}
-                >
-                  Max
-                </Button>
               </Show>
               <Button disabled={busy()} onClick={() => void begin()}>
-                Continue
+                Next
               </Button>
               <Show when={dependencies.hosted}>
                 <Button
@@ -742,192 +821,165 @@ function SponsoredSendSheet(
                         return check.ok ? format(check.atomic) : "Invalid";
                       })()}
                 </dd>
+                <dt>From</dt>
+                <dd>{short(sender()?.address ?? props.walletAddress)}</dd>
                 <dt>To</dt>
+                {/* Shown whole: this is the last chance to check it. */}
                 <dd class="break-all">
                   {dependencies.hosted ? "Choose in wallet" : recipient()}
                 </dd>
-                <dt>From</dt>
-                <dd class="break-all">{sender()?.address}</dd>
                 <dt>Network</dt>
                 <dd>{network.label}</dd>
-                <dt>Network fee</dt>
+                <dt>Fee</dt>
                 <dd>
                   {quote()
                     ? `${formatUnits(BigInt(quote()!.fee.reserveAtomic), quote()!.fee.decimals)} ${quote()!.fee.symbol} reserved`
                     : "Review in wallet"}
                 </dd>
-                <dt>Token</dt>
-                <dd class="break-all">{network.token}</dd>
-                <Show when={quote()?.fee.estimatedAtomic != null}>
-                  <dt>Estimated fee</dt>
-                  <dd>
-                    {formatUnits(
-                      BigInt(quote()!.fee.estimatedAtomic!),
-                      quote()!.fee.decimals,
-                    )}{" "}
-                    {quote()!.fee.symbol}
-                  </dd>
-                </Show>
               </dl>
               <Button disabled={busy()} onClick={() => void confirm()}>
-                {dependencies.hosted ? "Continue in wallet" : "Authorize send"}
+                {dependencies.hosted
+                  ? "Continue in wallet"
+                  : (() => {
+                      const check = amountCheck();
+                      return check.ok ? `Send ${format(check.atomic)}` : "Send";
+                    })()}
               </Button>
               <Button
                 variant="ghost"
                 disabled={busy()}
                 onClick={() => setStep("details")}
               >
-                Change details
+                {dependencies.hosted ? "Back" : "Change"}
               </Button>
             </div>
           </Match>
           <Match when={step() === "status"}>
             <div class="flex flex-col gap-4" aria-live="polite">
               <Show when={record()}>
-                {(current) => (
-                  <>
-                    <Type class="text-sm">
-                      Recorded amount: {format(BigInt(current().amount_atomic))}
-                    </Type>
-                    <Type class="text-sm break-all">
-                      To: {current().recipient_address}
-                    </Type>
-                    <Show when={current().transaction_hash}>
-                      {(hash) => (
-                        <Show
-                          when={network.explorerTransactionUrl}
-                          fallback={
-                            <Type class="break-all text-sm">
-                              Transaction: {hash()}
-                            </Type>
-                          }
-                        >
-                          {(url) => (
-                            <a
-                              class="break-all text-sm underline"
-                              href={url()(hash())}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                            >
-                              View transfer
-                            </a>
-                          )}
-                        </Show>
-                      )}
-                    </Show>
-                    <Switch>
-                      <Match when={current().status === "confirmed"}>
-                        <Type role="status">
-                          This send is confirmed. The {network.symbol} arrived
-                          at the recipient.
-                        </Type>
-                      </Match>
-                      <Match when={current().status === "cancelled"}>
-                        <Type role="status">This Send is cancelled.</Type>
-                      </Match>
-                      <Match when={current().status === "reverted"}>
-                        <Type role="status">
-                          The transaction failed. No tokens moved.
-                        </Type>
-                      </Match>
-                      <Match when={current().status === "abandoned"}>
-                        <Type role="status">
-                          Nothing was submitted. This request expired.
-                        </Type>
-                      </Match>
-                      <Match when={current().status === "reserved"}>
-                        <Type role="status">
-                          {current().intent.payment.everDispatched
-                            ? "Check this same guarded Send before any other action."
-                            : "This send is recorded but has not been submitted."}
-                        </Type>
-                        <Show
-                          when={current().verification_required}
-                          fallback={
-                            <Button
-                              disabled={
-                                busy() ||
-                                returnConflict() ||
-                                current().authorization === null ||
-                                sender() === undefined
-                              }
-                              onClick={() =>
-                                void run(() => authorize(current()))
-                              }
-                            >
-                              Authorize recorded send
-                            </Button>
-                          }
-                        >
-                          <Button
-                            disabled={busy() || returnConflict()}
-                            onClick={requireVerification}
+                {(current) => {
+                  const result = () =>
+                    sendResult(
+                      current(),
+                      format(BigInt(current().amount_atomic)),
+                    );
+                  const ready = () =>
+                    !busy() &&
+                    (current().status !== "reserved" ||
+                      (!returnConflict() && sender() !== undefined));
+                  return (
+                    <>
+                      <ErrorState
+                        centered
+                        headingLevel="h2"
+                        tone={result().tone}
+                        title={result().title}
+                        description={result().line}
+                      />
+                      <Show when={current().transaction_hash}>
+                        {(hash) => (
+                          <Show
+                            when={network.explorerTransactionUrl}
+                            fallback={
+                              <Type class="break-all text-center text-sm">
+                                Transaction: {hash()}
+                              </Type>
+                            }
                           >
-                            Verify palm
+                            {(url) => (
+                              <a
+                                class="self-center text-sm underline"
+                                href={url()(hash())}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                              >
+                                View transfer
+                              </a>
+                            )}
+                          </Show>
+                        )}
+                      </Show>
+                      <Switch>
+                        <Match when={result().final}>
+                          <Show when={current().status === "confirmed"}>
+                            <Button disabled={busy()} onClick={requestClose}>
+                              Done
+                            </Button>
+                          </Show>
+                          <Button
+                            variant={
+                              current().status === "confirmed"
+                                ? "ghost"
+                                : "default"
+                            }
+                            disabled={busy()}
+                            onClick={() => void startNew()}
+                          >
+                            {["reverted", "abandoned"].includes(
+                              current().status,
+                            )
+                              ? "Start again"
+                              : "New send"}
                           </Button>
-                        </Show>
-                      </Match>
-                      <Match when={true}>
-                        <Type role="status">
-                          The network is checking this send. Check its status
-                          before any other action.
-                        </Type>
-                      </Match>
-                    </Switch>
-                    <Show
-                      when={[
-                        "confirmed",
-                        "cancelled",
-                        "reverted",
-                        "abandoned",
-                      ].includes(current().status)}
-                    >
-                      <Button disabled={busy()} onClick={() => void startNew()}>
-                        New send
-                      </Button>
-                    </Show>
-                  </>
-                )}
-              </Show>
-              <Show
-                when={
-                  record()?.authorization !== null &&
-                  record() !== null &&
-                  record()?.status !== "reserved"
-                }
-              >
-                <Button
-                  disabled={busy()}
-                  onClick={() => void run(() => authorize(record()!))}
-                >
-                  Review same guarded Send
-                </Button>
-              </Show>
-              <Show
-                when={
-                  record() &&
-                  !["confirmed", "cancelled"].includes(record()!.status)
-                }
-              >
-                <Button
-                  variant="outline"
-                  disabled={busy()}
-                  onClick={() =>
-                    void run(async () => {
-                      const current = record()!;
-                      if (!current.intent.payment.everDispatched) {
-                        const next = await dependencies.data.cancel(
-                          current.send_id,
-                        );
-                        if (alive) setRecord(next);
-                      } else await authorize(current, "cancel");
-                    })
-                  }
-                >
-                  {record()?.intent.payment.everDispatched
-                    ? "Cancel Send through wallet"
-                    : "Cancel prepared Send"}
-                </Button>
+                        </Match>
+                        <Match when={true}>
+                          <Show when={result().tone !== "recoverable"}>
+                            <Button
+                              variant={
+                                result().tone === "waiting"
+                                  ? "outline"
+                                  : "default"
+                              }
+                              disabled={busy()}
+                              onClick={() => void refreshStatus()}
+                            >
+                              Check again
+                            </Button>
+                          </Show>
+                          <Show
+                            when={
+                              current().status === "reserved" &&
+                              current().verification_required
+                            }
+                            fallback={
+                              <Show when={current().authorization !== null}>
+                                <Button
+                                  variant={
+                                    result().tone === "recoverable"
+                                      ? "default"
+                                      : "outline"
+                                  }
+                                  disabled={!ready()}
+                                  onClick={() =>
+                                    void run(() => authorize(current()))
+                                  }
+                                >
+                                  {result().tone === "recoverable"
+                                    ? "Try again"
+                                    : "Retry this send"}
+                                </Button>
+                              </Show>
+                            }
+                          >
+                            <Button
+                              disabled={busy() || returnConflict()}
+                              onClick={requireVerification}
+                            >
+                              Verify palm
+                            </Button>
+                          </Show>
+                          <Button
+                            variant="ghost"
+                            disabled={busy()}
+                            onClick={() => void cancelSend()}
+                          >
+                            Cancel send
+                          </Button>
+                        </Match>
+                      </Switch>
+                    </>
+                  );
+                }}
               </Show>
               <Show when={dependencies.hosted}>
                 <Type role="status">
@@ -946,22 +998,24 @@ function SponsoredSendSheet(
                   Open wallet history
                 </Button>
               </Show>
-              <Show when={!dependencies.hosted}>
+              <Show when={!dependencies.hosted && record() === null}>
                 <Button
                   variant="outline"
                   disabled={busy()}
                   onClick={() => void refreshStatus()}
                 >
-                  Refresh status
+                  Check again
                 </Button>
               </Show>
-              <Button
-                variant="ghost"
-                disabled={busy() || submitting()}
-                onClick={requestClose}
-              >
-                Close
-              </Button>
+              <Show when={record() === null}>
+                <Button
+                  variant="ghost"
+                  disabled={busy() || submitting()}
+                  onClick={requestClose}
+                >
+                  Close
+                </Button>
+              </Show>
             </div>
           </Match>
         </Switch>

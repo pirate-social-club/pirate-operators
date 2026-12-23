@@ -86,7 +86,7 @@ export const Loading: Story = {
   args: { scenario: "loading" },
   play: async ({ canvasElement }) => {
     await expect(
-      within(canvasElement).getByRole("status", { name: "" }),
+      within(canvasElement).getByRole("status", { name: "Loading wallets…" }),
     ).toHaveTextContent("Loading wallets…");
   },
 };
@@ -96,7 +96,7 @@ export const LoadFailure: Story = {
   play: async ({ canvasElement }) => {
     await expect(
       await within(canvasElement).findByRole("alert", {}, { timeout: 15_000 }),
-    ).toHaveTextContent("Your wallets could not be loaded.");
+    ).toHaveTextContent("Couldn’t read your wallet right now.");
     await expect(
       within(canvasElement).getByRole("button", { name: "Try again" }),
     ).toBeEnabled();
@@ -115,7 +115,7 @@ export const UnavailableArabic: Story = {
     await expect(alert).toHaveAttribute("lang", "ar");
     await expect(alert).toHaveAttribute("dir", "rtl");
     await expect(alert).toHaveTextContent("المحفظة غير متاحة");
-    await expect(alert).toHaveTextContent("تعذّر تحميل محافظك.");
+    await expect(alert).toHaveTextContent("تعذّرت قراءة محفظتك الآن.");
     await expect(
       canvas.getByRole("button", { name: "حاول مرة أخرى" }),
     ).toBeEnabled();
@@ -267,7 +267,7 @@ export const ClaimSubjectConflict: Story = {
     );
     await tapScanPalmOnPhone(canvasElement);
     await expect(await canvas.findByRole("alert")).toHaveTextContent(
-      "This palm is linked to another account. Your winnings are held. Contact support.",
+      "This palm is linked to another account. Your winnings are held.",
     );
     await expect(canvas.getByText("Held")).toBeVisible();
   },
@@ -298,7 +298,7 @@ export const RefreshFailureRecovery: Story = {
     );
     const alert = await canvas.findByRole("alert");
     await expect(alert).toHaveTextContent(
-      "Your wallet could not be refreshed. Check your connection and try again.",
+      "Balances couldn’t be read. These may be out of date.",
     );
     await expect(alert).not.toHaveTextContent("Failed to fetch");
     await expect(canvas.getByText("$12.40")).toBeVisible();

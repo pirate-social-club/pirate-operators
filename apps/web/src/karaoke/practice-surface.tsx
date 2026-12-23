@@ -2,8 +2,13 @@
 import type { JSX } from "@solidjs/web";
 import { createEffect, createMemo, createSignal, onCleanup, Show, untrack } from "solid-js";
 import {
+  Button,
   IconArrowCounterClockwise,
   IconMicrophone,
+  Modal,
+  ModalContent,
+  ModalHeader,
+  ModalTitle,
   Spinner,
   Type,
 } from "../design-system.ts";
@@ -229,6 +234,11 @@ export function KaraokePracticeSurface(props: KaraokePracticeSurfaceProps) {
   };
   const startLabel = () => ended() ? "Sing again" : busy() ? "Start singing" : props.startError ? "Try again" : "Start";
   const resultsFooter = () => Boolean(ended() && props.onExit);
+  // Paper Flows/Karaoke/Practice: closing while singing asks first; before Start
+  // and after the song it leaves at once.
+  const singing = () => props.singingStatus === "active" || props.singingStatus === "reconnecting";
+  const [askingToStop, setAskingToStop] = createSignal(false);
+  const exit = () => (singing() ? setAskingToStop(true) : props.onExit?.());
   const showHeader = createMemo(() => !ended());
   const [failedArtworkSrc, setFailedArtworkSrc] = createSignal<string>();
   const artworkSrc = () => props.artworkSrc && props.artworkSrc !== failedArtworkSrc() ? props.artworkSrc : undefined;
@@ -295,7 +305,7 @@ export function KaraokePracticeSurface(props: KaraokePracticeSurfaceProps) {
         <ActivityProgressHeader
           exitIcon="close"
           exitLabel="Exit karaoke"
-          onExit={props.onExit}
+          onExit={props.onExit ? exit : undefined}
           progressMax={durationMs()}
           progressValue={currentTimeMs()}
           rewardLabel={props.rewardLabel}
@@ -399,6 +409,28 @@ export function KaraokePracticeSurface(props: KaraokePracticeSurfaceProps) {
         }}
         onTimeUpdate={syncTime}
       />
+      {/* The song plays on behind the question, and its end answers it. */}
+      <Modal open={askingToStop() && singing()} onOpenChange={setAskingToStop}>
+        <ModalContent class="flex flex-col gap-4 md:max-w-sm" mobileSide="bottom">
+          <ModalHeader class="text-center">
+            <ModalTitle>Stop singing?</ModalTitle>
+          </ModalHeader>
+          <Button class="w-full" size="lg" onClick={() => setAskingToStop(false)}>
+            Keep singing
+          </Button>
+          <Button
+            class="w-full text-destructive-text"
+            size="lg"
+            variant="ghost"
+            onClick={() => {
+              setAskingToStop(false);
+              props.onExit?.();
+            }}
+          >
+            Stop
+          </Button>
+        </ModalContent>
+      </Modal>
     </LearningActivityFrame>
   );
 }

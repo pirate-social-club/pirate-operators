@@ -135,5 +135,11 @@ test.each([
     expect(host.textContent).not.toContain("browser text");
     if (mode !== "permission")
       expect(host.textContent).not.toContain("Camera is off");
+    // No camera to try again with: the one button leaves the recorder.
+    if (mode === "no_camera") {
+      await pressed(host, "Back to dance");
+      await vi.waitFor(() => expect(host.querySelector("[data-dance-recorder]")).toBeNull());
+      expect(host.querySelector('[data-dance-selection="ready"]')).not.toBeNull();
+    }
   },
 );

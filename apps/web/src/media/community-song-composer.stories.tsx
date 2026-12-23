@@ -324,7 +324,7 @@ export const CommunityUnavailable: Story = {
     <UnavailablePreview
       failure={{
         tone: "retryable",
-        title: "Couldn’t load this community",
+        title: "Couldn’t load the community",
         description: "",
         actionLabel: "Try again",
         onAction: fn(),

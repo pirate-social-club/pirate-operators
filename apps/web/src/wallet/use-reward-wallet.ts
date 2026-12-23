@@ -361,7 +361,12 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
       if (ownsBusy() && rewardAuthorityLost(error)) loseAuthority();
       else if (ownsBusy()) {
         if (!view()) setLoadState("failed");
-        const next = walletActionNotice(error, action === refresh, locale);
+        const next = walletActionNotice(
+          error,
+          // Only balances still on screen can be out of date.
+          action === refresh && view() !== null,
+          locale,
+        );
         setNotice(next.text, next.localized);
       }
     } finally {

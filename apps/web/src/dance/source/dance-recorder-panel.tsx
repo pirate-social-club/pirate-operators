@@ -34,6 +34,8 @@ type DanceFailure = {
   title: string;
   line: string;
   action: string;
+  /** Trying again here cannot help, so the button leaves. */
+  leaves?: true;
 };
 const CONNECTION_LOST: DanceFailure = {
   tone: "recoverable",
@@ -256,11 +258,11 @@ export function DanceRecorderPanel(props: {
       case "camera_denied":
         return { tone: "recoverable", title: "Camera is off", line: "Allow camera and microphone in your browser.", action: "Try again" };
       case "camera_missing":
-        return { tone: "calm", title: "No camera found", line: "You need a camera and microphone to dance.", action: "Try again" };
+        return { tone: "calm", title: "No camera found", line: "You need a camera and microphone to dance.", action: "Back to dance", leaves: true };
       case "camera_unavailable":
         return { tone: "recoverable", title: "Couldn’t start the camera", line: "Close other apps using it.", action: "Try again" };
       case "capability_unavailable":
-        return { tone: "calm", title: "Can’t record here", line: "Try another browser.", action: "Try again" };
+        return { tone: "calm", title: "Can’t record here", line: "Try another browser.", action: "Back to dance", leaves: true };
       // A take that failed while recording: there is no take, and the cause is
       // known. The capture layer's own messages are not shown, because some are
       // written for a chosen file rather than a recording.
@@ -271,7 +273,7 @@ export function DanceRecorderPanel(props: {
       default: return;
     }
   };
-  /** The failure on screen: only where the one button is the retry. */
+  /** The failure on screen: only where the one button answers it. */
   const failure = () => {
     if (!postingAllowed() || !matches("recovery") || finished() || missingOriginal()) return;
     const kind = view()?.kind;
@@ -415,9 +417,10 @@ export function DanceRecorderPanel(props: {
                               <Show when={!missingOriginal()}>
                                 <Button
                                   disabled={!postingAllowed()}
-                                  onClick={() =>
-                                    dancePostingAllowed() && journey?.send({ type: "RETRY" })
-                                  }
+                                  onClick={() => {
+                                    if (failure()?.leaves) back();
+                                    else if (dancePostingAllowed()) journey?.send({ type: "RETRY" });
+                                  }}
                                 >
                                   {failure()?.action ?? "Resume recording"}
                                 </Button>

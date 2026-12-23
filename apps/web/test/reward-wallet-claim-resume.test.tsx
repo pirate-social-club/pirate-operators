@@ -745,7 +745,7 @@ describe("Wallet claimFromRow post-claim refresh failure vs actual claim failure
     expect(host.textContent).not.toContain("Couldn’t confirm the claim");
     expect(host.textContent).not.toContain("Failed to fetch");
     expect(host.querySelector('[role="alert"]')?.textContent).toContain(
-      "Your wallet could not be refreshed. Check your connection and try again.",
+      "Balances couldn’t be read. These may be out of date.",
     );
 
     const retryBtn = Array.from(host.querySelectorAll("button")).find(

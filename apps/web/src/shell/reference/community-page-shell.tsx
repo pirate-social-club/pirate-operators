@@ -439,7 +439,7 @@ export function CommunityPageShell(props: CommunityPageShellProps) {
               page
               error
               headingLevel="h1"
-              title="Couldn’t load this community"
+              title="Couldn’t load the community"
               description={
                 props.feedErrorDescription ??
                 "Check your connection and try again."
@@ -755,7 +755,7 @@ export function CommunityPageShell(props: CommunityPageShellProps) {
                           props.feedLead !== undefined
                         }
                         fallback={
-                          <ErrorState page tone="calm" title="No posts in this community yet." />
+                          <ErrorState page tone="calm" title="No posts yet" />
                         }
                       >
                         <div
@@ -779,7 +779,7 @@ export function CommunityPageShell(props: CommunityPageShellProps) {
                     <Show
                       when={songs().length > 0 || hasAgeLocks()}
                       fallback={
-                        <ErrorState page tone="calm" title="No songs in this community yet." />
+                        <ErrorState page tone="calm" title="No songs yet" />
                       }
                     >
                       <div class={communityFeedListClass}>

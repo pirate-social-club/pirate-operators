@@ -168,7 +168,7 @@ export function createStudyClient(
             : body.error === "study_authorization_required"
               ? "Sign out, then sign in again to continue."
               : body.error === "study_speech_retry_later"
-                ? "Wait a minute, then record again."
+                ? "Speech is busy. Not counted. Try again in a minute."
                 : body.error === "study_recording_too_short"
                   ? "Record at least one second."
                   : "Couldn’t save. Try again.",

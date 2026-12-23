@@ -338,7 +338,7 @@ test("short capture and provider failures do not grade or advance; mobile and mi
   await request.patch("/__fixture", { data: { failure: "known_failed" } });
   await record(page);
   await expect(page.getByRole("alert")).toHaveText(
-    "The speech service declined that recording. Record a new answer.",
+    "Couldn’t check that. Record it again.",
   );
   await expect(
     page.getByRole("button", { name: "Continue", exact: true }),
