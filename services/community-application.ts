@@ -194,6 +194,7 @@ import { watchChain } from "./public-chain-watch.ts";
 import { clipRefusal, publicClip, publicClipFeed, type ReusedClips } from "./public-clips.ts";
 import { createPublicResults, publicConfiguration, publicSongFeed } from "./public-song-feed.ts";
 import { saveCheckedState } from "./public-checked-state.ts";
+import { openCheckedState } from "./public-state-opening.ts";
 import { warmDuring, warmPublicResults } from "./public-result-warmup.ts";
 import { runCommunityJob, recoverCommunityJobs } from "./community-jobs.ts";
 import type { ProviderTransport } from "../packages/moderation/provider-http.ts";
@@ -272,6 +273,7 @@ import {
   ownerOnly,
 } from "../packages/community/owner-policy.ts";
 import { requireAuthorizedOwner } from "../packages/community/owner-authorization.ts";
+import { installedPermissionValid } from "../packages/community/publication-permission.ts";
 import { confirmedRewardTimestamp } from "./reward-close-clock.ts";
 import { requireCuratedOwner } from "../packages/community/curated-amendment.ts";
 import {
@@ -3555,7 +3557,8 @@ export async function communityScheduled(
     const results = await Promise.allSettled([
       maintainWeb2Media(env, deployment, ports, config, provided),
       (async () => {
-        await recoverCommunityJobs(env.DB, env.JOBS, ports.now?.());
+        await recoverCommunityJobs(env.DB, env.JOBS, ports.now?.(), installedPermissionValid(
+          env.OWNER_GRANT_JSON, env.OWNER_AUTHORIZATION_JSON, ports.now?.() ?? Date.now()));
         await recoverLivePublications(env);
         const [liveCleanup, uploadCleanup, studyWork] = await Promise.allSettled([
           cleanupExpiredLiveReplayMedia(env.DB, env.MEDIA, config.communityId, ports.now),
@@ -3612,7 +3615,8 @@ export async function communityScheduled(
     failures.push(error);
   }
   try {
-    await recoverCommunityJobs(env.DB, env.JOBS, provided?.now?.());
+    await recoverCommunityJobs(env.DB, env.JOBS, provided?.now?.(), installedPermissionValid(
+      env.OWNER_GRANT_JSON, env.OWNER_AUTHORIZATION_JSON, provided?.now?.() ?? Date.now()));
   } catch (error) {
     failures.push(error);
   }
@@ -3860,6 +3864,24 @@ export async function communityQueue(
 /** The public answers this process has verified. Both entry points pass it to
  * their requests and their scheduler tick. */
 export const keptPublicAnswers = createPublicResults();
+
+/** After a restart: opens the public page on what the last process had checked,
+ * if the chain confirms it. Only for what `communityTick` saves. Never throws. */
+export async function openPublicPage(env: CommunityEnv, now?: () => number) {
+  const deployment = deploymentProfile(env);
+  if (!isWeb2Deployment(deployment) || env.DANCE_PRODUCTION_INPUTS) return "nothing" as const;
+  return openCheckedState({
+    store: env.PUBLIC_RESULTS ?? keptPublicAnswers,
+    db: env.DB,
+    bucket: env.MEDIA,
+    client: megaethReadClient(undefined, deployment.rpcUrl, true),
+    directory: parseWeb2ProfileDocument(deployment.directoryProfile),
+    posts: publicPostsProfile(deployment),
+    origin: deployment.origin,
+    maxSafeBlockAgeSeconds: BigInt(deployment.freshness.maxSafeBlockAgeSeconds),
+    now,
+  });
+}
 /** The scheduler tick of an entry point: maintenance, and warm public answers. */
 export async function communityTick(env: CommunityEnv) {
   const deployment = deploymentProfile(env),

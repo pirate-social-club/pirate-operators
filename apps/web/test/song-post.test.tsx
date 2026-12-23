@@ -644,6 +644,25 @@ describe("what the form says and offers", () => {
     expect(server.publishes()).toBe(1);
   });
 
+  test("a song whose upload is still being checked reads as waiting, not as failed", async () => {
+    const { server, store } = setup();
+    const page = tab(server, store, { observeIntervalMs: 20 });
+    tabs.push(page);
+    await page.fill("Checking");
+    server.state.phase = "uncertain";
+    server.state.errorCode = "publication_upload_unclear";
+    await page.tap("Post");
+    await until(() => page.text().includes("Still checking your song."), "the check");
+    expect(page.text()).toContain("You can leave this page.");
+    expect(page.host.querySelector('[role="progressbar"]')).not.toBeNull();
+    expect(page.button("Start again")).toBeUndefined();
+    expect(page.button("Post another song")).toBeUndefined();
+    // It is still read, so it goes on by itself once the server does.
+    server.state.errorCode = null;
+    await until(() => page.text().includes("Publishing your song"), "publishing again");
+    expect(server.publishes()).toBe(1);
+  });
+
   for (const [code, words] of [
     ["unfinished_upload_limit", "Too many unfinished songs. Try again tomorrow."],
     ["upload_in_progress", "Still finishing the last upload. Try again in a few minutes."],
