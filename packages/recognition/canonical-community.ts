@@ -54,7 +54,11 @@ export function requireSameCanonicalSource(
   return current;
 }
 /** "plan" is for a first look that a live one always follows before anything is
- * written, sent or paid. It may rest on a safe block a few seconds old. */
+ * sent, charged, decided or answered. It may rest on a safe block a few seconds
+ * old. Only two harmless rows can come before the live look: a request's nonce,
+ * which expires, and a receipt the provider had already given. A refusal found
+ * outside the shared view is not asked again: it can be a few seconds old, and
+ * always says no. */
 export type CanonicalPurpose = "plan";
 export interface CanonicalAttemptObserver {
   onConfigurationRead?(durationMs: number, fresh: boolean): void;
@@ -63,6 +67,8 @@ export interface CanonicalAttemptObserver {
 export interface CanonicalAttempt {
   readonly config: CommunityConfig;
   readonly community: CanonicalCommunity;
+  /** Whether the opening and every look of this attempt were live. */
+  readonly openedLive: boolean;
   /** Runs the complete uncached currentConfiguration() path and verifies that
    * the freshly authenticated authority still matches this attempt's opening
    * configuration. */

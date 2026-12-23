@@ -17,6 +17,8 @@ export const RESERVATION_HEAVY_WRITE_BUDGET_MS = 20_000;
 
 export interface ReservationAttempt {
   readonly authority:RecognitionAuthority;
+  /** Whether a look with "plan" was live all the same. Unknown counts as no. */
+  readonly openedLive?:boolean;
   /** "plan" only for the first look. The last one before a write or a send is live. */
   verifyIntent(jobId:string,purpose?:CanonicalPurpose):Promise<AcceptedIntent>;
   verifyPosting(intent:AcceptedIntent,posting:unknown):Promise<PostingBinding>;
@@ -266,6 +268,7 @@ export function sharedReservationService(ports:SharedReservationPorts) {
         // Accepting a reservation asks only the configuration once more, not the
         // owner's signature. Every other action asks for both again, live.
         const planned:CanonicalPurpose|undefined=action==='intent_reserve'?undefined:"plan";
+        const openedLive=()=>attempt?attempt.openedLive===true:true;
         const readIntent=(jobId:string)=>{checkBudget();return attempt?attempt.verifyIntent(jobId,planned):ports.verifyIntent(a,jobId);};
         const readPosting=(intent:AcceptedIntent,posting:unknown)=>{checkBudget();return attempt?attempt.verifyPosting(intent,posting):ports.verifyPosting(a,intent,posting);};
         const readPublication=(intent:AcceptedIntent,posting:PostingBinding)=>{checkBudget();return attempt?attempt.verifyPublication(intent,posting):ports.verifyPublication(a,intent,posting);};
@@ -368,10 +371,12 @@ export function sharedReservationService(ports:SharedReservationPorts) {
           });
         } else if(!past && r?.state==='enrollment_pending' && r.recording_state==='ready') {
           // Making a song ready and giving up the gate is a write, once per song,
-          // so both questions are asked live before it. A recording that becomes
+          // so it never rests on a remembered answer. A recording that becomes
           // ready after this look waits for the next question or run.
-          stage='freshness';
-          await measure('preWriteMs',()=>verifyFreshIntentAndAuthority(p));
+          if(!openedLive()) {
+            stage='freshness';
+            await measure('preWriteMs',()=>verifyFreshIntentAndAuthority(p));
+          }
           stage='reservation_read';
           r=await s.refreshReady(id,a.communityId);
         } else if(!past && (r?.state==='ready'||r?.state==='committing'||r?.state==='committed')) {

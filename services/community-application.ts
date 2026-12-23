@@ -3864,7 +3864,8 @@ export async function communityQueue(
       message.retry({ delaySeconds });
     }
   }
-  if (publishedJobs.length) {
+  if (publishedJobs.length &&
+    (queuePractice?.activities.dance || queuePractice?.activities.karaoke)) {
     // Both reserve budget and send, so they start from a live read of their own.
     // The song is finished by now. If this fails, the minute tick does both.
     let live: CommunityConfig | undefined;

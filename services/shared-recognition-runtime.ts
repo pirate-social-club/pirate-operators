@@ -209,6 +209,8 @@ export function sharedRecognitionRuntime(inputs:SharedRecognitionRuntimeInputs) 
     };
     return {
       authority,
+      // Without an attempt of its own a community is always asked live.
+      openedLive:attempt?attempt.openedLive:true,
       verifyIntent,
       verifyPosting:(p,posting)=>ports.posting(p,posting),
       verifyPublication:(p,posting)=>ports.publication(p,posting),
