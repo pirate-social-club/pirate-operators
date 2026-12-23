@@ -8,6 +8,7 @@ import {
   MediaAttemptController,
   MEDIA_ATTEMPT_VERSION,
   digestBytes,
+  mediaMayStartOver,
   mediaNeedsStartOver,
   type MediaAttempt,
   type MediaAttemptPorts,
@@ -119,7 +120,7 @@ function ready(record: MediaAttempt): ReadyMedia {
   };
 }
 function memory(
-  record: MediaAttempt,
+  record: MediaAttempt | null,
   onSave?: (record: MediaAttempt) => Promise<void> | void,
   afterSave?: (record: MediaAttempt) => void,
 ) {
@@ -478,6 +479,470 @@ test(
     }
   },
 );
+
+// The host is full. Ways that can strand an author: the refusal reads as an
+// unknown result, which only repeats; the video cannot be let go; it cannot be
+// sent once there is room; or another 429 is taken for a refusal.
+test("a full host settles the reservation; the video can be let go or sent again as it was", { timeout: 2000 }, async () => {
+  for (const next of ["discard", "submit"] as const) {
+    const store = memory({ ...(await seed("reserve")), commandDispatched: true, status: null }),
+      requests: string[] = [];
+    let full = true;
+    const lane = make(store, async (_input, init) => {
+      if (init?.method === "PUT") return Response.json(status("processing"));
+      if (init?.body) requests.push(String(init.body));
+      return full
+        ? Response.json({ error: "media_capacity_full" }, { status: 429 })
+        : Response.json(status("uploading"));
+    });
+    await assert.rejects(lane.restore());
+    assert.equal(store.value()?.pending, null);
+    assert.equal(mediaNeedsStartOver(store.value()), false);
+    if (next === "discard") {
+      await lane.startOver();
+      assert.equal(store.value(), null);
+      continue;
+    }
+    await assert.rejects(lane.submit());
+    assert.equal(store.value()?.pending, null);
+    full = false;
+    assert.equal((await lane.submit())?.state, "processing");
+    assert.equal(store.value()?.rejection, undefined);
+    assert.equal(new Set(requests).size, 1);
+  }
+  const store = memory({ ...(await seed("reserve")), status: null });
+  await assert.rejects(make(store, async () => Response.json({ error: "rate_limited" }, { status: 429 })).restore());
+  assert.equal(store.value()?.pending, "reserve");
+});
+
+// A post the community or the song does not allow. Ways that can strand an
+// author: it reads as a lost sign-in, which no sign-in ends; the video cannot be
+// let go; or posting is allowed again and the same video cannot be sent. No byte
+// leaves before a reservation is answered, so even one whose answer was lost
+// has published nothing.
+test("a refused post is settled, not a lost sign-in", { timeout: 2000 }, async () => {
+  for (const [code, again] of [["media_public_posting_not_permitted", true], ["derivative_video_blocked", false]] as const)
+    for (const commandDispatched of [false, true]) {
+      const store = memory({ ...(await seed("reserve")), commandDispatched, status: null });
+      let allowed = false;
+      const lane = make(store, async (_input, init) =>
+        init?.method === "PUT"
+          ? Response.json(status("processing"))
+          : allowed
+            ? Response.json(status("uploading"))
+            : Response.json({ error: code }, { status: 403 }),
+      );
+      await assert.rejects(lane.restore());
+      assert.equal(store.value()?.authenticationHold, false);
+      assert.equal(store.value()?.pending, null);
+      assert.equal(store.value()?.rejection, code);
+      assert.equal(mediaNeedsStartOver(store.value()), !again);
+      if (again) {
+        await assert.rejects(lane.submit());
+        allowed = true;
+        assert.equal((await lane.submit())?.state, "processing");
+        continue;
+      }
+      await lane.startOver();
+      assert.equal(store.value(), null);
+    }
+});
+
+test("a refused retry keeps the failed video, and letting it go withdraws it from the host", { timeout: 2000 }, async () => {
+  const failed = status("failed", { canRetry: true });
+  const store = memory({ ...(await seed(null, "failed")), status: failed }),
+    order: string[] = [];
+  const lane = make(store, async (_input, init) => {
+    order.push(init?.method ?? "GET");
+    if (init?.method === "POST")
+      return Response.json({ error: "media_public_posting_not_permitted" }, { status: 403 });
+    return Response.json(init?.method === "DELETE" ? status("withdrawn") : failed);
+  });
+  await assert.rejects(lane.submit());
+  assert.equal(store.value()?.authenticationHold, false);
+  assert.equal(mediaNeedsStartOver(store.value()), false);
+  await lane.startOver();
+  assert.equal(store.value(), null);
+  assert.deepEqual(order, ["GET", "POST", "DELETE"]);
+});
+
+test("a failure the same bytes would repeat asks for another video", async () => {
+  const failed = (error: string) => status("failed", { canRetry: true, error });
+  const record = await seed(null, "failed");
+  assert.equal(mediaNeedsStartOver({ ...record, status: failed("media_video_invalid") }), true);
+  assert.equal(mediaNeedsStartOver({ ...record, status: failed("media_render_timeout") }), false);
+});
+
+// The host has the whole video, by an answer just received. Forgetting the copy
+// here must send nothing: a request to remove it would take down the post.
+test("opening a new video lets go of the last one only when the host says now that it holds it", { timeout: 2000 }, async () => {
+  const open = async (record: MediaAttempt, answer: () => Response) => {
+    const store = memory(record);
+    const lane = make(store, async (_url, init) => {
+      assert.equal(init?.method ?? "GET", "GET");
+      return answer();
+    });
+    return { store, lane, opened: await lane.openNew() };
+  };
+  const down = () => Response.json({ error: "media_service_unavailable" }, { status: 503 });
+  const signedOut = () => Response.json({ error: "media_authentication_required" }, { status: 401 });
+  for (const state of ["queued", "processing"] as const) {
+    const { store, opened } = await open(await seed(null, "queued"), () => Response.json(status(state)));
+    assert.deepEqual([store.value(), opened], [null, null]);
+  }
+  // Without an answer the copy stays, and the page is free for a new video.
+  for (const answer of [down, signedOut]) {
+    const { store, lane, opened } = await open(await seed(null, "queued"), answer);
+    assert.deepEqual([opened, lane.current], [null, null]);
+    assert.ok(store.value());
+  }
+  const held = await open({ ...(await seed(null, "queued")), authenticationHold: true }, down);
+  assert.equal(held.opened, null);
+  assert.ok(held.store.value());
+  // Failed since: it comes back with its reason.
+  const failed = await open(await seed(null, "queued"), () =>
+    Response.json(status("failed", { canRetry: true, error: "media_render_timeout" })));
+  assert.equal(failed.opened?.status?.state, "failed");
+  assert.ok(failed.store.value());
+  // One the host may not have is never let go.
+  const unsent = memory(await seed("upload"));
+  await assert.rejects(make(unsent, async () => down()).openNew());
+  assert.ok(unsent.value());
+});
+
+// Every state a stored copy can have, what the host says of that video now, and
+// what a member gets. The rule: no row is a dead end. Either New video opens at
+// the song, or it shows the last video with a button that ends in "sent" or
+// "gone". Each row is run against the controller below.
+//
+//   New video   "song": opens at the song; the copy is let go, or, where the row
+//               says "stays", kept because the host gave no answer.
+//               "kept": shows the last video.
+//   Post        from a page that chose another video before it knew of this copy.
+//               "posts": lets the copy go and posts. "waits": sends nothing and
+//               says to open New video, which is the column before it.
+//   Try again   "sent": the host has the video. "receiving": the host is still
+//               taking it; it has it or expires it within an hour. "refused": it
+//               cannot be sent, and Start over is there. "signed out": the copy
+//               stays and the page asks to sign in. "-": not offered.
+//   Start over  "gone": the copy is removed, and what the host had is withdrawn.
+//               "kept": the host could not be asked, so the copy stays.
+//               "-": not offered yet; Try again is.
+//
+// A finished recording the host never had is never left with Start over alone,
+// unless the host refuses that very recording or its song.
+//
+// restore() asks and repeats as New video does, also through a sign-in hold, and
+// never lets a copy go. No page calls it: New video is openNew().
+// Not a state of the video, so not in the table: a copy that cannot be read at
+// all (its bytes or its version changed). New video and Post both refuse then.
+type Column = "song" | "song, stays" | "kept";
+type Row = readonly [
+  copy: string,
+  saved: Partial<MediaAttempt> | null,
+  host: Partial<Record<"video" | "reserve" | "upload" | "retry" | "read", string>> & { session?: "other" },
+  newVideo: Column,
+  post: "posts" | "waits",
+  tryAgain: "sent" | "receiving" | "refused" | "signed out" | "-",
+  startOver: "gone" | "kept" | "-",
+];
+const COPIES: readonly Row[] = (() => {
+  const none = null,
+    lost = { status: null, pending: "reserve", commandDispatched: true } as const,
+    hold = { authenticationHold: true } as const,
+    at = (state: MediaStatus["state"], extra: Partial<MediaStatus> = {}) => ({ status: status(state, extra) }),
+    again = at("failed", { canRetry: true }),
+    deleting = { pending: "withdraw", commandDispatched: true } as const;
+  return [
+    ["none", none, {}, "song", "posts", "-", "-"],
+
+    // Reserving. No byte is sent before the answer, so nothing can be posted.
+    ["reserve not sent yet", { ...lost, commandDispatched: false }, {}, "kept", "waits", "sent", "-"],
+    ["reserve, answer lost", lost, {}, "kept", "waits", "sent", "-"],
+    ["reserve, answer lost, song withdrawn since", lost, { reserve: "410 media_unavailable" }, "kept", "waits", "refused", "gone"],
+    ["reserve, answer lost, song changed since", lost, { reserve: "409 media_song_publication_required" }, "kept", "waits", "refused", "gone"],
+    ["reserve, answer lost, not allowed", lost, { reserve: "403 derivative_video_blocked" }, "kept", "waits", "-", "gone"],
+    // Each limit of the host: no room, unfinished videos, the community's, today's.
+    ...["", "_unfinished", "_community", "_today"].flatMap((limit): Row[] => {
+      const code = `media_capacity_full${limit}`;
+      return [
+        [`reserve, answer lost, ${code}`, lost, { reserve: `429 ${code}` }, "kept", "waits", "refused", "gone"],
+        [`reserve refused, was ${code}`, { ...lost, pending: null, commandDispatched: false, rejection: code }, {}, "kept", "waits", "sent", "gone"],
+        [`withdraw of a lost reserve, ${code}`, { status: null, ...deleting }, { reserve: `429 ${code}` }, "kept", "waits", "refused", "gone"],
+      ];
+    }),
+    ["reserve, signed out then", { ...lost, ...hold }, {}, "kept", "waits", "sent", "gone"],
+    ["reserve refused", { ...lost, pending: null, commandDispatched: false, rejection: "media_unavailable" }, {}, "kept", "waits", "-", "gone"],
+
+    // Sending.
+    ["uploading", at("uploading"), {}, "kept", "waits", "sent", "-"],
+    ["uploading, signed out then", { ...at("uploading"), ...hold }, {}, "kept", "waits", "sent", "-"],
+    ["uploading, stopped", { ...at("uploading"), stopped: true }, {}, "kept", "waits", "sent", "gone"],
+    ["uploading, file refused", at("uploading"), { upload: "422 media_recording_mismatch" }, "kept", "waits", "refused", "-"],
+    ["uploading, stopped, upload answer lost", { ...at("uploading"), pending: "upload", stopped: true }, {}, "kept", "waits", "sent", "gone"],
+    ["uploading, file was refused", { ...at("uploading"), rejection: "media_recording_mismatch" }, { upload: "422 media_recording_mismatch" }, "kept", "waits", "refused", "-"],
+    ["uploading, song changed since", at("uploading"), { upload: "409 media_song_revision_changed" }, "kept", "waits", "refused", "-"],
+    // The host never had it: the same recording goes under a new reservation.
+    ["uploading, hour over", at("uploading"), { video: "expired, never arrived" }, "kept", "waits", "sent", "gone"],
+    ["uploading, hour over, song withdrawn since", at("uploading"), { video: "expired, never arrived", reserve: "410 media_unavailable" }, "kept", "waits", "refused", "gone"],
+    ["uploading, hour over while sending", at("uploading"), { upload: "410 media_upload_expired" }, "kept", "waits", "refused", "-"],
+    ["uploading, was refused after the hour", { ...at("uploading"), rejection: "media_upload_expired" }, { video: "expired, never arrived" }, "kept", "waits", "sent", "gone"],
+    ["uploading, unknown to the host", at("uploading"), { video: "unknown" }, "kept", "waits", "sent", "gone"],
+    ["upload, answer lost, hour over", { ...at("uploading"), pending: "upload" }, { video: "expired, never arrived" }, "kept", "waits", "sent", "gone"],
+    // It did arrive, was posted, and its time is over: not sent a second time.
+    ["upload, answer lost, expired since", { ...at("uploading"), pending: "upload" }, { video: "expired" }, "kept", "waits", "-", "gone"],
+    ["upload, answer lost, song changed since", { ...at("uploading"), pending: "upload" }, { upload: "409 media_song_revision_changed" }, "kept", "waits", "refused", "gone"],
+    ["upload, answer lost, nothing arrived", { ...at("uploading"), pending: "upload" }, {}, "song", "waits", "-", "-"],
+    ["upload, answer lost, host taking it", { ...at("uploading"), pending: "upload" }, { video: "receiving" }, "kept", "waits", "receiving", "-"],
+    ["upload, answer lost, host has it", { ...at("uploading"), pending: "upload" }, { video: "queued" }, "song", "waits", "-", "-"],
+    ["upload, answer lost, failed since", { ...at("uploading"), pending: "upload" }, { video: "failed, retry" }, "kept", "waits", "sent", "gone"],
+    ["upload, signed out then", { ...at("uploading"), pending: "upload", ...hold }, {}, "kept", "waits", "sent", "gone"],
+    ["receiving", at("receiving"), {}, "kept", "waits", "receiving", "-"],
+    ["receiving, stopped", { ...at("receiving"), stopped: true }, {}, "kept", "waits", "receiving", "gone"],
+    ["receiving, hour over", at("receiving"), { video: "expired, never arrived" }, "kept", "waits", "sent", "gone"],
+    ["receiving, host has it", at("receiving"), { video: "processing" }, "song", "waits", "-", "-"],
+
+    // The host had it when last asked. With or without a hold it is asked again.
+    ...([["", {}], [", signed out then", hold]] as const).flatMap(([label, held]): Row[] => [
+      ...(["queued", "processing", "ready"] as const).map((state): Row =>
+        [`${state}${label}`, { ...at(state), ...held }, {}, "song", "posts", "-", "-"]),
+      [`queued${label}, failed since`, { ...at("queued"), ...held }, { video: "failed, retry" }, "kept", "waits", "sent", "gone"],
+      [`queued${label}, failed for good since`, { ...at("queued"), ...held }, { video: "failed" }, "kept", "waits", "-", "gone"],
+      [`queued${label}, withdrawn since`, { ...at("queued"), ...held }, { video: "withdrawn" }, "kept", "waits", "-", "gone"],
+      [`queued${label}, removed since`, { ...at("queued"), ...held }, { video: "revoked" }, "kept", "waits", "-", "gone"],
+      [`queued${label}, expired since`, { ...at("queued"), ...held }, { video: "expired" }, "kept", "waits", "-", "gone"],
+      [`queued${label}, unknown to the host`, { ...at("queued"), ...held }, { video: "unknown" }, "kept", "waits", "sent", "gone"],
+      // Without an answer nothing is let go. The next New video or Post asks again.
+      [`queued${label}, host down`, { ...at("queued"), ...held }, { read: "503 media_service_unavailable" }, "song, stays", "waits", "-", "-"],
+      [`queued${label}, signed out`, { ...at("queued"), ...held }, { read: "401 media_authentication_required" }, "song, stays", "waits", "-", "-"],
+    ]),
+
+    // Failed.
+    ["failed", again, {}, "kept", "waits", "sent", "gone"],
+    ["failed, host has it again", again, { video: "queued" }, "song", "waits", "-", "-"],
+    ["failed, withdrawn since", again, { video: "withdrawn" }, "kept", "waits", "-", "gone"],
+    ["failed, unknown to the host", again, { video: "unknown" }, "kept", "waits", "sent", "gone"],
+    ["failed, song changed since", again, { retry: "409 media_song_revision_changed" }, "kept", "waits", "refused", "gone"],
+    ["failed, signed out then", { ...again, ...hold }, {}, "kept", "waits", "sent", "gone"],
+    ["failed, the same file would fail again", at("failed", { canRetry: true, error: "media_video_invalid" }), {}, "kept", "waits", "-", "gone"],
+    // The host's own fault never ends the tries: canRetry stays true for it.
+    ["failed three times, the host's fault", at("failed", { canRetry: true, error: "media_song_audio_unavailable" }), {}, "kept", "waits", "sent", "gone"],
+    ["failed, the host lost the file", at("failed", { canRetry: true, error: "media_source_missing" }), {}, "kept", "waits", "sent", "gone"],
+    ["failed for good, the recording's fault", at("failed", { error: "media_video_too_short" }), {}, "kept", "waits", "-", "gone"],
+    ["failed for good, signed out then", { ...at("failed", { error: "media_video_too_short" }), ...hold }, {}, "kept", "waits", "-", "gone"],
+    ["retry, answer lost, still failed", { ...again, pending: "retry" }, {}, "kept", "waits", "sent", "gone"],
+    ["retry, answer lost, host has it", { ...again, pending: "retry" }, { video: "queued" }, "song", "waits", "-", "-"],
+    ["retry, signed out then", { ...again, pending: "retry", ...hold }, {}, "kept", "waits", "sent", "gone"],
+
+    // Another account has signed in, in another tab. Nothing removes the copy.
+    ["reserve, answer lost, other account", lost, { session: "other" }, "kept", "waits", "signed out", "kept"],
+    ["uploading, other account", at("uploading"), { session: "other" }, "kept", "waits", "signed out", "-"],
+    ["upload, answer lost, other account", { ...at("uploading"), pending: "upload" }, { session: "other" }, "kept", "waits", "signed out", "kept"],
+    ["queued, other account", at("queued"), { session: "other" }, "song, stays", "waits", "-", "-"],
+    ["failed, other account", again, { session: "other" }, "kept", "waits", "signed out", "kept"],
+    ["withdraw, answer lost, other account", { ...at("processing"), ...deleting }, { session: "other" }, "kept", "waits", "-", "kept"],
+    ["never arrived, other account", at("expired", { posted: false }), { session: "other" }, "kept", "waits", "signed out", "-"],
+
+    // Being withdrawn. New video finishes it; Start over then drops the copy.
+    ["withdraw, answer lost", { ...at("processing"), ...deleting }, {}, "kept", "waits", "-", "gone"],
+    ["withdraw, signed out then", { ...at("processing"), ...deleting, ...hold }, {}, "kept", "waits", "-", "gone"],
+    ["withdraw, unknown to the host", { ...at("processing"), ...deleting }, { video: "unknown" }, "kept", "waits", "sent", "gone"],
+    ["withdraw of a lost reserve", { status: null, ...deleting }, {}, "kept", "waits", "-", "gone"],
+    ["withdraw of a lost reserve, song withdrawn since", { status: null, ...deleting }, { reserve: "410 media_unavailable" }, "kept", "waits", "-", "gone"],
+
+    // Over.
+    ["settings changed before it was posted", at("queued"), { video: "expired, never arrived" }, "kept", "waits", "sent", "gone"],
+    ["never arrived", at("expired", { posted: false }), {}, "kept", "waits", "sent", "gone"],
+    ...(["withdrawn", "revoked", "expired"] as const).flatMap((state): Row[] => [
+      [state, at(state), {}, "kept", "waits", "-", "gone"],
+      [`${state}, signed out then`, { ...at(state), ...hold }, {}, "kept", "waits", "-", "gone"],
+    ]),
+  ];
+})();
+test("no state of a stored copy is a dead end", { timeout: 20_000 }, async (t) => {
+  const refused = (answer: string) =>
+    Response.json({ error: answer.slice(4) }, { status: Number(answer.slice(0, 3)) });
+  for (const [copy, saved, says, newVideo, post, tryAgain, startOver] of COPIES)
+    await t.test(copy, async () => {
+      const page = async () => {
+        const base = await seed();
+        const store = memory(saved && { ...base, ...saved });
+        // The host's own video. Without a row's word it is as last answered.
+        let video: string | undefined =
+          says.video ??
+          (saved?.status
+            ? saved.status.state +
+              (saved.status.canRetry ? ", retry" : "") +
+              (saved.status.posted === false ? ", never arrived" : "")
+            : undefined);
+        const error = saved?.status?.error;
+        const answer = () => {
+          const [state, note] = video!.split(", ");
+          return Response.json(status(state as MediaStatus["state"], {
+            canRetry: note === "retry",
+            ...(note === "never arrived" ? { posted: false } : {}),
+            ...(state === "failed" && error ? { error } : {}),
+          }));
+        };
+        const lane = make(store, async (url, init) => {
+          const path = String(url), method = init?.method ?? "GET";
+          if (path.includes("/capability"))
+            return Response.json({
+              version: "pirate.community-media/1",
+              publicPosting: { allowed: true, reason: "fixture" },
+              privateReview: { allowed: false, reason: "fixture" },
+            });
+          // As the host does: a write fails on its session, a read on its account.
+          if (says.session === "other")
+            return refused(
+              method === "POST" || method === "PUT"
+                ? "403 invalid_csrf"
+                : new Headers(init?.headers).get("x-media-account") === "account-fixture"
+                  ? "409 media_account_changed"
+                  : "404 media_not_found",
+            );
+          if (method === "POST" && !path.endsWith("/retry")) {
+            if (says.reserve) return refused(says.reserve);
+            const { requestId } = JSON.parse(String(init!.body)) as MediaAttempt["intent"];
+            // The same request answers as before; only a new one starts again.
+            if (!video || (requestId !== base.intent.requestId && (["expired, never arrived", "unknown"].includes(video) || error === "media_source_missing")))
+              video = "uploading";
+            return answer();
+          }
+          if (method === "GET" && says.read) return refused(says.read);
+          if (!video || video === "unknown") return refused("404 media_not_found");
+          if (method === "PUT") {
+            if (says.upload) return refused(says.upload);
+            video = "queued";
+          }
+          if (method === "POST") {
+            if (says.retry) return refused(says.retry);
+            video = "queued";
+          }
+          if (method === "DELETE" && !["revoked", "expired"].includes(video)) video = "withdrawn";
+          return answer();
+        });
+        return { base, store, lane };
+      };
+      const open = async () => {
+        const opened = await page();
+        await opened.lane.openNew().catch((error) => {
+          // The page shows the kept video, or it would have no way on.
+          assert.ok(opened.lane.current, String(error));
+        });
+        return opened;
+      };
+      const shown = await open();
+      const kept = shown.lane.current;
+      assert.equal(
+        kept ? "kept" : saved && shown.store.value() ? "song, stays" : "song",
+        newVideo,
+        "New video",
+      );
+
+      const other = await page(), before = other.store.value();
+      const posted = await other.lane
+        .begin({
+          file: new File(["another recording"], "mine.mp4", { type: "video/mp4" }),
+          rating: "general",
+          song: other.base.song,
+          startSample: 48000,
+          durationSamples: 480000,
+          publicConsent: true,
+        })
+        .then(() => "posts", (error: Error) => {
+          assert.match(error.message, /^Your last video isn’t finished\. Open New video/);
+          assert.equal(other.store.value(), before);
+          return "waits";
+        });
+      assert.equal(posted, post, "Post");
+
+      // The buttons the page has for a kept video, each pressed on its own.
+      const again = await open();
+      let outcome = "-";
+      if (again.lane.current && !mediaNeedsStartOver(again.lane.current)) {
+        await again.lane.submit().catch(() => {});
+        const now = again.lane.current;
+        outcome = ["queued", "processing", "ready"].includes(now?.status?.state ?? "") && !now?.pending
+          ? "sent"
+          : now?.authenticationHold
+            ? "signed out"
+          : now?.status?.state === "receiving"
+            ? "receiving"
+            : mediaNeedsStartOver(now) || mediaMayStartOver(now)
+              ? "refused"
+              : "stuck";
+        // What a refusal leaves can be let go.
+        if (outcome === "refused") {
+          await again.lane.startOver();
+          assert.equal(again.store.value(), null);
+        }
+      }
+      assert.equal(outcome, tryAgain, "Try again");
+
+      const over = await open();
+      let ended = "-";
+      if (mediaNeedsStartOver(over.lane.current) || mediaMayStartOver(over.lane.current)) {
+        await over.lane.startOver().catch(() => {});
+        ended = over.store.value() ? "kept" : "gone";
+      }
+      assert.equal(ended, startOver, "Start over");
+      if (newVideo === "kept") assert.ok(tryAgain !== "-" || startOver !== "-", "a way on");
+    });
+});
+
+test("a recording the host never had goes up under a new request, once, as it was", { timeout: 2000 }, async () => {
+  const saved = await seed("upload"), store = memory(saved), reserved: MediaAttempt["intent"][] = [], sent: unknown[] = [];
+  const lane = make(store, async (_url, init) => {
+    if (init?.method === "POST") {
+      reserved.push(JSON.parse(String(init.body)) as MediaAttempt["intent"]);
+      return Response.json(status("uploading", { id: "media-next" }));
+    }
+    if (init?.method === "PUT") {
+      sent.push(init.body);
+      return Response.json(status("queued", { id: "media-next" }));
+    }
+    return Response.json(status("expired", { posted: false }));
+  });
+  assert.equal((await lane.openNew())?.file, saved.file);
+  assert.deepEqual([reserved, sent], [[], []], "Nothing goes without a press");
+  assert.equal((await lane.submit())?.state, "queued");
+  assert.deepEqual(sent, [saved.file]);
+  assert.equal(reserved.length, 1);
+  assert.notEqual(reserved[0]!.requestId, saved.intent.requestId);
+  assert.deepEqual({ ...reserved[0], requestId: saved.intent.requestId }, saved.intent);
+  // The changed copy is still one that a later page can read.
+  const later = make(store, async () => Response.json(status("processing", { id: "media-next" })));
+  assert.equal(await later.openNew(), null);
+  assert.equal(store.value(), null);
+});
+
+// Another tab's video is never taken for this one, also when this one is refused.
+test("a refused post after another tab's leaves nothing of that tab's video to send again", { timeout: 2000 }, async () => {
+  const other = await seed(null, "queued"), store = memory(other), seen: (MediaAttempt | null)[] = [];
+  const lane = make(store, async (url) => {
+    if (String(url).endsWith("/media-fixture")) return Response.json(status("processing"));
+    assert.ok(String(url).includes("/capability"), "Nothing may be sent");
+    return Response.json({
+      version: "pirate.community-media/1",
+      publicPosting: { allowed: false, reason: "derivative_video_blocked" },
+      privateReview: { allowed: false, reason: "fixture_policy" },
+    });
+  }, { onChange: (record) => void seen.push(record) });
+  await assert.rejects(
+    lane.begin({
+      file: new File(["another recording"], "mine.mp4", { type: "video/mp4" }),
+      rating: "general",
+      song: other.song,
+      startSample: 48000,
+      durationSamples: 480000,
+      publicConsent: true,
+    }),
+    (error: unknown) => error instanceof MediaHttpError && error.code === "derivative_video_blocked",
+  );
+  assert.equal(lane.current, null);
+  assert.ok(seen.every((record) => record === null));
+});
 
 for (const obsolete of ["pause", "dispose", "account", "community"] as const)
   test(

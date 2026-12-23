@@ -4,6 +4,10 @@ import { botFixture } from "./telegram-bot-fixture.ts";
 import { actor } from "./telegram-fixture.ts";
 import { actorKey } from "../packages/telegram/contracts.ts";
 import { TelegramBot } from "../services/telegram-bot.ts";
+import { TelegramBotViews } from "../services/telegram-bot-view.ts";
+import { keepTelegramChats } from "../services/telegram-token-change.ts";
+import { TelegramOutbox } from "../services/telegram-outbox.ts";
+import { TelegramDeliveryError } from "../packages/telegram/messages.ts";
 
 test("start shows songs immediately; one tap starts a native prompt/audio with no account/provider request", async (t) => {
   const f = await botFixture();
@@ -305,4 +309,66 @@ test("a linked member at their own daily limit is told so, without another promp
       text: "You have reached your daily speech practice limit. Try again tomorrow.",
     },
   ]);
+});
+
+test("the bot without account linking offers no Rewards or Dance notices", async (t) => {
+  const f = await botFixture();
+  t.after(f.dispose);
+  await f.command("/start");
+  const labels = (linkingAvailable: boolean) => {
+    const message = new TelegramBotViews({
+      linking: f.linking,
+      study: f.study,
+      catalog: f.catalog,
+      linked: f.linked,
+      origin: "https://community.example",
+      linkingAvailable,
+    }).settings(actor);
+    return message.kind === "text"
+      ? message.buttons!.flat().map((button) => button.text)
+      : [];
+  };
+  assert.deepEqual(labels(false), ["Reminders: off"]);
+  assert.deepEqual(labels(true), ["Reminders: off", "Rewards: off", "Dance: off"]);
+});
+test("a song Telegram refuses is not lost in silence", async (t) => {
+  const f = await botFixture();
+  t.after(f.dispose);
+  await f.choose();
+  const texts: string[] = [];
+  const outbox = new TelegramOutbox(f.grants, {
+    async send(_who, message) {
+      if (message.kind === "song")
+        throw new TelegramDeliveryError("telegram_delivery_rejected", "known_failed");
+      if (message.kind === "text") texts.push(message.text);
+      return { messageId: 900 };
+    },
+  });
+  const { publicAudio, title } = await f.catalog.song(actor, "song-one", null);
+  outbox.enqueue(actor, "download", { kind: "song", audio: publicAudio, title });
+  await outbox.drain(actor);
+  assert.deepEqual(texts, [
+    "The song may not have arrived. Send /download to try again, or play it on the website.",
+  ]);
+  assert.equal(f.store.entries("outbox-ready:").length, 0);
+});
+
+test("a reply queued before a token change is neither refused nor doubled when its work runs again", async (t) => {
+  const f = await botFixture();
+  t.after(f.dispose);
+  await f.command("/start");
+  const reply = { kind: "text", text: "Correct" } as const;
+  f.outbox.enqueue(actor, "graded", reply);
+  const next = { ...actor, generation: actor.generation + 1 };
+  f.grants.configure({ ...next, enabled: true });
+  keepTelegramChats(f.store, next, f.now());
+  f.outbox.enqueue(next, "graded", reply);
+  assert.throws(
+    () => f.outbox.enqueue(next, "graded", { kind: "text", text: "Incorrect" }),
+    /telegram_delivery_conflict/,
+  );
+  await f.outbox.drain(next, 20, next);
+  f.outbox.enqueue(next, "graded", reply);
+  await f.outbox.drain(next, 20, next);
+  assert.equal(f.sent.filter((row) => row.effectId === "graded").length, 1);
 });

@@ -2,7 +2,7 @@ import { expect, test } from "@playwright/test";
 import { randomBytes } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { startPairedOperator } from "../../../deploy/linux/bootstrap-local-target.ts";
-import { availablePort } from "../../../test/fixtures/linux-web2-installation.ts";
+import { availablePorts } from "../../../test/fixtures/linux-web2-installation.ts";
 import { hostedOriginFixture } from "../../../test/fixtures/web2-hosted-origin.ts";
 import { createManualClock } from "../../../test/fixtures/wizard-pairing.ts";
 import { createWizardServer } from "../server/http.ts";
@@ -31,11 +31,12 @@ test("the original paired browser can check yesterday's TXT record once after re
       },
     });
     const web2 = await f.open();
+    const [frontPort, innerPort] = await availablePorts(2) as [number, number];
     const paired = await startPairedOperator({
       installationId: "test-host",
       setup: "linux-web2",
-      frontPort: await availablePort(),
-      innerPort: await availablePort(),
+      frontPort,
+      innerPort,
       pairingSecret,
       pairingNonceDirectory: f.directory,
       clock,

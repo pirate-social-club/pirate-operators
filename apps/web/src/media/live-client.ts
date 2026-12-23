@@ -104,11 +104,11 @@ export function liveClient(csrf: () => string, transport: typeof fetch = fetch) 
     async goLive(id: string): Promise<LiveGoLiveResponse> {
       return call<LiveGoLiveResponse>(`/api/live/setup/${id}/go-live`, { method: "POST" });
     },
-    async heartbeat(id: string, failed: boolean): Promise<void> {
+    async heartbeat(id: string, failed: boolean, micOff = false): Promise<void> {
       await call(`/api/live/broadcast/${id}/heartbeat`, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ failed }),
+        body: JSON.stringify({ failed, ...(micOff ? { micOff } : {}) }),
         signal: AbortSignal.timeout(4_000),
       });
     },
@@ -146,7 +146,7 @@ export async function readPublicLiveBroadcast(
   transport: typeof fetch = fetch,
 ): Promise<PublicLiveBroadcastView> {
   const reply = await parse<{ broadcast: PublicLiveBroadcastView }>(
-    await transport(`/api/public/live/${postId}`, { credentials: "same-origin", cache: "no-store" }),
+    await transport(`/api/public/live/${postId}`, { credentials: "same-origin", cache: "no-store", signal: AbortSignal.timeout(10_000) }),
   );
   return reply.broadcast;
 }
@@ -156,7 +156,7 @@ export async function readPublicLivePostBySlug(
   transport: typeof fetch = fetch,
 ): Promise<PublicLiveBroadcastView> {
   const reply = await parse<{ broadcast: PublicLiveBroadcastView }>(
-    await transport(`/api/public/live-post/${slug}`, { credentials: "same-origin", cache: "no-store" }),
+    await transport(`/api/public/live-post/${slug}`, { credentials: "same-origin", cache: "no-store", signal: AbortSignal.timeout(10_000) }),
   );
   return reply.broadcast;
 }

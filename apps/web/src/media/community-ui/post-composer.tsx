@@ -19,7 +19,6 @@ import { SongStep, type CommunityReleaseUI } from "./song-step.tsx";
 import {
   SONG_FAILED_HEADING,
   SONG_ON_HOLD_HEADING,
-  SONG_ON_HOLD_TEXT,
   SONG_POSTED_HEADING,
   SONG_POSTED_TEXT,
   SONG_REPLY_LOST_TEXT,
@@ -49,7 +48,8 @@ export type SavedSong =
   | {
       readonly kind: "finished";
       readonly published: boolean;
-      readonly held: boolean;
+      /** What to say of a held song, or null when it is not held. */
+      readonly held: string | null;
       readonly reason: string | null;
       readonly startAgain: () => void;
     };
@@ -173,7 +173,7 @@ export function CommunitySongComposer(props: CommunitySongComposerProps) {
         action: again("Edit song", saved.startAgain),
       };
     return saved.held
-      ? { mark: "held" as const, title: SONG_ON_HOLD_HEADING, detail: SONG_ON_HOLD_TEXT, action: another }
+      ? { mark: "held" as const, title: SONG_ON_HOLD_HEADING, detail: saved.held, action: another }
       : { mark: "unknown" as const, title: SONG_UNCONFIRMED_HEADING, detail: SONG_UNKNOWN_END_TEXT, action: another };
   };
 

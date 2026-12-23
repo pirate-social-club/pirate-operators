@@ -13,7 +13,7 @@ import {
   MAX_PAIRING_ATTEMPTS,
   PAIRING_CODE_TTL_MS,
 } from "../deploy/linux/paired-operator-session.ts";
-import { availablePort } from "./fixtures/linux-web2-installation.ts";
+import { availablePorts } from "./fixtures/linux-web2-installation.ts";
 import {
   assertClean403,
   BOUNDED_WAIT_MS,
@@ -31,8 +31,7 @@ test("pairing at hour 23 starts a full 30-day session (non-sliding), and cookie 
   const root = await mkdtemp(join(tmpdir(), "wizard-pairing-lifetime-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const { clock, advance } = createManualClock();
-  const frontPort = await availablePort();
-  const innerPort = await availablePort();
+  const [frontPort, innerPort] = await availablePorts(2) as [number, number];
   const secret = randomBytes(32);
   const code = secret.toString("base64url");
 
@@ -112,8 +111,7 @@ test("pairing code enforces 24-hour expiry and 10-attempt cap, and reissuePairin
   const root = await mkdtemp(join(tmpdir(), "wizard-pairing-reissue-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const { clock, advance } = createManualClock();
-  const frontPort = await availablePort();
-  const innerPort = await availablePort();
+  const [frontPort, innerPort] = await availablePorts(2) as [number, number];
   const initialSecret = randomBytes(32);
 
   const paired = await startPairedOperator({
@@ -182,8 +180,7 @@ test("POST /pair re-checks pairing window and generation after async body read",
   const root = await mkdtemp(join(tmpdir(), "wizard-pairing-race-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const { clock } = createManualClock();
-  const frontPort = await availablePort();
-  const innerPort = await availablePort();
+  const [frontPort, innerPort] = await availablePorts(2) as [number, number];
   const initialSecret = randomBytes(32);
   const initialCode = initialSecret.toString("base64url");
 
@@ -246,8 +243,7 @@ test("late inner reply is not leaked to an expired or replaced session while the
   const root = await mkdtemp(join(tmpdir(), "wizard-pairing-late-reply-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const { clock, advance } = createManualClock();
-  const frontPort = await availablePort();
-  const innerPort = await availablePort();
+  const [frontPort, innerPort] = await availablePorts(2) as [number, number];
   const secret = randomBytes(32);
   const code = secret.toString("base64url");
 
@@ -378,8 +374,7 @@ test("browser document navigation on expired pairing or session returns clean 40
   const root = await mkdtemp(join(tmpdir(), "wizard-pairing-html-403-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const { clock, advance } = createManualClock();
-  const frontPort = await availablePort();
-  const innerPort = await availablePort();
+  const [frontPort, innerPort] = await availablePorts(2) as [number, number];
   const pairingSecret = randomBytes(32);
   const initialCode = pairingSecret.toString("base64url");
 

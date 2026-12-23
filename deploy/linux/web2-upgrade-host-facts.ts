@@ -12,10 +12,11 @@ import { canonicalDigest, readPrivateJSON, verifyRecord, type SignedRecord, type
 import type { Web2BootstrapRelease } from "./installed-release.ts";
 import type { Web2InstallPlan } from "./web2-profile-authority.ts";
 import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
-import { requireSettledPaidLive } from "./web2-live-paid-state.ts";
+import { requireNoFreeLive, requireSettledPaidLive } from "./web2-live-paid-state.ts";
 import { requireNoOldRewardPayment } from "./web2-reward-payment-state.ts";
 import { renderSystemdSystemUnit, resolveSystemdBootExecStart } from "./web2-host-provision.ts";
-import type { TelegramExpectation } from "./web2-upgrade-telegram.ts";
+import { UPGRADE_DATABASE_COPIES } from "./web2-upgrade-space.ts";
+import { installedTelegram } from "./web2-upgrade-telegram.ts";
 import { web2TelegramPolicyIsWizardManaged } from "./web2-telegram-release.ts";
 
 const MAX = 16 * 1024 ** 2;
@@ -34,22 +35,11 @@ async function installed(service: string) {
   return { boot, backend, bootstrap, policy };
 }
 
-/** The bot as it is now. The owner approves an upgrade that keeps exactly this one. */
-async function telegram(policy: Web2RuntimeBindingPolicy, wizardDirectory: string): Promise<TelegramExpectation | null> {
-  if (!web2TelegramPolicyIsWizardManaged(policy.telegram)) return null;
-  let state: { schema: string; state: string; generation: number; botId?: string };
-  try {
-    state = await readPrivateJSON(join(wizardDirectory, "telegram-bot/state.json"), 65536);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { disconnected: true, generation: 0 };
-    throw error;
-  }
-  assert(state.schema === "pirate.web2-telegram-setup/1" && ["connected", "disconnected"].includes(state.state),
-    "web2_upgrade_telegram_setup_unfinished");
-  return state.state === "connected"
-    ? { botId: state.botId!, generation: state.generation }
-    : { disconnected: true, generation: state.generation };
-}
+/** Why a state could not be read: `unreadableReason` gave it to the refusal. */
+const why = (error: unknown) => {
+  const cause = error instanceof Error ? error.cause : undefined;
+  return cause === "full" || cause === "busy" ? { why: cause } : {};
+};
 
 const actions = {
   async facts(input: { current: string }) {
@@ -68,8 +58,9 @@ const actions = {
       priorAdmissionExpiresAt: admission.expiresAt, bindingDirectory: policy.bindingDirectory,
       resourceDirectory: policy.target.resourceDirectory, stateRoot: policy.target.stateRoot,
       databaseDirectory: policy.graph.stateRoots.database, maintenanceDirectory: policy.target.maintenanceDirectory,
+      databaseCopies: UPGRADE_DATABASE_COPIES,
       socketDirectory: dirname(policy.graph.readbackKeyFile), docker: policy.target.docker, dockerSha256: policy.target.dockerSha256,
-      ports: [frontPort, innerPort], controlDirectory: backend.controlDirectory, telegram: await telegram(policy, backend.wizardDirectory),
+      ports: [frontPort, innerPort], controlDirectory: backend.controlDirectory, telegram: web2TelegramPolicyIsWizardManaged(policy.telegram) ? await installedTelegram(backend.wizardDirectory) : null,
       communityId: original.draft.enrollment.communityId, serverIpv4: backend.dns.serverIpv4,
       names: {
         hns: policy.ingress.hnsRedirect !== undefined,
@@ -80,16 +71,18 @@ const actions = {
   },
 
   // The upgrade tool asks this too, but only once the site has stopped. By then
-  // nobody finishes the work, and the refusal has cost an outage.
+  // nobody finishes the work, and the refusal has cost an outage. A free live is
+  // asked about only here, and again right after the stop.
   async "live-work"(input: { service: string }) {
     const { policy } = await installed(input.service);
     try {
       await requireSettledPaidLive(policy, Date.now());
+      await requireNoFreeLive(policy, Date.now());
       return { code: null };
     } catch (error) {
       const text = error instanceof Error ? error.message : "";
       const found = /^(web2_live_[a-z_]+)(?:: replay pending until ([0-9TZ:.+-]+) .*)?$/.exec(text);
-      return { code: found?.[1] ?? "web2_live_paid_state_unavailable", ...(found?.[2] ? { until: found[2] } : {}) };
+      return { code: found?.[1] ?? "web2_live_paid_state_unavailable", ...(found?.[2] ? { until: found[2] } : {}), ...why(error) };
     }
   },
 
@@ -101,7 +94,7 @@ const actions = {
       return { code: null };
     } catch (error) {
       const text = error instanceof Error ? error.message : "";
-      return { code: /^web2_upgrade_[a-z_]+$/.test(text) ? text : "web2_upgrade_reward_payment_state_unavailable" };
+      return { code: /^web2_upgrade_[a-z_]+$/.test(text) ? text : "web2_upgrade_reward_payment_state_unavailable", ...why(error) };
     }
   },
 

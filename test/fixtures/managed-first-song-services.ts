@@ -359,7 +359,7 @@ function serializeR2Bucket(raw: R2Bucket, run: ProxyRunner): R2Bucket {
     },
   } as unknown as R2Bucket;
 }
-export async function managedServicesFixture(options: { grantSeconds?: number; typedOwnerAuthorization?: boolean; evidenceDirectory?: string; deferredOriginal?: boolean; confirmPins?: boolean } = {}) {
+export async function managedServicesFixture(options: { grantSeconds?: number; typedOwnerAuthorization?: boolean; evidenceDirectory?: string; deferredOriginal?: boolean; confirmPins?: boolean; limits?: OwnerBudgetGrant["limits"] } = {}) {
   const evidenceRoot = options.evidenceDirectory ?? serviceEvidenceRoot;
   const journalCandidateEvidence: { field: string; suffix: string; installationRows: number }[] = [];
   const cleanups: Array<() => Promise<void>> = []; let closed = false;
@@ -411,7 +411,7 @@ export async function managedServicesFixture(options: { grantSeconds?: number; t
         communityId: chain.profile.communityId, communityOrigin: chain.deployment.origin, ownerWallet: address(web2Owner.address.toLowerCase()),
         policy: chain.current().policies.admission, destination: { chainId: 6343, postsContract: chain.deployment.posts.address,
           publisher: chain.current().publisher }, validFrom: issuedAt - 30, expiresAt: issuedAt + grantSeconds,
-        limits: { songs: 2, pinAdds: 10, pinBytes: "16777216", recognitionRequests: 8, postFeeWei: "90000000000000" } },
+        limits: options.limits ?? { songs: 2, pinAdds: 10, pinBytes: "16777216", recognitionRequests: 8, postFeeWei: "90000000000000" } },
       grant = validateOwnerGrant({ ...draft, sha256: ownerGrantDigest(draft) }),
       registration: ManagedPublishingRegistration = { schema: "pirate.managed-publishing-registration/1", issuerKeyId: trust.keyId,
         admissionReference: "manual-pilot:" + randomUUID(), serviceOrigin: chain.deployment.managedOrigin,

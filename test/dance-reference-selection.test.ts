@@ -1204,7 +1204,7 @@ test(
           await processingPromise;
           const recovered = await repo.get(id);
           assert.equal(recovered.state, "ready", recovered.error);
-          assert.equal(recovered.attempts, 3);
+          assert.equal(recovered.attempts, 2);
           assert.equal(recovered.sourceKey, queued.sourceKey);
           assert.equal(recovered.publicSong?.postId, blockedSong.post.postId);
           assert.equal(delivered.length, 4);

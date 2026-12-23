@@ -177,12 +177,12 @@ async function savedTake(): Promise<MediaAttempt> {
   };
 }
 
-function VideoPost(props: { song?: boolean; ports?: VideoComposerPorts; client?: MediaClient }) {
+function VideoPost(props: { song?: boolean; ports?: VideoComposerPorts; client?: MediaClient; onOpenChange?: (open: boolean) => void }) {
   return (
     <main class="mx-auto min-h-screen max-w-2xl bg-background text-foreground">
       <CommunityPostComposer
         open
-        onOpenChange={fn()}
+        onOpenChange={props.onOpenChange ?? fn()}
         community={{ id: COMMUNITY, name: "Harbor Collective" }}
         accountId={ACCOUNT}
         client={
@@ -366,21 +366,193 @@ export const UploadStopped: Story = {
   },
 };
 
-/** Uploaded while the community's permission to post had run out. */
-export const UploadedPostingPaused: Story = {
-  name: "Uploaded, posting paused",
-  ...phone,
-  render: () => (
+/** The member or the community has as many videos as fit. */
+function NoRoomPost() {
+  let saved: MediaAttempt | null = null;
+  let refused = false;
+  return (
     <VideoPost
-      ports={{ ...ports(), storage: { exclusive: (work) => work(), load: savedTake, save: async () => {}, remove: async () => {} } }}
+      ports={{
+        ...ports(),
+        storage: {
+          exclusive: (work) => work(),
+          load: async () =>
+            (saved ??= { ...(await savedTake()), status: null, pending: "reserve", commandDispatched: true }),
+          save: async (record) => {
+            saved = record;
+          },
+          remove: async () => {
+            saved = null;
+          },
+        },
+      }}
       client={mediaClient(
         () => "story",
-        async () => new Response(JSON.stringify(PAUSED), { headers: { "content-type": "application/json" } }),
+        async (_input, init) => {
+          if (init?.method === "PUT") return new Promise<Response>(() => {});
+          const full = !refused;
+          refused = true;
+          return Response.json(full ? { error: "media_capacity_full" } : UPLOADING, { status: full ? 429 : 200 });
+        },
       )}
+    />
+  );
+}
+
+export const NoRoom: Story = {
+  name: "No room for another video",
+  ...phone,
+  render: () => <NoRoomPost />,
+  play: async ({ canvasElement }) => {
+    await waitFor(() =>
+      expect(within(canvasElement).getByRole("alert")).toHaveTextContent(
+        "There’s no room for another video. Remove one in Settings, or try later.",
+      ),
+    );
+    await button(canvasElement, "Start over");
+    await expect(within(canvasElement).queryByText(/Couldn’t confirm/)).toBeNull();
+  },
+};
+
+/** Once there is room, the same video goes up. */
+export const NoRoomTriedAgain: Story = {
+  ...NoRoom,
+  name: "No room, then sent again",
+  play: async (context) => {
+    await NoRoom.play!(context);
+    await userEvent.click(await button(context.canvasElement, "Try again"));
+    await expect(await within(context.canvasElement).findByRole("heading", { name: "Uploading" })).toBeInTheDocument();
+  },
+};
+
+/** One saved video, and a host that gives these answers in turn. */
+function SavedPost(props: {
+  saved: Partial<MediaAttempt>;
+  answers: readonly { status?: number; body: unknown }[];
+  onOpenChange?: (open: boolean) => void;
+}) {
+  let saved: MediaAttempt | null | undefined;
+  let at = 0;
+  return (
+    <VideoPost
+      onOpenChange={props.onOpenChange}
+      ports={{
+        ...ports(),
+        storage: {
+          exclusive: (work) => work(),
+          load: async () => (saved === undefined ? (saved = { ...(await savedTake()), ...props.saved }) : saved),
+          save: async (record) => {
+            saved = record;
+          },
+          remove: async () => {
+            saved = null;
+          },
+        },
+      }}
+      client={mediaClient(
+        () => "story",
+        async () => {
+          const answer = props.answers[Math.min(at++, props.answers.length - 1)]!;
+          return Response.json(answer.body, { status: answer.status ?? 200 });
+        },
+      )}
+    />
+  );
+}
+
+/** Once the host has the video, the author is back on the community page. */
+const leave = fn();
+export const UploadedThenLeaves: Story = {
+  name: "Uploaded, then the community page",
+  ...phone,
+  render: () => (
+    <SavedPost
+      saved={{ status: UPLOADING, stopped: true }}
+      answers={[{ body: UPLOADING }, { body: UPLOADING }, { body: { ...UPLOADING, state: "queued" } }]}
+      onOpenChange={leave}
     />
   ),
   play: async ({ canvasElement }) => {
-    await button(canvasElement, "Home");
-    await expect(within(canvasElement).getByText("Posting is paused.")).toBeInTheDocument();
+    leave.mockClear();
+    await userEvent.click(await button(canvasElement, "Try again"));
+    await waitFor(() => expect(leave).toHaveBeenCalledWith(false));
+  },
+};
+
+/** The last video is with the host, here held because posting is paused. It
+ * must not keep the member from starting another. */
+export const NextAfterUpload: Story = {
+  name: "The next video after an upload",
+  ...phone,
+  render: () => <SavedPost saved={{}} answers={[{ body: PAUSED }]} />,
+  play: async ({ canvasElement }) => {
+    await waitFor(() =>
+      expect(canvasElement.querySelector("[data-song-choice-screen]")).not.toHaveAttribute("aria-hidden"),
+    );
+    await expect(await within(canvasElement).findByText("North Pier")).toBeInTheDocument();
+    await expect(title(canvasElement)).toBe("Song");
+  },
+};
+
+export const SongTakesNoVideos: Story = {
+  name: "The song takes no videos",
+  ...phone,
+  render: () => (
+    <SavedPost
+      saved={{ status: null, pending: "reserve", commandDispatched: false }}
+      answers={[{ status: 403, body: { error: "derivative_video_blocked" } }]}
+    />
+  ),
+  play: async ({ canvasElement }) => {
+    await button(canvasElement, "Start over");
+    await expect(within(canvasElement).getByRole("alert")).toHaveTextContent(
+      "This song’s owner doesn’t allow videos to be posted to it.",
+    );
+    await expect(within(canvasElement).queryByRole("button", { name: "Try again" })).toBeNull();
+  },
+};
+
+/** The connection was gone for longer than a reservation lasts. */
+export const UploadRanOut: Story = {
+  name: "Back after the upload ran out",
+  ...phone,
+  render: () => (
+    <SavedPost
+      saved={{ status: UPLOADING, pending: "upload" }}
+      answers={[
+        { body: { ...UPLOADING, state: "expired", posted: false } },
+        { body: { ...UPLOADING, state: "expired", posted: false } },
+        { body: { ...UPLOADING, id: "next-video" } },
+        { body: { ...UPLOADING, id: "next-video", state: "queued" } },
+      ]}
+      onOpenChange={leave}
+    />
+  ),
+  play: async ({ canvasElement }) => {
+    leave.mockClear();
+    await button(canvasElement, "Start over");
+    await expect(
+      within(canvasElement).getByText("Your video wasn’t posted. It’s saved here. Try again."),
+    ).toBeInTheDocument();
+    await userEvent.click(await button(canvasElement, "Try again"));
+    await waitFor(() => expect(leave).toHaveBeenCalledWith(false));
+  },
+};
+
+/** The host says why; the member can choose better. */
+export const FailedWithReason: Story = {
+  name: "Failed, with the reason",
+  ...phone,
+  render: () => (
+    <SavedPost
+      saved={{ status: { ...UPLOADING, state: "failed" } }}
+      answers={[{ body: { ...UPLOADING, state: "failed", canRetry: true, error: "media_video_too_short" } }]}
+    />
+  ),
+  play: async ({ canvasElement }) => {
+    await button(canvasElement, "Start over");
+    await expect(
+      within(canvasElement).getByText("The picture is shorter than your part of the song."),
+    ).toBeInTheDocument();
   },
 };

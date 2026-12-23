@@ -12,7 +12,7 @@ import {
   OPERATOR_SESSION_TTL_MS,
   PAIRING_CODE_TTL_MS,
 } from "../../../deploy/linux/paired-operator-session.ts";
-import { availablePort } from "../../../test/fixtures/linux-web2-installation.ts";
+import { availablePorts } from "../../../test/fixtures/linux-web2-installation.ts";
 import { hostedWizardFixture } from "../../../test/fixtures/web2-hosted-wizard.ts";
 import { createManualClock } from "../../../test/fixtures/wizard-pairing.ts";
 import { setupLayoutProblems } from "./setup-layout.ts";
@@ -191,8 +191,7 @@ test.describe("Paired operator expiry and re-pair without site restart", () => {
       const broadcastsBefore = f.broadcasts();
 
       const { clock, advance } = createManualClock();
-      const frontPort = await availablePort();
-      const innerPort = await availablePort();
+      const [frontPort, innerPort] = await availablePorts(2) as [number, number];
       const pairingSecret = randomBytes(32);
       const initialCode = pairingSecret.toString("base64url");
       const issuedCodes = [initialCode];

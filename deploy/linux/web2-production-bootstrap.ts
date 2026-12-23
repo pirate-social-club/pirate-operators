@@ -1,6 +1,6 @@
 /** Production Web2 bootstrap composition. Dynamic issuer signatures stay inside
  * the already installed managed key agent; absent admission fails closed. */
-import { songsWaitingToPost } from "./web2-waiting-songs.ts";
+import { songsWaitingForFunds } from "./web2-waiting-songs.ts";
 import assert from "node:assert/strict";
 import { policyDockerBinary } from "./web2-docker-transition.ts";
 import { policyMaintenance } from "./web2-maintenance-transition.ts";
@@ -461,14 +461,19 @@ export async function createProductionWeb2BootstrapInputs(
         throw error;
       }
     };
+    // The signed records are read again every time. The release's own files are
+    // read once, by the start that hands over its scope, as on a site that was
+    // never upgraded. Without a start, every call reads them.
+    const completedUpgrade = () => readVerifiedCompletedWeb2Upgrade({
+      policy: cfg.bindingPolicy, bootstrap: cfg.bootstrap, trust: cfg.trust,
+      verificationScope: start?.verificationScope,
+    });
     let settled = bindingPolicy.generation !== 1;
     const initialSetupPending = async () => {
       if (settled) return false;
       const plan = await readOriginalPlan();
       const pending = await pendingWeb2Setup(client, plan);
-      if (!pending || (plan && await readVerifiedCompletedWeb2Upgrade({
-        policy: cfg.bindingPolicy, bootstrap: cfg.bootstrap, trust: cfg.trust,
-      }))) settled = true;
+      if (!pending || (plan && await completedUpgrade())) settled = true;
       return !settled;
     };
     const chain = { client, send: proofSeam.contentTransport ?? defaultContentTransport,
@@ -511,9 +516,7 @@ export async function createProductionWeb2BootstrapInputs(
       if (bindingPolicy.generation !== 1 || bindingPolicy.privatePractice ||
           !bindingPolicy.privatePracticeTemplate) return false;
       const plan = await readOriginalPlan();
-      if ((plan && plan.generation !== 1) || await readVerifiedCompletedWeb2Upgrade({
-        policy: cfg.bindingPolicy, bootstrap: cfg.bootstrap, trust: cfg.trust,
-      })) return false;
+      if ((plan && plan.generation !== 1) || await completedUpgrade()) return false;
       let raw = "";
       try {
         raw = await readPrivateText(privatePracticeActivationFile);
@@ -599,11 +602,7 @@ export async function createProductionWeb2BootstrapInputs(
       if (plan && policyCustody) {
         const targetDigest = web2TargetDigest(
           bindingPolicy.target, publicIngressFrom(bindingPolicy.ingress), bindingPolicy.nativeRuntimeDirectory);
-        const upgraded = await readVerifiedCompletedWeb2Upgrade({
-          policy: cfg.bindingPolicy,
-          bootstrap: cfg.bootstrap,
-          trust: cfg.trust,
-        });
+        const upgraded = await completedUpgrade();
         const activePlan = upgraded ? upgraded.upgradePlan : plan;
         if (upgraded) firstGeneration = false;
         const summary = wizard.installPlan;
@@ -1048,7 +1047,7 @@ export async function createProductionWeb2BootstrapInputs(
           // Only this start's guard can supply the comparison. Missing evidence fails closed.
           serviceHomeMatched: input.serviceHomeMatched === true,
           ensMirror: ensMirror ?? undefined,
-          waitingSongs: (communityId) => songsWaitingToPost(bindingPolicy.graph.stateRoots.database!, communityId),
+          waitingSongs: (communityId) => songsWaitingForFunds(bindingPolicy.graph.stateRoots.database!, communityId),
           // The site runs without it, but Status must not hide that.
           ensMirrorDown: !named && !ensMirror && bindingPolicy.ensMirrorAdmissionSha256 !== undefined,
           ...(named ? {} : { handshake: redirect ? handshakeRecords(redirect, cfg.dns.serverIpv4) : null }),

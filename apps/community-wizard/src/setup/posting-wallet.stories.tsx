@@ -25,6 +25,5 @@ const live = (balance: Web2PostingWalletView["balance"], feesTooHigh?: true) => 
 export const Enough: Story = { name: "posting-wallet", render: live({ posts: 25_252, low: false }) };
 export const Low: Story = { name: "posting-wallet-low", render: live({ posts: 12, low: true, waitingSongs: 0 }) };
 export const Waiting: Story = { name: "posting-wallet-waiting", render: live({ posts: 0, low: true, waitingSongs: 3 }) };
-export const Fees: Story = { name: "posting-wallet-fees", render: live({ posts: 700, low: false, waitingSongs: 0 }, true) };
-export const FeesWaiting: Story = { name: "posting-wallet-fees-waiting", render: live({ posts: 700, low: false, waitingSongs: 2 }, true) };
+export const Fees: Story = { name: "posting-wallet-fees", render: live({ posts: 700, low: false }, true) };
 export const Unread: Story = { name: "posting-wallet-unread", render: live(undefined) };

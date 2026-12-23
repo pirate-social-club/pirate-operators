@@ -444,24 +444,31 @@ test("post-upstream 503 and transport throw never set pre-dispatch header and re
   });
   outbox.enqueue(actor, "after-uncertain", { kind: "text", text: "third-ok" });
 
-  mode = "status503";
-  await outbox.drain(actor);
-  mode = "throw";
-  await outbox.drain(actor);
+  for (const failing of ["status503", "throw"] as const) {
+    mode = failing;
+    for (let tries = 0; tries < 4; tries++) {
+      await outbox.drain(actor);
+      f.advance(120_000);
+    }
+  }
   mode = "ok";
   await outbox.drain(actor);
   await outbox.drain(actor);
 
-  assert.deepEqual(upstreamTexts, ["first-503", "second-throw", "third-ok"]);
+  assert.deepEqual(upstreamTexts, [
+    ...Array.from({ length: 4 }, () => "first-503"),
+    ...Array.from({ length: 4 }, () => "second-throw"),
+    "third-ok",
+  ]);
   const rows = f.store
     .entries<TelegramOutbound>(`outbox:${actorKey(actor)}:`)
     .map((entry) => entry.value);
   assert.equal(rows[0]!.state, "unknown");
   assert.equal(rows[0]!.unrecoverable, true);
-  assert.equal(rows[0]!.tries, 1);
+  assert.equal(rows[0]!.tries, 4);
   assert.equal(rows[1]!.state, "unknown");
   assert.equal(rows[1]!.unrecoverable, true);
-  assert.equal(rows[1]!.tries, 1);
+  assert.equal(rows[1]!.tries, 4);
   assert.equal(rows[2]!.state, "sent");
   assert.equal(
     f.store.entries(`outbox-escalated:${actorKey(actor)}:`).length,

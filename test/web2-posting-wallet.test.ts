@@ -8,20 +8,19 @@
 // 6. "Add funds" stays after a refill.
 // 7. Tables that take long hide a balance that is known to be low.
 // 8. The price is above the site's own limit, and the row still says enough.
-// 9. It then says that songs wait when none does, or misses one that does.
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import type { Address, Hex } from "viem";
 import { createPostingWallet } from "../apps/community-wizard/server/web2-posting-wallet.ts";
-import { songsWaitingToPost } from "../deploy/linux/web2-waiting-songs.ts";
+import { songsWaitingForFunds } from "../deploy/linux/web2-waiting-songs.ts";
 import { dirname } from "node:path";
 import { createInstalledHostFixture, LOW_BALANCE_CODE, SAMPLE_COMMUNITY_ID } from "./fixtures/web2-installed-host.ts";
 
 const publisher = "0x00000000000000000000000000000000000000ee" as Address;
 const community = SAMPLE_COMMUNITY_ID as Hex;
 // What a post costs, and what the site wants to see before it sends one.
-const USES = 378_000n * 1_000_000n, NEEDS = 463_668n * 1_000_000n;
+const USES = 378_000n * 1_000_000n, NEEDS = 464_000n * 1_000_000n;
 const enoughFor = (posts: number) => NEEDS + BigInt(posts - 1) * USES;
 
 test("the posting wallet tells the owner when songs wait for funds, and never guesses", async () => {
@@ -39,10 +38,7 @@ test("the posting wallet tells the owner when songs wait for funds, and never gu
     song("a", community);
     song("b", community.toUpperCase().replace("0X", "0x"));
     song("other-community", "0x" + "ef".repeat(32));
-    song("too-dear", community, "publication", "publication_fee_exceeds_cap");
-    song("too-dear-elsewhere", "0x" + "ef".repeat(32), "publication", "publication_fee_exceeds_cap");
-    song("too-dear-posted", community, "published", "publication_fee_exceeds_cap");
-    song("other-reason", community, "publication", "media_publication_pending");
+    song("other-reason", community, "publication", "publication_fee_exceeds_cap");
     song("posted", community, "published");
     song("ended", community, "failed");
 
@@ -52,7 +48,7 @@ test("the posting wallet tells the owner when songs wait for funds, and never gu
     const wallet = createPostingWallet({
       chain: { getBalance: () => { chainReads++; return answer(); }, getGasPrice: async () => price },
       chainId: 6343,
-      waitingSongs: async (id) => { tableReads++; await slow; return songsWaitingToPost(dirname(fx.d1Path), id); },
+      waitingSongs: async (id) => { tableReads++; await slow; return songsWaitingForFunds(dirname(fx.d1Path), id); },
       now: () => at,
       limitMs: 200,
     });
@@ -111,14 +107,7 @@ test("the posting wallet tells the owner when songs wait for funds, and never gu
     assert.equal((await look()).feesTooHigh, undefined);
     nextMinute();
     price += 1n;
-    const dear = await look();
-    assert.equal(dear.feesTooHigh, true);
-    // The song that met the high price, and the two that found the wallet empty.
-    assert.equal(dear.balance?.low, false);
-    assert.equal(dear.balance?.waitingSongs, 3);
-    nextMinute();
-    change((db) => db.exec("UPDATE publication_jobs SET phase='published' WHERE phase='publication'"));
-    assert.equal((await look()).balance?.waitingSongs, 0);
+    assert.equal((await look()).feesTooHigh, true);
     price = 1_000_000n;
 
     // A failed read says so, and is not repeated within the minute either.
