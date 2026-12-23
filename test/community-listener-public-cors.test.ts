@@ -266,6 +266,25 @@ test("client bootstrap exposes validated immutable mirror CIDs and rejects malfo
   }
 });
 
+test("signing in depends on the site's own address and never on the list of mirrors", async () => {
+  // An upgrade can drop a page from a full list. The Handshake address only
+  // sends the browser to the same https address, so it is covered by this too.
+  for (const mirrors of [[validCidA, validCidB], [validCidB], []]) {
+    // The fixture signs in from the site's address and fails if that is refused.
+    const site = await createFixture({ COMMUNITY_MIRRORS_JSON: JSON.stringify(mirrors) });
+    try {
+      assert.equal((await site.call("/api/session", { headers: site.auth })).status, 200);
+      for (const page of [validCidA, validCidB]) {
+        const refused = await site.post("/api/auth/challenge", { address: learner.address }, { origin: `https://${page}.ipfs.dweb.link` });
+        assert.equal(refused.status, 403, "a page signs nobody in, listed or not");
+        assert.equal(((await refused.json()) as { error: string }).error, "wrong_origin");
+      }
+    } finally {
+      await site.dispose();
+    }
+  }
+});
+
 test("Linux installed service renders and preserves COMMUNITY_MIRRORS_JSON through installedOriginal", async () => {
   const mirrorsJson = JSON.stringify([validCidA]);
   const scope = "a".repeat(64);
