@@ -50,20 +50,29 @@ export function createCommunityComposerScope(
       currentRuntime?.invalidate();
     };
     createEffect(
-      () => communityAuthorityKey(options.current()),
-      (key) => {
+      // A new value each time, so this runs again on every change of what
+      // `current()` reads, also when the key comes out as before.
+      () => ({ key: communityAuthorityKey(options.current()) }),
+      ({ key }) => {
         const previous = currentRuntime;
         if (previous?.authority === key) return;
         previous?.dispose();
         currentRuntime = null;
         setSaved(null);
         if (!disposed && key && key !== blockedAuthority) {
-          blockedAuthority = null;
-          setBlockedKey(null);
           // Solid 2 apply callbacks are not component construction scopes.
-          const next = runWithOwner(applicationOwner, () =>
-            createCommunityComposerRuntime(options),
-          );
+          const next = runWithOwner(applicationOwner, () => {
+            // The profile can start reading again in the flush that offered the
+            // account, which leaves none to build from, and throwing here would
+            // stop the whole page. Look from under the owner, as the build does:
+            // a bare callback still sees the account while that write is on its
+            // way. The write brings this effect back when it lands.
+            if (communityAuthorityKey(options.current()) !== key) return null;
+            blockedAuthority = null;
+            setBlockedKey(null);
+            return createCommunityComposerRuntime(options);
+          });
+          if (!next) return;
           currentRuntime = next;
           setSaved(next);
         }
