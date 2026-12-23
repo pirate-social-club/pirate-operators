@@ -325,9 +325,8 @@ test("an existing session can sign out after a reload during a directory outage"
 }) => {
   await serve(page, true, true);
   await page.goto(origin + "/#/account");
-  await page.getByRole("link", { name: "Settings", exact: true }).click();
   await expect(
-    page.getByRole("heading", { name: "Couldn’t load your settings" }),
+    page.getByRole("heading", { name: "Couldn’t load your profile" }),
   ).toBeVisible();
   await expect(page.getByRole("button", { name: "Sign out" })).toBeEnabled();
   await page.getByRole("button", { name: "Sign out" }).click();
@@ -998,10 +997,10 @@ test("community retry explains connection and response failures without showing 
   await page.route(endpoint, route => route.abort("internetdisconnected"), {times: 1});
   await page.goto(origin);
   const retry = page.getByRole("button", { name: "Try again", exact: true });
-  await expect(page.getByText("Check your connection and try again.")).toBeVisible();
+  await expect(page.getByText("Check your connection.")).toBeVisible();
   await expect(page.locator("body")).not.toContainText("Failed to fetch");
   await retry.click();
-  await expect(page.getByText("Couldn’t read the community’s response. Try again.")).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Couldn’t load the feed" })).toBeVisible();
   await expect(page.locator("body")).not.toContainText("internal response");
   await retry.click();
   await expect(page.getByText("No posts in this community yet.")).toBeVisible();
@@ -1256,14 +1255,17 @@ test("anonymous mobile publish keeps the community sign-in path and no private c
   await page.setViewportSize({ width: 390, height: 844 });
   await serve(page);
   await page.goto(origin + "/#/publish");
+  // A signed-out visitor on a phone is asked to sign in right there, and no
+  // private composer mounts.
+  await expect(page.getByRole("heading", { name: "Sign in to post" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Sign in", exact: true })).toHaveCount(1);
+  await expect(page.locator('input[aria-label="Upload audio"]')).toHaveCount(0);
+  await noHorizontalOverflow(page);
+  // Close leads to the community, where the footer profile tab also reaches sign-in.
+  await page.getByRole("button", { name: "Close", exact: true }).click();
   await expect(page.locator("[data-community-page]")).toBeVisible();
   await expect(
     page.getByText("No posts in this community yet.", { exact: true }),
-  ).toBeVisible();
-  // A signed-out visitor on a phone can find Sign in right on the first screen
-  // and also through the footer profile tab; no private composer mounts.
-  await expect(
-    page.getByRole("button", { name: "Sign in", exact: true }).first(),
   ).toBeVisible();
   await page
     .getByRole("button", { name: "Profile", exact: true })

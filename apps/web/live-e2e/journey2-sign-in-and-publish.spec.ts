@@ -664,9 +664,9 @@ for (const viewport of [
           };
           await audioInput.setInputFiles(mp3File);
           await page.getByRole("button", { name: "Remove audio" }).click();
-          // Must stay on Song step cleanly with Add audio restored (no dead text tab call).
+          // Must stay on Song step cleanly with Add full song restored (no dead text tab call).
           await expect(
-            page.getByRole("button", { name: "Add audio" }).first(),
+            page.getByRole("button", { name: "Add full song" }).first(),
           ).toBeVisible();
           await expect(page.locator("#song-track-title")).toBeVisible();
 
