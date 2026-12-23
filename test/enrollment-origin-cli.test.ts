@@ -292,7 +292,7 @@ test("closing is repeated when the first removal never reached the service", asy
         if (reached) await ports.change(armed, before, authorize);
         else await authorize();
         throw Error("connection lost");
-      } }, "disarm", review), /connection lost/);
+      } }, "disarm", review), { code: "disarm_outcome_unknown" });
       assert.equal(local.current.armed, !reached);
       assert.equal((await runOrigin(directory, input, ports, "disarm", review)).phase, "contained");
       assert.equal(local.current.armed, false);

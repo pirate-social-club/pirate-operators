@@ -201,13 +201,24 @@ export async function runOrigin(directory: string, input: unknown, io: OriginPor
     // the service, the same version still serves with the key.
     if (!closing || canonical(await io.inspect()) === canonical(armed)) {
       await check(armed);
-      await io.change(false, armed, async () => {
-        await check(armed!);
-        if (!closing) await createJSON(directory, "disarm-intent", { review });
-      });
+      let sent = false;
+      try {
+        await io.change(false, armed, async () => {
+          await check(armed!);
+          if (!closing) await createJSON(directory, "disarm-intent", { review });
+          sent = true;
+        });
+      } catch (error) {
+        // From here the removal may or may not have reached the service. Only a
+        // later look at the service can say that it is closed.
+        insist(!sent, "disarm_outcome_unknown");
+        throw error;
+      }
     }
     insist((await read<{ review: string }>("disarm-intent"))?.review === review, "missing_disarm_intent");
     const after = await io.inspect();
+    // The same version still serves with the key, so the removal can be repeated.
+    insist(canonical(after) !== canonical(armed), "disarm_outcome_unknown");
     insist(!after.armed && after.versionId !== armed.versionId && after.versionId !== before.versionId,
       "disarm_outcome_unknown_do_not_retry");
     await remember("disarmed", after);

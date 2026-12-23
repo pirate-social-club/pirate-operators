@@ -97,6 +97,9 @@ The CLI never calls prepare, redeem or a top-up endpoint.
    `closed` requires fresh safe evidence as well as verified removal.
    `contained` confirms removal only. It is the normal result while the
    safe block catches up. Repeat observation later or when reads recover.
+   `disarm_outcome_unknown` means that the reply was lost and the service may
+   still be open. Repeat the same command. It removes the key again only while
+   the version that you armed still serves.
 
 For a first installation you can continue while the safe block catches up.
 This read also works while the service is still open, so that closing can run

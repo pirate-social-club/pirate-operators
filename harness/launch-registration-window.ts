@@ -12,7 +12,7 @@ export const CLOSE_AFTER_MS = 11 * 60_000;
 export const GUARD_AFTER_MS = 13 * 60_000;
 
 /** The network or another command was in the way. Asking again is safe. */
-export const unanswered = ["origin_unconfirmed_preserve_journal", "enrollment_readback_failed",
+export const unanswered = ["origin_unconfirmed_preserve_journal", "disarm_outcome_unknown", "enrollment_readback_failed",
   "worker_transition_pending", "enrollment_service_lock_unavailable"] as const;
 /** The service holds no key, because opening never took effect. */
 export const unopened = ["missing_arm_intent", "arm_outcome_unknown_do_not_retry"] as const;
