@@ -1,77 +1,61 @@
 name: CI
+# Side run only. Never merge this file.
 on:
-  pull_request:
-    branches: [main]
-  push:
-    branches: [main]
   workflow_dispatch:
 permissions:
   contents: read
-concurrency:
-  group: ci-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
-  local:
-    uses: ./.github/workflows/local.yml
-  web:
-    uses: ./.github/workflows/web.yml
-  study:
-    uses: ./.github/workflows/study.yml
-  karaoke:
-    uses: ./.github/workflows/karaoke.yml
-  wizard:
-    uses: ./.github/workflows/community-wizard.yml
-  creator:
-    uses: ./.github/workflows/creator-spike.yml
-  image-runtime-ca:
-    name: image-runtime-ca
+  types-and-tests:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
-      - name: Detect image recipe or release-seal changes
-        id: scope
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            apps/web/package-lock.json
+            apps/community-wizard/package-lock.json
+      - uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.9.0
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            out
+            cache
+          key: forge-build-v1-foundry-v1.9.0-${{ runner.os }}-${{ hashFiles('foundry.toml', 'contracts/**', 'test/solidity/**') }}
+      - run: |
+          npm ci --ignore-scripts
+          npm ci --ignore-scripts --prefix apps/web
+          npm ci --ignore-scripts --prefix apps/community-wizard
+          forge build
+          npm run build --prefix apps/community-wizard
+      - name: Resolve media test tool cache key
+        id: ffmpeg-cache-key
+        timeout-minutes: 2
+        run: harness/ci/install-ci-deps.sh resolve-keys --profile ffmpeg
+      - name: Restore media test tool apt cache
+        id: ffmpeg-apt-cache
+        uses: actions/cache/restore@v4
+        timeout-minutes: 3
+        with:
+          path: ${{ steps.ffmpeg-cache-key.outputs.apt_cache_dir }}
+          key: ${{ steps.ffmpeg-cache-key.outputs.apt_key }}
+      - name: Install media test tools
+        id: ffmpeg-install
+        # Script worst case: 7m55s cold / 10m35s warm-fallback; 12m leaves >1m margin.
+        timeout-minutes: 12
+        run: harness/ci/install-ci-deps.sh apt --profile ffmpeg --cache-dir "${{ steps.ffmpeg-cache-key.outputs.apt_cache_dir }}"
+      - if: always()
         run: |
-          set -euo pipefail
-          required=false
-          if [[ "$EVENT_NAME" == workflow_dispatch || -z "$BASE_SHA" || "$BASE_SHA" =~ ^0+$ ]]; then
-            required=true
-          else
-            changed=$(git diff --name-only "$BASE_SHA" HEAD)
-            if grep -Eq '^(deploy/linux/complete-image-recipe\.ts|harness/linux-full-target/(release-tree-modes|build-complete-artifacts)\.ts|test/linux-image-runtime-ca\.test\.ts|\.github/workflows/ci\.yml)$' <<<"$changed"; then
-              required=true
-            fi
-          fi
-          printf 'required=%s\n' "$required" >> "$GITHUB_OUTPUT"
-      - name: Run UID-1000 CA runtime probe
-        if: steps.scope.outputs.required == 'true'
-        run: node --test test/linux-image-runtime-ca.test.ts
-  release-ready:
-    name: release-ready
-    if: always()
-    needs: [local, web, study, karaoke, wizard, creator, image-runtime-ca]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - name: Require every test boundary
-        env:
-          LOCAL_RESULT: ${{ needs.local.result }}
-          WEB_RESULT: ${{ needs.web.result }}
-          STUDY_RESULT: ${{ needs.study.result }}
-          KARAOKE_RESULT: ${{ needs.karaoke.result }}
-          WIZARD_RESULT: ${{ needs.wizard.result }}
-          CREATOR_RESULT: ${{ needs.creator.result }}
-          IMAGE_RESULT: ${{ needs.image-runtime-ca.result }}
-        run: |
-          set -euo pipefail
-          for result in "$LOCAL_RESULT" "$WEB_RESULT" "$STUDY_RESULT" "$KARAOKE_RESULT" "$WIZARD_RESULT" "$CREATOR_RESULT" "$IMAGE_RESULT"; do
-            test "$result" = success
-          done
+          sudo --preserve-env=PATH,HOME unshare --net bash -c '
+            set -euo pipefail
+            ip link set lo up
+            TMPDIR="$(mktemp -d)"
+            PIRATE_TEST_RUN_PARENT="$(mktemp -d /run/pirate-root-tests.XXXXXXXX)"
+            export TMPDIR PIRATE_TEST_RUN_PARENT
+            node --test test/web2-community-activation-unit.test.ts
+          '
