@@ -37,6 +37,8 @@ import { projects, saved, setupInputs } from "./fixtures/setup-inputs.ts";
 // added or deployed again. If that happens later still, nothing is deployed before
 // the next start. The next start may come a day later, when the approvals
 // have ended. The killed command may have left the signing key in memory.
+// Attach and health follow approval 4. The registration may not be safe yet then,
+// which must not stop the setup, and nothing before them may be repeated.
 const forbidden: Record<string, string> = {
   tested: "sign", folder: "sign", owner: "sign", publisher: "sign", origin: "sign", configuration: "sign",
   learning: "sign", tracks: "sign", others: "sign", name: "sign", release: "sign", trust: "sign", package: "deploy", occupied: "deploy", stale: "deploy",
@@ -51,7 +53,7 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
   "close-slow", "close-lost", "setup", "setup-interrupted", "setup-late", "setup-changed",
   "setup-outage", "setup-offline", "setup-cut", "setup-sent", "setup-unsettled", "setup-lost-opening", "setup-no-opening", "setup-busy",
   "lost-preparation", "lost-registration", "lost-recognition", "lost-seal", "seal-tomorrow", "sealed-tomorrow", "paste-tomorrow", "left-key", "left-key-late", "left-key-unknown",
-  "absent-registration", "absent-recognition", "absent-seal",
+  "absent-registration", "absent-recognition", "absent-seal", "safe-behind",
   ...Object.keys(forbidden)]) test("attended handoff / " + scenario, async t => {
   const lost = scenario === "lost";
   const dir = await mkdtemp(join(tmpdir(), "launch-break-"));
@@ -353,6 +355,7 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
         }
         if (name === "launch-managed-login") {
           if (scenario === "left-key-late" && operation === "health") await leaveKey();
+          if (scenario === "safe-behind" && events.filter(x => x === operation).length < 3) return { error: "managed_registration_not_safe" };
           return { action: operation, commitment, targetDigest: hashJson({ accountId: base.accountId, prefix, profileHash: id,
             packageDir: fixed.packageDir, bindingDigest: hashJson(files.binding), operation }) };
         }
@@ -566,5 +569,8 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
   assert.deepEqual(events.filter(x => ["disarm", "observe-inclusion", "registration", "recognition", "deploy",
     "recover", "seal", "stage", "receipt", "activation", "attach", "health"].includes(x)),
     ["registration", "observe-inclusion", "disarm", "observe-inclusion", "registration", "recognition", "deploy", ...(lost ? ["recover"] : []),
-      ...(resealed ? ["seal"] : []), "seal", "stage", "receipt", "receipt", "activation", "attach", "health"]);
+      ...(resealed ? ["seal"] : []), "seal", "stage", "receipt", "receipt", "activation",
+      ...["attach", "health"].flatMap(x => scenario === "safe-behind" ? [x, x, x] : [x])]);
+  if (scenario === "safe-behind")
+    assert.equal(notices.filter(line => line.includes("goes on by itself")).length, 2, "each wait is named once");
 });
