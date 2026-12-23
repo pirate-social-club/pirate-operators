@@ -123,18 +123,28 @@ function FeedVideo(props: {
     },
   );
   const muted = () => refused() || (props.context.muted() ?? true);
-  // On a phone the menu runs an action only after its sheet has closed. Safari
-  // blocks a page that opens that late, so Report acts on the tap itself.
+  // The menu runs an action only after it has closed. Safari blocks a page that
+  // opens that late, so Report acts on the event that the menu itself acts on:
+  // a click in the sheet of a phone, the release or a key in a wide menu.
   const reportRow = () => `report-${props.item.id}`;
   let tapped = false;
-  const onTap = (event: MouseEvent) => {
-    const row = (event.target as Element | null)?.closest?.("button[data-media-more-row]");
+  const onTap = (event: MouseEvent | KeyboardEvent) => {
+    const row = (event.target as Element | null)?.closest?.("[data-media-more-row]");
     if (row?.getAttribute("data-media-more-row") !== reportRow()) return;
+    const acts = row.tagName === "BUTTON"
+      ? event.type === "click"
+      : event instanceof KeyboardEvent
+        ? !event.repeat && (event.key === "Enter" || event.key === " ")
+        : event.type === "pointerup" && event.button === 0;
+    if (!acts) return;
     tapped = true;
     props.onReport?.();
   };
-  document.addEventListener("click", onTap, true);
-  onCleanup(() => document.removeEventListener("click", onTap, true));
+  const taps = ["click", "pointerup", "keydown"] as const;
+  for (const tap of taps) document.addEventListener(tap, onTap, true);
+  onCleanup(() => {
+    for (const tap of taps) document.removeEventListener(tap, onTap, true);
+  });
   const report = () => {
     if (!tapped) props.onReport?.();
     tapped = false;

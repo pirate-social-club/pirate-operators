@@ -89,6 +89,8 @@ export interface RewardAvailableOffers {
     cutoffAt: number;
     ticketCount: number;
     mode?: "quicknet-6343";
+    /** How likely the song is to win this draw. */
+    chance?: { numerator: string; denominator: string };
   }[];
 }
 export interface RewardWalletView {
@@ -106,6 +108,9 @@ export interface RewardWalletView {
     cutoffAt: number;
     state: RewardOffer["state"];
     qualified: boolean | null;
+    /** While `qualified` is null: whether this member sang the song in time,
+     * as far as is known. Absent where something else than singing counts. */
+    sung?: boolean;
   }[];
 }
 export interface RewardPayment {
