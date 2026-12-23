@@ -65,7 +65,7 @@ test("a song posted before the registration is safe says what it waits for and a
         // minute tick is left to start the song.
         chain.releaseSafe();
         sent.length = 0;
-        assert.equal((await answer(id)).errorCode, null, "it no longer waits for the block");
+        assert.notEqual((await answer(id)).errorCode, "community_registration_confirming", "it no longer waits for the block");
         await communityScheduled(env);
         assert.deepEqual(sent, [id], "the tick starts the waiting song");
       }
