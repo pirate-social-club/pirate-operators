@@ -544,7 +544,7 @@ for (const [screen, viewport] of Object.entries(screens)) {
       await using site = await home({ down });
       const feeds = () =>
         site.requests.filter((path) => path === "/api/media/feed").length;
-      const failed = page.getByText("Couldn’t load the feed.");
+      const failed = page.getByText("Couldn’t load the feed");
       await page.goto(site.origin);
       await expect.poll(feeds).toBe(1);
       await expect(failed).toHaveCount(0);
@@ -1045,7 +1045,7 @@ for (const [screen, viewport] of Object.entries(screens)) {
       before = feeds();
       await go(page, "#/");
       await expect.poll(feeds).toBeGreaterThan(before);
-      await expect(page.getByText("Couldn’t load the feed.")).toBeVisible();
+      await expect(page.getByText("Couldn’t load the feed")).toBeVisible();
       await expect(page.locator("[data-media-post]")).toHaveCount(0);
       // Nor is there anything left of them the next time.
       await go(page, "#/community");
@@ -1165,7 +1165,7 @@ for (const [screen, viewport] of Object.entries(screens)) {
 
       await page.goto(`${site.origin}/#/publish`);
       await expect(
-        page.getByRole("heading", { name: "Publishing isn’t available" }),
+        page.getByRole("heading", { name: "Not available here" }),
       ).toBeVisible();
       await expect(
         page.getByRole("button", { name: "Post a video", exact: true }),

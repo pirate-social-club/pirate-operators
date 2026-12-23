@@ -610,46 +610,44 @@ test("saved binary and release intent survive an interrupted upload and reload; 
   });
 });
 
-test("a saved song whose upload has expired says so, keeps everything, and is uploaded once more and published", async ({
+test("a saved song whose upload has expired keeps everything, and one press of Post uploads it again and publishes", async ({
   page,
 }) => {
-  const state = await serve(page, true, false, true, "strict-origin", {
-    loseMasterAck: false,
-  });
+  // The first Post stores the audio and loses the answer, so an upload is left unfinished.
+  const state = await serve(page, true, false, true, "strict-origin");
   await page.goto(origin + "/#/publish");
   const composer = page.getByRole("main", { name: "Create a post", exact: true });
   const post = composer.getByRole("button", { name: "Post", exact: true });
   await chooseRelease(page, "Kept song", "kept-song.mp3", "A kept line");
-  await expect(post).toBeEnabled();
+  await post.click();
+  await expect(composer.getByRole("alert")).toBeVisible();
   const saved = await retainedRelease(page, state.accountId);
   expect(saved!.submissionId).toBe(state.releases()[0].submissionId);
 
   // More than a week later the server has cleared the upload away.
   state.expireUpload();
   await page.reload();
-  await expect(composer.getByRole("alert")).toHaveText(
-    "Your earlier upload has expired. Your song is still saved here. Choose Next to upload it again.",
-  );
+  await expect
+    .poll(async () => (await retainedRelease(page, state.accountId))?.submissionId)
+    .toBeUndefined();
+  await expect(composer.getByText("Not posted yet.", { exact: true })).toBeVisible();
+  await expect(composer.getByRole("alert")).toHaveCount(0);
   await expect(page.locator("#song-track-title")).toHaveValue("Kept song");
   await expect(page.locator("#song-lyrics")).toHaveValue("A kept line");
   const kept = await retainedRelease(page, state.accountId);
-  expect(kept!.submissionId).toBeUndefined();
   expect(kept!.requestId).toBe(saved!.requestId);
   expect(kept!.body).toEqual(saved!.body);
   expect(kept!.files).toEqual(saved!.files);
   expect(state.reservationRequests).toHaveLength(1);
 
-  await composer.getByRole("button", { name: "Next", exact: true }).click();
-  await expect(post).toBeEnabled();
-  await expect(composer.getByRole("alert")).toHaveCount(0);
-  expect(state.reservationRequests).toHaveLength(2);
-  expect(state.reservationRequests[1]).toEqual(state.reservationRequests[0]);
-  expect(state.reservations()).toBe(1);
-  expect(state.storedUploads()).toBe(2);
   await post.click();
   await expect(
     page.locator('[data-posted-song-status="processing"]'),
   ).toBeVisible();
+  expect(state.reservationRequests).toHaveLength(2);
+  expect(state.reservationRequests[1]).toEqual(state.reservationRequests[0]);
+  expect(state.reservations()).toBe(1);
+  expect(state.storedUploads()).toBe(2);
   expect(state.counts.seals).toBe(1);
   state.phase("published");
   state.publishedFacts(true);
