@@ -237,6 +237,56 @@ test("closing the camera without a take leaves every song free", async () => {
   assert.equal(b.session?.session_id, x.cB.captureId);
 });
 
+// 4. The page is left by the phone's Back or a reload: nothing cancels, and the
+//    camera is not open anywhere.
+// 5. That leaves a take that was saved but not uploaded yet: it must stay.
+for (const left of ["left", "still open", "left with a saved take"] as const)
+  test(`a camera ${left} ${left === "left" ? "frees" : "still holds"} other songs`, async () => {
+    const x = simulatedTerminalJourney(),
+      saved = simulatedRecordingStorage(),
+      held = new Set<string>();
+    const recorder = (at: typeof scope) =>
+      createDanceRecorder({
+        ...x.select(at),
+        storage: saved.storage,
+        claimCapture: async (of) => {
+          const key = danceTargetKey(of);
+          if (held.has(key)) throw Error("dance_recording_busy");
+          held.add(key);
+          return { assertCurrent: () => {}, release: async () => { held.delete(key); } };
+        },
+        // SAFETY: a trackless stand-in; nothing reads frames here.
+        openCamera: async () => ({ getTracks: () => [] }) as unknown as MediaStream,
+        prepareGuide: async ({ context }) => ({
+          sessionId: context.session.session_id,
+          termsHash: context.session.terms_hash,
+          activate: async () => {},
+          start: () => {},
+          dispose: () => {},
+        }),
+        capture: () => { throw Error("unexpected"); },
+      });
+    const a = recorder(scope);
+    assert.equal((await a.enter(consent.termsHash, signal())).kind, "camera");
+    if (left !== "still open") a.dispose();
+    if (left === "left with a saved take")
+      saved.records.set(x.cA.captureId, {
+        metadataJson: JSON.stringify({ expiresAtMs: x.cA.expiresAtMs }),
+        blob: new Blob(["take"], { type: "video/mp4" }),
+      });
+    const b = recorder(x.scopeB);
+    if (left === "left") {
+      assert.equal((await b.enter(consent.termsHash, signal())).kind, "camera");
+      assert.deepEqual([...held], [danceTargetKey(x.scopeB)]);
+    } else {
+      await assert.rejects(b.enter(consent.termsHash, signal()), /other_original_pending/);
+      assert.equal((await x.f.journey.store.read(scope, () => {})).capture?.captureId, x.cA.captureId);
+      assert.equal(held.has(danceTargetKey(scope)), left === "still open");
+      assert.equal(saved.records.size, left === "still open" ? 0 : 1);
+    }
+    b.dispose();
+  });
+
 test("a camera left without a take holds another song only while it can still be used", async () => {
   const x = simulatedTerminalJourney();
   await createDancePreparationController(x.select(scope)).start(consent.termsHash, signal());

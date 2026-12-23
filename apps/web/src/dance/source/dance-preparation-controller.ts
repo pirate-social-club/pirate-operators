@@ -12,6 +12,7 @@ import {
   assertCapture,
   assertCurrent,
   captureTarget,
+  type DanceScope,
   type DanceSourcePorts,
   danceTargetKey,
 } from "./ports.ts";
@@ -74,6 +75,13 @@ export function createDancePreparationController(
   options: DanceSourcePorts & {
     /** Presentation eligibility; existing original recovery never depends on it. */
     readonly assertFreshPosting?: () => void;
+    /** Takes hold of a camera left on another song. Null while it is open
+     * somewhere, or when a recording was saved there. */
+    readonly claimLeft?: (
+      scope: DanceScope,
+      captureId: string,
+      signal: AbortSignal,
+    ) => Promise<{ release(): Promise<void> } | null>;
   },
 ) {
   let generation = 0;
@@ -125,34 +133,44 @@ export function createDancePreparationController(
       throw Error("dance_account_changed");
     return value;
   }
-  /** A camera left open on another song, without a take and past its time,
-   * can no longer be used there. Put it away so it does not hold this song. */
+  /** A camera on another song that nobody holds any more, because its page was
+   * left or its time is over, and that recorded nothing. Put it away so it does
+   * not hold this song. */
   async function putAwayUnused(guard: () => void, signal: AbortSignal) {
     const left = await requireCommandPorts(options).acceptedCapture();
     guard();
     if (!left?.receiptJson || acceptedCaptureMatches(left, options)) return;
     const old = JSON.parse(left.receiptJson) as DanceCapture;
-    if (now() < old.expiresAtMs) return;
     const scope = { ...options.scope, ...captureTarget(old) };
-    const entry = await options.journal.read(scope, guard);
+    const over = now() >= old.expiresAtMs;
+    const claim = over ? null : await options.claimLeft?.(scope, old.captureId, signal);
     guard();
-    if (
-      entry.capture?.captureId !== old.captureId ||
-      entry.captureUnknown ||
-      entry.upload ||
-      entry.submission !== "none"
-    )
-      return;
-    // closeTerminal checks all of this again under that song's own lock.
-    await createDancePreparationController({
-      ...options,
-      scope,
-      currentScope: () => {
-        guard();
-        return scope;
-      },
-    }).closeTerminal(signal);
-    guard();
+    if (!over && !claim) return;
+    try {
+      const entry = await options.journal.read(scope, guard);
+      guard();
+      if (
+        entry.capture?.captureId !== old.captureId ||
+        entry.captureUnknown ||
+        entry.upload ||
+        entry.submission !== "none"
+      )
+        return;
+      // Both steps check all of this again under that song's own lock.
+      const left = createDancePreparationController({
+        ...options,
+        scope,
+        currentScope: () => {
+          guard();
+          return scope;
+        },
+      });
+      if (!over) await left.cancelBeforeTake(signal);
+      await left.closeTerminal(signal);
+      guard();
+    } finally {
+      await claim?.release();
+    }
   }
   return {
     async prepare(

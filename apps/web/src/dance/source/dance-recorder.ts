@@ -70,12 +70,31 @@ export function createDanceRecorder(
   },
 ) {
   const scope = Object.freeze({ ...options.scope });
-  const preparation = createDancePreparationController(options);
-  const recordings = createDanceRecordingController({
+  const storage =
+    options.storage ?? createBrowserDanceRecordingStorage(scope.accountId);
+  const preparation = createDancePreparationController({
     ...options,
-    storage:
-      options.storage ?? createBrowserDanceRecordingStorage(scope.accountId),
+    async claimLeft(left, captureId, signal) {
+      // An open camera holds this claim, also in another tab.
+      const claim = await (options.claimCapture ?? claimBrowserDanceCapture)(
+        left,
+        () => !disposed && !!options.currentScope(),
+      ).catch(() => null);
+      if (!claim) return null;
+      try {
+        const saved = await storage.exclusive(captureId, () =>
+          storage.load(captureId, () => current(signal)),
+        );
+        if (!saved) return claim;
+      } catch (error) {
+        await claim.release();
+        throw error;
+      }
+      await claim.release();
+      return null;
+    },
   });
+  const recordings = createDanceRecordingController({ ...options, storage });
   const upload = createDanceUploadController({ ...options, recordings });
   let disposed = false,
     stream: MediaStream | null = null,
