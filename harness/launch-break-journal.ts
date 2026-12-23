@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { constants } from "node:fs";
-import { open } from "node:fs/promises";
+import { open, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { createJSON, hash, privateDirectory, rawDigest, safeId, syncDirectory } from "../deploy/linux/backend-state.ts";
 import { readPrivateText } from "../deploy/linux/installed-records.ts";
@@ -21,17 +21,23 @@ export async function withBreakJournal(directory: string, pin: string, run: (ste
   try {
     execFileSync("/usr/bin/flock", ["--nonblock", "3"], { stdio: ["ignore", "ignore", "ignore", lock.fd] });
     const path = join(directory, "break.jsonl");
-    const contents = await readPrivateText(path).catch(error => {
+    let contents = await readPrivateText(path).catch(error => {
       if (error.code !== "ENOENT") throw error;
       return null;
     });
+    // A stop while the first line was written. No step can have begun before it,
+    // and a step that cannot be repeated leaves its own file.
+    const unbegun = contents !== null && !contents.includes("\n") &&
+      !(await readdir(directory)).some(name => /^(started|sent|denied|held)-/.test(name));
+    if (unbegun) contents = null;
     const rows = contents?.split("\n") ?? [""];
     insist(rows.pop() === "" && (contents === null || rows.length > 0), "break_torn_journal");
     const file = await open(path, constants.O_WRONLY | constants.O_APPEND | constants.O_NOFOLLOW |
-      (contents === null ? constants.O_CREAT | constants.O_EXCL : 0), 0o600);
+      (contents === null && !unbegun ? constants.O_CREAT | constants.O_EXCL : 0), 0o600);
     try {
       const info = await file.stat();
       insist(info.nlink === 1 && (info.mode & 0o777) === 0o600, "break_private_journal_required");
+      if (unbegun) await file.truncate(0);
       let previous = pin, cursor = 0;
       async function transition(name: string, phase: string, digest = "") {
         const line = JSON.stringify({ name, phase, digest, previous });
