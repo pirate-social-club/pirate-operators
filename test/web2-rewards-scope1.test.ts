@@ -1418,7 +1418,7 @@ test(
     const mf = new Miniflare({
       modules: true,
       script: "export default { fetch() { return new Response('ok'); } }",
-      d1Databases: { DB: "web2-scope1-rewards", GROUP: "web2-quicknet" },
+      d1Databases: { DB: "web2-scope1-rewards", GROUP: "web2-quicknet", CHANGED: "web2-quicknet-changed" },
     });
     try {
       const db = await createFreshWeb2Db(mf);
@@ -1872,7 +1872,7 @@ test(
       const karaokeLearner = await signIn(karaokeAccount);
 
       // Exercise the installed reader with public chain reads and no injected closure.
-      async function mountedGroup() {
+      async function mountedGroup(store = "GROUP") {
         const group = quicknetProfile(rewardProfileConfig);
         group.resultSourceHash = quicknetOffchainSource({
           operator: karaokeOpAccount.address, issuer: publisher, contract: studyContract, token: tokenAddress,
@@ -1880,8 +1880,9 @@ test(
         const learning = { ...releaseInput.learning, karaokeOperator: {
           ...releaseInput.learning.karaokeOperator, issuerAddress: publisher, operatorKeyFile: "/unused/offline-operator",
         } };
-        const bindings = (profile: RewardsProfile) => {
-          const selected = buildWeb2PrivatePracticeReleaseBindings({ ...releaseInput, learning, rewards: { profile } });
+        const bindings = (profile: RewardsProfile, issuerAddress = publisher) => {
+          const selected = buildWeb2PrivatePracticeReleaseBindings({ ...releaseInput, learning: { ...learning,
+            karaokeOperator: { ...learning.karaokeOperator, issuerAddress } }, rewards: { profile } });
           const actor = selected.actors.find(a => a.service === learning.karaokeOperator.service);
           assert.ok(actor);
           const texts = (rows: typeof selected.applicationBindings) => Object.fromEntries(rows
@@ -1894,7 +1895,7 @@ test(
         const clean = { ...env };
         delete clean.WEB2_REWARDS_MEGAPOT_RPC_URL;
         delete clean.WEB2_REWARDS_STUDY_SOURCE_HASH;
-        const mounted = { ...clean, ...selected.app, DB: await createFreshWeb2Db(mf, "GROUP", true) };
+        const mounted = { ...clean, ...selected.app, DB: await createFreshWeb2Db(mf, store, true) };
         const signer = await signIn(operatorAccount, mounted);
         const palmCalls: string[] = [];
         const groupPalm = palmFixture(mounted.DB, palmCalls);
@@ -2072,7 +2073,29 @@ test(
         assert.equal(BigInt(draw) % 2n, 0n, "wallet fixture requires the recorded winning draw");
         assert.equal(settled.state, "settled");
         assert.equal(await db.prepare("SELECT COUNT(*) AS n FROM reward_credits").first("n"), 2);
+        const newPublisher = privateKeyToAccount(generatePrivateKey()).address.toLowerCase() as Address;
+        const changed = { ...config, publisher: newPublisher, configurationRevision: config.configurationRevision + 1 };
+        // The operator keeps the signed Rewards profile when it upgrades.
+        const upgrade = bindings(group, newPublisher);
+        assert.equal(upgrade.app.REWARDS_PROFILE_JSON, selected.app.REWARDS_PROFILE_JSON);
+        assert.equal(upgrade.actor.ISSUER, newPublisher);
+        const after = (target: CommunityEnv, history = [config, changed]) =>
+          (request: Request, chain: RewardChain) => communityFetch(request, target, {
+            ...ports, now: () => state.now, configuration: async () => changed, freshConfiguration: async () => changed,
+            publicReads: { ...publicReads, configurationHistory: async () => history },
+            rewards: { quicknetFetch: evidence.request, songs: ports.rewards.songs, chain, veryFetch: groupPalm },
+          });
+        const { QUICKNET_KARAOKE_SOURCE: _pin, ...unpinned } = installed;
+        const publisherChange = {
+          unknown: after(installed, [changed]),
+          changed: after(installed),
+          upgraded: after({ ...unpinned, ...upgrade.app,
+            KARAOKE_OPERATOR: mountedOperator(upgrade.actor, journal.binding).binding() }),
+          fork: (on: boolean) => { state.fork = on; },
+          reserve: { ...reserve, offerId: "group_changed_01" },
+        };
         await walletJourney({
+          ...(store === "CHANGED" ? { publisherChange } : {}),
           origin, signer, learner, peer, db, offerId: reserve.offerId, cutoffAt, state,
           pool: evidence.pool, veryUrls: palmCalls, checkPending,
           send: (request, chain, away) => communityFetch(request, away ? { ...installed, ...stale } : installed, {
@@ -2266,6 +2289,7 @@ test(
         paidAmount: "0",
       };
       await mountedGroup();
+      await mountedGroup("CHANGED");
       const karaokeSigned = await sign("result", kBody, karaokeOpKey, 6343);
       await db
         .prepare("INSERT INTO karaoke_state(key, value) VALUES(?, ?)")

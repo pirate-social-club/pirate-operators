@@ -71,9 +71,9 @@ The Learning and Dance contracts have [their own option](launch-contracts.md#ter
 
 ### Where setup still waits for a safe block
 
-Run `prompt` before the first two of these steps. `setup` does not predict them.
+`plan` and `arm-service` for [the registrar](enrollment-origin-cli.md) use the newest block and do not wait. Run `prompt` before the first two of these steps. `setup` does not predict them.
 
-1. `plan` and `arm-service` for [the registrar](enrollment-origin-cli.md) need a fresh safe block.
+1. Creating or changing [the registration service](enrollment-bootstrap.md) needs a fresh safe block. This is done once, before a setup.
 2. Approval 3 needs a fresh safe block if the registration became safe before the owner reached it.
 3. The first transfer of network fees waits until the registration is safe. This applies only when the service funds the installation.
 4. The registrar journal reaches `closed` only after the registration is safe and its budget is settled. This holds up the next registration, not the site: the permanent service [does the settling read](enrollment-origin-cli.md) as the Wizard does. For a funded installation, keep the Wizard and its page open until then.

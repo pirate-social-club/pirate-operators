@@ -71,22 +71,25 @@ export function SongOperatorDialog(props: {
             <ModalTitle>
               {action === "title" ? "Edit title" : "Withdraw song"}
             </ModalTitle>
-            <ModalDescription>
-              {action === "title"
-                ? "The publication receipt keeps the original title."
-                : `“${original}” leaves this site. Open drawings finish and prizes can still be claimed.`}
-            </ModalDescription>
+            {/* What Withdraw does stays while it can be pressed again. */}
+            <Show when={!error() || action === "withdraw"}>
+              <ModalDescription>
+                {action === "title"
+                  ? "The publication receipt keeps the original title."
+                  : `“${original}” leaves this site. Open drawings finish and prizes can still be claimed.`}
+              </ModalDescription>
+            </Show>
+            <Show when={error()}>
+              <Type role="alert" class="text-destructive-text">
+                {error()}
+              </Type>
+            </Show>
           </ModalHeader>
           <Show when={action === "title"}>
             <TextField value={title()} onChange={setTitle}>
               <TextFieldLabel>Title</TextFieldLabel>
               <TextFieldInput maxlength={200} />
             </TextField>
-          </Show>
-          <Show when={error()}>
-            <Type role="alert" class="text-destructive-text">
-              {error()}
-            </Type>
           </Show>
           <ModalFooter>
             <Button

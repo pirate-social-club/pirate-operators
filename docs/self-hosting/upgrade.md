@@ -2,43 +2,86 @@
 
 One command brings a server to a downloaded release. The owner approves once. The site is offline for some minutes, and then the new version is there, or the old version is back with all its data.
 
-You need the folder with the six release files on the server, and the release digest from the release page. Give the folder to root, because root uses its files:
+You need the commit of the release and its release digest. Get both from the person who approved the release, never from the page of the download, because somebody who can edit that page could change both. Then run:
+
+```sh
+sudo community-upgrade COMMIT RELEASE_DIGEST
+```
+
+The command downloads the six release files to `/srv/pirate-downloads/COMMIT`, without an account or a token. After a broken line, repeat it and it goes on where it stopped. It uses no file that does not match the digest. If it answers `release_file_missing`, it comes from an older release that cannot download. Then [download the release first](#download-a-release) and name the folder.
+
+A folder that is already on the server works too. Give it to root, because root uses its files, and name it in place of the commit:
 
 ```sh
 sudo chown -R root:root /srv/release-folder
 sudo chmod -R go-w /srv/release-folder
-```
-
-Leave the folder where it is until the command has ended with 0 or 4. A repeat needs it.
-
-Then run:
-
-```sh
 sudo community-upgrade /srv/release-folder RELEASE_DIGEST
 ```
 
-Add `--check` to prepare and show the upgrade without stopping anything. Add `--site NAME` if the server has more than one community.
+Leave the folder where it is until the command has ended with 0 or 4. A repeat needs it. After that you can delete it.
+
+Add `--names` to add a Handshake name or an ENS name, see [below](#add-a-name). Add `--check` to prepare and show the upgrade without stopping anything. Add `--site NAME` if the server has more than one community.
+
+## Download a release
+
+This works on any server with Python 3. `PROGRAM_DIGEST` is the digest of the small download program. Get it with the other two values. The check matters, because the program runs as root.
+
+```sh
+COMMIT=<40 hex> RELEASE_DIGEST=<64 hex> PROGRAM_DIGEST=<64 hex>
+curl -fsSLO "https://github.com/pirate-social-club/pirate-operators/releases/download/release-$COMMIT/release-download.py" &&
+  echo "$PROGRAM_DIGEST  release-download.py" | sha256sum --check - &&
+  sudo /usr/bin/python3 -I -B release-download.py "$COMMIT" "$RELEASE_DIGEST"
+```
+
+It ends with `release_ready` and the folder, or with an `error` and what to do. Repeat the same command after any interruption. A different folder can be named at the end. It must belong to the user that runs the program.
+
+| Error | Meaning |
+| --- | --- |
+| `release_not_found` | There is no public release of this commit |
+| `release_digest_mismatch`, `release_file_changed` | The files are not the ones that the digest names. Compare both values. If they are right, somebody changed the files: do not use them, and tell the person who gave you the digest |
+| `download_interrupted` | No new data came for several tries. Repeat the command |
+| `disk_space_insufficient` | The files need about 1.3 GB, and 1 GiB must stay free |
+
+People who can write to the repository can edit or replace a release after it was made. That can stop a download, but it cannot make this program accept other files, because the digest reached you by another route.
+
+## Add a name
+
+A site that runs can get a name only together with a new release. The command refuses the release that is already installed, so without a newer release there is no way to add one.
+
+```sh
+sudo community-upgrade COMMIT RELEASE_DIGEST --names
+```
+
+If the command answers `usage`, it comes from an older release that does not know `--names`. Take the program from the new release as in [the first time](#the-first-time), and add `--names` to its last line.
+
+The command first opens a page for the names and prints `readThisFile`. That file holds the SSH command and the link for the owner. The page offers only the kind of name that the site does not have yet. It shows the records to set for a Handshake name at once. The site keeps running, and the command waits until the owner has pressed Finish. Then it prepares the upgrade and opens the page for the approval, which lists the new names. So the owner opens two links and signs once.
+
+If the page is closed early, the command ends with 3. A repeat opens it again, with or without `--names`. To change the names before the upgrade begins, repeat with `--names`. To leave them out, choose Continue without names there.
+
+A Handshake name needs [the low ports](../BARE-SERVER-GUIDE.md#open-the-low-ports-for-a-handshake-name). The command stops with `hns_unprivileged_ports_required` until they are open, and keeps the names. An ENS name is published after the upgrade, from Status in the Wizard. If the name already shows other IPNS content, clear its Content record in the ENS app first.
+
+An upgrade cannot change or remove a name that the site has.
 
 ## The first time
 
-A server has the command after its first upgrade. For that one, take it from the release, after comparing the digest:
+A server has the command after its first upgrade. For that one, [download the release](#download-a-release) and take the command from it. The two checks are for a folder that came another way:
 
 ```sh
-cd /srv/release-folder
+cd /srv/pirate-downloads/COMMIT
 echo "RELEASE_DIGEST  shipment.json" | sha256sum --check - &&
 python3 -I -c 'import json; print(json.load(open("shipment.json"))["files"]["release-primary.tar"]["sha256"], "", "release-primary.tar")' |
   sha256sum --check - &&
 tar -xOf release-primary.tar release/source/deploy/linux/web2-upgrade-host-cli.py | sudo tee /root/community-upgrade.py >/dev/null
-sudo /usr/bin/python3 -I -B /root/community-upgrade.py /srv/release-folder RELEASE_DIGEST
+sudo /usr/bin/python3 -I -B /root/community-upgrade.py "$PWD" RELEASE_DIGEST
 ```
 
 Whatever copy starts, it takes the program for this upgrade from the release with that digest.
 
 ## What happens
 
-The command checks the release, the site and the free space, copies the release beside the running one, and prepares the upgrade. The site still runs. It then prints `readThisFile`. Only root and the service account can read that file, so open it with `sudo cat`. It holds one SSH command, the address of the owner's page and a code. The page listens only on the server itself, so the owner needs an SSH login or help from the operator. Run the SSH command on the computer with the owner's wallet, open the address there and enter the code. If you reach the server through a router or a jump host, use your usual address in the SSH command.
+The command checks the release, the site and the free space, copies the release beside the running one, and prepares the upgrade. The site still runs. It then prints `readThisFile`. Only root and the service account can read that file, so open it with `sudo cat`. It holds one SSH command and a link to the owner's page. The page listens only on the server itself, so the owner needs an SSH login or help from the operator. Run the SSH command on the computer with the owner's wallet, then open the link there. If it was sent in a message, copy it into the address bar. If you reach the server through a router or a jump host, use your usual address in the SSH command.
 
-The page shows the version and the release digest. Compare both with the release page before you approve with the owner's wallet.
+The page shows the version and the release digest. Compare both with what you were given before you approve with the owner's wallet.
 
 Sometimes the network has not confirmed a recent state yet. The page and the command then wait up to ten minutes and try again by themselves. If the command still ends with `web2_upgrade_approval_chain_late`, repeat it later. The site keeps running, and the approval stays good.
 
@@ -68,4 +111,4 @@ After each start, the server tries at most six times to finish by itself. Then i
 
 ## What it does not do
 
-It changes only the version. A new Docker program, a new bot, a new name or turning on paid Live need their own steps. A site that already has paid Live keeps its Live settings. An approval is good for seven days.
+It changes only the version, and adds the names that the owner chose with `--names`. A new Docker program, a new bot or turning on paid Live need their own steps. A site that already has paid Live keeps its Live settings. An approval is good for seven days.

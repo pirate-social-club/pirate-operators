@@ -114,7 +114,7 @@ export const PrepareFailureRecovery: Story = {
       "Nothing new was signed. Check your last send.",
     );
     await userEvent.click(
-      sheet.getByRole("button", { name: "Cancel send" }),
+      sheet.getByRole("button", { name: "Cancel" }),
     );
     await expect(
       await sheet.findByRole("heading", { name: "Send cancelled" }),
@@ -129,12 +129,7 @@ export const UnresolvedNetworkCheck: Story = {
   play: async ({ canvasElement }) => {
     const dialog = await openSendDialog(canvasElement);
     const sheet = within(dialog);
-    await expect(
-      await sheet.findByRole("heading", { name: "Sending" }),
-    ).toBeVisible();
-    await userEvent.click(
-      sheet.getByRole("button", { name: "Check again" }),
-    );
+    // The sheet looks by itself.
     await expect(
       await sheet.findByRole("heading", { name: "Sent" }),
     ).toBeVisible();
@@ -165,25 +160,35 @@ const recorded = (
   heading: string,
   line: string,
   buttons: string[],
+  /** Reads that fail one after another end the looking early. */
+  failedReads = 0,
 ): Story => ({
   args: { scenario },
   play: async ({ canvasElement }) => {
     const sheet = within(await openSendDialog(canvasElement));
+    for (let read = 0; read < failedReads; read += 1) {
+      document.dispatchEvent(new Event("visibilitychange"));
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
     await expect(await sheet.findByRole("heading", { name: heading })).toBeVisible();
     await expect(sheet.getByText(line)).toBeVisible();
     for (const name of buttons)
       await expect(await sheet.findByRole("button", { name })).toBeEnabled();
+    for (const name of ["Check again", "Retry this send", "Try again", "Cancel"])
+      if (!buttons.includes(name)) await expect(sheet.queryByRole("button", { name })).toBeNull();
   },
 });
 
-export const Sending = recorded("unresolved-reconcile", "Sending", "5 test USDm to 0x9f2c…3a1c", ["Check again"]);
-export const Declined = recorded("declined", "Not sent", "You declined. Nothing was sent.", ["Try again", "Cancel send"]);
+export const Sending = recorded("sending", "Sending", "5 test USDm to 0x9f2c…3a1c", []);
+export const Declined = recorded("declined", "Not sent", "You declined. Nothing was sent.", ["Try again", "Cancel"]);
 export const Failed = recorded("failed", "Send failed", "Your 5 test USDm didn’t move.", ["Start again"]);
-export const Unconfirmed = recorded(
-  "unconfirmed",
+export const Unconfirmed = recorded("unconfirmed", "Checking this send", "5 test USDm to 0x9f2c…3a1c", []);
+export const CheckStopped = recorded(
+  "check-stopped",
   "Couldn’t confirm the send",
-  "Don’t start a new send until this is checked.",
-  ["Check again", "Retry this send", "Cancel send"],
+  "5 test USDm to 0x9f2c…3a1c. Don’t start a new send until this is checked.",
+  ["Check again"],
+  6,
 );
 
 export const AuthorizationExpired: Story = {

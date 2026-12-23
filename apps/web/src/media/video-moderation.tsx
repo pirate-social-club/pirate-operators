@@ -237,12 +237,12 @@ export function VideoRevokeDialog(props: {
             It will disappear from the feed and can no longer be played here.
             You can’t undo this.
           </ModalDescription>
+          <Show when={props.error}>
+            <Type role="alert" class="text-destructive-text">
+              {props.error}
+            </Type>
+          </Show>
         </ModalHeader>
-        <Show when={props.error}>
-          <Type role="alert" class="text-destructive-text">
-            {props.error}
-          </Type>
-        </Show>
         <ModalFooter>
           <Button
             variant="outline"

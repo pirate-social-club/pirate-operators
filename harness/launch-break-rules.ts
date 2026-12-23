@@ -73,8 +73,9 @@ export function windowOpen(terms: Row) {
 
 /** The reviewer approves the plan's digest, and with it every pinned file.
  * Check that those files, the reviewed preview and this folder agree. */
-export async function verifySelection(ctx: Pick<Context, "plan" | "source" | "io">, binding: Row, selection: Row, audit: Audit) {
-  const { plan: p, source, io } = ctx;
+type Pinned = Pick<Context, "plan" | "source" | "io">;
+/** What can be checked before the owner has approved anything. */
+export async function verifyInputs({ plan: p, source, io }: Pinned, audit: Audit) {
   const release = await source("release"), tools = await source("tools");
   check(tools.schema === "pirate.operator-tools/1" && release.schema === "pirate.linux-web2-release-build-manifest/1" &&
     release.profile === "web2-first-song/1");
@@ -85,19 +86,24 @@ export async function verifySelection(ctx: Pick<Context, "plan" | "source" | "io
   audit.compare("tools", "release-build-manifest", { sourceHead: release.sourceHead, sourceTree: release.sourceTree },
     "operator-tools-report", { sourceHead: tools.sourceHead, sourceTree: tools.sourceTree });
   check(await io.release(p) === tools.listSha256);
-  const config = object(object(selection.preparation).config);
-  audit.compare("selection", "reviewed-request",
-    { controller: config.controller, publisher: config.publisher, origin: object(config.app).origin },
-    "preview", { controller: binding.controller, publisher: binding.publisher, origin: binding.origin });
   learningContract(await source("services"));
-  const credential = await source("credential"), catalog = await source("binding");
-  check(credential.ref === "service-auth" && credential.generation === 1);
+  const catalog = await source("binding");
   exact(await source("others"), ["otherCatalogs"]);
   const reads = (await source("catalog")).reads;
   check(Array.isArray(reads));
   const bucket = object(reads.find(item => object(item).url === catalog.catalogOrigin + "/api/buckets/" + catalog.bucketId));
   check(object(object(bucket.response).data).num === 0 && typeof bucket.capturedAtMs === "number" &&
     bucket.capturedAtMs > 0 && bucket.capturedAtMs <= Date.now());
+}
+
+export async function verifySelection(ctx: Pinned, binding: Row, selection: Row, audit: Audit) {
+  await verifyInputs(ctx, audit);
+  const config = object(object(selection.preparation).config);
+  audit.compare("selection", "reviewed-request",
+    { controller: config.controller, publisher: config.publisher, origin: object(config.app).origin },
+    "preview", { controller: binding.controller, publisher: binding.publisher, origin: binding.origin });
+  const credential = await ctx.source("credential");
+  check(credential.ref === "service-auth" && credential.generation === 1);
 }
 
 /** A site with songs only has no learning section, and then no contract to pin. */

@@ -226,7 +226,7 @@ function watch(page: OwnerPage, origin: string) {
       if (url.search !== "" || !places.some((place) => place(url)))
         stop("unexpected_navigation");
       await checkFrames();
-      if (await anyVisible(page.getByText(/^(choose your handle|your handle is ready)$/i)))
+      if (await anyVisible(page.getByText(/^(choose your handle|your handle is ready\.?)$/i)))
         stop("handle_prompt");
       if (await anyVisible(page.locator('[role="dialog"], [role="alertdialog"], dialog[open]')))
         stop("unexpected_prompt");
@@ -234,7 +234,7 @@ function watch(page: OwnerPage, origin: string) {
         stop("membership_prompt");
       if (
         await anyVisible(
-          page.getByRole("button", { name: /^(sign in|connect wallet|change wallet|get handle)$/i }),
+          page.getByRole("button", { name: /^(sign in|connect wallet|change wallet|claim handle)$/i }),
         )
       )
         stop("identity_prompt");

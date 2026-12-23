@@ -351,83 +351,27 @@ describe("Journey 2 defects (failing-first regressions)", () => {
     expect(onSignIn).toHaveBeenCalledTimes(1);
   });
 
-  test("SignInSheet renders waiting/working/failed states without MOSS or passkey jargon and locks close while working", () => {
-    const onCancel = vi.fn();
-    const onContinue = vi.fn();
-    const onOpenChange = vi.fn();
-
-    const waitHost = document.createElement("div");
-    document.body.append(waitHost);
-    disposers.push(
-      render(
-        () => (
-          <SignInSheet
-            open
-            forceMobile
-            state="waiting"
-            onCancel={onCancel}
-            onOpenChange={onOpenChange}
-          />
-        ),
-        waitHost,
-      ),
-    );
-    const waitingEl = document.body.querySelector('[data-sign-in-state="waiting"]');
-    expect(waitingEl).not.toBeNull();
-    expect(waitingEl!.textContent).toContain("Finish in the new window, then come back here.");
-    expect(waitingEl!.textContent?.toLowerCase()).not.toContain("moss");
-    expect(waitingEl!.textContent?.toLowerCase()).not.toContain("passkey");
-    const cancelBtn = [...document.body.querySelectorAll("button")].find(
-      (btn) => btn.textContent?.trim() === "Cancel",
-    );
-    expect(cancelBtn).toBeDefined();
-    cancelBtn!.click();
-    expect(onCancel).toHaveBeenCalledTimes(1);
-
-    disposers.splice(0).forEach((dispose) => dispose());
-    document.body.replaceChildren();
-
-    const failHost = document.createElement("div");
-    document.body.append(failHost);
-    disposers.push(
-      render(
-        () => (
-          <SignInSheet
-            open
-            forceMobile
-            state="failed"
-            onContinue={onContinue}
-            onOpenChange={onOpenChange}
-          />
-        ),
-        failHost,
-      ),
-    );
-    const failEl = document.body.querySelector('[data-sign-in-state="failed"]');
-    expect(failEl).not.toBeNull();
-    expect(failEl!.textContent).toContain("Couldn’t sign in. Try again.");
-    expect(failEl!.textContent?.toLowerCase()).not.toContain("moss");
-    const continueBtn = [...document.body.querySelectorAll("button")].find(
-      (btn) => btn.textContent?.trim() === "Continue",
-    );
-    expect(continueBtn).toBeDefined();
-    continueBtn!.click();
-    expect(onContinue).toHaveBeenCalledTimes(1);
-  });
-
-  test("SignInSheet links to Terms and Privacy in every state, without a checkbox", () => {
-    for (const state of ["choose", "waiting", "working", "failed", "unavailable"] as const) {
+  test("the sign-in sheet is one message with at most one button, and only an error can be closed", () => {
+    for (const [state, heading, buttons] of [
+      ["working", "Signing in…", []],
+      ["failed", "Couldn’t sign in", ["Try again"]],
+      ["unavailable", "Can’t sign in right now", ["Reload"]],
+    ] as const) {
+      const onRetry = vi.fn(), onReload = vi.fn(), onClose = vi.fn();
       const host = document.createElement("div");
       document.body.append(host);
-      disposers.push(render(() => <SignInSheet open forceMobile state={state} />, host));
-      const links = [...document.body.querySelectorAll("a")].map((link) => [
-        link.textContent?.trim(), link.getAttribute("href"), link.target, link.rel,
-      ]);
-      expect(links, state).toEqual([
-        ["Terms", "/terms", "_blank", "noopener"],
-        ["Privacy", "/privacy", "_blank", "noopener"],
-      ]);
-      expect(document.body.querySelector("input,[role=checkbox]"), state).toBeNull();
+      disposers.push(render(() => <SignInSheet forceMobile state={state}
+        onRetry={onRetry} onReload={onReload} onClose={onClose} />, host));
+      const dialog = document.body.querySelector('[role="dialog"]')!;
+      const shown = [...dialog.querySelectorAll("button")];
+      expect(dialog.textContent, state).toBe(heading + buttons.join(""));
+      expect(shown.map((button) => button.textContent?.trim()), state).toEqual(buttons);
+      expect(dialog.querySelector("a"), state).toBeNull();
+      shown[0]?.click();
+      expect(onRetry, state).toHaveBeenCalledTimes(state === "failed" ? 1 : 0);
+      expect(onReload, state).toHaveBeenCalledTimes(state === "unavailable" ? 1 : 0);
+      dialog.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      expect(onClose, state).toHaveBeenCalledTimes(state === "working" ? 0 : 1);
       disposers.splice(0).forEach((dispose) => dispose());
       document.body.replaceChildren();
     }

@@ -17,6 +17,7 @@ import {
   createOriginMirrorAdmissionVerifier,
   createWeb2EnsMirrorSetup,
   IPNS_PUBLISH_TTL_SECONDS,
+  IPNS_REFRESH_INTERVAL_SECONDS,
   type CheckedListenerReceipt,
   type Web2EnsMirrorOutcome,
   type Web2EnsMirrorSelection,
@@ -52,7 +53,7 @@ test("Status publishes the ENS name set on the server with one click, shows Cont
   page,
   context,
 }) => {
-  test.setTimeout(60_000);
+  test.setTimeout(150_000);
   const dir = await mkdtemp(join(tmpdir(), "wizard-ens-browser-"));
   const distDir = fileURLToPath(new URL("../dist", import.meta.url));
 
@@ -428,27 +429,32 @@ test("Status publishes the ENS name set on the server with one click, shows Cont
     await back();
     await expect(row).toContainText("Published");
 
-    // 7. Each check only reads: missing, elsewhere, no answer.
+    // 7. One press of Check starts the looking. It goes on by itself, and each
+    // look only reads.
     await open();
     const checkBtn = page.getByRole("button", { name: "Check", exact: true });
     const connected = page.getByText("Connected", { exact: true });
+    const notFound = page.getByText("Not found yet. It can take a few minutes.");
+    const looks = () => received.filter((path) => path.endsWith("/ens-check")).length;
+    expect(looks()).toBe(0);
     await checkBtn.click();
-    await expect(page.getByText("Not found yet. It can take a few minutes.")).toBeVisible();
-    ensContenthash = elsewhereContenthash;
-    await expect(checkBtn).toBeEnabled();
-    await checkBtn.click();
-    await expect(page.getByText("Content points to another page now.")).toBeVisible();
+    await expect(notFound).toBeVisible();
+    await expect(checkBtn).toHaveCount(0);
+    // A failed look keeps the last answer.
     failEnsRpc = true;
+    const failedFrom = looks();
+    await expect.poll(looks, { timeout: 15_000 }).toBeGreaterThan(failedFrom);
+    await expect(notFound).toBeVisible();
+    await expect(page.getByText("Couldn’t check right now. Try again.")).toHaveCount(0);
+    failEnsRpc = false;
+    ensContenthash = elsewhereContenthash;
+    await expect(page.getByText("Content points to another page now.")).toBeVisible({ timeout: 30_000 });
     await expect(checkBtn).toBeEnabled();
-    await checkBtn.click();
-    await expect(page.getByText("Couldn’t check right now. Try again.")).toBeVisible();
     await expect(connected).toHaveCount(0);
 
     // 8. A right record is not enough while the site does not list the page.
-    failEnsRpc = false;
     ensContenthash = expectedContenthash;
     activeMirrors = [priorMirrorCid];
-    await expect(checkBtn).toBeEnabled();
     await checkBtn.click();
     await expect(page.getByText("Your community needs an update before you can publish.")).toBeVisible();
     await expect(connected).toHaveCount(0);
@@ -457,20 +463,58 @@ test("Status publishes the ENS name set on the server with one click, shows Cont
     activeMirrors = [priorMirrorCid, rootCid];
     await open();
     await expect(connected).toBeVisible();
+    await expect(page.getByRole("link", { name: "Open", exact: true })).toHaveAttribute("href", "https://harbor.eth.limo");
+    await expect(checkBtn).toHaveCount(0);
     await back();
     await expect(row).toContainText("Connected");
     expect(tokenReads).toBe(1);
     expect(sentPublishes()).toBe(3);
 
-    // 9. A restart keeps it. An expired publication does not.
+    // A page opened on a missing record looks by itself and moves on when the
+    // record is there. Out of sight it does not look.
+    ensContenthash = "0x";
+    await ensMirror.act("ens-check", {}, selection);
+    ensMirrorCache = await ensMirror.read(selection);
+    await page.reload();
+    await open();
+    await expect(notFound).toBeVisible();
+    await expect(checkBtn).toHaveCount(0);
+    const sight = (state: "hidden" | "visible") => page.evaluate((value) => {
+      Object.defineProperty(document, "visibilityState", { configurable: true, value });
+      document.dispatchEvent(new Event("visibilitychange"));
+    }, state);
+    await sight("hidden");
+    await page.waitForTimeout(1_000);
+    const hiddenFrom = looks();
+    await page.waitForTimeout(6_000);
+    expect(looks()).toBe(hiddenFrom);
+    ensContenthash = expectedContenthash;
+    await sight("visible");
+    await expect(connected).toBeVisible();
+    expect(sentPublishes()).toBe(3);
+
+    // 9. A restart keeps it. Two days without a renewal ask for the owner, and
+    // publishing the same page again ends that. An expired publication does not
+    // stay connected.
     ensMirror = await makeEnsMirror();
     ensMirrorCache = await ensMirror.read(selection);
     await page.reload();
     await expect(row).toContainText("Connected");
+    nowSec += 2 * IPNS_REFRESH_INTERVAL_SECONDS;
+    ensMirrorCache = await ensMirror.read(selection);
+    await page.reload();
+    await expect(row).toContainText("Needs attention");
+    await open();
+    await expect(page.getByText("This name wasn’t renewed for two days.")).toBeVisible();
+    const again = await clickAndRead("ens-publish", page.getByRole("button", { name: "Publish update", exact: true }));
+    expect(again.status).toBe(200);
+    await expect(page.getByText("This name wasn’t renewed for two days.")).toHaveCount(0);
+    await back();
+    await expect(row).toContainText("Connected");
     nowSec += IPNS_PUBLISH_TTL_SECONDS + 1;
     ensMirrorCache = await ensMirror.read(selection);
     await page.reload();
-    await expect(row).toContainText("Published");
+    await expect(row).toContainText("Needs attention");
     await expect(row).not.toContainText("Connected");
     await open();
     await expect(page.getByText("This name may no longer open your page.")).toBeVisible();

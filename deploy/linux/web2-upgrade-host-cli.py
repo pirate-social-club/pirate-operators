@@ -1,10 +1,13 @@
 #!/usr/bin/python3 -IB
 """Upgrade the community on this server to a downloaded release.
 
-    sudo community-upgrade RELEASE_FOLDER RELEASE_DIGEST [--check] [--site NAME]
+    sudo community-upgrade RELEASE RELEASE_DIGEST [--names] [--check] [--site NAME]
 
-RELEASE_FOLDER holds the six files of the release. RELEASE_DIGEST is the digest
-from the release page. --check prepares and shows the upgrade and stops nothing.
+RELEASE is the commit of a public release, which is then downloaded, or a folder
+with its six files. RELEASE_DIGEST is the digest that the person who approved the
+release gave you, never one from the page of the download. --names first opens a
+page where the owner adds a Handshake name or an ENS name, which the upgrade then
+brings. --check prepares and shows the upgrade and stops nothing.
 --site is needed only if the server has more than one community.
 
 Repeat the same command after any interruption. Exit codes: 0 done, 1 refused and
@@ -31,7 +34,7 @@ LIBRARY, COMMAND = Path("/usr/local/lib/community-upgrade"), Path("/usr/local/sb
 SOURCE = "source/deploy/linux/"
 NAME = "web2-upgrade-host-cli.py"
 ROUNDS = 6  # What the boot unit tries after one start of the server.
-USAGE = "community-upgrade RELEASE_FOLDER RELEASE_DIGEST [--check] [--site NAME]"
+USAGE = "community-upgrade COMMIT_OR_FOLDER RELEASE_DIGEST [--names] [--check] [--site NAME]"
 FILES = {"release-primary.tar", "image.tar", "release-build-manifest.json", "bootstrap-body.json", "web2-release-shipment-cli.py"}
 UNSAFE = re.compile(r"""[\s"'`$%;&|<>\\*?\[\]{}()\x00-\x1f\x7f]""")  # The boot unit names the folder.
 
@@ -46,7 +49,7 @@ def arguments(argv):
     argv = list(argv)
     while argv:
         word = argv.pop(0)
-        if word in ("--check", "--continue"):
+        if word in ("--names", "--check", "--continue"):
             flags.add(word)
         elif word == "--site" and argv:
             site = argv.pop(0)
@@ -54,10 +57,26 @@ def arguments(argv):
             rest.append(word)
     if len(rest) != 2 or not re.fullmatch("[0-9a-f]{64}", rest[1]) or (site and not re.fullmatch("[a-z0-9][a-z0-9-]{0,99}", site)):
         refuse("usage", usage=USAGE)
+    if re.fullmatch("[0-9a-f]{40}", rest[0]) and not os.path.isdir(rest[0]):
+        return rest[0], rest[1], flags, site
     folder = os.path.abspath(rest[0])
     if UNSAFE.search(folder):
         refuse("release_folder_name_unsafe", next="Use a folder name without spaces or special characters.")
     return Path(folder), rest[1], flags, site
+
+
+def download(commit, digest):
+    sys.path.insert(0, str(Path(__file__).resolve().parent / "web2-upgrade-host"))
+    try:
+        from download import Refused, release
+    except ImportError:
+        refuse("download_program_missing", next="Download the release first, as the upgrade guide says, and name its folder.")
+    try:
+        return release(commit, digest)
+    except Refused as refused:
+        refuse(refused.code, **refused.detail)
+    except (OSError, KeyboardInterrupt) as error:
+        refuse("download_failed", type=type(error).__name__, next="Repeat the command. It goes on where it stopped.")
 
 
 def owned(path):
@@ -82,11 +101,11 @@ def check_release(folder, digest):
         data = owned(folder / name).read_bytes()
         if hashlib.sha256(data).hexdigest() != pin:
             refuse("release_digest_mismatch" if name == "shipment.json" else "release_file_changed", file=name,
-                   next="Compare the digest with the release page, or download the release again.")
+                   next="Compare the digest with the one that you were given, or download the release again.")
         return json.loads(data)
     index = pinned("shipment.json", digest)
     if index.get("schema") != "pirate.web2-release-shipment/1" or set(index["files"]) != FILES:
-        refuse("release_kind_unsupported", next="Download the release with six files from the release page.")
+        refuse("release_kind_unsupported", next="Use a release with six files.")
     for name, row in index["files"].items():
         if owned(folder / name).stat().st_size != row["size"]:
             refuse("release_file_changed", file=name, next="Download the release again.")
@@ -197,15 +216,15 @@ def upgrade(folder, digest, flags, site):
         if "--continue" in flags and "plan" not in h.done:
             h.disarm()
             return 0
-        if "--check" in flags and begun:
-            raise Stop("upgrade_has_begun", 5, stage=stage, next=f"Repeat without --check: {shlex.join(command)}")
+        if flags & {"--check", "--names"} and begun:
+            raise Stop("upgrade_has_begun", 5, stage=stage, next=f"Repeat it plainly: {shlex.join(command)}")
         if not begun and "--continue" not in flags:
             if stage == "rolled_back":
                 say(status="last_attempt_went_back", next="This run prepares a new attempt and asks the owner again.")
                 h.done.pop("refused", None)
                 h.save("stage", "ready")
             prepare = Approved(h, folder)
-            prepare.all()
+            prepare.all("--names" in flags)
             if "--check" in flags:
                 say(status="checked", next="Nothing was stopped. Repeat without --check to ask the owner and upgrade.")
                 return 0
@@ -236,6 +255,10 @@ def main(argv):
     os.umask(0o022)
     for lost in (signal.SIGHUP, signal.SIGPIPE):
         signal.signal(lost, signal.SIG_IGN)
+    if isinstance(folder, str):
+        folder = download(folder, digest)
+        # Everything after this knows only the folder, also after a restart.
+        argv = [str(folder), digest, *sorted(flags), *(["--site", site] if site else [])]
     if Path(__file__).resolve() != LIBRARY / digest / NAME:
         program = install(folder, digest)
         os.execv("/usr/bin/python3", ["/usr/bin/python3", "-I", "-B", str(program), *argv])

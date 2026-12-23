@@ -1300,6 +1300,16 @@ test("verdict comparison under one shared offer: public-off pass, eligible publi
     return ((await response.json()) as CommunityNotifications).items;
   };
   assert.deepEqual(await notices(f.dancerA), []);
+  // Work of the site that keeps failing is told to its controller alone.
+  for (const [user, told] of [[f.operator, 1], [f.dancerA, 0]] as const) {
+    const response = await communityNotificationsApi(
+      new Request(`${f.context.origin}/api/notifications`, { headers: { cookie: user.cookieHeader } }),
+      { db: f.db, context: f.context, rewards: null, dance: false, now: f.nowMs,
+        failing: () => [{ job: "drawing", since: 5 }], controller: async () => f.operator.wallet },
+    );
+    const { items } = (await response.json()) as CommunityNotifications;
+    assert.deepEqual(items, told ? [{ kind: "site_job_failing", id: "drawing:5", at: 5, job: "drawing" }] : []);
+  }
 
   // Operator commits Pass; verify blind receipt + idempotent retry + conflict guards.
   const passARes = await f.apiCall(`/api/dance/reviews/${takeA.capture.captureId}/verdict`, {

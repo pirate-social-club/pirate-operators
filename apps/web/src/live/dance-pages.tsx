@@ -5,6 +5,7 @@ import type { DanceSessionProducer } from "../dance/source/production-account.ts
 import type { DanceRoute } from "../shell/routing.ts";
 import { DancePage, DancePageLoading, danceLoadingKind } from "../dance/dance-page.tsx";
 import { ErrorState } from "../ui/error-state.tsx";
+import { sameValues } from "./same-values.ts";
 import type { CommunityDanceCapability } from "./api.ts";
 
 /** The default App reaches this real composition. There is no producer override.
@@ -46,7 +47,8 @@ export function DancePageMount(props: {
       maximumBytes: capability.media.maximumBytes,
       generation: session?.generation ?? null,
     };
-  });
+    // A new size limit is for the next recording. It does not end this one.
+  }, { equals: (before, after) => sameValues(before, after, "maximumBytes") });
   return <Show when={props.route.kind !== "none"}>
     <div class="live-study-overlay overflow-y-auto" data-dance-normal-entry>
       <Show when={snapshot()} fallback={

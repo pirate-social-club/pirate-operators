@@ -29,7 +29,7 @@ const types: Record<string, string> = {
 };
 
 // Preflight, creation and inspection of a single loaded package can share a
-// dependency graph. Each phase still rereads every file and resolution edge.
+// dependency graph. Each phase still checks every file and resolution edge.
 const selections = new WeakMap<LoadedManagedWeb2Package, Awaited<ReturnType<typeof ownedManagedPackageDependencies>>>();
 
 async function packageFiles(loaded: LoadedManagedWeb2Package) {

@@ -2,6 +2,7 @@
 // account harness's explicit session/SDK simulation; adds only narrow GETs.
 // No take, signature, provider connection, recording or scoring is fabricated.
 import { expect, test, type Locator, type Page } from "@playwright/test";
+import { serveCapabilities } from "./capabilities-fixture.ts";
 import {
   accounts,
   expectAccount,
@@ -281,11 +282,11 @@ for (const phase of ["open", "closed"]) test("Quicknet song shows automatic entr
     if (path === "/__fixture/wallet" || (path.startsWith("/api/") && request.method() !== "GET"))
       writes.push(path);
   });
-  await page.route(origin + "/api/capabilities", (route) => route.fulfill({ json: {
+  await serveCapabilities(page, origin, {
     schema: "pirate.community-capabilities/1", signIn: true, creatorConnection: false,
     upload: false, publication: false, learningServiceMode: "internal", membership: false,
     study: true, rewards: true, policyVersion: "fixture",
-  } }));
+  });
   const offer = {
     offerId: "group_song", postId, drawingId: "34933571", ticketCount: 0,
     mode: "quicknet-6343", opensAt: now - 60000, cutoffAt: now + 60000,
@@ -408,11 +409,11 @@ for (const outcome of ["member", "visitor", "session 503", "session unreachable"
   await page.setViewportSize({ width: 390, height: 844 });
   const state = await serveAccounts(page);
   state.signedInAs(outcome === "visitor" ? null : "first");
-  await page.route(origin + "/api/capabilities", (route) => route.fulfill({ json: {
+  await serveCapabilities(page, origin, {
     schema: "pirate.community-capabilities/1", signIn: true, creatorConnection: false,
     upload: false, publication: false, learningServiceMode: "internal", membership: false,
     study: true, rewards: true, policyVersion: "fixture",
-  } }));
+  });
   await page.route(origin + "/api/rewards/offers", (route) =>
     route.fulfill({ json: { practiceOnly: true, offers: [] } }));
   let release!: () => void;
@@ -449,11 +450,11 @@ test("an unanswered session read gives way to the plain links after 25 seconds, 
   state.signedInAs("first");
   const { postId } = state.firstLesson.song;
   await page.clock.install();
-  await page.route(origin + "/api/capabilities", (route) => route.fulfill({ json: {
+  await serveCapabilities(page, origin, {
     schema: "pirate.community-capabilities/1", signIn: true, creatorConnection: false,
     upload: false, publication: false, learningServiceMode: "internal", membership: false,
     study: true, rewards: true, policyVersion: "fixture",
-  } }));
+  });
   await page.route(origin + "/api/rewards/offers", (route) =>
     route.fulfill({ json: { practiceOnly: true, offers: [] } }));
   let sessionReads = 0;

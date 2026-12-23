@@ -46,11 +46,9 @@ const previewFeed: CommunityFeed = {
 
 function SignInPreview(props: {
   initialState: SignInSheetState;
-  errorMessage?: string;
   onReload?: () => void;
 }) {
-  const [state, setState] = createSignal<SignInSheetState>(props.initialState);
-  const [open, setOpen] = createSignal(true);
+  const [state, setState] = createSignal<SignInSheetState | null>(props.initialState);
 
   return (
     <CommunityAppShell
@@ -61,12 +59,9 @@ function SignInPreview(props: {
       practiceOpen={false}
       signedIn={false}
       ready
-      busy={state() === "waiting" || state() === "working"}
+      busy={state() === "working"}
       canSignIn={state() !== "unavailable"}
-      onSignIn={() => {
-        setState("choose");
-        setOpen(true);
-      }}
+      onSignIn={() => setState("working")}
     >
       <CommunityPages
         view="home"
@@ -77,7 +72,7 @@ function SignInPreview(props: {
         feed={previewFeed}
         session={null}
         settling={state() === "working"}
-        busy={state() === "waiting" || state() === "working"}
+        busy={state() === "working"}
         error={false}
         study={false}
         karaoke={false}
@@ -91,64 +86,53 @@ function SignInPreview(props: {
           session: null,
           songs: previewFeed.posts,
         })}
-        onSignIn={() => {
-          setState("choose");
-          setOpen(true);
-        }}
+        onSignIn={() => setState("working")}
         onSignOut={fn()}
         onRefresh={fn()}
         onNavigate={fn()}
         onLearningLink={fn()}
       />
       <SignInSheet
-        open={open()}
         state={state()}
-        errorMessage={props.errorMessage}
-        onContinue={() => setState("waiting")}
+        onRetry={() => setState("working")}
+        onClose={() => setState(null)}
         onReload={props.onReload}
-        onCancel={() => {
-          setState("choose");
-          setOpen(false);
-        }}
-        onOpenChange={setOpen}
       />
     </CommunityAppShell>
   );
 }
 
-export const Choose: Story = {
-  render: () => <SignInPreview initialState="choose" />,
-  play: async ({ canvasElement }) => {
-    const dialog = await within(canvasElement.ownerDocument.body).findByRole(
-      "dialog",
-      { name: "Sign in" },
-    );
-    const body = within(dialog);
-    await expect(body.getByText("Share music. Find your people.")).toBeVisible();
-    for (const [name, path] of [["Terms", "/terms"], ["Privacy", "/privacy"]] as const)
-      await expect(body.getByRole("link", { name })).toHaveAttribute("href", path);
-    await userEvent.click(body.getByRole("button", { name: "Continue" }));
-    await expect(
-      body.getByText("Finish in the new window, then come back here."),
-    ).toBeVisible();
-  },
-};
-
-export const Waiting: Story = {
-  render: () => <SignInPreview initialState="waiting" />,
-};
+async function sheet(canvasElement: HTMLElement, heading: string) {
+  const dialog = await within(canvasElement.ownerDocument.body).findByRole("dialog", { name: heading });
+  await expect(within(dialog).getByRole("heading", { name: heading })).toBeVisible();
+  await expect(within(dialog).queryAllByRole("link")).toHaveLength(0);
+  // One height, so nothing jumps when the state changes.
+  await expect(dialog.offsetHeight).toBe(220);
+  return dialog;
+}
 
 export const SigningIn: Story = {
   render: () => <SignInPreview initialState="working" />,
+  play: async ({ canvasElement }) => {
+    const dialog = await sheet(canvasElement, "Signing in…");
+    await expect(within(dialog).queryAllByRole("button")).toHaveLength(0);
+    // The message sits exactly in the middle.
+    const box = dialog.getBoundingClientRect();
+    const message = within(dialog).getByRole("status").getBoundingClientRect();
+    await expect(Math.abs(message.top + message.height / 2 - box.top - box.height / 2)).toBeLessThanOrEqual(1);
+    await expect(Math.abs(message.left + message.width / 2 - box.left - box.width / 2)).toBeLessThanOrEqual(1);
+    await userEvent.keyboard("{Escape}");
+    await expect(dialog).toBeVisible();
+  },
 };
 
 export const FailedReturn: Story = {
-  render: () => (
-    <SignInPreview
-      initialState="failed"
-      errorMessage="Couldn’t sign in. Try again."
-    />
-  ),
+  render: () => <SignInPreview initialState="failed" />,
+  play: async ({ canvasElement }) => {
+    const dialog = await sheet(canvasElement, "Couldn’t sign in");
+    await expect(within(dialog).getAllByRole("button")).toHaveLength(1);
+    await expect(within(dialog).getByRole("button", { name: "Try again" })).toBeEnabled();
+  },
 };
 
 const reload = fn();
@@ -156,12 +140,9 @@ export const Unavailable: Story = {
   render: () => <SignInPreview initialState="unavailable" onReload={reload} />,
   play: async ({ canvasElement }) => {
     reload.mockClear();
-    const dialog = within(
-      await within(canvasElement.ownerDocument.body).findByRole("dialog", { name: "Sign in" }),
-    );
-    await expect(dialog.getByRole("alert")).toHaveTextContent("Sign-in can’t start right now.");
-    await expect(dialog.queryByRole("button", { name: "Continue" })).toBeNull();
-    await userEvent.click(dialog.getByRole("button", { name: "Reload" }));
+    const dialog = await sheet(canvasElement, "Can’t sign in right now");
+    await expect(within(dialog).getAllByRole("button")).toHaveLength(1);
+    await userEvent.click(within(dialog).getByRole("button", { name: "Reload" }));
     await expect(reload).toHaveBeenCalledOnce();
   },
 };

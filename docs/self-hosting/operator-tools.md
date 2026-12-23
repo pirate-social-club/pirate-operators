@@ -4,7 +4,7 @@ The server release does not contain the commands that run on the operator's mach
 
 ## Use the archive
 
-Get the archive from the release builder with `operator-tools.json`. By another route, get the SHA-256 of the archive. Compare `sourceHead` and `sourceTree` with the same fields in `release-build-manifest.json`. They replace `git rev-parse` and `git status`, because there is no repository to ask.
+Get the archive from the release builder with `operator-tools.json`. By another route, get the SHA-256 of the archive. If the release is public, both files are beside it at `https://github.com/pirate-social-club/pirate-operators/releases/download/release-<commit>/`, and `curl -fLO -C - <address>` downloads one and continues after a broken line. Never take the SHA-256 from that page. Compare `sourceHead` and `sourceTree` with the same fields in `release-build-manifest.json`. They replace `git rev-parse` and `git status`, because there is no repository to ask.
 
 ```sh
 sha256sum operator-tools.tar.gz
@@ -23,7 +23,7 @@ The archive does not hold `operator-signing-helper-cli.ts`. The operator of a si
 
 `managed-install-cli.ts --action prebundle` runs from the archive without a network. It produces the same Worker file as the source that the archive was packed from.
 
-For the attended setup rehearsal, [run the publishing handoff](launch-break.md) from the same operator folder. It also needs the system SSH client and the administrator’s previously verified host key.
+[Setup with one start](launch-setup.md) and [the publishing handoff](launch-break.md) run from the same operator folder. They also need the system SSH client and the administrator’s previously verified host key.
 
 ## Pack the archive
 

@@ -1,5 +1,5 @@
 // Winner payments in Management: one open at a time, the way back to a declined
-// one, every answer to "Check again" and "Send again", and where focus goes.
+// one, a payment that is looked for by itself, and where focus goes.
 import { render } from "@solidjs/web";
 import { createSignal, flush } from "solid-js";
 import { within } from "storybook/test";
@@ -37,16 +37,18 @@ const winnersTask = (patch: Partial<Extract<RewardTask, { kind: "winners" }>> = 
 
 interface Wallet {
   onPay?: RewardOutcome;
-  onCheck?: RewardOutcome;
-  onResend?: RewardOutcome;
+  /** What looking answers, until the test says otherwise. */
+  onCheck?: RewardOutcome | "no reply";
 }
 
 /** The server's list never changes here: whatever changes is the page's doing. */
 async function mount(list: readonly RewardTask[], wallet: Wallet = {}) {
   const calls = {
     onPay: vi.fn(async (_task: RewardTask) => wallet.onPay ?? "done"),
-    onCheck: vi.fn(async (_task: RewardTask) => wallet.onCheck ?? "uncertain"),
-    onResend: vi.fn(async (_task: RewardTask) => wallet.onResend ?? "uncertain"),
+    onCheck: vi.fn(async (_task: RewardTask) => {
+      if (wallet.onCheck === "no reply") throw new Error("offline");
+      return wallet.onCheck ?? "uncertain";
+    }),
     onCancel: vi.fn(async (_task: RewardTask) => {}),
   };
   let leave = () => {};
@@ -73,6 +75,16 @@ async function mount(list: readonly RewardTask[], wallet: Wallet = {}) {
   await settle();
   return {
     ...calls,
+    /** What looking answers from now on. */
+    answers: async (answer: Wallet["onCheck"]) => void (wallet.onCheck = answer),
+    /** The next look, at once: the page was away and is shown again. */
+    look: async (answer: Wallet["onCheck"]) => {
+      wallet.onCheck = answer;
+      const before = calls.onCheck.mock.calls.length;
+      document.dispatchEvent(new Event("visibilitychange"));
+      await settle();
+      expect(calls.onCheck.mock.calls.length).toBe(before + 1);
+    },
     /** The page's Back arrow. */
     home: async () => {
       leave();
@@ -100,7 +112,7 @@ describe("one payment at a time", () => {
     expect(button("Pay nightowl.pirate")).toBeNull();
     await press("Finish");
     expect(text()).toContain("You declined. Nothing was sent.");
-    await press("Cancel payment");
+    await press("Cancel");
     expect(calls.onCancel).toHaveBeenCalledTimes(1);
     expect(button("Pay wavemaker.pirate")!.disabled).toBe(false);
     expect(button("Pay nightowl.pirate")!.disabled).toBe(false);
@@ -137,10 +149,7 @@ describe("one payment at a time", () => {
     await calls.home();
     await press(/Pay winners.*Checking payment/);
     expect(text()).toContain("Checking this payment");
-    await press("Check again");
     expect(winnerIds(calls.onCheck.mock.calls[0]![0])).toEqual(["nightowl"]);
-    await press("Send again");
-    expect(winnerIds(calls.onResend.mock.calls[0]![0])).toEqual(["nightowl"]);
   });
 
   test("another task's Pay waits for the open one", async () => {
@@ -158,7 +167,7 @@ describe("a declined payment", () => {
   const expectDeclined = () => {
     expect(text()).toContain("You declined. Nothing was sent.");
     expect(button("Approve in wallet")).not.toBeNull();
-    expect(button("Cancel payment")).not.toBeNull();
+    expect(button("Cancel")).not.toBeNull();
   };
 
   test("comes back as declined after closing", async () => {
@@ -170,6 +179,19 @@ describe("a declined payment", () => {
     await close();
     await press(/Finish a payment/);
     expectDeclined();
+  });
+
+  test("a cancel that fails says so in place of the line, and can be tried again", async () => {
+    const calls = await mount([winnersTask({ open: { declined: true } })]);
+    calls.onCancel.mockRejectedValueOnce(new Error("offline"));
+    await press(/Finish a payment/);
+    expectDeclined();
+    await press("Cancel");
+    expect(text()).toContain("Couldn’t cancel. Try again.");
+    expect(text()).not.toContain("You declined");
+    await press("Cancel");
+    expect(calls.onCancel).toHaveBeenCalledTimes(2);
+    expect(button(/Finish a payment/)).toBeNull();
   });
 
   test.each<[string, OpenPayment]>([
@@ -185,67 +207,83 @@ describe("a declined payment", () => {
 });
 
 const checking = () => [winnersTask({ checking: true })];
-const noPayButton = () => {
-  expect(button("Approve in wallet")).toBeNull();
-  expect(button(/^Review \$/)).toBeNull();
-};
-
-describe("Check again", () => {
-  test.each([
-    ["uncertain", "Still checking."],
-    ["wrong_account", "Wrong account. Open the payout account in your wallet."],
-    ["not_enough", "Not enough money. Still checking."],
-  ] as const)("%s stays on the check and says so", async (outcome, line) => {
-    await mount(checking(), { onCheck: outcome });
-    await press(/Pay winners.*Checking payment/);
-    await press("Check again");
-    expect(text()).toContain(line);
+describe("a payment that may be out is looked for by itself", () => {
+  const noPay = () => {
+    expect(button("Cancel")!.disabled).toBe(false);
+    expect(button("Approve in wallet")).toBeNull();
+    expect(button(/^Review \$|Send again/)).toBeNull();
+  };
+  const stillChecking = () => {
     expect(text()).toContain("Checking this payment");
-    noPayButton();
-  });
+    expect(document.querySelector('[data-status-glyph="waiting"]')).not.toBeNull();
+    expect(button("Check again")).toBeNull();
+    noPay();
+  };
+  const stopped = () => {
+    expect(text()).toContain("Couldn’t confirm the payment");
+    // The reason takes the place of the usual line.
+    expect(text()).not.toContain("Nothing else can be paid until it clears.");
+    expect(button("Check again")).not.toBeNull();
+    noPay();
+  };
 
-  test("done says Paid", async () => {
-    await mount(checking(), { onCheck: "done" });
+  test("nothing found and no reply stay on the check; a reason stops it and says why", async () => {
+    const calls = await mount(checking());
     await press(/Pay winners.*Checking payment/);
+    stillChecking();
+    await calls.look("no reply");
+    stillChecking();
+    await calls.look("wrong_account");
+    stopped();
+    expect(text()).toContain("Wrong account. Open the payout account in your wallet.");
+    await calls.look("no reply");
+    stopped();
+    expect(text()).toContain("Wrong account. Open the payout account in your wallet.");
+    await close();
+    await press(/Pay winners.*Checking payment/);
+    stopped();
+    const looks = calls.onCheck.mock.calls.length;
+    await calls.answers("uncertain");
     await press("Check again");
+    expect(calls.onCheck.mock.calls.length).toBe(looks + 1);
+    stillChecking();
+    await calls.look("not_enough");
+    stopped();
+    expect(text()).toContain("Not enough money.");
+    // Behind that screen it goes on, and moves on by itself.
+    await calls.look("done");
     expect(page().getByRole("heading", { name: "Paid" })).toBeTruthy();
+    expect(calls.onPay).not.toHaveBeenCalled();
+    expect(calls.onCancel).not.toHaveBeenCalled();
   });
 
-  test("cancelled certainly sent nothing: declined, with Approve and Cancel", async () => {
-    await mount(checking(), { onCheck: "cancelled" });
+  test("found: says Paid and looks no more", async () => {
+    const calls = await mount(checking());
     await press(/Pay winners.*Checking payment/);
-    await press("Check again");
+    await calls.look("done");
+    expect(page().getByRole("heading", { name: "Paid" })).toBeTruthy();
+    const looks = calls.onCheck.mock.calls.length;
+    document.dispatchEvent(new Event("visibilitychange"));
+    await settle();
+    expect(calls.onCheck.mock.calls.length).toBe(looks);
+  });
+
+  test("found while its screen is closed: the row clears by itself", async () => {
+    const calls = await mount(checking());
+    expect(button(/Pay winners.*Checking payment/)).not.toBeNull();
+    await calls.look("done");
+    expect(button(/Checking payment/)).toBeNull();
+  });
+
+  test("certainly sent nothing: declined, with Approve and Cancel", async () => {
+    const calls = await mount(checking());
+    await press(/Pay winners.*Checking payment/);
+    await calls.look("cancelled");
     expect(text()).toContain("You declined. Nothing was sent.");
-    expect(button("Cancel payment")).not.toBeNull();
+    expect(button("Cancel")).not.toBeNull();
     await close();
     await press(/Finish a payment/);
     expect(text()).toContain("You declined. Nothing was sent.");
-  });
-});
-
-describe("Send again", () => {
-  test.each([
-    ["uncertain", "Still checking."],
-    ["cancelled", "You declined. Nothing new was sent."],
-    ["wrong_account", "Wrong account. Open the payout account in your wallet."],
-    ["not_enough", "Not enough prize money to send again."],
-  ] as const)("%s stays on the check and never offers Pay", async (outcome, line) => {
-    await mount(checking(), { onResend: outcome });
-    await press(/Pay winners.*Checking payment/);
-    await press("Send again");
-    expect(text()).toContain(line);
-    expect(text()).toContain("Checking this payment");
-    noPayButton();
-    await close();
-    await press(/Pay winners.*Checking payment/);
-    noPayButton();
-  });
-
-  test("done says Paid", async () => {
-    await mount(checking(), { onResend: "done" });
-    await press(/Pay winners.*Checking payment/);
-    await press("Send again");
-    expect(page().getByRole("heading", { name: "Paid" })).toBeTruthy();
   });
 });
 

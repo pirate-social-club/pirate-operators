@@ -147,7 +147,7 @@ At `prepared`, the answer tool prints the `controller` and `publisher` addresses
 
 Plan and arm only after Approval 1, while `before-install` is waiting. An answer to `prepared` that contains `enrollmentArmed` is refused. Until arming, the owner's page shows “Waiting for registration to open”, and `before-install` refuses with `registration_closed`. The page reads the change within 15 seconds and then offers Approval 2 by itself, but the owner still waits for the invitation. `registration_service_outdated` means that the enrollment service must be upgraded first.
 
-While enrollment is armed, `observe` reports `prepared`. Only the reply to `arm-service` reports `armed`. If disarming gives no clear result, do not repeat it and tell the reviewer.
+While enrollment is armed, `observe` reports `prepared`. Only the reply to `arm-service` reports `armed`. If disarming answers `disarm_outcome_unknown` or `origin_unconfirmed_preserve_journal`, the service may still be open: repeat the same command until it answers `contained` or `closed`. After `disarm_outcome_unknown_do_not_retry` do not repeat it, and tell the reviewer.
 
 ## Before Connect, Approvals 1 through 4 and site sign-in
 

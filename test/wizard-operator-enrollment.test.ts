@@ -148,14 +148,24 @@ test("a confirmed registration ends as closed, and contained does not rule one o
   assert.equal((await hidden.run("observe")).phase, "closed", "observe finds the registration afterwards");
 });
 
-test("an unknown outcome never reports disarmed and is never sent twice", async (t) => {
+// A lost opening is never sent twice. A lost removal is: while the same version
+// still serves with the key, repeating it is harmless, and nothing else removes it.
+test("an unknown outcome never reports disarmed, and only a removal is sent again", async (t) => {
   const disarming = await enrollmentService(t);
   await disarming.run("arm-service");
   disarming.world.lost = true;
-  await assert.rejects(disarming.run("disarm"));
-  await assert.rejects(disarming.run("disarm"), { code: "disarm_outcome_unknown_do_not_retry" });
+  for (let n = 0; n < 2; n++) await assert.rejects(disarming.run("disarm"), { code: "disarm_outcome_unknown" });
   assert.equal(disarming.world.worker.armed, true, "the service is still open in this case");
-  assert.deepEqual(disarming.world.changes, [true, false]);
+  assert.deepEqual(disarming.world.changes, [true, false, false]);
+  // Another armed version is not ours to remove.
+  const ours = disarming.world.worker;
+  disarming.world.worker = { versionId: "version-other", armed: true };
+  await assert.rejects(disarming.run("disarm"), { code: "disarm_outcome_unknown_do_not_retry" });
+  assert.equal(disarming.world.changes.length, 3);
+  disarming.world.worker = ours;
+  disarming.world.lost = false;
+  assert.equal((await disarming.run("disarm")).phase, "contained");
+  assert.equal(disarming.world.worker.armed, false);
 
   const arming = await enrollmentService(t);
   arming.world.lost = true;

@@ -1,5 +1,6 @@
-import { removeVideo } from "./community-video-publication.ts";
+import { removeVideo, videoRemoved } from "./community-video-publication.ts";
 import type { CommunityMedia } from "./community-media.ts";
+import { MEDIA_LEASE_MS } from "./community-media-jobs.ts";
 import { publicIpfsCacheKey } from "./public-ipfs-cache.ts";
 import {
   VIDEO_CONSENT,
@@ -77,6 +78,31 @@ export async function eraseCommunityMedia(
   }
 }
 
+/** A worker may write a late object after a removal, but not long after its
+ * lease has ended. Until this long after this process first swept the finished
+ * removal, every sweep looks for one; after that, one sweep an hour does. Each
+ * look costs three synced disk writes per row, for ever. */
+const LATE_OBJECT_MS = 5 * MEDIA_LEASE_MS;
+const SETTLED_SWEEP_MS = 60 * 60_000;
+const settledSweeps = new Map<string, { first: number; last: number }>();
+function sweptEnough(service: CommunityMedia, record: MediaRecord) {
+  const key = `${record.communityId}:${record.id}`,
+    now = service.ports.now();
+  if (record.erasePending || record.sourceKey || record.renditionKey || !videoRemoved(record)) {
+    settledSweeps.delete(key);
+    return false;
+  }
+  const seen = settledSweeps.get(key);
+  // A clock that went back proves nothing.
+  if (!seen || now < seen.last) {
+    settledSweeps.set(key, { first: now, last: now });
+    return false;
+  }
+  if (now - seen.first >= LATE_OBJECT_MS && now - seen.last < SETTLED_SWEEP_MS) return true;
+  seen.last = now;
+  return false;
+}
+
 /** Finishes removals of public clips and does nothing else: no clip is expired,
  * processed or published here. Each attempt keeps its own failure. */
 export async function finishPublicRemovals(service: CommunityMedia) {
@@ -144,7 +170,7 @@ export async function recoverCommunityMedia(
       record = saved;
     }
     if (terminal(record)) {
-      await service.erase(record);
+      if (!sweptEnough(service, record)) await service.erase(record);
       continue;
     }
     if (

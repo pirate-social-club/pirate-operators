@@ -43,18 +43,22 @@ const winners = (patch: Partial<Extract<RewardTask, { kind: "winners" }>> = {}) 
 
 /** Calls that wait until the test answers them. */
 function waiting<T>() {
-  const out: { readonly id: string; readonly answer: (value: T) => void }[] = [];
+  const out: { readonly id: string; readonly answer: (value: T) => void; readonly fail: () => void }[] = [];
   let most = 0;
   const open = new Map<string, number>();
   const call = vi.fn((id: string) => {
     open.set(id, (open.get(id) ?? 0) + 1);
     most = Math.max(most, open.get(id)!);
-    return new Promise<T>((resolve) => {
+    return new Promise<T>((resolve, reject) => {
       out.push({
         id,
         answer: (value) => {
           open.set(id, open.get(id)! - 1);
           resolve(value);
+        },
+        fail: () => {
+          open.set(id, open.get(id)! - 1);
+          reject(new Error("offline"));
         },
       });
     });
@@ -67,6 +71,10 @@ function waiting<T>() {
       out[index]!.answer(value);
       await settle();
     },
+    async fail() {
+      out.at(-1)!.fail();
+      await settle();
+    },
   };
 }
 
@@ -77,7 +85,6 @@ async function mount(list: readonly RewardTask[], accounts?: readonly AccountTas
   const answering = waiting<PaymentAnswer>();
   const onPay = vi.fn((item: RewardTask) => pay.call(item.id));
   const onCheck = vi.fn((item: RewardTask) => check.call(item.id));
-  const onResend = vi.fn((item: RewardTask) => check.call(item.id));
   const onCancel = vi.fn((item: RewardTask) => cancelling.call(item.id));
   const [tasks, setTasks] = createSignal(list);
   let leave = () => {};
@@ -88,7 +95,7 @@ async function mount(list: readonly RewardTask[], accounts?: readonly AccountTas
       },
       songs: [],
       rewards: { drawing: "Closes 18:00", past: [] },
-      payments: { accounts: ACCOUNTS, onPay, onCheck, onResend, onCancel },
+      payments: { accounts: ACCOUNTS, onPay, onCheck, onCancel },
       money: accounts && { tasks: accounts, onAnswer: (id) => answering.call(id) },
     });
     leave = pages.leave;
@@ -109,7 +116,6 @@ async function mount(list: readonly RewardTask[], accounts?: readonly AccountTas
     answering,
     onPay,
     onCheck,
-    onResend,
     onCancel,
     async refresh(next: readonly RewardTask[]) {
       setTasks(next);
@@ -163,13 +169,13 @@ test("closing while it cancels keeps every button waiting, and the answer closes
   await openWinners();
   await press("Approve in wallet");
   await wallet.pay.answer("cancelled");
-  await press("Cancel payment");
+  await press("Cancel");
   await close();
   await press(/Finish a payment/);
-  expect(disabled("Approve in wallet", "Cancel payment")).toEqual([true, true]);
+  expect(disabled("Approve in wallet", "Cancel")).toEqual([true, true]);
   await wallet.cancelling.answer();
   expect(button("Approve in wallet")!.disabled).toBe(false);
-  expect(button("Cancel payment")).toBeNull();
+  expect(button("Cancel")).toBeNull();
   expect(text()).not.toContain("You declined");
   expect(wallet.onPay).toHaveBeenCalledTimes(1);
   expect(wallet.pay.most()).toBe(1);
@@ -180,7 +186,7 @@ test("a late cancel does not close the screen opened since", async () => {
   await openWinners();
   await press("Approve in wallet");
   await wallet.pay.answer("cancelled");
-  await press("Cancel payment");
+  await press("Cancel");
   await close();
   await press(/Buy today’s tickets/);
   await wallet.cancelling.answer();
@@ -193,26 +199,27 @@ test("Approve pressed during a cancel does nothing", async () => {
   await openWinners();
   await press("Approve in wallet");
   await wallet.pay.answer("cancelled");
-  await press("Cancel payment");
-  expect(disabled("Approve in wallet", "Cancel payment")).toEqual([true, true]);
+  await press("Cancel");
+  expect(disabled("Approve in wallet", "Cancel")).toEqual([true, true]);
   await press("Approve in wallet");
   expect(wallet.onPay).toHaveBeenCalledTimes(1);
   await wallet.cancelling.answer();
   expect(wallet.pay.most()).toBe(1);
 });
 
-test("while it checks, Check again, Send again and Cancel all wait, even reopened", async () => {
+test("looking for a payment holds nothing back, and a late look does not undo a cancel", async () => {
   const wallet = await mount([winners({ checking: true })]);
   await press(/Pay winners.*Checking payment/);
-  await press("Check again");
-  expect(disabled("Checking", "Send again", "Cancel payment")).toEqual([true, true, true]);
-  await close();
-  await press(/Pay winners.*Checking payment/);
-  expect(disabled("Checking", "Send again", "Cancel payment")).toEqual([true, true, true]);
-  await wallet.check.answer("uncertain");
-  expect(text()).toContain("Still checking.");
-  expect(disabled("Check again", "Send again", "Cancel payment")).toEqual([false, false, false]);
   expect(wallet.onCheck).toHaveBeenCalledTimes(1);
+  await press("Cancel");
+  expect(disabled("Cancel")).toEqual([true]);
+  await wallet.check.answer("done");
+  expect(text()).toContain("Checking this payment");
+  await wallet.cancelling.answer();
+  expect(button(/Checking payment|Finish a payment/)).toBeNull();
+  await press(/Pay winners/);
+  expect(button("Review $60")).not.toBeNull();
+  expect(wallet.check.most()).toBe(1);
   expect(wallet.onPay).not.toHaveBeenCalled();
 });
 
@@ -246,20 +253,18 @@ test("the holds refuse a second call before any screen has updated", async () =>
   const first = holds.send(item, pay);
   // No flush between these: the hold has to be there already.
   const again = holds.send(item, pay);
-  const looked = holds.check(item, pay);
-  const resent = holds.resend(item, pay);
   const withdrawn = holds.cancel(item, async () => {
     throw new Error("must not be called");
   });
   expect(work.call).toHaveBeenCalledTimes(1);
-  expect(await Promise.all([again, looked, resent, withdrawn])).toEqual([false, false, false, false]);
+  expect(await Promise.all([again, withdrawn])).toEqual([false, false]);
   await work.answer("uncertain");
   await first;
   expect(work.most()).toBe(1);
 });
 
 test.each(["not_enough", "wrong_account"] as const)(
-  "declined, then %s, still offers Cancel payment",
+  "declined, then %s, still offers Cancel",
   async (second) => {
     const wallet = await mount([winners()]);
     await openWinners();
@@ -267,13 +272,13 @@ test.each(["not_enough", "wrong_account"] as const)(
     await wallet.pay.answer("cancelled");
     await press("Approve in wallet");
     await wallet.pay.answer(second);
-    expect(button("Cancel payment")).not.toBeNull();
+    expect(button("Cancel")).not.toBeNull();
     if (second === "not_enough") {
       await press("Add prize money");
       await press("Back");
       expect(text()).toContain("You declined. Nothing was sent.");
     }
-    await press("Cancel payment");
+    await press("Cancel");
     await wallet.cancelling.answer();
     expect(wallet.onCancel).toHaveBeenCalledTimes(1);
     expect(button(/Finish a payment/)).toBeNull();
@@ -310,7 +315,7 @@ test.each(["tickets", "prize"] as const)("%s refused in the wallet says so and c
   await press(action);
   await wallet.pay.answer("cancelled");
   expect(text()).toContain("You declined. Nothing was sent.");
-  expect(button("Cancel payment")).toBeNull();
+  expect(button("Cancel")).toBeNull();
   await press(action);
   expect(text()).not.toContain("You declined");
   expect(wallet.pay.most()).toBe(1);
@@ -328,6 +333,19 @@ test("a payment check answers once, and leaves the screen that is showing it", a
   expect(button(/Add gas/)).not.toBeNull();
   expect(button(/Check a payment/)).toBeNull();
   expect(wallet.answering.call).toHaveBeenCalledTimes(1);
+});
+
+test("an answer that was not saved keeps the question with its buttons", async () => {
+  const wallet = await mount([], MONEY_TASKS);
+  await press(/Check a payment/);
+  await press("Yes");
+  await wallet.answering.fail();
+  expect(text()).toContain("Couldn’t save. Choose again.");
+  expect(text()).toContain("To 0x9a27…3f2e. Was this for a winner?");
+  expect(disabled("Yes", "No")).toEqual([false, false]);
+  await press("No");
+  await wallet.answering.answer("cleared");
+  expect(button(/Check a payment/)).toBeNull();
 });
 
 test("a late answer to a payment check closes no other screen", async () => {

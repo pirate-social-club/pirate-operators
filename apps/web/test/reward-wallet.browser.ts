@@ -324,7 +324,7 @@ test("late clipboard completion cannot mark another identity as copied", async (
   ).toHaveCount(0);
   expect(errors).toEqual([]);
 });
-test("quoted Max reviews exact fee/recipient; reload and explicit retry keep the frozen guard", async ({
+test("quoted Max reviews exact fee/recipient; a reload follows the same send to its end without a second call", async ({
   page,
 }) => {
   const errors = await fixture(page, "quoted"),
@@ -367,8 +367,20 @@ test("quoted Max reviews exact fee/recipient; reload and explicit retry keep the
     },
   ]);
   await page.reload();
-  await page.getByRole("button", { name: "Retry this send" }).click();
-  await expect.poll(() => count(page, "fixture_guard_calls")).toBe(2);
+  await expect(
+    page.getByRole("heading", { name: "Sending", exact: true }),
+  ).toBeVisible();
+  for (const name of ["Check again", "Retry this send", "Try again", "Cancel"])
+    await expect(page.getByRole("button", { name, exact: true })).toHaveCount(0);
+  const reads = await count(page, "fixture_reconciles");
+  await expect
+    .poll(() => count(page, "fixture_reconciles"), { timeout: 10_000 })
+    .toBeGreaterThan(reads);
+  await page.evaluate(() => localStorage.setItem("fixture_settled", "true"));
+  await expect(
+    page.getByRole("heading", { name: "Sent", exact: true }),
+  ).toBeVisible({ timeout: 15_000 });
+  expect(await count(page, "fixture_guard_calls")).toBe(1);
   expect(await count(page, "fixture_prepares")).toBe(1);
   expect(
     await page.evaluate(
@@ -376,12 +388,6 @@ test("quoted Max reviews exact fee/recipient; reload and explicit retry keep the
         JSON.parse(localStorage.getItem("fixture_intent")!).payment.guardNonce,
     ),
   ).toBe(before);
-  await page
-    .getByRole("button", { name: "Check again", exact: true })
-    .click();
-  await expect(
-    page.getByRole("heading", { name: "Sent", exact: true }),
-  ).toBeVisible();
   expect(errors).toEqual([]);
 });
 test("lost prepare response recovers the server intent before any fresh details or signing", async ({
@@ -404,31 +410,40 @@ test("lost prepare response recovers the server intent before any fresh details 
     dialog.getByRole("button", { name: "Max", exact: true }),
   ).toHaveCount(0);
   await dialog
-    .getByRole("button", { name: "Cancel send", exact: true })
+    .getByRole("button", { name: "Cancel", exact: true })
     .click();
   await dialog.getByRole("button", { name: "New send", exact: true }).click();
   await expect(dialog.getByLabel("To", { exact: true })).toHaveValue("");
   expect(await count(page, "fixture_guard_calls")).toBe(0);
 });
-test("unresolved guarded cancellation signs only the same payment ID and no token call", async ({
+test("after a declined send, trying again and cancelling both use the same payment ID", async ({
   page,
 }) => {
   await fixture(page, "quoted");
+  await page.evaluate(() => localStorage.setItem("fixture_declined", "true"));
   const dialog = await reviewQuoted(page);
   await dialog
     .getByRole("button", { name: "Send 0.028 test USDm", exact: true })
     .click();
   await expect(
-    dialog.getByRole("heading", { name: "Sending", exact: true }),
+    dialog.getByRole("heading", { name: "Not sent", exact: true }),
   ).toBeVisible();
   const before = await page.evaluate(
     () =>
       JSON.parse(localStorage.getItem("fixture_intent")!).payment.guardNonce,
   );
-  await dialog
-    .getByRole("button", { name: "Cancel send", exact: true })
-    .click();
+  await dialog.getByRole("button", { name: "Try again", exact: true }).click();
   await expect.poll(() => count(page, "fixture_guard_calls")).toBe(2);
+  const again = await page.evaluate(() =>
+    JSON.parse(localStorage.getItem("fixture_guard_request")!),
+  );
+  expect(again[1].data.slice(0, 74)).toBe(
+    `0x76bbf425${BigInt(before).toString(16).padStart(64, "0")}`,
+  );
+  await dialog
+    .getByRole("button", { name: "Cancel", exact: true })
+    .click();
+  await expect.poll(() => count(page, "fixture_guard_calls")).toBe(3);
   const request = await page.evaluate(() =>
     JSON.parse(localStorage.getItem("fixture_guard_request")!),
   );

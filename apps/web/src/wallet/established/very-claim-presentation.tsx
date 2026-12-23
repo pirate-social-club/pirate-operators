@@ -50,6 +50,22 @@ export function safeVerifierLaunchUrl(
 const PALM_SCAN_EXPLANATION =
   "You need a palm scan before you can claim. It takes about a minute.";
 
+/** Takes the place of the line under the heading. */
+function ClaimNotice(props: { notice?: string; noticeLang?: string; noticeDir?: "ltr" | "rtl" }) {
+  return (
+    <Type
+      as="p"
+      role="alert"
+      variant="body"
+      class="text-destructive-text"
+      lang={props.noticeLang}
+      dir={props.noticeDir}
+    >
+      {props.notice}
+    </Type>
+  );
+}
+
 export function VeryClaimPrompt(props: {
   amountLabel?: string;
   notice?: string;
@@ -86,22 +102,10 @@ export function VeryClaimPrompt(props: {
                 ? `Claim ${props.amountLabel}`
                 : "Claim your winnings"}
             </ModalTitle>
-            <ModalDescription>
-              {PALM_SCAN_EXPLANATION}
-            </ModalDescription>
+            <Show when={props.notice} fallback={<ModalDescription>{PALM_SCAN_EXPLANATION}</ModalDescription>}>
+              <ClaimNotice {...props} />
+            </Show>
           </ModalHeader>
-          <Show when={props.notice}>
-            <Type
-              as="p"
-              role="alert"
-              variant="body"
-              class="text-destructive-text"
-              lang={props.noticeLang}
-              dir={props.noticeDir}
-            >
-              {props.notice}
-            </Type>
-          </Show>
           <div class="flex w-full flex-col gap-2">
             <Button
               type="button"
@@ -183,19 +187,21 @@ export function VeryClaimPresentation(props: {
                 ? `Claim ${props.amountLabel}`
                 : "Claim your winnings"}
             </ModalTitle>
-            <ModalDescription>
-              <span role="status">
-                {isOpening()
-                  ? "Didn’t open. Press Claim again."
-                  : scanWithPhone()
-                    ? PALM_SCAN_EXPLANATION
-                    : waiting()
-                      ? "Waiting for Very. Come back here when you’re done."
-                      : props.accountLabel
-                        ? `Open Very to scan your palm, or scan the QR code below. You’ll return to ${props.accountLabel} and this win.`
-                        : "Open Very to scan your palm, or scan the QR code below."}
-              </span>
-            </ModalDescription>
+            <Show when={!props.notice} fallback={<ClaimNotice {...props} />}>
+              <ModalDescription>
+                <span role="status">
+                  {isOpening()
+                    ? "Didn’t open. Press Claim again."
+                    : scanWithPhone()
+                      ? PALM_SCAN_EXPLANATION
+                      : waiting()
+                        ? "Waiting for Very. Come back here when you’re done."
+                        : props.accountLabel
+                          ? `Open Very to scan your palm, or scan the QR code below. You’ll return to ${props.accountLabel} and this win.`
+                          : "Open Very to scan your palm, or scan the QR code below."}
+                </span>
+              </ModalDescription>
+            </Show>
           </ModalHeader>
           <Show when={!isOpening() && (props.qr || safeLaunchUrl())}>
             <div
@@ -253,18 +259,6 @@ export function VeryClaimPresentation(props: {
                 }}
               </Show>
             </div>
-          </Show>
-          <Show when={props.notice}>
-            <Type
-              as="p"
-              role="alert"
-              variant="body"
-              class="text-destructive-text"
-              lang={props.noticeLang}
-              dir={props.noticeDir}
-            >
-              {props.notice}
-            </Type>
           </Show>
           <div class="flex w-full flex-col gap-2">
             <Show when={!isOpening() && props.retrying}>

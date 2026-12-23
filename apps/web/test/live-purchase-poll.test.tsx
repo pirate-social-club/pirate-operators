@@ -1,4 +1,5 @@
-// One press of Verify purchase follows the same confirmation for a short, bounded time.
+// Before a payment is known, one press looks for a short, bounded time. Once the
+// service has seen one, the page follows it by itself until it is ready.
 // Only HTTP replies and time are simulated. The order view and its client are real.
 import { render } from "@solidjs/web";
 import { createSignal, flush } from "solid-js";
@@ -85,7 +86,7 @@ test("one press follows a purchase to ready without offering payment again", asy
   release();
   await page.pass(0);
   expect(page.text()).toMatch(/Preparing storage/);
-  await page.pass(4_000);
+  await page.pass(5_000);
   expect(page.button("Open camera")).toBeDefined();
   await page.pass(30_000);
   expect(page.reads.map(read => read.call)).toEqual(Array(4).fill(confirmation));
@@ -136,14 +137,16 @@ test.each(["ready", "expired", "failed"] as const)("a first %s answer is not ret
   expect(page.reads).toHaveLength(1);
 });
 
-test("a failed later read stops and keeps the warning not to pay again", async () => {
+test("a failed later read keeps the last answer and the page goes on", async () => {
   const page = await order("confirming", "failed", "ready");
   await page.verify();
-  await page.pass(50_000);
+  await page.pass(2_000);
   expect(page.reads).toHaveLength(2);
-  expect(page.text()).toMatch(/couldn’t check the purchase/);
-  expect(page.text()).toMatch(/Don’t pay again/);
+  expect(page.text()).toMatch(/Confirming payment. Don’t pay again/);
+  expect(page.text()).not.toMatch(/ouldn’t check/);
   expect(page.button("Review wallet order")).toBeUndefined();
+  await page.pass(10_000);
+  expect(page.button("Open camera")).toBeDefined();
 });
 
 test("leaving the page cancels a scheduled read and one in progress", async () => {
@@ -209,29 +212,40 @@ test("a release stops polling and refreshes the host once without reopening chec
   expect(page.button("Review wallet order")).toBeUndefined();
 });
 
-test("a purchase first seen on read six gets five minutes to become ready", async () => {
+test("a purchase first seen on read six is followed; after five minutes there is a button and it still goes on", async () => {
   const waiting = Array<"waiting">(5).fill("waiting");
-  const confirming = Array<"confirming">(73).fill("confirming");
-  const page = await order(...waiting, ...confirming, "preparing", "ready");
+  const confirming = Array<"confirming">(45).fill("confirming");
+  const page = await order(...waiting, ...confirming, "ready");
   await page.verify();
   await page.pass(20_000);
   expect(page.text()).toMatch(/Confirming payment/);
-  await page.pass(292_000);
-  expect(page.text()).toMatch(/Preparing storage/);
-  await page.pass(4_000);
-  expect(page.button("Open camera")).toBeDefined();
+  await page.pass(4.5 * 60_000);
+  expect(page.button("Check again")).toBeUndefined();
+  expect(page.button("Verify purchase")).toBeUndefined();
   await page.pass(60_000);
-  expect(page.reads).toHaveLength(80);
+  expect(page.button("Check again")?.disabled).toBe(false);
+  expect(page.text()).toMatch(/Confirming payment. Don’t pay again/);
+  expect(page.text()).toMatch(/Couldn’t check. Don’t pay again/);
+  expect(page.button("Review wallet order")).toBeUndefined();
+  const before = page.reads.length;
+  await page.pass(3 * 60_000);
+  expect(page.reads).toHaveLength(before + 3);
+  await page.pass(20 * 60_000);
+  expect(page.button("Check again")).toBeDefined();
+  expect(page.reads.every(read => read.call === confirmation)).toBe(true);
+  expect(page.state.most).toBe(1);
 });
 
-test("preparation shares the confirmation deadline, including the last check", async () => {
-  const page = await order("confirming", "preparing");
+test("nothing is asked while the page is hidden, and at once when it is shown", async () => {
+  const page = await order("confirming", "confirming", "ready");
   await page.verify();
-  await page.pass(299_999);
-  expect(page.reads).toHaveLength(75);
-  await page.pass(1);
-  expect(page.reads).toHaveLength(76);
-  await page.pass(90_000);
-  expect(page.reads).toHaveLength(76);
-  expect(page.button("Verify purchase")?.disabled).toBe(false);
+  Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+  try {
+    document.dispatchEvent(new Event("visibilitychange"));
+    await page.pass(10 * 60_000);
+    expect(page.reads).toHaveLength(1);
+  } finally { Reflect.deleteProperty(document, "visibilityState"); }
+  document.dispatchEvent(new Event("visibilitychange"));
+  await page.pass(0);
+  expect(page.reads).toHaveLength(2);
 });

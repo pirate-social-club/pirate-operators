@@ -51,6 +51,10 @@ export const NameLimit: Story = {
   render: () => <EnsPage {...first} blocked="name-limit" />,
 };
 export const SetContent: Story = { name: "ens-set-content", render: () => <EnsPage {...published} /> };
+export const Waiting: Story = {
+  name: "ens-waiting",
+  render: () => <EnsPage {...published} check="missing" waiting />,
+};
 export const PointsElsewhere: Story = {
   name: "ens-points-elsewhere",
   render: () => <EnsPage {...published} check="elsewhere" />,
@@ -61,9 +65,28 @@ export const Connected: Story = {
 };
 export const PublishUpdateBeforeCheck: Story = {
   name: "ens-publish-update-before-check",
-  render: () => <EnsPage {...published} check="missing" onPublish={act} />,
+  render: () => <EnsPage {...published} check="missing" onPublish={act} waiting />,
 };
 export const PublishUpdate: Story = {
   name: "ens-publish-update",
   render: () => <EnsPage {...published} check="found" onPublish={act} />,
+};
+export const RenewalFails: Story = {
+  name: "ens-renewal-fails",
+  render: () => (
+    <EnsPage
+      {...published}
+      check="found"
+      onPublish={act}
+      renewal="This name wasn’t renewed for two days. After seven days it stops opening your page. Choose Publish update. If that fails, ask the administrator of this server."
+    />
+  ),
+};
+export const LiveEnsAttention: Story = {
+  name: "live-ens-attention",
+  render: () => (
+    <StatusPage domain={domain} kind="live">
+      <EnsRow attention content={content} name={name} onOpen={act} />
+    </StatusPage>
+  ),
 };

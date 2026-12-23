@@ -97,6 +97,8 @@ export async function deliver(ctx: Context, records: Records) {
     registrationHash: tx, credential: reference, sealDigest };
   const handback = hashJson(receiver);
 
+  // Nothing reaches the server before the registration service is closed.
+  await step("disarm", "repeat", ctx.close, evidence(path("closed")));
   await step("receiver", "repeat", () => remember(dir, "receiver", receiver), evidence(path("receiver")));
   await step("stage", "repeat", async () => {
     const result = await io.host(p, "stage", { receiver, packet });

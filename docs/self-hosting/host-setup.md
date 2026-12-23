@@ -40,7 +40,17 @@ No contract depends on a server key, address or certificate. If you leave `commu
 
 Never send Dance before `launch-contracts.ts --action verify` reports Learning as `verified`. See [launch contract sends](launch-contracts.md).
 
-## 1. Check the shipment
+## 1. Get the shipment
+
+If the release is public, [download it on the server](upgrade.md#download-a-release) with one command. That checks every file against the release digest, which is `shipmentSha256`. Then take the setup program from it:
+
+```sh
+SHIPMENT=/srv/pirate-downloads/$COMMIT
+tar -xf "$SHIPMENT/release-primary.tar" --strip-components=4 \
+  release/source/deploy/linux/web2-host-setup-cli.py release/source/deploy/linux/web2-host-setup
+```
+
+Name that folder as `shipment.directory` in step 2. The rest of this step is for six files that came another way.
 
 Get `shipmentSha256`, `receiverSha256` and `setupSha256` from the person who approved the release, by a separate route. As an ordinary user, put the six files in a private folder and compare. The receiver refuses to run as root.
 

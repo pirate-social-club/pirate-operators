@@ -1,6 +1,7 @@
-import { createEffect, createSignal, onCleanup, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, onCleanup, Show } from "solid-js";
 import { formatUnits } from "viem";
-import { Button } from "../design-system.ts";
+import { checkUntilAnswered, type Checking } from "../../../../packages/page/check-until-answered.ts";
+import { Button, Spinner } from "../design-system.ts";
 import { CheckoutUnavailable, stillSettling, whileSettling, type LiveCheckout } from "../live/live-checkout.ts";
 import { sponsorReview, type MountedFunding } from "./live-storage-review.ts";
 import { createRecoveryWallet, pendingStoragePurchase } from "./live-storage-recovery.ts";
@@ -124,6 +125,12 @@ function WalletSteps(props: Pick<PayerProps, "open" | "canPay" | "canCheck" | "s
   const [last, setLast] = createSignal<WalletResult>();
   const [notice, setNotice] = createSignal("");
   const [stopped, setStopped] = createSignal(false);
+  const [quiet, setQuiet] = createSignal(false);
+  /** An approval was sent and is not confirmed yet. */
+  const awaiting = createMemo(() => {
+    const result = last();
+    return result?.state === "pending" && result.action === "approve" ? result.hash : undefined;
+  });
   const lifetime = new AbortController();
   const visible = () => document.visibilityState === "visible";
   let wallet: ReturnType<typeof createRecoveryWallet> | undefined;
@@ -141,7 +148,8 @@ function WalletSteps(props: Pick<PayerProps, "open" | "canPay" | "canCheck" | "s
     setNotice(problems.cancelled);
   };
   // A mobile wallet may hide the browser until it answers the signing request.
-  const visibility = () => { if (!visible() && !wallet?.sending()) stop(); };
+  // Nothing can be spent while an approval is only being waited for.
+  const visibility = () => { if (!visible() && !wallet?.sending() && !awaiting()) stop(); };
   const accounts = (values?: unknown) => {
     if (!Array.isArray(values) || String(values[0]).toLowerCase() !== calls.payer) stop();
   };
@@ -179,36 +187,63 @@ function WalletSteps(props: Pick<PayerProps, "open" | "canPay" | "canCheck" | "s
           current, visible, canSubmit: () => props.canPay, signal: lifetime.signal,
         });
       }
-      const result = await wallet[action]();
-      // Closing the review cancels the wait, not an already dispatched buy.
-      if ((result.state === "pending" || result.state === "unknown") && result.action === "buy")
-        props.submitted(result.hash, action === "buy" && result.state === "pending" && Boolean(result.hash));
-      if (!current()) { stop(); return; }
-      setLast(result);
-      if (result.state === "connected") setConnected(true);
-      else if (result.state === "estimate") {
-        if (!props.canPay) return;
-        refreshTimer = setTimeout(() => {
-          setLast(undefined);
-          setNotice(problems.check_required);
-        }, Math.max(0, result.validUntilMs - Date.now()));
-      } else if (result.state === "purchase_mined" || result.state === "purchase_failed") {
-        props.receipt(result.state === "purchase_mined" ? "mined" : "reverted", result.hash);
-        setStopped(true);
-      } else if (result.state === "pending" || result.state === "unknown") {
-        if (result.action === "approve" && result.hash) {
-          setApproval(result.hash);
-          setNotice("Approval sent. Check again after it confirms.");
-        } else if (result.action === "buy" && result.hash) {
-          if (action === "check") props.receipt("pending", result.hash);
-        } else if (result.action) {
-          if (result.action === "approve") setNotice("Check your wallet. Don’t pay again.");
-          setStopped(true);
-        } else setNotice("A wallet request is already open.");
-      } else setNotice(problems[result.state]);
+      show(await wallet[action](), action);
     } catch { setNotice(problems.unavailable); }
-    finally { if (!lifetime.signal.aborted) setBusy(false); }
+    // Also after a stop, such as a phone hiding the page behind its wallet: the
+    // page asks the service again only once no wallet step is running.
+    finally { setBusy(false); }
   }
+
+  function show(result: WalletResult, action: "connect" | "check" | "approve" | "buy") {
+    // Closing the review cancels the wait, not an already dispatched buy.
+    if ((result.state === "pending" || result.state === "unknown") && result.action === "buy")
+      props.submitted(result.hash, action === "buy" && result.state === "pending" && Boolean(result.hash));
+    if (!current()) { stop(); return; }
+    setLast(result);
+    if (result.state === "connected") setConnected(true);
+    else if (result.state === "estimate") {
+      if (!props.canPay) return;
+      refreshTimer = setTimeout(() => {
+        setLast(undefined);
+        setNotice(problems.check_required);
+      }, Math.max(0, result.validUntilMs - Date.now()));
+    } else if (result.state === "purchase_mined" || result.state === "purchase_failed") {
+      props.receipt(result.state === "purchase_mined" ? "mined" : "reverted", result.hash);
+      setStopped(true);
+    } else if (result.state === "pending" || result.state === "unknown") {
+      if (result.action === "approve" && result.hash) {
+        setApproval(result.hash);
+      } else if (result.action === "buy" && result.hash) {
+        if (action === "check") props.receipt("pending", result.hash);
+      } else if (result.action) {
+        if (result.action === "approve") setNotice("Check your wallet. Don’t pay again.");
+        setStopped(true);
+      } else setNotice("A wallet request is already open.");
+    } else setNotice(problems[result.state]);
+  }
+
+  // A check asks the wallet for its state and never for a signature.
+  let approvalCheck: Checking | undefined;
+  createEffect(awaiting, hash => {
+    if (!hash) return;
+    const checks = checkUntilAnswered({
+      async ask() {
+        if (!wallet || busy() || !props.canCheck || lifetime.signal.aborted) return false;
+        const result = await wallet.check();
+        if (lifetime.signal.aborted || busy()) return false;
+        if (result.state === "pending" && result.action === "approve") return false;
+        if (result.state === "busy" || result.state === "hidden") return false;
+        if (result.state === "unavailable" || result.state === "settling") throw new Error(result.state);
+        setNotice("");
+        show(result, "check");
+        return true;
+      },
+      patienceMs: 5 * 60_000,
+      onQuiet: setQuiet,
+    });
+    approvalCheck = checks;
+    return () => { checks.stop(); setQuiet(false); };
+  });
 
   const estimate = () => {
     const view = last();
@@ -221,13 +256,15 @@ function WalletSteps(props: Pick<PayerProps, "open" | "canPay" | "canCheck" | "s
       <span>Payer</span><code class="select-all break-all text-xs sm:text-sm">{calls.payer}</code>
       <span>Storage owner</span><code class="select-all break-all text-xs sm:text-sm">{calls.owner}</code>
     </div>
-    <Show when={props.open}>
-      <p>Approve the exact amount, then buy storage. Approval lasts until spent or revoked.</p>
+    <Show when={props.open && !notice() && !awaiting() && !estimate()?.replaces}>
       <p>Start within about four days.</p>
     </Show>
     <details class="min-w-0 rounded-xl border border-border-soft p-3">
       <summary class="cursor-pointer">Transaction details</summary>
       <div class="mt-3 grid min-w-0 gap-2 break-all">
+        <Show when={props.open}>
+          <p>Approve the exact amount, then buy storage. Approval lasts until spent or revoked.</p>
+        </Show>
         <p>Both requests send 0 xDAI. Network fees are separate.</p>
         <p>1. Approve {calls.total} PLUR on xBZZ {calls.token}</p>
         <p>Spender and purchase contract {calls.postage}</p>
@@ -238,8 +275,19 @@ function WalletSteps(props: Pick<PayerProps, "open" | "canPay" | "canCheck" | "s
       </div>
     </details>
     <Show when={approval()} keyed>{hash => <TransactionLink label="Approval" hash={hash} />}</Show>
-    <Show when={notice()}><p role="status">{notice()}</p></Show>
-    <Show when={!stopped() && props.canCheck}>
+    <Show when={notice() && (stopped() || !awaiting())}><p role="status">{notice()}</p></Show>
+    <Show when={!stopped() && awaiting()}>
+      <Show when={quiet()} fallback={
+        <div class="flex items-center gap-2">
+          <Spinner class="size-5 shrink-0" decorative />
+          <p role="status">Approval sent. Waiting for it to confirm.</p>
+        </div>
+      }>
+        <p role="status">{problems.unavailable}</p>
+        <Button onClick={() => approvalCheck?.again()}>Check again</Button>
+      </Show>
+    </Show>
+    <Show when={!stopped() && props.canCheck && !awaiting()}>
       <Show when={estimate()} keyed fallback={
         <Button disabled={busy()} onClick={() => void act(connected() ? "check" : "connect")}>
           {connected() ? "Check wallet" : "Connect wallet"}
@@ -250,7 +298,7 @@ function WalletSteps(props: Pick<PayerProps, "open" | "canPay" | "canCheck" | "s
             {current => <p class="[overflow-wrap:anywhere]">This wallet currently allows {formatUnits(current(), 16)} xBZZ for storage
               purchases. Approving changes it to exactly {props.order.funding.amountDisplay}.</p>}
           </Show>
-          <p>Estimated fee {formatUnits(fee.feeWei, 18)} xDAI. Confirm the fee in your wallet.</p>
+          <dl class="flex justify-between gap-3"><dt>Fee</dt><dd>About {formatUnits(fee.feeWei, 18)} xDAI</dd></dl>
           <Button disabled={busy()} onClick={() => void act(fee.action)}>
             {fee.action === "buy" ? "Buy storage" : fee.replaces ? "Change approval" : "Approve xBZZ"}
           </Button>

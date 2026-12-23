@@ -66,10 +66,9 @@ The CLI never calls prepare, redeem or a top-up endpoint.
    host, HTTPS origin, community, Directory deployment and installation,
    controller, publisher, configuration CID, notice, policy and revision.
    This checks the stock bundle, primary ledger, original nonce, gas budget,
-   registrar permission and exact simulation at safe and latest heads.
-   Both `plan` and a new `arm-service` need a fresh safe block, including
-   for a first installation. Run
-   [`launch-safe-block.ts prompt`](launch-commands.md#safe-block-age) first.
+   registrar permission and exact simulation at the newest block.
+   Both `plan` and a new `arm-service` need a fresh newest block. Run
+   [`launch-safe-block.ts setup`](launch-commands.md#safe-block-age) first.
    An existing signed transaction instead yields `observe-only`. Skip
    activation and proceed directly to observation.
 2. Set `REVIEW` to the reviewed `review` digest from the command output.
@@ -98,9 +97,14 @@ The CLI never calls prepare, redeem or a top-up endpoint.
    `closed` requires fresh safe evidence as well as verified removal.
    `contained` confirms removal only. It is the normal result while the
    safe block catches up. Repeat observation later or when reads recover.
+   `disarm_outcome_unknown` means that the reply was lost and the service may
+   still be open. Repeat the same command. It removes the key again only while
+   the version that you armed still serves.
 
-For a first installation, after verified removal you can continue while the
-safe block catches up. If the Wizard has authenticated the original transaction,
+For a first installation you can continue while the safe block catches up.
+This read also works while the service is still open, so that closing can run
+beside the next steps. Close it at once in any case. If a removal has started,
+it must be verified before this read. If the Wizard has authenticated the original transaction,
 run the following read against the same journal.
 
 ```sh
@@ -108,7 +112,7 @@ node harness/enrollment-origin-cli.ts observe-inclusion "$REQUEST" "$REVIEW"
 ```
 
 Only `included` permits the [early registration export](launch-commands.md#original-registration). Use the file named in `inclusionFile`. It is `inclusion.json` unless the network moved the registration to another block.
-The command checks the live disarmed version, the sole reviewed nonce,
+The command checks the live version, open or closed, the sole reviewed nonce,
 the primary ledger receipt and the canonical transaction and events.
 It cannot arm, sign or send. A failed read leaves setup pending. Reconcile
 the original registration through the authenticated Wizard status path.

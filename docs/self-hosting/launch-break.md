@@ -2,6 +2,8 @@
 
 This is a rehearsal path for the [bare server guide](../BARE-SERVER-GUIDE.md). The guide's restrictions on service keys and recognition signing still apply. The program has no authority to approve for an owner. The operator must already have authority for the existing issuer commands. Never widen a login to get past a refusal.
 
+[Setup with one start](launch-setup.md) runs this handoff and the opening of registration before it. Use this page alone only when registration was opened by hand.
+
 ## Before you start
 
 Use the operator tools of the release you install, unpacked and checked as in step 1 of the guide. The release must contain `harness/launch-break.ts`. An older release has to use the manual commands of step 9.
@@ -89,7 +91,7 @@ Allow at most 22 hours since inspection when deploying and 24 hours at a write. 
 
 ## During the handoff
 
-The program waits for saved registration from this enrollment. Until containment is confirmed, registration may be open. On interruption see “Approval 2, Install on this server”. Close registration with `node harness/enrollment-origin-cli.ts disarm "$REQUEST" "$REVIEW"`. Never rearm after a send. Keep all four owner approvals separate. The program never opens an owner session.
+The program waits for saved registration from this enrollment and closes the registration service as soon as it is sent. It then reads it from the chain. If nothing is sent, this program does not close the service by itself, because it was opened by hand. [Setup with one start](launch-setup.md#how-long-registration-is-open) does. Closing runs beside signing, packaging and the deployment. Nothing is handed to the server before closing is confirmed. If closing fails, no further step starts and the program says “THE REGISTRATION SERVICE COULD NOT BE CLOSED”. If it stops for another reason after the registration, it closes the service before it ends. Until the program reports “The registration service is closed.”, registration may be open. On interruption see “Approval 2, Install on this server”. Close registration with `node harness/enrollment-origin-cli.ts disarm "$REQUEST" "$REVIEW"`. Never rearm after a send. Keep all four owner approvals separate. The program never opens an owner session.
 
 The operator can create only the exact absent approvals that follow from the reviewed plan. The machine login lists and reads back each value at version one. Without an existing write right, arrange for the administrator to be available before the group starts. Obtain the reviewer’s approval of the printed block digest before pasting. Create only the missing names at the displayed destination. Never import with overwrite enabled. The digest covers the single JSON line without the newline. Do not log the block. The program waits for exact readback. A held request or unclear response requires reconciliation, with no second write. A loss between a clear refusal and saving its record also requires a person.
 
@@ -99,9 +101,11 @@ The owner may select Review limits. The command saves the delivery receipt and n
 
 The program ends before approval 4. Continue at the guide’s batch comparison, or for a site with songs only at “Hand over to the permanent service”. Use `registration-input.json` for the registration input. Keep approval 4, administrator removal and verification of absence of all five names, handover and opening the site in the guide. Recovery can already be absent.
 
+The duration of every step and command is in `timing.jsonl` in the same folder. It holds names and times only.
+
 ## If a reply is lost
 
-Keep the private journal, numbered attempts, comparisons, original package, dispatch claim and evidence. Never delete a marker. Use the same invocation after review. Read-only SSH queries tolerate ten consecutive connection errors. Local work may repeat with a fresh output. A new inventory attempt is allowed only before an exclusive bootstrap dispatch claim exists. After that, recovery only reads back the deployment. A signature or seal can be verified from its saved output. Missing output requires a person. Check key cleanup separately on a lost reply. A stage retry must use identical bytes. The owner’s page alone sends the attachment. Operator attach and health check the resulting state.
+Keep the private journal, numbered attempts, comparisons, original package, dispatch claim and evidence. Never delete a marker. Use the same invocation after review. Read-only SSH queries wait for a lost connection. Only `--check` stops after ten. Local work may repeat with a fresh output. A new inventory attempt is allowed only before an exclusive bootstrap dispatch claim exists. After that, recovery only reads back the deployment. A signature or seal can be verified from its saved output. Missing output requires a person. Check key cleanup separately on a lost reply. A stage retry must use identical bytes. The owner’s page alone sends the attachment. Operator attach and health check the resulting state.
 
 ### Missing issuer output
 

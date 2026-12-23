@@ -4,7 +4,7 @@ This guide takes one community from an empty Linux server to a public HTTPS site
 
 ## What you receive and from whom
 
-Version 1 has no public download and no public contact for outside teams. Continue only if you already work with someone who can act as `release_builder`, `service_operator` and `reviewer`. Ask them for the release, the operator tools, the signing site, room in the registrar, sponsorship and the review, all before you pay for anything.
+A release can be a public download, but there is no public contact for outside teams. Continue only if you already work with someone who can act as `release_builder`, `service_operator` and `reviewer`. Ask them for the release, the operator tools, the signing site, room in the registrar, sponsorship and the review, all before you pay for anything.
 
 The shortest route is a site with songs only. Set `"features": []` in step 3. You then need no Karaoke test token and no Learning or Dance contract, and there is no approval 4. You still need the community key in step 2, the ElevenLabs key and everything else in the table. Activities cannot be added later. Nobody has finished this route on a server yet.
 
@@ -353,7 +353,7 @@ If the site will have Dance, also run `sudo apt-get install --yes ffmpeg` now an
 
 Nothing may listen on ports 80 and 443. If `ufw` is active, run `sudo ufw allow 80/tcp` and `sudo ufw allow 443/tcp`. If user ID `1000` exists, setup uses that account for the site. On a fresh Ubuntu server it is often the administrator’s own account. That works. If it belongs to something else, use another server.
 
-Copy the six files to a private folder on the server with a tool that can resume, such as `rsync --partial`. The time depends on your line: 1.3 GB takes about 9 minutes at 20 Mbit/s. In the recorded run the copies took 5:39 in all. Then check them as an ordinary user, because the receiver refuses to run as root. The three digests came by another route.
+If the release is public, [download it on the server](self-hosting/upgrade.md#download-a-release) with one command, set `SHIPMENT` to its folder, and go on with the `tar` line. Use the same folder as `shipment.directory` below. Otherwise copy the six files to a private folder on the server with a tool that can resume, such as `rsync --partial`. The time depends on your line: 1.3 GB takes about 9 minutes at 20 Mbit/s. In the recorded run the copies took 5:39 in all. Then check them as an ordinary user, because the receiver refuses to run as root. The three digests came by another route.
 
 ```sh
 umask 077
@@ -406,9 +406,9 @@ Skip this without an ENS name. Ask the release builder first whether your releas
 1. The owner enters the name on [the names page](#choose-the-names).
 2. The owner opens the Wizard and pastes their Filebase key under Connect storage, as for every site. It also publishes the name.
 3. When the site is live, the owner opens the name on the Status page and chooses Publish.
-4. The owner copies the value from that page and sets it in the ENS app as the Content record of the name. This costs a small Ethereum fee, once. Then they choose Check.
+4. The owner copies the value from that page and sets it in the ENS app as the Content record of the name. This costs a small Ethereum fee, once. Then they choose Check once. The page keeps looking by itself until it says Connected. If it stops, the Check button is back.
 
-Setup makes the page and signs it. It publishes nothing and never changes the ENS name. The server renews the page every day and needs no further Ethereum fee.
+Setup makes the page and signs it. It publishes nothing and never changes the ENS name. The server renews the page every day and needs no further Ethereum fee. New songs and pictures appear by themselves, because the page reads the site each time it opens. If renewal keeps failing, the name’s row on Status says “Needs attention”, and its page says what the owner can do. That is after three failures in a row, or after two days without a renewal. A published page works for seven days without one.
 
 Do not use `ensName` together with `ensMirrorAdmissionFile`. Setup refuses that with `choices_ens_name_and_admission_file`.
 
@@ -426,7 +426,7 @@ Never use one Filebase bucket for a test server and a live name. The key of a bu
 
 #### Add a name later
 
-Both names are part of the policy that the host signs. Until setup shows the review, the owner can change them on [the names page](#choose-the-names). After that, a name can only be added together with a new release, and no command does that yet. Setup then refuses with `names_fixed_after_prepare`, or with `inputs_changed_after_prepare` for a change in `choices.json`. Ask the release builder before you promise a name to anyone.
+Both names are part of the policy that the host signs. Until setup shows the review, the owner can change them on [the names page](#choose-the-names). After that, a name can only be added together with a new release, by `community-upgrade` with `--names`. See [add a name](self-hosting/upgrade.md#add-a-name). The release that is already installed cannot add one. Setup then refuses with `names_fixed_after_prepare`, or with `inputs_changed_after_prepare` for a change in `choices.json`. Ask the release builder when the next release comes before you promise a name to anyone.
 
 ### Open the low ports for a Handshake name
 
@@ -1143,6 +1143,8 @@ Do not reload the tab or send a request twice. From “Connect wallet” the own
 
 ### Prepare registration
 
+[Setup with one start](self-hosting/launch-setup.md) does the operator’s work from here to approval 4 with one command. It has not run on a real server yet. The commands below do the same by hand. Do not mix the two.
+
 The administrator exports two public files before the owner connects, and sends them to the operator.
 
 ```sh
@@ -1195,11 +1197,11 @@ Plan and arm only now, when the owner is present for approval 2. The owner may t
      '{deployment: $complete[0].deployment, journal: $journal, target: $complete[0].target,
        selection: {hostInstallationId: $site, trust: $trust[0], hostPolicy: $host[0],
          preparation: ($prep[0] + {noticeSha256: $policy[0].noticeSha256})}}' > "$REQUEST"
-   node harness/launch-safe-block.ts prompt --rpc "$RPC"
+   node harness/launch-safe-block.ts setup --rpc "$RPC"
    node harness/enrollment-origin-cli.ts plan "$REQUEST"
    ```
 
-   Run `plan` only after `prompt_allowed`, because it needs a fresh safe block. It took 51 seconds in the recorded run. The reviewer compares `preview.json` in `ORIGIN_JOURNAL` with the launch record and approves the printed `review` as `REVIEW`.
+   Run `plan` only after `setup_allowed`. On `586a9e81` use `prompt` and wait for `prompt_allowed`, because that release needs a fresh safe block. It took 51 seconds in the recorded run. The reviewer compares `preview.json` in `ORIGIN_JOURNAL` with the launch record and approves the printed `review` as `REVIEW`.
 
 3. The operator arms once. As in step 4, `arm-service` and `disarm` need `TMPDIR` only on `fead22cc`, where they refuse with `operator_environment_required` without it.
 
@@ -1656,6 +1658,8 @@ If the configuration changes all the same while a post or a removal is on its wa
 
 If the log says `publication_nonce_fee_too_low`, the network fee is above what that transaction may pay, and nobody can post until it falls. If you cannot wait, change the publisher address in a new configuration. Leave the old address its money until everything it sent is settled.
 
+With Rewards, a new publisher address ends the current prize program. Before you change it, finish every open drawing and let the winners claim: no drawing can be opened, closed or settled afterwards, and no further prize can be claimed. Claims that were accepted before the change are still paid at `/operator/rewards`. Keep the signed Rewards profile as it is in the next release, or those claims cannot be paid. While the operator address or the learning contract differs from before, paying them is refused too, but they are not lost: they can be paid once both are the same as before.
+
 ### Hand over to the permanent service
 
 The owner’s work is done. Nothing here waits for a safe block. The administrator does this as soon as approval 4 has passed its check, or for a site with songs only as soon as `health` has passed. This is the first time the setup service stops.
@@ -1766,9 +1770,9 @@ An order buys eight days of storage, and the site needs at least 96 hours left a
 2. A sponsor opens the invitation link, signs in and chooses “Reserve storage”, and the host chooses “Check reservation”. A host who pays chooses “Reserve for myself”.
 3. The host chooses “Show payment link” and sends it to the sponsor, or stays on the page to pay. The quote lasts 10 minutes, so everyone should be present.
 4. The payer chooses “Review wallet order”, compares the payer, storage owner and amount, and chooses “Connect wallet”. Keep the page open and visible.
-5. The payer chooses “Check wallet”, then “Approve xBZZ”. After it confirms, “Check wallet” again and “Buy storage”. Never send tokens to the contract by hand.
-6. When the purchase is mined, choose “Verify purchase” once. The page checks every 4 seconds for up to 5 minutes, because both Gnosis endpoints must agree that it is final. Wait for “Storage is ready.” Choose it again if it stops before that. Never pay again.
-7. The host chooses “Verify purchase” on their own page, then “Open camera”, checks picture and sound and chooses “Go live”. Look at the post from another device.
+5. The payer chooses “Check wallet”, then “Approve xBZZ”. The page waits for the approval by itself and then offers “Buy storage”. Never send tokens to the contract by hand.
+6. After the purchase is sent, the page checks it by itself, because both Gnosis endpoints must agree that it is final. Wait for “Storage is ready.” If the page shows “Check again” after 5 minutes, it still checks once a minute, and the button checks at once. Never pay again.
+7. If a sponsor paid, the host chooses “Verify purchase” on their own page once, and the page then follows the purchase by itself. The host chooses “Open camera”, checks picture and sound and chooses “Go live”. Look at the post from another device.
 8. The host chooses “End live” and waits for “Live ended”. The remaining files are sent first. The time was not measured. Keep the page open, and after 5 minutes choose “End live” again. Then open the post every minute until the replay plays. After 30 minutes call the operator. The replay stays for 72 hours from the start.
 
 If the camera page closes, open Live again at once and choose “Resume live”. The site ends the broadcast about 40 seconds after it last heard from the camera. Other messages are in [Live messages and limits](BARE-SERVER-REFERENCE.md#live-messages-and-limits).
@@ -1782,7 +1786,7 @@ Skip this without Rewards. A song must be published and Karaoke must work. Both 
 3. The site closes and seals the drawing by itself on a one-minute clock. The seal takes one or two minutes plus the time to a safe block, 2 to 10 minutes. The result comes at the close plus `delayMs`, one hour in the example. Look at the panel after the close and after the result. If a button appears, choose it once.
 4. The winner claims the prize in their wallet page and passes the Very palm check. An unclaimed prize expires 30 days after the close.
 5. Under “Ready claims”, the operator chooses “Prepare payment” once and compares the recipient, amount, token, chain and sender. The payout holder chooses “Approve in wallet”.
-6. Wait for “confirmed”, which needs a safe block, 2 to 10 minutes. “Submitted” is no proof. After 15 minutes choose “Check account proof” on the same payment. Never prepare a second payment and never send a prize by hand.
+6. Wait for “confirmed”, which needs a safe block, 2 to 10 minutes. “Submitted” is no proof. The page checks by itself while it is open. After 15 minutes without proof it says “Couldn’t confirm the payment”: choose “Check again”. Never prepare a second payment and never send a prize by hand.
 
 The records to keep and the guarded retry are in [Pay a winner](BARE-SERVER-REFERENCE.md#pay-a-winner).
 

@@ -1,6 +1,7 @@
 // Ported from pinned Flows/Wallet/Send; provenance and service departures: docs/archive/lanes/v1/v1-wallet-owner-parity-20261111.md.
 import {
   createEffect,
+  createMemo,
   createSignal,
   Match,
   onCleanup,
@@ -35,6 +36,7 @@ import { checkRecipient } from "./winnings-send-model.ts";
 import { sameSendQuote } from "../quoted-send.ts";
 import type { WalletSendQuoteV1 } from "../contracts.ts";
 import type { RewardWalletOutcome } from "../../live/reward-wallet.ts";
+import { checkUntilAnswered, type Checking } from "../../../../../packages/page/check-until-answered.ts";
 export type { WalletSponsoredSendDependencies } from "../sponsored-send-ports.ts";
 type Sender = Readonly<{ address: string }>;
 type Step =
@@ -53,6 +55,10 @@ type SendResult = Readonly<{
   final?: true;
 }>;
 
+/** How long a send may stay unknown before the sheet says so. */
+const PATIENCE_MS = 5 * 60_000;
+const FINAL = ["confirmed", "cancelled", "reverted", "abandoned"];
+
 const short = (address: string) =>
   `${address.slice(0, 6)}…${address.slice(-4)}`;
 
@@ -61,7 +67,9 @@ function sendResult(
   current: WalletSponsoredSendRecord,
   amount: string,
   /** The wallet was asked after this record was read, so it may be out of date. */
-  asked: "no" | "waiting" | "unanswered",
+  asked: "no" | "paying" | "unanswered",
+  /** The sheet has looked for a while without an answer. */
+  quiet: boolean,
 ): SendResult {
   const line = `${amount} to ${short(current.recipient_address)}`;
   const { attempts, everDispatched } = current.intent.payment;
@@ -74,27 +82,22 @@ function sendResult(
       return { tone: "failed", title: "Send failed", line: `Your ${amount} didn’t move.`, final: true };
     case "abandoned":
       return { tone: "calm", title: "Not sent", line: "This send expired. Nothing was sent.", final: true };
-    case "submitted":
-      return { tone: "waiting", title: "Sending", line };
   }
-  if (asked === "waiting")
-    return { tone: "waiting", title: "Sending", line: "It isn’t known yet whether this was sent." };
-  if (asked === "unanswered")
-    return {
-      tone: "uncertain",
-      title: "Couldn’t confirm the send",
-      line: "It isn’t known yet whether this was sent. Don’t start a new send until this is checked.",
-    };
+  const unconfirmed: SendResult = {
+    tone: "uncertain",
+    title: "Couldn’t confirm the send",
+    line: `${line}. Don’t start a new send until this is checked.`,
+  };
+  const checking: SendResult = quiet ? unconfirmed : { tone: "waiting", title: "Checking this send", line };
+  if (current.status === "submitted" || asked === "paying")
+    return quiet ? unconfirmed : { tone: "waiting", title: "Sending", line };
+  if (asked === "unanswered") return checking;
   if (!everDispatched)
     return { tone: "recoverable", title: "Not sent", line: `${line}. Nothing was sent.` };
   // One attempt without a definite refusal may still have reached the network.
   if (attempts.length > 0 && attempts.every((each) => each.outcome === "cancelled"))
     return { tone: "recoverable", title: "Not sent", line: "You declined. Nothing was sent." };
-  return {
-    tone: "uncertain",
-    title: "Couldn’t confirm the send",
-    line: "Don’t start a new send until this is checked.",
-  };
+  return checking;
 }
 
 type WalletSponsoredSendSheetProps = Readonly<{
@@ -156,7 +159,7 @@ function SponsoredSendSheet(
   const [record, setRecord] = createSignal<WalletSponsoredSendRecord | null>(
     null,
   );
-  const [walletAsked, setWalletAsked] = createSignal(false);
+  const [walletAsked, setWalletAsked] = createSignal<false | "pay" | "cancel">(false);
   /** Only a fresh record says what became of an earlier request to the wallet. */
   const showRecord = (next: WalletSponsoredSendRecord | null) => {
     setRecord(next);
@@ -487,7 +490,7 @@ function SponsoredSendSheet(
     }
     if (!alive) return;
     // From here the send may leave, whatever the record on screen says.
-    setWalletAsked(true);
+    setWalletAsked(action);
     const approval = await currentWallet.approveRecorded(fresh, action);
     if (!alive) return;
     setSubmitting(true);
@@ -646,14 +649,54 @@ function SponsoredSendSheet(
       setAmount(formatUnits(BigInt(preview.amountAtomic), DECIMALS));
       setQuote(preview);
     });
-  const refreshStatus = () =>
-    run(async () => {
-      const current = record();
-      if (current) {
-        const next = await dependencies.data.reconcile(current.send_id);
-        if (alive) showRecord(next);
-      } else await refresh();
-    });
+  const [quiet, setQuiet] = createSignal(false);
+  const resultOf = (current: WalletSponsoredSendRecord) => {
+    const asked = walletAsked();
+    return sendResult(
+      current,
+      format(BigInt(current.amount_atomic)),
+      !asked ? "no" : busy() && asked === "pay" ? "paying" : "unanswered",
+      quiet(),
+    );
+  };
+  /** One read of what became of the send. It never signs or sends. */
+  const look = async () => {
+    const current = record();
+    if (!alive || current === null) return false;
+    try {
+      const next = await dependencies.data.reconcile(current.send_id);
+      // Something newer is on screen already.
+      if (!alive || record() !== current) return false;
+      const final = FINAL.includes(next.status);
+      // While the wallet is open, only an answer replaces "Sending".
+      if (busy() && !final && next.status !== "submitted") return false;
+      showRecord(next);
+      if (final) setError("");
+      return final;
+    } catch (cause) {
+      if (alive && !busy() && cause instanceof ApiClientResponseValidationError) {
+        versionMismatch();
+        return "quiet" as const;
+      }
+      throw cause;
+    }
+  };
+  const unknown = createMemo(() => {
+    const current = record();
+    if (step() !== "status" || current === null) return false;
+    const now = resultOf(current);
+    return !now.final && now.tone !== "recoverable";
+  });
+  let checks: Checking | undefined;
+  createEffect(unknown, (active) => {
+    if (!active) return;
+    const own = checkUntilAnswered({ ask: look, patienceMs: PATIENCE_MS, onQuiet: setQuiet });
+    checks = own;
+    return () => {
+      own.stop();
+      setQuiet(false);
+    };
+  });
   const balanceText = () =>
     `Balance ${balance() === undefined ? "unavailable" : format(balance()!)}`;
   const cancelSend = () =>
@@ -688,11 +731,12 @@ function SponsoredSendSheet(
               Review
             </Type>
           </Show>
-          <Show when={dependencies.hosted}>
+          <Show when={dependencies.hosted && step() !== "status" && !error()}>
             <ModalDescription>{network.feeDescription}</ModalDescription>
           </Show>
         </ModalHeader>
-        <Show when={error()}>
+        {/* A recorded send shows it in place of its own line. */}
+        <Show when={step() === "status" && record() ? null : error()}>
           {(message) => (
             <Type role="alert" class="text-destructive-text break-words">
               {message()}
@@ -704,9 +748,11 @@ function SponsoredSendSheet(
             <Type role="status">Loading your wallet…</Type>
           </Match>
           <Match when={step() === "unavailable"}>
-            <Type role="alert">
-              Your wallet or send record could not be loaded.
-            </Type>
+            <Show when={!error()}>
+              <Type role="alert">
+                Your wallet or send record could not be loaded.
+              </Type>
+            </Show>
             <Show when={reloadRequired()}>
               <Button
                 onClick={() =>
@@ -721,10 +767,12 @@ function SponsoredSendSheet(
             <Button onClick={requestClose}>Close</Button>
           </Match>
           <Match when={step() === "verification"}>
-            <Type>
-              Verify your palm with Very before sending. Your send details will
-              be kept for your return.
-            </Type>
+            <Show when={!error()}>
+              <Type>
+                Verify your palm with Very before sending. Your send details
+                will be kept for your return.
+              </Type>
+            </Show>
             <Button disabled={busy()} onClick={() => void verify()}>
               Verify palm
             </Button>
@@ -819,10 +867,12 @@ function SponsoredSendSheet(
             </div>
           </Match>
           <Match when={step() === "authorization"}>
-            <Type>
-              Your wallet authorization has ended. Use the usual sign-in to
-              reconnect it before sending.
-            </Type>
+            <Show when={!error()}>
+              <Type>
+                Your wallet authorization has ended. Use the usual sign-in to
+                reconnect it before sending.
+              </Type>
+            </Show>
             <Button disabled={busy()} onClick={() => void signIn()}>
               Sign in
             </Button>
@@ -876,12 +926,9 @@ function SponsoredSendSheet(
             <div class="flex flex-col gap-4" aria-live="polite">
               <Show when={record()}>
                 {(current) => {
-                  const result = () =>
-                    sendResult(
-                      current(),
-                      format(BigInt(current().amount_atomic)),
-                      !walletAsked() ? "no" : busy() ? "waiting" : "unanswered",
-                    );
+                  const result = () => resultOf(current());
+                  // A send nobody can confirm keeps its own warning.
+                  const reason = () => (result().tone === "uncertain" ? "" : error());
                   const ready = () =>
                     !busy() &&
                     (current().status !== "reserved" ||
@@ -893,8 +940,16 @@ function SponsoredSendSheet(
                         headingLevel="h2"
                         tone={result().tone}
                         title={result().title}
-                        description={result().line}
-                      />
+                        description={reason() ? undefined : result().line}
+                      >
+                        <Show when={reason()}>
+                          {(message) => (
+                            <Type role="alert" class="text-destructive-text break-words">
+                              {format(BigInt(current().amount_atomic))} to {short(current().recipient_address)}. {message()}
+                            </Type>
+                          )}
+                        </Show>
+                      </ErrorState>
                       <Show when={current().transaction_hash}>
                         {(hash) => (
                           <Show
@@ -941,15 +996,14 @@ function SponsoredSendSheet(
                               : "New send"}
                           </Button>
                         </Match>
-                        <Match when={true}>
-                          <Show when={result().tone !== "recoverable"}>
-                            <Button
-                              disabled={busy()}
-                              onClick={() => void refreshStatus()}
-                            >
-                              Check again
-                            </Button>
-                          </Show>
+                        {/* No Cancel here: a payment approved from another
+                            account in the wallet can still arrive after it. */}
+                        <Match when={result().tone === "uncertain"}>
+                          <Button onClick={() => checks?.again()}>
+                            Check again
+                          </Button>
+                        </Match>
+                        <Match when={result().tone === "recoverable"}>
                           <Show
                             when={
                               current().status === "reserved" &&
@@ -958,19 +1012,12 @@ function SponsoredSendSheet(
                             fallback={
                               <Show when={current().authorization !== null}>
                                 <Button
-                                  variant={
-                                    result().tone === "recoverable"
-                                      ? "default"
-                                      : "outline"
-                                  }
                                   disabled={!ready()}
                                   onClick={() =>
                                     void run(() => authorize(current()))
                                   }
                                 >
-                                  {result().tone === "recoverable"
-                                    ? "Try again"
-                                    : "Retry this send"}
+                                  Try again
                                 </Button>
                               </Show>
                             }
@@ -987,7 +1034,7 @@ function SponsoredSendSheet(
                             disabled={busy()}
                             onClick={() => void cancelSend()}
                           >
-                            Cancel send
+                            Cancel
                           </Button>
                         </Match>
                       </Switch>
@@ -1016,7 +1063,7 @@ function SponsoredSendSheet(
                 <Button
                   variant="outline"
                   disabled={busy()}
-                  onClick={() => void refreshStatus()}
+                  onClick={() => void run(refresh)}
                 >
                   Check again
                 </Button>

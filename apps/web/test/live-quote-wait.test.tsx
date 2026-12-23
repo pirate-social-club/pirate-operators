@@ -213,6 +213,7 @@ test("a payer review waits for the reserved price and refuses a new one", async 
 test("the payer sees the old and new allowance before choosing to change it", async () => {
   const sends: unknown[] = [];
   let allowance = 5n * 10n ** 16n;
+  let receipt: unknown = null;
   vi.stubGlobal("ethereum", { async request({ method, params }: { method: string; params?: { data: string }[] }) {
     switch (method) {
       case "eth_requestAccounts": case "eth_accounts": return [payer];
@@ -221,6 +222,7 @@ test("the payer sees the old and new allowance before choosing to change it", as
       case "eth_call": return "0x" + word(params![0]!.data.startsWith("0xdd62ed3e") ? allowance : total);
       case "eth_estimateGas": case "eth_gasPrice": return "0x1";
       case "eth_getBalance": return "0x100";
+      case "eth_getTransactionReceipt": return receipt;
       case "eth_sendTransaction":
         sends.push(params![0]!.data);
         Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
@@ -259,9 +261,56 @@ test("the payer sees the old and new allowance before choosing to change it", as
   await ui.click("Change approval");
   await appears(() => ui.text().includes("Approval sent"), "approval notice");
   expect(sends).toEqual([ui.review.approval]);
-  // Even an exact allowance needs its own check and a separate choice to buy.
+  // The page waits for the approval by itself, also while the payer is in the wallet app.
   allowance = total;
   await advance(60_000);
+  Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+  document.dispatchEvent(new Event("visibilitychange"));
+  const away = ui.count(reviewPath);
+  await advance(60_000);
+  expect(ui.count(reviewPath)).toBe(away);
+  expect(ui.text()).toContain("Approval sent. Waiting for it to confirm.");
+  expect(ui.button("Check wallet")).toBeUndefined();
   expect(ui.button("Buy storage")).toBeUndefined();
+  receipt = { status: "0x1", transactionHash: "0x" + "5".repeat(64), from: payer, to: token };
+  Reflect.deleteProperty(document, "visibilityState");
+  document.dispatchEvent(new Event("visibilitychange"));
+  // Buying stays a separate choice.
+  await appears(() => ui.button("Buy storage"), "buy offered once the approval confirmed");
+  expect(ui.text()).not.toContain("Waiting for it to confirm");
+  expect(sends).toHaveLength(1);
+});
+
+test("an approval that does not confirm offers Check again and never a second approval", async () => {
+  const sends: unknown[] = [];
+  vi.stubGlobal("ethereum", { async request({ method, params }: { method: string; params?: { data: string }[] }) {
+    switch (method) {
+      case "eth_requestAccounts": case "eth_accounts": return [payer];
+      case "eth_chainId": return "0x64";
+      case "eth_getCode": return "0x";
+      case "eth_call": return "0x" + word(params![0]!.data.startsWith("0xdd62ed3e") ? 0n : total);
+      case "eth_estimateGas": case "eth_gasPrice": return "0x1";
+      case "eth_getBalance": return "0x100";
+      case "eth_getTransactionReceipt": return null;
+      case "eth_sendTransaction": sends.push(params![0]!.data); return "0x" + "5".repeat(64);
+      default: throw new Error("unexpected " + method);
+    }
+  } });
+  vi.stubGlobal("navigator", Object.assign(Object.create(navigator), {
+    locks: { request: (_: string, __: unknown, work: (lock: object) => unknown) => work({}) },
+  }));
+  const ui = start(sponsor(payment), {});
+  await advance();
+  await ui.click("Review wallet order");
+  await ui.click("Connect wallet");
+  await ui.click("Check wallet");
+  await ui.click("Approve xBZZ");
+  await appears(() => ui.text().includes("Waiting for it to confirm"), "approval waited for");
+  expect(ui.button("Check again")).toBeUndefined();
+  await advance(5 * 60_000 + 10_000);
+  await appears(() => ui.button("Check again"), "check offered after a while");
+  expect(ui.button("Approve xBZZ")).toBeUndefined();
+  await ui.click("Check again");
+  await appears(() => ui.text().includes("Waiting for it to confirm"), "waiting again");
   expect(sends).toHaveLength(1);
 });

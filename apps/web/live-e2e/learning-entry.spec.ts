@@ -1,6 +1,7 @@
 import { expect, test, type Page } from "@playwright/test";
 import { fixtureInstrumentalWav } from "../karaoke-e2e/fixture.ts";
 import type { CommunityCapabilities } from "../src/api-contract.ts";
+import { holdFullAnswer, serveCapabilities } from "./capabilities-fixture.ts";
 import { readyStudy } from "./community-controls.ts";
 import { origin, serveStudy } from "./study-fixture.ts";
 
@@ -32,7 +33,7 @@ async function serveLearningEntry(
     ...(web2 ? { membership: false, studyRuntime: "private-v5" } : {}),
     ...(profile !== "web2-disabled" ? { learningServiceMode: "internal" } : {}),
   };
-  await page.route(origin + "/api/capabilities", (route) => route.fulfill({ json: capabilities }));
+  await serveCapabilities(page, origin, capabilities);
   let attemptReads = 0;
   await page.route(origin + "/api/karaoke/attempt?*", (route) => {
     expect(route.request().method()).toBe("GET");
@@ -74,7 +75,7 @@ async function serveLearningEntry(
       signInRequests.push(new URL(request.url()).pathname);
     }
   });
-  return { postId, takeRequests, signInRequests, attemptReads: () => attemptReads, counts: fixture.counts };
+  return { postId, capabilities, takeRequests, signInRequests, attemptReads: () => attemptReads, counts: fixture.counts };
 }
 
 async function openSong(page: Page) {
@@ -218,13 +219,13 @@ for (const [name, parameter] of [["Study", "study"], ["Karaoke", "sing"]] as con
     await openSong(page);
     const songUrl = page.url();
     const historyLength = await page.evaluate(() => history.length);
-    const dialog = page.getByRole("dialog", { name: "Sign in" });
+    const dialog = page.getByRole("dialog", { name: "Couldn’t sign in" });
     await expect(page.getByRole("button", { name: "Sign in", exact: true }).first()).toBeEnabled();
     await activityLink(page, name).click();
-    await expect(dialog.getByRole("alert")).toHaveText("Couldn’t sign in. Try again.");
+    await expect(dialog.getByRole("alert")).toHaveText("Couldn’t sign in");
     await expect(page).toHaveURL(songUrl);
 
-    await dialog.getByRole("button", { name: "Continue", exact: true }).click();
+    await dialog.getByRole("button", { name: "Try again", exact: true }).click();
     if (name === "Study") await readyStudy(page);
     else await expect(startKaraoke(page)).toBeEnabled();
     expect(new URL(page.url()).searchParams.get(parameter)).toBe(fixture.postId);
@@ -244,11 +245,11 @@ test("dismissing failed sign-in drops Study before a later header sign-in", asyn
   await openSong(page);
   const songUrl = page.url();
   const headerSignIn = page.getByRole("button", { name: "Sign in", exact: true }).first();
-  const dialog = page.getByRole("dialog", { name: "Sign in" });
+  const dialog = page.getByRole("dialog", { name: "Couldn’t sign in" });
   await expect(headerSignIn).toBeEnabled();
   await activityLink(page, "Study").click();
-  await expect(dialog.getByRole("alert")).toHaveText("Couldn’t sign in. Try again.");
-  await dialog.getByRole("button", { name: "Continue", exact: true }).press("Escape");
+  await expect(dialog.getByRole("alert")).toHaveText("Couldn’t sign in");
+  await dialog.getByRole("button", { name: "Try again", exact: true }).press("Escape");
   await expect(dialog).toBeHidden();
 
   await headerSignIn.click();
@@ -271,12 +272,12 @@ test("retrying a failed session read after verification opens the chosen Study s
     route.fulfill({ status: 503, json: { error: "fixture_session_unavailable" } }),
     { times: 1 },
   );
-  const dialog = page.getByRole("dialog", { name: "Sign in" });
+  const dialog = page.getByRole("dialog", { name: "Couldn’t sign in" });
   await activityLink(page, "Study").click();
-  await expect(dialog.getByRole("alert")).toHaveText("Couldn’t sign in. Try again.");
+  await expect(dialog.getByRole("alert")).toHaveText("Couldn’t sign in");
   await expect(page).toHaveURL(songUrl);
 
-  await dialog.getByRole("button", { name: "Continue", exact: true }).click();
+  await dialog.getByRole("button", { name: "Try again", exact: true }).click();
   await readyStudy(page);
   expect(new URL(page.url()).searchParams.get("study")).toBe(fixture.postId);
   expect(fixture.signInRequests).toEqual(["/api/auth/challenge", "/api/auth/verify"]);
@@ -290,24 +291,24 @@ test("Escape cancels a failed sign-in retry while the session recheck is pending
   await openSong(page);
   const songUrl = page.url();
   const headerSignIn = page.getByRole("button", { name: "Sign in", exact: true }).first();
-  const dialog = page.getByRole("dialog", { name: "Sign in" });
-  const continueButton = dialog.getByRole("button", { name: "Continue", exact: true });
+  const dialog = page.getByRole("dialog", { name: "Couldn’t sign in" });
+  const retryButton = dialog.getByRole("button", { name: "Try again", exact: true });
   await expect(headerSignIn).toBeEnabled();
   await page.route(sessionUrl, (route) =>
     route.fulfill({ status: 503, json: { error: "fixture_session_unavailable" } }),
     { times: 1 },
   );
   await activityLink(page, "Study").click();
-  await expect(dialog.getByRole("alert")).toHaveText("Couldn’t sign in. Try again.");
+  await expect(dialog.getByRole("alert")).toHaveText("Couldn’t sign in");
   expect(connections).toBe(1);
   expect(fixture.signInRequests).toEqual(["/api/auth/challenge", "/api/auth/verify"]);
 
   const release = await holdSession(page, 401);
   try {
     const recheck = page.waitForRequest(sessionUrl);
-    await continueButton.click();
+    await retryButton.click();
     await recheck;
-    await continueButton.press("Escape");
+    await retryButton.press("Escape");
     await expect(dialog).toBeHidden();
     await expect.soft(headerSignIn).toBeEnabled({ timeout: 1000 });
 
@@ -770,3 +771,99 @@ test("private Study rechecks an unlinked active lesson before showing a replaced
   await expect(study(page).getByRole("button", { name: "Record", exact: true })).toHaveCount(0);
   expect({ latest, checks, starts }).toEqual({ latest: 1, checks: 1, starts: 0 });
 });
+
+// The page opens on the quick answer, and the full one comes while the member
+// is already singing or answering. Ways this can fail: the page is mounted
+// again for equal values, for values this activity does not use, or because the
+// full answer failed; the microphone or the connection is opened twice; an
+// answer being spoken is dropped.
+const lateAnswers = {
+  equal: (full: CommunityCapabilities) => ({ json: full }),
+  "different elsewhere": (full: CommunityCapabilities, activity: "Study" | "Karaoke") => ({
+    json: {
+      ...full, upload: true, publication: true, rewards: true, policyVersion: "later",
+      ...(activity === "Study" ? { learningServiceMode: undefined } : { study: false, studyRuntime: undefined }),
+    },
+  }),
+  failed: () => ({ status: 503, json: { error: "peer_unavailable" } }),
+};
+/** Marks the open page's own element, which a second mount would replace. */
+const mark = (activity: ReturnType<typeof study>) =>
+  activity.getByRole("main").evaluate((node) => { node.setAttribute("data-first-mount", ""); });
+const marked = (activity: ReturnType<typeof study>) => activity.locator("[data-first-mount]");
+
+for (const [late, answer] of Object.entries(lateAnswers)) {
+  test(`a Karaoke take goes on when the full answer comes late: ${late}`, async ({ page }) => {
+    const fixture = await serveLearningEntry(page, "web2-private");
+    const release = await holdFullAnswer(page, origin, () => answer(fixture.capabilities, "Karaoke"));
+    await page.addInitScript(() => {
+      const devices = navigator.mediaDevices, open = devices.getUserMedia.bind(devices);
+      devices.getUserMedia = (constraints) => {
+        document.documentElement.dataset.microphones =
+          String(Number(document.documentElement.dataset.microphones ?? 0) + 1);
+        return open(constraints);
+      };
+      // The browser loads a worklet past the fixture's routes. Give it the same
+      // built script, read through them.
+      const load = AudioWorklet.prototype.addModule;
+      AudioWorklet.prototype.addModule = async function (url, options) {
+        const script = await (await fetch(url)).blob();
+        return load.call(this, URL.createObjectURL(script), options);
+      };
+    });
+    // One long line, so no score is due while the test runs.
+    await page.route(origin + "/api/public/posts/*/karaoke", (route) => route.fulfill({ json: {
+      lines: [{ lineId: "fixture-line", ordinal: 1, text: "Hold me close", startMs: 0, endMs: 50_000, words: [] }],
+      segments: [],
+    } }));
+    await page.route(origin + "/api/karaoke/posts/*/instrumental", (route) =>
+      route.fulfill({ contentType: "audio/wav", body: fixtureInstrumentalWav(60_000) }));
+    await page.route(origin + "/api/karaoke/tickets", (route) => route.fulfill({ json: {
+      ticket: { body: { ticketId: "11111111-1111-4111-8111-111111111111" } },
+      socketUrl: origin.replace("https:", "wss:") + "/attempt", proof: "fixture-proof",
+    } }));
+    let sockets = 0, closed = 0, voice = 0;
+    await page.routeWebSocket(/\/attempt\?/, (socket) => {
+      sockets++;
+      socket.onClose(() => { closed++; });
+      socket.onMessage((message) => { if (typeof message !== "string") voice++; });
+      socket.send(JSON.stringify({ type: "ready", attemptId: "fixture-attempt", resumed: false }));
+    });
+
+    await openSong(page);
+    await activityLink(page, "Karaoke").click();
+    await startKaraoke(page).click();
+    await expect.poll(() => voice, { timeout: 15_000 }).toBeGreaterThan(5);
+    await mark(karaoke(page));
+
+    await release();
+    const before = voice;
+    await expect.poll(() => voice, { timeout: 15_000 }).toBeGreaterThan(before + 10);
+    await expect(marked(karaoke(page))).toHaveCount(1);
+    expect({ sockets, closed }).toEqual({ sockets: 1, closed: 0 });
+    await expect(page.locator("html")).toHaveAttribute("data-microphones", "1");
+    // It still knows that a take is running.
+    await karaoke(page).getByRole("button", { name: "Exit karaoke", exact: true }).click();
+    await expect(page.getByRole("dialog", { name: "Stop singing?" })).toBeVisible();
+  });
+
+  test(`a Study answer goes on when the full answer comes late: ${late}`, async ({ page }) => {
+    const fixture = await serveLearningEntry(page, "web2-private");
+    const release = await holdFullAnswer(page, origin, () => answer(fixture.capabilities, "Study"));
+    await openSong(page);
+    await activityLink(page, "Study").click();
+    await readyStudy(page);
+    // The page has written its lesson into the address by now.
+    await expect.poll(() => new URL(page.url()).searchParams.has("lesson")).toBe(true);
+    await study(page).getByRole("button", { name: "Record", exact: true }).click();
+    const stop = study(page).getByRole("button", { name: "Stop", exact: true });
+    await expect(stop).toBeVisible();
+    await mark(study(page));
+
+    await release();
+    await page.waitForTimeout(1000);
+    await expect(marked(study(page))).toHaveCount(1);
+    await expect(stop).toBeVisible();
+    expect(fixture.counts.starts).toBe(1);
+  });
+}

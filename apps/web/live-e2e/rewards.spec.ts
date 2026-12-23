@@ -517,7 +517,7 @@ test("operator sees one combined payment and can cancel it before requesting a s
     page.getByRole("button", { name: "Approve in wallet", exact: true }),
   ).toBeVisible();
   await page
-    .getByRole("button", { name: "Cancel prepared payment", exact: true })
+    .getByRole("button", { name: "Cancel", exact: true })
     .first()
     .click();
   await expect(
@@ -541,9 +541,6 @@ test("an uncertain wallet result keeps explicit guarded retry and on-chain cance
   await expect(
     page.getByText("$0.18 · review required", { exact: true }),
   ).toBeVisible();
-  await expect(
-    page.getByRole("button", { name: "Cancel prepared payment", exact: true }),
-  ).toHaveCount(0);
   await page
     .getByRole("button", { name: "Review retry", exact: true })
     .click();
@@ -552,20 +549,18 @@ test("an uncertain wallet result keeps explicit guarded retry and on-chain cance
   ).toBeVisible();
   await page.getByRole("button", { name: "Close review", exact: true }).click();
   await page
-    .getByRole("button", { name: "Cancel through wallet", exact: true })
+    .getByRole("button", { name: "Cancel", exact: true })
     .click();
+  // It may be out, so this asks in the wallet instead of dropping it at once.
   await expect(
     page.getByRole("heading", { name: "Review cancellation", exact: true }),
   ).toBeVisible();
   await expect(
-    page.getByRole("button", {
-      name: "Confirm cancellation in wallet",
-      exact: true,
-    }),
-  ).toBeVisible();
+    page.getByRole("button", { name: "Cancel", exact: true }),
+  ).toHaveCount(2);
   await page.reload();
   await expect(
-    page.getByRole("button", { name: "Cancel through wallet", exact: true }),
+    page.getByRole("button", { name: "Cancel", exact: true }),
   ).toBeVisible();
   await page.getByText("Recent wallet attempts (1)", { exact: true }).click();
   await expect(
