@@ -61,7 +61,8 @@ const NONZERO_BYTES32_RE = /^0x(?!0{64}$)[0-9a-fA-F]{64}$/;
 const NONZERO_ADDRESS_RE = /^0x(?!0{40}$)[0-9a-fA-F]{40}$/;
 const RPC_UINT256_RE = /^0x(?:0|[1-9a-fA-F][0-9a-fA-F]{0,63})$/;
 export const LOW_BALANCE_CODE = "publication_publisher_balance_low";
-export const LOW_BALANCE_JOBS_SQL = `SELECT job_id, authority_json, updated_at FROM publication_jobs
+/** Unfinished posts that stopped at one code. */
+export const STOPPED_JOBS_SQL = `SELECT job_id, authority_json, updated_at FROM publication_jobs
        WHERE error_code=? AND phase NOT IN ('published','failed')`;
 /** Its author reads "Posted" and that it will show soon. After this time somebody should look. */
 const UNLISTED_POST_MS = 15 * 60_000;
@@ -975,7 +976,7 @@ async function inspectPublications(
   }
 
   function collectLowBalanceJobs(db: DatabaseSync) {
-    const rows = db.prepare(LOW_BALANCE_JOBS_SQL).all(LOW_BALANCE_CODE) as Array<{ job_id: string; authority_json: string; updated_at: number }>;
+    const rows = db.prepare(STOPPED_JOBS_SQL).all(LOW_BALANCE_CODE) as Array<{ job_id: string; authority_json: string; updated_at: number }>;
     for (const row of rows) {
       const auth = parseDbJsonObject(row.authority_json, "publisher", "publication_jobs.authority_json");
       if (typeof auth.communityId !== "string" || auth.communityId.toLowerCase() !== expectedCommunityId) continue;

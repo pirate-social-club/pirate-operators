@@ -325,7 +325,6 @@ export class TelegramTrialSpeech {
   }
   private async release(job: TelegramSpeechJob) {
     const owner = this.admissionForExisting(job);
-    if (!owner) return this.get(job.id);
     const finish = (resolution?: TelegramSpeechJob["resolution"]) =>
       this.advance(job, {
         state: job.releaseTo ?? "cancelled",
@@ -333,6 +332,8 @@ export class TelegramTrialSpeech {
         voice: null,
         resolution,
       });
+    // The budget it was reserved in went with its key. Nothing is left to free.
+    if (!owner) return finish();
     const later = () => this.budgetPause(job) ?? finish();
     const lookup = await this.readReservation(job);
     if (lookup.state === "unavailable" || lookup.state === "mismatch") {
@@ -424,10 +425,10 @@ export class TelegramTrialSpeech {
   }
   private async settle(job: TelegramSpeechJob) {
     const owner = this.admissionForExisting(job);
-    if (!owner) return this.get(job.id);
     const resolution = job.resolution!;
     try {
-      await owner.port.resolve(
+      // The budget of an earlier key is gone, and takes no receipt.
+      await owner?.port.resolve(
         this.requestId(job),
         resolution.state,
         resolution.evidenceDigest,
@@ -464,6 +465,27 @@ export class TelegramTrialSpeech {
     return this.advance(job, {
       state: resolution.state === "succeeded" ? "assessed" : "refused",
     });
+  }
+  /** The speech key changed after this job reserved its unit, so nobody can say
+   * how that try ended. It ends here, and costs the member nothing. */
+  private endUnderOldKey(job: TelegramSpeechJob) {
+    const failure =
+      activeSubmission(job) && job.submissionStarted !== false
+        ? "telegram_grade_unconfirmed"
+        : "speech_unavailable";
+    const next = this.advance(
+      job,
+      {
+        state: "settling",
+        resolution: { state: "unknown", evidenceDigest: digest({ failure }) },
+        finishedAt: this.now(),
+        voice: null,
+        grade: null,
+        failure,
+      },
+      "always",
+    );
+    return next.state === "settling" ? this.settle(next) : next;
   }
   private async recordOutcome(
     job: TelegramSpeechJob,
@@ -596,11 +618,12 @@ export class TelegramTrialSpeech {
     if (
       ["assessed", "refused", "applied", "cancelled"].includes(job.state) ||
       job.nextAt > this.now() ||
-      !this.sameAdmissionScope(job)
+      job.actor.communityId !== this.config.communityId
     )
       return job;
     if (job.state === "releasing") return this.release(job);
     if (job.state === "settling") return this.settle(job);
+    if (!this.sameAdmissionScope(job)) return this.endUnderOldKey(job);
     if (activeSubmission(job) && job.submissionStarted !== false) {
       if (
         job.submissionStarted !== undefined ||
