@@ -451,7 +451,11 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
   const selection = () => model().selection;
   const uploading = () =>
     snapshot().matches("submitting") ||
-    (snapshot().matches("restoring") && record()?.pending === "upload");
+    // A resumed upload reads its status first, which clears pending for a moment.
+    // Keep one screen, or a press on Stop can land on a button that is gone.
+    (snapshot().matches("restoring") &&
+      !record()?.stopped &&
+      (record()?.pending === "upload" || record()?.status?.state === "uploading"));
   const stopped = () => Boolean(record()?.stopped) && !busy();
   const completedUpload = () =>
     ["queued", "processing", "ready"].includes(record()?.status?.state ?? "") &&
