@@ -88,7 +88,7 @@ import {
   type Web2InstallationReadbackProof,
 } from "../packages/community/web2-installation-readback.ts";
 import { prepareWeb2Registration } from "../packages/community/web2-registration-chain.ts";
-import { availablePorts } from "./fixtures/linux-web2-installation.ts";
+import { leaseDistinctLoopbackPorts } from "./fixtures/distinct-loopback-ports.ts";
 import { web2Controller, web2Publisher } from "./fixtures/web2-first-song-chain.ts";
 
 const execute = promisify(execFile);
@@ -658,8 +658,11 @@ async function createServiceHarness(t: TestContext, shared?: { hnsHostname: stri
   }
 
   // Drawn together, so no two are the same: the ingress refuses equal ports.
+  // Reserved until the test ends: the servers start seconds later.
+  const leasedPorts = await leaseDistinctLoopbackPorts(5);
+  t.after(() => leasedPorts.release());
   const [upstreamPort, publicHttpsPort, publicHttpPort, frontPort, innerPort] =
-    (await availablePorts(5)) as [number, number, number, number, number];
+    leasedPorts.ports as [number, number, number, number, number];
   const origin = `https://${shared ? "community.test" : "127.0.0.1"}:${publicHttpsPort}`;
 
   const cert = await createSelfSignedCert(sandbox, "tls");

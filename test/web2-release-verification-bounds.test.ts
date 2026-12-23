@@ -73,7 +73,7 @@ import {
   UNREGISTERED_OWNER_POLICY_VERSION,
 } from "../packages/community/owner-policy.ts";
 import { linuxWeb2DraftFrom, type LinuxWeb2Draft } from "../packages/community-setup/linux-web2-profile.ts";
-import { availablePort } from "./fixtures/linux-web2-installation.ts";
+import { leaseDistinctLoopbackPorts } from "./fixtures/distinct-loopback-ports.ts";
 
 const execute = promisify(execFile);
 const sha = (bytes: Uint8Array | string) =>
@@ -1010,9 +1010,10 @@ test(
       await mkdir(dir, { recursive: true, mode: 0o700 });
     }
 
-    const upstreamPort = await availablePort();
-    const publicHttpsPort = await availablePort();
-    const publicHttpPort = await availablePort();
+    // Reserved until the test ends: the ingress starts seconds later.
+    const leasedPorts = await leaseDistinctLoopbackPorts(3);
+    t.after(() => leasedPorts.release());
+    const [upstreamPort, publicHttpsPort, publicHttpPort] = leasedPorts.ports;
     const origin = `https://127.0.0.1:${publicHttpsPort}`;
 
     const cert = await createSelfSignedCert(sandbox, "tls");
