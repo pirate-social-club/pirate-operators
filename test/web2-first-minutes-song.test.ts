@@ -8,7 +8,9 @@
 // - something is sent, uploaded or pinned before the block is safe;
 // - the author reads "Publishing" for minutes and is not told what it waits for,
 //   or still reads it after the wait is over;
-// - the song is posted twice.
+// - the song is posted twice;
+// - the owner's last approval changes the settings before the song has started,
+//   and it stays in processing for ever, or its author cannot post it again.
 import assert from "node:assert/strict";
 import test from "node:test";
 import { communityScheduled } from "../services/community-application.ts";
@@ -75,4 +77,45 @@ test("a song posted before the registration is safe says what it waits for and a
   const count = await db.prepare("SELECT COUNT(*) AS n FROM media_submissions").first<number>("n");
   assert.equal(count, 1, "nobody posted a second time");
   await f.assertPublicSong(song);
+});
+
+test("a song posted before the owner's last approval ends with a reason and can be posted again", { timeout: 240_000 }, async (t) => {
+  const f = await web2FirstSongFixture({ http: true, authorizationVersion: 2, nativeOriginal: true });
+  t.after(f.close);
+  t.mock.method(console, "warn", () => {});
+  const { db } = f.application, { chain } = f;
+  await chain.holdSafe(BigInt(chain.enrolled.receipt.blockNumber) - 1n);
+  const author = await f.login(), before = { ...f.effects };
+
+  let early = "", rounds = 0;
+  await assert.rejects(f.publish(author, {
+    async deliver(id, run) {
+      if (!early) {
+        early = id;
+        await run();
+        assert.equal((await loadJob(db, id)).attempts, 0, "it waits for the block");
+        // The approval changes the configuration. Then both become safe.
+        await chain.nextRevision();
+        chain.releaseSafe();
+      }
+      rounds++;
+      await run();
+    },
+  }), "it is not published");
+  assert.equal(rounds, 1, "it ends at the first look");
+  const told = await f.application.fetch(`/api/jobs/${early}`, { headers: { cookie: author.cookie } });
+  assert.equal(told.status, 200, await told.clone().text());
+  const { phase, errorCode, resumable } = await told.json() as Record<string, unknown>;
+  // The page tells the author why, and offers Start again, for this very code.
+  assert.deepEqual([phase, errorCode, resumable], ["failed", "publication_configuration_outdated", false]);
+  assert.deepEqual(f.effects, before, "nothing was sent, uploaded or pinned for it");
+  const open = await db.prepare("SELECT COUNT(*) AS n FROM external_operations WHERE job_id=? AND status NOT IN ('confirmed','failed')")
+    .bind(early).first<number>("n");
+  assert.equal(open, 0, "nothing of it stays open");
+
+  const again = await f.publish(author);
+  assert.equal(again.job.phase, "published");
+  assert.notEqual(again.jobId, early);
+  assert.equal(f.effects.broadcasts - before.broadcasts, 1, "only the second one is on the chain");
+  await f.assertPublicSong(again);
 });
