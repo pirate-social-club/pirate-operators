@@ -161,7 +161,7 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
       {/* The song choice is a screen of its own and names itself. */}
       <Show when={!(editing() && songSheetOpen())}>
         <h1 class="sr-only">
-          {reviewVisible() ? "Review" : record() || !mobile ? "Video" : "New video"}
+          {reviewVisible() ? "Review" : record() || flow.unreadable() || !mobile ? "Video" : "New video"}
         </h1>
       </Show>
       <input

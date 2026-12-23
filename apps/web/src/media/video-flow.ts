@@ -499,6 +499,8 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
     if (!isServer) document.removeEventListener("visibilitychange", visibility);
   });
   // The original composition consumes accessors; no replacement UI statechart.
+  const unreadable = () =>
+    snapshot().matches("unreadable") || snapshot().matches("droppingUnreadable");
   return {
     mobile,
     excerptStore,
@@ -545,12 +547,11 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
     takeMismatch: () => mismatchFor(model()),
     profileReady: () => Boolean(props.accountId && props.communityId),
     interactionBusy: () => busy() || finalizing(),
-    editing: () => !record(),
+    editing: () => !record() && !unreadable(),
     reservationExpired: () => record()?.status?.state === "expired",
     needsStartOver: () => mediaNeedsStartOver(record()),
     otherDestination: () => false,
-    unreadable: () =>
-      snapshot().matches("unreadable") || snapshot().matches("droppingUnreadable"),
+    unreadable,
     droppingUnreadable: () => snapshot().matches("droppingUnreadable"),
     dropUnreadable: () => send({ type: "DROP_UNREADABLE" }),
     reviewVisible: () => file() !== null && !record(),
