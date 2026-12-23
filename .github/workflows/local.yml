@@ -18,7 +18,7 @@ jobs:
           path: control
       - uses: actions/checkout@v4
         with:
-          ref: 147ba0ce0f031aa3cc5591ba1bfc6397166c9546
+          ref: 2e76d89ad311715d5d2e29c90998e0f8d3d0a91d
           path: new
       - uses: actions/setup-node@v4
         with:
@@ -45,7 +45,7 @@ jobs:
           }
           if (process.argv[2] === "control" && !same) throw new Error("release_d_control_differs");
           PINS
-          test "$(git -C new rev-parse HEAD)" = 147ba0ce0f031aa3cc5591ba1bfc6397166c9546
+          test "$(git -C new rev-parse HEAD)" = 2e76d89ad311715d5d2e29c90998e0f8d3d0a91d
           git -C new rev-parse "HEAD^{tree}"
           (cd control && node "$RUNNER_TEMP/pins.mjs" control)
           for i in 1 2; do (cd new && node "$RUNNER_TEMP/pins.mjs" new); done
