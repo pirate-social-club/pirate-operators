@@ -16,7 +16,8 @@ import { runBreak } from "../harness/launch-break.ts";
 // or the operator may restart during either review or after dispatch.
 // Use the real file and resume paths.
 // Only the command, provider and terminal boundaries are simulated.
-for (const lost of [false, true]) test("activation before final grants, lost deployment = " + lost, async t => {
+for (const scenario of ["normal", "lost", "next-day", "old-look", "before", "after"]) test("attended handoff / " + scenario, async t => {
+  const lost = scenario === "lost";
   const dir = await mkdtemp(join(tmpdir(), "launch-break-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const save = async (path: string, body: unknown) => {
@@ -28,6 +29,7 @@ for (const lost of [false, true]) test("activation before final grants, lost dep
   const id = "0x" + "1".repeat(64), site = "pirate-example", prefix = site + "-publish";
   const trust = { keyId: "issuer", spki: "fixture" };
   const now = Date.now(), seconds = Math.floor(now / 1000);
+  if (scenario === "next-day") t.mock.timers.enable({ apis: ["Date"], now });
   const config = { app: { origin: "https://community.example" }, controller: "controller", publisher: "publisher", policies: { admission: "owner" } };
   const input = { plan: { config, uri: "ipfs://fixture" }, enrollment: { enrollmentId: id, communityId: id,
     operations: [{ kind: "registration", state: "consumed", transactionHash: id }] }, deployment: { rpcUrl: "https://rpc.example/chain" } };
@@ -86,22 +88,36 @@ for (const lost of [false, true]) test("activation before final grants, lost dep
       exclusive: true, tracks: 0, seenAtMs: now, access: ["service_operator"], maxAgeMs: 900000 } };
   const plan = { ...base, rules };
   const path = join(dir, "plan.json"), pin = await save(path, plan);
-  const look = join(dir, "look.json"), lookPin = await save(look, { schema: "pirate.launch-rights/1", pin, number: 1,
-    previous: null, lookedAtMs: now, machine: { roles: ["read-this-folder"], groupRoles: [], additionalPrivileges: [],
-      folderGrants: [], temporary: [] }, canCreate: true, role: "administrator" });
+  let look = join(dir, "look.json");
+  const first = { schema: "pirate.launch-rights/1", pin, number: 1,
+    previous: null, lookedAtMs: scenario === "old-look" ? now - 22 * 3600000 - 60000 : now, machine: { roles: ["read-this-folder"], groupRoles: [], additionalPrivileges: [],
+      folderGrants: [], temporary: [] }, canCreate: true, role: "administrator" };
+  let lookPin = await save(look, first);
   const events: string[] = [];
   const grants = new Map<string, string>();
   let commitment = "", seal = "", handback = "", exports = 0, reads = 0;
   let activated = false, losses = 3;
+  const interruptions = new Set<string>();
   const ports: Ports = {
-    wait: async () => {}, notice() {},
+    wait: async () => {},
+    notice(line) {
+      const match = /^(Guide [0-9]+|Checked) ([a-z-]+)$/.exec(line);
+      if (!match || interruptions.has(match[2]!)) return;
+      if (scenario === "before" && line.startsWith("Guide ") || scenario === "after" && line.startsWith("Checked ")) {
+        interruptions.add(match[2]!);
+        throw Error("interruption");
+      }
+    },
     paste() { assert.fail(); },
     release: async () => ({ listSha256: tools.listSha256, publishing: id, recognition: id, alchemy: id }),
     hostPlan: original => original,
     registration: input => input,
     package: async (_, __, expected) => ({ inputs: structuredClone(expected), bundles: [id, id] }),
     packet: () => ({ profileHash: id, generation: 1, credential: receiver.credential, transaction: id }),
-    activation: async () => { activated = true; },
+    activation: async () => {
+      if (!activated && scenario === "next-day") t.mock.timers.setTime(now + 25 * 3600000);
+      activated = true;
+    },
     approvals: async () => ({
       has: async at => grants.has(at.secretName),
       read: async at => ({ value: grants.get(at.secretName)!, version: 1 }),
@@ -133,7 +149,8 @@ for (const lost of [false, true]) test("activation before final grants, lost dep
       if (name === "enrollment-origin-cli") {
         events.push(action);
         if (action === "disarm") return { phase: "contained", review };
-        await save(join(dir, "inclusion.json"), { transactionHash: id, communityId: id, review });
+        if (!await read(join(dir, "inclusion.json")).catch(() => null))
+          await save(join(dir, "inclusion.json"), { transactionHash: id, communityId: id, review });
         return { phase: "included", review, inclusionFile: "inclusion.json" };
       }
       if (name === "launch-registration-export") {
@@ -153,7 +170,8 @@ for (const lost of [false, true]) test("activation before final grants, lost dep
           return { ok: true, command: operation, digest: seal, keyRemoved: true, commandProcesses: "stopped" };
         }
         if (name === "launch-managed-login") {
-          if (operation === "init") await save(join(fixed.stateDir, "initialized.json"), {});
+          if (operation === "init" && !await read(join(fixed.stateDir, "initialized.json")).catch(() => null))
+            await save(join(fixed.stateDir, "initialized.json"), {});
           return { action: operation, commitment, targetDigest: hashJson({ accountId: base.accountId, prefix, profileHash: id,
             packageDir: fixed.packageDir, bindingDigest: hashJson(files.binding), operation }) };
         }
@@ -202,6 +220,24 @@ for (const lost of [false, true]) test("activation before final grants, lost dep
     },
   };
   const run = () => runBreak(path, pin, ports, look, lookPin);
+  if (scenario === "before" || scenario === "after") {
+    for (let i = 0; i < 80; i++) {
+      try { await run(); break; }
+      catch (error) { assert.equal((error as Error).message, "interruption"); }
+    }
+    assert(interruptions.size >= 25);
+    for (const action of ["deploy", "seal", "recognition"]) assert.equal(events.filter(x => x === action).length, 1);
+    assert.equal(grants.size, 4);
+    assert(events.includes("health"));
+    return;
+  }
+  if (scenario === "old-look" || scenario === "next-day") {
+    await assert.rejects(run());
+    assert.equal(events.includes("deploy"), scenario === "next-day");
+    assert.equal(grants.size, scenario === "next-day" ? 2 : 0);
+    look = join(dir, "look-2.json");
+    lookPin = await save(look, { ...first, lookedAtMs: Date.now(), previous: lookPin, number: 2 });
+  }
   if (lost) {
     await assert.rejects(run());
     assert.equal(events.at(-1), "deploy");

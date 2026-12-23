@@ -1,6 +1,7 @@
+import { lstat } from "node:fs/promises";
 import { join } from "node:path";
 import { bytes32, exact, hashJson, object } from "../packages/community/common.ts";
-import { hash } from "../deploy/linux/backend-state.ts";
+import { hash, createJSON } from "../deploy/linux/backend-state.ts";
 import { check, evidence, fresh, read, remember, type Context } from "./launch-break-inputs.ts";
 import { ensureApprovals, type Policy } from "./launch-break-approvals.ts";
 import { comparisons, windowOpen } from "./launch-break-rules.ts";
@@ -42,7 +43,7 @@ export async function deliver(ctx: Context, records: Records) {
     await step("recover", "repeat", async () => machine("recover"), evidence(path("recover-1")), () => guard("recover"));
   }
   await step("deployment", "repeat", async () => {
-    const receipt = await read(state("deployment-verified")), audit = comparisons();
+    const receipt = await read(state("deployment-verified")), audit = comparisons(dir);
     check(receipt.profileHash === profileHash && receipt.planDigest === planDigest && Array.isArray(bundles));
     for (const [i, kind] of ["publishing", "recognition"].entries()) {
       const worker = object(receipt[kind + "Worker"]);
@@ -72,7 +73,10 @@ export async function deliver(ctx: Context, records: Records) {
   await step("init", "repeat", async () => machine("init"), evidence(state("initialized")), () => guard("init"));
   await step("seal", "recover", async uncertain => {
     windowOpen(await source("terms"));
-    if (!uncertain) await machine("seal");
+    if (!uncertain || !await lstat(path("sent-seal")).catch(e => { if (e.code !== "ENOENT") throw e; })) {
+      await createJSON(dir, "sent-seal", { commitment });
+      await machine("seal");
+    }
     else io.notice("Do not seal again. Check issuer key cleanup and verify the saved packet.");
     const sealed = await read(state("sealed"));
     exact(sealed, ["commitment", "initialized", "record"]);
@@ -94,7 +98,7 @@ export async function deliver(ctx: Context, records: Records) {
 
   await step("receiver", "repeat", async () => {
     await remember(dir, "receiver", receiver);
-    const log = comparisons();
+    const log = comparisons(dir);
     log.compare("receiver", "seal+host+inclusion+packet", { ...object(p.rules.receiver), planDigest: install.planDigest,
       registrationHash: (await read(path("observation"))).transactionHash, sealDigest: hashJson(await read(state("sealed"))) },
       "receiver-file", await read(path("receiver")));

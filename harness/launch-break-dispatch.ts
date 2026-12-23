@@ -58,7 +58,7 @@ export async function dispatch(ctx: Context, records: Records) {
     return { ...sealed, target: { ...object(sealed.target), profileHash }, commitment, planDigest, validUntilMs };
   };
   const verify = async () => {
-    const log = comparisons();
+    const log = comparisons(dir);
     const intent = await read(state("installation"));
     const planDigest = hashJson(p.rules.cloud), commitment = bytes32(intent.commitment);
     const checked = { ...fixed, profileHash, registrationDigest: proof.registration, planId: install.planId,

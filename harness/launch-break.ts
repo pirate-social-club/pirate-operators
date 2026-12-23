@@ -46,6 +46,7 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
         await journal(name, policy, async recovering => {
           io.notice("Guide " + (lines[name] ?? 1426) + " " + name);
           await act(recovering);
+          io.notice("Checked " + name);
         }, digest, before);
       } catch (error) {
         io.notice("Stop at guide " + (lines[name] ?? 1426) + ". Preserve the journal and review " + name + ".");
@@ -56,7 +57,7 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
     };
     const look = await recordLook(dir, pin, lookFile, lookPin);
     const ctx = { plan, io, step, dir, path, source, community, look };
-    const audit = comparisons();
+    const audit = comparisons(dir);
     const rules = plan.rules;
     io.notice("Operator account ID not compared. Verify the reviewed CLI profile and administrator statement.");
     await verifySelection(ctx, binding, selection, audit);
@@ -144,6 +145,7 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
     const trust = pins.serviceTrust.path;
     const sign = async (action: string, args: string[]) => {
       const output = path("signed-" + action);
+      await createJSON(dir, "sent-sign-" + action, { review });
       const reply = await io.command("launch-key-custody", [action, ...custody, "--trust", trust, ...args, "--output", output]);
       check(reply.ok === true && reply.command === action && reply.keyRemoved === true &&
         reply.commandProcesses === "stopped" && reply.digest === hashJson(await read(output)));
@@ -173,7 +175,8 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
         "--registration", path("registration"), "--registration-sha256", await sha(path("registration"))]);
       check(comparison.ok === true && comparison.termsDigest === hashJson(terms));
       await remember(dir, "registration-comparisons", { rows: audit.rows });
-      if (!uncertain) await sign("registration", ["--input", path("registration")]);
+      if (!uncertain || !await lstat(path("sent-sign-registration")).catch(e => { if (e.code !== "ENOENT") throw e; }))
+        await sign("registration", ["--input", path("registration")]);
       else io.notice("Do not sign again. Check issuer key cleanup and verify the saved output.");
       const output = await read(signed);
       const verified = await io.command("managed-registration-cli", ["verify", "--record", signed, "--trust", trust]);
@@ -206,7 +209,8 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
         check(digest.ok === true && digest.canonicalDigest === Object.values(proof)[index]);
       }
       io.notice("Recognition digests (guide 1258) " + JSON.stringify(proof));
-      if (!uncertain) await sign("recognition", ["--trust-digest", proof.trust, "--registration", signed,
+      if (!uncertain || !await lstat(path("sent-sign-recognition")).catch(e => { if (e.code !== "ENOENT") throw e; }))
+        await sign("recognition", ["--trust-digest", proof.trust, "--registration", signed,
         "--registration-digest", proof.registration, "--body", body, "--body-digest", proof.body.slice(2),
         "--binding-digest", proof.binding, "--community", community, "--project-id", String(catalog.projectId),
         "--bucket-id", String(catalog.bucketId)]);
@@ -240,7 +244,7 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
         journal: { epoch: publishing.epoch, restoreAnchorSha256: publishing.restoreAnchorSha256 },
         registrations: [registration], disabledAdmissionReferences: [], privatePracticeTargets: { [community]: rules.learning } },
         recognition, trust: object(rules.fixed).serviceTrust, ...object(rules.migrations) };
-      const build = comparisons();
+      const build = comparisons(dir);
       build.compare("package", "seal+journal+verified-signatures", { directory, inputs: expected }, "build-input", await read(path(key)));
       await remember(dir, key + "-checked", { rows: build.rows });
       const dest = join(dir, "package");

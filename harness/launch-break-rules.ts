@@ -1,12 +1,13 @@
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { exact, hashJson, object, bytes32 } from "../packages/community/common.ts";
 import { canonicalDigest } from "../deploy/linux/installed-records.ts";
 import { rawDigest } from "../deploy/linux/backend-state.ts";
 import { machinePolicy } from "./launch-break-approvals.ts";
-import { check, type Context } from "./launch-break-inputs.ts";
+import { check, fresh, type Context } from "./launch-break-inputs.ts";
 
 type Row = Record<string, unknown>;
-export function comparisons() {
+export function comparisons(dir?: string) {
   const rows: { field: string; expectedSource: string; foundSource: string; expected: string; found: string; match: boolean }[] = [];
   function compare(field: string, expectedSource: string, expected: unknown, foundSource: string, found: unknown) {
     check(expectedSource !== foundSource && (typeof expected !== "object" || expected === null || expected !== found));
@@ -23,7 +24,10 @@ export function comparisons() {
       }
     }
     visit(field, expected, found);
-    check(expected !== undefined && found !== undefined && hashJson(expected) === hashJson(found));
+    const matched = expected !== undefined && found !== undefined && hashJson(expected) === hashJson(found);
+    if (!matched && dir) writeFileSync(join(dir, "refusal-" + fresh() + ".json"),
+      JSON.stringify({ rows }) + "\n", { mode: 0o600, flag: "wx", flush: true });
+    check(matched);
   }
   return { rows, compare };
 }
