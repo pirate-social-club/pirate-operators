@@ -341,7 +341,7 @@ sudo ufw status
 
 If the site will have Dance, also run `sudo apt-get install --yes ffmpeg` now and check that `ffmpeg -version` and `ffprobe -version` both say 6.1, because the service does not start with Dance without that version of both.
 
-Nothing may listen on ports 80 and 443. If `ufw` is active, run `sudo ufw allow 80/tcp` and `sudo ufw allow 443/tcp`. If user ID `1000` exists, note its name. On a fresh Ubuntu server it is often the administrator’s own account. That works, and you name it as `serviceUser` below. If it belongs to something else, use another server.
+Nothing may listen on ports 80 and 443. If `ufw` is active, run `sudo ufw allow 80/tcp` and `sudo ufw allow 443/tcp`. If user ID `1000` exists, setup uses that account for the site. On a fresh Ubuntu server it is often the administrator’s own account. That works. If it belongs to something else, use another server.
 
 Copy the six files to a private folder on the server with a tool that can resume, such as `rsync --partial`. The time depends on your line: 1.3 GB takes about 9 minutes at 20 Mbit/s. In the recorded run the copies took 5:39 in all. Then check them as an ordinary user, because the receiver refuses to run as root. The three digests came by another route.
 
@@ -370,10 +370,11 @@ Write `choices.json` beside the program. Leave out the activities you do not wan
   "communityKey": "<COMMUNITY_KEY>",
   "shipment": { "directory": "/home/<administrator>/shipment", "sha256": "<shipmentSha256>" },
   "features": ["study", "karaoke", "dance"],
-  "installDocker": true,
-  "serviceUser": "pirate"
+  "installDocker": true
 }
 ```
+
+Leave `serviceUser` out. Setup then uses the account that has user ID `1000`, or creates `pirate` if there is none. If you name an account, it must be the one with that ID.
 
 `installDocker` installs Ubuntu’s `docker.io` when Docker is missing. Setup downloads the pinned Caddy 2.11.9 from GitHub and checks it. To use a copy you already have, add its path as `caddy`. Local ports default to `8789` for the Wizard, `8790` behind it and `29443` for the application. Change them with `ports` only if one is in use.
 

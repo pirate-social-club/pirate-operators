@@ -235,7 +235,7 @@ test("setup accepts telegram as a choice and makes its state folder only then", 
   const setup = async (features: string[]) => {
     await rm(join(base, "state"), { recursive: true, force: true });
     await writeFile(file, JSON.stringify({ schema: "pirate.web2-host-setup/1", hostname: "a.example", serverIpv4: "203.0.113.10",
-      shipment: { directory: "/srv/shipment", sha256: "1".repeat(64) }, features }));
+      shipment: { directory: "/srv/shipment", sha256: "1".repeat(64) }, features, serviceUser: "pirate" }));
     const { stdout } = await run("/usr/bin/python3", ["-I", "-B", "-c", `
 import importlib.util, json, sys
 from pathlib import Path
@@ -637,6 +637,56 @@ try:
 except setup.Stop as stop:
     print(json.dumps(stop.report))`, join(linux, "web2-host-setup-cli.py"), child]);
   assert.deepEqual(JSON.parse(stdout), { error: "command_failed", command: "python3", exit: 1, reason: "some_fixed_code" });
+});
+
+// The real program up to its first step that needs the shipment. Only the account list is invented.
+const ACCOUNTS = `
+import importlib.util, json, sys
+s = importlib.util.spec_from_file_location("setup", sys.argv[1]); m = importlib.util.module_from_spec(s); s.loader.exec_module(m)
+import pathlib, types
+base, users, made = pathlib.Path(sys.argv[2]), json.loads(sys.argv[3]), []
+class Accounts:
+    def getpwuid(self, number):
+        if number not in users.values(): raise KeyError(number)
+        return types.SimpleNamespace(pw_name=next(name for name in users if users[name] == number), pw_gid=number)
+sys.modules["web2_host_setup_host"].pwd = Accounts()
+class Machine(m.Host):
+    setup = base / "s"
+    def check(self): pass
+    def own(self, path): pass
+    def identity(self): return {}
+    def run(self, argv, **options):
+        made.append(argv[0].split("/")[-1] + " " + argv[-1])
+        if argv[0].endswith("useradd"): users[argv[-1]] = 1000
+        return 0, ""
+class Begins(m.Setup):
+    def space(self): pass
+    def together(self, *names): raise m.Stop("reached_shipment", user=self.fixed["serviceUser"], made=made)
+m.Setup = Begins
+sys.exit(m.main([str(base / "choices.json")], Machine()))
+`;
+
+test("setup uses the account that has user ID 1000, and creates one only if there is none", async t => {
+  const start = async (users: Record<string, number>, named: object = {}, base?: string) => {
+    base ??= await root(t);
+    await writeFile(join(base, "choices.json"), JSON.stringify({ schema: "pirate.web2-host-setup/1", hostname: "a.example",
+      serverIpv4: "203.0.113.10", shipment: { directory: base, sha256: "0".repeat(64) }, features: [], ...named }));
+    const { stderr } = await run("/usr/bin/python3", ["-I", "-B", "-c", ACCOUNTS, join(linux, "web2-host-setup-cli.py"), base,
+      JSON.stringify(users)]).then(() => assert.fail("it must stop"), (error: { stderr: string }) => error);
+    return JSON.parse(stderr) as object;
+  };
+  const reached = (user: string, ...made: string[]) => ({ error: "reached_shipment", user, made });
+  const wrong = { error: "service_user_must_be_uid_1000", existing: "ubuntu" };
+  assert.deepEqual(await start({ root: 0, ubuntu: 1000 }), reached("ubuntu"));
+  assert.deepEqual(await start({ ubuntu: 1000 }, { serviceUser: "ubuntu" }), reached("ubuntu"));
+  assert.deepEqual(await start({ ubuntu: 1000 }, { serviceUser: "pirate" }), wrong);
+  assert.deepEqual(await start({ "first.last": 1000 }), { error: "choices_service_user_invalid" });
+  assert.deepEqual(await start({}, { serviceUser: null }), { error: "choices_service_user_invalid" });
+  // The next run finds the account that this one made.
+  const base = await root(t);
+  assert.deepEqual(await start({ root: 0 }, {}, base), reached("pirate", "groupadd pirate", "useradd pirate"));
+  assert.deepEqual(await start({ root: 0, pirate: 1000 }, {}, base), reached("pirate"));
+  assert.deepEqual(await start({ root: 0, pirate: 1000 }, { serviceUser: "pirate" }, base), reached("pirate"));
 });
 
 // The real check before setup first uses Docker. The package tools' replies are

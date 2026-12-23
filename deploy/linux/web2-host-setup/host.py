@@ -40,6 +40,13 @@ class Host:
         for tool in ("/usr/bin/openssl", "/usr/bin/tar", "/usr/bin/systemd-run", *self.roots):
             require(os.path.exists(tool), "host_tool_missing", path=tool)
 
+    def resident(self):
+        """The account that already has the service account's user ID, if any."""
+        try:
+            return pwd.getpwuid(ID).pw_name
+        except KeyError:
+            return None
+
     def account(self, name, home):
         self.home = str(home)
         try:
@@ -49,7 +56,7 @@ class Host:
             self.root(["/usr/sbin/useradd", "--uid", str(ID), "--gid", str(ID), "--home-dir", str(home),
                        "--no-create-home", "--shell", "/usr/sbin/nologin", name])
             row = pwd.getpwuid(ID)
-        # Many images already have an account 1000. Name it in the choices.
+        # Many images already have an account 1000. Setup uses it unless the choices name another.
         require(row.pw_name == name and row.pw_gid == ID, "service_user_must_be_uid_1000", existing=row.pw_name)
 
     def space(self, path):

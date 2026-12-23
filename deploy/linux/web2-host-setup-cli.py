@@ -29,8 +29,8 @@ FOLDER = "web2-host-setup"
 PARTS = {
     "base": "acb14b3a131d5a824a61c727ad0237039ab8ce89aff431a26cbd415bc211a302",
     "download": "81b9e3a8c546c00c100797a4308d127c5c5017317e5b78160c57dacb312be6d8",
-    "choices": "bde7367f11d7fdc2343287028635c31c2e9e3d61fdd262c679993a3de8a3b06e",
-    "host": "f59900d48526c608de3a94038b6aa4ea60417ed326cf0c6c3a717844bca2a4c7",
+    "choices": "ff17812680b4f9fdd9fd3ee866e66e2866b3355e4a9ee038a8bc724a528d671f",
+    "host": "0ec3e422fd38eafe14f2ecfcefe1335e6a636a8b816475bf812366158f8fcc9c",
     "record": "a55451532cd2dbb8716663f8e0ec8f6b8649c7c21a26d4103de5716aa3280321",
     "space": "cff3945380a5f263b9c055ab09224b318b17eba7de4663dc9a79814e7a062c9d",
     "release": "311ab75d437c922523688d5d5361d0e6d8052d46397d916b958761225982f144",
@@ -65,7 +65,7 @@ load(Path(__file__).resolve().parent / FOLDER)
 from web2_host_setup_approval import ApprovalSteps  # noqa: E402
 from web2_host_setup_attended import AttendedSteps  # noqa: E402
 from web2_host_setup_base import Stop, require, sha256  # noqa: E402
-from web2_host_setup_choices import load_choices, pinned, take_key  # noqa: E402
+from web2_host_setup_choices import load_choices, pinned, service_user, take_key  # noqa: E402
 from web2_host_setup_compose import ComposeSteps  # noqa: E402
 from web2_host_setup_host import Host  # noqa: E402
 from web2_host_setup_release import ReleaseSteps  # noqa: E402
@@ -79,6 +79,8 @@ class Setup(ReleaseSteps, ComposeSteps, ApprovalSteps, AttendedSteps):
 
     def main(self, stop_attended=False):
         self.h.check()
+        if "serviceUser" not in self.c:
+            self.c["serviceUser"] = service_user(self.h.resident() or "pirate")
         if not stop_attended and not os.path.lexists(self.root / "steps.json"):
             self.space()  # A new setup has changed nothing yet.
         self.directory(self.root, private=False)

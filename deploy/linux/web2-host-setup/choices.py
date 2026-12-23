@@ -29,6 +29,11 @@ def absolute(value):
     return value
 
 
+def service_user(name):
+    require(type(name) is str and re.fullmatch("[a-z_][a-z0-9_-]{0,31}", name) and name != "root", "choices_service_user_invalid")
+    return name
+
+
 def load_choices(path):
     try:
         raw = json.loads(Path(path).read_bytes())
@@ -73,8 +78,8 @@ def load_choices(path):
     for flag in ("drawingSender", "installDocker"):
         require(type(c.setdefault(flag, False)) is bool, "choices_flag_invalid")
     require(not c["drawingSender"] or "rewards" in c["features"], "drawing_sender_requires_rewards")
-    require(re.fullmatch("[a-z_][a-z0-9_-]{0,31}", str(c.setdefault("serviceUser", "pirate")))
-            and c["serviceUser"] != "root", "choices_service_user_invalid")
+    if "serviceUser" in c:
+        service_user(c["serviceUser"])
     if "caddy" in c:
         absolute(c["caddy"])
     if "ensMirrorAdmissionFile" in c:
