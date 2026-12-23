@@ -224,30 +224,23 @@ async function releasedOrders(
   return names;
 }
 
-// A payment can be mined just before its price expires, with nobody left to press
-// Verify. Read the chain for expired orders before offering to pay again. Once a
-// day has passed, the last block an order accepts is long final, so an empty
-// reading is the last one.
-const UNPAID_AFTER_MS = 24 * 60 * 60 * 1000;
+// A signed payment can be mined long after its price expires, with nobody left to
+// press Verify. The contract takes it at any time, so ask it about every expired
+// order before offering to pay again.
 async function latePayment(
   env: LiveEnv, communityId: string, accountId: string, hostWallet: string, owner: string, now: () => number,
   reader: LiveStartAdmission,
 ) {
-  const { results } = await env.DB.prepare(`SELECT setup_id, nonce, expires_ms FROM live_paid_orders
+  const { results } = await env.DB.prepare(`SELECT setup_id, nonce FROM live_paid_orders
     WHERE community_id=? AND account_id=? AND host_wallet=? AND owner=? AND tx IS NULL AND expires_ms<=?
     ORDER BY expires_ms, setup_id`)
     .bind(communityId, accountId, hostWallet, owner, now())
-    .all<{ setup_id: string; nonce: string; expires_ms: number }>();
-  const found = await Promise.all(results.map(async ({ setup_id: setupId, nonce: order, expires_ms }) => {
-    const unpaid = `live/${communityId}/unpaid-order/${hashJson(order).slice(2)}.json`;
-    if (await env.MEDIA.head(unpaid)) return null;
-    const readAt = now();
+    .all<{ setup_id: string; nonce: string }>();
+  const found = await Promise.all(results.map(async ({ setup_id: setupId, nonce: order }) => {
     const result = await reader.confirm?.({ communityId, setupId, accountId, hostWallet }, order, hostWallet, accountId);
     // An outage proves nothing. Never answer it with an offer to pay.
     insist(result, "live_payment_unavailable", 503);
-    if ("tx" in result) return { setupId, order };
-    if (readAt > expires_ms + UNPAID_AFTER_MS) await writeJson(env.MEDIA, unpaid, { setupId, order, readAt });
-    return null;
+    return "tx" in result ? { setupId, order } : null;
   }));
   return found.find(row => row !== null) ?? null;
 }
@@ -260,9 +253,20 @@ async function currentReservedSetup(
   env: LiveEnv, communityId: string, accountId: string, hostWallet: string, owner: string, now: () => number,
   reader?: LiveStartAdmission,
 ): Promise<{ setupId: string; order: string; unpurchased: boolean } | null> {
+  if (reader) {
+    // Record late payments first, so the oldest order leads even if the host has
+    // paid for another one since. An outage cannot hide an order already known.
+    let outage: unknown;
+    const late = await latePayment(env, communityId, accountId, hostWallet, owner, now, reader)
+      .catch(error => { outage = error; return null; });
+    const known = await currentReservedSetup(env, communityId, accountId, hostWallet, owner, now);
+    if (outage && !known) throw outage;
+    // A mined payment that is not final yet comes before an order still unpaid.
+    return late && (!known || known.unpurchased) ? { ...late, unpurchased: false } : known;
+  }
   const released = JSON.stringify(await releasedOrders(env, communityId, accountId, hostWallet, owner));
   // Finality can arrive after a reservation has expired. Recover the oldest
-  // unspent purchase first, with the active unpaid reservation last.
+  // paid order first, whenever it was mined, with the active unpaid one last.
   async function next() {
     return env.DB.prepare(`SELECT o.setup_id, o.nonce, o.tx FROM live_paid_orders o
       WHERE o.community_id=? AND o.account_id=? AND o.host_wallet=? AND o.owner=?
@@ -272,18 +276,11 @@ async function currentReservedSetup(
           WHERE b.community_id=o.community_id AND b.setup_id=o.setup_id AND (b.admission_state IN ('live','ended')
             OR (b.admission_state='preparing' AND
               COALESCE(json_extract(b.broadcast_json,'$.hostCapture.lastAtMs'),0)+${LIVE_SILENCE_MS + LIVE_GRACE_MS}>?)))
-      ORDER BY (o.tx IS NULL), o.height, o.log_index, o.setup_id
+      ORDER BY (o.tx IS NULL), o.expires_ms, o.setup_id
       LIMIT 1`).bind(communityId, accountId, hostWallet, owner, now(), released, Date.now())
       .first<{setup_id: string; nonce: string; tx: string | null}>();
   }
   const row = await next();
-  if (!row && reader) {
-    const late = await latePayment(env, communityId, accountId, hostWallet, owner, now, reader);
-    // A final payment is now recorded and selected as usual. Until then, keep
-    // showing the order it belongs to.
-    return late && (await currentReservedSetup(env, communityId, accountId, hostWallet, owner, now) ??
-      { ...late, unpurchased: false });
-  }
   if (!row || typeof row.setup_id !== "string" || !/^[a-f0-9-]{36}$/.test(row.setup_id)) return null;
   const setupId = row.setup_id;
   const setup = validSetup(await readJson<StoredLiveSetup>(env.MEDIA, key(communityId, setupId)));

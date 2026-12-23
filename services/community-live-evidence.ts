@@ -192,7 +192,6 @@ export async function publicLivePayment(
         row.height !== null &&
         Number.isSafeInteger(row.height) &&
         row.height >= quote.first &&
-        row.height <= quote.last &&
         row.log_index !== null &&
         Number.isSafeInteger(row.log_index) &&
         row.log_index >= 0,

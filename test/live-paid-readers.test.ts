@@ -3,7 +3,7 @@ import test from "node:test";
 import { build } from "esbuild";
 import { Miniflare, type Request as MiniflareRequest } from "miniflare";
 import { toFunctionSelector } from "viem";
-import { batchCreatedTopic, request, validate, type Order } from "../services/community-live-receipt.ts";
+import { batchCall, batchCreatedTopic, request, validate, type Order } from "../services/community-live-receipt.ts";
 import { livePaidReaders, type LiveIssuer, type LivePaidReaderOptions } from "../services/live-paid-readers.ts";
 
 // Synthetic terms and event from the quote and pair suites. Stub only the wire,
@@ -39,6 +39,10 @@ function healthy(): LiveIssuer {
   };
 }
 
+const unpaid = "0x" + "0".repeat(384);
+const isBatchRead = ({ method, params }: Call) => method === "eth_call" && params[1] === "latest" &&
+  (params[0] as { data: string }).data === batchCall(order).data;
+
 type Call = { id: number; method: string; params: unknown[]; jsonrpc: string };
 const terms = new Map([
   ["bzzToken()", "0xdbf3ea6f5bee45c02255b2c26a16f300502f68da"], ["decimals()", "16"],
@@ -47,7 +51,10 @@ const terms = new Map([
   ["minimumInitialBalancePerChunk()", String(17280 * 209528)], ["minimumBucketDepth()", "16"],
 ].map(([sig, value]) => [toFunctionSelector(sig!), value!] as const));
 
-function answer({ method, params }: Call) {
+function answer(call: Call) {
+  const { method, params } = call;
+  if (isBatchRead(call))
+    return "0x" + [order.owner.slice(2), "15", "10", "1", "6be752001", "14"].map((s) => s.padStart(64, "0")).join("");
   switch (method) {
     case "eth_chainId": return "0x64";
     case "eth_call": {
@@ -56,7 +63,6 @@ function answer({ method, params }: Call) {
       assert.ok(value);
       return "0x" + BigInt(value).toString(16).padStart(64, "0");
     }
-    case "eth_blockNumber": return "0x1e";
     case "eth_getLogs": return [event];
     case "eth_getTransactionByHash":
       assert.deepEqual(params, [pin]);
@@ -207,7 +213,8 @@ test("concurrent quote and discovery have isolated ids, endpoints and order snap
   assert.equal(new Set(calls.map((c) => c.id)).size, calls.length);
   for (const url of [left, right]) {
     const reads = calls.filter((c) => c.url === url);
-    assert.equal(reads.filter((c) => c.method === "eth_call").length, 11);
+    assert.equal(reads.filter((c) => c.method === "eth_call" && !isBatchRead(c)).length, 11);
+    assert.equal(reads.filter(isBatchRead).length, 1);
     assert.equal(reads.filter((c) => c.method === "eth_getLogs").length, 1);
   }
 });
@@ -247,9 +254,9 @@ test("a wrong chain or individually valid but different quote terms fail closed"
 
 test("only two misses return null, conflicting finalized views never reach Bee", async () => {
   const { source, state, batches } = fixture();
-  state.view = (_, c) => c.method === "eth_getLogs" ? [] : answer(c);
+  state.view = (_, c) => isBatchRead(c) ? unpaid : answer(c);
   assert.equal(await source.observe(order, null), null);
-  state.view = (url, c) => url === left && c.method === "eth_getLogs" ? [] : answer(c);
+  state.view = (url, c) => url === left && isBatchRead(c) ? unpaid : answer(c);
   await assert.rejects(source.observe(order, null), unavailable);
   state.view = (url, c) => url === right && c.params[0] === "finalized"
     ? { number: "0x15", hash: hex("e"), transactions: [] } : answer(c);
@@ -266,7 +273,7 @@ test("a lagging peer keeps discovery pending and cannot verify a pin", async () 
   assert.equal(validate(order, s).state, "pending");
   calls.length = 0;
   await assert.rejects(source.observe(order, pin), unavailable);
-  assert.ok(!calls.some((c) => ["eth_getLogs", "eth_blockNumber"].includes(c.method)));
+  assert.ok(!calls.some((c) => ["eth_getLogs", "eth_call"].includes(c.method)));
   assert.deepEqual(batches, []);
 });
 
