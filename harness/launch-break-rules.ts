@@ -2,6 +2,7 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { exact, hashJson, object, bytes32 } from "../packages/community/common.ts";
 import { canonicalDigest } from "../deploy/linux/installed-records.ts";
+import { alchemyRuntimeBindings } from "./alchemy-runtime-bindings.ts";
 import { check, fresh, type Context } from "./launch-break-inputs.ts";
 
 type Row = Record<string, unknown>;
@@ -57,13 +58,15 @@ export const migrations = {
   admissionWindowRotationMigrationName: "0006_managed_publishing_admission_window_rotation.sql",
   recognitionMigrationName: "0001_shared_recognition.sql", recognitionOperationsMigrationName: "0002_recognition_operations.sql",
 };
+const runtime = Object.keys(alchemyRuntimeBindings("", ""));
+/** Every binding of the two deployed Workers, as the readback lists them. */
 export const bindings = {
   publishing: ["DB", "MEDIA", "JOBS", "SERVICE_ORIGIN", "SERVICE_PROFILE_HASH", "PAIRINGS_JSON", "DIRECTORY_PROFILES_JSON",
     "SERVICE_BUDGET_PERIOD", "SERVICE_REQUEST_CAP", "ACRCLOUD_HOST", "MANAGED_PUBLISHING_PROFILE",
     "MANAGED_CONFIGURATION_DIGEST", "SERVICE_CONFIGURATION_TRUST_JSON", "ACRCLOUD_ACCESS_KEY",
-    "ACRCLOUD_ACCESS_SECRET", "MODERATION_SIGNER_PRIVATE_KEY"].sort(),
+    "ACRCLOUD_ACCESS_SECRET", "MODERATION_SIGNER_PRIVATE_KEY", ...runtime].sort(),
   recognition: ["DB", "ADMISSION_DB", "JOBS", "MANAGED_CONFIGURATION_DIGEST", "SERVICE_CONFIGURATION_TRUST_JSON",
-    "RECOGNITION_SIGNER_PRIVATE_KEY", "ACRCLOUD_HOST", "ACRCLOUD_ACCESS_KEY", "ACRCLOUD_ACCESS_SECRET", "ACRCLOUD_CATALOG_TOKEN"].sort(),
+    "RECOGNITION_SIGNER_PRIVATE_KEY", "ACRCLOUD_HOST", "ACRCLOUD_ACCESS_KEY", "ACRCLOUD_ACCESS_SECRET", "ACRCLOUD_CATALOG_TOKEN", ...runtime].sort(),
 };
 export function windowOpen(terms: Row) {
   const now = Date.now();

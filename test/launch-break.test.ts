@@ -8,11 +8,12 @@ import { bytes32, hashJson, object } from "../packages/community/common.ts";
 import type { Ports } from "../harness/launch-break-inputs.ts";
 import { canonicalDigest } from "../deploy/linux/installed-records.ts";
 import { SECRET_ROLES } from "../harness/launch-deploy.ts";
-import { resourcesFor, bindings } from "../harness/launch-break-rules.ts";
+import { resourcesFor } from "../harness/launch-break-rules.ts";
 import { machinePolicy } from "../harness/launch-break-approvals.ts";
 import { clearLeftKey } from "../harness/launch-key-custody.ts";
 import { runBreak } from "../harness/launch-break.ts";
 import { runSetup } from "../harness/launch-setup.ts";
+import { deployedBindings } from "./fixtures/deployed-worker-bindings.ts";
 
 // A host may lag the chain, a command may return an ambiguous receipt,
 // or the operator may restart during either review or after dispatch.
@@ -34,7 +35,7 @@ import { runSetup } from "../harness/launch-setup.ts";
 const forbidden: Record<string, string> = {
   tested: "sign", folder: "sign", owner: "sign", publisher: "sign", origin: "sign", configuration: "sign",
   learning: "sign", tracks: "sign", others: "sign", name: "sign", release: "sign", trust: "sign", package: "deploy", occupied: "deploy", stale: "deploy",
-  extraBinding: "seal", bundle: "seal", generation: "stage", credential: "stage", profile: "stage", "packet-terms": "stage",
+  extraBinding: "seal", extraRuntimeBinding: "seal", bundle: "seal", generation: "stage", credential: "stage", profile: "stage", "packet-terms": "stage",
   foreign: "attach", signature: "recognition", activation: "attach",
   "setup-wallet": "plan", "setup-community": "arm-service", "setup-open": "approved",
   "setup-manifest": "approved", "setup-credential": "arm-service", "setup-failed": "observe-inclusion",
@@ -390,8 +391,8 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
       const planDigest = hashJson(cloud), approval = get("approval");
       await save(join(cfg.stateDir, "bootstrap-dispatch.json"), { commitment, approval, planDigest });
       await save(join(cfg.stateDir, "deployment-verified.json"), { profileHash: id, planDigest,
-        publishingWorker: { name: prefix, bindings: scenario === "extraBinding" ? [...bindings.publishing, "OTHER"] : bindings.publishing, bundleSha256: scenario === "bundle" ? wrong : id },
-        recognitionWorker: { name: prefix + "-recognition", bindings: bindings.recognition, bundleSha256: id } });
+        publishingWorker: { name: prefix, bindings: scenario === "extraBinding" ? [...deployedBindings.publishing, "OTHER"] : deployedBindings.publishing, bundleSha256: scenario === "bundle" ? wrong : id },
+        recognitionWorker: { name: prefix + "-recognition", bindings: scenario === "extraRuntimeBinding" ? [...deployedBindings.recognition, "ALCHEMY_UNKNOWN"].sort() : deployedBindings.recognition, bundleSha256: id } });
       if (lost) throw Error("lost");
       return { action: "deploy", commitment, approval, planDigest };
     },
