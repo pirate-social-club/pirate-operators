@@ -1001,9 +1001,11 @@ export async function createWeb2Installation(
       dance: Boolean(practice?.privatePractice.dance),
     };
   }
-  async function installationProbe(body: Web2InstallPlan) {
+  /** The signed activation binds the original plan, which an upgrade supersedes
+   * without replacing. Everything else here describes the active plan. */
+  async function installationProbe(body: Web2InstallPlan, originalBody: Web2InstallPlan) {
     const signedPrivatePractice =
-      await readSignedPrivatePracticeActivation(body);
+      await readSignedPrivatePracticeActivation(originalBody);
     const first = body.generation === 1 && selected.minimumGeneration === 1 && !selected.activeUpgrade;
     const initialSetup = first && chain.initialSetup === true && await pendingWeb2Setup(chain.client, body);
     const confirming = initialSetup || Boolean(first && signedPrivatePractice &&
@@ -1019,7 +1021,7 @@ export async function createWeb2Installation(
             privatePracticeActivationFile,
             privatePracticeTemplate: selected.privatePracticeTemplate,
             firstActivation: first,
-            draft: body.draft,
+            draft: originalBody.draft,
             chain: { ...chain, initialSetup },
           })
         : null;
@@ -1066,7 +1068,7 @@ export async function createWeb2Installation(
     selection: LinuxWeb2PlanSelection,
     verificationScope = createInstalledArtifactVerificationScope(),
   ): Promise<LinuxWeb2Observation> {
-    const { body, selectedBody } = await load(structuredClone(selection));
+    const { body, originalBody, selectedBody } = await load(structuredClone(selection));
     const base = { ...selectionFor(selectedBody), installationId: body.installationId };
     try {
       await authorize(body.draft, body.planId, body.generation, false, verificationScope);
@@ -1102,7 +1104,7 @@ export async function createWeb2Installation(
         body.draft.enrollment.communityId,
         true,
         undefined,
-        await installationProbe(body),
+        await installationProbe(body, originalBody),
       );
       await authorize(body.draft, body.planId, body.generation, false, verificationScope);
       assert(
@@ -1142,10 +1144,11 @@ export async function createWeb2Installation(
   }
   async function waitForUpstreamReadiness(
     body: Web2InstallPlan,
+    originalBody: Web2InstallPlan,
     current: () => Promise<void>,
   ) {
     let ingressWait: CommunityIngressWaitObservation | undefined;
-    const probe = await installationProbe(body);
+    const probe = await installationProbe(body, originalBody);
     try {
       await waitForCommunityIngress(
         ingress,
@@ -1244,7 +1247,7 @@ export async function createWeb2Installation(
         const scope =
           verificationScope ?? createInstalledArtifactVerificationScope();
         const owned = structuredClone(selection),
-          { body } = await load(owned);
+          { body, originalBody } = await load(owned);
         assert(!ingressFailure, "original_ingress_custody_unresolved");
         const current = async () => {
           await authorize(body.draft, body.planId, body.generation, false, scope);
@@ -1325,7 +1328,7 @@ export async function createWeb2Installation(
         await current();
         if (neverStarted) await checkVacancy?.(body, true);
         await controller.start(AbortSignal.timeout(120000), current);
-        const probe = await waitForUpstreamReadiness(body, current);
+        const probe = await waitForUpstreamReadiness(body, originalBody, current);
         await current();
         await ensurePublicIngress(current);
         // A running reply lets the Wizard register in this same request.
@@ -1337,7 +1340,7 @@ export async function createWeb2Installation(
     checkPublishingActivation: (selection, verificationScope) =>
       exclusive(async () => {
         const owned = structuredClone(selection),
-          { body } = await load(owned);
+          { body, originalBody } = await load(owned);
         assert(!ingressFailure, "original_ingress_custody_unresolved");
         if (!selected.activeUpgrade) {
           const startIntent = await optionalRecord(
@@ -1345,7 +1348,7 @@ export async function createWeb2Installation(
           );
           if (!startIntent) return;
         }
-        const probe = await installationProbe(body);
+        const probe = await installationProbe(body, originalBody);
         const { admission } = await authorize(
           body.draft,
           body.planId,
@@ -1418,7 +1421,7 @@ export async function createWeb2Installation(
         const pair = companion
           ? { privatePracticeActivationDigest: companion.digest }
           : {};
-        const probe = await installationProbe(body);
+        const probe = await installationProbe(body, originalBody);
         const checkCurrent = async () =>
           (
             await authorize(
@@ -1631,7 +1634,7 @@ export async function createWeb2Installation(
             assertStartBuffer,
           );
         }
-        await waitForUpstreamReadiness(body, current);
+        await waitForUpstreamReadiness(body, originalBody, current);
         await current();
         await ensurePublicIngress(current);
         if (companion) {
@@ -1734,7 +1737,7 @@ export async function createWeb2Installation(
           409,
         );
         const owned = structuredClone(selection),
-          { body } = await load(owned);
+          { body, originalBody } = await load(owned);
         assert(!ingressFailure, "original_ingress_custody_unresolved");
         if (!selected.activeUpgrade) {
           const startIntent = await optionalRecord(
@@ -1742,7 +1745,7 @@ export async function createWeb2Installation(
           );
           if (!startIntent) return;
         }
-        const probe = await installationProbe(body);
+        const probe = await installationProbe(body, originalBody);
         const { admission } = await authorize(
           body.draft,
           body.planId,
@@ -1824,7 +1827,7 @@ export async function createWeb2Installation(
         const pair = companion
           ? { publishingActivationDigest: companion.digest }
           : {};
-        const probe = await installationProbe(body);
+        const probe = await installationProbe(body, originalBody);
         const checkCurrent = async () =>
           (
             await authorize(
@@ -2035,7 +2038,7 @@ export async function createWeb2Installation(
             assertStartBuffer,
           );
         }
-        await waitForUpstreamReadiness(body, current);
+        await waitForUpstreamReadiness(body, originalBody, current);
         await current();
         await ensurePublicIngress(current);
         const pp = signedActivation.body.privatePractice;
