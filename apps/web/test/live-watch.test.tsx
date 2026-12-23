@@ -402,6 +402,53 @@ test("a post the host does not have is gone, and one that starts later opens by 
   expect(players).toHaveLength(1);
 });
 
+// A viewer who lost the connection must not see the red Live mark, nor read that
+// the post cannot be loaded. One late read is no loss, a live the host dropped
+// is not the viewer's, and a picture that cannot be decoded is not a connection.
+test("a viewer who loses the connection reads Reconnecting until it is back", async () => {
+  const ui = await watch();
+  const marks = () => [...ui.host.querySelectorAll('[role="status"]')].map((node) => node.textContent?.trim());
+  const live = () => [...ui.host.querySelectorAll("header div")].some((node) => node.textContent?.trim() === "Live");
+  const online = globalThis.fetch;
+  const offline = vi.fn(async () => { throw new TypeError("Failed to fetch"); });
+  const video = ui.video()!;
+  Object.defineProperty(video, "readyState", { configurable: true, get: () => 2 });
+  video.dispatchEvent(new Event("loadeddata"));
+  flush();
+  expect(live()).toBe(true);
+
+  vi.stubGlobal("fetch", offline);
+  await advance(2_000);
+  expect(live()).toBe(true);
+  await advance(2_000);
+  expect(marks()).toContain("Reconnecting");
+  expect(live()).toBe(false);
+  expect(ui.video()).toBe(video);
+
+  // Then the player gives up as well.
+  fail(players[0]!, "fragLoadError", true);
+  await advance();
+  expect(ui.host.textContent).toContain("Reconnecting");
+  expect(ui.host.textContent).toContain("Try again");
+  expect(ui.host.textContent).not.toMatch(/unavailable|could not be loaded/);
+
+  vi.stubGlobal("fetch", online);
+  await advance(2_000);
+  expect(players).toHaveLength(2);
+  expect(live()).toBe(false);
+  players[1]!.emit(FakeHls.Events.FRAG_BUFFERED, { frag: { type: "main", sn: 1 } });
+  flush();
+  expect(ui.host.textContent).not.toContain("Reconnecting");
+  expect(live()).toBe(true);
+
+  ui.serve({ state: "live", interrupted: true, replayUntilMs: Number.MAX_SAFE_INTEGER });
+  await advance(2_000);
+  fail(players[1]!, "levelLoadError", true);
+  await advance();
+  expect(marks()).toContain("Live interrupted");
+  expect(ui.host.textContent).not.toContain("Reconnecting");
+});
+
 test("repeated player failures back off automatic reattach while metadata succeeds, and Try again resets backoff", async () => {
   const ui = await watch();
   const retryButton = () =>

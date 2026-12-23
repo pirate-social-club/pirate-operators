@@ -9,6 +9,7 @@ import {
 const liveWatchEn = {
   tryAgain: "Try again",
   interrupted: "Live interrupted",
+  reconnecting: "Reconnecting",
   loadingPost: "Loading live post",
   ended: "Live ended",
   replayNotReady: "The replay is not ready yet.",
@@ -26,6 +27,7 @@ export type LiveWatchStatusKey = keyof typeof liveWatchEn;
 const liveWatchAr: MessageCatalog<LiveWatchStatusKey> = {
   tryAgain: "حاول مرة أخرى",
   interrupted: "انقطع البث المباشر",
+  reconnecting: "جارٍ إعادة الاتصال",
   loadingPost: "جارٍ تحميل منشور البث المباشر",
   ended: "انتهى البث المباشر",
   replayNotReady: "إعادة البث غير جاهزة بعد.",

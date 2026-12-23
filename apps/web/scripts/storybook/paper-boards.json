@@ -13,7 +13,7 @@
     {"board": "Flows/Rewards/Boost (planned)", "id": "4KS-0", "status": "later"},
     {"board": "Flows/Community/Address", "id": "4PU-0", "status": "missing feature", "missing": ["updating, publishing or handing over a name after setup"], "note": "Setup has only its domain steps."},
     {"board": "Flows/Live/Broadcast", "id": "5S7-0", "status": "waiting for launch", "stories": ["Live/Flows/Broadcast#MobileLive"], "note": "Live files are closed during launch."},
-    {"board": "Flows/Live/Watch", "id": "66I-0", "status": "waiting for launch", "stories": ["Live/Screens/Watch#PreparingReplay"], "note": "Live files are closed during launch."},
+    {"board": "Flows/Live/Watch", "id": "66I-0", "status": "waiting for launch", "stories": ["Live/Screens/Watch#PreparingReplay", "Live/Screens/Watch#Reconnecting"], "note": "Live files are closed during launch."},
     {"board": "Flows/Live/Stage (planned)", "id": "758-0", "status": "later"},
     {"board": "Flows/Live/JoinStage (planned)", "id": "7OG-0", "status": "later"},
     {"board": "Flows/Posts/Song launch", "id": "ZTS-0", "status": "matches", "stories": ["Community/Flows/Song composer#Empty", "Community/Flows/Song composer#Filled", "Community/Flows/Song composer#Uploading", "Community/Flows/Song composer#UploadFailed", "Community/Flows/Song composer#NotPosted", "Community/Screens/Posted song#Processing", "Community/Screens/Posted song#Published", "Community/Parts/Pending songs#Processing"]},
