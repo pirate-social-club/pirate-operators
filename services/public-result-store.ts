@@ -25,6 +25,11 @@ const LOST_MS = 60_000;
 const POLL_MS = 50;
 /** How long a request watches another one's check before it makes its own. */
 const PATIENCE_MS = 3_000;
+/** The same for the check of a warm-up. No visitor can take that one away by
+ * leaving, and after a restart it takes seconds: a second full check beside it
+ * would only slow down both. It is waited for until it is this old, and by
+ * nobody for longer than this. */
+const WARMING_MS = 15_000;
 /** How long a request with nothing to be served waits while a saved state is
  * being opened, before it makes its own check beside it. */
 const OPENING_MS = 700;
@@ -37,6 +42,19 @@ const RENEW_WAIT_MS = 20_000;
 /** Checks of one answer at a time, so a burst cannot flood the chain service. */
 const MAX_CHECKS = 2;
 
+type Background = (work: Promise<unknown>) => void;
+const withoutVisitors = new WeakSet<Background>();
+/** Marks the background of a request that no visitor is waiting behind. */
+export const withoutVisitor = (background: Background): Background => {
+  withoutVisitors.add(background);
+  return background;
+};
+
+interface Run {
+  readonly startedAt: number;
+  readonly unattended: boolean;
+}
+
 /** Fully verified answers to public, signed-out reads, in this process only.
  *
  * Holds what the chain said, never what the community's own database says:
@@ -47,7 +65,7 @@ const MAX_CHECKS = 2;
  * waits on a promise another one started. It watches this memory instead. */
 export class PublicResultStore {
   private readonly entries = new Map<string, Entry>();
-  private readonly running = new Map<string, Set<{ readonly startedAt: number }>>();
+  private readonly running = new Map<string, Set<Run>>();
   /** Nothing proved before this moment may be kept under the key again. */
   private readonly floors = new Map<string, number>();
   /** Answers a check has refused, until one proves them again. */
@@ -98,7 +116,9 @@ export class PublicResultStore {
       if (
         this.free(key) &&
         (this.opened === undefined || waited >= OPENING_MS) &&
-        (checks === 0 || (checks < MAX_CHECKS && waited >= PATIENCE_MS))
+        (checks === 0 ||
+          (checks < MAX_CHECKS &&
+            waited >= (this.warming(key) ? WARMING_MS : PATIENCE_MS)))
       )
         break;
       if (waited > LOST_MS) throw new CommunityError("public_result_busy", 503);
@@ -110,7 +130,7 @@ export class PublicResultStore {
         background(this.refresh(key, verify));
       return found.value as T;
     }
-    const answer = this.check(key, verify);
+    const answer = this.check(key, verify, withoutVisitors.has(background));
     // Finish it for the others even if this visitor leaves.
     background(answer.catch(() => {}));
     return checks || opening ? this.first(key, answer) : answer;
@@ -231,9 +251,13 @@ export class PublicResultStore {
       if (stale(entry.value)) this.refuse(key, since);
   }
 
-  private async check<T>(key: string, verify: (check: PublicCheck) => Promise<T>): Promise<T> {
-    const run = { startedAt: this.now() };
-    const runs = this.running.get(key) ?? new Set<{ readonly startedAt: number }>();
+  private async check<T>(
+    key: string,
+    verify: (check: PublicCheck) => Promise<T>,
+    unattended = false,
+  ): Promise<T> {
+    const run: Run = { startedAt: this.now(), unattended };
+    const runs = this.running.get(key) ?? new Set<Run>();
     this.running.set(key, runs.add(run));
     const current = () => this.running.get(key)?.has(run) === true;
     let complete = true;
@@ -267,6 +291,13 @@ export class PublicResultStore {
     }
     if (!runs.size) this.running.delete(key);
     return runs.size;
+  }
+
+  /** Whether a warm-up is checking this answer and may still be waited for. */
+  private warming(key: string) {
+    return [...(this.running.get(key) ?? [])].some(
+      (run) => run.unattended && this.now() - run.startedAt < WARMING_MS,
+    );
   }
 
   /** Whether this kind of answer has a place for one more check. */
