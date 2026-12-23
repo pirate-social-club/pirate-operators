@@ -51,6 +51,7 @@ const checks = [
   ["community-screens-song-detail--signed-in", 390],
   ["community-screens-song-detail--visitor", 390],
   ["community-screens-song-detail--join-check", 1280],
+  ["community-flows-sign-in--unavailable", 390],
   ["community-flows-song-composer--cover-from-audio-file", 390],
   ["community-flows-song-composer--own-cover", 1440],
   ["wallet-screens-portfolio--claim-failure-retry", 390],
