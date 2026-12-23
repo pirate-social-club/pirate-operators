@@ -1,5 +1,7 @@
 # Ordered HTTPS setup and separate HNS onboarding
 
+> This page describes the target. To install the current release, follow the [bare server guide](BARE-SERVER-GUIDE.md), which asks for more.
+
 For new Linux communities the [November 28 onboarding decision](self-hosting/community-storage-onboarding.md) governs public media custody and the operator journey. Where legacy pilot steps below require an invitation or registration before installation, the permissionless journey takes precedence. The controller approves the original request before install. The registrar writes only after independently confirming the installed application over verified HTTPS.
 
 ## Hosted Wizard failure plan, November 15

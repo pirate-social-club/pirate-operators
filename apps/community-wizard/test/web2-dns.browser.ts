@@ -173,3 +173,39 @@ test("operator saves storage with lost-reply recovery, then proves DNS control b
     process.chdir(previous);
   }
 });
+
+test("a server set up for one hostname offers it and refuses any other before DNS work", async ({ page, context }) => {
+  test.setTimeout(120000);
+  const previous = process.cwd();
+  process.chdir(fileURLToPath(new URL("../../../", import.meta.url)));
+  const f = await hostedWizardFixture({
+    signingOrigin: "https://signing.fixture.example",
+    preVerifyDns: false,
+    serverHostname: "songs.example.com",
+  });
+  try {
+    await context.addCookies([{ name: "wizard_fixture", value: "paired", url: f.origin }]);
+    await page.goto(f.origin + "/?setup=linux-web2");
+    const heading = (name: string) => page.getByRole("heading", { level: 1, name, exact: true });
+    const button = (name: string) => page.getByRole("button", { name, exact: true });
+    await page.getByLabel("Community name").fill("Harbor Lights");
+    await button("Continue").click();
+    f.filebase.accepted.set("token-alpha", 3);
+    await page.getByLabel("Filebase key").fill("token-alpha");
+    await button("Save").click();
+    await button("Add domain").click();
+    const domain = page.getByLabel("Domain");
+    await expect(domain).toHaveValue("songs.example.com");
+    await domain.fill("music.example.com");
+    await button("Continue").click();
+    await expect(page.getByText("This server is set up for songs.example.com. Enter that domain.", { exact: true })).toBeVisible();
+    expect((await f.state()).dns?.selection).toBeNull();
+    await domain.fill("songs.example.com");
+    await button("Continue").click();
+    await expect(heading("Connect your domain")).toBeVisible();
+    expect((await f.state()).dns?.selection?.hostname).toBe("songs.example.com");
+  } finally {
+    await f.close();
+    process.chdir(previous);
+  }
+});
