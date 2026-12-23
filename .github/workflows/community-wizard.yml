@@ -1,5 +1,7 @@
 name: Community wizard
 on:
+  push:
+    branches: [ci/approval-4-disclosure-20261223]
   workflow_call:
   workflow_dispatch:
 permissions:
