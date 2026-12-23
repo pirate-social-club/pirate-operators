@@ -1318,6 +1318,11 @@ test("defect 1 regression: HTTP 502 uncertain speech with makeStudyTranscriber s
     rawAdmission.get(`telegram:${jobRows[0]!.value.id}:0`)?.state,
     "unknown",
   );
+  assert.deepEqual(
+    s1.store.entries<number>("trial-quota:").map((row) => row.value),
+    [0],
+    "a try without a grade costs the member no daily unit",
+  );
 
   // Learner can record again and pass!
   speechStatus = 200;
@@ -1548,6 +1553,175 @@ test("defect 2 regression: same-botId generation rotation preserves update_id de
     speechCalls,
     1,
     "replaying already-delivered voice across same-botId generation rotation must produce zero speech calls",
+  );
+});
+
+test("a new token for the same bot keeps the chat, its lesson and an answer already on its way", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "pirate-tg-token-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const communityId = ("0x" + "7".repeat(64)) as Hex;
+  const origin = "https://token-community.example";
+  const { parsedLines, makeCatalog } = makeRegressionFixture(communityId, origin);
+  const s = makeAlarmStorage(join(dir, "telegram.sqlite"));
+  t.after(() => s.close());
+  const sent: Array<{ actor: ChatActor; message: TelegramNativeMessage; messageId: number }> = [];
+  let duringSpeech: (() => void) | undefined;
+  let clock = 1_796_600_000_000;
+  const delivery: TelegramDeliveryPort & TelegramVoiceFiles = {
+    async send(who, message) {
+      const messageId = 300 + sent.length + 1;
+      sent.push({ actor: who, message, messageId });
+      return { messageId };
+    },
+    async read(_actor, voice) {
+      return new Request("https://telegram-audio.invalid/answer", {
+        method: "PUT",
+        headers: {
+          "content-type": "audio/ogg",
+          "x-study-duration-ms": String(voice.durationMs),
+        },
+        body: makeOggBytes(voice.fileId),
+      });
+    },
+  };
+  const connect = (generation: number) => {
+    const mount = telegramSignupFreeMount({
+      storage: s.storage,
+      registration: { communityId, botId: BOT_ID, generation, enabled: true },
+      origin,
+      webhookOrigin: origin,
+      webhookSecret: WEBHOOK_SECRET,
+      catalog: makeCatalog(),
+      speech: {
+        admission: new CommunitySpeechAdmission(
+          s.storage,
+          {
+            communityId,
+            keyGeneration: "reg-v1",
+            dailyUnits: 61,
+            websiteStudyReservedUnits: 1,
+            telegramTrialUnits: 60,
+          },
+          () => clock,
+        ),
+        keyGeneration: "reg-v1",
+        transcriber: {
+          providerRetention: "stored",
+          async transcribe(_audio, _type, _language, context) {
+            duringSpeech?.();
+            duringSpeech = undefined;
+            const line = parsedLines.find((item) => item.lineId === context!.lineId)!;
+            return { text: line.text, language: "en" };
+          },
+        },
+      },
+      trialLimits: { perUserDailySpeech: 30, maxOpenLessons: 1 },
+      files: delivery,
+      delivery,
+      now: () => clock,
+    });
+    let updates = generation * 100;
+    return {
+      alarm: () => mount.alarm(),
+      async post(payload: Record<string, unknown>) {
+        const id = ++updates;
+        const response = await mount.fetch(
+          new Request(`${origin}/api/telegram/webhook`, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              "x-telegram-bot-api-secret-token": WEBHOOK_SECRET,
+            },
+            body: JSON.stringify({ update_id: id, ...payload }),
+          }),
+        );
+        assert.equal(response.status, 200);
+      },
+    };
+  };
+  let member = 6002;
+  const bot = { id: Number(BOT_ID), is_bot: true };
+  const who = () => ({
+    chat: { id: member, type: "private" },
+    from: { id: member, is_bot: false },
+  });
+  const say = (text: string) => ({ message: { message_id: 1, date: 1796600001, ...who(), text } });
+  const prompts = () =>
+    sent.filter(({ actor, message }) => actor.userId === String(member) && message.kind === "text" && message.text.startsWith("Say it back:"));
+  const press = (button: { messageId: number; message: TelegramNativeMessage }) => ({
+    callback_query: {
+      id: "press",
+      from: who().from,
+      data: button.message.kind === "text" ? button.message.buttons![0]![0]!.data! : "",
+      message: { message_id: button.messageId, date: 1796600002, chat: who().chat, from: bot },
+    },
+  });
+  const answer = (file: string) => ({
+    message: {
+      message_id: 2,
+      date: 1796600003,
+      ...who(),
+      reply_to_message: { message_id: prompts().at(-1)!.messageId, from: bot },
+      voice: { file_id: file, file_unique_id: file, duration: 2, mime_type: "audio/ogg", file_size: 128 },
+    },
+  });
+  const first = connect(1);
+  await first.post(say("/start"));
+  await first.alarm();
+  const songs = sent.find(({ message }) => message.kind === "text")!;
+  member = 6003;
+  await first.post(say("/start"));
+  await first.alarm();
+  await first.post(press(sent.find(({ actor }) => actor.userId === "6003")!));
+  await first.alarm();
+  assert.equal(prompts().length, 1);
+  member = 6002;
+  await first.post(press(songs));
+  await first.alarm();
+  assert.equal(prompts().length, 1);
+
+  // Taken in under the old token, answered under the new one.
+  await first.post(answer("before"));
+  const second = connect(2);
+  await second.alarm();
+  assert.equal(prompts().length, 2, "the queued answer brings the next line");
+  assert.equal(sent.at(-1)!.actor.generation, 2);
+
+  // The token changes while the first of two answers is being graded.
+  await second.post(answer("during"));
+  member = 6003;
+  await second.post(answer("next in line"));
+  member = 6002;
+  const later: ReturnType<typeof connect>[] = [];
+  duringSpeech = () => {
+    later.push(connect(3));
+  };
+  await second.alarm();
+  clock += 1000;
+  const third = later[0]!;
+  await third.alarm();
+  assert.equal(prompts().length, 3, "the grade is not lost");
+  member = 6003;
+  assert.equal(prompts().length, 2, "the later member gets an answer too");
+  member = 6002;
+
+  // An old button and command still work, without another /start.
+  await third.post(press(songs));
+  await third.alarm();
+  assert.equal(prompts().length, 4);
+  await third.post(say("/resume"));
+  await third.alarm();
+  assert.equal(prompts().length, 5);
+  assert.ok(
+    !sent.some(
+      ({ message }) =>
+        message.kind === "start-required" ||
+        (message.kind === "text" && message.text.includes("/start")),
+    ),
+  );
+  assert.deepEqual(
+    s.store.entries<number>("trial-quota:").map((row) => row.value).sort(),
+    [1, 2],
   );
 });
 

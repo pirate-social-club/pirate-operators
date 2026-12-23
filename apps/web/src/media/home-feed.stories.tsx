@@ -3,7 +3,9 @@ import { expect, fn, userEvent, within } from "storybook/test";
 import clip1 from "../../node_modules/@pirate/web-solid-ui/src/patterns/engagement/vertical-feed/fixtures/clip-1.mp4?url";
 import clip2 from "../../node_modules/@pirate/web-solid-ui/src/patterns/engagement/vertical-feed/fixtures/clip-2.mp4?url";
 import { MEDIA_VERSION } from "../../../../packages/community-media/contracts.ts";
+import { FeedWithLivestream } from "../shell/your-livestream.tsx";
 import { CommunityAppShell } from "../live/app-shell.tsx";
+import type { PublicLivePostView } from "../api-contract.ts";
 import type { MediaClient, MediaFeedItem } from "./client.ts";
 import { HomeWaiting } from "./home-waiting.tsx";
 import { MediaFeed, type FeedActivity } from "./MediaFeed.tsx";
@@ -32,6 +34,8 @@ function Home(props: {
   client: Pick<MediaClient, "feed">;
   signedIn?: boolean;
   onBrowse?: () => void;
+  onResume?: () => void;
+  live?: PublicLivePostView;
 }) {
   return (
     <CommunityAppShell
@@ -48,14 +52,19 @@ function Home(props: {
       accountHandle={props.signedIn ? "harbor.8s28" : undefined}
       onSignIn={fn()}
     >
+      <FeedWithLivestream onResume={props.onResume}>
       <MediaFeed
         client={props.client}
+        live={props.live}
+        liveHost="harbor"
+        community="Harbor Sound"
         activities={() => activities}
         onSong={fn()}
         share={() => ({ label: "Share song", open: fn() })}
         onBrowse={props.onBrowse ?? fn()}
         moreBelowHeader={!props.signedIn}
       />
+      </FeedWithLivestream>
     </CommunityAppShell>
   );
 }
@@ -96,6 +105,40 @@ export const Videos: Story = {
 };
 
 export const SignedIn: Story = { args: { signedIn: true } };
+
+/** Only the host sees the way back to a broadcast that is still on. */
+export const YourLivestreamIsOn: Story = {
+  name: "Your livestream",
+  args: { signedIn: true, onResume: fn() },
+  play: async ({ args, canvasElement }) => {
+    const bar = within(await within(canvasElement).findByRole("region", { name: "Your livestream" }));
+    await userEvent.click(bar.getByRole("button", { name: "Resume" }));
+    await expect(args.onResume).toHaveBeenCalledOnce();
+  },
+};
+
+const onAir: PublicLivePostView = {
+  schema: "pirate.community-live-post/1",
+  postId: `0x${"b".repeat(64)}`,
+  slug: "friday-night-set",
+  title: "Friday night set",
+  state: "live",
+  postUrl: "/posts/friday-night-set/",
+  startedAtMs: 1_796_582_400_000,
+  replayUntilMs: 1_796_841_600_000,
+};
+const over: PublicLivePostView = { ...onAir, state: "ended", endedAtMs: onAir.startedAtMs + 42 * 60_000 };
+
+export const LiveNow: Story = { args: { live: onAir } };
+export const LiveReplayPreparing: Story = { args: { live: { ...over, replay: "preparing" } } };
+export const LiveReplayReady: Story = {
+  args: { live: over },
+  play: async ({ canvasElement }) => {
+    const card = within(await within(canvasElement).findByRole("article", { name: onAir.title }));
+    await expect(card.getByText("42 minutes")).toBeVisible();
+    await expect(card.getByRole("link", { name: "Watch replay" })).toHaveAttribute("href", onAir.postUrl);
+  },
+};
 
 export const NoVideos: Story = {
   args: { client: answering([]), onBrowse: fn() },

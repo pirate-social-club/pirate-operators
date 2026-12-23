@@ -50,6 +50,7 @@ import {
   verifyCompletedActivationReattestation,
   verifyInternalActivationCapabilities,
   verifyPreStopActivationState,
+  pinAppliedReceipts,
   pinInterruptedActivation,
   type Web2UpgradeActivationPin,
 } from "./web2-renewal-upgrade.ts";
@@ -2601,6 +2602,60 @@ function recoveredActivationPin(
   return { ...(unchanged ? prior : active), successorContainers };
 }
 
+async function installedPracticeActivation(
+  pin: Web2UpgradeActivationPin,
+  policy: SignedRecord<Web2RuntimeBindingPolicy>,
+  trust: TrustAnchor,
+  originalPlan: Web2InstallPlan,
+): Promise<{ digest: string; body: Web2PrivatePracticeActivation } | undefined> {
+  if (!pin.privatePracticeActivationDigest) return undefined;
+  insist(policy.body.privatePracticeTemplate, "web2_upgrade_activation_receipt_unsettled", 409);
+  const body = web2PrivatePracticeActivationBody(
+    verifyRecord(await readPrivateJSON<SignedRecord<unknown>>(
+      join(dirname(policy.body.currentAdmissionFile), "web2-private-practice-activation.json"),
+    ), trust), originalPlan, policy.body.privatePracticeTemplate,
+  );
+  return { digest: canonicalDigest(body), body };
+}
+
+/** Generation 1 returns in a container with a new ID. Its applied receipts must
+ * name that one, or every later upgrade refuses them after it stopped the site.
+ * The journal pins what they said before. The new ID is saved before either
+ * receipt is written, so a repeat may find one of each. A receipt that cannot be
+ * followed is reported and never keeps the restored site down. */
+async function reattestFirstGeneration(input: {
+  /** Of the upgrade that is undone, and of an earlier run of this way back. */
+  forwardPin: Web2UpgradeActivationPin;
+  resumePin?: Web2UpgradeActivationPin;
+  policy: SignedRecord<Web2RuntimeBindingPolicy>;
+  trust: TrustAnchor;
+  originalPlan: Web2InstallPlan;
+  running: ContainerInstance[];
+  persist: (pin: Web2UpgradeActivationPin) => Promise<void>;
+}) {
+  const { forwardPin, policy, trust, originalPlan, running } = input;
+  try {
+    const common = {
+      planDirectory: policy.body.bindingDirectory, originalPlan,
+      activePrivatePractice: await installedPracticeActivation(forwardPin, policy, trust, originalPlan),
+    };
+    let pin = input.resumePin;
+    if (!pin) {
+      const { successorContainers, ...prior } = forwardPin;
+      pin = { ...(successorContainers
+        ? await pinAppliedReceipts({ ...common, pin: forwardPin, successorRunning: successorContainers })
+        : prior), successorContainers: running };
+      await input.persist(pin);
+    }
+    await reattestAppliedActivationReceipts({ ...common, pin, successorRunning: running });
+  } catch (error) {
+    process.stderr.write(JSON.stringify({
+      event: "web2-first-generation-receipts-not-renamed",
+      code: error instanceof CommunityError ? error.code : "unexpected_error", at: Date.now(),
+    }) + "\n");
+  }
+}
+
 // Recovery recreates retired containers with new IDs. Verify the old applied
 // pair against a pinned lifetime before any stop, then pin the replacement
 // lifetime before writing either receipt. A retry may see one of each.
@@ -2633,16 +2688,8 @@ async function predecessorRecovery(input: {
     ), trust), originalPlan,
   );
   const publishingActivationDigest = canonicalDigest(publishing);
-  let activePrivatePractice: { digest: string; body: Web2PrivatePracticeActivation } | undefined;
-  if (pin.privatePracticeActivationDigest) {
-    insist(policy.body.privatePracticeTemplate && wizardDirectory, error, 409);
-    const body = web2PrivatePracticeActivationBody(
-      verifyRecord(await readPrivateJSON<SignedRecord<unknown>>(
-        join(activationRoot, "web2-private-practice-activation.json"),
-      ), trust), originalPlan, policy.body.privatePracticeTemplate,
-    );
-    activePrivatePractice = { digest: canonicalDigest(body), body };
-  }
+  insist(!pin.privatePracticeActivationDigest || wizardDirectory, error, 409);
+  const activePrivatePractice = await installedPracticeActivation(pin, policy, trust, originalPlan);
   insist(publishingActivationDigest === pin.publishingActivationDigest &&
     activePrivatePractice?.digest === pin.privatePracticeActivationDigest, error, 409);
   let recoveryPin = resumePin;
@@ -4841,9 +4888,9 @@ async function runStoppedWeb2Rollback(
   };
 
   const containerHasEverStarted = (actual: {
-    State: { Status?: string; Running?: boolean; Pid?: number; StartedAt?: string };
+    State: { Status?: string; Running?: boolean; Dead?: boolean; Pid?: number; StartedAt?: string };
   }) =>
-    actual.State.Status !== "created" ||
+    (actual.State.Status !== "created" && actual.State.Dead !== true) ||
     actual.State.Running === true ||
     actual.State.Pid !== 0 ||
     (typeof actual.State.StartedAt === "string" &&
@@ -5031,16 +5078,13 @@ async function runStoppedWeb2Rollback(
     lease,
   );
   try {
-    const beforeStart = await priorController.inspect(
-      signal ?? AbortSignal.timeout(45_000),
+    // Creates what is missing. Also saves the record of a container that an
+    // earlier run created just before it was cut.
+    await priorController.reconcileCreatedForUpgrade(
+      signal ?? AbortSignal.timeout(CONTAINER_START_BUDGET_MS * 2),
+      checkCurrent,
+      { allowStopped: true },
     );
-    if (beforeStart.resources.some((r) => r.actual === null)) {
-      await priorController.reconcileCreatedForUpgrade(
-        signal ?? AbortSignal.timeout(CONTAINER_START_BUDGET_MS * 2),
-        checkCurrent,
-        { allowStopped: true },
-      );
-    }
     await priorController.start(
       signal ?? AbortSignal.timeout(CONTAINER_START_BUDGET_MS * 2),
       checkCurrent,
@@ -5067,6 +5111,18 @@ async function runStoppedWeb2Rollback(
       );
     } else {
       await awaitRestartedDanceApplication(priorPolicy, checkCurrent);
+      if (pastRetirement && journal.activationPin) {
+        await reattestFirstGeneration({
+          forwardPin: journal.activationPin,
+          resumePin: journal.rollbackContainers && { ...journal.activationPin, successorContainers: journal.rollbackContainers },
+          policy: inputs.priorPolicy, trust: inputs.trust, originalPlan: original,
+          running: extractRunningContainerInstances(verified.resources, "web2_upgrade_rollback_prior_not_running"),
+          persist: async (pin) => {
+            rollingBack = { ...rollingBack, rollbackContainers: pin.successorContainers };
+            await writeAtomicPrivateJson(journalPath, rollingBack);
+          },
+        });
+      }
     }
   } finally {
     await priorController.dispose();
@@ -6116,6 +6172,10 @@ export interface Web2RestoreInputs {
    * every successor container is absent (never for foreign/changed IDs),
    * maintenance guard is held, and queue state is compatible. */
   allowAbsentPreSwapSuccessor?: boolean;
+  /** The caller kept the site closed since the predecessor stopped. Jobs in the
+   * queue are then the predecessor's own, and it takes them over. Accepted only
+   * for an upgrade that never passed its check. */
+  successorNeverOpened?: boolean;
   /** Optional programmatic test hooks for interruption testing (never exposed in CLI config). */
   onRestorePhasePersisted?: (
     phase: Web2RestorePhase,
@@ -6181,6 +6241,8 @@ async function runWeb2BackupRestore(
   }
   const priorPolicyDigest = canonicalDigest(inputs.priorPolicy);
   const planDirectory = priorPolicy.bindingDirectory;
+  const inspectQueue = () =>
+    inspectQueueStateForRestore(priorPolicy.graph.stateRoots.jobs!, neverOpened());
   const originalPath = join(planDirectory, "web2-original.json");
   const originalNativePath = join(planDirectory, "web2-original-native.json");
   const launchPath = join(planDirectory, "web2-launch.json");
@@ -6231,13 +6293,22 @@ async function runWeb2BackupRestore(
     await optionalWeb2Record<Web2RestoreJournal>(restoreJournalPath);
   const existingRestoreCompleted =
     await optionalWeb2Record<Web2RestoreCompletedReceipt>(restoreCompletedPath);
+  // The service refuses to open the site while the journal exists. A person who
+  // finished the upgrade and opened it has removed that journal. It is also gone
+  // when only the cleanup of a finished restore is left. A receipt beside a
+  // journal is an upgrade cut before its last step, which removes that journal.
+  const unopened = upgradeJournal?.phase === "starting" || upgradeJournal?.phase === "completed";
+  const opened = upgradeCompleted && !unopened;
+  insist(!inputs.successorNeverOpened || !opened, "web2_restore_successor_was_opened", 409);
+  const neverOpened = () => inputs.successorNeverOpened === true &&
+    (upgradeJournal ? unopened : restoreJournal?.phase === "completed");
   // An archive would rewind order pins and consumed batches that remain spent on
   // chain. Decide from the installed policy, even without a successor's. Only an
-  // upgrade that never passed its check may go back, to the backup it made after
+  // upgrade whose journal is still there may go back, to the backup it made after
   // its stop: the service refuses to open the site while the journal exists, so
   // no order can be newer. A restore that began under this rule may finish.
-  insist(!selectsPaidLive(priorPolicy.live) || (!upgradeCompleted &&
-    (upgradeJournal ? upgradeJournal.phase === "starting" : Boolean(restoreJournal ?? existingRestoreCompleted))),
+  insist(!selectsPaidLive(priorPolicy.live) || (!opened &&
+    (upgradeJournal ? unopened : Boolean(restoreJournal ?? existingRestoreCompleted))),
     "web2_restore_paid_live_forward_only", 409);
 
   // Never take a path from one operation and a digest from another. An
@@ -6443,6 +6514,8 @@ async function runWeb2BackupRestore(
     priorPolicyDigest,
     objectsRoot: priorPolicy.graph.stateRoots.objects!,
     trialVerifyRoot: join(priorPolicy.target.maintenanceDirectory, "backups"),
+    predecessorOwnsObjects: restoreJournal !== null &&
+      RESTORE_PHASE_ORDER[restoreJournal.phase] >= RESTORE_PHASE_ORDER.starting_predecessor,
   });
   const baseline = validatePredecessorBaseline(
     verifiedBackup.manifest.predecessorBaseline,
@@ -6548,7 +6621,9 @@ async function runWeb2BackupRestore(
             String(obs.finishedAt ?? "") &&
           Number(row.actual.State?.ExitCode ?? 0) ===
             Number(obs.exitCode ?? 0) &&
-          String(row.actual.State?.Status ?? "") === String(obs.status ?? ""),
+          (String(row.actual.State?.Status ?? "") === String(obs.status ?? "") ||
+            // Its removal had begun and was cut.
+            (allowAlreadyRemoved && row.actual.State?.Dead === true)),
         "web2_restore_successor_custody_changed",
         409,
       );
@@ -6648,7 +6723,7 @@ async function runWeb2BackupRestore(
     RESTORE_PHASE_ORDER[restoreJournal.phase] <=
       RESTORE_PHASE_ORDER.starting_predecessor
   ) {
-    await inspectQueueStateForRestore(priorPolicy.graph.stateRoots.jobs!);
+    await inspectQueue();
   }
   await assertRestoreWriters(
     restoreJournal &&
@@ -6890,7 +6965,7 @@ async function runWeb2BackupRestore(
       await checkLive();
       await ensureRestoreStopFenceHeld();
       if (allowAbsentExit) {
-        await inspectQueueStateForRestore(priorPolicy.graph.stateRoots.jobs!);
+        await inspectQueue();
       }
       const stageDir = join(
         dirname(priorPolicy.graph.stateRoots.database!),
@@ -6969,9 +7044,7 @@ async function runWeb2BackupRestore(
               "web2_restore_swap_state_ambiguous",
               409,
             );
-            await inspectQueueStateForRestore(
-              priorPolicy.graph.stateRoots.jobs!,
-            );
+            await inspectQueue();
             const nextBoundIds = Object.fromEntries(
               liveStates.map((row) => [row.spec.key, null]),
             );
@@ -7036,9 +7109,7 @@ async function runWeb2BackupRestore(
       }
     }
     await assertRestoreWriters("before_swap", observedSuccessors);
-    const queueBeforePreserve = await inspectQueueStateForRestore(
-      priorPolicy.graph.stateRoots.jobs!,
-    );
+    const queueBeforePreserve = await inspectQueue();
     const boundSuccessorIds: Record<string, string | null> =
       priorBoundIds ??
       Object.fromEntries(observedSuccessors.map((obs) => [obs.key, obs.id]));
@@ -7060,7 +7131,7 @@ async function runWeb2BackupRestore(
     await checkLive();
     await ensureRestoreStopFenceHeld();
     await assertRestoreWriters("before_swap", restoreJournal.observedSuccessors);
-    await inspectQueueStateForRestore(priorPolicy.graph.stateRoots.jobs!);
+    await inspectQueue();
     const controlFilesToSnapshot: Array<{ label: string; path: string }> = [
       { label: "host-admission", path: priorPolicy.currentAdmissionFile },
       { label: "web2-launch", path: launchPath },
@@ -7135,7 +7206,7 @@ async function runWeb2BackupRestore(
     await checkLive();
     await ensureRestoreStopFenceHeld();
     await assertRestoreWriters("before_swap", restoreJournal.observedSuccessors);
-    await inspectQueueStateForRestore(priorPolicy.graph.stateRoots.jobs!);
+    await inspectQueue();
     await swapDatabaseDirectoryAtomically({
       backupDir: verifiedBackup.backupDir,
       manifest: verifiedBackup.manifest,
@@ -7233,9 +7304,7 @@ async function runWeb2BackupRestore(
   if (RESTORE_PHASE_ORDER[restoreJournal.phase] < RESTORE_PHASE_ORDER.verifying_predecessor) {
     await checkLive();
     await assertRestoreWriters("before_start");
-    const queueBeforeStart = await inspectQueueStateForRestore(
-      priorPolicy.graph.stateRoots.jobs!,
-    );
+    const queueBeforeStart = await inspectQueue();
     if (saved) {
       insist(nativeDigest(await readPrivateJSON<Web2NativeUpgrade>(upgradePath)) === saved.receipt.upgradeDigest &&
         canonicalDigest(await readPrivateJSON<CompletedWeb2UpgradeReceipt>(upgradeCompletedPath)) ===
@@ -7258,16 +7327,13 @@ async function runWeb2BackupRestore(
       lease,
     );
     try {
-      const before = await priorController.inspect(
-        signal ?? AbortSignal.timeout(45_000),
+      // Creates what is missing. Also saves the record of a container that an
+      // earlier run created just before it was cut.
+      await priorController.reconcileCreatedForUpgrade(
+        signal ?? AbortSignal.timeout(CONTAINER_START_BUDGET_MS * 2),
+        checkLive,
+        { allowStopped: true },
       );
-      if (before.resources.some((r) => r.actual === null)) {
-        await priorController.reconcileCreatedForUpgrade(
-          signal ?? AbortSignal.timeout(CONTAINER_START_BUDGET_MS * 2),
-          checkLive,
-          { allowStopped: true },
-        );
-      }
       await priorController.start(
         signal ?? AbortSignal.timeout(CONTAINER_START_BUDGET_MS * 2),
         checkLive,
@@ -7339,6 +7405,26 @@ async function runWeb2BackupRestore(
       } finally {
         await controller.dispose();
       }
+    }
+  }
+
+  // Its journal or its receipt stays until the end.
+  const undonePin = (upgradeCompleted ?? upgradeJournal)?.activationPin;
+  if (!saved && undonePin) {
+    const controller = await createLocalController(priorPolicy.target, lease);
+    try {
+      const state = await controller.inspect(signal ?? AbortSignal.timeout(45_000));
+      await reattestFirstGeneration({
+        forwardPin: undonePin, resumePin: restoreJournal.recoveryPin,
+        policy: inputs.priorPolicy, trust: inputs.trust, originalPlan,
+        running: extractRunningContainerInstances(state.resources, "web2_restore_predecessor_not_running"),
+        persist: async (pin) => {
+          restoreJournal = { ...restoreJournal!, recoveryPin: pin };
+          await writeAtomicPrivateJson(restoreJournalPath, restoreJournal);
+        },
+      });
+    } finally {
+      await controller.dispose();
     }
   }
 
@@ -7692,16 +7778,13 @@ async function runPreSwapWeb2RestoreAbort(
     lease,
   );
   try {
-    const before = await succController.inspect(
-      signal ?? AbortSignal.timeout(45_000),
+    // Also saves the record of a container that an earlier run created just
+    // before it was cut.
+    await succController.reconcileCreatedForUpgrade(
+      signal ?? AbortSignal.timeout(CONTAINER_START_BUDGET_MS * 2),
+      checkLive,
+      { allowStopped: true },
     );
-    if (before.resources.some((r) => r.actual === null)) {
-      await succController.reconcileCreatedForUpgrade(
-        signal ?? AbortSignal.timeout(CONTAINER_START_BUDGET_MS * 2),
-        checkLive,
-        { allowStopped: true },
-      );
-    }
     await succController.start(
       signal ?? AbortSignal.timeout(CONTAINER_START_BUDGET_MS * 2),
       checkLive,

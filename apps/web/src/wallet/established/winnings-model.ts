@@ -8,6 +8,8 @@ import type {
 export type WinningView = Readonly<{
   creditId: string;
   amount: string;
+  /** What was won, with its song and day. */
+  source: string;
   status: string;
   detail: string | null;
   canClaim: boolean;
@@ -15,6 +17,12 @@ export type WinningView = Readonly<{
   canSend: boolean;
   sendActionLabel: string;
 }>;
+
+/** With the hour, because a prize lapses in the middle of its last day. */
+const until = (at: number | null | undefined, word: string) =>
+  typeof at === "number"
+    ? word + new Date(at).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })
+    : "";
 
 /**
  * Spec 015 §5.2a. Only participant pool winnings carry a claim; other credits
@@ -31,6 +39,12 @@ export function winningViews(
     const base = {
       creditId: credit.credit_id,
       amount,
+      source: [
+        "Lottery win",
+        credit.song_title,
+        credit.won_at &&
+          new Date(credit.won_at).toLocaleDateString(undefined, { day: "numeric", month: "short" }),
+      ].filter(Boolean).join(" · "),
       canSend: false,
       sendActionLabel: "Send",
     };
@@ -38,8 +52,8 @@ export function winningViews(
       return [
         {
           ...base,
-          status: "Held for you",
-          detail: "Verify with a palm scan to claim it.",
+          status: "",
+          detail: `Claim within 30 days${until(claim.claim_by, ", by ")}.`,
           canClaim: BigInt(credit.amount_atomic) > BigInt(credit.paid_atomic),
         },
       ];
@@ -48,9 +62,9 @@ export function winningViews(
       return [
         {
           ...base,
-          status: "Held",
+          status: "On hold",
           detail:
-            "This palm is linked to another account. Your winnings are held.",
+            `This palm is linked to another account. Your winnings are held${until(claim.claim_by, " until ")}.`,
           canClaim: false,
         },
       ];
@@ -60,7 +74,7 @@ export function winningViews(
         return [
           {
             ...base,
-            status: "Sent to your wallet",
+            status: "Paid",
             detail: null,
             canClaim: false,
             canSend:
@@ -75,6 +89,15 @@ export function winningViews(
             ...base,
             status: "Claimed",
             detail: "Waiting to be paid. Payments go out daily.",
+            canClaim: false,
+          },
+        ];
+      case "unconfirmed":
+        return [
+          {
+            ...base,
+            status: "Claimed",
+            detail: "The payment isn’t confirmed yet.",
             canClaim: false,
           },
         ];

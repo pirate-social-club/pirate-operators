@@ -1,4 +1,5 @@
 import { publicReport } from "../../../../packages/community/public-report.ts";
+import { publicTelegram } from "../../../../packages/community/public-telegram.ts";
 import { danceRoute, fragmentNavigationHref } from "./routing.ts";
 import { createSignal, For, lazy, onCleanup, Show } from "solid-js";
 import type { JSX } from "@solidjs/web";
@@ -14,6 +15,7 @@ import {
   Type,
   buttonVariants,
 } from "../design-system.ts";
+import { reportContent } from "./reference/community-more-menu.tsx";
 import { CommunityPageShell } from "./reference/community-page-shell.tsx";
 import { ProfileLayout } from "./reference/profile-layout.tsx";
 import { ProfileActivity } from "./reference/profile-activity.tsx";
@@ -28,6 +30,7 @@ import {
   SongOperatorDialog,
   type SongOperatorAction,
 } from "./song-operator-dialog.tsx";
+import { YourLivestream } from "./your-livestream.tsx";
 import { LiveNotifications } from "../live/notifications.tsx";
 import { NotificationsPage } from "./notifications-page.tsx";
 import {
@@ -50,6 +53,8 @@ export interface CommunityPagesProps {
   name: string;
   description?: string;
   reportUrl?: string;
+  /** The @name of the connected Telegram bot. */
+  telegramBot?: string;
   avatarSrc?: string;
   bannerSrc?: string;
   communityId: string;
@@ -78,6 +83,8 @@ export interface CommunityPagesProps {
   composer?: () => JSX.Element;
   pendingSongs?: () => JSX.Element;
   pendingSongCount?: number;
+  /** Set while this host's own broadcast is on: back to its controls. */
+  hostLive?: () => void;
   onBack?: () => void;
   onSignIn: () => void;
   onSignOut: () => void;
@@ -137,12 +144,18 @@ export function CommunityPages(props: CommunityPagesProps) {
         : undefined,
     );
   };
-  const reportLinks = () => {
+  const referenceLinks = () => {
+    const { telegramBot } = publicTelegram(props.telegramBot);
     const { reportUrl } = publicReport(props.reportUrl);
-    return reportUrl ? [{ label: "Report", href: reportUrl, position: 0 }] : undefined;
+    return [
+      ...(telegramBot
+        ? [{ label: "Practice on Telegram", href: `https://t.me/${telegramBot.slice(1)}`, position: 0 }]
+        : []),
+      ...(reportUrl ? [{ label: "Report", href: reportUrl, position: 1 }] : []),
+    ];
   };
   const community = () => ({
-    referenceLinks: reportLinks(),
+    referenceLinks: referenceLinks(),
     id: props.communityId,
     name: props.name,
     avatarSrc: props.avatarSrc,
@@ -183,16 +196,23 @@ export function CommunityPages(props: CommunityPagesProps) {
   };
   const feedLead = () => (
     <>
-      <Show when={membership()?.notice}>
-        <p class="px-4 py-2 text-sm text-muted-foreground" role="status" aria-live="polite">
-          {membership()?.notice}
-        </p>
+      <Show when={props.hostLive}>
+        {(resume) => (
+          <div class="py-4">
+            <YourLivestream secondary onResume={() => resume()()} />
+          </div>
+        )}
       </Show>
       {props.pendingSongs?.()}
       {props.integrations?.drawSummary?.(props.context())}
       {props.integrations?.publicFeed?.(props.context())}
     </>
   );
+  const feedLeadCount = () => {
+    const songs = props.pendingSongCount ?? 0;
+    if (songs || !props.integrations?.publicFeed) return songs;
+    return props.integrations.publicFeedCount;
+  };
   const library = () =>
     props.feed
       ? songLibrary({
@@ -367,6 +387,7 @@ export function CommunityPages(props: CommunityPagesProps) {
           viewerUnknown={membership()?.unknown}
           joinDisabled={membership()?.blocked}
           joinLabel={membership()?.label}
+          actionNotice={membership()?.notice}
           canJoin={membership() !== undefined}
           createPostBusy={props.busy}
           createPostLabel="Post"
@@ -428,12 +449,12 @@ export function CommunityPages(props: CommunityPagesProps) {
               ? props.composer
               : undefined
           }
-          feedLeadCount={props.pendingSongCount ?? 0}
+          feedLeadCount={feedLeadCount()}
           feedLead={
+            props.hostLive ||
             (props.pendingSongCount ?? 0) > 0 ||
             props.integrations?.drawSummary ||
-            props.integrations?.publicFeed ||
-            membership()?.notice
+            props.integrations?.publicFeed
               ? feedLead
               : undefined
           }
@@ -506,6 +527,18 @@ export function CommunityPages(props: CommunityPagesProps) {
                       );
                     },
                   },
+                  ...(publicReport(props.reportUrl).reportUrl
+                    ? [
+                        {
+                          label: "Report",
+                          run: () =>
+                            void reportContent(
+                              publicReport(props.reportUrl).reportUrl!,
+                              `${location.origin}/#song-${cardPost()!.id}`,
+                            ),
+                        },
+                      ]
+                    : []),
                   ...(props.integrations?.songOperator
                     ? [
                         { label: "Edit title", run: () => editSong("title") },

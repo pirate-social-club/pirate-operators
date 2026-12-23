@@ -1,5 +1,8 @@
 import { createEffect, createSignal, For, onCleanup, Show } from "solid-js";
 import { MEDIA_VERSION, type MediaFeedItem, type MediaFeedPage } from "../../../../packages/community-media/contracts.ts";
+import { publicReport } from "../../../../packages/community/public-report.ts";
+import { ContentOverflowMenu } from "../shell/reference/content-overflow-menu.tsx";
+import { reportContent } from "../shell/reference/community-more-menu.tsx";
 import { Button, Card, CardContent, Type } from "../design-system.ts";
 import {
   createVideoModeration,
@@ -33,13 +36,19 @@ export function PublicVideoFeedSection(props: {
   readonly refreshKey: number;
   readonly moderation?: VideoModerationSession | null;
   readonly onRevoked?: (id: string) => void;
+  /** How many videos are on show, after every read. */
+  readonly onCount?: (count: number) => void;
+  /** Where the community takes reports. */
+  readonly reportUrl?: string;
   readonly transport?: typeof fetch;
 }) {
+  const reportUrl = () => publicReport(props.reportUrl).reportUrl;
   const [items, setItems] = createSignal<MediaFeedItem[]>([]);
   const transport: typeof fetch = (input, init) =>
     (props.transport ?? fetch)(input, init);
   let alive = true;
   let loadGeneration = 0;
+  let count = 0;
   let reading: AbortController | undefined;
   onCleanup(() => {
     alive = false;
@@ -65,8 +74,12 @@ export function PublicVideoFeedSection(props: {
       )
         return;
       setItems(page.items);
+      count = page.items.length;
     } catch {
       /* Fail closed when public media feed is unavailable. */
+    } finally {
+      // Videos that cannot be read are left out; what was on show stays.
+      if (alive && gen === loadGeneration) props.onCount?.(count);
     }
   }
   const moderation = createVideoModeration({
@@ -109,6 +122,24 @@ export function PublicVideoFeedSection(props: {
                       >
                         Remove video
                       </Button>
+                    </Show>
+                    <Show when={reportUrl()}>
+                      {(url) => (
+                        <ContentOverflowMenu
+                          inline
+                          label={`More options for ${item.title}`}
+                          actions={[
+                            {
+                              label: "Report",
+                              run: () =>
+                                void reportContent(
+                                  url(),
+                                  new URL(item.playbackUrl, location.origin).href,
+                                ),
+                            },
+                          ]}
+                        />
+                      )}
                     </Show>
                   </div>
                   <ReferenceVideo item={item} />

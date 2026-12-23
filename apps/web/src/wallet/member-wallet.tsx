@@ -4,7 +4,7 @@ import { WalletHub } from "./established/wallet-hub.tsx";
 import type { WalletHubChainSection } from "./established/wallet-hub.types.ts";
 import { WalletReceiveSheet } from "./established/wallet-receive-sheet.tsx";
 
-export function MemberWallet(props: { address: string }) {
+export function MemberWallet(props: { address: string; checkSession?: () => Promise<void>; accountInDoubt?: boolean }) {
   const chainSections = (): WalletHubChainSection[] => [
     {
       chainId: "megaeth",
@@ -20,6 +20,8 @@ export function MemberWallet(props: { address: string }) {
       <WalletHub
         variant="pilot"
         walletAddress={props.address}
+        beforeOpen={props.checkSession}
+        accountInDoubt={props.accountInDoubt}
         showChangeWalletAction={false}
         chainSections={chainSections()}
         renderReceiveSheet={(controls) => (

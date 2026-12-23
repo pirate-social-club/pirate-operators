@@ -114,6 +114,13 @@ export function errorMessage(
   rejection: StudyingAttemptRejection | null,
   fallback: string,
 ): string {
+  // What the browser itself says ("Failed to fetch") is not for the learner.
+  if (
+    rejection instanceof TypeError ||
+    rejection instanceof SyntaxError ||
+    rejection instanceof DOMException
+  )
+    return fallback;
   return rejection?.message?.trim() ? rejection.message : fallback;
 }
 

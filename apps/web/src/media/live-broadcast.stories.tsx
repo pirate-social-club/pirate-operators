@@ -71,7 +71,7 @@ function ports(): LiveBroadcastPorts {
   };
 }
 
-type Failure = "switch" | "upload" | "reconnecting" | "encoder" | "no-replay" | "takeover" | "expired" | "ended" | "camera" | "start";
+type Failure = "no-camera" | "camera-busy" | "switch" | "upload" | "reconnecting" | "encoder" | "no-replay" | "takeover" | "expired" | "ended" | "camera" | "start";
 function LiveBroadcastFixture(props: { failure?: Failure; paid?: boolean }) {
   return (
     <main class="min-h-dvh w-full bg-background text-foreground md:grid md:place-items-center md:p-8">
@@ -84,6 +84,10 @@ function LiveBroadcastFixture(props: { failure?: Failure; paid?: boolean }) {
         ports={{
           ...ports(),
           ...(props.failure === "camera" ? { openPreview: () => Promise.reject(new Error("NotAllowedError")) } : {}),
+          ...(props.failure === "no-camera" || props.failure === "camera-busy" ? {
+            openPreview: () => Promise.reject(new DOMException("no picture",
+              props.failure === "no-camera" ? "NotFoundError" : "NotReadableError")),
+          } : {}),
           ...(props.failure === "switch" ? { openPreview: async (options) => {
             if (options?.facingMode === "environment") throw new Error("NotReadableError");
             return fixtureStream();
@@ -225,7 +229,7 @@ export const NoReplay: Story = {
 /** Each ending has one heading, one line and one main button. */
 const ending = (failure: Failure, title: string, line: string, action: string): Story["play"] => async ({ canvasElement }) => {
   const canvas = within(canvasElement);
-  if (failure !== "camera") {
+  if (!["camera", "no-camera", "camera-busy"].includes(failure)) {
     const start = await canvas.findByRole("button", { name: "Go live" });
     await waitFor(() => expect(start).toBeEnabled());
     await userEvent.click(start);
@@ -302,10 +306,22 @@ export const CameraOff: Story = {
   play: ending("camera", "Camera is off", "Allow camera and microphone, then try again.", "Try again"),
 };
 export const CameraOffDesktop: Story = { ...CameraOff, name: "Camera is off desktop", globals: { viewport: { value: "liveDesktop" } } };
+export const NoCamera: Story = {
+  name: "No camera found", globals: { viewport: { value: "livePhone" } }, args: { failure: "no-camera" },
+  play: ending("no-camera", "No camera found", "Connect a camera, then try again.", "Try again"),
+};
+export const CameraBusy: Story = {
+  name: "Camera in use", globals: { viewport: { value: "livePhone" } }, args: { failure: "camera-busy" },
+  play: ending("camera-busy", "Your camera is in use by another app", "Close it there, then try again.", "Try again"),
+};
 export const CouldNotStart: Story = {
   name: "Couldn’t go live", globals: { viewport: { value: "livePhone" } }, args: { failure: "start" },
-  play: ending("start", "Couldn’t go live", "Try again in a moment.", "Try again"),
+  play: async (context) => {
+    await ending("start", "Couldn’t go live", "Try again in a moment.", "Try again")!(context);
+    await expect(context.canvasElement.querySelector('[data-status-glyph="failed"]')).toBeVisible();
+  },
 };
+export const CouldNotStartDesktop: Story = { ...CouldNotStart, name: "Couldn’t go live desktop", globals: { viewport: { value: "liveDesktop" } } };
 export const ConnectionLost: Story = {
   name: "Connection didn’t come back", globals: { viewport: { value: "livePhone" } }, args: { failure: "expired" },
   play: ending("expired", "Live ended", "The connection didn’t come back.", "Done"),

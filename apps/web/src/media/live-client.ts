@@ -146,7 +146,7 @@ export async function readPublicLiveBroadcast(
   transport: typeof fetch = fetch,
 ): Promise<PublicLiveBroadcastView> {
   const reply = await parse<{ broadcast: PublicLiveBroadcastView }>(
-    await transport(`/api/public/live/${postId}`, { credentials: "same-origin", cache: "no-store" }),
+    await transport(`/api/public/live/${postId}`, { credentials: "same-origin", cache: "no-store", signal: AbortSignal.timeout(10_000) }),
   );
   return reply.broadcast;
 }
@@ -156,7 +156,7 @@ export async function readPublicLivePostBySlug(
   transport: typeof fetch = fetch,
 ): Promise<PublicLiveBroadcastView> {
   const reply = await parse<{ broadcast: PublicLiveBroadcastView }>(
-    await transport(`/api/public/live-post/${slug}`, { credentials: "same-origin", cache: "no-store" }),
+    await transport(`/api/public/live-post/${slug}`, { credentials: "same-origin", cache: "no-store", signal: AbortSignal.timeout(10_000) }),
   );
   return reply.broadcast;
 }

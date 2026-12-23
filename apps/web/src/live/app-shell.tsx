@@ -1,3 +1,4 @@
+import { askBeforeLeaving } from "./live-hold.ts";
 import { Show, createEffect, createSignal } from "solid-js";
 import type { JSX } from "@solidjs/web";
 import {
@@ -40,6 +41,8 @@ export function CommunityAppShell(props: {
   walletPage: boolean;
   practiceOpen: boolean;
   signedIn: boolean;
+  /** Something new waits on the Notifications page. */
+  notificationsUnread?: boolean;
   ready: boolean;
   busy: boolean;
   canSignIn: boolean;
@@ -58,8 +61,10 @@ export function CommunityAppShell(props: {
   const [menuOpen, setMenuOpen] = createSignal(false, { ownedWrite: true });
   let menuTrigger: HTMLButtonElement | undefined;
   let pendingNavigation: string | undefined;
-  const navigate = (href: string) =>
+  const navigate = (href: string) => {
+    if (askBeforeLeaving()) return;
     location.assign(fragmentNavigationHref(href, new URL(location.href)));
+  };
   const go = (href: string) => {
     if (menuOpen()) {
       pendingNavigation = href;
@@ -134,6 +139,7 @@ export function CommunityAppShell(props: {
       label: "Notifications",
       href: "/#/notifications",
       iconKind: "notifications",
+      unread: props.notificationsUnread,
     },
     {
       id: "profile",
@@ -385,6 +391,7 @@ export function CommunityAppShell(props: {
               <MobileFooterNav
                 forceMobile
                 showNotifications
+                notificationsUnread={props.notificationsUnread}
                 signedIn={props.signedIn}
                 accountHandle={memberHandle()}
                 userAvatarSrc={props.accountAvatarSrc}

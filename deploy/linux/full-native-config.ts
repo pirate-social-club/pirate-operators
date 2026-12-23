@@ -31,7 +31,7 @@ const binding=(v:NativeBinding)=>{
 };
 /** Actual native services, not the diagnostic ledger. Unknown selected actors
  * or final Directory binding refuse; the caller supplies exact accepted bytes. */
-export function renderFullNativeConfig(g:NativeGraph,mode:"serve"|"initialize"|"cold-reconcile"="serve",bootId?:string,nativeOriginalFile?:string,runtimeSocket=g.socket,communityPins=false,communitySpeech=false,communityTelegram=false,communityDanceRenderer=false,nativeUpgradeFile?:string) {
+export function renderFullNativeConfig(g:NativeGraph,mode:"serve"|"initialize"|"cold-reconcile"="serve",bootId?:string,nativeOriginalFile?:string,runtimeSocket=g.socket,communityPins=false,communitySpeech=false,communityTelegram=false,communityDanceRenderer=false,nativeUpgradeFile?:string,upgradeJournalRoot?:string) {
   validateMaintenanceGraph(g);
   const initialize=mode!=="serve";
   assert(runtimeSocket===g.socket || runtimeSocket.startsWith("/run/") && !runtimeSocket.split("/").includes(".."),"private_per_boot_control_socket_required");
@@ -73,19 +73,22 @@ export function renderFullNativeConfig(g:NativeGraph,mode:"serve"|"initialize"|"
         !target.search && !target.hash && /^\/fixture\/[a-z0-9-]+$/.test(target.pathname),"exact_owned_fixture_route_required");
     }
   }
+  // Everything that begins work by itself asks here first. See upgrade-hold.ts.
+  const hold=upgradeJournalRoot===undefined?[]:['(name="UPGRADE_HOLD",service="upgrade-hold")'];
   const services=[
+    ...(upgradeJournalRoot===undefined?[]:['(name="upgrade-hold",disk=(path='+q(upgradeJournalRoot)+',writable=false))']),
     objectEntry("d1-entry","d1-backend","D1DatabaseObject","database-"+scope),
     worker("d1-backend","database.worker.js","",ns("d1-backend","D1DatabaseObject","database-v1-"+scope),"database-storage","deny",true),
     objectEntry("media-entry","media-backend","R2BucketObject","objects-"+scope),
     worker("media-backend","bucket.worker.js",`(name="MINIFLARE_BLOBS",service="object-storage")`,
       ns("media-backend","R2BucketObject","objects-v1-"+scope),"object-storage","deny",true),
     worker("queue","queue.mjs",doBinding("QUEUE_STATE","queue","PersistentQueue")+
-      ',(name="CONSUMER",service="application"),(name="QUEUE_CONFIGURATION",text='+q(JSON.stringify(g.queueConfiguration))+')',
+      ',(name="CONSUMER",service="application"),(name="QUEUE_CONFIGURATION",text='+[q(JSON.stringify(g.queueConfiguration))+')',...hold].join(","),
       ns("queue","PersistentQueue","queue-v1-"+scope),"queue-storage"),
     worker("scheduler","maintenance.mjs",doBinding("MAINTENANCE_STATE","scheduler","PersistentMaintenance")+
       ',(name="CONSUMER",service="application"),(name="MAINTENANCE_CONFIGURATION",text='+q(JSON.stringify(g.maintenanceConfiguration))+')'+
       (g.maintenancePredecessorConfiguration === undefined ? "" :
-        ',(name="MAINTENANCE_PREDECESSOR_CONFIGURATION",text='+q(JSON.stringify(g.maintenancePredecessorConfiguration))+')'),
+        ',(name="MAINTENANCE_PREDECESSOR_CONFIGURATION",text='+q(JSON.stringify(g.maintenancePredecessorConfiguration))+')')+hold.map(x=>","+x).join(""),
       ns("scheduler","PersistentMaintenance","maintenance-v1-"+scope),"scheduler-storage"),
     disk("database-storage",g.stateRoots.database!),disk("object-storage",g.stateRoots.objects!),
     disk("queue-storage",g.stateRoots.jobs!),disk("scheduler-storage",g.stateRoots.scheduler!),
@@ -106,7 +109,7 @@ export function renderFullNativeConfig(g:NativeGraph,mode:"serve"|"initialize"|"
     const store="actor-"+actor.service;assert(g.stateRoots[actor.role]?.startsWith("/"));
     if(actor.namespaces.length)services.push(disk(store,g.stateRoots[actor.role]!));
     const actorOutbound = actor.bindings.some(b=>b.service==="community-dance-renderer") && !actor.bindings.some(b=>b.name==="RENDERER_UPSTREAM_URL") ? "deny" : "egress";
-    services.push(worker(actor.service,actor.module,actor.bindings.map(binding).join(","),
+    services.push(worker(actor.service,actor.module,[...actor.bindings.map(binding),...(actor.namespaces.length?hold:[])].join(","),
       actor.namespaces.map(x=>ns(actor.service,x.className,x.key)).join(","),actor.namespaces.length?store:undefined,actorOutbound));
   }
   if (telegramEnabled) {
@@ -133,7 +136,7 @@ export function renderFullNativeConfig(g:NativeGraph,mode:"serve"|"initialize"|"
     +(nativeOriginalFile?'(name="NATIVE_APPLICATION_ORIGINAL_JSON",text=embed '+q(nativeOriginalFile)+'),'
       +(nativeUpgradeFile?'(name="NATIVE_APPLICATION_UPGRADE_JSON",text=embed '+q(nativeUpgradeFile)+'),':'')
       +'(name="NATIVE_READBACK_KEY",text=embed '+q(g.readbackKeyFile)+'),':'')
-    +[...g.applicationBindings.map(binding),...g.secretBindings.map(x=>'(name='+q(x.name)+',text=embed '+q(x.path)+')')].join(","),
+    +[...(telegramEnabled?hold:[]),...g.applicationBindings.map(binding),...g.secretBindings.map(x=>'(name='+q(x.name)+',text=embed '+q(x.path)+')')].join(","),
     telegramEnabled?ns("application","TelegramSignupFreeState","telegram-signup-free-v1-"+scope):"",
     telegramEnabled?"telegram-storage":undefined,
     "egress"));

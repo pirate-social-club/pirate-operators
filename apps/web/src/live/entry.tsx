@@ -1,3 +1,6 @@
+import { askBeforeLeaving, liveHolds } from "./live-hold.ts";
+import { createUnreadNotifications } from "./notifications-seen.ts";
+import { FeedWithLivestream } from "../shell/your-livestream.tsx";
 import { createSavedStudyHistory } from "../study/saved-history.ts";
 import { createSavedKaraokeHistory } from "../karaoke/saved-history.ts";
 import { createCommunityProfileIntegration } from "../shell/profiles/integration.ts";
@@ -50,13 +53,13 @@ import {
 import { openingFeed } from "./opening-feed.ts";
 import "./style.css";
 import type { CommunityHostContext } from "../media/community-contracts.ts";
-import { DancePublicationAvailable } from "../dance/publication-context.ts";
+import { DanceCommunityName, DancePublicationAvailable } from "../dance/publication-context.ts";
 import type { DanceProductionRoute } from "../dance/production.tsx";
 import { createLearningActionState } from "./learning-action-owner.ts";
 import { PracticeOpening } from "./practice-opening.tsx";
 import { practiceReadSignal, readBudgetMs } from "./practice-read.ts";
 import { ShownError } from "../ui/readable-error.ts";
-import { holdWallet } from "../wallet/wallet-lock.ts";
+import { holdWallet, WalletBusyError } from "../wallet/wallet-lock.ts";
 import { StudyAuthRequiredState, StudyRouteLoadingState } from "../study/presentation/studying-route-states.tsx";
 import { KaraokeRouteLoadingState } from "../karaoke/route-states.tsx";
 import type { RewardAvailableOffers } from "../../../../packages/rewards/contracts.ts";
@@ -66,6 +69,7 @@ import { CommunityAppShell } from "./app-shell.tsx";
 import { safeAccountHandle } from "../shell/reference/profile-avatar.tsx";
 import { songArtworkSrc } from "../shell/song-artwork.ts";
 import { renewFeed } from "../shell/renew-feed.ts";
+import { authorJoinResolver, feedAuthorIds } from "../shell/decentralized-adapter.ts";
 import { createKeptFeed } from "../media/kept-feed.ts";
 import { OwnerVideos } from "../media/owner-videos.tsx";
 import { HomeWaiting } from "../media/home-waiting.tsx";
@@ -183,6 +187,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     [communityCover, setCommunityCover] = createSignal<string>(),
     [description, setDescription] = createSignal(""),
     [reportUrl, setReportUrl] = createSignal<string>(),
+    [telegramBot, setTelegramBot] = createSignal<string>(),
     [view, setView] = createSignal(appView(location.hash)),
     [fragment, setFragment] = createSignal(location.hash),
     [dancing, setDancing] = createSignal(initialDance),
@@ -197,6 +202,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       createSignal<CommunityCapabilities | null>(null),
     [feed, setFeed] = createSignal<CommunityFeed | null>(null),
     [videoFeedVersion, setVideoFeedVersion] = createSignal(0),
+    [publicVideoCount, setPublicVideoCount] = createSignal<number | undefined>(),
+    // Reads that nobody asked for and that failed, one after the other.
+    [feedMisses, setFeedMisses] = createSignal(0),
     [composerInitialVideo, setComposerInitialVideo] = createSignal<{
       readonly song: { readonly postId: string; readonly communityId: string };
       readonly danceIntent: "new_choreography";
@@ -422,12 +430,10 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   });
   // Until /api/session answers, the visitor may already be signed in, and
   // starting sign-in would discard that answer. Capabilities may still load.
-  const signInAvailable = () =>
-    Boolean(
-      boot() &&
-        sessionReady() &&
-        (!capabilitiesReady() || capabilities()?.signIn === true),
-    );
+  // Only the community's own no takes the button away: a failed read of what it
+  // offers is no answer, and without a button there is no way on.
+  const signInPossible = () => sessionReady() && capabilities()?.signIn !== false;
+  const signInAvailable = () => Boolean(boot()) && signInPossible();
   const [danceSwitchPending, setDanceSwitchPending] = createSignal<
     string | null
   >(null);
@@ -766,11 +772,26 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     if (requested.kind === "study") openStudy(selected, requested.lessonId);
     else openSing(selected);
   }
+  /** Where Back went while a broadcast held this page. */
+  let heldAt: string | undefined;
   const syncLocation = () => {
     clearPendingLearning();
     // A fragment history traversal emits both events. Reconcile it once so a
     // resumed capture never mounts twice for one browser action.
-    if (lastLocation === location.href) return;
+    if (lastLocation === location.href) {
+      heldAt = undefined;
+      return;
+    }
+    // Back while live: return to the broadcast, and let the host decide there.
+    if (liveHolds()) {
+      if (heldAt === location.href) return;
+      heldAt = location.href;
+      const index = readNavState()?.index;
+      history.go(index === undefined ? -1 : navDepth - index || 1);
+      askBeforeLeaving();
+      return;
+    }
+    heldAt = undefined;
     const existingNav = readNavState();
     if (existingNav) {
       navDepth = existingNav.index;
@@ -859,6 +880,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     },
   );
   function navigateInApp(href: string) {
+    if (askBeforeLeaving()) return;
     clearPendingLearning();
     const target = fragmentNavigationHref(href, new URL(location.href));
     const current = new URL(location.href);
@@ -896,8 +918,18 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     }
     navigateInApp("/#/");
   }
-  /** `keep: false` is for a sign-in that has just replaced the old session. */
-  async function refreshSession({ keep = true } = {}) {
+  let newestRead: Promise<void> | undefined;
+  let appliedRead = 0;
+  // An answer named another account, and no later one has said who it is.
+  const [accountInDoubt, setAccountInDoubt] = createSignal(false);
+  /** A later read takes the place of this one, so whoever waits, waits for it.
+   * `keep: false` is for a sign-in that has just replaced the old session. */
+  async function refreshSession(options?: { keep?: boolean }) {
+    let read = (newestRead = readSession(options));
+    await read;
+    while (read !== newestRead) await (read = newestRead);
+  }
+  async function readSession({ keep = true } = {}) {
     const request = ++sessionRead;
     const before = session();
     let next: CommunitySessionView | null = null;
@@ -922,10 +954,17 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     } finally {
       clearTimeout(timer);
     }
-    if (request !== sessionRead) return;
+    if (request !== sessionRead) {
+      if (next && before && request > appliedRead &&
+        (next.authorId !== before.authorId || next.mossAddress !== before.mossAddress))
+        setAccountInDoubt(true);
+      return;
+    }
     // The member stays as they were, so a draft or a camera is not torn down.
     // The server still checks every request made with the session we hold.
     if (keep && unread && before) return;
+    appliedRead = request;
+    setAccountInDoubt(false);
     const ready = next !== null || confirmedAnonymous;
     if (!ready) {
       const pending = pendingLearning;
@@ -967,6 +1006,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     readonly name?: string;
     readonly description?: string;
     readonly reportUrl?: string;
+    readonly telegramBot?: string;
     readonly avatarUrl?: string;
     readonly coverUrl?: string;
     readonly posts?: unknown;
@@ -1025,6 +1065,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       setCommunityCover(undefined);
       setDescription("");
       setReportUrl(undefined);
+      setTelegramBot(undefined);
       document.title = "Community";
     }
   }
@@ -1048,7 +1089,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     feedReadsOpen++;
     try {
       // One that never answers must not stop every later read.
-      return await get<CommunityFeed>("/api/feed", { timeoutMs: 30_000 });
+      const next = await get<CommunityFeed>("/api/feed", { timeoutMs: 30_000 });
+      if (next.communityId === boot()?.communityId) setTelegramBot(next.telegramBot);
+      return next;
     } finally {
       feedReadsOpen--;
       feedDueAt = performance.now() + FEED_FRESH_MS;
@@ -1074,6 +1117,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       ...(broadcasts ? { livePosts: broadcasts } : {}),
     });
     setFeed(shown);
+    setFeedMisses(0);
     return shown;
   }
   /** Broadcasts alone: a small read that waits for no chain. */
@@ -1243,6 +1287,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     setBoot(config);
     setName(community.name);
     setReportUrl(typeof community.reportUrl === "string" ? community.reportUrl : undefined);
+    setTelegramBot(community.telegramBot);
     setCommunityAvatar(
       community.avatarUrl === "/api/public/community/avatar.jpg" ? community.avatarUrl : undefined,
     );
@@ -1431,7 +1476,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         pendingSignInLearning = undefined;
         return;
       }
-      setSignInSheet("failed");
+      setSignInSheet(
+        !(failure instanceof WalletBusyError) ? "failed" : failure.here ? "held" : "busy",
+      );
       return;
     } finally {
       if (signInGuard.isActive(attempt)) {
@@ -1573,7 +1620,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         posts.communityId === boot()?.communityId
       )
         showFeed(read, posts);
-    }).catch(() => undefined);
+    }).catch(() => setFeedMisses((count) => count + 1));
   }, 1_000);
   onCleanup(() => clearInterval(feedRefreshTimer));
   const profileIntegration = createCommunityProfileIntegration({
@@ -1675,6 +1722,51 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       : { host: next, chosen: prior?.chosen ?? chosen };
   });
   const broadcastHost = () => broadcast()?.host ?? null;
+  /** The host's own broadcast is still on, wherever it was started. */
+  const [ownLive, setOwnLive] = createSignal(false);
+  createEffect(
+    () => {
+      const host = !settling() && (view() === "home" || view() === "community") ? session() : null;
+      if (!host?.liveHost) return "";
+      // One that begins on another device shows in the feed, so it is read again.
+      return host.authorId + (feed()?.livePosts ?? [])
+        .filter((post) => post.state === "live" && post.authorId === host.authorId)
+        .map((post) => post.postId).join();
+    },
+    (watched) => {
+      if (!watched) {
+        setOwnLive(false);
+        return;
+      }
+      const stop = new AbortController();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const read = async () => {
+        let again = true;
+        try {
+          const response = await fetch("/api/live/active", {
+            credentials: "same-origin", cache: "no-store",
+            signal: AbortSignal.any([stop.signal, AbortSignal.timeout(4_000)]),
+          });
+          if (response.ok || [401, 403, 404].includes(response.status)) {
+            again = response.ok && Boolean(((await response.json()) as { active?: unknown }).active);
+            if (!stop.signal.aborted) setOwnLive(again);
+          }
+        } catch {
+          // What is on show stays until a read is answered.
+        }
+        if (again && !stop.signal.aborted) timer = setTimeout(() => void read(), 5_000);
+      };
+      void read();
+      return () => {
+        stop.abort();
+        clearTimeout(timer);
+      };
+    },
+  );
+  const resumeOwnLive = () => {
+    navigateInApp("/#/publish");
+    setLiveChosen(true);
+  };
   const closeBroadcast = () => {
     // Back to New post for a host who came from it and can still post there.
     if (broadcast()?.chosen && canOpenComposer()) setLiveChosen(false);
@@ -1911,8 +2003,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     ownerKey: null, join: null, joining: false, joinUncertain: false, error: null,
   }, { ownedWrite: true });
   let joinIntent = 0;
+  // As with Sign in, only the community's own no takes Join away.
   const membershipSupported = () =>
-    Boolean(boot() && capabilities() !== null && capabilities()?.membership !== false);
+    Boolean(boot() && capabilitiesReady() && capabilities()?.membership !== false);
   const memberIdentity = () => {
     const config = boot(), current = settling() ? null : session();
     return membershipSupported() && !walletPage && config && current ? {
@@ -1943,7 +2036,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     if (!membershipSupported() || walletPage || busy() || settling() || practiceOpen() || !boot()) return;
     const community = boot()!.communityId, intent = ++joinIntent;
     if (!session()) {
-      if (capabilities()?.signIn !== true) return;
+      if (!signInPossible()) return;
       await startFreshSignIn();
     }
     if (intent !== joinIntent || boot()?.communityId !== community || !session()) return;
@@ -1952,7 +2045,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   }
   const shellMembership = () => {
     // Without a way to sign in there is no Join to press.
-    if (!membershipSupported() || (!session() && capabilities()?.signIn !== true)) return undefined;
+    if (!membershipSupported() || (!session() && !signInPossible())) return undefined;
     const current = memberView(), joined = acceptedJoin(current);
     const blocked = current.join?.state === "blocked" ? current.join : undefined;
     return {
@@ -2081,6 +2174,10 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     if (!walletPage && dancing().kind !== "none" && boot() && !busy() &&
       !settling() && document.visibilityState !== "hidden") void refreshSession();
   };
+  const recheckWalletSession = async () => {
+    if (walletPage && session() && !busy() && !settling() &&
+      document.visibilityState !== "hidden") await refreshSession();
+  };
   const recheckRestoredHost = (event: PageTransitionEvent) => {
     if (event.persisted && boot() && broadcastHost()) void refreshSession();
   };
@@ -2088,11 +2185,17 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   window.addEventListener("focus", recheckDanceSession);
   window.addEventListener("pageshow", recheckDanceSession);
   document.addEventListener("visibilitychange", recheckDanceSession);
+  window.addEventListener("focus", recheckWalletSession);
+  window.addEventListener("pageshow", recheckWalletSession);
+  document.addEventListener("visibilitychange", recheckWalletSession);
   onCleanup(() => {
     window.removeEventListener("pageshow", recheckRestoredHost);
     window.removeEventListener("focus", recheckDanceSession);
     window.removeEventListener("pageshow", recheckDanceSession);
     document.removeEventListener("visibilitychange", recheckDanceSession);
+    window.removeEventListener("focus", recheckWalletSession);
+    window.removeEventListener("pageshow", recheckWalletSession);
+    document.removeEventListener("visibilitychange", recheckWalletSession);
   });
   const [chooseHandleLoaded, setChooseHandleLoaded] = createSignal(false);
   let handleReturnFocus: HTMLElement | undefined;
@@ -2216,13 +2319,14 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         : []),
     ];
   };
-  const homePage = () => (
+  const homePage = (authors?: ShellIntegrations["postAuthors"]) => (
     <Show
       when={videoHome() ? boot()?.communityId : undefined}
       keyed
       fallback={<HomeWaiting />}
     >
       {(communityId) => (
+        <FeedWithLivestream onResume={ownLive() ? resumeOwnLive : undefined}>
         <DeferredFeatureBoundary
           feature="Videos"
           asMain
@@ -2234,6 +2338,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
             communityId={communityId}
             songs={feed()?.posts ?? []}
             livePosts={feed()?.livePosts}
+            nameOf={(authorId) => authorJoinResolver({ communityId }, authors?.())(authorId).handle}
+            communityName={name()}
             activities={feedActivities}
             navigate={navigateInApp}
             startAt={lastVideo}
@@ -2244,9 +2350,11 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
             moreBelowHeader={!session() && signInAvailable()}
             moderation={videoModeration()}
             onRevoked={onVideoRemoved}
+            reportUrl={reportUrl()}
             refreshKey={videoFeedVersion()}
           />
         </DeferredFeatureBoundary>
+        </FeedWithLivestream>
       )}
     </Show>
   );
@@ -2283,6 +2391,11 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     gate().kind === "signed-out" || practiceSignIn() !== null ||
     (gate().kind === "failed" && sessionStatus() === "unavailable") ||
     (sessionStatus() === "ready" && !viewer() && (gateRoute() === "songs" || gateRoute() === "order"));
+  const notificationsUnread = createUnreadNotifications({
+    communityId: () => boot()?.communityId ?? "",
+    authorId: () => session()?.authorId,
+    open: () => !walletPage && view() === "notifications",
+  });
   const appShell = () => (
     <CommunityAppShell
       storeComingSoon
@@ -2296,6 +2409,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       walletPage={walletPage}
       practiceOpen={practiceOpen()}
       signedIn={!!session()}
+      notificationsUnread={notificationsUnread()}
       // A failed load is a finished page: its own button must work.
       ready={!!boot() || gate().kind === "failed"}
       busy={busy() || settling()}
@@ -2334,7 +2448,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           ended={sessionEnded()}
           titleInHeader={!walletPage || location.pathname === "/wallet"}
           onRetry={() => void refresh()}
-          onSignIn={signInAvailable() ? () => void startFreshSignIn() : undefined}
+          // Also while the community could not load: the sheet then says so.
+          onSignIn={signInPossible() ? () => void startFreshSignIn() : undefined}
           onSignOut={(gateRoute() === "settings" || gateRoute() === "profile") && viewer()
             ? () => void profileLogout().catch(() => toast.error("That didn’t work. Try again."))
             : undefined}
@@ -2352,6 +2467,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           canSignIn={signInAvailable()}
           busy={busy() || settling()}
           onSignIn={() => void startFreshSignIn()}
+          checkSession={recheckWalletSession}
+          accountInDoubt={accountInDoubt()}
         />
       </Show>
       <Show when={dancing().kind !== "none" && !boot() && error()}>
@@ -2374,6 +2491,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           exitLabel="Back to community"
           onExit={closeDance}
         >
+          <DanceCommunityName value={name}>
           <DancePublicationAvailable value={videoPublishing}>
             <LazyDancePageMount
               communityId={boot()?.communityId ?? ""}
@@ -2404,6 +2522,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
               onAccessLost={danceAccessLost}
             />
           </DancePublicationAvailable>
+          </DanceCommunityName>
         </DeferredFeatureBoundary>
       </Show>
       <Show when={practiceSignIn()}>
@@ -2517,7 +2636,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
             signIn={() => void startFreshSignIn()} leave={() => navigateInApp("/#/community")} />
         </DeferredFeatureBoundary>}
       </Show>
-      <Show when={error() && boot() && !practiceOpen()}>
+      {/* One missed read is made good by the next. A second one is said. */}
+      <Show when={(error() || (feedMisses() > 1 && (["community", "songs"].includes(view()) || (view() === "home" && !videoHome())))) && boot() && !practiceOpen()}>
         <CouldNotRefresh busy={publicRefreshing() || busy()} onRetry={() => void refresh()} />
       </Show>
       <Show when={!walletPage && !practiceOpen() && !paymentPage() && showsPage()}>
@@ -2543,7 +2663,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
               ? `${session()?.csrf ?? "anonymous"}:${authorProfileRefresh()}`
               : (session()?.csrf ?? "anonymous")
           }
-          authorIds={feed()?.posts.map((song) => song.manifest.authorId) ?? []}
+          authorIds={feedAuthorIds(feed())}
           navigate={(href) =>
             location.assign(
               fragmentNavigationHref(href, new URL(location.href)),
@@ -2567,13 +2687,14 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           {(authors) => (
             <CommunityPages
               view={view()}
-              home={fullScreenHome() ? homePage : undefined}
+              home={fullScreenHome() ? () => homePage(authors) : undefined}
               hash={fragment()}
               name={name()}
               avatarSrc={communityAvatar()}
               bannerSrc={communityCover()}
               description={description()}
               reportUrl={reportUrl()}
+              telegramBot={telegramBot()}
               communityId={boot()?.communityId ?? ""}
               feed={feed()}
               session={session()}
@@ -2618,9 +2739,12 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                             refreshKey={videoFeedVersion()}
                             moderation={videoModeration()}
                             onRevoked={onVideoRemoved}
+                            onCount={setPublicVideoCount}
+                            reportUrl={reportUrl()}
                           />
                         </DeferredFeatureBoundary>
                       ),
+                      publicFeedCount: publicVideoCount(),
                     }
                   : {}),
               }}
@@ -2676,6 +2800,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                 </Show>
               )}
               pendingSongCount={composerRuntime.count()}
+              hostLive={ownLive() ? resumeOwnLive : undefined}
               composer={() => (
                 <Show
                   when={broadcastHost()}

@@ -194,10 +194,16 @@ export function createCommunityMembership(options: {
       if (state.join?.state !== "not_joined") return;
       joinKey ??= options.newKey();
       update({ joinUncertain: true });
+      let answered = true;
       try { await request("/api/community/join", guard, { idempotencyKey: joinKey }); }
-      catch (error) { if (stale(error) || error instanceof MemberRefusal) throw error; /* lost ACK: read, never reissue */ }
+      catch (error) {
+        if (stale(error) || error instanceof MemberRefusal) throw error;
+        answered = false; /* lost ACK: read, never reissue */
+      }
       guard();
       await readJoin(guard); // Only this observational accepted readback sets Joined.
+      if (!answered && (state.join as CommunityJoinView | null)?.state === "not_joined")
+        update({ error: "That didn’t work. Try again." });
     } catch (error) { failure(error, guard, { joinUncertain: true }); }
     finally { try { guard(); update({ joining: false }); } catch { /* obsolete write */ } }
   }

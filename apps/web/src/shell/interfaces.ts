@@ -62,6 +62,8 @@ export interface ShellIntegrations {
   /** Controller-only POST /api/operator/songs/:postId/title and /withdraw. */
   songOperator?: ShellSongOperator;
   publicFeed?: (context: ShellFeatureContext) => JSX.Element;
+  /** How many posts `publicFeed` shows. Undefined until it has been read. */
+  publicFeedCount?: number;
   publicPosting?: "unresolved" | "unavailable" | "allowed";
   publicComposer?: (context: ShellFeatureContext) => JSX.Element;
   privateDance?: (context: ShellFeatureContext) => JSX.Element;

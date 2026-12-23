@@ -21,13 +21,18 @@ export function refundUnsentTrialDebit(
   job: TelegramSpeechJob,
 ) {
   const neverSubmitted =
-    job.retry === 0 &&
     job.submissionStarted !== true &&
-    (job.state === "queued" ||
+    (["queued", "retry_wait"].includes(job.state) ||
       (["dispatching", "uncertain"].includes(job.state) &&
         job.submissionStarted === false));
-  if (!neverSubmitted) return;
+  if (neverSubmitted) refundTrialDebit(store, job);
+}
 
+/** Gives the member's own unit back, once: a try without a grade is free. */
+export function refundTrialDebit(
+  store: TelegramJournal,
+  job: TelegramSpeechJob,
+) {
   const key = trialDebitKey(job.id),
     debit = store.get<TelegramTrialDebit>(key);
   if (

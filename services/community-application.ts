@@ -39,6 +39,7 @@ import {
   verifiedTelegramReferenceAudio,
 } from "./telegram-selected-post-catalog.ts";
 import { telegramAlarmScheduler } from "./telegram-alarm.ts";
+import { hasWaitingTelegramWork } from "./telegram-runtime.ts";
 import { telegramSignupFreeMount } from "./telegram-signup-free-mount.ts";
 import type { CommunityImages } from "../packages/community-setup/community-images.ts";
 import { web2ApplicationOriginal } from "./application-native-readback.ts";
@@ -170,6 +171,7 @@ import { web2PolicyPage } from "./web2-policy-pages.ts";
 import { learningV3Disclosure } from "./learning-policy-v3.ts";
 import { learningV4Disclosure } from "./learning-policy-v4.ts";
 import { configurationHealth } from "./configuration-health.ts";
+import { publicTelegram } from "../packages/community/public-telegram.ts";
 import { serveInputCapability } from "../packages/community/input-capabilities.ts";
 import { communityReleaseApi } from "./community-release-api.ts";
 import { communityLiveApi, findLiveBroadcastBySlug, isLiveHost, liveHostWallet, liveFeedPosts } from "./community-live.ts";
@@ -1297,6 +1299,19 @@ function freshAuthority(ports: CommunityDependencies, deployment: CommunityDeplo
   if (isWeb2Deployment(deployment)) insist(ports.freshConfiguration, "fresh_community_authority_required", 503);
   return ports.freshConfiguration??ports.configuration;
 }
+/** The name of the bot that is connected now. The page opens without it, so a
+ * slow or missing answer only leaves the link out. */
+async function connectedTelegramBot(env: CommunityEnv) {
+  if (!env.TELEGRAM_SIGNUP_FREE || !env.COMMUNITY_TELEGRAM_SERVICE || env.TELEGRAM_BOT_TOKEN) return {};
+  try {
+    const active = await env.COMMUNITY_TELEGRAM_SERVICE.fetch(
+      new Request("https://telegram.internal/v1/active", { signal: AbortSignal.timeout(1000) }),
+    );
+    return active.ok ? publicTelegram(((await active.json()) as { username?: unknown }).username) : {};
+  } catch {
+    return {};
+  }
+}
 /** The part of /api/capabilities that decides nothing but what a page shows. */
 const openingCapabilitiesPath = "/api/capabilities/opening";
 function web2ExcludedPath(path: string) {
@@ -1442,6 +1457,14 @@ async function communityFetchBusiness(
       checkedConfiguration(
         await (web2 && fresh ? freshAuthority(ports, deployment)() : ports.configuration()),
       );
+    // The bot keeps the message first and works on it later, so taking it does
+    // not wait for the chain.
+    if (url.pathname === "/api/telegram/webhook" && !url.search) {
+      insist(env.TELEGRAM_SIGNUP_FREE, "not_found", 404);
+      return env.TELEGRAM_SIGNUP_FREE.getByName(context.communityId).fetch(
+        request,
+      );
+    }
     // The broadcasts of /api/feed alone. An open page asks every few seconds,
     // and they are this server's own records, so no chain is read for them.
     if (url.pathname === "/api/live/posts") {
@@ -2844,15 +2867,17 @@ async function communityFetchBusiness(
       return new Response(body, { headers: security });
     }
     if (request.method === "GET" && url.pathname === "/api/public/community") {
-      const [posts, livePosts] = await Promise.all([
+      const [posts, livePosts, telegram] = await Promise.all([
         songs?.posts ?? publicSongViews(env.DB, config, publicReads),
         // The page opens without it, and its next read of the feed has it.
         liveFeedPosts(env.DB, env.MEDIA, config.communityId, ports.now?.()).catch(() => undefined),
+        connectedTelegramBot(env),
       ]);
       return reply({
         communityId: config.communityId,
         name: env.COMMUNITY_NAME,
         ...publicReport(env.PUBLIC_REPORT_URL),
+        ...telegram,
         ...(images?.avatar ? { avatarUrl } : {}),
         ...(images?.cover ? { coverUrl } : {}),
         description: "Songs released by this community.",
@@ -2864,19 +2889,18 @@ async function communityFetchBusiness(
       });
     }
     if (request.method === "GET" && url.pathname === "/api/feed") {
+      const [livePosts, telegram] = await Promise.all([
+        liveFeedPosts(env.DB, env.MEDIA, config.communityId, ports.now?.()),
+        connectedTelegramBot(env),
+      ]);
       const feed: CommunityFeed = {
         schema: "pirate.community-feed/1",
         communityId: config.communityId,
         posts: songs?.posts ?? (await publicSongViews(env.DB, config, publicReads)),
-        livePosts: await liveFeedPosts(env.DB, env.MEDIA, config.communityId, ports.now?.()),
+        livePosts,
+        ...telegram,
       };
       return reply(feed);
-    }
-    if (url.pathname === "/api/telegram/webhook" && !url.search) {
-      insist(env.TELEGRAM_SIGNUP_FREE, "not_found", 404);
-      return env.TELEGRAM_SIGNUP_FREE.getByName(config.communityId).fetch(
-        request,
-      );
     }
     const referenceAudio = await publicReferenceAudioResource(
       request,
@@ -4384,36 +4408,35 @@ export class TelegramSignupFreeStateImplementation {
       throw error;
     }
   }
-  private async rearmUnavailableAlarm() {
-    const schedule = telegramAlarmScheduler(this.ctx.storage);
-    await schedule(Date.now() + 1000);
-  }
+  #failedAlarms = 0;
+  /** Work that cannot run now, for example while the chain is unreachable,
+   * always leaves another alarm, later each time up to a minute. */
   async alarm() {
+    try {
+      await this.work();
+      this.#failedAlarms = 0;
+    } catch (error) {
+      const pause = Math.min(60_000, 1000 * 2 ** this.#failedAlarms++);
+      await telegramAlarmScheduler(this.ctx.storage)(Date.now() + pause);
+      throw error;
+    }
+  }
+  private async work() {
     if (this.env.COMMUNITY_TELEGRAM_SERVICE && !this.env.TELEGRAM_BOT_TOKEN) {
-      let active: Response;
-      try {
-        active = await this.env.COMMUNITY_TELEGRAM_SERVICE.fetch(
-          new Request("https://telegram.internal/v1/active", { method: "GET" }),
-        );
-      } catch (error) {
-        await this.rearmUnavailableAlarm();
-        throw error;
+      const active = await this.env.COMMUNITY_TELEGRAM_SERVICE.fetch(
+        new Request("https://telegram.internal/v1/active", { method: "GET" }),
+      );
+      if (active.status === 404) {
+        // The owner may connect the bot again, and nobody has to write first.
+        if (hasWaitingTelegramWork(this.ctx.storage))
+          await telegramAlarmScheduler(this.ctx.storage)(Date.now() + 300_000);
+        return;
       }
-      if (active.status === 404) return;
-      if (!active.ok) {
-        await this.rearmUnavailableAlarm();
-        throw new TelegramError("telegram_active_unavailable", 503);
-      }
-      let body: { botId?: unknown; generation?: unknown };
-      try {
-        body = (await active.json()) as {
-          botId?: unknown;
-          generation?: unknown;
-        };
-      } catch (error) {
-        await this.rearmUnavailableAlarm();
-        throw error;
-      }
+      telegramCheck(active.ok, "telegram_active_unavailable", 503);
+      const body = (await active.json()) as {
+        botId?: unknown;
+        generation?: unknown;
+      };
       if (
         typeof body.botId !== "string" ||
         body.botId.length === 0 ||
@@ -4421,7 +4444,6 @@ export class TelegramSignupFreeStateImplementation {
         !Number.isSafeInteger(body.generation) ||
         body.generation <= 0
       ) {
-        await this.rearmUnavailableAlarm();
         throw new TelegramError("telegram_active_unavailable", 503);
       }
       const entry = this.composeDynamic(body.botId, body.generation);

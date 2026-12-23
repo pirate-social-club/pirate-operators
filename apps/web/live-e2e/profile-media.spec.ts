@@ -123,15 +123,15 @@ async function editor(page: Page, existing = false) {
       route.fulfill({ contentType: "image/png", body: image.buffer }),
     );
   }
-  await page.goto(origin + "/#/settings");
-  await button(page, "Edit profile").click();
+  await page.goto(origin + "/#/account");
+  // Edit opens the editor, not a list to find it in.
+  await page.getByRole("link", { name: "Edit", exact: true }).click();
   return {
     writes,
     respond(next: typeof outcome) {
       outcome = next;
     },
     save: button(page, "Save profile"),
-    consent: page.getByRole("checkbox", { name: /public/i }),
   };
 }
 
@@ -150,11 +150,11 @@ function checkPixels(
   );
 }
 
-test("consent follows the selection, a lost reply reconciles, and removal clears public images", async ({
+test("a chosen picture can be saved at once, a lost reply reconciles, and removal clears public images", async ({
   page,
 }) => {
   await page.setViewportSize({ width: 390, height: 844 });
-  const { writes, respond, save, consent } = await editor(page);
+  const { writes, respond, save } = await editor(page);
   const avatar = await picture(page, 768, 1024, "red");
   const cover = await picture(page, 2000, 1000, "blue");
   for (const [kind, image] of [
@@ -165,10 +165,7 @@ test("consent follows the selection, a lost reply reconciles, and removal clears
     await button(page, "Add " + kind).click();
     await (await chooser).setFiles(image);
     await expect(button(page, "Change " + kind)).toBeVisible();
-    await expect(consent).not.toBeChecked();
-    await expect(save).toBeDisabled();
-    await page.getByText(/I agree.*public/i).click();
-    await expect(consent).toBeChecked();
+    await expect(save).toBeEnabled();
   }
   expect(writes).toHaveLength(0);
   await noHorizontalOverflow(page);
@@ -198,7 +195,6 @@ test("consent follows the selection, a lost reply reconciles, and removal clears
   checkPixels(media.cover, 1440, 720, [0, 0, 255, 255]);
   await button(page, "Check save status").click();
   await expect(page.getByText("Profile saved.")).toBeVisible();
-  await expect(consent).toHaveCount(0);
   expect(writes).toHaveLength(1);
 
   const readBack = async () => {
@@ -250,7 +246,7 @@ test("bad files stay local and a rejected upload keeps the saved profile", async
   await expect(page.getByText(/That image didn’t work/)).toBeVisible();
   expect(writes).toHaveLength(0);
   await input.setInputFiles(file);
-  await page.getByText(/I agree.*public/i).click();
+  await expect(page.getByText("Everyone can see your name, bio and pictures.")).toBeVisible();
   await save.click();
   await expect(button(page, "Reload profile")).toBeVisible();
   expect(writes[0]).toMatchObject({ avatarRef: null, coverRef });
@@ -265,6 +261,5 @@ test("bad files stay local and a rejected upload keeps the saved profile", async
   const form = page.locator("[data-profile-editor]");
   await expect(form.locator(`img[src="${origin + avatarRef}"]`)).toBeVisible();
   await expect(form.locator(`img[src="${origin + coverRef}"]`)).toBeVisible();
-  await expect(form.getByRole("checkbox")).toHaveCount(0);
   expect(writes).toHaveLength(1);
 });

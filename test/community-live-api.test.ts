@@ -91,7 +91,7 @@ test("live publication requires the designated host wallet and the post URL read
         origin: context.origin,
       };
     };
-    const ownerHeaders = await signIn(publisher),
+    const ownerHeaders = { ...await signIn(publisher), "x-live-capture": crypto.randomUUID() },
       learnerHeaders = await signIn(learner);
     const authority = async () => ({
       config: configuration,
@@ -362,6 +362,7 @@ test("Swarm transport publishes ordered immutable media and serves the feed play
       cookie: login.cookie.split(";")[0]!,
       "x-csrf-token": login.csrf,
       origin: context.origin,
+      "x-live-capture": crypto.randomUUID(),
     };
     const swarmEnv = {
       LIVE_HOST_WALLET: publisher.address,
@@ -714,11 +715,13 @@ async function swarmServiceHarness(
     community.db, context, challenge.id,
     await publisher.signMessage({ message: challenge.message }), verifyLoginOffline,
   );
-  const ownerHeaders = {
+  const accountHeaders = {
     cookie: login.cookie.split(";")[0]!,
     "x-csrf-token": login.csrf,
     origin: context.origin,
   };
+  /** As the host's page sends them. */
+  const ownerHeaders = { ...accountHeaders, "x-live-capture": crypto.randomUUID() };
   const swarmEnv = {
     LIVE_HOST_WALLET: publisher.address,
     LIVE_SWARM_NODE_URL: `http://127.0.0.1:${fixture.port}`,
@@ -790,7 +793,7 @@ async function swarmServiceHarness(
     { ...ownerHeaders, "content-type": "application/json" },
   );
   return {
-    community, configuration, swarm, swarmEnv, authority, call, createSetup, startBroadcast, upload, end, ownerHeaders,
+    community, configuration, swarm, swarmEnv, authority, call, createSetup, startBroadcast, upload, end, ownerHeaders, accountHeaders,
     replaceTransport() {
       liveTransport.close();
       liveTransport = createSwarmLiveTransport(community.db, community.media, swarm);
@@ -909,7 +912,7 @@ test("paid host start requires fresh matching authority even after a lost reply"
       evidence = async () => { throw new Error("unavailable observer"); };
       assert.deepEqual(await (await call(path)).json(), { error: "live_purchase_required" });
       evidence = async () => purchase();
-      assert.equal((await call(path, { headers: h.ownerHeaders })).status, 409);
+      assert.equal((await call(path, { headers: h.accountHeaders })).status, 409);
       assert.deepEqual(await rows(), []);
     });
     await t.test("unfinalized, stale, expired and conflicting reads cannot consume a setup", async () => {
@@ -1199,6 +1202,26 @@ test("one active broadcast is enforced and an empty unpublished start releases t
       ".local/live-broadcast-product-20261128/live-one-active-release.json",
       JSON.stringify({ schema: "pirate.live-one-active-release/1", secondStartStatus: secondStart!.status, emptyEndStatus: emptyEnd!.status, concurrentStatuses: concurrent.map((response) => response!.status).sort(), activeCount: Number(activeRows?.count) }, null, 2),
     );
+  } finally {
+    harness.closeTransport();
+    await harness.community.dispose();
+    await fixture.close();
+  }
+});
+
+test("a start without a capture is refused and leaves the community free", async () => {
+  const fixture = await startSwarmFixture();
+  const harness = await swarmServiceHarness(fixture);
+  try {
+    const setup = await harness.createSetup("fixture-live-no-capture");
+    const start = (headers: Record<string, string>) =>
+      harness.call(`/api/live/setup/${setup.id}/go-live`, "POST", undefined, headers);
+    const refused = await start(harness.accountHeaders);
+    assert.equal(refused!.status, 409);
+    assert.deepEqual(await refused!.json(), { error: "live_capture_changed" });
+    assert.equal(await harness.community.db.prepare("SELECT 1 FROM live_broadcasts").first(), null);
+    // The reloaded page starts the same setup.
+    assert.equal((await start(harness.ownerHeaders))!.status, 201);
   } finally {
     harness.closeTransport();
     await harness.community.dispose();
@@ -3609,6 +3632,7 @@ test("packaged Live requires all five settings, hides Go live and refuses direct
         assert.equal(denied.status, 403);
         assert.deepEqual(await denied.json(), { error: "live_host_only" });
       }
+      const capture = crypto.randomUUID();
       const created = await callApp(completeEnv, "/api/live/setup", {
         method: "POST",
         headers: {
@@ -3627,6 +3651,7 @@ test("packaged Live requires all five settings, hides Go live and refuses direct
           cookie: hostAuth.cookie,
           "x-csrf-token": hostAuth["x-csrf-token"],
           origin: hostAuth.origin,
+          "x-live-capture": capture,
         },
       });
       assert.equal(started.status, 201);
@@ -3638,6 +3663,7 @@ test("packaged Live requires all five settings, hides Go live and refuses direct
           cookie: hostAuth.cookie,
           "x-csrf-token": hostAuth["x-csrf-token"],
           origin: hostAuth.origin,
+          "x-live-capture": capture,
           "content-type": "application/json",
         },
         body: "{}",

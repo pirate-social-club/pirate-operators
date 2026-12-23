@@ -233,17 +233,12 @@ describe("Paper parity 2026-12-07: Profile (BCR-0/BOB-0) and Settings (EHX-0)", 
       expect(host.textContent).not.toContain(
         "This feed is limited to the current public catalogue.",
       );
-      // Zero unbacked Edit button.
+      // One Edit, which opens the settings with the editor.
       const editButtons = Array.from(host.querySelectorAll("button, a")).filter(
         (el) => el.textContent?.trim() === "Edit",
       );
-      expect(editButtons).toHaveLength(0);
-
-      // Existing backed Settings link preserved on own profile.
-      const settingsLinks = Array.from(host.querySelectorAll("a")).filter(
-        (el) => el.textContent?.trim() === "Settings",
-      );
-      expect(settingsLinks.length).toBeGreaterThanOrEqual(1);
+      expect(editButtons).toHaveLength(1);
+      expect(editButtons[0]!.getAttribute("href")).toContain("#/settings");
 
       // Cover overflow menu exposes mobile sheet trigger with Share, Settings, Sign out.
       const sheetTrigger = host.querySelector<HTMLButtonElement>(
@@ -488,6 +483,20 @@ async function press(root: ParentNode, label: string) {
   button.click();
 }
 
+/** The sheet names the wallet that is paid, and nothing is claimed before it. */
+async function confirmClaim() {
+  const sheet = await vi.waitFor(() => {
+    const found = document.body.querySelector<HTMLElement>('[role="dialog"]');
+    expect(found?.textContent).toContain("Pays to ");
+    return found!;
+  });
+  await press(sheet, "Claim");
+}
+async function claimWin(host: HTMLElement) {
+  await press(host, "Claim");
+  await confirmClaim();
+}
+
 const qrSheet = () =>
   vi.waitFor(() => {
     const sheet = document.body.querySelector<HTMLElement>(
@@ -497,6 +506,15 @@ const qrSheet = () =>
     expect(
       sheet!.querySelector('img[alt="Scan with Very to verify this claim"]'),
     ).not.toBeNull();
+    return sheet!;
+  });
+
+const phoneSheet = (state: "ready" | "waiting") =>
+  vi.waitFor(() => {
+    const sheet = document.body.querySelector<HTMLElement>(
+      `[role="dialog"] [data-claim-sheet-state="${state}"]`,
+    );
+    expect(sheet).not.toBeNull();
     return sheet!;
   });
 
@@ -518,7 +536,7 @@ describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2X
     Reflect.deleteProperty(navigator, "maxTouchPoints");
   });
 
-  test("Scan palm performs user-initiated verifier handoff into Waiting state, and rejects unsafe schemes", async () => {
+  test("Open Very performs user-initiated verifier handoff into Waiting state, and rejects unsafe schemes", async () => {
     window.history.replaceState(null, "", "/wallet");
     expect(safeVerifierLaunchUrl("https://verify.example/palm?intent=1")).toBe(
       "https://verify.example/palm?intent=1",
@@ -565,6 +583,7 @@ describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2X
     );
     expect(claimBtn).not.toBeUndefined();
     claimBtn!.click();
+    await confirmClaim();
 
     // State 1 (2QA-0 / 2WW-0): compact scan prompt only, no Waiting text or 240px QR yet.
     await vi.waitFor(() => {
@@ -580,23 +599,19 @@ describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2X
     const promptDialog = document.body.querySelector<HTMLElement>(
       '[role="dialog"]',
     )!;
-    expect(promptDialog.textContent).toContain("Claim 5.00 test USDm");
-    expect(promptDialog.textContent).not.toContain("USDC");
-    expect(promptDialog.textContent).toContain(
-      "You need a palm scan before you can claim. It takes about a minute.",
-    );
+    expect(promptDialog.textContent).toContain("Prove you’re humanUse the Very app.");
     expect(promptDialog.textContent).not.toContain("Waiting for Very");
     expect(
       promptDialog.querySelector('img[alt="Scan with Very to verify this claim"]'),
     ).toBeNull();
 
     const scanBtn = Array.from(promptDialog.querySelectorAll("button")).find(
-      (b) => b.textContent?.trim() === "Scan palm",
+      (b) => b.textContent?.trim() === "Open Very",
     );
     expect(scanBtn).not.toBeUndefined();
     scanBtn!.click();
 
-    // State 2 (2RP-0 + 2XE-0): Scan palm opens verifier popup on first click and enters Waiting state.
+    // State 2 (2RP-0 + 2XE-0): Open Very opens verifier popup on first click and enters Waiting state.
     await vi.waitFor(() => {
       expect(
         document.body.querySelector(
@@ -614,25 +629,11 @@ describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2X
     const waitingDialog = document.body.querySelector<HTMLElement>(
       '[role="dialog"]',
     )!;
-    expect(waitingDialog.textContent).toContain("Claim 5.00 test USDm");
     expect(waitingDialog.textContent).toContain(
       "Waiting for Very. Come back here when you’re done.",
     );
-    expect(waitingDialog.textContent).not.toContain("return to harbor.8s28");
-    const panel = waitingDialog.querySelector("[data-very-verifier-panel]");
-    expect(panel).not.toBeNull();
-    expect(panel!.textContent).toContain("Scan with the Very app");
-    await vi.waitFor(() => {
-      expect(
-        panel!.querySelector('img[alt="Scan with Very to verify this claim"]'),
-      ).not.toBeNull();
-    });
-    const openLink = panel!.querySelector<HTMLAnchorElement>(
-      'a[href^="https://verify.example/palm"]',
-    );
-    expect(openLink?.textContent?.trim()).toBe("Open Very");
-    expect(openLink?.target).toBe("_blank");
-    expect(openLink?.rel).toContain("noopener");
+    // Nobody can scan a code on the phone that shows it.
+    expect(waitingDialog.querySelector("img, a")).toBeNull();
   });
 
   test("blocked popup and reload keep honest ready-to-open fallback with zero auto-launch on reload", async () => {
@@ -655,6 +656,7 @@ describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2X
       (b) => b.textContent?.trim() === "Claim",
     );
     claimBtn!.click();
+    await confirmClaim();
 
     await vi.waitFor(() => {
       expect(
@@ -664,7 +666,7 @@ describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2X
 
     const scanBtn = Array.from(
       document.body.querySelectorAll<HTMLButtonElement>('[role="dialog"] button'),
-    ).find((b) => b.textContent?.trim() === "Scan palm");
+    ).find((b) => b.textContent?.trim() === "Open Very");
     scanBtn!.click();
 
     // Popup blocked -> honest ready-to-open fallback instead of falsely claiming Waiting for Very.
@@ -676,9 +678,8 @@ describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2X
       ).not.toBeNull();
     });
     const readyDialog = document.body.querySelector<HTMLElement>('[role="dialog"]')!;
-    expect(readyDialog.textContent).toContain(
-      "Open Very to scan your palm, or scan the QR code below.",
-    );
+    expect(readyDialog.textContent).toContain("Use the Very app.");
+    expect(readyDialog.querySelector("img")).toBeNull();
     expect(readyDialog.textContent).not.toContain("Waiting for Very");
 
     const openLink = readyDialog.querySelector<HTMLAnchorElement>(
@@ -719,7 +720,7 @@ describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2X
     expect(openSpy).not.toHaveBeenCalled();
   });
 
-  test("cancelling Scan palm prompt after an intent error closes reserved popup and clears stale notice", async () => {
+  test("cancelling the prompt after an intent error closes reserved popup and clears stale notice", async () => {
     window.history.replaceState(null, "", "/wallet");
     const popup = {
       closed: false,
@@ -752,6 +753,7 @@ describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2X
       (b) => b.textContent?.trim() === "Claim",
     );
     claimBtn!.click();
+    await confirmClaim();
 
     await vi.waitFor(() => {
       expect(
@@ -761,7 +763,7 @@ describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2X
 
     const promptDialog = document.body.querySelector<HTMLElement>('[role="dialog"]')!;
     const scanBtn = Array.from(promptDialog.querySelectorAll("button")).find(
-      (b) => b.textContent?.trim() === "Scan palm",
+      (b) => b.textContent?.trim() === "Open Very",
     );
     scanBtn!.click();
 
@@ -798,20 +800,24 @@ describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2X
       window.history.replaceState(null, "", "/wallet");
       const wallet = nativeWallet();
       await vi.waitFor(() =>
-        expect(wallet.host.textContent).toContain("Held for you"),
+        expect(wallet.host.textContent).toContain("Claim within 30 days"),
+      );
+      expect(wallet.intent).not.toHaveBeenCalled();
+      expect(wallet.host.textContent).toContain("Lottery win · Harbor Lights · ");
+
+      // Cancel on the first sheet claims nothing.
+      await press(wallet.host, "Claim");
+      await press(document.body.querySelector('[role="dialog"]')!, "Cancel");
+      await vi.waitFor(() =>
+        expect(document.body.querySelector('[role="dialog"]')).toBeNull(),
       );
       expect(wallet.intent).not.toHaveBeenCalled();
 
-      await press(wallet.host, "Claim");
+      await claimWin(wallet.host);
       const sheet = await qrSheet();
       expect(wallet.intent).toHaveBeenCalledTimes(1);
-      expect(sheet.textContent).toContain("Claim 5.00 test USDm");
-      expect(sheet.textContent).toContain(
-        "You need a palm scan before you can claim. It takes about a minute.",
-      );
-      expect(sheet.textContent).toContain("Scan with your phone");
+      expect(sheet.textContent).toContain("Prove you’re humanUse the Very app.");
       expect(sheet.textContent).not.toContain("Open Very");
-      expect(sheet.textContent).not.toContain("Scan palm");
       expect(sheet.querySelector("a")).toBeNull();
       expect(wallet.launched).toEqual([]);
       expect(wallet.openWindow).not.toHaveBeenCalled();
@@ -841,8 +847,8 @@ describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2X
           return { ...(await pendingNativeCode()), intent_id: id };
         },
       });
-      await press(wallet.host, "Claim");
-      if (phone) await press(document.body, "Scan palm");
+      await claimWin(wallet.host);
+      if (phone) await press(document.body, "Open Very");
       const sheet = await vi.waitFor(() => {
         const found = document.body.querySelector<HTMLElement>('[role="dialog"]');
         expect(found?.textContent).toContain(
@@ -878,7 +884,7 @@ describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2X
         expect(wallet.launched).toEqual([]);
 
         requests[1]!.answer("intent-newer-1");
-        await qrSheet();
+        await (phone ? phoneSheet("ready") : qrSheet());
         expect(new URL(location.href).searchParams.get("intent")).toBe(
           "intent-newer-1",
         );
@@ -902,7 +908,7 @@ describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2X
         await new Promise((done) => setTimeout(done, 50));
         expect(document.body.querySelector('[role="dialog"]')).toBeNull();
         expect(location.pathname + location.search).toBe("/wallet");
-        expect(wallet.host.textContent).toContain("Held for you");
+        expect(wallet.host.textContent).toContain("Claim within 30 days");
         expect(wallet.host.textContent).not.toContain("aborted");
         expect(wallet.launched).toEqual([]);
         expect(requests).toHaveLength(1);
@@ -920,10 +926,9 @@ describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2X
         return pendingNativeCode();
       },
     });
-    await press(wallet.host, "Claim");
+    await claimWin(wallet.host);
     const sheet = await codeSheet("Verifier unreachable");
-    expect(sheet.textContent).toContain("Claim 5.00 test USDm");
-    expect(sheet.textContent).not.toContain("Scan palm");
+    expect(sheet.textContent).toContain("Prove you’re human");
     expect(wallet.intent).toHaveBeenCalledTimes(1);
 
     await press(sheet, "New code");
@@ -959,7 +964,7 @@ describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2X
       const wallet = nativeWallet({
         poll: () => (expired ? expire() : pendingNativeCode()),
       });
-      await press(wallet.host, "Claim");
+      await claimWin(wallet.host);
       const sheet = await codeSheet("Code expired. Your winnings are held.");
       expect(sheet.querySelector("img")).toBeNull();
       expect(wallet.intent).toHaveBeenCalledTimes(1);
@@ -1031,7 +1036,7 @@ describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2X
         return story.claim(id);
       },
     });
-    await press(wallet.host, "Claim");
+    await claimWin(wallet.host);
     // The refresh starts after Claim and never answers.
     hold = true;
     wallet.host
@@ -1048,11 +1053,11 @@ describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2X
     ["an Android phone", ANDROID_CHROME, 5],
     ["an iPad reporting as a Mac", MAC_SAFARI, 5],
   ] as const) {
-    test(`on ${device}, Scan palm opens Very once and keeps the QR code as a fallback`, async () => {
+    test(`on ${device}, Open Very opens it once, and the sheet waits when the app covers the page`, async () => {
       stubDevice(userAgent, maxTouchPoints);
       window.history.replaceState(null, "", "/wallet");
       const wallet = nativeWallet();
-      await press(wallet.host, "Claim");
+      await claimWin(wallet.host);
       await vi.waitFor(() =>
         expect(
           document.body.querySelector('[data-claim-sheet-state="prompt"]'),
@@ -1061,16 +1066,24 @@ describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2X
       expect(wallet.intent).not.toHaveBeenCalled();
       expect(wallet.launched).toEqual([]);
 
-      await press(document.body, "Scan palm");
-      const sheet = await qrSheet();
+      await press(document.body, "Open Very");
+      const sheet = await phoneSheet("ready");
       expect(wallet.launched).toEqual([NATIVE_VERIFIER_URL]);
+      // Nothing covered the page yet, so the app may not be there.
       expect(
         sheet.querySelector('a[href^="veros://verify"]')?.textContent?.trim(),
       ).toBe("Open Very");
+      expect(sheet.querySelector("img")).toBeNull();
+
+      vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+      document.dispatchEvent(new Event("visibilitychange"));
+      const waiting = await phoneSheet("waiting");
+      expect(waiting.textContent).toContain("Waiting for Very. Come back here when you’re done.");
+      expect(waiting.querySelector("a, img")).toBeNull();
     });
   }
 
-  test("native veros://verify handoff closes blank popup, keeps QR/link in wallet without target=_blank, and never auto-launches on reload", async () => {
+  test("native veros://verify handoff closes blank popup, keeps the link in the wallet without target=_blank, and never auto-launches on reload", async () => {
     window.history.replaceState(null, "", "/wallet");
     const verosUrl = "veros://verify?sessionId=fixture-native&action=verify";
     const popup = {
@@ -1123,6 +1136,7 @@ describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2X
         (b) => b.textContent?.trim() === "Claim",
       );
       claimBtn!.click();
+      await confirmClaim();
 
       await vi.waitFor(() => {
         expect(
@@ -1132,7 +1146,7 @@ describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2X
 
       const scanBtn = Array.from(
         document.body.querySelectorAll<HTMLButtonElement>('[role="dialog"] button'),
-      ).find((b) => b.textContent?.trim() === "Scan palm");
+      ).find((b) => b.textContent?.trim() === "Open Very");
       scanBtn!.click();
 
       await vi.waitFor(() => {
@@ -1149,14 +1163,8 @@ describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2X
       expect(clickedUris).toEqual([verosUrl]);
 
       const dialog = document.body.querySelector<HTMLElement>('[role="dialog"]')!;
-      expect(dialog.textContent).toContain(
-        "Open Very to scan your palm, or scan the QR code below.",
-      );
-      await vi.waitFor(() => {
-        expect(
-          dialog.querySelector('img[alt="Scan with Very to verify this claim"]'),
-        ).not.toBeNull();
-      });
+      expect(dialog.textContent).toContain("Use the Very app.");
+      expect(dialog.querySelector("img")).toBeNull();
       const openLink = dialog.querySelector<HTMLAnchorElement>('a[href^="veros://verify"]');
       expect(openLink?.getAttribute("href")).toBe(verosUrl);
       expect(openLink?.getAttribute("target")).toBeNull();

@@ -215,10 +215,15 @@ for (const status of ["expired", "preparing"] as const) {
     await visit(page, "guest", payment);
     if (status === "preparing") {
       await expect(details(page)).toHaveAttribute("href", purchaseUrl);
+      await expect(card(page).getByText("Sign in to check the storage.")).toBeVisible();
+      await expect(page.getByText("Getting storage ready")).toHaveCount(0);
     } else await expect(card(page).getByText(/expired/i)).toBeVisible();
     await expect(button(card(page), "Sign in to pay")).toHaveCount(0);
     await expectNothingToPay(page);
     expect(calls).toEqual(["guest GET /api/public/live-payment/" + handle]);
+    // Only an account can have it checked, so the page leads to the wallet.
+    await button(card(page), "Sign in").click();
+    await expect(page.locator('iframe[src^="https://account.megaeth.com"]')).toBeAttached();
   });
 }
 

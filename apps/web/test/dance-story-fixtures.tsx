@@ -145,6 +145,7 @@ export function DanceStory(props: { mode: DanceStoryMode }) {
       return view("processing");
     };
     return {
+      flip: async () => camera(),
       prepare: async () => {
         if (props.mode === "saved") {
           await f.seed();
@@ -248,6 +249,7 @@ export function DanceStory(props: { mode: DanceStoryMode }) {
         return view("review");
       },
       newAttempt: async () => camera(),
+      discard: async () => "discarded",
       pause: stop,
       dispose: stop,
       cancelBeforeTake: async () => {},

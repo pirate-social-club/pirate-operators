@@ -157,12 +157,16 @@ export interface PublicLivePostView {
   readonly startedAtMs: number;
   readonly endedAtMs?: number;
   readonly replayUntilMs: number;
+  /** Set while nobody can watch it: not ready yet, or over. */
+  readonly replay?: "preparing" | "ended";
 }
 export interface CommunityFeed {
   schema: "pirate.community-feed/1";
   communityId: string;
   posts: PublicSongView[];
   livePosts?: PublicLivePostView[];
+  /** The @name of the Telegram bot, only while one is connected. */
+  telegramBot?: string;
 }
 /** Broadcasts alone, as the feed lists them. */
 export interface CommunityLivePosts {

@@ -26,7 +26,7 @@ import {
 } from "../design-system.ts";
 import { ErrorState } from "../ui/error-state.tsx";
 import type { PublicLivePostView } from "../api-contract.ts";
-import { livePostCard } from "../shell/live-post-card.tsx";
+import { FeedLive } from "./feed-live.tsx";
 import {
   MediaHttpError,
   type MediaClient,
@@ -103,6 +103,7 @@ function FeedVideo(props: {
   picture?: HTMLCanvasElement;
   onSong: () => void;
   onRevoke?: () => void;
+  onReport?: () => void;
   moreBelowHeader: boolean;
 }) {
   // ownedWrite: the effect below writes it from its apply phase.
@@ -122,6 +123,22 @@ function FeedVideo(props: {
     },
   );
   const muted = () => refused() || (props.context.muted() ?? true);
+  // On a phone the menu runs an action only after its sheet has closed. Safari
+  // blocks a page that opens that late, so Report acts on the tap itself.
+  const reportRow = () => `report-${props.item.id}`;
+  let tapped = false;
+  const onTap = (event: MouseEvent) => {
+    const row = (event.target as Element | null)?.closest?.("button[data-media-more-row]");
+    if (row?.getAttribute("data-media-more-row") !== reportRow()) return;
+    tapped = true;
+    props.onReport?.();
+  };
+  document.addEventListener("click", onTap, true);
+  onCleanup(() => document.removeEventListener("click", onTap, true));
+  const report = () => {
+    if (!tapped) props.onReport?.();
+    tapped = false;
+  };
 
   const rail = () => (
     <div class="flex flex-col items-center gap-2 md:gap-6" data-feed-rail>
@@ -197,17 +214,14 @@ function FeedVideo(props: {
           <MediaMore
             isMuted={muted()}
             belowHeader={props.moreBelowHeader}
-            actions={
-              props.onRevoke
-                ? [
-                    {
-                      id: "revoke",
-                      label: "Remove video",
-                      onSelect: props.onRevoke,
-                    },
-                  ]
-                : undefined
-            }
+            actions={[
+              ...(props.onReport
+                ? [{ id: reportRow(), label: "Report", onSelect: report }]
+                : []),
+              ...(props.onRevoke
+                ? [{ id: "revoke", label: "Remove video", onSelect: props.onRevoke }]
+                : []),
+            ]}
             onToggleMute={() => {
               props.context.markUserInteracted();
               // On a refused video the choice is already sound: a tap only has
@@ -241,19 +255,6 @@ function FeedVideo(props: {
   );
 }
 
-/** The broadcast that is on, in a video's place, with the Community card. */
-function FeedLive(props: { live: PublicLivePostView }) {
-  return (
-    <article
-      class="relative flex h-full w-full items-center justify-center bg-background"
-      aria-label={props.live.title}
-      data-live-post={props.live.postId}
-    >
-      <div class={frameClass}>{livePostCard(props.live)}</div>
-    </article>
-  );
-}
-
 /** The server said no, which is not the same as not being reached. */
 const refused = (error: unknown) =>
   error instanceof MediaHttpError &&
@@ -265,6 +266,9 @@ export function MediaFeed(props: {
   kept?: KeptFeed;
   /** The broadcast that is on now, if there is one. */
   live?: PublicLivePostView;
+  /** Who broadcasts it, and where. */
+  liveHost?: string;
+  community?: string;
   /** The video to open on, when it is still among the first ones. */
   startAt?: string;
   onVideo?: (id: string) => void;
@@ -274,6 +278,8 @@ export function MediaFeed(props: {
   share: (item: MediaFeedItem) => FeedShare;
   onSong: (item: MediaFeedItem) => void;
   onRevoke?: (item: MediaFeedItem) => void;
+  /** Only where the community has a place for reports. */
+  onReport?: (item: MediaFeedItem) => void;
   onBrowse: () => void;
   moreBelowHeader?: boolean;
   refreshKey?: number;
@@ -288,6 +294,8 @@ export function MediaFeed(props: {
     ),
     [hasMore, setHasMore] = createSignal(kept?.cursor !== null),
     [reading, setReading] = createSignal<"now" | "stopped" | "failed">("now"),
+    /** What was kept is on show, and reading it again failed. */
+    [stale, setStale] = createSignal(false),
     [active, setActive] = createSignal<string | undefined>(undefined, {
       ownedWrite: true,
     }),
@@ -306,6 +314,7 @@ export function MediaFeed(props: {
   let root: HTMLElement | undefined;
   /** Set while what is on show has not been read again since it was kept. */
   let unread: ReturnType<typeof setTimeout> | undefined;
+  let keptUntil = 0;
   function settled() {
     clearTimeout(unread);
     unread = undefined;
@@ -377,18 +386,22 @@ export function MediaFeed(props: {
   async function renew(msLeft: number) {
     const readGen = generation;
     const asked = props.kept!.reading();
-    const stale = () => gone || readGen !== generation;
+    const over = () => gone || readGen !== generation;
     busy = true;
+    setReading("now");
+    setStale(false);
+    keptUntil = performance.now() + msLeft;
     // However this read goes, nothing outlives the time it was kept for.
     unread = setTimeout(reload, msLeft);
     let page;
     try {
       page = await props.client.feed();
-      if (stale()) return;
+      if (over()) return;
     } catch (error) {
-      if (stale()) return;
+      if (over()) return;
       busy = false;
       if (refused(error)) empty();
+      else setStale(true);
       setReading("failed");
       return;
     }
@@ -412,7 +425,7 @@ export function MediaFeed(props: {
       setPicture(undefined);
       setItems([]);
       await new Promise((done) => setTimeout(done));
-      if (stale()) return;
+      if (over()) return;
       setItems(next);
     } else {
       const above = items()
@@ -443,6 +456,7 @@ export function MediaFeed(props: {
     generation++;
     cursor = undefined;
     busy = false;
+    setStale(false);
     setItems([]);
     setHasMore(true);
     void read(true);
@@ -559,7 +573,7 @@ export function MediaFeed(props: {
       when={items().find((item) => item.id === id)}
       fallback={
         <Show when={props.live?.postId === id ? props.live : undefined}>
-          {(live) => <FeedLive live={live()} />}
+          {(live) => <FeedLive live={live()} host={props.liveHost} community={props.community} />}
         </Show>
       }
     >
@@ -576,6 +590,9 @@ export function MediaFeed(props: {
           onRevoke={
             props.onRevoke ? () => props.onRevoke!(item()) : undefined
           }
+          onReport={
+            props.onReport ? () => props.onReport!(item()) : undefined
+          }
           moreBelowHeader={props.moreBelowHeader ?? false}
         />
       )}
@@ -589,7 +606,7 @@ export function MediaFeed(props: {
         for (const kind of ["loadeddata", "error"])
           element.addEventListener(kind, onFirstFrame, true);
       }}
-      class="relative h-[100dvh] bg-background text-foreground md:h-screen"
+      class="relative h-[100dvh] bg-background text-foreground md:h-[var(--feed-height,100vh)]"
       data-video-feed={state()}
     >
       <h1 class="sr-only">For You</h1>
@@ -635,19 +652,29 @@ export function MediaFeed(props: {
             if (index(id) >= 0) props.onVideo?.(id);
           }}
           feedLabel="Videos"
+          class="md:h-full md:[&>div]:h-full"
           hasMobileFooter
           renderPlaceholder={row}
         />
       </Show>
-      <Show when={stuck()}>
-        <div class="pointer-events-none absolute inset-x-0 top-[calc(env(safe-area-inset-top,0px)+4rem)] z-50 flex justify-center">
+      {/* Below the header: further down it would lie under the video's buttons. */}
+      <Show when={stale() ? shown() : stuck()}>
+        <div data-refresh-notice={stale() ? "" : undefined} class="pointer-events-none absolute inset-x-0 top-[calc(env(safe-area-inset-top,0px)+4rem)] z-50 flex justify-center">
           <div class="pointer-events-auto flex items-center gap-3 rounded-full bg-card p-2">
             <Show when={reading() === "failed"}>
               <p class="pl-2 text-sm text-foreground" role="status">
-                Couldn’t load more.
+                {stale() ? "Couldn’t refresh" : "Couldn’t load more."}
               </p>
             </Show>
-            <Button size="sm" variant="secondary" onClick={() => void read()}>
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() => {
+                if (!stale()) return void read();
+                settled();
+                void renew(Math.max(0, keptUntil - performance.now()));
+              }}
+            >
               {reading() === "failed" ? "Try again" : "Load more"}
             </Button>
           </div>

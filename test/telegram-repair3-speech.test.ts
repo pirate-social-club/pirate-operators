@@ -176,7 +176,7 @@ test(
 
 for (const outcome of ["HTTP 422", "unknown then unavailable"] as const)
   test(
-    `repair5 attempted ${outcome} retains its original guest debit`,
+    `repair5 attempted ${outcome} gives its original guest unit back once`,
     withLane5,
     async (t) => {
       const f = await fixture(t, 1);
@@ -228,7 +228,7 @@ for (const outcome of ["HTTP 422", "unknown then unavailable"] as const)
       assert.equal(f.actual().get(f.id)?.state, "refused");
       assert.equal(f.actual().get(f.id)?.evidenceDigest, digest({ failure }));
       assert.doesNotThrow(() => f.reserve("another-trial"));
-      assert.equal(persisted<number>(f, original), 1);
+      assert.equal(persisted<number>(f, original), 0);
       if (ready) assert.equal(persisted<number>(f, nextDay), 1);
     },
   );
@@ -690,5 +690,130 @@ test(
     assert.equal(f.actual().get(f.id), null);
     assert.equal(f.effects.length, 0);
     assert.equal(f.speechCalls(), 0);
+  },
+);
+
+/** Runs due work until the job rests, as the bot's alarm does. */
+async function settle(f: Awaited<ReturnType<typeof fixture>>) {
+  let ticks = 0;
+  while (!["applied", "cancelled"].includes(f.current()!.state)) {
+    assert.ok(++ticks <= 10, "the job keeps looping");
+    f.advance(Math.max(1000, f.current()!.nextAt - f.now()));
+    await f.bot.tick();
+  }
+}
+
+test(
+  "a job stopped between its marker and its reservation ends and frees the lesson",
+  withLane5,
+  async (t) => {
+    const f = await fixture(t);
+    // What a crash leaves: the marker is stored, the reservation never was.
+    f.store.set(`speech-job:${f.job.id}`, {
+      ...f.job,
+      state: "dispatching",
+      submissionStarted: false,
+      audioDigest: f.payloadDigest,
+      reservation: { ...f.job.reservation!, started: true },
+    });
+    f.rotate();
+    f.restart();
+    await f.bot.tick();
+    assert.equal(f.current()?.state, "releasing");
+    await settle(f);
+    assert.equal(f.current()?.state, "cancelled");
+    assert.equal(f.actual().get(f.id), null);
+    assert.equal(
+      persisted<number>(
+        f,
+        `trial-quota:${actorKey(actor)}:${f.job.reservedDay}`,
+      ),
+      0,
+    );
+    assert.equal(
+      f.trial.reconcile(
+        persisted<TelegramTrialRecord>(
+          f,
+          `trial:${actorKey(actor)}:${f.job.lessonId}`,
+        ),
+      ).state.currentAttemptId,
+      null,
+    );
+    assert.equal(f.speechCalls(), 0);
+  },
+);
+
+test(
+  "a speech budget that never answers ends the try, tells the member and costs nothing",
+  withLane5,
+  async (t) => {
+    const f = await fixture(t);
+    const down = () => {
+      throw new Error("fixture_budget_down");
+    };
+    const { reserve, get } = f.ports;
+    Object.assign(f.ports, { reserve: down, get: down });
+    await f.bot.tick();
+    await settle(f);
+    assert.equal(f.current()?.state, "applied");
+    assert.equal(f.speechCalls(), 0);
+    assert.equal(
+      persisted<number>(
+        f,
+        `trial-quota:${actorKey(actor)}:${f.job.reservedDay}`,
+      ),
+      0,
+    );
+    assert.ok(
+      f.sent.some(
+        ({ message }) =>
+          message.kind === "text" &&
+          message.text.startsWith("Speech is unavailable."),
+      ),
+    );
+    Object.assign(f.ports, { reserve, get });
+    await f.answer();
+    assert.equal(f.study.session(actor).view.progress.resolved, 1);
+  },
+);
+
+test(
+  "a new speech key while an answer is graded ends the try, tells the member and costs nothing",
+  withLane5,
+  async (t) => {
+    const f = await fixture(t);
+    f.fail("unknown");
+    f.recoverReady(false);
+    await f.bot.tick();
+    assert.equal(f.current()?.state, "uncertain");
+    f.speech.config.keyGeneration = "fixture-key-2";
+    f.restart();
+    f.advance(1000);
+    await f.bot.tick();
+    assert.equal(f.current()?.state, "applied");
+    assert.equal(f.speechCalls(), 1);
+    assert.equal(
+      persisted<number>(
+        f,
+        `trial-quota:${actorKey(actor)}:${f.job.reservedDay}`,
+      ),
+      0,
+    );
+    assert.ok(
+      f.sent.some(
+        ({ message }) =>
+          message.kind === "text" &&
+          message.text.startsWith("I couldn’t confirm that grade."),
+      ),
+    );
+    assert.equal(
+      f.trial.reconcile(
+        persisted<TelegramTrialRecord>(
+          f,
+          `trial:${actorKey(actor)}:${f.job.lessonId}`,
+        ),
+      ).state.currentAttemptId,
+      null,
+    );
   },
 );

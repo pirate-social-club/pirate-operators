@@ -12,6 +12,8 @@ import { randomBytes } from "node:crypto";
 import { lstat, mkdir, readFile, writeFile } from "node:fs/promises";
 import { connect } from "node:net";
 import { join } from "node:path";
+import type { OperationLease } from "../../deploy/linux/backend-state.ts";
+import { openCommunityMediaVault } from "../../deploy/linux/community-media-bootstrap.ts";
 import { openCommunitySpeechVault } from "../../deploy/linux/community-speech-bootstrap.ts";
 import {
   canonicalPublicKeyIdentity,
@@ -24,8 +26,10 @@ import { createManagedKeyClient } from "../../deploy/linux/managed-key-channel.t
 import type { Web2HostAgentConfig } from "../../deploy/linux/web2-host-agent.ts";
 import type { Web2RuntimeBindingPolicy } from "../../deploy/linux/web2-runtime-binding.ts";
 import { acquireWeb2ServiceControl } from "../../deploy/linux/web2-service-lease.ts";
+import type { IpfsTransport } from "../../packages/community/ipfs.ts";
 
 const SPEECH_KEY = { ref: "speech-vault-v1", generation: 1 };
+const MEDIA_KEY = { ref: "media-vault", generation: 1 };
 
 /** Private files and directories for one agent, outside every captured root. */
 export async function prepareKeyAgent(input: {
@@ -87,6 +91,11 @@ export async function prepareKeyAgent(input: {
         path: await secret("speech-vault.key", randomBytes(32)),
         bytes: 32,
       },
+      {
+        ...MEDIA_KEY,
+        path: await secret("media-vault.key", randomBytes(32)),
+        bytes: 32,
+      },
       ...(publisherCustody
         ? [
             {
@@ -132,11 +141,54 @@ export async function keyAgentListening(socket: string) {
 /** Save a throwaway provider key while no service is running, encrypted under
  * the agent's vault key by the shipped vault. Provider replies are made here,
  * so nothing leaves this process. */
-export async function saveSpeechCredential(input: {
+export const saveSpeechCredential = (input: VaultOwner) =>
+  withVaultKey(input, async (common) => {
+    const vault = await openCommunitySpeechVault({
+      ...common,
+      keyRef: SPEECH_KEY.ref,
+      keyGeneration: SPEECH_KEY.generation,
+      send: async () => Response.json({ token: "fixture" }),
+    });
+    const saved = await vault.checkAndSave({
+      requestId: randomBytes(16).toString("hex"),
+      apiKey: "fixture-" + randomBytes(16).toString("hex"),
+      baseGeneration: null,
+    });
+    assert.equal(saved.state, "saved");
+  });
+
+/** The same for the storage provider's token. */
+export const saveMediaCredential = (input: VaultOwner & { send: IpfsTransport }) =>
+  withVaultKey(input, async (common) => {
+    const vault = await openCommunityMediaVault({
+      ...common,
+      keyRef: MEDIA_KEY.ref,
+      keyGeneration: MEDIA_KEY.generation,
+      send: input.send,
+    });
+    const saved = await vault.checkAndSave({
+      requestId: randomBytes(16).toString("hex"),
+      token: "fixture-" + randomBytes(16).toString("hex"),
+      baseGeneration: null,
+    });
+    assert.equal(saved.state, "saved");
+    vault.dispose();
+  });
+
+interface VaultOwner {
   configuration: Web2HostAgentConfig;
   serviceControlDirectory: string;
   stateRoot: string;
-}) {
+}
+async function withVaultKey(
+  input: VaultOwner,
+  save: (common: {
+    stateRoot: string;
+    lease: OperationLease;
+    channel: Awaited<ReturnType<typeof createManagedKeyClient>>;
+    installationId: string;
+  }) => Promise<void>,
+) {
   const { installationId, keyAuthenticationFile, socket } = input.configuration;
   const control = await acquireWeb2ServiceControl(
     input.serviceControlDirectory,
@@ -150,21 +202,12 @@ export async function saveSpeechCredential(input: {
       lease: control.lease,
     });
     try {
-      const vault = await openCommunitySpeechVault({
+      await save({
         stateRoot: input.stateRoot,
         lease: control.lease,
         channel,
-        keyRef: SPEECH_KEY.ref,
-        keyGeneration: SPEECH_KEY.generation,
         installationId,
-        send: async () => Response.json({ token: "fixture" }),
       });
-      const saved = await vault.checkAndSave({
-        requestId: randomBytes(16).toString("hex"),
-        apiKey: "fixture-" + randomBytes(16).toString("hex"),
-        baseGeneration: null,
-      });
-      assert.equal(saved.state, "saved");
     } finally {
       channel.dispose();
     }

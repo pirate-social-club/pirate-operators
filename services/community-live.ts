@@ -689,7 +689,8 @@ export async function findLiveBroadcastBySlug(
   return row;
 }
 
-/** List admitted broadcasts, carrying forward publicly admitted pre-authority R2 rows. */
+/** List admitted broadcasts, carrying forward publicly admitted pre-authority R2 rows.
+ * A post stays while its replay is prepared and after it ended, and says so. */
 export async function liveFeedPosts(
   db: D1Database,
   bucket: R2Bucket,
@@ -703,11 +704,10 @@ export async function liveFeedPosts(
     const result = await db.prepare(
       `SELECT admission_state,broadcast_json,revision FROM live_broadcasts
        WHERE community_id=? AND (
-         admission_state='live'
-         OR (admission_state='ended' AND json_valid(broadcast_json) AND json_extract(broadcast_json,'$.replayUntilMs') > ?)
+         admission_state='live' OR (admission_state='ended' AND json_valid(broadcast_json))
        )
        ORDER BY created_at_ms DESC LIMIT 100`,
-    ).bind(communityId, nowMs).all<Record<string, unknown>>();
+    ).bind(communityId).all<Record<string, unknown>>();
     for (const authority of result.results.map(authorityFromRow).filter((row): row is BroadcastAuthority => !!row)) {
       rows.push(authority.broadcast);
       represented.add(authority.broadcast.id);
@@ -722,7 +722,9 @@ export async function liveFeedPosts(
     }
   }
   rows.sort((a, b) => b.startedAtMs - a.startedAtMs);
-  return rows.filter(row => !row.replayPending && !publicExpiryReply(row, nowMs)).map((row) => ({
+  const replay = (row: StoredLiveBroadcast) => publicExpiryReply(row, nowMs) ? "ended" as const
+    : row.replayPending ? "preparing" as const : undefined;
+  return rows.map((row) => ({
     schema: "pirate.community-live-post/1" as const,
     postId: row.postId,
     slug: row.slug,
@@ -734,6 +736,7 @@ export async function liveFeedPosts(
     startedAtMs: row.startedAtMs,
     ...(row.endedAtMs ? { endedAtMs: row.endedAtMs } : {}),
     replayUntilMs: row.replayUntilMs,
+    ...(replay(row) ? { replay: replay(row) } : {}),
   }));
 }
 
@@ -1135,7 +1138,8 @@ export async function communityLiveApi(
       response.headers.set("cache-control", "private, no-store");
       return response;
     }
-    if (paidStart) insist(captureId, "live_capture_changed", 409);
+    // Without heartbeats nothing would ever end a live whose page has gone.
+    insist(captureId, "live_capture_changed", 409);
     // Keep observation deadlines in memory only. Legacy adoption, a queued
     // INSERT or a delayed retry lookup can outlive the last verified read.
     let validThrough = 0;
@@ -1206,7 +1210,7 @@ export async function communityLiveApi(
       title: stored.title,
       state: "live",
       startedAtMs: nowMs,
-      ...(captureId ? { hostCapture: { id: captureId, lastAtMs: nowMs } } : {}),
+      hostCapture: { id: captureId, lastAtMs: nowMs },
       replayUntilMs: nowMs + stored.replayHours * 60 * 60 * 1000,
       playlistPath: "live.m3u8",
       mediaTransport: configuredTransport
