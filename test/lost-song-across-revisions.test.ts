@@ -88,7 +88,7 @@ test("the bytes of a lost song go out once, and only while that is proven and pe
     });
   assert.ok(ownerGrant);
 
-  await freeOutdatedNonce(posting, () => ownerGrant.expiresAt * 1000);
+  await freeOutdatedNonce(posting, { clock: () => ownerGrant.expiresAt * 1000 });
   assert.equal(sent(), 0, "the permission has ended");
 
   type Read = Parameters<typeof client.readContract>[0];
@@ -101,30 +101,77 @@ test("the bytes of a lost song go out once, and only while that is proven and pe
         : value;
     });
   };
-  await freeOutdatedNonce(revision(() => 1n), () => now);
+  await freeOutdatedNonce(revision(() => 1n), { clock: () => now });
   assert.equal(sent(), 0, "the node still reports the earlier configuration");
-  await freeOutdatedNonce(answering("getTransactionCount", async () => 1_000), () => now);
+  await freeOutdatedNonce(answering("getTransactionCount", async () => 1_000), { clock: () => now });
   assert.equal(sent(), 0, "the nonce is not the next one");
-  await freeOutdatedNonce(answering("getTransaction", async () => ({})), () => now);
+  await freeOutdatedNonce(answering("getTransaction", async () => ({})), { clock: () => now });
   assert.equal(sent(), 0, "the node still has it");
   await freeOutdatedNonce(
     answering("getBlock", async (input) => ({
       ...(await client.getBlock(input as Parameters<typeof client.getBlock>[0])),
       baseFeePerGas: 10n ** 18n,
     })),
-    () => now,
+    { clock: () => now },
   );
   assert.equal(sent(), 0, "the network fee is above what it may pay");
   assert.equal(await reservations(), 0);
 
   // The facts change between the reservation and the send, as after a restart.
-  await freeOutdatedNonce(revision((call) => (call === 1 ? 2n : 1n)), () => now);
+  await freeOutdatedNonce(revision((call) => (call === 1 ? 2n : 1n)), { clock: () => now });
   assert.equal(sent(), 0, "decided again right before the send");
   assert.equal(await reservations(), 1);
-  await freeOutdatedNonce(posting, () => now);
+  await freeOutdatedNonce(posting, { clock: () => now });
   assert.equal(sent(), 0, "this interval is used");
 
-  const later = () => now + 300_000;
+  const later = { clock: () => now + 300_000 };
   await Promise.all([freeOutdatedNonce(posting, later), freeOutdatedNonce(posting, later)]);
   assert.equal(sent(), 1, "two workers send it once");
 });
+
+for (const fate of ["posted late", "never claimed its nonce"] as const)
+  test(`an outdated song that ${fate} comes to its proven end`, { timeout: 240_000 }, async (t) => {
+    const f = await web2FirstSongFixture({ http: true, authorizationVersion: 2 });
+    t.after(f.close);
+    t.mock.method(console, "warn", () => {});
+    const { env, db } = f.application;
+    f.chain.dropNextBroadcast();
+    const lost = await f.publish(await f.login(), { stopWhenPostUnconfirmed: true }),
+      read = async () =>
+        (await db
+          .prepare(
+            `SELECT e.operation_id,e.status,e.prepared_json,e.provider_id,j.phase,j.error_code,r.status AS fee,r.actual
+             FROM external_operations e JOIN publication_jobs j ON j.job_id=e.job_id
+             JOIN spending_reservations r ON r.reservation_id=e.operation_id||':fee' AND r.asset='post_fee_wei'
+             WHERE e.job_id=? AND e.step='publication'`,
+          )
+          .bind(lost.jobId)
+          .first<Record<string, string | null>>())!,
+      { replay } = JSON.parse((await read()).prepared_json!),
+      late = fate === "posted late";
+    if (late) {
+      await f.chain.client.sendRawTransaction({ serializedTransaction: replay.signedTransaction });
+      await f.chain.mine({ method: "anvil_mine", params: ["0x40", "0x0"] });
+    } else
+      await db
+        .prepare("DELETE FROM transaction_guards WHERE guard_id LIKE ?")
+        .bind("publisher:%" + replay.transactionHash)
+        .run();
+    await f.chain.nextRevision();
+    const sent = f.chain.effects.broadcasts;
+    for (let run = 0; run < 5 && (await read()).fee !== "settled"; run++) {
+      await communityScheduled(env).catch(() => {});
+      await f.chain.mine({ method: "anvil_mine", params: ["0x40", "0x0"] });
+    }
+    const after = await read(),
+      receipt = await f.chain.client.getTransactionReceipt({ hash: replay.transactionHash });
+    assert.equal(receipt.status, late ? "success" : "reverted");
+    assert.equal(f.chain.effects.broadcasts - sent, late ? 0 : 1);
+    assert.equal(after.fee, "settled");
+    assert.equal(after.actual, (receipt.gasUsed * receipt.effectiveGasPrice).toString());
+    assert.equal(after.provider_id, replay.transactionHash);
+    assert.equal(after.status, late ? "confirmed" : "failed");
+    // A song that was posted must never be offered for a second post.
+    if (late) assert.notEqual(after.phase, "failed");
+    else assert.deepEqual([after.phase, after.error_code], ["failed", "publication_configuration_outdated"]);
+  });

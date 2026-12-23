@@ -446,9 +446,8 @@ export async function removeVideo(
           "video_unpin_pending",
           503,
         );
-        return repository.save(record, {
-          videoPost: { ...record.videoPost!, removed: true },
-        });
+        const { hideOutdated: _, ...finished } = record.videoPost!;
+        return repository.save(record, { videoPost: { ...finished, removed: true } });
       }
       mayReplace = false;
       await finishHideRetirement(record, posting);

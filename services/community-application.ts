@@ -72,6 +72,7 @@ import {
 } from "./learning-public-readback.ts";
 import {
   createCanonicalChainVerdictPublisherFromEnv,
+  parseCanonicalDanceSourceV2,
   createCanonicalDanceV2RewardReaderFromEnv,
 } from "./dance-canonical-verdict-publisher.ts";
 import {
@@ -3466,7 +3467,13 @@ export async function communityScheduled(
         ? await (async () =>
             freeOutdatedNonce(
               firstSongRuntime(env, config, freshAuthority(ports, deployment), deployment).posting,
-              ports.now,
+              {
+                clock: env.CLOCK_NOW ?? ports.now,
+                history: ports.publicReads?.configurationHistory,
+                danceVerifier: env.DANCE_PRIVATE_V2_SOURCE_JSON
+                  ? parseCanonicalDanceSourceV2(env.DANCE_PRIVATE_V2_SOURCE_JSON).source.domain.verifier
+                  : undefined,
+              },
             ))().then(() => [], (error: unknown) => [error])
         : [];
     // A stalled publication or Study repair must not starve withdrawals.
