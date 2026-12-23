@@ -109,14 +109,19 @@ function FeedVideo(props: {
   const [paused, setPaused] = createSignal(false, { ownedWrite: true });
   const desktop = createMediaQuery("(min-width: 768px)");
   const playing = () => props.context.autoplay() && !paused();
+  // A browser may refuse sound for one video. That one plays muted and says so;
+  // the person's choice stays, and it is asked for again on the next video.
+  const [refused, setRefused] = createSignal(false, { ownedWrite: true });
   // Swiping back to a video plays it, whoever paused it before.
   createEffect(
     () => props.context.active(),
     (active) => {
-      if (!active) setPaused(false);
+      if (active) return;
+      setPaused(false);
+      setRefused(false);
     },
   );
-  const muted = () => props.context.muted() ?? true;
+  const muted = () => refused() || (props.context.muted() ?? true);
 
   const rail = () => (
     <div class="flex flex-col items-center gap-2 md:gap-6" data-feed-rail>
@@ -177,7 +182,7 @@ function FeedVideo(props: {
                 setPaused(playing());
               }}
               onPlayFailed={() => setPaused(true)}
-              onMutedFallback={() => props.context.reportMuteToggle(true)}
+              onMutedFallback={() => setRefused(true)}
             />
           </Show>
           {/* What is written over a video stays readable on a bright one. */}
@@ -205,7 +210,10 @@ function FeedVideo(props: {
             }
             onToggleMute={() => {
               props.context.markUserInteracted();
-              props.context.reportMuteToggle(!muted());
+              // On a refused video the choice is already sound: a tap only has
+              // to turn it on here.
+              if (refused()) setRefused(false);
+              else props.context.reportMuteToggle(!muted());
             }}
           />
           {/* Both corners clear the phone's 4rem tabs. */}

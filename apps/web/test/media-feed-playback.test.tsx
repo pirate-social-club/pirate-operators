@@ -910,9 +910,10 @@ test("tapping Play on a paused For You video invokes video.play() synchronously 
   expect(play).toHaveBeenCalledTimes(1);
 });
 
-test("swiping to the next For You video when unmuted autoplay is refused falls back to muted playback and shows muted", async () => {
+test("a refused unmuted autoplay mutes that one video, and the next is asked to play with sound again", async () => {
   const item1 = makeItem(1);
   const item2 = makeItem(2);
+  const item3 = makeItem(3);
   const stateByEl = new WeakMap<HTMLMediaElement, MediaState>();
   const stateOf = (el: HTMLMediaElement) => {
     let state = stateByEl.get(el);
@@ -934,7 +935,7 @@ test("swiping to the next For You video when unmuted autoplay is refused falls b
   ) {
     const src = this.getAttribute("src") ?? "";
     playCalls.push({ src, muted: this.muted });
-    if (src === item2.playbackUrl && !this.muted) {
+    if ((src === item2.playbackUrl || src === item3.playbackUrl) && !this.muted) {
       return Promise.reject(
         new DOMException("Unmuted autoplay blocked", "NotAllowedError"),
       );
@@ -951,7 +952,7 @@ test("swiping to the next For You video when unmuted autoplay is refused falls b
   const { host } = mountFeed({
     feed: async () => ({
       version: MEDIA_VERSION,
-      items: [item1, item2],
+      items: [item1, item2, item3],
       cursor: null,
     }),
   });
@@ -970,6 +971,11 @@ test("swiping to the next For You video when unmuted autoplay is refused falls b
   )!;
   installPausedGetter(video2, stateOf(video2));
   video2.dispatchEvent(new Event("loadedmetadata"));
+  const video3 = host.querySelector<HTMLVideoElement>(
+    `[data-media-post="${item3.id}"] video`,
+  )!;
+  installPausedGetter(video3, stateOf(video3));
+  video3.dispatchEvent(new Event("loadedmetadata"));
   await settle();
 
   // Unmute video 1 via the phone More sheet.
@@ -1013,14 +1019,36 @@ test("swiping to the next For You video when unmuted autoplay is refused falls b
   );
   expect(btn2).not.toBeNull();
 
-  // More control on item 2 must also reflect muted state ("Unmute" offered).
-  const more2 = host.querySelector<HTMLButtonElement>(
-    `[data-media-post="${item2.id}"] [data-media-more="phone"] button`,
+  const swipe = async (key: "ArrowDown" | "ArrowUp") => {
+    playCalls.length = 0;
+    region.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true }));
+    flush();
+    await settle();
+  };
+
+  // The person still has sound on, so the next video is asked for with it.
+  await swipe("ArrowDown");
+  expect(playCalls).toEqual([
+    { src: item3.playbackUrl, muted: false },
+    { src: item3.playbackUrl, muted: true },
+  ]);
+
+  // Its sound button shows muted. A tap turns this video's sound on.
+  const more3 = host.querySelector<HTMLButtonElement>(
+    `[data-media-post="${item3.id}"] [data-media-more="phone"] button`,
   )!;
-  more2.click();
+  more3.click();
   await settle();
-  const unmuteBtn2 = [
+  const unmute3 = [
     ...document.querySelectorAll<HTMLElement>('[data-media-more-row="mute"]'),
-  ].find((el) => el.textContent?.trim() === "Unmute");
-  expect(unmuteBtn2).toBeDefined();
+  ].find((el) => el.textContent?.trim() === "Unmute")!;
+  expect(unmute3).toBeDefined();
+  unmute3.click();
+  await settle();
+  expect(video3.muted).toBe(false);
+  expect(stateOf(video3).paused).toBe(false);
+
+  // And the choice is still on for the video after.
+  await swipe("ArrowUp");
+  expect(playCalls[0]).toEqual({ src: item2.playbackUrl, muted: false });
 });
