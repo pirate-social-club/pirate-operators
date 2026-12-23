@@ -212,7 +212,8 @@ export function configuredRecognitionRuntime(env: SharedRecognitionEnv, purpose:
     const selected = publishing.registrations.find(value => value.body.admissionReference === r.admissionReference);
     if (selected) insist(canonical(selected) === canonical(signed), "recognition_admission_changed", 503);
     if (purpose === "effect") insist(selected, "recognition_admission_changed", 503);
-    const client = megaethReadClient(undefined, d.rpcUrl);
+    const client = megaethReadClient(undefined, d.rpcUrl),
+      scope = { communityId: r.scope.communityId, configuration: hashJson(d.directoryProfile), endpoint: d.rpcUrl };
     const admitted = async () => {
       await admissions.registration(r, purpose === "effect");
       insist((await admissions.observation(r, selectionFor(r).selectionDigest)).state === "attached", "recognition_admission_unattached", 503);
@@ -236,7 +237,7 @@ export function configuredRecognitionRuntime(env: SharedRecognitionEnv, purpose:
     };
     // The database's own checks run every time. Only the chain is shared.
     const planningConfiguration = () => configurationWith((options) =>
-      sharedViews.read(client, { communityId: r.scope.communityId, configuration: hashJson(d.directoryProfile), endpoint: d.rpcUrl },
+      sharedViews.read(client, scope,
         (reader) => readPinnedManagedCommunity(r, { ...options, client: reader })));
     const live = { client, currentConfiguration, now: () => Math.floor(Date.now() / 1000),
       maxSafeBlockAgeSeconds: BigInt(d.freshness.maxSafeBlockAgeSeconds) };
@@ -254,7 +255,7 @@ export function configuredRecognitionRuntime(env: SharedRecognitionEnv, purpose:
     });
     communities.set(r.scope.communityId, canonicalCommunityClient({ signer, currentConfiguration, planningConfiguration,
       chain: { client, ownerVerification: { ...live, planning: { ...live, currentConfiguration: planningConfiguration,
-        view: { views: sharedViews, endpoint: d.rpcUrl } } },
+        view: { views: sharedViews, scope } } },
         posts: { ...d.posts, deploymentBlock: BigInt(d.posts.deploymentBlock) }, ipfs: communityIpfsTransport(d) } }));
   }
   return sharedRecognitionRuntime({ db: env.DB, queue: env.JOBS, profile: c.profile, signer, credentials, binding: c.binding,

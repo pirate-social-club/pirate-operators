@@ -102,17 +102,19 @@ export function sharedReservationService(ports:SharedReservationPorts) {
     const p=acceptedIntent(JSON.parse(r.intent_json));
     // What this database alone decides comes first: a community that cannot be
     // reached, or an ended permission, must hold up nobody else.
-    if(r.state==='queued') await s.yieldUndispatched(p);
+    let unsent=r.state==='queued';
+    if(unsent) await s.yieldUndispatched(p);
     else if(r.state==='identification_unknown') {
       if(await refused(s,r)) return 'held';
       const saved=await s.call(id),again=saved?lookupRepeat(saved,now(),r.catalog_revision):null;
+      unsent=!saved;
       if(saved&&again&&again.kind!=='none') await s.yieldWaiting(id,saved);
       if(again?.kind==='waiting') return "catalog_pending";
       if(again?.kind==='due') await s.requireOpen(id);
     }
-    // A queued song takes the gate and its two charges right after this look, so
-    // it is live. In every other state a live check comes before the first write.
-    const purpose:CanonicalPurpose|undefined=r.state==='queued'?undefined:"plan";
+    // A song without a lookup takes the gate and its two charges right after this
+    // look, so it is live. Otherwise a live check comes before the first write.
+    const purpose:CanonicalPurpose|undefined=unsent?undefined:"plan";
     const attempt=ports.beginAttempt?await ports.beginAttempt(community,undefined,purpose):null;
     const a=attempt?validateAuthority(attempt.authority):await authority(community);
     const verifyIntentAndAuthority=async()=>{

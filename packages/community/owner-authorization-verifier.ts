@@ -1,6 +1,6 @@
 import type { PublicClient } from "viem";
 import { verifyAccountTypedData } from "./account-signature-verifier.ts";
-import { canonical, CommunityError, hashJson, insist } from "./common.ts";
+import { canonical, CommunityError, insist } from "./common.ts";
 import type { CommunityConfig } from "./config-manifest.ts";
 import {
   ownerAuthorizationTypedData,
@@ -35,13 +35,12 @@ export async function verifyOwnerTypedAuthorization(
   insist(verification, "owner_authorization_verification_unavailable", 503);
   const { view } = verification;
   if (!view) return prove(record, config, verification);
-  insist(!verification.setup, "owner_authorization_verification_unavailable", 503);
-  const scope = {
-    communityId: config.communityId,
-    configuration: hashJson(config),
-    endpoint: view.endpoint,
-  };
-  return view.views.read(verification.client, scope, (client) =>
+  insist(
+    !verification.setup && view.scope.communityId === config.communityId,
+    "owner_authorization_verification_unavailable",
+    503,
+  );
+  return view.views.read(verification.client, view.scope, (client) =>
     prove(record, config, { ...verification, client }),
   );
 }
