@@ -4,19 +4,28 @@
  * - a refusal after the stop leaves the host without a way back;
  * - order pins or consumed batches do not survive the upgrade;
  * - a purchase the server released still holds the installed upgrade;
+ * - a release that is known only by its digest loses or changes the Live
+ *   settings while it is prepared, switched to, or taken back;
  * - a backup from before the upgrade rewinds purchases already spent on chain. */
 import assert from "node:assert/strict";
-import { readdir } from "node:fs/promises";
-import { join } from "node:path";
+import { execFile } from "node:child_process";
+import { chmod, readFile, readdir, writeFile } from "node:fs/promises";
+import { basename, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, it, type TestContext } from "node:test";
+import { promisify } from "node:util";
+import type { Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
-import { canonicalDigest, readPrivateJSON } from "../deploy/linux/installed-records.ts";
-import { optionalWeb2Record } from "../deploy/linux/web2-runtime-binding.ts";
+import { hash } from "../deploy/linux/backend-state.ts";
+import { canonicalDigest, readPrivateJSON, signRecord, type SignedRecord } from "../deploy/linux/installed-records.ts";
+import { optionalWeb2Record, type Web2RuntimeBindingPolicy } from "../deploy/linux/web2-runtime-binding.ts";
 import type { Web2LaunchConfiguration } from "../deploy/linux/web2-launch.ts";
 import type { Web2UpgradeJournal } from "../deploy/linux/web2-state-preserving-upgrade.ts";
+import { prepareWeb2UpgradeCandidate, type Web2UpgradeSigningRequest } from "../deploy/linux/web2-upgrade-prepare.ts";
 import { hashJson } from "../packages/community/common.ts";
-import { createDisposableInstallationFixture, runOperatorCli } from "./fixtures/web2-upgrade-installation.ts";
+import { shipRelease } from "./fixtures/web2-synthetic-shipment.ts";
+import { createInstalledBootEntry } from "./fixtures/web2-upgrade-boot-entry.ts";
+import { createDisposableInstallationFixture, OVERLAY_PATHS, runOperatorCli } from "./fixtures/web2-upgrade-installation.ts";
 
 const community = "0x" + "aa".repeat(32);
 const feedOwner = privateKeyToAccount(`0x${"11".repeat(32)}`).address.slice(2).toLowerCase();
@@ -28,9 +37,10 @@ const released = {
   minimumSeconds: 345_600, remainingSeconds: 3_600, observedAtMs: 1_700_000_000_000,
 };
 
-async function installation(t: TestContext) {
+async function installation(t: TestContext, gen2ExtraFiles?: Record<string, string>) {
   const f = await createDisposableInstallationFixture(t, {
     paidLive: true,
+    ...(gen2ExtraFiles ? { gen2ExtraFiles } : {}),
     seedObjects: {
       [`live/${community}/paid-release/${hashJson(released.order).slice(2)}.json`]: JSON.stringify(released),
     },
@@ -124,6 +134,113 @@ describe("installed paid Live upgrade", { concurrency: 2 }, () => {
       assert.deepEqual(history(), before);
     }
     assert.equal(await journal(), null);
+  });
+
+  it("keeps the Live settings through preparation, the way back and the switch with a release known only by its digest", async t => {
+    const extra: Record<string, string> = { "source/package-lock.json": "{}\n" };
+    for (const path of OVERLAY_PATHS) extra["sql/" + basename(path)] = await readFile(path, "utf8");
+    const speech = "deploy/linux/community-speech-bootstrap.ts";
+    extra["source/" + speech] = await readFile(speech, "utf8");
+    const { f, live, state, history, journal } = await installation(t, extra);
+    state("ended");
+    const boot = await createInstalledBootEntry(f);
+    await writeFile(boot.backendConfigPath, JSON.stringify({
+      ...boot.gen1BackendConfigObj, speech: { keyRef: "speech-vault-v1", keyGeneration: 1 },
+    }), { mode: 0o600 });
+
+    // The folder from the release page. Only its digest is known to be right.
+    const release = f.gen2Bootstrap.body, paths = Object.keys(release.files).sort();
+    const archiveFile = join(f.root, "release.tar"), list = join(f.root, "release.list");
+    const builtArtifactsFile = join(f.root, "built-artifacts.json");
+    await writeFile(list, paths.join("\n") + "\n");
+    await promisify(execFile)("tar", ["--format=ustar", "-cf", archiveFile, "-C", release.root, "--transform=s,^,release/,", "-T", list]);
+    await chmod(archiveFile, 0o600);
+    await writeFile(builtArtifactsFile, JSON.stringify({
+      files: release.files, sourceHashes: release.sourceHashes, execution: release.execution }));
+    const lock = release.files["source/package-lock.json"]!;
+    const shipped = await shipRelease(join(f.root, "shipment"), {
+      archiveFile, builtArtifactsFile, sourceHead: release.sourceHead, sourceTree: release.sourceTree,
+      imageId: release.imageId, root: release.root, lockfiles: { root: lock, web: lock, communityWizard: lock },
+      fileModesDigest: canonicalDigest(Object.fromEntries(paths.map(path => [path, path === "toolchain/node" ? "0555" : "0444"]))),
+    });
+
+    const now = Date.now(), prior = f.priorPolicy.body;
+    const admission = await readPrivateJSON<SignedRecord<{ expiresAt: number }>>(prior.currentAdmissionFile);
+    const signed = {
+      successorBootstrapFile: join(f.root, "signed-bootstrap.json"),
+      // The key agent of this installation reads the policy here.
+      successorPolicyFile: join(f.dirs.secrets, "gen2-policy.json"),
+      controllerApprovalFile: join(f.root, "owner-approval.json"),
+    };
+    const prepare = async (name: string, signedInputs?: typeof signed) => {
+      const file = join(f.root, name + ".json");
+      await writeFile(file, JSON.stringify({
+        schema: "pirate.linux-web2-upgrade-prepare/1", serviceConfigurationFile: boot.serviceConfigPath,
+        release: { ...shipped, restartDeadlineAt: now + 3_600_000 },
+        candidate: {
+          installedReleaseRoot: release.root, imageId: release.imageId,
+          successorContainers: f.successorPolicy.body.target.containers.map(
+            ({ key, name, configurationDigest }) => ({ key, name, configurationDigest })),
+          issuedAt: now - 1_000, expiresAt: Math.max(prior.expiresAt, admission.body.expiresAt),
+          signingAdmissionPaths: { bootstrapFile: signed.successorBootstrapFile, bindingPolicyFile: signed.successorPolicyFile },
+          readback: { expectedPostId: f.postId, timeoutMs: 120_000 },
+        },
+        ...(signedInputs ? { signedInputs } : {}),
+        outputs: { outputDirectory: join(f.root, name) },
+      }), { mode: 0o600 });
+      return prepareWeb2UpgradeCandidate(file);
+    };
+    const first = await prepare("first");
+    const request = await readPrivateJSON<Web2UpgradeSigningRequest>(first.outputPaths.signingRequestFile);
+    assert.equal(request.shipmentSha256, shipped.shipmentSha256);
+    const next = request.successorPolicyBody;
+    assert.deepEqual(next.live, live);
+    assert.equal(next.target.livePolicyDigest, canonicalDigest(live));
+    assert.deepEqual(next.graph.allowedOrigins, prior.graph.allowedOrigins);
+    const sign = (file: string, value: unknown) => writeFile(file, JSON.stringify(value), { mode: 0o600 });
+    await sign(signed.successorBootstrapFile, signRecord(request.successorBootstrapBody, f.trust, f.signingKey));
+    await sign(signed.successorPolicyFile, signRecord(next, f.trust, f.signingKey));
+    await sign(signed.controllerApprovalFile, await f.signControllerApproval(
+      2, release.artifactDigest as Hex, release.sourceDigest as Hex, f.gen2TargetDigest));
+    const second = await prepare("second", signed);
+    assert.deepEqual(second.missingSignatures, []);
+    assert.equal(second.planDigest, first.planDigest);
+    const operation = join(f.root, "second/operation-config.json");
+    const pin = ["--operation-sha256", hash(await readFile(operation))];
+
+    const settings = async () => {
+      const { bindingPolicy } = await readPrivateJSON<{ bindingPolicy: SignedRecord<Web2RuntimeBindingPolicy> }>(
+        boot.backendConfigPath, 16 * 1024 ** 2);
+      const { graph } = (await readPrivateJSON<Web2LaunchConfiguration>(
+        join(f.dirs.plan, "web2-launch.json"), 16 * 1024 ** 2)).release.body;
+      const selected = (binding: { name: string }) => binding.name.startsWith("LIVE_");
+      return {
+        generation: bindingPolicy.body.generation,
+        live: bindingPolicy.body.live, origins: graph.allowedOrigins, clock: graph.maintenanceConfiguration,
+        application: graph.applicationBindings.filter(selected), secrets: graph.secretBindings.filter(selected),
+        feedKey: hash(await readFile(live.feedKeyFile)),
+      };
+    };
+    const before = await settings(), purchases = history();
+    assert.equal(before.generation, 1);
+    assert.deepEqual(before.live, live);
+    assert.equal(before.application.length, 6);
+
+    // The new version never starts, so the command goes back.
+    await f.docker.writeState({ ...await f.docker.readState(), injectRefusalNoEffect: "start" });
+    assert.notEqual((await runOperatorCli(operation, "upgrade", pin)).exitCode, 0);
+    assert.equal((await journal())?.phase, "starting");
+    const back = await runOperatorCli(operation, "restore-backup", pin);
+    assert.equal(back.exitCode, 0, back.stderr);
+    assert.equal(await journal(), null);
+    assert.deepEqual(await settings(), before);
+    assert.deepEqual(history(), purchases);
+
+    const upgraded = await runOperatorCli(operation, "upgrade", pin);
+    assert.equal(upgraded.exitCode, 0, upgraded.stderr);
+    assert.deepEqual(await settings(), { ...before, generation: 2 });
+    assert.deepEqual(history(), purchases);
+    t.diagnostic(JSON.stringify({ shipment: shipped.shipmentSha256, planDigest: first.planDigest, live: canonicalDigest(live) }));
   });
 
   it("refuses work that began during the stop and restarts the predecessor", async t => {
