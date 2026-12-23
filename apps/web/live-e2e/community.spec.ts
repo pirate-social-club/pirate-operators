@@ -413,7 +413,7 @@ test("saved binary and release intent survive an interrupted upload and reload; 
     );
   }
   await expect(
-    page.getByRole("button", { name: "Start again", exact: true }),
+    page.getByRole("button", { name: "Edit song", exact: true }),
   ).toBeVisible();
   await expect(
     page.getByRole("button", { name: "Post another song", exact: true }),
@@ -450,7 +450,7 @@ test("saved binary and release intent survive an interrupted upload and reload; 
     page.locator('[data-posted-song-status="processing"]'),
   ).toBeVisible();
   await expect(
-    page.getByRole("heading", { name: "Publishing your song", exact: true }),
+    page.getByRole("heading", { name: "Posting your song", exact: true }),
   ).toBeVisible();
   expect(state.reservations()).toBe(1);
   expect(state.storedUploads()).toBe(1);
@@ -469,13 +469,13 @@ test("saved binary and release intent survive an interrupted upload and reload; 
     page.locator('[data-posted-song-status="reconciling"]'),
   ).toBeVisible();
   await expect(
-    page.getByRole("button", { name: "Start again", exact: true }),
+    page.getByRole("button", { name: "Edit song", exact: true }),
   ).toHaveCount(0);
   await expect(
     page.getByRole("button", { name: "Post another song", exact: true }),
   ).toHaveCount(0);
   await expect(
-    page.getByRole("heading", { name: "Publishing your song", exact: true }),
+    page.getByRole("heading", { name: "Posting your song", exact: true }),
   ).toBeVisible();
   await expect(page.getByRole("button", { name: /check|resume/i })).toHaveCount(0);
   // The server continues the paused job; the page follows without a command.
@@ -498,14 +498,14 @@ test("saved binary and release intent survive an interrupted upload and reload; 
     page.getByRole("heading", { name: "This song is on hold", exact: true }),
   ).toBeVisible();
   await expect(
-    page.getByText("It hasn’t been published.", { exact: true }),
+    page.getByText("It hasn’t been posted.", { exact: true }),
   ).toBeVisible();
   expect((await retainedRelease(page, state.accountId))!.job!.errorCode).toBe(
     "fixture_held",
   );
   // A reason nobody listed: the same song is not offered a second time.
   await expect(
-    page.getByRole("button", { name: "Start again", exact: true }),
+    page.getByRole("button", { name: "Edit song", exact: true }),
   ).toHaveCount(0);
   await expect(
     page.getByRole("button", { name: "Post another song", exact: true }),
@@ -523,7 +523,7 @@ test("saved binary and release intent survive an interrupted upload and reload; 
   ).toBeVisible();
   await expect(
     page.getByRole("heading", {
-      name: "Couldn’t publish this song",
+      name: "Couldn’t post this song",
       exact: true,
     }),
   ).toBeVisible();
@@ -536,10 +536,20 @@ test("saved binary and release intent survive an interrupted upload and reload; 
   expect(state.reservations()).toBe(1);
   expect(state.counts.resumes).toBe(0);
   await page
-    .getByRole("button", { name: "Start again", exact: true })
+    .getByRole("button", { name: "Edit song", exact: true })
     .click();
   await expect(page.locator("#song-track-title")).toBeEditable();
-  expect(await retainedRelease(page, state.accountId)).toBeNull();
+  // The form is kept for a reload, under a new request and with nothing sent.
+  await expect
+    .poll(async () => (await retainedRelease(page, state.accountId))?.submissionId)
+    .toBeUndefined();
+  const editing = await retainedRelease(page, state.accountId);
+  expect(editing!.requestId).not.toBe(original!.requestId);
+  expect(editing!.files).toEqual(original!.files);
+  await page.reload();
+  await expect(page.locator("#song-track-title")).toHaveValue("Browser saved song");
+  await expect(page.locator("#song-track-title")).toBeEditable();
+  expect(state.reservations()).toBe(1);
   await chooseRelease(
     page,
     "Corrected browser song",
@@ -607,10 +617,16 @@ test("saved binary and release intent survive an interrupted upload and reload; 
     state.feed().posts.find((row) => row.manifest.postId === next!.postId)
       ?.manifest.title,
   ).toBe(next!.body.title);
-  await page
-    .getByRole("button", { name: "Post another song", exact: true })
-    .click();
+  await expect(
+    page.getByRole("button", { name: "Post another song", exact: true }),
+  ).toHaveCount(0);
+  // Leaving the posted song clears it, and the next form is empty.
+  await page.getByRole("button", { name: "Close song status", exact: true }).click();
+  await expect.poll(() => retainedRelease(page, state.accountId)).toBeNull();
+  await page.goto(origin + "/#/publish");
+  await page.reload();
   await expect(page.locator("#song-track-title")).toBeEditable();
+  await expect(page.locator("#song-track-title")).toHaveValue("");
   await expect(page.getByText(/regist/i)).toHaveCount(0);
   expect(state.creatorCalls()).toBe(0);
   expect(state.reservations()).toBe(2);
@@ -621,7 +637,7 @@ test("saved binary and release intent survive an interrupted upload and reload; 
   });
 });
 
-test("a song lost to changed settings is started again after a reload and published with the same three files", async ({
+test("a song lost to changed settings is edited after a reload and published with the same three files", async ({
   page,
 }) => {
   // A live host comes back to New post after a reload, so this one is not live.
@@ -640,11 +656,10 @@ test("a song lost to changed settings is started again after a reload and publis
     page.locator('[data-posted-song-status="processing_failed"]'),
   ).toBeVisible();
   await expect(
-    page.getByText("The community’s settings changed. Nothing was published.", { exact: true }),
+    page.getByText("The community’s settings changed.", { exact: true }),
   ).toBeVisible();
-  // The three files now come out of the browser's storage, and Start again
-  // deletes that copy while the form still holds them.
-  await page.getByRole("button", { name: "Start again", exact: true }).click();
+  // The three files now come out of the browser's storage.
+  await page.getByRole("button", { name: "Edit song", exact: true }).click();
   await expect(page.locator("#song-track-title")).toHaveValue("Lost to a change");
   await expect(page.locator("#song-lyrics")).toHaveValue("A kept line");
   await post.click();
@@ -692,7 +707,7 @@ test("a saved song whose upload has expired keeps everything, and one press of P
   await expect
     .poll(async () => (await retainedRelease(page, state.accountId))?.submissionId)
     .toBeUndefined();
-  await expect(composer.getByText("Not posted yet.", { exact: true })).toBeVisible();
+  await expect(composer.getByRole("button", { name: "Edit song", exact: true })).toBeVisible();
   await expect(composer.getByRole("alert")).toHaveCount(0);
   await expect(page.locator("#song-track-title")).toHaveValue("Kept song");
   await expect(page.locator("#song-lyrics")).toHaveValue("A kept line");

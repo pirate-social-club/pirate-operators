@@ -14,6 +14,7 @@ import { holdWallet } from "./wallet-lock.ts";
 import {
   sameSendIntent,
   sameSendQuote,
+  sendUnsettled,
   validateSendIntent,
   validateSendQuote,
 } from "./quoted-send.ts";
@@ -38,7 +39,7 @@ export function sendRecord(
     persona_id: rewardWalletIdentity(view),
     status:
       p.state === "prepared" || p.state === "awaiting_signature"
-        ? "reserved"
+        ? sendUnsettled(p) ? "review_required" : "reserved"
         : p.state,
     chain_id: 6343,
     token_address: p.token,
@@ -90,6 +91,7 @@ export function mossSponsoredSendDependencies(options: {
         decimals: initial.decimals,
         symbol: "test USDm",
         label: "MegaETH testnet",
+        explorerTransactionUrl: (hash) => `https://testnet-mega.etherscan.io/tx/${hash}`,
         feeDescription: adapter
           ? "Your wallet uses the quoted fee reserve. Unused reserve returns to your wallet."
           : "Choose a recipient and amount in your wallet. Review the amount they receive and the fee before approval. Your wallet can pay gas in USDm when you have no ETH. Max reserves a fee allowance; unused allowance returns to your wallet.",
@@ -163,7 +165,6 @@ export function mossSponsoredSendDependencies(options: {
           throw new WalletPortResponseValidationError(
             "The payment changed. Check its status.",
           );
-        validateSendQuote(view, quote);
         // Preserve server-side intent identity even after a lost prepare response or another tab's request.
         const current = await service.current(view);
         if (
@@ -171,6 +172,7 @@ export function mossSponsoredSendDependencies(options: {
           !["confirmed", "cancelled"].includes(current.payment.state)
         )
           return sendRecord(view, current);
+        validateSendQuote(view, quote);
         const next = validateSendIntent(view, await service.prepare(quote));
         if (!sameSendQuote(quote, next.quote))
           throw new WalletPortResponseValidationError(
@@ -248,6 +250,11 @@ export function mossSponsoredSendDependencies(options: {
             action,
             attemptId,
             async () => {
+              // The wallet is held here: no other tab can open this send now,
+              // but one may have done so since it was last read.
+              const held = await service.current(check());
+              if (!held || sendUnsettled(sameSendIntent(check(), intent, held).payment))
+                throw new Error("send_may_be_open");
               if (disposed) throw new Error("wallet_session_closed");
               const next = sameSendIntent(
                 check(),

@@ -9,7 +9,7 @@ export interface SponsoredSendNetwork {
   symbol: string;
   label: string;
   feeDescription: string;
-  explorerTransactionUrl?: (hash: string) => string;
+  explorerTransactionUrl: (hash: string) => string;
 }
 export interface WalletSponsoredSendRecord {
   send_id: string;

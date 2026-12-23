@@ -10,7 +10,7 @@ import { LivePaymentPage } from "../src/live/live-payment-status.tsx";
 
 const community = "0x" + "c".repeat(64), payer = "0x" + "2".repeat(40);
 const purchase = "0x" + "6".repeat(64), handle = "7".repeat(64);
-const released = /no longer covers a replay/;
+const released = /no longer covers a replay|storage ends too soon/i;
 let dispose: (() => void) | undefined;
 afterEach(() => {
   dispose?.();
@@ -98,13 +98,13 @@ test("a released order explains itself and returns the host to a new setup", asy
 
   // The purchase is on record, so the page looks by itself. A failed read keeps it.
   state.failed = true;
-  await page.see(() => /Purchase recorded/.test(page.host.textContent!));
+  await page.see(() => /Getting storage ready/.test(page.host.textContent!));
   await showAgain();
   expect(title()).toBeNull();
-  expect(page.host.textContent).toMatch(/Purchase recorded|Preparing storage/);
+  expect(page.host.textContent).toMatch(/Getting storage ready/);
   state.failed = false;
   await showAgain();
-  await page.see(() => /Preparing storage/.test(page.host.textContent!));
+  await page.see(() => /Getting storage ready/.test(page.host.textContent!));
   expect(title()).toBeNull();
   expect(page.host.textContent).not.toMatch(released);
 
@@ -112,8 +112,7 @@ test("a released order explains itself and returns the host to a new setup", asy
   await showAgain();
   await page.see(title);
   expect(page.host.textContent).toMatch(released);
-  expect(page.host.textContent).not.toMatch(/Payment confirmed/);
-  expect(page.button("Verify purchase")).toBeUndefined();
+  expect(page.host.textContent).not.toMatch(/Getting storage ready/);
   await page.press("Create invitation");
   await page.see(() => page.button("Reserve for myself"));
   expect(page.host.textContent).not.toMatch(released);
@@ -126,7 +125,7 @@ test("a sponsor sees why a released purchase cannot be used and is not asked to 
   const session = { csrf: "fixture-csrf", mossAddress: payer } as unknown as CommunitySessionView;
   const page = mount(() => <LivePaymentPage route={location.hash} community={community} session={session}
     signIn={() => {}} leave={() => {}} />);
-  await page.see(() => /Preparing storage/.test(page.host.textContent!));
+  await page.see(() => /Getting storage ready/.test(page.host.textContent!));
   state.phase = "released";
   await showAgain();
   await page.see(() => released.test(page.host.textContent!));
@@ -136,5 +135,5 @@ test("a sponsor sees why a released purchase cannot be used and is not asked to 
     signIn={() => {}} leave={() => {}} />);
   await reopened.see(() => released.test(reopened.host.textContent!));
   expect(reopened.host.querySelector("a")?.getAttribute("href")).toBe("https://gnosisscan.io/tx/" + purchase);
-  expect(reopened.button("Sign in to pay")).toBeUndefined();
+  expect(reopened.button("Sign in")).toBeUndefined();
 });

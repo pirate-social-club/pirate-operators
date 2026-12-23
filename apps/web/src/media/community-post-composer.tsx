@@ -301,7 +301,6 @@ function ComposerSession(props: CommunityPostComposerProps) {
           item={item()}
           onClose={close}
           onCheck={props.song!.owner.check}
-          onRetry={props.song!.owner.retry}
           onStartAgain={props.song?.startAgain?.(item().submissionId)}
           onBindOriginal={props.song!.owner.bindOriginal}
           onRetryOriginal={props.song!.owner.retryOriginal}

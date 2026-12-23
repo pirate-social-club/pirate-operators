@@ -184,6 +184,24 @@ test("dollar amounts preserve sub-cent entitlements and never pass atomic values
   assert.throws(() => dollars("1e6", 6));
 });
 
+test("a refusal that names a transaction is unknown", async () => {
+  const hash = `0x${"ab".repeat(32)}`;
+  const moss: RewardMoss = {
+    status: async () => ({ status: "connected", address: sender, network: "testnet" }),
+    initialise: async () => {},
+    connect: async () => ({ address: sender, network: "testnet" }),
+    open: async () => {},
+    callContract: async () => ({
+      status: "cancelled",
+      receipt: { chainId: 6343, transactionHash: hash },
+    }),
+  };
+  assert.deepEqual(
+    await signRewardPayment(payment, "pay", "attempt_001", async () => dispatched(), async () => moss),
+    { outcome: "unknown", hash },
+  );
+});
+
 test("wallet outcomes remain distinct and never imply terminal cancellation; cancellation signs only the payment ID", async () => {
   for (const status of ["cancelled", "error", "approved", "unknown", "throw"]) {
     const moss: RewardMoss = {

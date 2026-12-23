@@ -1,7 +1,8 @@
+import { keccak256 } from "viem";
 import { createLiveStorageWallet, type WalletOptions, type WalletResult } from "./live-storage-wallet.ts";
 
 type Action = "approve" | "buy";
-type Intent = Action | "check" | "connect";
+type Intent = Action | "check" | "connect" | "settle";
 type Checked = { action: Action; before: string | null; validUntilMs: number };
 
 // Origins share a browser lock. Only submission attempts are persisted, never authority.
@@ -29,11 +30,16 @@ async function storageSlot(identity: string) {
 // Display only. Always check the slot again under the lock before dispatch.
 export async function pendingStoragePurchase(order: string, payer: string) {
   const value = localStorage.getItem(await storageSlot(order + ":" + payer.toLowerCase()));
-  if (value === null || /^approve:0x(?!0{64}$)[a-f0-9]{64}$/.test(value)) return;
+  // An approval costs nothing. What became of it is read before the next step.
+  if (value === null || /^approve:([?]|0x(?!0{64}$)[a-f0-9]{64})$/.test(value)) return;
   if (/^buy:0x(?!0{64}$)[a-f0-9]{64}$/.test(value)) return { action: "buy", hash: value.slice(4) } as const;
   if (value === "buy:?") return { action: "buy", hash: undefined } as const;
   return { action: "unknown" } as const;
 }
+
+/** Something was asked of the wallet for this order, whatever became of it. */
+export const askedBefore = async (order: string, payer: string) =>
+  localStorage.getItem(await storageSlot(order + ":" + payer.toLowerCase())) !== null;
 
 export function createRecoveryWallet(options: WalletOptions, browser?: RecoveryBrowser) {
   const { provider, reviewed } = options;
@@ -66,7 +72,7 @@ export function createRecoveryWallet(options: WalletOptions, browser?: RecoveryB
 
   async function withReader<T>(
     deadline: number,
-    work: (read: (method: string, params?: string[]) => Promise<unknown>) => Promise<T>,
+    work: (read: (method: string, params?: unknown[]) => Promise<unknown>) => Promise<T>,
   ): Promise<T> {
     const timer = new AbortController();
     const active = AbortSignal.any([signal, timer.signal]);
@@ -76,7 +82,7 @@ export function createRecoveryWallet(options: WalletOptions, browser?: RecoveryB
       if (options.current() !== true || options.visible() !== true || Date.now() >= deadline)
         throw Error("stale");
     }
-    async function read(method: string, params: string[] = []) {
+    async function read(method: string, params: unknown[] = []) {
       guard();
       let stop!: () => void;
       const stopped = new Promise<never>((_, reject) => { stop = () => reject(Error("stopped")); });
@@ -106,6 +112,28 @@ export function createRecoveryWallet(options: WalletOptions, browser?: RecoveryB
           (r.status !== "0x1" && r.status !== "0x0")) return { state: "unavailable" };
       if (action === "buy") return { state: r.status === "0x1" ? "purchase_mined" : "purchase_failed", hash };
       if (r.status !== "0x1") return { state: "approval_failed" };
+    });
+  }
+
+  // A request whose answer was lost. The contract keeps one batch for each payer
+  // and order, so a second purchase of the same order can never go through. The
+  // counts come first: a payment mined between the reads then shows as a batch.
+  async function undecided(action: Action, deadline: number): Promise<WalletResult | undefined> {
+    return await withReader(deadline, async (read) => {
+      if (await read("eth_chainId") !== "0x64") return { state: "chain" };
+      const count = async (block: string) => {
+        const value = await read("eth_getTransactionCount", [payer, block]);
+        if (typeof value !== "string" || !/^0x[0-9a-f]{1,16}$/i.test(value)) throw Error("count");
+        return BigInt(value);
+      };
+      const latest = await count("latest");
+      const pending = await count("pending");
+      const batch = keccak256(`0x${payer.slice(2).padStart(64, "0")}${order!.slice(2)}`);
+      const stored = await read("eth_call",
+        [{ to: reviewed.funding.contractAddress, data: "0xc81e25ab" + batch.slice(2) }, "latest"]);
+      if (typeof stored !== "string" || !/^0x[0-9a-f]{384}$/i.test(stored)) throw Error("batch");
+      if (BigInt(stored) !== 0n) return { state: "unknown", action: "buy" };
+      if (pending !== latest) return { state: "unknown", action };
     });
   }
 
@@ -162,17 +190,27 @@ export function createRecoveryWallet(options: WalletOptions, browser?: RecoveryB
           if (!match) return { state: "unavailable" };
           const action = match[1] as Action;
           const hash = match[2]!;
-          if (hash === "?") return { state: "unknown", action };
-          if (action === "buy") {
+          if (hash === "?") {
+            // The mark stays until the next request replaces it, so every
+            // check and every spend reads the chain again.
+            const open = await undecided(action, previous?.validUntilMs ?? Date.now() + 15_000);
+            if (open) return open;
+          } else if (action === "buy") {
             // The receipt is for display. Only the service may accept payment.
             // Never remove this marker, even for a reverted or missing receipt.
             if (intent !== "check") return { state: "check_required" };
             const result = await receiptBlock(hash, Date.now() + 15_000, action);
+            // Another request for this order may have bought it, which makes this
+            // one revert. It failed only once the chain shows no purchase.
+            if (result?.state === "purchase_failed") {
+              const open = await undecided(action, Date.now() + 15_000);
+              if (open) return open;
+            }
             if (!result || store.getItem(key) !== before) return { state: "unavailable" };
             return result;
-          }
-          approval = hash;
+          } else approval = hash;
         }
+        if (intent === "settle") return { state: "check_required" };
         if (localApproval && approval !== localApproval) return { state: "unavailable" };
 
         if (intent === "check") {
@@ -247,6 +285,8 @@ export function createRecoveryWallet(options: WalletOptions, browser?: RecoveryB
   return {
     connect: () => run("connect"),
     check: () => run("check"),
+    /** "check_required" once the chain shows that a lost request bought nothing. */
+    settle: () => run("settle"),
     approve: () => run("approve"),
     buy: () => run("buy"),
     sending: () => dispatched,

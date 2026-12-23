@@ -263,7 +263,7 @@ async function submitSong(page: import("@playwright/test").Page, origin: string)
 
 const JARGON = /catalog|confirm|resume|check/i;
 
-test("a song reads as publishing from Post to View song, through server pauses, with no button to press", async ({
+test("a song reads as posting from Post to View song, through server pauses, with no button to press", async ({
   page,
 }) => {
   const state = {
@@ -277,22 +277,16 @@ test("a song reads as publishing from Post to View song, through server pauses, 
   try {
     await submitSong(page, srv.origin);
     const posted = page.locator("[data-posted-song]");
-    const heading = posted.getByRole("heading", { name: "Publishing your song", exact: true });
-    const bar = posted.getByRole("progressbar", { name: "Song publishing" });
+    const heading = posted.getByRole("heading", { name: "Posting your song", exact: true });
+    const read = (path: RegExp) => page.waitForResponse((reply) => path.test(reply.url()), { timeout: 6000 });
     await expect(heading).toBeVisible();
-    await expect(bar).toHaveAttribute("aria-valuenow", "1");
-    await expect(bar).toHaveAttribute("aria-valuemax", "6");
 
     // The server pauses at an unconfirmed step, then at the last one.
-    for (const [code, completed] of [
-      ["external_result_uncertain", 4],
-      ["catalog_pending", 5],
-    ] as const) {
+    for (const code of ["external_result_uncertain", "catalog_pending"]) {
       state.jobPhase = "uncertain";
       state.jobErrorCode = code;
-      state.completed = completed;
-      await expect(bar).toHaveAttribute("aria-valuenow", String(completed), { timeout: 6000 });
-      await expect(posted).toHaveAttribute("data-posted-song-status", "reconciling");
+      await read(/\/api\/jobs\//);
+      await expect(posted).toHaveAttribute("data-posted-song-status", "reconciling", { timeout: 6000 });
       await expect(heading).toBeVisible();
       await expect(posted).not.toContainText(JARGON);
       // Close is the only control.
@@ -302,17 +296,15 @@ test("a song reads as publishing from Post to View song, through server pauses, 
     // The feed card says the same and cannot be dismissed while unresolved.
     await page.locator("[data-posted-song-close]").click();
     const card = page.locator("[data-pending-song]");
-    await expect(card).toContainText("Publishing your song.");
+    await expect(card).toContainText("Posting your song.");
     await expect(card).not.toContainText(JARGON);
-    await expect(card.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "5");
     await expect(card.getByRole("button", { name: "Dismiss" })).toHaveCount(0);
     await page.locator("[data-pending-song-open-status]").click();
 
     // Published, but not in the feed yet: there is no song to view.
     state.jobPhase = "published";
     state.jobErrorCode = null;
-    state.completed = 6;
-    await expect(bar).toHaveAttribute("aria-valuenow", "6", { timeout: 6000 });
+    await read(/\/api\/feed/);
     await expect(heading).toBeVisible();
     await expect(posted.getByRole("link", { name: "View song" })).toHaveCount(0);
     const another = page.getByRole("button", { name: "Post another song", exact: true });
@@ -323,7 +315,7 @@ test("a song reads as publishing from Post to View song, through server pauses, 
       `/#song-${POST_ID}`,
       { timeout: 6000 },
     );
-    await expect(another).toBeVisible();
+    await expect(another).toHaveCount(0);
     expect(state.resumePosts).toBe(0);
   } finally {
     await srv.close();
@@ -344,7 +336,7 @@ test("a published song the feed never shows stops blocking another post after a 
   try {
     await page.clock.install();
     await submitSong(page, srv.origin);
-    const heading = page.getByRole("heading", { name: "Publishing your song", exact: true });
+    const heading = page.getByRole("heading", { name: "Posting your song", exact: true });
     const another = page.getByRole("button", { name: "Post another song", exact: true });
     await expect(heading).toBeVisible();
     // Later reads of the same state must not start the minute again.
@@ -352,6 +344,8 @@ test("a published song the feed never shows stops blocking another post after a 
     await expect(heading).toBeVisible();
     await expect(another).toHaveCount(0);
     await page.clock.runFor(16_000);
+    await expect(page.getByRole("heading", { name: "Posted", exact: true })).toBeVisible();
+    await expect(page.getByText("It doesn’t show here yet.", { exact: true })).toBeVisible();
     await expect(another).toBeVisible();
     await another.click();
     await expect(page.locator("#song-track-title")).toBeEditable();
@@ -377,7 +371,7 @@ test("unanswered status reads say so and recover by themselves when the connecti
   try {
     await submitSong(page, srv.origin);
     const posted = page.locator("[data-posted-song]");
-    const heading = posted.getByRole("heading", { name: "Publishing your song", exact: true });
+    const heading = posted.getByRole("heading", { name: "Posting your song", exact: true });
     await expect(heading).toBeVisible();
     state.failReads = true;
     // Each return to online reads at once instead of waiting out the slower timer.
@@ -427,7 +421,7 @@ test("reopening the page while its first status read fails still ends at View so
     await page.reload({ waitUntil: "domcontentloaded" });
     const posted = page.locator("[data-posted-song]");
     await expect(
-      posted.getByRole("heading", { name: "Publishing your song", exact: true }),
+      posted.getByRole("heading", { name: "Posting your song", exact: true }),
     ).toBeVisible({ timeout: 10000 });
     expect(state.failedReads).toBeGreaterThan(0);
     state.failReads = false;
@@ -444,8 +438,8 @@ test("reopening the page while its first status read fails still ends at View so
 });
 
 for (const [name, code, reason] of [
-  ["a music match", "recognition_music_match", "The audio matched an existing recording. Nothing was published."],
-  ["an unresolved audio check", "recognition_original_unresolved", "We couldn’t check this song’s audio. Nothing was published."],
+  ["a music match", "recognition_music_match", "It matches an existing recording."],
+  ["an unresolved audio check", "recognition_original_unresolved", "The audio check didn’t finish."],
 ] as const) test(`${name} ends the wait without retrying or showing provider details`, async ({ page }) => {
   const state = {
     jobPhase: "catalog_reserve",

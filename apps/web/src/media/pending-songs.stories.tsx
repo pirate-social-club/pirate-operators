@@ -11,7 +11,7 @@ const meta = {
     docs: {
       description: {
         component:
-          "Feed cards for submitted songs in progress, paused on the server, failure, published, and post-reload restored states.",
+          "Feed cards for submitted songs in progress, paused on the server, published, and post-reload restored states.",
       },
     },
   },
@@ -40,7 +40,6 @@ function PendingList(props: { items: readonly SongSubmissionItem[] }) {
       <PendingSongs
         items={props.items}
         onCheck={fn()}
-        onRetry={fn()}
         onDismiss={fn()}
         onOpenStatus={fn()}
       />
@@ -58,7 +57,6 @@ export const Processing: Story = {
             status: "processing",
             submissionId: baseItem.submissionId,
             phase: "analysis",
-            progress: { completed: 1, total: 6 },
           },
         },
       ]}
@@ -77,7 +75,6 @@ export const ProcessingSlow: Story = {
             status: "processing",
             submissionId: baseItem.submissionId,
             phase: "publish",
-            progress: { completed: 4, total: 6 },
           },
         },
       ]}
@@ -96,25 +93,6 @@ export const PausedOnServer: Story = {
             submissionId: baseItem.submissionId,
             resumable: true,
             reasonCode: "catalog_pending",
-            progress: { completed: 5, total: 6 },
-          },
-        },
-      ]}
-    />
-  ),
-};
-
-export const FailedRetryable: Story = {
-  render: () => (
-    <PendingList
-      items={[
-        {
-          ...baseItem,
-          view: {
-            status: "processing_failed",
-            submissionId: baseItem.submissionId,
-            reasonCode: "temporary_failure",
-            retryable: true,
           },
         },
       ]}
