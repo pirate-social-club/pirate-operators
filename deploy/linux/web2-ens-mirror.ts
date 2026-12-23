@@ -8,6 +8,7 @@ import {
   ENS_MIRROR_JOURNAL,
   MAX_JOURNAL_BYTES,
   mergePreservedMirrors,
+  mirrorsForNewPage,
   parseCheckedListenerReceipt,
   validateEnsMirrorConfig,
   validateJournal,
@@ -198,12 +199,14 @@ export async function ensMirrorPagesInUse(input: {
  * supplied) and appends the checked immutable rootCid through
  * deriveWeb2SuccessorInputs without mutating signed releases. A prior policy
  * that names its admission file needs the digest of the new file, because the
- * inherited one would switch the mirror off. */
+ * inherited one would switch the mirror off. With the pages in use, from
+ * ensMirrorPagesInUse, a full list makes room for the new page. */
 export function deriveWeb2EnsMirrorSuccessorInputs(
   baseInputs: Omit<Parameters<typeof deriveWeb2SuccessorInputs>[0], "mirrors">,
   admission: Web2EnsMirrorAdmission,
   activeMirrors: readonly string[] = [],
   admissionSha256?: string,
+  pagesInUse?: readonly string[],
 ) {
   insist(
     admissionSha256 === undefined
@@ -226,10 +229,9 @@ export function deriveWeb2EnsMirrorSuccessorInputs(
     409,
   );
   const existingMirrors = extractConfiguredMirrors(baseInputs.priorPolicy.graph);
-  const mirrors = mergePreservedMirrors(
-    [existingMirrors, activeMirrors],
-    verified.receipt.rootCid,
-  );
+  const mirrors = pagesInUse
+    ? mirrorsForNewPage([...existingMirrors, ...activeMirrors], pagesInUse, verified.receipt.rootCid)
+    : mergePreservedMirrors([existingMirrors, activeMirrors], verified.receipt.rootCid);
   const derived = deriveWeb2SuccessorInputs({
     ...baseInputs,
     mirrors,

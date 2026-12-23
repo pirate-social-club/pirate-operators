@@ -274,6 +274,27 @@ export function mergePreservedMirrors(
   return merged;
 }
 
+/** The list for a release with a new page. Every upgrade adds one, so a full
+ * list drops its oldest entries. The pages in use, installed and published, and
+ * the new one always stay. */
+export function mirrorsForNewPage(
+  listed: readonly string[],
+  pagesInUse: readonly string[],
+  rootCid: string,
+): string[] {
+  const kept = new Set(
+    [...pagesInUse, rootCid].map((cid) => canonicalBareCid(cid, "ens_mirror_cid_invalid")),
+  );
+  const all = [
+    ...new Set([
+      ...listed.map((cid) => canonicalBareCid(cid, "invalid_community_mirrors")),
+      ...kept,
+    ]),
+  ];
+  let surplus = all.length - MAX_MIRRORS;
+  return all.filter((cid) => kept.has(cid) || surplus-- <= 0);
+}
+
 /** Classify provider publish failures into sanitized actionable categories
  * without leaking tokens, URLs, or upstream error details. */
 export function classifyEnsPublishOutage(error: unknown): EnsPublishOutageCode {

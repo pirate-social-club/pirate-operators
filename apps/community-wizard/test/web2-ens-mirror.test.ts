@@ -35,6 +35,7 @@ import {
   createWeb2EnsMirrorSetup,
   IPNS_PUBLISH_TTL_SECONDS,
   IPNS_REFRESH_INTERVAL_SECONDS,
+  mirrorsForNewPage,
   validateEnsMirrorConfig,
   type CheckedListenerReceipt,
   type EnsListenerProvider,
@@ -2334,4 +2335,27 @@ test("after an upgrade the published page is renewed until the owner publishes t
     assert.equal((await after.renewIfDue()).outcome, "renewed");
   }
   assert.deepEqual(renewed, [next.rootCid, next.rootCid]);
+});
+
+test("a full list drops its oldest entries and never a page in use", async () => {
+  const pages = await Promise.all(Array.from({ length: 20 }, async (_, n) =>
+    CID.createV1(0x70, await sha256.digest(new TextEncoder().encode(`page-${n}`))).toString()));
+  const full = pages.slice(0, 16), next = pages[16]!, installed = full[15]!;
+
+  // The published page is the oldest entry, so the second oldest goes.
+  assert.deepEqual(mirrorsForNewPage(full, [installed, full[0]!], next), [full[0], ...full.slice(2), next]);
+  // Two pages missing from a full list need two places.
+  assert.deepEqual(mirrorsForNewPage(full, [pages[17]!], next), [...full.slice(2), pages[17], next]);
+  // With room, or with the same page again, everything stays as it was.
+  assert.deepEqual(mirrorsForNewPage(full.slice(0, 15), [full[0]!], next), [...full.slice(0, 15), next]);
+  assert.deepEqual(mirrorsForNewPage(full, [installed], installed), full);
+  assert.deepEqual(mirrorsForNewPage([], [], next), [next]);
+
+  // Twenty upgrades in a row, with the first page still the published one.
+  let list = [pages[0]!];
+  for (let n = 1; n < pages.length; n++) {
+    list = mirrorsForNewPage(list, [pages[n - 1]!, pages[0]!], pages[n]!);
+    assert.ok(list.length <= 16);
+    for (const page of [pages[0]!, pages[n - 1]!, pages[n]!]) assert.ok(list.includes(page));
+  }
 });
