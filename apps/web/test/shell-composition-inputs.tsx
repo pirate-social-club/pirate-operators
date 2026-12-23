@@ -247,6 +247,7 @@ export function ShellCompositionPreview(props: {
                       drawingId: "1",
                       ticketCount: 0,
                       mode: "quicknet-6343",
+                      chance: { numerator: "1", denominator: "2" },
                       opensAt: Date.now() - 60_000,
                       cutoffAt: Date.now() + 86_400_000,
                     },

@@ -94,7 +94,17 @@ export interface CommunityPagesProps {
 const back = () =>
   history.length > 1 ? history.back() : location.assign("/#/");
 
-function KaraokeDraw(props: { cutoffAt: number }) {
+/** "1 in 2", in lowest terms. */
+function chanceText(chance: { numerator: string; denominator: string }) {
+  let a = BigInt(chance.numerator), b = BigInt(chance.denominator);
+  while (b) [a, b] = [b, a % b];
+  return `${BigInt(chance.numerator) / a} in ${BigInt(chance.denominator) / a}`;
+}
+
+function KaraokeDraw(props: {
+  cutoffAt: number;
+  chance?: { numerator: string; denominator: string };
+}) {
   // The authenticated feed only returns open draws. Retire stale copy
   // even when the learner leaves this song open across the cutoff.
   const [closed, setClosed] = createSignal(false);
@@ -119,6 +129,9 @@ function KaraokeDraw(props: { cutoffAt: number }) {
           The first 500 accounts with a qualifying public Karaoke result enter
           automatically. Singing again won’t add another entry.
         </p>
+        <Show when={props.chance}>
+          {(chance) => <p>The song’s chance to win is {chanceText(chance())}.</p>}
+        </Show>
         <p class="text-muted-foreground">
           If the song wins, those accounts get equal shares. You need a palm
           scan only to claim your share in Wallet. Test tokens have no cash value.
@@ -266,13 +279,6 @@ export function CommunityPages(props: CommunityPagesProps) {
   ];
   const songActivities = () =>
     cardPost() ? detailActivities(cardPost()!.id) : [];
-  // With rewards on, the session decides between the gift button and the plain
-  // links. Until it is known, show neither, so nothing swaps under a finger.
-  const activitiesPending = () =>
-    props.rewards &&
-    !props.session &&
-    props.sessionPending === true &&
-    songActivities().length > 0;
   const songOffers = () =>
     props.session && props.rewards && cardPost()
       ? (props.offers?.offers.filter(
@@ -291,20 +297,22 @@ export function CommunityPages(props: CommunityPagesProps) {
         kind: "lottery" as const,
         terms: {
           title: "Karaoke draw",
-          content: () => <KaraokeDraw cutoffAt={offer.cutoffAt} />,
+          content: () => <KaraokeDraw cutoffAt={offer.cutoffAt} chance={offer.chance} />,
         },
       }));
-  // Offers need a session, so a visitor keeps the plain activity links.
-  // Only the Karaoke draw names the activity it pays. Label nothing else.
+  // Offers need a session, so a visitor sees only the activity links. Only
+  // Karaoke can earn, and only in an open draw: the gift lists nothing else.
   const songEarn = (): SongEarnActivity[] =>
     props.session && props.rewards
-      ? songActivities().map(({ id, label, href, onClick }) => ({
-          kind: id,
-          label,
-          href,
-          onClick,
-          rewards: id === "karaoke" ? drawRewards() : [],
-        }))
+      ? songActivities()
+          .filter(({ id }) => id === "karaoke" && drawRewards().length > 0)
+          .map(({ id, label, href, onClick }) => ({
+            kind: id,
+            label,
+            href,
+            onClick,
+            rewards: drawRewards(),
+          }))
       : [];
   // These offers name no activity, so no pill can carry their terms.
   const ticketTerms = () => (
@@ -503,7 +511,6 @@ export function CommunityPages(props: CommunityPagesProps) {
           loading={!props.feed && !props.error}
           error={!props.feed && props.error}
           activities={songActivities()}
-          activitiesPending={activitiesPending()}
           earnActivities={songEarn()}
           menuActions={
             cardPost()
@@ -621,7 +628,7 @@ export function CommunityPages(props: CommunityPagesProps) {
                 }}
               </Show>
               {ticketTerms()}
-              <Show when={cardPost() && props.session && props.rewards && songEarn().length === 0}>
+              <Show when={cardPost() && props.session && props.rewards && songActivities().length === 0}>
                 <a class={buttonVariants({ variant: "secondary", class: "md:hidden" })} href="/wallet">
                   Wallet
                 </a>
