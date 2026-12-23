@@ -91,11 +91,8 @@ export function BotPreview(props: {
         onBack={live}
         onDisconnect={skip}
         onReplace={() => go("connect-telegram")}
-        disconnectError={
-          screen === "telegram-disconnect-error" ? "Couldn’t disconnect from Telegram. Try again." : undefined
-        }
+        disconnectFailed={screen === "telegram-disconnect-error"}
         cleanupPending={screen === "telegram-cleanup-pending"}
-        cleanupMessage="The previous bot is still connected."
         onRetryCleanup={() => go("telegram-bot")}
       >
         <SetupField label="Bot token" type="password" value="TELEGRAMFIXTURE1" optional disabled />

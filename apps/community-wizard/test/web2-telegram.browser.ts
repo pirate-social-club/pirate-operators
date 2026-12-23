@@ -186,13 +186,13 @@ test("installed setup requires verified speech key, then paired operator connect
     f.telegram.setWebhookFailOnce = true;
     await tokenField.fill(bot1Token);
     await page.getByRole("button", { name: "Save", exact: true }).click();
-    await expect(page.getByText("Token saved. Couldn’t finish connecting. Check again.", { exact: true })).toBeVisible();
+    await expect(page.getByText("Token saved. Couldn’t finish connecting.", { exact: true })).toBeVisible();
     await expect(page.getByRole("button", { name: "Check again", exact: true })).toBeVisible();
     expect((await page.content()).includes(bot1Token)).toBe(false);
 
     await page.reload();
     await expect(heading("Connect Telegram")).toBeVisible();
-    await expect(page.getByText("Token saved. Couldn’t finish connecting. Check again.", { exact: true })).toBeVisible();
+    await expect(page.getByText("Token saved. Couldn’t finish connecting.", { exact: true })).toBeVisible();
     await page.getByRole("button", { name: "Check again", exact: true }).click();
 
     // Live page shows connected @harborlightsbot username.
@@ -204,13 +204,13 @@ test("installed setup requires verified speech key, then paired operator connect
     expect((await page.content()).includes(bot1Token)).toBe(false);
     expect((await lstat(f.telegramDirectory + "/bot-token.secret")).mode & 0o777).toBe(0o600);
 
-    // Reload keeps @harborlightsbot connected; opening shows bot page with Open in Telegram, Replace, Disconnect.
+    // Reload keeps @harborlightsbot connected; opening shows the bot page with its Telegram link, Replace and Disconnect.
     await page.reload();
     await expect(page.getByRole("button", { name: "Telegram bot @harborlightsbot", exact: true })).toBeVisible();
     await page.getByRole("button", { name: "Telegram bot @harborlightsbot", exact: true }).click();
     await expect(heading("Telegram")).toBeVisible();
     await expect(page.getByText("@harborlightsbot", { exact: true })).toBeVisible();
-    await expect(page.getByRole("link", { name: "Open in Telegram", exact: true })).toHaveAttribute(
+    await expect(page.getByRole("link", { name: "@harborlightsbot", exact: true })).toHaveAttribute(
       "href",
       "https://t.me/harborlightsbot",
     );
@@ -231,7 +231,7 @@ test("installed setup requires verified speech key, then paired operator connect
     f.telegram.setWebhookFailOnce = true;
     await page.getByLabel("Bot token").fill(bot2Token);
     await page.getByRole("button", { name: "Save", exact: true }).click();
-    await expect(page.getByText("Token saved. Couldn’t finish connecting. Check again.", { exact: true })).toBeVisible();
+    await expect(page.getByText("Token saved. Couldn’t finish connecting.", { exact: true })).toBeVisible();
     await expect(page.getByRole("button", { name: "Check again", exact: true })).toBeVisible();
     expect((await readFile(f.telegramDirectory + "/bot-token.secret", "utf8")).trim()).toBe(bot1Token);
     expect((await f.state()).telegram?.username).toBe("@harborlightsbot");
@@ -239,18 +239,18 @@ test("installed setup requires verified speech key, then paired operator connect
 
     await page.reload();
     await expect(heading("Connect Telegram")).toBeVisible();
-    await expect(page.getByText("Token saved. Couldn’t finish connecting. Check again.", { exact: true })).toBeVisible();
+    await expect(page.getByText("Token saved. Couldn’t finish connecting.", { exact: true })).toBeVisible();
     // Simulate previous-bot webhook deletion temporarily unavailable during
     // recovered promotion so cleanupPending stays true across reload: the UI
-    // runs its bounded automatic retry, surfaces "Retry cleanup" while still
+    // runs its bounded automatic retry, surfaces "Try again" while still
     // unavailable, and clears cleanupPending when retried after recovery.
     f.telegram.deleteWebhookUnavailable = true;
     await page.getByRole("button", { name: "Check again", exact: true }).click();
 
     await expect(heading("Telegram")).toBeVisible();
     await expect(page.getByText("@harbornightsbot", { exact: true })).toBeVisible();
-    await expect(page.getByText("Previous bot webhook wasn’t removed yet. Try again.", { exact: true })).toBeVisible();
-    await expect(page.getByRole("button", { name: "Retry cleanup", exact: true })).toBeVisible();
+    await expect(page.getByText("The previous bot is still connected.", { exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Try again", exact: true })).toBeVisible();
     await expect(page.getByRole("button", { name: "Replace", exact: true })).toBeDisabled();
     expect((await f.state()).telegram?.username).toBe("@harbornightsbot");
     expect((await f.state()).telegram?.generation).toBe(2);
@@ -259,22 +259,22 @@ test("installed setup requires verified speech key, then paired operator connect
     expect((await page.content()).includes(bot2Token)).toBe(false);
 
     // Reload while deleteWebhook is still unavailable: bounded auto-retry runs
-    // once and keeps TelegramBotPage with "Retry cleanup" surfaced.
+    // once and keeps TelegramBotPage with "Try again" surfaced.
     const deleteCallsBeforeReload = f.telegram.calls.filter((c) => c.method === "deleteWebhook" && c.botId === "9121969577").length;
     await page.reload();
     await expect(heading("Telegram")).toBeVisible();
-    await expect(page.getByText("Previous bot webhook wasn’t removed yet. Try again.", { exact: true })).toBeVisible();
-    await expect(page.getByRole("button", { name: "Retry cleanup", exact: true })).toBeVisible();
+    await expect(page.getByText("The previous bot is still connected.", { exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Try again", exact: true })).toBeVisible();
     await expect(page.getByRole("button", { name: "Replace", exact: true })).toBeDisabled();
     await expect.poll(() => f.telegram.calls.filter((c) => c.method === "deleteWebhook" && c.botId === "9121969577").length).toBe(
       deleteCallsBeforeReload + 1,
     );
     await checkLayout("telegram-cleanup-pending");
 
-    // Restore provider and click "Retry cleanup" -> clears cleanupPending,
+    // Restore provider and click "Try again" -> clears cleanupPending,
     // deletes bot 1 webhook, and returns to the live page.
     f.telegram.deleteWebhookUnavailable = false;
-    await page.getByRole("button", { name: "Retry cleanup", exact: true }).click();
+    await page.getByRole("button", { name: "Try again", exact: true }).click();
     await expect(heading("Your community is live")).toBeVisible();
     await expect(page.getByRole("button", { name: "Telegram bot @harbornightsbot", exact: true })).toBeVisible();
     expect((await f.state()).telegram?.cleanupPending).toBeUndefined();
@@ -292,9 +292,9 @@ test("installed setup requires verified speech key, then paired operator connect
     await expect(page.getByText("@harbornightsbot", { exact: true })).toBeVisible();
     f.telegram.deleteWebhookFailOnce = true;
     await page.getByRole("button", { name: "Disconnect", exact: true }).click();
-    await expect(page.getByText("Couldn’t disconnect from Telegram. Try again.", { exact: true })).toBeVisible();
+    await expect(page.getByText("Couldn’t disconnect @harbornightsbot.", { exact: true })).toBeVisible();
     await expect(page.getByRole("button", { name: "Replace", exact: true })).toBeDisabled();
-    await expect(page.getByRole("link", { name: "Open in Telegram" })).toHaveCount(0);
+    await expect(page.getByRole("link", { name: "@harbornightsbot" })).toHaveCount(0);
     await checkLayout("telegram-disconnect-error");
     await page.getByRole("button", { name: "Back", exact: true }).click();
     await expect(heading("Your community is live")).toBeVisible();
@@ -311,7 +311,7 @@ test("installed setup requires verified speech key, then paired operator connect
 
     await page.reload();
     await expect(heading("Telegram")).toBeVisible();
-    await expect(page.getByText("Couldn’t disconnect from Telegram. Try again.", { exact: true })).toBeVisible();
+    await expect(page.getByText("Couldn’t disconnect @harbornightsbot.", { exact: true })).toBeVisible();
     await expect(page.getByRole("button", { name: "Replace", exact: true })).toBeDisabled();
     await page.getByRole("button", { name: "Disconnect", exact: true }).click();
 

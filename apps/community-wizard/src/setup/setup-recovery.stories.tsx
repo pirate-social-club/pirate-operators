@@ -5,9 +5,10 @@ import {
   ConnectDomainPage,
   NamePage,
   StoragePage,
+  type DnsRecordStatus,
 } from "./setup-pages.tsx";
 import { SpeechPage } from "./speech-pages.tsx";
-import { PublishingGapPage, StatusPage, WaitPage } from "./setup-states.tsx";
+import { PublishingWaitPage, StatusPage, WaitPage } from "./setup-states.tsx";
 import { domain, publishRows, records, registerRows } from "./setup-story-fixtures.ts";
 
 // One story per page of Paper's recovery row, in order.
@@ -19,8 +20,8 @@ const meta = {
 export default meta;
 type Story = StoryObj<typeof meta>;
 const back = () => {};
-const withError = (index: number, error: NonNullable<(typeof records)[number]["error"]>, value?: string) =>
-  records.map((record, i) => (i === index ? { ...record, error, value: value ?? record.value } : record));
+const answered = (txt: DnsRecordStatus, a: DnsRecordStatus, value?: string) =>
+  records.map((record, i) => ({ ...record, status: i ? a : txt, value: (!i && value) || record.value }));
 
 export const NameEmpty: Story = {
   name: "name-empty",
@@ -32,28 +33,28 @@ export const AddDomainInvalid: Story = {
 };
 export const ConnectDomainNotFound: Story = {
   name: "connect-domain-not-found",
-  render: () => <ConnectDomainPage domain={domain} notice="not-found" onBack={back} records={records} />,
+  render: () => <ConnectDomainPage domain={domain} onBack={back} records={answered("found", "not-found")} />,
 };
 export const ConnectDomainMismatch: Story = {
   name: "connect-domain-mismatch",
-  render: () => <ConnectDomainPage domain={domain} onBack={back} records={withError(0, "mismatch")} />,
+  render: () => <ConnectDomainPage domain={domain} onBack={back} records={answered("mismatch", "found")} />,
 };
 export const ConnectDomainCheckFailed: Story = {
   name: "connect-domain-check-failed",
   render: () => (
-    <ConnectDomainPage domain={domain} notice="check-failed" onBack={back} records={records} />
+    <ConnectDomainPage domain={domain} checkFailed onBack={back} records={records} />
   ),
 };
 export const ConnectDomainValueChanged: Story = {
   name: "connect-domain-value-changed",
   render: () => (
-    <ConnectDomainPage domain={domain} onBack={back} records={withError(0, "changed", "p3Wn8sTe5Jd1")} />
+    <ConnectDomainPage domain={domain} onBack={back} records={answered("changed", "found", "p3Wn8sTe5Jd1")} />
   ),
 };
 export const ConnectDomainPointsElsewhere: Story = {
   name: "connect-domain-points-elsewhere",
   render: () => (
-    <ConnectDomainPage domain={domain} onBack={back} records={withError(1, "points-elsewhere")} />
+    <ConnectDomainPage domain={domain} onBack={back} records={answered("found", "points-elsewhere")} />
   ),
 };
 export const KeyRejected: Story = {
@@ -133,7 +134,7 @@ export const ConnectionLost: Story = {
 };
 export const PublishingGapReconnecting: Story = {
   name: "publishing-gap-reconnecting",
-  render: () => <PublishingGapPage reconnecting />,
+  render: () => <PublishingWaitPage reconnecting />,
 };
 export const SessionEnded: Story = {
   name: "session-ended",

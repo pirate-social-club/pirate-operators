@@ -495,7 +495,7 @@ test("enforces provider validators, busy serialization, 502 malformed provider r
   ]) {
     const classified = classifyEnsPublishOutage(new Error(code));
     assert.equal(classified, "ens_mirror_ipns_key_custody_conflict");
-    assert.match(ENS_FAILED[classified], /Don’t create a new one/);
+    assert.equal(ENS_FAILED[classified], "This Filebase account didn’t publish this name.");
   }
   assert.equal(
     classifyEnsPublishOutage(new Error("ens_key_missing")),
@@ -1039,7 +1039,7 @@ test("UI helpers require check=found, publishedCid=checkedCid, and mirrorAdmissi
   assert.equal(ensPageState(stalePublish)?.publishInput?.expectedRootCid, fx.rootCid);
   assert.equal(
     ensRenewalAlert(stalePublish),
-    "This name may no longer open your page. Choose Publish update. If that fails, ask the administrator of this server.",
+    "This name may no longer open your page.",
   );
 
   // A record that points elsewhere is named and never blocks a publication.
@@ -1081,12 +1081,12 @@ test("UI helpers require check=found, publishedCid=checkedCid, and mirrorAdmissi
   assert.equal(ensPageState(failing(2))?.publishInput, undefined);
   const repeated = ensPageState(failing(3));
   assert.equal(repeated?.attention, true);
-  assert.match(repeated?.renewal ?? "", /sign in to Filebase, then choose Publish update/);
+  assert.equal(repeated?.renewal, "Couldn’t renew it.");
   assert.equal(repeated?.publishInput?.expectedRootCid, fx.rootCid);
-  // It never says to publish while something blocks that.
+  // It never offers to publish while something blocks that.
   const blockedToo = ensPageState({ ...failing(3), storageReady: false });
   assert.equal(blockedToo?.attention, true);
-  assert.doesNotMatch(blockedToo?.renewal ?? "", /Publish update/);
+  assert.equal(blockedToo?.publishInput, undefined);
 });
 
 test("unattended renewal requires prior explicit publish, refreshes at 24h under live admission, backs off on failure without hot loop, and catches up on restart", async (t) => {
@@ -1977,6 +1977,97 @@ test("persists createdIpns on key/gen so retries after dag/import or name/publis
   assert.equal(occupiedJournal.createdIpns ?? null, null);
 });
 
+test("after a failed first publish, a changed plan or account can publish once, and a published name keeps its key", async (t) => {
+  const fx = await makeFixtureArtifacts();
+  const dir = await mkdtemp(join(tmpdir(), "wizard-ens-account-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const publishBody = {
+    confirmPublish: true,
+    expectedEns: "harbor.eth",
+    expectedRootCid: fx.rootCid,
+    expectedCarSha256: fx.carSha256,
+  };
+  // Two Filebase accounts. Each makes its own key for the same label.
+  const makeAccount = (ipns: string) => ({ ipns, full: false, key: false, pinned: false, generated: 0, publishes: 0, path: "" });
+  const first = { ...makeAccount(fx.ipnsKey), full: true };
+  const second = makeAccount(fx.otherIpnsKey);
+  let account = first;
+  let failPublish = true;
+  const setup = await createWeb2EnsMirrorSetup({
+    directory: dir,
+    ipnsCredential: makeIpnsCredential(SECRET_TOKEN),
+    checkedListener: { receipt: fx.receipt, loadCar: async () => fx.car },
+    ensConfig: { rpcUrl: RPC_URL, keyLabel: "community-listener", allowCreate: true },
+    mirrorAdmission: createOriginMirrorAdmissionVerifier({
+      transport: async () =>
+        Response.json({
+          schema: "pirate.community-client-config/1",
+          canonicalOrigin: CANONICAL_ORIGIN,
+          communityId: COMMUNITY_ID,
+          mirrors: [fx.rootCid],
+        }),
+    }),
+    fetcher: async (input) => {
+      const url = new URL(input instanceof Request ? input.url : input.toString());
+      switch (url.pathname) {
+        case "/api/v0/key/list":
+          return Response.json({ Keys: account.key ? [{ Name: "community-listener", Id: account.ipns }] : [] });
+        case "/api/v0/key/gen":
+          if (account.full)
+            return Response.json(
+              { Message: "You've reached the maximum number of names for your plan.", Code: 1, Type: "error" },
+              { status: 400 },
+            );
+          account.generated += 1;
+          account.key = true;
+          return Response.json({ Name: "community-listener", Id: account.ipns });
+        case "/api/v0/pin/ls":
+          return account.pinned
+            ? Response.json({ Keys: { [fx.rootCid]: { Type: "recursive" } } })
+            : Response.json({ Message: "path is not pinned", Type: "error" }, { status: 500 });
+        case "/api/v0/dag/import":
+          account.pinned = true;
+          return new Response(JSON.stringify({ Root: { Cid: { "/": fx.rootCid }, PinErrorMsg: "" } }) + "\n");
+        case "/api/v0/name/publish":
+          if (failPublish) return new Response("gateway timeout", { status: 504 });
+          account.publishes += 1;
+          account.path = url.searchParams.get("arg") ?? "";
+          return Response.json({ Name: account.ipns, Value: account.path });
+        case "/api/v0/name/resolve":
+          return account.path
+            ? Response.json({ Path: account.path })
+            : Response.json({ Message: "could not resolve name", Type: "error" }, { status: 500 });
+        default:
+          throw new Error(`unexpected ${url.pathname}`);
+      }
+    },
+  });
+  const publish = () => setup.act("ens-publish", publishBody, fx.selection);
+  const failed = (errorCode: string) => ({ action: "ens-publish", state: "unavailable", errorCode });
+  await setup.act("ens-select", { ens: "harbor.eth" }, fx.selection);
+
+  // The plan is full, and then it is not. The key is made, and publishing fails.
+  assert.deepEqual(await publish(), failed("ens_mirror_ipns_quota_exceeded"));
+  first.full = false;
+  assert.deepEqual(await publish(), failed("ens_mirror_publish_unavailable"));
+  assert.deepEqual([first.generated, first.publishes], [1, 0]);
+
+  // Storage gets another account's key. That account makes its own key once.
+  account = second;
+  assert.deepEqual(await publish(), failed("ens_mirror_publish_unavailable"));
+  failPublish = false;
+  const published = await publish();
+  assert.equal(published.state, "published");
+  assert.equal(published.ipns, fx.otherIpnsKey);
+  assert.deepEqual([first.publishes, second.generated, second.publishes], [0, 1, 1]);
+  assert.equal((await setup.read(fx.selection)).ipns, fx.otherIpnsKey);
+
+  // The owner's record now names this key, so no other account may replace it.
+  account = makeAccount(fx.ipnsKey);
+  assert.deepEqual(await publish(), failed("ens_mirror_ipns_key_missing"));
+  assert.deepEqual([account.generated, account.publishes], [0, 0]);
+});
+
 test("act('ens-publish') calls verifyAdmission before loadCar and ipnsCredential.useIpnsToken, failing closed on tampered or removed admission", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "wizard-ens-verify-adm-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -2229,7 +2320,7 @@ test("HTTP 400 IPNS quota surfaces ens_mirror_ipns_quota_exceeded and exact publ
   });
   assert.equal(listCalls, 1);
   if (outcome.action === "ens-publish" && outcome.state === "unavailable") {
-    assert.equal(ENS_FAILED[outcome.errorCode], "Filebase allows no further name on this plan.");
+    assert.equal(ENS_FAILED[outcome.errorCode], "Your Filebase plan has no names left.");
   }
 
   const parsedRenewal = parseRenewalState({
@@ -2266,10 +2357,10 @@ test("HTTP 400 IPNS quota surfaces ens_mirror_ipns_quota_exceeded and exact publ
   };
   assert.equal(
     ensRenewalAlert({ ...baseView, publishedStale: true }),
-    "This name may no longer open your page. Filebase allows no further name on this plan. Change your Filebase plan or remove a name there.",
+    "This name may no longer open your page. Your Filebase plan has no names left.",
   );
   assert.equal(
     ensRenewalAlert({ ...baseView, publishedStale: false }),
-    "Filebase allows no further name on this plan.",
+    "Your Filebase plan has no names left.",
   );
 });

@@ -144,9 +144,20 @@ export function SetupRail(props: { step: RailStep }) {
   );
 }
 
+/** One line with a link inside its sentence. */
+export interface SetupLinkLine {
+  before: string;
+  link: { label: string; href: string };
+  after?: string;
+}
+
 export interface SetupHeadingProps {
   title: string;
-  line?: string;
+  /** At most one line. An error takes its place. */
+  line?: string | SetupLinkLine;
+  error?: string | SetupLinkLine;
+  /** Where this page is in its set, such as "3 of 4". */
+  count?: string;
   onBack?: () => void;
 }
 
@@ -168,18 +179,62 @@ export function SetupBack(props: { onBack?: () => void }) {
   );
 }
 
+function LineText(props: { line: string | SetupLinkLine }) {
+  const linked = () => (typeof props.line === "object" ? props.line : undefined);
+  return (
+    <Show when={linked()} fallback={props.line as string}>
+      {(line) => (
+        <>
+          {line().before}
+          <a
+            class="font-medium text-primary-text underline-offset-4 hover:underline"
+            href={line().link.href}
+            rel="noreferrer"
+            target="_blank"
+          >
+            {line().link.label}
+          </a>
+          {line().after}
+        </>
+      )}
+    </Show>
+  );
+}
+
 export function SetupHeading(props: SetupHeadingProps) {
   return (
     <div class="flex flex-col gap-5">
-      <SetupBack onBack={props.onBack} />
+      <Show when={props.count} fallback={<SetupBack onBack={props.onBack} />}>
+        {(count) => (
+          <div class="flex min-h-10 items-center justify-between">
+            <span>
+              <SetupBack onBack={props.onBack} />
+            </span>
+            <span class="text-sm leading-5 text-muted-foreground">{count()}</span>
+          </div>
+        )}
+      </Show>
       <div class="flex flex-col gap-2">
         <Type as="h1" class="text-[32px] leading-10 tracking-[-0.025em]" variant="h1">
           {props.title}
         </Type>
-        <Show when={props.line}>
-          <Type as="p" class="text-muted-foreground" variant="body">
-            {props.line}
-          </Type>
+        <Show
+          when={props.error}
+          fallback={
+            <Show when={props.line}>
+              {(line) => (
+                <Type as="p" class="text-muted-foreground" variant="body">
+                  <LineText line={line()} />
+                </Type>
+              )}
+            </Show>
+          }
+        >
+          {(error) => (
+            <SetupAlert>
+              <LineText line={error()} />
+            </SetupAlert>
+          )}
         </Show>
       </div>
     </div>
@@ -215,9 +270,8 @@ export function SetupAction(props: SetupActionProps) {
 
 export interface SetupKeyFormProps {
   title: string;
-  line: string;
-  /** Where the key is made, such as the provider's key page. */
-  link: { label: string; href: string };
+  /** What to make, with a link to where the key is made. */
+  line: SetupLinkLine;
   label: string;
   value: string;
   onInput?: (value: string) => void;
@@ -245,14 +299,6 @@ export function SetupKeyForm(props: SetupKeyFormProps) {
   return (
     <>
       <SetupHeading line={props.line} onBack={props.onBack} title={props.title} />
-      <a
-        class="self-start text-base font-semibold leading-6 text-primary-text underline-offset-4 hover:underline"
-        href={props.link.href}
-        rel="noreferrer"
-        target="_blank"
-      >
-        {props.link.label}
-      </a>
       <SetupField
         error={props.error}
         label={props.label}
@@ -406,7 +452,7 @@ export function SetupField(props: SetupFieldProps) {
       <div class={props.suffix ? "relative" : "contents"}>
         <TextFieldInput
           autocomplete={props.autocomplete ?? "off"}
-          class={cn("px-3 data-[invalid]:border-destructive", props.suffix && "pe-32")}
+          class={cn("px-3 data-[invalid]:border-destructive", props.note && "border-destructive", props.suffix && "pe-32")}
           disabled={props.disabled}
           inputmode={props.inputmode}
           placeholder={props.placeholder}

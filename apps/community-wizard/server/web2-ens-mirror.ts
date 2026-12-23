@@ -658,17 +658,16 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
         );
 
         let effectivePinnedIpns = pinnedIpns;
-        let result: unknown;
-        try {
-          result = await input.ipnsCredential.useIpnsToken(async (token) =>
+        const publish = (allowKey: boolean) =>
+          input.ipnsCredential.useIpnsToken(async (token) =>
             provider.publishEnsListener({
               token,
               car,
               carSha256: receipt.carSha256,
               rootCid: receipt.rootCid,
               keyLabel: ensConfig.keyLabel,
-              ...(pinnedIpns !== undefined ? { expectedIpns: pinnedIpns } : {}),
-              allowCreate,
+              ...(effectivePinnedIpns !== undefined ? { expectedIpns: effectivePinnedIpns } : {}),
+              allowCreate: allowKey,
               allowLostPublishRecovery: !isSamePointerRepublish,
               onKeyCreated: async (rawIpns) => {
                 let createdIpns: string;
@@ -708,6 +707,26 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
               ...(input.fetcher ? { fetcher: input.fetcher } : {}),
             }),
           );
+        let result: unknown;
+        try {
+          try {
+            result = await publish(allowCreate);
+          } catch (error) {
+            // Nothing was recorded as published with this key, and the account
+            // no longer holds it: storage now has another account's key, or the
+            // key was deleted. The provider looks for the key before it writes
+            // anything, so one new key is made. A published name keeps its key.
+            if (
+              state.published ||
+              !state.createdIpns ||
+              ensConfig.expectedIpns ||
+              !ensConfig.allowCreate ||
+              !(error instanceof Error && error.message === "ens_key_missing")
+            )
+              throw error;
+            effectivePinnedIpns = undefined;
+            result = await publish(true);
+          }
         } catch (error) {
           if (error instanceof CommunityError) throw error;
           return {

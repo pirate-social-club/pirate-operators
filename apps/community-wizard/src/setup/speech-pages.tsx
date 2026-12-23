@@ -33,10 +33,10 @@ export function SpeechPage(props: SpeechPageProps) {
         code={error()?.code}
         error={error()?.inField ? error()!.message : undefined}
         label="ElevenLabs key"
-        line="Create a key with Speech to Text, Forced Alignment and User read."
-        link={{
-          label: "Open ElevenLabs",
-          href: props.elevenLabsUrl ?? "https://elevenlabs.io/app/developers/api-keys",
+        line={{
+          before: "Create a key in ",
+          link: { label: "ElevenLabs", href: props.elevenLabsUrl ?? "https://elevenlabs.io/app/developers/api-keys" },
+          after: " with Speech to Text, Forced Alignment and User read.",
         }}
         note={error()?.inField ? undefined : error()?.message}
         onAction={props.onContinue}

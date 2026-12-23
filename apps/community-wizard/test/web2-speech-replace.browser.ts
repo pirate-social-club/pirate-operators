@@ -21,7 +21,7 @@ const savedKey = "sk_fixture_speech_preverified";
 const newKey = "sk_fixture_speech_replacement";
 const badKey = "sk_fixture_speech_mistyped";
 const keys = [savedKey, newKey, badKey];
-const unconfirmed = "Couldn’t confirm the key was saved. Check again.";
+const unconfirmed = "Couldn’t confirm the key was saved.";
 const replaceHeading = "Replace ElevenLabs key";
 
 async function wizard(page: Page, context: BrowserContext, { telegram = false } = {}) {
@@ -102,7 +102,7 @@ test.describe("ElevenLabs key replacement", () => {
       const field = page.getByLabel("ElevenLabs key");
       await expect(field).toHaveAttribute("type", "password");
       await expect(field).toHaveValue("");
-      await expect(page.getByRole("link", { name: "Open ElevenLabs" })).toHaveAttribute(
+      await expect(page.getByRole("link", { name: "ElevenLabs" })).toHaveAttribute(
         "href",
         "https://elevenlabs.io/app/developers/api-keys",
       );

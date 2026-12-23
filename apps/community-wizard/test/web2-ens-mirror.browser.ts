@@ -383,7 +383,7 @@ test("Status publishes the ENS name set on the server with one click, shows Cont
       expect(body.code).toBe("ens_mirror_credential_unavailable");
       expect(JSON.stringify(body).includes(projected)).toBe(false);
       expect((await refresh).status()).toBe(200);
-      await expect(page.getByText("Storage isn’t connected. Connect it first.", { exact: true })).toBeVisible();
+      await expect(page.getByText("Storage isn’t connected.", { exact: true })).toBeVisible();
       await expect(publishButton).toHaveCount(0);
       expect(providerCalls).toBe(0);
       expect(tokenReads).toBe(0);
@@ -399,7 +399,7 @@ test("Status publishes the ENS name set on the server with one click, shows Cont
     const saved = await readFile(journal, "utf8");
     await page.reload();
     await open();
-    await expect(page.getByText("Storage isn’t connected. Connect it first.")).toBeVisible();
+    await expect(page.getByText("Storage isn’t connected.")).toBeVisible();
     await expect(publishButton).toHaveCount(0);
     await back();
     await writeFile(tokenFile + ".next", projected, { mode: 0o600 });
@@ -434,7 +434,7 @@ test("Status publishes the ENS name set on the server with one click, shows Cont
     await open();
     const checkBtn = page.getByRole("button", { name: "Check", exact: true });
     const connected = page.getByText("Connected", { exact: true });
-    const notFound = page.getByText("Not found yet. It can take a few minutes.");
+    const notFound = page.getByRole("heading", { name: "Looking for your record", exact: true });
     const looks = () => received.filter((path) => path.endsWith("/ens-check")).length;
     expect(looks()).toBe(0);
     await checkBtn.click();
@@ -445,10 +445,10 @@ test("Status publishes the ENS name set on the server with one click, shows Cont
     const failedFrom = looks();
     await expect.poll(looks, { timeout: 15_000 }).toBeGreaterThan(failedFrom);
     await expect(notFound).toBeVisible();
-    await expect(page.getByText("Couldn’t check right now. Try again.")).toHaveCount(0);
+    await expect(page.getByText("Couldn’t check right now.")).toHaveCount(0);
     failEnsRpc = false;
     ensContenthash = elsewhereContenthash;
-    await expect(page.getByText("Content points to another page now.")).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByText(/^Content points to another page\./)).toBeVisible({ timeout: 30_000 });
     await expect(checkBtn).toBeEnabled();
     await expect(connected).toHaveCount(0);
 
@@ -517,7 +517,7 @@ test("Status publishes the ENS name set on the server with one click, shows Cont
     await expect(row).toContainText("Needs attention");
     await expect(row).not.toContainText("Connected");
     await open();
-    await expect(page.getByText("This name may no longer open your page.")).toBeVisible();
+    await expect(page.getByText(/^This name may no longer open your page\./)).toBeVisible();
     await expect(page.getByRole("button", { name: "Publish update", exact: true })).toBeEnabled();
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));

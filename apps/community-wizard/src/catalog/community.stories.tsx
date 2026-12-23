@@ -87,7 +87,7 @@ export const SkipTelegram: Story = {
     await userEvent.click(screen.getByRole("button", { name: "Skip Telegram" }));
     await userEvent.click(await screen.findByRole("button", { name: "Connect wallet" }));
     await expect(await screen.findByText("Skipped")).toBeVisible();
-    await expect(screen.getByText("Approval 1 of 3")).toBeVisible();
+    await expect(screen.getByText("1 of 3")).toBeVisible();
   },
 };
 

@@ -60,14 +60,12 @@ test("the owner can leave after registration, and the page notices when publishi
     await expect
       .poll(async () => (await f.state()).enrollment?.operations.some((op) => op.kind === "registration"))
       .toBe(true);
-    await expect(heading("You can leave now")).toHaveCount(0);
+    await expect(heading("Waiting for publishing")).toHaveCount(0);
     await f.mine();
 
     // The registration is recorded and publishing is not delivered.
-    await expect(heading("You can leave now")).toBeVisible({ timeout: 15_000 });
-    await expect(text("Your operator will tell you when approval 3 is ready. Come back in this browser.")).toBeVisible();
-    await expect(text("Your first song needs three MP3 files: the full song, the instrumental and the vocals.")).toBeVisible();
-    await expect(text("Preparing publishing")).toBeVisible();
+    await expect(heading("Waiting for publishing")).toBeVisible({ timeout: 15_000 });
+    await expect(text("Your server operator turns it on. You can leave this page.")).toBeVisible();
     await expect(reviewLimits).toHaveCount(0);
     await expect(page).toHaveTitle(ordinaryTitle);
     for (const [width, height] of [[1440, 900], [390, 844]] as const) {
@@ -78,7 +76,7 @@ test("the owner can leave after registration, and the page notices when publishi
     // A reload keeps the page. It then only reads: not before 15 seconds, and
     // at once when the tab is shown again.
     await page.reload();
-    await expect(heading("You can leave now")).toBeVisible();
+    await expect(heading("Waiting for publishing")).toBeVisible();
     actions = 0;
     const opened = stateReads;
     await context.clock.fastForward(5_000);
@@ -93,27 +91,27 @@ test("the owner can leave after registration, and the page notices when publishi
     await page.route("**/api/web2/state", (route) => route.abort(), { times: 1 });
     await nextRead(tick);
     await expect(text("Reconnecting. Your setup is saved.")).toBeVisible();
-    await expect(heading("You can leave now")).toBeVisible();
+    await expect(heading("Waiting for publishing")).toBeVisible();
     await nextRead(tick);
-    await expect(text("Preparing publishing")).toBeVisible();
+    await expect(text("Your server operator turns it on. You can leave this page.")).toBeVisible();
 
     // A delivery that cannot be authenticated is not ready.
     delivery = "invalid";
     await nextRead(tick);
     expect((await f.state()).publishingDelivery).toBe("waiting");
-    await expect(heading("You can leave now")).toBeVisible();
+    await expect(heading("Waiting for publishing")).toBeVisible();
 
     // An ended login says what to do, and stops the reads.
     await page.route("**/api/web2/state", (route) => route.fulfill({ status: 401, body: "Unavailable" }), { times: 1 });
     await nextRead(() => show("visible"));
     await expect(heading("Setup session ended")).toBeVisible();
-    await expect(text("You’re signed out of setup. Contact your operator to continue.")).toBeVisible();
+    await expect(text("Ask your server operator to restart setup.")).toBeVisible();
     await expect(page).toHaveTitle(ordinaryTitle);
     const ended = stateReads;
     await context.clock.fastForward(30_000);
     expect(stateReads).toBe(ended);
     await page.getByRole("button", { name: "Reload", exact: true }).click();
-    await expect(heading("You can leave now")).toBeVisible();
+    await expect(heading("Waiting for publishing")).toBeVisible();
 
     // Publishing becomes ready while the page is open.
     delivery = "ready";

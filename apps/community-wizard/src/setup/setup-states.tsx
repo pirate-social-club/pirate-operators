@@ -129,19 +129,20 @@ export function WaitPage(props: WaitPageProps) {
   );
 }
 
-const FIRST_SONG = "Your first song needs three MP3 files: the full song, the instrumental and the vocals.";
-
-/** The owner's break before approval 3, while the operator delivers publishing. */
-export function PublishingGapPage(props: { reconnecting?: boolean }) {
+/** Before approval 3, until the operator has delivered publishing. */
+export function PublishingWaitPage(props: { reconnecting?: boolean }) {
   return (
     <SetupShell>
-      <section aria-live="polite" class="flex flex-col items-center gap-5">
-        <IconCheckCircle class="size-14 text-success" />
-        <StateText line="Your operator will tell you when approval 3 is ready. Come back in this browser." title="You can leave now" />
-        <Type as="p" class="text-center text-sm text-muted-foreground" variant="body">
-          {props.reconnecting ? "Reconnecting. Your setup is saved." : "Preparing publishing"}
-        </Type>
-        <Type as="p" class="text-center" variant="body">{FIRST_SONG}</Type>
+      <section aria-busy="true" aria-live="polite" class="flex flex-col items-center gap-5">
+        <Spinner class="size-14 text-primary" />
+        <StateText
+          line={
+            props.reconnecting
+              ? "Reconnecting. Your setup is saved."
+              : "Your server operator turns it on. You can leave this page."
+          }
+          title="Waiting for publishing"
+        />
       </section>
     </SetupShell>
   );
@@ -149,20 +150,33 @@ export function PublishingGapPage(props: { reconnecting?: boolean }) {
 
 type StatusKind = "live" | "stopped" | "cant-continue" | "transaction-failed" | "connection-lost" | "session-ended";
 
-const STATUSES: Record<Exclude<StatusKind, "live">, { title: string; line: string; detail?: string; action?: string }> = {
+interface Status {
+  title: string;
+  line: string;
+  /** Colour of the mark. Red when it is not given. */
+  mark?: string;
+  action?: "Try again" | "Reload";
+}
+
+const STATUSES: Record<Exclude<StatusKind, "live">, Status> = {
   stopped: { title: "Setup stopped", line: "Your progress is saved.", action: "Try again" },
-  "cant-continue": { title: "Setup can’t continue", line: "This server can’t install communities." },
+  "cant-continue": {
+    title: "This server isn’t ready",
+    line: "Ask your server operator to finish setting it up.",
+    mark: "text-warning",
+    action: "Reload",
+  },
   // Final: a reverted network transaction does not change by retrying.
-  "transaction-failed": { title: "Setup can’t continue", line: "A network transaction failed." },
+  "transaction-failed": { title: "Setup can’t continue", line: "A transaction failed. Contact your server operator." },
   "connection-lost": {
     title: "Lost connection to your server",
-    line: "Run your ssh command again, then reload this page.",
+    line: "Reconnect, then reload this page.",
     action: "Reload",
   },
   "session-ended": {
     title: "Setup session ended",
-    line: "Your community keeps running.",
-    detail: "You’re signed out of setup. Contact your operator to continue.",
+    line: "Ask your server operator to restart setup.",
+    mark: "text-muted-foreground",
     action: "Reload",
   },
 };
@@ -175,8 +189,9 @@ export interface StatusPageProps {
   href?: string;
   /** Stopped only: validated runner code. Kept as an attribute, never printed. */
   code?: string;
-  /** Stopped only: runner correction or pending-step message. */
+  /** Stopped only: runner correction or pending-step message, in place of the line. */
   detail?: string;
+  /** Omit it for Reload, which then loads this page again. */
   onAction?: () => void;
   /** Live only: rows below, such as Telegram. */
   children?: JSX.Element;
@@ -200,9 +215,6 @@ export function StatusPage(props: StatusPageProps) {
             <>
               <IconCheckCircle class="size-14 text-success" />
               <StateText line={props.domain} title="Your community is live" />
-              <Type as="p" class="text-center text-sm text-muted-foreground" variant="body">
-                Post when your operator says the site is ready. {FIRST_SONG}
-              </Type>
               <div class="flex justify-center pt-2">
                 <a class={cn(buttonVariants({ size: "lg" }), "px-7")} href={props.href ?? `https://${props.domain}`}>
                   Open community
@@ -213,19 +225,16 @@ export function StatusPage(props: StatusPageProps) {
         >
           {(status) => (
             <>
-              <IconWarningCircle class="size-14 text-destructive-text" />
-              <StateText line={status().line} title={status().title} />
-              <Show when={stopped()?.detail ?? status().detail}>
-                {(detail) => (
-                  <Type as="p" class="max-w-md text-center text-sm text-muted-foreground" variant="body">
-                    {detail()}
-                  </Type>
-                )}
-              </Show>
+              <IconWarningCircle class={cn("size-14", status().mark ?? "text-destructive-text")} />
+              <StateText line={stopped()?.detail ?? status().line} title={status().title} />
               <Show when={status().action}>
                 {(action) => (
                   <div class="flex justify-center pt-2">
-                    <Button class="px-7" onClick={props.onAction} size="lg">
+                    <Button
+                      class="px-7"
+                      onClick={props.onAction ?? (action() === "Reload" ? () => window.location.reload() : undefined)}
+                      size="lg"
+                    >
                       {action()}
                     </Button>
                   </div>
