@@ -39,6 +39,7 @@ import {
 } from "./dance-review-controller.ts";
 import {
   dancePublicationPending,
+  danceAwaitingReview,
   danceCanTryAgain,
   danceResultPresentation,
   danceReviewEditable,
@@ -253,6 +254,11 @@ export function DanceReviewPage(props: {
     (phase() === "ready"
       ? ready()?.result.kind === "local_recording"
       : resumable());
+  const footerNotice = () => (phase() !== "error" && !sendUnknown() ? notice() : "");
+  const resultLine = (result: DanceResult) =>
+    result.kind === "local_recording" && expired() && !retainedConfirmed()
+      ? "This recording was not submitted for review."
+      : danceAwaitingReview(result) ? "" : danceResultPresentation(result).detail;
   /** What the page shows, unless the question of the send comes first. */
   const shown = () => (sendUnknown() ? undefined : ready());
 
@@ -714,56 +720,61 @@ export function DanceReviewPage(props: {
                         ? "Not submitted"
                         : danceResultPresentation(view().result).title}
                   </Type>
+                  {/* One line: what just happened, else the result, else what was sent. */}
                   <Show
-                    when={(() => {
-                      const res = view().result;
-                      return res.kind === "review" ? res.review : null;
-                    })()}
+                    when={footerNotice() || resultLine(view().result)}
+                    fallback={
+                      <Show
+                        when={(() => {
+                          const res = view().result;
+                          return res.kind === "review" ? res.review : null;
+                        })()}
+                      >
+                        {(submittedReview) => (
+                          <p class="text-muted-foreground" data-dance-submitted-meta>
+                            <Show
+                              when={props.songLabel}
+                              fallback={
+                                <>
+                                  Sent{" "}
+                                  <time
+                                    datetime={new Date(
+                                      submittedReview().receipt.trustedSubmittedAtMs,
+                                    ).toISOString()}
+                                  >
+                                    {formatSubmittedDay(
+                                      submittedReview().receipt.trustedSubmittedAtMs,
+                                    )}
+                                  </time>
+                                </>
+                              }
+                            >
+                              {(label) => (
+                                <>
+                                  {label()} · sent{" "}
+                                  <time
+                                    datetime={new Date(
+                                      submittedReview().receipt.trustedSubmittedAtMs,
+                                    ).toISOString()}
+                                  >
+                                    {formatSubmittedDay(
+                                      submittedReview().receipt.trustedSubmittedAtMs,
+                                    )}
+                                  </time>
+                                </>
+                              )}
+                            </Show>
+                          </p>
+                        )}
+                      </Show>
+                    }
                   >
-                    {(submittedReview) => (
-                      <p class="text-muted-foreground" data-dance-submitted-meta>
-                        <Show
-                          when={props.songLabel}
-                          fallback={
-                            <>
-                              Sent{" "}
-                              <time
-                                datetime={new Date(
-                                  submittedReview().receipt.trustedSubmittedAtMs,
-                                ).toISOString()}
-                              >
-                                {formatSubmittedDay(
-                                  submittedReview().receipt.trustedSubmittedAtMs,
-                                )}
-                              </time>
-                            </>
-                          }
-                        >
-                          {(label) => (
-                            <>
-                              {label()} · sent{" "}
-                              <time
-                                datetime={new Date(
-                                  submittedReview().receipt.trustedSubmittedAtMs,
-                                ).toISOString()}
-                              >
-                                {formatSubmittedDay(
-                                  submittedReview().receipt.trustedSubmittedAtMs,
-                                )}
-                              </time>
-                            </>
-                          )}
-                        </Show>
+                    {(line) => (
+                      <p role={footerNotice() ? "status" : undefined} class="max-w-md text-muted-foreground">
+                        {line()}
                       </p>
                     )}
                   </Show>
-                  <p class="max-w-md text-muted-foreground">
-                    {view().result.kind === "local_recording" &&
-                    expired() &&
-                    !retainedConfirmed()
-                      ? "This recording was not submitted for review."
-                      : danceResultPresentation(view().result).detail}
-                  </p>
                 </div>
               </section>
               <Show
@@ -826,7 +837,7 @@ export function DanceReviewPage(props: {
               : "relative z-20 mt-auto flex flex-col gap-3 border-t border-border-soft px-4 pb-[max(1rem,env(safe-area-inset-bottom))] pt-3 md:px-0 md:pb-0 md:pt-5"
           }
         >
-          <Show when={notice() && phase() !== "error" && !sendUnknown()}><p role="status" class="rounded-xl bg-background/95 p-3 text-sm">{notice()}</p></Show>
+          <Show when={(fullMedia() || !shown()) && footerNotice()}><p role="status" class="rounded-xl bg-background/95 p-3 text-sm">{notice()}</p></Show>
           <Show when={shown()}>{(view) => <>
             <Show when={!expired() && view().result.state === "uploaded" && postingAllowed() && privatePractice() && publicationAvailable()}>
               <label class="flex items-center justify-between gap-3 rounded-xl bg-background/95 p-3 text-sm text-foreground">
@@ -902,7 +913,7 @@ export function DanceReviewPage(props: {
             >
               <Show when={editable() && !fullMedia()}><Button variant="secondary" class="h-12 w-full rounded-xl md:w-auto md:px-5" disabled={previewStatus() === "loading"} onClick={() => void play()}>Preview recording</Button></Show>
               <Show when={view().result.kind === "review" && danceReviewEditable(view().result)}>
-                <Button variant="secondary" class="h-12 w-full rounded-xl md:w-auto md:px-5" disabled={writeBlocked()} onClick={() => setConfirmCancel(true)}>Cancel review</Button>
+                <Button variant="secondary" class="h-12 w-full rounded-xl md:w-auto md:px-5" disabled={writeBlocked()} onClick={() => setConfirmCancel(true)}>Cancel</Button>
               </Show>
               <Show when={provided.onTryAgain && danceCanTryAgain(view().result)}>
                 <Button class="h-12 w-full rounded-xl md:w-auto md:px-6" onClick={() => {
@@ -932,7 +943,7 @@ export function DanceReviewPage(props: {
       <Modal open={confirmCancel()} onOpenChange={setConfirmCancel}>
         <ModalContent><ModalHeader><ModalTitle>Cancel review of this video?</ModalTitle></ModalHeader>
           <p>This video won’t be reviewed. You can record another.</p>
-          <Button disabled={writeBlocked()} onClick={() => void act("withdraw")}>Cancel review</Button>
+          <Button disabled={writeBlocked()} onClick={() => void act("withdraw")}>Cancel</Button>
           <Button variant="secondary" onClick={() => setConfirmCancel(false)}>Keep waiting</Button>
         </ModalContent>
       </Modal>

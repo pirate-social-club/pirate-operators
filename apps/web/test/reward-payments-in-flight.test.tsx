@@ -161,13 +161,13 @@ test("closing while it cancels keeps every button waiting, and the answer closes
   await openWinners();
   await press("Approve in wallet");
   await wallet.pay.answer("cancelled");
-  await press("Cancel payment");
+  await press("Cancel");
   await close();
   await press(/Finish a payment/);
-  expect(disabled("Approve in wallet", "Cancel payment")).toEqual([true, true]);
+  expect(disabled("Approve in wallet", "Cancel")).toEqual([true, true]);
   await wallet.cancelling.answer();
   expect(button("Approve in wallet")!.disabled).toBe(false);
-  expect(button("Cancel payment")).toBeNull();
+  expect(button("Cancel")).toBeNull();
   expect(text()).not.toContain("You declined");
   expect(wallet.onPay).toHaveBeenCalledTimes(1);
   expect(wallet.pay.most()).toBe(1);
@@ -178,7 +178,7 @@ test("a late cancel does not close the screen opened since", async () => {
   await openWinners();
   await press("Approve in wallet");
   await wallet.pay.answer("cancelled");
-  await press("Cancel payment");
+  await press("Cancel");
   await close();
   await press(/Buy today’s tickets/);
   await wallet.cancelling.answer();
@@ -191,8 +191,8 @@ test("Approve pressed during a cancel does nothing", async () => {
   await openWinners();
   await press("Approve in wallet");
   await wallet.pay.answer("cancelled");
-  await press("Cancel payment");
-  expect(disabled("Approve in wallet", "Cancel payment")).toEqual([true, true]);
+  await press("Cancel");
+  expect(disabled("Approve in wallet", "Cancel")).toEqual([true, true]);
   await press("Approve in wallet");
   expect(wallet.onPay).toHaveBeenCalledTimes(1);
   await wallet.cancelling.answer();
@@ -203,8 +203,8 @@ test("looking for a payment holds nothing back, and a late look does not undo a 
   const wallet = await mount([winners({ checking: true })]);
   await press(/Pay winners.*Checking payment/);
   expect(wallet.onCheck).toHaveBeenCalledTimes(1);
-  await press("Cancel payment");
-  expect(disabled("Cancel payment")).toEqual([true]);
+  await press("Cancel");
+  expect(disabled("Cancel")).toEqual([true]);
   await wallet.check.answer("done");
   expect(text()).toContain("Checking this payment");
   await wallet.cancelling.answer();
@@ -256,7 +256,7 @@ test("the holds refuse a second call before any screen has updated", async () =>
 });
 
 test.each(["not_enough", "wrong_account"] as const)(
-  "declined, then %s, still offers Cancel payment",
+  "declined, then %s, still offers Cancel",
   async (second) => {
     const wallet = await mount([winners()]);
     await openWinners();
@@ -264,13 +264,13 @@ test.each(["not_enough", "wrong_account"] as const)(
     await wallet.pay.answer("cancelled");
     await press("Approve in wallet");
     await wallet.pay.answer(second);
-    expect(button("Cancel payment")).not.toBeNull();
+    expect(button("Cancel")).not.toBeNull();
     if (second === "not_enough") {
       await press("Add prize money");
       await press("Back");
       expect(text()).toContain("You declined. Nothing was sent.");
     }
-    await press("Cancel payment");
+    await press("Cancel");
     await wallet.cancelling.answer();
     expect(wallet.onCancel).toHaveBeenCalledTimes(1);
     expect(button(/Finish a payment/)).toBeNull();
@@ -307,7 +307,7 @@ test.each(["tickets", "prize"] as const)("%s refused in the wallet says so and c
   await press(action);
   await wallet.pay.answer("cancelled");
   expect(text()).toContain("You declined. Nothing was sent.");
-  expect(button("Cancel payment")).toBeNull();
+  expect(button("Cancel")).toBeNull();
   await press(action);
   expect(text()).not.toContain("You declined");
   expect(wallet.pay.most()).toBe(1);

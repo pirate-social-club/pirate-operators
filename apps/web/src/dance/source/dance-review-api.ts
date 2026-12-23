@@ -185,6 +185,12 @@ export function danceCanTryAgain(result: DanceResult): boolean {
     canonical.finality === "safe"
   );
 }
+/** Sent, and nobody has decided. The screens then say what was sent and when. */
+export function danceAwaitingReview(result: DanceResult): boolean {
+  if (result.kind !== "review" || result.state !== "awaiting_review") return false;
+  const { canonical, decision, localDenied } = result.review;
+  return !canonical && !decision && !localDenied;
+}
 export function danceResultPresentation(result: DanceResult): {
   title: string;
   detail: string;

@@ -223,7 +223,7 @@ export function LiveOrder(props: {
           <p>Never send tokens directly to this address.</p>
         </div>
         <Show when={view()?.tx} keyed>{hash => <TransactionLink label="Purchase" hash={hash} />}</Show>
-        <Show when={view()?.message}>{text => <div class="flex items-center gap-2">
+        <Show when={problem() ? "" : view()?.message}>{text => <div class="flex items-center gap-2">
           <Show when={waitingForService()}><Spinner class="size-5 shrink-0" decorative /></Show>
           <p role="status">{text()}</p>
         </div>}</Show>
@@ -300,7 +300,9 @@ export function LivePaymentPage(props: {
         payer={session?.mossAddress} current={current} signIn={props.signIn} />
     }>
       <Show when={!reserved()} fallback={<p role="status">Storage reserved. Ask the host for the payment link.</p>}>
-        <p>Reserve with your paying account. You’ll review the price before you pay.</p>
+        <Show when={!waiting() && !problem()}>
+          <p>Reserve with your paying account. You’ll review the price before you pay.</p>
+        </Show>
         <Show when={session} fallback={<Button onClick={props.signIn}>Sign in to reserve</Button>}>
           <Button disabled={busy()} onClick={() => void reserve()}>Reserve storage</Button>
         </Show>

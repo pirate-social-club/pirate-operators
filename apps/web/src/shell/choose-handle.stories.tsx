@@ -202,6 +202,21 @@ export const GettingIt: Story = {
   },
 };
 
+/** An earlier claim ran out. The sheet names the handle being claimed now. */
+export const GettingAnother: Story = {
+  render: () => <Preview mode="profile" names={port({
+    mine: async () => fixtureMine(fixtureClaim("tide-pool-1234", "expired-unconsumed")),
+    claim: () => never(),
+  })} />,
+  play: async ({ canvasElement }) => {
+    const dialog = await sheet(canvasElement);
+    await dialog.findByText("Available.");
+    await userEvent.click(dialog.getByRole("button", { name: "Claim handle" }));
+    await expect(await dialog.findByText("quiet-harbor-4821.pirate")).toBeVisible();
+    await expect(dialog.queryByText("tide-pool-1234.pirate")).toBeNull();
+  },
+};
+
 const neverSettles = () => port({
   claim: async (label) => fixtureClaim(label, "pending"),
   claimStatus: async () => fixtureClaim("quiet-harbor-4821", "pending"),

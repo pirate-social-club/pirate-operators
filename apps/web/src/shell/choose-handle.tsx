@@ -46,7 +46,9 @@ export function ChooseHandle(props: ChooseHandleProps) {
   };
   const wrong = () => phase() === "taken" || phase() === "invalid";
   const message = () => {
-    const name = props.state.claim?.name ?? props.state.label + "." + props.state.tld;
+    // The last claim may be an expired one for another handle.
+    const wanted = props.state.label + "." + props.state.tld;
+    const name = phase() === "getting" ? wanted : props.state.claim?.name ?? wanted;
     switch (phase()) {
       case "done": return { kind: "done", title: name, line: "Your handle is ready.", button: "Done" } as const;
       case "failed": return { kind: "failed", title: "Couldn’t claim handle",

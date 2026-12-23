@@ -264,7 +264,7 @@ test("a submission sent from the panel's review survives locking the phone", asy
   setVisibility("visible");
 
   await vi.waitFor(() =>
-    expect(button("Cancel review")?.disabled).toBe(false),
+    expect(button("Cancel")?.disabled).toBe(false),
   );
   expect(state()).toBe("review");
   expect(host.textContent).toContain("Submitted");
