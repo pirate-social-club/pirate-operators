@@ -140,7 +140,8 @@ export interface CatalogFile {
 }
 export type CatalogLookup =
   | { outcome: "none" }
-  | { outcome: "ambiguous" }
+  /** `files`: those listed that carry exactly this recording's marker. */
+  | { outcome: "ambiguous"; files: CatalogFile[] }
   | { outcome: "retryable" }
   | { outcome: "exact"; file: CatalogFile };
 export type CatalogUpload =

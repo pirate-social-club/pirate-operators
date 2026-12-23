@@ -17,6 +17,12 @@ import {
   type VerifiedPublication,
 } from "./model.ts";
 import { RecognitionStore } from "./store.ts";
+import {
+  endedRecording,
+  noteFileLeft,
+  REMOVAL_GIVEN_UP_AFTER_MS,
+} from "./failed-enrollment.ts";
+import type { RecognitionGateAlertSink } from "./gate-watch.ts";
 
 /** Provisional claim lease for an enrollment advance (upload or verification),
  * sized within the store's 180-second ceiling and validated locally with
@@ -57,6 +63,8 @@ export interface EnrollmentDependencies {
   ): Promise<EnrollmentAttemptScope>;
   /** Optional allowlisted timing telemetry sink for upload and verify attempts. */
   timing?: RecognitionTimingSink;
+  /** Told when an ended song's file may still be at the provider. */
+  gateAlerts?: RecognitionGateAlertSink;
   /** Optional claim lease override (defaults to ENROLLMENT_CLAIM_LEASE_MS). */
   leaseMs?: number;
   /** Fresh owner/private-media authority of a published source. An accepted
@@ -252,11 +260,35 @@ export async function advanceEnrollment(
         });
         return "deleted";
       }
+      const ended = await endedRecording(store.database, id);
+      // The next songs wait for this removal, so it does not go on for ever.
+      // The note comes first: a stop between the two repeats only the second.
+      const leave = async () => {
+        await noteFileLeft(store.database, r!.namespace, id, ended!, store.now(), deps.gateAlerts);
+        r = await store.transition(r!, "deleted", { reason: "catalog_file_left" });
+        return "deleted" as const;
+      };
+      if (ended && store.now() - ended.at >= REMOVAL_GIVEN_UP_AFTER_MS)
+        return await leave();
       if (!r.provider_file_id) {
         const found = await deps.catalog.find(r, signal, beforeSend("lookup"));
         if (found.outcome === "exact") {
           await accept(found.file);
           return "progress";
+        }
+        if (ended && found.outcome === "ambiguous") {
+          let left = found.files.length === 0;
+          for (const file of found.files)
+            if ((await deps.catalog.remove({ ...r, state: "deleting", provider_file_id: file.fileId }, signal, beforeSend("delete"))) !== "deleted")
+              left = true;
+          return left ? "waiting" : "progress";
+        }
+        if (ended && found.outcome === "none") {
+          // Not listed an hour after an unclear upload: there may be a file all
+          // the same. After several files were removed, there is none.
+          if (ended.reason === "catalog_unclear") return await leave();
+          r = await store.transition(r, "deleted", { reason: "catalog_files_removed" });
+          return "deleted";
         }
         // Absence after an unknown send is not proof that no provider object exists.
         return "waiting";
@@ -280,7 +312,7 @@ export async function advanceEnrollment(
       stages.lookupMs += Math.max(0, store.now() - lookupStarted);
       if (found.outcome === "exact") {
         await accept(found.file);
-        return "progress";
+        return found.file.state === "error" ? "failed" : "progress";
       }
       if (found.outcome === "ambiguous") {
         r = await store.transition(r, "failed", {
@@ -329,8 +361,8 @@ export async function advanceEnrollment(
         return "failed";
       }
       await accept(result.file);
-      outcome = "progress";
-      return "progress";
+      outcome = result.file.state === "error" ? "failed" : "progress";
+      return outcome;
     }
     const finishVerification = async (verified: Verification) => {
       if (verified.outcome === "waiting") {

@@ -94,9 +94,10 @@ test("an adopted file the service cannot confirm by sound never becomes ready", 
     const song = await stuck(s), op = operator(s);
     await op.adopt(await adoptable(op));
     s.hear("custom-of-another-song");
-    await drive(s.f, song.jobId, 0, 3);
-    assert.equal((await s.read("recordings"))[0]!.state, "failed");
-    assert.equal(await s.gate(), song.id);
+    // Changed: the rejection is final, so the service ends the song and removes
+    // the file, where it used to keep the gate for an operator.
+    assert.equal((await drive(s.f, song.jobId, 0, 6)).phase, "failed");
+    assert.deepEqual([(await s.read("recordings"))[0]!.state, await s.gate(), s.sent.deletes], ["deleted", null, 1]);
     // Past the waiting time, so only the rejection itself can refuse this.
     s.clock.offset += minutes(11);
     const reads = op.requests.length;

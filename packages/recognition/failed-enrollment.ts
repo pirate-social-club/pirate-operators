@@ -1,0 +1,90 @@
+// Ends a song whose recording can no longer enter the catalog, so that it stops
+// nobody else's. Only a recording the worker itself has marked failed is ended;
+// a request without an answer is not one. The song's end and the gate are one
+// transaction. The provider's file is removed afterwards, by the worker.
+import { canonical, hashJson, hashText, object } from "../community/common.ts";
+import { gateEvent, hasGateHistory, logGateAlert, type RecognitionGateAlertSink } from "./gate-watch.ts";
+import { ENDED_EVENT, endedDisposition, observe, originalCall, rejectedUpload, type EndedEnrollment, type Observation } from "./operator-recovery.ts";
+
+/** A failure that proves nothing about the stored file leaves an operator this
+ * long to adopt one before the song ends. */
+export const UNCLEAR_FAILURE_ENDS_AFTER_MS = 60 * 60_000;
+/** The next songs wait this long for the removal of an ended song's file. */
+export const REMOVAL_GIVEN_UP_AFTER_MS = 10 * 60_000;
+const FILE_LEFT = "catalog_file_left";
+
+function failure(o: Observation, now: number): EndedEnrollment | null {
+  const { reservation: s, recording: r } = o, last = o.events.at(-1), original = s && originalCall(s, o.call);
+  if (!original || !r || s.state !== "enrollment_pending" || s.recording_id !== r.recording_id || r.state !== "failed" ||
+    r.lease_until > now || o.others !== 0 || last?.kind !== "failed" ||
+    r.creator_key !== original.intent.creatorKey || r.audio_sha256 !== original.intent.audioSha256) return null;
+  const about = { reservationId: s.reservation_id, recordingId: r.recording_id, failedEventId: last.event_id, failureSha256: hashText(last.evidence_json) };
+  if (rejectedUpload(o, now)) return { ...about, reason: "upload_rejected" };
+  let reason: unknown, file: unknown;
+  try { ({ reason, file } = object(JSON.parse(last.evidence_json))); } catch { return null; }
+  if (reason === "catalog_verification_rejected") return { ...about, reason: "verification_rejected" };
+  // The provider's own word about its file, on a look or in its upload answer.
+  if (reason === "catalog_processing_failed" || (reason === undefined && file !== undefined)) return { ...about, reason: "processing_failed" };
+  if (now - last.created_at < UNCLEAR_FAILURE_ENDS_AFTER_MS) return null;
+  return { ...about, reason: reason === "ambiguous_catalog_record" ? "catalog_ambiguous" : "catalog_unclear" };
+}
+
+/** Ends the song at the gate if its enrollment has failed for good, or changes
+ * nothing. A worker or an operator that moved first wins. */
+export async function endFailedEnrollment(db: D1Database, namespace: string, id: string, now: number): Promise<{ reason: string; ageMs: number } | null> {
+  if (!await hasGateHistory(db)) return null;
+  const o = await observe(db, namespace), ended = o.gate === id ? failure(o, now) : null;
+  if (!ended) return null;
+  const { reservation: s, call, recording: r } = o as { reservation: NonNullable<Observation["reservation"]>; call: NonNullable<Observation["call"]>; recording: NonNullable<Observation["recording"]> },
+    disposition = endedDisposition(call, ended),
+    done = "EXISTS(SELECT 1 FROM shared_recognition_reservations WHERE reservation_id=? AND state='held' AND disposition_sha256=?)";
+  const event = (kind: string, evidence: object) => db.prepare(`INSERT INTO shared_recognition_events(recording_id,kind,evidence_json,created_at)
+    SELECT recording_id,?,?,? FROM shared_recognition_recordings WHERE recording_id=? AND state='failed' AND ${done}`)
+    .bind(kind, canonical(evidence), now, r.recording_id, id, disposition);
+  const results = await db.batch([
+    db.prepare(`UPDATE shared_recognition_reservations SET state='held',disposition_sha256=?
+      WHERE reservation_id=? AND namespace=? AND intent_json=? AND state='enrollment_pending' AND recording_id=? AND posting_json IS NULL AND publication_json IS NULL
+      AND EXISTS(SELECT 1 FROM shared_recognition_original_gate WHERE namespace=? AND reservation_id=?)
+      AND EXISTS(SELECT 1 FROM shared_recognition_original_calls WHERE reservation_id=? AND operation_id=? AND request_sha256=? AND receipt_json IS ?)
+      AND EXISTS(SELECT 1 FROM shared_recognition_recordings WHERE recording_id=? AND state='failed' AND attempt=? AND lease_until<=?)
+      AND (SELECT max(event_id) FROM shared_recognition_events WHERE recording_id=? AND kind<>'receipt:lookup')=?
+      AND NOT EXISTS(SELECT 1 FROM shared_recognition_publications WHERE recording_id=?)
+      AND NOT EXISTS(SELECT 1 FROM shared_recognition_reservations o WHERE o.recording_id=? AND o.reservation_id<>? AND o.state NOT IN ('held','cancelled'))`)
+      .bind(disposition, id, namespace, s.intent_json, r.recording_id, namespace, id, id, call.operation_id, call.request_sha256, call.receipt_json,
+        r.recording_id, r.attempt, now, r.recording_id, ended.failedEventId, r.recording_id, r.recording_id, id),
+    gateEvent(db, { namespace, holder: id, kind: "resolved", reason: ended.reason, actorRole: "service", evidenceSha256: disposition, at: now }, done, [id, disposition]),
+    event(ENDED_EVENT, ended),
+    // A refused upload stored nothing, so there is no file to remove.
+    ...(ended.reason === "upload_rejected" ? [
+      event("deleted", { reason: "upload_never_accepted", reservationId: id }),
+      db.prepare(`UPDATE shared_recognition_recordings SET state='deleted',claim_token=NULL,lease_until=0 WHERE recording_id=? AND state='failed' AND ${done}`)
+        .bind(r.recording_id, id, disposition),
+    ] : []),
+    db.prepare(`UPDATE shared_recognition_original_gate SET reservation_id=NULL WHERE namespace=? AND reservation_id=? AND ${done}`)
+      .bind(namespace, id, id, disposition),
+  ]);
+  return results[0]!.meta.changes === 1 ? { reason: ended.reason, ageMs: Math.max(0, now - o.events[0]!.created_at) } : null;
+}
+
+export interface EndedRecording { reservationId: string; reason: EndedEnrollment["reason"]; at: number }
+/** The ended song whose file this recording still has to give up, if any. */
+export async function endedRecording(db: D1Database, recordingId: string): Promise<EndedRecording | null> {
+  const row = await db.withSession("first-primary").prepare(`SELECT evidence_json,created_at FROM shared_recognition_events
+    WHERE recording_id=? AND kind='${ENDED_EVENT}' AND event_id>COALESCE((SELECT max(event_id) FROM shared_recognition_events
+      WHERE recording_id=? AND kind='deleted'),0) ORDER BY event_id DESC LIMIT 1`)
+    .bind(recordingId, recordingId).first<{ evidence_json: string; created_at: number }>();
+  if (!row) return null;
+  const { reservationId, reason } = JSON.parse(row.evidence_json) as EndedEnrollment;
+  return { reservationId, reason, at: row.created_at };
+}
+
+/** Tells the operator, once, that a file may still be at the provider. */
+export async function noteFileLeft(db: D1Database, namespace: string, recordingId: string, ended: EndedRecording, now: number,
+  sink: RecognitionGateAlertSink = logGateAlert) {
+  const evidence = hashJson({ reason: FILE_LEFT, recordingId, reservationId: ended.reservationId, endedAt: ended.at });
+  const saved = await gateEvent(db, { namespace, holder: ended.reservationId, kind: "alert", reason: FILE_LEFT, actorRole: "service", evidenceSha256: evidence, at: now },
+    "NOT EXISTS(SELECT 1 FROM shared_recognition_gate_events WHERE namespace=? AND kind='alert' AND evidence_sha256=?)", [namespace, evidence]).run();
+  if (saved.meta.changes !== 1) return;
+  try { sink({ event: "recognition_gate_alert", reservationId: ended.reservationId, status: "file_left", reason: FILE_LEFT, heldMs: Math.max(0, now - ended.at) }); }
+  catch { /* The saved note stands without its log line. */ }
+}

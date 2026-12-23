@@ -21,6 +21,8 @@ export const UNAVAILABLE_AFTER_MS = 60 * 60_000;
  * song whose permission ended or whose community is gone ends here instead. */
 export const ABANDONED_AFTER_MS = 7 * 24 * 60 * 60_000;
 const REJECTED_UPLOAD_EVENT = "recovery:upload_rejected";
+/** The service itself ended a song whose recording had failed. */
+export const ENDED_EVENT = "recovery:enrollment_failed";
 
 export type ResolvableReason = "identification_inconclusive" | "identification_unavailable" | "identification_unanswered" | "identification_superseded" | "upload_rejected";
 export type BlockedReason = "evidence_invalid" | "match_unresolved" | "catalog_effect_uncertain" | "catalog_unsettled";
@@ -35,6 +37,8 @@ export interface Observation {
   gate: string | null; reservation: Reservation | null; call: OriginalCall | null; recording: Recording | null;
   events: JournalEvent[]; others: number; unsettled: number; revision: number | null;
 }
+export interface EndedEnrollment { reservationId: string; recordingId: string; failedEventId: number; failureSha256: string;
+  reason: "upload_rejected" | "processing_failed" | "verification_rejected" | "catalog_ambiguous" | "catalog_unclear" }
 interface UploadEvidence { reservationId: string; recordingId: string; rejected: { eventId: number; evidenceSha256: string }[] }
 
 /** One transaction, so the facts cannot come from different moments. */
@@ -84,7 +88,7 @@ function definitelyRefused(value: unknown) {
 }
 /** Every upload of this enrollment was refused or never sent, and nothing else
  * happened at the provider. Anything unexpected leaves the effect uncertain. */
-function rejectedUpload(o: Observation, now: number): UploadEvidence | null {
+export function rejectedUpload(o: Observation, now: number): UploadEvidence | null {
   const { recording: r, reservation, events } = o;
   if (!r || !reservation || r.state !== "failed" || r.provider_file_id !== null || r.provider_match_id !== null || r.lease_until > now || o.others !== 0) return null;
   const rejected: UploadEvidence["rejected"] = [], open = new Set<unknown>();
@@ -172,6 +176,8 @@ const supersededDisposition = (call: OriginalCall) => hashJson({ reason: "recogn
   answer: saved(call), catalogRevision: call.catalog_revision });
 const uploadDisposition = (call: OriginalCall, upload: UploadEvidence) =>
   hashJson({ reason: "recognition_upload_rejected", request: call.request_sha256, answer: saved(call), upload });
+export const endedDisposition = (call: OriginalCall, ended: EndedEnrollment) =>
+  hashJson({ reason: "recognition_enrollment_failed", request: call.request_sha256, answer: saved(call), ended });
 
 /** Why the service itself may end a song that has no recording, or null. An
  * identification changes nothing at the provider, so nothing stays uncertain.
@@ -225,10 +231,12 @@ export async function operatorResolved(db: D1Database, r: Reservation, call: Ori
     if (answer === "conclusive") return supersededDisposition(call!) === r.disposition_sha256;
     return identificationDisposition(call!) === r.disposition_sha256;
   }
-  const event = await db.withSession("first-primary").prepare(`SELECT evidence_json FROM shared_recognition_events
-    WHERE recording_id=? AND kind='${REJECTED_UPLOAD_EVENT}' AND json_extract(evidence_json,'$.reservationId')=?`)
-    .bind(r.recording_id, r.reservation_id).first<{ evidence_json: string }>();
-  return event !== null && uploadDisposition(call!, JSON.parse(event.evidence_json) as UploadEvidence) === r.disposition_sha256;
+  const event = await db.withSession("first-primary").prepare(`SELECT kind,evidence_json FROM shared_recognition_events
+    WHERE recording_id=? AND kind IN ('${REJECTED_UPLOAD_EVENT}','${ENDED_EVENT}') AND json_extract(evidence_json,'$.reservationId')=?`)
+    .bind(r.recording_id, r.reservation_id).first<{ kind: string; evidence_json: string }>();
+  if (event === null) return false;
+  const evidence = JSON.parse(event.evidence_json) as unknown;
+  return (event.kind === ENDED_EVENT ? endedDisposition(call!, evidence as EndedEnrollment) : uploadDisposition(call!, evidence as UploadEvidence)) === r.disposition_sha256;
 }
 
 export interface RecoveryResult { reservationId: string; dispositionSha256: string; alreadyResolved: boolean;

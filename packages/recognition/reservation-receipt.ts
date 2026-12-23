@@ -7,6 +7,9 @@ const types={Reservation:[{name:"payloadSha256",type:"bytes32"}]} as const;
 /** Terminal refusals of the original identification, as signed in `state`. */
 export const ORIGINAL_UNRESOLVED="recognition_original_unresolved";
 export const originalRefusals:readonly string[]=["recognition_music_match",ORIGINAL_UNRESOLVED];
+/** The refusal a signed state stands for, or null. A cancelled song is never
+ * taken up again. Any other state can still change, a failed recording too. */
+export const signedRefusal=(state:string)=>originalRefusals.includes(state)?state:state==="cancelled"?ORIGINAL_UNRESOLVED:null;
 /** Sent with a status question by an asker that can go on once the song has
  * passed its identification. It only ends the wait early; the signed answer
  * says what is true. A service that does not know it answers as before. */

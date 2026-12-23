@@ -2,7 +2,7 @@ import { canonical, hashJson, insist, object } from "./common.ts";
 import { catalogObligation, retainCatalogChainReceipt, retainCatalogPosting } from "./catalog-outbox.ts";
 import { canonicalPosting, readCanonicalIntent, sharedIntentAuthority, type CanonicalIntentPorts } from "../recognition/canonical-intent.ts";
 import { reservationClient } from "../recognition/reservation-client.ts";
-import { identified, originalRefusals } from "../recognition/reservation-receipt.ts";
+import { identified, originalRefusals, signedRefusal } from "../recognition/reservation-receipt.ts";
 import { preparedOperation, type OperationResult, type Reconciliation } from "./publication.ts";
 import { parseTransaction } from "viem";
 import type { PrivateKeyAccount } from "viem/accounts";
@@ -66,10 +66,11 @@ export async function catalogPublication(ports:CatalogPublicationPorts,operation
         const evidence=await client.statusEvidence(p,early);
         if(evidence.payload.purpose==='reservation_absent')return {kind:'absent',proof:canonical({request:evidence.request,receipt:evidence.receipt})};
         r=evidence.payload;
-        if(r.purpose==="accepted_intent" && originalRefusals.includes(r.state) &&
-          r.recordingId===null && r.recordingState===null && r.postingSha256===null && r.publicationSha256===null) {
-          const value={reservationId:r.reservationId,intentSha256:r.intentSha256,state:r.state};
-          return {kind:"rejected",code:r.state,providerId:hashJson(value),value};
+        const refusal=signedRefusal(r.state);
+        if(r.purpose==="accepted_intent" && refusal && (r.state==="cancelled" || (r.recordingId===null && r.recordingState===null)) &&
+          r.postingSha256===null && r.publicationSha256===null) {
+          const value={reservationId:r.reservationId,intentSha256:r.intentSha256,state:refusal};
+          return {kind:"rejected",code:refusal,providerId:hashJson(value),value};
         }
       }
       if(!['ready','committing','committed'].includes(r.state)||r.recordingState!=='ready') return {kind:'unknown',...(identified(r)?{identified:true as const}:{})};

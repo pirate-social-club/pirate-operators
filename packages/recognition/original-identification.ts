@@ -140,7 +140,7 @@ export function originalMatches(receipt:ProviderResponse) {
   if(code===1001) return null;
   insist(code===0,"recognition_original_inconclusive",409);
   insist(parseAcrResponse(receipt).code===0,"recognition_candidates_invalid",503);
-  const metadata=object(body.metadata), privateIds:string[]=[];
+  const metadata=object(body.metadata), privateIds:string[]=[], marks:unknown[]=[];
   let music=false;
   for(const kind of ["music","custom_files"]) {
     const rows=metadata[kind]??[];
@@ -150,11 +150,26 @@ export function originalMatches(receipt:ProviderResponse) {
       insist(typeof row.acrid==='string'&&row.acrid.trim().length>0,"recognition_candidates_invalid",503);
       if(meta.content_type==='video_audio') continue;
       if(kind==="music") music=true;
-      else privateIds.push(row.acrid);
+      else {privateIds.push(row.acrid);marks.push(meta.recording_id??null);}
     }
   }
   insist(music||privateIds.length>0,"recognition_original_ambiguous",409);
-  return {music,privateIds};
+  return {music,privateIds,marks};
+}
+/** The private hits that are still a recording of this service. A file that was
+ * removed, or was left behind when its song ended, can still be heard for a
+ * while. Nothing is published from it, so it stands in nobody's way: neither
+ * its author, who posts the song again, nor anybody else. A hit the service
+ * does not know at all is kept, and decides nothing. */
+export async function standingHits(db:D1Database,namespace:string,hits:{privateIds:string[];marks:unknown[]}) {
+  if(!hits.privateIds.length) return [];
+  const {results}=await db.withSession("first-primary").prepare(`SELECT h.key AS i FROM json_each(?) h WHERE
+      NOT EXISTS(SELECT 1 FROM shared_recognition_recordings r WHERE r.namespace=? AND r.provider_match_id=h.value AND r.state<>'deleted')
+      AND EXISTS(SELECT 1 FROM shared_recognition_recordings r WHERE r.namespace=? AND r.state='deleted'
+        AND (r.provider_match_id=h.value OR r.recording_id=json_extract(?,'$['||h.key||']')))`)
+    .bind(JSON.stringify(hits.privateIds),namespace,namespace,JSON.stringify(hits.marks)).all<{i:number}>();
+  const gone=new Set(results.map(r=>Number(r.i)));
+  return hits.privateIds.filter((_,i)=>!gone.has(i));
 }
 /** Only one unambiguous private recording can authorize same-creator reuse.
  * The refusal write independently checks every private hit under the gate. */
@@ -162,8 +177,10 @@ export async function originalDisposition(store:RecognitionStore,intent:Accepted
   const hits=originalMatches(receipt);
   if(earlierCommercialMatch(receipt)) return "music_match" as const;
   if(!hits) return null;
-  if(!hits.music && hits.privateIds.length===1) {
-    const r=await store.matched(hits.privateIds[0]!);
+  const standing=await standingHits(store.database,store.namespace,hits);
+  if(!hits.music && !standing.length) return null;
+  if(!hits.music && standing.length===1) {
+    const r=await store.matched(standing[0]!);
     insist(r,"recognition_original_ambiguous",409);
     if(r.creator_key===intent.creatorKey) return {id:r.recording_id,evidence:hashJson(receipt)};
   }

@@ -239,7 +239,7 @@ export function sharedRecognitionRuntime(inputs:SharedRecognitionRuntimeInputs) 
     async resolveEnrollment(){throw new Error('recognition_reservation_required');},
     wake:wakeRecording,
     enrollment:{catalog,readAudio,verify,beginAttempt:beginEnrollmentAttempt,
-      timing:inputs.timingDiagnostics,leaseMs:inputs.enrollmentLeaseMs,
+      timing:inputs.timingDiagnostics,gateAlerts:inputs.gateAlerts,leaseMs:inputs.enrollmentLeaseMs,
       authorizeSource:async p=>{await source(p);},
       authorizeUpload:async p=>inside(await ownerAndGrant(p)),
       recoverVerification:async r=>{const receipt=await store().verificationReceipt(r);return receipt?verificationFromReceipt(r,receipt):null;},
@@ -264,9 +264,10 @@ export function sharedRecognitionRuntime(inputs:SharedRecognitionRuntimeInputs) 
       wake:async reservationId=>{await inputs.queue.send({kind:'reservation',reservationId});},wakeRecording},
   });
   /** What one recording run leads to at once, rather than at the next minute
-   * cron: its reservations when it is ready, or another look at the Console. */
+   * cron: its reservations when it is ready or has failed, or another look at
+   * the Console. */
   const followUp=async(recordingId:string,result:EnrollmentResult)=>{
-    if(result==='ready') {
+    if(result==='ready'||result==='failed') {
       for(const reservationId of await store().waitingReservations(recordingId)) await inputs.queue.send({kind:'reservation',reservationId});
     } else if(result==='progress'||result==='waiting') {
       const attempt=await store().quickCheckAttempt(recordingId),delaySeconds=attempt===null?null:quickCheckDelay(attempt);

@@ -177,8 +177,9 @@ test("an upload the provider definitely refused is resolved without deleting any
   const s = await stallFixture();
   try {
     s.upload.push(html(422));
-    const song = await s.song();
-    await drive(s.f, song.jobId, 0, 3);
+    // Changed: the service now ends such a song by itself at its next look, so
+    // the operator is asked before that.
+    const song = await s.enrolled();
     const recording = (await s.read("recordings"))[0]!, events = await s.read("events"), op = await operator(s);
     assert.equal(recording.state, "failed");
     const seen = await op.inspect();
@@ -211,8 +212,9 @@ for (const [name, answer, alter] of [
   const s = await stallFixture();
   try {
     s.upload.push(answer());
-    const song = await s.song();
-    await drive(s.f, song.jobId, 0, 3);
+    // Changed: an unaltered refusal ends at the service's next look.
+    const song = alter ? await s.enrolled() : await s.song();
+    if (!alter) await drive(s.f, song.jobId, 0, 3);
     if (alter) await s.f.db.prepare(alter).run();
     s.clock.offset += minutes(120);
     const seen = await inspect(s);

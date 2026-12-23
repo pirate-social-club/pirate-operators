@@ -130,7 +130,17 @@ export function acrCatalog(
         rows = data.data;
       insist(Array.isArray(rows), "recognition_catalog_listing_invalid", 503);
       const meta = data.meta === undefined ? null : object(data.meta),
-        links = data.links === undefined ? null : object(data.links);
+        links = data.links === undefined ? null : object(data.links),
+        // Other rows can share the title. Only the full marker proves a file ours.
+        own = rows.flatMap((v) => {
+          try {
+            return [decode(r, v)];
+          } catch {
+            return [];
+          }
+        }),
+        known = own.find((file) => file.fileId === r.provider_file_id);
+      if (known) return { outcome: "exact", file: known };
       if (
         rows.length >= 3 ||
         data.next_page_url ||
@@ -138,10 +148,13 @@ export function acrCatalog(
         (typeof meta?.last_page === "number" && meta.last_page > 1) ||
         (typeof data.last_page === "number" && data.last_page > 1)
       )
-        return { outcome: "ambiguous" };
+        return { outcome: "ambiguous", files: own };
       const exact = rows.filter((v) => object(v).title === title(r));
       if (exact.length === 0) return { outcome: "none" };
-      if (exact.length !== 1) return { outcome: "ambiguous" };
+      if (exact.length !== 1)
+        return own.length === 1
+          ? { outcome: "exact", file: own[0]! }
+          : { outcome: "ambiguous", files: own };
       return { outcome: "exact", file: decode(r, exact[0]) };
     },
     async upload(r, audio, signal, dispatch) {

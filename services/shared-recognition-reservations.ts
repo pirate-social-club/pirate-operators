@@ -7,6 +7,7 @@ import { ReservationStore, type ReservationSnapshot } from "../packages/recognit
 import {ENOUGH_HEADER,ENOUGH_IDENTIFIED,ORIGINAL_UNRESOLVED, signReservation, type ReservationReceipt} from "../packages/recognition/reservation-receipt.ts";
 import { LOOKUP_REPEAT_DELAYS_MS, lookupRepeat, originalDisposition, type OriginalIdentification } from "../packages/recognition/original-identification.ts";
 import { ABANDONED_AFTER_MS, refuseUnresolved, UNANSWERED_AFTER_MS } from "../packages/recognition/operator-recovery.ts";
+import { endFailedEnrollment } from "../packages/recognition/failed-enrollment.ts";
 import { logGateAlert, type RecognitionGateAlertSink } from "../packages/recognition/gate-watch.ts";
 import type { VerifiedPublication } from "../packages/recognition/model.ts";
 import { noteRecognitionFailure, recognitionFailureEvent, recognitionReservationTimingEvent, reportRecognitionFailure, reportRecognitionReservationTiming, type RecognitionFailureSink, type RecognitionFailureStage, type RecognitionReservationTimingSink } from "../packages/recognition/failure-diagnostics.ts";
@@ -89,9 +90,10 @@ export function sharedReservationService(ports:SharedReservationPorts) {
     insist(canonical(acceptedIntent(await ports.verifyIntent(a,p.jobId)))===canonical(p),"recognition_intent_changed",403);
     insist(canonical(await authority(a.communityId))===canonical(a),"recognition_pairing_changed",403);
   };
-  /** Ends the song if its lookup can no longer be finished. */
+  /** Ends the song if its lookup or its enrollment can no longer be finished. */
   const refused=async(s:ReservationStore,r:ReservationSnapshot)=>{
-    const done=await refuseUnresolved(ports.db,r,await s.call(r.reservation_id),r.catalog_revision,now());
+    const done=r.state==='enrollment_pending'?await endFailedEnrollment(ports.db,profile.namespace,r.reservation_id,now())
+      :await refuseUnresolved(ports.db,r,await s.call(r.reservation_id),r.catalog_revision,now());
     if(!done) return false;
     try {(ports.gateAlerts??logGateAlert)({event:"recognition_gate_alert",reservationId:r.reservation_id,status:"refused",reason:done.reason,heldMs:done.ageMs});}
     catch { /* The saved refusal stands without its log line. */ }
@@ -118,6 +120,10 @@ export function sharedReservationService(ports:SharedReservationPorts) {
       if(saved&&again&&again.kind!=='none') await s.yieldWaiting(id,saved);
       if(again?.kind==='waiting') return "catalog_pending";
       if(again?.kind==='due') await s.requireOpen(id);
+    } else if(r.state==='enrollment_pending'&&r.recording_state==='failed'&&await refused(s,r)) {
+      // Its file goes next: until then no other song is identified.
+      await ports.wakeRecording(r.recording_id!);
+      return 'held';
     }
     const attempt=ports.beginAttempt?await ports.beginAttempt(community):null;
     const a=attempt?validateAuthority(attempt.authority):await authority(community);

@@ -18,7 +18,7 @@ type Answer = Response | Error | ((request: Request) => Response | Promise<Respo
 export async function stallFixture(options: { second?: boolean; providerTimer?: ProviderDeadlineTimer; windowSeconds?: number } = {}) {
   const clock = { offset: 0 }, now = () => Date.now() + clock.offset;
   const failures: RecognitionFailureEvent[] = [], alerts: RecognitionGateAlert[] = [], identify: Answer[] = [], upload: Answer[] = [];
-  const sent = { identifies: 0, uploads: 0, deletes: 0 };
+  const sent = { identifies: 0, uploads: 0, deletes: 0 }, removal = { fails: false };
   // Distinct songs have distinct fingerprints: the catalog matches only the
   // verification that follows an upload, never another song's original.
   let verify: string | undefined;
@@ -40,7 +40,10 @@ export async function stallFixture(options: { second?: boolean; providerTimer?: 
           verify = undefined;
           return Response.json(id ? { status: { code: 0 }, metadata: { custom_files: [{ acrid: id }] } } : { status: { code: 1001 } });
         }
-        if (request.method === "DELETE") sent.deletes++;
+        if (request.method === "DELETE") {
+          sent.deletes++;
+          if (removal.fails) return new Response(null, { status: 503 });
+        }
         if (request.method !== "POST") return inner.request(request);
         sent.uploads++;
         const scripted = upload.shift();
@@ -53,13 +56,21 @@ export async function stallFixture(options: { second?: boolean; providerTimer?: 
   });
   const read = async (table: string) => rows(f.db, `shared_recognition_${table}`);
   return {
-    f, clock, now, failures, alerts, identify, upload, sent, read,
+    f, clock, now, failures, alerts, identify, upload, sent, removal, read,
     /** The catalog file the next unscripted identification hears. */
     hear(matchId: string) { verify = matchId; },
     /** The service's signed status, requested the way a community polls it. */
     async status(song: Pick<Awaited<ReturnType<typeof submit>>, "app" | "intent">) {
       const { publisher, transport } = song.app.f.ports.catalog!;
       return reservationClient({ profile: f.profile, publisher, transport, now, current: async () => {}, beforeSend: async () => {} }).status(song.intent);
+    },
+    /** One song up to its first enrollment run, before the service looks at the
+     * song again. A failed recording is still as that run left it. */
+    async enrolled() {
+      const song = await this.song();
+      await f.runShared(song.id);
+      await f.runRecording(String((await read("recordings"))[0]!.recording_id));
+      return song;
     },
     async gate() { return (await read("original_gate"))[0]?.reservation_id ?? null; },
     async reservation(id: string) { return (await read("reservations")).find(r => r.reservation_id === id)!; },

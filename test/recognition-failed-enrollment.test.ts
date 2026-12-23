@@ -1,0 +1,168 @@
+// How ending a song whose recording has failed could go wrong:
+//  1. the song waits for ever, and so does every other community
+//  2. a request without an answer is taken for a failure
+//  3. the author hears nothing, or cannot post the same song again
+//  4. the song, posted again, is refused as a copy of its own removed file
+//  5. a removal that never succeeds keeps the service closed, or nobody is told
+//  6. a file that is not provably ours is used or removed
+//  7. an older service, which signs only "failed", makes the site give up
+import assert from "node:assert/strict";
+import test from "node:test";
+import { ReservationStore } from "../packages/recognition/reservation-store.ts";
+import { drive } from "./recognition-reservation-helpers.ts";
+import { html, minutes, stallFixture, type StallFixture } from "./recognition-stall-fixture.ts";
+
+type Song = Awaited<ReturnType<StallFixture["song"]>>;
+type Row = Record<string, unknown>;
+const heard = (id?: string) => Response.json(id ? { status: { code: 0 }, metadata: { custom_files: [{ acrid: id }] } } : { status: { code: 1001 } });
+/** Stores these versions of the uploaded file, then answers as told. */
+const lands = (s: StallFixture, changes: ((row: Row) => void)[], reply: (row: Row) => Response) => async (request: Request) => {
+  const form = await request.formData(), title = String(form.get("title"));
+  const stored = changes.map((change, i) => {
+    const row: Row = { id: 71 + i, bucket_id: 123, title, acr_id: `custom-${71 + i}`, state: 1, user_defined: JSON.parse(String(form.get("user_defined"))) };
+    change(row);
+    s.f.files.set(`${title}/${i}`, row as never);
+    return row;
+  });
+  return reply(stored[0]!);
+};
+const lost = (): Response => { throw Error("simulated lost upload answer"); };
+const recording = async (s: StallFixture) => (await s.read("recordings"))[0]!;
+/** The song has ended for its author, who is told so and may post again. */
+async function ended(s: StallFixture, song: Song) {
+  assert.equal((await drive(s.f, song.jobId, 0, 6)).phase, "failed");
+  const response = await song.app.call("/api/jobs/" + encodeURIComponent(song.jobId), { headers: { cookie: song.session.cookie } });
+  const view = await response.json() as Row;
+  assert.deepEqual([view.phase, view.errorCode, view.resumable], ["failed", "recognition_original_unresolved", false]);
+  const status = await s.status(song);
+  assert.deepEqual([status.state, status.recordingId, status.recordingState], ["recognition_original_unresolved", null, null]);
+  assert.equal(song.app.f.posts.broadcasts(), 0);
+}
+const resolved = async (s: StallFixture) => (await s.read("gate_events")).filter(e => e.kind === "resolved").map(e => [e.reason, e.actor_role]);
+
+for (const [name, reason, deletes, fail] of [
+  ["a file the provider cannot process", "processing_failed", 1, (s: StallFixture) => {
+    s.upload.push(lands(s, [row => { row.state = -1; }], row => Response.json({ data: row })));
+  }],
+  ["a file that is found unprocessable on a later look", "processing_failed", 1, (s: StallFixture) => {
+    s.upload.push(lands(s, [row => { row.state = -1; }], row => Response.json({ data: { ...row, state: 0 } })));
+  }],
+  ["a file that is heard as another song", "verification_rejected", 1, (s: StallFixture) => { s.identify.push(heard(), heard("custom-of-another-song")); }],
+  ["an upload the provider refused", "upload_rejected", 0, (s: StallFixture) => { s.upload.push(html(422)); }],
+] as const) test(`${name} ends its song at once, the next song goes on and the same song can be posted again`, { timeout: 300_000 }, async () => {
+  const s = await stallFixture({ second: true });
+  try {
+    fail(s);
+    const song = await s.song();
+    await s.f.runShared(song.id);
+    const other = await s.song(1, "distinct");
+    await ended(s, song);
+    assert.deepEqual(await resolved(s), [[reason, "service"]]);
+    const removed = await recording(s);
+    assert.deepEqual([removed.state, s.sent.deletes, s.f.files.size], ["deleted", deletes, 0]);
+    assert.deepEqual(s.alerts.map(a => [a.status, a.reason]), [["refused", reason]]);
+    assert.equal((await drive(s.f, other.jobId, 1)).phase, "published");
+    // The provider can still hear a removed file for a while.
+    s.identify.push(heard(removed.provider_match_id === null ? undefined : String(removed.provider_match_id)));
+    const again = await s.song();
+    assert.equal((await drive(s.f, again.jobId, 0)).phase, "published");
+    assert.equal((await s.reservation(song.id)).state, "held");
+    assert.equal((await s.status(song)).state, "recognition_original_unresolved", "the answer about the first song stays");
+  } finally { await s.f.dispose(); }
+});
+
+test("of two listed files the one with the recording's own marker is used", { timeout: 120_000 }, async () => {
+  const s = await stallFixture();
+  try {
+    s.upload.push(lands(s, [() => {}, row => { delete row.user_defined; }], lost));
+    s.identify.push(heard(), heard("custom-71"));
+    const song = await s.song();
+    assert.equal((await drive(s.f, song.jobId, 0)).phase, "published");
+    assert.deepEqual([(await recording(s)).provider_file_id, s.sent.uploads, s.sent.deletes], ["71", 1, 0]);
+  } finally { await s.f.dispose(); }
+});
+
+for (const [name, reason, deletes, left, answer] of [
+  ["two files that both carry the marker", "catalog_ambiguous", 2, false, (s: StallFixture) => lands(s, [() => {}, () => {}], lost)],
+  ["an upload answered with a conflict", "catalog_unclear", 0, true, () => () => html(409)],
+] as const) test(`${name} end the song after an hour, not before`, { timeout: 300_000 }, async () => {
+  const s = await stallFixture({ second: true });
+  try {
+    s.upload.push(answer(s));
+    const song = await s.song();
+    await s.f.runShared(song.id);
+    const other = await s.song(1, "distinct");
+    await drive(s.f, song.jobId, 0, 3);
+    s.clock.offset += minutes(58);
+    assert.notEqual((await drive(s.f, song.jobId, 0, 2)).phase, "failed");
+    assert.deepEqual([await s.gate(), (await recording(s)).state, s.sent.deletes], [song.id, "failed", 0]);
+    s.clock.offset += minutes(3);
+    await ended(s, song);
+    assert.deepEqual(await resolved(s), [[reason, "service"]]);
+    assert.equal((await drive(s.f, other.jobId, 1)).phase, "published");
+    assert.equal(s.sent.deletes, deletes);
+    assert.equal(s.alerts.some(a => a.status === "file_left"), left, "only a file that may still be there is noted");
+    assert.equal((await drive(s.f, (await s.song()).jobId, 0)).phase, "published");
+  } finally { await s.f.dispose(); }
+});
+
+test("a file that cannot be removed is noted for the operator, holds nobody up after ten minutes and is no copy of its own song", { timeout: 300_000 }, async () => {
+  const s = await stallFixture({ second: true });
+  try {
+    s.removal.fails = true;
+    s.identify.push(heard(), heard("custom-of-another-song"));
+    const song = await s.song();
+    await s.f.runShared(song.id);
+    const other = await s.song(1, "distinct");
+    await ended(s, song);
+    assert.equal((await recording(s)).state, "deleting");
+    assert.ok(!s.alerts.some(a => a.status === "file_left"));
+    s.clock.offset += minutes(11);
+    assert.equal((await drive(s.f, other.jobId, 1)).phase, "published");
+    assert.deepEqual(s.alerts.filter(a => a.status === "file_left").map(a => [a.reservationId, a.reason]), [[song.id, "catalog_file_left"]]);
+    assert.deepEqual((await s.read("gate_events")).filter(e => e.reason === "catalog_file_left").map(e => [e.kind, e.holder, e.actor_role]), [["alert", song.id, "service"]]);
+    assert.equal(s.f.files.size, 2);
+    // The file is still there and still heard. It is this same recording.
+    const match = String((await recording(s)).provider_match_id), uploads = s.sent.uploads;
+    s.identify.push(heard(match), heard(match));
+    assert.equal((await drive(s.f, (await s.song()).jobId, 0)).phase, "published");
+    assert.equal(s.sent.uploads, uploads, "the file that was left is used");
+  } finally { await s.f.dispose(); }
+});
+
+test("an upload without an answer stays a wait", { timeout: 120_000 }, async () => {
+  const s = await stallFixture();
+  try {
+    s.upload.push(new Error("simulated lost upload"));
+    const song = await s.song();
+    await drive(s.f, song.jobId, 0, 3);
+    s.clock.offset += minutes(180);
+    assert.notEqual((await drive(s.f, song.jobId, 0, 3)).phase, "failed");
+    assert.deepEqual([(await recording(s)).state, (await s.reservation(song.id)).state, await s.gate(), await resolved(s)],
+      ["upload_unknown", "enrollment_pending", song.id, []]);
+  } finally { await s.f.dispose(); }
+});
+
+test("a service that signs only a failed recording leaves the song waiting, as before", { timeout: 120_000 }, async () => {
+  const s = await stallFixture();
+  try {
+    // Without its history the service ends nothing, which is what an older one does.
+    await s.f.db.prepare("DROP TABLE shared_recognition_gate_events").run();
+    s.upload.push(html(422));
+    const song = await s.song(), job = await drive(s.f, song.jobId, 0, 5), status = await s.status(song);
+    assert.deepEqual([status.state, status.recordingState], ["enrollment_pending", "failed"]);
+    assert.notEqual(job.phase, "failed");
+  } finally { await s.f.dispose(); }
+});
+
+test("a song the service has cancelled ends on the site and can be posted again", { timeout: 120_000 }, async () => {
+  const s = await stallFixture();
+  try {
+    const song = await s.song();
+    await new ReservationStore(s.f.db, s.f.profile.namespace).cancel(song.intent, `0x${"1".repeat(64)}`);
+    assert.equal((await s.status(song)).state, "cancelled");
+    const job = await drive(s.f, song.jobId, 0, 5);
+    assert.deepEqual([job.phase, job.error_code], ["failed", "recognition_original_unresolved"]);
+    assert.equal((await drive(s.f, (await s.song()).jobId, 0)).phase, "published");
+  } finally { await s.f.dispose(); }
+});

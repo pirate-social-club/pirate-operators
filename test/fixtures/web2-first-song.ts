@@ -27,7 +27,7 @@ import {
   type CanonicalIntentPorts,
 } from "../../packages/recognition/canonical-intent.ts";
 import type { Recording } from "../../packages/recognition/model.ts";
-import type { Reservation, OriginalCall } from "../../packages/recognition/reservation-store.ts";
+import { ReservationStore, type Reservation, type OriginalCall } from "../../packages/recognition/reservation-store.ts";
 import type { CanonicalCommunity } from "../../packages/recognition/canonical-community.ts";
 import { reservationClient } from "../../packages/recognition/reservation-client.ts";
 import {
@@ -1099,6 +1099,11 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
         const originalCall=(await recognitionDb.prepare("SELECT * FROM shared_recognition_original_calls WHERE reservation_id=?").bind(reservation.reservation_id).first<OriginalCall>())!;
         assert(recording&&originalCall);
         return {reservation,recording,originalCall,authorizationBytes:env.OWNER_AUTHORIZATION_JSON,attachmentBytes:env.WEB2_PUBLISHING_ATTACHMENT_JSON,operations:await operations(jobId)};
+      },
+      /** The recognition service gives this song up, as its own cancellation does. */
+      async cancelRecognition(jobId:string) {
+        const {reservation}=await this.recognitionSnapshot(jobId);
+        await new ReservationStore(recognitionDb,reservation.namespace).cancel(JSON.parse(reservation.intent_json),`0x${"1".repeat(64)}`);
       },
       async recognitionStatus(jobId:string) {
         const {intent}=await readCanonicalIntent(canonicalPorts(),jobId);

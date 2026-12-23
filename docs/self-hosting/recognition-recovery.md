@@ -70,6 +70,27 @@ and may submit it again. The service saves the reason with the role `service` in
 `shared_recognition_gate_events` and logs one alert with the status `refused`.
 Without that table it ends nothing, and the song waits for an operator.
 
+A song that has a recording ends when the worker has marked that recording
+failed. A request without an answer is not a failure and stays a wait.
+
+- At once: the provider refused the upload with one of the statuses listed under
+  `upload_rejected` below, says that it cannot process the file, or answered the
+  check of the stored file and heard something else.
+- After an hour: several files carry the title and it is not clear which one is
+  ours, or the upload was answered with another client error, such as 409. Until
+  then an operator can read back and adopt.
+
+If exactly one of several files carries the recording's own marker, the service
+uses that one and nothing ends.
+
+The gate opens with the end. The service then removes the song's file from the
+provider, and only files with that recording's own marker. No other song is
+identified until that is done, for at most ten minutes. After that the next
+songs go on, and the operator gets one alert with the status `file_left`. The
+same alert comes when an unclear upload is not listed at the end. Both the
+removed and the left file count for nothing if the provider still hears them, so
+the same song can be posted again.
+
 Every other readable answer, and any other HTTP status such as 401 or 403, may
 be about the service's own access. Such a song keeps the gate for an operator.
 
@@ -85,7 +106,7 @@ gives the `reservationId`, the inspection result, the reason and how long it has
 been held. It names no community, answer or credential. A null `reservationId`
 means no song is at the gate but an unsettled recording still closes the catalog.
 
-The same alert has two more statuses, which need no resolution:
+The same alert has three more statuses, which need no resolution:
 
 - `waiting` with `identification_waiting`: songs wait for their next lookup
   without the gate, and the oldest was first looked up more than ten minutes
@@ -94,6 +115,10 @@ The same alert has two more statuses, which need no resolution:
   account's allowance. The songs go on by themselves.
 - `refused`: the service ended that song, as described above. If many songs are
   refused, check the provider before their creators submit again.
+- `file_left` with `catalog_file_left`: that song has ended, and a file titled
+  `pirate-` and its recording identity may still be at the provider. It holds
+  nobody up and its creator is not told. Never remove a file whose recording has
+  been posted again since.
 
 Each alert is saved in `shared_recognition_gate_events` before it is written to
 the log, so a lost log line or a restart does not lose it. Nothing sends the
@@ -192,8 +217,8 @@ node harness/managed-machine.ts \
 | `adoptable` | Exactly one finished file is in the reviewed bucket, with this recording's title, installation, recording and audio hash. No other recording uses it. | Review, then adopt. |
 | `held`, `absent` | No such file is listed. This does not prove that the upload was not stored. | Leave it held. Read back again later. |
 | `held`, `processing` | The provider has the file and has not finished it. | Read back again later. |
-| `held`, `provider_failed` | The provider has the file and could not process it. | Escalate. |
-| `held`, `ambiguous` | Several files, or more than one page, match. | Escalate. |
+| `held`, `provider_failed` | The provider has the file and could not process it. | Wait. The service ends the song within an hour of the failure. |
+| `held`, `ambiguous` | Several files, or more than one page, match. | Escalate. If the recording has failed, the service ends the song after an hour. |
 | `held`, `mismatched` | A file has the title but not the marker, bucket or saved identity, or belongs to another recording. | Escalate. |
 | `held`, `unavailable` | The provider gave no usable listing. | Check the credential and provider, then read back again. |
 
@@ -211,7 +236,7 @@ journal and the file are all as reviewed. It then records the file and returns
 the recording to `processing`. The song keeps the gate. The service verifies by
 sound that the file is this song, as it does after any upload, and only then
 opens the gate and lets the song publish. If that check is answered and fails,
-the song is held again and cannot be adopted a second time.
+the service ends the song and removes the file.
 
 When the file was already known and only its verification had no answer, the
 service sends that verification again under its first operation and charge. The
@@ -250,10 +275,7 @@ These stay held, and every community waits, until a reviewed repair:
 - An upload with no answer and no listed file. The provider has no request
   identity to ask about and no final answer for a file it never stored, so
   nothing available here can prove absence.
-- Several catalog files with one title, or a file with the title but another
-  marker.
-- A file the provider could not process, or one whose verification was answered
-  and failed. Asking again would be a new paid lookup.
+- A single file with the title but another marker.
 - A match against a recording the service does not know, or no match for audio
   that another creator already enrolled.
 - Altered or incomplete saved evidence.

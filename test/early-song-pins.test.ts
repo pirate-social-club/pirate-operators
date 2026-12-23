@@ -128,3 +128,21 @@ test("a song that ends before its catalog entry takes its files back, and leaves
   await communityScheduled(f.application.env).catch(() => {});
   assert.ok(f.chain.contents.has(audio.slice(7)));
 });
+
+test("a song the recognition service gives up ends on the site and takes its early files back", { timeout: 240_000 }, async (t) => {
+  const f = await web2FirstSongFixture({ http: true, authorizationVersion: 2, localStorage: true });
+  t.after(f.close);
+  t.mock.method(console, "warn", () => {});
+  const owner = await f.login(), { jobId } = await identifiedSong(f, owner);
+  await deliver(f, jobId);
+  const there = () => f.sentPins().filter((pin) => f.chain.contents.has(pin.uri.slice(7))).length;
+  assert.equal(there(), 3);
+  await f.cancelRecognition(jobId);
+  const job = await deliver(f, jobId);
+  assert.deepEqual([job.phase, job.error_code], ["failed", "recognition_original_unresolved"]);
+  await communityScheduled(f.application.env).catch(() => {});
+  assert.equal(there(), 0);
+  assert.deepEqual(await pins(f, jobId), steps.map((step) => [step, "failed"]));
+  assert.equal(f.effects.broadcasts, 0);
+  assert.equal(await shown(f), 0);
+});
