@@ -130,6 +130,41 @@ function publisherCounts(ports: PostingPorts) {
   ]);
 }
 
+/** What this post may cost at most, once the publisher's wallet can pay it. */
+async function payableFee(publication: FirstPublication, ports: PostingPorts) {
+  const address = ports.publisher.address,
+    data = publicationData(publication),
+    [gasPrice, balance, estimate] = await Promise.all([
+      ports.client.getGasPrice(),
+      ports.client.getBalance({ address }),
+      ports.client.estimateGas({
+        account: address,
+        to: ports.profile.address,
+        data,
+        value: 0n,
+      }),
+    ]),
+    gas = (estimate * 120n + 99n) / 100n,
+    maximumFee = gas * gasPrice;
+  insist(
+    gas > 0n &&
+      gas <= amount(ports.bounds.maximumGas) &&
+      gasPrice > 0n &&
+      gasPrice <= amount(ports.bounds.maximumGasPrice) &&
+      maximumFee <= amount(ports.bounds.maximumTotalFee),
+    "publication_fee_exceeds_cap",
+    409,
+  );
+  insist(balance >= maximumFee, "publication_publisher_balance_low", 409);
+  return { data, gas, gasPrice, maximumFee };
+}
+/** Before anything is stored for a post, which the community pays for: refuses
+ * with the reason for which it could not be signed afterwards. */
+export async function requirePayable(operation: ExternalOperation, ports: PostingPorts) {
+  await authorize(ports);
+  await payableFee(intent(operation, ports), ports);
+}
+
 export async function preparePosting(
   operation: ExternalOperation,
   ports: PostingPorts,
@@ -212,35 +247,12 @@ export async function preparePosting(
       payload: { alreadyPublishedHash: rows[0]!.transactionHash },
     };
   }
-  const address = ports.publisher.address,
-    [[nonce, pending], gasPrice, balance] = await Promise.all([
-      publisherCounts(ports),
-      ports.client.getGasPrice(),
-      ports.client.getBalance({ address }),
-    ]);
+  const [nonce, pending] = await publisherCounts(ports);
   insist(nonce === pending, "publication_operator_not_quiescent", 409);
   // Avoid journaling a loser while an accepted send is invisible to RPC.
   if (sharesPublisher(ports))
     insist(!(await nonceOwner(ports, nonce)), "publication_nonce_conflict", 409);
-  const data = publicationData(publication),
-    estimate = await ports.client.estimateGas({
-      account: address,
-      to: ports.profile.address,
-      data,
-      value: 0n,
-    }),
-    gas = (estimate * 120n + 99n) / 100n,
-    maximumFee = gas * gasPrice;
-  insist(
-    gas > 0n &&
-      gas <= amount(ports.bounds.maximumGas) &&
-      gasPrice > 0n &&
-      gasPrice <= amount(ports.bounds.maximumGasPrice) &&
-      maximumFee <= amount(ports.bounds.maximumTotalFee),
-    "publication_fee_exceeds_cap",
-    409,
-  );
-  insist(balance >= maximumFee, "publication_publisher_balance_low", 409);
+  const { data, gas, gasPrice, maximumFee } = await payableFee(publication, ports);
   await beforeSign?.(maximumFee.toString());
   const raw = await ports.publisher.signTransaction({
     type: "legacy",
