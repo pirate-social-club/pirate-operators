@@ -9,6 +9,8 @@
 //  6. A broadcast given to a host who could not post is taken away once they
 //     can, or a host is put into one before the community has said.
 //  7. The broadcast's close does nothing.
+//  8. The reads Home waits for leave only once the page is built, leave twice,
+//     or a failure of the first ones cannot be tried again.
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { browser, mp3 } from "./support/song-post.tsx";
 
@@ -26,13 +28,23 @@ let server: {
   session?: number | "offline";
   /** Held until the community says what members may post. */
   capabilities?: Promise<void>;
+  /** How many reads of the community fail before one is answered. */
+  communityFailures?: number;
 };
+/** Every path asked for, in order. */
+let asked: string[] = [];
+const times = (path: string) => asked.filter((entry) => entry === path).length;
 let cameraAsks = 0;
 let host: HTMLElement;
 let dispose: (() => void) | undefined;
 
 async function answer(input: RequestInfo | URL): Promise<Response> {
   const url = new URL(input instanceof Request ? input.url : String(input), location.href);
+  asked.push(url.pathname);
+  if (url.pathname === "/api/public/community" && server.communityFailures) {
+    server.communityFailures--;
+    throw new TypeError("Failed to fetch");
+  }
   if (url.pathname === "/api/session") {
     server.sessionReads++;
     if (server.session === "offline") throw new TypeError("Failed to fetch");
@@ -93,6 +105,7 @@ beforeEach(() => {
     value: { getUserMedia: async () => { cameraAsks++; throw new DOMException("None", "NotFoundError"); } } });
   localStorage.clear();
   cameraAsks = 0;
+  asked = [];
 });
 afterEach(() => {
   dispose?.();
@@ -224,4 +237,33 @@ test("a host is not put into a broadcast before the community says what may be p
   expect(text()).toContain("New post");
   expect(broadcast()).toBeNull();
   expect(cameraAsks).toBe(0);
+});
+
+test("the two public reads leave while the page is built, and each is asked for once", async () => {
+  // Microtasks are held back while the page is built, so what has been asked
+  // for by then was asked for before any of them.
+  const run = globalThis.queueMicrotask.bind(globalThis);
+  const held: VoidFunction[] = [];
+  let holding = true;
+  vi.stubGlobal("queueMicrotask", (task: VoidFunction) => { if (holding) held.push(task); else run(task); });
+  await open();
+  const whileBuilding = [...asked];
+  holding = false;
+  for (const task of held) run(task);
+  expect(whileBuilding).toContain(CONFIG);
+  expect(whileBuilding).toContain("/api/public/community");
+  expect(whileBuilding).not.toContain("/api/capabilities");
+  await until(() => button("Live"));
+  expect(times(CONFIG)).toBe(1);
+  expect(times("/api/public/community")).toBe(1);
+});
+
+test("a failed early read gives the usual page, and Try again reads anew", async () => {
+  await open({ communityFailures: 1 });
+  const again = await until(() => button("Try again"));
+  expect(times("/api/public/community")).toBe(1);
+  again.click();
+  await until(() => button("Live"));
+  expect(times("/api/public/community")).toBe(2);
+  expect(times(CONFIG)).toBe(2);
 });

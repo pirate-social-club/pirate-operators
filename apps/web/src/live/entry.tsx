@@ -256,6 +256,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   let sessionRead = 0;
   let bootGeneration = 0;
   let earlyVideos: { answer: Promise<Response>; at: number } | undefined;
+  /** The settings and the community, asked for while the page was built. */
+  let earlyPublic: ReturnType<typeof readPublic> | undefined;
   /** The first list may be on its way already. It is used once, soon, and
    * only for the community and the visitor the page opened with. */
   const videoTransport: typeof fetch = (input, init) => {
@@ -1105,12 +1107,20 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       setRewardOffers(null);
     }
   }
+  /** The two reads every load of the public community starts with. */
+  function readPublic() {
+    const options = opening() ? firstRead : undefined;
+    return [
+      get<CommunityClientConfig>("/.well-known/pirate-client.json", options),
+      get<PublicCommunityPayload>("/api/public/community", options),
+    ] as const;
+  }
   async function loadPublicCommunity(gen: number) {
     const read = ++feedReads;
-    const [config, community] = await Promise.all([
-      get<CommunityClientConfig>("/.well-known/pirate-client.json", opening() ? firstRead : undefined),
-      get<PublicCommunityPayload>("/api/public/community", opening() ? firstRead : undefined),
-    ]);
+    // The answers already on their way serve the first load only.
+    const early = gen === 1 ? earlyPublic : undefined;
+    earlyPublic = undefined;
+    const [config, community] = await Promise.all(early ?? readPublic());
     if (
       !config ||
       typeof config !== "object" ||
@@ -1430,6 +1440,13 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     const answer = fetch("/api/media/feed", { credentials: "same-origin" });
     answer.catch(() => undefined);
     earlyVideos = { answer, at: performance.now() };
+  }
+  // Home shows nothing until the settings and the community are in, so these
+  // leave now too, not once the page is built. The first refresh awaits them
+  // and reports a failure; the wallet page does not wait for them.
+  if (!walletPage) {
+    earlyPublic = readPublic();
+    for (const answer of earlyPublic) answer.catch(() => undefined);
   }
   // Initial boot does not hold the user-action busy flag so startup never spins Post.
   // It starts once the page is built: a read writes state as it begins.
