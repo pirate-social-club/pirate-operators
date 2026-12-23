@@ -164,8 +164,9 @@ export const Failed: Story = {
   },
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
+    // The page tries once more by itself first.
     await expect(
-      await canvas.findByText("Couldn’t load the feed"),
+      await canvas.findByText("Couldn’t load the feed", {}, { timeout: 5_000 }),
     ).toBeVisible();
     await expect(
       canvas.getByRole("button", { name: "Try again" }),
