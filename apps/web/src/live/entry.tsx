@@ -90,6 +90,7 @@ import type {
   ShellFeatureContext,
   ShellIntegrations,
 } from "../shell/interfaces.ts";
+import { DancePageLoading, danceLoadingKind } from "../dance/dance-page.tsx";
 
 /** The server's code while a new community waits to open. */
 const NOT_OPEN = "community_registration_confirming";
@@ -2300,7 +2301,14 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         <DeferredFeatureBoundary
           feature="Dance"
           asMain
-          loadingLabel="Loading Dance…"
+          loadingFallback={
+            <div class="live-study-overlay overflow-y-auto">
+              <DancePageLoading
+                kind={danceLoadingKind(dancing())}
+                onBack={closeDance}
+              />
+            </div>
+          }
           exitLabel="Back to community"
           onExit={closeDance}
         >

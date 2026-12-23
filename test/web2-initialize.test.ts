@@ -66,3 +66,29 @@ for (const failure of ["disconnect", "refusal", "malformed"]) {
     assert.deepEqual(requests, ["POST /initialize"]);
   });
 }
+
+// Opening the database can take minutes on a slow disk or with a migration.
+// Ways this can go wrong: a late good answer is given up, the request is sent
+// twice, or the wait goes on although the process that should answer has ended.
+test("private startup waits for one slow answer beyond the time to reach the socket", { timeout: 60_000 }, async (t) => {
+  const { path, server, requests } = await endpoint(t);
+  server.on("request", (_, reply) => { setTimeout(() => reply.end('{"initialized":true}'), 21_000); });
+  server.listen(path);
+  await once(server, "listening");
+  assert.deepEqual(await initializeWeb2Socket(path, new Promise(() => {})), { initialized: true });
+  assert.deepEqual(requests, ["POST /initialize"]);
+});
+
+for (const state of ["before the socket exists", "while it owes an answer"]) {
+  test(`private startup ends at once when the native process exits ${state}`, { timeout: 60_000 }, async (t) => {
+    const { path, server, requests } = await endpoint(t);
+    if (state !== "before the socket exists") {
+      server.listen(path); // Accepts the request and never answers.
+      await once(server, "listening");
+    }
+    const began = performance.now();
+    await assert.rejects(initializeWeb2Socket(path, sleep(300)), /unexpected_web2_native_exit/);
+    assert(performance.now() - began < 5_000);
+    assert(requests.length <= 1);
+  });
+}
