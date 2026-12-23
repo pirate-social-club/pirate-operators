@@ -1391,12 +1391,11 @@ for (const [screen, viewport] of Object.entries(screens)) {
           page.locator('[data-media-more-row^="report"]').filter({ visible: true }).click(),
         ),
       ).toBe(site.origin + VIDEOS[0]!.playbackUrl);
-      // The sheet has closed by now, and has not opened a second page. The
-      // menu of a wide screen closes at once and calls right after.
+      // The menu has closed by now, and has not opened a second page.
       await expect(page.getByRole("dialog")).toHaveCount(0);
       await page.waitForTimeout(500);
       await expect(page.locator("html")).toHaveAttribute(
-        "data-opened-in", screen === "phone" ? "click" : "later",
+        "data-opened-in", screen === "phone" ? "click" : "pointerup",
       );
 
       await page.goto(`${site.origin}/#/community`);
