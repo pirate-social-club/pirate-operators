@@ -4,7 +4,7 @@
  * and publishes nothing: the owner does that later. An upgrade only reads the
  * installed admission, because the server renews that page until then. */
 import { execFile } from "node:child_process";
-import { chmod, lstat, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import {
@@ -12,7 +12,7 @@ import {
 } from "../../apps/community-wizard/server/web2-ens-mirror-admission.ts";
 import { canonical, insist, object } from "../../packages/community/common.ts";
 import { hash, privateDirectory } from "./backend-state.ts";
-import { readPrivateJSON } from "./installed-records.ts";
+import { readPrivateJSON, type TrustAnchor } from "./installed-records.ts";
 import type { Web2BootstrapRelease } from "./installed-release.ts";
 import { issueWeb2EnsMirrorAdmission } from "./web2-ens-mirror-admission-issuer.ts";
 import { readAdmittedCar, readSignedWeb2EnsMirrorAdmission } from "./web2-ens-mirror.ts";
@@ -52,10 +52,27 @@ export type HostEnsSetup =
        * approver has to see it. ipnsChecked says if the owner's name uses it. */
       newlyFixedIpns?: string;
       ipnsChecked?: boolean;
+      /** Only for an upgrade: every page that this host signed for the site. */
+      ownPages?: string[];
     };
 
+/** The pages that this host packed for this site. The list of mirrors does not
+ * say who added an address, so only a valid signature of the host counts. A
+ * record that is missing or damaged leaves its page to the owner. */
+export async function ownEnsPages(input: {
+  directory: string; trust: TrustAnchor; installationId: string; canonicalOrigin: string;
+}): Promise<string[]> {
+  const { directory, ...site } = input, pages = new Set<string>();
+  for (const name of (await readdir(directory)).sort()) {
+    const saved = await readSignedWeb2EnsMirrorAdmission({ ...site, admissionFile: join(directory, name, "admission.json"), optional: true })
+      .catch(() => null);
+    if (saved) pages.add(saved.receipt.rootCid);
+  }
+  return [...pages];
+}
+
 type Chosen = { config: Web2EnsMirrorConfig; communityId: string } &
-  Omit<Extract<HostEnsSetup, { state: "ready" }>, "state" | "admissionFile" | "rootCid">;
+  Omit<Extract<HostEnsSetup, { state: "ready" }>, "state" | "admissionFile" | "rootCid" | "ownPages">;
 
 /** The settings of the installed page. The choices cannot move it to another
  * name or key, only to another Ethereum address. */
@@ -125,7 +142,8 @@ export async function prepareHostEns(
       saved.receipt.expectedCommunityId.toLowerCase() === communityId.toLowerCase() &&
       saved.receipt.sourceCommit === bootstrap.sourceHead && saved.carFile === carFile, "host_setup_ens_admission_changed");
     await readAdmittedCar(saved);
-    return { state: "ready" as const, ...told, admissionFile, rootCid: saved.receipt.rootCid };
+    return { state: "ready" as const, ...told, admissionFile, rootCid: saved.receipt.rootCid,
+      ...(installed ? { ownPages: await ownEnsPages({ directory: request.directory, trust, installationId, canonicalOrigin: origin }) } : {}) };
   };
   const finished = await read();
   if (finished) return finished;

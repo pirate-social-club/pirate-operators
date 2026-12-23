@@ -12,7 +12,8 @@
 // tests prove the page. The host key and its signature are real.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtemp, readFile, readdir, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { generateKeyPairSync } from "node:crypto";
+import { mkdir, mkdtemp, readFile, readdir, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -20,10 +21,12 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { base36 } from "multiformats/bases/base36";
 import { CID } from "multiformats/cid";
+import { create as createDigest } from "multiformats/hashes/digest";
 import { identity } from "multiformats/hashes/identity";
+import { signRecord, type TrustAnchor } from "../deploy/linux/installed-records.ts";
 import { readSignedWeb2EnsMirrorAdmission } from "../deploy/linux/web2-ens-mirror.ts";
 import { hostEnsName } from "../deploy/linux/web2-host-ens-name.ts";
-import { prepareHostEns } from "../deploy/linux/web2-host-ens-setup.ts";
+import { ownEnsPages, prepareHostEns } from "../deploy/linux/web2-host-ens-setup.ts";
 import { ensHost as host, hostname, installationId, communityId, sourceHead } from "./fixtures/web2-host-ens.ts";
 
 const run = promisify(execFile);
@@ -169,7 +172,7 @@ test("an upgrade packs the new page for the installed name and leaves the instal
   const kept = await bytes();
   const next = await f.upgrade({}, unasked, ipns);
   assert(next.state === "ready" && next.admissionFile !== f.made.admissionFile);
-  assert.deepEqual({ ...next, admissionFile: "" }, { state: "ready", ensName, admissionFile: "", rootCid: f.rootCid });
+  assert.deepEqual({ ...next, admissionFile: "" }, { state: "ready", ensName, admissionFile: "", rootCid: f.rootCid, ownPages: [f.rootCid] });
   const after = await f.admitted(next.admissionFile);
   assert.deepEqual(after.ensConfig, before.ensConfig);
   assert.equal(after.receipt.sourceCommit, "e".repeat(40));
@@ -216,10 +219,32 @@ test("an upgrade fixes the key that the server made, unless the owner's name use
   ] as const) {
     const made = await f.upgrade({}, answer, ipns);
     assert(made.state === "ready");
-    assert.deepEqual({ ...made, admissionFile: "" }, { state: "ready", ensName, admissionFile: "", rootCid: f.rootCid, newlyFixedIpns: ipns, ...told });
+    assert.deepEqual({ ...made, admissionFile: "" }, { state: "ready", ensName, admissionFile: "", rootCid: f.rootCid, ownPages: [f.rootCid], newlyFixedIpns: ipns, ...told });
     assert.deepEqual((await f.admitted(made.admissionFile)).ensConfig, { ...before, expectedIpns: ipns, allowCreate: false });
   }
   assert.equal(await f.packed(), 3, "each answer finds the same page");
+});
+
+test("a page is the host's own only by a valid signature of this host for this site", async t => {
+  const f = await installedSite(t), body = JSON.parse(await readFile(f.made.admissionFile, "utf8")).body;
+  const page = (seed: number) => CID.createV1(0x70, createDigest(0x12, new Uint8Array(32).fill(seed))).toString();
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const stranger: TrustAnchor = { keyId: f.trust.keyId, spki: publicKey.export({ format: "der", type: "spki" }).toString("base64") };
+  const hostKey = await readFile(f.at("keys/issuer/issuer-ed25519.pkcs8.der"));
+  const save = async (seed: number, change: object, trust = f.trust, key: Uint8Array = hostKey) => {
+    const signed = signRecord({ ...body, receipt: { ...body.receipt, rootCid: page(seed) }, ...change }, trust, key);
+    await mkdir(f.at("keys/ens/" + seed), { mode: 0o700 });
+    await writeFile(f.at("keys/ens/" + seed + "/admission.json"), JSON.stringify(signed), { mode: 0o600 });
+  };
+  await save(1, {});
+  await save(2, { installationId: "another-site" });
+  await save(3, {}, stranger, privateKey.export({ format: "der", type: "pkcs8" }));
+  await save(4, {});
+  const damaged = f.at("keys/ens/4/admission.json");
+  await writeFile(damaged, (await readFile(damaged, "utf8")).replace(page(4), page(5)));
+  await mkdir(f.at("keys/ens/6"), { mode: 0o700 });
+  const own = await ownEnsPages({ directory: f.at("keys/ens"), trust: f.trust, installationId, canonicalOrigin: "https://" + hostname });
+  assert.deepEqual(own.sort(), [page(1), f.rootCid].sort());
 });
 
 test("setup can change the name until the policy is prepared, and names the way on when it stops", async t => {
