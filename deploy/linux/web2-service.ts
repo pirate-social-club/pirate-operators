@@ -755,8 +755,9 @@ export async function launchWeb2LocalInstallation(
     startupScope,
     guarded.policyDigest,
   );
-  // Readable databases of a copy that a power cut ended. The start does not wait for it.
-  void clearCopyWork(inputs.binding.policy.body.target.stateRoot).catch(() => {});
+  // Readable databases of a copy that a power cut ended. The start never waits for
+  // this, and no failure in it reaches the start.
+  void (async () => clearCopyWork(inputs.binding.policy.body.target.stateRoot))().catch(() => {});
   const hadRenewalCutover = inputs.resumeRenewalCutover !== undefined;
   // The renderer needs only the verified release and the lease, so it starts
   // while the installation is checked. After an interrupted renewal it waits:
