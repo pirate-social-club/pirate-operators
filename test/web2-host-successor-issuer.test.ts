@@ -720,6 +720,9 @@ test("issuer signs a shipped release only under the digest that the operator gav
   };
   const facts = await ask("facts", { current: service });
   assert.deepEqual([facts.service, facts.generation, facts.nextGeneration, facts.telegram], [service, 1, 2, null]);
+  // What a new name needs. This site has none yet.
+  assert.deepEqual([facts.names, facts.serverIpv4], [{ hns: false, ens: false }, "1.1.1.1"]);
+  assert.match(facts.communityId, /^0x[0-9a-f]{64}$/i);
   assert(facts.containers.length > 0 && facts.databaseDirectory && facts.maintenanceDirectory);
   const { root: installedRoot } = JSON.parse(await readFile(join(shipped.directory, "bootstrap-body.json"), "utf8"));
   const unit = { installationId: facts.installationId, unitName: "site.service", serviceUser: userInfo().username, keyAgentUnit: "agent.service" };

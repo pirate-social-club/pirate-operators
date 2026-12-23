@@ -182,19 +182,21 @@ class Copy:
         now = time.time() * 1000
         return {"issuedAt": int(now // 1000) * 1000, "expiresAt": max(self.h.facts["priorExpiresAt"], self.h.facts["priorAdmissionExpiresAt"])}
 
-    def candidate(self):
+    def candidate(self, names):
         h, now = self.h, int(time.time() * 1000)
         latest = min(h.facts["priorExpiresAt"], h.done["window"]["expiresAt"])
         require(now < latest, "installed_window_ended", ended=utc(latest),
                 next="The signed window of the installed version has ended. This command cannot renew it. The site was not stopped.")
         # A release that went back leaves its signed records, so each has its folder.
-        keys = KEYS / h.id / f"gen-{h.facts['nextGeneration']}-{h.release[:16]}"
+        # So do names that the owner changed after the host had signed.
+        keys = KEYS / h.id / (f"gen-{h.facts['nextGeneration']}-{h.release[:16]}" + (f"-{canonical_digest(names)[:8]}" if names else ""))
         return {"value": {
             "installedReleaseRoot": h.done["place"]["root"], "imageId": h.done["verify"]["imageId"],
             "successorContainers": h.done["measure"], **h.done["window"],
             **({"expectedTelegram": h.facts["telegram"]} if h.facts["telegram"] else {}),
+            **self.named(names),
             "signingAdmissionPaths": {"bootstrapFile": str(keys / "bootstrap.json"), "bindingPolicyFile": str(keys / "binding-policy.json")},
-        }, "restartDeadlineAt": min(latest, now + WEEK), "keys": str(keys)}
+        }, "restartDeadlineAt": min(latest, now + WEEK), "keys": str(keys), "names": names}
 
     def pass_config(self, number, signed=None):
         # A failed run can leave a partial folder, which the preparer refuses.
@@ -221,7 +223,7 @@ class Copy:
                 "docker_client_change_needs_its_own_operation")
         return row
 
-    def all(self):
+    def all(self, ask=False):
         h = self.h
         h.step("release", self.release)
         self.check_space()
@@ -231,8 +233,11 @@ class Copy:
                 self.check_space()
             h.step(name, action)
         self.look()
-        for name in ("bind", "measure", "window", "candidate", "first"):
+        names = self.names(ask)
+        for name in ("bind", "measure", "window"):
             h.step(name, getattr(self, name))
+        h.step("candidate", lambda: self.candidate(names))
+        h.step("first", self.first)
         h.check_space()  # Before anyone signs for an upgrade that cannot start.
         first = h.done["first"]
         diff = json.loads(h.get(Path(first["review"]) / "review-diff.json", first["reviewSha256"], "approval_input_changed"))
@@ -250,12 +255,13 @@ def installed(h, unit, program):
 
 
 def plain_diff(d, release, deadline):
-    files, moves = d["files"], d["migrationTransition"]
+    files, moves, names = d["files"], d["migrationTransition"], d.get("addedNames", {})
     return "\n".join([
         f"Upgrade {d['origin']} from generation {d['generation']['prior']} to {d['generation']['target']}.",
         f"Version:   {d['source']['priorHead'][:12]} -> {d['source']['targetHead'][:12]}",
         f"Release:   {release}",
         f"Files:     {files['changedCount']} changed, {files['addedCount']} added, {files['removedCount']} removed",
         "Database:  " + ("no change" if moves["mode"] == "same_schema" else "adds " + ", ".join(m["name"] for m in moves["appendedMigrations"])),
+        *(f"New name:  {names[kind]}" for kind in ("hns", "ens") if kind in names),
         f"Deadline:  the switch must begin before {utc(deadline)}",
         "The site is offline during the switch. If the new version does not pass its check, the old version and its data come back."])
