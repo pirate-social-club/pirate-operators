@@ -816,3 +816,49 @@ test.each([
   await settleAsync(30);
   expect(harness.host.textContent).toContain(copy);
 });
+
+test("Flip opens the other camera only after the first has closed, and the take uses it", async () => {
+  const opened: { facing: string; stream: ReturnType<typeof createLandscapeStream>; firstStopped: number }[] = [];
+  const harness = await mountCaptureHarness({
+    onVideoPlay: (attempt) => {
+      setVideoFrameReady(attempt.element, 2560, 1440, 3);
+      attempt.playDeferred.resolve();
+    },
+    openPreview: async ({ facingMode }) => {
+      const stream = createLandscapeStream();
+      opened.push({ facing: facingMode, stream, firstStopped: opened[0]?.stream.video.stopCalls ?? 0 });
+      return stream.stream;
+    },
+  });
+  await waitUntil(() => Boolean(findButton(harness.host, "Flip")), "Flip");
+  findButton(harness.host, "Flip")!.click();
+  await waitUntil(() => opened.length === 2, "the other camera");
+  expect(opened.map((each) => each.facing)).toEqual(["user", "environment"]);
+  expect(opened[1]!.firstStopped).toBe(1);
+  await waitUntil(() => harness.host.querySelector("video")?.srcObject === opened[1]!.stream.stream, "its picture");
+
+  findButton(harness.host, "Start recording")!.click();
+  await waitUntil(() => Boolean(findButton(harness.host, "Stop recording")), "a take");
+  expect(opened).toHaveLength(2);
+  expect(harness.getUserMedia).not.toHaveBeenCalled();
+  expect(opened[1]!.stream.video.stopCalls).toBe(0);
+  expect(findButton(harness.host, "Flip")).toBeUndefined();
+});
+
+test("a second camera that will not open brings the first one back", async () => {
+  const facings: string[] = [];
+  const harness = await mountCaptureHarness({
+    onVideoPlay: (attempt) => attempt.playDeferred.resolve(),
+    openPreview: async ({ facingMode }) => {
+      facings.push(facingMode);
+      if (facingMode === "environment") throw new DOMException("In use", "NotReadableError");
+      return createLandscapeStream().stream;
+    },
+  });
+  await waitUntil(() => Boolean(findButton(harness.host, "Flip")), "Flip");
+  findButton(harness.host, "Flip")!.click();
+  await waitUntil(() => facings.length === 3 && Boolean(findButton(harness.host, "Flip")), "the first camera again");
+  expect(facings).toEqual(["user", "environment", "user"]);
+  expect(isInert(findButton(harness.host, "Start recording")!)).toBe(false);
+  expect(harness.host.textContent).not.toContain("can’t record video");
+});

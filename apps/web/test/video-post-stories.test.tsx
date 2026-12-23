@@ -4,9 +4,23 @@
 import { render } from "@solidjs/web";
 import { flush } from "solid-js";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { mediaClient } from "../src/media/client.ts";
+import { CommunityPostComposer } from "../src/media/community-post-composer.tsx";
+import type { VideoComposerPorts } from "../src/media/video-flow.ts";
 import meta, * as stories from "../src/media/video-post.stories.tsx";
 
 const disposers: (() => void)[] = [];
+const HEADINGS: Record<string, string> = {
+  ChooseSong: "Song",
+  ChooseStart: "Start",
+  Camera: "New video",
+  Recording: "New video",
+  Review: "Review",
+  ChooseFileComputer: "Video",
+  Uploading: "Video",
+  UploadStopped: "Video",
+  UploadedPostingPaused: "Video",
+};
 
 beforeEach(() => {
   vi.stubGlobal("matchMedia", (media: string) => ({
@@ -50,7 +64,7 @@ afterEach(() => {
   document.body.replaceChildren();
 });
 
-test.each(Object.entries(stories).filter(([name]) => name !== "default"))("%s reaches its screen", async (_name, value) => {
+test.each(Object.entries(stories).filter(([name]) => name !== "default"))("%s reaches its screen", async (name, value) => {
   const story = value as {
     beforeEach?: () => () => void;
     render: () => ReturnType<typeof document.createElement>;
@@ -63,4 +77,83 @@ test.each(Object.entries(stories).filter(([name]) => name !== "default"))("%s re
   document.body.append(host);
   disposers.push(render(() => story.render(), host));
   await story.play({ canvasElement: host });
+  // Every screen names itself once for a screen reader.
+  const headings = [...host.querySelectorAll("h1")].filter((each) => !each.closest('[aria-hidden="true"]'));
+  expect(headings.map((each) => each.textContent?.trim())).toEqual([HEADINGS[name]]);
+}, 20_000);
+
+test("the song is read and decoded once, however often its start changes", async () => {
+  let decodes = 0;
+  vi.stubGlobal("OfflineAudioContext", class {
+    async decodeAudioData() {
+      decodes += 1;
+      return { duration: 214, numberOfChannels: 1, getChannelData: () => new Float32Array(2_140).fill(0.5) };
+    }
+  });
+  const restore = (stories.ChooseStart as { beforeEach: () => () => void }).beforeEach();
+  disposers.push(restore);
+  const song = { postId: "0x" + "3".repeat(64), title: "Midnight Waves" };
+  const readBytes = vi.fn(async () => ({ arrayBuffer: async () => new ArrayBuffer(8) }) as Blob);
+  let timings = 0;
+  const unused = async (): Promise<never> => {
+    throw new Error("Not reached before the camera.");
+  };
+  const ports: VideoComposerPorts = {
+    storage: { exclusive: (work) => work(), load: async () => null, save: async () => {}, remove: async () => {} },
+    songPicker: async () => ({ nextCursor: null, songs: [] }),
+    songReader: async () => ({ ...song, audioUrl: "blob:song", readBytes }),
+    songPreflight: async (request) => {
+      if (request.body.interval) timings += 1;
+      return {
+        state: "ready",
+        song_post_id: song.postId,
+        audio_revision: 1,
+        canonical_duration_samples: 214 * 48_000,
+        interval_policy: {
+          policy_revision: 1,
+          sample_rate_hz: 48_000,
+          min_clip_duration_samples: 3 * 48_000,
+          max_clip_duration_samples: 15 * 48_000,
+        },
+        interval: request.body.interval ? { accepted: true } : null,
+      };
+    },
+    prepareGuideSource: unused,
+    resolveSong: unused,
+    device: {
+      createGuideAudio: () => { throw new Error("Not reached before the camera."); },
+      openPreview: unused,
+      startCapture: unused as never,
+      inspectFile: unused,
+      measureDuration: unused,
+    },
+  };
+  const community = { id: "0x" + "2".repeat(64), name: "Harbor Collective" };
+  const host = document.createElement("div");
+  document.body.append(host);
+  disposers.push(render(() => (
+    <CommunityPostComposer
+      open
+      onOpenChange={() => {}}
+      community={community}
+      accountId="22222222-2222-4222-8222-222222222222"
+      client={mediaClient(() => "test", unused)}
+      video={ports}
+      initialMode="video"
+      initialVideo={{ song: { postId: song.postId, communityId: community.id } }}
+    />
+  ), host));
+  const track = () => host.querySelector<HTMLElement>("[data-song-track]");
+  await vi.waitFor(() => expect(track()?.dataset.songTrack).toBe("drawn"), { timeout: 5_000 });
+  for (let move = 1; move <= 4; move += 1) {
+    const before = timings;
+    track()!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true }));
+    // The new part is checked, and its answer brings the song's timing again.
+    await vi.waitFor(() => expect(timings).toBeGreaterThan(before), { timeout: 3_000 });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(track()!.getAttribute("aria-valuenow")).toBe(String(move));
+    expect(track()!.dataset.songTrack).toBe("drawn");
+  }
+  expect(decodes).toBe(1);
+  expect(readBytes).toHaveBeenCalledTimes(1);
 }, 20_000);
