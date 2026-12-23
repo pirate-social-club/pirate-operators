@@ -508,6 +508,7 @@ export async function createWeb2RuntimeBinder(
   input: Web2RuntimeBindingInputs,
   wizardDirectory: string,
   verificationScope?: InstalledArtifactVerificationScope,
+  signal?: AbortSignal,
 ) {
   const {
     lease,
@@ -755,7 +756,8 @@ export async function createWeb2RuntimeBinder(
     );
     const controller = await createLocalController(policy.target, lease);
     try {
-      const host = await controller.inspectHost(AbortSignal.timeout(45000));
+      // Each Docker command has its own limit; see createLocalController.
+      const host = await controller.inspectHost(signal ?? new AbortController().signal);
       insist(
         host.supported && host.fingerprint === policy.hostFingerprint,
         "web2_binding_host_changed",

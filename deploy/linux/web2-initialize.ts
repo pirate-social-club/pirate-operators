@@ -1,9 +1,24 @@
 import assert from "node:assert/strict";
 import { request } from "node:http";
 
-export async function initializeWeb2Socket(socketPath: string) {
-  const deadline = Date.now() + 20000;
+/** Time to reach the socket, retries included. */
+const CONNECT_MS = 20_000;
+/** Time to answer once connected. Opening the database replays its log and may
+ * migrate it, which can take minutes on a slow disk. */
+export const INITIALIZE_ANSWER_MS = 180_000;
+
+/** `exited` settles when the native process ends, so nothing waits for it then. */
+export async function initializeWeb2Socket(
+  socketPath: string,
+  exited?: Promise<unknown>,
+) {
+  const deadline = Date.now() + CONNECT_MS;
+  const ended = new AbortController();
+  const processEnded = () => ended.abort(Error("unexpected_web2_native_exit"));
+  void exited?.then(processEnded, processEnded);
   for (;;) {
+    ended.signal.throwIfAborted();
+    let timer: ReturnType<typeof setTimeout> | undefined, stop = () => {};
     try {
       return await new Promise<Record<string, unknown>>((resolve, reject) => {
         const req = request(
@@ -12,7 +27,6 @@ export async function initializeWeb2Socket(socketPath: string) {
             path: "/initialize",
             method: "POST",
             agent: false,
-            timeout: Math.max(2000, Math.min(15000, deadline - Date.now())),
           },
           (res) => {
             let body = "";
@@ -33,9 +47,20 @@ export async function initializeWeb2Socket(socketPath: string) {
           },
         );
         req.once("error", reject);
-        req.once("timeout", () =>
-          req.destroy(Error("web2_initialize_request_timeout")),
+        const expire = () =>
+          req.destroy(Error("web2_initialize_request_timeout"));
+        timer = setTimeout(expire, Math.max(2000, deadline - Date.now()));
+        req.once("socket", (connection) =>
+          connection.once("connect", () => {
+            clearTimeout(timer);
+            timer = setTimeout(expire, INITIALIZE_ANSWER_MS);
+          }),
         );
+        stop = () => {
+          reject(ended.signal.reason);
+          req.destroy();
+        };
+        ended.signal.addEventListener("abort", stop, { once: true });
         req.end();
       });
     } catch (error) {
@@ -50,6 +75,9 @@ export async function initializeWeb2Socket(socketPath: string) {
       )
         throw error;
       await new Promise((resolve) => setTimeout(resolve, 50));
+    } finally {
+      clearTimeout(timer);
+      ended.signal.removeEventListener("abort", stop);
     }
   }
 }

@@ -20,6 +20,9 @@ export interface OwnedCommandInput {
   /** Pinned local compiler writing only fresh build artifacts. Actual terminal
    * completion may precede /proc observation; no key or current-authority use. */
   completedArtifactChild?: true;
+  /** Says in plain words what a slow command waits for. Reporting only. */
+  progress?: { everyMs: number; waiting(what: "answer" | "disk", elapsedMs: number): void;
+    ended(facts: { code: number | null; timedOut: boolean; cancelled: boolean; custodyUncertain: boolean }, answerMs: number): void };
 }
 /** Scans `/proc/<pid>/stat` for live processes belonging to `sessionId`.
  * Treats only `ENOENT` and `ESRCH` as a process that exited after enumeration,
@@ -57,6 +60,11 @@ export async function runCurrentAuthorityCommand(input:OwnedCommandInput,assertC
   return runCommand(input,assertCurrent);
 }
 async function runCommand(input:OwnedCommandInput,assertCurrent?:()=>Promise<void>) {
+  const began = performance.now(), wait: { what: "answer" | "disk" } = { what: "disk" }, progress = input.progress;
+  const ticker = progress && setInterval(() => progress.waiting(wait.what, performance.now() - began), progress.everyMs);
+  try { return await runBoundedCommand(input, wait, assertCurrent); } finally { clearInterval(ticker); }
+}
+async function runBoundedCommand(input:OwnedCommandInput,wait:{what:"answer"|"disk"},assertCurrent?:()=>Promise<void>) {
   await input.lease.assertHeld(); assert(!input.signal.aborted,"native_effect_cancelled");
   assert(!input.completedMetadataChild || !assertCurrent,"metadata_completion_cannot_authorize_mutation");
   assert(!input.completedArtifactChild || (!assertCurrent && !input.keyMaterial),"artifact_completion_cannot_authorize_mutation_or_keys");
@@ -96,8 +104,11 @@ async function runCommand(input:OwnedCommandInput,assertCurrent?:()=>Promise<voi
   } catch (error) { await stdout.close(); await stderr.close(); throw error; }
   let timer: ReturnType<typeof setTimeout> | undefined, killTimer: ReturnType<typeof setTimeout> | undefined;
   let timedOut = false, cancelled = false, owned: Awaited<ReturnType<typeof processIdentity>> = null, custodyError: unknown;
+  let answerMs = 0;
+  wait.what = "answer";
   const exit = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => {
-    child.once("error", reject); child.once("exit", (code, signal) => resolve({ code, signal }));
+    child.once("error", reject);
+    child.once("exit", (code, signal) => { wait.what = "disk"; answerMs = performance.now() - spawnStartedAt; resolve({ code, signal }); });
   });
   void exit.catch(() => {}); // The same raw failure is awaited/reported below.
   const spawned = new Promise<void>((resolve, reject) => { child.once("spawn", resolve); child.once("error", reject); });
@@ -111,7 +122,14 @@ async function runCommand(input:OwnedCommandInput,assertCurrent?:()=>Promise<voi
       })(); }, 10000);
     } catch (error) { custodyError = error; }
   }
-  const cancel = () => { cancelled = true; void stop(); };
+  // The limit and a cancellation apply to the child, not to saving its evidence
+  // afterwards: on a slow disk that can take longer than the command itself.
+  // Timers run before a pending exit is delivered, so look once more after it.
+  const interrupt = (mark: () => void) => { setImmediate(() => {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    mark(); void stop();
+  }); };
+  const cancel = () => interrupt(() => { cancelled = true; });
   try {
     await spawned;
     let observationThrew = false, observationError: unknown;
@@ -176,7 +194,7 @@ async function runCommand(input:OwnedCommandInput,assertCurrent?:()=>Promise<voi
     }
     await input.lease.record(input.name + "-launch", { executable: input.executable, argv: input.argv, owned,
       ...(owned?{}:{completedBeforeNativeObservation:true,childPid:child.pid}) });
-    timer = setTimeout(() => { timedOut = true; void stop(); }, input.seconds * 1000);
+    timer = setTimeout(() => interrupt(() => { timedOut = true; }), input.seconds * 1000);
     input.signal.addEventListener("abort", cancel, { once: true });
     if (input.signal.aborted) cancel();
     if (input.keyMaterial) {
@@ -191,6 +209,7 @@ async function runCommand(input:OwnedCommandInput,assertCurrent?:()=>Promise<voi
       ...(owned?{}:{completedBeforeNativeObservation:true,childPid:child.pid}),
       custodyUncertain: custodyError !== undefined || descendants.length > 0 };
     await input.lease.record(input.name + "-exit", facts);
+    input.progress?.ended(facts, answerMs);
     assert(!facts.custodyUncertain && !timedOut && !cancelled && result.code === 0 && result.signal === null, "backend_command_failed_or_custody_uncertain");
     return { stdoutPath, stderrPath, facts };
   } finally {

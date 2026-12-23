@@ -627,6 +627,7 @@ export interface CommunityIngressWaitDiagnostic {
     catchUpWaitMs?: number;
     probeTimeoutMs?: number;
     catchUpProbeTimeoutMs?: number;
+    slowCheckMs?: number;
   };
 }
 
@@ -652,6 +653,11 @@ export const REGISTERED_INGRESS_WAIT_MS = 150_000;
 export const REGISTERED_INDEX_CATCHUP_WAIT_MS = 180_000;
 export const REGISTERED_INDEX_CATCHUP_PROBE_TIMEOUT_MS = 15_000;
 export const INSTALLATION_INGRESS_WAIT_MS = 210_000;
+/** A host check normally takes a few seconds. On a stalled disk one can take
+ * minutes, and the time beyond this does not count as application start time. */
+const SLOW_HOST_CHECK_MS = 15_000;
+/** Most time that slow checks can add to one wait. */
+const SLOW_HOST_CHECK_MAX_MS = 300_000;
 /** Per-request idle socket limit for /api/capabilities. Exceeds the managed
  * /health call timeout (15s) so a slow successful capability check is never
  * cut short by an overly aggressive client socket timeout. */
@@ -690,9 +696,12 @@ export async function waitForCommunityIngress(
     REGISTERED_INDEX_CATCHUP_PROBE_TIMEOUT_MS;
   let seenIndexCatchUp = false;
   let nonCatchUpStartedAt: number | null = null;
+  const slowCheckMs = diagnostic.waitBudget?.slowCheckMs ?? SLOW_HOST_CHECK_MS;
+  let slowChecksMs = 0;
   const effectiveDeadline = () => {
-    if (installation || !seenIndexCatchUp) return started + startupWaitMs;
-    const ceiling = started + catchUpWaitMs;
+    const begun = started + Math.min(slowChecksMs, SLOW_HOST_CHECK_MAX_MS);
+    if (installation || !seenIndexCatchUp) return begun + startupWaitMs;
+    const ceiling = begun + catchUpWaitMs;
     return nonCatchUpStartedAt === null
       ? ceiling
       : Math.min(ceiling, nonCatchUpStartedAt + startupWaitMs);
@@ -735,7 +744,9 @@ export async function waitForCommunityIngress(
     try {
       await assertCurrent();
     } finally {
-      observation.timing.assertCurrentMs += Math.max(0, Date.now() - checkStarted);
+      const checkMs = Math.max(0, Date.now() - checkStarted);
+      observation.timing.assertCurrentMs += checkMs;
+      slowChecksMs += Math.max(0, checkMs - slowCheckMs);
     }
   };
   const recordProbeTiming = (
