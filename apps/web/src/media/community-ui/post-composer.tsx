@@ -83,13 +83,11 @@ export function CommunitySongComposer(props: CommunitySongComposerProps) {
   const missing = () => {
     const song = controller.song.state,
       saved = flow();
-    if (saved?.prepared === true) return [];
-    return [
-      !song.title?.trim() && "a title",
-      !song.primaryAudioUpload && saved?.audioPrepared !== true && "the full song",
-      !song.instrumentalAudioUpload && saved?.stems?.instrumental !== true && "the instrumental",
-      !song.vocalAudioUpload && saved?.stems?.vocals !== true && "the vocals",
-    ].filter((part) => part !== false);
+    if (saved?.prepared === true) return false;
+    return !song.title?.trim() ||
+      (!song.primaryAudioUpload && saved?.audioPrepared !== true) ||
+      (!song.instrumentalAudioUpload && saved?.stems?.instrumental !== true) ||
+      (!song.vocalAudioUpload && saved?.stems?.vocals !== true);
   };
 
   // Post waits while a chosen cover or recording is still being read, or what
@@ -212,8 +210,7 @@ export function CommunitySongComposer(props: CommunitySongComposerProps) {
       error={props.submit?.error ?? undefined}
       label={props.submit?.label ?? "Post"}
       loading={props.submit?.loading === true}
-      missing={missing()}
-      disabled={missing().length > 0 || coverPreparing() || songReading() || !props.release.authorized() || props.submit?.disabled === true}
+      disabled={missing() || coverPreparing() || songReading() || !props.release.authorized() || props.submit?.disabled === true}
       onPost={() => props.submit?.onSubmit?.()}
     />
   );
@@ -271,16 +268,10 @@ function SongActions(props: {
   error?: string;
   label: string;
   loading: boolean;
-  /** What the form still needs before it can be posted. */
-  missing: string[];
   disabled: boolean;
   onPost: () => void;
 }) {
   const failed = () => Boolean(props.error) && !props.loading;
-  const note = () =>
-    props.loading || props.error || props.issue || !props.missing.length
-      ? undefined
-      : `To post, add ${new Intl.ListFormat("en-GB").format(props.missing)}.`;
   return (
     <div class="flex w-full flex-col gap-3 md:items-end">
       <Show when={props.issue}>
@@ -292,13 +283,6 @@ function SongActions(props: {
             <IconWarningCircle aria-hidden="true" class="size-4 shrink-0 text-destructive-text" />
             <Type as="p" variant="caption">{message()}</Type>
           </div>
-        )}
-      </Show>
-      <Show when={note()}>
-        {(line) => (
-          <Type as="p" role="status" variant="caption" class="text-center text-muted-foreground">
-            {line()}
-          </Type>
         )}
       </Show>
       <div class="flex w-full flex-col gap-2 md:w-auto md:flex-row-reverse md:gap-3">
