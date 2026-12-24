@@ -58,6 +58,8 @@ export interface RewardsApiPorts {
   now?: () => number;
   /** With keys the songs they name, however old. Without, the newest ones. */
   songs?: (songKeys?: readonly string[]) => Promise<RewardSong[]>;
+  /** The published songs behind this post, a page at a time. */
+  olderSongs?: (after: string) => Promise<{ songs: RewardSong[]; next: string | null }>;
   /** Safe-confirmed timestamp in Unix milliseconds; absence never unlocks closing. */
   confirmedCutoffTimestamp?: () => Promise<number>;
   /** Optional safe-confirmed chain timestamp in Unix milliseconds for offers
@@ -288,6 +290,12 @@ export async function rewardsCommunityApi(
         "invalid_reward_drawing_action");
       return reply(await drawings.act(body.action, text(body.offerId, 128)));
     }
+    if (path === "/api/operator/rewards/songs") {
+      get();
+      const after = url.searchParams.get("after");
+      insist(after && url.search === `?after=${after}`, "invalid_reward_page");
+      return reply(await ports.olderSongs?.(bytes32(after)) ?? { songs: [], next: null });
+    }
     if (path === "/api/operator/rewards") {
       get();
       const [offers, paymentRows, ready, inventory, funding] =
@@ -484,6 +492,8 @@ export async function rewardsCommunityApi(
         token: ports.profile.token,
         chainId: 6343,
         songs: [...newest, ...olderSongs],
+        // Where /api/operator/rewards/songs goes on from.
+        songsEnd: newest.at(-1)?.postId ?? null,
       });
     }
     post();

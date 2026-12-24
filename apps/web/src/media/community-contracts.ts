@@ -26,6 +26,8 @@ export interface CommunityHostContext {
   };
   capabilities: CommunityCapabilities;
   feed: CommunityFeed;
+  /** Puts the next songs into `feed`. Says whether there are still more. */
+  olderSongs?: () => Promise<boolean>;
 }
 export function requireHost(
   value: CommunityHostContext | null,

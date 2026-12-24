@@ -25,9 +25,16 @@ import type { TelegramLinking } from "./telegram-linking.ts";
 import type { TelegramStudyService } from "./telegram-study.ts";
 import type { TelegramStudyWork } from "../packages/telegram/work.ts";
 
+/** A page of the newest songs, or of the ones behind a post, with the page that
+ * led there. */
+interface SongsPage {
+  kind: "songs";
+  page: number;
+  older?: { after: string; from: SongsPage };
+}
 export type TelegramAction =
   | { kind: "song"; key: string }
-  | { kind: "songs"; page: number }
+  | SongsPage
   | { kind: "resume" }
   | {
       kind: "preferences";
@@ -110,13 +117,13 @@ export class TelegramBotViews {
       url: `${this.origin}/telegram/connect?reference=${reference}`,
     };
   }
-  async home(actor: ChatActor, page = 0): Promise<TelegramNativeMessage> {
+  async home(actor: ChatActor, page = 0, older?: SongsPage["older"]): Promise<TelegramNativeMessage> {
     const remembered = this.linking.grants.read(actor),
       grant =
         remembered?.revokedAt === null
           ? await this.linking.grants.assert(actor, remembered.id)
           : null;
-    const result = await this.catalog.list(actor, grant);
+    const result = await this.catalog.list(actor, grant, older?.after);
     telegramCheck(
       result.songs.every((song) => song.song.communityId === actor.communityId),
       "telegram_wrong_community",
@@ -141,14 +148,16 @@ export class TelegramBotViews {
           }),
         ]),
       ];
-    if (page > 0)
-      buttons.push([
-        this.button(actor, "Previous songs", { kind: "songs", page: page - 1 }),
-      ]);
-    if ((page + 1) * 12 < sorted.length)
-      buttons.push([
-        this.button(actor, "More songs", { kind: "songs", page: page + 1 }),
-      ]);
+    const here = (at: number): SongsPage => ({ kind: "songs", page: at, ...(older ? { older } : {}) });
+    const previous = page > 0 ? here(page - 1) : older?.from,
+      more =
+        (page + 1) * 12 < sorted.length
+          ? here(page + 1)
+          : result.next
+            ? { ...here(0), older: { after: result.next, from: here(page) } }
+            : undefined;
+    if (previous) buttons.push([this.button(actor, "Previous songs", previous)]);
+    if (more) buttons.push([this.button(actor, "More songs", more)]);
     const message = this.presentation.home(
       {
         songs,

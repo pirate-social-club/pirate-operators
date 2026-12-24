@@ -22,7 +22,17 @@ export async function postNewer(
   let nonce = await client.getTransactionCount({ address: web2Publisher.address }),
     last: Hex | undefined;
   for (let index = 0; index < count; index++) {
-    const post = { ...like, postId: hashJson(["newer song", index]) as Hex, title: `Newer song ${index}` },
+    const postId = hashJson(["newer song", index]) as Hex,
+      // Lyrics name their song, so each one brings its own.
+      media = await Promise.all(like.media.map(async (file) => {
+        if (file.role !== "lyrics") return file;
+        const lyrics = JSON.parse(new TextDecoder().decode(contents.get(file.uri.slice(7))!)),
+          text = new TextEncoder().encode(canonical({ ...lyrics, postId })),
+          own = await preparePin(text, "application/json");
+        contents.set(own.uri.slice(7), text);
+        return { ...file, uri: own.uri, sha256: own.sha256, byteLength: text.length };
+      })),
+      post = { ...like, postId, title: `Newer song ${index}`, media },
       bytes = new TextEncoder().encode(canonical(post)),
       pin = await preparePin(bytes, "application/json");
     contents.set(pin.uri.slice(7), bytes);

@@ -1,0 +1,201 @@
+// Songs behind the newest ones, through the real app entry with only HTTP and
+// the browser's own scroll watcher stubbed. Ways this can fail:
+//  1. Scrolling to the end of the community page or Your Songs loads nothing.
+//  2. A page is read before anybody is near the end.
+//  3. A song comes twice, or one falls out when a new song moves the feed on.
+//  4. A failed page is asked for again and again, or never again.
+//  5. A new button appears.
+//  6. The video picker or the author's page stops at the first page.
+import { render } from "@solidjs/web";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import type { CommunityFeed } from "../src/api-contract.ts";
+import { captureCommunityOwner, type CommunityHostContext } from "../src/media/community-contracts.ts";
+import { createCommunityVideoPorts } from "../src/media/community-video-ports.ts";
+import { SongPicker } from "../src/media/reference/src/features/posts/post-composer/song-picker.tsx";
+import { ProfileActivity } from "../src/shell/reference/profile-activity.tsx";
+
+vi.setConfig({ testTimeout: 120_000, hookTimeout: 120_000 });
+
+const id = "0x" + "1".repeat(64), author = "0x" + "3".repeat(64);
+const postId = (n: number) => "0x" + n.toString(16).padStart(64, "0");
+const song = (n: number) => ({
+  manifest: { schema: "pirate.community-post/3", postId: postId(n), authorId: author, title: `Song number ${n}.`, language: "en", rating: "general" },
+  audioUrl: `/api/public/posts/${postId(n)}/audio`, postUrl: `/#song-${postId(n)}`, transactionHash: id,
+});
+/** All songs, newest first. The feed lists the first four, a page has three. */
+let all: number[], pages: string[], failing: boolean, signedIn: boolean;
+let dispose: (() => void) | undefined, host: HTMLElement;
+const ends = new Set<{ node: Element; tell: (near: boolean) => void }>();
+
+class Watcher {
+  mine = new Set<{ node: Element; tell: (near: boolean) => void }>();
+  private readonly told: IntersectionObserverCallback;
+  constructor(told: IntersectionObserverCallback) { this.told = told; }
+  observe(node: Element) {
+    const end = { node, tell: (near: boolean) =>
+      this.told([{ isIntersecting: near, target: node } as IntersectionObserverEntry], this as unknown as IntersectionObserver) };
+    this.mine.add(end);
+    if (node.hasAttribute("data-list-end")) ends.add(end);
+  }
+  unobserve() {}
+  disconnect() { for (const end of this.mine) ends.delete(end); }
+  takeRecords() { return []; }
+}
+const scroll = (near: boolean) => { for (const end of [...ends]) end.tell(near); };
+
+async function answer(input: RequestInfo | URL): Promise<Response> {
+  const url = new URL(input instanceof Request ? input.url : String(input), location.href);
+  const feed = { communityId: id, name: "Harbor Collective", posts: all.slice(0, 4).map(song), livePosts: [],
+    ...(all.length > 4 ? { older: true } : {}) };
+  switch (url.pathname) {
+    case "/api/session":
+      return signedIn ? Response.json({ authenticated: true, authorId: author, mossAddress: "0x" + "4".repeat(40), csrf: "c",
+        creator: null, pendingConnection: null, publicResults: "on", publisher: false }) : Response.json({ error: "session_required" }, { status: 401 });
+    case "/.well-known/pirate-client.json":
+      return Response.json({ schema: "pirate.community-client-config/1", communityId: id, canonicalOrigin: location.origin,
+        apiBase: "/api", protocolVersions: [5], defaultLanguage: "en", supportedLanguages: ["en"], mirrors: [] });
+    case "/api/public/community": return Response.json(feed);
+    case "/api/feed": return Response.json({ schema: "pirate.community-feed/1", ...feed });
+    case "/api/capabilities":
+      return Response.json({ schema: "pirate.community-capabilities/1", signIn: true, learningServiceMode: "internal", policyVersion: "x" });
+    case "/api/public/songs": {
+      const after = url.searchParams.get("after")!;
+      pages.push(after);
+      if (failing) return Response.json({ error: "posts_not_confirmed" }, { status: 503 });
+      const from = all.findIndex((n) => postId(n) === after) + 1, page = all.slice(from, from + 3);
+      return Response.json({ schema: "pirate.community-songs/1", communityId: id, posts: page.map(song),
+        next: from + 3 < all.length ? postId(page.at(-1)!) : null });
+    }
+  }
+  return Response.json({ error: "not_found" }, { status: 404 });
+}
+async function open(url: string) {
+  history.replaceState(null, "", url);
+  host = document.body.appendChild(document.createElement("div"));
+  host.id = "app";
+  vi.resetModules();
+  dispose = (await import("../src/live/entry.tsx")).disposeApplication;
+}
+const shown = () => [...new Set([...host.textContent!.matchAll(/Song number (\d+)\./g)].map((match) => Number(match[1])))];
+const listed = () => [...host.textContent!.matchAll(/Song number (\d+)\./g)].map((match) => Number(match[1]));
+const soon = (check: () => void) => vi.waitFor(check, { timeout: 30_000, interval: 50 });
+const quiet = () => new Promise((done) => setTimeout(done, 300));
+
+beforeEach(() => {
+  all = [10, 9, 8, 7, 6, 5, 4, 3, 2, 1];
+  pages = [];
+  failing = signedIn = false;
+  vi.stubGlobal("fetch", answer);
+  vi.stubGlobal("IntersectionObserver", Watcher);
+  localStorage.clear();
+});
+afterEach(() => {
+  dispose?.();
+  dispose = undefined;
+  ends.clear();
+  vi.unstubAllGlobals();
+  document.body.replaceChildren();
+});
+
+test("the community page goes on when somebody scrolls to its end", async () => {
+  await open("/#/community");
+  await soon(() => expect(shown()).toEqual([10, 9, 8, 7]));
+  const buttons = () => new Set([...host.querySelectorAll("button")].map((button) => button.textContent!.trim()));
+  const before = buttons();
+  await soon(() => expect(ends.size).toBeGreaterThan(0));
+  await quiet();
+  expect(pages).toEqual([]);
+  scroll(true);
+  await soon(() => expect(shown()).toEqual([10, 9, 8, 7, 6, 5, 4, 3, 2, 1]));
+  expect(pages).toEqual([postId(7), postId(4)]);
+  expect(listed()).toHaveLength(10);
+  await soon(() => expect(ends.size).toBe(0));
+  expect(buttons()).toEqual(before);
+});
+
+test("Your Songs goes on in the same way", async () => {
+  signedIn = true;
+  await open("/#/songs");
+  await soon(() => expect(shown()).toHaveLength(4));
+  await soon(() => expect(ends.size).toBeGreaterThan(0));
+  scroll(true);
+  await soon(() => expect([...shown()].sort((a, b) => b - a)).toEqual(all));
+});
+
+test("a failed page waits until somebody scrolls to the end again", async () => {
+  await open("/#/community");
+  await soon(() => expect(ends.size).toBeGreaterThan(0));
+  failing = true;
+  scroll(true);
+  await soon(() => expect(pages.length).toBeGreaterThan(0));
+  await quiet();
+  const asked = pages.length;
+  await quiet();
+  expect(pages).toHaveLength(asked);
+  expect(shown()).toEqual([10, 9, 8, 7]);
+  failing = false;
+  scroll(false);
+  scroll(true);
+  await soon(() => expect(shown()).toEqual(all));
+});
+
+test("a new song moves the feed on and no older one falls out", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date"] });
+  try {
+    await open("/#/community");
+    await soon(() => expect(ends.size).toBeGreaterThan(0));
+    scroll(true);
+    await soon(() => expect(shown()).toEqual(all));
+    all = [12, 11, ...all];
+    for (let n = 0; n < 40 && shown().length < 12; n++) {
+      await vi.advanceTimersByTimeAsync(5_000);
+      await quiet();
+    }
+    expect(listed()).toEqual(all);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("the video picker reads on, also with a song that a link put last", async () => {
+  let feed: CommunityFeed = { schema: "pirate.community-feed/1", communityId: id, older: true,
+    posts: [10, 9, 1].map(song) as unknown as CommunityFeed["posts"] };
+  const rest = [[8, 7], [6, 5]];
+  const context = (): CommunityHostContext => ({
+    community: { id, name: "Harbor Collective", origin: location.origin }, language: "en",
+    session: { authenticated: true, authorId: author, mossAddress: "0x" + "4".repeat(40), csrf: "c" } as CommunityHostContext["session"],
+    owner: { accountId: "11111111-1111-4111-8111-111111111111", authorId: author, communityId: id, generation: "g" },
+    capabilities: {} as CommunityHostContext["capabilities"], feed,
+    olderSongs: async () => {
+      const next = rest.shift()!, posts = [...feed.posts.slice(0, -1), ...next.map(song), feed.posts.at(-1)!];
+      const { older: _, ...ended } = feed;
+      feed = { ...(rest.length ? feed : ended), posts: posts as CommunityFeed["posts"] };
+      return rest.length > 0;
+    },
+  });
+  const owner = captureCommunityOwner(context), unused = {} as never,
+    { ports } = createCommunityVideoPorts({ owner, http: unused, media: unused, storage: unused });
+  host = document.body.appendChild(document.createElement("div"));
+  dispose = render(() => <SongPicker communityId={id} personaId="member" source={ports.songPicker}
+    preview={async () => "blob:x"} onPick={() => {}} onLink={() => {}} />, host);
+  await soon(() => expect(ends.size).toBe(1));
+  scroll(true);
+  await soon(() => expect(shown()).toEqual([10, 9, 1, 8, 7, 6, 5]));
+  expect(host.textContent).not.toContain("couldn’t load");
+});
+
+test("the author's page reads on by itself", async () => {
+  const item = (n: number) => ({ kind: "post" as const, activity_id: `a${n}`, community_id: id,
+    post: { id: postId(n), title: `Song number ${n}.`, author: "Author" } as never });
+  const asked: (string | null)[] = [];
+  host = document.body.appendChild(document.createElement("div"));
+  dispose = render(() => <ProfileActivity profileId="p" dependencies={{ loadPage: async ({ cursor }) => {
+    asked.push(cursor);
+    const from = Number(cursor ?? 0);
+    return { items: [from, from + 1].map(item), next_cursor: from < 4 ? String(from + 2) : null };
+  } }} />, host);
+  await soon(() => expect(ends.size).toBe(1));
+  expect(asked).toEqual([null]);
+  scroll(true);
+  await soon(() => expect(asked).toEqual([null, "2", "4"]));
+});

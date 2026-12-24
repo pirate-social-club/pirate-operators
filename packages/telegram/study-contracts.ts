@@ -37,10 +37,13 @@ export interface TelegramSong {
   resumable: boolean | null;
 }
 export interface TelegramCatalogPort {
+  /** The newest songs, or with `after` the ones behind that post. `next` is set
+   * while there are more. */
   list(
     actor: ChatActor,
     grant: TelegramGrant | null,
-  ): Promise<{ songs: TelegramSong[]; drawAt: number | null }>;
+    after?: string,
+  ): Promise<{ songs: TelegramSong[]; drawAt: number | null; next?: string | null }>;
   song(
     actor: ChatActor,
     key: string,

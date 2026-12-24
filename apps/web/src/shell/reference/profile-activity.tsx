@@ -13,6 +13,7 @@ import { Button } from "../../design-system.ts";
 import { ErrorState } from "../../ui/error-state.tsx";
 import { ListSkeleton } from "../../ui/list-skeleton.tsx";
 import { CommunityPostCard } from "./community-post-card.tsx";
+import { LoadAtEnd } from "../load-at-end.tsx";
 import type { CommunityPost } from "./community-model.ts";
 import type { ContentAction } from "./content-overflow-menu.tsx";
 
@@ -184,6 +185,13 @@ export function ProfileActivity(props: {
             />
           </Show>
           <Show when={state() === "ready" && cursor()}>
+            <LoadAtEnd
+              load={async () => {
+                const before = cursor();
+                await load(true);
+                return state() === "ready" && !!cursor() && cursor() !== before;
+              }}
+            />
             <div class="py-5">
               <Button
                 variant="secondary"

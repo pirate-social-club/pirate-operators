@@ -167,8 +167,18 @@ export interface CommunityFeed {
   communityId: string;
   posts: PublicSongView[];
   livePosts?: PublicLivePostView[];
+  /** Set while more songs stand behind the last of `posts`. */
+  older?: boolean;
   /** The @name of the Telegram bot, only while one is connected. */
   telegramBot?: string;
+}
+/** The songs behind the one that was asked about, newest first. */
+export interface CommunitySongPage {
+  schema: "pirate.community-songs/1";
+  communityId: string;
+  posts: PublicSongView[];
+  /** Ask with this for the page after it. */
+  next: string | null;
 }
 /** Broadcasts alone, as the feed lists them. */
 export interface CommunityLivePosts {
