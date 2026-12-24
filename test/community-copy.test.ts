@@ -292,8 +292,9 @@ test("a copy of any length opens, also one that ends exactly with a frame", asyn
 test("the server's script finds the installation, takes its lock and works as the service account", {
   timeout: 120_000, skip: process.getuid!() !== 0 && "needs root, for a private mount namespace",
 }, async t => {
-  // Below /run, because the service account cannot enter root's temporary folder.
-  const folder = await mkdtemp("/run/community-copy-");
+  // The service account cannot enter root's temporary folder. /run is in memory and
+  // can have less room than a copy leaves free.
+  const folder = await mkdtemp("/var/tmp/community-copy-");
   t.after(() => rm(folder, { recursive: true, force: true }));
   await chmod(folder, 0o755);
   const owner = await stat(root), user = execFileSync("stat", ["-c", "%U", root], { encoding: "utf8" }).trim();
@@ -328,7 +329,6 @@ test("the server's script finds the installation, takes its lock and works as th
   const unitText = (name: string) => (
     `[Service]\nUser=${name}\nExecStart=${release}/toolchain/node --import x ${release}/source/deploy/linux/web2-service-boot.ts ${service}\n`);
   await writeFile(unit, unitText(user));
-  // /run can forbid programs.
   const programs = await mkdtemp(join(tmpdir(), "community-copy-ssh-")), ssh = join(programs, "ssh");
   t.after(() => rm(programs, { recursive: true, force: true }));
   await writeFile(ssh, `#!/bin/bash
