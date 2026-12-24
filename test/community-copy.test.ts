@@ -594,10 +594,11 @@ async function smallSite(t: TestContext) {
 // and the copy says that nothing is missing. This is its own test, because an older
 // program already fails the one above at another place.
 test("an index that the site has made anew and filled does not hide the songs that are gone", async t => {
-  const { database, notComplete } = await smallSite(t);
+  const { folder, database, notComplete } = await smallSite(t);
   await database("state/data/db/one.sqlite", "CREATE TABLE media_submissions(object_key TEXT,upload_state TEXT); INSERT INTO media_submissions VALUES('song/a','sealed')");
   await database("state/data/objects/miniflare-R2BucketObject/index.sqlite",
-    "CREATE TABLE _mf_objects(blob_id TEXT,key TEXT,size INTEGER); INSERT INTO _mf_objects VALUES(NULL,'public-checked-state/v1/c.json',0)");
+    "CREATE TABLE _mf_objects(blob_id TEXT,key TEXT,size INTEGER); INSERT INTO _mf_objects VALUES('0b','public-checked-state/v1/c.json',2)");
+  await put(folder, { "state/data/objects/media/blobs/0b": "{}" });
   assert.deepEqual(await notComplete(), [{ object: "song/a", reason: "the site's index of media does not name it" }]);
 });
 

@@ -28,10 +28,10 @@ A finished copy is one file, `SITE-2026-12-24T05-40-12Z.copy`, with the time at 
 | Exit code | What it means |
 | --- | --- |
 | 0 | The copy is there and nothing is missing from it. |
-| 3 | The copy is there and can be used, but something was already missing on the server. The error is `copy_not_complete`, and `notComplete` names each thing and the reason. |
+| 3 | The copy is there, but not everything is right. The error is `copy_not_complete`, and `notComplete` names each thing and the reason. If something was missing on the server, the copy can still be used without it. If it names `publishing permission`, the site was renewed and setup refuses the copy. |
 | 1 | There is no new copy. The error says why. |
 
-With code 3, repair the server and pull again. Keep the older copies until a pull ends with 0.
+With code 3, repair the server and pull again. Keep the older copies until a pull ends with 0. A renewed site has nothing to repair, and every pull of it ends with 3.
 
 The command never removes an old copy. Do that yourself, and only when a newer copy ended with code 0: a copy is also made when media is missing on the server, for example because its disk was not mounted. Watch the room on this machine: each copy contains all media.
 
