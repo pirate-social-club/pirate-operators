@@ -63,12 +63,17 @@ export function WalletPage(props: WalletPageProps) {
   const operator = () => props.pathname === "/operator/rewards";
   // A host that could not say keeps its rewards wallet, which reports failure
   // itself: a member must not be told that they have none.
+  // Once the community has said that it has rewards, no later answer takes the
+  // wallet away: a Send may be open in it, and its result needs this page.
+  const said = createMemo<boolean>((before) => before === true || props.rewards === true);
   const rewards = createMemo(() =>
-    operator() || props.rewards !== null
-      ? operator() || props.rewards === true
-      : props.rewardsReady
-        ? true
-        : null,
+    operator() || said()
+      ? true
+      : props.rewards !== null
+        ? false
+        : props.rewardsReady
+          ? true
+          : null,
   );
   // A new session starts the wallet over: nothing of the old account stays.
   const csrf = createMemo(() => props.session?.csrf ?? null);

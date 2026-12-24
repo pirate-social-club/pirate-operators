@@ -4,7 +4,7 @@ import type { CommunityCapabilities } from "../src/api-contract.ts";
 /** GET /api/capabilities/opening, as the server derives it: what a page needs
  * to open, and nothing about posting. Of rewards only that the wallet has them. */
 export function openingAnswer<T extends object>(full: T) {
-  const { rewards, ...rest } = full as T & { rewards?: boolean };
+  const { rewards, ...rest } = full as T & { rewards?: boolean; rewardsPage?: true };
   return {
     ...rest,
     ...(rewards ? { rewardsPage: true } : {}),

@@ -2829,10 +2829,12 @@ async function communityFetchBusiness(
             checkRewards(),
           ]);
       // Which wallet page to open, never whether a prize may be claimed or paid.
+      // Both answers say the same: Rewards that are chosen and not working now
+      // still have their wallet, whose balance and Send need none of them.
       let rewardsPage = !web2 && !!env.REWARDS_PROFILE_JSON;
-      if (forOpening && web2 && privatePractice?.activities.rewards) {
+      if (web2 && privatePractice?.activities.rewards) {
         try { requirePrivateRewards(env, privatePractice); rewardsPage = true; }
-        catch { /* The full answer decides. */ }
+        catch { /* Another profile than the chosen one is none. */ }
       }
       let privateStudy=false;
       if(web2 && privatePractice?.activities.study) {
@@ -2850,7 +2852,7 @@ async function communityFetchBusiness(
         ...(danceCapability ? { dance: danceCapability } : {}),
         ...(danceSongs ? { danceSongs } : {}),
         ...((!web2 && !forOpening && env.REWARDS_PROFILE_JSON) || privateRewards ? { rewards: true } : {}),
-        ...(forOpening && rewardsPage ? { rewardsPage: true as const } : {}),
+        ...(rewardsPage ? { rewardsPage: true as const } : {}),
         study: web2 ? privateStudy : studyAvailable(env, config),
         ...(privateStudy ? {studyRuntime:"private-v5" as const} : {}),
         schema: "pirate.community-capabilities/1",

@@ -2731,7 +2731,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           pathname={location.pathname}
           session={settling() ? null : session()}
           ready={sessionReady()}
-          rewards={capabilities()?.rewards ?? (capabilities() ? false : shownCapabilities()?.rewardsPage ?? null)}
+          rewards={shownCapabilities()?.rewardsPage || capabilities()?.rewards || (capabilities() ? false : null)}
           rewardsReady={capabilitiesReady()}
           canSignIn={signInAvailable()}
           busy={busy() || settling()}

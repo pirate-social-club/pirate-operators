@@ -73,16 +73,22 @@ export async function checkMountedGates(input: {
   assert.equal(await capability(installed), true);
   // The quick answer only says which wallet page to open, and only where the
   // community has chosen this very profile.
-  const opening = async (env: CommunityEnv) => {
-    const response = await communityFetch(new Request(origin + "/api/capabilities/opening"), env, ports);
+  const page = async (env: CommunityEnv, path = "/api/capabilities/opening") => {
+    const response = await communityFetch(new Request(origin + path), env, {
+      ...ports, releaseRuntime: () => { throw Error("offline release"); },
+    });
     assert.equal(response.status, 200);
     const { rewards, rewardsPage } = await response.json() as { rewards?: boolean; rewardsPage?: true };
     return { rewards, rewardsPage };
   };
   const probed = operator.probes();
-  assert.deepEqual(await opening(installed), { rewards: undefined, rewardsPage: true });
-  assert.deepEqual(await opening({ ...installed, REWARDS_PROFILE_JSON: undefined }), { rewards: undefined, rewardsPage: undefined });
+  assert.deepEqual(await page(installed), { rewards: undefined, rewardsPage: true });
+  assert.deepEqual(await page({ ...installed, REWARDS_PROFILE_JSON: undefined }), { rewards: undefined, rewardsPage: undefined });
   assert.equal(operator.probes(), probed);
+  // Chosen and not working now: no rewards, and still the same wallet page.
+  const broken = { ...installed, ...stale };
+  assert.deepEqual(await page(broken), { rewards: undefined, rewardsPage: true });
+  assert.deepEqual(await page(broken, "/api/capabilities"), { rewards: undefined, rewardsPage: true });
   // The operator is asked while another check is still waiting, not after it.
   let askedWhileWaiting = false;
   const asked = operator.probes();

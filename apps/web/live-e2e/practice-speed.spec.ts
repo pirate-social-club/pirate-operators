@@ -5,13 +5,16 @@
 // 2. Reads that need nothing from each other wait in a row.
 // 3. New dance is offered before the full answer allows posting.
 // 4. The wallet shows an amount that its own read has not brought.
+// 5. The two answers disagree: the later one takes an opened wallet away, also
+//    in the middle of a Send, whose result then has no place.
+// 6. New dance was refused before posting became possible, and stays away.
 // Every run writes its request times to <page>-<run>.json. The bodies are
 // fixtures, so this measures the page and not the server.
 import { devices, expect, test, type Page } from "@playwright/test";
 import { readFile, writeFile } from "node:fs/promises";
 import { extname, resolve } from "node:path";
 import { fixtureOwner } from "./account-fixture.ts";
-import { openingAnswer } from "./capabilities-fixture.ts";
+import { holdFullAnswer, openingAnswer } from "./capabilities-fixture.ts";
 
 const { defaultBrowserType: _, ...phone } = devices["Pixel 7"];
 test.use(phone);
@@ -163,3 +166,74 @@ for (const { name, path, usable } of PAGES)
     }
     expect(late).toEqual([]);
   });
+
+// Rewards are chosen but do not work now, so the full answer has no `rewards`. An
+// older server does not even say that they are chosen.
+for (const said of ["chosen", "nothing"] as const)
+  for (const during of ["looking at it", "a Send"] as const)
+    test(`an opened wallet stays when the full answer has no rewards and says ${said}, during ${during}`, async ({ page }) => {
+      const state = await serve(page), hash = hex("a");
+      state.cold = false;
+      const { rewards: _none, ...without } = full;
+      const answer = await holdFullAnswer(page, origin, () => ({ json: { ...without, ...(said === "chosen" ? { rewardsPage: true } : {}) } }));
+      // The wallet takes the request and answers only when the test lets it.
+      let confirm!: () => void, sends = 0;
+      const confirmed = new Promise<void>((done) => { confirm = done; });
+      await page.route("**/__fixture/send", async (route) => {
+        sends++;
+        await confirmed;
+        await route.fulfill({ json: { status: "approved", receipt: { chainId: 6343, transactionHash: hash, status: "success" } } });
+      });
+      const manifest = JSON.parse(await readFile("dist/live/.vite/manifest.json", "utf8")) as Record<string, { file: string }>;
+      const wallet = Object.entries(manifest).find(([name]) => name.includes("@megaeth-labs/wallet-sdk"))![1].file;
+      await page.route(`${origin}/${wallet}`, (route) => route.fulfill({
+        contentType: "application/javascript",
+        body: `const account = { status: "connected", network: "testnet", address: "${address}" };
+          export const mega = { async initialise(){}, async status(){ return account }, async connect(){ return account },
+            async send(){ return (await fetch("/__fixture/send")).json() } };`,
+      }));
+      await page.goto(origin + "/wallet");
+      const balance = page.getByText("$0.18").first(), send = page.getByRole("button", { name: "Send", exact: true }),
+        dialog = page.getByRole("dialog", { name: /^Send/ });
+      await expect(balance).toBeVisible();
+      if (during === "a Send") {
+        await send.click();
+        await dialog.getByRole("button", { name: "Continue in wallet", exact: true }).click();
+        await expect.poll(() => sends).toBe(1);
+      }
+      await answer();
+      // Long enough for the page to have taken the answer in.
+      await page.waitForTimeout(500);
+      await expect(page.locator("[data-member-wallet]")).toHaveCount(0);
+      if (during === "a Send") {
+        await expect(dialog).toBeVisible();
+        confirm();
+        await expect(dialog.locator(`a[href*="${hash}"]`)).toBeVisible();
+        expect(sends).toBe(1);
+      } else {
+        await expect(balance).toBeVisible();
+        await expect(send).toBeEnabled();
+      }
+    });
+
+test("New dance is asked about again when posting becomes possible after a refusal", async ({ page }) => {
+  const state = await serve(page);
+  state.cold = false;
+  const answer = await holdFullAnswer(page, origin, () => ({ json: full }));
+  let asked = 0, refusing = true;
+  await page.route(`${origin}/api/media/songs/${postId}/preflight`, (route) => {
+    asked++;
+    return refusing
+      ? route.fulfill({ status: 403, json: { error: "media_public_posting_not_permitted" } })
+      : route.fulfill({ json: { state: "ready", song_post_id: postId, canonical_duration_samples: samples } });
+  });
+  await page.goto(`${origin}/dance/${communityId}/posts/${postId}`);
+  await expect(page.getByRole("button", { name: /^Open Dance 1/ })).toBeVisible();
+  await expect.poll(() => asked).toBe(1);
+  const button = page.getByRole("button", { name: "New dance" });
+  await expect(button).toHaveCount(0);
+  refusing = false;
+  await answer();
+  await expect(button).toBeVisible();
+  expect(asked).toBe(2);
+});
