@@ -68,7 +68,7 @@ An upgrade cannot change or remove a name that the site has.
 sudo community-upgrade COMMIT RELEASE_DIGEST --speech-units 900
 ```
 
-This sets how many speech units all members together may use in a UTC day. It cannot be lower than the amount that was signed when the site was set up, and it needs a new release, like a name. The owner sees the old and the new number before approving. Later upgrades keep it. If the upgrade goes back, the old version counts with its own amount again. What one unit is and costs is in [the guide](../BARE-SERVER-GUIDE.md#step-5-describe-the-services-to-the-server). The limits for one member, for Study and for Telegram guests stay as they were signed.
+This sets how many speech units all members together may use in a UTC day. It cannot be lower than the amount that was signed when the site was set up, and it needs a new release, like a name. The owner sees the old and the new number before approving. Later upgrades keep it. If the upgrade goes back, the old version counts with its own amount again. What one unit is and costs is in [the guide](../BARE-SERVER-GUIDE.md#step-5-describe-the-services-to-the-server). The limits for one member, for Study and for Telegram guests stay as they were signed. If the site was signed without a limit for one member (`perAccountDailyUnits`), one member can use most of a raised day, and that limit cannot be added later.
 
 ## The first time
 
