@@ -418,6 +418,28 @@ async function startLagAwareRpcProxy(anvilRpcUrl: string) {
         }
         return call;
       };
+      // Some providers refuse a log question over more than 10,000 blocks.
+      const tooWide = async (call: { method?: string; params?: unknown[] }) => {
+        if (call.method !== "eth_getLogs") return false;
+        const { fromBlock, toBlock } = call.params![0] as { fromBlock?: string; toBlock?: string };
+        if (!fromBlock?.startsWith("0x")) return false;
+        const head = async () => {
+          const body = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_blockNumber", params: [] });
+          const reply = await fetch(anvilRpcUrl, { method: "POST", headers: { "content-type": "application/json" }, body });
+          return ((await reply.json()) as { result: Hex }).result;
+        };
+        const to = toBlock?.startsWith("0x") ? toBlock : await head();
+        return BigInt(to) - BigInt(fromBlock) >= 10_000n;
+      };
+      for (const call of Array.isArray(parsed) ? parsed : [parsed]) {
+        if (!(await tooWide(call))) continue;
+        assert.ok(!Array.isArray(parsed), "a refused log question came in a batch");
+        const error = { code: -32005, message: "block range is too wide (limited to 10000 blocks)" };
+        res
+          .writeHead(200, { "content-type": "application/json" })
+          .end(JSON.stringify({ jsonrpc: "2.0", id: call.id, error }));
+        return;
+      }
       const rewritten = Array.isArray(parsed)
         ? await Promise.all(parsed.map(rewriteOne))
         : await rewriteOne(parsed);
@@ -4580,7 +4602,9 @@ if (cmd[0] === "info") {
 
     // 11c. Advance wall clock and chain time, let safe head catch up, then replay
     //      the exact same verdict command: replay must reuse the original immutable
-    //      intentAcceptedAtMs/commandHash with zero duplicate transaction.
+    //      intentAcceptedAtMs/commandHash with zero duplicate transaction. More blocks
+    //      than the provider answers at once have passed since, and the site restarted.
+    await anvil.rpc("anvil_mine", ["0x2711", "0x0"]);
     const blockBeforeReplay = await anvil.client.getBlockNumber();
     await new Promise((r) => setTimeout(r, 1100));
     const latestBeforeReplay = await anvil.client.getBlock({ blockTag: "latest" });
@@ -4596,6 +4620,10 @@ if (cmd[0] === "info") {
       await new Promise((r) => setTimeout(r, replayCatchupMs));
     }
     rt.setSafeBlockLag(0);
+    await rt.close();
+    disposed = true;
+    rt = await bootInstalledRuntime();
+    disposed = false;
 
     const verdictRes = await rt.call(
       `/api/dance/reviews/${danceCapture.captureId}/verdict`,
