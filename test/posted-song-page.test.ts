@@ -4,9 +4,10 @@
 // Ways this can fail:
 // - the page refuses an answer that says "posted", so that every read errors;
 // - it says posted before the receipt, when the server leaves the field out;
-// - between the receipt and the catalogue entry it shows a spinner, a failure
-//   or a link, offers a resume, or sends something;
-// - the link does not appear once the community lists the song.
+// - between the receipt and the catalogue entry it shows a spinner or a failure,
+//   offers a resume, or sends something;
+// - the link is there before the community lists the song, or is missing or goes
+//   away once it does.
 import assert from "node:assert/strict";
 import test from "node:test";
 import { songSaved } from "../apps/web/src/media/reference/src/features/posts/song-submission/song-failure.ts";
@@ -15,7 +16,9 @@ import { web2FirstSongFixture } from "./fixtures/web2-first-song.ts";
 
 interface Answer { phase: string; posted?: unknown; errorCode: string | null; resumable: boolean }
 
-test("the page says posted from the confirmed receipt on, and links the song once it is listed", { timeout: 240_000 }, async (t) => {
+// Changed: the community now lists a posted song while its catalogue entry is still
+// open. So the link is there then, and no longer waits for the end of the job.
+test("the page says posted from the confirmed receipt on, and links the song as soon as it is listed", { timeout: 240_000 }, async (t) => {
   const f = await web2FirstSongFixture({ http: true, authorizationVersion: 2 });
   t.after(f.close);
   t.mock.method(console, "warn", () => {});
@@ -23,15 +26,20 @@ test("the page says posted from the confirmed receipt on, and links the song onc
   const answer = async (jobId: string) =>
     await (await f.application.fetch(`/api/jobs/${jobId}`, { headers: { cookie: author.cookie } })).json() as Answer;
   // One page, held open from the first read to the last.
-  let held: Awaited<ReturnType<typeof page>> | undefined, submissionId = "";
+  let held: Awaited<ReturnType<typeof page>> | undefined, submissionId = "", postId = "";
   const open = async (jobId: string) => {
     if (held) return held;
     submissionId = (await db.prepare("SELECT submission_id FROM publication_jobs WHERE job_id=?")
       .bind(jobId).first<string>("submission_id"))!;
+    postId = (await db.prepare("SELECT post_id FROM media_submissions WHERE submission_id=?")
+      .bind(submissionId).first<string>("post_id"))!;
     // With a job, the page checks its saved recording only against itself.
     return held = await page(f, author, { jobId, submissionId, audio: new Uint8Array(417) });
   };
   const posted = () => ({ status: "processing", submissionId, phase: "publish", reasonCode: "publication_posted" });
+  const linked = () => ({ status: "published", submissionId, postId, postHref: `/#song-${postId}` });
+  const listed = async () => (await (await f.application.fetch("/api/feed")).json() as { posts: { manifest: { postId: string } }[] })
+    .posts.some((post) => post.manifest.postId === postId);
   const seen = { before: 0, open: 0 };
 
   const song = await f.publish(author, {
@@ -43,26 +51,25 @@ test("the page says posted from the confirmed receipt on, and links the song onc
         assert.notEqual(view.status, "published", now.phase);
         return run();
       }
-      // The whole view: it carries no link and nothing to resume.
-      assert.deepEqual(view, posted(), now.phase);
+      // The whole view: nothing to resume, and a link only to a song that is listed.
+      assert.deepEqual(view, view.status === "published" ? linked() : posted(), now.phase);
+      if (view.status === "published") assert.equal(await listed(), true, now.phase);
       if (now.phase !== "catalog_confirm" || seen.open) return run();
       seen.open++;
+      assert.deepEqual(view, linked(), "the link does not wait for the catalogue entry");
       // The catalogue entry fails once. The server then answers "uncertain",
-      // and the page still says posted.
+      // and the page keeps the link.
       env.CATALOG_TRANSPORT = async () => { throw new Error("connection lost"); };
       await run().finally(() => { env.CATALOG_TRANSPORT = transport; });
       const after = await answer(jobId);
       assert.deepEqual([after.phase, after.posted, after.errorCode], ["uncertain", true, "catalog_pending"], "the case this test is about");
-      assert.deepEqual(await controller.observe(), posted());
+      assert.deepEqual(await controller.observe(), linked());
       await assert.rejects(controller.resume(), /cannot be resumed/);
     },
   });
   assert.ok(seen.before > 0 && seen.open === 1, JSON.stringify(seen));
 
   const { controller, asked } = await open(song.jobId), view = await controller.observe();
-  assert.equal(view.status, "published");
-  const postId = await db.prepare("SELECT post_id FROM media_submissions WHERE submission_id=?")
-    .bind(submissionId).first<string>("post_id");
-  assert.equal(view.status === "published" && view.postHref, `/#song-${postId}`);
+  assert.deepEqual(view, linked());
   assert.deepEqual(asked.filter((line) => !line.startsWith("GET ")), [], "the page sends nothing for it");
 });
