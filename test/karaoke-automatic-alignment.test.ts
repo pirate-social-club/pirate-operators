@@ -6,7 +6,8 @@
 // that is not saved yet, a full speech budget or a refusal spends the song's
 // one alignment; a lost answer, an ElevenLabs error or a stop of the site ends
 // Karaoke for the song, is tried again without end, at once or past the day's
-// budget, or is not charged; a second tick buys a second; corrected words are never timed, or
+// budget, or is not charged; a second tick buys a second; a refused answer is
+// judged again more than once, or is bought again; corrected words are never timed, or
 // cost the first ones theirs; a smart-account host is turned away; or its
 // signing key overrules it.
 import assert from "node:assert/strict";
@@ -642,6 +643,80 @@ test(
           label,
         );
       }
+  },
+);
+
+test(
+  "a song refused for a phrase in brackets is judged again from its stored answer, once and unpaid",
+  { timeout: 300_000 },
+  async (t) => {
+    const words = ["We sail away (sail away)", ...LYRICS.slice(1)].join("\n"),
+      f = await karaokeCommunity({ lyrics: words });
+    t.after(f.close);
+    f.host.key = "fixture-elevenlabs-key";
+    f.host.answer = async (text) =>
+      Response.json(
+        simulatedAlignment(text, { ...DEFAULT_ALIGNMENT, mode: "phrases" }),
+      );
+    await f.publish(await f.login());
+    const postId = await f.posted(),
+      { db } = f.application,
+      [timedRow] = await f.alignments(),
+      receipt = JSON.parse(String(timedRow!.response_json)) as {
+        body: string;
+      },
+      state = async () => (await f.alignments())[0]!.state;
+    assert.equal(timedRow!.state, "complete", "a new song is not refused");
+
+    type Answer = ReturnType<typeof simulatedAlignment>;
+    /** The row as an earlier release left it, with this answer. */
+    const refused = async (change: (answer: Answer) => void = () => {}) => {
+      const answer = JSON.parse(receipt.body) as Answer;
+      change(answer);
+      const body = JSON.stringify(answer);
+      await db
+        .prepare(
+          "UPDATE song_alignments SET state='unavailable',result_json=NULL,response_json=?",
+        )
+        .bind(canonical({ ...receipt, body, bodySha256: hashText(body) }))
+        .run();
+    };
+    const earlierRelease = () =>
+      db.exec("DELETE FROM karaoke_state WHERE key LIKE 'karaokeJudgedAgain:%'");
+
+    // Even with no key and no budget left, by ticks that overlap.
+    f.host.key = "";
+    await refused();
+    await earlierRelease();
+    assert.equal((await f.karaoke(postId)).status, 404);
+    assert.deepEqual(await f.withoutKaraoke(), [postId]);
+    await Promise.all([f.tick(), f.tick()]);
+    await f.tick();
+    assert.equal((await f.alignments())[0]!.result_json, timedRow!.result_json);
+    const song = await f.karaoke(postId);
+    assert.equal(song.status, 200, JSON.stringify(song.body));
+    assert.equal(await f.withoutKaraoke(), undefined);
+
+    // Another fault still refuses the answer, and it has had its turn.
+    f.host.key = "fixture-elevenlabs-key";
+    f.budget.advance(86_400);
+    await refused((answer) => (answer.words[0]!.loss = -1));
+    await earlierRelease();
+    await f.tick();
+    assert.equal(await state(), "unavailable");
+    await refused();
+    await f.tick();
+    assert.equal(await state(), "unavailable", "once");
+
+    // Refused for something else: not judged again, whatever today's rules say.
+    await refused((answer) => (answer.words = []));
+    await earlierRelease();
+    await f.tick();
+    assert.equal(await state(), "unavailable", "no phrase in it");
+    assert.deepEqual(await f.withoutKaraoke(), [postId]);
+
+    assert.deepEqual(f.host.sent, [words], "never sent again");
+    assert.equal(f.budget.resolutions.length, 1, "never charged again");
   },
 );
 

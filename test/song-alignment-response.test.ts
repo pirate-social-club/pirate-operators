@@ -6,6 +6,11 @@ import {
   alignmentWords,
   isSectionCue,
 } from "../packages/alignment/elevenlabs-response.ts";
+import { publishedKaraokeManifest } from "../packages/karaoke/published-manifest.ts";
+import {
+  DEFAULT_ALIGNMENT,
+  simulatedAlignment,
+} from "../harness/karaoke-elevenlabs-simulator.ts";
 
 const identity = {
   chainId: 31337,
@@ -208,4 +213,87 @@ test("provider word separators and whole section labels retain sung word timings
     () => alignmentResult(good, lyrics, 10000),
     /reordered_alignment_timing/,
   );
+});
+
+// The provider returns a phrase in brackets as one entry of its word list.
+const phrased = (text: string) =>
+  simulatedAlignment(text, { ...DEFAULT_ALIGNMENT, mode: "phrases" });
+const sung = (text: string) => {
+  const lyrics = createLyrics(identity, text, "en"),
+    result = alignmentResult(phrased(lyrics.sourceText), lyrics, 600_000);
+  return publishedKaraokeManifest(lyrics, result, 10_000).lines.map((line) =>
+    line.words.map((word) => word.text),
+  );
+};
+for (const [label, text, lines] of [
+  ["at the end of a line", "We row along (row along)", [["We", "row", "along", "(row", "along)"]]],
+  [
+    "several in one line, with a comma behind",
+    "Hey (oh yes) now (don't go, no), friend",
+    [["Hey", "(oh", "yes)", "now", "(don't", "go,", "no),", "friend"]],
+  ],
+  [
+    "a whole line, between section labels",
+    "[Verse 1]\n(Row with me)\n(Instrumental solo)\nRow home",
+    [["(Row", "with", "me)"], ["Row", "home"]],
+  ],
+  [
+    "over a line break",
+    "Pull (row with\r\nme tonight) now",
+    [["Pull", "(row", "with"], ["me", "tonight)", "now"]],
+  ],
+  [
+    "beside a square one",
+    "Pull the rope [two bells] (once more)",
+    [["Pull", "the", "rope", "[two", "bells]", "(once", "more)"]],
+  ],
+  ["curly", "Pull {two bells} now", [["Pull", "{two", "bells}", "now"]]],
+  ["Cyrillic", "Мы плывём (плывём домой)", [["Мы", "плывём", "(плывём", "домой)"]]],
+  ["Japanese", "うみ（なみ の おと）", [["うみ（なみ", "の", "おと）"]]],
+] as const)
+  test(`a phrase in brackets is sung word by word: ${label}`, () => {
+    assert.deepEqual(sung(text), lines);
+  });
+
+test("a phrase takes its times from its characters and relaxes nothing else", () => {
+  const lyrics = createLyrics(identity, "Row (on now)", "en"),
+    good = {
+      characters: Array.from("Row (on now)").map((text, i) => ({
+        text,
+        start: i / 10,
+        end: (i + 1) / 10,
+      })),
+      words: [
+        { text: "Row", start: 0, end: 0.3, loss: 0.2 },
+        { text: " ", start: 0.3, end: 0.4, loss: 0 },
+        { text: "(on now)", start: 0.4, end: 1.2, loss: 0.2 },
+      ],
+      loss: 0.2,
+    };
+  assert.deepEqual(
+    alignmentResult(good, lyrics, 10_000).words.map((w) => [
+      w.text,
+      w.wordIndex,
+      w.startMs,
+      w.endMs,
+    ]),
+    [
+      ["Row", 0, 0, 300],
+      ["(on", 1, 400, 700],
+      ["now)", 2, 800, 1200],
+    ],
+  );
+  for (const [change, code] of [
+    [(r: typeof good) => (r.words[2]!.loss = -1), /invalid_alignment_loss/],
+    [(r: typeof good) => (r.words[2]!.start = 0.2), /reordered_alignment_timing/],
+    [(r: typeof good) => (r.words[2]!.end = 11), /invalid_alignment_timing/],
+    [
+      (r: typeof good) => (r.characters[5]!.text = "i"),
+      /alignment_transcript_mismatch/,
+    ],
+  ] as const) {
+    const bad = structuredClone(good);
+    change(bad);
+    assert.throws(() => alignmentResult(bad, lyrics, 10_000), code);
+  }
 });
