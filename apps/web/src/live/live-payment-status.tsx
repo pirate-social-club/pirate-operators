@@ -259,7 +259,11 @@ export function LiveOrder(props: {
     const value = terms(), address = account();
     if (!value || !address || replaced() || props.share) return;
     return untrack(() => createStoragePayer({
-      handle: props.handle, terms: value.funding, client: props.client, payer: address, current: props.current,
+      handle: props.handle, terms: value.funding, payer: address, current: props.current,
+      client: { ...props.client, progress(order, step, signal) {
+        if (step === "opened") setOpenedHere(true);
+        return props.client.progress(order, step, signal);
+      } },
       canPay: () => !!view()?.canPay,
       async look() {
         stopChecking();
@@ -270,7 +274,7 @@ export function LiveOrder(props: {
           send({ type: "failed", message });
         }
         flush();
-        return !!view()?.canPay;
+        return !!view()?.canPay && !sentElsewhere();
       },
       submitted: (tx, sent) => send({ type: "submitted", tx, sent }),
       receipt: (outcome, tx) => send({ type: "receipt", outcome, tx }),
@@ -287,6 +291,10 @@ export function LiveOrder(props: {
   }
   /** One look by the service. It reads the chain and never starts a payment. */
   const [second, setSecond] = createSignal<Observation["second"]>();
+  // This page knows itself what became of a request it made.
+  const [openedHere, setOpenedHere] = createSignal(false);
+  /** A payment was sent from another browser or tab. It has not arrived yet. */
+  const sentElsewhere = () => view()?.reported === "sent";
   async function confirm(automatic: boolean, known: string | undefined) {
     const controller = new AbortController();
     const { signal } = controller;
@@ -347,7 +355,7 @@ export function LiveOrder(props: {
           throw failure;
         }
         if (!result) return false;
-        if (result.phase === "ready" || result.phase === "released") return true;
+        if (["ready", "released", "live", "ended"].includes(result.phase)) return true;
         if (!result.tx && previous.receiptOf) await payer()?.readReceipt();
         // The person asks, the service found nothing, and the chain decides.
         if (pressed && result.phase === "waiting" && untrack(view)?.lost) {
@@ -386,7 +394,8 @@ export function LiveOrder(props: {
     return {
       amount: true, title: storagePrice(value.funding.amountDisplay) + " xBZZ",
       // Only here can someone still pay, so the warning goes before the usual line.
-      detail: detail || (props.share ? props.share.warning || livePayerCatalog("en").invite : "For this live stream and its replay"),
+      detail: detail || (!props.share && view()?.reported && !openedHere() ? "A payment may be on its way. Check your wallet first."
+        : props.share ? props.share.warning || livePayerCatalog("en").invite : "For this live stream and its replay"),
       rows: [
         ...streamRow(props.share?.title ?? props.title),
         ...(step ? [["Step", step] as const] : []),
@@ -436,10 +445,10 @@ export function LiveOrder(props: {
     detail: "Check the link and your account.", button });
   const screen = (value: Public): Screen => {
     const now = view()!, current = payer();
-    const held = now.heldUntilMs ?? 0;
+    const waitsUntil = now.heldUntilMs ?? 0;
     // Once this price is over the host reads here from when there can be another.
-    const said: Screen = props.share && !now.open && !now.sent && held > Date.now()
-      ? { ...now.message, detail: message(livePayerCatalog("en"), "earlierPayment", { time: waitOver(held) }) } : now.message;
+    const said: Screen = props.share && !now.open && !now.sent && waitsUntil > Date.now()
+      ? { ...now.message, detail: message(livePayerCatalog("en"), "earlierPayment", { time: waitOver(waitsUntil) }) } : now.message;
     if (now.refused === "not_found") return notFound(again);
     // The host's price and link still hold. Only whether it is paid cannot be read.
     if (now.refused === "sign_in" && props.share && now.open)
@@ -449,10 +458,13 @@ export function LiveOrder(props: {
       detail: "Then this payment can be checked.", button: props.signIn ? { label: "Sign in", press: props.signIn } : again };
     if (now.refused === "unchecked")
       return { mark: "uncertain", title: "Couldn’t check your payment", detail: dontPayAgain, button: again };
-    // A sponsor has nothing left to do, however long ago it was checked.
+    if (now.used) return { ...said, button: done };
+    // A sponsor has nothing left to do, however long ago it was checked. By now
+    // the live may have started or be over, so nothing is said about it.
     if (now.stale) return props.ready
       ? { mark: "recoverable", title: "Checked a while ago", detail: "Check before you go live.", button: again }
-      : { mark: "done", title: "Paid", detail: "The host can go live now.", button: done };
+      : { mark: "done", title: "Paid", detail: "Your part is done.", button: done };
+    if (sentElsewhere() && !held()) return { mark: "waiting", title: "A payment is on its way", detail: dontPayAgain };
     // A request that is open in the wallet stays in view when the price runs out.
     if (current && !now.sent && (now.open || current.step().kind === "working")) return payScreen(current, value);
     // The host's account cannot pay, so signing in here would lead nowhere.
@@ -460,7 +472,7 @@ export function LiveOrder(props: {
     if (now.failed) {
       // The service knows how long a payment may still arrive. Until it has
       // answered, the end of the price would be too early a promise.
-      const until = Math.max(held, value.funding.expiresAtMs);
+      const until = Math.max(waitsUntil, value.funding.expiresAtMs);
       const after = !now.answered ? " later" : until > Date.now() ? " after " + waitOver(until) : "";
       return { mark: "failed", title: "Payment failed",
         detail: (props.share ? "Set up a new stream" : "Ask the host for a new link") + after + ".", button: done };
@@ -498,7 +510,7 @@ export function LiveOrder(props: {
     return view()?.tx ?? (view()?.open && step?.kind === "approval" ? step.hash : undefined);
   };
   /** The link can still be sent while nobody has begun to pay. */
-  const shares = () => !!props.share && !!view()?.open;
+  const shares = () => !!props.share && !!view()?.open && !sentElsewhere();
   /** This wallet cannot pay the order, and nothing was sent from it. */
   const wrongWallet = () => {
     const step = payer()?.step(), now = view();
@@ -584,7 +596,8 @@ export function LivePaymentPage(props: {
   const screen = (): Screen => {
     if (settling()) return { mark: "waiting", title: "Getting the price", detail: "Nothing is reserved yet." };
     const line = "Reserve with the account that pays.";
-    if (!session) return { title: "Reserve storage", detail: line, button: { label: "Sign in", press: props.signIn } };
+    // Whoever comes back may have reserved and paid already. Only the sign-in tells.
+    if (!session) return { title: "Sign in to open this link", detail: "Use the wallet that pays.", button: { label: "Sign in", press: props.signIn } };
     const press = () => void reserve();
     const rows = [...streamRow(props.title), ["Wallet", shortAddress(session.mossAddress)] as const];
     switch (reserving()) {
