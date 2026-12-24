@@ -9,6 +9,7 @@ import {
   publicationEvent,
   type PostsProfile,
 } from "../packages/community/post-chain.ts";
+import { songLogRanges } from "../packages/community/post-index.ts";
 import { validatePostForEvent } from "../packages/community/post-manifest.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import type {
@@ -87,6 +88,7 @@ export function retainedDanceAccount(
 }
 
 export function historicalDanceSong(input: {
+  db?: D1Database;
   client: PublicReadPorts["client"];
   posts: PostsProfile;
   history: () => Promise<readonly CommunityConfig[]>;
@@ -97,17 +99,13 @@ export function historicalDanceSong(input: {
     if (
       song.chainId !== 6343n ||
       !same(song.posts, posts.address) ||
-      number < posts.deploymentBlock ||
-      number - posts.deploymentBlock > 5_000_000n
+      number < posts.deploymentBlock
     )
       return false;
     const history = await input.history();
     const media = [];
-    for (let to = number; to >= posts.deploymentBlock; ) {
-      const from =
-        to - posts.deploymentBlock >= 9999n
-          ? to - 9999n
-          : posts.deploymentBlock;
+    const ranges = await songLogRanges(input.db, posts, song, number);
+    for (const { from, to } of ranges.reverse()) {
       const logs = await client.getLogs({
         address: posts.address,
         event: postsAbi[3],
@@ -196,7 +194,6 @@ export function historicalDanceSong(input: {
         );
       }
       if (media.length > 0) break;
-      to = from - 1n;
     }
     if (media.length !== 1) return false;
     const [audio] = media;
@@ -235,6 +232,7 @@ export function canonicalDanceRewardSource(input: {
   const proofs = {
     capturedAccount: retainedDanceAccount(db, source),
     authenticateSong: historicalDanceSong({
+      db,
       client: reads.client,
       posts: reads.profile,
       transport: reads.transport,
