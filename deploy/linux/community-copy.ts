@@ -10,12 +10,13 @@ import { setTimeout as pause } from "node:timers/promises";
 import { createPrivateKey, createPublicKey, X509Certificate, type KeyObject } from "node:crypto";
 import type { Writable } from "node:stream";
 import { backup, DatabaseSync } from "node:sqlite";
-import { AGENT, APPROVED_INPUTS, asksForApproval, NEEDED_TO_POST, DATABASES, FILES, leftOutReason, NEEDED_KEYS, NEEDED_RECORDS, RENEWED, type CopyRoot } from "./community-copy-files.ts";
+import { AGENT, APPROVED_INPUTS, asksForApproval, databaseBytes, NEEDED_TO_POST, DATABASES, FILES, leftOutReason, NEEDED_KEYS, NEEDED_RECORDS, RENEWED, type CopyRoot } from "./community-copy-files.ts";
 import { copyWriter, databaseWhole, REPORT } from "./community-copy-format.ts";
 import { privateDirectory } from "./backend-state.ts";
 import { accountAddress, type HostIdentities } from "./web2-host-keys.ts";
+import { copyNeeds } from "../../packages/community-media/room.ts";
 import { PUBLIC_RETENTION_MS } from "../../packages/community-media/validation.ts";
-import { readFilesystemSpace, UPGRADE_SPACE_RESERVE, type ReadFilesystemSpace } from "./web2-upgrade-space.ts";
+import { readFilesystemSpace, type ReadFilesystemSpace } from "./web2-upgrade-space.ts";
 
 const WORK = /^copy-work-(\d+)$/;
 const OBJECTS = "data/objects", STEPS = "setup/steps.json";
@@ -146,9 +147,9 @@ const KEYS = new Map<string, { length: number; account?: Account }>([
   ["keys/roles/publisher.bin", { length: 32, account: "publisher" }], ["state/inputs/readback.key", { length: 64 }],
   ...(["publisher", "operator", "live-feed"] as const).map(account => [`state/inputs/${account}.hex`, { length: 66, account }] as const),
 ]);
-function keyWhole({ length, account }: { length: number; account?: Account }, body: Buffer, addresses: HostIdentities["addresses"]) {
-  if (body.length !== length || !account) return body.length === length;
-  try { return accountAddress(length === 32 ? Buffer.from("0x" + body.toString("hex")) : body) === addresses[account]; } catch { return false; }
+function keyWhole({ length, address }: { length: number; address?: string }, body: Buffer) {
+  if (body.length !== length || !address) return body.length === length;
+  try { return accountAddress(length === 32 ? Buffer.from("0x" + body.toString("hex")) : body) === address; } catch { return false; }
 }
 async function accountAddresses(setup: string) {
   const text = await readFile(join(setup, "public/identities.json"), "utf8").catch(error => {
@@ -240,8 +241,8 @@ export async function writeCommunityCopy(input: {
   site: string; publicKey: KeyObject; out: Writable;
   /** The installation's folders. community-copy-files.ts names what is taken. */
   state: string; keys: string; setup: string;
-  /** Files at paths that only the signed policy names. */
-  policy: { keys: string[]; tokens: string[]; handshake?: { name: string; key: string; certificate: string } };
+  /** Files at paths that only the signed policy names, and the wallet of the drawing key. */
+  policy: { keys: string[]; tokens: string[]; drawing?: { key: string; wallet: string }; handshake?: { name: string; key: string; certificate: string } };
   /** The setup record that only root can read. */
   steps: Buffer;
   readSpace?: ReadFilesystemSpace;
@@ -286,18 +287,18 @@ export async function writeCommunityCopy(input: {
     return { databases, files, blobFolders, leftOut };
   }
 
-  async function room(rows: Source[]) {
-    let needed = UPGRADE_SPACE_RESERVE;
-    for (const { path } of rows) needed += await size(path) + await size(path + "-wal");
+  async function room() {
+    const needed = copyNeeds(await databaseBytes(state));
     const { free } = await (input.readSpace ?? readFilesystemSpace)(state);
     if (free < needed) throw new CopyRefused("copy_space_insufficient", { freeBytes: free, neededBytes: needed });
   }
-  await room((await scan()).databases);
+  await scan();
+  await room();
   const addresses = await accountAddresses(setup);
 
   const writer = copyWriter(input.out, input.site, input.publicKey);
   let count = 0;
-  const { handshake } = input.policy;
+  const { handshake, drawing } = input.policy;
   /** Names and paths of keys that are compared with another file, and their bytes as they went into the copy. */
   const compared = new Set([ISSUER_KEY, ISSUER_PUBLIC, handshake?.key, handshake?.certificate]), bytes = new Map<string | undefined, Buffer>();
   let attended = false;
@@ -307,7 +308,9 @@ export async function writeCommunityCopy(input: {
   });
   /** A small file that the site writes in place can change while it is read. */
   async function addFile(name: string, path: string) {
-    const key = KEYS.get(name);
+    const known = KEYS.get(name);
+    const key = known ? { length: known.length, address: known.account && addresses[known.account] }
+      : path === drawing?.key ? { length: 66, address: drawing.wallet.toLowerCase() } : undefined;
     if (!key && (await size(path)) > 16 * 1024 ** 2) return add(name, await openSource(path));
     for (let attempt = 1; ; attempt++) {
       let body: Buffer;
@@ -324,7 +327,7 @@ export async function writeCommunityCopy(input: {
         if (attempt === 5 || (error as Error).message !== "copy_source_changed") throw error;
         continue;
       }
-      if (key && !keyWhole(key, body, addresses)) throw new CopyRefused("copy_key_damaged", { path: name });
+      if (key && !keyWhole(key, body)) throw new CopyRefused("copy_key_damaged", { path: name });
       for (const id of [name, path]) if (compared.has(id)) bytes.set(id, body);
       if (AGENT.test(name)) attended ||= asksForApproval(body);
       await writer.file(name, body.length, [body]);
@@ -357,7 +360,7 @@ export async function writeCommunityCopy(input: {
     for (let round = 1; ; round++) {
       if (round > ROUNDS) throw new CopyRefused("copy_media_unsettled");
       const { databases, files, blobFolders, leftOut } = await scan();
-      if (round > 1) await room(databases);
+      if (round > 1) await room();
       const { held, release } = holdMoment(databases);
       let named: Map<string, { object: string; size: number }>, stored: Set<string>;
       try {

@@ -216,7 +216,7 @@ describe("Wallet claim-resume verified poll / refreshWallet abort race", () => {
     expect(abortedReads).toBe(1);
     expect(pollCalls).toBe(2);
     expect(location.pathname + location.search).toBe("/wallet");
-    expect(host.textContent).toContain("Waiting to be paid. Payments go out daily.");
+    expect(host.textContent).toContain("Waiting to be paid. The community pays each prize by hand.");
     expect(host.textContent).not.toContain("Still checking. Your winnings are held.");
 
     // Advancing well past multiple poll intervals must NOT schedule another poll or restore ?claim=.
@@ -232,7 +232,7 @@ describe("Wallet claim-resume verified poll / refreshWallet abort race", () => {
       <LiveRewardWallet csrf="csrf-race-reload" onExit={() => {}} data={data} />
     ));
     await vi.advanceTimersByTimeAsync(0);
-    expect(reloaded.textContent).toContain("Waiting to be paid. Payments go out daily.");
+    expect(reloaded.textContent).toContain("Waiting to be paid. The community pays each prize by hand.");
     expect(claimCalls).toBe(2);
     expect(pollCalls).toBe(2);
     expect(location.pathname + location.search).toBe("/wallet");
@@ -932,7 +932,7 @@ describe("Wallet claimFromRow post-claim refresh failure vs actual claim failure
     await confirmClaim();
 
     await vi.waitFor(() => {
-      expect(host.textContent).toContain("Waiting to be paid. Payments go out daily.");
+      expect(host.textContent).toContain("Waiting to be paid. The community pays each prize by hand.");
     });
     expect(claimCalls).toBe(1);
     expect(
@@ -957,7 +957,7 @@ describe("Wallet claimFromRow post-claim refresh failure vs actual claim failure
     });
     expect(claimCalls).toBe(1);
     expect(walletCalls).toBe(3);
-    expect(host.textContent).toContain("Waiting to be paid. Payments go out daily.");
+    expect(host.textContent).toContain("Waiting to be paid. The community pays each prize by hand.");
   });
 
   test("a claim that actually fails still reports Claiming failed and keeps the Claim button", async () => {
@@ -1002,7 +1002,7 @@ describe("Wallet claimFromRow post-claim refresh failure vs actual claim failure
       );
     });
     expect(claimCalls).toBe(1);
-    expect(host.textContent).not.toContain("Waiting to be paid. Payments go out daily.");
+    expect(host.textContent).not.toContain("Waiting to be paid. The community pays each prize by hand.");
     expect(
       Array.from(host.querySelectorAll("button")).find(
         (b) => b.textContent?.trim() === "Claim",

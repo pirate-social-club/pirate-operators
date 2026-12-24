@@ -30,6 +30,7 @@ const policy = signRecord(
   {
     installationId,
     origin: "https://fixture.test",
+    target: { stateRoot: join(root, "state") },
     graph: { readbackKeyFile, stateRoots: { objects: join(root, "objects") } },
     telegram: {
       schema: "pirate.web2-telegram-policy/1",

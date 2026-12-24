@@ -5,6 +5,7 @@ import { chmod } from "node:fs/promises";
 import { createServer } from "node:http";
 import { dirname } from "node:path";
 import { MEDIA_ROOM_PATH, mediaDisk } from "../../packages/community-media/room.ts";
+import { databaseBytes } from "./community-copy-files.ts";
 import { readFilesystemSpace } from "./web2-upgrade-space.ts";
 import { privateDirectory } from "./backend-state.ts";
 import { reclaimDeadSocket } from "./community-dead-socket.ts";
@@ -24,6 +25,8 @@ export async function listenCommunityRelease(
   /** Whether the signed policy names a writer on this server. Without one, silence about it means nothing. */
   writerBeside = false,
   writerRoomFile?: string,
+  /** The installation's state folder, whose databases a community copy needs room for. */
+  state?: string,
 ) {
   const file = communityPinSocket(readbackKeyFile);
   await privateDirectory(dirname(file));
@@ -48,7 +51,7 @@ export async function listenCommunityRelease(
           const writer = await writerRoom(origin.hostname, writerRoomFile);
           res
             .writeHead(200, { "content-type": "application/json", "cache-control": "no-store" })
-            .end(JSON.stringify({ ...mediaDisk(free), ...(writer === "full" ? { writerFull: true } : {}),
+            .end(JSON.stringify({ ...mediaDisk(free, state ? await databaseBytes(state) : 0), ...(writer === "full" ? { writerFull: true } : {}),
               ...(writerBeside && writer === "unknown" ? { writerUnknown: true } : {}) }));
           return;
         }

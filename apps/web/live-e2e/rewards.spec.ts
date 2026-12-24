@@ -465,7 +465,7 @@ iphoneTest("claim survives reload, credits stay separate from balance, and the l
   expect(f.intents()).toBe(1);
   f.verify();
   await expect(
-    page.getByText("Waiting to be paid. Payments go out daily.", {
+    page.getByText("Waiting to be paid. The community pays each prize by hand.", {
       exact: true,
     }),
   ).toBeVisible();
@@ -675,7 +675,7 @@ iphoneTest("phone Open Very hands off to the verifier on the first click and nev
 
   f.verify();
   await expect(
-    page.getByText("Waiting to be paid. Payments go out daily.", {
+    page.getByText("Waiting to be paid. The community pays each prize by hand.", {
       exact: true,
     }),
   ).toBeVisible();
@@ -769,7 +769,7 @@ for (const [label, width, qrWidth] of [
 
     f.verify();
     await expect(
-      page.getByText("Waiting to be paid. Payments go out daily.", {
+      page.getByText("Waiting to be paid. The community pays each prize by hand.", {
         exact: true,
       }),
     ).toBeVisible();
@@ -917,7 +917,7 @@ iphoneTest("ordinary browser without a veros:// handler leaves no about:blank ta
 
   f.verify();
   await expect(
-    page.getByText("Waiting to be paid. Payments go out daily.", {
+    page.getByText("Waiting to be paid. The community pays each prize by hand.", {
       exact: true,
     }),
   ).toBeVisible();
@@ -950,7 +950,7 @@ iphoneTest("delayed post-verify credits read aborted by claim refresh keeps /wal
   await verified;
 
   await expect(
-    page.getByText("Waiting to be paid. Payments go out daily.", {
+    page.getByText("Waiting to be paid. The community pays each prize by hand.", {
       exact: true,
     }),
   ).toBeVisible();
@@ -973,7 +973,7 @@ iphoneTest("delayed post-verify credits read aborted by claim refresh keeps /wal
   // Full reload must keep claim count at 2 (initial + 1 accepted, zero extra claim POST).
   await page.reload();
   await expect(
-    page.getByText("Waiting to be paid. Payments go out daily.", {
+    page.getByText("Waiting to be paid. The community pays each prize by hand.", {
       exact: true,
     }),
   ).toBeVisible();
