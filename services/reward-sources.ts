@@ -612,6 +612,7 @@ function composeRewardSources(
       if (sourceVersion(scored) === 4)
         await assertWindowPolicies(reads.client, scored, offer, head.number);
       const context = {
+        db: scoredInput.db,
         client: reads.client,
         posts: scoredInput.reads.profile,
         head: head.number,
