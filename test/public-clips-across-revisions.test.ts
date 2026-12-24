@@ -21,6 +21,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { encodeFunctionData, type Hex } from "viem";
 import { postsAbi } from "../packages/community/post-chain.ts";
+import { VIDEO_PIN_PATH } from "../packages/community-media/video-pin.ts";
 import { communityQueue, communityScheduled } from "../services/community-application.ts";
 import { publishedClips } from "./fixtures/published-clips.ts";
 import { web2Other, web2Publisher } from "./fixtures/web2-first-song-chain.ts";
@@ -355,6 +356,8 @@ test("a removal answers before storage and the chain, and the owner is told if t
   held.catch(() => {});
   env.COMMUNITY_PIN_SERVICE = {
     async fetch(request: Request) {
+      // The question for free disk space goes to the same service.
+      if (new URL(request.url).pathname !== VIDEO_PIN_PATH) return new Response(null, { status: 404 });
       if (!up) return held;
       const body = new Uint8Array(await request.arrayBuffer()),
         length = new DataView(body.buffer).getUint32(0),
