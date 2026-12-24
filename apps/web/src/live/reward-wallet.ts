@@ -8,6 +8,8 @@ import { parseRewardTransactionResult } from "../../../../packages/rewards/trans
 import { holdWallet, RewardWalletNotReadyError } from "../wallet/wallet-lock.ts";
 export { RewardWalletNotReadyError };
 export interface RewardWalletOutcome {
+  /** "cancelled" proves no refusal: the wallet answers it whenever its window
+   * closes, also while it sends. Never call it declined or not sent. */
   outcome: "approved" | "cancelled" | "error" | "unknown";
   hash?: string;
 }
@@ -165,8 +167,7 @@ async function signHeldPayment(
     expectedAccountVerified: true,
   });
   // The account can also change while the wallet is open. The transaction may
-  // then have paid from another account, so never call it approved. A refusal
-  // that names a transaction refuses nothing for certain.
+  // then have paid from another account, so never call it approved.
   return {
     outcome:
       (parsed.outcome === "approved" && !(await senderConnected())) ||

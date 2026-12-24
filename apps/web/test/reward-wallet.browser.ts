@@ -700,7 +700,7 @@ test("lost prepare response recovers the server intent before any fresh details 
   await expect(dialog.getByLabel("To", { exact: true })).toHaveValue("");
   expect(await count(page, "fixture_guard_calls")).toBe(0);
 });
-test("after a declined send, trying again and cancelling both use the same payment ID", async ({
+test("after the wallet closes on a send, trying again and cancelling both use the same payment ID", async ({
   page,
 }) => {
   await fixture(page, "quoted");
@@ -710,7 +710,7 @@ test("after a declined send, trying again and cancelling both use the same payme
     .getByRole("button", { name: "Send 0.028 test USDm", exact: true })
     .click();
   await expect(
-    dialog.getByRole("heading", { name: "Not sent", exact: true }),
+    dialog.getByRole("heading", { name: "Couldn’t confirm the send", exact: true }),
   ).toBeVisible();
   const before = await page.evaluate(
     () =>
