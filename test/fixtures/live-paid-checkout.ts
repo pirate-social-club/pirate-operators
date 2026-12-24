@@ -349,7 +349,7 @@ function remoteCheckout(
         globalThis.fetch = original;
       }
     },
-    async review(host: Login, sponsor: Login, room: (bytes?: number) => void, silent: () => void) {
+    async review(host: Login, sponsor: Login, room: (bytes?: number) => void, silent: () => void, returned: (held: boolean) => void) {
       const session = async (input: CommunityEnv) => (await (await call("/api/session", host, "GET", input))
         .json() as { livePaid?: boolean; liveHost?: boolean });
       for (const changed of [{ LIVE_PAID_RPC_B: a }, { LIVE_PAID_RPC_A: site },
@@ -420,12 +420,16 @@ function remoteCheckout(
       assert.deepEqual(await reply(), [503, { error: "live_disk_unknown" }]);
       room();
       assert.equal((await call(review, sponsor)).status, 200, "offered again with the answer");
+      returned(true);
+      assert.deepEqual(await reply(), [409, { error: "community_return_broadcasts_held" }]);
+      returned(false);
       // The payment is found all the same, and never offered again.
       mined = true;
-      for (const disk of [silent, () => room(0)]) {
+      for (const disk of [silent, () => room(0), () => { room(); returned(true); }]) {
         disk();
         assert.equal((await call(review, sponsor)).status, 404);
       }
+      returned(false);
       room();
       assert.equal((await call(review, sponsor)).status, 404);
       // A mined payment outranks a wait or a new price. Never suggest that the
@@ -476,13 +480,14 @@ export async function checkPaidOrders(
   waitFor: (condition: () => Promise<boolean>, message: string) => Promise<void>,
 ) {
   // What the host says about its disk: enough for an hour, unless a step says otherwise.
-  let bytes: number | undefined = LIVE_ROOM, below = 0;
+  let bytes: number | undefined = LIVE_ROOM, below = 0, returned = false;
   const room = (value = LIVE_ROOM, missing = 0) => { bytes = value; below = missing; };
   const silent = () => { bytes = undefined; };
   const env = { ...installed, COMMUNITY_PIN_SERVICE: { fetch: async (request: Request) => {
     assert.equal(new URL(request.url).pathname, "/v1/media-room");
     return bytes === undefined ? new Response(null, { status: 503 }) : Response.json({ bytes, below });
-  } } } as unknown as CommunityEnv;
+  } }, UPGRADE_HOLD: { fetch: async () => returned ? Response.json({ schema: "pirate.community-return-hold/1",
+    copySha256: "a".repeat(64), returnId: "b".repeat(64) }) : new Response(null, { status: 404 }) } } as unknown as CommunityEnv;
   const full = async (response: Response) =>
     assert.deepEqual([response.status, await response.json()], [503, { error: "live_disk_full" }]);
   const unknown = [503, { error: "live_disk_unknown" }];
@@ -611,6 +616,12 @@ export async function checkPaidOrders(
     assert.deepEqual([unsaid.status, await unsaid.json()], unknown);
     assert.equal(quotes, asked);
     room();
+    // After a return from a copy, nobody reserves until the owner releases Live.
+    returned = true;
+    const heldLive = await post(invite, sponsor);
+    assert.deepEqual([heldLive.status, await heldLive.json()], [409, { error: "community_return_broadcasts_held" }]);
+    assert.equal(quotes, asked);
+    returned = false;
     assert.deepEqual(await rows(), []);
     const opening = remoteCheckout(env, ports, () => now, id, payer, community, "", "");
     await opening.reserve(invite, sponsor, rows);
@@ -715,7 +726,7 @@ export async function checkPaidOrders(
     assert.equal((await post(confirm, sponsor, JSON.stringify({ tx }))).status, 400);
     assert.deepEqual(observed, []);
     const checkout = remoteCheckout(env, ports, () => now, id, payer, community, review, confirm);
-    await checkout.review(host, sponsor, room, silent);
+    await checkout.review(host, sponsor, room, silent, (held) => { returned = held; });
     assert.equal((await rows())[0]!.tx, null);
     const go = setup + "/" + id + "/go-live";
     const check = async (who: Login, phase: string) => {

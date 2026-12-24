@@ -968,6 +968,10 @@ export async function waitForFirstPublicAddress(
   }
 }
 
+/** The application sends this answer only once it has the whole list, and
+ * `communityId` comes first in it. */
+const COMMUNITY_ANSWER_START = /^\{"communityId":"(0x[0-9a-fA-F]{64})"[,}]/;
+
 export async function inspectCommunityIngress(
   ingress: PublicIngress,
   expectedCommunityId: string,
@@ -1030,6 +1034,14 @@ export async function inspectCommunityIngress(
         let body = "";
         res.on("data", (chunk) => {
           body += String(chunk);
+          // The list after the identity grows with every song, so do not wait for it.
+          const answered = !installation && res.statusCode === 200 && COMMUNITY_ANSWER_START.exec(body);
+          if (answered) {
+            if (answered[1] === expectedCommunityId) resolve();
+            else reject(new assert.AssertionError({ message: "actual_application_community_changed" }));
+            req.destroy();
+            return;
+          }
           if (body.length > 65536)
             req.destroy(new Error("application_readback_limit"));
         });
@@ -1229,7 +1241,8 @@ export async function inspectCommunityCapabilities(
         let body = "";
         res.on("data", (chunk) => {
           body += String(chunk);
-          if (body.length > 65536)
+          // The answer names every song that has Dance off.
+          if (body.length > 16 * 1024 ** 2)
             req.destroy(new Error("application_readback_limit"));
         });
         res.once("error", reject);

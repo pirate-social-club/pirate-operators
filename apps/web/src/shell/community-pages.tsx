@@ -67,6 +67,8 @@ export interface CommunityPagesProps {
   session: CommunitySessionView | null;
   /** True until the first session read settles; `session` is not yet known. */
   sessionPending?: boolean;
+  /** The visitor was signed in a moment ago. */
+  sessionEnded?: boolean;
   accountHandle?: string | null;
   accountAvatarSrc?: string | null;
   settling: boolean;
@@ -90,6 +92,9 @@ export interface CommunityPagesProps {
   pendingSongCount?: number;
   /** Set while this host's own broadcast is on: back to its controls. */
   hostLive?: () => void;
+  /** For the controller: the dances that wait for a review, and how many. */
+  onManage?: () => void;
+  manageCount?: string;
   onBack?: () => void;
   onSignIn: () => void;
   onSignOut: () => void;
@@ -232,16 +237,29 @@ export function CommunityPages(props: CommunityPagesProps) {
     // The videos are in the feed itself: until they are known, it is not called empty.
     return props.integrations.publicVideos?.() ? 0 : undefined;
   };
-  const songsEnd = () => (
-    <Show when={props.feed?.older && props.onSongsEnd}>
-      <LoadAtEnd load={() => props.onSongsEnd!()} />
-    </Show>
-  );
+  const songsEnd = (list: "feed" | "songs") => {
+    const songs = () => (props.feed?.older ? props.onSongsEnd : undefined);
+    const videos = () =>
+      list === "feed" ? props.integrations?.morePublicVideos?.() : undefined;
+    return (
+      <Show when={songs() || videos()}>
+        <LoadAtEnd
+          load={async () => {
+            // The songs say how far back the page goes; without older ones the
+            // videos do. Both are asked for at once, so neither waits its turn.
+            const [more, moreVideos] = await Promise.all([songs()?.(), videos()?.()]);
+            return more || (!songs() && moreVideos === true);
+          }}
+        />
+      </Show>
+    );
+  };
   const library = () =>
     props.feed
       ? songLibrary({
           feed: props.feed,
           communityId: props.communityId,
+          communityName: props.name,
           account: props.session?.mossAddress,
           progress: props.integrations?.songProgress,
           currentUrl: new URL(location.href),
@@ -401,7 +419,9 @@ export function CommunityPages(props: CommunityPagesProps) {
         }
       >
         <Show when={props.view !== "publish"}>
-          {props.integrations?.publicFeed?.(props.context())}
+          <Show when={props.integrations?.publicFeed} keyed>
+            {(publicFeed) => publicFeed(props.context())}
+          </Show>
         </Show>
         <CommunityPageShell
           community={community()}
@@ -425,6 +445,8 @@ export function CommunityPages(props: CommunityPagesProps) {
           joinLabel={membership()?.label}
           actionNotice={membership()?.notice}
           canJoin={membership() !== undefined}
+          onManage={props.onManage}
+          manageCount={props.manageCount}
           createPostBusy={props.busy}
           createPostLabel="Post"
           profileControl={
@@ -518,6 +540,7 @@ export function CommunityPages(props: CommunityPagesProps) {
                     ? "loading"
                     : "signed-out"
               }
+              sessionEnded={props.sessionEnded}
               trending={collection().remaining}
               trendingState="ready"
               navigate={navigateFromSongs}
@@ -527,7 +550,7 @@ export function CommunityPages(props: CommunityPagesProps) {
           )}
         </Show>
       </Show>
-      <Show when={props.view === "songs" && props.session}>{songsEnd()}</Show>
+      <Show when={props.view === "songs" && props.session}>{songsEnd("songs")}</Show>
       <Show when={props.view === "notifications"}>
         <NotificationsPage>
           <Show when={props.session?.authorId} keyed>

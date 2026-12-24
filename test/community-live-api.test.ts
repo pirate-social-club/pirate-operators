@@ -758,11 +758,14 @@ async function swarmServiceHarness(
       ...(allowLocalDiskFixture ? { allowLocalDiskFixture: true } : {}),
     },
   });
+  let returnHeld = false;
+  const upgradeHold = { fetch: async () => returnHeld ? Response.json({ schema: "pirate.community-return-hold/1",
+    copySha256: "a".repeat(64), returnId: "b".repeat(64) }) : new Response(null, { status: 404 }) } as unknown as Fetcher;
   const call = async (path: string, method = "GET", body?: BodyInit, headers: Record<string, string> = {}) => {
     try {
       return await communityLiveApi(
         new Request(context.origin + path, { method, headers, body, duplex: "half" } as RequestInit),
-        { DB: community.db, MEDIA: community.media, COMMUNITY_PIN_SERVICE: pinService, ...swarmEnv }, context,
+        { DB: community.db, MEDIA: community.media, COMMUNITY_PIN_SERVICE: pinService, ...swarmEnv, UPGRADE_HOLD: upgradeHold }, context,
         (value, status = 200) => Response.json(value, { status }), authority,
       );
     } catch (error) {
@@ -797,6 +800,7 @@ async function swarmServiceHarness(
   );
   return {
     community, configuration, swarm, swarmEnv, authority, call, createSetup, startBroadcast, upload, end, ownerHeaders, accountHeaders,
+    holdReturn(held: boolean) { returnHeld = held; },
     replaceTransport() {
       liveTransport.close();
       liveTransport = createSwarmLiveTransport(community.db, community.media, swarm);
@@ -1183,6 +1187,13 @@ test("one active broadcast is enforced and an empty unpublished start releases t
   const fixture = await startSwarmFixture();
   const harness = await swarmServiceHarness(fixture);
   try {
+    // After a return from a copy, none begins until the owner releases them.
+    harness.holdReturn(true);
+    const heldSetup = await harness.createSetup("fixture-live-held");
+    const heldStart = await harness.call(`/api/live/setup/${heldSetup.id}/go-live`, "POST", undefined, harness.ownerHeaders);
+    assert.deepEqual([heldStart!.status, await heldStart!.json()], [409, { error: "community_return_broadcasts_held" }]);
+    assert.equal(await harness.community.db.prepare("SELECT COUNT(*) AS n FROM live_broadcasts").first("n"), 0);
+    harness.holdReturn(false);
     const first = await harness.startBroadcast("fixture-live-active-first");
     const secondSetup = await harness.createSetup("fixture-live-active-second");
     const secondStart = await harness.call(`/api/live/setup/${secondSetup.id}/go-live`, "POST", undefined, harness.ownerHeaders);

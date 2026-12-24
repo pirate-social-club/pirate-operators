@@ -5,7 +5,7 @@ import { RewardStore, type PaymentRow } from "./store.ts";
 import { rewardAmount, rewardId } from "./validation.ts";
 import { RewardTreasury } from "./treasury.ts";
 import { paymentGuardNonce } from "./guard-chain.ts";
-import { PAY_ONCE } from "./pay-once.ts";
+import { canReceivePrize } from "./pay-once.ts";
 import { verifyPaymentRewardClosures, verifyRewardOfferIds } from "./offers.ts";
 import { RewardPaymentLifecycle } from "./payment-lifecycle.ts";
 
@@ -235,8 +235,7 @@ export class RewardPayments {
       insist(credits.length > 0, "reward_payment_credit_limit", 409);
       const recipient = credits[0].wallet;
       insist(
-        recipient !== this.store.profile.payoutWallet &&
-          recipient !== PAY_ONCE.address &&
+        canReceivePrize(this.store.profile, recipient) &&
           credits.every((c) => c.wallet === recipient),
         "reward_payout_recipient_conflict",
         409,

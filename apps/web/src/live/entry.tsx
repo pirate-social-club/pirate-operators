@@ -1,5 +1,6 @@
 import { askBeforeLeaving, liveHolds } from "./live-hold.ts";
 import { createUnreadNotifications } from "./notifications-seen.ts";
+import { createDancesToReview } from "./dances-to-review.ts";
 import { FeedWithLivestream } from "../shell/your-livestream.tsx";
 import { createSavedStudyHistory } from "../study/saved-history.ts";
 import { createSavedKaraokeHistory } from "../karaoke/saved-history.ts";
@@ -130,6 +131,9 @@ const LazyLivePayerPage = lazy(() => import("./live-payer.tsx"), {
 const LazyComposerHost = lazy(() => import("../media/community-host.tsx"), {
   export: "CommunityComposerHost",
 });
+const LazyReturnRelease = lazy(() => import("./return-release.tsx"), {
+  export: "ReturnRelease",
+});
 const LazyLiveBroadcastMount = lazy(() => import("./live-broadcast-mount.tsx"), {
   export: "LiveBroadcastMount",
 });
@@ -206,6 +210,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       createSignal<CommunityCapabilities | null>(null),
     [feed, setFeed] = createSignal<CommunityFeed | null>(null),
     [videoFeedVersion, setVideoFeedVersion] = createSignal(0),
+    [morePublicVideos, setMorePublicVideos] = createSignal<{ read: () => Promise<boolean> } | undefined>(
+      undefined, { ownedWrite: true }),
     [publicVideos, setPublicVideos] = createSignal<readonly ShellPublicVideo[] | undefined>(
       undefined,
       // Leaving the page takes them back, from its cleanup.
@@ -664,7 +670,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   function sessionLost() {
     setSessionEnded(true);
     queueMicrotask(() => {
-      if (gate().kind !== "signed-out" && !practiceOpen()) toast.info("You were signed out");
+      if (gate().kind !== "signed-out" && gateRoute() !== "songs" && !practiceOpen()) toast.info("You were signed out");
     });
   }
   function pauseFeed() {
@@ -771,6 +777,14 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   /** A failure is tried again by the end of the list that asks. */
   const loadOlderSongs = () =>
     olderSongs.load().then((read) => read && showOlderSongs(), () => false);
+  /** How far back the songs on show go. One without a time is an old one. */
+  const songsShown = () => {
+    const shown = feed(), last = shown?.posts.at(-1);
+    return last && {
+      last: last.manifest.publishedAt ? last.manifest.publishedAt * 1000 : -Infinity,
+      older: shown!.older !== undefined,
+    };
+  };
   const notSongs = new Set<string>();
   const mayBeOlderSong = (postId: string) =>
     /^0x[0-9a-f]{64}$/.test(postId) && !notSongs.has(postId);
@@ -929,6 +943,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     }
     setView(nextView);
     setFragment(location.hash);
+    if (location.hash.startsWith("#song-")) refreshRewardOffers();
     actionOwner.clear();
     setStudying(null);
     setSinging(null);
@@ -1505,13 +1520,20 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       if (gen === bootGeneration) setPublicRefreshing(false);
     }
   }
-  let offersRequest = 0;
+  let offersRequest = 0, offersReadAt = 0;
   async function loadRewardOffers() {
     const current = ++offersRequest;
+    offersReadAt = Date.now();
     const offers = await get<RewardAvailableOffers>("/api/rewards/offers", {
       timeoutMs: 10000,
     }).catch(() => null);
-    if (current === offersRequest) setRewardOffers(offers);
+    // A failed read keeps the draws already shown; each ends at its own time.
+    if (current === offersRequest && offers) setRewardOffers(offers);
+  }
+  /** A song page was opened: new draws may have come since the last read. */
+  function refreshRewardOffers() {
+    if (session() && capabilities()?.rewards && !walletPage && Date.now() - offersReadAt >= 60_000)
+      void loadRewardOffers();
   }
   async function run(action: () => Promise<void>, fallback = sessionRetryMessage) {
     if (busy()) return;
@@ -2435,6 +2457,21 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     />
   );
   const settingsServices = {
+    get returnRelease() {
+      const current = boot() && !settling() ? session() : null;
+      return current?.operator === true
+        ? () => (
+            <DeferredFeatureBoundary
+              feature="On hold"
+              loadingFallback={<></>}
+              exitLabel="Back to community"
+              exitHref="/"
+            >
+              <LazyReturnRelease csrf={current.csrf} />
+            </DeferredFeatureBoundary>
+          )
+        : undefined;
+    },
     get privateHistory() {
       return savedKaraokeHistory.available()
         ? savedKaraokeHistory.download
@@ -2534,6 +2571,28 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       art: undefined,
     };
   });
+  /** One function for as long as the app runs: the page mounts it once, so that
+   * the videos keep their place while the songs around them change. */
+  const publicFeed = () => (
+    <DeferredFeatureBoundary
+      feature="Community videos"
+      loadingFallback={null}
+      // It says so itself; the feed then waits for no videos.
+      onError={() => queueMicrotask(() => setPublicVideos([]))}
+    >
+      <LazyPublicVideoFeedSection
+        refreshKey={videoFeedVersion()}
+        moderation={videoModeration()}
+        onRevoked={onVideoRemoved}
+        songs={songsShown()}
+        onVideos={(videos, more) => {
+          setPublicVideos(videos);
+          setMorePublicVideos(more && { read: more });
+        }}
+        reportUrl={reportUrl()}
+      />
+    </DeferredFeatureBoundary>
+  );
   /** One Sign in per page: where the page asks, or offers Try again, the shell stays quiet. */
   const pageAsksToSignIn = () =>
     gate().kind === "signed-out" || practiceSignIn() !== null ||
@@ -2543,6 +2602,15 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     communityId: () => boot()?.communityId ?? "",
     authorId: () => session()?.authorId,
     open: () => !walletPage && view() === "notifications",
+  });
+  /** The controller reviews this community's dances. */
+  const reviewsDances = createMemo(() =>
+    boot() && !settling() && session()?.operator === true &&
+    selectedDanceCapability(shownCapabilities(), boot()!.communityId) !== null);
+  const dancesToReview = createDancesToReview({
+    reviewer: () => reviewsDances() ? session()?.csrf : undefined,
+    shown: () => !walletPage && !practiceOpen() &&
+      (view() === "community" || (view() === "home" && !fullScreenHome())),
   });
   const appShell = () => (
     <CommunityAppShell
@@ -2721,6 +2789,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
             route={learningRoute()}
             artworkSrc={learningArtwork()}
             account={learningAccount()}
+            sessionEnded={sessionEnded()}
             csrf={session()?.csrf ?? ""}
             wallet={mossWallet}
             serviceMode={activityCapabilities()?.learningServiceMode}
@@ -2852,6 +2921,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
               linkedSong={linkedSong()}
               session={session()}
               sessionPending={!sessionReady()}
+              sessionEnded={sessionEnded()}
               accountHandle={accountHandle()}
               accountAvatarSrc={accountAvatarSrc()}
               settling={settling()}
@@ -2865,6 +2935,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
               canSignIn={signInAvailable()}
               rewards={Boolean(boot() && capabilities()?.rewards === true)}
               offers={rewardOffers()}
+              onManage={reviewsDances() ? () => openDance({ kind: "queue" }) : undefined}
+              manageCount={dancesToReview()}
               integrations={{
                 ...props.integrations,
                 version: 1,
@@ -2883,21 +2955,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                 ...(capabilities()?.publicVideo &&
                 props.integrations?.publicFeed === undefined
                   ? {
-                      publicFeed: () => (
-                        <DeferredFeatureBoundary
-                          feature="Community videos"
-                          loadingFallback={null}
-                        >
-                          <LazyPublicVideoFeedSection
-                            refreshKey={videoFeedVersion()}
-                            moderation={videoModeration()}
-                            onRevoked={onVideoRemoved}
-                            onVideos={setPublicVideos}
-                            reportUrl={reportUrl()}
-                          />
-                        </DeferredFeatureBoundary>
-                      ),
+                      publicFeed,
                       publicVideos,
+                      morePublicVideos: () => morePublicVideos()?.read,
                     }
                   : {}),
               }}

@@ -452,6 +452,64 @@ test("an offer always closes: repeats collapse per account and past the limit th
   }
 });
 
+test("the payout account takes no share of a drawing, and a drawing closed before keeps its result", async () => {
+  const f = await manualRewardsFixture();
+  try {
+    const payout = { accountId: "payout_01", wallet: rewardTestProfile.payoutWallet };
+    const crowd = Array.from({ length: MAX_REWARD_ENTRIES }, (_, i) => ({
+      accountId: `singer_${String(i).padStart(4, "0")}`,
+      wallet: `0x${(i + 0x1000).toString(16).padStart(40, "0")}`,
+    }));
+    await f.db.batch([payout, ...crowd].flatMap((p, i) => [
+      f.db.prepare("INSERT INTO community_accounts(account_id,author_id,created_at) VALUES(?,?,0)")
+        .bind(p.accountId, rewardHash(5000 + i)),
+      f.db.prepare("INSERT INTO credential_bindings(binding_id,account_id,namespace,network,subject,created_at) VALUES(?,?,'moss',6343,?,0)")
+        .bind(`binding_payout_${i}`, p.accountId, p.wallet),
+    ]));
+    const draw = async (id: string, ticket: string, singers: typeof crowd) => {
+      const open = await f.offer(id, ticket);
+      f.setCandidates(singers.map((p, i) => ({
+        ...p, evidenceHash: rewardHash(10000 + i), completedAt: open.opensAt + 10 + i,
+      })));
+      f.setNow(open.cutoffAt);
+      return (await f.offers.close(id)).entries!.map((entry) => entry.accountId);
+    };
+    const credits = async (id: string) => (await f.db.prepare(
+      "SELECT account_id,amount_atomic FROM reward_credits WHERE offer_id=? ORDER BY account_id",
+    ).bind(id).all<{ account_id: string; amount_atomic: string }>()).results
+      .map((row) => [row.account_id, row.amount_atomic]);
+
+    // It sang first, and pushes nobody out of a full drawing.
+    assert.deepEqual(await draw("offer_payout_01", "61", [payout, ...crowd]),
+      crowd.map((p) => p.accountId));
+
+    // The others share what it would have taken.
+    assert.deepEqual(await draw("offer_payout_02", "62", [payout, ...crowd.slice(0, 2)]),
+      ["singer_0000", "singer_0001"]);
+    await f.offers.settle("offer_payout_02");
+    assert.deepEqual(await credits("offer_payout_02"),
+      [["singer_0000", "555000"], ["singer_0001", "555000"]]);
+
+    // Alone, it leaves the whole prize undivided.
+    assert.deepEqual(await draw("offer_payout_03", "63", [payout]), []);
+    assert.equal((await f.offers.settle("offer_payout_03")).remainderAtomic, "1110000");
+    assert.deepEqual(await credits("offer_payout_03"), []);
+
+    // Closed by an earlier release, with the payout account among the entries.
+    assert.deepEqual(await draw("offer_payout_04", "64", crowd.slice(0, 1)), ["singer_0000"]);
+    const row = await f.store.offer("offer_payout_04");
+    const entries = [{ ...JSON.parse(row.entries_json!)[0], ...payout }, ...JSON.parse(row.entries_json!)];
+    await f.db.prepare("UPDATE reward_offers SET entries_json=? WHERE offer_id=?")
+      .bind(JSON.stringify(entries), "offer_payout_04").run();
+    assert.deepEqual((await f.offers.close("offer_payout_04")).entries, entries);
+    await f.offers.settle("offer_payout_04");
+    assert.deepEqual(await credits("offer_payout_04"),
+      [["payout_01", "555000"], ["singer_0000", "555000"]]);
+  } finally {
+    await f.dispose();
+  }
+});
+
 test("the live result reader collapses repeats per wallet and resolves accounts in batched reads", async () => {
   const f = await manualRewardsFixture();
   try {

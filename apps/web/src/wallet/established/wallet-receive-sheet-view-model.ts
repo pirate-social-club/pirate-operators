@@ -21,6 +21,8 @@ export interface WalletReceiveSheetView {
   chains: WalletReceiveChainOption[];
   selectedChainId?: WalletHubChainId;
   selectedTitle?: string;
+  /** What to send here. Absent while no token of this chain is known. */
+  tokenSymbol?: string;
 }
 
 function resolveAddress(
@@ -57,14 +59,16 @@ export function buildWalletReceiveSheetView(
     ? resolveAddress(props, resolvedChainId)
     : null;
 
+  const selected = props.chainSections.find(
+    (section) => section.chainId === resolvedChainId,
+  );
   return {
     address,
     // Keep the complete address here. The sheet shortens the visible label.
     addressLabel: address ?? "",
     selectedChainId: resolvedChainId,
-    selectedTitle: props.chainSections.find(
-      (section) => section.chainId === resolvedChainId,
-    )?.title,
+    selectedTitle: selected?.title,
+    tokenSymbol: selected?.tokens[0]?.symbol,
     chains: props.chainSections.map((section) => {
       const later = section.availability === "later";
       const missingAddress = !later && !resolveAddress(props, section.chainId);

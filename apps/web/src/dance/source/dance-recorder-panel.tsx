@@ -60,7 +60,9 @@ const OTHER_DANCE: DanceFailure = {
  * TypeError, whose words differ per browser; the Dance client names its own. */
 const offline = (error: unknown): boolean =>
   (error instanceof DanceOriginalHeldError && offline(error.cause)) ||
-  (error instanceof DanceClientError && error.unknown && error.status === undefined) ||
+  (error instanceof DanceClientError &&
+    error.status === undefined &&
+    (error.unknown || error.code === "dance_read_unavailable")) ||
   (error instanceof TypeError && /fetch|network|load failed|connection/i.test(error.message));
 
 /** The browser ran out of space while saving the original. Reads the name off

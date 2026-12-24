@@ -3,12 +3,14 @@ import {
   For,
   Show,
   createEffect,
+  createMemo,
   createSignal,
   onCleanup,
   onSettled,
 } from "solid-js";
 import {
   Button,
+  Card,
   Modal,
   ModalContent,
   ModalDescription,
@@ -21,6 +23,7 @@ import type {
   RewardCredit,
   RewardWalletView,
 } from "../../../../../packages/rewards/contracts.ts";
+import type { LocaleCode } from "../../locale.ts";
 import { drawingStatus } from "../reward-status.ts";
 type RewardClaimData = {
   credits(): Promise<{ items: readonly RewardCredit[] }>;
@@ -55,6 +58,7 @@ export type WalletWinningsProps = Readonly<{
   navigate?: (url: string) => void | Promise<void>;
   currentCredits?: readonly RewardCredit[];
   drawings?: RewardWalletView["drawings"];
+  locale?: LocaleCode;
   disabled?: boolean;
   /** Called once the resumed claim starts, so the caller can drop it from the URL. */
   onResumeConsumed?: () => void;
@@ -170,117 +174,144 @@ export function WalletWinnings(props: WalletWinningsProps) {
     },
   );
 
-  const views = () => {
-    const rows = winningViews(
+  const views = createMemo(() =>
+    winningViews(
       (props.currentCredits ?? credits() ?? []).filter(
         (credit) =>
           props.chainId === undefined || credit.chain_id === props.chainId,
       ),
-    );
-    // Credits arrive in ID order. Keep the actions above the history.
-    return [...rows].sort((a, b) => Number(b.canClaim) - Number(a.canClaim));
-  };
+      props.locale,
+    ),
+  );
+  const claimable = () => views().filter((view) => view.canClaim);
+  const others = () => views().filter((view) => !view.canClaim);
   const drawings = () =>
     (props.drawings ?? []).filter((drawing) => drawingStatus(drawing) !== null);
   return (
-    <Show
-      when={
-        failed() ||
-        views().length > 0 ||
-        notice().length > 0 ||
-        drawings().length > 0
-      }
+    <div
+      role="group"
+      aria-label="Pool winnings"
+      class="mx-auto mt-4 flex w-full max-w-[640px] flex-col gap-4"
     >
-      <div
-        role="group"
-        aria-label="Pool winnings"
-        class="mx-auto mt-4 flex w-full max-w-[640px] flex-col gap-3 border-t border-border-soft pt-3"
-      >
+      <Card class="flex flex-col p-6">
+        <Type variant="overline">Rewards</Type>
         <Show when={failed()}>
           <Type role="alert">Couldn’t load your winnings.</Type>
           <Button variant="outline" onClick={() => void load()}>
             Try again
           </Button>
         </Show>
-        <For each={views()}>
-          {(view) => (
-            <div class="flex flex-wrap items-center justify-between gap-3">
-              <div class="flex flex-col gap-1">
-                <Type class="font-semibold">{view.amount}</Type>
-                <Type>{view.source}</Type>
-                <Show when={view.status}>
-                  <Type>{view.status}</Type>
-                </Show>
-                <Show when={view.detail}>
-                  {(detail) => <Type class="text-sm">{detail()}</Type>}
-                </Show>
-              </div>
-              <Show when={view.canClaim}>
+        <Show when={!failed() && claimable().length === 0}>
+          <Type variant="body-strong">0</Type>
+        </Show>
+        <ul class="flex flex-col divide-y divide-border-soft">
+          <For each={claimable()}>
+            {(view) => (
+              <li class="flex items-center justify-between gap-3 py-3 last:pb-0">
+                <div class="flex min-w-0 flex-col">
+                  <Type variant="body-strong">{view.amount}</Type>
+                  <Type variant="caption">{view.source}</Type>
+                  <Type variant="caption" dir="auto">{view.detail}</Type>
+                </div>
                 <Button
+                  class="shrink-0"
                   disabled={props.disabled || busy() !== undefined || leaving()}
                   onClick={() => setConfirming(view)}
                 >
                   {busy() === view.creditId ? "Claiming…" : "Claim"}
                 </Button>
-              </Show>
-            </div>
-          )}
-        </For>
-        <For each={drawings()}>
-          {(drawing) => (
-            <Type variant="caption">
-              {new Date(drawing.cutoffAt).toLocaleDateString()}:{" "}
-              {drawingStatus(drawing)}
-            </Type>
-          )}
-        </For>
-        <Show when={notice().length > 0}>
-          <Type role="alert" class="text-destructive-text">
-            {notice()}
+              </li>
+            )}
+          </For>
+        </ul>
+      </Card>
+      <Show when={others().length > 0 || drawings().length > 0}>
+        <section class="flex flex-col">
+          <Type as="h2" variant="caption" class="border-b border-border-soft pb-2">
+            Activity
           </Type>
-        </Show>
-        <Show when={confirming()}>
-          {(view) => (
-            <Modal
-              open
-              onOpenChange={(open) => {
-                if (!open) setConfirming(undefined);
-              }}
+          <ul class="flex flex-col divide-y divide-border-soft">
+            <For each={others()}>
+              {(view) => (
+                <li class="flex flex-col py-3">
+                  <div class="flex items-baseline justify-between gap-3">
+                    <Type variant="body-strong">{view.amount}</Type>
+                    <Type
+                      variant="caption"
+                      class={
+                        view.status === "Paid" ? "text-success"
+                          : view.status === "On hold" ? "text-warning" : undefined
+                      }
+                    >
+                      {view.status}
+                    </Type>
+                  </div>
+                  <Type variant="caption">{view.source}</Type>
+                  <Show when={view.detail}>
+                    {(detail) => <Type variant="caption">{detail()}</Type>}
+                  </Show>
+                </li>
+              )}
+            </For>
+            <For each={drawings()}>
+              {(drawing) => (
+                <li class="py-3">
+                  <Type variant="caption">
+                    {new Date(drawing.cutoffAt).toLocaleDateString()}:{" "}
+                    {drawingStatus(drawing)}
+                  </Type>
+                </li>
+              )}
+            </For>
+          </ul>
+        </section>
+      </Show>
+      <Show when={notice().length > 0}>
+        <Type role="alert" class="text-destructive-text">
+          {notice()}
+        </Type>
+      </Show>
+      <Show when={confirming()}>
+        {(view) => (
+          <Modal
+            open
+            onOpenChange={(open) => {
+              if (!open) setConfirming(undefined);
+            }}
+          >
+            <ModalContent
+              mobileSide="bottom"
+              class="flex w-full flex-col gap-4 px-5 pb-6 pt-4 md:max-w-[480px] md:p-6"
             >
-              <ModalContent
-                mobileSide="bottom"
-                class="flex w-full flex-col gap-4 px-5 pb-6 pt-4 md:max-w-[480px] md:p-6"
-              >
-                <ModalHeader class="gap-1.5 text-start">
-                  <ModalTitle>Claim {view().amount}</ModalTitle>
-                  <ModalDescription>
-                    Pays to {props.walletLabel}’s wallet.
-                  </ModalDescription>
-                </ModalHeader>
-                <div class="flex w-full flex-col gap-2">
-                  <Button
-                    class="h-12 w-full"
-                    onClick={() => {
-                      const { creditId } = view();
-                      setConfirming(undefined);
-                      void claim(creditId, false);
-                    }}
-                  >
-                    Claim
-                  </Button>
-                  <Button
-                    variant="outline"
-                    class="h-12 w-full"
-                    onClick={() => setConfirming(undefined)}
-                  >
-                    Cancel
-                  </Button>
-                </div>
-              </ModalContent>
-            </Modal>
-          )}
-        </Show>
-      </div>
-    </Show>
+              <ModalHeader class="gap-1.5 text-start">
+                <ModalTitle>Claim {view().amount}</ModalTitle>
+                <ModalDescription>
+                  Pays to {props.walletLabel}’s wallet.
+                </ModalDescription>
+              </ModalHeader>
+              <div class="flex w-full flex-col gap-2">
+                <Button
+                  class="h-12 w-full"
+                  onClick={() => {
+                    const { creditId } = view();
+                    setConfirming(undefined);
+                    void claim(creditId, false);
+                  }}
+                >
+                  Claim
+                </Button>
+                <Button
+                  variant="outline"
+                  class="h-12 w-full"
+                  onClick={() => setConfirming(undefined)}
+                >
+                  Cancel
+                </Button>
+              </div>
+            </ModalContent>
+          </Modal>
+        )}
+      </Show>
+    </div>
   );
 }

@@ -1,4 +1,6 @@
 import { asPayer, livePayerApi, payerSession, payerWrite } from "./live-payer.ts";
+import { requireReleased } from "./return-hold.ts";
+import type { UpgradeHold } from "./upgrade-hold.ts";
 import { payerLiveReview, reserveLiveOrder, type LiveOrderQuote, publicLivePayment, reservedPaymentLink } from "./community-live-evidence.ts";
 // Host start and private purchase binding adapted from the v26 live service.
 import { minRemainingSeconds, OtherPurchase, replayHours as REPLAY_HOURS } from "./community-live-receipt.ts";
@@ -40,7 +42,7 @@ import {
 import { sharePlaylistRead } from "./community-live-playlist-share.ts";
 import { localPublication, type LiveMediaTransport } from "./community-live-transport.ts";
 
-interface LiveEnv extends LiveConfigEnvironment {
+interface LiveEnv extends LiveConfigEnvironment, UpgradeHold {
   PUBLIC_REPORT_URL?: string;
   DB: D1Database;
   MEDIA: R2Bucket;
@@ -65,6 +67,12 @@ async function requireStartRoom(env: LiveEnv, origin: string, startByMs: number)
   if (disk && disk.bytes < LIVE_START_ROOM)
     throw new CommunityError("live_disk_full", 503,
       { startByMs, missingBytes: LIVE_START_ROOM - disk.bytes + disk.below });
+}
+/** Nobody pays for a Live that cannot start: none starts after a return from a
+ * copy until the owner releases them. Ask where the room is asked for. */
+async function requireLiveOffer(env: LiveEnv, origin: string) {
+  await requireReleased(env, "broadcasts");
+  await requireLiveRoom(env, origin);
 }
 interface LiveAuthorityRuntime {
   readonly config: CommunityConfig;
@@ -881,14 +889,14 @@ export async function communityLiveApi(
       insist(available(), "live_payment_unavailable", 503);
       if (paidStart && await latePayment(env, context.communityId, link.accountId, host, owner, now, paidStart)) return false;
       if (paidStart?.canOffer && !await paidStart.canOffer(binding, order)) return false;
-      await requireLiveRoom(env, context.origin);
+      await requireLiveOffer(env, context.origin);
       if (!await current()) return false;
       insist(available(), "live_payment_unavailable", 503);
       return true;
     }).catch(error => {
-      // These describe public contract prices and the disk. Keep every other cause private.
+      // These describe public contract prices, the disk and a hold after a return. Keep every other cause private.
       if (error instanceof CommunityError &&
-          ["live_quote_settling", "live_quote_changed", "live_disk_full", "live_disk_unknown"].includes(error.code)) throw error;
+          ["live_quote_settling", "live_quote_changed", "live_disk_full", "live_disk_unknown", "community_return_broadcasts_held"].includes(error.code)) throw error;
       throw new CommunityError("live_payment_unavailable", 503);
     });
     insist(funding && now() < funding.expiresAtMs, "live_payment_not_found", 404);
@@ -925,7 +933,7 @@ export async function communityLiveApi(
       // The insert itself refuses beside a known order. Only an expired one needs the chain.
       if (paidStart && !await currentReservedSetup(...scope, now)) {
         insist(!await latePayment(...scope, now, paidStart), "live_reservation_unavailable", 409);
-        await requireLiveRoom(env, context.origin);
+        await requireLiveOffer(env, context.origin);
       }
       return released;
     }).catch(error => {
@@ -1263,6 +1271,7 @@ export async function communityLiveApi(
       }
       insist(false, "live_admission_migration_required", 503);
     }
+    await requireReleased(env, "broadcasts");
     const broadcastId = crypto.randomUUID();
     const postId = publicId();
     const slug = liveSlug(stored.title, postId);

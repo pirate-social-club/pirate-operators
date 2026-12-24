@@ -116,7 +116,6 @@ export function LiveRewardWallet(props: LiveRewardWalletProps) {
               walletAddress={current().wallet.address}
               assetsUnavailable={wallet.busy()}
               totalBalanceUsd={current().balance}
-              rewardsSummary={current().rewards}
               showChangeWalletAction={false}
               walletActionsPending={wallet.busy()}
               beforeOpen={props.checkSession}
@@ -152,6 +151,7 @@ export function LiveRewardWallet(props: LiveRewardWalletProps) {
               chainId={6343}
               currentCredits={wallet.credits()}
               drawings={wallet.view()?.drawings}
+              locale={wallet.locale}
               disabled={
                 wallet.busy() || !!wallet.intent() || !!wallet.promptCreditId()
               }
@@ -208,6 +208,7 @@ export function LiveRewardWallet(props: LiveRewardWalletProps) {
             noticeDir={noticeAttrs().dir}
             busy={wallet.busy()}
             timedOut={wallet.codeTimedOut()}
+            linked={wallet.palmLinked()}
             onScanPalm={() => wallet.startScanPalm(creditId())}
             onCancel={wallet.dismissClaimPrompt}
           />

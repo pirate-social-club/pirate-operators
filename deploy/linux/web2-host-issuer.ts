@@ -486,7 +486,7 @@ export async function signWeb2HostProvisionAttempt(input: SignWeb2HostProvisionI
 }
 
 // Key custody stays private to the two fixed host ceremonies.
-async function withIssuerKey(
+export async function withIssuerKey(
   issuerDir: string, issuer: Web2HostIssuerPublic, use: (bytes: Buffer) => Promise<void>,
 ) {
   const keyHandle = await privateFile(join(issuerDir, KEY_FILE), ED25519_PKCS8_BYTES);

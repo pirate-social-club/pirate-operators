@@ -24,7 +24,7 @@ const walletEn = {
   verificationCheckFailed:
     "Couldn’t check your scan. Your winnings are held. Press Check palm scan.",
   subjectConflict:
-    "This palm is linked to another account. Your winnings are held.",
+    "This palm is already linked to another account.",
   palmLinkIncomplete:
     "This palm verification link is incomplete. Press Claim to start again.",
   palmClaimNotReady:
@@ -32,6 +32,24 @@ const walletEn = {
   amountHeldSupport: "Your winnings are held.",
   codeExpired: "Code expired. Your winnings are held.",
   codeTimedOut: "Couldn’t load the code. Try again.",
+  claimBy: "Claim by {time}",
+  receiveToken: "Send {token} to this address.",
+  sendChoose: "Choose who to pay and how much in your wallet.",
+  sendContinue: "Continue in wallet",
+  sendOpening: "Opening your wallet",
+  sendAsked: "Waiting for your wallet",
+  sendAskedLine: "Your wallet may still send after you close this.",
+  sendSent: "Sent",
+  sendFailed: "Send failed",
+  sendFailedLine: "Your test USDm didn’t move.",
+  sendUnknown: "Couldn’t confirm the send",
+  sendUnknownLine: "Check your wallet before you send again.",
+  sendChangedLine: "The account in your wallet changed. Check both accounts for this send.",
+  sendTransaction: "View transaction",
+  sendHistory: "Open wallet history",
+  sendDone: "Done",
+  sendCancel: "Cancel",
+  sendClose: "Close",
 } as const;
 
 export type WalletStatusKey = keyof typeof walletEn;
@@ -55,7 +73,7 @@ const walletAr: MessageCatalog<WalletStatusKey> = {
   verificationCheckFailed:
     "تعذّر التحقّق من المسح. مكافأتك محفوظة. اضغط على Check palm scan.",
   subjectConflict:
-    "راحة اليد هذه مرتبطة بحساب آخر. مكافأتك محفوظة.",
+    "راحة اليد هذه مرتبطة بحساب آخر.",
   palmLinkIncomplete:
     "رابط التحقّق براحة اليد غير مكتمل. اضغط على Claim للبدء من جديد.",
   palmClaimNotReady:
@@ -63,6 +81,24 @@ const walletAr: MessageCatalog<WalletStatusKey> = {
   amountHeldSupport: "مكافأتك محفوظة.",
   codeExpired: "انتهت صلاحية الرمز. مكافأتك محفوظة.",
   codeTimedOut: "تعذّر تحميل الرمز. حاول مجددًا.",
+  claimBy: "طالِب بها قبل {time}",
+  receiveToken: "أرسل {token} إلى هذا العنوان.",
+  sendChoose: "اختر المستلم والمبلغ في محفظتك.",
+  sendContinue: "المتابعة في المحفظة",
+  sendOpening: "جارٍ فتح محفظتك",
+  sendAsked: "في انتظار محفظتك",
+  sendAskedLine: "قد ترسل محفظتك المبلغ حتى بعد إغلاق هذه النافذة.",
+  sendSent: "تم الإرسال",
+  sendFailed: "فشل الإرسال",
+  sendFailedLine: "لم ينتقل رصيدك من test USDm.",
+  sendUnknown: "تعذّر تأكيد الإرسال",
+  sendUnknownLine: "تحقّق من محفظتك قبل الإرسال مرة أخرى.",
+  sendChangedLine: "تغيّر الحساب في محفظتك. تحقّق من الحسابين بحثاً عن هذا الإرسال.",
+  sendTransaction: "عرض المعاملة",
+  sendHistory: "فتح سجل المحفظة",
+  sendDone: "تم",
+  sendCancel: "إلغاء",
+  sendClose: "إغلاق",
 };
 
 export function walletStatusCatalog(

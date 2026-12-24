@@ -1,7 +1,7 @@
 import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { generateKeyPairSync, randomBytes } from "node:crypto";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { keccak256, stringToHex, zeroAddress, type Address, type Hex } from "viem";
@@ -43,6 +43,7 @@ import {
   startManagedKeyAgent,
   type Web2InstallPlanSigningAdmission,
 } from "../deploy/linux/managed-key-channel.ts";
+import type { CommunityReturn } from "../deploy/linux/community-return-plan.ts";
 import { verifyWeb2PlanForSigning } from "../deploy/linux/web2-plan-signing.ts";
 import {
   applyWeb2PrivatePracticeToGraph,
@@ -748,6 +749,47 @@ test("active template gen-2 upgrade verifies directly and through real managed-k
       }),
     /web2_record_signing_denied|key_channel_incomplete/,
   );
+});
+
+test("the first plan of a community that comes back names its activation only with this machine's permit", async (t) => {
+  const fx = await createFixture(t);
+  // Setup on the new machine: the first generation, no earlier plan, and no activation signed here.
+  const policy = signRecord({ ...fx.policyBody, generation: 1 }, fx.trust, fx.pkcs8);
+  await writePrivateJson(fx.policyFile, policy);
+  const bound = JSON.parse(await readFile(fx.boundRuntimeFile, "utf8"));
+  await writePrivateJson(fx.boundRuntimeFile, { ...bound, intent: { policyDigest: canonicalDigest(policy) } });
+  const host = verifyRecord(JSON.parse(await readFile(fx.stagedAdmissionFile, "utf8")) as SignedRecord<Web2HostAdmission>, fx.trust);
+  await writePrivateJson(fx.stagedAdmissionFile, signRecord({ ...host, generation: 1 }, fx.trust, fx.pkcs8));
+  await rm(fx.originalPlanFile);
+  await rm(fx.activationFile);
+  const plan = { ...fx.rev2Plan, generation: 1 };
+  const sign = (body: object = plan) => verifyWeb2PlanForSigning(body as Record<string, unknown>,
+    { ...fx.planAdmission, generation: 1 }, fx.trust, fx.handoffDir);
+  const permitFile = join(fx.planDir, "web2-return.json");
+  const permit: CommunityReturn = { schema: "pirate.web2-community-return/1", installationId: INSTALLATION_ID, durableScope: DURABLE_SCOPE,
+    communityId: COMMUNITY_ID, copySha256: "d".repeat(64), originalDigest: "e".repeat(64), hostFingerprint: HOST_FINGERPRINT };
+  const permitted = (change: Partial<CommunityReturn> = {}) => writePrivateJson(permitFile, signRecord({ ...permit, ...change }, fx.trust, fx.pkcs8));
+
+  await assert.rejects(sign(), "a new community cannot begin with an activation");
+  for (const change of [{ hostFingerprint: "f".repeat(64) }, { installationId: "inst-another" }, { durableScope: "f".repeat(64) },
+    { communityId: HEX32("9") }]) {
+    await permitted(change);
+    await assert.rejects(sign(), JSON.stringify(change));
+  }
+  await writePrivateJson(permitFile, signRecord(permit, fx.otherTrust, fx.otherPkcs8));
+  await assert.rejects(sign(), "signed by another issuer");
+
+  await permitted();
+  await sign();
+  const settings = (change: object, revision = 2) => ({ ...plan, enrollment: { ...plan.enrollment, configurationRevision: revision,
+    configurationSha256: canonicalDigest({ ...fx.configRev2, configurationRevision: revision, ...change }) } });
+  await assert.rejects(sign(settings({ learningRecords: DANCE_VERIFIER })), "another contract");
+  await assert.rejects(sign(settings({ controller: OWNER_WALLET })), "another owner");
+  await assert.rejects(sign(settings({ app: { label: "Another", origin: ORIGIN } })), "other content");
+  await assert.rejects(sign(settings({}, 3)), "a later revision");
+  // The activation that the lost machine signed must not be here.
+  await writePrivateJson(fx.activationFile, signRecord(fx.activationBody, fx.trust, fx.pkcs8));
+  await assert.rejects(sign(), "an activation for another plan");
 });
 
 test("template negative controls: binding/secret/actor/role/stateRoot drift, mixed/missing representations, downgrade, wrong revision and digest", async (t) => {

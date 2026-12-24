@@ -212,11 +212,8 @@ for (const width of [1440, 390])
       const f = await fixture(page);
       await expect(
         page
-          .locator("[data-learner-wallet] [data-wallet-hub]")
-          .getByText(
-            "Pending rewards: $0.03",
-            { exact: true },
-          ),
+          .locator("[data-learner-wallet]")
+          .getByText("0.03 test USDm", { exact: true }),
       ).toBeVisible();
       await page.evaluate((status) => {
         window.__walletPrivacy.status = status;

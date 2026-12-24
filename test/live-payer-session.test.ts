@@ -9,7 +9,8 @@
 // 5. A payer becomes a member, or gets a profile or a notification.
 // 6. A write passes without the payer's own CSRF token or from another origin.
 // 7. The payer passes for the host, or a wallet that did not sign passes for the payer.
-// 8. A payer's session comes back to life with a restored database.
+// 8. A payer reserves or is asked to pay while the owner holds broadcasts after a return.
+// 9. A payer's session comes back to life with a restored database.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readdir, readFile } from "node:fs/promises";
@@ -33,6 +34,7 @@ const owner = "0x" + "2".repeat(40), origin = configuration.app.origin;
 type Auth = { cookie: string; csrf: string };
 
 async function site(runtime?: Miniflare) {
+  const hold = { on: false };
   const community = await communityRuntime({ profiles: true, runtime });
   const { db } = community;
   const ddl = await readFile(new URL("../apps/community-wizard/infra/migrations/0031_live_paid_orders.sql", import.meta.url), "utf8");
@@ -43,6 +45,8 @@ async function site(runtime?: Miniflare) {
     COMMUNITY_NAME: "Payer", PLAN_ID: "plan-payer", APPLICATION_PROFILE_HASH: `0x${"a".repeat(64)}`,
     COMMUNITY_PUBLISHER_PRIVATE_KEY: `0x${"12".repeat(32)}`, MANAGED_PROFILE_HASH: "payer-fixture",
     COMMUNITY_PIN_SERVICE: { fetch: async () => Response.json({ bytes: LIVE_ROOM, below: 0 }) },
+    UPGRADE_HOLD: { fetch: async () => hold.on ? Response.json({ schema: "pirate.community-return-hold/1",
+      copySha256: "a".repeat(64), returnId: "b".repeat(64) }) : new Response(null, { status: 404 }) },
     LIVE_HOST_WALLET: host.address, LIVE_PAID_OWNER: owner,
     LIVE_SWARM_NODE_URL: "https://writer.invalid", LIVE_SWARM_GATEWAY_URL: "https://gateway.invalid",
     LIVE_SWARM_FEED_PRIVATE_KEY: "99".repeat(32),
@@ -101,7 +105,7 @@ async function site(runtime?: Miniflare) {
   }
   const tally = async () => (await db.prepare(`SELECT (SELECT COUNT(*) FROM community_accounts) AS accounts,
     (SELECT COUNT(*) FROM credential_bindings) AS wallets, (SELECT COUNT(*) FROM community_sessions) AS sessions`).first())!;
-  return { community, db, clock, call, post, read, member, payer, invitation, tally };
+  return { community, db, clock, hold, call, post, read, member, payer, invitation, tally };
 }
 
 /** Every address the server names, as a request can spell it. */
@@ -130,6 +134,34 @@ async function routes() {
   }
   return [...names].sort();
 }
+
+test("a payer neither reserves nor pays while broadcasts are held after a return", { timeout: 180_000 }, async t => {
+  const s = await site();
+  t.after(() => s.community.dispose());
+  const refused = { error: "community_return_broadcasts_held" };
+  const orders = () => s.db.prepare("SELECT COUNT(*) AS n FROM live_paid_orders").first<number>("n");
+  const hostAuth = await s.member(), invited = await s.invitation(hostAuth, "payer-setup-000001");
+
+  s.hold.on = true;
+  const reserving = { payer: true, ...await s.payer(invited.link) };
+  assert.deepEqual(await s.read(await s.post(invited.path, reserving), 409), refused);
+  assert.equal(await orders(), 0);
+  s.hold.on = false;
+  assert.deepEqual(await s.read(await s.post(invited.path, reserving)), { reserved: true });
+  assert.equal(await orders(), 1);
+
+  // The order was reserved before the copy was made.
+  const issued = await s.read(await s.post(`/api/live/setup/${invited.id}/payment-link`, hostAuth));
+  const handle = issued.sponsorUrl!.split("/").at(-1)!, review = "/api/live/payment-review/" + handle;
+  s.hold.on = true;
+  const paying = { payer: true, ...await s.payer("live-payment/" + handle) };
+  assert.deepEqual(await s.read(await s.call(review, paying), 409), refused);
+  // Asking whether an earlier payment arrived is still answered.
+  assert.equal((await s.read(await s.post("/api/live/payment-confirmation/" + handle, paying))).phase, "waiting");
+  s.hold.on = false;
+  const offered = await s.read(await s.call(review, paying)) as unknown as { funding: { review: { payer: string } } };
+  assert.equal(offered.funding.review.payer, wallet.address.toLowerCase());
+});
 
 test("a payer signs in beside the host and can only reserve, review and confirm one Live", { timeout: 180_000 }, async t => {
   const s = await site();

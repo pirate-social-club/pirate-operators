@@ -191,7 +191,7 @@ export const ClaimableWinnings: Story = {
     await expect(
       await canvas.findByRole("button", { name: "Claim" }),
     ).toBeEnabled();
-    await expect(canvas.getByText(/^Claim within 30 days/)).toBeVisible();
+    await expect(canvas.getByText(/^Claim by /)).toBeVisible();
     await expect(canvas.getByText("Claimed")).toBeVisible();
     await expect(canvas.getByText("Paid")).toBeVisible();
     await expect(canvas.getByText("On hold")).toBeVisible();
@@ -276,10 +276,14 @@ export const ClaimSubjectConflict: Story = {
     const canvas = within(canvasElement);
     await claimWin(canvasElement);
     await tapOpenVeryOnPhone(canvasElement);
-    await expect(await canvas.findByRole("alert")).toHaveTextContent(
-      "This palm is linked to another account. Your winnings are held.",
+    const sheet = within(
+      await within(canvasElement.ownerDocument.body).findByRole("dialog", { name: "Prove you’re human" }),
     );
-    await expect(canvas.getByText("On hold")).toBeVisible();
+    await expect(await sheet.findByRole("alert")).toHaveTextContent(
+      "This palm is already linked to another account.",
+    );
+    await expect(sheet.queryByRole("button", { name: "New code" })).toBeNull();
+    await expect(await canvas.findByText("On hold")).toBeInTheDocument();
   },
 };
 
@@ -353,7 +357,7 @@ export const NoRewards: Story = {
     await expect(
       dialog.getByText("0x7a3f00000000000000000000000000000000c21d"),
     ).toBeInTheDocument();
-    await userEvent.click(dialog.getByRole("button", { name: "Done" }));
+    await userEvent.click(dialog.getByRole("button", { name: "Close" }));
     await expect(canvas.queryByRole("button", { name: "Send" })).toBeNull();
     await expect(canvas.queryByText("Rewards")).toBeNull();
   },
