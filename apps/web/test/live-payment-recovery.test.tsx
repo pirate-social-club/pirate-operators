@@ -148,6 +148,8 @@ const notFound = "Couldn’t find your payment / Don’t pay again.";
 const unread = "Couldn’t check your wallet / Check it before you pay.";
 const tooShort = "This storage ends too soon / The host can set up a new stream.";
 const expired = "This price expired / Check any payment you sent.";
+/** Once the service has answered, the payer also reads how to go on. */
+const expiredForPayer = expired + " Ask the host for a new link.";
 const failed = /^Payment failed \/ Ask the host for a new link after \d\d:\d\d\.$/;
 const purchaseDetails = ["https://gnosisscan.io/tx/" + purchaseHash];
 
@@ -343,11 +345,17 @@ test("a purchase sent here is followed, and nothing offers to pay it again", asy
   expectNothingToPay(ui.button);
   confirmations[0] = reply("expired", false);
   await advance(61_000);
-  await appears(() => ui.line() === expired, "expired");
+  await appears(() => ui.line() === expiredForPayer, "expired");
+  // While a sent payment may still arrive, the host cannot make another link.
+  const heldUntilMs = Math.ceil((Date.now() + 20 * 60_000) / 60_000) * 60_000;
+  confirmations[0] = [200, { handle, chainId: 100, phase: "expired", heldUntilMs }];
+  await ui.click("Check again");
+  await appears(() => ui.line() === expired + " Ask the host for a new link after " + clock(heldUntilMs) + ".", "the end of the wait");
   expect(ui.button("Check again")?.disabled).toBe(false);
   expectNothingToPay(ui.button);
 
   receipt = receiptOf("0x0");
+  confirmations[0] = reply("expired", false);
   await ui.click("Check again");
   await appears(() => /^Payment failed \/ Ask the host for a new link\.$/.test(ui.line()), "reverted");
   expectNothingToPay(ui.button);

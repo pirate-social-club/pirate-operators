@@ -62,7 +62,7 @@ const problems = {
   cancelled: wallet,
   hidden: wallet,
   stale: changed,
-  expired: fix("This price expired", "Check any payment you sent."),
+  expired: fix("This price expired", "Check any payment you sent. Ask the host for a new link."),
   changed,
   settling: fix("Couldn’t get the price", "Try again in a few minutes.", "Try again"),
   price_changed: fix("This price changed", "Ask the host for a new link.", "Done"),

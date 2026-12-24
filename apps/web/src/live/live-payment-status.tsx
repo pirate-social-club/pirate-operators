@@ -448,7 +448,11 @@ export function LiveOrder(props: {
     const waitsUntil = now.heldUntilMs ?? 0;
     // Once this price is over the host reads here from when there can be another.
     const said: Screen = props.share && !now.open && !now.sent && waitsUntil > Date.now()
-      ? { ...now.message, detail: message(livePayerCatalog("en"), "earlierPayment", { time: waitOver(waitsUntil) }) } : now.message;
+      ? { ...now.message, detail: message(livePayerCatalog("en"), "earlierPayment", { time: waitOver(waitsUntil) }) }
+      // The payer needs another link, and the host cannot make one before then.
+      : !props.share && now.over ? { ...now.message, detail: waitsUntil > Date.now()
+        ? message(livePayerCatalog("en"), "priceOverUntil", { time: waitOver(waitsUntil) }) : livePayerCatalog("en").priceOver }
+      : now.message;
     if (now.refused === "not_found") return notFound(again);
     // The host's price and link still hold. Only whether it is paid cannot be read.
     if (now.refused === "sign_in" && props.share && now.open)
