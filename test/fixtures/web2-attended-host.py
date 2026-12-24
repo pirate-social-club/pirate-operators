@@ -48,6 +48,7 @@ while True: time.sleep(0.05)
 
 
 class Machine(setup.Host):
+    updates = type(setup.Host.updates)(root)
     setup, keys, library, runtime = root / "s", root / "k", root / "lib", root / "run"
 
     def check(self):

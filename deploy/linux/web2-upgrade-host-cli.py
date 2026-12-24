@@ -105,15 +105,14 @@ def arguments(argv):
 
 def make_room(site, digest, busy):
     """Old versions go before the download if there is no room for it."""
-    from base import say
-    from clean import clean
+    from clean import clean, not_removed
     from host import Host
     h = Host(site or only_site(SYSTEM), digest)
     try:
         h.open()
         return clean(h, busy)
     except Exception as error:
-        say(warning="old_versions_not_removed", reason=getattr(error, "reason", type(error).__name__))
+        not_removed(error)
         return False
     finally:
         h.unlock()
@@ -322,6 +321,7 @@ def upgrade(folder, digest, flags, site, units=None):
             return 0
         if (flags & {"--check", "--names"} or units) and begun:
             raise Stop("upgrade_has_begun", 5, stage=stage, next=f"Repeat it plainly: {shlex.join(command)}")
+        h.hold_updates(begun)
         if not begun and "--continue" not in flags:
             if stage == "rolled_back":
                 say(status="last_attempt_went_back", next="This run prepares a new attempt and asks the owner again.")
