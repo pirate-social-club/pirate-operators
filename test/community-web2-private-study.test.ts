@@ -43,22 +43,24 @@ function slowDatabase(db: D1Database, ms: number) {
       if (key === "bind") return (...values: unknown[]) => statement(sql, t.bind(...values));
       const member = Reflect.get(t, key);
       if (["first", "all", "raw", "run"].includes(String(key)))
-        return (...args: unknown[]) => late(sql, () => Reflect.apply(member, t, args));
+        return (...args: unknown[]) => late(sql, () => Reflect.apply(member, t, args) as Promise<unknown>);
       return typeof member === "function" ? member.bind(t) : member;
     } });
     native.set(proxy, target);
     sqlOf.set(proxy, sql);
     return proxy;
   };
-  const wrap = <T extends object>(target: T): T => new Proxy(target, { get(t, key) {
-    const member = Reflect.get(t, key);
-    if (key === "prepare") return (sql: string) => statement(sql, member.call(t, sql));
+  type Queries = Pick<D1Database, "prepare" | "batch">;
+  const wrap = (target: Queries): Queries => new Proxy(target, { get(t, key) {
+    if (key === "prepare") return (sql: string) => statement(sql, t.prepare(sql));
     if (key === "batch") return (all: D1PreparedStatement[]) =>
-      late("BATCH " + (sqlOf.get(all.at(-1)!) ?? ""), () => member.call(t, all.map((one) => native.get(one) ?? one)));
-    if (key === "withSession") return (...args: unknown[]) => wrap(member.apply(t, args));
-    return typeof member === "function" ? member.bind(t) : member;
+      late("BATCH " + (sqlOf.get(all.at(-1)!) ?? ""), () => t.batch(all.map((one) => native.get(one) ?? one)));
+    const member: unknown = Reflect.get(t, key);
+    if (typeof member !== "function") return member;
+    if (key === "withSession") return (...args: unknown[]) => wrap(Reflect.apply(member, t, args) as Queries);
+    return member.bind(t);
   } });
-  return { db: wrap(db), asked };
+  return { db: wrap(db) as D1Database, asked };
 }
 
 async function ok<T>(response: Response): Promise<T> {
