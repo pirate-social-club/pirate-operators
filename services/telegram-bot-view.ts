@@ -118,7 +118,9 @@ export class TelegramBotViews {
       url: `${this.origin}/telegram/connect?reference=${reference}`,
     };
   }
-  async home(actor: ChatActor, page = 0, older?: SongsPage["older"]): Promise<TelegramNativeMessage> {
+  /** `tapped` is the message whose button asked for the list. Only a tap on the
+   * list itself changes it in place; anything else gets a new one below. */
+  async home(actor: ChatActor, page = 0, older?: SongsPage["older"], tapped?: number): Promise<TelegramNativeMessage> {
     const remembered = this.linking.grants.read(actor),
       grant =
         remembered?.revokedAt === null
@@ -168,13 +170,12 @@ export class TelegramBotViews {
       },
       buttons,
     );
-    if (message.kind === "text") {
-      const existing = this.linking.grants.store.get<number>(
-        `home-message:${actorKey(actor)}`,
-      );
-      return { ...message, ...(existing ? { editMessageId: existing } : {}) };
-    }
-    return message;
+    return message.kind === "text" &&
+      tapped !== undefined &&
+      tapped ===
+        this.linking.grants.store.get<number>(`home-message:${actorKey(actor)}`)
+      ? { ...message, editMessageId: tapped }
+      : message;
   }
   async prompt(view: TelegramLessonView): Promise<TelegramNativeMessage[]> {
     if (!view.prompt) return [];
