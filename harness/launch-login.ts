@@ -5,6 +5,13 @@
 import { MANAGED_GATE_EXECUTION_SECONDS } from "./managed-package.ts";
 import { assertManagedInfisicalLifetime, type InfisicalTokenClient } from "./managed-gate-lifetime.ts";
 
+/** Infisical answered 401: it refused the login and did nothing else. */
+export class LoginRefused extends Error {}
+/** The client library gives the status only in its text, and there at the start. */
+const refusedLogin = (error: unknown) => error instanceof LoginRefused || error instanceof Error &&
+  (error.name === "InfisicalSDKRequestError" && /^\[URL=[^\]]*\] \[Method=[A-Z]+\] \[StatusCode=401\] /.test(error.message) ||
+    error.name === "InfisicalSDKError" && error.message === "Request failed with status 401");
+
 export function keptLogins<T extends InfisicalTokenClient>() {
   const kept = new Map<string, Promise<T>>();
   let ended = false;
@@ -25,13 +32,16 @@ export function keptLogins<T extends InfisicalTokenClient>() {
   }
   return {
     get,
-    /** After any failure the next question logs in anew, because the login may have been withdrawn. */
+    /** A login can be withdrawn before its end. Then this logs in once more and
+     * asks once more. After any other failure only the next question logs in anew. */
     async use<R>(who: string, login: () => Promise<T>, ask: (sdk: T) => Promise<R>): Promise<R> {
-      const sdk = await get(who, login), from = kept.get(who);
-      try { return await ask(sdk); }
-      catch (error) {
-        if (from && kept.get(who) === from) kept.delete(who);
-        throw error;
+      for (let again = false; ; again = true) {
+        const sdk = await get(who, login), from = kept.get(who);
+        try { return await ask(sdk); }
+        catch (error) {
+          if (from && kept.get(who) === from) kept.delete(who);
+          if (again || ended || !refusedLogin(error)) throw error;
+        }
       }
     },
     /** At the end or on a stop. Nothing is kept from here on. */

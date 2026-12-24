@@ -20,7 +20,7 @@ HNS is optional later attachment work. It is not required for Web2 registration,
 
 - [Raising signed publishing limits](raising-publishing-limits.md)
 - [When a recognition quota is used up](recognition-quota-end.md)
-- [Stops where the setup command cannot go on by itself](setup-stops.md)
+- [Stops and limits of the setup command](setup-stops.md)
 
 New sites start with the largest limits. The early replacement of a signed grant is the way to raise them later, and is not finished.
 
