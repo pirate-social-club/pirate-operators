@@ -9,6 +9,7 @@ import io
 import json
 import os
 from pathlib import Path
+import runpy
 import signal
 import subprocess
 import sys
@@ -23,6 +24,7 @@ sys.path.insert(0, str(LINUX / "web2-upgrade-host"))
 import account  # noqa: E402
 import base  # noqa: E402
 import host  # noqa: E402
+import machine  # noqa: E402
 import owner  # noqa: E402
 import prepare  # noqa: E402
 import switch  # noqa: E402
@@ -30,6 +32,10 @@ import switch  # noqa: E402
 spec = importlib.util.spec_from_file_location("cli", LINUX / "web2-upgrade-host-cli.py")
 cli = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(cli)
+PLACE = tempfile.TemporaryDirectory()  # What the command writes on every server.
+cli.LIBRARY, cli.OPEN, cli.RUN = (Path(PLACE.name, name) for name in ("library", "community-open", "run"))
+cli.RUN.mkdir()
+FAILURES = cli.RUN / "community-upgrade-site.failures"
 
 APPROVED = owner.Approved  # The other tests replace it.
 WEB, AGENT = "pirate-web2-site.service", "pirate-web2-agent-site.service"
@@ -50,6 +56,8 @@ class Server:
         self.on, self.boot, self.journal, self.moving = {WEB, AGENT}, 1, None, None
         self.phases, self.fail_at, self.always, self.cut, self.after = phases, fail_at, always, cut, after
         self.count, self.trace, self.lock, self.armed = 0, [], "service", False
+        self.locks, self.private, self.locked = [], [], 0
+        self.broken, self.agent_lock = set(), None
         self.done, self.facts, self.home, self.state = {}, {"stateRoot": "/", "origin": "https://site", "nextGeneration": 2, "service": "/service.json"}, "/", Path("/")
         self.done["facts"] = self.facts
         self.done["candidate"] = {"restartDeadlineAt": 1234567890123}
@@ -72,17 +80,21 @@ class Server:
 
     def restart(self):
         """systemd reads the files again. The web unit pulls in the agent."""
+        self.agent_lock = self.agent_lock or self.running.get(AGENT)
         self.loaded, self.running = dict(self.files), {}
         started = set(self.on) | ({AGENT} if WEB in self.on else set())
         if WEB in started:
             assert self.files == WHOLE[self.boot - 1] and self.journal is None, ("the site would start wrongly", self.files, self.boot, self.journal)
         for unit in started:
             self.running[unit] = self.files[unit]
+        if AGENT in started:
+            self.agent_lock = None
         if WEB in started and self.lock != "tool":
             self.lock = "service"
 
     # What the command uses of Host.
-    def open(self): pass
+    def open(self): self.locked = 1
+    def unlock(self): self.locked = 0
     def clear_copies(self): pass
     def drop_stop_rule(self, unit): pass
     def repeat(self): return "the same command"
@@ -93,7 +105,7 @@ class Server:
     def reload_needed(self, unit): return self.loaded[unit] != self.files[unit]
     def read_unit(self, unit): return self.files[unit]
     def leftovers(self): return self.left or (["control-lock"] if self.lock else [])
-    def agent_leftovers(self): return []
+    def agent_leftovers(self): return [self.agent_lock] if self.agent_lock else []
     def approval_expired(self): return self.expired
     def owner_approved(self): return "owner" in self.done
     def verify_owner(self): pass
@@ -105,6 +117,7 @@ class Server:
     def check_docker(self): pass
     def check_space(self): pass
     real_check_space = host.Host.check_space
+    warned = host.Host.warned
     def reachable(self): return False  # As behind some routers.
     def site_answers(self): return WEB in self.running and self.lock == "service"
     def sync_enablement(self): self.effect("sync", lambda: None)
@@ -134,6 +147,10 @@ class Server:
                 self.loaded = dict(self.files)
             elif action == "start":
                 assert self.loaded[unit] == self.files[unit], "started from a stale definition"
+                if self.files[unit] in self.broken:
+                    raise base.Stop("command_failed", command="systemctl")
+                if unit == AGENT:
+                    self.agent_lock = None  # Each version takes over the lock of a dead one.
                 self.running[unit] = self.loaded[unit]
                 if unit == WEB and self.lock != "tool":
                     self.lock = "service"  # It takes over only a lock of its own kind.
@@ -226,6 +243,17 @@ def command_into(out, server, *flags):
         return cli.upgrade(Path("/srv/release"), "0" * 64, set(flags), "site")
 
 
+def unit(server):
+    """What the boot unit starts: the whole program, not only the upgrade."""
+    digest, out = "0" * 64, io.StringIO()
+    with (mock.patch.object(host, "Host", lambda *_: server), mock.patch.object(cli.signal, "signal"), mock.patch("os.geteuid", lambda: 0),
+          mock.patch("os.umask"), mock.patch.object(cli, "__file__", str(cli.LIBRARY.resolve() / digest / cli.NAME)),
+          mock.patch.object(cli, "LIBRARY", cli.LIBRARY.resolve()), mock.patch("sys.stdout", out), mock.patch("sys.stderr", out)):
+        code = cli.main(["/srv/release", digest, "--continue", "--site", "site"])
+    server.said = out.getvalue()
+    return code
+
+
 def nobody(server):
     """The server restarts and no person comes. systemd repeats a failed boot unit."""
     server.restart()
@@ -282,6 +310,47 @@ class Upgrade(unittest.TestCase):
         s.fail_at = None
         self.assertEqual(command(s), 0)  # A repeat asks the owner again.
         self.ends(s, 2)
+
+    def test_a_new_key_agent_that_cannot_start_gives_the_old_version_back(self):
+        """Broken from the start, with a power cut at any moment and nobody there."""
+        def broken():
+            s = Server()
+            s.broken.add("agent-2")
+            return s
+        whole = broken()
+        self.assertEqual(command(whole), 4)
+        self.ends(whole, 1)
+        for number in range(1, whole.count + 1):
+            for after in (False, True):
+                with self.subTest(cut=whole.trace[number - 1], after=after):
+                    s = broken()
+                    s.cut, s.after = number, after
+                    try:
+                        command(s)  # A start that fails has no moment after it.
+                        self.assertTrue(after and whole.trace[number - 1] == "start " + AGENT)
+                    except Cut:
+                        s.cut = None
+                        nobody(s)
+                    self.ends(s, 1)
+
+    def test_a_key_agent_whose_time_ends_during_a_power_cut_gives_the_old_version_back(self):
+        """The new agent ran, and the cut leaves its lock. After it, it never starts again."""
+        for phases, fails in ((BEFORE, None), (ROTATED, None), (BEFORE, "created")):
+            whole, locks = Server(phases, fails, bool(fails)), 0
+            command(whole)
+            for number in range(1, whole.count + 1):
+                s = Server(phases, fails, bool(fails), cut=number, after=True)
+                with self.assertRaises(Cut):
+                    command(s)
+                if s.boot == 2:
+                    break  # Then only the new version may run, docs/deferred/upgrade-recovery.md.
+                with self.subTest(cut=whole.trace[number - 1], phases=phases, fails=fails):
+                    s.cut = None
+                    s.broken.add("agent-2")
+                    locks += s.running.get(AGENT) == "agent-2"
+                    nobody(s)
+                    self.ends(s, 1)
+            self.assertGreater(locks, 5)
 
     def test_a_completed_upgrade_with_its_journal_is_not_done(self):
         """The service refuses to start over the journal, and `done` ends every repeat."""
@@ -414,6 +483,29 @@ class Upgrade(unittest.TestCase):
             self.assertEqual(command(s), 0)
         self.ends(s, 2)
 
+    def test_a_disk_with_discard_is_named_once_and_refuses_nothing(self):
+        gib, devices = 1024 ** 3, {"/state/maintenance": 7, "/docker": 8, "/binding": 10}
+        row = "3{0} 1 0:{0} / {1} {2} shared:1 - ext4 /dev/vd{0} {3}"
+        used, twice = row.format(7, "/state/maintenance", "rw", "rw,discard"), row.format(7, "/again", "rw", "rw,discard")
+        others = [row.format(9, "/elsewhere", "rw", "rw,discard"), row.format(10, "/binding", "rw", "rw,nodiscard"), "a broken line"]
+        for text, mounts in (("\n".join([used, twice, *others, row.format(8, "/docker", "rw,discard", "rw")]), ["/state/maintenance", "/docker"]),
+                             ("\n".join(others), None), (None, None)):
+            with self.subTest(mounts=mounts, text=text), tempfile.TemporaryDirectory() as folder:
+                if text:
+                    Path(folder, "mountinfo").write_text(text)
+                s = Server()
+                s.facts.update(stateRoot="/state", databaseDirectory="/state", maintenanceDirectory="/state/maintenance", bindingDirectory="/binding",
+                               databaseCopies={"maintenance": 3, "database": 2})
+                s.done["place"] = {"root": "/srv/release"}
+                s.as_service, s.docker_folders = lambda args: str(gib).encode(), lambda: ["/docker"]
+                s.check_space = s.real_check_space
+                with (mock.patch.object(base, "disk", lambda path: (devices.get(str(path), 1), 100 * gib)),
+                      mock.patch.object(base, "MOUNTS", Path(folder, "mountinfo"))):
+                    self.assertEqual(command(s), 0)
+                said = [json.loads(line) for line in s.said.splitlines()]
+                self.assertEqual([line["mounts"] for line in said if line.get("warning") == "disk_mounted_with_discard"], [mounts] if mounts else [])
+                self.ends(s, 2)
+
     def test_the_old_version_returns_with_the_reason(self):
         s = Server()
         s.refuse.add("upgrade")  # As when a live began in the last moment.
@@ -445,6 +537,153 @@ class Upgrade(unittest.TestCase):
             finally:
                 signal.signal(signal.SIGINT, before)
             self.assertEqual(os.listdir(folder), [])
+
+    def pressed(self, run):
+        """A real SIGINT with the real handlers. What a person sees, and the exit code."""
+        before, kept = signal.signal(signal.SIGINT, signal.default_int_handler), os.dup(2)
+        with tempfile.TemporaryFile() as seen:
+            os.dup2(seen.fileno(), 2)
+            try:
+                with mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", open(2, "w", closefd=False)):
+                    code = run()
+            finally:
+                os.dup2(kept, 2)
+                os.close(kept)
+                signal.signal(signal.SIGINT, before)
+            seen.seek(0)
+            return code, [json.loads(line) for line in seen.read().decode().splitlines() if line]
+
+    def press_during(self, server, name, *flags):
+        """Ctrl-C while the command is in this call of the server or of the preparation."""
+        def press(*_, **__):
+            os.kill(os.getpid(), signal.SIGINT)
+        with (mock.patch.object(host, "Host", lambda *_: server), mock.patch.object(owner, "Approved", Owner),
+              mock.patch.object(*name, press)):
+            return self.asked(server, lambda: cli.upgrade(Path("/srv/release"), "0" * 64, set(flags), "site"))
+
+    def asked(self, server, run):
+        """`run` as the end of the file calls it, on a server with this boot unit."""
+        def whole():
+            try:
+                return run()
+            except KeyboardInterrupt:
+                return cli.interrupted()
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(cli, "SYSTEM", Path(folder)):
+            for name in ["pirate-web2-site.service", *(["community-upgrade-site.service"] if server.armed else [])]:
+                Path(folder, name).touch()
+            return self.pressed(whole)
+
+    def test_ctrl_c_before_the_switch_stops_nothing_and_says_so(self):
+        for name, flags in (((Server, "open"), ()), ((Server, "clear_copies"), ()), ((Owner, "all"), ("--check",)),
+                            ((Owner, "all"), ("--names",)), ((Owner, "rest"), ())):
+            with self.subTest(during=name[1], flags=flags):
+                s = Server()
+                code, said = self.press_during(s, name, *flags)
+                self.assertEqual((code, [row["error"] for row in said], s.trace), (1, ["interrupted"], []))
+                self.assertIn("stopped nothing", said[0]["next"])
+                self.ends(s, 1)
+
+    def test_ctrl_c_before_the_program_of_the_release_starts(self):
+        """The whole file as root runs it. The press comes before the download and the installation."""
+        def run():
+            with (mock.patch("os.geteuid", lambda: 0), mock.patch("os.umask", lambda _: os.kill(os.getpid(), signal.SIGINT)),
+                  mock.patch("sys.argv", ["community-upgrade", "a" * 40, "0" * 64, "--check"])):
+                with self.assertRaises(SystemExit) as end:
+                    runpy.run_path(cli.__file__, run_name="__main__")
+            return end.exception.code
+        code, said = self.pressed(run)
+        self.assertEqual((code, [row["error"] for row in said]), (1, ["interrupted"]))
+
+    def test_ctrl_c_on_a_repeat_says_that_the_site_may_be_down(self):
+        whole = Server()
+        command(whole)
+        held = whole.trace.index("save held") + 1
+        s = Server(cut=held, after=True)
+        with self.assertRaises(Cut):
+            command(s)
+        s.cut = None
+        # Also before the command has read what an earlier run did.
+        for name in ("open", "clear_copies"):
+            code, said = self.press_during(s, (Server, name))
+            self.assertEqual((code, [row["error"] for row in said], s.stage()), (5, ["interrupted"], "held"))
+            self.assertIn("may be down", said[0]["next"])
+        def early():
+            raise KeyboardInterrupt
+        self.assertEqual(self.asked(s, early)[0], 5)
+        with mock.patch("sys.argv", ["community-upgrade", "a", "b", "--site", "other"]):
+            self.assertEqual(self.asked(s, early)[0], 1, "another community has begun it")
+        self.assertEqual(command(s), 0)
+        self.ends(s, 2)
+
+    def test_ctrl_c_at_any_moment_of_the_switch_does_not_stop_it(self):
+        whole = Server()
+        command(whole)
+        class Pressed(Server):
+            def effect(self, name, change):
+                super().effect(name, change)
+                if self.count == self.press:
+                    os.kill(os.getpid(), signal.SIGINT)
+        for number in range(1, whole.count + 1):
+            with self.subTest(after=whole.trace[number - 1]):
+                s = Pressed()
+                s.press = number
+                with mock.patch.object(host, "Host", lambda *_: s), mock.patch.object(owner, "Approved", Owner):
+                    code, said = self.pressed(lambda: cli.upgrade(Path("/srv/release"), "0" * 64, set(), "site"))
+                self.assertEqual((code, [row["status"] for row in said]), (0, ["upgrade_goes_on"]))
+                self.ends(s, 2)
+
+    def test_ctrl_c_in_the_last_checks_still_ends_the_command(self):
+        for name in ("check_docker", "check_space", "verify_owner"):
+            with self.subTest(during=name):
+                s = Server()
+                code, said = self.press_during(s, (Server, name))
+                self.assertEqual((code, [row["error"] for row in said], s.stage()), (1, ["interrupted"], "ready"))
+                self.assertIn("stopped nothing", said[0]["next"])
+                self.ends(s, 1)
+
+    def test_ctrl_c_after_the_switch_says_which_version_is_started(self):
+        for options, version in (({}, "new"), ({"fail_at": "created", "always": True}, "old")):
+            with self.subTest(version=version):
+                s, looks = Server(**options), []
+                def look(server):
+                    looks.append(server.armed)
+                    if not server.armed:
+                        os.kill(os.getpid(), signal.SIGINT)
+                    return True
+                with (mock.patch.object(host, "Host", lambda *_: s), mock.patch.object(owner, "Approved", Owner),
+                      mock.patch.object(Server, "site_answers", look)):
+                    code, said = self.asked(s, lambda: cli.upgrade(Path("/srv/release"), "0" * 64, set(), "site"))
+                self.assertEqual((code, [row["error"] for row in said]), (5, ["interrupted"]))
+                self.assertIn(f"The {version} version is started", said[0]["next"])
+
+    def test_the_second_command_is_offered_only_under_the_lock(self):
+        for flags, there in (((), True), (("--continue",), False)):
+            with self.subTest(flags=flags):
+                cli.OPEN.unlink(missing_ok=True)
+                s, seen = Server(), []
+                with mock.patch.object(Server, "clear_copies", lambda s: seen.append(cli.OPEN.is_symlink())):
+                    command(s, *flags)
+                self.assertEqual((seen, cli.OPEN.is_symlink()), ([there], there))
+                with mock.patch.object(Server, "open", side_effect=base.Stop("upgrade_already_running")):
+                    cli.OPEN.unlink(missing_ok=True)
+                    command(s, *flags)
+                self.assertFalse(cli.OPEN.is_symlink())
+
+    def test_the_records_of_endless_tries_stay_small(self):
+        with tempfile.TemporaryDirectory() as folder:
+            h, clock = host.Host("site", "a" * 64), [1000]
+            h.state = Path(folder)
+            def now():
+                clock[0] += 1
+                return clock[0]
+            with mock.patch.object(machine, "MAX", 4096), mock.patch.object(machine.time, "time", now):
+                for number in range(40):
+                    for action in ("upgrade", "restore-backup"):
+                        h.run([sys.executable, "-c", f"print({number})"], log=action)
+            self.assertEqual(sorted(p.read_bytes().split()[0] for p in h.state.glob("upgrade-*.log")), [b"37", b"38", b"39"])
+            self.assertEqual(len(list(h.state.glob("*.log"))), 6)
+            self.assertLess(sum(p.stat().st_size for p in h.state.glob("receipts*")), 3 * 4096)
+            self.assertEqual(json.loads((h.state / "receipts.jsonl").read_text().splitlines()[-1])["exit"], 0)
 
     def test_the_first_run_of_a_release_clears_what_another_one_left(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -558,16 +797,105 @@ class Upgrade(unittest.TestCase):
         self.assertEqual(command(s, "--continue"), 4)
         self.ends(s, 1)
 
-    def test_the_boot_unit_has_a_fixed_number_of_rounds_after_each_start(self):
-        s = Server(fail_at="created", always=True)
+    def boots(self, s, until):
+        """The server restarts and systemd obeys the real unit. `until(clock)` is
+        called before each try. The times of the tries, in seconds."""
+        text = []
+        with (mock.patch.object(host, "write", lambda path, data, mode: text.append(data)), mock.patch.object(host.Host, "systemctl", lambda *_: None),
+              mock.patch.object(host.Host, "sync_enablement", lambda _: None)):
+            host.Host("site", "0" * 64, ["community-upgrade"]).arm()
+        rule = dict(line.split("=", 1) for line in text[0].splitlines() if "=" in line)
+        self.assertEqual(rule["Restart"], "on-failure")
+        window = {"0": 0, "2h": 7200, "10s": 10}[rule.get("StartLimitIntervalSec", "10s")]
+        good = [0, *map(int, rule["SuccessExitStatus"].split())]
+        final = list(map(int, rule["RestartPreventExitStatus"].split()))
+        clock, tries = [0], []
+        def sleep(seconds):
+            self.assertEqual(s.locked, 0, "a person cannot repeat the command while the boot unit waits")
+            clock[0] += seconds
+        s.restart()
+        FAILURES.unlink(missing_ok=True)  # As /run after a start.
+        with mock.patch.object(cli.time, "sleep", sleep):
+            while s.armed and clock[0] < 48 * 3600:
+                if window and len([t for t in tries if t > clock[0] - window]) >= int(rule.get("StartLimitBurst", 5)):
+                    break
+                until(clock[0])
+                tries.append(clock[0])
+                code = unit(s)
+                if code in good or code in final:
+                    break
+                clock[0] += int(rule["RestartSec"])
+        return tries
+
+    def held(self, **options):
+        s = Server(**options)
+        s.cut, s.after = 1 + next(n for n, name in enumerate(self.trace(**options)) if name == "save held"), True
+        with self.assertRaises(Cut):
+            command(s)
+        s.cut = None
+        return s
+
+    def trace(self, **options):
+        whole = Server(**options)
+        command(whole)
+        return whole.trace
+
+    def test_the_boot_unit_waits_for_a_lock_that_is_taken(self):
+        """A backup or host setup holds it for three hours. The lock is a real one."""
+        for reason in ("setup_or_backup_running", "upgrade_already_running"):
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as folder:
+                s, path, other = self.held(), Path(folder) / "lock", host.Host("site", "0" * 64)
+                other.lock(path, reason, other.locks)
+                s.open = lambda: host.Machine.lock(s, path, reason, s.locks)
+                s.unlock = lambda: host.Machine.unlock(s)
+                def until(clock):
+                    s.unlock()  # The process of the last try is gone.
+                    if clock >= 3 * 3600:
+                        other.unlock()
+                tries = self.boots(s, until)
+                s.unlock()
+                self.assertEqual(tries[1:7], [60, 120, 180, 240, 300, 900], "ten minutes after six failures, also for a lock")
+                self.assertLess(tries[-1], 3 * 3600 + 660)
+                self.ends(s, 2)
+
+    def test_the_boot_unit_outlasts_a_network_that_is_away_for_a_day(self):
+        s = self.held(fail_at="created", always=True)
+        s.refuse.add("rollback")
+        def until(clock):
+            if clock >= 24 * 3600:
+                s.fail_at = None
+                s.refuse.clear()
+        tries = self.boots(s, until)
+        self.ends(s, 1)
+        self.assertEqual(tries[1:6], [60, 120, 180, 240, 300], "the first tries follow quickly")
+        self.assertLess(len(tries), 160, "a long failure must not fill the disk with receipts")
+        self.assertLess(tries[-1], 24 * 3600 + 660)
+
+    def test_every_kind_of_failure_waits_and_says_why(self):
+        def raises(error):
+            def fail(*_):
+                raise error
+            return fail
+        for name, reason in ((None, "going_back_incomplete"), ("open", OSError("a full disk")), ("open", ValueError("a broken record")),
+                             ("clear_copies", base.Stop("command_failed")), ("open", base.Stop("another_upgrade_is_unfinished"))):
+            with self.subTest(at=name, reason=str(reason)):
+                s, slept = self.held(fail_at="created", always=True), []
+                s.refuse.add("rollback")
+                FAILURES.unlink(missing_ok=True)
+                if name:
+                    setattr(s, name, raises(reason))
+                with mock.patch.object(cli.time, "sleep", slept.append):
+                    for wait in [1] * 5 + [10] * 2:
+                        self.assertEqual(unit(s), 5)
+                        why, last = map(json.loads, s.said.splitlines()[-2:])
+                        self.assertIn(str(reason) if isinstance(reason, (str, base.Stop)) else type(reason).__name__, why.values())
+                        self.assertEqual((last["status"], s.locked), ("recovery_waits", 0))
+                        self.assertIn(f"about {wait} min", last["next"])
+                self.assertEqual(slept, [540, 540])
+        s = self.held(fail_at="created", always=True)
         s.refuse.add("rollback")
         self.assertEqual(command(s), 5)
-        self.assertEqual([command(s, "--continue") for _ in range(8)], [5] * 6 + [1] * 2)
-        self.assertTrue(s.armed)
-        s.refuse.clear()
-        with mock.patch.object(cli, "boot_id", lambda: "the next start"):
-            self.assertEqual(command(s, "--continue"), 4)
-        self.ends(s, 1)
+        self.assertNotIn("recovery_waits", s.said, "a person who repeats it is not told to wait")
 
     def test_a_restart_never_opens_the_page_or_begins_an_upgrade(self):
         s = Server()
