@@ -102,7 +102,13 @@ function multiPostChainFixture(config: Web2CommunityConfig) {
   const raws: Hex[] = [];
   let mined = false;
 
+  const decoded = new Map<Hex, ReturnType<typeof parse>>();
   function decode(raw: Hex) {
+    const entry = decoded.get(raw) ?? parse(raw);
+    decoded.set(raw, entry);
+    return entry;
+  }
+  function parse(raw: Hex) {
     const tx = parseTransaction(raw),
       call = decodeFunctionData({ abi: postsAbi, data: tx.data! });
     assert.equal(call.functionName, "publishRevision");
@@ -692,6 +698,10 @@ test(
       allowedAudioBytes,
       true,
     );
+    // A hundred newer songs: everything below works for a song that the
+    // public list no longer names.
+    for (let index = 3; index <= 102; index++)
+      await publishCatalogSong(index, `Newer song ${index}`, blockedAudioBytes, false);
     postsChain.mine();
 
     const publicReads = {

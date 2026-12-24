@@ -21,6 +21,7 @@ import { proofsAtOnce } from "../packages/community/chain.ts";
 import { together, type PostsProfile } from "../packages/community/post-chain.ts";
 import type { VideoHead } from "../packages/community-media/video-post.ts";
 import { songChanges } from "./song-changes.ts";
+import { songPosts } from "./song-posts.ts";
 import {
   isRegistrationAnchorFallbackAllowed,
   postsIndexProfile,
@@ -113,11 +114,9 @@ export async function publicSongs(
 }
 /** The same songs by title, for a reader that needs none of their files. */
 export async function publicSongTitles(
-  db: D1Database,
-  config: CommunityConfig,
-  ports: PublicReadPorts,
+  ...[db, config, ports, songs]: Parameters<typeof publishedSongs>
 ) {
-  const records = await publicSongs(db, config, ports),
+  const records = await publicSongs(db, config, ports, songs),
     changes = records.length ? await songChanges(db, config.communityId) : undefined;
   return records.map(({ post }) => ({
     postId: post.postId,
@@ -129,7 +128,7 @@ export async function publishedSongs(
   db: D1Database,
   config: CommunityConfig,
   ports: PublicReadPorts,
-  postId?: string,
+  postId?: Parameters<typeof publicSongsAt>[3],
   snapshot?: VideoHead,
   scope: SongScope = "published",
 ) {
@@ -413,6 +412,11 @@ export async function publicSongViewsAt(
   }
   return { views, block };
 }
+/** For the readers above: the songs with these keys, however old. They are
+ * looked up once the index is up to date, so a song just posted is found too. */
+export const songsByKey =
+  (db: D1Database, config: CommunityConfig, songKeys: readonly string[]) =>
+  async () => [...(await songPosts(db, config, songKeys)).values()];
 /** Every song of one author at this height, newest first, not yet proved. */
 async function indexedAuthorPosts(
   db: D1Database,

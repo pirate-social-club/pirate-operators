@@ -28,7 +28,7 @@ export type Web2StorageOutcome =
   | { action: "storage-save"; state: "unavailable" }
   | { action: "storage-reconcile"; state: "saved"; generation: number }
   | { action: "storage-reconcile"; state: "not-saved" }
-  | { action: "storage-check"; state: "ok"; pinCount: number }
+  | { action: "storage-check"; state: "ok"; pinCount?: number }
   | { action: "storage-check"; state: "declined" }
   | { action: "storage-check"; state: "unavailable" };
 
@@ -43,7 +43,9 @@ export function createWeb2StorageSetup(input: {
       state: "saved",
       generation: status.generation,
       savedAt: status.savedAt,
-      pinCount: status.check.pinCount,
+      ...(status.check.pinCount === undefined
+        ? {}
+        : { pinCount: status.check.pinCount }),
       checkedAt: status.check.checkedAt,
       observation: structuredClone(status.observation),
     };

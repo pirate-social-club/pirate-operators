@@ -26,6 +26,7 @@ import { openCommunityMediaVault } from "../deploy/linux/community-media-bootstr
 import { openCommunityPinExecutor } from "../deploy/linux/community-publication-pins.ts";
 import { communityReleaseService } from "../deploy/linux/community-release-service.ts";
 import { communityStorageHost } from "./fixtures/community-storage-host.ts";
+import { largeBucket } from "./fixtures/large-bucket.ts";
 import {
   configuration,
   publisher,
@@ -276,6 +277,19 @@ test("a lost removal reply can be reconciled against a nonempty bucket after res
   await f.restart();
   const other = (await preparePin(new Uint8Array([7]), "video/mp4")).uri.slice(7);
   f.provider.list = () => Response.json({ Keys: { [other]: { Type: "direct" } } });
+  assert.equal((await f.run(post, true)).status, 200);
+  assert.equal(f.provider.removals, 1);
+});
+
+test("a file is removed from a bucket whose whole list is longer than 1 MiB, and a cut-off list proves nothing", async (t) => {
+  const f = await setup(t);
+  await f.run();
+  f.provider.list = () => largeBucket(f.provider.retained ? [cid] : []);
+  f.provider.loseRemove = true;
+  await assert.rejects(f.run(post, true));
+  f.provider.list = () => largeBucket([], 40);
+  await assert.rejects(f.run(post, true));
+  f.provider.list = () => largeBucket();
   assert.equal((await f.run(post, true)).status, 200);
   assert.equal(f.provider.removals, 1);
 });

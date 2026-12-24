@@ -7,6 +7,7 @@ import { hashJson, hashText, object } from "../packages/community/common.ts";
 import {
   CATALOG_OWNER_POLICY_HASH, CATALOG_OWNER_POLICY_VERSION,
 } from "../packages/community/owner-policy.ts";
+import type { PostManifest } from "../packages/community/post-manifest.ts";
 import { parseWeb2Configuration } from "../packages/community/web2-config-manifest.ts";
 import { songKeyOf } from "../packages/protocol/records.ts";
 import type { RewardChain, RewardsProfile } from "../packages/rewards/contracts.ts";
@@ -26,6 +27,7 @@ import { publicPostsProfile } from "../services/first-song-runtime.ts";
 import { publicIpfsCache, publicIpfsCacheKey } from "../services/public-ipfs-cache.ts";
 import { quicknetOperatorAuthority } from "../services/quicknet-offchain-authority.ts";
 import { communityRuntime } from "./community-runtime.ts";
+import { postNewer } from "./fixtures/newer-songs.ts";
 import { web2FirstSongFixture } from "./fixtures/web2-first-song.ts";
 import { installedAuthorityFixture } from "./quicknet-authority-fixture.ts";
 import { installedEvidence } from "./quicknet-installed-evidence.ts";
@@ -175,7 +177,7 @@ async function installation(managed = true, site?: Awaited<ReturnType<typeof web
     const { client, pool, opensAt, deposit } = await installedEvidence(profile, {
       outgoing: async () => [], guard: async () => null,
     } as unknown as RewardChain, cutoffAt);
-    const chain: RewardChain = { ...pool, async confirmedPosition(p) {
+    const chain: RewardChain = { ...pool, balance: async () => "500", async confirmedPosition(p) {
       audits++;
       if (payments.fail) throw Error("payment rpc down");
       return pool.confirmedPosition(p);
@@ -205,9 +207,15 @@ async function installation(managed = true, site?: Awaited<ReturnType<typeof web
     const login = await post("/api/auth/verify", { id, signature: "0xab" });
     headers.cookie = login.response.headers.get("set-cookie")!.split(";")[0];
     headers["x-csrf-token"] = String(login.body.csrf);
+    const read = async (path: string) => {
+      const response = await communityFetch(new Request(deployment.origin + path, { headers }), env, ports);
+      const text = await response.text();
+      assert.equal(response.status, 200, path + " " + text);
+      return object(JSON.parse(text));
+    };
     const one = (sql: string) => db.prepare(sql).first<string | number>("v");
     return {
-      env, ports, anchors, media, payments, one, post, deposit,
+      env, ports, anchors, media, payments, one, post, read, deposit,
       beforeMs: cutoffAt + 9 * MINUTE, cutoffAt, opensAt,
       schedule: (change: Partial<CommunityEnv> = {}, jobs?: ScheduledJobs) =>
         communityScheduled({ ...env, ...change }, ports, jobs),
@@ -446,4 +454,68 @@ test("a managed drawing is installed only with a 60 second clock that fits its s
   for (const check of [...attempt(true, {}, 329999), ...attempt(true, { leaseMs: 3_600_000 }),
     ...attempt(true, { retryDelaySeconds: 86400 }), ...attempt(true, { leaseMs: undefined })])
     assert.throws(check, /web2_drawing_window_too_short/);
+});
+
+test("a drawing runs for a song that a hundred newer ones pushed out of the list, never for a withdrawn one",
+  { timeout: 240000 }, async (t) => {
+  const site = await web2FirstSongFixture({ http: true, authorizationVersion: 2, lyrics: "One line\nAnother line" });
+  let close = site.close;
+  t.after(() => close());
+  const owner = await site.login(), { db, fetch: call } = site.application;
+  const published = async () => {
+    const { submissionId } = await site.publish(owner);
+    const { post_id: postId } = (await db.prepare("SELECT post_id FROM media_submissions WHERE submission_id=?")
+      .bind(submissionId).first<{ post_id: Hex }>())!;
+    const { post } = await (await call(`/api/public/posts/${postId}/proof`)).json() as { post: PostManifest };
+    return { post, postId, key: songKeyOf({ chainId: 6343, posts: post.postsContract as Hex,
+      communityId: post.communityId as Hex, postId }) };
+  };
+  const older = await published(), withdrawn = await published(), unreadable = await published();
+  await postNewer(site, older.post, 100);
+  const controller = await site.login("controller");
+  assert.equal((await controller.write(`/api/operator/songs/${withdrawn.postId}/withdraw`, "POST", "{}",
+    { "content-type": "application/json" })).status, 200);
+  const feed = await (await call("/api/feed")).json() as { posts: { manifest: { postId: string } }[] };
+  assert.ok(!feed.posts.some((song) => song.manifest.postId === older.postId));
+
+  const f = await installation(true, site);
+  close = f.dispose;
+  await f.fund();
+  await assert.rejects(f.open(withdrawn.key), /reward_song_not_published/);
+  await assert.rejects(f.open(hashText("no such song")), /reward_song_not_published/);
+  assert.equal(f.anchors.sent.length, 0);
+  await f.open(older.key);
+  f.at(f.opensAt - 30 * MINUTE);
+  await f.schedule();
+  assert.equal(await f.one("SELECT state AS v FROM reward_offers"), "open");
+
+  f.at(f.opensAt);
+  // The song's own page shows the prize, and the operator reads its title.
+  const { offers } = await f.read("/api/rewards/offers") as { offers: { postId: string | null }[] };
+  assert.deepEqual(offers.map((offer) => offer.postId), [older.postId]);
+  const operatorPage = async () => {
+    const page = await f.read("/api/operator/rewards") as {
+      offers: { songKey: string }[]; songs: { songKey: string; title: string }[] };
+    const titles = (key: string) => page.songs.filter((song) => song.songKey === key).map((song) => song.title);
+    return { offers: page.offers.map((offer) => offer.songKey).sort(),
+      older: titles(older.key), unreadable: titles(unreadable.key) };
+  };
+  assert.deepEqual(await operatorPage(), { offers: [older.key], older: [older.post.title], unreadable: [] });
+
+  // Another older drawing, whose song has a lyrics file that nobody has any more. A title needs none.
+  const file = unreadable.post.media.find((media) => media.role === "lyrics")!;
+  assert.ok(site.chain.contents.delete(file.uri.slice(7)));
+  await f.env.MEDIA.delete(publicIpfsCacheKey(file.uri, file.sha256 as Hex));
+  const { results: [row] } = await db.prepare("SELECT * FROM reward_offers").all<Record<string, string | number | null>>();
+  const copy = { ...row, offer_id: "drawing_02", song_key: unreadable.key }, columns = Object.keys(copy);
+  await db.prepare(`INSERT INTO reward_offers(${columns}) VALUES(${columns.map(() => "?")})`)
+    .bind(...Object.values(copy)).run();
+  const offersOfBoth = [older.key, unreadable.key].sort();
+  assert.deepEqual(await operatorPage(),
+    { offers: offersOfBoth, older: [older.post.title], unreadable: [unreadable.post.title] });
+
+  // A song that can no longer be proved loses its own title and nothing else.
+  await db.prepare("UPDATE public_post_revisions SET log_index=log_index+1000 WHERE post_id=?")
+    .bind(unreadable.postId).run();
+  assert.deepEqual(await operatorPage(), { offers: offersOfBoth, older: [older.post.title], unreadable: [] });
 });

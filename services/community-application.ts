@@ -198,6 +198,7 @@ import {
   publicAuthorSongs,
   publicSongViews,
   publicSongResource,
+  songsByKey,
   type PublicReadPorts,
 } from "./community-public.ts";
 import { authenticatedRegistrationBlock } from "./community-registration-block.ts";
@@ -2120,8 +2121,9 @@ async function communityFetchBusiness(
               : {}),
           songs:
             ports.rewards?.songs ??
-            (async () =>
-              (await publicSongTitles(env.DB, config, publicReads)).map(
+            (async (songKeys) =>
+              (await publicSongTitles(env.DB, config, publicReads,
+                songKeys && songsByKey(env.DB, config, songKeys))).map(
                 (song) => ({
                   ...song,
                   songKey: songKeyOf({
