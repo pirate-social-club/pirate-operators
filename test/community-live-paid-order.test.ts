@@ -674,6 +674,31 @@ for (const which of ["older","newest"] as const) {
   });
 }
 
+for (const newer of ["confirmed","pending"] as const) {
+  test("paid interruption: an older failed playlist is settled at once behind a "+newer+" one, whoever has the lease",async t=>{
+    const f=await start(t);
+    await f.put("init.m4s");
+    for(let n=1;n<=2;n++) await f.put(segment(n));
+    await f.drain();
+    await leaseFor(f,60_000);
+    await f.play(1);
+    await f.db.prepare("UPDATE live_swarm_publication_events SET status='failed',attempts=3 "+
+      "WHERE community_id=? AND broadcast_id=? AND kind='playlist'").bind(...f.scope).run();
+    if(newer==="confirmed") {
+      await leaseFor(f,0);
+      await f.play(2);
+      await f.drain();
+      await leaseFor(f,60_000);
+    } else await f.play(2);
+    const status=async()=>(await snapshots(f)).map(row=>row.status),sent=f.bee.feeds.length;
+    assert.deepEqual(await status(),["failed",newer]);
+    const {revision}=await f.interrupt(11_000);
+    await assert.rejects(f.route("/resume",JSON.stringify({revision}),f.worker(),crypto.randomUUID()),errorCode("live_resume_pending"));
+    assert.deepEqual(await status(),["skipped",newer]);
+    assert.equal(f.bee.feeds.length,sent);
+  });
+}
+
 test("paid interruption: a recovery turn that began before a newer playlist never sends the older one after it",async t=>{
   const claiming=latch(),claim=latch();
   let holdClaim=false,reopened:(()=>Promise<void>)|undefined;
@@ -684,7 +709,7 @@ test("paid interruption: a recovery turn that began before a newer playlist neve
     }
     return (sql:string)=>{
       const statement=target.prepare(sql),recovery=holdClaim && /SET lease_owner=\?/.test(sql),
-        resume=!!reopened && /UPDATE live_swarm_publication_events SET .*kind='media' OR/s.test(sql);
+        resume=!!reopened && /UPDATE live_swarm_publication_events .*kind='media' OR/s.test(sql);
       if(!recovery && !resume) return statement;
       return {bind:(...args:unknown[])=>({run:async()=>{
         if(recovery) { holdClaim=false; claiming.release(); await claim.promise; }
