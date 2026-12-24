@@ -26,6 +26,7 @@ import { sameValues } from "./same-values.ts";
 import { GateState } from "./gate-state.tsx";
 import { pageGate, type PageRoute } from "./page-state.ts";
 import { forgetNotOpen, watchForOpening } from "./open-watch.ts";
+import { rememberSignIn, signedInLast } from "./last-sign-in.ts";
 import { SignInSheet, type SignInSheetState } from "./sign-in-sheet.tsx";
 import { isWalletPage, WalletPage } from "./wallet-page.tsx";
 import {
@@ -1528,11 +1529,13 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   }
   /**
    * The wallet remembers one account per site, also the one that paid a prize,
-   * and can sign with it unasked. So name it first and offer another.
+   * and can sign with it unasked. So when it is not the account that signed in
+   * here last, name it first and offer another. Otherwise nothing is asked.
    */
   async function accountForSignIn(mega: Awaited<ReturnType<typeof moss>>, attempt: number) {
     const known = await signInGuard.awaitActive(attempt, Promise.resolve(mega.status()));
     if (known.status !== "connected" || !known.address) return undefined;
+    if (signedInLast(known.address)) return known.address;
     setKnownAccount(known.address);
     setSignInSheet("account");
     const keep = await signInGuard.awaitActive(
@@ -1592,6 +1595,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     await refreshSession({ keep: false });
     if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
     if (!session()) throw new Error("Couldn’t sign in. Try again.");
+    rememberSignIn(account.address);
   }
   function openPendingSignInLearning() {
     const target = pendingSignInLearning;

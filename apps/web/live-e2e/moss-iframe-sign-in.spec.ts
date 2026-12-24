@@ -451,6 +451,60 @@ for (const width of [390, 1280])
     }
   });
 
+// The usual case: nothing may come between the press and the wallet. After a
+// payout the wallet remembers another account, and only then the page asks.
+for (const width of [390, 1280])
+  test(`the account that signed in last is asked nothing, another one is (${width})`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 844 });
+    const state: FixtureState = {
+      signedIn: false, challengeIds: [], challengeAddresses: [], verifiedChallengeIds: [], publicResultsOnCalls: 0,
+    };
+    const srv = await startLiveFixture(state);
+    const signIn = page.getByRole("button", { name: "Sign in", exact: true }).first();
+    const signedIn = page.getByRole("status").filter({ hasText: "Signed in." });
+    const visit = async (remembered?: string) => {
+      state.signedIn = false;
+      await page.unrouteAll();
+      await routeInteractiveMoss(page, remembered);
+      await page.goto("about:blank");
+      await page.goto(`${srv.origin}/#/`, { waitUntil: "domcontentloaded" });
+      await signIn.click();
+    };
+    try {
+      await visit();
+      await clickMossButton(page, "#moss-connect");
+      await clickMossButton(page, "#moss-sign");
+      await expect(signedIn).toBeVisible();
+      expect(await page.evaluate(() => localStorage.getItem("last-sign-in"))).toBe(WALLET_ADDRESS);
+
+      // Any sheet on the way is recorded, however short.
+      await page.addInitScript(() => {
+        const seen: string[] = [];
+        Object.assign(window, { sheets: seen });
+        new MutationObserver(() => {
+          const state = document.querySelector("[data-sign-in-state]")?.getAttribute("data-sign-in-state");
+          if (state && seen.at(-1) !== state) seen.push(state);
+        }).observe(document, { subtree: true, childList: true, attributes: true });
+      });
+      await visit(WALLET_ADDRESS);
+      await clickMossButton(page, "#moss-sign");
+      await expect(signedIn).toBeVisible();
+      expect(await page.evaluate(() => (window as unknown as { sheets: string[] }).sheets)).not.toContain("account");
+
+      await visit(PAYOUT_ADDRESS);
+      const sheet = page.getByRole("dialog", { name: "Sign in" });
+      await expect(sheet.getByText("0x4444…4444", { exact: true })).toBeVisible();
+      await sheet.getByRole("button", { name: "Use another account", exact: true }).click();
+      await clickMossButton(page, "#moss-disconnect");
+      await clickMossButton(page, "#moss-connect");
+      await clickMossButton(page, "#moss-sign");
+      await expect(signedIn).toBeVisible();
+      expect(state.challengeAddresses).toEqual([WALLET_ADDRESS, WALLET_ADDRESS, WALLET_ADDRESS]);
+    } finally {
+      await srv.close();
+    }
+  });
+
 test("Continue signs in with the remembered account that was shown", async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 900 });
   const state: FixtureState = {

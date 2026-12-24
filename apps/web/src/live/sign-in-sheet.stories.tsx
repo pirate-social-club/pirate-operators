@@ -151,7 +151,7 @@ export const Unavailable: Story = {
 };
 
 const account = fn();
-/** The wallet remembers an account, perhaps the one that pays the prizes. */
+/** The wallet remembers another account than the last one here, as after a payout. */
 export const RememberedAccount: Story = {
   render: () => <SignInPreview initialState="account" onAccount={account} />,
   play: async ({ canvasElement }) => {
