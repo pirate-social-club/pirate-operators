@@ -87,8 +87,7 @@ export async function deliver(ctx: Context, records: Records) {
   }, evidence(state("initialized"), state("sealed")), async () => {
     // A finished seal needs no approval any more, however late the program goes on.
     if (await sealedAlready()) return;
-    await guard("init");
-    await guard("seal");
+    await guard("init", "seal");
   });
   const packet = await read(state("sealed")), sealDigest = hashJson(packet);
   check(packet.commitment === commitment);
@@ -147,7 +146,7 @@ export async function deliver(ctx: Context, records: Records) {
   }, evidence(state(active), state(active + "-applied")));
 
   const finish = await approvals("finish");
-  const ready = async () => { await finish("attach"); await finish("health"); };
+  const ready = () => finish("attach", "health");
   await step("attach-health", "repeat", async () => machine("attach-health", ready), evidence(path("attach-health-1")), ready);
   io.notice("Publishing health confirmed. Revoke the creation token. Continue at Hand over to the permanent service.");
 }
