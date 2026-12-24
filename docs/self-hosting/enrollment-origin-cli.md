@@ -96,7 +96,7 @@ The CLI never calls prepare, redeem or a top-up endpoint.
    The Wizard shows inclusion by moving from “Registering your community”
    to “Waiting for publishing”, or to “Turn on publishing” when publishing is
    already delivered. A funded installation shows “Waiting for the
-   network before funding fees.” instead.
+   network to confirm.” instead.
    This removes the registrar key and its end time even if RPC or D1 reads are down.
    `closed` requires fresh safe evidence as well as verified removal.
    `contained` confirms removal only. It is the normal result while the

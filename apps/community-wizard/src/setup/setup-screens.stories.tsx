@@ -37,6 +37,10 @@ export const AddressesDomainAdded: Story = {
   name: "addresses-domain-added",
   render: () => <AddressesPage domain={domain} />,
 };
+export const AddressesDomainElsewhere: Story = {
+  name: "addresses-domain-elsewhere",
+  render: () => <AddressesPage domain={domain} domainStatus="points-elsewhere" />,
+};
 export const AddressesHandshakeName: Story = {
   name: "addresses-handshake-name",
   render: () => <AddressesPage domain={domain} handshakeName="club.example-name" />,

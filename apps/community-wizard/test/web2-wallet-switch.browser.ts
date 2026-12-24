@@ -132,7 +132,7 @@ test("Approval 1 shows the connected wallet and one click connects another", asy
     await button(page, "Continue").click();
     await expect(heading(page, "Connect storage")).toBeVisible();
     await button(page, "Save").click();
-    await expect(heading(page, "Addresses")).toBeVisible();
+    await expect(heading(page, "Domains")).toBeVisible();
     await button(page, "Continue").click();
     await button(page, "Connect wallet").click();
     await expect(row(page, "Community")).toHaveText("Corrected Name");

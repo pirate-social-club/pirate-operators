@@ -102,7 +102,7 @@ test("actual hosted Web2 enrollment installs before registration and resumes in 
     await expect(heading("Name your community")).toBeVisible();
     await layout("name");
     const steps = page.getByRole("navigation", { name: "Setup steps" });
-    for (const label of ["Name", "Storage", "Addresses", "Speech", "Approve"])
+    for (const label of ["Name", "Storage", "Domains", "Speech", "Approve"])
       await expect(steps.getByText(label, { exact: true })).toBeVisible();
     await page.getByRole("button", { name: "Continue", exact: true }).click();
     await expect(page.getByText("Enter a name.", { exact: true })).toBeVisible();
@@ -125,14 +125,14 @@ test("actual hosted Web2 enrollment installs before registration and resumes in 
 
     // Only the working Domain setup is offered until ENS and Handshake work.
     // Setup cannot continue until domain control is proven.
-    await expect(heading("Addresses")).toBeVisible();
+    await expect(heading("Domains")).toBeVisible();
     await layout("addresses");
-    await expect(page.getByText("Domain", { exact: true })).toBeVisible();
+    await expect(page.getByText("Web2 domain", { exact: true })).toBeVisible();
     await expect(page.getByText(/\.eth|Handshake/)).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Continue", exact: true })).toBeDisabled();
 
     // The name stays a draft until dns-select submits it with the hostname.
-    await page.getByRole("button", { name: "Add domain", exact: true }).click();
+    await page.getByRole("button", { name: "Add Web2 domain", exact: true }).click();
     await expect(heading("Add a domain")).toBeVisible();
     await layout("add-domain");
     await page.getByLabel("Domain").fill("songs");
@@ -157,25 +157,25 @@ test("actual hosted Web2 enrollment installs before registration and resumes in 
     f.dnsAnswers.txt.set(challenge.txtName, [challenge.value]);
     f.dnsAnswers.a.set(f.communityHostname, ["203.0.113.10"]);
     await page.getByRole("button", { name: "Check", exact: true }).click();
-    await expect(heading("Addresses")).toBeVisible();
+    await expect(heading("Domains")).toBeVisible();
     await expect(page.getByText(f.communityHostname, { exact: true })).toBeVisible();
     await expect(page.getByRole("img", { name: "Connected" })).toBeVisible();
     await shot("addresses-domain-added");
 
     // Editing the name from the step list: the draft is prefilled, and leaving
-    // Addresses re-submits the same hostname, which keeps the verified proof.
+    // Domains re-submits the same hostname, which keeps the verified proof.
     await steps.getByRole("button", { name: "Name", exact: true }).click();
     await expect(page.getByLabel("Community name")).toHaveValue("Harbor Lights");
     await page.getByLabel("Community name").fill("Harbor Nights");
     await page.getByRole("button", { name: "Continue", exact: true }).click();
-    // The saved key is kept. The new name leads back to Addresses, also after a reload.
+    // The saved key is kept. The new name leads back to Domains, also after a reload.
     await expect(heading("Connect storage")).toBeVisible();
     await page.reload();
-    await expect(heading("Addresses")).toBeVisible();
+    await expect(heading("Domains")).toBeVisible();
     await steps.getByRole("button", { name: "Storage", exact: true }).click();
     await expect(heading("Connect storage")).toBeVisible();
     await page.getByRole("button", { name: "Save", exact: true }).click();
-    await expect(heading("Addresses")).toBeVisible();
+    await expect(heading("Domains")).toBeVisible();
     await page.getByRole("button", { name: "Continue", exact: true }).click();
     await expect(heading("Connect speech")).toBeVisible();
     const persisted = await f.state();
