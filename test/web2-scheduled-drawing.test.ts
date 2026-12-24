@@ -24,7 +24,7 @@ import { ScheduledJobs } from "../services/scheduled-jobs.ts";
 import type { CommunityPrivateDance } from "../services/community-private-dance.ts";
 import { communityIpfsTransport } from "../services/community-deployment-profile.ts";
 import { publicPostsProfile } from "../services/first-song-runtime.ts";
-import { publicIpfsCache } from "../services/public-ipfs-cache.ts";
+import { publicIpfsCache, publicIpfsCacheKey } from "../services/public-ipfs-cache.ts";
 import { quicknetOperatorAuthority } from "../services/quicknet-offchain-authority.ts";
 import { communityRuntime } from "./community-runtime.ts";
 import { postNewer } from "./fixtures/newer-songs.ts";
@@ -434,7 +434,7 @@ test("a managed drawing is installed only with a 60 second clock that fits its s
 
 test("a drawing runs for a song that a hundred newer ones pushed out of the list, never for a withdrawn one",
   { timeout: 240000 }, async (t) => {
-  const site = await web2FirstSongFixture({ http: true, authorizationVersion: 2 });
+  const site = await web2FirstSongFixture({ http: true, authorizationVersion: 2, lyrics: "One line\nAnother line" });
   let close = site.close;
   t.after(() => close());
   const owner = await site.login(), { db, fetch: call } = site.application;
@@ -446,7 +446,7 @@ test("a drawing runs for a song that a hundred newer ones pushed out of the list
     return { post, postId, key: songKeyOf({ chainId: 6343, posts: post.postsContract as Hex,
       communityId: post.communityId as Hex, postId }) };
   };
-  const older = await published(), withdrawn = await published();
+  const older = await published(), withdrawn = await published(), unreadable = await published();
   await postNewer(site, older.post, 100);
   const controller = await site.login("controller");
   assert.equal((await controller.write(`/api/operator/songs/${withdrawn.postId}/withdraw`, "POST", "{}",
@@ -469,6 +469,21 @@ test("a drawing runs for a song that a hundred newer ones pushed out of the list
   // The song's own page shows the prize, and the operator reads its title.
   const { offers } = await f.read("/api/rewards/offers") as { offers: { postId: string | null }[] };
   assert.deepEqual(offers.map((offer) => offer.postId), [older.postId]);
-  const { songs } = await f.read("/api/operator/rewards") as { songs: { songKey: string; title: string }[] };
-  assert.deepEqual(songs.filter((song) => song.songKey === older.key).map((song) => song.title), [older.post.title]);
+  const operatorPage = async () => {
+    const page = await f.read("/api/operator/rewards") as {
+      offers: { songKey: string }[]; songs: { songKey: string; title: string }[] };
+    return { offers: page.offers.map((offer) => offer.songKey).sort(),
+      older: page.songs.filter((song) => song.songKey === older.key).map((song) => song.title) };
+  };
+  assert.deepEqual(await operatorPage(), { offers: [older.key], older: [older.post.title] });
+
+  // Another older drawing, whose song has a lyrics file that nobody has any more.
+  const file = unreadable.post.media.find((media) => media.role === "lyrics")!;
+  assert.ok(site.chain.contents.delete(file.uri.slice(7)));
+  await f.env.MEDIA.delete(publicIpfsCacheKey(file.uri, file.sha256 as Hex));
+  const { results: [row] } = await db.prepare("SELECT * FROM reward_offers").all<Record<string, string | number | null>>();
+  const copy = { ...row, offer_id: "drawing_02", song_key: unreadable.key }, columns = Object.keys(copy);
+  await db.prepare(`INSERT INTO reward_offers(${columns}) VALUES(${columns.map(() => "?")})`)
+    .bind(...Object.values(copy)).run();
+  assert.deepEqual(await operatorPage(), { offers: [older.key, unreadable.key].sort(), older: [older.post.title] });
 });
