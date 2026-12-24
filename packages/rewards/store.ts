@@ -217,7 +217,8 @@ export class RewardStore {
       }
     }
     // Under sustained contention, report the invariant that kept failing.
-    // Otherwise nothing was written, and the page sends the request again by itself.
+    // Otherwise this build wrote nothing. An earlier write of the same request stands.
+    // The page sends a claim or a new scan again by itself.
     throw lastError ?? new CommunityError("reward_program_busy", 503);
   }
   async offer(id: string): Promise<OfferRow> {

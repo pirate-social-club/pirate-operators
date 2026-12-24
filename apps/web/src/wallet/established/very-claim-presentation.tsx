@@ -116,7 +116,7 @@ export function VeryClaimPrompt(props: {
   const view = (): View => {
     switch (props.problem) {
       case "linked":
-        return { step: "linked", mark: "failed", title: "palmUsed", line: "linked" };
+        return { step: "linked", mark: "failed", title: "palmUsed", line: "linked", action: "scanAgain" };
       case "timedOut":
         return phone
           ? { step: "timedOut", mark: "late", title: "timedOut", action: "tryAgain" }
@@ -176,7 +176,7 @@ export function VeryClaimPrompt(props: {
           class="h-12 w-full"
           onClick={props.onCancel}
         >
-          {t(props.problem === "linked" ? "close" : "cancel")}
+          {t("cancel")}
         </Button>
       </HumanCheckBody>
     </CheckSheet>
