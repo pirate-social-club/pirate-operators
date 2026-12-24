@@ -99,13 +99,16 @@ function parseLink(prefix: string, value: unknown) {
 }
 
 export type Observation = {
-  phase: "waiting" | "expired" | "confirming" | "preparing" | "released" | "ready";
+  /** "live" and "ended": the live it paid for has begun, or is over. Only a payer is told. */
+  phase: "waiting" | "expired" | "confirming" | "preparing" | "released" | "ready" | "live" | "ended";
   tx?: string;
   validUntilMs?: number;
   /** Two payments arrived. The time is for the storage that has to wait: this one if `own`. */
   second?: { own: boolean; untilMs: number };
   /** Until when a payment for this or an earlier price may still arrive, once a wallet was opened. */
   heldUntilMs?: number;
+  /** While nothing was found: a page of this payer asked the wallet, or got a hash. */
+  reported?: "opened" | "sent";
 };
 
 // Private reads are scoped to this page and its session. Only the host capture
@@ -213,11 +216,16 @@ export function liveCheckout(csrf: () => string, lifetime: AbortSignal, payer = 
       const body = await request<Observation & { handle: string; chainId: number }>(
         "/api/live/payment-confirmation/" + handle, { post: true, signal });
       check(body.handle === handle && body.chainId === 100);
-      const { phase, tx, validUntilMs, second, heldUntilMs } = body;
+      const { phase, tx, validUntilMs, second, heldUntilMs, reported } = body;
       if (phase === "waiting" || phase === "expired") {
-        check(!known && Object.keys(body).length === (heldUntilMs === undefined ? 3 : 4) &&
-          (heldUntilMs === undefined || Number.isSafeInteger(heldUntilMs)));
-        return { phase, ...(heldUntilMs === undefined ? {} : { heldUntilMs }) };
+        check(!known && Object.keys(body).length === 3 + Number(heldUntilMs !== undefined) + Number(reported !== undefined) &&
+          (heldUntilMs === undefined || Number.isSafeInteger(heldUntilMs)) &&
+          (reported === undefined || reported === "opened" || reported === "sent"));
+        return { phase, ...(heldUntilMs === undefined ? {} : { heldUntilMs }), ...(reported ? { reported } : {}) };
+      }
+      if (phase === "live" || phase === "ended") {
+        check(payer && typeof tx === "string" && hash.test(tx) && (!known || known === tx) && Object.keys(body).length === 4);
+        return { phase, tx };
       }
       const now = Date.now();
       check((phase === "confirming" || phase === "preparing" || phase === "released" || phase === "ready") &&
