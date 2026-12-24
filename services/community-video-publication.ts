@@ -36,6 +36,7 @@ import {
   type VideoRole,
 } from "../packages/community-media/video-pin.ts";
 import {
+  NO_LIMIT,
   requireMedia,
   terminal,
 } from "../packages/community-media/validation.ts";
@@ -457,7 +458,7 @@ async function publishInTurn(
     sourceKey: undefined,
     videoPost: journal,
     readyAt: service.ports.now(),
-    expiresAt: Number.MAX_SAFE_INTEGER,
+    expiresAt: NO_LIMIT,
     error: undefined,
   });
   if (journal.routinePending) await projectVideoRoutine(service, ready);

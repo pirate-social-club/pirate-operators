@@ -1,5 +1,5 @@
 /** The wallet that pays the network fee of every post, for the live page. When
- * it is empty, members' songs wait and only this row tells the owner. The
+ * it is empty, songs and videos wait and only this row tells the owner. The
  * chain and the site's tables are read at most once a minute. */
 import type { Address, Hex } from "viem";
 import { MAXIMUM_POST_GAS_PRICE } from "../../../packages/community/post-limits.ts";
@@ -22,14 +22,14 @@ export interface Web2PostingWalletView {
   balance?: {
     posts: number;
     low: boolean;
-    /** Absent when they could not be counted, or when posts can be paid. */
+    /** Songs and videos. Absent when they could not be counted, or when posts can be paid. */
     waitingSongs?: number;
   };
   /** The network asks for more than the site pays, so no post goes out. */
   feesTooHigh?: true;
 }
 
-/** Songs of one community that wait, by what they wait for. */
+/** Songs and videos of one community that wait, by what they wait for. */
 export interface WaitingSongs {
   funds: number;
   fees: number;

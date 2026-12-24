@@ -714,11 +714,17 @@ test("a video waits for an empty wallet or a long row as long as it takes, and i
   client.getBalance = async () => 0n;
   const unpaid = await f.ready({ ...upload, requestId: "empty_wallet" });
   assert.deepEqual([unpaid.state, unpaid.videoPost], ["publishing", undefined]);
+  // The owner's page counts what waits for the wallet by this code.
+  assert.equal(unpaid.error, "publication_publisher_balance_low");
   Object.assign(f.ports.quota, { perCommunityDaily: 1 });
   await f.repository.save(unpaid, { storedAt: f.now() });
   const inRow = await f.ready({ ...upload, requestId: "long_row" });
   assert.equal(inRow.waitingSince, f.now());
   await f.repository.save(await f.repository.get(unpaid.id), { storedAt: undefined });
+  // An earlier release stored this limit for both.
+  const old = f.now() + PUBLIC_RETENTION_MS;
+  for (const { id } of [unpaid, inRow])
+    await f.repository.save(await f.repository.get(id), { expiresAt: old });
   // The process stopped in the middle of this one, and this one never arrived.
   const stopped = await f.reserve({ ...upload, requestId: "stopped_midway" });
   await f.service.upload(stopped.id, actor, f.source);
@@ -734,6 +740,8 @@ test("a video waits for an empty wallet or a long row as long as it takes, and i
   await f.service.recover();
   for (const { id } of [unsent, take])
     assert.equal((await f.repository.get(id)).state, "expired");
+  for (const { id } of [unpaid, inRow])
+    assert.equal((await f.repository.get(id)).expiresAt, Number.MAX_SAFE_INTEGER);
   const kept = [unpaid.id, inRow.id, stopped.id].sort();
   assert.deepEqual([...woken].sort(), kept);
   const { items } = await f.service.ownerVideos(actor);

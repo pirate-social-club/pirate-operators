@@ -2390,7 +2390,7 @@ test("a video is stored only once the wallet can pay for its post, and goes on a
   const id = await f.queue("empty_wallet");
   for (let sweep = 0; sweep < 3; sweep++) await f.service.process(id);
   const waiting = await f.repository.get(id);
-  assert.deepEqual([waiting.state, waiting.error, asked, f.sent.length], ["publishing", "media_publication_pending", [], 0]);
+  assert.deepEqual([waiting.state, waiting.error, asked, f.sent.length], ["publishing", "publication_publisher_balance_low", [], 0]);
 
   balance = 10n ** 16n;
   f.posts.client.sendRawTransaction = new Proxy(f.posts.client.sendRawTransaction, {

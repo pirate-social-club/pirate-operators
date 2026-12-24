@@ -748,11 +748,11 @@ test("Approval 4 is offered only while the chain has none, and one that took eff
     await expect(row).toContainText("Couldn’t read the balance.", { timeout: 15_000 });
     wallet = { ...postingWallet, balance: { posts: 0, low: true, waitingSongs: 3 } };
     await page.clock.runFor(63_000);
-    await expect(row).toContainText("Add funds. 3 songs are waiting.");
-    // Fees above the site's limit: songs are named only when one waits.
+    await expect(row).toContainText("Add funds. 3 posts are waiting.");
+    // Fees above the site's limit: posts are named only when one waits.
     wallet = { ...postingWallet, feesTooHigh: true, balance: { posts: 700, low: false, waitingSongs: 1 } };
     await page.clock.runFor(63_000);
-    await expect(row).toContainText("Network fees are too high. Songs are waiting.");
+    await expect(row).toContainText("Network fees are too high. Posts are waiting.");
     wallet = { ...postingWallet, feesTooHigh: true, balance: { posts: 700, low: false, waitingSongs: 0 } };
     await page.clock.runFor(63_000);
     await expect(row).toContainText("Network fees are too high.");
