@@ -219,7 +219,8 @@ jobs:
   browser-tests:
     name: Named browser tests and stories
     # harness/ci/lane-tests.mjs knows which files need a browser; these are parts of their paths.
-    if: inputs.lane && (contains(inputs.tests, 'e2e/') || contains(inputs.tests, '.browser.ts') || contains(inputs.tests, 'storybook/') || contains(inputs.tests, 'stories'))
+    # A filter can contain them too; then the steps after the choice are skipped.
+    if: inputs.lane && (contains(inputs.tests, 'e2e/') || contains(inputs.tests, '.browser.ts') || contains(inputs.tests, 'check-interactions.mjs') || contains(inputs.tests, 'setup-layout-stories.ts'))
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -240,6 +241,7 @@ jobs:
           REPEAT: ${{ inputs.repeat }}
         run: node harness/ci/lane-tests.mjs select
       - name: Restore what failed last in this lane
+        if: steps.named.outputs.has_browser == 'true'
         uses: actions/cache/restore@v4
         with:
           path: .local/lane-failed
@@ -250,35 +252,42 @@ jobs:
         with:
           version: v1.9.0
       - name: Install dependencies
+        if: steps.named.outputs.has_browser == 'true'
         run: |
           npm ci --ignore-scripts & root=$!
           npm ci --ignore-scripts --prefix apps/web & web=$!
           npm ci --ignore-scripts --prefix apps/community-wizard & wizard=$!
           wait $root; wait $web; wait $wizard
       - name: Resolve Playwright dependency cache keys
+        if: steps.named.outputs.has_browser == 'true'
         id: pw-cache-keys
         timeout-minutes: 2
         run: harness/ci/install-ci-deps.sh resolve-keys --profile playwright-chromium --app-dir apps/web
       # web.yml saves both caches.
       - name: Restore Playwright system apt cache
+        if: steps.named.outputs.has_browser == 'true'
         uses: actions/cache/restore@v4
         timeout-minutes: 3
         with:
           path: ${{ steps.pw-cache-keys.outputs.apt_cache_dir }}
           key: ${{ steps.pw-cache-keys.outputs.apt_key }}
       - name: Install Playwright system dependencies
+        if: steps.named.outputs.has_browser == 'true'
         timeout-minutes: 12
         run: harness/ci/install-ci-deps.sh apt --profile playwright-chromium --app-dir apps/web --cache-dir "${{ steps.pw-cache-keys.outputs.apt_cache_dir }}"
       - name: Restore Playwright Chromium browser cache
+        if: steps.named.outputs.has_browser == 'true'
         uses: actions/cache/restore@v4
         timeout-minutes: 3
         with:
           path: ~/.cache/ms-playwright
           key: ${{ steps.pw-cache-keys.outputs.browser_key }}
       - name: Install Playwright Chromium
+        if: steps.named.outputs.has_browser == 'true'
         timeout-minutes: 6
         run: harness/ci/install-ci-deps.sh playwright-browser --app-dir apps/web
       - name: Build what the browser opens
+        if: steps.named.outputs.has_browser == 'true'
         env:
           LIVE: ${{ steps.named.outputs.live }}
           OWNER_UI: ${{ steps.named.outputs.owner_ui }}
@@ -296,6 +305,7 @@ jobs:
           if [[ "$SETUP" == true ]]; then (cd ../.. && forge build); npm run build; fi
           if [[ "$SETUP_STORIES" == true ]]; then npm run build-storybook; fi
       - name: Run the named browser tests and stories
+        if: steps.named.outputs.has_browser == 'true'
         run: node harness/ci/lane-tests.mjs run browser
       - name: Keep what failed for the next run of this lane
         if: ${{ always() && hashFiles('.local/lane-failed/*.json') != '' }}

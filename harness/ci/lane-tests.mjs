@@ -19,8 +19,9 @@ const PLAYWRIGHT = "node_modules/@playwright/test/cli.js";
 const playwright = (config) => [PLAYWRIGHT, "test", "--config", config, "--no-deps"];
 
 // Each kind: where it runs, which files belong to it and what starts them.
-// draft.yml starts the browser machine when a line contains "e2e/", ".browser.ts",
-// "storybook/" or "stories", so every browser kind needs one of these in its paths.
+// draft.yml starts the browser machine when the list contains "e2e/", ".browser.ts",
+// "check-interactions.mjs" or "setup-layout-stories.ts", so every browser kind needs
+// one of these in its paths.
 const KINDS = {
   root: { group: "root", cwd: ".", files: /^test\/(abi\/)?[^/]+\.test\.ts$/ },
   web: {
@@ -76,7 +77,7 @@ export function parseTests(text) {
       if (!kind || ELSEWHERE.includes(file)) throw new Error(`Not a test that a lane can run: ${file}`);
       if (only && KINDS[kind].runner === "script") throw new Error(`This check takes no filter: ${file}`);
       if (!entries.some((entry) => entry.file === file && entry.only === only))
-        entries.push({ kind, file, ...(only && { only }) });
+        entries.push({ kind, file, named: true, ...(only && { only }) });
     }
   }
   if (entries.length === 0) throw new Error("Name at least one test file");
@@ -223,10 +224,10 @@ const RUNNERS = {
 };
 
 /**
- * Runs entries, the ones that failed last first. Returns whether all passed. A filter
- * must always match a case; `strict` asks the same of a file that is named whole.
+ * Runs entries, the ones that failed last first. Returns whether all passed. An entry
+ * that somebody named must run a case; one chosen for being near may run none.
  */
-export async function runTests(entries, { repeat = 1, strict = true, memory } = {}) {
+export async function runTests(entries, { repeat = 1, memory } = {}) {
   const before = memory && existsSync(memory) ? JSON.parse(readFileSync(memory, "utf8")) : [];
   const failedLast = ({ file }) => before.includes(file);
   const batches = [];
@@ -250,20 +251,21 @@ export async function runTests(entries, { repeat = 1, strict = true, memory } = 
       console.log(`started ${batch.entries.map(({ file }) => file).join(" ")}`);
       const { output, results } = await RUNNERS[batch.runner](KINDS[batch.kind], batch.entries, repeat);
       const seconds = Math.round((Date.now() - began) / 1000);
-      const { only } = batch.entries[0];
-      const ran = ({ cases }) => cases > 0 || !(strict || only);
-      const bad = results.some((result) => result.failed || !ran(result));
+      const { only, named } = batch.entries[0];
+      const good = ({ failed, cases }) => !failed && (cases > 0 || !named);
+      const bad = !results.every(good);
       const title = batch.entries.map(({ file }) => file).join(" ") + (only ? ` :: ${only}` : "");
       console.log(`${bad ? "" : "::group::"}${bad ? "FAILED" : "passed"} ${title} (${seconds} s)`);
       console.log(output);
       if (!bad) console.log("::endgroup::");
       for (const { file, cases, failed } of results) {
-        const verdict = failed ? "failed" : ran({ cases }) ? "passed" : "no case ran";
-        if (verdict !== "passed") console.log(`FAILED ${file}: ${verdict}`);
-        rows.push({ file, only, cases, seconds, verdict });
+        const verdict = failed ? "failed" : cases > 0 ? "passed" : "no case ran";
+        const ok = good({ failed, cases });
+        if (!ok) console.log(`FAILED ${file}: ${verdict}`);
+        rows.push({ file, only, cases, seconds, verdict, ok });
       }
       if (memory) {
-        const failed = rows.filter(({ verdict }) => verdict !== "passed").map(({ file }) => file);
+        const failed = rows.filter(({ ok }) => !ok).map(({ file }) => file);
         const open = before.filter((file) => !rows.some((row) => row.file === file));
         writeFileSync(memory, JSON.stringify([...new Set([...failed, ...open])]) + "\n");
       }
@@ -278,7 +280,7 @@ export async function runTests(entries, { repeat = 1, strict = true, memory } = 
   const summary = `| Test | Result | Cases | Seconds |\n| --- | --- | --- | --- |\n${table.join("")}\n`;
   console.log(summary);
   if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, summary);
-  return rows.length > 0 && rows.every(({ verdict }) => verdict === "passed");
+  return rows.length > 0 && rows.every(({ ok }) => ok);
 }
 
 if (import.meta.main) {

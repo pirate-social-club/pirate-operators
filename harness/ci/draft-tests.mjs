@@ -91,6 +91,7 @@ function select() {
     total += test.seconds;
     files.push(test.file);
   }
+  const whole = named.filter(({ only }) => !only).map(({ file }) => file);
   const filtered = named.filter(({ file, only }) => only && !files.includes(file));
   const touches = (pattern) => changed.some((file) => pattern.test(file));
   const outputs = {
@@ -101,7 +102,7 @@ function select() {
     creator: touches(/^apps\/creator-spike\//),
   };
   mkdirSync(".local", { recursive: true });
-  writeFileSync(PLAN, JSON.stringify({ changed, files, filtered, left, outputs }, null, 2) + "\n");
+  writeFileSync(PLAN, JSON.stringify({ changed, files, whole, filtered, left, outputs }, null, 2) + "\n");
   console.log(`${changed.length} changed files, ${files.length} root tests, ~${Math.round(total)} test seconds`);
   for (const file of files) console.log(`  run  ${file}`);
   for (const { file, only } of filtered) console.log(`  run  ${file} :: ${only}`);
@@ -121,10 +122,10 @@ function select() {
 }
 
 async function run() {
-  const { files, filtered } = JSON.parse(readFileSync(PLAN, "utf8"));
-  const entries = [...files.map((file) => ({ kind: "root", file })), ...filtered];
+  const { files, whole, filtered } = JSON.parse(readFileSync(PLAN, "utf8"));
+  const entries = [...files.map((file) => ({ kind: "root", file, named: whole.includes(file) })), ...filtered];
   if (entries.length === 0) throw new Error("No root test was selected");
-  if (!(await runTests(entries, { strict: false }))) process.exitCode = 1;
+  if (!(await runTests(entries))) process.exitCode = 1;
 }
 
 const mode = process.argv[2];
