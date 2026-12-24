@@ -1,0 +1,31 @@
+name: probe-lasting-limits
+on:
+  push:
+    branches: ['probe/lasting-limits-*']
+permissions:
+  contents: read
+jobs:
+  key-service:
+    strategy:
+      fail-fast: false
+      matrix:
+        code: [before, after]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - if: matrix.code == 'before'
+        run: git checkout 371b691b9d61f07d88f1556c4bec3e5e853a66d9 -- deploy/linux/managed-key-channel.ts
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - if: matrix.code == 'after'
+        run: |
+          npm ci --ignore-scripts --prefix apps/web
+          npm ci --ignore-scripts --prefix apps/community-wizard
+          npm run typecheck
+      - run: node --test --test-reporter=spec test/linux-managed-key-channel.test.ts ${{ matrix.code == 'after' && 'test/linux-community-media-storage.test.ts test/linux-current-authority-dispatch.test.ts test/linux-create-v3-producer.test.ts' || '' }}
