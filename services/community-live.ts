@@ -19,7 +19,6 @@ import {
   type AuthContext,
 } from "../packages/community/accounts.ts";
 import { CommunityError, exact, hashJson, insist, jsonBody, object, publicId, text } from "../packages/community/common.ts";
-import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import {
   LIVE_BROADCAST_VERSION,
   LIVE_ROOM,
@@ -82,7 +81,6 @@ async function requireLiveOffer(env: LiveEnv, origin: string) {
   await requireLiveRoom(env, origin);
 }
 interface LiveAuthorityRuntime {
-  readonly config: CommunityConfig;
   readonly ports: {
     readonly ownerAuthorization?: unknown;
     readonly ownerVerification?: OwnerVerification;

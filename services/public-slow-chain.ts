@@ -86,7 +86,7 @@ const BROADCAST = [
   ["GET", /^\/api\/public\/live-post\/[a-z0-9][a-z0-9-]{1,80}$/],
   // The host: finding it again, its state, its media, its pulse and its end.
   ["GET", /^\/api\/live\/active$/],
-  ["GET", /^\/api\/live\/broadcast\/[a-f0-9-]{36}$/],
+  ["GET", /^\/api\/live\/broadcast\/[a-f0-9-]{36}(?:\/journal)?$/],
   ["PUT", /^\/api\/live\/broadcast\/[a-f0-9-]{36}\/file\/[^/]+$/],
   ["POST", /^\/api\/live\/broadcast\/[a-f0-9-]{36}\/(?:heartbeat|resume|end)$/],
 ] as const;

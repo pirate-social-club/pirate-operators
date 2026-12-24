@@ -579,6 +579,228 @@ for (const left of ["playlist without its feed write","segment still uploading",
   });
 }
 
+// Ways a reload in the middle of a queue can fail to lead back into the Live: a
+// piece or a pulse of the page before arrives while Resume checks; its cut-off
+// request still holds the lease; the feed answers with an older playlist, and
+// the first read of the newest one fails.
+for (const late of ["a piece that arrives meanwhile","a pulse that arrives meanwhile","a lease left behind","a feed that lags behind"] as const) {
+  test("paid interruption: Resume leads back into the live despite "+late,async t=>{
+    const held=latch(),reached=latch();
+    const f=await start(t,async key=>{
+      if(late==="a piece that arrives meanwhile" && key.endsWith("/"+segment(4))) { reached.release(); await held.promise; }
+    });
+    t.after(()=>held.release());
+    await f.put("init.m4s");
+    for(let n=1;n<=3;n++) await f.put(segment(n));
+    await f.play(1);
+    await f.drain();
+    await f.play(2);
+    await f.drain();
+    assert.equal(f.bee.feeds.length,2);
+    let queued:Promise<void>|undefined;
+    if(late==="a piece that arrives meanwhile") {
+      queued=f.put(segment(4));
+      await reached.promise;
+      // Between the check of the journal and the last write.
+      f.bee.control.beforeChunk=async()=>{ held.release(); await queued; };
+      f.bee.control.beforeFeed=async()=>{ held.release(); await queued; };
+    } else if(late==="a pulse that arrives meanwhile") {
+      let sent:Promise<unknown>|undefined;
+      f.bee.control.beforeChunk=f.bee.control.beforeFeed=async()=>{
+        await (sent??=f.route("/heartbeat",'{"failed":false}',f.worker(),f.capture));
+      };
+    } else if(late==="a lease left behind") {
+      await f.db.prepare("UPDATE live_swarm_publications SET lease_owner='cut-off request',lease_expires_at_ms=? "+
+        "WHERE community_id=? AND broadcast_id=?").bind(Date.now()+4_000,...f.scope).run();
+    } else {
+      f.bee.control.beforeFeed=async()=>new Response(f.bee.feeds[0]!.slice(),{headers:{
+        "content-type":"application/octet-stream","swarm-feed-index":index(0),"swarm-feed-index-next":index(1)}});
+      let failed=false;
+      f.bee.control.beforeChunk=async()=>{ if(!failed) { failed=true; return new Response(null,{status:503}); } };
+    }
+    const {revision}=await f.interrupt(11_000);
+    const epoch=crypto.randomUUID();
+    await f.route("/resume",JSON.stringify({revision}),f.worker(),epoch);
+    await queued;
+    f.bee.control.beforeFeed=async()=>{};
+    f.bee.control.beforeChunk=async()=>{};
+    const {current}=await f.state(),pieces=queued?4:3;
+    assert.equal(current.hostCapture.id,epoch);
+    assert.equal(current.hostCapture.continuation?.offset,pieces);
+    // The page that went away can add nothing more, and the new one goes on after it.
+    await assert.rejects(f.put(segment(pieces+1)),errorCode("live_capture_changed"));
+    const port=f.worker();
+    await f.put("init.m4s","next-init",port,{id:epoch});
+    await f.put(segment(1),"next-segment",port,{id:epoch});
+    await f.put("live.m3u8",manifest(1,true),port,{id:epoch});
+    await f.drain();
+    const ended=await f.route("/end","{}",f.worker(),epoch);
+    assert.equal(ended.broadcast?.state,"ended");
+    const replayed=new TextDecoder().decode((await f.worker().readPlaylist(f.view))!);
+    assert.equal(replayed.match(/#EXTINF/g)?.length,pieces+1);
+  });
+}
+
+// Two more ways: a playlist failed before it had a feed slot, so nothing sends it
+// again; and the lease outlasts the time in which Resume could still publish, so
+// the rest of that request would only use up the grace period.
+const leaseFor = (f:Fixture,ms:number) => f.db.prepare(
+  "UPDATE live_swarm_publications SET lease_owner=?,lease_expires_at_ms=? WHERE community_id=? AND broadcast_id=?")
+  .bind(ms ? "cut-off request" : null,ms ? Date.now()+ms : 0,...f.scope).run();
+for (const which of ["older","newest"] as const) {
+  test("paid interruption: Resume settles the "+which+" playlist that failed before it had a slot",async t=>{
+    const f=await start(t);
+    await f.put("init.m4s");
+    for(let n=1;n<=2;n++) await f.put(segment(n));
+    if(which==="newest") await f.play(1);
+    await f.drain();
+    await leaseFor(f,60_000);
+    await f.play(which==="newest" ? 2 : 1);
+    const {sequence}=(await snapshots(f)).at(-1)!;
+    const failed=await f.db.prepare("UPDATE live_swarm_publication_events SET status='failed',attempts=3 "+
+      "WHERE community_id=? AND broadcast_id=? AND sequence=? AND status='pending' AND feed_index IS NULL").bind(...f.scope,sequence).run();
+    assert.equal(failed.meta.changes,1);
+    await leaseFor(f,0);
+    if(which==="older") await f.play(2);
+    await f.drain();
+    const status=async()=>(await snapshots(f)).find(row=>row.sequence===sequence)?.status;
+    assert.equal(await status(),"failed");
+    assert.equal(f.bee.feeds.length,1);
+    const {revision}=await f.interrupt(11_000),epoch=crypto.randomUUID();
+    await f.route("/resume",JSON.stringify({revision}),f.worker(),epoch);
+    assert.equal((await f.state()).current.hostCapture.id,epoch);
+    assert.equal(await status(),which==="newest" ? "confirmed" : "skipped");
+    assert.equal(f.bee.feeds.length,which==="newest" ? 2 : 1);
+  });
+}
+
+for (const newer of ["confirmed","pending"] as const) {
+  test("paid interruption: an older failed playlist is settled at once behind a "+newer+" one, whoever has the lease",async t=>{
+    const f=await start(t);
+    await f.put("init.m4s");
+    for(let n=1;n<=3;n++) await f.put(segment(n));
+    // Only a confirmed playlist puts it on air. Before that there is nothing to resume.
+    await f.play(1);
+    await f.drain();
+    assert.equal((await f.state()).admission,"live");
+    await leaseFor(f,60_000);
+    await f.play(2);
+    await f.db.prepare("UPDATE live_swarm_publication_events SET status='failed',attempts=3 "+
+      "WHERE community_id=? AND broadcast_id=? AND kind='playlist' AND status='pending'").bind(...f.scope).run();
+    if(newer==="confirmed") {
+      await leaseFor(f,0);
+      await f.play(3);
+      await f.drain();
+      await leaseFor(f,60_000);
+    } else await f.play(3);
+    const status=async()=>(await snapshots(f)).map(row=>row.status),sent=f.bee.feeds.length;
+    assert.deepEqual(await status(),["confirmed","failed",newer]);
+    const {revision}=await f.interrupt(11_000);
+    await assert.rejects(f.route("/resume",JSON.stringify({revision}),f.worker(),crypto.randomUUID()),errorCode("live_resume_pending"));
+    assert.deepEqual(await status(),["confirmed","skipped",newer]);
+    assert.equal(f.bee.feeds.length,sent);
+  });
+}
+
+test("paid interruption: a recovery turn that began before a newer playlist never sends the older one after it",async t=>{
+  const claiming=latch(),claim=latch();
+  let holdClaim=false,reopened:(()=>Promise<void>)|undefined;
+  const f=await start(t,undefined,db=>new Proxy(db,{get(target,name){
+    if(name!=="prepare") {
+      const value=Reflect.get(target,name);
+      return typeof value==="function" ? value.bind(target) : value;
+    }
+    return (sql:string)=>{
+      const statement=target.prepare(sql),recovery=holdClaim && /SET lease_owner=\?/.test(sql),
+        resume=!!reopened && /UPDATE live_swarm_publication_events .*kind='media' OR/s.test(sql);
+      if(!recovery && !resume) return statement;
+      return {bind:(...args:unknown[])=>({run:async()=>{
+        if(recovery) { holdClaim=false; claiming.release(); await claim.promise; }
+        const result=await statement.bind(...args).run(),next=reopened;
+        if(resume) { reopened=undefined; await next?.(); }
+        return result;
+      }})};
+    };
+  }}));
+  t.after(()=>claim.release());
+  await f.put("init.m4s");
+  for(let n=1;n<=2;n++) await f.put(segment(n));
+  await f.drain();
+  await leaseFor(f,60_000);
+  await f.play(1);
+  const older=(await snapshots(f)).at(-1)!.sequence,status=async()=>(await snapshots(f)).map(row=>row.status);
+  // It reads which file is the newest, and then waits for the lease.
+  holdClaim=true;
+  const recovering=f.recoverScheduled();
+  await claiming.promise;
+  await f.db.prepare("UPDATE live_swarm_publication_events SET status='failed',attempts=3 "+
+    "WHERE community_id=? AND broadcast_id=? AND sequence=?").bind(...f.scope,older).run();
+  await leaseFor(f,0);
+  await f.play(2);
+  await f.drain();
+  assert.deepEqual(await status(),["failed","confirmed"]);
+  const {revision}=await f.interrupt(11_000),epoch=crypto.randomUUID();
+  let turned=false;
+  // The recovery gets the lease before Resume does.
+  reopened=async()=>{ claim.release(); await recovering; turned=true; };
+  await f.route("/resume",JSON.stringify({revision}),f.worker(),epoch);
+  assert.ok(turned);
+  assert.deepEqual(f.bee.history,[render(manifest(2))]);
+  assert.deepEqual(await status(),["skipped","confirmed"]);
+  const {current}=await f.state();
+  assert.equal(current.hostCapture.id,epoch);
+  assert.equal(current.hostCapture.continuation?.offset,2);
+});
+
+test("paid interruption: Resume settles a playlist whose file the storage refused for a second",async t=>{
+  const f=await start(t),pieces=31,media=new Set(["init.m4s",...Array.from({length:pieces},(_,i)=>segment(i+1))].map(name=>sha(bytes(name))));
+  await f.put("init.m4s");
+  for(let n=1;n<=pieces;n++) await f.put(segment(n));
+  await f.play(1);
+  await f.drain();
+  // Only a playlist too long for a feed slot is a file, and it is stored before it has a slot.
+  // Its three attempts take about a second. Count them, so that a slow machine tests the same.
+  let attempts=0;
+  f.bee.control.beforeFile=async reference=>{
+    if(media.has(reference)) return;
+    if(++attempts<=3) throw new Error("fixture storage refuses");
+  };
+  await f.play(pieces);
+  await f.drain();
+  const last=async()=>(await snapshots(f)).at(-1)!;
+  assert.equal((await last()).status,"failed");
+  assert.equal(attempts,3);
+  assert.equal(f.bee.feeds.length,1);
+  const {revision}=await f.interrupt(11_000),epoch=crypto.randomUUID();
+  await f.route("/resume",JSON.stringify({revision}),f.worker(),epoch);
+  const {current}=await f.state();
+  assert.equal(current.hostCapture.id,epoch);
+  assert.equal(current.hostCapture.continuation?.offset,pieces);
+  assert.equal((await last()).status,"confirmed");
+  assert.equal(f.bee.feeds.length,2);
+  assert.equal(f.bee.history.at(-1),render(manifest(pieces)));
+});
+
+test("paid interruption: Resume that can publish nothing more answers at once, and the next one succeeds",async t=>{
+  const f=await start(t);
+  await f.put("init.m4s");
+  for(let n=1;n<=2;n++) await f.put(segment(n));
+  await f.play(1);
+  await f.drain();
+  await leaseFor(f,12_000);
+  await f.play(2);
+  const {revision}=await f.interrupt(11_000),epoch=crypto.randomUUID(),body=JSON.stringify({revision});
+  const asked=performance.now();
+  await assert.rejects(f.route("/resume",body,f.worker(),epoch),errorCode("live_resume_pending"));
+  const waited=performance.now()-asked;
+  assert.ok(waited>8_000 && waited<14_000,Math.round(waited)+" ms");
+  // As the page does it.
+  await pause(1_000);
+  await f.route("/resume",body,f.worker(),epoch);
+  assert.equal((await f.state()).current.hostCapture.id,epoch);
+  assert.equal((await snapshots(f)).at(-1)?.status,"confirmed");
+});
+
 test("paid grace expiry: cold recovery appends both sides of a lagging snapshot once",async t=>{
   const f=await crossing(t);
   await f.interrupt(41_000);
