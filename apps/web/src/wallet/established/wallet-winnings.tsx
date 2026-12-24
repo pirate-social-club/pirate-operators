@@ -1,4 +1,5 @@
 // Independently ported 2026-11-11; exact source/blob and adaptations: docs/archive/lanes/v1/v1-wallet-owner-parity-20261111.md.
+import type { JSX } from "@solidjs/web";
 import {
   For,
   Show,
@@ -11,11 +12,15 @@ import {
 import {
   Button,
   Card,
+  cn,
+  IconCaretRight,
+  IconGift,
   Modal,
   ModalContent,
   ModalDescription,
   ModalHeader,
   ModalTitle,
+  Spinner,
   Type,
 } from "../../design-system.ts";
 import type {
@@ -24,16 +29,21 @@ import type {
   RewardWalletView,
 } from "../../../../../packages/rewards/contracts.ts";
 import type { LocaleCode } from "../../locale.ts";
-import { drawingStatus } from "../reward-status.ts";
+import { liveStatusLocaleAttrs } from "../../live-status-locale.ts";
+import { StatusGlyph } from "../../ui/error-state.tsx";
+import { walletStatusMessage, type WalletStatusKey } from "../wallet-status-locale.ts";
 type RewardClaimData = {
   credits(): Promise<{ items: readonly RewardCredit[] }>;
   claim(id: string): Promise<{ outcome: ClaimOutcome; credit: RewardCredit }>;
 };
 import {
+  activityViews,
+  claimCard,
+  ClaimStillOpenError,
   claimStep,
   verifyToClaimUrl,
-  winningViews,
-  type WinningView,
+  type ActivityView,
+  type ClaimCard,
 } from "./winnings-model.ts";
 
 const TERMINAL_CLAIM_ERROR_CODES = new Set([
@@ -41,7 +51,6 @@ const TERMINAL_CLAIM_ERROR_CODES = new Set([
   "reward_claim_not_available",
   "reward_verification_expired",
 ]);
-const REWARD_UNAVAILABLE_NOTICE = "This reward can no longer be claimed.";
 
 function isTerminalClaimUnavailableError(error: unknown): boolean {
   if (!error || typeof error !== "object") return false;
@@ -53,7 +62,7 @@ function isTerminalClaimUnavailableError(error: unknown): boolean {
 
 export type WalletWinningsProps = Readonly<{
   data: Pick<RewardClaimData, "credits" | "claim">;
-  /** A claim to resume once, after returning from the palm scan. */
+  /** The prize that asked for the palm scan. After it, every prize is claimed. */
   resumeCreditId?: string;
   navigate?: (url: string) => void | Promise<void>;
   currentCredits?: readonly RewardCredit[];
@@ -70,15 +79,92 @@ export type WalletWinningsProps = Readonly<{
   chainId?: number;
 }>;
 
+/** A ticket, drawn like the kit's icons, which have none. */
+function TicketIcon() {
+  return (
+    <svg aria-hidden="true" class="size-5" viewBox="0 0 256 256" fill="none" stroke="currentColor" stroke-width="16" stroke-linejoin="round">
+      <path d="M32 64H224V100A28 28 0 0 0 224 156V192H32V156A28 28 0 0 0 32 100Z" />
+      <path d="M160 64V192" />
+    </svg>
+  );
+}
+
+function RowIcon(props: { kind: ActivityView["kind"]; muted?: boolean }) {
+  return (
+    <span
+      class={cn(
+        "grid size-10 shrink-0 place-items-center rounded-full bg-muted",
+        props.kind === "prize" && !props.muted ? "text-warning" : "text-muted-foreground",
+      )}
+    >
+      <Show when={props.kind === "prize"} fallback={<TicketIcon />}>
+        <IconGift class="size-5" />
+      </Show>
+    </span>
+  );
+}
+
+function ActivityRow(props: { view: ActivityView; onMore: () => void }) {
+  const content = () => (
+    <>
+      <RowIcon kind={props.view.kind} muted={props.view.state === "expired"} />
+      <span class="flex min-w-0 flex-1 flex-col text-start">
+        <Type as="span" variant="body-strong"><bdi>{props.view.name}</bdi></Type>
+        <Show when={props.view.line}>
+          <Type
+            as="span"
+            variant="caption"
+            class={cn("text-sm", props.view.state === "cannotClaim" && "text-warning")}
+          >
+            {props.view.line}
+          </Type>
+        </Show>
+      </span>
+      <Type
+        as="span"
+        variant="body-strong"
+        class={cn(
+          "shrink-0",
+          props.view.state === "paid" && "text-success",
+          (props.view.kind === "drawing" || props.view.state === "expired") && "text-muted-foreground",
+        )}
+      >
+        <bdi>{props.view.end}</bdi>
+      </Type>
+    </>
+  );
+  return (
+    <li>
+      <Show
+        when={props.view.more}
+        fallback={<div class="flex min-h-16 items-center gap-3 py-2">{content()}</div>}
+      >
+        <button
+          type="button"
+          class="flex min-h-16 w-full items-center gap-3 rounded-md py-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          onClick={() => props.onMore()}
+        >
+          {content()}
+          <IconCaretRight class="size-5 shrink-0 text-muted-foreground rtl:-scale-x-100" />
+        </button>
+      </Show>
+    </li>
+  );
+}
+
 /** Spec 015 §5.2a: held pool winnings and the verify-to-claim action. */
 export function WalletWinnings(props: WalletWinningsProps) {
   const [credits, setCredits] = createSignal<readonly RewardCredit[]>();
   const [loaded, setLoaded] = createSignal(false);
   const [failed, setFailed] = createSignal(false);
-  const [leaving, setLeaving] = createSignal(false);
-  const [busy, setBusy] = createSignal<string>();
+  const [busy, setBusy] = createSignal(false);
   const [notice, setNotice] = createSignal("");
-  const [confirming, setConfirming] = createSignal<WinningView>();
+  const [confirming, setConfirming] = createSignal<ClaimCard>();
+  const [more, setMore] = createSignal<ActivityView>();
+  const locale = () => props.locale ?? "en";
+  const attrs = () => liveStatusLocaleAttrs(locale());
+  const t = (key: WalletStatusKey, values?: Record<string, string>) =>
+    walletStatusMessage(locale(), key, values);
   let alive = true;
   let lastResumed: string | undefined;
   onCleanup(() => {
@@ -100,50 +186,57 @@ export function WalletWinnings(props: WalletWinningsProps) {
     }
   };
 
-  const claim = async (creditId: string, resumed: boolean) => {
-    setBusy(creditId);
+  /** One prize after another, each asked for once. One scan is enough for all. */
+  const claim = async (creditIds: readonly string[], resumed: boolean) => {
+    setBusy(true);
     setNotice("");
+    let lapsed = false, unconfirmed = false;
     try {
-      const result = await props.data.claim(creditId);
-      setCredits((current) =>
-        current?.map((item) =>
-          item.credit_id === creditId ? result.credit : item,
-        ),
-      );
-      const step = claimStep(result.outcome);
-      if (step.kind === "verify") {
-        if (resumed) {
-          setNotice(
-            "Couldn’t claim with this scan. Scan again.",
-          );
+      for (const [index, creditId] of creditIds.entries()) {
+        // An answer can say something about the prizes behind it too.
+        if (index > 0 && !card()?.creditIds.includes(creditId)) continue;
+        let result: Awaited<ReturnType<RewardClaimData["claim"]>>;
+        try {
+          result = await props.data.claim(creditId);
+        } catch (error) {
+          if (!alive) return;
+          if (isTerminalClaimUnavailableError(error)) {
+            lapsed = true;
+            await load();
+            if (!alive) return;
+            continue;
+          }
+          unconfirmed = true;
+          // Nobody knows how this one ended, so no other one is asked for.
+          if (!(error instanceof ClaimStillOpenError)) break;
+          continue;
+        }
+        if (!alive) return;
+        setCredits((current) =>
+          current?.map((item) =>
+            item.credit_id === creditId ? result.credit : item,
+          ),
+        );
+        const step = claimStep(result.outcome);
+        if (step.kind === "verify") {
+          if (resumed) {
+            setNotice(t("palmClaimNotReady"));
+            return;
+          }
+          await navigate(verifyToClaimUrl(creditId));
           return;
         }
-        setLeaving(true);
-        await navigate(verifyToClaimUrl(creditId));
-        return;
+        // The palm belongs to another account, for every prize of this one.
+        if (step.kind === "held") break;
+        if (step.kind === "unavailable") lapsed = true;
       }
-      if (step.kind === "support") {
-        setNotice(
-          "Your winnings are held.",
-        );
-      }
-      if (step.kind === "unavailable")
-        setNotice(REWARD_UNAVAILABLE_NOTICE);
-    } catch (error) {
-      if (isTerminalClaimUnavailableError(error)) {
-        setCredits((current) =>
-          current?.filter((item) => item.credit_id !== creditId),
-        );
-        await load();
-        if (alive) setNotice(REWARD_UNAVAILABLE_NOTICE);
-        return;
-      }
-      if (alive) setNotice("Couldn’t confirm the claim. Try again.");
+      if (!alive) return;
+      if (unconfirmed) setNotice(t("claimUnconfirmed"));
+      else if (lapsed) setNotice(t("rewardUnavailable"));
+    } catch {
+      if (alive) setNotice(t("claimUnconfirmed"));
     } finally {
-      if (alive) {
-        setBusy(undefined);
-        setLeaving(false);
-      }
+      if (alive) setBusy(false);
     }
   };
 
@@ -169,149 +262,168 @@ export function WalletWinnings(props: WalletWinningsProps) {
       void Promise.resolve().then(() => {
         if (!alive) return;
         props.onResumeConsumed?.();
-        return claim(resume, true);
+        const others = card()?.creditIds.filter((id) => id !== resume) ?? [];
+        return claim([resume, ...others], true);
       });
     },
   );
 
-  const views = createMemo(() =>
-    winningViews(
-      (props.currentCredits ?? credits() ?? []).filter(
-        (credit) =>
-          props.chainId === undefined || credit.chain_id === props.chainId,
-      ),
-      props.locale,
-    ),
-  );
-  const claimable = () => views().filter((view) => view.canClaim);
-  const others = () => views().filter((view) => !view.canClaim);
-  const drawings = () =>
-    (props.drawings ?? []).filter((drawing) => drawingStatus(drawing) !== null);
+  const known = () =>
+    (props.currentCredits ?? credits() ?? []).filter(
+      (credit) =>
+        props.chainId === undefined || credit.chain_id === props.chainId,
+    );
+  const card = createMemo(() => claimCard(known(), locale()));
+  const activity = createMemo(() => activityViews(known(), props.drawings, locale()));
   return (
     <div
       role="group"
       aria-label="Pool winnings"
-      class="mx-auto mt-4 flex w-full max-w-[640px] flex-col gap-4"
+      {...attrs()}
+      class="mx-auto mt-5 flex w-full max-w-[640px] flex-col gap-5"
     >
-      <Card class="flex flex-col p-6">
-        <Type variant="overline" class="text-xs">Rewards</Type>
-        <Show when={failed()}>
-          <Type role="alert">Couldn’t load your winnings.</Type>
-          <Button variant="outline" onClick={() => void load()}>
-            Try again
-          </Button>
-        </Show>
-        <Show when={!failed() && claimable().length === 0}>
-          <Type variant="body-strong" class="text-xl">0</Type>
-        </Show>
-        <ul class="flex flex-col divide-y divide-border-soft">
-          <For each={claimable()}>
-            {(view) => (
-              <li class="flex items-center justify-between gap-3 py-3 last:pb-0">
-                <div class="flex min-w-0 flex-col">
-                  <Type variant="body-strong">{view.amount}</Type>
-                  <Type variant="caption" class="text-sm">{view.source}</Type>
-                  <Type variant="caption" class="text-sm" dir="auto">{view.detail}</Type>
-                </div>
-                <Button
-                  class="shrink-0"
-                  disabled={props.disabled || busy() !== undefined || leaving()}
-                  onClick={() => setConfirming(view)}
+      <Show when={failed()}>
+        <Type role="alert">{t("winningsUnavailable")}</Type>
+        <Button variant="outline" onClick={() => void load()}>
+          {t("tryAgain")}
+        </Button>
+      </Show>
+      <Show when={card()}>
+        {(prizes) => (
+          <Card class="flex items-center gap-3 p-4">
+            <RowIcon kind="prize" />
+            <div class="flex min-w-0 flex-1 flex-col">
+              <Type variant="body-strong">{t("youWon", { amount: prizes().amount })}</Type>
+              <Show when={prizes().line}>
+                <Type
+                  variant="caption"
+                  class={cn("text-sm", prizes().ending && "text-warning")}
                 >
-                  {busy() === view.creditId ? "Claiming…" : "Claim"}
-                </Button>
-              </li>
-            )}
-          </For>
-        </ul>
-      </Card>
-      <Show when={others().length > 0 || drawings().length > 0}>
-        <section class="flex flex-col">
-          <Type as="h2" variant="caption" class="border-b border-border-soft pb-2">
-            Activity
-          </Type>
-          <ul class="flex flex-col divide-y divide-border-soft">
-            <For each={others()}>
-              {(view) => (
-                <li class="flex flex-col py-3">
-                  <div class="flex items-baseline justify-between gap-3">
-                    <Type variant="body-strong">{view.amount}</Type>
-                    <Type
-                      variant="caption"
-                      class={
-                        view.status === "Paid" ? "text-success"
-                          : view.status === "On hold" ? "text-warning" : undefined
-                      }
-                    >
-                      {view.status}
-                    </Type>
-                  </div>
-                  <Type variant="caption" class="text-sm">{view.source}</Type>
-                  <Show when={view.detail}>
-                    {(detail) => <Type variant="caption" class="text-sm">{detail()}</Type>}
-                  </Show>
-                </li>
-              )}
-            </For>
-            <For each={drawings()}>
-              {(drawing) => (
-                <li class="py-3">
-                  <Type variant="caption" class="text-sm">
-                    {new Date(drawing.cutoffAt).toLocaleDateString(undefined, { day: "numeric", month: "short" })}:{" "}
-                    {drawingStatus(drawing)}
-                  </Type>
-                </li>
-              )}
-            </For>
-          </ul>
-        </section>
+                  <bdi>{prizes().line}</bdi>
+                </Type>
+              </Show>
+            </div>
+            {/* The word keeps its room under the spinner, so nothing moves. */}
+            <Button
+              class="relative h-11 shrink-0"
+              aria-label={t("claim")}
+              aria-busy={busy() ? "true" : undefined}
+              disabled={props.disabled || busy()}
+              onClick={() => setConfirming(prizes())}
+            >
+              <span class={busy() ? "invisible" : undefined}>{t("claim")}</span>
+              <Show when={busy()}>
+                <span class="absolute inset-0 grid place-items-center">
+                  <Spinner class="size-5" decorative />
+                </span>
+              </Show>
+            </Button>
+          </Card>
+        )}
       </Show>
       <Show when={notice().length > 0}>
         <Type role="alert" class="text-destructive-text">
           {notice()}
         </Type>
       </Show>
+      <Show when={activity().length > 0}>
+        <section class="flex flex-col gap-1">
+          <Type as="h2" variant="caption" class="text-sm">
+            {t("activity")}
+          </Type>
+          <ul class="flex flex-col">
+            <For each={activity()}>
+              {(view) => <ActivityRow view={view} onMore={() => setMore(view)} />}
+            </For>
+          </ul>
+        </section>
+      </Show>
       <Show when={confirming()}>
-        {(view) => (
-          <Modal
-            open
-            onOpenChange={(open) => {
-              if (!open) setConfirming(undefined);
-            }}
+        {(prizes) => (
+          <Sheet
+            dir={attrs().dir}
+            title={t("claimTitle", { amount: prizes().amount })}
+            line={t("claimPaysTo", { name: props.walletLabel })}
+            onClose={() => setConfirming(undefined)}
           >
-            <ModalContent
-              mobileSide="bottom"
-              class="flex w-full flex-col gap-4 px-5 pb-6 pt-4 md:max-w-[480px] md:p-6"
+            <Button
+              class="h-12 w-full"
+              onClick={() => {
+                const { creditIds } = prizes();
+                setConfirming(undefined);
+                void claim(creditIds, false);
+              }}
             >
-              <ModalHeader class="gap-1.5 text-start">
-                <ModalTitle>Claim {view().amount}</ModalTitle>
-                <ModalDescription>
-                  Pays to {props.walletLabel}’s wallet.
-                </ModalDescription>
-              </ModalHeader>
-              <div class="flex w-full flex-col gap-2">
-                <Button
-                  class="h-12 w-full"
-                  onClick={() => {
-                    const { creditId } = view();
-                    setConfirming(undefined);
-                    void claim(creditId, false);
-                  }}
-                >
-                  Claim
-                </Button>
-                <Button
-                  variant="outline"
-                  class="h-12 w-full"
-                  onClick={() => setConfirming(undefined)}
-                >
-                  Cancel
-                </Button>
-              </div>
-            </ModalContent>
-          </Modal>
+              {t("claim")}
+            </Button>
+            <Button
+              variant="outline"
+              class="h-12 w-full"
+              onClick={() => setConfirming(undefined)}
+            >
+              {t("cancel")}
+            </Button>
+          </Sheet>
+        )}
+      </Show>
+      <Show when={more()}>
+        {(view) => (
+          <Sheet
+            dir={attrs().dir}
+            mark={view().state === "cannotClaim" ? "recoverable" : "uncertain"}
+            title={view().line}
+            line={view().more!}
+            onClose={() => setMore(undefined)}
+          >
+            <Button
+              variant="outline"
+              class="h-12 w-full"
+              onClick={() => setMore(undefined)}
+            >
+              {t("close")}
+            </Button>
+          </Sheet>
         )}
       </Show>
     </div>
+  );
+}
+
+function Sheet(props: {
+  dir?: "ltr" | "rtl";
+  mark?: "recoverable" | "uncertain";
+  title: string;
+  line: string;
+  onClose: () => void;
+  children: JSX.Element;
+}) {
+  return (
+    <Modal
+      open
+      onOpenChange={(open) => {
+        if (!open) props.onClose();
+      }}
+    >
+      <ModalContent
+        mobileSide="bottom"
+        hideCloseButtonOnMobile
+        dir={props.dir}
+        class="flex w-full flex-col gap-5 px-5 pb-6 pt-4 md:max-w-[480px] md:p-6"
+      >
+        <div aria-hidden="true" class="mx-auto h-1 w-12 shrink-0 rounded-full bg-muted md:hidden" />
+        <Show when={props.mark}>
+          {(mark) => (
+            <div class="mx-auto">
+              <StatusGlyph kind={mark()} size="page" />
+            </div>
+          )}
+        </Show>
+        <ModalHeader class="gap-1.5 pe-0 text-center md:px-8">
+          <ModalTitle>{props.title}</ModalTitle>
+          <ModalDescription>{props.line}</ModalDescription>
+        </ModalHeader>
+        <div class="flex w-full flex-col gap-2">{props.children}</div>
+      </ModalContent>
+    </Modal>
   );
 }

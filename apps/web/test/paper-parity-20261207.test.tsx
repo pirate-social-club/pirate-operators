@@ -576,7 +576,7 @@ describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2X
 
     expect(host.textContent).toContain("Balance");
     expect(host.textContent).not.toContain("Total balance");
-    expect(host.textContent).toContain("test USDm");
+    expect(host.textContent).toContain("You won $5.00Harbor Lights");
     expect(host.textContent).not.toContain("USDC");
 
     const claimBtn = Array.from(host.querySelectorAll("button")).find(
@@ -799,10 +799,9 @@ describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2X
       window.history.replaceState(null, "", "/wallet");
       const wallet = nativeWallet();
       await vi.waitFor(() =>
-        expect(wallet.host.textContent).toMatch(/Claim by \w+ \d+, 2026/),
+        expect(wallet.host.textContent).toContain("You won $5.00Harbor Lights"),
       );
       expect(wallet.intent).not.toHaveBeenCalled();
-      expect(wallet.host.textContent).toContain("Lottery win · Harbor Lights · ");
 
       // Cancel on the first sheet claims nothing.
       await press(wallet.host, "Claim");
@@ -907,7 +906,7 @@ describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2X
         await new Promise((done) => setTimeout(done, 50));
         expect(document.body.querySelector('[role="dialog"]')).toBeNull();
         expect(location.pathname + location.search).toBe("/wallet");
-        expect(wallet.host.textContent).toMatch(/Claim by \w+ \d+, 2026/);
+        expect(wallet.host.textContent).toContain("You won $5.00Harbor Lights");
         expect(wallet.host.textContent).not.toContain("aborted");
         expect(wallet.launched).toEqual([]);
         expect(requests).toHaveLength(1);

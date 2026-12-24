@@ -418,8 +418,8 @@ iphoneTest("Wallet puts an earned credit before prior claims and drawing history
   const winnings = page.getByRole("group", { name: "Pool winnings" });
   const claim = winnings.getByRole("button", { name: "Claim", exact: true });
   await expect(claim).toBeEnabled();
-  const prior = winnings.getByText("Claimed", { exact: true });
-  const history = winnings.getByText(/This drawing had no prize/);
+  const prior = winnings.getByText("Not paid yet", { exact: true });
+  const history = winnings.getByText("No prize", { exact: true });
   await expect(prior).toBeVisible();
   await expect(history).toBeVisible();
   const top = await claim.evaluate((el) => el.getBoundingClientRect().top);
@@ -443,10 +443,10 @@ iphoneTest("claim survives reload, credits stay separate from balance, and the l
   await page.goto(origin + "/wallet");
   await expectZeroBalance(page);
   await expect(page.getByText("Balance", { exact: true })).toBeVisible();
-  await expect(page.getByText("0.18 test USDm", { exact: true })).toBeVisible();
-  await expect(page.getByText(/This drawing had no prize\./)).toBeVisible();
+  await expect(page.getByText("You won $0.18", { exact: true })).toBeVisible();
+  await expect(page.getByText("No prize", { exact: true })).toBeVisible();
   await expect(
-    page.getByText(/You did not qualify for this drawing\./),
+    page.getByText("Not entered", { exact: true }),
   ).toBeVisible();
   await expect(page.getByText(/Claimable royalties|Base Sepolia/)).toHaveCount(
     0,
@@ -465,7 +465,7 @@ iphoneTest("claim survives reload, credits stay separate from balance, and the l
   expect(f.intents()).toBe(1);
   f.verify();
   await expect(
-    page.getByText("Waiting to be paid. The community pays each prize by hand.", {
+    page.getByText("Not paid yet", {
       exact: true,
     }),
   ).toBeVisible();
@@ -476,7 +476,7 @@ iphoneTest("claim survives reload, credits stay separate from balance, and the l
     .getByRole("button", { name: "Refresh balances", exact: true })
     .click();
   await expect(
-    page.getByText("Paid", { exact: true }),
+    page.getByText("+$0.18", { exact: true }),
   ).toBeVisible();
   await expect(page.getByText("$0.18", { exact: true })).toHaveCount(1);
   await expect(
@@ -675,7 +675,7 @@ iphoneTest("phone Open Very hands off to the verifier on the first click and nev
 
   f.verify();
   await expect(
-    page.getByText("Waiting to be paid. The community pays each prize by hand.", {
+    page.getByText("Not paid yet", {
       exact: true,
     }),
   ).toBeVisible();
@@ -769,7 +769,7 @@ for (const [label, width, qrWidth] of [
 
     f.verify();
     await expect(
-      page.getByText("Waiting to be paid. The community pays each prize by hand.", {
+      page.getByText("Not paid yet", {
         exact: true,
       }),
     ).toBeVisible();
@@ -917,7 +917,7 @@ iphoneTest("ordinary browser without a veros:// handler leaves no about:blank ta
 
   f.verify();
   await expect(
-    page.getByText("Waiting to be paid. The community pays each prize by hand.", {
+    page.getByText("Not paid yet", {
       exact: true,
     }),
   ).toBeVisible();
@@ -950,7 +950,7 @@ iphoneTest("delayed post-verify credits read aborted by claim refresh keeps /wal
   await verified;
 
   await expect(
-    page.getByText("Waiting to be paid. The community pays each prize by hand.", {
+    page.getByText("Not paid yet", {
       exact: true,
     }),
   ).toBeVisible();
@@ -973,7 +973,7 @@ iphoneTest("delayed post-verify credits read aborted by claim refresh keeps /wal
   // Full reload must keep claim count at 2 (initial + 1 accepted, zero extra claim POST).
   await page.reload();
   await expect(
-    page.getByText("Waiting to be paid. The community pays each prize by hand.", {
+    page.getByText("Not paid yet", {
       exact: true,
     }),
   ).toBeVisible();
@@ -993,7 +993,7 @@ iphoneTest("410 reward_credit_expired during verification stops polling, drops e
   page.on("pageerror", (err) => pageErrors.push(String(err)));
   const f = await fixture(page);
   await page.goto(origin + "/wallet");
-  await expect(page.getByText("0.18 test USDm", { exact: true })).toBeVisible();
+  await expect(page.getByText("You won $0.18", { exact: true })).toBeVisible();
 
   await claimWin(page);
   await page.getByRole("button", { name: "Open Very", exact: true }).click();
@@ -1007,7 +1007,7 @@ iphoneTest("410 reward_credit_expired during verification stops polling, drops e
     }),
   ).toBeVisible();
   await expect(page.locator('[role="dialog"]')).toHaveCount(0);
-  await expect(page.getByText("0.18 test USDm", { exact: true })).toHaveCount(0);
+  await expect(page.getByText("You won $0.18", { exact: true })).toHaveCount(0);
   expect(new URL(page.url()).pathname + new URL(page.url()).search).toBe(
     "/wallet",
   );
@@ -1026,7 +1026,7 @@ iphoneTest("opening intent with null launch_url stops polling, says that Very di
   const f = await fixture(page);
   f.setOpeningIntent(true);
   await page.goto(origin + "/wallet");
-  await expect(page.getByText("0.18 test USDm", { exact: true })).toBeVisible();
+  await expect(page.getByText("You won $0.18", { exact: true })).toBeVisible();
 
   await claimWin(page);
   await page.getByRole("button", { name: "Open Very", exact: true }).click();

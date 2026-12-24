@@ -16,6 +16,7 @@ import {
   assertRewardCreditOwner,
 } from "./private-reward-scope.ts";
 import { rewardSummary } from "./reward-status.ts";
+import { ClaimStillOpenError } from "./established/winnings-model.ts";
 import { rewardWalletIdentity } from "./hosted-send.ts";
 import {
   isNativeVerifierScheme,
@@ -312,7 +313,11 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     const image = await QRCode.toDataURL(url, { width: 672, margin: 2 });
     if (currentVerification(serial)) setQr(image);
   }
-  async function refreshWallet(current = active, keepNotice = false) {
+  /** The prizes as just read, or nothing when another read took over. */
+  async function refreshWallet(
+    current = active,
+    keepNotice = false,
+  ): Promise<RewardCredit[] | undefined> {
     if (!current()) return;
     const serial = ++refreshSerial;
     const belongs = () => active() && current() && serial === refreshSerial;
@@ -390,6 +395,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     if (!keepNotice) clearNotice();
     if (kept === null) refreshed();
     else refreshFailed();
+    return rows;
   }
   async function refresh() {
     const serial = verificationSerial;
@@ -887,8 +893,21 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
           isTerminalClaimUnavailableError(error)
         ) {
           await handleTerminalClaimUnavailable(serial, { showNotice: false });
+          throw error;
         }
-        throw error;
+        if (!currentVerification(serial) || rewardAuthorityLost(error)) throw error;
+        // The claim may have arrived although its answer did not, so the prize
+        // is read again before anything is said about it.
+        let rows: RewardCredit[] | undefined;
+        try {
+          rows = await refreshWallet(() => currentVerification(serial));
+        } catch {
+          throw error;
+        }
+        const now = rows?.find((credit) => credit.credit_id === id);
+        if (!now || !currentVerification(serial)) throw error;
+        if (now.claim.status === "unclaimed") throw new ClaimStillOpenError();
+        return { outcome: now.claim.status, credit: now };
       }
       if (currentVerification(serial)) {
         const owner = view() ? rewardWalletOwner(view()!) : null;
