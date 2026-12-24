@@ -157,6 +157,12 @@ test("an upgraded community comes back from its copy on a new machine", { timeou
     assert.equal((await f.call("/api/session", { headers: { cookie } })).status, 401);
   Object.assign(f.owner, await f.signIn(f.hosted.accounts.controller));
   Object.assign(f.member, await f.signIn(f.hosted.accounts.stranger));
+  // The member goes on with the lesson, and the finished ones are still listed.
+  const lesson = await f.call(`/api/study/lessons/${lessonId}`, { headers: { cookie: f.member.cookie, origin: f.origin,
+    "x-csrf-token": f.member.csrf, "x-study-account": f.member.wallet } });
+  assert.equal(lesson.status, 200, lesson.body.toString("utf8"));
+  const { status, progress, current } = JSON.parse(lesson.body.toString("utf8"));
+  assert.deepEqual([status, progress.resolved, progress.total, current.line.text], ["active", 3, 10, "Line 4"]);
   const after = await f.observe(), kept = await f.storedRows();
   for (const [label, read] of Object.entries(before)) if (!/session/.test(label))
     assert.deepEqual(after[label], read, label);
@@ -165,12 +171,6 @@ test("an upgraded community comes back from its copy on a new machine", { timeou
   const gone = Object.entries(rows).filter(([table]) => !moving.has(table)).flatMap(([table, saved]) =>
     saved.filter((row) => !(kept[table] ?? []).includes(row)).map((row) => `${table}: ${String(row).slice(0, 200)}`));
   assert.deepEqual(gone, []);
-
-  const lesson = await f.call(`/api/study/lessons/${lessonId}`, { headers: { cookie: f.member.cookie, origin: f.origin,
-    "x-csrf-token": f.member.csrf, "x-study-account": f.member.wallet } });
-  assert.equal(lesson.status, 200, lesson.body.toString("utf8"));
-  const { status, progress, current } = JSON.parse(lesson.body.toString("utf8"));
-  assert.deepEqual([status, progress.resolved, progress.total, current.line.text], ["active", 3, 10, "Line 4"]);
 
   // The owner releases payouts. A member cannot.
   const release = async (who: typeof f.owner) => {
