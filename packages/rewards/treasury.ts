@@ -201,6 +201,16 @@ export class RewardTreasury {
         )
         .first();
       insist(!payment, "reward_cost_matches_payment", 409);
+      // A database that came back from a copy may have lost this payment and still
+      // owe the prize. As an expense, it would leave that prize to be paid again.
+      const owed = verified.payOnce && await this.store
+        .statement(
+          "SELECT credit_id FROM reward_credits WHERE program_id=? AND wallet=? AND paid_atomic='0' LIMIT 1",
+          this.store.program,
+          event.recipient,
+        )
+        .first();
+      insist(!owed, "reward_cost_is_payment", 409);
       const inventory = await this.store
         .statement(
           "SELECT received_atomic,reserved_atomic,paid_atomic,cost_atomic FROM reward_inventory WHERE program_id=?",

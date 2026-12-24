@@ -141,13 +141,13 @@ async function reading<T>(file: FileHandle, use: (size: number, content: AsyncGe
 }
 
 /** The files whose bytes the object store's index names, each with its object's
- * name. Also those of unfinished uploads. */
+ * name and its length. Also those of unfinished uploads. */
 function blobs(db: DatabaseSync) {
   const has = (table: string) => db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(table) !== undefined;
   const rows = [
-    ...has("_mf_objects") ? db.prepare("SELECT blob_id AS id, key FROM _mf_objects WHERE blob_id IS NOT NULL").all() : [],
-    ...has("_mf_multipart_parts") ? db.prepare("SELECT blob_id AS id, coalesce(key, upload_id) AS key FROM _mf_multipart_parts LEFT JOIN _mf_multipart_uploads USING(upload_id)").all() : [],
-  ].map(row => [String(row.id), String(row.key)] as const);
+    ...has("_mf_objects") ? db.prepare("SELECT blob_id AS id, key, size FROM _mf_objects WHERE blob_id IS NOT NULL").all() : [],
+    ...has("_mf_multipart_parts") ? db.prepare("SELECT blob_id AS id, coalesce(key, upload_id) AS key, size FROM _mf_multipart_parts LEFT JOIN _mf_multipart_uploads USING(upload_id)").all() : [],
+  ].map(row => [String(row.id), { object: String(row.key), size: Number(row.size) }] as const);
   assert(rows.every(([id]) => /^[0-9a-f]{1,128}$/.test(id)), "copy_object_index_invalid");
   return rows;
 }
@@ -240,11 +240,15 @@ export async function writeCommunityCopy(input: {
     }
   }
 
+  const lengths = new Map<string, number>();
   /** Undefined if the site removed it, or made its folder after the scan. */
   async function openBlob(folders: string[], id: string) {
     for (const folder of folders) {
-      try { return { name: `state/${folder.slice(state.length + 1)}/${id}`, file: await openSource(join(folder, id)) }; }
-      catch (error) { if (!absent(error)) throw error; }
+      try {
+        const file = await openSource(join(folder, id));
+        lengths.set(id, (await file.stat()).size);
+        return { name: `state/${folder.slice(state.length + 1)}/${id}`, file };
+      } catch (error) { if (!absent(error)) throw error; }
     }
     return undefined;
   }
@@ -262,7 +266,7 @@ export async function writeCommunityCopy(input: {
       const { databases, files, blobFolders, leftOut } = await scan();
       if (round > 1) await room(databases);
       const { held, release } = holdMoment(databases);
-      let named: Map<string, string>;
+      let named: Map<string, { object: string; size: number }>;
       try {
         named = new Map(held.filter(row => row.name.startsWith(`state/${OBJECTS}/`)).flatMap(row => blobs(row.db)));
         const wanted = [...named.keys()].filter(id => !copied.has(id) && !lost(id));
@@ -294,8 +298,11 @@ export async function writeCommunityCopy(input: {
       }
       for (let blob; (blob = late.shift());) { await add(blob.name, blob.file); copied.add(blob.id); }
       await refuseUnfinished(state); // One can have begun without the lock of setup.
-      const notComplete = [...new Set([...named].filter(([id]) => lost(id)).map(([, key]) => key))]
-        .map(object => ({ object, reason: "its file is missing on the server" }));
+      // A file of another length is copied as it is, because it is all there is.
+      const notComplete = [...new Map([...named].flatMap(([id, { object, size: length }]): [string, string][] =>
+        lost(id) ? [[object, "its file is missing on the server"]]
+          : lengths.get(id) !== length ? [[object, "its file has another length than the index says"]] : []))]
+        .map(([object, reason]) => ({ object, reason }));
       // Also in the copy itself, because nobody may have read the answer of this run.
       const report = { notComplete, leftOut: [...leftOut, ...removed] }, text = Buffer.from(JSON.stringify(report));
       await writer.file(REPORT, text.length, [text]); count++;
