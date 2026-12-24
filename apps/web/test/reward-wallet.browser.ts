@@ -111,7 +111,7 @@ test("palm return resumes the same intent and source WalletWinnings claims the c
   expect(await count(page, "fixture_intents")).toBe(1);
   await page.evaluate(() => localStorage.setItem("fixture_verified", "true"));
   await expect(
-    page.getByText("Waiting to be paid. Payments go out daily.", {
+    page.getByText("Waiting to be paid. The community pays each prize by hand.", {
       exact: true,
     }),
   ).toBeVisible();
@@ -119,7 +119,7 @@ test("palm return resumes the same intent and source WalletWinnings claims the c
   expect(await count(page, "fixture_intents")).toBe(1);
   await page.reload();
   await expect(
-    page.getByText("Waiting to be paid. Payments go out daily.", {
+    page.getByText("Waiting to be paid. The community pays each prize by hand.", {
       exact: true,
     }),
   ).toBeVisible();
