@@ -84,9 +84,7 @@ export function ProfileModeration(props: {
   });
 
   function changed() {
-    toast.info(
-      "This changed. Review the latest images before removing one.",
-    );
+    toast.info("The images changed");
     props.refresh();
   }
 
@@ -102,7 +100,7 @@ export function ProfileModeration(props: {
       if (signal.aborted) return;
       if (!current) {
         setAllowed(false);
-        toast.error("Couldn’t verify access to remove profile images.");
+        toast.error("Couldn’t check your access");
         return;
       }
       const ref = target(fresh, slot);
@@ -114,7 +112,7 @@ export function ProfileModeration(props: {
         return changed();
       setSelection(slot);
     } catch {
-      if (!signal.aborted) toast.error("Couldn’t check this image. Try again.");
+      if (!signal.aborted) toast.error("Couldn’t check this image");
     } finally {
       if (!signal.aborted) setBusy(false);
     }
@@ -155,7 +153,7 @@ export function ProfileModeration(props: {
       toast.success(slot === "avatar" ? "Avatar removed." : "Cover removed.");
     } catch {
       if (signal.aborted) return;
-      toast.error("Couldn’t confirm it. Check the refreshed profile.");
+      toast.error("Couldn’t confirm it");
     }
     props.refresh();
   }

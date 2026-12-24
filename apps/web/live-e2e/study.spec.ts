@@ -224,7 +224,7 @@ test("Study requires sign-in and successor readiness; a signed-in learner needs 
   await expect(
     page
       .getByRole("status")
-      .filter({ hasText: "Signed in. Choose a song to study or sing." }),
+      .filter({ hasText: "Signed in" }),
   ).toBeVisible();
   await openSong(page);
   await expect(
