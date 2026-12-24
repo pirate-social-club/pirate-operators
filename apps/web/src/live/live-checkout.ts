@@ -72,7 +72,6 @@ export const diskUnknown = (error: unknown) =>
 export const networkUnconfirmed = (error: unknown) =>
   error instanceof CheckoutUnavailable && error.code === "community_registration_confirming";
 export const networkWait = "Waiting for the network to confirm this new community. Paying opens in a few minutes.";
-export const reserveWaitEnded = "Prices are updating. Nothing was reserved.";
 
 function check(value: unknown): asserts value {
   if (!value) throw new CheckoutUnavailable();
@@ -93,7 +92,9 @@ export type Observation = {
 
 // Private reads are scoped to this page and its session. Only the host capture
 // client can start a broadcast. No wallet reply is sent to these endpoints.
-export function liveCheckout(csrf: () => string, lifetime: AbortSignal) {
+// `payer`: this page belongs to whoever pays, so the server reads the session of
+// that wallet and never the member's.
+export function liveCheckout(csrf: () => string, lifetime: AbortSignal, payer = false) {
   async function request<T>(path: string, options: {
     post?: boolean; body?: string; public?: boolean; signal?: AbortSignal;
   } = {}): Promise<T> {
@@ -104,6 +105,7 @@ export function liveCheckout(csrf: () => string, lifetime: AbortSignal) {
       const token = csrf();
       check(token);
       headers.set("x-csrf-token", token);
+      if (payer) headers.set("x-live-payer", "1");
     }
     if (options.body) headers.set("content-type", "application/json");
     const response = await fetch(path, {

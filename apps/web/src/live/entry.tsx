@@ -124,8 +124,8 @@ const LazyPublicVideoFeedSection = lazy(
 const LazyLiveWatchPage = lazy(() => import("../media/live-watch.tsx"), {
   export: "LiveWatchPage",
 });
-const LazyLivePaymentPage = lazy(() => import("./live-payment-status.tsx"), {
-  export: "LivePaymentPage",
+const LazyLivePayerPage = lazy(() => import("./live-payer.tsx"), {
+  export: "LivePayerPage",
 });
 const LazyComposerHost = lazy(() => import("../media/community-host.tsx"), {
   export: "CommunityComposerHost",
@@ -433,11 +433,12 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     pendingSignInLearning = undefined;
   }
   const sessionReady = () => sessionStatus() !== "pending";
-  // A changed route or sign-in disposes the old order and wallet listeners.
+  // A changed route disposes the old order and wallet listeners. Who is signed
+  // in to the site does not matter here: the payer has a session of their own.
   const paymentPage = createMemo(() => {
     const route = fragment(), community = boot()?.communityId;
     return location.pathname === "/" && /^#\/live-(?:invite|payment)\/[a-f0-9]{64}$/.test(route) &&
-      community && sessionReady() && !settling() ? {route, community, session: session()} : null;
+      community && sessionReady() ? {route, community} : null;
   });
   const sessionRetryMessage = "Couldn’t check your sign-in. Try again.";
   const featureContext = (): ShellFeatureContext => ({
@@ -2779,8 +2780,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       <Show when={!walletPage && !practiceOpen() && showsPage() && paymentPage()} keyed>
         {page => <DeferredFeatureBoundary feature="Live storage" loadingFallback={null}
             exitLabel="Back to community" onExit={() => navigateInApp("/#/community")}>
-          <LazyLivePaymentPage route={page.route} community={page.community} session={session()}
-            signIn={() => void startFreshSignIn()} leave={() => navigateInApp("/#/community")} />
+          <LazyLivePayerPage route={page.route} community={page.community} leave={() => navigateInApp("/#/community")} />
         </DeferredFeatureBoundary>}
       </Show>
       {/* One missed read is made good by the next. A second one is said. */}
