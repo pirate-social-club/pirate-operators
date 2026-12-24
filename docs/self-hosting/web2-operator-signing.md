@@ -93,6 +93,18 @@ later saved, and then MOSS stays signed in. The sign-out request is the `connect
 purpose with `data: {disconnect: true}`. A helper built before this change refuses
 that request, so deploy the matching helper and update its closure digest.
 
+Any change to `moss-signing.html`, such as its dark colour scheme, changes only
+the hash of `/operator-signing` and with it `closureSha256`. The scripts keep
+theirs. An installed site loads the page from its signing site, so it shows the
+change once that site is deployed again and needs no upgrade. The running site
+does not compare the hash.
+
+Deploy the signing site again only while no setup is between `prepare` and
+Connect wallet. Such a setup fails its repeated server check and cannot take the
+new hash: changed services are refused with `inputs_changed_after_prepare`. A
+setup before `prepare` needs the new `closureSha256` in `services.json`. Take it
+from the deployed site's operator. Until that deployment the old value stays right.
+
 The Wizard Vite build emits `moss-signing.html` and `.vite/manifest.json`.
 Native's managed publishing Worker must map the fixed public GET route
 `/operator-signing` to that HTML and serve its manifest entry's complete recursive
