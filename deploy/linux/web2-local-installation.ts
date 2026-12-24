@@ -1288,14 +1288,21 @@ export async function createWeb2Installation(
     }
   }
   /** Checks the authority right before a start and once more after it. A caller
-   * whose ingress already runs gets one check. Returns the last one. */
+   * whose ingress already runs gets one check. `justMade` is the full check that
+   * the caller made with nothing in between. It serves as the one before the
+   * first start, and never after it or for a second try. Returns the last one. */
   async function ensurePublicIngress(
     current: () => Promise<HostCheck>,
     whileRunning = current,
+    justMade?: HostCheck,
   ) {
     let last: HostCheck | undefined;
-    const check = async () => { last = await current(); };
+    const check = async () => {
+      last = justMade ?? await current();
+      justMade = undefined;
+    };
     if (edge) {
+      justMade = undefined;
       last = await whileRunning();
       const actual = await processIdentity(edge.identity.hostPid);
       if (actual === null) edge = undefined;
@@ -1555,11 +1562,15 @@ export async function createWeb2Installation(
         // If nothing had to be started, that check is also the one before the
         // first question to the application.
         let justChecked = checked !== undefined && running === checked;
+        // The wait ends with a full check, right after the application's answer.
+        let atAnswer: HostCheck | undefined;
         const probe = await waitForUpstreamReadiness(body, originalBody, async (answered) => {
+          atAnswer = undefined;
           if (justChecked) justChecked = false;
-          else await (answered ? current() : here());
+          else if (answered) atAnswer = await current();
+          else await here();
         });
-        checked = await ensurePublicIngress(current);
+        checked = await ensurePublicIngress(current, current, atAnswer);
         // A running reply lets the Wizard register in this same request.
         // An address that stays unavailable gets the ordinary observation.
         if (neverStarted && !selected.activeUpgrade) {

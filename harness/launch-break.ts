@@ -118,8 +118,11 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
     let early: ReturnType<typeof earlyEvidence> = Promise.resolve(null);
     try {
     await step("registration", "repeat", async () => {
-      for (let n = 0, answered = false, sentAtMs = 0; ; n++) {
-        if (n % 60 === 0 && !answered) io.notice("Registration may be open. " + closeRegistration);
+      for (let answered = false, sentAtMs = 0, saidAtMs = 0; ;) {
+        if (!answered && Date.now() - saidAtMs >= 180_000) {
+          saidAtMs = Date.now();
+          io.notice("Registration may be open. " + closeRegistration);
+        }
         const current = await io.host(plan, "registration");
         if (current.state === "consumed") {
           check(current.enrollmentId === binding.enrollmentId);
@@ -139,7 +142,7 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
           answered = true;
           io.notice("The registration was sent. Waiting for its result. The owner keeps the setup page open, or opens it again.");
         }
-        await io.wait(sentAtMs && !answered ? 1000 : 3000);
+        await io.wait(answered ? 3000 : 1000);
       }
     }, evidence(path("transaction")));
     // From here every way out closes the service first.
