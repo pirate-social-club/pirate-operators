@@ -40,6 +40,8 @@ export function createCommunityVideoPorts(options: {
   transport?: typeof fetch;
 }): { ports: VideoComposerPorts; hold: string } {
   const { owner, http } = options;
+  /** The songs that the open picker already has. */
+  const picked = new Set<string>();
   const proof = async (postId: string, signal?: AbortSignal) => {
     owner.assert();
     if (!/^0x[0-9a-f]{64}$/.test(postId))
@@ -120,11 +122,23 @@ export function createCommunityVideoPorts(options: {
       songReader: reader,
       songPicker: async (communityId, cursor) => {
         owner.assert();
-        if (communityId !== owner.communityId || cursor !== null)
+        if (communityId !== owner.communityId)
           throw new Error("Song picker scope changed.");
+        // A linked song stands last in the feed, so older ones can come before
+        // it: what is new is what this picker has not had.
+        if (cursor === null) picked.clear();
+        else if (owner.current.feed.posts.every((song) => picked.has(song.manifest.postId))) {
+          const more = await owner.current.olderSongs?.();
+          owner.assert();
+          if (!more && owner.current.feed.older)
+            throw new Error("More songs couldn’t load.");
+        }
+        const { posts, older } = owner.current.feed,
+          fresh = posts.filter((song) => !picked.has(song.manifest.postId));
+        for (const song of fresh) picked.add(song.manifest.postId);
         return {
-          nextCursor: null,
-          songs: owner.current.feed.posts.map((song) => ({
+          nextCursor: older ? String(picked.size) : null,
+          songs: fresh.map((song) => ({
             postId: song.manifest.postId,
             title: song.manifest.title,
             artist: "",

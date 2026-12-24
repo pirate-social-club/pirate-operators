@@ -73,6 +73,8 @@ export interface CommunityPageShellProps {
    * chrome stays rendered while the region it belongs to waits.
    */
   feed?: () => CommunityFeed;
+  /** Stands behind the last song of a list, to ask for the next ones. */
+  feedEnd?: () => JSX.Element;
   feedErrorDescription?: string;
   onRetry?: () => void;
   /**
@@ -777,6 +779,7 @@ export function CommunityPageShell(props: CommunityPageShellProps) {
                             {(post) => renderPost(post)}
                           </For>
                         </div>
+                        {props.feedEnd?.()}
                       </Show>
                     </Show>
                   </Loading>
@@ -793,6 +796,7 @@ export function CommunityPageShell(props: CommunityPageShellProps) {
                       <div class={communityFeedListClass}>
                         <For each={songs()}>{(post) => renderPost(post)}</For>
                       </div>
+                      {props.feedEnd?.()}
                     </Show>
                   </Loading>
                 </Show>

@@ -101,6 +101,7 @@ const PUBLIC_PATHS = new Set([
   "/api/capabilities/opening",
   "/api/feed",
   "/api/public/community",
+  "/api/public/songs",
   "/api/public/community/avatar.jpg",
   "/api/public/community/cover.jpg",
   "/api/media/feed",
