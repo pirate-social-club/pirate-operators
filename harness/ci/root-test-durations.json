@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "measurement": "Median over the green full CI runs of batches 16 to 21 of the summed JUnit seconds per root test file, with the setup that a test with subtests does itself. A fixture that registers tests counts under its entry point. page-chain-calls, replaced-posts-table and reward-scan-again are newer: their times come from small runs of 24 December 2026, without the two Dance cases of replaced-posts-table. These values balance the shards and fill the budget of the draft check. A file without an entry counts as an average file.",
+  "measurement": "Median over the green full CI runs of batches 16 to 21 of the summed JUnit seconds per root test file, with the setup that a test with subtests does itself. A fixture that registers tests counts under its entry point. page-chain-calls, reward-scan-again and the four replaced-posts files are newer: their times come from small runs of 24 December 2026. These values balance the shards and fill the budget of the draft check. A file without an entry counts as an average file.",
   "sourceRuns": [
     51522765559,
     51536796053,
@@ -477,10 +477,10 @@
     "test/release-chain.test.ts": 0.02,
     "test/release-service.test.ts": 12.13,
     "test/release-tool-resilience.test.ts": 1.289,
-    "test/replaced-posts-lost-bucket.test.ts": 391,
-    "test/replaced-posts-nonces.test.ts": 432,
-    "test/replaced-posts-songs.test.ts": 438,
-    "test/replaced-posts-videos.test.ts": 362,
+    "test/replaced-posts-lost-bucket.test.ts": 431,
+    "test/replaced-posts-nonces.test.ts": 522.013,
+    "test/replaced-posts-songs.test.ts": 509.852,
+    "test/replaced-posts-videos.test.ts": 425.309,
     "test/result-manifest.test.ts": 0.013,
     "test/retained-state-rules.test.ts": 52.451,
     "test/reviewed-update.test.ts": 0.119,
