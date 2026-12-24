@@ -522,7 +522,7 @@ Setup stops in these cases before the policy is signed. To go on without the nam
 
 Filebase allows one IPNS name on its free plan. When the limit is reached, Publish says so and creates nothing.
 
-The site makes its IPNS key once, in the Filebase account of the first Publish. With any other account the page says “This Filebase account didn’t publish this name.”, and the owner connects the first one again under Filebase in Settings, after `sudo community-open`. If that account or its key is lost for good, the site cannot publish this name any more. Ask the release builder, and delete nothing.
+The site makes its IPNS key once, in the Filebase account of the first Publish. With any other account the page says “This Filebase account didn’t publish this name.”, and the owner connects the first one again under “Storage” in Settings, after `sudo community-open`. If that account or its key is lost for good, the site cannot publish this name any more. Ask the release builder, and delete nothing.
 
 #### A Filebase account for each site
 
@@ -1256,7 +1256,7 @@ The owner does this in the browser, except where another role is named.
 6. Once both records resolve, choose Check. Afterwards remove only the TXT record.
 7. When the check succeeds, the page returns to Domains and shows your domain. Choose Continue there. In “Connect speech”, paste the ElevenLabs key and choose Save. It needs the Speech to Text, Forced Alignment and User read permissions.
 
-   Both key checks together took 5 seconds in the recorded run. If one shows no result after 2 minutes, choose “Check again” once. Do not paste a key again before that. The storage check proves access to the pin list only. The first song proves a real upload. To replace a key once the site runs, [open the setup page again](#open-the-setup-page-again) and choose Replace in Settings. Use a key of the same bucket: the running site accepts one of another bucket without a warning, and then cannot remove earlier files or renew the page of its ENS name.
+   Both key checks together took 5 seconds in the recorded run. If one shows no result after 2 minutes, choose “Check again” once. Do not paste a key again before that. The storage check proves access to the pin list only. The first song proves a real upload. To replace a key once the site runs, [open the setup page again](#open-the-setup-page-again) and open Settings. For the Filebase key, open “Storage” and choose “Replace key”. For the ElevenLabs key, open “ElevenLabs”. Use a Filebase key of the same bucket: the running site accepts one of another bucket without a warning, and then cannot remove earlier files or renew the page of its ENS name.
 
 8. Before Connect wallet, the administrator repeats the server checks for lifetimes, signing, enrollment, the chain and DNS. Leave the owner’s session in the paired browser. Never copy or send a session cookie.
 
@@ -1777,7 +1777,7 @@ If somebody else may also have been on the server, they may have the storage key
 - Storage: at Filebase, [rotate the key pair of the account](#a-filebase-account-for-each-site). Here confirm the rotation at once, before the site has the new key, because the old one works until then. A file that is on its way may then stay unconfirmed for good, and no new post can be stored until the new key is entered.
 - Speech: delete the key at ElevenLabs and make a new one. Until the new one is entered, nothing that needs speech recognition works.
 
-Enter the new keys in Settings, behind the rows “Filebase” (there choose “Replace token”) and “ElevenLabs”, only when the reviewer says that the server is safe again, or they are lost in the same way.
+Enter the new keys in Settings, behind the rows “ElevenLabs” and “Storage” (there choose “Replace key”), only when the reviewer says that the server is safe again, or they are lost in the same way.
 
 ### Attach and check health
 

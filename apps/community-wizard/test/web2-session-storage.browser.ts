@@ -130,23 +130,22 @@ test.describe("Wizard session timer, expiry and live Filebase storage row", () =
       await expect(heading("Your community is live")).toBeVisible();
       await openSettings(page);
 
-      await expect(settingsRow(page, "Filebase")).toContainText("Connected");
-      await settingsRow(page, "Filebase").click();
+      await expect(settingsRow(page, "Storage")).toContainText("Connected");
+      await settingsRow(page, "Storage").click();
       const storageSection = page.locator("main");
       await expect(storageSection).toBeVisible();
-      await expect(storageSection).toContainText("Filebase");
-      await expect(storageSection).toContainText("Connected · 3 pins");
-      await expect(storageSection.getByRole("button", { name: "Check storage", exact: true })).toBeEnabled();
-      await expect(storageSection.getByRole("button", { name: "Replace token", exact: true })).toBeEnabled();
+      await expect(storageSection).toContainText("Connected");
+      await expect(storageSection.getByRole("button", { name: "Check again", exact: true })).toBeEnabled();
+      await expect(storageSection.getByRole("button", { name: "Replace key", exact: true })).toBeEnabled();
       await checkMobileAndDesktopLayout(page, "settings-storage", false);
 
-      // Check storage calls POST /api/web2/storage-check and updates the observation inline.
+      // Check again calls POST /api/web2/storage-check and updates the observation inline.
       f.filebase.accepted.set(savedToken, 5);
-      await storageSection.getByRole("button", { name: "Check storage", exact: true }).click();
-      await expect(storageSection).toContainText("Connected · 5 pins");
+      await storageSection.getByRole("button", { name: "Check again", exact: true }).click();
+      await expect.poll(async () => (await f.state()).mediaStorage?.observation).toMatchObject({ outcome: "ok", pinCount: 5 });
       expect(w.posts.filter((a) => a === "storage-check")).toHaveLength(1);
 
-      // A 503 storage-check error stays on the Filebase page without navigating to Setup stopped.
+      // A 503 storage-check error stays on the Storage page without navigating to Setup stopped.
       // The owner can leave while it runs, so the message waits on that page.
       let answer!: () => void;
       const left = new Promise<void>((resolve) => (answer = resolve));
@@ -165,42 +164,43 @@ test.describe("Wizard session timer, expiry and live Filebase storage row", () =
         },
         { times: 1 },
       );
-      await storageSection.getByRole("button", { name: "Check storage", exact: true }).click();
+      await storageSection.getByRole("button", { name: "Check again", exact: true }).click();
       await button("Back").click();
       await expect(heading("Settings")).toBeVisible();
       const failed = page.waitForResponse("**/api/web2/storage-check");
       answer();
       await failed;
-      await settingsRow(page, "Filebase").click();
-      await expect(heading("Filebase")).toBeVisible();
+      await settingsRow(page, "Storage").click();
+      await expect(heading("Storage")).toBeVisible();
       await expect(storageSection).toContainText("Filebase check failed temporarily.");
+      await expect(storageSection).not.toContainText("Connected");
       await expect(storageSection.locator('[data-error-code="media_storage_unavailable"]')).toBeVisible();
       await checkMobileAndDesktopLayout(page, "settings-storage-error", false);
 
       // A declined observation from storage-check stays inline and prompts replacement.
       f.filebase.accepted.clear();
-      await storageSection.getByRole("button", { name: "Check storage", exact: true }).click();
-      await expect(heading("Filebase")).toBeVisible();
-      await expect(storageSection).toContainText("Key declined by Filebase. Replace token.");
+      await storageSection.getByRole("button", { name: "Check again", exact: true }).click();
+      await expect(heading("Storage")).toBeVisible();
+      await expect(storageSection).toContainText("Filebase refused the key.");
 
-      // Replace token enters the existing storage detour; leaving clears any typed token.
-      await storageSection.getByRole("button", { name: "Replace token", exact: true }).click();
+      // Replace key enters the existing storage detour; leaving clears any typed token.
+      await storageSection.getByRole("button", { name: "Replace key", exact: true }).click();
       await expect(heading("Connect storage")).toBeVisible();
       await checkMobileAndDesktopLayout(page, "storage-replace-detour", true);
       const field = page.getByLabel("Filebase key");
       await expect(field).toHaveAttribute("type", "password");
       await field.fill(badToken);
       await button("Back").click();
-      await expect(heading("Filebase")).toBeVisible();
+      await expect(heading("Storage")).toBeVisible();
 
       // Re-entering the detour starts with an empty input and saves the new token back to live.
-      await storageSection.getByRole("button", { name: "Replace token", exact: true }).click();
+      await storageSection.getByRole("button", { name: "Replace key", exact: true }).click();
       await expect(page.getByLabel("Filebase key")).toHaveValue("");
       f.filebase.accepted.set(replacementToken, 7);
       await page.getByLabel("Filebase key").fill(replacementToken);
       await button("Save").click();
-      await expect(heading("Filebase")).toBeVisible();
-      await expect(storageSection).toContainText("Connected · 7 pins");
+      await expect(heading("Storage")).toBeVisible();
+      await expect(storageSection).toContainText("Connected");
       expect((await f.state()).mediaStorage?.pinCount).toBe(7);
       expect(f.broadcasts()).toBe(broadcastsBefore);
       expect(f.applies()).toBe(appliesBefore);
@@ -306,12 +306,12 @@ test.describe("Wizard session timer, expiry and live Filebase storage row", () =
       await expect(heading("Your community is live")).toBeVisible();
       await openSettings(page);
       await expect(page.locator("[data-session-badge], [data-session-remaining]")).toHaveCount(0);
-      // Without a saved Filebase token, Check storage stays disabled.
-      await expect(settingsRow(page, "Filebase")).toContainText("Not connected");
-      await settingsRow(page, "Filebase").click();
+      // Without a saved Filebase token, Check again stays disabled.
+      await expect(settingsRow(page, "Storage")).toContainText("Not connected");
+      await settingsRow(page, "Storage").click();
       const storageSection = page.locator("main");
       await expect(storageSection).toContainText("Not connected");
-      await expect(storageSection.getByRole("button", { name: "Check storage", exact: true })).toBeDisabled();
+      await expect(storageSection.getByRole("button", { name: "Check again", exact: true })).toBeDisabled();
     } finally {
       await f.close();
     }

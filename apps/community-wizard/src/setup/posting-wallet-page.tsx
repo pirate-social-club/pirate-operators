@@ -2,13 +2,13 @@
 // Posts that wait for funds go on by themselves after a refill, so it has no button.
 import { Show } from "solid-js";
 import type { Web2PostingWalletView } from "../../server/web2-posting-wallet.ts";
+import { AddressFact, SettingsFact, SettingsFacts } from "./settings-facts.tsx";
 import { aboutPosts } from "./settings-values.ts";
-import { RecordRow } from "./setup-pages.tsx";
 import { SetupHeading, SetupShell } from "./setup-shell.tsx";
 
 /** What is wrong, if anything is. */
 export function postingWalletProblem({ balance, feesTooHigh }: Web2PostingWalletView): string | undefined {
-  if (!balance) return "Couldn’t read the balance.";
+  if (!balance) return "Couldn’t check the balance.";
   if (feesTooHigh) return `Network fees are too high.${balance.waitingSongs ? " Posts are waiting." : ""}`;
   if (!balance.low) return undefined;
   const waiting = balance.waitingSongs;
@@ -21,17 +21,19 @@ export function PostingWalletPage(props: { wallet: Web2PostingWalletView; onBack
     <SetupShell>
       <SetupHeading
         error={postingWalletProblem(props.wallet)}
-        line="Pays the network fees of every post."
+        line="Pays the fee for each new post."
         onBack={props.onBack}
         title="Posting wallet"
       />
-      <section aria-label="Posting wallet" class="flex flex-col rounded-lg border border-border px-3 py-1">
+      <SettingsFacts label="Posting wallet">
         <Show when={props.wallet.balance}>
-          {(balance) => <RecordRow label="Left" value={`${balance().posts ? "About " : ""}${aboutPosts(balance().posts)}`} />}
+          {(balance) => (
+            <SettingsFact label="Left" value={balance().posts ? `About ${aboutPosts(balance().posts)}` : "No posts"} />
+          )}
         </Show>
-        <RecordRow label="Network" value={props.wallet.network} />
-        <RecordRow copy label="Address" last value={props.wallet.address} wrap />
-      </section>
+        <SettingsFact label="Network" value={props.wallet.network} />
+        <AddressFact address={props.wallet.address} />
+      </SettingsFacts>
     </SetupShell>
   );
 }

@@ -27,7 +27,7 @@ export function aboutPosts(posts: number): string {
 }
 
 export function walletValue({ balance, feesTooHigh }: Web2PostingWalletView): RowValue {
-  if (!balance) return { text: "Couldn’t read", warning: true };
+  if (!balance) return { text: "Couldn’t check", warning: true };
   if (feesTooHigh) return { text: "Fees too high", warning: true };
   return balance.low ? { text: "Add funds", warning: true } : { text: `${aboutPosts(balance.posts)} left` };
 }
@@ -38,7 +38,7 @@ export function roomLeft(left: number): string {
 }
 
 export function roomValue({ left, low }: PostRoom): RowValue {
-  if (left === undefined) return { text: "Couldn’t read", warning: true };
+  if (left === undefined) return { text: "Couldn’t check", warning: true };
   if (left === 0) return { text: "Full", warning: true };
   return low ? { text: "Almost full", warning: true } : { text: `${roomLeft(left)} left` };
 }
@@ -48,11 +48,10 @@ export function handshakeValue(name: { redirectRunning?: boolean }): RowValue | 
   return name.redirectRunning ? undefined : { text: "Not running", warning: true };
 }
 
-/** Connected only when the name's record was read and is right. */
+/** Like the Handshake name, it says nothing while nothing is known to be wrong. */
 export function ensValue(name: Parameters<typeof ensRowProblem>[0]): RowValue | undefined {
   const problem = ensRowProblem(name);
-  if (problem) return { text: problem, warning: true };
-  return name.check === "found" ? connected : undefined;
+  return problem ? { text: problem, warning: true } : undefined;
 }
 
 export function storageValue(media: Web2MediaStorageView): RowValue {

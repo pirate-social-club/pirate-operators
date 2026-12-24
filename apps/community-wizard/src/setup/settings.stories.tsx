@@ -64,9 +64,9 @@ const settings = (part: Partial<State> = {}) => () => {
         <SettingsRow kind="ENS" name="example-club-name.eth" onOpen={act} value={ensValue(state.ens)} />
       </SettingsGroup>
       <SettingsGroup label="Connections">
-        <SettingsRow name="Telegram" onOpen={act} value={telegramValue(state.telegram)} />
         <SettingsRow name="ElevenLabs" onOpen={act} value={speechValue("saved", state.speech)} />
-        <SettingsRow name="Filebase" onOpen={act} value={storageValue(state.storage)} />
+        <SettingsRow name="Storage" onOpen={act} value={storageValue(state.storage)} />
+        <SettingsRow name="Telegram" onOpen={act} value={telegramValue(state.telegram)} />
       </SettingsGroup>
       <SettingsGroup label="Server">
         <SettingsRow name="Posting wallet" onOpen={act} value={walletValue(state.wallet)} />

@@ -2654,22 +2654,8 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                           </Show>
                         </SettingsGroup>
                       </Show>
-                      <Show when={telegram() || speech() || media()}>
+                      <Show when={speech() || media() || telegram()}>
                         <SettingsGroup label="Connections">
-                          <Show when={telegram()}>
-                            {(tg) => (
-                              <SettingsRow
-                                name="Telegram"
-                                onOpen={() => {
-                                  setTelegramToken("");
-                                  setTelegramError(undefined);
-                                  setTelegramReplacing(false);
-                                  setTelegramScreen(tg().state === "connected" || tg().state === "disconnecting" ? "bot" : "connect");
-                                }}
-                                value={telegramValue(tg())}
-                              />
-                            )}
-                          </Show>
                           <Show when={speech()}>
                             {(key) => (
                               <SettingsRow
@@ -2682,9 +2668,23 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                           <Show when={media()}>
                             {(storage) => (
                               <SettingsRow
-                                name="Filebase"
+                                name="Storage"
                                 onOpen={() => setSettingsDetail("storage")}
                                 value={storageValue(storage())}
+                              />
+                            )}
+                          </Show>
+                          <Show when={telegram()}>
+                            {(tg) => (
+                              <SettingsRow
+                                name="Telegram"
+                                onOpen={() => {
+                                  setTelegramToken("");
+                                  setTelegramError(undefined);
+                                  setTelegramReplacing(false);
+                                  setTelegramScreen(tg().state === "connected" || tg().state === "disconnecting" ? "bot" : "connect");
+                                }}
+                                value={telegramValue(tg())}
                               />
                             )}
                           </Show>

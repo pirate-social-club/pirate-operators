@@ -92,6 +92,7 @@ for (const direction of ["ltr", "rtl"] as const) {
         await page.screenshot({ path: info.outputPath(`${label}-${direction}.png`), fullPage: true });
       };
       try {
+        await page.context().grantPermissions(["clipboard-read", "clipboard-write"], { origin: new URL(page.url()).origin });
         await finished(page);
         await expect(page.getByText("songs.example.com", { exact: true })).toBeVisible();
         await expect(page.locator("main button, main a[href]")).toHaveText(["Settings", "Open community"]);
@@ -105,9 +106,9 @@ for (const direction of ["ltr", "rtl"] as const) {
           for (const [open, title] of [
             ["club.hns-test", "Handshake records"],
             ["harbor.eth", "harbor.eth"],
-            ["Telegram", "Telegram"],
             ["ElevenLabs", "Replace ElevenLabs key"],
-            ["Filebase", "Filebase"],
+            ["Storage", "Storage"],
+            ["Telegram", "Telegram"],
             ["Posting wallet", "Posting wallet"],
             ["Room for new posts", "Room for new posts"],
           ] as const) {
@@ -119,24 +120,28 @@ for (const direction of ["ltr", "rtl"] as const) {
               await expect(page.getByText("harborlightsbot", { exact: true })).toBeVisible();
               for (const action of ["Disconnect", "Replace"]) await expect(button(page, action)).toBeEnabled();
             }
-            if (open === "Filebase") {
-              await expect(button(page, "Check storage")).toBeEnabled();
-              await button(page, "Replace token").click();
+            if (open === "Storage") {
+              await expect(button(page, "Check again")).toBeEnabled();
+              await button(page, "Replace key").click();
               await expect(heading(page, "Connect storage")).toBeVisible();
               await button(page, "Back").click();
-              await expect(heading(page, "Filebase")).toBeVisible();
+              await expect(heading(page, "Storage")).toBeVisible();
             }
             if (open === "Posting wallet") {
               await expect(page.locator("main")).toContainText("About 25,000 posts");
-              await expect(button(page, "Copy address")).toBeEnabled();
+              // Shortened to read, whole to copy.
+              await expect(page.getByText("0x5555…5555", { exact: true })).toBeVisible();
+              await button(page, "Copy address").click();
+              await expect(button(page, "address copied")).toBeVisible();
+              expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(wallet.address);
             }
-            if (open === "Room for new posts") await expect(page.getByText("About 24 GB left", { exact: true })).toBeVisible();
+            if (open === "Room for new posts") await expect(page.locator("main")).toContainText("New posts are kept here.LeftAbout 24 GB");
             await button(page, "Back").click();
             await settings(page);
           }
           await expect(page.getByRole("region").getByRole("button")).toHaveText([
             "club.hns-testHandshake", "harbor.ethENS",
-            "Telegramharborlightsbot", "ElevenLabsConnected", "FilebaseConnected",
+            "ElevenLabsConnected", "StorageConnected", "Telegramharborlightsbot",
             "Posting wallet25,000 posts left", "Room for new posts24 GB left",
           ]);
           await button(page, "Back").click();
@@ -161,9 +166,9 @@ for (const direction of ["ltr", "rtl"] as const) {
 /** The state, the row that says so with its value, and the words on the page it opens. */
 const waits: [string, () => Partial<Web2WizardView>, string, string, string][] = [
   ["the posting wallet is low", () => ({ postingWallet: { ...wallet, balance: { posts: 0, low: true, waitingSongs: 2 } } }), "Posting wallet", "Add funds", "Add funds. 2 posts are waiting."],
-  ["there is little room for posts", () => ({ postRoom: { left: 3 * GB, low: true, live: false } }), "Room for new posts", "Almost full", "About 3 GB left, then new posts stop."],
-  ["Filebase refused the key", () => ({ mediaStorage: { state: "saved", generation: 1, observation: { outcome: "declined", checkedAt: 1 } } }), "Filebase", "Needs attention", "Key declined by Filebase."],
-  ["Filebase did not answer the last check", () => ({ mediaStorage: { state: "saved", generation: 1, observation: { outcome: "unavailable", checkedAt: 1 } } }), "Filebase", "Needs attention", "Couldn’t reach Filebase. Try again."],
+  ["there is little room for posts", () => ({ postRoom: { left: 3 * GB, low: true, live: false } }), "Room for new posts", "Almost full", "Get a larger disk, or posting stops."],
+  ["Filebase refused the key", () => ({ mediaStorage: { state: "saved", generation: 1, observation: { outcome: "declined", checkedAt: 1 } } }), "Storage", "Needs attention", "Filebase refused the key."],
+  ["Filebase did not answer the last check", () => ({ mediaStorage: { state: "saved", generation: 1, observation: { outcome: "unavailable", checkedAt: 1 } } }), "Storage", "Needs attention", "Couldn’t reach Filebase. Try again."],
   ["ElevenLabs refused the key", () => ({ speechCredential: { state: "saved", generation: 1, observation: { outcome: "unavailable", checkedAt: 2 }, definitiveObservation: { outcome: "declined", checkedAt: 1 } } }), "ElevenLabs", "Needs attention", "ElevenLabs"],
   ["the Handshake name does not run", () => ({ handshake: { ...settled().handshake!, redirectRunning: false } }), "club.hns-test", "Not running", "Add these to your name."],
   ["the .eth name is not published", () => ({ ensMirror: { ...ens, state: "idle", ipns: null, published: null } }), "harbor.eth", "Not published", "harbor.eth"],
@@ -218,7 +223,7 @@ test("what passes by itself keeps the finished page, and its row still says so",
     w.show({ ...settled(), postingWallet: { ...wallet, balance: undefined } });
     await page.reload();
     await openSettings(page);
-    await expect(settingsRow(page, "Posting wallet")).toContainText("Couldn’t read");
+    await expect(settingsRow(page, "Posting wallet")).toContainText("Couldn’t check");
   } finally {
     await w.close();
   }
