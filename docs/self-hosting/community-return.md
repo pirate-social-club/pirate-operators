@@ -61,7 +61,7 @@ Setup takes the Handshake name and the `.eth` name from the copy, with the keys 
 | `return_name_missing` | The new site would not have the name in `old`. Correct the choices file as `next` says. |
 | `ens_key_not_named`, `ens_key_differs` | The `.eth` name was published, or got another key, after the copy was made. Add that key as `next` says. |
 
-If the copy does not have the key of the Handshake name, setup makes a new one and says so. The name then works only after you publish the new `TLSA` record.
+If the copy does not have the key of the Handshake name, or that key does not fit its certificate, setup makes a new one and says so. The name then works only after you publish the new `TLSA` record.
 
 ## 4. The owner approves the new plan
 

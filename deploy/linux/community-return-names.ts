@@ -3,6 +3,7 @@ import { X509Certificate } from "node:crypto";
 import { lstat, mkdir, readdir, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { hash } from "./backend-state.ts";
+import { certificateFits } from "./community-copy.ts";
 import { spkiSha256OfCertificate } from "./hns-redirect-entrance.ts";
 import { readPrivateJSON, verifyRecord, type SignedRecord } from "./installed-records.ts";
 import { readSignedWeb2EnsMirrorAdmission } from "./web2-ens-mirror.ts";
@@ -15,7 +16,7 @@ import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
  * have added one, so no file of setup is asked. The public records of each name hold
  * a key, so a name comes back with that key: a new one would switch the name off. */
 export interface CopiedNames {
-  /** `folder` is below the keys, and null if the copy does not have the key. */
+  /** `folder` is below the keys, and null if the copy does not have the key, or one that does not fit. */
   hns: { name: string; folder: string | null } | null;
   /** As setup asks for it. `ensName` is null if the copy does not say the name. */
   ens: { ensName: string | null; ensKey?: { label: string; ipns: string }; ensRpcUrl?: string; publishedRootCid?: string } | null;
@@ -68,8 +69,9 @@ export async function copiedNames(opened: string): Promise<CopiedNames> {
 async function leafFolder(keys: string, allowed: readonly string[]) {
   const pages = await orMissing(readdir(join(keys, "redirects"))) ?? [];
   for (const folder of ["redirect", ...pages.map((name) => "redirects/" + name)]) {
-    const pem = await orMissing(readFile(join(keys, folder, "leaf.pem")));
-    if (pem && allowed.includes(spkiSha256OfCertificate(new X509Certificate(pem))) && await exists(join(keys, folder, "leaf.key"))) return folder;
+    const pem = await orMissing(readFile(join(keys, folder, "leaf.pem"))), key = await orMissing(readFile(join(keys, folder, "leaf.key")));
+    // The ingress refuses a damaged pair, and that would stop the whole return.
+    if (pem && certificateFits(key, pem) && allowed.includes(spkiSha256OfCertificate(new X509Certificate(pem)))) return folder;
   }
   return null;
 }
