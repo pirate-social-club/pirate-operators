@@ -25,13 +25,18 @@ const FROM = `publication_jobs j JOIN external_operations c ON c.job_id=j.job_id
  * in memory only: a new process asks at once, which changes nothing. */
 export function endedSongCancels() {
   const next = new Map<string, { at: number; pause: number }>();
+  /** A database without this table has never asked the service for a song. */
+  const asks = async (db: D1Database) => await db.withSession("first-primary")
+    .prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name='publication_catalog_obligations'").first() !== null;
   return async (db: D1Database, ports: () => { catalog?: CatalogPublicationPorts }, config: CommunityConfig, now = Date.now()) => {
+    const profile = config.policies.recognition;
+    if (!profile || !await asks(db)) return;
     const bound = [now, CATALOG_OWNER_POLICY_VERSION, CATALOG_OWNER_POLICY_HASH],
       { results } = await db.withSession("first-primary").prepare(`SELECT j.job_id,o.intent_json FROM ${FROM} WHERE ${ENDED} ORDER BY j.updated_at DESC LIMIT 100`)
         .bind(...bound).all<{ job_id: string; intent_json: string }>(),
       due = results.filter((row) => (next.get(row.job_id)?.at ?? 0) <= now).slice(0, ASKED_AT_ONCE);
-    const profile = config.policies.recognition, catalog = due.length && profile ? ports().catalog : undefined;
-    if (!catalog || !profile) return;
+    const catalog = due.length ? ports().catalog : undefined;
+    if (!catalog) return;
     await Promise.all(due.map(async ({ job_id: id, intent_json }) => {
       try {
         const client = reservationClient({ profile, publisher: catalog.publisher, transport: catalog.transport, now: catalog.now,
