@@ -11,6 +11,7 @@ import {
   text,
 } from "./common.ts";
 import { ipfsUri } from "./manifest-core.ts";
+import { pinEntries, type ByteStream } from "./pin-list.ts";
 
 export interface PinIntent {
   uri: string;
@@ -115,31 +116,26 @@ export async function readBounded(
   return readBoundedStream(response.body, maximum);
 }
 
-// DOM and Workers stream readers differ in whether a completed read
-// includes a value. Only consume the bytes of unfinished reads.
-export async function readBoundedStream(
-  stream: {
-    getReader(): {
-      read(): Promise<{ done: true } | { done: false; value: Uint8Array }>;
-      cancel(): Promise<unknown>;
-      releaseLock(): void;
-    };
-  },
-  maximum: number,
-) {
+export async function readBoundedStream(stream: ByteStream, maximum: number) {
+  const { bytes, whole } = await readStart(stream, maximum);
+  insist(whole, "ipfs_content_too_large", 503);
+  return bytes;
+}
+/** Everything, or a little more than `maximum` of something larger. */
+async function readStart(stream: ByteStream, maximum: number) {
   const reader = stream.getReader();
   const chunks: Uint8Array[] = [];
-  let size = 0;
+  let size = 0, whole = true;
   try {
-    for (;;) {
+    while (whole) {
       const part = await reader.read();
       if (part.done) break;
       size += part.value.length;
-      if (size > maximum) {
-        await reader.cancel();
-        insist(false, "ipfs_content_too_large", 503);
-      }
       chunks.push(part.value);
+      if (size > maximum) {
+        whole = false;
+        await reader.cancel();
+      }
     }
   } finally {
     reader.releaseLock();
@@ -150,7 +146,7 @@ export async function readBoundedStream(
     bytes.set(chunk, offset);
     offset += chunk.length;
   }
-  return bytes;
+  return { bytes, whole };
 }
 export async function fetchPublicIpfs(
   uri: string,
@@ -266,15 +262,19 @@ export async function addPin(
   );
   return reconcilePin(intent, token, send);
 }
-/** Read-only credential access check. One bounded pin-list call proves the
- * token is accepted for its bucket without creating any object; the outcome
+/** Enough to count about 12,000 files. */
+const COUNTED_LIST_BYTES = 1024 * 1024;
+/** Read-only credential access check. One pin-list call proves the token is
+ * accepted for its bucket without creating any object. The list grows with every
+ * stored file, so of a long one only the beginning is read: that proves the same
+ * and only leaves out the count and the digest. The outcome
  * distinguishes a provider refusal from an unavailable check so the operator
  * sees the honest cause. The token never appears in any returned value. */
 export async function checkPinListAccess(
   token: string,
   send: IpfsTransport = transport,
 ): Promise<
-  | { state: "ok"; pinCount: number; responseSha256: Hex }
+  | { state: "ok"; pinCount?: number; responseSha256?: Hex }
   | { state: "declined"; status: number }
   | { state: "unavailable"; status: number | null }
 > {
@@ -287,23 +287,18 @@ export async function checkPinListAccess(
   if (response.status === 401 || response.status === 403)
     return { state: "declined", status: response.status };
   if (!response.ok) return { state: "unavailable", status: response.status };
-  let raw: Uint8Array;
   try {
-    raw = await readBounded(response, 1024 * 1024);
-  } catch {
-    return { state: "unavailable", status: response.status };
-  }
-  try {
-    const result = object(
-      JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(raw)),
-    );
-    const keys = object(result.Keys);
+    insist(response.body, "ipfs_unavailable", 503);
+    const { bytes, whole } = await readStart(response.body, COUNTED_LIST_BYTES);
+    if (!whole) {
+      for await (const _ of pinEntries(new Blob([bytes]).stream())) return { state: "ok" };
+      return { state: "unavailable", status: response.status };
+    }
+    const raw = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
     return {
       state: "ok",
-      pinCount: Object.keys(keys).length,
-      responseSha256: hashText(
-        new TextDecoder("utf-8", { fatal: true }).decode(raw),
-      ),
+      pinCount: Object.keys(object(object(JSON.parse(raw)).Keys)).length,
+      responseSha256: hashText(raw),
     };
   } catch {
     return { state: "unavailable", status: response.status };
@@ -316,12 +311,13 @@ export async function reconcilePin(
 ) {
   const cid = ipfsUri(intent.uri).slice(7),
     response = await send(rpc(token, `/api/v0/pin/ls?arg=${cid}`));
-  const raw = await readBounded(response, 65536),
-    result = object(
-      JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(raw)),
-    ),
-    keys = object(result.Keys),
-    pin = keys[cid];
+  insist(response.ok && response.body, "ipfs_unavailable", 503);
+  let pin: unknown;
+  for await (const [root, found] of pinEntries(response.body))
+    if (root === cid) {
+      pin = found;
+      break;
+    }
   insist(
     pin &&
       typeof pin === "object" &&

@@ -4,6 +4,7 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { communityStorageHost } from "./fixtures/community-storage-host.ts";
 import { randomBytes } from "node:crypto";
+import { largeBucket } from "./fixtures/large-bucket.ts";
 
 // VPS-local pin execution for community-owned publication, end to end on the
 // real key agent, the real encrypted vault, the real SQLite journal and the
@@ -35,6 +36,8 @@ test(
     const adds: { cid: string; bytes: number }[] = [];
     const requests: string[] = [];
     let dropNextAdd = false, outage = false;
+    // How the provider answers once the bucket holds 20,000 other files.
+    let large: "asked file only" | "always the whole list" | undefined;
     const transport = async (request: Request): Promise<Response> => {
       const url = new URL(request.url);
       requests.push(request.method + " " + url.origin + url.pathname + url.search);
@@ -45,6 +48,8 @@ test(
         if (url.pathname === "/api/v0/pin/ls") {
           if (outage) return new Response(null, {status:503});
           const wanted = url.searchParams.get("arg");
+          if (large && (!wanted || large === "always the whole list"))
+            return largeBucket([...pins.keys()]);
           const keys: Record<string, { Type: string }> = {};
           for (const [cid] of pins)
             if (!wanted || wanted === cid) keys[cid] = { Type: "recursive" };
@@ -176,6 +181,23 @@ test(
       "reconcile",
     );
     assert.equal(unknown.state, "absent");
+
+    // A bucket whose list is longer than 1 MiB stops nothing, however the
+    // provider answers the question about one file.
+    for (const [index, shape] of (["asked file only", "always the whole list"] as const).entries()) {
+      large = shape;
+      const next = new Uint8Array(audio);
+      next[next.length - 1] = 2 + index;
+      const nextIntent = await preparePin(next, "audio/mpeg");
+      const stored = await executor.pin("0x" + randomBytes(32).toString("hex"), grant, nextIntent, next, "execute");
+      assert.equal(stored.state, "confirmed", shape);
+      assert.equal(adds.filter((a) => a.cid === nextIntent.uri.slice(7)).length, 1);
+      assert.deepEqual(await vault.recheckActive(), { state: "ok" });
+    }
+    const checked = (await vault.status())!.observation;
+    assert.equal(checked.outcome, "ok");
+    assert.equal(checked.pinCount, undefined, "a list that was not read to its end has no count");
+    large = undefined;
 
     // The credential plaintext never reaches the journal bytes.
     const journalBytes = await readFile(join(root, "pins", "community-pin-journal", "pin-journal.sqlite"));
