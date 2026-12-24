@@ -195,15 +195,15 @@ import {
 import {
   checkFirstSongPublic,
   type FirstSongPublicCheck,
+  publicSongTitles,
   publicAuthorSongs,
   publicSongViews,
-  publicSongViewsAt,
   publicSongResource,
   songsByKey,
   type PublicReadPorts,
 } from "./community-public.ts";
 import { authenticatedRegistrationBlock } from "./community-registration-block.ts";
-import type { PublicResultStore } from "./public-result-store.ts";
+import { attended, type PublicResultStore } from "./public-result-store.ts";
 import { watchChain } from "./public-chain-watch.ts";
 import { clipRefusal, hasClips, publicClip, publicClipFeed, type ReusedClips } from "./public-clips.ts";
 import { keptAuthority, reusedAuthority, type KeptAuthority } from "./member-reading.ts";
@@ -1111,6 +1111,7 @@ function dependencies(
       transport,
       profile: publicPostsProfile(deployment),
       registrationBlock,
+      background: attended(env.LIVE_WAIT_UNTIL),
       contentCache: publicIpfsCache(env.MEDIA, () => mediaRoom(env.COMMUNITY_PIN_SERVICE, deployment.origin)),
       configurationHistory,
       configurationBlock: async () => {
@@ -2122,16 +2123,15 @@ async function communityFetchBusiness(
           songs:
             ports.rewards?.songs ??
             (async (songKeys) =>
-              (await publicSongViewsAt(env.DB, config, publicReads, false, "published",
-                songKeys && songsByKey(env.DB, config, songKeys))).views.map(
+              (await publicSongTitles(env.DB, config, publicReads,
+                songKeys && songsByKey(env.DB, config, songKeys))).map(
                 (song) => ({
-                  title: song.manifest.title,
-                  postId: song.manifest.postId,
+                  ...song,
                   songKey: songKeyOf({
                     chainId: config.chainId,
                     posts: config.postsContract,
                     communityId: config.communityId,
-                    postId: bytes32(song.manifest.postId),
+                    postId: bytes32(song.postId),
                   }),
                 }),
               )),

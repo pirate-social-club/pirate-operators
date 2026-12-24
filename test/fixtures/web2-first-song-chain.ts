@@ -115,7 +115,8 @@ export async function web2SongChain(recognition: RecognitionProfile, options: {c
     rpcMethods: string[] = [],
     blockTags: string[] = [],
     logSearches: bigint[] = [],
-    documentReads: string[] = [];
+    documentReads: string[] = [],
+    slowDocuments = new Map<string, number>();
   let heldSafe: Hex | undefined, safeUnavailable = false, lagging = false;
   let replyDelayMs = 0;
   let unavailable = false,
@@ -237,6 +238,8 @@ export async function web2SongChain(recognition: RecognitionProfile, options: {c
         return;
       }
       documentReads.push(req.url ?? "");
+      const slow = slowDocuments.get((req.url ?? "").slice("/ipfs/".length));
+      if (slow) await new Promise((done) => setTimeout(done, slow));
       const bytes = contents.get((req.url ?? "").slice("/ipfs/".length));
       res.writeHead(bytes ? 200 : 404);
       res.end(
@@ -473,6 +476,8 @@ export async function web2SongChain(recognition: RecognitionProfile, options: {c
       /** First block of each event search, and each document request. */
       logSearches,
       documentReads,
+      /** Milliseconds a gateway needs for a document, by its CID. */
+      slowDocuments,
       original,
       beforeRegistration,
       enrolled,

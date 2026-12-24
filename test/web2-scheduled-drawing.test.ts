@@ -280,6 +280,30 @@ test("scheduled runs attach, close and seal an opened drawing past stalled media
   assert.equal(await f.one("SELECT COUNT(*) AS v FROM reward_payments"), 0);
 });
 
+test("a drawing opens on a published song whose lyrics file cannot be read", { timeout: 180000 }, async (t) => {
+  const site = await web2FirstSongFixture({ http: true, authorizationVersion: 2, lyrics: "One line\nAnother line" });
+  let close = site.close;
+  t.after(() => close());
+  const { submissionId } = await site.publish(await site.login()),
+    { db, env, fetch: call } = site.application,
+    { post_id: postId } = (await db.prepare("SELECT post_id FROM media_submissions WHERE submission_id=?")
+      .bind(submissionId).first<{ post_id: Hex }>())!,
+    { post } = await (await call(`/api/public/posts/${postId}/proof`)).json() as {
+      post: { communityId: Hex; postsContract: Hex; media: { role: string; uri: string; sha256: Hex }[] } },
+    file = post.media.find((media) => media.role === "lyrics")!;
+  assert.ok(site.chain.contents.delete(file.uri.slice(7)));
+  await env.MEDIA.delete(publicIpfsCacheKey(file.uri, file.sha256));
+
+  const f = await installation(true, site);
+  close = f.dispose;
+  await f.fund();
+  const song = songKeyOf({ chainId: 6343, posts: post.postsContract, communityId: post.communityId, postId });
+  await f.open(song);
+  assert.equal(await f.one("SELECT json_extract(terms_json,'$.songKey') AS v FROM reward_drawing_intents"), song);
+  assert.deepEqual(await f.kinds(), ["open"]);
+  assert.equal(f.anchors.sent.length, 1);
+});
+
 test("overlapping runs resend one stored seal after its deadline and release the prize once",
   { timeout: 120000 }, async (t) => {
   const f = await installation();
@@ -472,12 +496,13 @@ test("a drawing runs for a song that a hundred newer ones pushed out of the list
   const operatorPage = async () => {
     const page = await f.read("/api/operator/rewards") as {
       offers: { songKey: string }[]; songs: { songKey: string; title: string }[] };
+    const titles = (key: string) => page.songs.filter((song) => song.songKey === key).map((song) => song.title);
     return { offers: page.offers.map((offer) => offer.songKey).sort(),
-      older: page.songs.filter((song) => song.songKey === older.key).map((song) => song.title) };
+      older: titles(older.key), unreadable: titles(unreadable.key) };
   };
-  assert.deepEqual(await operatorPage(), { offers: [older.key], older: [older.post.title] });
+  assert.deepEqual(await operatorPage(), { offers: [older.key], older: [older.post.title], unreadable: [] });
 
-  // Another older drawing, whose song has a lyrics file that nobody has any more.
+  // Another older drawing, whose song has a lyrics file that nobody has any more. A title needs none.
   const file = unreadable.post.media.find((media) => media.role === "lyrics")!;
   assert.ok(site.chain.contents.delete(file.uri.slice(7)));
   await f.env.MEDIA.delete(publicIpfsCacheKey(file.uri, file.sha256 as Hex));
@@ -485,5 +510,12 @@ test("a drawing runs for a song that a hundred newer ones pushed out of the list
   const copy = { ...row, offer_id: "drawing_02", song_key: unreadable.key }, columns = Object.keys(copy);
   await db.prepare(`INSERT INTO reward_offers(${columns}) VALUES(${columns.map(() => "?")})`)
     .bind(...Object.values(copy)).run();
-  assert.deepEqual(await operatorPage(), { offers: [older.key, unreadable.key].sort(), older: [older.post.title] });
+  const offersOfBoth = [older.key, unreadable.key].sort();
+  assert.deepEqual(await operatorPage(),
+    { offers: offersOfBoth, older: [older.post.title], unreadable: [unreadable.post.title] });
+
+  // A song that can no longer be proved loses its own title and nothing else.
+  await db.prepare("UPDATE public_post_revisions SET log_index=log_index+1000 WHERE post_id=?")
+    .bind(unreadable.postId).run();
+  assert.deepEqual(await operatorPage(), { offers: offersOfBoth, older: [older.post.title], unreadable: [] });
 });
