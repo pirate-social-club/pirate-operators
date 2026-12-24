@@ -22,6 +22,7 @@ spec = importlib.util.spec_from_file_location("setup", sys.argv[1])
 m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
 base, way, given = Path(sys.argv[2]), sys.argv[3], json.loads(sys.argv[4])
 class Machine(m.Host):
+    updates = type(m.Host.updates)(base / "system")
     setup, keys, library, runtime = base / "s", base / "k", base / "lib", base / "run"
     docker, docker_data, containerd_data = str(base / "no-docker"), str(base / "docker"), str(base / "containerd")
     mountinfo = base / "mountinfo"
@@ -104,6 +105,29 @@ test("setup warns once before changes for discard on site and Docker filesystems
     assert.deepEqual(warnings[0].mounts, ["/site", "/images"]);
     assert.equal(warnings[0].fstrimTimer, way === "unknown" ? "unknown" : way === "off" ? "disabled, active" : "enabled, active");
     assert.equal(warnings[0].remedy, "Remove only discard from the options for the listed mounts in /etc/fstab, then reboot during maintenance.");
+  }
+});
+
+test("setup names the boot mounts that can keep the server from starting, and changes nothing there", async t => {
+  const image = "LABEL=root / ext4 discard,errors=remount-ro 0 1\nLABEL=BOOT /boot ext4 defaults 0 2\nLABEL=UEFI /boot/efi vfat umask=0077 0 1\n";
+  const safe = "nofail,x-systemd.device-timeout=10s";
+  for (const [fstab, mounts] of [
+    [image, ["/boot", "/boot/efi"]],
+    [image.replace("defaults", "defaults," + safe), ["/boot/efi"]],
+    [image.replace("defaults", "defaults,nofail").replace("0077", "0077," + safe), ["/boot"]],
+    [image.replace("defaults", safe).replace("0077", "0077," + safe), null],
+    ["#LABEL=BOOT /boot ext4 defaults 0 2\nLABEL=UEFI /boot/efi vfat noauto 0 1\n/dev/x /data ext4 defaults 0 2\nbroken\n", null],
+  ] as const) {
+    const { base, start } = await host(t);
+    await mkdir(join(base, "system/etc"), { recursive: true });
+    await writeFile(join(base, "system/etc/fstab"), fstab);
+    const space = Object.fromEntries(["s", "k", "lib", "release", "state", "docker", "containerd"].map(name => [name, [1, 100 * GIB]]));
+    const result = await start("clean", space);
+    assert.deepEqual(result.error, passed);
+    const warnings = result.rows.filter(row => row.warning);
+    assert.deepEqual(warnings.map(row => row.mounts), mounts ? [mounts] : []);
+    if (mounts) assert.match(warnings[0].remedy, /nofail,x-systemd\.device-timeout=10s/);
+    assert.equal(await readFile(join(base, "system/etc/fstab"), "utf8"), fstab);
   }
 });
 

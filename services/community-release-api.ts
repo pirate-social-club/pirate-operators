@@ -1,3 +1,4 @@
+import { saveUploadArtist } from "./song-changes.ts";
 import { CATALOG_OWNER_POLICY_VERSION } from "../packages/community/owner-policy.ts";
 import { catalogObligation } from "../packages/community/catalog-outbox.ts";
 import { originalRefusals } from "../packages/recognition/reservation-receipt.ts";
@@ -75,7 +76,7 @@ export async function communityReleaseApi(
 ) {
   const room = () => mediaRoom(env.COMMUNITY_PIN_SERVICE, context.origin);
   const url = new URL(request.url),
-    upload = /^\/api\/uploads\/([a-f0-9-]{36})\/(audio|artwork|seal)$/.exec(
+    upload = /^\/api\/uploads\/([a-f0-9-]{36})\/(audio|artwork|artist|seal)$/.exec(
       url.pathname,
     ),
     stem =
@@ -269,6 +270,12 @@ export async function communityReleaseApi(
             session.account_id,
             upload[1]!,
           ),
+    );
+  }
+  if (upload?.[2] === "artist") {
+    insist(request.method === "PUT", "method_not_allowed", 405);
+    return reply(
+      await saveUploadArtist(env.DB, context.communityId, session.account_id, upload[1]!, await jsonBody(request, 4096)),
     );
   }
   insist(request.method === "POST", "method_not_allowed", 405);

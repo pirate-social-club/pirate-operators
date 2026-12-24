@@ -109,6 +109,8 @@ export interface CommunityPageShellProps {
   /** Server-backed activity summary supplied by the owning activity lane. */
   aboutLeaderboard?: () => JSX.Element;
   initialTab?: "feed" | "songs" | "about";
+  /** What stands under a post, for one that has it. */
+  postActions?: (post: CommunityPost) => JSX.Element;
   /** Feed posts kept first whatever the sort, newest pin first. */
   pinnedPostIds?: readonly string[];
   renderPost?: (
@@ -279,6 +281,14 @@ export function CommunityPageShell(props: CommunityPageShellProps) {
     ownedWrite: true,
   });
   const community = () => props.community;
+  /** "1,204 members · Owner", of which only what is known is said. */
+  const facts = () => {
+    const { members, owned } = community();
+    return [
+      ...(members !== undefined ? [`${formatCount(members)} members`] : []),
+      ...(owned ? ["Owner"] : []),
+    ].join(" · ");
+  };
   const hasAbout = () =>
     !!(
       community().description ||
@@ -416,7 +426,7 @@ export function CommunityPageShell(props: CommunityPageShellProps) {
       menuActions?: readonly ContentAction[],
     ) => (
       <CommunityPostCard
-        actions={actions}
+        actions={actions ?? props.postActions?.(post)}
         menuActions={menuActions ?? post.menuActions}
         communityId={props.community.id}
         post={post}
@@ -545,9 +555,7 @@ export function CommunityPageShell(props: CommunityPageShellProps) {
                     </Type>
                   </Show>
                   <Type class="mt-1 block truncate text-sm" variant="caption">
-                    <Show when={community().members !== undefined}>
-                      <span>{formatCount(community().members!)} members</span>
-                    </Show>
+                    {facts()}
                   </Type>
                 </div>
               </div>

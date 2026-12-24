@@ -214,6 +214,7 @@ export interface LinkPreviewState {
 
 export interface SongComposerState {
   title?: string;
+  artist?: string;
   lyricsEditorState?: "hidden" | "ready" | "no_lyrics";
   detectedLanguage?: string;
   detectedExplicitness?:

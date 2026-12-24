@@ -7,7 +7,6 @@ import {
   IconButton,
   IconCaretRight,
   IconChatCircleDots,
-  IconGift,
   IconMicrophoneStage,
   IconVideoCamera,
   MobilePageHeader,
@@ -22,6 +21,7 @@ import {
 } from "../design-system.ts";
 import { ErrorState } from "../ui/error-state.tsx";
 import { ListSkeleton } from "../ui/list-skeleton.tsx";
+import { RewardGift, rewardGiftClass, rewardGiftLabel } from "./reward-gift.tsx";
 import { SongPlayer } from "./reference/song-player.tsx";
 import {
   ContentOverflowMenu,
@@ -394,14 +394,11 @@ export function SongDetailScreen(props: SongDetailScreenProps) {
                           <button
                             type="button"
                             aria-haspopup="dialog"
-                            aria-label={`Rewards, ${earnActivities().length} ${earnActivities().length === 1 ? "activity" : "activities"}`}
-                            class="flex h-11 shrink-0 items-center gap-2 rounded-full border border-border-soft bg-background px-3.5 transition-colors hover:bg-muted/50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                            aria-label={rewardGiftLabel(earnActivities().length)}
+                            class={rewardGiftClass}
                             onClick={() => setEarnSheet(true)}
                           >
-                            <IconGift class="size-[22px] shrink-0 text-warning" />
-                            <span class="text-base leading-6 font-semibold tabular-nums text-foreground">
-                              {earnActivities().length}
-                            </span>
+                            <RewardGift count={earnActivities().length} />
                           </button>
                         </Show>
                       </div>

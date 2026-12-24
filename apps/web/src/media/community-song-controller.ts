@@ -63,6 +63,7 @@ export class SavedCopyGone extends SongFormError {
 
 export interface SongReleaseInput {
   title: string;
+  artist?: string;
   lyrics: string;
   language: string;
   file: File;
@@ -75,6 +76,7 @@ export interface SongReleaseInput {
 export type SongCommand =
   | "reserve"
   | "cover"
+  | "artist"
   | "audio"
   | "instrumental-reserve"
   | "instrumental-upload"
@@ -103,6 +105,9 @@ export interface CommunitySongDraft {
   files: { audio: File; instrumental: File; vocals: File };
   hashes: { audio: string; instrumental: string; vocals: string };
   cover?: SavedCover;
+  /** Kept by the community beside the song, never in `body`: nothing that is
+   * signed or sealed names an artist. */
+  artist?: { name: string; stored: boolean };
   submissionId?: string;
   postId?: string;
   jobId?: string;
@@ -406,6 +411,7 @@ export class CommunitySongController {
     if (
       !input.title.trim() ||
       input.title.length > 200 ||
+      (input.artist ?? "").length > 200 ||
       input.lyrics.length > 32768 ||
       input.language.length > 35 ||
       !/^(und|[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*)$/.test(input.language) ||
@@ -482,13 +488,14 @@ export class CommunitySongController {
    * exist is handed back instead of a second one being started. */
   private async forgetUpload() {
     this.assertActive();
-    const { submissionId, postId, job, cover, ...kept } = this.require();
+    const { submissionId, postId, job, cover, artist, ...kept } = this.require();
     await this.save({
       ...kept,
       master: false,
       stems: { instrumental: false, vocals: false },
       pending: null,
       ...(cover ? { cover: { ...cover, stored: false } } : {}),
+      ...(artist ? { artist: { ...artist, stored: false } } : {}),
     });
   }
   /** An upload the list does not show. It holds only the latest twenty, so
@@ -627,6 +634,7 @@ export class CommunitySongController {
         throw new Error("The new upload could not be confirmed.");
     }
     await this.saveCover();
+    await this.saveArtist();
     draft = this.require();
     this.reportUploadProgress(draft);
     if (!draft.master) {
@@ -715,6 +723,33 @@ export class CommunitySongController {
     }
     this.reportUploadProgress(this.require());
   }
+  private async saveArtist() {
+    const { artist, submissionId, jobId } = this.require();
+    if (!artist || artist.stored || jobId) return;
+    try {
+      await this.command(
+        "artist",
+        () =>
+          this.http<{ artist: string }>(`/api/uploads/${submissionId}/artist`, {
+            ...jsonWrite({ artist: artist.name }),
+            method: "PUT",
+          }),
+        (reply) => {
+          if (reply.artist !== artist.name)
+            throw new Error("Artist acknowledgement is uncertain.");
+          return { ...this.require(), artist: { ...artist, stored: true } };
+        },
+      );
+    } catch (error) {
+      if (
+        error instanceof CommunityPortError &&
+        error.status === 409 &&
+        error.code === "artist_already_final"
+      )
+        throw new SongFormError(STILL_FINISHING);
+      throw error;
+    }
+  }
   private async saveCover() {
     const { cover, submissionId, jobId } = this.require();
     if (!cover || cover.stored || jobId) return;
@@ -765,6 +800,7 @@ export class CommunitySongController {
         requestId: crypto.randomUUID(),
         ...captured,
         ...(cover ? { cover } : {}),
+        ...(input.artist?.trim() ? { artist: { name: input.artist.trim(), stored: false } } : {}),
         master: false,
         stems: { instrumental: false, vocals: false },
         pending: null,

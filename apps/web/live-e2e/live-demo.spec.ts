@@ -1,4 +1,4 @@
-import { expect, test, type Browser, type Page } from "@playwright/test";
+import { expect, test, type Browser, type Page, type PlaywrightWorkerArgs } from "@playwright/test";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { writeFile } from "node:fs/promises";
@@ -1138,4 +1138,162 @@ test("a second End click after an outage re-uploads the closing playlist and fin
     await browser?.close();
     server.kill("SIGTERM");
   }
+});
+
+/** Chromium on Linux cannot make AAC. This stands in for the encoder that Chrome
+ * has on Windows, macOS and Android, and Safari has: real AAC-LC packets, but silent.
+ * It runs inside the page, so it uses no class fields: they compile to outside helpers. */
+const silentAacEncoder = ({ fails }: { fails: boolean }) => {
+  const Native = globalThis.AudioEncoder;
+  const nativeSupport = Native.isConfigSupported.bind(Native);
+  const isAac = (config: AudioEncoderConfig) => config.codec === "mp4a.40.2";
+  const silentAac = (init: AudioEncoderInit, config: AudioEncoderConfig) => {
+    const { sampleRate, numberOfChannels } = config;
+    const rate = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000].indexOf(sampleRate);
+    const data = numberOfChannels === 1
+      ? Uint8Array.of(0x00, 0xc8, 0x00, 0x80, 0x23, 0x80)
+      : Uint8Array.of(0x21, 0x00, 0x49, 0x90, 0x02, 0x19, 0x00, 0x23, 0x80);
+    const description = Uint8Array.of(0x10 | rate >> 1, (rate & 1) << 7 | numberOfChannels << 3);
+    let start: number | undefined, samples = 0, packets = 0;
+    const emit = (until: number) => {
+      for (; packets < until; packets++)
+        init.output(new EncodedAudioChunk({
+          type: "key", data,
+          timestamp: start! + Math.round(packets * 1024e6 / sampleRate),
+          duration: Math.round(1024e6 / sampleRate),
+        }), { decoderConfig: { codec: "mp4a.40.2", sampleRate, numberOfChannels, description } });
+    };
+    const encoder = {
+      state: "configured", encodeQueueSize: 0, addEventListener() {}, removeEventListener() {},
+      encode(sound: AudioData) {
+        if (fails) return init.error(new DOMException("The encoder failed", "EncodingError"));
+        start ??= sound.timestamp;
+        samples += sound.numberOfFrames;
+        emit(Math.floor(samples / 1024));
+      },
+      async flush() { emit(Math.ceil(samples / 1024)); },
+      close() { encoder.state = "closed"; },
+    };
+    return encoder;
+  };
+  globalThis.AudioEncoder = new Proxy(Native, {
+    // The codec is known only at configure().
+    construct: (_, [init]) => {
+      let encoder: object = new Native(init as AudioEncoderInit);
+      return new Proxy({}, {
+        get: (_, key) => {
+          if (key === "configure") return (config: AudioEncoderConfig) => {
+            if (isAac(config)) encoder = silentAac(init as AudioEncoderInit, config);
+            else (encoder as AudioEncoder).configure(config);
+          };
+          const value = Reflect.get(encoder, key, encoder);
+          return typeof value === "function" ? value.bind(encoder) : value;
+        },
+      });
+    },
+    get: (target, key) => key === "isConfigSupported"
+      ? async (config: AudioEncoderConfig) => isAac(config) ? { supported: true, config } : nativeSupport(config)
+      : Reflect.get(target, key),
+  });
+};
+
+/** A signed-in host in a browser that says it makes AAC, on its own local service. */
+async function withAacHost(playwright: PlaywrightWorkerArgs["playwright"], fails: boolean,
+  run: (at: { origin: string; page: Page; browser: Browser }) => Promise<void>) {
+  const publisher = privateKeyToAccount(generatePrivateKey());
+  const server = spawn(process.execPath, ["harness/live-demo.ts"], {
+    cwd: repositoryRoot,
+    env: { ...process.env, PIRATE_LIVE_OWNER_ADDRESS: publisher.address, PIRATE_LIVE_DEMO_PORT: "0",
+      PIRATE_LIVE_SWARM_FIXTURE: "1", PIRATE_LIVE_SWARM_FIXTURE_DELAY_MS: "0" },
+    stdio: ["ignore", "pipe", "inherit"],
+  });
+  let browser: Browser | undefined;
+  try {
+    let origin = "", pin = "";
+    for await (const line of createInterface({ input: server.stdout })) {
+      if (line.startsWith("local TLS public key pin: ")) pin = line.slice("local TLS public key pin: ".length);
+      if (line.startsWith("local live demo ready: ")) {
+        origin = new URL(line.slice("local live demo ready: ".length)).origin;
+        break;
+      }
+    }
+    browser = await playwright.chromium.launch({ executablePath: process.env.PIRATE_LIVE_TEST_CHROME, args: [
+      "--use-fake-ui-for-media-stream", `--ignore-certificate-errors-spki-list=${pin}`, "--use-fake-device-for-media-stream",
+    ] });
+    const host = await browser.newContext({ ignoreHTTPSErrors: true });
+    await host.grantPermissions(["camera", "microphone"], { origin });
+    await host.addInitScript(silentAacEncoder, { fails });
+    const challenge = await host.request.post(origin + "/api/auth/challenge", { headers: { origin }, data: { address: publisher.address } });
+    const { id, message } = await challenge.json();
+    const login = await host.request.post(origin + "/api/auth/verify", {
+      headers: { origin }, data: { id, signature: await publisher.signMessage({ message }) },
+    });
+    expect(login.ok()).toBe(true);
+    await run({ origin, browser, page: await host.newPage() });
+  } finally {
+    await browser?.close();
+    server.kill("SIGTERM");
+  }
+}
+const goLive = async (page: Page, title: string) => {
+  const init = page.waitForRequest(request => request.url().endsWith("/file/init.m4s"), { timeout: 30_000 });
+  // A failed start sends none, and the test then says so itself.
+  init.catch(() => undefined);
+  await page.getByRole("button", { name: "Post", exact: true }).click();
+  await page.getByRole("button", { name: "Live", exact: true }).click();
+  await page.getByLabel("Live title").fill(title);
+  const started = page.waitForResponse(response => response.url().includes("/go-live") && response.request().method() === "POST");
+  await page.getByRole("button", { name: "Go live", exact: true }).click({ timeout: 20_000 });
+  const { broadcast } = await (await started).json() as { broadcast: { postPath: string } };
+  return { broadcast, sound: async () => {
+    const header = (await init).postDataBuffer()!.toString("latin1");
+    return ["mp4a", "Opus"].filter(codec => header.includes(codec));
+  } };
+};
+
+test("a browser that makes AAC broadcasts AAC, and the live and its replay play it", async ({ playwright }) => {
+  test.setTimeout(60_000);
+  await withAacHost(playwright, false, async ({ origin, browser, page }) => {
+    await page.goto(origin);
+    const { broadcast, sound } = await goLive(page, "Heard everywhere");
+    expect(await sound()).toEqual(["mp4a"]);
+
+    const viewer = await (await browser.newContext({ ignoreHTTPSErrors: true })).newPage();
+    // What the player has done so far, so that a failure says which part is missing.
+    const playback = () => viewer.evaluate(() => {
+      const video = document.querySelector<HTMLVideoElement & { webkitAudioDecodedByteCount: number }>("video");
+      return {
+        moved: !!video && video.currentTime > 0,
+        pictures: (video?.getVideoPlaybackQuality().totalVideoFrames ?? 0) > 0,
+        sound: (video?.webkitAudioDecodedByteCount ?? 0) > 0,
+        error: video?.error?.message ?? (window as { __pirateLiveMeasurements?: { playbackError?: string } }).__pirateLiveMeasurements?.playbackError,
+      };
+    });
+    const played = { moved: true, pictures: true, sound: true, error: undefined };
+    // The post opens to others once its first part can be watched.
+    await expect.poll(async () => (await viewer.goto(origin + broadcast.postPath))?.status(), { timeout: 20_000 }).toBe(200);
+    await expect.poll(playback, { timeout: 20_000 }).toEqual(played);
+    await endLive(page);
+    await expect(page.locator("[data-live-ended]")).toBeVisible({ timeout: 20_000 });
+    await viewer.reload();
+    await expect(viewer.getByLabel("Watch replay")).toBeVisible({ timeout: 15_000 });
+    await expect.poll(playback, { timeout: 15_000 }).toEqual(played);
+    await writeFile(test.info().outputPath("live-aac.json"), JSON.stringify({ productCommit: gitText(["rev-parse", "HEAD"]), init: "mp4a", live: "played", replay: "played" }));
+  });
+});
+
+test("after the browser's AAC encoder fails, the next live in the same page uses Opus", async ({ playwright }) => {
+  test.setTimeout(60_000);
+  await withAacHost(playwright, true, async ({ origin, page }) => {
+    await page.goto(origin);
+    await goLive(page, "No sound comes out");
+    await expect(page.getByRole("heading", { name: "Live stopped" })).toBeVisible({ timeout: 15_000 });
+    await page.getByRole("button", { name: "End live", exact: true }).click();
+    await expect(page.getByRole("heading", { name: "Live ended" })).toBeVisible({ timeout: 25_000 });
+    await page.getByRole("button", { name: "Close", exact: true }).click();
+    await page.goto(origin + "/#/community");
+    const { sound } = await goLive(page, "Second try");
+    expect(await sound()).toEqual(["Opus"]);
+    await writeFile(test.info().outputPath("live-aac-retry.json"), JSON.stringify({ productCommit: gitText(["rev-parse", "HEAD"]), first: "encoder failed", second: "Opus" }));
+  });
 });
