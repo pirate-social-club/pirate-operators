@@ -347,6 +347,59 @@ test("twenty videos a day for one member, removed ones included and failed ones 
   assert.equal((await f.reserve(next)).state, "uploading");
 });
 
+// Ways a failed video can go wrong with the places:
+// 1. It keeps its place, and a member whose videos failed cannot post.
+// 2. Tried again it needs no place, so failed ones get round the limit, also
+//    two at the same moment.
+// 3. A refused retry loses the recording, or the page cannot try again.
+// 4. Its bytes no longer count on the disk, or the copy of a retry gets no room.
+test("a failed video gives its place back, keeps its recording and needs a place to be tried again", async (t) => {
+  const f = await videos(t);
+  Object.assign(f.ports.quota, { perAccount: 2, perCommunity: 2 });
+  const encoder = f.ports.processor!;
+  f.ports.processor = { render: async () => { throw new MediaError("media_processing_failed", 503); } };
+  const broken = [];
+  for (const requestId of ["broken_video_1", "broken_video_2"])
+    broken.push(await f.ready({ ...upload, requestId }));
+  const [one, two] = broken;
+  assert.deepEqual(broken.map(({ state }) => state), ["failed", "failed"]);
+  f.ports.processor = encoder;
+
+  // Both recordings still count on the disk, but hold no place.
+  f.ports.quota.bytesPerCommunity = 3 * f.source.length - 1;
+  await assert.rejects(f.reserve({ ...upload, requestId: "next_video_1" }), /^Error: media_capacity_full$/);
+  f.ports.quota.bytesPerCommunity = 1024 ** 3;
+  const next = await f.reserve({ ...upload, requestId: "next_video_1" });
+  await f.reserve({ ...upload, requestId: "next_video_2" });
+
+  const retry = (id: string) => f.service.retry(id, actor);
+  await assert.rejects(retry(one!.id), /^Error: media_capacity_full_unfinished$/);
+  f.ports.quota.perAccount = 5;
+  await assert.rejects(retry(one!.id), /^Error: media_capacity_full_community$/);
+  f.ports.quota.perAccount = 2;
+  const refused = await f.service.status(one!.id, actor);
+  assert.deepEqual([refused.state, refused.canRetry, refused.expiresAt], ["failed", true, one!.expiresAt]);
+  assert.equal((await f.media.list({ prefix: f.service.prefix(one!.id) })).objects.length, 1);
+
+  // One place comes free. Of two retries at the same moment one gets it.
+  await f.service.withdraw(next.id, actor);
+  const tried = await Promise.allSettled([retry(one!.id), retry(two!.id)]);
+  assert.deepEqual(tried.flatMap((result) => result.status === "rejected" ? [String(result.reason)] : [result.value.state]).sort(),
+    ["Error: media_capacity_full_unfinished", "queued"]);
+  const [again, left] = tried[0]!.status === "fulfilled" ? [one!, two!] : [two!, one!];
+  await f.service.process(again.id);
+  f.posts.mine();
+  await f.service.process(again.id);
+  assert.equal((await f.repository.get(again.id)).state, "ready");
+
+  // The host's disk needs room for this copy beside the upload that is still to come.
+  let free = f.source.length + 2 * MAX_MEDIA_BYTES - 1;
+  f.service.ports.room = async () => free;
+  await assert.rejects(retry(left.id), /^Error: media_capacity_full$/);
+  free++;
+  assert.equal((await retry(left.id)).state, "queued");
+});
+
 // Ways a day's number of videos can go wrong:
 // 1. A video over it is refused or lost, or never goes.
 // 2. A later one goes first, so the oldest waits for ever.

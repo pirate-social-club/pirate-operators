@@ -24,10 +24,12 @@ const defaultQuota = {
 const erasing = "json_extract(body,'$.erasePending')=1";
 const active = `(state NOT IN ('withdrawn','revoked','expired') OR ${erasing})`;
 /** Posted videos and dances that wait for a reviewer are finished: the member
- * can do nothing more about them. A removal holds its place until it is done, or
- * until only its public post is left and that is tried at long intervals. */
-const unfinished = `${active} AND json_extract(body,'$.removalRest') IS NULL AND (coalesce(${erasing},0) OR NOT (state='ready' AND
-  (purpose='public-feed' OR json_extract(body,'$.submissionId') IS NOT NULL)))`;
+ * can do nothing more about them. One that failed holds no place either, and
+ * needs one again when its member retries it. A removal holds its place until it
+ * is done, or until only its public post is left and that is tried at long
+ * intervals. */
+const unfinished = `${active} AND json_extract(body,'$.removalRest') IS NULL AND (coalesce(${erasing},0) OR NOT (state='failed' OR (state='ready' AND
+  (purpose='public-feed' OR json_extract(body,'$.submissionId') IS NOT NULL))))`;
 const waiting = "(state='publishing' AND json_extract(body,'$.waitingSince') IS NOT NULL)";
 /** Those that may be sent to storage now, oldest first. The rest wait. One that
  * was refused rests until its time and holds up nobody. */
@@ -244,17 +246,34 @@ export class MediaRepository {
       );
     }
     if (!row) {
-      for (const { code, sql, values } of capacity.limits) {
-        const free = await this.db
-          .prepare(`SELECT 1 AS free WHERE ${sql}`)
-          .bind(...values)
-          .first();
-        requireMedia(free, code, 429);
-      }
+      await this.nameLimit(capacity.limits);
       // Room came free between the two reads.
       requireMedia(false, "media_capacity_full", 429);
     }
     return JSON.parse(row.body) as MediaRecord;
+  }
+  /** Refuses by the first limit that is met. */
+  private async nameLimit(limits: ReturnType<typeof mediaCapacity>["limits"]) {
+    for (const { code, sql, values } of limits)
+      requireMedia(await this.allowed({ sql, values }), code, 429);
+  }
+  /** Takes a failed one up again, under the limits of a new upload. Its recording
+   * is on the disk already, and only the copy still needs room. */
+  async resume(
+    failed: MediaRecord,
+    changes: Partial<MediaRecord>,
+    now: number,
+    quota?: Partial<MediaQuota>,
+  ): Promise<MediaRecord> {
+    const capacity = mediaCapacity({ ...failed, sourceBytes: 0, createdAt: now }, quota);
+    try {
+      return await this.save(failed, changes, capacity);
+    } catch (error) {
+      // Another tab may have taken it up, and then no limit refused this.
+      if ((await this.get(failed.id)).revision === failed.revision)
+        await this.nameLimit(capacity.limits);
+      throw error;
+    }
   }
   async save(
     before: MediaRecord,

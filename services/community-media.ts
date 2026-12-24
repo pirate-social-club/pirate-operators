@@ -431,13 +431,13 @@ export class CommunityMedia {
       "media_retry_unavailable",
       409,
     );
-    const queued = await this.ports.repository.save(record, {
+    const queued = await this.ports.repository.resume(record, {
       state: "queued",
       // A previously failed upload can acquire its first verified binding on retry.
       ...(!record.publicSong ? publicSongBinding(record, song) : {}),
       ...(startsAfresh(record) ? { attempts: 0 } : {}),
       error: undefined,
-    });
+    }, this.ports.now(), await this.quota());
     await this.ports.enqueue(id).catch(() => {});
     return this.statusOf(queued);
   }
