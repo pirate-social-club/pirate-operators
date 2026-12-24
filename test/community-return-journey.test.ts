@@ -72,6 +72,12 @@ test("an upgraded community comes back from its copy on a new machine", { timeou
   await rm(lost(), { recursive: true });
   await openCopy({ copy, privateKeyFile: privateKey, folder: opened });
 
+  // What a copy leaves out because setup makes it again. The new machine has none of the old.
+  for (const path of [dirs.control, dirs.resources, dirs.output, dirs.maintenance]) {
+    await rm(path, { recursive: true });
+    await mkdir(path, { mode: 0o700 });
+  }
+
   // Nobody has this hostname now. The service asks the system's resolver itself.
   const server = createSocket("udp4", (query, from) => {
     const answer = Buffer.from(query);
@@ -134,8 +140,8 @@ test("an upgraded community comes back from its copy on a new machine", { timeou
   await f.ready();
   for (const { cookie } of [f.owner, f.member])
     assert.equal((await f.call("/api/session", { headers: { cookie } })).status, 401);
-  Object.assign(f.owner, await f.signIn(f.owner.account));
-  Object.assign(f.member, await f.signIn(f.member.account));
+  Object.assign(f.owner, await f.signIn(f.hosted.accounts.controller));
+  Object.assign(f.member, await f.signIn(f.hosted.accounts.stranger));
   const after = await f.observe(), kept = await f.storedRows();
   for (const [label, read] of Object.entries(before)) if (!/session/.test(label))
     assert.deepEqual(after[label], read, label);
