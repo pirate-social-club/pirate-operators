@@ -11,6 +11,7 @@ import {
   MEDIA_VERSION,
 } from "../../../../packages/community-media/contracts.ts";
 import { MediaHttpError, postingRefusal, type MediaClient } from "./client.ts";
+import { videoPostText } from "./video-post-locale.ts";
 
 export const MEDIA_ATTEMPT_VERSION = "pirate.media-attempt/1" as const;
 export type MediaCommand = "reserve" | "upload" | "retry" | "withdraw";
@@ -667,7 +668,7 @@ export class MediaAttemptController {
     active.assert();
     if (answer?.id !== id || !held(answer))
       throw new ShownError(
-        "Your last video isn’t finished. Open New video in another tab to finish it first.",
+        videoPostText("lastUnfinished"),
       );
     await this.ports.storage.remove();
   }
@@ -758,7 +759,7 @@ export class MediaAttemptController {
       this.justReserved = true;
     }, () => false).catch((error) => {
       throw error instanceof UnreadableCopy
-        ? new ShownError("Your last video can’t be opened. Open New video in another tab to start over.")
+        ? new ShownError(videoPostText("lastUnreadable"))
         : error;
     });
   }
@@ -805,7 +806,7 @@ export class MediaAttemptController {
       }
       const record = this.require();
       if (record.rejection)
-        throw new ShownError("That video didn’t work. Choose another.");
+        throw new ShownError(videoPostText("chooseAnother"));
       if (record.status?.state === "uploading")
         await this.execute("upload", active);
       else if (record.status?.state === "failed" && record.status.canRetry)

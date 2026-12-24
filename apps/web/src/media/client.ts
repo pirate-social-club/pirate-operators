@@ -1,3 +1,4 @@
+import { liveStatusLocale } from "../live-status-locale.ts";
 import { ShownError } from "../ui/readable-error.ts";
 import type {
   MediaCapability,
@@ -43,7 +44,7 @@ export class MediaHttpError extends ShownError {
     this.code = code;
   }
 }
-const messages: Record<string, string> = {
+const messages = {
   derivative_video_blocked:
     "This song’s owner doesn’t allow videos to be posted to it.",
   media_public_posting_not_permitted:
@@ -87,6 +88,15 @@ const messages: Record<string, string> = {
   media_capacity_full_today:
     "You’ve posted the most videos for one day. Try tomorrow.",
 };
+export type MediaMessageKey = keyof typeof messages;
+const known = (code: string): code is MediaMessageKey => Object.hasOwn(messages, code);
+let arabic: typeof import("./media-error-locale.ts").mediaErrorsAr | undefined;
+/** This file opens with the app, so only a page in Arabic loads the Arabic.
+ * Until it has, or if it cannot, the words are English. */
+export const mediaErrorsLoaded: Promise<void> = liveStatusLocale() === "ar"
+  ? import("./media-error-locale.ts").then((loaded) => { arabic = loaded.mediaErrorsAr; }, () => {})
+  : Promise.resolve();
+const words = (key: MediaMessageKey) => arabic?.[key] ?? messages[key];
 /** Why no video may be posted to this song now. Without a reason of its own, it
  * is the account that may not. */
 export const postingRefusal = (reason: string) =>
@@ -94,12 +104,13 @@ export const postingRefusal = (reason: string) =>
     ? reason
     : "media_public_posting_not_permitted";
 export function mediaErrorText(code: string) {
-  return messages[code] ?? "That didn’t work. Try again.";
+  if (known(code)) return words(code);
+  return arabic?.unknown ?? "That didn’t work. Try again.";
 }
 /** Why a video was refused or failed, or nothing when the code gives no reason. */
 export function mediaReason(code?: string): string | undefined {
-  return code && !["media_processing_failed", "media_retry_unavailable"].includes(code)
-    ? messages[code]
+  return code && known(code) && !["media_processing_failed", "media_retry_unavailable"].includes(code)
+    ? words(code)
     : undefined;
 }
 /** Same-origin session/CSRF transport, supplied a fresh session CSRF getter. */
