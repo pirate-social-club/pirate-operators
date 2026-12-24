@@ -1,0 +1,371 @@
+name: probe-practice-speed
+permissions:
+  contents: read
+jobs:
+  types:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '24'
+        cache: npm
+        cache-dependency-path: 'package-lock.json
+
+          apps/web/package-lock.json
+
+          apps/community-wizard/package-lock.json
+
+          '
+    - run: 'npm ci --ignore-scripts & a=$!
+
+        npm ci --ignore-scripts --prefix apps/web & b=$!
+
+        npm ci --ignore-scripts --prefix apps/community-wizard & c=$!
+
+        wait $a; wait $b; wait $c
+
+        '
+    - run: npx tsc --noEmit
+    - run: npm run typecheck
+      if: always()
+      working-directory: apps/web
+    - run: npm test
+      if: always()
+      working-directory: apps/web
+    - run: npm run test:components
+      if: always()
+      working-directory: apps/web
+    - run: npm run build && cat dist/budget.json
+      if: always()
+      working-directory: apps/web
+  root:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - name: practice
+          tests: test/community-web2-private-study.test.ts test/community-private-practice-profile.test.ts
+        - name: study-runtime
+          tests: test/study-private-v5-runtime.test.ts test/dance-private-session.test.ts test/study-line-selection.test.ts test/speech-member-daily-cap.test.ts
+        - name: study-results
+          tests: test/study-v5-reward-signing.test.ts test/learning-authorization-admission.test.ts test/telegram-frozen-study.test.ts test/study-terminal.test.ts test/study-authorization.test.ts
+        - name: reuse
+          tests: test/member-reading-reuse.test.ts test/community-capabilities-read-budget.test.ts test/public-song-feed-reuse.test.ts test/public-opening-reuse.test.ts test/public-slow-chain.test.ts
+        - name: pins
+          tests: test/managed-worker-bundle-pins.test.ts
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '24'
+        cache: npm
+        cache-dependency-path: 'package-lock.json
+
+          apps/web/package-lock.json
+
+          apps/community-wizard/package-lock.json
+
+          '
+    - uses: foundry-rs/foundry-toolchain@v1
+      with:
+        version: v1.9.0
+    - run: 'npm ci --ignore-scripts & a=$!
+
+        npm ci --ignore-scripts --prefix apps/web & b=$!
+
+        npm ci --ignore-scripts --prefix apps/community-wizard & c=$!
+
+        wait $a; wait $b; wait $c
+
+        '
+    - run: forge build
+    - run: 'sudo apt-get update -q
+
+        sudo apt-get install -qy ffmpeg
+
+        '
+    - env:
+        TEST_SHARD: 1/1
+        TESTS: ${{ matrix.tests }}
+      run: "sudo --preserve-env=PATH,HOME,TEST_SHARD,TESTS unshare --net bash -c '\n  set -euo pipefail\n  ip link set lo up\n  TMPDIR=\"$(mktemp -d)\"\n  PIRATE_TEST_RUN_PARENT=\"$(mktemp -d /run/pirate-root-tests.XXXXXXXX)\"\n  export TMPDIR PIRATE_TEST_RUN_PARENT\n  node --require=./harness/ci/miniflare-sync-wait.cjs --test --test-concurrency=2 $TESTS\n'\n"
+  live:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard:
+        - 1
+        - 2
+        - 3
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '24'
+        cache: npm
+        cache-dependency-path: 'package-lock.json
+
+          apps/web/package-lock.json
+
+          apps/community-wizard/package-lock.json
+
+          '
+    - run: 'npm ci --ignore-scripts
+
+        npm ci --ignore-scripts --prefix apps/web
+
+        '
+    - run: harness/ci/install-ci-deps.sh apt --profile playwright-chromium --app-dir apps/web --cache-dir "$RUNNER_TEMP/pw-apt"
+    - run: harness/ci/install-ci-deps.sh playwright-browser --app-dir apps/web
+    - working-directory: apps/web
+      run: 'npm run build:live > /dev/null
+
+        npx playwright test --config playwright.live.config.ts --project=live --shard=${{ matrix.shard }}/3
+
+        '
+  owner-ui:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '24'
+        cache: npm
+        cache-dependency-path: 'package-lock.json
+
+          apps/web/package-lock.json
+
+          apps/community-wizard/package-lock.json
+
+          '
+    - run: 'npm ci --ignore-scripts
+
+        npm ci --ignore-scripts --prefix apps/web
+
+        '
+    - run: harness/ci/install-ci-deps.sh apt --profile playwright-chromium --app-dir apps/web --cache-dir "$RUNNER_TEMP/pw-apt"
+    - run: harness/ci/install-ci-deps.sh playwright-browser --app-dir apps/web
+    - working-directory: apps/web
+      run: 'npm run test:e2e:owner-ui
+
+        '
+  listener:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '24'
+        cache: npm
+        cache-dependency-path: 'package-lock.json
+
+          apps/web/package-lock.json
+
+          apps/community-wizard/package-lock.json
+
+          '
+    - run: 'npm ci --ignore-scripts
+
+        npm ci --ignore-scripts --prefix apps/web
+
+        '
+    - run: harness/ci/install-ci-deps.sh apt --profile playwright-chromium --app-dir apps/web --cache-dir "$RUNNER_TEMP/pw-apt"
+    - run: harness/ci/install-ci-deps.sh playwright-browser --app-dir apps/web
+    - working-directory: apps/web
+      run: 'npm run build && npm run build:live
+
+        '
+    - name: Resolve ffmpeg dependency cache key
+      id: ffmpeg-cache-key
+      working-directory: .
+      timeout-minutes: 2
+      run: harness/ci/install-ci-deps.sh resolve-keys --profile ffmpeg
+    - name: Restore ffmpeg apt cache
+      uses: actions/cache/restore@v4
+      timeout-minutes: 3
+      with:
+        path: ${{ steps.ffmpeg-cache-key.outputs.apt_cache_dir }}
+        key: ${{ steps.ffmpeg-cache-key.outputs.apt_key }}
+    - name: Install ffmpeg for the listener fixture song
+      working-directory: .
+      timeout-minutes: 12
+      run: harness/ci/install-ci-deps.sh apt --profile ffmpeg --cache-dir "${{ steps.ffmpeg-cache-key.outputs.apt_cache_dir }}"
+    - name: Pull the pinned IPFS gateway
+      timeout-minutes: 3
+      run: 'set -euo pipefail
+
+        image=$(grep -oE ''ipfs/kubo@sha256:[0-9a-f]{64}'' listener-e2e/harness.ts)
+
+        docker pull --quiet "$image"
+
+        '
+      working-directory: apps/web
+    - name: Listener page under an owner's ENS name
+      timeout-minutes: 6
+      run: npm run test:e2e:listener
+      working-directory: apps/web
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '24'
+        cache: npm
+        cache-dependency-path: 'package-lock.json
+
+          apps/web/package-lock.json
+
+          apps/community-wizard/package-lock.json
+
+          '
+    - run: 'npm ci --ignore-scripts
+
+        npm ci --ignore-scripts --prefix apps/web
+
+        '
+    - run: harness/ci/install-ci-deps.sh apt --profile playwright-chromium --app-dir apps/web --cache-dir "$RUNNER_TEMP/pw-apt"
+    - run: harness/ci/install-ci-deps.sh playwright-browser --app-dir apps/web
+    - working-directory: apps/web
+      run: 'set -euo pipefail
+
+        mkdir -p ../../.local
+
+        node scripts/reproducible.ts "$GITHUB_SHA" | tee ../../.local/web-reproducibility.json
+
+        '
+  wallet:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '24'
+        cache: npm
+        cache-dependency-path: 'package-lock.json
+
+          apps/web/package-lock.json
+
+          apps/community-wizard/package-lock.json
+
+          '
+    - run: 'npm ci --ignore-scripts
+
+        npm ci --ignore-scripts --prefix apps/web
+
+        '
+    - run: harness/ci/install-ci-deps.sh apt --profile playwright-chromium --app-dir apps/web --cache-dir "$RUNNER_TEMP/pw-apt"
+    - run: harness/ci/install-ci-deps.sh playwright-browser --app-dir apps/web
+    - working-directory: apps/web
+      run: 'npm run test:e2e:wallet
+
+        '
+  repeat:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+        ref: ${{ matrix.ref }}
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '24'
+        cache: npm
+        cache-dependency-path: 'package-lock.json
+
+          apps/web/package-lock.json
+
+          apps/community-wizard/package-lock.json
+
+          '
+    - run: 'npm ci --ignore-scripts
+
+        npm ci --ignore-scripts --prefix apps/web
+
+        '
+    - run: harness/ci/install-ci-deps.sh apt --profile playwright-chromium --app-dir apps/web --cache-dir "$RUNNER_TEMP/pw-apt"
+    - run: harness/ci/install-ci-deps.sh playwright-browser --app-dir apps/web
+    - working-directory: apps/web
+      run: 'npm run build:live > /dev/null
+
+        npx playwright test --config playwright.live.config.ts --project=live live-e2e/notifications.spec.ts -g ''computer: new rows|known after the member'' --repeat-each=200
+
+        '
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - name: fix-1
+          ref: 4738bdada029514dbf35a2d4764384623ac6e464
+        - name: fix-2
+          ref: 4738bdada029514dbf35a2d4764384623ac6e464
+        - name: mine-1
+          ref: ''
+        - name: mine-2
+          ref: ''
+  old-page:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+        ref: ${{ matrix.ref }}
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '24'
+        cache: npm
+        cache-dependency-path: 'package-lock.json
+
+          apps/web/package-lock.json
+
+          apps/community-wizard/package-lock.json
+
+          '
+    - run: 'npm ci --ignore-scripts
+
+        npm ci --ignore-scripts --prefix apps/web
+
+        '
+    - run: harness/ci/install-ci-deps.sh apt --profile playwright-chromium --app-dir apps/web --cache-dir "$RUNNER_TEMP/pw-apt"
+    - run: harness/ci/install-ci-deps.sh playwright-browser --app-dir apps/web
+    - working-directory: apps/web
+      run: 'git checkout df7fef76e8f680abe73db167fcc453da446eea1f -- src/shell/community-pages.tsx
+
+        npm run build:live > /dev/null
+
+        npx playwright test --config playwright.live.config.ts --project=live live-e2e/notifications.spec.ts -g ''known after the member'' --repeat-each=10 || true
+
+        '
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - name: must fail
+          ref: 4738bdada029514dbf35a2d4764384623ac6e464
+on:
+  push:
+    branches:
+    - probe/practice-speed-*-20261224
