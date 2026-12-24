@@ -154,7 +154,7 @@ except m.Stop as stop: print(json.dumps(stop.report))
     assert.deepEqual(await verify(false, { [path]: "1".repeat(64) }), { error: "setup_program_not_from_this_release" }, path);
 });
 
-async function composed(t: TestContext, features: HostFacts["features"]) {
+async function composed(t: TestContext, features: HostFacts["features"], release: { livePaid?: true } = {}) {
   const base = await root(t);
   await folders(base, "public", "state/inputs", "state/plans", "keys/roles", "tools", "bin");
   const identities = await createHostIdentities({ record: join(base, "public"), inputs: join(base, "state/inputs"),
@@ -164,7 +164,7 @@ async function composed(t: TestContext, features: HostFacts["features"]) {
   const directory = join(repo, "apps/community-wizard/infra/migrations");
   const names = communityMigrations(await readdir(directory), { rewards: true, ownerPublishing: true, v4: true, rewardClosure: true,
     media: true, dance: true, quicknet: true, privateDance: true, liveSwarm: true, studyGraderV5: true,
-    ...(supportsDrawing ? { drawingSender: true } : {}) });
+    ...(supportsDrawing ? { drawingSender: true } : {}), ...release });
   const { stdout } = await run("/usr/bin/python3", ["-B", join(linux, "split-migrations.py"), directory, JSON.stringify(names)],
     { maxBuffer: 64 * 1024 ** 2 });
   const migrations = JSON.parse(stdout) as { name: string; sha256: string }[];
@@ -430,7 +430,7 @@ test("a drawing sender that is also the controller is refused before anything is
 });
 
 test("the writer on this server fills in the Live values and joins the signed ingress", async t => {
-  const { compose } = await composed(t, ["live"]);
+  const { compose } = await composed(t, ["live"], { livePaid: true });
   const writer = { writerHost: "writer.example", gatewayHost: "gateway.example", paidOwner: "0x" + "7".repeat(40), siteNetwork: "172.18.0.0/16" };
   const live = { hostWallet: "0x" + "9".repeat(40), gnosisRpcUrls: ["https://gnosis-a.example", "https://gnosis-b.example"] };
   const policy = (await compose({ live }, { writer })).provision.bindingPolicyBody;
