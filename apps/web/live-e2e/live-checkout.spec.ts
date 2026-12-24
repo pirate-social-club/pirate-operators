@@ -204,7 +204,7 @@ test("a paid host recovers the same reservation and waits for private readiness 
   await expect(details(page)).toHaveAttribute("href", purchaseUrl);
   await expect(button(page, "Open camera")).toBeVisible();
   await button(page, "Open camera").click();
-  await expect(page.getByLabel("Live title")).toHaveValue("Evening session");
+  await expect(page.getByRole("heading", { name: "Evening session" })).toBeVisible();
   await expect(button(page, "Go live")).toBeEnabled();
   expect(state.camera).toBe(1);
   await page.route(origin + "/api/live/payment-confirmation/" + handle,
