@@ -1334,6 +1334,22 @@ export function applyStaticAssetHeaders(
   });
 }
 
+/** A file whose name carries its own digest is public and the same for everybody,
+ * so nothing about the installation, the visitor or the chain is asked for it.
+ * It comes only from this release's own list: a name from another release is a
+ * plain 404, never the page and never another file. Undefined: not such a file. */
+export async function releaseFile(
+  request: Request,
+  env: Pick<CommunityEnv, "ASSETS"> & Parameters<typeof headers>[0],
+  origin: string,
+): Promise<Response | undefined> {
+  const url = new URL(request.url);
+  if ((request.method !== "GET" && request.method !== "HEAD") || url.origin !== origin ||
+    !HASHED_STATIC_ASSET_PATH.test(url.pathname)) return undefined;
+  const file = await env.ASSETS.fetch(new Request(url.origin + url.pathname, { method: request.method }));
+  return applyStaticAssetHeaders(file, url.pathname, headers(env));
+}
+
 type Web2InstalledOriginal = Awaited<ReturnType<typeof web2ApplicationOriginal>>;
 /** The last activation proved for an installation. Its text and the signed
  * original, which nothing can change, decide it alone. */
