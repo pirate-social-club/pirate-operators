@@ -1,0 +1,75 @@
+name: probe-page-order
+on:
+  push:
+    branches: ["probe/page-order-*-20261224"]
+permissions:
+  contents: read
+jobs:
+  run:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [types, components, live-1, live-2, live-3, owner-ui, wallet, pins, speed-before]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            apps/web/package-lock.json
+            apps/community-wizard/package-lock.json
+      - run: |
+          npm ci --ignore-scripts & a=$!
+          npm ci --ignore-scripts --prefix apps/web & b=$!
+          npm ci --ignore-scripts --prefix apps/community-wizard & c=$!
+          wait $a; wait $b; wait $c
+      - if: matrix.part != 'types' && matrix.part != 'components' && matrix.part != 'pins'
+        run: |
+          harness/ci/install-ci-deps.sh apt --profile playwright-chromium --app-dir apps/web --cache-dir "$RUNNER_TEMP/pw-apt"
+          harness/ci/install-ci-deps.sh playwright-browser --app-dir apps/web
+      - if: matrix.part == 'types'
+        run: |
+          bad=0
+          npx tsc --noEmit || bad=1
+          cd apps/web
+          npm run typecheck || bad=1
+          npm test || bad=1
+          npm run build && cat dist/budget.json || bad=1
+          exit $bad
+      - if: matrix.part == 'components'
+        working-directory: apps/web
+        run: npm run test:components
+      - if: startsWith(matrix.part, 'live-')
+        working-directory: apps/web
+        run: |
+          npm run build:live > /dev/null
+          grep -o '<script[^>]*data-code[^>]*>' dist/live/index.html
+          part=${{ matrix.part }}
+          npx playwright test --config playwright.live.config.ts --project=live --shard=${part#live-}/3
+      - if: matrix.part == 'owner-ui'
+        working-directory: apps/web
+        run: npm run test:e2e:owner-ui
+      - if: matrix.part == 'wallet'
+        working-directory: apps/web
+        run: npm run test:e2e:wallet
+      # The new tests and the same measurement on the page as it was.
+      - if: matrix.part == 'speed-before'
+        working-directory: apps/web
+        run: |
+          git checkout ad56f8052017d8e614c28a0249728ff73f6f89d4 -- src vite.live.config.ts
+          npm run build:live > /dev/null
+          npx playwright test --config playwright.live.config.ts --project=live live-e2e/practice-speed.spec.ts || true
+      - if: matrix.part == 'pins'
+        uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.9.0
+      - if: matrix.part == 'pins'
+        run: |
+          forge build
+          TEST_SHARD=1/1 node --test test/managed-worker-bundle-pins.test.ts
