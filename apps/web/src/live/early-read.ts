@@ -1,11 +1,17 @@
 /** The reads that left before the application was there. */
 export type EarlyReads = Map<
   string,
-  { readonly answer: Promise<Response>; readonly stop: AbortController; readonly at: number }
+  {
+    readonly answer: Promise<Response>;
+    readonly stop: AbortController;
+    readonly at: number;
+    /** Not sent yet: it waits for the community's settings. */
+    waits?: boolean;
+  }
 >;
 const page = globalThis as { pirateEarlyReads?: EarlyReads };
 const OWNER = "/api/profile/owner";
-type Named = { csrf?: unknown; authorId?: unknown } | null;
+type Named = { csrf?: unknown; authorId?: unknown; mossAddress?: unknown } | null;
 /** The session that the early answer about it names, once the page has taken it. */
 let named: Promise<Named> | undefined;
 
@@ -34,6 +40,34 @@ export function earlyRead(path: string, signal?: AbortSignal | null): Promise<Re
       .then(async (response) => (response.ok ? ((await response.clone().json()) as Named) : null))
       .catch(() => null);
   return early.answer;
+}
+
+/** What the wallet page asked for beside the session. Undefined where nothing
+ * was, so a caller asks at once. The answer is undefined unless it is a good one,
+ * the session named beside it is the page's own, and `belongs` finds it to be
+ * that member's: then the server is asked, with the session named. */
+export function earlyMemberAnswer<T>(
+  path: string,
+  csrf: string,
+  belongs: (answer: T, member: NonNullable<Named>) => boolean,
+  signal?: AbortSignal | null,
+): Promise<T | undefined> | undefined {
+  const early = page.pirateEarlyReads?.get(path);
+  if (!early) return undefined;
+  // The page knows from the full answer what this one still waits to hear, and
+  // the settings may never come: it is not sent any more, and the page asks.
+  if (early.waits) {
+    page.pirateEarlyReads!.delete(path);
+    early.stop.abort();
+    return undefined;
+  }
+  return (async () => {
+    const beside = await named;
+    if (!beside || beside.csrf !== csrf) return undefined;
+    const answer = await earlyRead(path, signal)?.catch(() => undefined);
+    const value = answer?.ok ? ((await answer.json().catch(() => null)) as T | null) : null;
+    return value && typeof value === "object" && belongs(value, beside) ? value : undefined;
+  })();
 }
 
 /** Asks for the profile's owner as `fetch` does. A dance page has asked for it
