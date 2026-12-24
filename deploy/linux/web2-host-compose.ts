@@ -64,6 +64,8 @@ export interface HostFacts {
   redirect?: HnsRedirectTls;
   /** The amounts that upgrades of a community that comes back had raised. */
   speechUnits?: SpeechRaises;
+  /** The Swarm writer on this same server, as its own installer reported it. */
+  writer?: { writerHost: string; gatewayHost: string; paidOwner: string; siteNetwork: string };
 }
 export interface HostIssuer { issuerDigest: string; trust: { keyId: string; spki: string } }
 export interface HostFiles {
@@ -268,8 +270,12 @@ export async function composeHost(input: {
 
   let live: Json | undefined;
   if (has("live")) {
-    const paid = Object.hasOwn(object(row.live), "paidOwner");
-    const selected = fields(row.live, ["hostWallet", "swarmNodeUrl", "swarmGatewayUrl",
+    const { writer } = facts;
+    // The writer on this server names itself, so the services file must not.
+    const chosen = writer ? { ...fields(row.live, ["hostWallet", "gnosisRpcUrls"]), swarmNodeUrl: "https://" + writer.writerHost,
+      swarmGatewayUrl: "https://" + writer.gatewayHost, paidOwner: writer.paidOwner } : object(row.live);
+    const paid = Object.hasOwn(chosen, "paidOwner");
+    const selected = fields(chosen, ["hostWallet", "swarmNodeUrl", "swarmGatewayUrl",
       ...(paid ? ["paidOwner", "gnosisRpcUrls"] : ["postageBatchId"])]);
     live = { schema: "pirate.web2-live-policy/1", enabled: true, ...selected,
       feedKeyFile: input_("live-feed.hex"), nodeAuthTokenFile: input_("swarm-auth.txt") };
@@ -361,6 +367,8 @@ export async function composeHost(input: {
     dataDirectory: at("ingress-data"), httpPort: 80, httpsPort: 443,
     tls: { kind: "public-acme", directory: "https://acme-v02.api.letsencrypt.org/directory" },
     ...(facts.redirect ? { hnsRedirect: facts.redirect } : {}),
+    ...(facts.writer ? { writer: { writerHost: facts.writer.writerHost, gatewayHost: facts.writer.gatewayHost,
+      siteNetwork: facts.writer.siteNetwork, siteIpv4: facts.serverIpv4 } } : {}),
   });
   const machineId = (await readFile("/etc/machine-id", "utf8")).trim();
   insist(/^[a-f0-9]{32}$/.test(machineId), "host_setup_machine_id_invalid");

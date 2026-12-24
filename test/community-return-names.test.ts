@@ -72,7 +72,7 @@ async function mirror(directory: string, admissionFile: string, trust: { keyId: 
 }
 
 /** The shipped setup program after the copy is in place, up to what the reviewer sees. */
-async function setup(base: string, returned: object, change: { choices?: object; review?: object; ens?: object } = {}) {
+async function setup(base: string, returned: object, change: { choices?: object; review?: object; ens?: object; low?: boolean } = {}) {
   const { stdout } = await run("/usr/bin/python3", ["-I", "-B", "-c", `
 import importlib.util, io, json, sys
 from contextlib import redirect_stdout
@@ -85,7 +85,7 @@ class Checked(m.Setup):
     def directory(self, path, *args, **options): return Path(path)
 class Machine(m.Host):
     setup = keys = Path(sys.argv[2])
-    def low_ports_restricted(self): return False
+    def low_ports_restricted(self): return change.get("low", False)
 s = Checked(Machine(), {"hostname": "${hostname}", "serverIpv4": "${serverIpv4}", "features": [], "drawingSender": False, "serviceUser": "u",
     "ports": {"front": 1, "inner": 2, "upstream": 3}, "shipment": {"sha256": "1"}, "returning": {"copySha256": "2"}, **change.get("choices", {})})
 s.inbox = s.root / "inbox"; s.inbox.mkdir(parents=True, exist_ok=True)
@@ -125,9 +125,9 @@ async function lostSite(t: TestContext) {
 
   const issuer = await readWeb2HostIssuerPublic(f.at("keys/issuer"));
   const policy = { installationId, origin, ingress: { hnsRedirect: leaf }, ensMirrorAdmissionSha256: hash(await readFile(page.admissionFile)) };
-  const sign = async (body: object) => {
+  const sign = async (body: object, more: object = {}) => {
     await withIssuerKey(f.at("keys/issuer"), issuer, async (key) =>
-      put(f.at("state/service/service-secrets/backend.json"), { bindingPolicy: signRecord(body, issuer.trust, key) }));
+      put(f.at("state/service/service-secrets/backend.json"), { bindingPolicy: signRecord(body, issuer.trust, key), ...more }));
   };
   await sign(policy);
   await put(f.at("state/wizard/web2-wizard-original.json"), { schema: "pirate.web2-wizard-original/1", revision: 1,
@@ -203,7 +203,7 @@ test("both names come back with their old keys, and both answer", { timeout: 120
 });
 
 test("a name that would be missing, or needs a new record, is said before anybody signs", async (t) => {
-  const { f, opened, leaf, ipns, policy, sign } = await lostSite(t), names = await copiedNames(opened);
+  const { f, opened, leaf, ipns, policy, sign, page } = await lostSite(t), names = await copiedNames(opened);
   const hns = { name: HNS, newKey: false, redirect: { tls: leaf, records: ["r"] } }, returned = { names: { hns, ens: names.ens } };
   const admissionFile = "/k/admission.json", review = { ensMirror: { ens: ENS, rootCid: f.rootCid, admissionFile } };
 
@@ -233,6 +233,18 @@ test("a name that would be missing, or needs a new record, is said before anybod
   assert.equal(made.newKey, true);
   assert.notDeepEqual(made.redirect.tls.allowedSpkiSha256, leaf.allowedSpkiSha256);
   assert.match((await setup(f.at("run"), { names: { hns: made, ens: null } }, { review: {} })).said.next, /publish the new TLSA record/);
+
+  // A name that is added to a return meets the same check of the ports.
+  assert.equal((await setup(f.at("run"), { names: { hns: null, ens: null } }, { choices: { hnsHostname: HNS }, low: true })).error, "hns_unprivileged_ports_required");
+
+  // A policy from before 22 December does not name the digest, only the service's own file does.
+  const older = { installationId, origin, ingress: {} }, file = "state/service/service-secrets/backend.json";
+  for (const [ensMirrorAdmissionFile, ens] of [[page.admissionFile, names.ens],
+    ["/srv/elsewhere/admission.json", { ensName: ENS, publishedRootCid: f.rootCid }]] as const) {
+    await sign(older, { ensMirrorAdmissionFile });
+    await cp(f.at(file), join(opened, file));
+    assert.deepEqual((await copiedNames(opened)).ens, ens, ensMirrorAdmissionFile);
+  }
 
   // A site without names stays without, and only what its own host signed counts.
   const backend = "state/service/service-secrets/backend.json";

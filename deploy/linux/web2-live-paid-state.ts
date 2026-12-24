@@ -10,6 +10,7 @@ import { listSqliteFiles } from "./web2-host-inspect.ts";
 import { allPaidOrdersReleased, paidLiveSnapshot, unreadableReason, type PaidOrder } from "./web2-live-paid-release.ts";
 import { readPrivateSecretText, selectsPaidLive, type Web2PaidLive } from "./web2-live-release.ts";
 import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
+import { LOST_LIVE } from "../../services/return-hold-file.ts";
 
 const UNAVAILABLE = "web2_live_paid_state_unavailable";
 const UNSETTLED = "web2_live_paid_replay_unsettled";
@@ -25,9 +26,15 @@ function inspect(db: DatabaseSync, live: Web2PaidLive, feedOwner: string, now: n
     db.prepare(`SELECT EXISTS (${sql}) AS found`).get(...values)!.found === 1;
   const refuse = (refusal: string) => ({ refusal, purchases: [] as PaidOrder[], quoteOpen: false });
   if (any("SELECT 1 FROM live_broadcasts WHERE NOT json_valid(broadcast_json)")) return refuse(UNAVAILABLE);
-  // A paid installation has had one identity since generation one.
-  if (any("SELECT 1 FROM live_paid_orders WHERE lower(owner)<>? OR lower(host_wallet)<>?",
-    live.paidOwner.toLowerCase(), live.hostWallet.toLowerCase()) ||
+  // Never change the writer under an order that is still open. After a return with
+  // a new writer the old orders keep their owner. Those that ended or expired need
+  // nobody, and the return itself settled the others.
+  const identity = [live.paidOwner.toLowerCase(), live.hostWallet.toLowerCase()] as const;
+  const settled = tables.has("karaoke_state")
+    ? `AND NOT EXISTS (SELECT 1 FROM karaoke_state WHERE key='${LOST_LIVE}'||o.nonce)` : "";
+  if (any(`SELECT 1 FROM live_paid_orders o WHERE (lower(o.owner)<>? OR lower(o.host_wallet)<>?)
+      AND (o.tx IS NOT NULL OR o.expires_ms>?) ${settled} AND NOT EXISTS (SELECT 1 FROM live_broadcasts b
+        WHERE b.community_id=o.community_id AND b.setup_id=o.setup_id AND b.admission_state='ended')`, ...identity, now) ||
     // The key file may have been replaced at the same signed path.
     any("SELECT 1 FROM live_swarm_publications WHERE replace(lower(feed_owner),'0x','')<>?", feedOwner))
     return refuse("web2_live_paid_state_mismatch");
@@ -55,11 +62,11 @@ function inspect(db: DatabaseSync, live: Web2PaidLive, feedOwner: string, now: n
     const until = replays.reduce((latest, next) => Math.max(latest, next), 0);
     if (until > now) return refuse(`${UNSETTLED}: replay pending until ${new Date(until).toISOString()} (replayUntilMs ${until})`);
   }
-  const unused = `FROM live_paid_orders o WHERE NOT EXISTS (SELECT 1 FROM live_broadcasts b
-    WHERE b.community_id=o.community_id AND b.setup_id=o.setup_id)`;
+  const unused = `FROM live_paid_orders o WHERE lower(o.owner)=? AND lower(o.host_wallet)=?
+    AND NOT EXISTS (SELECT 1 FROM live_broadcasts b WHERE b.community_id=o.community_id AND b.setup_id=o.setup_id)`;
   const purchases = db.prepare(`SELECT o.community_id AS communityId, o.setup_id AS setupId, o.nonce AS "order", o.tx
-    ${unused} AND o.tx IS NOT NULL`).all().map(row => ({ ...row }) as unknown as PaidOrder);
-  return { refusal: undefined, purchases, quoteOpen: any(`SELECT 1 ${unused} AND o.tx IS NULL AND o.expires_ms>?`, now) };
+    ${unused} AND o.tx IS NOT NULL`).all(...identity).map(row => ({ ...row }) as unknown as PaidOrder);
+  return { refusal: undefined, purchases, quoteOpen: any(`SELECT 1 ${unused} AND o.tx IS NULL AND o.expires_ms>?`, ...identity, now) };
 }
 
 export async function requireSettledPaidLive(

@@ -480,12 +480,12 @@ export async function checkPaidOrders(
   waitFor: (condition: () => Promise<boolean>, message: string) => Promise<void>,
 ) {
   // What the host says about its disk: enough for an hour, unless a step says otherwise.
-  let bytes: number | undefined = LIVE_ROOM, below = 0, returned = false;
+  let bytes: number | undefined = LIVE_ROOM, below = 0, returned = false, writerFull = false;
   const room = (value = LIVE_ROOM, missing = 0) => { bytes = value; below = missing; };
   const silent = () => { bytes = undefined; };
   const env = { ...installed, COMMUNITY_PIN_SERVICE: { fetch: async (request: Request) => {
     assert.equal(new URL(request.url).pathname, "/v1/media-room");
-    return bytes === undefined ? new Response(null, { status: 503 }) : Response.json({ bytes, below });
+    return bytes === undefined ? new Response(null, { status: 503 }) : Response.json({ bytes, below, ...(writerFull ? { writerFull } : {}) });
   } }, UPGRADE_HOLD: { fetch: async () => returned ? Response.json({ schema: "pirate.community-return-hold/1",
     copySha256: "a".repeat(64), returnId: "b".repeat(64) }) : new Response(null, { status: 404 }) } } as unknown as CommunityEnv;
   const full = async (response: Response) =>
@@ -611,6 +611,11 @@ export async function checkPaidOrders(
     const asked = quotes;
     room(LIVE_ROOM - 1);
     await full(await post(invite, sponsor));
+    // A writer on this server has a disk of its own.
+    room();
+    writerFull = true;
+    await full(await post(invite, sponsor));
+    writerFull = false;
     silent();
     const unsaid = await post(invite, sponsor);
     assert.deepEqual([unsaid.status, await unsaid.json()], unknown);

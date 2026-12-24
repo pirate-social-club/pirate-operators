@@ -22,7 +22,8 @@ You need:
 - the registration Worker and its database. Keep them too. If the Worker is gone, setup says `registration_service_silent` and goes on, because the community is registered already;
 - the recognition binding file and the provider's access key, for the same project as before. Setup asks for the key again;
 - an empty server for the site, with room for the media twice while setup runs;
-- the community owner's wallet.
+- the community owner's wallet;
+- with paid Live and the storage writer on the lost server, a new writer on the new one, [installed](../BARE-SERVER-GUIDE.md#for-live-only-install-the-storage-writer) before setup. Give it the same two names, or replays from before stop playing.
 
 This cannot bring back a site whose publishing permission was renewed. The copy says so itself, under `notComplete`, and setup refuses it with `community_return_after_renewal_unsupported`. A community that uses Study, Karaoke or Dance comes back with them. The permission for them lasts ten years from the day it was given, and cannot be renewed after a return yet.
 
@@ -102,6 +103,8 @@ Drawings cannot be started before Rewards is on again, because the site cannot s
 
 Everything after the copy: new accounts, posts that are not on the chain, lessons, results and entries. Broadcasts that were running have ended, and what was not yet stored of their recordings is gone. Telegram messages that were waiting are not sent.
 
-If a Live was paid between the copy and the loss, that payment is gone too: the new site does not know it, and the Live cannot start with it. So make a copy right after a Live is paid.
+If the storage writer was on the lost server, a new one has a new key, and nobody can use what was paid to the lost one. A Live that was paid but had not begun can no longer start, with or without a copy made after the payment. The site cannot give that payment back. Its old links ask nobody to pay, and the owner sees in Settings who paid. A new Live is a new reservation with its own payment. Replays that were already stored keep playing for as long as Swarm has them.
+
+If the storage writer is on another server and still works, a Live that was paid before the copy was made can still start. One that was paid between the copy and the loss cannot: the new site does not know that payment, and it is gone. So with a writer on another server, make a copy right after a Live is paid.
 
 A Live that was reserved after the copy was made is lost as well, because the new site does not know that order. If its payer still confirms the payment in a wallet window that was already open, that payment is lost with it.
