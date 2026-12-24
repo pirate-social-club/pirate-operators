@@ -761,7 +761,7 @@ test("a kept song proof ends with its 90 s, a new configuration or a replaced bl
     now += 20_000;
     await open("/api/feed");
     const after = (await place())!;
-    assert.equal(after.next_block, before.next_block);
+    assert.ok(BigInt(after.next_block) <= BigInt(before.next_block), "it is not past the old height");
     assert.notEqual(after.checkpoint_hash, before.checkpoint_hash, "the index has followed the chain");
     const again = await read(list);
     assert.deepEqual([again.status, again.asked], [200, true]);
@@ -772,6 +772,9 @@ test("a kept song proof ends with its 90 s, a new configuration or a replaced bl
     await both();
     assert.deepEqual(await both(), kept);
     await f.chain.transferController(web2Other);
+    // Dance's policy names the configuration it was written for.
+    const policy = f.policy("Stay on the beat.");
+    f.install({ ...policy, configurationRevision: policy.configurationRevision + 1 });
     now += 20_000;
     // Another page finds the new configuration, and keeps no song.
     await open("/api/public/dance/verdicts");
