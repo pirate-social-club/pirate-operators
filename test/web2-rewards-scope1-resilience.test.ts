@@ -2575,7 +2575,7 @@ test(
         "accepted",
       );
 
-      // Sybil / duplicate Very palm subject on Learner 2 -> subject_conflict, credit held, never payable.
+      // Sybil / duplicate Very palm subject on Learner 2 -> scan refused, credit unclaimed, never payable.
       h.setVeryNextSubject("555551"); // identical subject nullifier as learner1
       const open2 = await h.authed(
         learner2,
@@ -2629,7 +2629,7 @@ test(
       assert.equal(sybilClaim.status, 200);
       assert.equal(
         ((await sybilClaim.json()) as { outcome: string }).outcome,
-        "subject_conflict",
+        "verification_missing",
       );
       const sybilPay = await h.authed(
         h.operator,
@@ -2643,10 +2643,11 @@ test(
       const dash = (await (
         await h.authed(h.operator, "/api/operator/rewards")
       ).json()) as {
-        liabilities: { accepted: string; held: string; total: string };
+        liabilities: { accepted: string; unclaimed: string; held: string; total: string };
       };
       assert.equal(dash.liabilities.accepted, "5000000");
-      assert.equal(dash.liabilities.held, "5000000");
+      assert.equal(dash.liabilities.unclaimed, "5000000");
+      assert.equal(dash.liabilities.held, "0");
       assert.equal(dash.liabilities.total, "10000000");
       await h.assertBookkeepingInvariants(h.operator);
     }),

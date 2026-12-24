@@ -12,7 +12,7 @@ import { loadManagedWeb2Package, originalReadback, requireSameDeployment, withIn
   type LoadedManagedWeb2Package, type ManagedHttpTransport, type ManagedWeb2DeploymentReadback,
   type ManagedWeb2PlanSummary, type ServicesInitializedReceipt } from "./managed-web2-operations.ts";
 import { emptyStartAnchor } from "./launch-journal-values.ts";
-import { observeApproval, remember, seal } from "./managed-install-host.ts";
+import { every, observeApproval, remember, seal } from "./managed-install-host.ts";
 import type { VerifiedWorkerUpdate } from "./managed-worker-update.mjs";
 
 export interface InstallConfig {
@@ -119,7 +119,8 @@ async function proveEmpty(pub: D1Database, rec: D1Database, loaded: LoadedManage
     insist(used?.n === 0, "install_nonempty_database", 409);
     return tables;
   };
-  return { publishing: await prove("publishing", pub), recognition: await prove("recognition", rec) };
+  const [publishing, recognition] = await every([prove("publishing", pub), prove("recognition", rec)]);
+  return { publishing, recognition };
 }
 
 // Only the exact prefixes of this fresh initialization can resume. In
@@ -129,12 +130,11 @@ async function checkInitialState(pub: D1Database, rec: D1Database, loaded: Loade
   async function rows(db: D1Database, table: string) {
     return (await db.withSession("first-primary").prepare("SELECT * FROM " + table + " LIMIT 6").all()).results;
   }
-  const publishing = await rows(pub, "managed_publishing_installation");
-  const registrations = await rows(pub, "managed_publishing_registrations");
-  const windows = await rows(pub, "owner_budget_windows");
-  const counters = await rows(pub, "spending_budgets");
-  const admissions = await rows(pub, "managed_publishing_admissions");
-  const recognition = await rows(rec, "shared_recognition_installation");
+  const [publishing, registrations, windows, counters, admissions, recognition] = await every([
+    rows(pub, "managed_publishing_installation"), rows(pub, "managed_publishing_registrations"),
+    rows(pub, "owner_budget_windows"), rows(pub, "spending_budgets"),
+    rows(pub, "managed_publishing_admissions"), rows(rec, "shared_recognition_installation"),
+  ]);
   if (provisioned) insist(recognition.length === 1, "install_initialization_changed", 409);
   const count = publishing.length + registrations.length + windows.length + counters.length + admissions.length + recognition.length;
   if (!count) return;

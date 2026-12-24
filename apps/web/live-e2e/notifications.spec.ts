@@ -18,6 +18,7 @@ const items = () => [
   { kind: "dance_reviewed", id: passed, at: Date.now() - 2 * hour, verdict: "pass" },
   { kind: "dance_reviewed", id: "0x" + "b".repeat(64), at: Date.now() - 26 * hour, verdict: "not_passed" },
   { kind: "site_job_failing", id: "drawing:1", at: Date.now() - 50 * hour, job: "drawing" },
+  { kind: "site_job_failing", id: "live_storage:1", at: Date.now() - 55 * hour, job: "live_storage" },
   { kind: "removal_unfinished", id: "video-0", at: Date.now() - 60 * hour },
   { kind: "video_failed", id: "video-1", at: Date.now() - 74 * hour, reason: "media_video_too_short" },
   { kind: "video_failed", id: "video-2", at: Date.now() - 98 * hour, reason: "media_processing_failed" },
@@ -56,6 +57,7 @@ for (const [name, width, height] of [["phone", 390, 844], ["computer", 1440, 900
       "Your dance passed2hNew",
       "Your dance didn't pass1dNew",
       "The prize drawing isn’t working. The site keeps trying.2dNew",
+      "Storage for a live isn’t ready, so nobody can pay for one. Check the storage writer on the server.2dNew",
       "A removed video is gone from this site, but not yet from storage or the public record. The site keeps trying.2dNew",
       "Your video couldn’t be posted. It was shorter than your part of the song. Post a longer one.3dNew",
       "Your video couldn’t be posted. Post it again.4dNew",
@@ -76,6 +78,7 @@ for (const [name, width, height] of [["phone", 390, 844], ["computer", 1440, 900
       "Your dance passed2h",
       "Your dance didn't pass1d",
       "The prize drawing isn’t working. The site keeps trying.2d",
+      "Storage for a live isn’t ready, so nobody can pay for one. Check the storage writer on the server.2d",
       "A removed video is gone from this site, but not yet from storage or the public record. The site keeps trying.2d",
       "Your video couldn’t be posted. It was shorter than your part of the song. Post a longer one.3d",
       "Your video couldn’t be posted. Post it again.4d",
@@ -88,6 +91,27 @@ for (const [name, width, height] of [["phone", 390, 844], ["computer", 1440, 900
     await expect(page.getByRole("heading", { name: "Wallet", exact: true })).toBeVisible();
     expect(state.events.filter((event) => event.path.endsWith("/claim"))).toEqual([]);
   });
+
+// The rows' links name the community. Way this can fail: the member is known
+// first, and the page says for good that it could not load.
+test("the list waits for a community that is known after the member", async ({ page }) => {
+  const state = await serve(page, true, false, true, "strict-origin", options());
+  let release = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  await page.route(`${origin}/api/public/community`, async (route) => {
+    await held;
+    await route.fallback();
+  });
+  const member = page.waitForResponse(`${origin}/api/session`);
+  await page.goto(origin + "/#/notifications");
+  await (await member).finished();
+  // Time enough for a page that does not wait to ask, and to fail.
+  await page.waitForTimeout(500);
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  expect(state.events.filter((event) => event.path === "/api/notifications")).toEqual([]);
+  release();
+  await expect(page.getByRole("list", { name: "Activity" }).getByRole("listitem")).toHaveCount(items().length);
+});
 
 test("a failed read says so and can be tried again", async ({ page }) => {
   await serve(page, true, false, true, "strict-origin", { ...options(), notifications: [] });

@@ -80,6 +80,9 @@ test("members read on a configuration proved a moment ago, and write only on a n
 
   await t.test("what says whether a member may post proves it again", async () => {
     await warm();
+    // At the very same block only the question for a new one is left. That is
+    // counted in page-chain-calls.test.ts.
+    await f.chain.rpc("anvil_mine", ["0x1", "0x0"]);
     const answer = await read("/api/capabilities");
     assert.equal(answer.status, 200, answer.text);
     assert.ok(answer.proofs > 0);
@@ -88,6 +91,7 @@ test("members read on a configuration proved a moment ago, and write only on a n
   await t.test("a kept proof ends after 90 s", async () => {
     await warm();
     now += 91_000;
+    await f.chain.rpc("anvil_mine", ["0x1", "0x0"]);
     assert.ok((await read("/api/session")).proofs > 0);
     assert.equal((await read("/api/session")).proofs, 0, "that one is kept again");
   });

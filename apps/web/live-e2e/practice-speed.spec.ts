@@ -54,7 +54,7 @@ const TIMES: Record<string, number> = {
   "/api/rewards/wallet": 460,
 };
 /** Opened again within 90 s. */
-const AGAIN: Record<string, number> = { "/api/dance/catalogue": 290 };
+const AGAIN: Record<string, number> = { "/api/dance/catalogue": 290, "/api/study/lessons": 300 };
 /** One file of the application over the measured line, in a new browser. */
 const COLD_FILE = 250;
 
@@ -137,6 +137,8 @@ async function serve(page: Page) {
       if (out && ["/api/session", "/api/profile/owner"].includes(path))
         return route.fulfill({ status: 401, json: { error: "session_required" } }).catch(() => undefined);
       const body = bodies[named] ?? bodies[path];
+      if (named === "POST /api/study/lessons" && state.started)
+        return route.fulfill({ json: lesson(), headers: { "x-study-lesson": "open" } }).catch(() => undefined);
       return route.fulfill(body ? { json: body() } : { status: 404, json: { error: "not_found" } }).catch(() => undefined);
     }
     if (state.cold) await new Promise((done) => setTimeout(done, COLD_FILE));

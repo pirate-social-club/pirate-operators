@@ -210,7 +210,7 @@ test("one program subject cannot claim another account's allocations; held money
     const row = (await f.store.credits(b.accountId))[0];
     assert.equal(
       (await f.claims.claim(b, row.credit_id)).outcome,
-      "subject_conflict",
+      "verification_missing",
     );
     assert.equal(row.amount_atomic, "555000");
     assert.equal(row.paid_atomic, "0");

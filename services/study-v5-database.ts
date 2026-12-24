@@ -11,6 +11,12 @@ export function studyV5Database(
   session: DancePrivateRequestSession,
   checkRuntime: () => void,
   sourceFences: () => readonly DanceFence[] = () => [],
+  /** For a request that asks one thing of the database after another and checks
+   * by itself after anything else it waits for. The check after one read and the
+   * check before the next then stand directly beside each other, and one is
+   * enough. What was read is still used only after the check that follows it,
+   * and a write keeps the check before it, its fences and the check after. */
+  readsInARow = false,
 ): D1Database {
   const native = new WeakMap<D1PreparedStatement, D1PreparedStatement>();
   async function check() {
@@ -58,7 +64,7 @@ export function studyV5Database(
             return async () => (await batch(target, [proxy]))[0];
           if (["first", "all", "raw"].includes(String(key)))
             return async (...args: unknown[]) => {
-              await check();
+              if (!readsInARow) await check();
               const result = await Reflect.apply(Reflect.get(t, key), t, args);
               await check();
               return result;

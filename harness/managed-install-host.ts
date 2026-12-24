@@ -90,6 +90,14 @@ export async function deliver(target: Recipient, file: string, expected: Hex) {
   } finally { bytes.fill(0); }
 }
 
+/** Waits for reads that run at the same time. No read is left running after a
+ * refusal, and the first refusal in the order given is the one reported. */
+export async function every<const T extends readonly unknown[]>(reads: T): Promise<{ -readonly [K in keyof T]: Awaited<T[K]> }> {
+  const settled = await Promise.allSettled(reads);
+  for (const read of settled) if (read.status === "rejected") throw read.reason;
+  return settled.map(read => (read as PromiseFulfilledResult<unknown>).value) as { -readonly [K in keyof T]: Awaited<T[K]> };
+}
+
 export async function observeApproval(config: InstallConfig, r: ManagedPublishingRegistration, sealDigest: Hex) {
   const file = (name: string) => join(config.stateDir, name + ".json");
   const packet = await readPrivateJSON<Packet>(file("sealed"));

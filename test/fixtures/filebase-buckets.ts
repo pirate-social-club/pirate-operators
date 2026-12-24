@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { filebasePinLs } from "./filebase-pin-ls.ts";
 import { preparePin } from "../../packages/community/ipfs.ts";
 
 /** Explicit simulation of the Filebase calls that setup makes: one bucket for each
@@ -34,8 +35,7 @@ export function filebaseBuckets(published = new Map<string, Uint8Array>()) {
         return Response.json({ Hash: cid });
       }
       assert.equal(url.pathname, "/api/v0/pin/ls");
-      const asked = url.searchParams.get("arg");
-      return Response.json({ Keys: Object.fromEntries([...bucket].filter((cid) => !asked || cid === asked).map((cid) => [cid, { Type: "recursive" }])) });
+      return filebasePinLs(url, bucket);
     },
   };
 }

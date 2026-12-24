@@ -12,6 +12,7 @@ import type { Writable } from "node:stream";
 import { backup, DatabaseSync } from "node:sqlite";
 import { AGENT, APPROVED_INPUTS, asksForApproval, databaseBytes, NEEDED_TO_POST, DATABASES, FILES, leftOutReason, NEEDED_KEYS, NEEDED_RECORDS, RENEWED, type CopyRoot } from "./community-copy-files.ts";
 import { copyWriter, databaseWhole, REPORT } from "./community-copy-format.ts";
+import { returnedJournal } from "./community-return-files.ts";
 import { privateDirectory } from "./backend-state.ts";
 import { accountAddress, type HostIdentities } from "./web2-host-keys.ts";
 import { copyNeeds } from "../../packages/community-media/room.ts";
@@ -173,8 +174,13 @@ function checkIssuer(key: Buffer | undefined, record: Buffer | undefined) {
   } catch { /* Refused below. */ }
   if (derived !== spki) throw new CopyRefused("copy_key_damaged", { path: ISSUER_KEY });
 }
-function certificateFits(key: Buffer | undefined, certificate: Buffer | undefined) {
+export function certificateFits(key: Buffer | undefined, certificate: Buffer | undefined) {
   try { return new X509Certificate(certificate!).checkPrivateKey(createPrivateKey(key!)); } catch { return false; }
+}
+const REGISTRATION = "state/wizard/web2-wizard-original.json";
+/** By the reading of the return itself. */
+function registrationReads(record: Buffer | undefined) {
+  try { returnedJournal(record!.toString("utf8")); return true; } catch { return false; }
 }
 /** The objects that the community's database names and the store's index does not. */
 function notIndexed(application: string, index: Set<string>, now: number) {
@@ -300,7 +306,7 @@ export async function writeCommunityCopy(input: {
   let count = 0;
   const { handshake, drawing } = input.policy;
   /** Names and paths of keys that are compared with another file, and their bytes as they went into the copy. */
-  const compared = new Set([ISSUER_KEY, ISSUER_PUBLIC, handshake?.key, handshake?.certificate]), bytes = new Map<string | undefined, Buffer>();
+  const compared = new Set([ISSUER_KEY, ISSUER_PUBLIC, REGISTRATION, handshake?.key, handshake?.certificate]), bytes = new Map<string | undefined, Buffer>();
   let attended = false;
   const add = (name: string, file: FileHandle) => reading(file, async (length, content) => {
     await writer.file(name, length, content);
@@ -414,6 +420,8 @@ export async function writeCommunityCopy(input: {
       const there = (name: string) => files.some(row => row.name === name) && !removed.some(row => row.path === name);
       if (attended && there(APPROVED_INPUTS)) for (const object of NEEDED_TO_POST) if (!there(object))
         notComplete.push({ object, reason: "it is missing on the server, and nobody can post without it" });
+      if (!registrationReads(bytes.get(REGISTRATION)))
+        notComplete.push({ object: REGISTRATION, reason: "it is damaged or names no finished registration, and a return stops without one" });
       // Setup makes this key once. A new one needs a new record at the name.
       if (handshake) {
         const named = (path: string) => path.startsWith(keys + "/") ? "keys" + path.slice(keys.length) : path;

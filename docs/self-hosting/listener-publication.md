@@ -96,9 +96,9 @@ upgrading a host with an active mirror, confirm that the key in use can access
 the original IPNS key and the recursively pinned root. Preserve the current key
 and target. Stop the upgrade if access is unproven.
 
-Never share a Filebase bucket between a test server and a live name. The key of
-a bucket can publish every name in it. Give a test server its own bucket and its
-own token file.
+Never give a test server a token of the Filebase account that holds a live name,
+not even for another bucket. Give it an account of its own. See
+[a Filebase account for each site](../BARE-SERVER-GUIDE.md#a-filebase-account-for-each-site).
 
 For a separate token, an authorized host operator projects the managed secret at
 `<wizardDirectory>/ens-mirror/filebase-ipns.token` in the private directory

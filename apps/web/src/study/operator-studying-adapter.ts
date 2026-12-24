@@ -404,6 +404,12 @@ export function createOperatorStudyingClient(
             (error as { code?: string }).code === "study_account_changed"
           )
             throw error;
+          // The service says so before it reserves anything, and no audio was
+          // sent: the card stays as it was, with these words on it.
+          if (!opened && (error as { code?: string }).code === "study_recording_unavailable")
+            throw Object.assign(new Error((error as Error).message), {
+              code: "study_recording_unavailable",
+            });
           return reconcile(
             opened?.attemptId,
             revision,

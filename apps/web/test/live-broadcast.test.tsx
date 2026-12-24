@@ -6,7 +6,7 @@ import { flush } from "solid-js";
 import { afterEach, expect, test, vi } from "vitest";
 import { LiveUploadRejected } from "../src/media/live-client.ts";
 import { LiveBroadcastFlow, type LiveBroadcastPorts } from "../src/media/live-broadcast.tsx";
-import { Toaster } from "../src/design-system.ts";
+import { Toaster, toast } from "../src/design-system.ts";
 import { liveClient } from "../src/media/live-client.ts";
 import { browserLivePorts } from "../src/media/live-host-ports.ts";
 import type { LiveCaptureSession } from "../src/media/live-capture.ts";
@@ -303,18 +303,19 @@ function stubPhoneViewport() {
 
 const endButton = (within: ParentNode) =>
   [...within.querySelectorAll("button")].find(b => b.textContent?.trim() === "End live");
-/** On an ending, End live is its button. While live, the close mark asks first. */
+/** End live asks first, except to try again an end that was chosen before. */
 async function pressEnd(host: HTMLElement) {
-  if (!endButton(host)) {
-    host.querySelector<HTMLButtonElement>('button[aria-label="Close live setup"]')!.click();
-    await advance();
-  }
-  (endButton(host) ?? endButton(document.querySelector('[role="dialog"]')!)!).click();
+  endButton(host)!.click();
+  await advance();
+  const dialog = document.querySelector('[role="dialog"]');
+  if (dialog) endButton(dialog)!.click();
 }
 
 async function mountMobileLive(overrides: Partial<LiveBroadcastPorts> = {}, initialSetup?: LiveSetupView,
-  beforeStart?: (host: HTMLElement) => Promise<void>) {
+  beforeStart?: (host: HTMLElement) => Promise<void>, start = "Go live") {
   stubPhoneViewport();
+  // The page before this one may have said that its live is still open.
+  toast.clear();
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
   const frontVideo = new FakeTrack("video", "front");
   const mic = new FakeTrack("audio", "mic");
@@ -364,7 +365,7 @@ async function mountMobileLive(overrides: Partial<LiveBroadcastPorts> = {}, init
     await advance();
   }
   await beforeStart?.(host);
-  const goLiveButton = [...host.querySelectorAll("button")].find(b => b.textContent?.trim() === "Go live")!;
+  const goLiveButton = [...host.querySelectorAll("button")].find(b => b.textContent?.trim() === start)!;
   goLiveButton.click();
   await advance();
 
@@ -458,7 +459,7 @@ test("a full server says until when the payment is kept, and the same setup star
         return full ? Response.json({ error: "live_disk_full", startByMs: named, missingBytes: missing }, { status: 503 })
           : Response.json({ setup: sampleSetup, broadcast: sampleBroadcast }, { status: 201 });
       });
-      const ui = await mountMobileLive({ goLive: client.goLive }, sampleSetup);
+      const ui = await mountMobileLive({ goLive: client.goLive }, sampleSetup, undefined, lang ? "بدء البث" : "Go live");
       expect(ui.host.textContent).toContain(title);
       expect(ui.host.textContent).toContain(line);
       const words = [...ui.host.querySelectorAll("h2")].find(h => h.textContent === title)!;
@@ -1536,6 +1537,217 @@ test("every way out of a live asks first, and is free again once it has ended", 
   await advance();
   expect(ui.host.textContent).toContain("Live ended");
   expect(press()).toBe(true);
+});
+
+test("End live asks from every state of a live, and Cancel leaves all as it was", async () => {
+  const dialog = () => document.querySelector('[role="dialog"]');
+  const cancel = () => [...dialog()!.querySelectorAll("button")].find(b => b.textContent?.trim() === "Cancel")!;
+  for (const state of ["live", "reconnecting", "upload stopped", "camera stopped"] as const) {
+    const ui = await mountMobileLive();
+    // Nothing else on the page leaves a live.
+    expect(ui.host.querySelector('button[aria-label="Close live setup"]')).toBeNull();
+    if (state === "reconnecting") {
+      ui.heartbeat.mockRejectedValue(new TypeError("Failed to fetch"));
+      await advance(3_000);
+      expect(ui.host.textContent).toContain("Reconnecting");
+    }
+    if (state === "upload stopped") ui.failUpload(new Error("live_upload_timeout"));
+    if (state === "camera stopped") ui.frontVideo.endExternally();
+    await advance();
+    ui.endButton()!.click();
+    await advance();
+    expect(dialog()?.textContent).toContain("End live?");
+    cancel().click();
+    await advance(1_000);
+    expect(dialog()).toBeNull();
+    expect(ui.stopCapture).not.toHaveBeenCalled();
+    expect(ui.endBroadcast).not.toHaveBeenCalled();
+    await ui.end();
+    await advance();
+    expect(ui.endBroadcast).toHaveBeenCalledTimes(1);
+    expect(ui.host.textContent).toContain("Live ended");
+    unmount();
+  }
+});
+
+/** A site whose answers carry the time that `date` gives, or none. */
+function siteWith(startedAtMs: number, date: () => number | undefined) {
+  const live = { ...sampleBroadcast, startedAtMs };
+  return liveClient(() => "csrf", async (path) => {
+    const at = date();
+    return Response.json(String(path) === "/api/live/active" ? { active: interrupted } : { setup: sampleSetup, broadcast: live },
+      at === undefined ? {} : { headers: { date: new Date(at).toUTCString() } });
+  });
+}
+const runningTime = (host: HTMLElement) => host.querySelector('[role="timer"]')?.textContent?.trim();
+
+test("the running time is the site's, also on a device with a wrong clock and after a resume", async () => {
+  const site = Date.UTC(2026, 11, 24, 12);
+  // This device is an hour behind the site.
+  vi.spyOn(Date, "now").mockReturnValue(site - 3_600_000);
+  const first = siteWith(site, () => site);
+  const ui = await mountMobileLive({ now: first.now, goLive: first.goLive,
+    heartbeat: vi.fn().mockImplementationOnce(first.heartbeat).mockRejectedValue(new TypeError("Failed to fetch")) });
+  await advance(500);
+  expect(runningTime(ui.host)).toBe("Live 0:00");
+  // It goes on while the connection is lost.
+  const ticks = vi.spyOn(performance, "now");
+  ticks.mockReturnValue(performance.now() + 65_000);
+  await advance(3_000);
+  expect(ui.host.textContent).toContain("Reconnecting");
+  expect(runningTime(ui.host)).toBe("Live 1:05");
+  ticks.mockRestore();
+  unmount();
+
+  const second = siteWith(site, () => site + 756_000);
+  const back = await mountMobileLive({
+    now: second.now, heartbeat: vi.fn(second.heartbeat), active: second.active, resume: second.resume,
+  }, sampleSetup, undefined, "Resume live");
+  await advance(500);
+  expect(runningTime(back.host)).toBe("Live 12:36");
+  expect(back.host.textContent).not.toContain("Resume with this camera");
+});
+
+test("the running time is left out while the site's time is missing or in doubt", async () => {
+  const start = Date.UTC(2026, 11, 24, 12);
+  let answered: number | undefined;
+  const site = siteWith(start, () => answered);
+  const ui = await mountMobileLive({ now: site.now, goLive: site.goLive, heartbeat: vi.fn(site.heartbeat) });
+  await advance(500);
+  // One answer each time: the page asks every 3 seconds, and the clock is read half a second later.
+  const beat = async (at: number | undefined) => {
+    answered = at;
+    await advance(2_500);
+    await advance(500);
+    return runningTime(ui.host);
+  };
+  expect(await beat(undefined)).toBe("Live");
+  // One answer alone proves nothing.
+  expect(await beat(start + 60_000)).toBe("Live");
+  expect(await beat(start + 60_000)).toBe("Live 1:00");
+  // A single answer from the future is not believed, and the right one comes back.
+  expect(await beat(start + 86_400_000)).toBe("Live");
+  expect(await beat(start + 60_000)).toBe("Live 1:00");
+  // The device slept: two answers agree on another time.
+  expect(await beat(start + 600_000)).toBe("Live");
+  expect(await beat(start + 600_000)).toBe("Live 10:00");
+  expect(await beat(undefined)).toBe("Live 10:00");
+});
+
+test("the tab asks before it closes for as long as the live is open, and only then", async () => {
+  const asks = () => !window.dispatchEvent(new Event("beforeunload", { cancelable: true }));
+  let finishEnd!: (view: LiveBroadcastView) => void;
+  const ui = await mountMobileLive({ endBroadcast: () => new Promise(resolve => { finishEnd = resolve; }) }, undefined,
+    async () => { expect(asks()).toBe(false); });
+  expect(asks()).toBe(true);
+  ui.frontVideo.endExternally();
+  await advance();
+  expect(ui.host.textContent).toContain("Your camera stopped.");
+  expect(asks()).toBe(true);
+  await ui.end();
+  await advance();
+  expect(ui.host.textContent).toContain("Ending live");
+  expect(asks()).toBe(true);
+  finishEnd({ ...sampleBroadcast, state: "ended", endedAtMs: 2_000 });
+  await advance();
+  expect(ui.host.textContent).toContain("Live ended");
+  expect(asks()).toBe(false);
+  unmount();
+
+  const left = await mountMobileLive();
+  expect(asks()).toBe(true);
+  left.heartbeat.mockRejectedValue(new Error("live_capture_expired"));
+  await advance(3_000);
+  expect(asks()).toBe(false);
+});
+
+test("a stopped live and its question learn within seconds that the server ended it", async () => {
+  const dialog = () => document.querySelector('[role="dialog"]');
+  for (const [answer, title, line] of [
+    ["live_capture_expired", "Live ended", "The upload stopped."],
+    ["live_broadcast_ended", "Live ended", "The upload stopped."],
+    ["live_capture_changed", "Live on another screen", "You opened it there."],
+  ] as const) {
+    const ui = await mountMobileLive();
+    ui.failUpload(new Error("live_upload_timeout"));
+    await advance();
+    // A lost connection says nothing about the live.
+    ui.heartbeat.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+    await advance(3_000);
+    ui.endButton()!.click();
+    await advance();
+    expect(dialog()?.textContent).toContain("End live?");
+    ui.heartbeat.mockRejectedValue(new Error(answer));
+    await advance(3_000);
+    await advance(1_000);
+    expect(dialog()).toBeNull();
+    expect(ui.host.textContent).toContain(title);
+    expect(ui.host.textContent).toContain(line);
+    expect(ui.endButton()).toBeUndefined();
+    const calls = ui.heartbeat.mock.calls.length;
+    await advance(10_000);
+    expect(ui.heartbeat.mock.calls).toHaveLength(calls);
+    unmount();
+  }
+});
+
+test("leaving the page of a stopped camera says that the live is still open", async () => {
+  const shown = () => document.body.textContent ?? "";
+  const toasts = document.body.appendChild(document.createElement("div"));
+  const stopToasts = render(() => <Toaster />, toasts);
+  try {
+    const ui = await mountMobileLive();
+    ui.frontVideo.endExternally();
+    await advance();
+    expect(shown()).not.toContain("Your live is still open");
+    dispose!();
+    dispose = undefined;
+    await advance();
+    expect(shown()).toContain("Your live is still open");
+    expect(shown()).toContain("it ends by itself in less than a minute");
+    toast.clear();
+    await advance(1_000);
+
+    // After an end there is nothing to say.
+    const ended = await mountMobileLive();
+    await ended.end();
+    await advance();
+    dispose!();
+    dispose = undefined;
+    await advance();
+    expect(shown()).not.toContain("Your live is still open");
+  } finally {
+    stopToasts();
+  }
+});
+
+test("the camera, the question and a failed end are in Arabic when that is asked for", async () => {
+  history.replaceState(null, "", "/?lang=ar");
+  try {
+    const ui = await mountMobileLive({}, sampleSetup, undefined, "بدء البث");
+    ui.endBroadcast.mockRejectedValueOnce(new Error("timeout"));
+    const surface = ui.host.querySelector("[data-live-broadcast]")!;
+    expect([surface.getAttribute("lang"), surface.getAttribute("dir")]).toEqual(["ar", "rtl"]);
+    const button = (within: ParentNode, label: string) =>
+      [...within.querySelectorAll("button")].find(b => (b.getAttribute("aria-label") ?? b.textContent?.trim()) === label);
+    button(ui.host, "إيقاف الميكروفون")!.click();
+    await advance();
+    expect(button(ui.host, "تشغيل الميكروفون")).toBeTruthy();
+    button(ui.host, "إنهاء البث")!.click();
+    await advance();
+    const dialog = document.querySelector('[role="dialog"]')!;
+    expect(dialog.textContent).toContain("هل تريد إنهاء البث؟");
+    expect(button(dialog, "إلغاء")).toBeTruthy();
+    button(dialog, "إنهاء البث")!.click();
+    await advance();
+    expect(ui.host.textContent).toContain("تعذّر تأكيد الإنهاء");
+    expect(ui.host.querySelector("section")!.getAttribute("aria-label")).toBe("بث مباشر");
+    expect(button(ui.host, "إغلاق إعداد البث")).toBeTruthy();
+    expect(button(ui.host, "إنهاء البث")).toBeTruthy();
+  } finally {
+    unmount();
+    history.replaceState(null, "", "/");
+  }
 });
 
 test("a camera that is missing or in use is not taken for a refusal", async () => {
