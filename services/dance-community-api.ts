@@ -28,6 +28,7 @@ import { decodeDanceDecision } from "../packages/dance/commands.ts";
 import type { DanceSelectedCatalogue } from "./dance-production.ts";
 import { requireProductionTarget } from "./dance-production.ts";
 import { DanceProductionReads } from "./dance-production-reads.ts";
+import type { RequestTiming } from "./request-timing.ts";
 
 export interface DanceCommunityPorts {
   db: D1Database;
@@ -39,6 +40,8 @@ export interface DanceCommunityPorts {
   source3?: DanceSource3Bindings;
   now?: () => number;
   verdictPublisher?: DancePrivateVerdictPublisher;
+  /** Names the steps of an answer in the request's timing. */
+  measure?: RequestTiming["measure"];
   /** Required for production catalogue/access routes; no successful fallback. */
   catalogue?: DanceSelectedCatalogue;
 }
@@ -69,6 +72,7 @@ export async function danceCommunityApi(
         source3: ports.source3,
         now: ports.now,
         verdictPublisher: ports.verdictPublisher,
+        measure: ports.measure,
       },
     );
   if (url.pathname === "/api/public/dance/verdicts") return null;
