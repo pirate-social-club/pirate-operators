@@ -59,7 +59,7 @@ A copy takes only files that it knows by name: the databases, media, keys and re
 
 Read the entries with the reason `unknown`. Nobody told the command what these files are. If one matters to you, keep it yourself, and tell the release builder.
 
-The bot, Filebase, speech and Swarm writer tokens are left out, also at a path of your own that the signed policy names. A person enters new ones on a new server. The databases that upgrades keep, the downloaded release and the owner's setup link are left out as well. Nobody stays signed in: the copy has no sessions. The release itself is not in the copy, so keep its address and digest.
+The bot, Filebase, speech and Swarm writer tokens are left out, also at a path of your own that the signed policy names. A person enters new ones on a new server. A Swarm writer on the same server is not in the copy, because the site’s account cannot read its key. [Copy it separately](../BARE-SERVER-GUIDE.md#for-live-only-install-the-storage-writer). The databases that upgrades keep, the downloaded release and the owner's setup link are left out as well. Nobody stays signed in: the copy has no sessions. The release itself is not in the copy, so keep its address and digest.
 
 A provider's key inside the address of a chain endpoint is in the signed records and cannot be taken out. Use an address without one.
 

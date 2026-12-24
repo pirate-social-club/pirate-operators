@@ -429,6 +429,23 @@ test("a drawing sender that is also the controller is refused before anything is
     }));
 });
 
+test("the writer on this server fills in the Live values and joins the signed ingress", async t => {
+  const { compose } = await composed(t, ["live"]);
+  const writer = { writerHost: "writer.example", gatewayHost: "gateway.example", paidOwner: "0x" + "7".repeat(40), siteNetwork: "172.18.0.0/16" };
+  const live = { hostWallet: "0x" + "9".repeat(40), gnosisRpcUrls: ["https://gnosis-a.example", "https://gnosis-b.example"] };
+  const policy = (await compose({ live }, { writer })).provision.bindingPolicyBody;
+  assert.deepEqual(policy.ingress!.writer, { writerHost: writer.writerHost, gatewayHost: writer.gatewayHost,
+    siteNetwork: writer.siteNetwork, siteIpv4: "203.0.113.10" });
+  const selected = policy.live as unknown as Record<string, unknown>;
+  assert.deepEqual([selected.swarmNodeUrl, selected.swarmGatewayUrl, selected.paidOwner],
+    ["https://writer.example", "https://gateway.example", writer.paidOwner]);
+  for (const origin of ["https://writer.example", ...live.gnosisRpcUrls]) assert(policy.graph.allowedOrigins.includes(origin), origin);
+  // Two sources for one value could disagree, and without a writer nothing is guessed.
+  await assert.rejects(compose({ live: { ...live, paidOwner: writer.paidOwner } }, { writer }));
+  await assert.rejects(compose({ live }));
+  assert.equal((await compose()).provision.bindingPolicyBody.ingress!.writer, undefined);
+});
+
 test("a services file for another community or feature selection is refused", async t => {
   const { compose, services, facts } = await composed(t, ["study", "karaoke", "dance", "rewards"]);
   await assert.rejects(compose({ communityId: h("b") }), /services_community_mismatch/);

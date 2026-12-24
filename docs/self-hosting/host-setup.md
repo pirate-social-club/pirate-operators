@@ -139,7 +139,7 @@ Everything in it is public. Setup refuses a field that the server decides, and a
 | `funding` | `publisherMinimumWei`, and `drawingMinimumWei` with a drawing sender |
 | `learning` | `contract`, `paymentToken` and `speechAdmission`. For Study or Karaoke |
 | `dance` | `source`, `captureTtlMs`, `rulesDocument`, `rubricText`, `consent`, `ownerWindow` and optional `reviewerConsent`. A consent has `version`, `text`, `publicityText` and `admission` |
-| `live` | `hostWallet`, `swarmNodeUrl`, `swarmGatewayUrl`, then `postageBatchId`, or `paidOwner` and `gnosisRpcUrls` |
+| `live` | `hostWallet`, `swarmNodeUrl`, `swarmGatewayUrl`, then `postageBatchId`, or `paidOwner` and `gnosisRpcUrls`. With [the writer on this server](../BARE-SERVER-GUIDE.md#for-live-only-install-the-storage-writer) only `hostWallet` and `gnosisRpcUrls` |
 | `rewards` | `token`, `decimals`, `operatorWallet`, `payoutWallet`, `veryAppId`, `rpcUrl` and `group` |
 | `mirrors` | Optional. The CIDs that the site names as mirrors, 1 to 16, without `ipfs://` |
 

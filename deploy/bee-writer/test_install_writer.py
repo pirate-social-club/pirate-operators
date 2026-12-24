@@ -9,6 +9,9 @@ What could go wrong, and what each case below proves:
  5. The file or its directory can be read by others, or the proxy cannot use what was made.
  6. A second run makes a new node key, which would own none of the storage.
  7. The generated settings, units or TLS configuration are refused by the real programs.
+ 8. Beside a site: the writer takes port 80 or 443, disk or memory that the site needs, or starts before it.
+ 9. Beside a site: a lost disk or a stop during setup ends in a second node key.
+10. Beside a site: a writer that cannot sell a Live is called ready, or a full disk is not told.
 Every name, hash, owner and batch here is synthetic. Root is only root of this namespace.
 """
 import contextlib
@@ -36,6 +39,7 @@ import unittest
 assert [name for _, name in socket.if_nameindex()] == ["lo"], "run inside bwrap --unshare-net"
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import one_server as osv  # noqa: E402
 import writer_binding as wb  # noqa: E402
 
 spec = importlib.util.spec_from_file_location("install_writer", HERE / "install-writer.py")
@@ -174,12 +178,12 @@ sys.addaudithook(audit)
 @contextlib.contextmanager
 def on(disk):
     """Run the code under test on this disk. Any change that the disk did not see is an error."""
-    wb.os = iw.os = disk
+    wb.os = iw.os = osv.os = disk
     watching["disk"] = disk
     try:
         yield disk
     finally:
-        wb.os = iw.os = os
+        wb.os = iw.os = osv.os = os
         watching["disk"] = None
     assert not watching["unseen"], watching["unseen"]
 
@@ -811,6 +815,190 @@ class WholeInstallation(Case):
             text = (host.system / f"{name}.service").read_text()
             done = subprocess.run(["/usr/bin/systemd-analyze", "verify", "--man=no", host.system / f"{name}.service"], capture_output=True, text=True)
             self.assertEqual((done.returncode, done.stderr), (0, ""), text)
+
+
+class Beside(StandIn):
+    """A server with a site. The disk is a small file, and mounting it a flag that a reboot would clear."""
+    def __init__(self, root, free=100 * osv.GIB, memory=8 * osv.GIB):
+        super().__init__(root)
+        self.free, self.total, self.up, self.disks, self.rules, self.answers = free, memory, False, 0, False, {}
+
+    def room(self, path):
+        return self.free
+
+    def memory(self):
+        return self.total
+
+    def mounted(self):
+        return self.up
+
+    def make_disk(self, path):
+        self.disks += 1
+        watching["disk"], disk = None, watching["disk"]
+        Path(path).write_bytes(b"disk")
+        watching["disk"] = disk
+
+    def limited(self):
+        return self.rules
+
+    def limit(self):
+        self.rules = True
+
+    def ask(self, path):
+        return self.answers.get(path)
+
+    def systemctl(self, *args, allow=(0,)):
+        if args[0] == "start" and args[1].endswith(".mount"):
+            self.up = True
+        return super().systemctl(*args, allow=allow)
+
+
+class BesideSite(Case):
+    """One server for both. What Docker, a real mount and a real boot do is for the test server."""
+    SITE = "club.example.test"
+
+    def setUp(self):
+        super().setUp()
+        self.small = Path("/tmp/work/small")
+        self.small.mkdir()
+        real = iw.PROGRAMS
+        self.addCleanup(setattr, iw, "PROGRAMS", real)
+        for name in real:
+            (self.small / name).write_bytes(name.encode())
+        iw.PROGRAMS = {name: hashlib.sha256(name.encode()).hexdigest() for name in real}
+        (self.small / "caddy").unlink()  # Not needed: the site has its own.
+
+    def install(self, host, **change):
+        return iw.Setup(host, {**CHOICES, "site": self.SITE, **change}, self.small).main()
+
+    def waits(self, host):
+        with self.assertRaises(wb.Stop) as caught:
+            self.install(host)
+        self.assertEqual(caught.exception.report["status"], "awaiting_site")
+        return caught.exception.report
+
+    def entry(self, host, **change):
+        path = Path("/tmp/work/entry.json")
+        path.write_text(json.dumps({"site": self.SITE, "origin": "https://" + self.SITE, "serviceIP": "203.0.113.10",
+                                    "serviceHash": SITE["serviceHash"], "feedOwner": "0x" + OWNER, **change}))
+        return path
+
+    def joined(self, host):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(osv.command(["--site", str(self.entry(host))], host, iw.Setup, iw.load_choices), 0)
+        self.assertNotIn("synthetic-key", out.getvalue())
+        return json.loads(out.getvalue())
+
+    def test_the_site_keeps_its_ports_and_the_writer_waits_behind_it(self):
+        host = Beside(fresh())
+        report = self.waits(host)
+        self.assertIn("3 to 10 minutes", report["say"])
+        self.assertFalse((host.system / "pirate-writer-tls.service").exists())
+        self.assertFalse((host.library / "caddy").exists())
+        self.assertEqual(self.joined(host)["public"], report["public"])
+        settings = json.loads((host.etc / "public.json").read_bytes())
+        self.assertEqual(settings["sites"], [{"id": "club-example-test", "serviceIP": "203.0.113.10", "serviceHash": SITE["serviceHash"],
+                                              "feedOwner": OWNER, "allowedOrigins": ["https://" + self.SITE]}])
+        for name in (iw.BEE, iw.PROXY):
+            unit = (host.system / f"{name}.service").read_text()
+            self.assertIn("After=network-online.target pirate-web2-club-example-test.service\n", unit)
+            self.assertNotRegex(unit, "(Requires|BindsTo|Wants)=[^\n]*pirate-web2")
+            self.assertIn("Slice=pirate-writer.slice\n", unit)
+        # A site that was wiped and made again has another feed and token.
+        with contextlib.redirect_stdout(io.StringIO()):
+            osv.command(["--site", str(self.entry(host, feedOwner="b" * 40))], host, iw.Setup, iw.load_choices)
+        self.assertEqual(json.loads((host.etc / "public.json").read_bytes())["sites"][0]["feedOwner"], "b" * 40)
+        self.assertEqual((host.inits, host.disks), (1, 1))
+        host.calls.clear()
+        self.install(host)  # The first command again, now with a known site.
+        self.assertNotIn("restart", [call[0] for call in host.calls])
+        self.stops("site_entry_invalid", lambda: osv.command(["--site", str(self.entry(host, site="other.example.test"))], host, iw.Setup, iw.load_choices))
+
+    def test_a_server_that_is_too_small_is_refused_before_a_key_exists(self):
+        for change, code in (({"memory": 4 * osv.GIB}, "server_too_small"), ({"free": 19 * osv.GIB}, "disk_space_insufficient")):
+            host = Beside(fresh(), **change)
+            self.stops(code, lambda: self.install(host))
+            self.assertEqual((host.inits, host.disks, host.calls), (0, 0, []))
+        host = Beside(fresh(), free=13 * osv.GIB)  # Enough once the site has taken its own part.
+        (host.system / "pirate-web2-club-example-test.service").write_text("")
+        self.waits(host)
+
+    def test_a_stop_after_every_write_keeps_one_key(self):
+        for n in itertools.count():
+            root = fresh()
+            host = Beside(root)
+            with on(Disk(root, stop_after=n)) as disk:
+                try:
+                    self.install(host)
+                except Crash:
+                    pass
+                except wb.Stop:
+                    break
+            key = host.data / "keys/swarm.key"
+            before = key.read_bytes() if key.exists() else None
+            with self.subTest(after=disk.log[-1:]):
+                public = self.waits(host)["public"]
+                self.assertEqual(self.joined(host)["public"], public)
+                self.finished(root)
+                if before is not None:
+                    self.assertEqual(key.read_bytes(), before)
+        self.assertGreater(n, 60)
+
+    def test_a_lost_disk_never_makes_a_second_key(self):
+        host = Beside(fresh())
+        self.waits(host)
+        host.up = False
+        (host.data.parent / "pirate-writer-disk/bee.img").unlink()
+        self.stops("writer_disk_lost", lambda: self.install(host))
+        self.assertEqual((host.inits, host.disks), (1, 1))
+
+    def test_a_writer_keeps_its_kind_of_server(self):
+        host = Beside(fresh())
+        self.waits(host)
+        (self.small / "caddy").write_bytes(b"caddy")
+        self.stops("writer_mode_fixed", lambda: iw.Setup(host, dict(CHOICES), self.small).main())
+        alone = Beside(fresh())
+        iw.Setup(alone, {**CHOICES, "sites": [SITE]}, self.small).main()
+        self.stops("writer_mode_fixed", lambda: self.install(alone))
+        self.assertEqual(alone.disks, 0)
+
+    def test_status_is_ready_only_when_a_live_could_be_sold(self):
+        host, run = Beside(fresh()), Path("/tmp/work/run")
+        self.assertEqual(osv.status(host)["status"], "not_installed")
+        self.waits(host)
+        room = lambda: json.loads((run / "room.json").read_bytes())
+        good = {"/readiness": {"status": "ready"}, "/chainstate": {"block": 1000, "chainTip": 1005}, "/peers": {"peers": [{}]}}
+        for change, status in (({"/readiness": None}, "starting"), ({"/chainstate": None}, "starting"),
+                               ({"/chainstate": {"block": 1000, "chainTip": 201000}}, "synchronizing"),
+                               ({"/peers": {"peers": []}}, "no_peers"), ({}, "ready")):
+            host.answers = {**good, **change}
+            seen = osv.watch(host, run)
+            self.assertEqual((seen["status"], room()["full"]), (status, False))
+            self.assertNotIn("synthetic-key", json.dumps(seen))
+        self.assertTrue(host.rules)
+        host.answers = {**good, "/chainstate": {"block": 1000, "chainTip": 201000}}
+        self.assertRegex(osv.status(host)["say"], "200000 blocks are left, about 5 more minutes")
+        host.answers, host.free, host.rules = good, osv.DISK_LOW - 1, False
+        self.assertEqual((osv.watch(host, run)["status"], room()["full"], room()["site"]), ("disk_low", True, self.SITE))
+        self.assertTrue(host.rules)  # Another program had emptied the firewall.
+        self.assertEqual(stat.S_IMODE((run / "room.json").stat().st_mode), 0o644)
+        host.up = False
+        self.assertEqual((osv.watch(host, run)["status"], room()["full"]), ("disk_missing", True))
+
+    def test_the_real_programs_accept_the_units_and_the_rules(self):
+        host = Beside(fresh())
+        self.waits(host)
+        self.joined(host)
+        for name in ("bee", "node"):
+            (host.library / name).chmod(0o755)
+        units = [host.system / name for name in (iw.BEE + ".service", iw.PROXY + ".service", osv.WATCH + ".service", osv.WATCH + ".timer", osv.SLICE)]
+        done = subprocess.run(["/usr/bin/systemd-analyze", "verify", "--man=no", *units], capture_output=True, text=True)
+        self.assertEqual((done.returncode, done.stderr), (0, ""))
+        for _ in range(2):  # Loading them again replaces them.
+            subprocess.run(["/usr/sbin/nft", "-f", host.etc / "network.nft"], check=True)
+        shown = subprocess.run(["/usr/sbin/nft", "list", "ruleset"], check=True, capture_output=True, text=True).stdout
+        self.assertEqual(shown.count("limit rate over 5 mbytes/second"), 2)
 
 
 if __name__ == "__main__":

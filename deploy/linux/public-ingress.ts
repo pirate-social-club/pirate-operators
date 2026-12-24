@@ -22,6 +22,7 @@ import {
   ingressPortsInUse, openSharedIngressFiles, ownsIngressListeners, redirectFaultReason, redirectSites,
   reportRedirectDisabled, requireSharedPortAccess, sharedRedirectFrom, verifySharedListeners, withoutCapabilities,
 } from "./shared-ingress.ts";
+import { writerIngressFrom, writerSites, type WriterIngress } from "./writer-ingress.ts";
 import {
   dropUnfinishedName,
   hash,
@@ -70,6 +71,7 @@ export interface PublicIngress {
   httpPort: number;
   httpsPort: number;
   hnsRedirect?: HnsRedirectTls;
+  writer?: WriterIngress;
   tls:
     | { kind: "public-acme"; directory: string; email?: string }
     | { kind: "local-fixture-ca" };
@@ -103,6 +105,7 @@ export function publicIngressFrom(value: unknown): PublicIngress {
     "httpsPort",
     "tls",
     ...(shared ? ["hnsRedirect"] : []),
+    ...(Object.hasOwn(row, "writer") ? ["writer"] : []),
   ]);
   assert(row.schema === "pirate.linux-public-ingress/1");
   const origin = httpsOrigin(row.origin),
@@ -190,6 +193,7 @@ export function publicIngressFrom(value: unknown): PublicIngress {
     tls,
   };
   if (shared) ingress.hnsRedirect = sharedRedirectFrom(row.hnsRedirect, ingress);
+  if (Object.hasOwn(row, "writer")) ingress.writer = writerIngressFrom(row.writer, ingress);
   return ingress;
 }
 
@@ -264,7 +268,7 @@ ${siteTls}${guard}  @private path /_operator /_operator/*
     }
   }
 }
-${shared ? redirectSites(p, shared) : ""}`;
+${shared ? redirectSites(p, shared) : ""}${p.writer ? writerSites(p, p.writer, siteTls) : ""}`;
 }
 
 /** Exact retained configuration; an existing file is re-synced, never replaced. */

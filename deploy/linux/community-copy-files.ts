@@ -85,7 +85,7 @@ const LEFT_OUT: Record<CopyRoot, [pattern: RegExp, reason: string][]> = {
     [/^tools-[a-z0-9_]{8}$/, "downloaded release"],
     [/^tmp[a-z0-9_]{8}$/, "work of a setup that was stopped"],
     [/^(lock|timing(-parts)?\.jsonl)$/, "made again"],
-    [/^requests\/(identities|layout|ens|compose|names|redirect|credential|recognition|inspect)\.json$/, "made again"],
+    [/^requests\/(identities|layout|ens|compose|names|redirect|credential|recognition|inspect|writer-site)\.json$/, "made again"],
   ],
 };
 export const leftOutReason = (root: CopyRoot, path: string) => LEFT_OUT[root].find(([pattern]) => pattern.test(path))?.[1];

@@ -1,6 +1,6 @@
 # Swarm writer proxy
 
-`bee-proxy.mjs` gives one Bee node two HTTPS names: a writer address for admitted sites and a playback gateway for viewers. It listens on loopback behind a TLS front end. `install-writer.py` sets up all three on one server. Neither is part of the site release or its shipment.
+`bee-proxy.mjs` gives one Bee node two HTTPS names: a writer address for admitted sites and a playback gateway for viewers. It listens on loopback behind a TLS front end. `install-writer.py` sets up all three on a server of their own, or Bee and the proxy [beside the site](#beside-the-site-on-one-server). A release carries these programs as source, but the site never runs them.
 
 Start it with Node 24 and the path of one JSON settings file, at most 16 KiB. `public.json.example` shows every required setting. An invalid, unknown, repeated or missing setting stops the start with `bee_proxy_public_config_required`.
 
@@ -17,7 +17,7 @@ The proxy refuses uploads that name a retained or denied batch. It also refuses 
 
 The bindings file must exist before the first upload. The proxy never creates it, because a missing file may be a lost one, and starting again from an empty file would let another site claim a paid batch. Only the installer creates it, once, on a first installation.
 
-## Install a writer
+## Install a writer on its own server
 
 Use a separate x86-64 Linux server with systemd and Python 3.11 or later. Ports 80 and 443 must be free, and both hostnames must already point to it. Port 1634 carries Bee's own traffic.
 
@@ -53,6 +53,40 @@ The binding file is `/var/lib/pirate-writer-bindings/batch-bindings.json`. Its m
 
 Before the file is finished, any other entry in its directory also counts as unknown history.
 
+## Beside the site on one server
+
+Name the site in the choices as `site`, and leave out `sites`. [The guide](../../docs/BARE-SERVER-GUIDE.md#for-live-only-install-the-storage-writer) has the steps. The payload then needs no `caddy`: the site's own Caddy is the only one on ports 80 and 443, and hands the two names to the proxy on `127.0.0.1:17633`. A writer cannot change between its own server and the site's (`writer_mode_fixed`).
+
+This is only for a new installation of the site. Its first signed policy names the writer, and an upgrade keeps those names but cannot add or change them.
+
+The site always comes first:
+
+| What | Limit |
+| --- | --- |
+| Memory | 3 GB for Bee and the proxy together, without swap. When the server runs short, the kernel ends the writer first |
+| Processor | At most one and a half cores, and a small share when the site needs them |
+| Disk | One file of 8 GB, `/var/lib/pirate-writer-disk/bee.img`, reserved at installation. Bee and its temporary files can write nowhere else |
+| Network | 5 MB a second in each direction for Bee's own traffic. Viewers of a Live come through the site's Caddy and are not counted |
+| Order | The writer starts after the site and never holds it up. If it is away, its two names answer 502 and only Live is away |
+
+The installer refuses a server with less than 8 GB of memory, or without 20 GB free before the site is installed. With the site that comes to 4 cores, 8 GB of memory and 40 GB of disk. These numbers are calculated from the limits. How much Bee really uses has not been measured.
+
+The node needs no xDAI and no xBZZ of its own. The payer buys the storage for it.
+
+`--status` says whether the site can sell a Live now: `ready`, or `starting`, `synchronizing`, `no_peers`, `disk_low` or `disk_missing` with a sentence. A timer looks every five minutes. With less than 1 GB left on the writer's disk, the site tells the host and the payer that there is no room for a Live, before anyone pays, and `systemctl --failed` shows `pirate-writer-watch`.
+
+The site's container calls the writer by its public name but arrives from its Docker address. The site's Caddy gives only that one network, and only on the writer's name, the address that the proxy knows for the site. The token is still required. Caddy replaces any address that a caller claims in a header.
+
+What happens to the writer:
+
+| Event | Result |
+| --- | --- |
+| Restart of the server | It starts by itself after the site |
+| Upgrade of the site | It keeps running. Its names are away while the site is stopped |
+| Encrypted copy of the site | It is not in it. The site's account makes that copy and may not read Bee's key. The guide has one line that copies the key separately |
+| The site is removed and installed again | It stays, with its key and its storage. Setup gives it the new site's values |
+| The server is lost | There is no command yet that brings a writer back. Keep the copy: it holds the key and the record of paid batches. Never start two nodes with one key, and do not go on uploading to a batch from before, because Bee's own count of it is lost |
+
 ## Lost or damaged binding file
 
 The installer stops with `binding_file_lost`, `binding_file_invalid`, `binding_file_not_empty`, `binding_file_history_unknown` or `binding_marker_invalid`. It has changed neither the file nor the marker. Playback continues, and the proxy refuses uploads while the file is missing or invalid. Do not put an empty file in its place or delete the marker: any batch left out can be claimed by the first site that uploads with it.
@@ -69,4 +103,4 @@ If the marker is missing or damaged but the file is known to be the latest one, 
 
 `run-offline.sh <node binary>` runs the suite in a sandbox without network access. It needs `bwrap` and `flock`. The suite is not part of `npm test` or CI, because it needs that sandbox.
 
-`run-installer-offline.sh <node binary> <caddy binary> <bee binary>` runs the installer's suite the same way. It stops the installer after every write, simulates a power loss at each of those points, and checks the result with the real programs. It does not cover systemd starting the units, real accounts, a public certificate or a synchronized node.
+`run-installer-offline.sh <node binary> <caddy binary> <bee binary>` runs the installer's suite the same way. It stops the installer after every write, simulates a power loss at each of those points, and checks the result with the real programs. It does not cover systemd starting the units, real accounts, a mounted disk, a public certificate or a synchronized node.
