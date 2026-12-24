@@ -1,5 +1,6 @@
 import { askBeforeLeaving, liveHolds } from "./live-hold.ts";
 import { createUnreadNotifications } from "./notifications-seen.ts";
+import { createDancesToReview } from "./dances-to-review.ts";
 import { FeedWithLivestream } from "../shell/your-livestream.tsx";
 import { createSavedStudyHistory } from "../study/saved-history.ts";
 import { createSavedKaraokeHistory } from "../karaoke/saved-history.ts";
@@ -2562,6 +2563,15 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     authorId: () => session()?.authorId,
     open: () => !walletPage && view() === "notifications",
   });
+  /** The controller reviews this community's dances. */
+  const reviewsDances = createMemo(() =>
+    boot() && !settling() && session()?.operator === true &&
+    selectedDanceCapability(shownCapabilities(), boot()!.communityId) !== null);
+  const dancesToReview = createDancesToReview({
+    reviewer: () => reviewsDances() ? session()?.csrf : undefined,
+    shown: () => !walletPage && !practiceOpen() &&
+      (view() === "community" || (view() === "home" && !fullScreenHome())),
+  });
   const appShell = () => (
     <CommunityAppShell
       storeComingSoon
@@ -2885,6 +2895,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
               canSignIn={signInAvailable()}
               rewards={Boolean(boot() && capabilities()?.rewards === true)}
               offers={rewardOffers()}
+              onManage={reviewsDances() ? () => openDance({ kind: "queue" }) : undefined}
+              manageCount={dancesToReview()}
               integrations={{
                 ...props.integrations,
                 version: 1,

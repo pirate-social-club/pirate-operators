@@ -1,7 +1,7 @@
 // Independently owned presentation from src/features/community/page-shell/community-more-menu.tsx @ c7cb87835a1858a1955c820b03d566365e6d42db
 // Exact extraction/adapter boundaries: docs/archive/lanes/v1/v1-shell-owner-correction-20261111.md.
 /** @jsxImportSource @solidjs/web */
-import { createEffect, createSignal, For } from "solid-js";
+import { createEffect, createSignal, For, Show } from "solid-js";
 import {
   createMediaQuery,
   DropdownMenu,
@@ -16,12 +16,25 @@ import {
   toast,
 } from "../../design-system.ts";
 
+function ActionLabel(props: { action: CommunityMoreAction }) {
+  return (
+    <>
+      {props.action.label}
+      <Show when={props.action.count}>
+        <span class="ms-auto ps-3 text-muted-foreground">{props.action.count}</span>
+      </Show>
+    </>
+  );
+}
+
 /** Management authority as the banner reports it, read without opening the menu. */
 export type CommunityManageAuthority = "available" | "pending" | "unavailable";
 
 export interface CommunityMoreAction {
   readonly id: "share" | "unfollow" | "manage";
   readonly label: string;
+  /** What waits behind it. */
+  readonly count?: string;
   readonly run: () => void;
 }
 
@@ -133,7 +146,7 @@ export function CommunityMoreMenu(props: {
                   data-community-more-action={action.id}
                   onSelect={() => action.run()}
                 >
-                  {action.label}
+                  <ActionLabel action={action} />
                 </DropdownMenuItem>
               )}
             </For>
@@ -183,7 +196,7 @@ export function CommunityMoreMenu(props: {
                       action.run();
                     }}
                   >
-                    {action.label}
+                    <ActionLabel action={action} />
                   </button>
                 )}
               </For>
