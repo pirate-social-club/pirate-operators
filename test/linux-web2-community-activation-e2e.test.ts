@@ -34,6 +34,7 @@ import {
   readdir,
   readFile,
   realpath,
+  rename,
   rm,
   writeFile,
 } from "node:fs/promises";
@@ -126,6 +127,7 @@ import type { PublicIngress } from "../deploy/linux/public-ingress.ts";
 import { provisionDanceStorage } from "./fixtures/linux-web2-dance-publishing.ts";
 import { deriveHostAdmissions } from "../deploy/linux/web2-host-agent.ts";
 import { readConfirmedPendingPrivatePracticeActivation } from "../deploy/linux/web2-pending-private-practice.ts";
+import { credentialedGrants, deliverPublishing } from "./fixtures/attended-publishing.ts";
 import { nobodyAnswers, returnToNewServer } from "./fixtures/returned-community.ts";
 import { pairedTelegram } from "./fixtures/paired-telegram.ts";
 import { openInstalledCommunityTelegram } from "../deploy/linux/community-telegram-bootstrap.ts";
@@ -2306,6 +2308,12 @@ test(
       // Start real managed key agent admitting all Web2 dynamic record purposes
       // including publishing-activation and private-practice-activation.
       const keyAuth = randomBytes(32);
+      // The credential of the publishing service, which the agent keeps until its inputs are approved.
+      const managedInputsFile = join(sandbox, "service", "service-secrets", "managed-inputs.json"), serviceCredential = randomBytes(32).toString("base64url");
+      await mkdir(dirname(managedInputsFile), { recursive: true, mode: 0o700 });
+      await writeFile(join(rolesDir, "service-auth.txt"), serviceCredential, { mode: 0o600 });
+      const serviceKey = { ref: "service-auth", generation: 1, path: join(rolesDir, "service-auth.txt"), bytes: 43,
+        attended: { managedInputsFile, inputsTrust: releaseTrust } };
       const keyAgent = await startManagedKeyAgent({
         socket: join(keyAgentDir, "key.sock"),
         directory: keyAgentDir,
@@ -2323,6 +2331,7 @@ test(
             path: speechMasterKeyFile,
             bytes: 32,
           },
+          serviceKey,
         ],
         signingKeyFile: releaseIssuerKeyFile,
         trust: releaseTrust,
@@ -4751,6 +4760,9 @@ test(
         await speechHost.close();
         speechHost.vault.dispose();
         speechVault.dispose();
+        const publishingSite = { installationId, trust: releaseTrust, managedInputsFile, credential: serviceCredential };
+        await deliverPublishing({ ...publishingSite, issuer: releasePkcs8, wizard: wizardStateDir, policy: wizardPolicy,
+          client: anvil.client, lease, channel: keyClient });
         keyClient.dispose();
         await keyAgent.close();
         // The lost server sent more with the operator's key than its copy knows.
@@ -4803,7 +4815,8 @@ test(
         const newAuth = randomBytes(32), socket = join(newAgentDir, "key.sock");
         const newAgent = await startManagedKeyAgent({
           socket, directory: newAgentDir, installationId, authenticationKey: newAuth, lease: newLease,
-          keys: [{ ref: "speech-master-key", generation: 1, path: speechMasterKeyFile, bytes: 32 }],
+          keys: [{ ref: "speech-master-key", generation: 1, path: speechMasterKeyFile, bytes: 32 }, serviceKey,
+            { ref: "publisher", generation: 1, path: join(rolesDir, "publisher.bin"), bytes: 32 }],
           signingKeyFile: releaseIssuerKeyFile, trust: releaseTrust, permittedProfileDigests: new Set(), capturedRoots: [cohortDir],
           web2Signing: { directory: newSigningDir, admissions: deriveHostAdmissions({
             bootstrapFile, bindingPolicyFile, bootstrap: bootstrapBody, policy: returnedPolicy, registrationAuthority }) },
@@ -4813,7 +4826,9 @@ test(
           web2SigningDirectory: newSigningDir });
         const newClient = keyClient;
         cleanups.push(async () => newClient.dispose());
-        const newInputs = { ...bindingInputs, policy: signedReturnedPolicy, lease: newLease };
+        const newGrants = await credentialedGrants({ ...publishingSite, lease: newLease, channel: newClient, service: grants });
+        const newInputs = { ...bindingInputs, policy: signedReturnedPolicy, lease: newLease,
+          publishing: { ...bindingInputs.publishing!, grants: newGrants } };
         const newVault = await openCommunitySpeechVault({ stateRoot: wizardStateDir, lease: newLease, channel: keyClient,
           keyRef: "speech-master-key", keyGeneration: 1, installationId, send: fakeElevenLabsHttp });
         const newSpeech = await openInstalledCommunitySpeech(wizardStateDir, newInputs,
@@ -4842,10 +4857,21 @@ test(
           assertHeld: () => newLease.assertHeld(),
           createRuntime: async (authorization) => createWeb2WizardRuntime({ ...inputs, authorization, custody: newLease,
             telegram: newTelegram.setup, speechCredential: newVault, installation: newInstall.port,
-            publishing: { ...inputs.publishing!, resolvePrivatePracticeRevision: readRevision },
+            publishing: { ...inputs.publishing!, grants: newGrants, resolvePrivatePracticeRevision: readRevision },
             dns: await createWeb2DnsSetup({ directory: dnsDirectory, serverIpv4: "203.0.113.11", hostname: hostnameOrigin }) }),
         }));
         await owner.send("speech-save", { apiKey: SIM_API_KEY, requestId: "b".repeat(32), baseGeneration: null });
+        // Without the approval of the publishing inputs there is no plan. The page and the log name the reason.
+        const approvals = ["request", "proof"].map((name) => managedInputsFile + ".attended-" + name);
+        for (const file of approvals) await rename(file, file + ".away");
+        const written: string[] = [], write = process.stderr.write;
+        process.stderr.write = ((text: string) => { written.push(String(text)); return true; }) as typeof write;
+        try { await assert.rejects(owner.send("installation-prepare"), /install_handover_required/); }
+        finally { process.stderr.write = write; }
+        const refusals = written.filter((line) => line.includes("key_service_refused")).map((line) => JSON.parse(line));
+        assert.deepEqual(refusals, [{ level: "error", event: "key_service_refused", action: "key", ref: "service-auth", code: "install_handover_required" }]);
+        assert.ok(!written.join("").includes(serviceCredential));
+        for (const file of approvals) await rename(file + ".away", file);
         // Only for what the copy holds, and only on this machine.
         const refused = async (file: string, change: (saved: Record<string, any>) => object) => {
           const kept = await readFile(file, "utf8");
