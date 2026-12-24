@@ -136,6 +136,10 @@ test("the chain calls of each request that a page makes", { timeout: 300_000 }, 
     const refused = await count(() => f.reserve(owner));
     assert.notEqual(refused.status, 200, "a post is refused at once");
     assert.ok(refused.health >= 1);
+    // So is the setup's question, which decides about an activation or upgrade.
+    const setup = await count(() => f.application.fetch("/api/capabilities", { headers: { "X-Pirate-Setup-Nonce": "a".repeat(64) } }));
+    assert.deepEqual([(JSON.parse(setup.text) as { upload: boolean }).upload, setup.health], [false, 1]);
+    assert.ok(setup.receipts >= complete.receipts, "on a proof of its own");
     now += 16_000;
     assert.deepEqual(await uploads(), { upload: false, health: 1 });
     assert.deepEqual(await uploads(), { upload: false, health: 1 });
