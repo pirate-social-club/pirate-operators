@@ -7,6 +7,7 @@ import {
   parseAnvilListeningLine,
   startHostedAnvil,
 } from "./fixtures/hosted-community-enrollment.ts";
+import { refuseBodyless } from "./fixtures/stray-request.ts";
 
 function isPidAlive(pid: number): boolean {
   try {
@@ -17,6 +18,15 @@ function isPidAlive(pid: number): boolean {
   }
 }
 
+/** A request that another test meant for a port it had given back. */
+async function assertStrayIsNamed(url: string) {
+  const answer = await fetch(url + "/stray", { signal: AbortSignal.timeout(5_000) }),
+    text = await answer.text();
+  assert.equal(answer.status, 400);
+  assert.match(text, /^stray request without a body: GET \/stray from 127\.0\.0\.1:\d+, /);
+  assert(text.includes(`, ${process.pid} `) && text.includes("hosted-fixture-anvil-bind-race"), text);
+}
+
 async function startMockJsonRpc(options: {
   chainIdHex: string;
   blockNumberHex: string;
@@ -25,7 +35,9 @@ async function startMockJsonRpc(options: {
   const server = createServer(async (req, res) => {
     const chunks: Buffer[] = [];
     for await (const c of req) chunks.push(Buffer.from(c));
-    const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+    const bytes = Buffer.concat(chunks);
+    if (refuseBodyless(req, res, bytes)) return;
+    const body = JSON.parse(bytes.toString("utf8")) as {
       id?: unknown;
       method?: string;
     };
@@ -208,6 +220,7 @@ test("startHostedAnvil parses chunk-split newline-delimited listening lines and 
   });
   t.after(() => anvil.stop());
   assert.equal(anvil.port, goodRpc.port);
+  await assertStrayIsNamed(`http://127.0.0.1:${goodRpc.port}`);
   assert.equal(await anvil.local.getChainId(), 31337);
   await anvil.stop();
   assert(anvil.pid !== undefined);
@@ -353,6 +366,7 @@ test("concurrent hostedFixture startups succeed in parallel and preserve return 
   for (let i = 0; i < fixtures.length; i++) {
     const f = fixtures[i]!;
     const expectedChainId = configs[i]!.chainId ?? 31337;
+    if (i === 0) await assertStrayIsNamed(f.proxyUrl);
     assert.equal(await f.local.getChainId(), expectedChainId);
     assert.match(f.directory, /^0x[0-9a-f]{40}$/);
     assert.match(f.posts.address, /^0x[0-9a-f]{40}$/);
