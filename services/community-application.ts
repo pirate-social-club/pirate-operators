@@ -2952,7 +2952,7 @@ async function communityFetchBusiness(
         liveFeedPosts(env.DB, env.MEDIA, config.communityId, ports.now?.()).catch(() => undefined),
         connectedTelegramBot(env),
       ]);
-      const older = await newestSongsEnd(env.DB, config.communityId);
+      const older = songs ? songs.older : await newestSongsEnd(env.DB, config.communityId);
       return reply({
         communityId: config.communityId,
         name: env.COMMUNITY_NAME,
@@ -2975,7 +2975,7 @@ async function communityFetchBusiness(
         connectedTelegramBot(env),
       ]);
       const posts = songs?.posts ?? (await publicSongViews(env.DB, config, publicReads, "posted"));
-      const older = await newestSongsEnd(env.DB, config.communityId);
+      const older = songs ? songs.older : await newestSongsEnd(env.DB, config.communityId);
       const feed: CommunityFeed = {
         schema: "pirate.community-feed/1",
         communityId: config.communityId,

@@ -562,7 +562,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       read = ++feedReads;
     try {
       // The feed does not list this one, so it is read again by itself.
-      if (linkedSongs.delete(postId)) await readLinkedSong(postId);
+      if (olderSongs.drop(postId)) await readLinkedSong(postId);
       const next = await readFeed();
       if (gen === bootGeneration && next.communityId === boot()?.communityId && isValidFeedPosts(next.posts))
         showFeed(read, next);

@@ -1,7 +1,7 @@
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import { songArtworkUrl } from "../packages/community/song-artwork.ts";
 import type { VideoHead } from "../packages/community-media/video-post.ts";
-import { publicSongViewsAt, type publicSongViews, type PublicReadPorts } from "./community-public.ts";
+import { newestSongsEnd, publicSongViewsAt, type publicSongViews, type PublicReadPorts } from "./community-public.ts";
 import { chainUnreachable, reported, watched } from "./public-chain-watch.ts";
 import { OPENED_AGE_MS, PublicResultStore, type PublicCheck } from "./public-result-store.ts";
 import { retireOtherConfigurations, settledSongs, localSongs } from "./public-result-local.ts";
@@ -72,6 +72,9 @@ export async function publicConfiguration(input: ConfigurationInput): Promise<Co
 interface SongFeed {
   readonly config: CommunityConfig;
   readonly posts: Awaited<ReturnType<typeof publicSongViews>>;
+  /** Where the next page starts, or null. Not in a saved state. It is kept with
+   * the posts because the same song rows decide it. */
+  readonly older?: string | null;
   /** The song rows of the community's own database these posts came from. */
   readonly songs: string;
   /** The block they were proved at. */
@@ -117,12 +120,13 @@ export async function publicSongFeed(
   if (held && !current) store.drop(key);
   const prove = async (check: PublicCheck): Promise<SongFeed> => {
     const { config } = await openingConfiguration(input, check);
-    const { value, songs, settled } = await settledSongs(db, communityId, () =>
+    const { value, songs, settled } = await settledSongs(db, communityId, async () => ({
       // Covers are the community's own data and are added on every call.
-      watched(() => publicSongViewsAt(db, config, { ...reads, artwork: undefined }, true, "posted")),
-    );
+      ...(await watched(() => publicSongViewsAt(db, config, { ...reads, artwork: undefined }, true, "posted"))),
+      older: await newestSongsEnd(db, communityId),
+    }));
     if (!settled) check.incomplete();
-    return { config, posts: value.views, songs, block: value.block };
+    return { config, posts: value.views, older: value.older, songs, block: value.block };
   };
   const ask = () =>
     (input.renew ? store.renew(key, prove, async (feed) => feed.songs === (await localSongs(db, communityId))) : store.read(key, prove, input.background)).catch(
@@ -143,6 +147,7 @@ export async function publicSongFeed(
     : undefined;
   return {
     config: feed.config,
+    older: feed.older === undefined ? await newestSongsEnd(db, communityId) : feed.older,
     posts: feed.posts.map((post) =>
       covers?.has(post.manifest.postId)
         ? { ...post, artworkUrl: songArtworkUrl(post.manifest.postId) }

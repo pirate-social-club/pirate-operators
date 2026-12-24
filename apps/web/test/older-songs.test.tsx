@@ -5,7 +5,9 @@
 //  3. A song comes twice, or one falls out when a new song moves the feed on.
 //  4. A failed page is asked for again and again, or never again.
 //  5. A new button appears.
-//  6. The video picker or the author's page stops at the first page.
+//  6. A song withdrawn by the operator stays in the list, because the feed
+//     never named it.
+//  7. The video picker or the author's page stops at the first page.
 import { render } from "@solidjs/web";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import type { CommunityFeed } from "../src/api-contract.ts";
@@ -23,7 +25,7 @@ const song = (n: number) => ({
   audioUrl: `/api/public/posts/${postId(n)}/audio`, postUrl: `/#song-${postId(n)}`, transactionHash: id,
 });
 /** All songs, newest first. The feed lists the first four, a page has three. */
-let all: number[], pages: string[], failing: boolean, signedIn: boolean;
+let all: number[], pages: string[], failing: boolean, signedIn: boolean, operator: boolean;
 let dispose: (() => void) | undefined, host: HTMLElement;
 const ends = new Set<{ node: Element; tell: (near: boolean) => void }>();
 
@@ -47,10 +49,15 @@ async function answer(input: RequestInfo | URL): Promise<Response> {
   const url = new URL(input instanceof Request ? input.url : String(input), location.href);
   const feed = { communityId: id, name: "Harbor Collective", posts: all.slice(0, 4).map(song), livePosts: [],
     ...(all.length > 4 ? { older: postId(all[3]!) } : {}) };
+  const withdrawn = /^\/api\/operator\/songs\/(0x[0-9a-f]{64})\/withdraw$/.exec(url.pathname);
+  if (withdrawn) {
+    all = all.filter((n) => postId(n) !== withdrawn[1]);
+    return Response.json({});
+  }
   switch (url.pathname) {
     case "/api/session":
       return signedIn ? Response.json({ authenticated: true, authorId: author, mossAddress: "0x" + "4".repeat(40), csrf: "c",
-        creator: null, pendingConnection: null, publicResults: "on", publisher: false }) : Response.json({ error: "session_required" }, { status: 401 });
+        creator: null, pendingConnection: null, publicResults: "on", publisher: false, operator }) : Response.json({ error: "session_required" }, { status: 401 });
     case "/.well-known/pirate-client.json":
       return Response.json({ schema: "pirate.community-client-config/1", communityId: id, canonicalOrigin: location.origin,
         apiBase: "/api", protocolVersions: [5], defaultLanguage: "en", supportedLanguages: ["en"], mirrors: [] });
@@ -84,7 +91,7 @@ const quiet = () => new Promise((done) => setTimeout(done, 300));
 beforeEach(() => {
   all = [10, 9, 8, 7, 6, 5, 4, 3, 2, 1];
   pages = [];
-  failing = signedIn = false;
+  failing = signedIn = operator = false;
   vi.stubGlobal("fetch", answer);
   vi.stubGlobal("IntersectionObserver", Watcher);
   localStorage.clear();
@@ -155,6 +162,33 @@ test("a new song moves the feed on and no older one falls out", async () => {
   } finally {
     vi.useRealTimers();
   }
+});
+
+test("a song that the operator withdraws leaves the older ones too", async () => {
+  signedIn = operator = true;
+  await open("/#/community");
+  await soon(() => expect(ends.size).toBeGreaterThan(0));
+  scroll(true);
+  await soon(() => expect(shown()).toEqual(all));
+  location.hash = `#song-${postId(3)}`;
+  const key = (node: Element) => {
+    (node as HTMLElement).focus();
+    node.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+  };
+  await soon(() => expect(shown()).toEqual([3]));
+  await soon(() => {
+    if (!document.querySelector('[role="menu"]')) key(host.querySelector('#app-content [aria-haspopup]')!);
+    expect(document.querySelector('[role="menu"]')).toBeTruthy();
+  });
+  key([...document.querySelectorAll('[role="menuitem"]')].find((item) => item.textContent!.trim() === "Withdraw song")!);
+  const confirm = () => [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')]
+    .find((button) => button.textContent!.trim() === "Withdraw")!;
+  await soon(() => expect(confirm()).toBeTruthy());
+  confirm().click();
+  await soon(() => expect(all).not.toContain(3));
+  await soon(() => expect(location.hash).not.toContain("song-"));
+  location.hash = "#/community";
+  await soon(() => expect(shown()).toEqual([10, 9, 8, 7, 6, 5, 4, 2, 1]));
 });
 
 test("the video picker reads on, also with a song that a link put last", async () => {

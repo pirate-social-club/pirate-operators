@@ -13,6 +13,8 @@ export function createOlderSongs(
     /** Songs that a link opened. They stand last until their page is there. */
     linked: Songs = [],
     end: string | undefined,
+    /** Changed or withdrawn here. Its place stays free until it is read again. */
+    dropped = new Set<string>(),
     behind: { after: string; songs: Songs; next: string | null } | undefined,
     reading: Promise<boolean> | undefined,
     turn = 0;
@@ -27,6 +29,7 @@ export function createOlderSongs(
     clear() {
       turn++;
       listed = linked = [];
+      dropped = new Set();
       behind = undefined;
       end = undefined;
     },
@@ -35,14 +38,26 @@ export function createOlderSongs(
       end = feed.older;
     },
     link(song: Songs[number]) {
-      linked = [...linked.filter((other) => idOf(other) !== idOf(song)), song];
+      const same = (other: Songs[number]) => idOf(other) === idOf(song);
+      dropped.delete(idOf(song));
+      if (behind?.songs.some(same))
+        behind = { ...behind, songs: behind.songs.map((other) => (same(other) ? song : other)) };
+      else linked = [...linked.filter((other) => !same(other)), song];
+    },
+    /** True when the song stands behind the feed, which cannot tell its news. */
+    drop(postId: string) {
+      const stood = [...(behind?.songs ?? []), ...linked].some((song) => idOf(song) === postId);
+      if (stood) dropped.add(postId);
+      return stood;
     },
     /** Where the next page starts, if there is one. */
     next: () => (behind ? behind.next : (end ?? null)),
     songs(): Songs {
       const seen = new Set<string>();
-      return [...listed, ...(behind?.songs ?? []), ...linked].filter(
-        (song) => !seen.has(idOf(song)) && seen.add(idOf(song)),
+      return [
+        ...listed,
+        ...[...(behind?.songs ?? []), ...linked].filter((song) => !dropped.has(idOf(song))),
+      ].filter((song) => !seen.has(idOf(song)) && seen.add(idOf(song)),
       );
     },
     /** Whether the end of the feed has moved away from what stands behind it. */
