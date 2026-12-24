@@ -1,0 +1,116 @@
+name: probe-page-speed
+permissions:
+  contents: read
+jobs:
+  types:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '24'
+        cache: npm
+        cache-dependency-path: 'package-lock.json
+
+          apps/web/package-lock.json
+
+          apps/community-wizard/package-lock.json
+
+          '
+    - run: 'npm ci --ignore-scripts & a=$!
+
+        npm ci --ignore-scripts --prefix apps/web & b=$!
+
+        npm ci --ignore-scripts --prefix apps/community-wizard & c=$!
+
+        wait $a; wait $b; wait $c
+
+        '
+    - run: npx tsc --noEmit
+    - run: npm run typecheck
+      if: always()
+      working-directory: apps/web
+  root:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - name: files
+          before: ''
+          measure: ''
+          tests: test/linux-web2-installation.test.ts test/static-asset-delivery.test.ts test/community-listener-public-cors.test.ts test/managed-worker-bundle-pins.test.ts
+        - name: installed
+          before: ''
+          measure: ''
+          tests: test/linux-web2-live-launcher.test.ts test/linux-web2-learning-dance-install.test.ts
+        - name: files-before
+          before: 'd4943ce5b'
+          measure: ''
+          tests: test/linux-web2-installation.test.ts
+        - name: measure-before
+          before: 'd4943ce5b'
+          measure: 'yes'
+          tests: test/linux-web2-live-launcher.test.ts
+        - name: measure-after
+          before: ''
+          measure: 'yes'
+          tests: test/linux-web2-live-launcher.test.ts
+        - name: measure-no-startup-question
+          before: 'd4943ce5b'
+          measure: 'nostartup'
+          tests: test/linux-web2-live-launcher.test.ts
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '24'
+        cache: npm
+        cache-dependency-path: 'package-lock.json
+
+          apps/web/package-lock.json
+
+          apps/community-wizard/package-lock.json
+
+          '
+    - uses: foundry-rs/foundry-toolchain@v1
+      with:
+        version: v1.9.0
+    - run: 'npm ci --ignore-scripts & a=$!
+
+        npm ci --ignore-scripts --prefix apps/web & b=$!
+
+        npm ci --ignore-scripts --prefix apps/community-wizard & c=$!
+
+        wait $a; wait $b; wait $c
+
+        '
+    - if: matrix.before != ''
+      run: git checkout ${{ matrix.before }} -- services packages deploy
+    - if: matrix.measure != ''
+      run: |
+        cp .github/launcher-measure.ts test/linux-web2-live-launcher.test.ts
+        sudo apt-get update -q; sudo apt-get install -qy strace
+    - if: matrix.measure == 'nostartup'
+      run: |
+        sed -i 's#const initialized=await env.STARTUP.fetch("http://private/ready");#const initialized={status:200};#' deploy/linux/full-gateway.worker.mjs
+        git diff --stat -- deploy/linux/full-gateway.worker.mjs | grep gateway
+    - run: forge build
+    - run: npm run build --prefix apps/community-wizard
+    - run: 'sudo apt-get update -q
+
+        sudo apt-get install -qy ffmpeg
+
+        '
+    - env:
+        TEST_SHARD: 1/1
+        TESTS: ${{ matrix.tests }}
+      run: "sudo --preserve-env=PATH,HOME,TEST_SHARD,TESTS unshare --net bash -c '\n  set -euo pipefail\n  ip link set lo up\n  TMPDIR=\"$(mktemp -d)\"\n  PIRATE_TEST_RUN_PARENT=\"$(mktemp -d /run/pirate-root-tests.XXXXXXXX)\"\n  export TMPDIR PIRATE_TEST_RUN_PARENT\n  node --require=./harness/ci/miniflare-sync-wait.cjs --test --test-concurrency=2 $TESTS\n'\n"
+on:
+  push:
+    branches:
+    - probe/page-speed-*-20261224
