@@ -565,13 +565,15 @@ export async function removeVideo(
   service: CommunityMedia,
   record: MediaRecord,
 ) {
+  const files = { removed: false };
   try {
-    return await hideVideo(service, record);
+    return await hideVideo(service, record, files);
   } catch (error) {
     if (!(error instanceof CommunityError && error.code === "video_already_hidden")) throw error;
+    insist(files.removed, "video_unpin_pending", 503);
   }
   // The removal went out from another copy of this site. Once a safe block has
-  // it, nothing more is signed. The files' removal was asked for above.
+  // it, nothing more is signed.
   const { client, config, profile } = service.ports.video!.posting(),
     current = await service.ports.repository.get(record.id),
     journal = current.videoPost!,
@@ -585,7 +587,7 @@ export async function removeVideo(
   });
 }
 
-async function hideVideo(service: CommunityMedia, record: MediaRecord) {
+async function hideVideo(service: CommunityMedia, record: MediaRecord, files: { removed: boolean }) {
   const { repository, video } = service.ports;
   let journal = record.videoPost;
   if (!journal) return record;
@@ -603,6 +605,7 @@ async function hideVideo(service: CommunityMedia, record: MediaRecord) {
     changePin(service, posting, journal, "video", journal.video),
     changePin(service, posting, journal, "manifest", journal.manifest),
   ]);
+  files.removed = removals.every((result) => result.status === "fulfilled");
   await finishCreateReplacement(record, posting);
   if (!journal.transactionHash && create) {
     const op = operation(create);
@@ -641,15 +644,7 @@ async function hideVideo(service: CommunityMedia, record: MediaRecord) {
       );
       const hidden = await preparePin(bytes, "application/json");
       await changePin(service, posting, journal, "hidden", hidden, bytes);
-      const hide = await prepare(record, journal, hidden, posting).catch((error: unknown) => {
-        if (error instanceof CommunityError && error.code === "video_already_hidden")
-          insist(
-            removals.every((result) => result.status === "fulfilled"),
-            "video_unpin_pending",
-            503,
-          );
-        throw error;
-      });
+      const hide = await prepare(record, journal, hidden, posting);
       journal = { ...journal, hide };
       record = await repository.save(record, { videoPost: journal });
     }
@@ -668,11 +663,7 @@ async function hideVideo(service: CommunityMedia, record: MediaRecord) {
       );
       record = replaced.record;
       if (replaced.transactionHash) {
-        insist(
-          removals.every((result) => result.status === "fulfilled"),
-          "video_unpin_pending",
-          503,
-        );
+        insist(files.removed, "video_unpin_pending", 503);
         const { hideOutdated: _, ...finished } = record.videoPost!;
         return repository.save(record, { videoPost: { ...finished, removed: true } });
       }
@@ -700,11 +691,7 @@ async function hideVideo(service: CommunityMedia, record: MediaRecord) {
     }
     journal = record.videoPost!;
   }
-  insist(
-    removals.every((result) => result.status === "fulfilled"),
-    "video_unpin_pending",
-    503,
-  );
+  insist(files.removed, "video_unpin_pending", 503);
   return repository.save(record, { videoPost: { ...journal, removed: true } });
 }
 
