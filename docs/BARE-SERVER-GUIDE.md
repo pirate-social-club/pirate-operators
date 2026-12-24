@@ -1777,7 +1777,7 @@ If somebody else may also have been on the server, they may have the storage key
 - Storage: at Filebase, [rotate the key pair of the account](#a-filebase-account-for-each-site). Here confirm the rotation at once, before the site has the new key, because the old one works until then. A file that is on its way may then stay unconfirmed for good, and no new post can be stored until the new key is entered.
 - Speech: delete the key at ElevenLabs and make a new one. Until the new one is entered, nothing that needs speech recognition works.
 
-Enter the new keys under Storage and Speech on Status only when the reviewer says that the server is safe again, or they are lost in the same way.
+Enter the new keys on Status, in the rows “Filebase” and “ElevenLabs”, only when the reviewer says that the server is safe again, or they are lost in the same way.
 
 ### Attach and check health
 
