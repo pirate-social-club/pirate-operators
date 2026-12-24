@@ -1252,6 +1252,7 @@ export async function verifyPreMigrationBackupArchive(options: {
   insist(
     !dirStat.isSymbolicLink() &&
       dirStat.isDirectory() &&
+      dirStat.uid === process.getuid!() &&
       (dirStat.mode & 0o077) === 0,
     "web2_restore_backup_custody_invalid",
     409,
@@ -1260,6 +1261,7 @@ export async function verifyPreMigrationBackupArchive(options: {
   insist(
     !mfStat.isSymbolicLink() &&
       mfStat.isFile() &&
+      mfStat.uid === process.getuid!() &&
       (mfStat.mode & 0o077) === 0,
     "web2_restore_backup_custody_invalid",
     409,

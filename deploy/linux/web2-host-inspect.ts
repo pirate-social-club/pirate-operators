@@ -728,6 +728,7 @@ async function inspectHostJournals(
   );
   const restoreJournal = await readOptionalPrivateJson<Record<string, unknown>>(
     join(policy.bindingDirectory, "web2-restore-journal.json"), "journals", "web2-restore-journal.json",
+    Number.POSITIVE_INFINITY, // It lists every object stored since the upgrade.
   );
   const upgradeCompleted = await readOptionalPrivateJson<Record<string, unknown>>(
     join(policy.bindingDirectory, "web2-upgrade-completed.json"), "journals", "web2-upgrade-completed.json",
