@@ -377,6 +377,15 @@ test("readPublicStudyResults scopes to active profileHash + assessment learner w
       assessed: true,
       deleted: true,
     });
+    // 7. Lessons with a graded answer that the learner has not finished
+    for (const [i, status] of ["active", "abandoned", "expired"].entries())
+      await insertLesson({
+        id: `lesson_${status}`,
+        postId: targetPostId,
+        startedAt: 3007 + i,
+        state: { ...validState(), status },
+        assessed: true,
+      });
 
     const filtered = await readPublicStudyResults({
       db,
@@ -418,6 +427,7 @@ test("readPublicKaraokeResults filters postId and paginates past >50 invalid or 
       signerKey: Hex,
       ticketId: Hex,
       participant: Address,
+      status: KaraokeResultBody["status"] = "completed",
     ) => {
       const summary = {
         scoreBps: 9100,
@@ -444,7 +454,7 @@ test("readPublicKaraokeResults filters postId and paginates past >50 invalid or 
         manifestSha256,
         quoteId: hashText("q1") as Hex,
         mode: "performance",
-        status: "completed",
+        status,
         finality: "final",
         revision: 1,
         startedAt: 1700000000,
@@ -511,6 +521,24 @@ test("readPublicKaraokeResults filters postId and paginates past >50 invalid or 
         .bind(
           `publicKaraokeResult:${learnerAccount.address.toLowerCase()}:${targetPostId}:${tid}`,
           JSON.stringify({ postId: targetPostId, result: badSigned }),
+        )
+        .run();
+    }
+
+    // Takes on the same song that were broken off, correctly signed.
+    for (const [i, status] of (["abandoned", "expired"] as const).entries()) {
+      const tid = (`0xdd${String(i).padStart(62, "0")}`) as Hex;
+      const signed = await makeSignedResult(
+        operatorKey,
+        tid,
+        learnerAccount.address.toLowerCase() as Address,
+        status,
+      );
+      await db
+        .prepare("INSERT INTO karaoke_state(key,value) VALUES(?,?)")
+        .bind(
+          `publicKaraokeResult:${learnerAccount.address.toLowerCase()}:${targetPostId}:${tid}`,
+          JSON.stringify({ postId: targetPostId, result: signed }),
         )
         .run();
     }

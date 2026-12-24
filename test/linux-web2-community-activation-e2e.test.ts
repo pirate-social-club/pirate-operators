@@ -3058,7 +3058,7 @@ test(
         assert.ok(text.length > 200, `${policyPath} must return policy copy`);
         if (policyPath === "/terms") {
           assert.match(text, /Signing in does not authorize any payment/);
-          assert.match(text, /Study and Karaoke results stay with the community/);
+          assert.match(text, /Finished Study and Karaoke results are public/);
         } else {
           assert.match(text, /When a reviewer decides about your dance, the result is public and stays\./);
         }
@@ -3978,14 +3978,8 @@ test(
       assert.equal(publicStudyRes.status, 200);
       const publicStudy =
         (await publicStudyRes.json()) as PublicStudyResultsPage;
-      assert.ok(
-        publicStudy.items.some(
-          (item) =>
-            item.lessonId === startedLesson.lessonId &&
-            item.progress.firstPassCorrect === 1,
-        ),
-        "Study result must appear on /api/public/study/results",
-      );
+      assert.equal(studyGraded.lesson.status, "active");
+      assert.deepEqual(publicStudy.items, [], "an unfinished lesson is not public");
 
       // The paired browser path continues with every remaining line and
       // reopens the completed private lesson after the host restart.

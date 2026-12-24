@@ -1129,7 +1129,7 @@ export async function createBranchBInstallation(
         .run();
     }
 
-    // The member assessed two lines of a private Study lesson.
+    // The member finished a private Study lesson of two lines.
     const lessonId = "lesson-branch-b-1";
     await db
       .prepare(
@@ -1143,7 +1143,8 @@ export async function createBranchBInstallation(
         "lesson-request-1",
         JSON.stringify({ postId: song.postId }),
         JSON.stringify({
-          status: "active",
+          status: "completed",
+          completedAt: now - 49_000,
           cards: [{}, {}],
           privateV5: {
             schema: "pirate.study-private-entry/5",
