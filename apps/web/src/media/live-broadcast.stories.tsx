@@ -46,6 +46,12 @@ function fixtureStream() {
   }
   return canvas.captureStream(1);
 }
+/** With a silent microphone, which can be turned off and on. */
+function fixtureCamera() {
+  const stream = fixtureStream();
+  for (const track of new AudioContext().createMediaStreamDestination().stream.getAudioTracks()) stream.addTrack(track);
+  return stream;
+}
 const publication = (saved: boolean): LivePublicationView => ({
   mode: "swarm", playback: "direct-gateway", pendingFiles: 0, activeUploads: 0, pendingPlaylistUpdates: 0,
   confirmedFiles: saved ? 12 : 0, confirmedPlaylistUpdates: saved ? 6 : 0, confirmedBytes: saved ? 9_000_000 : 0,
@@ -55,7 +61,7 @@ function ports(): LiveBroadcastPorts {
   return {
     // 12 minutes and 36 seconds into the live, as drawn.
     now: () => createdAt + 756_000,
-    openPreview: async () => fixtureStream(),
+    openPreview: async () => fixtureCamera(),
     createSetup: async ({ title }) => ({ ...setup, title }),
     goLive: async () => ({ setup, broadcast }),
     readBroadcast: async () => broadcast,

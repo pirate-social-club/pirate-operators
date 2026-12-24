@@ -457,7 +457,7 @@ test("a full server says until when the payment is kept, and the same setup star
         return full ? Response.json({ error: "live_disk_full", startByMs: named, missingBytes: missing }, { status: 503 })
           : Response.json({ setup: sampleSetup, broadcast: sampleBroadcast }, { status: 201 });
       });
-      const ui = await mountMobileLive({ goLive: client.goLive }, sampleSetup);
+      const ui = await mountMobileLive({ goLive: client.goLive }, sampleSetup, undefined, lang ? "بدء البث" : "Go live");
       expect(ui.host.textContent).toContain(title);
       expect(ui.host.textContent).toContain(line);
       const words = [...ui.host.querySelectorAll("h2")].find(h => h.textContent === title)!;

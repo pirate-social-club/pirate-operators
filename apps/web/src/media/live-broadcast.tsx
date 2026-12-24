@@ -948,7 +948,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       <div class="absolute inset-x-0 bottom-0 z-20 grid gap-4 px-4 pb-[calc(env(safe-area-inset-bottom)+2rem)]">
         {switchLine()}
         <Show when={broadcast()} fallback={
-          <div class="grid gap-3">
+          <div class="grid gap-4">
             <div class="grid gap-1">
               <h2 class="break-words text-xl font-semibold leading-7">{name()}</h2>
               {standing()}
