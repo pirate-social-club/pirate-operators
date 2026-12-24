@@ -249,7 +249,8 @@ def command_into(out, server, *flags):
 def unit(server):
     """What the boot unit starts: the whole program, not only the upgrade."""
     digest, out = "0" * 64, io.StringIO()
-    with (mock.patch.object(host, "Host", lambda *_: server), mock.patch.object(cli.signal, "signal"), mock.patch("os.geteuid", lambda: 0),
+    with (mock.patch.object(host, "Host", lambda *_: server), mock.patch.object(cli.signal, "signal"),
+          mock.patch.object(cli, "armed", lambda _: server.armed), mock.patch("os.geteuid", lambda: 0),
           mock.patch("os.umask"), mock.patch.object(cli, "__file__", str(cli.LIBRARY.resolve() / digest / cli.NAME)),
           mock.patch.object(cli, "LIBRARY", cli.LIBRARY.resolve()), mock.patch("sys.stdout", out), mock.patch("sys.stderr", out)):
         code = cli.main(["/srv/release", digest, "--continue", "--site", "site"])
@@ -336,8 +337,8 @@ class Upgrade(unittest.TestCase):
                         nobody(s)
                     self.ends(s, 1)
 
-    def test_a_key_agent_whose_time_ends_during_a_power_cut_gives_the_old_version_back(self):
-        """The new agent ran, and the cut leaves its lock. After it, it never starts again."""
+    def test_a_key_agent_that_never_starts_again_after_a_power_cut_gives_the_old_version_back(self):
+        """The new agent ran, and the cut leaves its lock."""
         for phases, fails in ((BEFORE, None), (ROTATED, None), (BEFORE, "created")):
             whole, locks = Server(phases, fails, bool(fails)), 0
             command(whole)
@@ -901,6 +902,11 @@ class Upgrade(unittest.TestCase):
                         self.assertEqual((last["status"], s.locked), ("recovery_waits", 0))
                         self.assertIn(f"about {wait} min", last["next"])
                 self.assertEqual(slept, [540, 540])
+        # The switch ends, but the new site does not answer. The unit is gone then.
+        s = self.held()
+        with mock.patch.object(Server, "site_answers", lambda _: False), mock.patch.object(cli.time, "sleep", self.fail):
+            self.assertEqual(unit(s), 5)
+        self.assertEqual((s.stage(), s.armed, json.loads(s.said.splitlines()[-1])["status"]), ("done", False, "recovery_ended"))
         s = self.held(fail_at="created", always=True)
         s.refuse.add("rollback")
         self.assertEqual(command(s), 5)

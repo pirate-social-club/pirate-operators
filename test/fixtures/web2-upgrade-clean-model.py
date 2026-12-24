@@ -2,6 +2,8 @@
 service account, Docker and the site's answer are stand-ins. Used by
 test/web2-upgrade-host.test.ts."""
 import contextlib
+import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -16,9 +18,15 @@ sys.path.insert(0, str(LINUX / "web2-upgrade-host"))
 import account  # noqa: E402
 import base  # noqa: E402
 import clean  # noqa: E402
+import download  # noqa: E402
 import host  # noqa: E402
 import machine  # noqa: E402
 import prepare  # noqa: E402
+
+spec = importlib.util.spec_from_file_location("cli", LINUX / "web2-upgrade-host-cli.py")
+cli = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(cli)
+os.umask(0o077)  # The real program refuses folders that others can change.
 
 
 class Cut(BaseException):
@@ -31,7 +39,7 @@ class Site:
     ROWS = {"2": 2, "3": 3, "4": 4, "back": 5, "5": 5, "only": 6}
 
     def __init__(self, folder):
-        self.top, self.healthy, self.docker_images, self.in_use = Path(folder), True, {"image-1"}, set()
+        self.top, self.healthy, self.docker_images, self.in_use, self.slept = Path(folder), True, {"image-1"}, set(), []
         for name in ("setup/site", "records", "system", "downloads", "releases", "plans", "maintenance/backups", "maintenance/restore-preserved/x"):
             (self.top / name).mkdir(parents=True, mode=0o700)
         for unit in ("pirate-web2-agent-site.service", "pirate-web2-site.service"):
@@ -98,7 +106,7 @@ class Site:
             for module, key, value in (
                     (machine, "RECORDS", self.top / "records"), (machine, "SETUP", self.top / "setup"), (host, "SYSTEM", self.top / "system"),
                     (clean, "SYSTEM", self.top / "system"), (clean, "HOME", self.top / "downloads"), (account, "UID", os.getuid()),
-                    (clean, "healthy", lambda *_: self.healthy), (base.time, "sleep", lambda _: None),
+                    (clean, "healthy", lambda *_: self.healthy), (base.time, "sleep", self.slept.append),
                     (os, "fsync", lambda _: None),  # A cut is an exception here, so nothing waits for the disk.
                     (base, "STEP", 4096), (base, "STEP_FILES", 5)):
                 stack.enter_context(mock.patch.object(module, key, value))
@@ -279,6 +287,48 @@ class CleanUp(unittest.TestCase):
                 copy.room(lambda: base.require(False, "disk_space_insufficient"))
             with self.assertRaises(base.Stop):
                 copy.room(lambda: base.require(False, "disk_space_unknown"))
+
+    def test_a_full_disk_lets_old_versions_go_before_the_download(self):
+        """The real download program, with a disk that has room once version 3 is gone."""
+        s, commit = self.s, "c" * 40
+        files = {name: name.encode() for name in download.FILES}
+        index = json.dumps({"schema": "pirate.web2-release-shipment/1", "files": {
+            name: {"size": len(data), "sha256": hashlib.sha256(data).hexdigest()} for name, data in files.items()}}).encode()
+        def fetch(_opener, url, target, *_):
+            target.write_bytes(files[url.rpartition("/")[2]])
+        for healthy in (False, True):
+            with self.subTest(healthy=healthy), s.server():
+                s.healthy = healthy
+                (s.top / "downloads" / commit).mkdir(mode=0o755, exist_ok=True)
+                (s.top / "downloads" / commit / "shipment.json").write_bytes(index)
+                room = lambda _: mock.Mock(free=0 if s.root("3").exists() else 1 << 40)
+                with (mock.patch.object(host.Host, "as_service", lambda _, args, *__, **___: account.files([str(a) for a in args])),
+                      mock.patch.object(host.Host, "active", lambda *_: True), mock.patch.object(host.Host, "docker", lambda _, *a, **o: s.docker(*a, **o)),
+                      mock.patch.object(base, "UID", os.getuid()), mock.patch.object(cli, "SYSTEM", s.top / "system"),
+                      mock.patch.object(download, "HOME", s.top / "downloads"), mock.patch.object(download, "fetch", fetch),
+                      mock.patch.object(download.shutil, "disk_usage", room), mock.patch("sys.stderr", io.StringIO()) as said):
+                    ask = lambda: cli.download(commit, hashlib.sha256(index).hexdigest(), None)
+                    if healthy:
+                        folder = ask()
+                        self.assertEqual({path.name for path in folder.iterdir()}, {"shipment.json", *files})
+                    else:
+                        with self.assertRaises(SystemExit):
+                            ask()
+                        self.assertEqual(json.loads(said.getvalue())["error"], "disk_space_insufficient")
+                        self.assertTrue(s.whole("3"))
+        self.assertTrue(s.whole("4") and s.whole("5"))
+        self.assertFalse(s.root("3").exists())
+
+    def test_there_is_a_pause_after_each_image(self):
+        s, real = self.s, self.s.docker
+        def docker(*args, **options):
+            if args[1] == "rm":
+                s.slept.append("rm")
+            return real(*args, **options)
+        s.docker = docker
+        self.assertTrue(s.clean())
+        after = [s.slept[n + 1] for n, what in enumerate(s.slept) if what == "rm"]
+        self.assertEqual((len(after), min(after) >= clean.IMAGE_PAUSE), (4, True))
 
     def test_a_failure_is_a_warning(self):
         self.s.docker = mock.Mock(side_effect=base.Stop("command_failed"))

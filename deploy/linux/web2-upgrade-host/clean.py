@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import time
 
 from base import SYSTEM, remove, say, write
 from download import HOME, private
@@ -13,6 +14,7 @@ from host import AFTER_COPY, healthy
 from prepare import installed
 
 COPIED = ("receive", "verify", "image", "parent", "place")  # The steps of a copy that is gone.
+IMAGE_PAUSE = 10  # Seconds at least after each image. Docker frees one in a single piece.
 JOURNALS = ("web2-upgrade-journal.json", "web2-restore-journal.json")
 
 
@@ -52,7 +54,7 @@ class Clean:
         if last["generation"] != facts["nextGeneration"]:
             return False
         before = self.find(facts["priorRoot"])
-        say(status="removing_old_versions", next="The site runs. This takes some minutes, because it goes in small steps. Ctrl-C ends only this.")
+        say(status="removing_old_versions", next="The site runs. This takes some minutes, because it goes in steps. Ctrl-C ends only this.")
         self.backups(Path(facts["maintenanceDirectory"]) / "backups", Path(last["backupManifestPath"]).parent, facts["nextGeneration"])
         kept = {now, before, h.state}
         self.copies(kept, {facts["priorRoot"], *(rows[s]["place"]["root"] for s in kept if s and "place" in rows[s])}, before)
@@ -113,9 +115,11 @@ class Clean:
         """Never by force: Docker keeps an image that a container uses. Without a
         record of the version before, its image is not known, so none goes."""
         if self.h.docker("image", "inspect", image, check=False).returncode == 0:
+            began = time.monotonic()
             if self.h.docker("image", "rm", image, check=False).returncode:
                 return False
             self.removed.append(image)
+            time.sleep(max(IMAGE_PAUSE, time.monotonic() - began))
         return True
 
     def forget(self, row):

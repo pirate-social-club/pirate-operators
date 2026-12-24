@@ -94,13 +94,34 @@ def arguments(argv):
     return Path(folder), rest[1], flags, site
 
 
-def download(commit, digest):
+def make_room(site, digest, busy):
+    """Old versions go before the download if there is no room for it."""
+    from base import say
+    from clean import clean
+    from host import Host
+    h = Host(site or only_site(SYSTEM), digest)
+    try:
+        h.open()
+        return clean(h, busy)
+    except Exception as error:
+        say(warning="old_versions_not_removed", reason=getattr(error, "reason", type(error).__name__))
+        return False
+    finally:
+        h.unlock()
+
+
+def download(commit, digest, site):
     sys.path.insert(0, str(Path(__file__).resolve().parent / "web2-upgrade-host"))
     try:
-        from download import Refused, release
+        from download import HOME, Refused, release
     except ImportError:
         refuse("download_program_missing", next="Download the release first, as the upgrade guide says, and name its folder.")
     try:
+        try:
+            return release(commit, digest)
+        except Refused as refused:
+            if refused.code != "disk_space_insufficient" or not make_room(site, digest, HOME / commit):
+                raise
         return release(commit, digest)
     except Refused as refused:
         refuse(refused.code, **refused.detail)
@@ -211,9 +232,17 @@ def only_site(system):
     return names[0]
 
 
+def armed(site):
+    return os.path.lexists(SYSTEM / f"community-upgrade-{site}.service")
+
+
 def wait_after_failure(site):
     """For every failure of the boot unit, whatever failed. A person can repeat the
     command meanwhile, because no lock is held here."""
+    if not armed(site):  # The switch is over and has removed the unit.
+        print(json.dumps({"status": "recovery_ended", "next": "The switch is over, but the site does not answer. No further try comes. "
+                          "Repeat the command to look again."}), file=sys.stderr, flush=True)
+        return
     file = RUN / f"community-upgrade-{site}.failures"
     try:
         count = int(file.read_text()) + 1 if file.exists() else 1
@@ -318,7 +347,7 @@ def main(argv):
     for lost in (signal.SIGHUP, signal.SIGPIPE):
         signal.signal(lost, signal.SIG_IGN)
     if isinstance(folder, str):
-        folder = download(folder, digest)
+        folder = download(folder, digest, site)
         # Everything after this knows only the folder, also after a restart.
         argv = [str(folder), digest, *sorted(flags), *(["--site", site] if site else [])]
     if Path(__file__).resolve() != LIBRARY / digest / NAME:

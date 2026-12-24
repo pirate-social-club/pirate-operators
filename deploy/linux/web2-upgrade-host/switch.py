@@ -135,7 +135,8 @@ class Switch:
     def agent_released(self):
         """An agent that was killed leaves its lock. Its own next start takes over
         that lock, so let the same agent start and stop cleanly once. If it cannot
-        start any more, the other agent takes over the lock of a dead one too."""
+        start any more, the other agent takes over the lock of a dead one too, unless
+        its release is from before 22 December 2026 (4c872183)."""
         if self.h.agent_leftovers():
             try:
                 self.h.systemctl("start", self.agent)
