@@ -125,6 +125,33 @@ async function sungSongs(db: D1Database, wallet: string, offers: readonly OfferR
       .map((offer) => offer.offer_id),
   );
 }
+const READY_PAGE = 500;
+const UNPAID_PAGE = 5000;
+/** Accepted credits that wait for a payment, ordered by account. A page ends
+ * with a whole account, unless one account alone fills it. */
+async function readyCredits(store: RewardStore, account = "", credit = "") {
+  const rows = (
+    await store
+      .statement(
+        `SELECT c.account_id,c.wallet,c.credit_id,c.amount_atomic FROM reward_credits c WHERE c.program_id=? AND c.claim_state='accepted' AND c.payment_id IS NULL AND c.paid_atomic='0' AND (c.account_id,c.credit_id)>(?,?) ORDER BY c.account_id,c.credit_id LIMIT ${READY_PAGE + 1}`,
+        store.program,
+        account,
+        credit,
+      )
+      .all<{
+        account_id: string;
+        wallet: string;
+        credit_id: string;
+        amount_atomic: string;
+      }>()
+  ).results;
+  const behind = rows[READY_PAGE];
+  if (!behind) return { ready: rows, next: null };
+  const whole = rows.filter((row) => row.account_id !== behind.account_id);
+  const ready = whole.length ? whole : rows.slice(0, READY_PAGE);
+  const last = ready.at(-1)!;
+  return { ready, next: `${last.account_id}.${last.credit_id}` };
+}
 /** Uses the pilot's host-only account cookie. No central persona or Privy authentication is accepted. */
 export async function rewardsCommunityApi(
   request: Request,
@@ -330,6 +357,12 @@ export async function rewardsCommunityApi(
       insist(after && url.search === `?after=${after}`, "invalid_reward_page");
       return reply(await ports.olderSongs?.(bytes32(after)) ?? { songs: [], next: null });
     }
+    if (path === "/api/operator/rewards/ready") {
+      get();
+      const after = /^\?after=([a-zA-Z0-9_-]{8,128})\.([a-zA-Z0-9_-]{8,128})$/.exec(url.search);
+      insist(after, "invalid_reward_page");
+      return reply(await readyCredits(store, after[1], after[2]));
+    }
     if (path === "/api/operator/rewards") {
       get();
       const [offers, paymentRows, ready, inventory, funding] =
@@ -346,17 +379,7 @@ export async function rewardsCommunityApi(
               store.program,
             )
             .all<PaymentRow>(),
-          store
-            .statement(
-              "SELECT c.account_id,c.wallet,c.credit_id,c.amount_atomic FROM reward_credits c WHERE c.program_id=? AND c.claim_state='accepted' AND c.payment_id IS NULL AND c.paid_atomic='0' ORDER BY c.account_id,c.credit_id LIMIT 501",
-              store.program,
-            )
-            .all<{
-              account_id: string;
-              wallet: string;
-              credit_id: string;
-              amount_atomic: string;
-            }>(),
+          readyCredits(store),
           store
             .statement(
               "SELECT received_atomic,reserved_atomic,paid_atomic,cost_atomic FROM reward_inventory WHERE program_id=?",
@@ -370,47 +393,53 @@ export async function rewardsCommunityApi(
             )
             .all(),
         ]);
-      insist(ready.results.length <= 500, "reward_operator_page_limit", 409);
       const checkedAt = (ports.now ?? Date.now)();
-      const unpaid = await store
-        .statement(
-          `SELECT c.amount_atomic,c.paid_atomic,c.claim_state,o.${store.claimStartColumn} AS claim_start_at
+      const liabilities = { total: 0n, unclaimed: 0n, held: 0n, accepted: 0n };
+      for (let after = ""; ; ) {
+        const unpaid = (
+          await store
+            .statement(
+              `SELECT c.credit_id,c.amount_atomic,c.paid_atomic,c.claim_state,o.${store.claimStartColumn} AS claim_start_at
            FROM reward_credits c
            JOIN reward_offers o ON o.program_id=c.program_id AND o.offer_id=c.offer_id
-           WHERE c.program_id=? AND c.paid_atomic='0'
+           WHERE c.program_id=? AND c.credit_id>? AND c.paid_atomic='0'
              AND NOT (c.claim_state IN ('unclaimed','subject_conflict') AND o.${store.claimStartColumn} IS NOT NULL AND o.${store.claimStartColumn} + ? <= ?)
-           ORDER BY c.credit_id LIMIT 5001`,
-          store.program,
-          REWARD_CLAIM_EXPIRY_MS,
-          checkedAt,
-        )
-        .all<{
-          amount_atomic: string;
-          paid_atomic: string;
-          claim_state: string;
-          claim_start_at: number | null;
-        }>();
-      insist(unpaid.results.length <= 5000, "reward_operator_page_limit", 409);
-      const liabilities = { total: 0n, unclaimed: 0n, held: 0n, accepted: 0n };
-      for (const credit of unpaid.results) {
-        if (
-          isRewardCreditExpired(
-            credit.claim_state,
-            credit.claim_start_at,
-            checkedAt,
+           ORDER BY c.credit_id LIMIT ${UNPAID_PAGE}`,
+              store.program,
+              after,
+              REWARD_CLAIM_EXPIRY_MS,
+              checkedAt,
+            )
+            .all<{
+              credit_id: string;
+              amount_atomic: string;
+              paid_atomic: string;
+              claim_state: string;
+              claim_start_at: number | null;
+            }>()
+        ).results;
+        for (const credit of unpaid) {
+          if (
+            isRewardCreditExpired(
+              credit.claim_state,
+              credit.claim_start_at,
+              checkedAt,
+            )
           )
-        )
-          continue;
-        const amount =
-          rewardAmount(credit.amount_atomic) - rewardAmount(credit.paid_atomic);
-        liabilities.total += amount;
-        liabilities[
-          credit.claim_state === "unclaimed"
-            ? "unclaimed"
-            : credit.claim_state === "subject_conflict"
-              ? "held"
-              : "accepted"
-        ] += amount;
+            continue;
+          const amount =
+            rewardAmount(credit.amount_atomic) - rewardAmount(credit.paid_atomic);
+          liabilities.total += amount;
+          liabilities[
+            credit.claim_state === "unclaimed"
+              ? "unclaimed"
+              : credit.claim_state === "subject_conflict"
+                ? "held"
+                : "accepted"
+          ] += amount;
+        }
+        if (unpaid.length < UNPAID_PAGE) break;
+        after = unpaid.at(-1)!.credit_id;
       }
       const viewedOffers = offers.results.map(offerView);
       const closureOfferIds = new Set<string>();
@@ -502,7 +531,9 @@ export async function rewardsCommunityApi(
         payments: await Promise.all(
           paymentRows.results.map((p) => store.paymentView(p)),
         ),
-        ready: ready.results,
+        ready: ready.ready,
+        // Where /api/operator/rewards/ready goes on from.
+        readyNext: ready.next,
         inventory,
         liabilities: Object.fromEntries(
           Object.entries(liabilities).map(([key, value]) => [

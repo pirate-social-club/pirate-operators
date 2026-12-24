@@ -86,6 +86,7 @@ function reader() {
     latest: 200n,
     maxSpan: Infinity,
     searchError: undefined as string | undefined,
+    failOnce: undefined as [bigint, string] | undefined,
     searched: [] as [bigint, bigint][],
     code: code as string,
     logs: [paidLog()],
@@ -154,6 +155,11 @@ function reader() {
                 const from = BigInt(filter.fromBlock),
                   to = BigInt(filter.toBlock);
                 if (state.searchError) throw Error(state.searchError);
+                if (state.failOnce?.[0] === from) {
+                  const reason = state.failOnce[1];
+                  state.failOnce = undefined;
+                  throw Error(reason);
+                }
                 if (Number(to - from) >= state.maxSpan)
                   throw Error("block range too large");
                 state.searched.push([from, to]);
@@ -313,6 +319,37 @@ test("a search splits a range that is too large, and refuses instead of finding 
     pending.read("101", raw, pin, terms),
     /reward_payment_other_account/,
   );
+});
+
+test("a payment cancelled weeks ago is searched in pieces of 10,000 blocks, and a piece that fails is asked again", async () => {
+  const long = (latest: bigint) => {
+    const r = reader();
+    r.state.record = (150n << 8n) | 2n;
+    r.state.others = { [stranger]: (135n << 8n) | 1n };
+    r.state.logs = [cancelledLog(), paidLog(stranger, "0x3")];
+    r.state.maxSpan = 10_000;
+    r.state.latest = latest;
+    return r;
+  };
+  const one = long(10_100n);
+  assert.equal((await one.read("101", raw, pin, terms))?.account, stranger);
+  assert.deepEqual(one.state.searched, [[101n, 10_100n]]);
+
+  const two = long(10_101n);
+  assert.equal((await two.read("101", raw, pin, terms))?.account, stranger);
+  assert.deepEqual(two.state.searched, [[101n, 10_100n], [10_101n, 10_101n]]);
+
+  // Thirty days. One refusal in the middle no longer throws the search away.
+  const weeks = long(2_600_100n);
+  weeks.state.failOnce = [1_000_101n, "too many requests"];
+  assert.equal((await weeks.read("101", raw, pin, terms))?.account, stranger);
+  assert.equal(weeks.state.searched.length, 260);
+  let next = 101n;
+  for (const [from, to] of weeks.state.searched) {
+    assert.equal(from, next);
+    next = to + 1n;
+  }
+  assert.equal(next, 2_600_101n);
 });
 
 test("a payment is refused when the contract, record, event, receipt or chain does not agree", async () => {

@@ -7,7 +7,6 @@ import {
 } from "../packages/protocol/payments.ts";
 import { songKeyOf } from "../packages/protocol/records.ts";
 import type { RewardOfferInput } from "../packages/rewards/contracts.ts";
-import { MAX_QUALIFIER_RESULTS } from "../packages/rewards/offers.ts";
 import { boundResult, pinKaraokeOwner, type KaraokePorts } from "./karaoke-community.ts";
 import { privateDispatch } from "./karaoke-private-reconnect.ts";
 import { call } from "./service-call.ts";
@@ -38,8 +37,9 @@ export async function repairKaraokeRewardResults(
   const store = new D1Store(db, 0, "karaoke_state");
   const source = { OPERATOR: binding, OPERATOR_ADDRESS: operator, SIGNATURE_CHAIN_ID: "6343" };
   const takes: RepairedKaraokeTake[] = [];
+  // Read in pages, without a limit: a silent take costs nothing, so a limit on
+  // tickets would let one member keep the drawing from closing for everyone.
   let cursor: string = "ticket:";
-  let seen = 0;
   try {
     // An index row can reveal missing issuer storage, never admit a singer.
     const orphan = await db.prepare(
@@ -64,7 +64,6 @@ export async function repairKaraokeRewardResults(
         .all<{key: string; value: string}>();
       for (const row of rows.results) {
         cursor = row.key;
-        insist(++seen <= MAX_QUALIFIER_RESULTS, "reward_entry_limit", 409);
         const id = bytes32(row.key.slice(7));
         const envelope = JSON.parse(row.value) as Signed<Ticket>;
         const ticket = await verify(envelope, "ticket", config.publisher, 6343);

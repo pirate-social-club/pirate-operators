@@ -18,6 +18,10 @@ export const PAY_ONCE: PayOncePin = {
     "0xf2d4bad2a46a0deda7c5143764b00df87914b291753210f4ff9c146768790463",
 };
 
+/** Whether the payout account can pay this wallet. It cannot pay itself. */
+export const canReceivePrize = (profile: { payoutWallet: string }, wallet: string) =>
+  wallet !== profile.payoutWallet && wallet !== PAY_ONCE.address;
+
 export const payOnceReady = (pin: PayOncePin) =>
   /^0x[0-9a-f]{40}$/.test(pin.address) &&
   BigInt(pin.address) !== 0n &&
