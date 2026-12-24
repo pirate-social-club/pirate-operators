@@ -528,7 +528,7 @@ The site makes its IPNS key once, in the Filebase account of the first Publish. 
 
 A site that stays gets a Filebase account of its own. Never give a test server a token of an account that holds a live name or a live site’s files, not even for another bucket. On 24 December 2026 [Filebase’s pages](https://filebase.com/docs/get-started/access-keys) said that it “currently issues one access key pair per account”, that scoped permissions are “on the roadmap”, and to consider “separate Filebase accounts for each isolated workload”. They call the RPC tokens [“bucket-specific”](https://filebase.com/docs/ipfs/rpc-api) and do not say what a token contains. The token we looked at has the shape of the account’s key pair with the name of the bucket, so treat every token as a key to the whole account. A new bucket in the same account separates nothing.
 
-The pair is changed by hand in the Filebase console, under Access Keys, with Rotate. The old one works “until you confirm rotation”. Expect that this then ends every token of the account at once, which the pages do not say. So first list everything that uses the account, give each its new token, and see that it works before you confirm. Confirm only when no post is still being published: a file that was sent with the old key and is not confirmed yet stays unconfirmed for good once that key has ended.
+The pair is changed by hand in the Filebase console, under Access Keys, with Rotate. The old one works “until you confirm rotation”. Expect that this then ends every token of the account at once, which the pages do not say. So first list everything that uses the account, give each its new token, and see that it works before you confirm. Only [when the key may be stolen](#if-somebody-else-may-have-the-publishers-key), confirm at once. Confirm only when no post is still being published: a file that was sent with the old key and is not confirmed yet stays unconfirmed for good once that key has ended.
 
 If a test server already had a token of the account with the live name, keep the name there with `ensKey`, and connect a new account under Connect storage. Before Publish, put a token of the old account in [a separate file](self-hosting/listener-publication.md#optional-ens-mirror-host-setup) on the live server, which then serves the name alone. Rotate the old account’s pair once no test server needs it.
 
@@ -1772,7 +1772,12 @@ Do not change the publisher here either. Only a new publisher ends this for good
 
 Send the publisher’s wallet no more money. Your own posts then wait once it is empty.
 
-If somebody else may also have been on the server, they may have the storage key too. The owner sets or lowers the limit at the storage provider, if the plan has one, and makes a new storage key there. At Filebase that means [rotating the key pair of the account](#a-filebase-account-for-each-site). Enter the new key under Storage on Status only when the reviewer says that the server is safe again, or it is lost in the same way.
+If somebody else may also have been on the server, they may have the storage key and the speech key too. The owner ends both at the providers at once and sets or lowers the limits there, if the plan has them:
+
+- Storage: at Filebase, [rotate the key pair of the account](#a-filebase-account-for-each-site). Here confirm the rotation at once, before the site has the new key, because the old one works until then. A file that is on its way may then stay unconfirmed for good, and no new post can be stored until the new key is entered.
+- Speech: delete the key at ElevenLabs and make a new one. Until the new one is entered, nothing that needs speech recognition works.
+
+Enter the new keys under Storage and Speech on Status only when the reviewer says that the server is safe again, or they are lost in the same way.
 
 ### Attach and check health
 
