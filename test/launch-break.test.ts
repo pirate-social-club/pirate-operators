@@ -37,7 +37,10 @@ import { projects, saved, setupInputs } from "./fixtures/setup-inputs.ts";
 // program signs: that must not hold up the signing, a refused read must be made
 // again, and one that has become old must not be used, nor one from before a Worker was
 // added or deployed again. If that happens later still, nothing is deployed before
-// the next start. The next start may come a day later, when the approvals
+// the next start. Closing registration deploys that service's own Worker again, and this
+// may fall between the two looks at the account: it must not stop the deployment.
+// Opened by hand, the registration may be sent and then refused: the service must
+// still be closed. The next start may come a day later, when the approvals
 // have ended. The deployment may stop after its claim and before its intent, with
 // or without files that a power cut leaves, or after its intent and before it creates
 // anything: nothing was deployed, and it begins again.
@@ -52,11 +55,11 @@ const forbidden: Record<string, string> = {
   foreign: "attach-health", signature: "recognition", activation: "attach-health",
   "setup-wallet": "plan", "setup-community": "arm-service", "setup-open": "approved",
   "setup-manifest": "approved", "setup-credential": "arm-service", "setup-failed": "observe-inclusion",
-  "close-refused": "stage", "close-refused-late": "stage", "stopped-open": "sign",
+  "close-refused": "stage", "close-refused-late": "stage", "stopped-open": "sign", "sent-refused": "observe-inclusion",
 };
 for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", "before", "after", "paste-next-day",
   "evidence-beside", "evidence-refused", "evidence-old", "evidence-added", "evidence-redeployed", "account-changed",
-  "deploy-unbegun", "deploy-killed", "deploy-planless", "deploy-late", "deploy-running", "close-slow", "close-lost", "setup", "setup-interrupted", "setup-late", "setup-changed",
+  "deploy-unbegun", "deploy-killed", "deploy-planless", "deploy-late", "deploy-running", "close-slow", "close-lost", "close-redeploys", "setup", "setup-interrupted", "setup-late", "setup-changed",
   "setup-outage", "setup-offline", "setup-cut", "setup-sent", "setup-sent-soon", "setup-unsettled", "setup-lost-opening", "setup-no-opening", "setup-busy", "setup-given-up", "setup-planned", "setup-plan-unanswered",
   "lost-preparation", "lost-registration", "lost-recognition", "lost-seal", "seal-tomorrow", "sealed-tomorrow", "paste-tomorrow", "left-key", "left-key-late", "left-key-unknown",
   "absent-registration", "absent-recognition", "absent-seal", "safe-behind", "lost-attach",
@@ -95,10 +98,11 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
   const host = { schema: "pirate.linux-web2-install-plan/1", installationId: site, generation: 1,
     planId: "web2-" + id.slice(2), releaseArtifactDigest: release.artifactDigest, releaseSourceDigest: release.sourceDigest,
     draft: { name: site, origin: config.app.origin, configuration: config, enrollment: input.enrollment, deployment: input.deployment } };
+  const registrationTarget = { prefix: "registration-service", accountId: "a".repeat(32) };
   const files = {
     tools: scenario === "tested" || scenario === "setup-manifest" ? { ...tools, sourceHead: "a".repeat(40) } : tools,
     release: { schema: "pirate.linux-web2-release-build-manifest/1", profile: "web2-first-song/1", ...release },
-    request: { journal: dir, selection: { hostInstallationId: site, trust, preparation: input.plan } },
+    request: { target: registrationTarget, journal: dir, selection: { hostInstallationId: site, trust, preparation: input.plan } },
     ...inputs,
     credential: { ref: "service-auth", generation: scenario === "setup-credential" ? 2 : 1, sha256: id },
     services: { recognition: {}, ...(scenario === "songs-only" ? {} : { learning: scenario === "learning" ? {} : { contract: "learning" } }) },
@@ -128,7 +132,7 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
   const settings = { ...common, schema: "pirate.launch-setup/1", directory: work,
     approved: { origin: config.app.origin, controller: scenario === "setup-wallet" ? "0x" + "9".repeat(40) : config.controller,
       publisher: config.publisher, communityKey: "0x" + "8".repeat(64) },
-    pins: { ...known, complete: { path: complete, sha256: await save(complete, { deployment: "/service", target: {} }) } } };
+    pins: { ...known, complete: { path: complete, sha256: await save(complete, { deployment: "/service", target: registrationTarget }) } } };
   const settingsFile = join(dir, "settings.json"), settingsPin = await save(settingsFile, settings);
   let look = join(dir, "look.json");
   const first = { schema: "pirate.launch-rights/1", pin: setup ? settingsPin : pin, number: 1,
@@ -151,6 +155,8 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
   const deployment = new Promise<void>(resolve => { deployed = resolve; });
   let signed!: () => void, captures = 0, looks = 0;
   const signatures = new Promise<void>(resolve => { signed = resolve; });
+  let firstLook!: () => void, closedAgain!: () => void, redeployed = false;
+  const looked = new Promise<void>(resolve => { firstLook = resolve; }), redeploy = new Promise<void>(resolve => { closedAgain = resolve; });
   const notices: string[] = [];
   let armed = scenario === "setup-open", late = ["setup-late", "setup-offline", "setup-cut"].includes(scenario), asked = 0;
   // The registration of the fixture service, and what the server knows of it.
@@ -261,6 +267,11 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
     }),
     host: async (_, action, data) => {
       if (action === "registration" && losses-- > 0) return { connectionLost: true };
+      if (scenario === "sent-refused") {
+        assert.equal(action, "registration");
+        if (++polls > 1) throw Error("stopped");
+        return { state: "waiting", sent: true };
+      }
       if (action === "registration" && setup) {
         polls++;
         if (scenario === "setup-failed") throw Error("stopped");
@@ -332,6 +343,9 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
           armed = false;
           // A slow close must not hold up the deployment, only the server.
           if (scenario === "close-slow" || scenario === "close-refused-late") await deployment;
+          if (scenario === "close-redeploys") await looked;
+          redeployed = true;
+          closedAgain();
           if (scenario.startsWith("close-refused") || scenario === "close-lost" && events.filter(x => x === "disarm").length === 1)
             throw Error("no answer");
           events.push("closed");
@@ -346,7 +360,7 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
       if (name === "launch-registration-export") {
         // A replaced block needs the service again, so it waits for closing. The
         // scenarios with a slow close keep the block.
-        const kept = scenario === "close-slow" || scenario === "close-refused-late";
+        const kept = ["close-slow", "close-refused-late", "close-redeploys"].includes(scenario);
         if (++exports === 1 && !kept) return { error: "registration_export_observation_changed" };
         assert.equal((await read(get("observation"))).blockHash, kept ? id : wrong);
         return { ok: true, transactionHash: id, communityId: id, rpcOrigin: plan.rpcOrigin, includedBlock: "1",
@@ -423,10 +437,12 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
         // One other Worker. It is new, or deployed again, from the first or the second look at the account on.
         const added = scenario === "evidence-added" && (action === "names" || captures > 0);
         const again = scenario === "evidence-redeployed" && (action === "names" || captures > 0) || scenario === "account-changed" && looks > 0;
-        const workers = [{ name: "other", deployed_on: again ? "later" : "before" }, ...(added ? [{ name: "added", deployed_on: "later" }] : []),
+        if (scenario === "close-redeploys" && action === "names" && looks === 1) await redeploy;
+        const workers = [{ name: registrationTarget.prefix, deployed_on: redeployed ? "closed" : "opened" }, { name: "other", deployed_on: again ? "later" : "before" }, ...(added ? [{ name: "added", deployed_on: "later" }] : []),
           ...(scenario === "occupied" ? [{ name: prefix, deployed_on: null }] : [])];
         if (action === "names") {
           looks++;
+          firstLook();
           return { ok: true, names: { workers: workers.map(row => row.name), queues: ["jobs"], databases: [], buckets: [] }, deployed: workers };
         }
         // The real command refuses a digest of zeros, also from the early capture.
@@ -495,7 +511,7 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
       assert.deepEqual(events, []);
     }
     // A run that stops while the service is open closes it on the way out.
-    if (scenario === "stopped-open") assert.equal(events.at(-1), "closed");
+    if (scenario === "stopped-open" || scenario === "sent-refused") assert.equal(events.at(-1), "closed");
     return;
   }
   if (/^(lost|absent)-|-tomorrow$|^left-key(-unknown)?$/.test(scenario)) {
@@ -617,7 +633,7 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
   const before = events.slice();
   await run();
   assert.deepEqual(events, before);
-  assert.equal(exports, scenario === "close-slow" ? 1 : 2);
+  assert.equal(exports, ["close-slow", "close-redeploys"].includes(scenario) ? 1 : 2);
   if (scenario === "normal" || scenario.startsWith("evidence-")) assert.equal(captures, /refused|old|added|redeployed/.test(scenario) ? 2 : 1);
   assert.equal(pastes, scenario === "paste-next-day" ? 2 : scenario === "paste-tomorrow" ? 3 : 0);
   // A finished seal asks for no new approval. An unfinished one gets both.
@@ -635,7 +651,8 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
   }
   if (setup) assert(opened > 0 && !armed && guards.length === events.filter(x => x === "arm-service").length + (scenario === "setup-interrupted" ? 1 : 0));
   if (scenario === "close-slow") assert(events.indexOf("deploy") < events.indexOf("closed"));
-  if (scenario === "close-slow" || scenario === "close-lost" || setup && !["setup", "setup-changed", "setup-outage", "setup-sent-soon"].includes(scenario)) return;
+  if (scenario === "close-redeploys") assert.deepEqual([captures, looks, events.filter(x => x === "deploy").length], [1, 2, 1]);
+  if (scenario === "close-slow" || scenario === "close-lost" || scenario === "close-redeploys" || setup && !["setup", "setup-changed", "setup-outage", "setup-sent-soon"].includes(scenario)) return;
   // Also when it was already sent: the inclusion is read first, so closing runs beside the next steps.
   assert.deepEqual(events.filter(x => ["disarm", "observe-inclusion", "registration", "recognition", "deploy",
     "recover", "seal", "stage", "receipt", "activation", "attach-health"].includes(x)),
