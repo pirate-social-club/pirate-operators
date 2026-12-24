@@ -28,6 +28,9 @@ export function LiveWatchPage(props: {
   readonly postId?: string;
   readonly slug?: string;
   readonly onBack?: () => void;
+  /** The same link may name a song. Until that is known it is not gone. */
+  readonly song?: "reading" | "failed";
+  readonly onRetry?: () => void;
   readonly locale?: LocaleCode;
 }) {
   const locale = props.locale ?? liveStatusLocale();
@@ -36,6 +39,9 @@ export function LiveWatchPage(props: {
   const openedAtMs = Date.now();
   const [broadcast, setBroadcast] = createSignal<PublicLiveBroadcastView | null>(null);
   const [state, setState] = createSignal<"loading" | "ready" | "unavailable" | "gone" | "expired" | "preparing">("loading");
+  const shown = () =>
+    state() !== "gone" || !props.song ? state()
+      : props.song === "reading" ? "loading" : "unavailable";
   const [measurements, setMeasurements] = createSignal<WatchMeasurements>({ stalls: 0 });
   const [muted, setMuted] = createSignal(true);
   // The viewer's own connection: reads that failed in a row, and a player whose
@@ -144,6 +150,7 @@ export function LiveWatchPage(props: {
     focusRetryOnUnavailable = true;
     viewerPaused = false;
     setState("loading");
+    props.onRetry?.();
     void readBroadcast(true);
   };
   void readBroadcast(true);
@@ -491,7 +498,7 @@ export function LiveWatchPage(props: {
     <main
       class="fixed inset-0 z-50 grid grid-rows-[auto_minmax(0,1fr)] bg-black text-white"
       data-live-watch
-      data-live-watch-state={state()}
+      data-live-watch-state={shown()}
       data-live-broadcast-state={broadcast()?.state ?? "loading"}
       data-first-picture-ms={measurements().firstPictureMs}
       data-camera-delay-ms={measurements().cameraDelayMs}
@@ -508,7 +515,7 @@ export function LiveWatchPage(props: {
           <IconArrowLeft class="size-5" />
         </Button>
         <div class="min-w-0 flex-1">
-          <Show when={state() !== "gone"}>
+          <Show when={shown() !== "gone"}>
             <Type as="h1" class="truncate text-white" variant="body-strong">
               {broadcast()?.title ?? "Live"}
             </Type>
@@ -535,7 +542,7 @@ export function LiveWatchPage(props: {
             )}
           </Show>
         </div>
-        <Show when={state() !== "gone" && !reconnecting() && broadcast()?.state === "live"}>
+        <Show when={shown() !== "gone" && !reconnecting() && broadcast()?.state === "live"}>
           <div class="flex items-center gap-2 rounded-full bg-black/55 px-3 py-1 text-sm">
             <Show
               when={!broadcast()?.interrupted}
@@ -562,7 +569,7 @@ export function LiveWatchPage(props: {
         fallback={
           <section class="grid place-items-center p-6 text-center">
             <div class="grid max-w-sm justify-items-center gap-4">
-              <Show when={state() === "loading"}>
+              <Show when={shown() === "loading"}>
                 <div
                   role="status"
                   lang={statusAttrs.lang}
@@ -594,7 +601,7 @@ export function LiveWatchPage(props: {
                   <Type as="p" class="text-white/80" variant="caption">{t("replayEnded")}</Type>
                 </div>
               </Show>
-              <Show when={state() === "gone"}>
+              <Show when={shown() === "gone"}>
                 <ErrorState
                   page
                   headingLevel="h1"
@@ -604,7 +611,7 @@ export function LiveWatchPage(props: {
                   dir={statusAttrs.dir}
                 />
               </Show>
-              <Show when={state() === "unavailable"}>
+              <Show when={shown() === "unavailable"}>
                 <Show when={!reconnecting()} fallback={reconnectingMark()}>
                   <div
                     role="alert"
