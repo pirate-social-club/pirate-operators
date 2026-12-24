@@ -1,0 +1,156 @@
+name: probe-design-live
+on:
+  push:
+    branches: [probe/design-live-20261224]
+permissions:
+  contents: read
+jobs:
+  types:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: apps/web
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            apps/web/package-lock.json
+      - run: |
+          npm ci --ignore-scripts --prefix ../.. & a=$!
+          npm ci --ignore-scripts & b=$!
+          wait $a; wait $b
+      - run: npm run typecheck
+      - run: npx vitest run --config test/components.vitest.config.ts test/live-*.test.tsx test/public-report.test.tsx test/page-state.test.tsx && node --test test/locale.test.ts
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: types
+          path: apps/web/test-results
+          if-no-files-found: ignore
+  player:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: apps/web
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            apps/web/package-lock.json
+      - run: |
+          npm ci --ignore-scripts --prefix ../.. & a=$!
+          npm ci --ignore-scripts & b=$!
+          wait $a; wait $b
+      - run: npm run build:live && npx playwright install --with-deps chromium
+      - run: npx playwright test --config playwright.live.config.ts --no-deps live-e2e/live-replay-end.spec.ts
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: player
+          path: apps/web/test-results
+          if-no-files-found: ignore
+  demo:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: apps/web
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            apps/web/package-lock.json
+      - run: |
+          npm ci --ignore-scripts --prefix ../.. & a=$!
+          npm ci --ignore-scripts & b=$!
+          wait $a; wait $b
+      - run: npm run build:live && npx playwright install --with-deps chromium
+      - run: npx playwright test --config playwright.live.config.ts --no-deps live-e2e/live-demo.spec.ts
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: demo
+          path: apps/web/test-results
+          if-no-files-found: ignore
+  card1:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: apps/web
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            apps/web/package-lock.json
+      - run: |
+          npm ci --ignore-scripts --prefix ../.. & a=$!
+          npm ci --ignore-scripts & b=$!
+          wait $a; wait $b
+      - run: npm run build:live && npx playwright install --with-deps chromium
+      - run: npx playwright test --config playwright.live.config.ts --no-deps live-e2e/live-demo.spec.ts -g "owner broadcasts through" --repeat-each 4 --workers 1 --output test-results/one
+      - run: npx playwright test --config playwright.live.config.ts --no-deps live-e2e/live-demo.spec.ts -g "owner broadcasts through" --repeat-each 4 --workers 4 --output test-results/four
+        if: always()
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: card1
+          path: apps/web/test-results
+          if-no-files-found: ignore
+  card2:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: apps/web
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            apps/web/package-lock.json
+      - run: |
+          npm ci --ignore-scripts --prefix ../.. & a=$!
+          npm ci --ignore-scripts & b=$!
+          wait $a; wait $b
+      - run: npm run build:live && npx playwright install --with-deps chromium
+      - run: npx playwright test --config playwright.live.config.ts --no-deps live-e2e/live-demo.spec.ts -g "owner broadcasts through" --repeat-each 4 --workers 1 --output test-results/one
+      - run: npx playwright test --config playwright.live.config.ts --no-deps live-e2e/live-demo.spec.ts -g "owner broadcasts through" --repeat-each 4 --workers 4 --output test-results/four
+        if: always()
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: card2
+          path: apps/web/test-results
+          if-no-files-found: ignore
