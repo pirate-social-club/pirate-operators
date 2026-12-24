@@ -39,6 +39,10 @@ export async function openSettings(page: Page) {
   await expect(heading("Settings")).toBeVisible();
 }
 
+/** A row of Settings. Its button reads as the name, then the kind and the value. */
+export const settingsRow = (page: Page, name: string) =>
+  page.getByRole("button", { name: new RegExp(`^${name.replace(/[.]/g, "\\.")}`) });
+
 /** A finished site, as the host reports it. */
 export function liveView(part: Partial<Web2WizardView> = {}): Web2WizardView {
   const origin = "https://songs.example.com";

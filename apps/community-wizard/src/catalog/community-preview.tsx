@@ -1,10 +1,10 @@
 import { createSignal, Show } from "solid-js";
 import { ApprovalPage, CodePage, ConnectWalletPage, NamePage } from "../setup/setup-pages.tsx";
 import { SetupNav, type RailStep } from "../setup/setup-shell.tsx";
-import { SettingsPage } from "../setup/settings-page.tsx";
+import { SettingsGroup, SettingsPage, SettingsRow } from "../setup/settings-page.tsx";
 import { StatusPage, WaitPage } from "../setup/setup-states.tsx";
 import { activateTerms, publishTerms } from "../setup/setup-story-fixtures.ts";
-import { TelegramRow } from "../setup/telegram-pages.tsx";
+import { botName } from "../setup/settings-values.ts";
 import { DomainPreview, domainDraft } from "./domains.tsx";
 import { LaunchTelegram, WindowPreview } from "./launch.tsx";
 import { defaults, example, EditPrices, Pricing, Renewal, ReviewPrices } from "./pricing.tsx";
@@ -336,11 +336,13 @@ export function CommunityPreview(props: { start: Screen }) {
       case "settings-telegram-skipped":
         return (
           <SettingsPage onBack={() => go("live")}>
-            <TelegramRow
-              username={key === "settings" ? bot : undefined}
-              onAdd={() => go("connect-telegram")}
-              onOpen={() => go("telegram-bot")}
-            />
+            <SettingsGroup label="Connections">
+              <SettingsRow
+                name="Telegram"
+                onOpen={() => go(key === "settings" ? "telegram-bot" : "connect-telegram")}
+                value={{ text: key === "settings" ? botName(bot) : "Not connected" }}
+              />
+            </SettingsGroup>
           </SettingsPage>
         );
       case "telegram-bot":

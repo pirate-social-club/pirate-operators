@@ -16,7 +16,7 @@ import { availablePorts } from "../../../test/fixtures/linux-web2-installation.t
 import { hostedWizardFixture } from "../../../test/fixtures/web2-hosted-wizard.ts";
 import { createManualClock } from "../../../test/fixtures/wizard-pairing.ts";
 import { setupLayoutProblems } from "./setup-layout.ts";
-import { goLive, openSettings } from "./web2-live.ts";
+import { goLive, openSettings, settingsRow } from "./web2-live.ts";
 
 const savedStorageKey = "filebase_fixture_saved_key";
 
@@ -238,7 +238,7 @@ test.describe("Paired operator expiry and re-pair without site restart", () => {
       const heading = (name: string) => page.getByRole("heading", { level: 1, name, exact: true });
       const button = (name: string) => page.getByRole("button", { name, exact: true });
       const openPairingLink = () => page.getByRole("link", { name: "Open pairing page", exact: true });
-      const storageSection = page.locator("[data-storage-row]");
+      const storageSection = page.locator("main");
       const session = page.locator("[data-session-remaining]");
       const daysLeft = async () => Number(await session.getAttribute("data-session-remaining")) / 86_400;
 
@@ -277,6 +277,7 @@ test.describe("Paired operator expiry and re-pair without site restart", () => {
       await expect(page).toHaveURL(paired.origin + "/?setup=linux-web2");
       await expect(heading("Your community is live")).toBeVisible();
       await openSettings(page);
+      await settingsRow(page, "Filebase").click();
       await expect(storageSection).toContainText("Connected · 3 pins");
       await expect.poll(daysLeft).toBeCloseTo(30, 1);
       expect(f.applies()).toBe(appliesBefore);
@@ -343,6 +344,7 @@ test.describe("Paired operator expiry and re-pair without site restart", () => {
       await expect(heading("Your community is live")).toBeVisible();
       await openSettings(page);
       await expect.poll(daysLeft).toBeCloseTo(30, 1);
+      await settingsRow(page, "Filebase").click();
       await expect(storageSection).toContainText("Connected · 3 pins");
 
       // Confirm live storage checks still work after re-pair without restarting the install.

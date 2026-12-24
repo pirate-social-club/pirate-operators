@@ -13,7 +13,7 @@ import { batchFor } from "../../../test/fixtures/launch-approval4.ts";
 import { hostedWizardFixture } from "../../../test/fixtures/web2-hosted-wizard.ts";
 import { setupLayoutProblems } from "./setup-layout.ts";
 import { skipTelegramStep } from "./telegram-step.ts";
-import { openSettings } from "./web2-live.ts";
+import { openSettings, settingsRow } from "./web2-live.ts";
 
 // Under D1 the fresh-install publishing approval has no editable owner field:
 // the connected controller wallet is always used as the publishing owner.
@@ -734,15 +734,22 @@ test("Approval 4 is offered only while the chain has none, and one that took eff
     // The wallet that pays for posts, as the real server reads it on this chain.
     const { postingWallet } = await f.state();
     expect(postingWallet?.address).toBe(selection!.publisher.toLowerCase());
-    const row = page.getByRole("region", { name: "Posting wallet", exact: true });
-    await expect(row).toContainText(postingWallet!.address);
-    await expect(row).toContainText(postingWallet!.balance!.low ? "Add funds" : "Enough for about");
-    await expect(row.getByRole("button", { name: "Copy address", exact: true })).toBeVisible();
+    /** The row's value, then what the page behind it says. */
+    const says = async (name: string, value: string, ...texts: string[]) => {
+      await expect(settingsRow(page, name)).toContainText(value, { timeout: 15_000 });
+      await settingsRow(page, name).click();
+      for (const text of texts) await expect(page.locator("main")).toContainText(text);
+      await page.getByRole("button", { name: "Back", exact: true }).click();
+      await expect(heading("Settings")).toBeVisible();
+    };
+    const wallets = "Posting wallet", space = "Room for new posts";
+    const low = postingWallet!.balance!.low;
+    await says(wallets, low ? "Add funds" : "left", postingWallet!.address, low ? "Add funds" : "Pays the network fees");
     // A read that failed says so and is never shown as an empty wallet. The
     // next one, a minute later, comes without a reload.
     let wallet: object = { ...postingWallet, balance: undefined };
     // The room for new posts comes the same way. This fixture has no disk to ask.
-    const GB = 1024 ** 3, space = page.getByRole("region", { name: "Room for new posts", exact: true });
+    const GB = 1024 ** 3;
     let postRoom: object = { low: true, live: true };
     await page.route("**/api/web2/state", async (route) => {
       const body = await answer();
@@ -750,29 +757,29 @@ test("Approval 4 is offered only while the chain has none, and one that took eff
     });
     await page.clock.install();
     await page.reload();
-    await expect(row).toContainText("Couldn’t read the balance.", { timeout: 15_000 });
-    await expect(space).toContainText("Couldn’t read the server’s disk. Nobody can post or start a new live until it can be read.");
+    await says(wallets, "Couldn’t read", "Couldn’t read the balance.");
+    await says(space, "Couldn’t read", "Couldn’t read the server’s disk. Nobody can post or start a new live until it can be read.");
     postRoom = { left: 3.9 * GB, low: true, live: true };
     wallet = { ...postingWallet, balance: { posts: 0, low: true, waitingSongs: 3 } };
     await page.clock.runFor(63_000);
-    await expect(row).toContainText("Add funds. 3 posts are waiting.");
-    await expect(space).toContainText("About 3 GB left, then new posts and new lives stop. Get a larger disk, or wait: most videos are deleted 30 days after they were posted.");
+    await says(wallets, "Add funds", "Add funds. 3 posts are waiting.");
+    await says(space, "Almost full", "About 3 GB left, then new posts and new lives stop. Get a larger disk, or wait: most videos are deleted 30 days after they were posted.");
     postRoom = { left: 0, low: true, live: false };
     // Fees above the site's limit: posts are named only when one waits.
     wallet = { ...postingWallet, feesTooHigh: true, balance: { posts: 700, low: false, waitingSongs: 1 } };
     await page.clock.runFor(63_000);
-    await expect(row).toContainText("Network fees are too high. Posts are waiting.");
-    await expect(space).toContainText("No room left, so new posts have stopped. Get a larger disk, or wait");
+    await says(wallets, "Fees too high", "Network fees are too high. Posts are waiting.");
+    await says(space, "Full", "No room left, so new posts have stopped. Get a larger disk, or wait");
     postRoom = { left: 24 * GB, low: false, live: true };
     wallet = { ...postingWallet, feesTooHigh: true, balance: { posts: 700, low: false, waitingSongs: 0 } };
     await page.clock.runFor(63_000);
-    await expect(row).toContainText("Network fees are too high.");
-    await expect(row).not.toContainText("waiting");
-    await expect(space).toHaveText("Room for new postsAbout 24 GB left");
+    await expect(settingsRow(page, space)).toContainText("24 GB left");
+    await settingsRow(page, wallets).click();
+    await expect(page.getByText("Network fees are too high.", { exact: true })).toBeVisible();
+    await page.getByRole("button", { name: "Back", exact: true }).click();
     wallet = { ...postingWallet, balance: { posts: 25_252, low: false } };
     await page.clock.runFor(63_000);
-    await expect(row).toContainText("Enough for about 25,000 posts");
-    await expect(row).not.toContainText("Add funds");
+    await says(wallets, "25,000 posts left", "About 25,000 posts", "Pays the network fees");
   } finally {
     await page.unrouteAll({ behavior: "ignoreErrors" });
     await f.close();

@@ -19,13 +19,10 @@ export {
   IconGlobe,
   IconImage,
   IconLink,
-  IconMicrophone,
   IconPlus,
-  IconTelegramLogo,
   IconWarningCircle,
   IconX,
 } from "@/components/media/icons";
 export { cn } from "@/lib/cn";
 export { CommunityAvatar } from "@/patterns/engagement/community-avatar/community-avatar";
 export { PirateBrandMark } from "@/patterns/identity/pirate-brand-mark/pirate-brand-mark";
-export { TokenETH } from "@/components/media/web3-icons";
