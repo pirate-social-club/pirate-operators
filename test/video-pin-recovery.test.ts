@@ -93,7 +93,7 @@ const missing = (key = cid) => filebaseMissing(key);
 
 // Only the storage provider and gateways are simulated. Reopen the same
 // SQLite journal and encrypted fixture vault across interrupted calls.
-async function setup(t: TestContext, content = bytes) {
+async function setup(t: TestContext, content = bytes, token = "offline-fixture") {
   const cid = (
     content === bytes ? intent : await preparePin(content, "application/json")
   ).uri.slice(7);
@@ -110,6 +110,8 @@ async function setup(t: TestContext, content = bytes) {
     offline: false,
     kept: [] as string[],
     elsewhere: "",
+    accepted: token,
+    asked: [] as string[],
     loseAdd: false,
     loseRemove: false,
     list: undefined as undefined | (() => Response),
@@ -126,10 +128,11 @@ async function setup(t: TestContext, content = bytes) {
     if (url.pathname === "/api/v0/pin/ls") {
       if (url.searchParams.has("arg")) {
         provider.lookups++;
+        provider.asked.push(req.headers.get("authorization")!.slice("Bearer ".length));
         if (req.headers.get("authorization") === "Bearer wrong-bucket") {
           return filebasePinLs(url, [provider.elsewhere]);
         }
-        if (req.headers.get("authorization") !== "Bearer offline-fixture")
+        if (req.headers.get("authorization") !== "Bearer " + provider.accepted)
           return new Response(null, { status: 403 });
       }
       if (provider.offline) return new Response(null, { status: 503 });
@@ -138,6 +141,7 @@ async function setup(t: TestContext, content = bytes) {
     }
     if (url.pathname === "/api/v0/pin/rm") {
       assert.equal(url.searchParams.get("arg"), cid);
+      if (req.headers.get("authorization") !== "Bearer " + provider.accepted) return new Response(null, { status: 403 });
       provider.removals++;
       if (provider.remove) return provider.remove();
       provider.retained = false;
@@ -160,7 +164,7 @@ async function setup(t: TestContext, content = bytes) {
   });
   await vault.checkAndSave({
     requestId: crypto.randomUUID().replaceAll("-", ""),
-    token: "offline-fixture",
+    token,
     baseGeneration: null,
   });
   const stateRoot = join(host.root, "pins");
@@ -334,6 +338,35 @@ test("the word of the owner does not count if the token sees the files of the lo
   assert.deepEqual(await save(vault, "offline-fixture", null, true), { state: "saved", generation: 1, recovered: false });
   assert.deepEqual(await (await run(true)).json(), { removed: true });
   assert.equal(f.provider.removals, 1);
+});
+
+// Ways to fail: the ended key is asked for ever, so the removal stays open and holds a
+// place of the member; a key of another bucket is asked, and its "not pinned" ends the
+// removal or its own file with the same content is removed; a key whose bucket cannot be
+// read counts as one of the same bucket; a lost answer to the new key leaves it open.
+test("a removal goes through the key that replaced an ended one, and never through one of another bucket", async (t) => {
+  const key = (pair: string, bucket: string) => Buffer.from(`${pair}:secret-of-${pair}:${bucket}`).toString("base64");
+  const old = key("FIRST", "community-files"), other = key("SECOND", "other-files"), next = key("THIRD", "community-files");
+  const f = await setup(t, bytes, old);
+  assert.equal((await f.run()).status, 200);
+  // The account's pair was rotated, and every bucket now answers only to its new key.
+  await save(f.vault, other, 1);
+  f.provider.asked = [];
+  for (const retained of [true, false]) {
+    Object.assign(f.provider, { accepted: other, retained });
+    await assert.rejects(f.run(post, true));
+  }
+  await save(f.vault, "a-key-of-another-shape", 2);
+  f.provider.accepted = "a-key-of-another-shape";
+  await assert.rejects(f.run(post, true));
+  assert.deepEqual([new Set(f.provider.asked), f.provider.removals], [new Set([old]), 0]);
+
+  await save(f.vault, next, 3);
+  Object.assign(f.provider, { accepted: next, retained: true, loseRemove: true });
+  await assert.rejects(f.run(post, true), /lost remove/);
+  await f.restart();
+  assert.deepEqual(await (await f.run(post, true)).json(), { removed: true });
+  assert.deepEqual([f.provider.removals, f.provider.retained], [1, false]);
 });
 
 test("a prepared copy cannot keep the last dispatched root pinned", async (t) => {
