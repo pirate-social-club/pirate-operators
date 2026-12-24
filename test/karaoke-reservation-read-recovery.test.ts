@@ -485,7 +485,7 @@ for (const location of ["community", "operator"] as const)
     }
   });
 
-test("missing terminal proof and exact expiry keep original budget held, never replacement permission", async () => {
+test("missing terminal proof and exact expiry keep original budget held, never replacement permission", async (t) => {
   const f = await readRecoveryFixture();
   try {
     assert.equal((await f.create()).status, 200);
@@ -495,7 +495,12 @@ test("missing terminal proof and exact expiry keep original budget held, never r
     f.store.set(`attempt:${original.open.ticketId}`, {
       ended: { endedAt: 111 },
     });
-    assert.notEqual((await f.get()).status, 200);
+    // An expected answer: named for the page, and no fault for the operator.
+    const said = t.mock.method(console, "error", () => {});
+    const settling = await f.get();
+    assert.equal(settling.status, 409);
+    assert.deepEqual(await settling.json(), { error: "karaoke_result_pending" });
+    assert.equal(said.mock.callCount(), 0);
     f.time(original.open.expiresAt);
     assert.notEqual((await f.get()).status, 200);
     assert.deepEqual(await f.walletState(), original);
