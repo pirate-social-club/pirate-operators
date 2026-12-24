@@ -161,6 +161,11 @@ test("a line that is really long is divided at its pause, and its parts prove th
       };
     assert.equal(await authentic(manifest), true);
     assert.equal(await authentic(plain), true);
+    // Whole lines may be left out, up to a quarter of the published ones.
+    const quarter = Math.floor(plain.lines.length / 4);
+    assert.ok(quarter >= 1 && at >= quarter + 1);
+    assert.equal(await changed((l) => l.splice(0, quarter)), true);
+    assert.equal(await changed((l) => l.splice(0, quarter + 1)), false);
     // A part left out, twice, in the wrong order or with other words.
     assert.equal(await changed((l) => l.splice(at, 1)), false);
     assert.equal(await changed((l) => l.splice(at + 1, 1)), false);

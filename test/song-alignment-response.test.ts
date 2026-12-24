@@ -6,6 +6,7 @@ import {
   alignmentWords,
   isSectionCue,
 } from "../packages/alignment/elevenlabs-response.ts";
+import { linesOfPublished } from "../packages/karaoke/long-lines.ts";
 import { publishedKaraokeManifest } from "../packages/karaoke/published-manifest.ts";
 import {
   DEFAULT_ALIGNMENT,
@@ -296,4 +297,95 @@ test("a phrase takes its times from its characters and relaxes nothing else", ()
     change(bad);
     assert.throws(() => alignmentResult(bad, lyrics, 10_000), code);
   }
+});
+
+// Lines without a length are left out of singing, and the proof of a result
+// allows exactly that much.
+const LONG_LINE =
+  "Slowly the lantern boat goes over the wide and quiet water tonight";
+const ROWED = [
+  "Row along",
+  "Row the boat",
+  LONG_LINE,
+  "Bells are ringing",
+  "Hold the rope",
+  "Lamps are burning",
+  "Mind the shore",
+  "Row on home",
+];
+/** The song, with no time at all for these of its sung lines. */
+function rowed(untimed: readonly number[]) {
+  const lyrics = createLyrics(identity, `[Verse 1]\n${ROWED.join("\n")}`, "en"),
+    lasting: Record<number, number> = {};
+  ROWED.forEach((line, index) => {
+    const from = lyrics.sourceText.indexOf(line);
+    for (let place = from; place < from + line.length; place++)
+      if (untimed.includes(index)) lasting[place] = 0;
+      else if (line === LONG_LINE) lasting[place] = 400;
+  });
+  const answer = simulatedAlignment(lyrics.sourceText, {
+    ...DEFAULT_ALIGNMENT,
+    lasting,
+  });
+  return {
+    published: lyrics.lines.filter((line) => !isSectionCue(line.text)),
+    manifest: () =>
+      publishedKaraokeManifest(
+        lyrics,
+        alignmentResult(answer, lyrics, 600_000),
+        10_000,
+      ),
+  };
+}
+test("a song is sung without its lines that have no length, if three quarters have one", () => {
+  const { published, manifest } = rowed([0, 4]),
+    { lines } = manifest();
+  assert.deepEqual(
+    [...new Set(lines.map((line) => line.text))].filter((text) => !LONG_LINE.includes(text)),
+    ["Row the boat", "Bells are ringing", "Lamps are burning", "Mind the shore", "Row on home"],
+  );
+  assert.deepEqual(
+    lines.map((line) => line.ordinal),
+    lines.map((_, index) => index + 1),
+  );
+  assert(lines.every((line) => line.endMs > line.startMs));
+  assert.equal(linesOfPublished(published, lines), true);
+  assert.deepEqual(manifest().lines, lines, "the same for everybody");
+  assert.throws(() => rowed([0, 4, 7]).manifest(), /invalid_timed_lyrics/);
+});
+test("the proof of a result allows whole lines left out, up to a quarter, and nothing else", () => {
+  const { published, manifest } = rowed([]),
+    { lines } = manifest(),
+    at = 2,
+    parts = lines.length - ROWED.length + 1,
+    proved = (change: (l: typeof lines) => unknown) => {
+      const copy = structuredClone(lines);
+      change(copy);
+      return linesOfPublished(published, copy);
+    };
+  assert(parts >= 3, "the long line has a middle part");
+  assert.equal(proved(() => {}), true);
+  assert.equal(proved((l) => l.splice(0, 2)), true, "exactly three quarters");
+  assert.equal(proved((l) => l.splice(-2)), true, "at the end");
+  assert.equal(proved((l) => l.splice(at, parts)), true, "all of a divided line");
+  assert.equal(proved((l) => l.splice(-3)), false, "one line fewer");
+  assert.equal(
+    proved((l) => l.splice(0, 2 + parts)),
+    false,
+    "a divided line counts as one line, not as its parts",
+  );
+  assert.equal(proved((l) => l.splice(0)), false, "none");
+  for (let part = 0; part < parts; part++)
+    assert.equal(proved((l) => l.splice(at + part, 1)), false, `part ${part}`);
+  assert.equal(proved((l) => l.reverse()), false, "order");
+  assert.equal(proved((l) => l.splice(0, 2, l[1]!, l[0]!)), false, "two swapped");
+  assert.equal(proved((l) => l.splice(1, 1, l[0]!)), false, "one twice");
+  assert.equal(proved((l) => (l[0]!.text = "Row alone")), false, "other text");
+  assert.equal(proved((l) => l[0]!.lineVersion++), false, "other version");
+  assert.equal(proved((l) => l[at]!.lineVersion++), false, "a part's version");
+  assert.equal(
+    proved((l) => (l[0]!.lineId = `0x${"77".repeat(32)}`)),
+    false,
+    "a line that was never published",
+  );
 });

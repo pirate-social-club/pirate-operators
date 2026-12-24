@@ -547,13 +547,13 @@ test(
     const f = await karaokeCommunity();
     t.after(f.close);
     f.host.key = "fixture-elevenlabs-key";
-    // The first line lasts no time at all, so it cannot be sung.
+    // Two of the four lines last no time at all, so they cannot be sung.
     f.host.answer = async (text) =>
       Response.json(
         simulatedAlignment(text, {
           ...DEFAULT_ALIGNMENT,
           lasting: Object.fromEntries(
-            [...LYRICS[0]!].map((_, place) => [place, 0]),
+            [...LYRICS.slice(0, 2).join("\n")].map((_, place) => [place, 0]),
           ),
         }),
       );
@@ -697,6 +697,25 @@ test(
     assert.equal(song.status, 200, JSON.stringify(song.body));
     assert.equal(await f.withoutKaraoke(), undefined);
 
+    // One of its four lines has no length: the song is sung without it.
+    await refused((answer) => {
+      const from = words.indexOf(LYRICS[1]!),
+        { start } = answer.characters[from]!;
+      for (const c of answer.characters.slice(from, from + LYRICS[1]!.length))
+        c.start = c.end = start;
+    });
+    await earlierRelease();
+    await f.tick();
+    const shorter = await f.karaoke(postId);
+    assert.equal(shorter.status, 200, JSON.stringify(shorter.body));
+    assert.deepEqual(
+      (shorter.body.manifest ?? shorter.body).lines.map(
+        (line: { text: string }) => line.text,
+      ),
+      words.split("\n").filter((line) => line !== LYRICS[1]),
+    );
+    assert.equal(await f.withoutKaraoke(), undefined);
+
     // Another fault still refuses the answer, and it has had its turn.
     f.host.key = "fixture-elevenlabs-key";
     f.budget.advance(86_400);
@@ -717,6 +736,62 @@ test(
 
     assert.deepEqual(f.host.sent, [words], "never sent again");
     assert.equal(f.budget.resolutions.length, 1, "never charged again");
+  },
+);
+
+test(
+  "the answer for long lyrics is kept, and one too large to store is paid for once",
+  { timeout: 300_000 },
+  async (t) => {
+    const words = Array.from(
+        { length: 100 },
+        (_, index) => `Row the lantern boat along the shore ${index}`,
+      ).join("\n"),
+      f = await karaokeCommunity({ lyrics: words });
+    t.after(f.close);
+    f.host.key = "fixture-elevenlabs-key";
+    const answer = (text: string) =>
+        JSON.stringify(
+          simulatedAlignment(text, {
+            ...DEFAULT_ALIGNMENT,
+            startMs: 0,
+            charMs: 1,
+            spaceMs: 1,
+            lineGapMs: 1,
+          }),
+          null,
+          2,
+        ),
+      json = { headers: { "content-type": "application/json" } };
+    f.host.answer = async (text) =>
+      new Response(answer(text).padEnd(1024 * 1024 + 1), json);
+    await f.publish(await f.login());
+    const postId = await f.posted();
+    for (let day = 0; day < 4; day++) {
+      f.budget.advance(86_400);
+      await f.wait(48 * HOUR);
+      await f.tick();
+    }
+    assert.equal(f.host.sent.length, 1, "never asked for again");
+    assert.deepEqual(
+      (await f.alignments()).map((row) => row.state),
+      ["unavailable"],
+    );
+    assert.deepEqual(
+      f.budget.resolutions.map((row) => row.state),
+      ["unknown"],
+      "it may have been paid for",
+    );
+    assert.deepEqual(await f.withoutKaraoke(), [postId]);
+
+    await f.application.db.exec("DELETE FROM song_alignments");
+    assert(answer(words).length > 270_000, "more than the longest known song");
+    f.host.answer = async (text) => new Response(answer(text), json);
+    await f.tick();
+    assert.equal(f.host.sent.length, 2);
+    const song = await f.karaoke(postId);
+    assert.equal(song.status, 200, JSON.stringify(song.body));
+    assert.equal((song.body.manifest ?? song.body).lines.length, 100);
   },
 );
 
