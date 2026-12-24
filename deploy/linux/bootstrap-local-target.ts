@@ -84,7 +84,7 @@ const refusedCodePages = (siteRuns: boolean) => ({
 const PAIRING_LINK_SCRIPT =
   '<script>const code=location.hash.slice(1);if(/^[A-Za-z0-9_-]{43}$/.test(code)){history.replaceState(null,"","/");const form=document.forms[0];form.code.value=code;form.requestSubmit();}</script>';
 const PAIRING_PAGE_HTML =
-  pageHtml("Enter your setup code", "<p>It’s shown on your server.</p>" + PAIRING_FORM_HTML, false) + PAIRING_LINK_SCRIPT;
+  pageHtml("Enter your setup code", "<p>It’s shown on your server. If you used this page before, your setup is saved and you need a new code.</p>" + PAIRING_FORM_HTML, false) + PAIRING_LINK_SCRIPT;
 /** For a link that was clicked on another website, such as webmail. The refusal
  * protects the pairing attempts, so the owner has to enter the address. */
 const FOREIGN_LINK_HTML =
