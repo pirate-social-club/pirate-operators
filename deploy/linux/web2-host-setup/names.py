@@ -13,10 +13,10 @@ SECONDS = 14 * 86400  # The page renews an unused link by itself. Python cannot 
 
 class NamesSteps(Record):
     def offered(self):
-        """A name in the choices file stays the administrator's."""
+        """A name in the choices file stays the administrator's. One from a copy stays as it was."""
         files = json.loads((self.inbox / "bootstrap-body.json").read_bytes())["files"]
-        ens = not {"ensName", "ensMirrorAdmissionFile"} & self.c.keys() and "listener/inventory.json" in files
-        return [*(["hns"] if "hnsHostname" not in self.c else []), *(["ens"] if ens else [])]
+        ens = not {"ensName", "ensMirrorAdmissionFile"} & self.c.keys() and "listener/inventory.json" in files and not self.brought("ens")
+        return [*(["hns"] if "hnsHostname" not in self.c and not self.brought("hns") else []), *(["ens"] if ens else [])]
 
     def names_open(self):
         require("prepare" not in self.done, "names_fixed_after_prepare", next=LATER)
@@ -24,7 +24,7 @@ class NamesSteps(Record):
     def ask_names(self):
         self.names_open()
         offer = self.offered()
-        require(offer, "names_already_in_choices")
+        require(offer, "names_already_in_copy" if "returning" in self.c else "names_already_in_choices")
         folder, redirects = self.directory(self.keys / "names"), self.directory(self.keys / "redirects")
         access = folder / "owner-access.txt"
         access.unlink(missing_ok=True)  # A killed page leaves its link, which is dead.
@@ -74,4 +74,4 @@ class NamesSteps(Record):
         require(not (names.get("hns") and "hnsHostname" in self.c)
                 and not (names.get("ens") and {"ensName", "ensMirrorAdmissionFile"} & self.c.keys()), "names_chosen_twice")
         # As for a name in the choices file: the release gives Caddy no capability.
-        require("prepare" in self.done or not names.get("hns") or not self.h.low_ports_restricted(), "hns_unprivileged_ports_required")
+        require("prepare" in self.done or not (names.get("hns") or self.brought("hns")) or not self.h.low_ports_restricted(), "hns_unprivileged_ports_required")

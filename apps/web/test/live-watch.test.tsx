@@ -430,6 +430,27 @@ test("a viewer who saw the live end is offered the replay from its start", async
   expect(ui.host.querySelector('button[aria-label="Play"]')).not.toBeNull();
 });
 
+test("in Arabic a replay played to its end is not said to have run out of time", async () => {
+  history.replaceState(null, "", "/posts/watch?lang=ar");
+  try {
+    const ui = await watch();
+    ui.serve({ state: "ended", replayPending: true, replayUntilMs: Number.MAX_SAFE_INTEGER });
+    await advance(2_000);
+    ui.serve({ state: "ended", replayUntilMs: Number.MAX_SAFE_INTEGER });
+    await advance(2_000);
+    const video = ui.video()!;
+    for (const name of ["playing", "pause", "ended"]) video.dispatchEvent(new Event(name));
+    flush();
+    expect(ui.host.querySelector("h2")?.textContent).toBe("انتهت إعادة البث");
+    expect([...ui.host.querySelectorAll("button")].map((node) => node.textContent?.trim())).toContain("مشاهدة إعادة البث");
+    ui.serve({ state: "ended", replayUntilMs: 1 });
+    await advance(2_000);
+    expect(ui.host.querySelector("h2")?.textContent).toBe("انتهت مدة إعادة البث");
+  } finally {
+    history.replaceState(null, "", "/");
+  }
+});
+
 // "Gone" is final to a reader, so only the host's own answer may say it, and a
 // live that is still being set up answers the same until it starts.
 test("a post the host does not have is gone, and one that starts later opens by itself", async () => {

@@ -28,7 +28,7 @@ A copy that says `copy_report_missing` when it is opened is from an older versio
 
 ## 1. Point the hostname at the new server
 
-Change the DNS record from the old address to the new one, and wait until the old address is gone from it. A Handshake name has its own `A` record in its zone. Change that one too, and leave its `TLSA` record as it is, unless the copy says that the key is missing.
+Change the DNS record from the old address to the new one, and wait until the old address is gone from it. A Handshake name has its own `A` record in its zone. Change that one too, and leave its `TLSA` record as it is, unless the copy says that the key is missing. An `.eth` name needs no change.
 
 ## 2. Send the copy
 
@@ -48,6 +48,16 @@ Read `notComplete` in the answer. It names media and Handshake files that were a
 Add the `returning` part of that answer to the choices file, in the place of one from an earlier return. Setup refuses with `community_return_other_copy` if it does not name the copy that was sent. Then run [setup](host-setup.md) at a terminal as for a new server. It cannot be confirmed by a script.
 
 Setup asks for the address of the old server. By typing it you confirm that the old server is destroyed, that no other server is bringing this community back and that the old tokens are revoked. Setup compares the address with the one in the copy. It also compares the tables of the copy with those of its own release, before it puts anything in place or anybody signs. If they differ it stops with `return_other_release` and names both commits: `copyRelease`, which is the one you need, and `thisRelease`. That server is already set up for the wrong release, so use an empty one. The opened copy, with every key of the community in the clear, is still on it. Delete it there with the command in `deleteCopy`, and do not give that server away before you have wiped its disk. Setup then puts everything in place, removes the opened copy and goes on to the Wizard. The site cannot start yet, also not after a restart of the server.
+
+Setup takes the Handshake name and the `.eth` name from the copy, with the keys that their records hold. You enter neither. If the choices file names them, it must name the same ones. Setup prints both under `names_returned` before anybody approves or signs, and says what is left to do for each. If one of them would be missing, it stops:
+
+| Answer | What to do |
+| --- | --- |
+| `return_other_name` | `hnsHostname` in the choices file is not the old Handshake name. Remove it. Nothing is in place yet. |
+| `return_name_missing` | The new site would not have the name in `old`. Correct the choices file as `next` says. |
+| `ens_key_not_named`, `ens_key_differs` | The `.eth` name was published, or got another key, after the copy was made. Add that key as `next` says. |
+
+If the copy does not have the key of the Handshake name, setup makes a new one and says so. The name then works only after you publish the new `TLSA` record.
 
 ## 4. The owner approves the new plan
 
@@ -72,6 +82,8 @@ Study, Karaoke and Dance come back only if the chain still names the contract, t
 
 Everybody has to sign in again, the owner too. Telegram and Filebase are connected again in the Wizard.
 
+The page of the `.eth` name lives for seven days after its last renewal, and the site cannot renew it without Filebase. So connect Filebase within that time, with a new token of the same account and bucket, because the key of the name is in that account. If the page was last published with the release that runs now, the renewal then goes on by itself, at the latest an hour later. If the lost site was upgraded after it last published the page, the new site has a newer page. The owner then chooses “Publish update” once in the Wizard, and the renewal goes on from there. `names_returned` says which of the two it is.
+
 Live broadcasts, prize payouts and drawings stay on hold, because the old server may have done some of that after the copy was made. The owner signs in on the community's site with their wallet, opens Settings and starts each of them. Nobody else sees this or can do it. Whoever has root on the server could still go around it.
 
 Before starting payouts, compare the history of every wallet that was used to pay prizes with the date of the copy. A prize that was paid after the copy is not in the records, and the site cannot enter it afterwards.
@@ -88,6 +100,8 @@ Drawings cannot be started before Rewards is on again, because the site cannot s
 
 Everything after the copy: new accounts, posts that are not on the chain, lessons, results and entries. Broadcasts that were running have ended, and what was not yet stored of their recordings is gone. Telegram messages that were waiting are not sent.
 
-A new storage writer has a new key, and nobody can use what was paid to the lost one. A Live that was paid but had not begun can no longer start. The site cannot give that payment back. Its old links ask nobody to pay, and the owner sees in Settings who paid. A new Live is a new reservation with its own payment. Replays that were already stored keep playing for as long as Swarm has them.
+If the storage writer was on the lost server, a new one has a new key, and nobody can use what was paid to the lost one. A Live that was paid but had not begun can no longer start, with or without a copy made after the payment. The site cannot give that payment back. Its old links ask nobody to pay, and the owner sees in Settings who paid. A new Live is a new reservation with its own payment. Replays that were already stored keep playing for as long as Swarm has them.
 
-A Live that was reserved after the copy was made is lost too, because the new site does not know that order. If its payer still confirms the payment in a wallet window that was already open, that payment is lost with it.
+If the storage writer is on another server and still works, a Live that was paid before the copy was made can still start. One that was paid between the copy and the loss cannot: the new site does not know that payment, and it is gone. So with a writer on another server, make a copy right after a Live is paid.
+
+A Live that was reserved after the copy was made is lost as well, because the new site does not know that order. If its payer still confirms the payment in a wallet window that was already open, that payment is lost with it.

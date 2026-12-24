@@ -11,6 +11,7 @@ import {
   ModalTitle,
   Type,
 } from "../design-system.ts";
+import { wordsAttrs } from "../live-status-locale.ts";
 
 /** The copy of the last video is damaged or of another version. It is deleted
  * only after a second press, never by the page itself. */
@@ -37,7 +38,7 @@ export function UnreadableVideo(props: {
       <div class="mx-auto grid w-full max-w-md gap-4 p-4">
         <p role="status">Your last video can’t be opened here.</p>
         <Show when={props.error}>
-          <Type role="alert" class="text-destructive-text">
+          <Type role="alert" class="text-destructive-text" {...wordsAttrs(props.error)}>
             {props.error}
           </Type>
         </Show>

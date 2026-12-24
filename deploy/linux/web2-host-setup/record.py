@@ -37,13 +37,23 @@ class Record:
         self.checked = False  # Whether this run knows that the recognition key fits the composed file.
         self.session = None  # Never recorded, so a continued setup checks the release again.
 
+    def brought(self, kind):
+        """A name that came back from a copy, with the key that it needs."""
+        return self.done.get("returned", {}).get("names", {}).get(kind)
+
     def ens_choice(self):
         """Joins the fixed choices only when the policy is prepared."""
+        fields = ("ensName", "ensKey", "ensRpcUrl")
+        given, back = {k: self.c[k] for k in fields if k in self.c}, self.brought("ens")
+        if back and back["ensName"] and "ensMirrorAdmissionFile" not in self.c and given.get("ensName", back["ensName"]) == back["ensName"]:
+            return {**{k: back[k] for k in fields if k in back}, **given}
         chosen = self.done.get("names", {}).get("ens")
-        return {k: self.c[k] for k in ("ensName", "ensKey", "ensRpcUrl") if k in self.c} or ({"ensName": chosen} if chosen else None)
+        return given or ({"ensName": chosen} if chosen else None)
 
     def redirect(self):
-        """The certificate and records of the Handshake name, from the choices file or the names page."""
+        """The certificate and records of the Handshake name, from a copy, the choices file or the names page."""
+        if self.brought("hns"):
+            return self.brought("hns")["redirect"]
         return self.done["identities"]["redirect"] if "hnsHostname" in self.c else self.done.get("names", {}).get("redirect")
 
     def directory(self, path, private=True, mode=None):

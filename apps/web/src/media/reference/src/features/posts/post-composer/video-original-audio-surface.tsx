@@ -18,6 +18,7 @@ import {
   Type,
   cn,
 } from "../../../../../../design-system.ts";
+import { wordsAttrs } from "../../../../../../live-status-locale.ts";
 
 export type OriginalVideoCaptureStatus =
   | "idle"
@@ -458,7 +459,7 @@ export function OriginalVideoReviewSurface(
       <Show when={props.notice}>
         {(message) => (
           <FormNote tone="warning" class="mx-auto w-full max-w-4xl px-4 pt-4">
-            {message()}
+            <span class="block" {...wordsAttrs(message())}>{message()}</span>
           </FormNote>
         )}
       </Show>
