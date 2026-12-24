@@ -753,13 +753,13 @@ test("Approval 4 is offered only while the chain has none, and one that took eff
     postRoom = { left: 3.9 * GB, low: true, live: true };
     wallet = { ...postingWallet, balance: { posts: 0, low: true, waitingSongs: 3 } };
     await page.clock.runFor(63_000);
-    await expect(row).toContainText("Add funds. 3 songs are waiting.");
+    await expect(row).toContainText("Add funds. 3 posts are waiting.");
     await expect(space).toContainText("About 3 GB left, then new posts and new lives stop. Get a larger disk, or wait: most videos are deleted 30 days after they were posted.");
     postRoom = { left: 0, low: true, live: false };
-    // Fees above the site's limit: songs are named only when one waits.
+    // Fees above the site's limit: posts are named only when one waits.
     wallet = { ...postingWallet, feesTooHigh: true, balance: { posts: 700, low: false, waitingSongs: 1 } };
     await page.clock.runFor(63_000);
-    await expect(row).toContainText("Network fees are too high. Songs are waiting.");
+    await expect(row).toContainText("Network fees are too high. Posts are waiting.");
     await expect(space).toContainText("No room left, so new posts have stopped. Get a larger disk, or wait");
     postRoom = { left: 24 * GB, low: false, live: true };
     wallet = { ...postingWallet, feesTooHigh: true, balance: { posts: 700, low: false, waitingSongs: 0 } };
