@@ -70,6 +70,8 @@ function lessonAt(text: string, presentations: number): StudyLesson {
 export async function serveAccounts(page: Page) {
   let cookie: Account | null = null,
     wallet: Account = "first",
+    walletRemembers = false,
+    logoutReplyLost = false,
     challenge: Account | null = null,
     sessionFailures = 0;
   let historyRequests = 0,
@@ -111,11 +113,15 @@ export async function serveAccounts(page: Page) {
       return route.fulfill({
         contentType: "application/javascript",
         body: `
-      export const mega = { async initialise(){}, async status(){return {status:"disconnected"}},
+      export const mega = { async initialise(){}, async status(){return (await fetch("/__fixture/wallet-status")).json()},
         async connect(){return (await fetch("/__fixture/wallet")).json()},
         async signMessage(){return {status:"success",signature:"fixture-sign-in"}},
         async signData(){return {status:"success",signature:"fixture-enrollment"}} };`,
       });
+    if (path === "/__fixture/wallet-status")
+      return json(walletRemembers
+        ? { status: "connected", address: accounts[wallet] }
+        : { status: "disconnected" });
     if (path === "/__fixture/wallet")
       return json({ address: accounts[wallet] });
     if (path === "/.well-known/pirate-client.json")
@@ -229,6 +235,7 @@ export async function serveAccounts(page: Page) {
       if (!cookie) return json({ error: "session_required" }, 401);
       expect(request.headers()["x-csrf-token"]).toBe(`csrf-${cookie}`);
       cookie = null;
+      if (logoutReplyLost) return route.abort();
       return json({ signedOut: true });
     }
     if (path === "/api/uploads") return json({ uploads: [] });
@@ -353,6 +360,14 @@ export async function serveAccounts(page: Page) {
     /** The wallet the next source Sign in action uses. */
     walletIs(account: Account) {
       wallet = account;
+    },
+    /** The wallet stays connected to its account, as the real one does. */
+    walletStaysConnected() {
+      walletRemembers = true;
+    },
+    /** The server signs out, but the page never hears it. */
+    loseLogoutReply() {
+      logoutReplyLost = true;
     },
     /** The first account's lesson reached its legacy deadline. */
     expireFirstLesson() {
