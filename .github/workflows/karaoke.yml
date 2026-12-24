@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        name: [plain-1, plain-2, plain-3, repair-1, repair-2, repair-3]
+        name: [quiet-1, quiet-2, busy-1, busy-2]
     name: ${{ matrix.name }}
     steps:
       - uses: actions/checkout@v4
@@ -28,11 +28,9 @@ jobs:
         run: |
           npm ci --ignore-scripts
           npm ci --ignore-scripts --prefix apps/web
-      - name: Does the repair reach the children of a test run
-        run: node --require=$PWD/harness/ci/miniflare-sync-wait.cjs --test harness/probe/p.test.mjs
-      - name: Synchronous calls on busy processors
+      - name: Calls on idle connections
         run: |
-          flag=
-          case "${{ matrix.name }}" in repair-*) flag="--require=$PWD/harness/ci/miniflare-sync-wait.cjs" ;; esac
-          for i in 1 2 3 4 5 6; do node $flag harness/probe-sync-calls.mjs & done
-          wait
+          case "${{ matrix.name }}" in busy-*) for i in 1 2 3 4; do yes > /dev/null & done ;; esac
+          pids=
+          for i in 0 3 6 9 12 15; do node harness/probe-idle.mjs $i & pids="$pids $!"; done
+          wait $pids
