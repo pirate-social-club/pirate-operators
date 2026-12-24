@@ -59,6 +59,8 @@ test("Web2 /terms and /privacy serve plain editable pages in the community's nam
   assert.match(termsText, /نتائج Study وKaraoke المكتملة علنية/);
   assert.match(termsText, /أما الكلمات التي سُمعت وصوتك فليست علنية\./);
   assert.match(privacyText, /its result is public under your wallet address/);
+  // Public Study results go away with the history, so they are not in this list.
+  assert.match(privacyText, /The operator keeps public Karaoke and Dance results, compact operational records, .* beyond thirty days/);
   assert.match(privacyText, /The lyrics, the words that were heard and your audio are not in it\./);
   for (const text of [termsText, privacyText])
     assert.equal(/stay with the community|only if you (choose|turn on)/.test(text), false);

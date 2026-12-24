@@ -32,7 +32,7 @@ When a reviewer decides about your dance, the result is public and stays. It sho
 
 Your clip is private while it is reviewed. Only you and the reviewing community operator can view it, for up to seven days, or until the reviewer decides or you withdraw it. The files are deleted from the operator's server about seven days after upload, also when the review ends sooner. If you pass, the video is posted to the community feed unless you switch off "Post if it passes" before the reviewer decides. Then anyone can see it, and copies can remain after you remove it.
 
-Using the same account in different communities links their public histories, and changing a display name or handle cannot unlink records that are already public. The operator keeps public results, compact operational records, submission receipts and transaction data beyond thirty days for verification and recovery.`;
+Using the same account in different communities links their public histories, and changing a display name or handle cannot unlink records that are already public. The operator keeps public Karaoke and Dance results, compact operational records, submission receipts and transaction data beyond thirty days for verification and recovery.`;
 
 export function web2PolicyPage(path: string): Response | null {
   const text =
