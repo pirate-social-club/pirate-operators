@@ -76,8 +76,9 @@ import {
 } from "../wallet/private-reward-scope.ts";
 
 const BUSY_TRIES = 5;
-/** Others were writing and nothing was saved. Both requests may be sent again:
- * a claim counts once, and an open scan is given back. */
+/** Others were writing. Both requests may be sent again: a claim was not saved,
+ * and counts once. A scan may be saved without its session at Very; it then comes
+ * back as "opening" until it runs out, 30 seconds after it was asked for. */
 async function whileBusy<T>(send: () => Promise<T>): Promise<T> {
   for (let tries = 1; ; tries++) {
     try {
