@@ -63,7 +63,10 @@ async function fixture(t: TestContext, chain?: () => Promise<unknown>) {
     chain && { deployment: {}, freshConfiguration: chain } as never,
   );
   let object = begin();
-  site.application.env.TELEGRAM_SIGNUP_FREE = { getByName: () => object } as never;
+  site.application.env.TELEGRAM_SIGNUP_FREE = {
+    // As a binding does, it makes a request of an address.
+    getByName: () => ({ fetch: (input: string, init: RequestInit) => object.fetch(new Request(input, init)) }),
+  } as never;
   return {
     f, lesson,
     /** workerd drops an object that is idle, and the next alarm starts a new one. */
