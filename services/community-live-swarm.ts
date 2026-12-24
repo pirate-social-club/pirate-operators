@@ -1928,9 +1928,16 @@ export function createSwarmLiveTransport(
         AND b.admission_state='live' AND json_extract(b.broadcast_json,'$.hostCapture.id')=?)`;
       const args = [broadcast.communityId, broadcast.id, capture.id];
       await reopenFeedIntent(broadcast, held, args);
-      // A playlist without a slot was never written to the feed.
+      // A playlist without a slot was never written to the feed. Behind a newer
+      // confirmed one it must never be: a recovery turn that began before the
+      // newer one would send it. So it is not opened again even for a moment.
       await db.prepare(
-        `UPDATE live_swarm_publication_events SET status='pending', attempts=0, error=NULL
+        `UPDATE live_swarm_publication_events SET attempts=0, error=NULL,
+           status=CASE WHEN kind='playlist' AND EXISTS (SELECT 1 FROM live_swarm_publication_events later
+             WHERE later.community_id=live_swarm_publication_events.community_id
+             AND later.broadcast_id=live_swarm_publication_events.broadcast_id
+             AND later.kind='playlist' AND later.status='confirmed'
+             AND later.sequence>live_swarm_publication_events.sequence) THEN 'skipped' ELSE 'pending' END
          WHERE community_id=? AND broadcast_id=? AND status='failed'
            AND (kind='media' OR (kind='playlist' AND feed_index IS NULL)) AND ${held}`,
       ).bind(broadcast.communityId, broadcast.id, ...args).run();

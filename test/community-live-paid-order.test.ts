@@ -684,7 +684,7 @@ test("paid interruption: a recovery turn that began before a newer playlist neve
     }
     return (sql:string)=>{
       const statement=target.prepare(sql),recovery=holdClaim && /SET lease_owner=\?/.test(sql),
-        resume=!!reopened && /UPDATE live_swarm_publication_events SET status=/.test(sql) && sql.includes("'$.hostCapture.id'");
+        resume=!!reopened && /UPDATE live_swarm_publication_events SET .*kind='media' OR/s.test(sql);
       if(!recovery && !resume) return statement;
       return {bind:(...args:unknown[])=>({run:async()=>{
         if(recovery) { holdClaim=false; claiming.release(); await claim.promise; }
