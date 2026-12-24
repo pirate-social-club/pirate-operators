@@ -50,6 +50,7 @@ const supportPaths = [
   "src/verification/verify-sheet.tsx",
   "src/verification/verify-sheet-locale.ts",
   // The Telegram guest trial is a drawing with made-up answers. No site has it.
+  "src/telegram/account-settings.tsx",
   "src/telegram/guest-trial-boundary.ts",
   "src/telegram/guest-trial-contract.ts",
   "src/telegram/guest-trial-route.tsx",

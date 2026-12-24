@@ -104,7 +104,7 @@ export function fragmentNavigationHref(href: string, current?: URL): string {
     target.origin !== current.origin ||
     target.pathname !== current.pathname ||
     !(
-      /^#\/(?:community|songs|notifications|account|publish|settings|telegram|join)?$/.test(
+      /^#\/(?:community|songs|notifications|account|publish|settings|join)?$/.test(
         target.hash,
       ) ||
       target.hash.startsWith("#song-") ||
