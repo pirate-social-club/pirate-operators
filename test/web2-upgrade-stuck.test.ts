@@ -23,7 +23,9 @@
  * 10. A cut comes inside Docker's own removal. Docker then lists the container
  *    as dead for ever, and every repeat refuses that state.
  * 11. The machine stops after the receipt and before the journal, and the new
- *    container is lost. The upgrade refuses, and the way back calls it opened. */
+ *    container is lost. The upgrade refuses, and the way back calls it opened.
+ * 12. The community has stored so many files that their list in the backup is
+ *    larger than 16 MiB. Giving up a restore then refuses to read it. */
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { link, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
@@ -133,8 +135,8 @@ test("an upgrade cut after its receipt starts the stopped new container and fini
 });
 
 /** The new version never started, and the restore was cut before the swap. */
-async function restoreCutBeforeSwap(t: TestContext) {
-  const f = await createDisposableInstallationFixture(t), paths = at(f);
+async function restoreCutBeforeSwap(t: TestContext, seedObjects: Record<string, string> = {}) {
+  const f = await createDisposableInstallationFixture(t, { seedObjects }), paths = at(f);
   await inject(f, { injectRefusalNoEffect: "start" });
   await assertInjectedDockerFailureReached({ label: "failed start", result: await runOperatorCli(f.cliConfigPath, "upgrade"),
     docker: f.docker, injectedField: "injectRefusalNoEffect", journalPath: paths.journal, expectedJournalPhase: "starting" });
@@ -164,6 +166,23 @@ test("a restore cut before the swap can be given up when the new version never c
   const finished = await runOperatorCli(f.cliConfigPath, "upgrade");
   assert.equal(finished.exitCode, 0, finished.stderr);
   await assert.rejects(lstat(paths.journal), { code: "ENOENT" });
+  await serves(f);
+});
+
+test("a restore cut before the swap can be given up with 40,000 stored objects", async (t) => {
+  const { f, paths } = await restoreCutBeforeSwap(t, Object.fromEntries(
+    Array.from({ length: 40_000 }, (_, i) => [
+      `live/${"c".repeat(64)}/broadcast/${"b".repeat(64)}/media/segment-${String(i).padStart(8, "0")}.m4s`,
+      `piece ${i}`,
+    ]),
+  ));
+  const { backupManifestPath } = await readPrivateJSON<{ backupManifestPath: string }>(paths.restoring);
+  assert((await lstat(backupManifestPath)).size > 16 * 1024 ** 2);
+  const aborted = await runOperatorCli(f.cliConfigPath, "abort-restore-pre-swap");
+  assert.equal(aborted.exitCode, 0, aborted.stderr);
+  await assert.rejects(lstat(paths.restoring), { code: "ENOENT" });
+  const finished = await runOperatorCli(f.cliConfigPath, "upgrade");
+  assert.equal(finished.exitCode, 0, finished.stderr);
   await serves(f);
 });
 
