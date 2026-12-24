@@ -24,10 +24,7 @@ const LASTING_PLAN = `
 /** These stay until somebody changes the files on the server. */
 const LASTING = new Set(["install_handover_required", "install_receiver_changed", "install_role_changed", "install_delivery_changed",
   "key_ref_denied", "profile_signing_denied", "web2_record_signing_denied", "web2_agent_bootstrap_changed", "web2_signing_handoff_changed", ...LASTING_PLAN]);
-export const refusalText = (code: string) => code === "web2_plan_return_not_permitted"
-  // Setup writes the permit of a return, or says why it belongs to another server.
-  ? `This server isn’t allowed to bring the community back yet. Trying again won’t help. Ask the administrator to run setup on this server again and give them this code: ${code}`
-  : LASTING.has(code)
+export const refusalText = (code: string) => LASTING.has(code)
   ? `The server’s key service refused this step. Trying again won’t help. Give the administrator this code: ${code}`
   : `The server’s key service refused this step. Try again. If this message returns, give the administrator this code: ${code}`;
 

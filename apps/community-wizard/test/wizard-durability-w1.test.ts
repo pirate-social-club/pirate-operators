@@ -549,7 +549,7 @@ test("HTTP server maps coded AssertionError to 409/503 JSON, withholds raw asser
   // A refusal of the key service names its code to the owner, and says whether trying again can help.
   for (const [next, code, text] of [["key-service-lasting", "install_handover_required", /Trying again won’t help\./],
     ["key-service-plan", "web2_plan_policy_changed", /Trying again won’t help\. Give the administrator/],
-    ["key-service-return", "web2_plan_return_not_permitted", /Trying again won’t help\. Ask the administrator to run setup on this server again/],
+    ["key-service-return", "web2_plan_return_not_permitted", /Trying again won’t help\. Give the administrator/],
     ["key-service-expired", "web2_plan_evidence_expired", /Try again\. If this message returns/],
     ["key-service-other", "web2_custom_refusal", /Try again\. If this message returns/]] as const) {
     mode = next;
