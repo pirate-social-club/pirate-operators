@@ -105,16 +105,17 @@ export function singableLines(line: TimedLine, maxMs: number): TimedLine[] {
   });
 }
 
-/** Whether a part's words, without the spaces between them, are its text. */
+/** Whether a part's words are its text, spaces aside: those between words, and
+ * those in a label such as "[Chorus x2]", which the provider times as one word. */
 function wordsMakeText(part: ManifestLine) {
+  const compact = (value: string) => value.replace(/\s+/gu, "");
   return (
     typeof part.text === "string" &&
     part.text.length > 0 &&
     Array.isArray(part.words) &&
     part.words.length > 0 &&
-    part.words.every((word) => typeof word?.text === "string" && word.text) &&
-    part.words.map((word) => word.text).join("") ===
-      part.text.replace(/\s+/gu, "")
+    part.words.every((word) => typeof word?.text === "string" && word.text.trim()) &&
+    compact(part.words.map((word) => word.text).join("")) === compact(part.text)
   );
 }
 

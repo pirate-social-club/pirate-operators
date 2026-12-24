@@ -17,8 +17,13 @@ import {
   firstSongFixture,
   karaokeLive,
 } from "../harness/karaoke-live.ts";
+import { alignmentResult } from "../packages/alignment/elevenlabs-response.ts";
+import { createLyrics } from "../packages/community/lyric-manifest.ts";
+import { linesOfPublished } from "../packages/karaoke/long-lines.ts";
+import { publishedKaraokeManifest } from "../packages/karaoke/published-manifest.ts";
 import {
   DEFAULT_ALIGNMENT,
+  simulatedAlignment,
   type SimulatedAlignment,
 } from "../harness/karaoke-elevenlabs-simulator.ts";
 import { accounts } from "../harness/runtime.ts";
@@ -204,4 +209,35 @@ test("a line that is really long is divided at its pause, and its parts prove th
   } finally {
     await live.dispose();
   }
+});
+
+test("a divided line that carries a label is still the published line", () => {
+  const { chainId, postsContract, communityId, postId } =
+      firstSongFixture.lyrics,
+    lyrics = createLyrics(
+      { chainId, postsContract, communityId, postId },
+      `[Chorus x2] ${LONG}`,
+      "en",
+    ),
+    answer = simulatedAlignment(lyrics.sourceText, {
+      ...DEFAULT_ALIGNMENT,
+      charMs: 250,
+    }),
+    [label, times, ...words] = answer.words;
+  // The provider times a whole label as one word, with its space.
+  const response = {
+      ...answer,
+      words: [{ ...label!, text: "[Chorus x2]", end: times!.end }, ...words],
+    },
+    manifest = publishedKaraokeManifest(
+      lyrics,
+      alignmentResult(response, lyrics, 60000),
+      10000,
+    );
+  assert.ok(manifest.lines.length > 1);
+  assert.equal(manifest.lines[0]!.words[0]!.text, "[Chorus x2]");
+  assert.equal(linesOfPublished(lyrics.lines, manifest.lines), true);
+  const other = structuredClone(manifest.lines);
+  other[0]!.words[0]!.text = "[Chorus x3]";
+  assert.equal(linesOfPublished(lyrics.lines, other), false);
 });
