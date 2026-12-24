@@ -4,11 +4,11 @@ import { createServer } from "node:http";
 import { extname, join, normalize } from "node:path";
 import { createRequire } from "node:module";
 import { installAuditChannel } from "../../apps/web/scripts/storybook/audit-channel.mjs";
-const [build, out, pattern, views = "phone,computer", app = "web"] = process.argv.slice(2);
+const [build, out, pattern, views = "phone,computer,sideways", app = "web"] = process.argv.slice(2);
 const { chromium } = createRequire(new URL("../../apps/web/package.json", import.meta.url))("@playwright/test");
 mkdirSync(out, { recursive: true });
 const { entries } = JSON.parse(readFileSync(build + "/index.json", "utf8"));
-const sizes = { phone: [390, 844], computer: [1280, 900] };
+const sizes = { phone: [390, 844], computer: [1280, 900], sideways: [844, 390] };
 const jobs = Object.values(entries).filter((e) => e.type === "story" && new RegExp(pattern).test(e.id))
   .flatMap((e) => views.split(",").map((v) => [e.id, v, ...sizes[v]]));
 if (!jobs.length) throw new Error("no stories");
@@ -36,6 +36,8 @@ async function lane() {
       if (bad.length) failed.push(id + " " + view + ": " + JSON.stringify(bad[0].payload).slice(0, 500));
       for (const r of events.filter((e) => e.name === "storyFinished").flatMap((e) => e.payload?.reporters ?? []).filter((r) => r.type === "a11y"))
         for (const v of r.result?.violations ?? []) a11y.push(id + " " + view + ": " + v.id + " " + String(v.nodes?.[0]?.target) + " " + v.nodes?.[0]?.html?.slice(0, 120));
+      const at = await page.evaluate(() => { const r = document.querySelector("[data-live-watch] section")?.getBoundingClientRect(); return r && `${Math.round(r.width)}x${Math.round(r.height)} at ${Math.round(r.left)},${Math.round(r.top)}`; });
+      if (at) console.log(id, view, "picture place", at);
       await page.screenshot({ path: out + "/" + id + "." + view + ".png" });
     } catch (error) { failed.push(id + " " + view + ": " + String(error).slice(0, 300)); }
     finally { await page.close(); }

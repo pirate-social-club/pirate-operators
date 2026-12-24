@@ -21,8 +21,10 @@ const SOUND_ON =
   "M155.51,24.81a8,8,0,0,0-8.42.88L77.25,80H32A16,16,0,0,0,16,96v64a16,16,0,0,0,16,16H77.25l69.84,54.31A8,8,0,0,0,160,224V32A8,8,0,0,0,155.51,24.81ZM32,96H72v64H32ZM144,207.640,88,164.09V91.91l56-43.55Zm54-106.08a40,40,0,0,1,0,52.88,8,8,0,0,1-12-10.58,24,24,0,0,0,0-31.72,8,8,0,0,1,12-10.58ZM248,128a79.9,79.9,0,0,1-20.37,53.34,8,8,0,0,1-11.92-10.67,64,64,0,0,0,0-85.33,8,8,0,1,1,11.92-10.67A79.830,79.830,0,0,1,248,128Z";
 const SOUND_OFF =
   "M155.51,24.81a8,8,0,0,0-8.42.88L77.25,80H32A16,16,0,0,0,16,96v64a16,16,0,0,0,16,16H77.25l69.84,54.31A8,8,0,0,0,160,224V32A8,8,0,0,0,155.51,24.81ZM32,96H72v64H32ZM144,207.640,88,164.09V91.91l56-43.55Zm101.66-61.3a8,8,0,0,1-11.32,11.32L216,139.31l-18.34,18.35a8,8,0,0,1-11.32-11.32L204.69,128l-18.35-18.34a8,8,0,0,1,11.32-11.32L216,116.69l18.34-18.35a8,8,0,0,1,11.32,11.32L227.31,128Z";
-/** The picture's place: the rest of a phone's screen, a 16:9 stage on a computer. */
-const stage = "min-h-0 md:col-span-2 md:row-start-2 md:aspect-video md:max-h-[calc(100dvh-13rem)] md:w-full md:overflow-hidden md:rounded-xl md:bg-black";
+/** The picture's place: the rest of a phone's screen, a 16:9 stage on a computer.
+ * A phone held sideways is as wide as a small computer, so the stage also asks
+ * for height: under 500 px the picture keeps the whole screen. */
+const stage = "min-h-0 md:[@media(min-height:500px)]:col-span-2 md:[@media(min-height:500px)]:row-start-2 md:[@media(min-height:500px)]:aspect-video md:[@media(min-height:500px)]:max-h-[calc(100dvh-13rem)] md:[@media(min-height:500px)]:w-full md:[@media(min-height:500px)]:overflow-hidden md:[@media(min-height:500px)]:rounded-xl md:[@media(min-height:500px)]:bg-black";
 
 interface WatchMeasurements {
   readonly firstPictureMs?: number;
@@ -489,7 +491,7 @@ export function LiveWatchPage(props: {
   const goBack = () => (props.onBack ?? (() => history.back()))();
   /** A phone's way out of a page with nothing to watch. */
   const backFooter = () => (
-    <div class="w-full border-t border-border-soft px-5 pt-3 pb-[calc(1rem+env(safe-area-inset-bottom))] md:hidden">
+    <div class="w-full border-t border-border-soft px-5 pt-3 pb-[calc(1rem+env(safe-area-inset-bottom))] md:[@media(min-height:500px)]:hidden">
       <Button class="h-12 w-full" lang={statusAttrs.lang} dir={statusAttrs.dir} onClick={goBack} type="button" variant="outline">
         {t("backToCommunity")}
       </Button>
@@ -512,8 +514,8 @@ export function LiveWatchPage(props: {
       // on the page, with the title and the state below it.
       class={cn(
         "fixed inset-0 z-50 grid grid-rows-[auto_minmax(0,1fr)] bg-black text-white",
-        "md:grid-cols-[minmax(0,1fr)_auto] md:grid-rows-[auto_auto_auto_auto] md:content-start md:gap-x-3 md:gap-y-4 md:overflow-y-auto md:bg-background md:px-8 md:py-6",
-        props.besideSidebar && "md:start-[15.5rem]",
+        "md:[@media(min-height:500px)]:grid-cols-[minmax(0,1fr)_auto] md:[@media(min-height:500px)]:grid-rows-[auto_auto_auto_auto] md:[@media(min-height:500px)]:content-start md:[@media(min-height:500px)]:gap-x-3 md:[@media(min-height:500px)]:gap-y-4 md:[@media(min-height:500px)]:overflow-y-auto md:[@media(min-height:500px)]:bg-background md:[@media(min-height:500px)]:px-8 md:[@media(min-height:500px)]:py-6",
+        props.besideSidebar && "md:[@media(min-height:500px)]:start-[15.5rem]",
       )}
       data-live-watch
       data-live-watch-state={state()}
@@ -522,17 +524,17 @@ export function LiveWatchPage(props: {
       data-camera-delay-ms={measurements().cameraDelayMs}
       data-stall-count={measurements().stalls}
     >
-      <header class="z-10 flex h-14 items-center gap-2 bg-gradient-to-b from-black/80 to-transparent px-3 md:contents">
+      <header class="z-10 flex h-14 items-center gap-2 bg-gradient-to-b from-black/80 to-transparent px-3 md:[@media(min-height:500px)]:contents">
         <Button
           aria-label="Back"
-          class="size-10 rounded-full p-0 text-white hover:bg-white/10 md:col-start-1 md:row-start-1"
+          class="size-10 rounded-full p-0 text-white hover:bg-white/10 md:[@media(min-height:500px)]:col-start-1 md:[@media(min-height:500px)]:row-start-1"
           onClick={goBack}
           type="button"
           variant="ghost"
         >
           <IconArrowLeft class="size-5" />
         </Button>
-        <div class="min-w-0 flex-1 md:col-start-1 md:row-start-3">
+        <div class="min-w-0 flex-1 md:[@media(min-height:500px)]:col-start-1 md:[@media(min-height:500px)]:row-start-3">
           <Show when={state() !== "gone"}>
             <Type as="h1" class="truncate text-white" variant="body-strong">
               {broadcast()?.title ?? "Live"}
@@ -566,7 +568,7 @@ export function LiveWatchPage(props: {
           </Show>
         </div>
         <Show when={state() !== "gone" && !reconnecting() && broadcast()?.state === "live"}>
-          <div class="flex items-center gap-2 rounded-full bg-black/55 px-3 py-1 text-sm md:col-start-2 md:row-start-3 md:self-center">
+          <div class="flex items-center gap-2 rounded-full bg-black/55 px-3 py-1 text-sm md:[@media(min-height:500px)]:col-start-2 md:[@media(min-height:500px)]:row-start-3 md:[@media(min-height:500px)]:self-center">
             <Show
               when={!broadcast()?.interrupted}
               fallback={
@@ -581,7 +583,7 @@ export function LiveWatchPage(props: {
         </Show>
         <Show when={publicReport(broadcast()?.reportUrl).reportUrl}>
           {(href) => (
-            <a class="shrink-0 py-2 text-sm underline md:col-start-2 md:row-start-1 md:justify-self-end" href={href()} target="_blank" rel="noopener noreferrer">
+            <a class="shrink-0 py-2 text-sm underline md:[@media(min-height:500px)]:col-start-2 md:[@media(min-height:500px)]:row-start-1 md:[@media(min-height:500px)]:justify-self-end" href={href()} target="_blank" rel="noopener noreferrer">
               Report
             </a>
           )}
@@ -590,7 +592,7 @@ export function LiveWatchPage(props: {
       <Show
         when={state() === "ready" && broadcast() ? broadcast() : undefined}
         fallback={
-          <section class={cn("grid grid-rows-[minmax(0,1fr)_auto] text-center", stage, state() === "gone" && "md:bg-transparent")}>
+          <section class={cn("grid grid-rows-[minmax(0,1fr)_auto] text-center", stage, state() === "gone" && "md:[@media(min-height:500px)]:bg-transparent")}>
             <div class="grid max-w-sm place-content-center justify-items-center gap-4 place-self-center p-6">
               <Show when={state() === "loading"}>
                 <div
@@ -759,7 +761,7 @@ export function LiveWatchPage(props: {
       </Show>
       <Show when={replaying()}>
         {(current) => (
-          <p class="px-4 py-3 text-sm leading-5 text-white/70 md:col-span-2 md:row-start-4 md:p-0" lang={statusAttrs.lang} dir={statusAttrs.dir}>
+          <p class="px-4 py-3 text-sm leading-5 text-white/70 md:[@media(min-height:500px)]:col-span-2 md:[@media(min-height:500px)]:row-start-4 md:[@media(min-height:500px)]:p-0" lang={statusAttrs.lang} dir={statusAttrs.dir}>
             {availableUntil(current())}
           </p>
         )}
