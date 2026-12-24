@@ -10,6 +10,8 @@ export function FeedLive(props: { live: PublicLivePostView; host?: string; commu
     const count = liveMinutes(props.live);
     return count === undefined ? undefined : count === 1 ? "1 minute" : `${count} minutes`;
   };
+  // The link's name is short, so who is live is its description.
+  const by = () => [props.host, props.community].filter(Boolean).join(", ") || undefined;
   // The phone's 4rem tabs cover the lower edge.
   const info = () => (
     <div class="absolute inset-x-0 bottom-[calc(4rem+env(safe-area-inset-bottom,0px))] flex flex-col gap-1 py-6 pl-6 pr-20 text-left text-white md:bottom-0">
@@ -38,6 +40,7 @@ export function FeedLive(props: { live: PublicLivePostView; host?: string; commu
             <a
               class="block size-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
               aria-label={`Live ${props.live.title}`}
+              aria-description={by()}
               href={props.live.postUrl}
               rel="external"
             >
