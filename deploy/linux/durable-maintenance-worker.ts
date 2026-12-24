@@ -148,7 +148,9 @@ export class PersistentMaintenance extends DurableObject<MaintenanceEnvironment>
         const interval = this.#config.intervalSeconds * 1000;
         // Coalesce offline periods. Recovery scans current durable app state;
         // do not replay an unbounded sequence of missed cron timestamps.
-        const scheduledAt = tick.scheduledAt + Math.max(1, Math.floor((now - tick.scheduledAt) / interval) + 1) * interval;
+        // A tick from a clock that ran ahead must not set the next one after it.
+        const from = Math.min(tick.scheduledAt, now);
+        const scheduledAt = from + Math.max(1, Math.floor((now - from) / interval) + 1) * interval;
         state.tick = { id: nextId, scheduledAt, attempts: 0, lease: null }; state.nextAt = scheduledAt;
       } else {
         state.tick.lease = null; state.nextAt = now + this.#config.retryDelaySeconds * 1000;
