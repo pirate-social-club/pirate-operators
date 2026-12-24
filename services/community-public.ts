@@ -390,7 +390,8 @@ export async function publicSongViewsAt(
     : undefined;
   const lyrics = await readableLyrics(records.map(({ post }) => post), ports);
   for (const [index, { post, transactionHash }] of records.entries()) {
-    const lyricsText = lyrics[index]?.sourceText;
+    const lyricsText = lyrics[index]?.sourceText,
+      artist = changes?.get(post.postId)?.artist;
     views.push({
       manifest: {
         schema: post.schema,
@@ -412,6 +413,7 @@ export async function publicSongViewsAt(
       ...(artwork?.has(post.postId)
         ? { artworkUrl: songArtworkUrl(post.postId) }
         : {}),
+      ...(artist ? { artist } : {}),
       postUrl: `/#song-${post.postId}`,
       transactionHash,
       ...(lyricsText !== undefined ? { lyricsText } : {}),

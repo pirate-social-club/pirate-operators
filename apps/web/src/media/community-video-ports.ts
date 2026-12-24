@@ -141,7 +141,7 @@ export function createCommunityVideoPorts(options: {
           songs: fresh.map((song) => ({
             postId: song.manifest.postId,
             title: song.manifest.title,
-            artist: "",
+            artist: song.artist ?? "",
             artworkSrc: null,
           })),
         };

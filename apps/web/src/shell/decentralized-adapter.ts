@@ -133,6 +133,7 @@ export function projectSongPosts(
       kind: "song",
       title: song.manifest.title,
       mediaTitle: song.manifest.title,
+      mediaArtist: song.artist,
       mediaSrc: songArtworkSrc(song),
       body: "",
       technicalAuthorId: song.manifest.authorId,
@@ -218,6 +219,7 @@ export function createPostProjector(): (
         kind: "song",
         title: song.manifest.title,
         mediaTitle: song.manifest.title,
+        mediaArtist: song.artist,
         mediaSrc: songArtworkSrc(song),
         body: "",
         technicalAuthorId: song.manifest.authorId,
@@ -275,6 +277,7 @@ export function songLibrary(input: {
     return {
     id: song.manifest.postId,
     title: song.manifest.title,
+    artist: song.artist,
     community: input.communityName,
     artwork: songArtworkSrc(song),
     songPath: `/#song-${song.manifest.postId}`,

@@ -28,6 +28,7 @@ export interface PublishedMediaSong {
   /** Server-probed canonical sample count at 48 kHz. */
   durationSamples: number;
   title: string;
+  artist?: string;
   /** Server-owned locator from the verified Posts reader. */
   publication?: SongPublication;
   /** Catalog derivative-use permission; false blocks derivative video posts. */
@@ -263,6 +264,8 @@ export interface MediaFeedItem {
   songKey: string;
   songRevision: number;
   title: string;
+  /** Who the song is by, when its community says so. */
+  artist?: string;
   readyAt: number;
   playbackUrl: string;
   durationMs: number;

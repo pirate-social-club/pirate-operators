@@ -202,6 +202,7 @@ export function createDancePublishedSongProjection(
     return {
       ...await measurePost(post),
       ...(change.title ? { title: change.title } : {}),
+      ...(change.artist ? { artist: change.artist } : {}),
       ...(change.withdrawnAt ? { withdrawn: true as const } : {}),
       publication: { postId: post.postId, manifestSha256: hashJson(post) },
     };

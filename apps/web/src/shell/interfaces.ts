@@ -27,7 +27,8 @@ export interface ShellDanceSongSwitch {
 }
 /** Rejects with a message to show. Resolves once the change is saved. */
 export interface ShellSongOperator {
-  retitle(postId: string, title: string): Promise<void>;
+  /** Without an artist, the one it has stays; an empty one takes it away. */
+  retitle(postId: string, title: string, artist?: string): Promise<void>;
   withdraw(postId: string): Promise<void>;
 }
 export interface ShellCommunityMembership {

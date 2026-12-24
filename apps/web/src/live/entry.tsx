@@ -585,7 +585,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   const songOperator = () =>
     boot() && !settling() && session()?.operator === true
       ? {
-          retitle: (postId: string, title: string) => changeSong(postId, "title", { title }),
+          retitle: (postId: string, title: string, artist?: string) =>
+            changeSong(postId, "title", { title, ...(artist === undefined ? {} : { artist }) }),
           withdraw: (postId: string) => changeSong(postId, "withdraw", {}),
         }
       : undefined;
@@ -1184,7 +1185,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           typeof (item as { audioUrl?: unknown }).audioUrl === "string" &&
           ["string", "undefined"].includes(
             typeof (item as { artworkUrl?: unknown }).artworkUrl,
-          ),
+          ) &&
+          ["string", "undefined"].includes(typeof (item as { artist?: unknown }).artist),
       )
     );
   }

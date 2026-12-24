@@ -157,7 +157,7 @@ function SongCollection(props: {
             song.artwork && failedArtwork() !== song.artwork
               ? song.artwork
               : undefined;
-          const subtitle = () => song.community ?? song.artist;
+          const subtitle = () => song.artist ?? song.community;
           const streak = () =>
             song.currentStreak !== undefined && song.currentStreak > 0
               ? song.currentStreak
@@ -432,7 +432,7 @@ export function YourSongsPage(props: YourSongsPageProps) {
         >
           <Show when={selected()}>
             {(song) => {
-              const subtitle = () => song().community ?? song().artist;
+              const subtitle = () => song().artist ?? song().community;
               const streak = () =>
                 song().currentStreak !== undefined && song().currentStreak! > 0
                   ? song().currentStreak!

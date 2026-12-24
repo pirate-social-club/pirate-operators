@@ -200,10 +200,12 @@ export function CommunityPages(props: CommunityPagesProps) {
     action: SongOperatorAction;
     postId: string;
     title: string;
+    artist?: string;
   } | null>(null);
   const editSong = (action: SongOperatorAction) => {
-    const song = post()?.manifest;
-    if (song) setSongEdit({ action, postId: song.postId, title: song.title });
+    const song = post();
+    if (song)
+      setSongEdit({ action, postId: song.manifest.postId, title: song.manifest.title, artist: song.artist });
   };
   const membership = () => props.integrations?.communityMembership;
   const canPost = () =>
@@ -604,7 +606,7 @@ export function CommunityPages(props: CommunityPagesProps) {
                     : []),
                   ...(props.integrations?.songOperator
                     ? [
-                        { label: "Edit title", run: () => editSong("title") },
+                        { label: "Edit song", run: () => editSong("title") },
                         { label: "Withdraw song", run: () => editSong("withdraw") },
                       ]
                     : []),
@@ -622,6 +624,7 @@ export function CommunityPages(props: CommunityPagesProps) {
                     action={edit().action}
                     postId={edit().postId}
                     title={edit().title}
+                    artist={edit().artist}
                     operator={props.integrations!.songOperator!}
                     onClose={() => setSongEdit(null)}
                     onWithdrawn={() => props.onNavigate("/#/")}
