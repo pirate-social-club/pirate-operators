@@ -11,6 +11,7 @@ export type {
   CommunityCapabilities,
   PublicSongView,
   CommunityFeed,
+  CommunitySongPage,
   CommunityUploadView,
   CommunityJobView,
 } from "../../apps/web/src/api-contract.ts";

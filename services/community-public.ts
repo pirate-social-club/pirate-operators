@@ -20,7 +20,7 @@ import {
 import { proofsAtOnce } from "../packages/community/chain.ts";
 import { together, type PostsProfile } from "../packages/community/post-chain.ts";
 import type { VideoHead } from "../packages/community-media/video-post.ts";
-import { songChanges } from "./song-changes.ts";
+import { songChangeKey, songChanges } from "./song-changes.ts";
 import { songPosts } from "./song-posts.ts";
 import {
   isRegistrationAnchorFallbackAllowed,
@@ -418,6 +418,63 @@ export async function publicSongViewsAt(
     });
   }
   return { views, block };
+}
+/** The songs behind this one, newest first and not yet proved: from the
+ * community's own index, so asking whether there are any waits for no chain. */
+export async function olderSongIds(
+  db: D1Database,
+  communityId: string,
+  after: string,
+  limit: number,
+) {
+  const latest = `latest AS (SELECT r.post_id,r.quarantined,CAST(r.block_number AS INTEGER) AS block,r.log_index
+    FROM public_post_revisions r WHERE r.community_id=?1 AND r.revision=(SELECT MAX(p.revision)
+      FROM public_post_revisions p WHERE p.community_id=?1 AND p.post_id=r.post_id))`;
+  const { results } = await db
+    .prepare(
+      `WITH ${latest} SELECT s.post_id FROM latest s JOIN latest c ON c.post_id=?2
+       WHERE s.quarantined=0 AND (s.block<c.block OR (s.block=c.block AND s.log_index<c.log_index))
+       AND NOT EXISTS(SELECT 1 FROM karaoke_state k WHERE k.key=${songChangeKey("?1", "s.post_id")}
+         AND json_extract(k.value,'$.withdrawnAt') IS NOT NULL)
+       ORDER BY s.block DESC,s.log_index DESC LIMIT ?3`,
+    )
+    .bind(communityId, after, limit)
+    .all<{ post_id: string }>();
+  return results.map((row) => row.post_id);
+}
+/** One page of them. `next` is where the page after it starts, if there is one.
+ * A song that may not be shown yet is left out when it is proved, so a page can
+ * be short and still have a next one. */
+export async function olderSongPage(
+  db: D1Database,
+  communityId: string,
+  after: string,
+  limit: number,
+) {
+  // While the index is read anew the mark can be missing. That is not the end.
+  insist(
+    await db.prepare("SELECT 1 FROM public_post_revisions WHERE community_id=? AND post_id=? LIMIT 1")
+      .bind(communityId, after).first(),
+    "public_index_catching_up",
+    503,
+  );
+  const ids = await olderSongIds(db, communityId, after, limit + 1),
+    page = ids.slice(0, limit);
+  return { page, next: ids.length > limit ? page.at(-1)! : null };
+}
+/** Where a list of the newest songs ends, if songs stand behind it. It is asked
+ * of the index and not of the list, because a list leaves out what it may not
+ * show, and could be empty. The number is the limit in post-index.ts. */
+export async function newestSongsEnd(db: D1Database, communityId: string) {
+  const row = await db
+    .prepare(
+      `SELECT r.post_id FROM public_post_revisions r WHERE r.community_id=?1 AND r.revision=(SELECT MAX(p.revision)
+         FROM public_post_revisions p WHERE p.community_id=?1 AND p.post_id=r.post_id)
+       ORDER BY CAST(r.block_number AS INTEGER) DESC,r.log_index DESC LIMIT 1 OFFSET 99`,
+    )
+    .bind(communityId)
+    .first<{ post_id: string }>();
+  return row && (await olderSongIds(db, communityId, row.post_id, 1)).length ? row.post_id : null;
 }
 /** For the readers above: the songs with these keys, however old. They are
  * looked up once the index is up to date, so a song just posted is found too. */

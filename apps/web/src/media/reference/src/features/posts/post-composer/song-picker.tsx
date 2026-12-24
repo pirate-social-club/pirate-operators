@@ -28,6 +28,7 @@ import {
   Type,
 } from "../../../../../../design-system.ts";
 import { looksLikeSongLink } from "./song-excerpt-link.ts";
+import { LoadAtEnd } from "../../../../../../shell/load-at-end.tsx";
 
 export interface SongPickerItem {
   readonly postId: string;
@@ -167,7 +168,7 @@ export function SongPicker(props: {
       return;
     const generation = loadGeneration;
     setMoreState("loading");
-    void source(communityId, cursor, personaId).then(
+    return source(communityId, cursor, personaId).then(
       (page) => {
         if (generation !== loadGeneration) return;
         setSongs((current) => [...current, ...page.songs]);
@@ -471,6 +472,14 @@ export function SongPicker(props: {
             with no match among loaded songs is exactly when more pages may
             still hold the song the author is looking for. */}
         <Show when={nextCursor() !== null}>
+          <LoadAtEnd
+            load={async () => {
+              // After a failure the button is the way on.
+              if (moreState() === "failed") return false;
+              await loadMore();
+              return moreState() === "idle" && nextCursor() !== null;
+            }}
+          />
           <div class="flex flex-wrap items-center justify-between gap-2 px-2">
             <Show when={moreState() === "failed" || searching()}>
               <Type

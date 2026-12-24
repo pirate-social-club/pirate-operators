@@ -412,3 +412,44 @@ test("replies lost to a revoked token are owned up to once, under the new token"
   assert.equal(asked(), 1);
   assert.deepEqual(f.store.entries("lost-reply:"), []);
 });
+
+test("More songs goes on behind the first list, and Previous songs finds the way back", async (t) => {
+  const f = await botFixture();
+  t.after(f.dispose);
+  // Three lists of the catalogue, as its real one hands them out.
+  const known = await f.catalog.song(actor, "song-one", null),
+    lists: Record<string, { from: number; to: number; next: string | null }> = {
+      "": { from: 0, to: 30, next: "a" }, a: { from: 30, to: 50, next: "b" }, b: { from: 50, to: 55, next: null },
+    };
+  f.catalog.list = async (_who, _grant, after) => {
+    const { from, to, next } = lists[after ?? ""]!;
+    return { drawAt: null, next, songs: Array.from({ length: to - from }, (_, index) =>
+      ({ ...known, key: `song-${from + index}`, title: `Song ${from + index}` })) };
+  };
+  await f.command("/songs");
+  const shown = () => {
+    const { message, messageId } = f.sent.findLast((item) => item.message.kind === "text" && item.message.home)!;
+    assert.ok(message.kind === "text");
+    const buttons = message.buttons!.flat();
+    return { messageId, buttons, songs: buttons.map((button) => button.text).filter((text) => /^Song \d/.test(text)) };
+  };
+  let update = 5000;
+  const press = async (text: string) => {
+    const { buttons, messageId } = shown(), button = buttons.find((item) => item.text === text);
+    if (!button) return false;
+    const id = update++;
+    await f.webhook({ update_id: id, callback_query: { id: `callback-${id}`, from: { id: Number(actor.userId) }, data: button.data,
+      message: { message_id: messageId, from: { id: Number(actor.botId), is_bot: true }, chat: { id: Number(actor.userId), type: "private" } } } });
+    await f.bot.tick();
+    return true;
+  };
+  const pages = [shown().songs];
+  while (pages.length < 20 && await press("More songs")) pages.push(shown().songs);
+  assert.deepEqual(pages.flat(), Array.from({ length: 55 }, (_, index) => `Song ${index}`));
+  assert.ok(pages.every((page) => page.length <= 12));
+  for (const page of pages.slice(0, -1).reverse()) {
+    assert.ok(await press("Previous songs"));
+    assert.deepEqual(shown().songs, page);
+  }
+  assert.equal(await press("Previous songs"), false);
+});

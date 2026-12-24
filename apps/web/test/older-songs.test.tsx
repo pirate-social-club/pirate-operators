@@ -1,0 +1,312 @@
+// Songs behind the newest ones, through the real app entry with only HTTP and
+// the browser's own scroll watcher stubbed. Ways this can fail:
+//  1. Scrolling to the end of the community page or Your Songs loads nothing.
+//  2. A page is read before anybody is near the end.
+//  3. A song comes twice, or one falls out when a new song moves the feed on.
+//  4. A failed page is asked for again and again, or never again.
+//  5. A new button appears.
+//  6. A song withdrawn by the operator stays in the list, because the feed
+//     never named it.
+//  7. The names of the authors go away when there are many of them, are asked
+//     for again with every page, or are lost for good after one failure.
+//  8. The video picker or the author's page stops at the first page.
+import { render } from "@solidjs/web";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import type { CommunityFeed } from "../src/api-contract.ts";
+import { captureCommunityOwner, type CommunityHostContext } from "../src/media/community-contracts.ts";
+import { createCommunityVideoPorts } from "../src/media/community-video-ports.ts";
+import { SongPicker } from "../src/media/reference/src/features/posts/post-composer/song-picker.tsx";
+import { ProfileActivity } from "../src/shell/reference/profile-activity.tsx";
+
+vi.setConfig({ testTimeout: 120_000, hookTimeout: 120_000 });
+
+const id = "0x" + "1".repeat(64), author = "0x" + "3".repeat(64);
+const postId = (n: number) => "0x" + n.toString(16).padStart(64, "0");
+const singer = (n: number) => "0x" + (0xa000 + n).toString(16).padStart(64, "0");
+const song = (n: number) => ({
+  manifest: { schema: "pirate.community-post/3", postId: postId(n), authorId: manyAuthors ? singer(n) : author, title: `Song number ${n}.`, language: "en", rating: "general" },
+  audioUrl: `/api/public/posts/${postId(n)}/audio`, postUrl: `/#song-${postId(n)}`, transactionHash: id,
+});
+const profile = (authorId: string) => ({ schema: "pirate.community-profile/1", communityId: id, authorId, revision: 1,
+  displayName: `Singer ${Number(BigInt(authorId)) - 0xa000}.`, bio: null, avatarRef: null, coverRef: null });
+/** All songs, newest first. The feed lists the first four, a page has three. */
+let first: number, size: number, manyAuthors: boolean, asked: string[][], refuseAuthor: string | undefined;
+let all: number[], pages: string[], failing: boolean, signedIn: boolean, operator: boolean;
+let dispose: (() => void) | undefined, host: HTMLElement;
+const ends = new Set<{ node: Element; tell: (near: boolean) => void }>();
+
+class Watcher {
+  mine = new Set<{ node: Element; tell: (near: boolean) => void }>();
+  private readonly told: IntersectionObserverCallback;
+  constructor(told: IntersectionObserverCallback) { this.told = told; }
+  observe(node: Element) {
+    const end = { node, tell: (near: boolean) =>
+      this.told([{ isIntersecting: near, target: node } as IntersectionObserverEntry], this as unknown as IntersectionObserver) };
+    this.mine.add(end);
+    if (node.hasAttribute("data-list-end")) ends.add(end);
+  }
+  unobserve() {}
+  disconnect() { for (const end of this.mine) ends.delete(end); }
+  takeRecords() { return []; }
+}
+const scroll = (near: boolean) => { for (const end of [...ends]) end.tell(near); };
+
+async function answer(input: RequestInfo | URL): Promise<Response> {
+  const url = new URL(input instanceof Request ? input.url : String(input), location.href);
+  const feed = { communityId: id, name: "Harbor Collective", posts: all.slice(0, first).map(song), livePosts: [],
+    ...(all.length > first ? { older: postId(all[first - 1]!) } : {}) };
+  const withdrawn = /^\/api\/operator\/songs\/(0x[0-9a-f]{64})\/withdraw$/.exec(url.pathname);
+  if (withdrawn) {
+    all = all.filter((n) => postId(n) !== withdrawn[1]);
+    return Response.json({});
+  }
+  if (url.pathname === "/api/public/authors") {
+    const ids = url.searchParams.get("ids")!.split(",");
+    asked.push(ids);
+    if (ids.length > 32) return Response.json({ error: "invalid_profile_authors" }, { status: 400 });
+    if (refuseAuthor && ids.includes(refuseAuthor)) {
+      refuseAuthor = undefined;
+      return Response.json({ error: "internal_error" }, { status: 500 });
+    }
+    return Response.json({ schema: "pirate.community-profile-list/1", communityId: id, profiles: ids.map(profile) });
+  }
+  switch (url.pathname) {
+    case "/api/session":
+      return signedIn ? Response.json({ authenticated: true, authorId: author, mossAddress: "0x" + "4".repeat(40), csrf: "c",
+        creator: null, pendingConnection: null, publicResults: "on", publisher: false, operator }) : Response.json({ error: "session_required" }, { status: 401 });
+    case "/.well-known/pirate-client.json":
+      return Response.json({ schema: "pirate.community-client-config/1", communityId: id, canonicalOrigin: location.origin,
+        apiBase: "/api", protocolVersions: [5], defaultLanguage: "en", supportedLanguages: ["en"], mirrors: [] });
+    case "/api/public/community": return Response.json(feed);
+    case "/api/feed": return Response.json({ schema: "pirate.community-feed/1", ...feed });
+    case "/api/capabilities":
+      return Response.json({ schema: "pirate.community-capabilities/1", signIn: true, learningServiceMode: "internal", policyVersion: "x" });
+    case "/api/public/songs": {
+      const after = url.searchParams.get("after")!;
+      pages.push(after);
+      if (failing) return Response.json({ error: "posts_not_confirmed" }, { status: 503 });
+      const from = all.findIndex((n) => postId(n) === after) + 1, page = all.slice(from, from + size);
+      return Response.json({ schema: "pirate.community-songs/1", communityId: id, posts: page.map(song),
+        next: from + size < all.length ? postId(page.at(-1)!) : null });
+    }
+  }
+  return Response.json({ error: "not_found" }, { status: 404 });
+}
+async function open(url: string) {
+  history.replaceState(null, "", url);
+  host = document.body.appendChild(document.createElement("div"));
+  host.id = "app";
+  vi.resetModules();
+  dispose = (await import("../src/live/entry.tsx")).disposeApplication;
+}
+const shown = () => [...new Set([...host.textContent!.matchAll(/Song number (\d+)\./g)].map((match) => Number(match[1])))];
+const listed = () => [...host.textContent!.matchAll(/Song number (\d+)\./g)].map((match) => Number(match[1]));
+const soon = (check: () => void) => vi.waitFor(check, { timeout: 30_000, interval: 50 });
+const quiet = () => new Promise((done) => setTimeout(done, 300));
+
+beforeEach(() => {
+  all = [10, 9, 8, 7, 6, 5, 4, 3, 2, 1];
+  first = 4;
+  size = 3;
+  manyAuthors = false;
+  asked = [];
+  refuseAuthor = undefined;
+  pages = [];
+  failing = signedIn = operator = false;
+  vi.stubGlobal("fetch", answer);
+  vi.stubGlobal("IntersectionObserver", Watcher);
+  localStorage.clear();
+});
+afterEach(() => {
+  dispose?.();
+  dispose = undefined;
+  ends.clear();
+  vi.unstubAllGlobals();
+  document.body.replaceChildren();
+});
+
+test("the community page goes on when somebody scrolls to its end", async () => {
+  await open("/#/community");
+  await soon(() => expect(shown()).toEqual([10, 9, 8, 7]));
+  const buttons = () => new Set([...host.querySelectorAll("button")].map((button) => button.textContent!.trim()));
+  const before = buttons();
+  await soon(() => expect(ends.size).toBeGreaterThan(0));
+  await quiet();
+  expect(pages).toEqual([]);
+  scroll(true);
+  await soon(() => expect(shown()).toEqual([10, 9, 8, 7, 6, 5, 4, 3, 2, 1]));
+  expect(pages).toEqual([postId(7), postId(4)]);
+  expect(listed()).toHaveLength(10);
+  await soon(() => expect(ends.size).toBe(0));
+  expect(buttons()).toEqual(before);
+});
+
+test("Your Songs goes on in the same way", async () => {
+  signedIn = true;
+  await open("/#/songs");
+  await soon(() => expect(shown()).toHaveLength(4));
+  await soon(() => expect(ends.size).toBeGreaterThan(0));
+  scroll(true);
+  await soon(() => expect([...shown()].sort((a, b) => b - a)).toEqual(all));
+});
+
+test("150 authors keep their names over several pages, and each is asked for once", async () => {
+  all = Array.from({ length: 150 }, (_, index) => 150 - index);
+  first = 100;
+  size = 20;
+  manyAuthors = true;
+  refuseAuthor = singer(45);
+  const named = () => new Set([...host.textContent!.matchAll(/Singer (\d+)\./g)].map((match) => Number(match[1])));
+  await open("/#/community");
+  await soon(() => expect(named().size).toBe(100));
+  await soon(() => expect(ends.size).toBeGreaterThan(0));
+  // One page, whose names cannot be read. The names above it stay.
+  scroll(true);
+  scroll(false);
+  await soon(() => expect(shown()).toHaveLength(120));
+  await soon(() => expect(refuseAuthor).toBeUndefined());
+  await quiet();
+  expect(named().size).toBeGreaterThanOrEqual(100);
+  scroll(true);
+  await soon(() => expect(shown()).toHaveLength(150));
+  await soon(() => expect([...named()].sort((a, b) => b - a)).toEqual(all));
+  expect(asked.every((ids) => ids.length <= 32)).toBe(true);
+  const times = new Map<string, number>();
+  for (const one of asked.flat()) times.set(one, (times.get(one) ?? 0) + 1);
+  // Only the ones that failed were asked for a second time.
+  expect([...times].filter(([, count]) => count > 1).map(([one]) => one).sort())
+    .toEqual(asked.find((ids) => ids.includes(singer(45)))!.slice().sort());
+});
+
+test("a failed page is tried again for somebody who waits at the end", async () => {
+  await open("/#/community");
+  await soon(() => expect(ends.size).toBeGreaterThan(0));
+  const real = setTimeout;
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  // The page's own work goes on in real time, only its waiting does not.
+  const pass = async (ms: number) => {
+    await vi.advanceTimersByTimeAsync(ms);
+    // Two frames are drawn between one page and the next.
+    await new Promise((done) => real(done, 40));
+  };
+  try {
+    failing = true;
+    scroll(true);
+    await pass(10_000);
+    expect(pages).toHaveLength(1);
+    failing = false;
+    await pass(5_000);
+    expect(pages.length).toBeGreaterThan(1);
+    for (let n = 0; n < 200 && shown().length < 10; n++) await pass(20);
+    expect(shown()).toEqual(all);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("a failed page waits until somebody scrolls to the end again", async () => {
+  await open("/#/community");
+  await soon(() => expect(ends.size).toBeGreaterThan(0));
+  failing = true;
+  scroll(true);
+  await soon(() => expect(pages.length).toBeGreaterThan(0));
+  await quiet();
+  const asked = pages.length;
+  await quiet();
+  expect(pages).toHaveLength(asked);
+  expect(shown()).toEqual([10, 9, 8, 7]);
+  failing = false;
+  scroll(false);
+  scroll(true);
+  await soon(() => expect(shown()).toEqual(all));
+});
+
+test("a new song moves the feed on and no older one falls out", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date", "performance"] });
+  try {
+    await open("/#/community");
+    await soon(() => expect(ends.size).toBeGreaterThan(0));
+    scroll(true);
+    await soon(() => expect(shown()).toEqual(all));
+    all = [12, 11, ...all];
+    for (let n = 0; n < 40 && shown().length < 12; n++) {
+      await vi.advanceTimersByTimeAsync(5_000);
+      await quiet();
+    }
+    expect(listed()).toEqual(all);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("a song that the operator withdraws leaves the older ones too", async () => {
+  // The menu calls it, and jsdom has none.
+  Element.prototype.scrollIntoView ??= () => {};
+  signedIn = operator = true;
+  await open("/#/community");
+  await soon(() => expect(ends.size).toBeGreaterThan(0));
+  scroll(true);
+  await soon(() => expect(shown()).toEqual(all));
+  location.hash = `#song-${postId(3)}`;
+  const key = (node: Element) => {
+    (node as HTMLElement).focus();
+    node.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+  };
+  await soon(() => expect(shown()).toEqual([3]));
+  await soon(() => {
+    if (!document.querySelector('[role="menu"]')) key(host.querySelector('#app-content [aria-haspopup]')!);
+    expect(document.querySelector('[role="menu"]')).toBeTruthy();
+  });
+  key([...document.querySelectorAll('[role="menuitem"]')].find((item) => item.textContent!.trim() === "Withdraw song")!);
+  const confirm = () => [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')]
+    .find((button) => button.textContent!.trim() === "Withdraw")!;
+  await soon(() => expect(confirm()).toBeTruthy());
+  confirm().click();
+  await soon(() => expect(all).not.toContain(3));
+  await soon(() => expect(location.hash).not.toContain("song-"));
+  location.hash = "#/community";
+  await soon(() => expect(shown()).toEqual([10, 9, 8, 7, 6, 5, 4, 2, 1]));
+});
+
+test("the video picker reads on, also with a song that a link put last", async () => {
+  let feed: CommunityFeed = { schema: "pirate.community-feed/1", communityId: id, older: "a",
+    posts: [10, 9, 1].map(song) as unknown as CommunityFeed["posts"] };
+  const rest = [[8, 7], [6, 5]];
+  const context = (): CommunityHostContext => ({
+    community: { id, name: "Harbor Collective", origin: location.origin }, language: "en",
+    session: { authenticated: true, authorId: author, mossAddress: "0x" + "4".repeat(40), csrf: "c" } as CommunityHostContext["session"],
+    owner: { accountId: "11111111-1111-4111-8111-111111111111", authorId: author, communityId: id, generation: "g" },
+    capabilities: {} as CommunityHostContext["capabilities"], feed,
+    olderSongs: async () => {
+      const next = rest.shift()!, posts = [...feed.posts.slice(0, -1), ...next.map(song), feed.posts.at(-1)!];
+      const { older: _, ...ended } = feed;
+      feed = { ...(rest.length ? feed : ended), posts: posts as CommunityFeed["posts"] };
+      return rest.length > 0;
+    },
+  });
+  const owner = captureCommunityOwner(context), unused = {} as never,
+    { ports } = createCommunityVideoPorts({ owner, http: unused, media: unused, storage: unused });
+  host = document.body.appendChild(document.createElement("div"));
+  dispose = render(() => <SongPicker communityId={id} personaId="member" source={ports.songPicker}
+    preview={async () => "blob:x"} onPick={() => {}} onLink={() => {}} />, host);
+  await soon(() => expect(ends.size).toBe(1));
+  scroll(true);
+  await soon(() => expect(shown()).toEqual([10, 9, 1, 8, 7, 6, 5]));
+  expect(host.textContent).not.toContain("couldn’t load");
+});
+
+test("the author's page reads on by itself", async () => {
+  const item = (n: number) => ({ kind: "post" as const, activity_id: `a${n}`, community_id: id,
+    post: { id: postId(n), title: `Song number ${n}.`, author: "Author" } as never });
+  const asked: (string | null)[] = [];
+  host = document.body.appendChild(document.createElement("div"));
+  dispose = render(() => <ProfileActivity profileId="p" dependencies={{ loadPage: async ({ cursor }) => {
+    asked.push(cursor);
+    const from = Number(cursor ?? 0);
+    return { items: [from, from + 1].map(item), next_cursor: from < 4 ? String(from + 2) : null };
+  } }} />, host);
+  await soon(() => expect(ends.size).toBe(1));
+  expect(asked).toEqual([null]);
+  scroll(true);
+  await soon(() => expect(asked).toEqual([null, "2", "4"]));
+});
