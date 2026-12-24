@@ -102,10 +102,10 @@ export async function livePayerApi(
     const opened = await db.prepare(
       `INSERT INTO login_challenges(challenge_id,community_id,community_origin,subject,message,expires_at)
        SELECT ?,community_id,?,subject,?,expires_at FROM login_challenges
-       WHERE challenge_id=? AND community_origin=? AND consumed=0 AND expires_at>?`,
+       WHERE challenge_id=? AND community_origin=? AND consumed=0 AND expires_at>? RETURNING 1`,
     ).bind(hashText(value), sessionScope(context, { kind: "live-payment", handle }), csrf,
-      session.id, sessionScope(context, link), at).run();
-    insist(opened.meta.changes === 1, "session_required", 401);
+      session.id, sessionScope(context, link), at).all();
+    insist(opened.results.length === 1, "session_required", 401);
     return answer({ sponsorUrl: "/api/public/live-payment/" + handle },
       payerCookie(value, Math.floor((session.expiresAtMs - at) / 1000)));
   }
@@ -142,15 +142,16 @@ export async function livePayerApi(
   insist(await verifyMessage({ address: row.subject, message: row.message, signature: signature as Hex }).catch(() => false),
     "invalid_login_signature", 401);
   const value = token(), csrf = token(), at = now();
+  // The rows themselves: meta.changes also counts what the learning triggers write.
   const [opened, used] = await db.batch([
     db.prepare(
       `INSERT INTO login_challenges(challenge_id,community_id,community_origin,subject,message,expires_at)
        SELECT ?,community_id,?,subject,?,? FROM login_challenges
-       WHERE challenge_id=? AND community_origin=? AND consumed=0 AND expires_at>?`,
+       WHERE challenge_id=? AND community_origin=? AND consumed=0 AND expires_at>? RETURNING 1`,
     ).bind(hashText(value), sessionScope(context, link), csrf, at + SESSION_S * 1000, id, linkUrl(context, link), at),
-    db.prepare("UPDATE login_challenges SET consumed=1 WHERE challenge_id=? AND consumed=0 AND expires_at>?").bind(id, at),
+    db.prepare("UPDATE login_challenges SET consumed=1 WHERE challenge_id=? AND consumed=0 AND expires_at>? RETURNING 1").bind(id, at),
   ]);
-  if (opened!.meta.changes !== 1 || used!.meta.changes !== 1)
+  if (opened!.results.length !== 1 || used!.results.length !== 1)
     throw new CommunityError("expired_or_replayed_challenge", 401);
   return answer(await signedIn(row.subject, csrf), payerCookie(value, SESSION_S));
 }
