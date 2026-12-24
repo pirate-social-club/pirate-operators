@@ -1,0 +1,14 @@
+name: probe-design-post-setup
+# Probe branch only, never to be merged.
+on:
+  push:
+    branches: ["probe/design-post-setup-*"]
+permissions:
+  contents: read
+jobs:
+  web:
+    uses: ./.github/workflows/web.yml
+  karaoke:
+    uses: ./.github/workflows/karaoke.yml
+  wizard:
+    uses: ./.github/workflows/community-wizard.yml
