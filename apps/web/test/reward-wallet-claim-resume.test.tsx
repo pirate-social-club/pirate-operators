@@ -2,6 +2,7 @@
 import { render } from "@solidjs/web";
 import { createRoot } from "solid-js";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { toast, Toaster } from "../src/design-system.ts";
 import { LiveRewardWallet } from "../src/live/rewards.tsx";
 import { useRewardWalletController } from "../src/wallet/use-reward-wallet.ts";
 import { CommunityRequestError } from "../src/live/api.ts";
@@ -919,7 +920,10 @@ describe("Wallet claimFromRow post-claim refresh failure vs actual claim failure
     };
 
     const host = mount(() => (
-      <LiveRewardWallet csrf="csrf-claim-refresh-drop" onExit={() => {}} data={data} />
+      <>
+        <LiveRewardWallet csrf="csrf-claim-refresh-drop" onExit={() => {}} data={data} />
+        <Toaster />
+      </>
     ));
     await vi.waitFor(() => {
       expect(host.querySelector("[data-wallet-hub]")).not.toBeNull();
@@ -942,19 +946,17 @@ describe("Wallet claimFromRow post-claim refresh failure vs actual claim failure
     ).toBeUndefined();
     expect(host.textContent).not.toContain("Couldn’t confirm the claim");
     expect(host.textContent).not.toContain("Failed to fetch");
-    expect(host.querySelector('[role="alert"]')?.textContent).toContain(
-      "Balances couldn’t be read. These may be out of date.",
+    await vi.waitFor(() =>
+      expect(document.body.textContent).toContain(
+        "Couldn’t refreshThese are the numbers from before.",
+      ),
     );
 
-    const retryBtn = Array.from(host.querySelectorAll("button")).find(
-      (b) => b.textContent?.trim() === "Try again",
-    )!;
-    expect(retryBtn).toBeDefined();
-    retryBtn.click();
+    host.querySelector<HTMLButtonElement>('button[aria-label="Refresh balances"]')!.click();
 
-    await vi.waitFor(() => {
-      expect(host.querySelector('[role="alert"]')).toBeNull();
-    });
+    await vi.waitFor(() =>
+      expect(document.body.textContent).not.toContain("Couldn’t refresh"),
+    );
     expect(claimCalls).toBe(1);
     expect(walletCalls).toBe(3);
     expect(host.textContent).toContain("Waiting to be paid. The community pays each prize by hand.");

@@ -14,8 +14,8 @@ const walletEn = {
   signInAgainNotice: "Sign in again to view your wallet.",
   rewardUnavailable: "This reward can no longer be claimed.",
   openingRecovery: "Didn’t open. Press Claim again.",
-  networkRefresh:
-    "Balances couldn’t be read. These may be out of date.",
+  refreshFailed: "Couldn’t refresh",
+  refreshFailedLine: "These are the numbers from before.",
   networkAction:
     "Could not reach the community. Check your connection and try again.",
   stepFailed: "This step could not complete. Refresh to check again.",
@@ -65,8 +65,8 @@ const walletAr: MessageCatalog<WalletStatusKey> = {
   signInAgainNotice: "سجّل الدخول مرة أخرى لعرض محفظتك.",
   rewardUnavailable: "لم يعد بالإمكان المطالبة بهذه المكافأة.",
   openingRecovery: "لم يُفتح. اضغط على Claim مرة أخرى.",
-  networkRefresh:
-    "تعذّرت قراءة الأرصدة. قد لا تكون هذه المبالغ محدّثة.",
+  refreshFailed: "تعذّر التحديث",
+  refreshFailedLine: "هذه هي الأرقام السابقة.",
   networkAction:
     "تعذّر الوصول إلى المجتمع. تحقّق من اتصالك وحاول مرة أخرى.",
   stepFailed: "تعذّر إكمال هذه الخطوة. حدّث المحفظة للتحقّق مرة أخرى.",

@@ -66,15 +66,11 @@ function isBrowserNetworkError(error: unknown): boolean {
 
 function walletActionNotice(
   error: unknown,
-  isRefresh: boolean,
   locale: LocaleCode,
 ): { text: string; localized: boolean } {
   if (isBrowserNetworkError(error)) {
     return {
-      text: walletStatusMessage(
-        locale,
-        isRefresh ? "networkRefresh" : "networkAction",
-      ),
+      text: walletStatusMessage(locale, "networkAction"),
       localized: true,
     };
   }
@@ -140,7 +136,8 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     [verifierOpened, setVerifierOpened] = createSignal(false),
     [qr, setQr] = createSignal(""),
     [failedPolls, setFailedPolls] = createSignal(0),
-    [refreshFailed, setRefreshFailed] = createSignal(false),
+    // Counted, so that a second failure is said again. Zero: the numbers are current.
+    [failedRefreshes, setFailedRefreshes] = createSignal(0),
     [authorityLost, setAuthorityLost] = createSignal(false);
   const clearNotice = () => {
     setNoticeText("");
@@ -154,6 +151,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     setNotice(t(key), true);
   };
   let refreshSerial = 0,
+    refreshFailures = 0,
     verificationSerial = 0,
     busySerial = 0,
     reloadingAccount = false,
@@ -163,6 +161,9 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     codeRequest: AbortController | undefined,
     pendingPopup: Window | null = null,
     timer: ReturnType<typeof setTimeout> | undefined;
+  const refreshed = () => void setFailedRefreshes(0);
+  /** The numbers stay, and the page says that they are from before. */
+  const refreshFailed = () => void setFailedRefreshes(++refreshFailures);
   function closePopup(target?: Window | null) {
     if (!target) return;
     try {
@@ -212,7 +213,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     setVerifierOpened(false);
     setQr("");
     setFailedPolls(0);
-    setRefreshFailed(false);
+    refreshed();
     setView(null);
     setCredits([]);
     setLoadState("failed");
@@ -300,7 +301,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     } catch (error) {
       if (superseded() && !rewardAuthorityLost(error)) return;
       if (belongs() && !rewardAuthorityLost(error)) {
-        if (view()) setRefreshFailed(true);
+        if (view()) refreshFailed();
         else setLoadState("failed");
       }
       throw error;
@@ -323,7 +324,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     } catch (error) {
       if (superseded() && !rewardAuthorityLost(error)) return;
       if (belongs() && !rewardAuthorityLost(error)) {
-        if (view()) setRefreshFailed(true);
+        if (view()) refreshFailed();
         else setLoadState("failed");
       }
       throw error;
@@ -345,7 +346,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
       setVerifyingCreditId(null);
       setQr("");
       setFailedPolls(0);
-      setRefreshFailed(false);
+      refreshed();
       setView(null);
       setCredits([]);
       setLoadState("reloading");
@@ -354,12 +355,15 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
       else location.replace("/wallet");
       return;
     }
-    setView(wallet);
+    // The server could not read this balance. The last one it read stays.
+    const kept = wallet.balanceAtomic === null ? (previous?.balanceAtomic ?? null) : null;
+    setView(kept === null ? wallet : { ...wallet, balanceAtomic: kept });
     setCredits(rows);
     setLoadState("ready");
     // A read that nobody asked for leaves the words of a claim alone.
-    if (!keepNotice || refreshFailed()) clearNotice();
-    setRefreshFailed(false);
+    if (!keepNotice) clearNotice();
+    if (kept === null) refreshed();
+    else refreshFailed();
   }
   async function refresh() {
     const serial = verificationSerial;
@@ -372,6 +376,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
   async function perform(action: () => Promise<void>, current = active) {
     if (!current()) return;
     const serial = ++busySerial;
+    const failures = refreshFailures;
     const ownsBusy = () => current() && serial === busySerial;
     setBusy(true);
     try {
@@ -380,13 +385,10 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
       if (ownsBusy() && rewardAuthorityLost(error)) loseAuthority();
       else if (ownsBusy()) {
         if (!view()) setLoadState("failed");
-        const next = walletActionNotice(
-          error,
-          // Only balances still on screen can be out of date.
-          (action === refresh || action === readBalance) && view() !== null,
-          locale,
-        );
-        setNotice(next.text, next.localized);
+        if (refreshFailures === failures) {
+          const next = walletActionNotice(error, locale);
+          setNotice(next.text, next.localized);
+        }
       }
     } finally {
       if (ownsBusy()) {
@@ -494,7 +496,6 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
       setVerifierOpened(false);
       setQr("");
       // The sheet stays and says so; another scan of this palm changes nothing.
-      setRefreshFailed(false);
       setLocalizedNotice("subjectConflict");
       setPromptCreditId(creditId);
       try {
@@ -787,7 +788,6 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     },
     openClaimPrompt(creditId: string) {
       if (!active()) return;
-      setRefreshFailed(false);
       clearNotice();
       setPromptCreditId(creditId);
     },
@@ -807,7 +807,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     },
     qr: () => (active() ? qr() : ""),
     failedPolls,
-    refreshFailed: () => active() && refreshFailed(),
+    failedRefreshes: () => (active() ? failedRefreshes() : 0),
     summary: () => (active() ? summary() : null),
     refresh,
     refreshAfterSend,
@@ -852,6 +852,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
         }
       }
       if (currentVerification(serial)) {
+        const failures = refreshFailures;
         try {
           await refreshWallet(() => currentVerification(serial));
         } catch (error) {
@@ -860,7 +861,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
           }
           // The claim itself succeeded and passed owner checks; only the
           // post-claim refresh failed. Retain the returned credit locally and
-          // surface a retryable refresh error instead of claiming failure.
+          // say that the numbers are old instead of claiming failure.
           const current = credits();
           const nextCredits = current.some(
             (item) => item.credit_id === result.credit.credit_id,
@@ -873,9 +874,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
             : [...current, result.credit];
           if (view()) rewardSummary(view()!, nextCredits);
           setCredits(nextCredits);
-          setRefreshFailed(true);
-          const next = walletActionNotice(error, true, locale);
-          setNotice(next.text, next.localized);
+          if (refreshFailures === failures) refreshFailed();
         }
       }
       if (!currentVerification(serial))

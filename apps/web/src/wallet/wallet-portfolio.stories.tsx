@@ -2,6 +2,7 @@ import type { Meta, StoryObj } from "storybook-solidjs-vite";
 import { onCleanup } from "solid-js";
 import { expect, fn, userEvent, within } from "storybook/test";
 import { deviceRunsVerifierApp } from "../lib/verifier-device.ts";
+import { toast, Toaster } from "../design-system.ts";
 import { LiveRewardWallet } from "../live/rewards.tsx";
 import { WalletPage, type WalletPageProps } from "../live/wallet-page.tsx";
 import { VerifySheet } from "../verification/verify-sheet.tsx";
@@ -20,6 +21,7 @@ function WalletRouteFixture(props: {
       ? null
       : `${location.pathname}${location.search}${location.hash}`;
   onCleanup(() => {
+    toast.clear();
     if (
       initialUrl &&
       typeof location !== "undefined" &&
@@ -36,6 +38,7 @@ function WalletRouteFixture(props: {
         data={createWalletStoryData(props.scenario)}
         locale={props.locale}
       />
+      <Toaster />
     </div>
   );
 }
@@ -300,6 +303,32 @@ export const ClaimOpeningRecovery: Story = {
   },
 };
 
+/** The numbers stay, and the toast says that they are from before. */
+export const RefreshFailed: Story = {
+  args: { scenario: "refresh-failure" },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.click(
+      await canvas.findByRole("button", { name: "Refresh balances" }),
+    );
+    await expect(
+      await canvas.findByText("These are the numbers from before."),
+    ).toBeVisible();
+    await expect(canvas.getByText("$12.40")).toBeVisible();
+  },
+};
+
+export const RefreshFailedArabic: Story = {
+  args: { scenario: "refresh-failure", locale: "ar" },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.click(
+      await canvas.findByRole("button", { name: "Refresh balances" }),
+    );
+    await expect(await canvas.findByText("هذه هي الأرقام السابقة.")).toBeVisible();
+  },
+};
+
 export const RefreshFailureRecovery: Story = {
   args: { scenario: "refresh-failure" },
   play: async ({ canvasElement }) => {
@@ -308,14 +337,11 @@ export const RefreshFailureRecovery: Story = {
     await userEvent.click(
       canvas.getByRole("button", { name: "Refresh balances" }),
     );
-    const alert = await canvas.findByRole("alert");
-    await expect(alert).toHaveTextContent(
-      "Balances couldn’t be read. These may be out of date.",
-    );
-    await expect(alert).not.toHaveTextContent("Failed to fetch");
+    await expect(await canvas.findByText("Couldn’t refresh")).toBeVisible();
+    await expect(canvas.queryByText(/Failed to fetch/)).toBeNull();
     await expect(canvas.getByText("$12.40")).toBeVisible();
-    await userEvent.click(canvas.getByRole("button", { name: "Try again" }));
-    await expect(canvas.queryByRole("alert")).toBeNull();
+    await userEvent.click(canvas.getByRole("button", { name: "Refresh balances" }));
+    await waitFor(() => expect(canvas.queryByText("Couldn’t refresh")).toBeNull());
     await expect(canvas.getByText("$12.40")).toBeVisible();
   },
 };

@@ -1,9 +1,9 @@
 // Established WalletPortfolio page composition with explicit decentralized account/reward/MOSS ports.
-import { createMemo, Show } from "solid-js";
+import { createEffect, createMemo, Show } from "solid-js";
 import { deviceRunsVerifierApp } from "../lib/verifier-device.ts";
 import { ErrorState } from "../ui/error-state.tsx";
 import { WalletSkeleton } from "../ui/wallet-skeleton.tsx";
-import { Button, Type } from "../design-system.ts";
+import { toast, Type } from "../design-system.ts";
 import { liveStatusLocaleAttrs } from "../live-status-locale.ts";
 import {
   walletStatusMessage,
@@ -32,6 +32,20 @@ export function LiveRewardWallet(props: LiveRewardWalletProps) {
       : { lang: undefined, dir: "ltr" as const };
   const t = (key: WalletStatusKey) =>
     walletStatusMessage(wallet.locale, key);
+  // It stays until a refresh succeeds or it is closed, because the numbers stay
+  // old for as long. It would cover the buttons of a sheet, so it waits for one.
+  createEffect(
+    () => (wallet.intent() || wallet.promptCreditId() ? 0 : wallet.failedRefreshes()),
+    (failures) => {
+      if (!failures) return;
+      const shown = toast.error(t("refreshFailed"), {
+        description: t("refreshFailedLine"),
+        persistent: true,
+      });
+      // Leaving the page also comes through here, where state may not be written.
+      return () => queueMicrotask(() => toast.dismiss(shown));
+    },
+  );
   const presentation = createMemo(() =>
     wallet.view()
       ? walletPortfolioView(wallet.view()!, wallet.credits(), props.identity)
@@ -178,7 +192,7 @@ export function LiveRewardWallet(props: LiveRewardWalletProps) {
           wallet.notice()
         }
       >
-        <div class="mx-auto mt-3 flex w-full max-w-[640px] flex-wrap items-center justify-between gap-3">
+        <div class="mx-auto mt-3 w-full max-w-[640px]">
           <Type
             role="alert"
             class="text-destructive-text"
@@ -187,19 +201,6 @@ export function LiveRewardWallet(props: LiveRewardWalletProps) {
           >
             {wallet.notice()}
           </Type>
-          <Show when={wallet.refreshFailed()}>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              lang={statusAttrs.lang}
-              dir={statusAttrs.dir}
-              disabled={wallet.busy()}
-              onClick={() => void wallet.run(wallet.refresh)}
-            >
-              {t("tryAgain")}
-            </Button>
-          </Show>
         </div>
       </Show>
       <Show when={!wallet.intent() ? wallet.promptCreditId() : null}>
