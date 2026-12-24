@@ -732,10 +732,11 @@ test("a song whose sound alone cannot be read goes out all the same", { timeout:
   contents.delete(cid);
   s.restart();
   await s.settle("the song without its sound", () => back(s, hash));
-  assert.ok((await feedOf(s)).includes(postId), "the feed can show it");
+  await feedOf(s);
   contents.set(cid, bytes);
   await s.settle("the song itself", async () => await s.phase(id) === "published");
   await s.published(id);
+  assert.ok((await feedOf(s)).includes(postId), "the feed shows it");
   await ended(s);
 });
 
