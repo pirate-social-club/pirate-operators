@@ -86,7 +86,8 @@ test("only the operator withdraws a song, and it leaves the site at once", { tim
 
   assert.equal((await send(operator, `${path}/withdraw`, {})).status, 200);
   assert.deepEqual(await titles(), []);
-  for (const gone of [audio, `/api/public/posts/${postId}`, `/api/public/posts/${postId}/proof`])
+  const unknown = `/api/public/posts/0x${"de".repeat(32)}`;
+  for (const gone of [audio, `/api/public/posts/${postId}`, `/api/public/posts/${postId}/proof`, unknown])
     assert.deepEqual(await refusal(await get(gone)), [404, "public_song_not_found"]);
   const stored = () => db.prepare("SELECT value FROM karaoke_state WHERE key LIKE 'publicSong:%'").first("value");
   const first = await stored();

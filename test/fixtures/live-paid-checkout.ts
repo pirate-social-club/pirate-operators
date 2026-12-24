@@ -732,7 +732,12 @@ export async function checkPaidOrders(
     assert.equal(await count(), 0);
     finalized = 20;
     room(0);
-    await full(await post(go, host));
+    // Three days more than a start needs. The host learns when they are over.
+    ttl = minimum + 3 * 86_400;
+    const waits = await post(go, host);
+    assert.deepEqual([waits.status, await waits.json()],
+      [503, { error: "live_disk_full", startByMs: now + 3 * 86_400_000 - 5_000 }]);
+    ttl = minimum;
     assert.equal(await count(), 0);
     await check(host, "ready");
     room(1);

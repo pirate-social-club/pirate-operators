@@ -123,9 +123,9 @@ export async function studyPublicationFixture(
           ),
         );
       },
-      async publication(id: string) {
+      async publication(id: string, headers = auth) {
         return json<{ state: string; receipt: StudyPublicationReceipt | null }>(
-          await f.call(lessonPath(id) + "/publication", { headers: auth }),
+          await f.call(lessonPath(id) + "/publication", { headers }),
         );
       },
       async readResults() {
