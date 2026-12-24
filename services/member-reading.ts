@@ -3,10 +3,8 @@ import type { PublicResultStore } from "./public-result-store.ts";
 
 const MEMBER_PATHS = new Set([
   "/api/session",
-  "/api/capabilities",
   "/api/study/song",
   "/api/dance/catalogue",
-  "/api/media/capability",
   "/api/rewards/offers",
   "/api/rewards/wallet",
   "/api/rewards/credits",
@@ -20,8 +18,9 @@ const MEMBER_RESOURCES = [
 /** Whether this request only shows a member something, so that it may stand on
  * the configuration this process proved a moment ago. Who asks is still read
  * from the database every time. Not named here, and never to be: a request that
- * writes, signs, publishes or pays. Two GETs do: the Karaoke attempt signs an
- * open ticket again, and a finished Study lesson sends its results. */
+ * writes, signs, publishes or pays, or whose answer offers posting, as the
+ * capabilities do. Two GETs write: the Karaoke attempt signs an open ticket
+ * again, and a finished Study lesson sends its results. */
 export function memberReading(request: Request) {
   // The setup asks whether what it has just changed is there.
   if (request.method !== "GET" || request.headers.has("X-Pirate-Setup-Nonce")) return false;
