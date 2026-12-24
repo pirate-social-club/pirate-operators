@@ -113,6 +113,8 @@ export interface TelegramSpeechJob {
   };
   releaseTo?: "cancelled" | "refused";
   retryOnRefusal?: boolean;
+  /** Tries of this recording that sent nothing to the speech provider. */
+  unsentTries?: number;
 }
 type SpeechReceipt =
   | { state: "assessed"; transcript: StudyTranscript }
@@ -138,6 +140,12 @@ const DOWNLOAD_PAUSES_MS = [5_000, 20_000, 60_000, 180_000];
  * outlast a reservation (60 seconds), so one that commits late, after its job
  * gave up, was never sent and expires by itself. */
 const BUDGET_PAUSES_MS = [0, 0, 5_000, 20_000, 60_000];
+/** Kept as `failure` of a try that sent nothing. */
+const UNSENT = "speech_unsent";
+/** Pauses after tries that sent nothing, for example while the host's key service
+ * is away. The last one repeats until the recording expires, a day after it
+ * arrived, and telegramTrialRetention asks the member for it again. */
+const UNSENT_PAUSES_MS = [30_000, 60_000, 120_000, 240_000, 300_000];
 /** Another try cannot help: Telegram refused the file, or it is no voice note. */
 const recordingUnreadable = (error: unknown) =>
   error instanceof TelegramDeliveryError
@@ -446,18 +454,34 @@ export class TelegramTrialSpeech {
       this.beforeSubmission(job);
     } catch (error) {
       if (!telegramWorkAuthorityLost(error)) throw error;
-      return this.advance(job, {
-        state: "cancelled",
-        grade: null,
-        voice: null,
-        failure: "telegram_authority_changed",
-      });
+      return this.advance(
+        job,
+        {
+          state: "cancelled",
+          grade: null,
+          voice: null,
+          failure: "telegram_authority_changed",
+        },
+        job.retryOnRefusal ? "always" : undefined,
+      );
     }
+    // The recording can expire while the refusal is being settled.
+    if (job.retryOnRefusal && !job.voice)
+      return this.advance(job, { state: "refused" }, "always");
     if (job.retryOnRefusal)
       return this.advance(job, {
         state: "retry_wait",
         retry: job.retry + 1,
-        nextAt: this.now() + 1000,
+        nextAt:
+          this.now() +
+          (job.failure === UNSENT
+            ? UNSENT_PAUSES_MS[
+                Math.min(job.unsentTries ?? 1, UNSENT_PAUSES_MS.length) - 1
+              ]!
+            : 1000),
+        // Each try may again wait for Telegram and for the shared budget.
+        downloads: undefined,
+        budgetWaits: undefined,
         submissionStarted: false,
         reservation: undefined,
         resolution: undefined,
@@ -531,6 +555,9 @@ export class TelegramTrialSpeech {
         : null,
       failure: assessed ? null : receipt.error,
       retryOnRefusal,
+      ...(!assessed && receipt.error === UNSENT
+        ? { unsentTries: (current.unsentTries ?? 0) + 1 }
+        : {}),
     }, assessed || retryOnRefusal ? undefined : "always");
     return next.state === "settling" ? this.settle(next) : next;
   }
@@ -583,8 +610,10 @@ export class TelegramTrialSpeech {
       ) {
         return this.recordOutcome(
           job,
-          { state: "unavailable", error: error.code },
-          error.code === "speech_rate_limited" && job.retry < 1,
+          { state: "unavailable", error: error.unsent ? UNSENT : error.code },
+          error.unsent ||
+            (error.code === "speech_rate_limited" &&
+              job.retry - (job.unsentTries ?? 0) < 1),
         );
       }
       if (!this.transcriber.recover) {

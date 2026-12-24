@@ -6,6 +6,9 @@ export const LIVE_AUDIO_BITRATE = 96_000;
 /** Bytes that one hour of Live writes: the recording, and a quarter more for
  * the playlist, which is stored anew with each segment. */
 export const LIVE_ROOM = (LIVE_VIDEO_BITRATE + LIVE_AUDIO_BITRATE) / 8 * 3600 * 1.25;
+/** A Live that is already paid starts with room for a quarter of an hour, so
+ * that a song uploaded since the payment does not hold it up. */
+export const LIVE_START_ROOM = LIVE_ROOM / 4;
 /** A host's setup identifies a stream. Payment and start authorization
  * are checked separately on installations with paid storage. */
 export interface LiveSetupView {

@@ -5,7 +5,7 @@ import { readPaidLiveBatch } from "./community-live-writer.ts";
 import {
   checkedPurchase, type LiveOrderShortfall, type LiveStartAdmission, type PurchaseBinding,
 } from "./community-live-start.ts";
-import { hasMediaRoom, mediaRoom } from "../packages/community-media/room.ts";
+import { mediaRoom, readMediaDisk } from "../packages/community-media/room.ts";
 import { publicReport } from "../packages/community/public-report.ts";
 import { captureExpired, interruptionAt, segmentTiming, LIVE_GRACE_MS, LIVE_SILENCE_MS, type HostCapture } from "./community-live-health.ts";
 import {
@@ -19,6 +19,7 @@ import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import {
   LIVE_BROADCAST_VERSION,
   LIVE_ROOM,
+  LIVE_START_ROOM,
   LIVE_VERSION,
   type LiveBroadcastView,
   type LiveSetupView,
@@ -49,12 +50,20 @@ interface LiveEnv extends LiveConfigEnvironment {
   LIVE_WAIT_UNTIL?: (promise: Promise<unknown>) => void;
   COMMUNITY_PIN_SERVICE?: { fetch(request: Request): Promise<Response> };
 }
-/** A broadcast is first written to this server's disk. Nobody pays for one or
- * starts it without room for an hour, unless the host does not say how much there is. Ask only after
- * looking for a payment already made, which is always shown first. */
-async function requireLiveRoom(env: LiveEnv, origin: string, details?: { startByMs: number }) {
-  if (!await hasMediaRoom(() => mediaRoom(env.COMMUNITY_PIN_SERVICE, origin), LIVE_ROOM))
-    throw new CommunityError("live_disk_full", 503, details);
+/** A broadcast is first written to this server's disk. Nobody pays for one
+ * without room for an hour, or while the host does not say how much there is. Ask only
+ * after looking for a payment already made, which is always shown first. */
+async function requireLiveRoom(env: LiveEnv, origin: string) {
+  const room = await mediaRoom(env.COMMUNITY_PIN_SERVICE, origin);
+  insist(room !== undefined, "live_disk_unknown", 503);
+  insist(room >= LIVE_ROOM, "live_disk_full", 503);
+}
+/** A paid one needs less, and starts without an answer too. A refusal says how much is missing and how long it can wait. */
+async function requireStartRoom(env: LiveEnv, origin: string, startByMs: number) {
+  const disk = await readMediaDisk(env.COMMUNITY_PIN_SERVICE, origin);
+  if (disk && disk.bytes < LIVE_START_ROOM)
+    throw new CommunityError("live_disk_full", 503,
+      { startByMs, missingBytes: LIVE_START_ROOM - disk.bytes + disk.below });
 }
 interface LiveAuthorityRuntime {
   readonly config: CommunityConfig;
@@ -856,9 +865,9 @@ export async function communityLiveApi(
       insist(available(), "live_payment_unavailable", 503);
       return true;
     }).catch(error => {
-      // These describe public contract prices and a full disk. Keep every other cause private.
+      // These describe public contract prices and the disk. Keep every other cause private.
       if (error instanceof CommunityError &&
-          ["live_quote_settling", "live_quote_changed", "live_disk_full"].includes(error.code)) throw error;
+          ["live_quote_settling", "live_quote_changed", "live_disk_full", "live_disk_unknown"].includes(error.code)) throw error;
       throw new CommunityError("live_payment_unavailable", 503);
     });
     insist(funding && now() < funding.expiresAtMs, "live_payment_not_found", 404);
@@ -1275,7 +1284,7 @@ export async function communityLiveApi(
     insist(!active, "live_broadcast_active", 409);
     if (paidStart) {
       // A refusal here leaves the payment as it is, for a start once there is room.
-      await requireLiveRoom(env, context.origin, { startByMs });
+      await requireStartRoom(env, context.origin, startByMs);
       const fresh = await readPurchase(paidStart);
       insist(paid && paid.binding === fresh.binding, "live_purchase_required", 409);
       requireSetupHost(env, session, livePorts, paidStart);
