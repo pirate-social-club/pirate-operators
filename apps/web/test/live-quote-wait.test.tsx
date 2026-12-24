@@ -159,12 +159,12 @@ test("the one link opened again goes to the price it reserved, and reserves noth
 
 test("a session that ended offers the sign-in, before and after reserving", async () => {
   const ended: Reply = [401, { error: "session_required" }];
-  for (const script of [{ [carryPath]: [ended] }, { [carryPath]: [[404, {}], ended] },
-    { [reservePath]: [ended] }] as Record<string, Reply[]>[]) {
+  for (const [reserves, script] of [[false, { [carryPath]: [ended] }], [true, { [carryPath]: [[404, {}], ended] }],
+    [true, { [reservePath]: [ended] }]] as [boolean, Record<string, Reply[]>][]) {
     const signIn = vi.fn();
     location.hash = invitation;
     const ui = start(() => <LivePaymentPage route={invitation} community={community} session={session} signIn={signIn} leave={() => {}} />, script);
-    if (script[reservePath] || script[carryPath]!.length > 1) await ui.click("Reserve");
+    if (reserves) await ui.click("Reserve");
     await appears(() => /Sign in again/.test(ui.text()), "the ended session");
     expect(ui.button("Try again")).toBeUndefined();
     await ui.click("Sign in");

@@ -201,12 +201,15 @@ test("a paid host recovers the same reservation and waits for private readiness 
   await expect(button(page, "Go live")).toHaveCount(0);
   const sponsor = await browser.newPage();
   try {
+    const { sends } = await wallet(sponsor);
     await visit(sponsor, "payer", invitation);
     await expect(button(sponsor, "Reserve")).toBeVisible();
     expect(state.reserved).toBe(false);
     await button(sponsor, "Reserve").click();
-    // The payer's page goes on to the price by itself.
+    // The payer's page goes on to the price by itself, and pays nothing.
+    await expect(button(sponsor, "Pay")).toBeEnabled();
     await expect(card(sponsor).getByText(price, { exact: true })).toBeVisible();
+    expect(sends()).toEqual([]);
     expect(sponsor.url()).toBe(payment);
     await expect(button(sponsor, "Go live")).toHaveCount(0);
   } finally { await sponsor.close(); }
