@@ -1,9 +1,10 @@
-// Palm-scan claim sheets matching Paper Flows/Wallet/Claim:
-// - VeryClaimPrompt: the human check before Very opens, in the words of Paper Parts/Verification/VerifySheet.
-//   On a computer it only stands in while the QR code loads, and offers New code when there is none to show.
-// - VeryClaimPresentation: a phone waits for Very, or offers to open it again when it did not open.
-//   A computer shows the QR code to scan with a phone; app links stay on phones and tablets.
-// Preserves real testnet Very verification intents, QR code, launch URL, and cancel/check flow.
+// The human check before a claim, as Paper Parts/Verification/VerifySheet draws it:
+// - VeryClaimPrompt: before there is a code, and after one that ended.
+// - VeryClaimPresentation: while a code is open. A phone waits for Very, or offers
+//   to open it. A computer shows the QR code; app links stay on phones and tablets.
+// Each answer of the check has its own heading. A check that got no answer is not
+// one: the controller asks again by itself, and speaks after the fifth.
+import type { JSX } from "@solidjs/web";
 import { Show } from "solid-js";
 import type { VerificationIntent } from "../../../../../packages/rewards/contracts.ts";
 import {
@@ -12,12 +13,12 @@ import {
   cn,
   Modal,
   ModalContent,
-  ModalDescription,
-  ModalHeader,
-  ModalTitle,
-  Type,
 } from "../../design-system.ts";
 import { deviceRunsVerifierApp } from "../../lib/verifier-device.ts";
+import { liveStatusLocaleAttrs } from "../../live-status-locale.ts";
+import type { LocaleCode } from "../../locale.ts";
+import { HumanCheckBody, ScanCode, type HumanCheckMark } from "../../verification/human-check.tsx";
+import { humanCheckMessage, type HumanCheckKey } from "../../verification/human-check-locale.ts";
 
 export function isNativeVerifierScheme(url: string): boolean {
   return url.startsWith("veros:");
@@ -47,37 +48,26 @@ export function safeVerifierLaunchUrl(
   }
 }
 
-const TITLE = "Prove you’re human";
-const USE_THE_APP = "Use the Very app.";
+/** Why the check stopped. `noCode`: no code came, so Very could not open. */
+export type ScanProblem = "unchecked" | "timedOut" | "linked" | "noCode";
 
-/** Takes the place of the line under the heading. */
-function ClaimNotice(props: { notice?: string; noticeLang?: string; noticeDir?: "ltr" | "rtl" }) {
-  return (
-    <Type
-      as="p"
-      role="alert"
-      variant="body"
-      class="text-destructive-text"
-      lang={props.noticeLang}
-      dir={props.noticeDir}
-    >
-      {props.notice}
-    </Type>
-  );
-}
+type View = {
+  step: string;
+  mark?: HumanCheckMark;
+  title: HumanCheckKey;
+  line?: HumanCheckKey;
+  /** The label of the main button, where it asks for a new scan or check. */
+  action?: HumanCheckKey;
+};
 
-export function VeryClaimPrompt(props: {
-  notice?: string;
-  noticeLang?: string;
-  noticeDir?: "ltr" | "rtl";
-  busy: boolean;
-  /** The last code request ran out of time. */
-  timedOut?: boolean;
-  /** This palm belongs to another account, so no other code is offered. */
-  linked?: boolean;
-  onScanPalm: () => void;
+function CheckSheet(props: {
+  locale: LocaleCode;
+  state: string;
+  route?: string;
   onCancel: () => void;
+  children: JSX.Element;
 }) {
+  const attrs = () => liveStatusLocaleAttrs(props.locale);
   return (
     <Modal
       open
@@ -87,176 +77,207 @@ export function VeryClaimPrompt(props: {
     >
       <ModalContent
         mobileSide="bottom"
+        hideCloseButtonOnMobile
+        dir={attrs().dir}
         class="flex max-h-[90dvh] w-full flex-col overflow-y-auto px-5 pb-6 pt-4 md:max-w-[480px] md:p-6"
       >
         <section
-          data-claim-sheet-state={props.linked ? "linked" : deviceRunsVerifierApp() ? "prompt" : "code"}
-          class="flex w-full flex-col gap-4 md:gap-6"
-        >
-          <div
-            aria-hidden="true"
-            class="mx-auto h-1 w-12 shrink-0 rounded-full bg-muted md:hidden"
-          />
-          <ModalHeader class="gap-1.5 text-start">
-            <ModalTitle>
-              {TITLE}
-            </ModalTitle>
-            <Show when={props.notice} fallback={<ModalDescription>{USE_THE_APP}</ModalDescription>}>
-              <ClaimNotice {...props} />
-            </Show>
-          </ModalHeader>
-          <div class="flex w-full flex-col gap-2">
-            <Show when={!props.linked}>
-              <Button
-                type="button"
-                class="h-12 w-full"
-                disabled={props.busy}
-                onClick={props.onScanPalm}
-              >
-                {deviceRunsVerifierApp()
-                  ? props.busy
-                    ? "Opening Very…"
-                    : props.timedOut
-                      ? "New code"
-                      : "Open Very"
-                  : props.busy
-                    ? "Loading QR code…"
-                    : "New code"}
-              </Button>
-            </Show>
-            <Button
-              type="button"
-              variant="outline"
-              class="h-12 w-full"
-              onClick={props.onCancel}
-            >
-              {props.linked ? "Close" : "Cancel"}
-            </Button>
-          </div>
-        </section>
-      </ModalContent>
-    </Modal>
-  );
-}
-
-export function VeryClaimPresentation(props: {
-  intent: VerificationIntent;
-  qr: string;
-  notice: string;
-  noticeLang?: string;
-  noticeDir?: "ltr" | "rtl";
-  busy: boolean;
-  retrying: boolean;
-  verifierOpened?: boolean;
-  onOpenVerifier?: () => void;
-  onCheck: () => void;
-  onCancel: () => void;
-}) {
-  const isOpening = () => props.intent.state === "opening";
-  const safeLaunchUrl = () =>
-    isOpening() ? null : safeVerifierLaunchUrl(props.intent.launch_url);
-  const scanWithPhone = () => !!safeLaunchUrl() && !deviceRunsVerifierApp();
-  // A computer cannot see the scan begin, so it only shows the code.
-  const waiting = () =>
-    !isOpening() &&
-    !scanWithPhone() &&
-    (props.verifierOpened !== false || !safeLaunchUrl());
-  return (
-    <Modal
-      open
-      onOpenChange={(open) => {
-        if (!open) props.onCancel();
-      }}
-    >
-      <ModalContent
-        mobileSide="bottom"
-        class="flex max-h-[90dvh] w-full flex-col overflow-y-auto px-5 pb-6 pt-4 md:max-w-[480px] md:p-6"
-      >
-        <section
-          data-route-path="/verify/very"
-          data-claim-sheet-state={
-            isOpening() ? "opening" : waiting() ? "waiting" : "ready"
-          }
+          data-route-path={props.route}
+          data-claim-sheet-state={props.state}
+          lang={attrs().lang}
           class="flex w-full flex-col gap-4 md:gap-5"
         >
           <div
             aria-hidden="true"
             class="mx-auto h-1 w-12 shrink-0 rounded-full bg-muted md:hidden"
           />
-          <ModalHeader class="gap-1.5 text-start">
-            <ModalTitle>
-              {TITLE}
-            </ModalTitle>
-            <Show when={!props.notice} fallback={<ClaimNotice {...props} />}>
-              <ModalDescription>
-                <span role="status">
-                  {isOpening()
-                    ? "Didn’t open. Press Claim again."
-                    : waiting()
-                      ? "Waiting for Very. Come back here when you’re done."
-                      : USE_THE_APP}
-                </span>
-              </ModalDescription>
-            </Show>
-          </ModalHeader>
-          <Show when={scanWithPhone() && props.qr}>
-            <div
-              data-very-verifier-panel
-              class="mx-auto w-full max-w-88 rounded-lg bg-white p-2"
-            >
-              <img
-                src={props.qr}
-                width="336"
-                height="336"
-                alt="Scan with Very to verify this claim"
-                class="block aspect-square h-auto w-full"
-              />
-            </div>
-          </Show>
-          <div class="flex w-full flex-col gap-2">
-            <Show when={isOpening() || waiting() || scanWithPhone() ? null : safeLaunchUrl()}>
-              {(href) => {
-                const native = () => isNativeVerifierScheme(href());
-                return (
-                  <a
-                    href={href()}
-                    target={native() ? undefined : "_blank"}
-                    rel={native() ? undefined : "noopener noreferrer"}
-                    onClick={() => {
-                      // The page notices by itself when the app opened over it.
-                      if (!native()) props.onOpenVerifier?.();
-                    }}
-                    class={cn(
-                      buttonVariants(),
-                      "inline-flex h-12 w-full items-center justify-center",
-                    )}
-                  >
-                    Open Very
-                  </a>
-                );
-              }}
-            </Show>
-            <Show when={!isOpening() && props.retrying}>
-              <Button
-                type="button"
-                class="h-12 w-full"
-                disabled={props.busy}
-                onClick={props.onCheck}
-              >
-                Check palm scan
-              </Button>
-            </Show>
-            <Button
-              type="button"
-              variant="outline"
-              class="h-12 w-full"
-              onClick={props.onCancel}
-            >
-              Cancel
-            </Button>
-          </div>
+          {props.children}
         </section>
       </ModalContent>
     </Modal>
+  );
+}
+
+export function VeryClaimPrompt(props: {
+  problem?: ScanProblem | null;
+  /** What the server said about a code that it refused to give. */
+  notice?: string;
+  noticeLang?: string;
+  noticeDir?: "ltr" | "rtl";
+  locale?: LocaleCode;
+  busy: boolean;
+  onScanPalm: () => void;
+  onCancel: () => void;
+}) {
+  const locale = () => props.locale ?? "en";
+  const t = (key: HumanCheckKey, values?: Record<string, string>) =>
+    humanCheckMessage(locale(), key, values);
+  const phone = deviceRunsVerifierApp();
+  const view = (): View => {
+    switch (props.problem) {
+      case "linked":
+        return { step: "linked", mark: "failed", title: "palmUsed", line: "linked" };
+      case "timedOut":
+        return phone
+          ? { step: "timedOut", mark: "late", title: "timedOut", action: "tryAgain" }
+          : { step: "timedOut", mark: "late", title: "codeExpired", action: "newCode" };
+      case "unchecked":
+        return { step: "unchecked", mark: "failed", title: "unchecked", action: "tryAgain" };
+      case "noCode":
+        return phone
+          ? { step: "noCode", mark: "warning", title: "notOpened", action: "openVery" }
+          : { step: "noCode", mark: "warning", title: "codeUnavailable", action: "newCode" };
+    }
+    if (props.notice)
+      return phone
+        ? { step: "refused", mark: "failed", title: "unchecked", action: "tryAgain" }
+        : { step: "refused", mark: "failed", title: "codeUnavailable", action: "newCode" };
+    if (!phone)
+      return { step: "code", title: "title", line: "scanWithPhone", ...(props.busy ? {} : { action: "newCode" }) };
+    return props.busy
+      ? { step: "waiting", mark: "waiting", title: "waiting" }
+      : { step: "start", mark: "scan", title: "title", line: "usePalmApp", action: "openVery" };
+  };
+  const refused = () => view().step === "refused";
+  return (
+    <CheckSheet
+      locale={locale()}
+      state={props.problem === "linked" ? "linked" : phone ? "prompt" : "code"}
+      onCancel={props.onCancel}
+    >
+      <HumanCheckBody
+        step={view().step}
+        mark={view().mark}
+        title={t(view().title, { app: "Very" })}
+        line={refused() ? props.notice : view().line && t(view().line!)}
+        lineLang={refused() ? props.noticeLang : undefined}
+        lineDir={refused() ? props.noticeDir : undefined}
+        code={
+          <Show when={view().step === "code" && props.busy}>
+            <ScanCode alt="" loading={t("loadingCode")} />
+          </Show>
+        }
+      >
+        <Show when={view().action}>
+          {(action) => (
+            <Button
+              type="button"
+              class="h-12 w-full"
+              disabled={props.busy}
+              onClick={props.onScanPalm}
+            >
+              {t(action())}
+            </Button>
+          )}
+        </Show>
+        <Button
+          type="button"
+          variant="outline"
+          class="h-12 w-full"
+          onClick={props.onCancel}
+        >
+          {t(props.problem === "linked" ? "close" : "cancel")}
+        </Button>
+      </HumanCheckBody>
+    </CheckSheet>
+  );
+}
+
+export function VeryClaimPresentation(props: {
+  intent: VerificationIntent;
+  qr: string;
+  locale?: LocaleCode;
+  busy: boolean;
+  /** Five checks in a row got no answer, and no other one is planned. */
+  retrying: boolean;
+  verifierOpened?: boolean;
+  /** Very was asked to open, and nothing opened. */
+  notOpened?: boolean;
+  /** Native: an app link, which may lead nowhere. */
+  onOpenVerifier?: (native: boolean) => void;
+  onCheck: () => void;
+  onCancel: () => void;
+}) {
+  const locale = () => props.locale ?? "en";
+  const t = (key: HumanCheckKey, values?: Record<string, string>) =>
+    humanCheckMessage(locale(), key, values);
+  const safeLaunchUrl = () => safeVerifierLaunchUrl(props.intent.launch_url);
+  const state = () => {
+    if (props.retrying) return "failed";
+    // A computer cannot see the scan begin, so it only shows the code.
+    if (safeLaunchUrl() && !deviceRunsVerifierApp()) return "code";
+    return props.verifierOpened !== false || !safeLaunchUrl() ? "waiting" : "ready";
+  };
+  const view = (): View => {
+    switch (state()) {
+      case "failed":
+        return { step: "failed", mark: "failed", title: "unchecked" };
+      case "code":
+        return { step: "code", title: "title", line: "scanWithPhone" };
+      case "waiting":
+        return { step: "waiting", mark: "waiting", title: "waiting" };
+      default:
+        return props.notOpened
+          ? { step: "notOpened", mark: "warning", title: "notOpened" }
+          : { step: "ready", mark: "scan", title: "title", line: "usePalmApp" };
+    }
+  };
+  return (
+    <CheckSheet
+      locale={locale()}
+      route="/verify/very"
+      state={state() === "code" ? "ready" : state()}
+      onCancel={props.onCancel}
+    >
+      <HumanCheckBody
+        step={view().step}
+        mark={view().mark}
+        title={t(view().title, { app: "Very" })}
+        line={view().line && t(view().line!)}
+        code={
+          <Show when={state() === "code"}>
+            <ScanCode src={props.qr} alt={t("codeAlt")} loading={t("loadingCode")} />
+          </Show>
+        }
+      >
+        <Show when={state() === "ready" ? safeLaunchUrl() : null}>
+          {(href) => {
+            const native = () => isNativeVerifierScheme(href());
+            return (
+              <a
+                href={href()}
+                target={native() ? undefined : "_blank"}
+                rel={native() ? undefined : "noopener noreferrer"}
+                onClick={() => props.onOpenVerifier?.(native())}
+                class={cn(
+                  buttonVariants(),
+                  "inline-flex h-12 w-full items-center justify-center",
+                )}
+              >
+                {t("openVery")}
+              </a>
+            );
+          }}
+        </Show>
+        <Show when={state() === "failed"}>
+          <Button
+            type="button"
+            class="h-12 w-full"
+            disabled={props.busy}
+            onClick={props.onCheck}
+          >
+            {t("tryAgain")}
+          </Button>
+        </Show>
+        <Button
+          type="button"
+          variant="outline"
+          class="h-12 w-full"
+          onClick={props.onCancel}
+        >
+          {t("cancel")}
+        </Button>
+      </HumanCheckBody>
+    </CheckSheet>
   );
 }

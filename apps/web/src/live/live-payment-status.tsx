@@ -448,7 +448,11 @@ export function LiveOrder(props: {
     const waitsUntil = now.heldUntilMs ?? 0;
     // Once this price is over the host reads here from when there can be another.
     const said: Screen = props.share && !now.open && !now.sent && waitsUntil > Date.now()
-      ? { ...now.message, detail: message(livePayerCatalog("en"), "earlierPayment", { time: waitOver(waitsUntil) }) } : now.message;
+      ? { ...now.message, detail: message(livePayerCatalog("en"), "earlierPayment", { time: waitOver(waitsUntil) }) }
+      // The payer needs another link, and the host cannot make one before then.
+      : !props.share && now.over ? { ...now.message, detail: waitsUntil > Date.now()
+        ? message(livePayerCatalog("en"), "priceOverUntil", { time: waitOver(waitsUntil) }) : livePayerCatalog("en").priceOver }
+      : now.message;
     if (now.refused === "not_found") return notFound(again);
     // The host's price and link still hold. Only whether it is paid cannot be read.
     if (now.refused === "sign_in" && props.share && now.open)
@@ -620,7 +624,7 @@ export function LivePaymentPage(props: {
         button: { label: "Try again", press } };
       case "earlier": return { mark: "recoverable", title: "An earlier payment may still arrive",
         detail: "Nothing is reserved. " + tryAfter(earlierUntil()), button: { label: "Try again", press } };
-      case "unknown": return { mark: "recoverable", title: "Couldn’t check for room", detail: "Nothing is reserved. Try again in a moment.",
+      case "unknown": return { mark: "recoverable", title: "Storage isn’t ready", detail: "Nothing is reserved. Try again in a few minutes.",
         button: { label: "Try again", press } };
       case "failed": return { mark: "uncertain", title: "Couldn’t reserve", detail: "Ask the host before trying again.",
         button: { label: "Try again", press } };

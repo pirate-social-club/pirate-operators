@@ -5,12 +5,12 @@ import type { Hex } from "viem";
 import { canonical, bytes32, hashText, insist } from "../../packages/community/common.ts";
 import {
   addPin,
-  holdsPin,
   preparePin,
   reconcilePin,
   type IpfsTransport,
   type PinIntent,
 } from "../../packages/community/ipfs.ts";
+import { holdsPin } from "../../packages/community/pin-missing.ts";
 import { openSqliteD1 } from "./d1-sqlite.ts";
 import { privateDirectory, type OperationLease } from "./backend-state.ts";
 import type { CommunityMediaStorage } from "./community-media-storage.ts";

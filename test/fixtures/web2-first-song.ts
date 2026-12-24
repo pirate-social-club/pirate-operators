@@ -1,4 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
+import { filebasePinLs } from "./filebase-pin-ls.ts";
 import { communityStorageHost } from "./community-storage-host.ts";
 import { socketFetch } from "./community-pin-socket.ts";
 import { openCommunityMediaVault } from "../../deploy/linux/community-media-bootstrap.ts";
@@ -283,12 +284,7 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
         }
         return Response.json({ Hash: intent.uri.slice(7) });
       }
-      if (url.pathname === "/api/v0/pin/ls") {
-        const cid = url.searchParams.get("arg")!;
-        return Response.json({
-          Keys: c.contents.has(cid) ? { [cid]: { Type: "recursive" } } : {},
-        });
-      }
+      if (url.pathname === "/api/v0/pin/ls") return filebasePinLs(url, c.contents.keys());
       if (url.pathname === "/api/v0/pin/rm") {
         const cid = url.searchParams.get("arg")!;
         if (loseRemovalOf === cid) {

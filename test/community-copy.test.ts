@@ -51,6 +51,8 @@ const NEVER_FOLDERS = {
   "setup/tools-k3_x9ab2": "downloaded release",
 };
 const IDENTITIES = JSON.stringify({ addresses: siteAddresses });
+const REGISTERED = JSON.stringify({ schema: "pirate.web2-wizard-original/1", revision: 1,
+  enrollment: { operations: [{ kind: "registration", state: "consumed" }] } });
 const KEPT: Record<string, string | Buffer> = {
   ...siteKeys,
   ...siteIssuer(),
@@ -62,7 +64,7 @@ const KEPT: Record<string, string | Buffer> = {
   "keys/custom/signing.key": "a key at a path that only the policy names",
   "setup/public/identities.json": IDENTITIES,
   "setup/public/host-0123456789abcdef/provision.json": "{}",
-  "state/wizard/web2-wizard-original.json": "{}",
+  "state/wizard/web2-wizard-original.json": REGISTERED,
 };
 const MARKER = "must-not-be-in-a-copy";
 
@@ -640,6 +642,18 @@ test("no copy with a key that a return would refuse", async t => {
   assert.deepEqual(await notComplete(), []);
 });
 
+// Ways to fail: a return stops at the registration of a copy that is called good, and the older
+// copies are deleted; the copy is refused, though its databases and keys are whole.
+test("a copy names a registration record that a return cannot read", async t => {
+  const { folder, notComplete } = await smallSite(t), object = "state/wizard/web2-wizard-original.json";
+  for (const text of ["", "{}", REGISTERED.slice(0, -5), REGISTERED.replace("consumed", "prepared")]) {
+    await put(folder, { [object]: text });
+    assert.deepEqual(await notComplete(), [{ object, reason: "it is damaged or names no finished registration, and a return stops without one" }], text);
+  }
+  await put(folder, { [object]: REGISTERED });
+  assert.deepEqual(await notComplete(), []);
+});
+
 // Ways to fail: a drawing key that a return refuses, or one of another wallet, goes into a
 // copy that is called good; a good key is refused; the refusal shows the key.
 test("no copy with a drawing key that does not open or belongs to another wallet", async t => {
@@ -788,7 +802,7 @@ test("the server's script finds the installation, takes its lock and works as th
     "state/inputs/upstream-ca.crt": "certificate",
     ...Object.fromEntries(Object.entries(issuer).map(([name, value]) => [name.replace(/^keys/, `keys/${SITE}`), value])),
     [`setup/${SITE}/public/identities.json`]: IDENTITIES,
-    [`setup/${SITE}/public/host-0123456789abcdef/provision.json`]: "{}", "state/wizard/web2-wizard-original.json": "{}",
+    [`setup/${SITE}/public/host-0123456789abcdef/provision.json`]: "{}", "state/wizard/web2-wizard-original.json": REGISTERED,
     [`setup/${SITE}/steps.json`]: "{\"choices\":1}", [`setup/${SITE}/lock`]: "",
     [`setup/${SITE}/attended/output`]: "owner-link-marker",
     // Left by a setup that was killed. The service account cannot look into it.

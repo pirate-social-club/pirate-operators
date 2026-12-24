@@ -1139,13 +1139,12 @@ test.each(["outage", "timeout", "source loss", "expired", "heartbeat sees End", 
     const button = (label: string, within: ParentNode = host) =>
       [...within.querySelectorAll("button")].find(b => b.textContent?.trim() === label);
     const click = (label: string) => button(label)!.click();
-    /** On an ending, End live is its button. While live, the close mark asks first. */
+    /** End live asks first, except to try again an end that was chosen before. */
     const end = async () => {
-      if (!button("End live")) {
-        host.querySelector<HTMLButtonElement>('button[aria-label="Close live setup"]')!.click();
-        await advance();
-      }
-      (button("End live") ?? button("End live", document.querySelector('[role="dialog"]')!)!).click();
+      click("End live");
+      await advance();
+      const dialog = document.querySelector('[role="dialog"]');
+      if (dialog) button("End live", dialog)!.click();
     };
     try {
       await advance();
@@ -1200,7 +1199,9 @@ test.each(["outage", "timeout", "source loss", "expired", "heartbeat sees End", 
       if (mode === "source loss") {
         video.fail(new Error("source lost"));
         await advance(6_000);
-        expect(pulses).toEqual([false, true]);
+        // It goes on asking, so that it learns when the server ends the live.
+        expect(pulses.slice(0, 2)).toEqual([false, true]);
+        expect(pulses.slice(1)).not.toContain(false);
         expect(ends).toBe(0);
         return;
       }

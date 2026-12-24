@@ -13,6 +13,7 @@ const NOT_NOW = "Posting wasn’t available for this song.";
  */
 const LISTED = new Map<string, string>([
   ["publication_configuration_outdated", "The community’s settings changed."],
+  ["publication_nonce_taken", "Another post went out first."],
   ["publication_permission_renewed", "Posting was paused."],
   ["publication_storage_replaced", "The community’s storage was replaced."],
   ["owner_budget_window_not_current", NOT_NOW],

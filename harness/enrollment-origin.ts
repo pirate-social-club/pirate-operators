@@ -95,6 +95,7 @@ export async function runOrigin(directory: string, input: unknown, io: OriginPor
     else insist(canonical(saved) === canonical(value), "origin_evidence_changed");
   }
   let preview = await read<Preview>("preview");
+  const justPlanned = !preview;
   if (action === "plan" && !preview) {
     const before = await settledService(io);
     insist(!before.armed, "service_already_armed");
@@ -116,7 +117,8 @@ export async function runOrigin(directory: string, input: unknown, io: OriginPor
   const closed = await read<WorkerState>("disarmed");
   if (action === "plan") {
     insist(!started && !closing && !closed, "existing_operation_requires_observation");
-    await check(before);
+    // A plan made just now has looked already. Opening looks again itself.
+    if (!justPlanned) await check(before);
     return report(originalHash ? "observe-only" : "disarmed");
   }
   async function observe(removed: boolean): Promise<Report> {
@@ -211,7 +213,7 @@ export async function runOrigin(directory: string, input: unknown, io: OriginPor
   if (action === "arm-service") {
     insist(!closing && !closed, "registration_window_closed");
     if (!started) {
-      await check(before);
+      // The look at the service is the last thing before the change, below.
       await io.change(true, before, async () => {
         selected.live();
         const current = await ledger(io, selected);
@@ -225,6 +227,7 @@ export async function runOrigin(directory: string, input: unknown, io: OriginPor
   }
   insist((await read<{ review: string }>("arm-intent"))?.review === review, "missing_arm_intent");
   let armed = await read<WorkerState>("armed");
+  const known = armed !== null;
   const live = action === "disarm" && !closed ? await io.inspect() : undefined;
   if (live?.interrupted) {
     // The change broke off, so nobody knows what it did. Removing the key is
@@ -246,7 +249,8 @@ export async function runOrigin(directory: string, input: unknown, io: OriginPor
   }
   insist(armed ? armed.armed && armed.versionId !== before.versionId : closed, "armed_version_invalid");
   if (action === "arm-service") {
-    await check(armed!);
+    // Without a record of an earlier start, the look above was this one.
+    if (known) await check(armed!);
     return report("armed");
   }
   if (action === "disarm") {

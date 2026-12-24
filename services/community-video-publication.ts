@@ -1,6 +1,7 @@
 import {
   bytes32,
   canonical,
+  CommunityError,
   hashJson,
   insist,
 } from "../packages/community/common.ts";
@@ -10,6 +11,7 @@ import {
   preparePin,
   type PinIntent,
 } from "../packages/community/ipfs.ts";
+import { postsAbi } from "../packages/community/post-chain.ts";
 import {
   closeUnsentVideoCreate,
   executePosting,
@@ -43,6 +45,7 @@ import {
   replaceFailedHide,
   replaceOutdatedHide,
 } from "./community-video-hide.ts";
+import { finishCreateReplacement, replaceUnsentCreate } from "./community-video-create.ts";
 import { reconcileWithdrawnVideoCreate } from "./community-video-revert.ts";
 import type { CommunityMedia } from "./community-media.ts";
 import { StageTimes } from "./post-timing.ts";
@@ -424,9 +427,18 @@ async function publishInTurn(
   // freeOutdatedNonce found the receipt of a post signed for an earlier
   // configuration. It is only checked and shown, never sent.
   if (!journal.transactionHash) {
-    const sending = record;
-    const sent = await times.measure("publication", () =>
-      dispatch(service, sending, posting));
+    await finishCreateReplacement(record, posting);
+    let mayReplace = true;
+    const send = (sending: MediaRecord) =>
+      times.measure("publication", () =>
+        dispatch(service, sending, posting, () => { mayReplace = false; }));
+    const sent = await send(record).catch(async (error: unknown) => {
+      // Once a send was noted, only a later run may judge it.
+      if (!mayReplace) throw error;
+      record = await replaceUnsentCreate(service, record, posting, error);
+      await finishCreateReplacement(record, posting);
+      return send(record);
+    });
     record = sent.record;
     journal = { ...record.videoPost!, transactionHash: sent.transactionHash };
   }
@@ -485,13 +497,34 @@ export function videoRemoved({ videoPost: journal }: MediaRecord) {
   if (!journal) return true;
   const create: DispatchOperation | undefined = journal.operation,
     mayHaveSent = create && create.retryAt !== null;
-  return !!journal.removed && (!mayHaveSent || !!journal.hide || !!create.revertedHash);
+  return !!journal.removed && (!mayHaveSent || !!journal.hide || !!journal.hiddenBefore || !!create.revertedHash);
 }
 
 export async function removeVideo(
   service: CommunityMedia,
   record: MediaRecord,
 ) {
+  try {
+    return await hideVideo(service, record);
+  } catch (error) {
+    if (!(error instanceof CommunityError && error.code === "video_already_hidden")) throw error;
+  }
+  // The removal went out from another copy of this site. Once a safe block has
+  // it, nothing more is signed. The files' removal was asked for above.
+  const { client, config, profile } = service.ports.video!.posting(),
+    current = await service.ports.repository.get(record.id),
+    journal = current.videoPost!,
+    { revision } = await client.readContract({
+      address: profile.address, abi: postsAbi, functionName: "getPost",
+      args: [config.communityId, journal.postId], blockTag: "safe",
+    });
+  insist(terminal(current) && revision >= 2n, "video_transaction_pending", 503);
+  return service.ports.repository.save(current, {
+    videoPost: { ...journal, removed: true, hiddenBefore: true },
+  });
+}
+
+async function hideVideo(service: CommunityMedia, record: MediaRecord) {
   const { repository, video } = service.ports;
   let journal = record.videoPost;
   if (!journal) return record;
@@ -509,6 +542,7 @@ export async function removeVideo(
     changePin(service, posting, journal, "video", journal.video),
     changePin(service, posting, journal, "manifest", journal.manifest),
   ]);
+  await finishCreateReplacement(record, posting);
   if (!journal.transactionHash && create) {
     const op = operation(create);
     const createPorts = {
@@ -546,10 +580,16 @@ export async function removeVideo(
       );
       const hidden = await preparePin(bytes, "application/json");
       await changePin(service, posting, journal, "hidden", hidden, bytes);
-      journal = {
-        ...journal,
-        hide: await prepare(record, journal, hidden, posting),
-      };
+      const hide = await prepare(record, journal, hidden, posting).catch((error: unknown) => {
+        if (error instanceof CommunityError && error.code === "video_already_hidden")
+          insist(
+            removals.every((result) => result.status === "fulfilled"),
+            "video_unpin_pending",
+            503,
+          );
+        throw error;
+      });
+      journal = { ...journal, hide };
       record = await repository.save(record, { videoPost: journal });
     }
     await finishHideRetirement(record, posting);

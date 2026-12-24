@@ -159,7 +159,7 @@ describe("Journey 2 defects (failing-first regressions)", () => {
     expect(onSubmit).toHaveBeenCalledTimes(1);
   });
 
-  test("the form says what is missing while Post is disabled", async () => {
+  test("the fields themselves say what is missing while Post is disabled", async () => {
     const file = new File(["mp3"], "midnight-waves.mp3", { type: "audio/mpeg" });
     // The owner of the form holds its values, as the real host does.
     const [song, setSong] = createSignal<SongComposerState>({ title: "", primaryAudioUpload: file, vocalAudioUpload: file });
@@ -177,11 +177,27 @@ describe("Journey 2 defects (failing-first regressions)", () => {
     ));
     const post = [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Post")!;
     expect(post.disabled).toBe(true);
-    expect(host.textContent).toContain("To post, add a title and the instrumental.");
+    // What a screen reader says of a field beyond its name.
+    const description = (label: string) => {
+      const field = host.querySelector(`[aria-label="${label}"]`)!;
+      return document.getElementById(field.getAttribute("aria-describedby") ?? "")?.textContent;
+    };
+    expect(host.textContent).not.toContain("To post");
+    expect(host.querySelector('[role="status"], [role="alert"]')).toBeNull();
+    expect(host.querySelector("#song-track-title")!.getAttribute("aria-required")).toBe("true");
+    expect(host.querySelector("#song-artist")!.hasAttribute("aria-required")).toBe(false);
+    for (const label of ["Add instrumental", "Upload instrumental"]) expect(description(label), label).toBe("Required");
+    for (const label of ["Upload audio", "Upload vocals"]) expect(description(label), label).toBeUndefined();
     const title = host.querySelector<HTMLTextAreaElement>("#song-track-title")!;
     title.value = "Midnight Waves";
     title.dispatchEvent(new Event("input", { bubbles: true }));
-    await vi.waitFor(() => expect(host.textContent).toContain("To post, add the instrumental."));
+    await vi.waitFor(() => expect(song().title).toBe("Midnight Waves"));
+    expect(post.disabled).toBe(true);
+    const instrumental = host.querySelector<HTMLInputElement>('[aria-label="Upload instrumental"]')!;
+    Object.defineProperty(instrumental, "files", { configurable: true, value: [file] });
+    instrumental.dispatchEvent(new Event("change", { bubbles: true }));
+    await vi.waitFor(() => expect(post.disabled).toBe(false));
+    expect(description("Upload instrumental")).toBeUndefined();
   });
 
   test("a saved song's files and words are fixed, and Post stays available", () => {

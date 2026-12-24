@@ -1,5 +1,6 @@
 /** The kill and restart backend, with a storage provider made here. A stored
  * object can then be confirmed, and nothing leaves the service's process. */
+import { filebasePinLs } from "./filebase-pin-ls.ts";
 import { preparePin } from "../../packages/community/ipfs.ts";
 import { createWeb2BootstrapInputs as createInputs } from "./web2-kill-restart-backend.ts";
 
@@ -13,13 +14,7 @@ export async function storageProvider(request: Request) {
       ? new Response(Buffer.from(bytes))
       : new Response("not found", { status: 404 });
   }
-  if (url.pathname === "/api/v0/pin/ls") {
-    const wanted = url.searchParams.get("arg");
-    const roots = [...stored.keys()].filter((cid) => !wanted || cid === wanted);
-    return Response.json({
-      Keys: Object.fromEntries(roots.map((cid) => [cid, { Type: "recursive" }])),
-    });
-  }
+  if (url.pathname === "/api/v0/pin/ls") return filebasePinLs(url, stored.keys());
   if (url.pathname !== "/api/v0/add")
     return new Response("unexpected request", { status: 502 });
   const file = (await request.formData()).get("file") as File;

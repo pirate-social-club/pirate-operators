@@ -9,6 +9,7 @@ import { CID } from "multiformats/cid";
 import { identity } from "multiformats/hashes/identity";
 import { sha256 } from "multiformats/hashes/sha2";
 import { encodeAbiParameters, encodeFunctionResult, parseAbi, type Hex } from "viem";
+import { filebasePinLs, filebaseUnresolved } from "../../../test/fixtures/filebase-pin-ls.ts";
 import { CommunityError } from "../../../packages/community/common.ts";
 import { directoryInstanceId } from "../../../packages/community/shared-identity.ts";
 import { directoryV3Build } from "../../../packages/community/web2-directory.ts";
@@ -213,12 +214,7 @@ test("publishes via real Filebase/ENS providers, checks read-only, verifies admi
         return Response.json({ Name: "community-listener", Id: fx.ipnsKey });
       }
       if (url.pathname === "/api/v0/pin/ls") {
-        if (!pinnedRoot) {
-          return Response.json({ Message: "path is not pinned" }, { status: 500 });
-        }
-        return Response.json({
-          Keys: { [fx.rootCid]: { Type: "recursive" } },
-        });
+        return filebasePinLs(url, pinnedRoot ? [fx.rootCid] : []);
       }
       if (url.pathname === "/api/v0/dag/import") {
         pinnedRoot = true;
@@ -1124,10 +1120,7 @@ test("unattended renewal requires prior explicit publish, refreshes at 24h under
         return Response.json({ Name: "community-listener", Id: fx.ipnsKey });
       }
       if (url.pathname === "/api/v0/pin/ls") {
-        if (!pinnedRoot || publishMode === "pin_missing") {
-          return Response.json({ Message: "path is not pinned", Type: "error" }, { status: 500 });
-        }
-        return Response.json({ Keys: { [fx.rootCid]: { Type: "recursive" } } });
+        return filebasePinLs(url, pinnedRoot && publishMode !== "pin_missing" ? [fx.rootCid] : []);
       }
       if (url.pathname === "/api/v0/dag/import") {
         pinnedRoot = true;
@@ -1552,9 +1545,7 @@ test("late manual ens-publish of the same already-published CID/IPNS rejects los
         return Response.json({ Name: "community-listener", Id: fx.ipnsKey });
       }
       if (url.pathname === "/api/v0/pin/ls") {
-        return pinnedRoot
-          ? Response.json({ Keys: { [fx.rootCid]: { Type: "recursive" } } })
-          : Response.json({ Message: "path is not pinned", Type: "error" }, { status: 500 });
+        return filebasePinLs(url, pinnedRoot ? [fx.rootCid] : []);
       }
       if (url.pathname === "/api/v0/dag/import") {
         pinnedRoot = true;
@@ -1780,9 +1771,7 @@ test("persists createdIpns on key/gen so retries after dag/import or name/publis
           return Response.json({ Name: "community-listener", Id: fx.ipnsKey });
         }
         if (url.pathname === "/api/v0/pin/ls") {
-          return pinnedRoot
-            ? Response.json({ Keys: { [fx.rootCid]: { Type: "recursive" } } })
-            : Response.json({ Message: "path is not pinned", Type: "error" }, { status: 500 });
+          return filebasePinLs(url, pinnedRoot ? [fx.rootCid] : []);
         }
         if (url.pathname === "/api/v0/dag/import") {
           if (failImport) return new Response("gateway timeout", { status: 504 });
@@ -1899,9 +1888,7 @@ test("persists createdIpns on key/gen so retries after dag/import or name/publis
         throw new Error("socket drop");
       }
       if (url.pathname === "/api/v0/pin/ls") {
-        return pubPinned
-          ? Response.json({ Keys: { [fx.rootCid]: { Type: "recursive" } } })
-          : Response.json({ Message: "path is not pinned", Type: "error" }, { status: 500 });
+        return filebasePinLs(url, pubPinned ? [fx.rootCid] : []);
       }
       if (url.pathname === "/api/v0/dag/import") {
         pubPinned = true;
@@ -1917,7 +1904,7 @@ test("persists createdIpns on key/gen so retries after dag/import or name/publis
       }
       if (url.pathname === "/api/v0/name/resolve") {
         if (!pubPath) {
-          return Response.json({ Message: "could not resolve name", Type: "error" }, { status: 500 });
+          return filebaseUnresolved();
         }
         return Response.json({ Path: pubPath });
       }
@@ -2022,9 +2009,7 @@ test("a site makes its key once, and another storage never gets a second one", a
           account.key = true;
           return Response.json({ Name: "community-listener", Id: account.ipns });
         case "/api/v0/pin/ls":
-          return account.pinned
-            ? Response.json({ Keys: { [fx.rootCid]: { Type: "recursive" } } })
-            : Response.json({ Message: "path is not pinned", Type: "error" }, { status: 500 });
+          return filebasePinLs(url, account.pinned ? [fx.rootCid] : []);
         case "/api/v0/dag/import":
           account.pinned = true;
           return new Response(JSON.stringify({ Root: { Cid: { "/": fx.rootCid }, PinErrorMsg: "" } }) + "\n");
@@ -2036,7 +2021,7 @@ test("a site makes its key once, and another storage never gets a second one", a
         case "/api/v0/name/resolve":
           return account.path
             ? Response.json({ Path: account.path })
-            : Response.json({ Message: "could not resolve name", Type: "error" }, { status: 500 });
+            : filebaseUnresolved();
         default:
           throw new Error(`unexpected ${url.pathname}`);
       }

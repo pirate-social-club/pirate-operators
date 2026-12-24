@@ -122,6 +122,9 @@ export async function publicSongFeed(
   const { store, db, communityId, reads } = input,
     key = songsKey(communityId);
   const held = store.peek<SongFeed>(key);
+  // Beside the song rows. Without a kept answer the check may bring a new song,
+  // so they are read after it.
+  const early = held && reads.artwork?.posts().catch(() => undefined);
   const current = held !== undefined && held.songs === (await localSongs(db, communityId));
   if (held && !current) store.drop(key);
   const prove = async (check: PublicCheck): Promise<SongFeed> => {
@@ -150,7 +153,7 @@ export async function publicSongFeed(
   }
   // A feed without pictures is still a feed.
   const covers = feed.posts.length
-    ? await reads.artwork?.posts().catch(() => undefined)
+    ? await ((current && early) || reads.artwork?.posts().catch(() => undefined))
     : undefined;
   return {
     config: feed.config,

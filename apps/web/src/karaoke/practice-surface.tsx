@@ -440,23 +440,27 @@ export function KaraokePracticeSurface(props: KaraokePracticeSurfaceProps) {
       {/* The song plays on behind the question, and its end answers it. */}
       <Modal open={askingToStop() && singing()} onOpenChange={setAskingToStop}>
         <ModalContent class="flex flex-col gap-4 md:max-w-sm" hideCloseButton mobileSide="bottom">
+          <div aria-hidden="true" class="mx-auto h-1 w-12 shrink-0 rounded-full bg-muted md:hidden" />
           <ModalHeader class="pe-0 text-center">
             <ModalTitle>Stop singing?</ModalTitle>
           </ModalHeader>
-          <Button class="w-full" size="lg" onClick={() => setAskingToStop(false)}>
-            Keep singing
-          </Button>
-          <Button
-            class="w-full text-destructive-text"
-            size="lg"
-            variant="ghost"
-            onClick={() => {
-              setAskingToStop(false);
-              props.onExit?.();
-            }}
-          >
-            Stop
-          </Button>
+          {/* Cancel comes first, so opening this never puts focus on Stop. */}
+          <div class="flex flex-col-reverse gap-3">
+            <Button class="w-full" size="lg" variant="outline" onClick={() => setAskingToStop(false)}>
+              Cancel
+            </Button>
+            <Button
+              class="w-full"
+              size="lg"
+              variant="destructive"
+              onClick={() => {
+                setAskingToStop(false);
+                props.onExit?.();
+              }}
+            >
+              Stop
+            </Button>
+          </div>
         </ModalContent>
       </Modal>
     </LearningActivityFrame>

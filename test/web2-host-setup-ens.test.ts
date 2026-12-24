@@ -21,6 +21,7 @@ import { base36 } from "multiformats/bases/base36";
 import { CID } from "multiformats/cid";
 import { identity } from "multiformats/hashes/identity";
 import { sha256 } from "multiformats/hashes/sha2";
+import { filebasePinLs } from "./fixtures/filebase-pin-ls.ts";
 import type { OperationLease } from "../deploy/linux/backend-state.ts";
 import { hash } from "../deploy/linux/backend-state.ts";
 import { signRecord } from "../deploy/linux/installed-records.ts";
@@ -219,8 +220,7 @@ test("the first signed policy renews an existing IPNS key from day one with no E
       const call = url.pathname.replace("/api/v0/", "");
       calls.push(call);
       if (call === "key/list") return Response.json({ Keys: [{ Name: keyLabel, Id: ipns }] });
-      if (call === "pin/ls") return pinned ? Response.json({ Keys: { [rootCid]: { Type: "recursive" } } })
-        : Response.json({ Message: "path is not pinned", Type: "error" }, { status: 500 });
+      if (call === "pin/ls") return filebasePinLs(url, pinned ? [rootCid] : []);
       if (call === "dag/import") {
         pinned = true;
         return new Response(JSON.stringify({ Root: { Cid: { "/": rootCid }, PinErrorMsg: "" } }) + "\n");
