@@ -48,18 +48,30 @@ test("Web2 /terms and /privacy serve plain editable pages in the community's nam
   // A member must be able to read that a failed dance is public as well.
   assert.match(privacyText, /the result is public and stays\. It shows your wallet address/);
   assert.match(privacyText, /This is also true when you did not pass\./);
-  assert.match(privacyText, /for up to seven days, or until the reviewer decides, and is then deleted/);
+  assert.match(privacyText, /for up to seven days, or until the reviewer decides or you withdraw it\./);
+  assert.match(privacyText, /deleted from the operator's server about seven days after upload, also when the review ends sooner\./);
+  // "Post if it passes" starts on.
+  assert.match(privacyText, /If you pass, the video is posted to the community feed unless you switch off "Post if it passes"/);
   assert.match(termsText, /Signing in does not authorize any payment/);
-  assert.match(termsText, /Study and Karaoke results stay with the community/);
+  // Finished results are public by wallet, without lyrics, heard words or audio.
+  assert.match(termsText, /Finished Study and Karaoke results are public: anyone can look them up by your account address/);
+  assert.match(termsText, /The words that were heard and your audio are not public\./);
+  assert.match(termsText, /نتائج Study وKaraoke المكتملة علنية/);
+  assert.match(termsText, /أما الكلمات التي سُمعت وصوتك فليست علنية\./);
+  assert.match(privacyText, /its result is public under your wallet address/);
+  assert.match(privacyText, /The lyrics, the words that were heard and your audio are not in it\./);
+  for (const text of [termsText, privacyText])
+    assert.equal(/stay with the community|only if you (choose|turn on)/.test(text), false);
   assert.match(privacyText, /It does not include private recordings, transcripts or retry history\./);
   // Said once, in the Dance paragraph.
   assert.equal(/Dance verdicts are public/i.test(privacyText), false);
   assert.match(termsText, /once the operator decides, the Dance verdict is public and permanent\./);
   // Posting screens carry no disclaimer, so Terms must say it in both languages.
-  assert.match(termsText, /When you post a video, anyone can watch it and hear its original audio\./);
+  assert.match(termsText, /When you post a video, anyone can watch it and hear the song in it; the sound your device recorded is not used\./);
   assert.match(termsText, /The record of the post is public and permanent, and copies of the video and its audio can remain after you remove it\./);
-  assert.match(termsText, /A Dance video is posted only if you choose to post it and it passes; the Dance verdict is public either way\./);
-  assert.match(termsText, /يمكن لأي شخص مشاهدته وسماع صوته الأصلي\. سجل النشر علني ودائم، وقد تبقى نسخ من الفيديو وصوته بعد إزالته\./);
+  assert.match(termsText, /A Dance video that passes is posted unless you switch that off before the operator decides; the Dance verdict is public either way\./);
+  assert.match(termsText, /يمكن لأي شخص مشاهدته وسماع الأغنية فيه، ولا يُستخدم الصوت الذي سجّله جهازك\. سجل النشر علني ودائم، وقد تبقى نسخ من الفيديو وصوته بعد إزالته\./);
+  assert.match(termsText, /يُنشر فيديو الرقص إذا اجتاز المراجعة، إلا إذا أوقفت نشره/);
   assert.match(termsText, /أما نتيجة مراجعة الرقص فهي علنية في الحالتين\./);
   for (const text of [termsText, privacyText])
     assert.equal(/on[ -]chain|IPFS|blockchain|testnet/i.test(text), false);
