@@ -27,3 +27,28 @@ export function keepSentActivation(sent: SentActivation | null) {
   if (sent) sessionStorage.setItem(KEY, JSON.stringify(sent));
   else sessionStorage.removeItem(KEY);
 }
+
+const ASKED_KEY = "pirate.web2-activation-asked";
+
+/** Kept from before MOSS opens until its answer is known, so that a reload
+ * looks on the chain for as long. `until` is when that look ends. */
+export function keepAskedActivation(asked: { requestDigest: Hex; until?: number } | null) {
+  try {
+    if (asked) sessionStorage.setItem(ASKED_KEY, JSON.stringify(asked));
+    else sessionStorage.removeItem(ASKED_KEY);
+  } catch {
+    // Without storage a reload looks once.
+  }
+}
+
+/** When the look for this request ends, or null when none is due. */
+export function askedActivationUntil(requestDigest: Hex, lookMs: number): number | null {
+  try {
+    const value = JSON.parse(sessionStorage.getItem(ASKED_KEY) ?? "null") as { requestDigest?: unknown; until?: unknown } | null;
+    if (value?.requestDigest !== requestDigest) return null;
+    const longest = Date.now() + lookMs;
+    return typeof value.until === "number" ? Math.min(value.until, longest) : longest;
+  } catch {
+    return null;
+  }
+}

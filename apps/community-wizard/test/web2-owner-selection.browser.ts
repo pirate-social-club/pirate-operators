@@ -679,6 +679,32 @@ test("Approval 4 is offered only while the chain has none, and one that took eff
     active = true;
     await expect(next).toBeVisible({ timeout: 15_000 });
 
+    // The same when the page is reloaded while it looks, and when it is
+    // reloaded with the window still open. Neither offers it again meanwhile.
+    for (const reloaded of ["while looking", "window open"] as const) {
+      active = false;
+      finished = false;
+      await page.reload();
+      await expect(approve).toBeEnabled({ timeout: 15_000 });
+      if (reloaded === "while looking") {
+        await closeEarly();
+        await expect(checking).toBeVisible({ timeout: 15_000 });
+      } else {
+        const opening = page.waitForEvent("popup");
+        await approve.click();
+        await expect((await opening).getByText("Confirm in MOSS…", { exact: true })).toBeVisible();
+      }
+      await page.reload();
+      await expect(checking).toBeVisible({ timeout: 15_000 });
+      const reopened = asked.length;
+      await expect.poll(() => asked.length, { timeout: 20_000 }).toBeGreaterThan(reopened + 1);
+      await expect(checking).toBeVisible();
+      await expect(approve).toHaveCount(0);
+      active = true;
+      await expect(next).toBeVisible({ timeout: 15_000 });
+      for (const other of context.pages()) if (other !== page) await other.close();
+    }
+
     // The approval is offered once more for the next case.
     active = false;
     finished = false;
