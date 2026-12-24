@@ -172,7 +172,6 @@ test("fresh install reconciles a lost deployment and Wizard attachment without r
   await f.chain.holdSafe(registered.blockNumber - 1n);
   const host = await f.linuxInputs(), r = f.registration, prefix = "pirate-install-test";
   const learningRecords = await f.chain.deployLearningResultsV5(), practice = { [r.scope.communityId]: learningRecords };
-  await f.setPrivatePracticeTargets(practice);
   const inputs = f.packageInputs();
   const pkg = await managedWeb2ServicesPackage({
     ...inputs, publishing: { ...inputs.publishing, privatePracticeTargets: practice }, prefix, planId: hashText("create stack"),
@@ -452,6 +451,7 @@ test("fresh install reconciles a lost deployment and Wizard attachment without r
   // The combined run continues the interrupted preparation, reads the
   // deployment once and seals. Its result is what the two single runs accept.
   await f.admitDerivedRegistration(host.record.body.registration);
+  await f.setPrivatePracticeTargets(practice);
   let inspections = 0;
   const inspect = ports.inspect;
   ports.inspect = (...args) => { inspections++; return inspect(...args); };
