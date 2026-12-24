@@ -68,14 +68,21 @@ export async function studyV5PrivateHttp(
     studyCheck(!lost, "study_private_v5_runtime_changed", 409);
   };
   const fences: DanceFence[] = [];
-  const db = studyV5Database(ports.db, session, runtime, () => fences);
+  const lessons = url.pathname === "/api/study/lessons",
+    db = studyV5Database(ports.db, session, runtime, () => fences),
+    // Opening Study. Not where a recording or another body is read between.
+    near =
+      request.method === "GET" || lessons
+        ? studyV5Database(ports.db, session, runtime, () => fences, true)
+        : db;
   const check = async () => {
     runtime();
     await session.check();
     runtime();
   };
-  await check();
-  if (request.method === "POST" && url.pathname === "/api/study/lessons") {
+  // The session has just been checked, at the end of `open`.
+  runtime();
+  if (request.method === "POST" && lessons) {
     const body = await jsonBody(request.clone());
     await check();
     studyCheck(
@@ -86,8 +93,9 @@ export async function studyV5PrivateHttp(
     );
     studyCheck(
       Object.keys(body).every((key) =>
-        ["requestId", "song", "publication"].includes(key),
-      ),
+        ["requestId", "song", "publication", "resume"].includes(key),
+      ) &&
+        (body.resume === undefined || body.resume === true),
       "invalid_study_request",
     );
   }
@@ -96,7 +104,12 @@ export async function studyV5PrivateHttp(
     {
       ...ports,
       db,
-      privateV5: { session, check, accept: (fence) => fences.push(fence) },
+      privateV5: {
+        session,
+        check,
+        near,
+        accept: (fence) => fences.push(fence),
+      },
     },
     context,
     headers,

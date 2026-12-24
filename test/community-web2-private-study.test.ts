@@ -243,6 +243,25 @@ test(
       assert.deepEqual([read.status, read.body.lessonId], [200, id]);
       assert.equal(started.status, 200);
       assert.equal(read.chain, 0, "an open lesson is read on the configuration of a moment ago");
+      // Study's one request. Ways this can fail: going on with an open lesson
+      // waits for the chain; two at once, or a reload, start two lessons.
+      const lessons = () => app.db.prepare("SELECT count(*) n FROM study_lessons").first<number>("n"),
+        enter = () => measured(() => post("/api/study/lessons",
+          { requestId: crypto.randomUUID(), song, publication: { kind: "private" }, resume: true })),
+        had = (await lessons())!;
+      f.chain.delayReplies(CHAIN_REPLY_MS);
+      const kept = await enter();
+      f.chain.delayReplies(0);
+      assert.deepEqual([kept.status, kept.chain, await lessons()], [200, 0, had]);
+      const newest = await app.db.prepare("SELECT lesson_id FROM study_lessons ORDER BY started_at DESC,rowid DESC LIMIT 1").first<string>("lesson_id");
+      assert.equal(kept.body.lessonId, newest);
+      await ok(await post(`/api/study/lessons/${kept.body.lessonId}/abandon`, {}));
+      const pressed = await Promise.all([enter(), enter()]), reloaded = await enter();
+      assert.deepEqual([...pressed, reloaded].map(({ status }) => status), [200, 200, 200]);
+      assert.equal(new Set([...pressed, reloaded].map(({ body }) => body.lessonId)).size, 1);
+      assert.notEqual(reloaded.body.lessonId, kept.body.lessonId);
+      assert.equal(await lessons(), had + 1);
+      console.log("practice-speed-enter " + JSON.stringify({ chainReplyMs: CHAIN_REPLY_MS, openLesson: [kept.ms, kept.chain] }));
       const before = f.chain.rpcMethods.length;
       await app.fetch("/.well-known/pirate-community.json");
       assert.ok(started.chain > f.chain.rpcMethods.length - before, "a new lesson proves the configuration and its song itself");
@@ -526,10 +545,19 @@ test(
       await db.prepare("SELECT count(*) n FROM study_lessons").first("n"),
       Number(beforeLessons) + 1,
     );
-    assert.equal(
-      budget.store.entries("studyV5PrivateBinding:").length,
-      beforeBindings + 1,
-    );
+    // The operator holds a lesson from its first Record on, and only once.
+    const bindings = () =>
+      budget.store.entries("studyV5PrivateBinding:").length;
+    assert.equal(bindings(), beforeBindings);
+    for (let press = 0; press < 2; press++) {
+      await ok(
+        await post(
+          `/api/study/lessons/${privateContinuation.lessonId}/attempts`,
+          { presentationNumber: 1, takeNumber: 1 },
+        ),
+      );
+      assert.equal(bindings(), beforeBindings + 1);
+    }
     assert.equal(speechCalls, lesson.progress.total);
     const originalPrivate = await db
       .prepare("SELECT state_json FROM study_lessons WHERE lesson_id=?")

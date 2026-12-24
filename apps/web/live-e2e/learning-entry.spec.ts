@@ -674,17 +674,17 @@ test("private Study acknowledges its lesson once and rechecks a real reload", as
   const url = new URL(page.url());
   expect(url.searchParams.get("lesson")).toBeTruthy();
   expect({ songReads, latest, linked, starts: f.counts.starts })
-    .toEqual({ songReads: 1, latest: 1, linked: 0, starts: 1 });
+    .toEqual({ songReads: 1, latest: 0, linked: 0, starts: 1 });
   await page.reload();
   await readyStudy(page);
   await expect(page).toHaveURL(url.href);
   expect({ songReads, latest, linked, starts: f.counts.starts })
-    .toEqual({ songReads: 2, latest: 1, linked: 1, starts: 1 });
+    .toEqual({ songReads: 2, latest: 0, linked: 1, starts: 1 });
   await page.goto(entry);
   await readyStudy(page);
   await expect(page).toHaveURL(url.href);
   expect({ songReads, latest, linked, starts: f.counts.starts })
-    .toEqual({ songReads: 3, latest: 2, linked: 1, starts: 1 });
+    .toEqual({ songReads: 3, latest: 0, linked: 1, starts: 1 });
 });
 
 for (const changed of ["account", "session", "signed-out", "unreachable", "malformed", "empty-csrf"] as const) {
@@ -720,12 +720,12 @@ for (const changed of ["account", "session", "signed-out", "unreachable", "malfo
 
 test("private Study retries an interrupted session check without a second start", async ({ page }) => {
   const f = await serveLearningEntry(page, "web2-private");
-  let interrupted = false, starts = 0;
+  let interrupted = false, reachable = false, starts = 0;
   page.on("request", req => {
     if (req.method() === "POST" && req.url() === origin + "/api/study/lessons") starts++;
   });
   await page.route(sessionUrl, async route => {
-    if (!f.counts.starts || interrupted) return route.fallback();
+    if (!f.counts.starts || reachable) return route.fallback();
     interrupted = true;
     return route.abort();
   });
@@ -734,6 +734,7 @@ test("private Study retries an interrupted session check without a second start"
   const retry = study(page).getByRole("button", { name: /^(try again|retry)$/i });
   await expect(retry).toBeVisible();
   await expect(page).toHaveURL(entry);
+  reachable = true;
   await retry.click();
   await readyStudy(page);
   expect(new URL(page.url()).searchParams.get("lesson")).toBeTruthy();
@@ -810,14 +811,14 @@ test("private Study rechecks an unlinked active lesson before showing a replaced
   const entry = origin + "/?study=" + f.postId + "#/songs";
   await page.goto(entry);
   await readyStudy(page);
-  let latest = 0, checks = 0, starts = 0;
+  let latest = 0, checks = 0, asked = 0;
   page.on("request", req => {
     if (new URL(req.url()).pathname !== "/api/study/lessons") return;
-    if (req.method() === "POST") starts++;
+    if (req.method() === "POST") asked++;
     else latest++;
   });
   await page.route(sessionUrl, async route => {
-    if (!latest) return route.fallback();
+    if (!asked) return route.fallback();
     checks++;
     return route.fulfill({ json: {
       authenticated: true, mossAddress: "0x" + "7".repeat(40), csrf: "different-session",
@@ -829,7 +830,47 @@ test("private Study rechecks an unlinked active lesson before showing a replaced
   await expect(study(page).getByRole("button", { name: /sign in|connect/i })).toBeVisible();
   await expect(page).toHaveURL(entry);
   await expect(study(page).getByRole("button", { name: "Record", exact: true })).toHaveCount(0);
-  expect({ latest, checks, starts }).toEqual({ latest: 1, checks: 1, starts: 0 });
+  expect({ latest, checks, asked, starts: f.counts.starts }).toEqual({ latest: 0, checks: 1, asked: 1, starts: 1 });
+});
+
+// The speech service is asked only when a member records. Ways this can fail:
+// the page reloads or ends the lesson, says that an answer is still being
+// checked, or cannot record again when the service is back.
+test("Study keeps the card and says so when recording is not possible, and records later", async ({ page }) => {
+  const f = await serveLearningEntry(page, "web2-private");
+  let opens = 0, uploads = 0, back = false;
+  await page.route(url => /\/api\/study\/lessons\/[^/]+\/attempts(?:\/[^/]+\/audio)?$/.test(url.pathname), async route => {
+    const path = new URL(route.request().url()).pathname;
+    if (path.endsWith("/audio")) {
+      uploads++;
+      return route.fulfill({ status: 503, json: { error: "community_service_unavailable" } });
+    }
+    opens++;
+    if (!back) return route.fulfill({ status: 503, json: { error: "study_recording_unavailable" } });
+    const held = await page.evaluate((at) => fetch(at, { headers: { "x-study-account": "0x" + "7".repeat(40) } }).then(reply => reply.json()), path.replace(/\/attempts$/, ""));
+    return route.fulfill({ json: { lesson: held, attempt: {
+      attemptId: "33333333-3333-4333-8333-333333333333", state: "ready", line: held.current.line,
+      lesson: { lessonId: held.lessonId, presentationNumber: 1, takeNumber: 1 },
+    } } });
+  });
+  await page.goto(origin + "/?study=" + f.postId + "#/songs");
+  await readyStudy(page);
+  const url = page.url(), card = study(page);
+  const take = async () => {
+    await card.getByRole("button", { name: "Record", exact: true }).click();
+    await page.waitForTimeout(1200);
+    await card.getByRole("button", { name: "Stop", exact: true }).click();
+  };
+  await take();
+  await expect(card.getByText("Recording isn’t possible right now. Your lesson is kept. Try again.")).toBeVisible();
+  await expect(card.getByText("Hold me close").first()).toBeVisible();
+  await expect(card.getByRole("button", { name: "Record", exact: true })).toBeEnabled();
+  await expect(page).toHaveURL(url);
+  expect({ opens, uploads, starts: f.counts.starts }).toEqual({ opens: 1, uploads: 0, starts: 1 });
+  back = true;
+  await take();
+  await expect.poll(() => ({ opens, uploads })).toEqual({ opens: 2, uploads: 1 });
+  expect(f.counts.starts).toBe(1);
 });
 
 // The page opens on the quick answer, and the full one comes while the member

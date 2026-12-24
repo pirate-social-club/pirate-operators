@@ -216,6 +216,7 @@ import { watchChain } from "./public-chain-watch.ts";
 import { clipRefusal, hasClips, publicClip, publicClipFeed, type ReusedClips } from "./public-clips.ts";
 import { keptSongProofs, type KeptSongProofs } from "./kept-song-proof.ts";
 import { songAhead } from "./song-ahead.ts";
+import { openLessonHeader, openLessonReading } from "./open-lesson-first.ts";
 import { expectedAuthority, keptAuthority, memberReading, reusedAuthority, type KeptAuthority } from "./member-reading.ts";
 import { retireCommunity } from "./public-result-local.ts";
 import { publicReading, requireOnlySlow, runningBroadcast, takingAway } from "./public-slow-chain.ts";
@@ -1336,6 +1337,26 @@ export async function web2PublishingActivationEnvironment(
   };
 }
 export async function communityFetch(
+  request: Request, env: CommunityEnv, provided?: CommunityDependencies,
+): Promise<Response> {
+  if (env.PUBLIC_RESULTS && request.method === "POST" && new URL(request.url).pathname === "/api/study/lessons") {
+    const deployment = provided?.deployment ?? deploymentProfile(env),
+      reading = isWeb2Deployment(deployment) && await openLessonReading(request, env.DB,
+        { communityId: deployment.directoryProfile.communityId, origin: deployment.origin });
+    if (reading) {
+      const answer = await answerRequest(reading, env, provided),
+        lesson = answer.ok ? (await answer.clone().json()) as { status?: unknown } | null : null;
+      if (lesson?.status === "active") {
+        const headers = new Headers(answer.headers);
+        // Nothing began. The page may count what it asked beside this request.
+        headers.set(openLessonHeader, "open");
+        return new Response(answer.body, { status: answer.status, headers });
+      }
+    }
+  }
+  return answerRequest(request, env, provided);
+}
+async function answerRequest(
   request: Request, env: CommunityEnv, provided?: CommunityDependencies,
 ): Promise<Response> {
   try {
