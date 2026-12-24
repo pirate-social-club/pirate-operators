@@ -72,6 +72,8 @@ export const Visitor: Story = {
     const page = within(canvasElement);
     const [song] = await page.findAllByRole("article");
     await expect(page.getByText("harbor.example")).toBeVisible();
+    await expect(within(song!).getByText("The Fixtures")).toBeVisible();
+    await expect(within(song!).getByText("2h")).toBeVisible();
     const back = page.queryByRole("button", { name: "Go back" });
     await expect(!!back).toBe(!matchMedia("(min-width: 48rem)").matches);
     await userEvent.click(within(song!).getByRole("button", { name: "Post options" }));

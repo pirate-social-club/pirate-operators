@@ -196,6 +196,8 @@ export function ShellCompositionPreview(props: {
       return null;
     if (props.scenario === "community-empty" || props.scenario === "community-videos-waiting") return { ...feed, posts: [] };
     if (props.scenario === "community-videos") return timedFeed;
+    if (props.scenario === "community-visitor")
+      return { ...timedFeed, posts: timedFeed.posts.map((song) => ({ ...song, artist: "The Fixtures" })) };
     if (
       props.scenario === "community-long-title" ||
       props.scenario === "song-detail-web2-long-title"
