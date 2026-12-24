@@ -25,6 +25,41 @@ import { createPublicResults } from "../services/public-song-feed.ts";
 
 /** For the times it prints: how long each answer of the chain takes. */
 const CHAIN_REPLY_MS = 100;
+/** For the row it prints: how long each answer of the database takes. */
+const DATABASE_REPLY_MS = 20;
+
+/** The database, with every answer of it `ms` later, and what was asked. The time
+ * a request takes longer with it says how many answers it waits for in a row. */
+function slowDatabase(db: D1Database, ms: number) {
+  const asked: string[] = [], native = new WeakMap<object, D1PreparedStatement>(), sqlOf = new WeakMap<object, string>();
+  const late = async <T>(sql: string, answer: () => Promise<T>) => {
+    asked.push(sql.replace(/\s+/g, " ").trim().slice(0, 90));
+    const value = await answer();
+    await new Promise((done) => setTimeout(done, ms));
+    return value;
+  };
+  const statement = (sql: string, target: D1PreparedStatement): D1PreparedStatement => {
+    const proxy = new Proxy(target, { get(t, key) {
+      if (key === "bind") return (...values: unknown[]) => statement(sql, t.bind(...values));
+      const member = Reflect.get(t, key);
+      if (["first", "all", "raw", "run"].includes(String(key)))
+        return (...args: unknown[]) => late(sql, () => Reflect.apply(member, t, args));
+      return typeof member === "function" ? member.bind(t) : member;
+    } });
+    native.set(proxy, target);
+    sqlOf.set(proxy, sql);
+    return proxy;
+  };
+  const wrap = <T extends object>(target: T): T => new Proxy(target, { get(t, key) {
+    const member = Reflect.get(t, key);
+    if (key === "prepare") return (sql: string) => statement(sql, member.call(t, sql));
+    if (key === "batch") return (all: D1PreparedStatement[]) =>
+      late("BATCH " + (sqlOf.get(all.at(-1)!) ?? ""), () => member.call(t, all.map((one) => native.get(one) ?? one)));
+    if (key === "withSession") return (...args: unknown[]) => wrap(member.apply(t, args));
+    return typeof member === "function" ? member.bind(t) : member;
+  } });
+  return { db: wrap(db), asked };
+}
 
 async function ok<T>(response: Response): Promise<T> {
   const value = await response.json();
@@ -189,7 +224,19 @@ test(
         started = await measured(begin),
         more = [await measured(begin), await measured(begin)],
         session = await measured(() => get("/api/session"));
+      const database = app.env.DB, slow = slowDatabase(database, DATABASE_REPLY_MS);
       f.chain.delayReplies(0);
+      const plain = [await measured(begin), await measured(begin), await measured(begin)].map(({ ms }) => ms).sort((a, b) => a - b)[1]!;
+      app.env.DB = slow.db;
+      const rows = [];
+      for (const [name, request] of [["song", () => get(songPath)], ["lesson", () => get(latest)], ["newLesson", begin], ["session", () => get("/api/session")]] as const) {
+        slow.asked.length = 0;
+        const { ms, status } = await measured(request);
+        rows.push({ name, status, ms, asked: slow.asked.length });
+        if (name === "newLesson") console.log("practice-speed-row " + JSON.stringify(slow.asked));
+      }
+      app.env.DB = database;
+      console.log("practice-speed-database " + JSON.stringify({ databaseReplyMs: DATABASE_REPLY_MS, newLessonWithoutDelay: plain, rows }));
       console.log("practice-speed-server " + JSON.stringify({ chainReplyMs: CHAIN_REPLY_MS, study: {
         song: [opened.ms, opened.chain], lesson: [read.ms, read.chain], newLesson: [started, ...more].map(({ ms, chain }) => [ms, chain]), session: [session.ms, session.chain] } }));
       assert.deepEqual([opened.status, opened.body, opened.chain], [200, song, 0]);
