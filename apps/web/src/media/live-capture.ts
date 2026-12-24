@@ -57,6 +57,10 @@ function segmentTiming(text: string, path: string) {
   return duration + "," + date;
 }
 
+/** A browser can report AAC and still fail to make it. The next start in this
+ * page then takes Opus first, so the host is not stopped at every try. */
+let aacFailed = false;
+
 // Before a host shares an invitation there are no media tracks. Use the
 // requested preview settings, then check the actual tracks before admission.
 async function encodingPlan(
@@ -84,7 +88,7 @@ async function encodingPlan(
   // Apple lists AAC for HLS and not Opus, so Opus is only for a browser that
   // cannot make AAC. The init segment names the one that was used.
   let audioCodec: "aac" | "opus" | undefined;
-  for (const codec of ["aac", "opus"] as const) {
+  for (const codec of aacFailed ? ["opus", "aac"] as const : ["aac", "opus"] as const) {
     if (await canEncodeAudio(codec, {
       numberOfChannels: audioSettings.channelCount ?? 1,
       sampleRate: audioSettings.sampleRate ?? 48_000,
@@ -452,7 +456,11 @@ export async function startLiveCapture(
   const audioSource = new MediaStreamAudioTrackSource(audio, audioConfig, {
     timestampBase: "unix",
   });
-  audioSource.errorPromise.catch(sourceFailed);
+  audioSource.errorPromise.catch(error => {
+    // A failed upload or a closing source also ends here, and says nothing of the encoder.
+    if (audioCodec === "aac" && !captureFailure && !canceled && encoderStoppedAtMs === undefined) aacFailed = true;
+    sourceFailed(error);
+  });
   output.addVideoTrack(videoSource, { isRelativeToUnixEpoch: true });
   output.addAudioTrack(audioSource, { isRelativeToUnixEpoch: true });
   await output.start();
