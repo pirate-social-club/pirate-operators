@@ -2,6 +2,7 @@ import { lstat, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
   decodeEventLog,
+  TransactionReceiptNotFoundError,
   zeroAddress,
   type Address,
   type Hex,
@@ -52,7 +53,8 @@ export interface VerifiedPendingPrivatePracticeActivation {
 /** Narrow restart-recovery verifier for the window after Approval 4 confirmed
  * revision 2 on chain and persisted web2-activation-sidecar.json, but before
  * web2-private-practice-activation.json was written. The browser may never have
- * reported the transaction; then the chain names it. Fails closed (returns
+ * reported the transaction, or the reported one failed or never landed while
+ * another one did the same; then the chain names it. Fails closed (returns
  * null) on any mismatch, missing proof, or present signed activation file. */
 export async function readConfirmedPendingPrivatePracticeActivation(input: {
   wizardDirectory: string;
@@ -172,18 +174,23 @@ export async function readConfirmedPendingPrivatePracticeActivation(input: {
     );
     if (hashJson(expectedRev2) !== configurationSha256) return null;
 
-    // An unreported approval counts only as the current revision of this
-    // directory. Every check below then holds for it as for a reported one.
-    const unreported = parsed.transactionHash === null
-      ? await readWeb2InstallationDirectory(
-          { ...chain, initialSetup: chain.initialSetup || input.firstActivation === true }, profile)
-      : null;
-    if (unreported && unreported.config.configurationRevision !== 2) return null;
-    const txHash = bytes32(unreported
-      ? unreported.configurationEvidence.log.transactionHash.toLowerCase()
-      : parsed.transactionHash);
-    const receipt = await chain.client.getTransactionReceipt({ hash: txHash });
-    if (receipt.status !== "success") return null;
+    // An approval that was not reported, or whose reported transaction failed
+    // or is unknown, counts only as the current revision of this directory. In
+    // place of a reported one it must be safe. Every check below then holds for
+    // it as for a reported one.
+    const reported = parsed.transactionHash === null ? null : bytes32(parsed.transactionHash);
+    let receipt = reported && await chain.client.getTransactionReceipt({ hash: reported }).catch((error) => {
+      if (error instanceof TransactionReceiptNotFoundError) return null;
+      throw error;
+    });
+    if (receipt?.status !== "success") {
+      const current = await readWeb2InstallationDirectory({ ...chain,
+        initialSetup: !reported && (chain.initialSetup || input.firstActivation === true) }, profile);
+      if (current.config.configurationRevision !== 2) return null;
+      receipt = await chain.client.getTransactionReceipt({ hash: current.configurationEvidence.log.transactionHash });
+      if (receipt.status !== "success") return null;
+    }
+    const txHash = bytes32(receipt.transactionHash.toLowerCase());
 
     let matchedConfigEvent = false;
     for (const log of receipt.logs) {

@@ -55,7 +55,7 @@ import {
   ownerGrantDigest,
   validateOwnerGrant,
 } from "../packages/release/owner-grant.ts";
-import { web2Controller } from "./fixtures/web2-first-song-chain.ts";
+import { web2Controller, web2Other } from "./fixtures/web2-first-song-chain.ts";
 import {
   acquireOperation,
   hash,
@@ -1795,7 +1795,7 @@ test(
 
 for (const scenario of [3, 4, "recovery", "launch", "unreported"] as const) test(
   scenario === "unreported"
-    ? "a start finds an Approval 4 on the chain that the browser never reported, and acts on no other" :
+    ? "a start finds an Approval 4 on the chain whose transaction was never reported, failed or never landed, and acts on no other" :
   scenario === "launch"
     ? "a launch plan without a registration passes Approvals 3 and 4 while safe stays behind the registration" :
   "Approval " + (scenario === "recovery" ? "3 restart recovers a dispatched registration" :
@@ -1947,10 +1947,39 @@ for (const scenario of [3, 4, "recovery", "launch", "unreported"] as const) test
           await assert.rejects(service.resumeOriginal(), { code: "install_current_authority_changed" });
           await service.shutdownService();
         }
-        await save(sidecar);
-        const { service: found } = await h.openService(wizard);
-        t.after(() => found.shutdownService().catch(() => {}));
-        assert.equal((await found.resumeOriginal())?.state, "running");
+        // The same approval from a second tab fails: the first one was in time.
+        const failed = await wallet.sendTransaction({ to: sidecar.batch.calls[0]!.address, data: sidecar.batch.calls[0]!.data,
+          value: 0n, gas: 3_000_000n, maxFeePerGas: 2_000_000_000n, maxPriorityFeePerGas: 1_000_000_000n });
+        assert.equal((await rpc.waitForTransactionReceipt({ hash: failed })).status, "reverted");
+        const recorded = (hash: Hex) => ({ ...sidecar, transactionHash: hash, activationPending: true });
+        for (const saved of [sidecar, recorded(failed), recorded(hashText("never landed"))]) {
+          await save(saved);
+          const { service: found } = await h.openService(wizard);
+          t.after(() => found.shutdownService().catch(() => {}));
+          assert.equal((await found.resumeOriginal())?.state, "running");
+          await found.shutdownService();
+        }
+        // The same recorded transaction, while the chain has a second revision
+        // with another owner, or with another contract.
+        const first = structuredClone(app.chain.current()), contract = practice.learning!.contract;
+        let checkpoint = beforeApproval;
+        for (const change of [
+          () => app.chain.transferController(web2Other, contract),
+          async () => {
+            const other = await app.chain.deployLearningResultsV5();
+            await app.chain.publishRevision(() => ({ ...first, configurationRevision: 2, learningRecords: other }));
+          },
+        ]) {
+          assert.equal(await app.chain.rpc("evm_revert", [checkpoint]), true);
+          checkpoint = await app.chain.rpc("evm_snapshot");
+          await change();
+          // A new process has read nothing of the chain before.
+          application.authority.client = createPublicClient({ chain: app.chain.client.chain,
+            transport: http(app.chain.deployment.rpcUrl), cacheTime: 0 });
+          const { service } = await h.openService(wizard);
+          await assert.rejects(service.resumeOriginal(), { code: "install_current_authority_changed" });
+          await service.shutdownService();
+        }
         // The start signs nothing. That stays with the page, which is open now.
         assert.equal(existsSync(join(dirname(h.activationFile), "web2-private-practice-activation.json")), false);
         return;

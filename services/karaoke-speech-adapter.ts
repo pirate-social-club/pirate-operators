@@ -30,16 +30,27 @@ export interface KaraokeSpeechDispatch {
   evidence?: Record<string, unknown>;
 }
 
+const APPROVAL_READ_MS = 3_000;
+
 /** A take can pause and reconnect long after its socket opened, and each start
  * costs a unit. If the block of the owner's last approval was replaced, the
- * contract says that the community does not have it, and nothing is spent. */
+ * contract says that the community does not have it, and nothing is spent.
+ * Only that answer refuses. The song goes on while a start waits, so a chain
+ * that fails or is slow must not cost the singer a part of it. */
 async function requireApprovedLearning(env: KaraokeSpeechEnv) {
-  if (!env.STUDY_PRIVATE_V5_PROFILE) return;
+  if (!env.STUDY_PRIVATE_V5_PROFILE || !env.RPC_URL) return;
   const { contract } = JSON.parse(env.STUDY_PRIVATE_V5_PROFILE) as { contract: Address };
-  check(env.RPC_URL, "karaoke_unavailable");
-  check(await megaethReadClient(undefined, env.RPC_URL).readContract({
-    address: contract, abi: learningResultsV5Abi, functionName: "isAdmitted",
-  }), "private_practice_approval_missing");
+  let stop = () => {};
+  const approved = await Promise.race([
+    megaethReadClient(undefined, env.RPC_URL).readContract({
+      address: contract, abi: learningResultsV5Abi, functionName: "isAdmitted",
+    }).catch(() => undefined),
+    new Promise<undefined>((done) => {
+      const timer = setTimeout(done, APPROVAL_READ_MS);
+      stop = () => clearTimeout(timer);
+    }),
+  ]).finally(() => stop());
+  check(approved !== false, "private_practice_approval_missing");
 }
 
 /** Production relay factory, also usable by focused tests with a simulated

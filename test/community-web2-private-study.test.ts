@@ -450,6 +450,7 @@ test(
 // 2. They stay off after the approval is back.
 // 3. The rest of the site stops with them.
 // 4. A Karaoke take whose socket was already open starts the speech service again.
+// 5. A take loses a part of the song because the chain fails or does not answer.
 test("an installed site offers Study and Karaoke only while the chain has the approval for them", { timeout: 120_000 }, async (t) => {
   const f = await web2FirstSongFixture({ authorizationVersion: 2, nativeOriginal: true });
   t.after(f.close);
@@ -503,6 +504,16 @@ test("an installed site offers Study and Karaoke only while the chain has the ap
   assert.deepEqual(await look(), on, "included again");
   await sing();
   assert.equal(ordinal, 2);
+  f.chain.unavailable(true);
+  await sing();
+  assert.equal(ordinal, 3, "the chain refuses to answer");
+  f.chain.unavailable(false);
+  f.chain.delayReplies(12_000);
+  const began = Date.now();
+  await sing();
+  assert.equal(ordinal, 4, "the chain is silent");
+  assert(Date.now() - began < 6_000, "the song does not wait for it");
+  f.chain.delayReplies(0);
   f.chain.releaseSafe();
   assert.deepEqual(await look(), on, "safe");
 });
