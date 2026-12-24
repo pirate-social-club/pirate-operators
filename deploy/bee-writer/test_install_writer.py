@@ -957,11 +957,12 @@ class BesideSite(Case):
         self.stops("choices_invalid", lambda: iw.load_choices(path))
 
     def test_a_server_that_is_too_small_is_refused_before_a_key_exists(self):
-        for change, code in (({"memory": 4 * osv.GIB}, "server_too_small"), ({"free": 19 * osv.GIB}, "disk_space_insufficient")):
+        for change, code in (({"memory": 4 * osv.GIB}, "server_too_small"), ({"free": 26 * osv.GIB - 1}, "disk_space_insufficient")):
             host = Beside(fresh(), **change)
             self.stops(code, lambda: self.install(host))
             self.assertEqual((host.inits, host.disks, host.calls), (0, 0, []))
-        host = Beside(fresh(), free=13 * osv.GIB)  # Enough once the site has taken its own part.
+        self.waits(Beside(fresh(), free=26 * osv.GIB))  # 8 for the writer, 13 and 5 for setup.
+        host = Beside(fresh(), free=21 * osv.GIB)  # Enough once the site has taken its own part.
         (host.system / "pirate-web2-club-example-test.service").write_text("")
         self.waits(host)
 

@@ -80,8 +80,8 @@ export const mediaErrorsAr: Translations = {
     "لم ينجح هذا الفيديو. اختر فيديو آخر.",
   ],
   media_capacity_full: [
-    "There’s no room for another video. Remove one in Settings, or try later.",
-    "لا توجد مساحة لفيديو آخر. أزل واحدًا من Settings، أو حاول لاحقًا.",
+    "Posting isn’t possible right now. Try again later.",
+    "النشر غير ممكن الآن. حاول لاحقًا.",
   ],
   media_capacity_full_unfinished: [
     "Too many unfinished videos or dances. Withdraw a video in Settings, Your videos. Unfinished dances clear after 2 days.",

@@ -70,7 +70,8 @@ export async function removeSongPin(
         settled = since !== null && since < now - LATE_ADD_MS;
       }
       if (row.generation <= await input.vault.goneThrough()) await removalImpossible(db, id);
-      else await input.vault.useToken((token) => removeRoot(db, id, uri.slice(7), settled, token, send, input.now), row.generation);
+      else await input.vault.useToken((token) => removeRoot(db, id, uri.slice(7), settled, token, send, input.now),
+        await input.vault.removalGeneration(row.generation));
     }
   }
   await db.prepare("UPDATE video_pin_removals SET completed=1 WHERE operation_id=?").bind(id).run();

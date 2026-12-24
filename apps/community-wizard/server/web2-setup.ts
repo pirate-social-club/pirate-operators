@@ -43,6 +43,7 @@ import {
   type Web2ActivationHostPort,
   type Web2ActivationView,
 } from "./web2-activation-setup.ts";
+import type { PostRoom } from "../../../packages/community-media/room.ts";
 import { createPostingWallet, type WaitingSongs, type Web2PostingWalletView } from "./web2-posting-wallet.ts";
 import {
   createWeb2StorageSetup,
@@ -238,6 +239,8 @@ export interface Web2WizardView {
   telegram: Web2TelegramBotView | null;
   /** Who pays the network fees of posts. Present once publishing is live. */
   postingWallet?: Web2PostingWalletView;
+  /** Room on this server for new posts. Present once publishing is live. */
+  postRoom?: PostRoom;
   /** Community-owned DNS verification state. Control proof and routing
    * observation are deliberately separate facts; null only where no DNS
    * module is configured. */
@@ -326,6 +329,8 @@ export interface Web2SetupInputs {
   telegram?: Web2TelegramSetup;
   /** Songs of this community that wait for funds, from the site's own tables. */
   waitingSongs?(communityId: Hex): Promise<WaitingSongs>;
+  /** Room for new posts on this server's disk. */
+  postRoom?(): Promise<PostRoom>;
   /** Optional additive ENS listener mirror adapter (ordinary Web2 only). */
   ensMirror?: Web2EnsMirrorSetup;
   ensMirrorDown?: boolean;
@@ -892,6 +897,10 @@ export async function createWeb2Setup(
     if (postingWallet && config && publishing.snapshot()?.live)
       await postingWallet.refresh(config.publisher, config.communityId);
   }
+  let room: PostRoom | undefined;
+  async function refreshPostRoom() {
+    if (publishing.snapshot()?.live) room = await input.postRoom?.();
+  }
   const snapshotTimes = new WeakMap<Web2WizardView, number>();
   function snapshot(nowSeconds = clock()): Web2WizardView {
     const e = journal.prepared
@@ -920,6 +929,7 @@ export async function createWeb2Setup(
       speechCredential: speechCache,
       telegram: telegramCache,
       ...(publishingView?.live && postingWallet?.snapshot() ? { postingWallet: postingWallet.snapshot()! } : {}),
+      ...(publishingView?.live && room ? { postRoom: room } : {}),
       dns: input.dns?.snapshot() ?? null,
       ensMirror:
         input.ensMirror && ensMirrorCache
@@ -2067,6 +2077,7 @@ export async function createWeb2Setup(
     refreshPublishingDelivery,
     refreshRegistrationService,
     refreshPostingWallet,
+    refreshPostRoom,
     snapshotWithTime() {
       const serverTimeSeconds = clock();
       return { view: snapshot(serverTimeSeconds), serverTimeSeconds };

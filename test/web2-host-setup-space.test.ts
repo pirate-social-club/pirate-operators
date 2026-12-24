@@ -54,7 +54,7 @@ m.load_choices = lambda path: choices
 sys.exit(m.main(["choices"], Machine()))
 `;
 
-async function host(t: TestContext) {
+async function host(t: TestContext, sizes = { archive: GIB, image: 2 * GIB }) {
   const base = await mkdtemp(join(tmpdir(), "space-")), shipment = join(base, "shipment");
   t.after(async () => {
     await restoreWritable(base);
@@ -69,7 +69,7 @@ async function host(t: TestContext) {
   // Only the three small files are read here. The large ones are named by size.
   const large = (size: number) => ({ size, sha256: "0".repeat(64) });
   const { sha256 } = await put("shipment.json", { schema: "pirate.web2-release-shipment/1", files: {
-    "release-primary.tar": large(GIB), "image.tar": large(2 * GIB), "web2-release-shipment-cli.py": large(1),
+    "release-primary.tar": large(sizes.archive), "image.tar": large(sizes.image), "web2-release-shipment-cli.py": large(1),
     "bootstrap-body.json": await put("bootstrap-body.json", { root: join(base, "release/gen1") }),
     "release-build-manifest.json": await put("release-build-manifest.json", { oci: { planDirectory: join(base, "state/plans") } }),
   } });
@@ -83,6 +83,17 @@ async function host(t: TestContext) {
 }
 const passed = { error: "reached_first_change" };
 const remedy = "Free or add space on each filesystem listed, then run the same command again. This run started no step.";
+
+test("the writer beside the site leaves what setup then asks for", async t => {
+  // The release of 24 December 2026.
+  const { start } = await host(t, { archive: 541378560, image: 769273344 });
+  const { stdout } = await run("/usr/bin/python3", ["-I", "-B", "-c",
+    "import sys; sys.path.insert(0, sys.argv[1]); import one_server; print(one_server.site_room(False))", join(import.meta.dirname, "../deploy/bee-writer")]);
+  const left = Number(stdout);
+  const oneDisk = (free: number) => Object.fromEntries(["s", "k", "lib", "release", "state", "docker", "containerd"].map(name => [name, [1, free]]));
+  assert.deepEqual((await start("clean", oneDisk(left))).error, passed);
+  assert.equal((await start("clean", oneDisk(left - 2 * GIB))).error.error, "disk_space_insufficient");
+});
 
 test("setup warns once before changes for discard on site and Docker filesystems only", async t => {
   for (const way of ["on", "off", "unknown", "clean"]) {
@@ -141,16 +152,16 @@ test("setup prints free and required space for each filesystem and refuses a sho
   const one = (free: number) => Object.fromEntries(["s", "k", "lib", "release", "state", "docker", "containerd"].map(name => [name, [1, free]]));
   const all = [site, at("release/gen1", "state"), keys, library, at("docker", "containerd")].join(", ");
 
-  // Shipment 3, tools 1, release 1, image 4 and 6 to spare. The image counts once.
-  const short = await start("main", one(14.5 * GIB));
-  assert.deepEqual(short.space, [all + ": 14.5 GiB free, 15.0 GiB required"]);
-  assert.deepEqual(short.error, { error: "disk_space_insufficient", filesystems: [all + ": 14.5 GiB free, 15.0 GiB required, 512 MiB short"], remedy });
+  // Shipment 3, tools 1, release 1, image 4 and 13 to spare. The image counts once.
+  const short = await start("main", one(21.5 * GIB));
+  assert.deepEqual(short.space, [all + ": 21.5 GiB free, 22.0 GiB required"]);
+  assert.deepEqual(short.error, { error: "disk_space_insufficient", filesystems: [all + ": 21.5 GiB free, 22.0 GiB required, 512 MiB short"], remedy });
   assert.deepEqual(await readdir(base), ["shipment"]);
 
   const apart = { s: [1, 100 * GIB], k: [1, 100 * GIB], lib: [1, 100 * GIB], release: [2, 100 * GIB], state: [3, 100 * GIB],
     docker: [4, 100 * GIB], containerd: [5, 100 * GIB] };
-  const needs = { s: ["10.0", [site, keys, library].join(", ")], release: ["7.0", at("release/gen1")], state: ["6.0", at("state")],
-    docker: ["10.0", at("docker")], containerd: ["10.0", at("containerd")] } as const;
+  const needs = { s: ["17.0", [site, keys, library].join(", ")], release: ["14.0", at("release/gen1")], state: ["13.0", at("state")],
+    docker: ["17.0", at("docker")], containerd: ["17.0", at("containerd")] } as const;
   for (const [name, [size, folders]] of Object.entries(needs)) {
     const refused = await start("main", { ...apart, [name]: [apart[name as keyof typeof apart][0], GIB],
       ...(name === "s" ? { k: [1, GIB], lib: [1, GIB] } : {}) });
@@ -167,7 +178,7 @@ test("setup prints free and required space for each filesystem and refuses a sho
   const journal = join(base, "s/a-example/steps.json"), saved = await readFile(journal, "utf8");
   assert.equal((await start("main", one(GIB))).error.error, "disk_space_insufficient");
   assert.equal(await readFile(journal, "utf8"), saved);
-  assert.deepEqual((await start("main", one(15.1 * GIB))).error, passed);
+  assert.deepEqual((await start("main", one(22.1 * GIB))).error, passed);
   // Nothing large is left to write once the release is installed.
   await writeFile(journal, JSON.stringify({ ...JSON.parse(saved), install: true }));
   const later = await start("main", one(0));
@@ -181,14 +192,14 @@ test("a community that comes back needs room for its media a second time, until 
   await truncate(join(media, "song"), 4 * GIB); // Its size without its bytes.
   const space = (state: number) => ({ s: [1, 100 * GIB], k: [1, 100 * GIB], lib: [1, 100 * GIB], release: [2, 100 * GIB], state: [3, state],
     docker: [4, 100 * GIB], containerd: [5, 100 * GIB] });
-  const row = `${join(base, "state")}: 9.0 GiB free, 10.0 GiB required`;
-  assert.deepEqual((await start("return", space(9 * GIB))).error, { error: "disk_space_insufficient", filesystems: [row + ", 1.0 GiB short"], remedy });
-  assert.deepEqual((await start("return", space(10 * GIB))).error, passed);
+  const row = `${join(base, "state")}: 16.0 GiB free, 17.0 GiB required`;
+  assert.deepEqual((await start("return", space(16 * GIB))).error, { error: "disk_space_insufficient", filesystems: [row + ", 1.0 GiB short"], remedy });
+  assert.deepEqual((await start("return", space(17 * GIB))).error, passed);
   // Placed, and the opened copy is gone.
   const journal = join(base, "s/a-example/steps.json");
   await writeFile(journal, JSON.stringify({ ...JSON.parse(await readFile(journal, "utf8")), returned: {} }));
   await rm(join(base, "opened"), { recursive: true });
-  assert.deepEqual((await start("return", space(6 * GIB))).error, passed);
+  assert.deepEqual((await start("return", space(13 * GIB))).error, passed);
 });
 
 test("the tools step removes a marked folder that an interrupted run left, and no other folder", async t => {

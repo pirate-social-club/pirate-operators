@@ -182,7 +182,7 @@ import { learningV4Disclosure } from "./learning-policy-v4.ts";
 import { configurationHealth } from "./configuration-health.ts";
 import { publicTelegram } from "../packages/community/public-telegram.ts";
 import { serveInputCapability } from "../packages/community/input-capabilities.ts";
-import { communityReleaseApi } from "./community-release-api.ts";
+import { communityReleaseApi, requireSongRoom } from "./community-release-api.ts";
 import { communityLiveApi, findLiveBroadcastBySlug, isLiveHost, liveHostWallet, liveFeedPosts, requireLiveWriter } from "./community-live.ts";
 import { cleanupExpiredLiveReplayMedia } from "./community-live-retention.ts";
 import { cleanupUnfinishedUploads } from "./unfinished-upload-cleanup.ts";
@@ -4012,6 +4012,8 @@ async function maintainWeb2Community(
     // Not work of its own: it fails while uploads are refused for want of space,
     // so the operator hears of it as of any other fault.
     run("media_space", async () => {
+      // Songs need room on every site, also on one without Dance.
+      await requireSongRoom(() => mediaRoom(env.COMMUNITY_PIN_SERVICE, deployment.origin));
       // Why there is no runtime is told by the job above, not as a full disk.
       const runtime = await web2DanceRuntime(env, deployment, ports, config, provided).catch(() => null);
       await runtime?.requireSpace();

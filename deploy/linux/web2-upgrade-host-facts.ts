@@ -15,7 +15,8 @@ import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
 import { requireNoFreeLive, requireSettledPaidLive } from "./web2-live-paid-state.ts";
 import { requireNoOldRewardPayment } from "./web2-reward-payment-state.ts";
 import { renderSystemdSystemUnit, resolveSystemdBootExecStart } from "./web2-host-provision.ts";
-import { UPGRADE_DATABASE_COPIES } from "./web2-upgrade-space.ts";
+import { UPGRADE_DATABASE_COPIES } from "../../packages/community-media/room.ts";
+import { postRoomAfterUpgrade } from "./community-post-room.ts";
 import { installedTelegram } from "./web2-upgrade-telegram.ts";
 import { web2TelegramPolicyIsWizardManaged } from "./web2-telegram-release.ts";
 
@@ -84,6 +85,12 @@ const actions = {
       const found = /^(web2_live_[a-z_]+)(?:: replay pending until ([0-9TZ:.+-]+) .*)?$/.exec(text);
       return { code: found?.[1] ?? "web2_live_paid_state_unavailable", ...(found?.[2] ? { until: found[2] } : {}), ...why(error) };
     }
+  },
+
+  /** Room for new posts once the upgrade is done. It refuses nothing. */
+  async "post-room"(input: { service: string }) {
+    const { graph, target } = (await installed(input.service)).policy;
+    return postRoomAfterUpgrade({ media: graph.stateRoots.objects!, state: target.stateRoot, maintenance: target.maintenanceDirectory });
   },
 
   // Asked before the stop for the same reason.
