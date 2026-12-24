@@ -111,6 +111,7 @@ import {
   text,
 } from "../packages/community/common.ts";
 import { readConfigurationHistory } from "../packages/community/directory-reader.ts";
+import { logUnnamedError } from "../packages/community/unnamed-error-log.ts";
 import type { readWeb2Community } from "../packages/community/web2-directory-reader.ts";
 import { memoryWeb2HistoryCheckpoints } from "../packages/community/web2-directory-checkpoint.ts";
 import { readAndCacheWeb2Configuration } from "./community-web2-configuration-cache.ts";
@@ -195,6 +196,7 @@ import {
 import {
   checkFirstSongPublic,
   type FirstSongPublicCheck,
+  publicSongTitles,
   publicAuthorSongs,
   publicSongViews,
   publicSongViewsAt,
@@ -205,7 +207,7 @@ import {
   type PublicReadPorts,
 } from "./community-public.ts";
 import { authenticatedRegistrationBlock } from "./community-registration-block.ts";
-import type { PublicResultStore } from "./public-result-store.ts";
+import { attended, type PublicResultStore } from "./public-result-store.ts";
 import { watchChain } from "./public-chain-watch.ts";
 import { clipRefusal, hasClips, publicClip, publicClipFeed, type ReusedClips } from "./public-clips.ts";
 import { keptAuthority, reusedAuthority, type KeptAuthority } from "./member-reading.ts";
@@ -1113,6 +1115,7 @@ function dependencies(
       transport,
       profile: publicPostsProfile(deployment),
       registrationBlock,
+      background: attended(env.LIVE_WAIT_UNTIL),
       contentCache: publicIpfsCache(env.MEDIA, () => mediaRoom(env.COMMUNITY_PIN_SERVICE, deployment.origin)),
       configurationHistory,
       configurationBlock: async () => {
@@ -1604,7 +1607,7 @@ async function communityFetchBusiness(
               reused = await publicClipFeed(clips, limit, author);
           }
         } catch (error) {
-          const refusal = clipRefusal(error);
+          const refusal = clipRefusal(request, error);
           refusal.headers.set("server-timing", timing.header());
           return refusal;
         }
@@ -2094,18 +2097,15 @@ async function communityFetchBusiness(
         ports.rewards?.confirmedCutoffTimestamp === undefined &&
         Boolean(web2DanceRewardReader || sources?.closure);
       const rewardSongs = async (which?: () => Promise<readonly string[]>) =>
-        (await publicSongViewsAt(env.DB, config, publicReads, false, "published", which)).views.map(
-          (song) => ({
-            title: song.manifest.title,
-            postId: song.manifest.postId,
-            songKey: songKeyOf({
-              chainId: config.chainId,
-              posts: config.postsContract,
-              communityId: config.communityId,
-              postId: bytes32(song.manifest.postId),
-            }),
+        (await publicSongTitles(env.DB, config, publicReads, which)).map((song) => ({
+          ...song,
+          songKey: songKeyOf({
+            chainId: config.chainId,
+            posts: config.postsContract,
+            communityId: config.communityId,
+            postId: bytes32(song.postId),
           }),
-        );
+        }));
       const result = await rewardsCommunityApi(
         request,
         {
@@ -3301,6 +3301,8 @@ async function communityFetchBusiness(
     const asset = await env.ASSETS.fetch(request);
     return applyStaticAssetHeaders(asset, url.pathname, security);
   } catch (error) {
+    if (!(error instanceof CommunityError || error instanceof StudyError))
+      logUnnamedError(request, error);
     if (error instanceof CommunityError && error.code === "public_result_busy")
       security.set("retry-after", "5");
     return reply(

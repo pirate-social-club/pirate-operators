@@ -32,7 +32,7 @@ node "$CLI" --action intent --config "$CONFIG"
 
 To run setup before the registration is safe, set `confirmation` to `included` in the installation config before `intent`. The commitment covers this field, so review it with the rest of the config. You cannot add or remove it later for the same journal. Omit the field to keep every check on a fresh safe block.
 
-The option applies to `deploy`, `recover`, `init`, `seal`, `attach` and the first `health`. It covers one original registration at configuration revision 1. A later revision still needs safe, and a grant that replaces an active one is refused. Once a fresh safe block covers the registration, these commands read safe. Once `health` writes `publishing-ready.json`, every later inspection needs a fresh safe block. Recognition recovery always does.
+The option applies to `deploy`, `recover`, `init`, `seal`, `attach` and the first `health`. It covers one original registration at configuration revision 1. `attach` and the first `health` also accept approval 4 once it is in a block, only as revision 2 with exactly the learning contract that the package names. For the other steps a later revision still needs safe. A grant that replaces an active one is refused. Once a fresh safe block covers the registration, these commands read safe. Once `health` writes `publishing-ready.json`, every later inspection needs a fresh safe block. Recognition recovery always does.
 
 Inclusion is weaker evidence than safe. If the included block is replaced after `deploy`, the cloud resources already exist and can cost money without a valid registration. Stop and reconcile them. Do not deploy again. Spending, funding and registrar settlement still wait for safe.
 

@@ -1,3 +1,4 @@
+import { logUnnamedError } from "../packages/community/unnamed-error-log.ts";
 import { digest } from "../packages/protocol/index.ts";
 import { StudyError } from "../packages/study/contracts.ts";
 import {
@@ -453,6 +454,7 @@ export class TelegramBot {
             : "telegram_unavailable";
       if (code === "telegram_control_stale") messages = [];
       else if (code === "telegram_unavailable") {
+        if (!(error instanceof TelegramError)) logUnnamedError("telegram update", error);
         const failure = updateFailureCode(error);
         grants.store.transaction(() => {
           const current = grants.store.get<UpdateReceipt>(key);

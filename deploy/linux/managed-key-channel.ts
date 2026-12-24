@@ -268,7 +268,9 @@ export async function startManagedKeyAgent(input:{
       }
     }
   }
-  const key=Buffer.from(input.authenticationKey),nonces=new Set<string>();
+  const key=Buffer.from(input.authenticationKey);
+  /** Used request numbers and when each request expires. */
+  const nonces=new Map<string,number>();
   const stop=new AbortController(),connections=new Set<Socket>(),arriving=new Set<Socket>(),requests=new Set<Promise<void>>();
   let closing=false;
   /** Checked right before each key read, signature, write and answer. */
@@ -284,11 +286,14 @@ export async function startManagedKeyAgent(input:{
     }).catch(()=>socket.destroy());
   });
   async function serve(socket:Socket,packet:any) {
-    await input.lease.assertHeld();const r=packet.request;
+    await input.lease.assertHeld();const r=packet.request,at=now();
     assert(authentic(packet.mac,mac(key,r)) && r.installationId===input.installationId &&
-      r.expiresAt>=now() && r.expiresAt<=now()+MANAGED_KEY_CHANNEL_TIMEOUT_MS && /^[a-f0-9]{48}$/.test(r.nonce) &&
+      r.expiresAt>=at && r.expiresAt<=at+MANAGED_KEY_CHANNEL_TIMEOUT_MS && /^[a-f0-9]{48}$/.test(r.nonce) &&
       !nonces.has(r.nonce),"key_agent_request_denied");
-    assert(nonces.size<10000,"key_agent_session_limit");nonces.add(r.nonce);proceed();
+    // An expired number is refused by its time above, and by its used- file if
+    // the clock is ever set back. So only numbers that are still valid count.
+    for(const [nonce,expiresAt] of nonces)if(expiresAt<at)nonces.delete(nonce);
+    assert(nonces.size<10000,"key_agent_session_limit");nonces.set(r.nonce,r.expiresAt);proceed();
     await createJSON(input.directory,"used-"+hash(r.nonce),{installationId:r.installationId,nonce:r.nonce,expiresAt:r.expiresAt});
     let value:unknown;
     if(r.action==="attach") {

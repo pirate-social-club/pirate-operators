@@ -54,25 +54,19 @@ for (const [newerHead, changedCheckpoint] of [
           profile: posts.profile,
         });
       const results = await Promise.allSettled([older, newer]);
-      if (changedCheckpoint) {
-        assert.equal(results[0]!.status, "fulfilled");
-        assert.equal(results[1]!.status, "rejected");
-        if (results[1]!.status === "rejected")
-          assert.match(
-            results[1]!.reason.message,
-            /public_index_checkpoint_changed/,
-          );
-      } else
-        assert.deepEqual(results, [
-          { status: "fulfilled", value: [] },
-          { status: "fulfilled", value: [] },
-        ]);
+      // A replaced checkpoint without another place to go back to starts the
+      // index again within the same read.
+      assert.deepEqual(results, [
+        { status: "fulfilled", value: [] },
+        { status: "fulfilled", value: [] },
+      ]);
       const cursor = await f.db
-        .prepare("SELECT next_block FROM chain_scan_state")
-        .first<{ next_block: string }>();
+        .prepare("SELECT next_block,checkpoint_hash FROM chain_scan_state")
+        .first<{ next_block: string; checkpoint_hash: string }>();
+      assert.equal(cursor!.next_block, newerHead.toString());
       assert.equal(
-        cursor!.next_block,
-        changedCheckpoint ? "101" : newerHead.toString(),
+        cursor!.checkpoint_hash,
+        (await posts.client.getBlock({ blockNumber: newerHead - 1n })).hash,
       );
       assert.equal(
         (await f.db

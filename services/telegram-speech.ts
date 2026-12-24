@@ -1,4 +1,5 @@
 import { sha256 } from "viem";
+import { logUnnamedError } from "../packages/community/unnamed-error-log.ts";
 import { digest } from "../packages/protocol/index.ts";
 import { readStudyAudio } from "./study-spoken.ts";
 import {
@@ -15,6 +16,7 @@ import {
 } from "../packages/telegram/contracts.ts";
 import { TelegramDeliveryError } from "../packages/telegram/messages.ts";
 import type { TelegramVoiceInput } from "../packages/telegram/study-contracts.ts";
+import { speechDayLimit } from "./study-speech-admission.ts";
 import type { TelegramJournal } from "./telegram-store.ts";
 import {
   releasedTelegramGrading,
@@ -591,6 +593,7 @@ export class TelegramTrialSpeech {
           error: "telegram_grade_unconfirmed",
         });
       }
+      if (!(error instanceof StudySpeechError)) logUnnamedError("telegram speech", error);
       const failure =
         error instanceof StudySpeechError ? error.code : "speech_unavailable";
       const pending = this.advance(job, { state: "uncertain", failure });
@@ -810,6 +813,7 @@ export class TelegramTrialSpeech {
     } catch (error) {
       if (!ownership.owns(job.dispatchToken)) return this.get(id);
       const revoked = telegramWorkAuthorityLost(error);
+      if (!revoked && !speechDayLimit(error)) logUnnamedError("telegram speech", error);
       return this.stopUnsent(
         job,
         revoked ? "cancelled" : "refused",

@@ -156,6 +156,44 @@ test("a refused dispatch records why ElevenLabs declined for operators, and no k
   }
 });
 
+test("a speech provider that cannot be reached leaves its cause in the log once", async (t) => {
+  const f = fixture();
+  const logged: string[] = [];
+  t.mock.method(console, "error", (line: unknown) => logged.push(String(line)));
+  try {
+    const receipt = await dispatchStudySpeech({
+      env: f.env,
+      store: f.store,
+      parameters: f.parameters,
+      key: f.key,
+      requestHash: f.job.requestHash,
+      bodyHash: f.job.audioDigest,
+      expiresAtMs: STUDY_LESSON_NO_DEADLINE,
+      channel: "telegram-linked",
+      audio: f.bytes,
+      contentType: "audio/webm",
+      language: "en",
+      provider: makeStudyTranscriber("sk_fixture_study_key", async () => {
+        throw new TypeError("fetch failed", { cause: Object.assign(new Error("connect refused"), { code: "ECONNREFUSED" }) });
+      }),
+    });
+    assert.equal(receipt.state, "uncertain");
+    assert.equal("error" in receipt && receipt.error, "speech_unavailable");
+    assert.deepEqual(logged.map((line) => JSON.parse(line)), [
+      {
+        level: "error",
+        event: "unnamed_error",
+        route: "speech provider",
+        error: "TypeError",
+        message: "fetch failed",
+        cause: { error: "Error", code: "ECONNREFUSED", message: "connect refused" },
+      },
+    ]);
+  } finally {
+    f.close();
+  }
+});
+
 test("original linked dispatch grades once and stores/returns only assessment facts with exact billing evidence", async () => {
   const f = fixture();
   try {

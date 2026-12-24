@@ -6,6 +6,7 @@ import {
   olderSongPage,
   publicSongs,
   publicLyricManifest,
+  readableLyrics,
   type PublicReadPorts,
 } from "./community-public.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
@@ -123,10 +124,28 @@ export function telegramPublishedCatalog(options: {
     );
     return { post: records[0].post, lyrics };
   }
+  /** The song a button or a chosen song names. Its key is a hash, so this
+   * compares it with every indexed song, however old. All lyrics that are
+   * published here are revision 1. */
+  async function named(key: string) {
+    const { chainId, postsContract, communityId } = options.config,
+      { results } = await options.db
+        .withSession("first-primary")
+        .prepare("SELECT DISTINCT post_id FROM public_post_revisions WHERE community_id=?")
+        .bind(communityId)
+        .all<{ post_id: string }>();
+    for (const { post_id: postId } of results) {
+      const song = studySong({ chainId, postsContract, communityId, postId, lyricRevision: 1 });
+      if (digest(song) === key) return song;
+    }
+  }
+  /** Null for a song without enough readable lyrics, unless `known` names it. */
   async function project(
     actor: ChatActor,
     post: Awaited<ReturnType<typeof publicSongs>>[number]["post"],
+    lyrics: Awaited<ReturnType<typeof publicLyricManifest>>,
     grant: TelegramGrant | null,
+    known?: StudySong,
   ) {
     telegramCheck(
       actor.communityId === options.config.communityId &&
@@ -134,19 +153,17 @@ export function telegramPublishedCatalog(options: {
       "telegram_wrong_community",
       403,
     );
-    const lyrics = await publicLyricManifest(
-      post,
-      options.reads.transport,
-      options.reads.contentCache,
-    );
-    if (!lyrics || studySourceLines(lyrics).lines.length < 4) return null;
-    const song = studySong({
-      chainId: lyrics.chainId,
-      postsContract: lyrics.postsContract,
-      communityId: lyrics.communityId,
-      postId: lyrics.postId,
-      lyricRevision: lyrics.revision,
-    });
+    if (lyrics && studySourceLines(lyrics).lines.length < 4) return null;
+    const song = lyrics
+      ? studySong({
+          chainId: lyrics.chainId,
+          postsContract: lyrics.postsContract,
+          communityId: lyrics.communityId,
+          postId: lyrics.postId,
+          lyricRevision: lyrics.revision,
+        })
+      : known;
+    if (!song) return null;
     const key = digest(song),
       audio = post.media.find((media) => media.role === "audio");
     telegramCheck(audio, "telegram_public_audio_missing", 503);
@@ -205,9 +222,10 @@ export function telegramPublishedCatalog(options: {
           options.reads,
           older && (async () => older.page),
         ),
+        lyrics = await readableLyrics(records.map(({ post }) => post), options.reads),
         songs: TelegramSong[] = [];
-      for (const record of records) {
-        const song = await project(actor, record.post, grant);
+      for (const [index, record] of records.entries()) {
+        const song = await project(actor, record.post, lyrics[index], grant);
         if (song) songs.push(song);
       }
       const drawAt = await options.nextDrawAt().catch(() => null);
@@ -223,9 +241,15 @@ export function telegramPublishedCatalog(options: {
       };
     },
     async song(actor, key, grant) {
-      const result = await catalog.list(actor, grant),
-        song = result.songs.find((song) => song.key === key);
-      telegramCheck(song, "telegram_song_revision_changed", 409);
+      const known = await named(key),
+        [record] = known
+          ? await publicSongs(options.db, options.config, options.reads, known.postId)
+          : [];
+      telegramCheck(record, "telegram_song_revision_changed", 409);
+      // A download or a link needs no lyrics, so an unreadable file stops neither.
+      const [lyrics] = await readableLyrics([record.post], options.reads),
+        song = await project(actor, record.post, lyrics, grant, known);
+      telegramCheck(song?.key === key, "telegram_song_revision_changed", 409);
       return song;
     },
     async lines(song) {
