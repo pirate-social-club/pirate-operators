@@ -14,7 +14,9 @@ import {
   readFile,
   readdir,
   realpath,
+  rename,
   rm,
+  stat,
   writeFile,
 } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -34,7 +36,15 @@ import {
 } from "../deploy/linux/backend-state.ts";
 import {
   DOCKER_STORE_CLASSIC,
+  OCI_CONFIG_MEDIA_TYPE,
+  OCI_INDEX_MEDIA_TYPE,
+  OCI_LAYER_TAR_MEDIA_TYPE,
+  OCI_MANIFEST_MEDIA_TYPE,
+  canonicalContainerConfigDigest,
   classifyDockerStoreMode,
+  deriveDockerOciImageBindingFromTarFile,
+  verifyDaemonImageForSpec,
+  type DockerOciImageBinding,
 } from "../deploy/linux/docker-image-identity.ts";
 import { type NativeGraph } from "../deploy/linux/full-native-config.ts";
 import {
@@ -121,15 +131,79 @@ import {
   waitForUpstreamReady,
 } from "./fixtures/web2-upgrade-installation.ts";
 
-// node:24.18.1-bookworm. The CI job reads this line and pulls it.
-const IMAGE = "node@sha256:19cd848a0e073d34bd8cd5545a1b6b4d28489b3e3b607366621ced442bd5f6b4";
+// The base of deploy/linux/Dockerfile. The CI job reads this line and pulls it.
+const IMAGE = "node@sha256:a09aabc645e86e81e23dab78e0c0f2eaa233cab4277c7188232181a1a8bd5d39";
 const ACCOUNT = `${process.getuid!()}:${process.getgid!()}`;
+
+/** One image for each release, as a release ships it: an OCI archive with plain
+ * layers and the start command. Docker's containerd store accepts nothing else.
+ * `take` gets the folder with inbox/image.tar while that file is there. */
+async function releaseImages(
+  docker: string,
+  folder: string,
+  argvs: string[][],
+  take: (image: DockerOciImageBinding, index: number) => Promise<void>,
+) {
+  const blobs = join(folder, "blobs/sha256");
+  await mkdir(blobs, { recursive: true, mode: 0o700 });
+  const run = async (...args: string[]) => (await execFileAsync(docker, args)).stdout.trim();
+  const layerFile = join(folder, "layer.tar");
+  const container = await run("container", "create", "--pull=never", IMAGE);
+  try {
+    await run("container", "export", "--output", layerFile, container);
+  } finally {
+    await run("container", "rm", container);
+  }
+  const layer = hash(await readFile(layerFile));
+  const layerSize = (await stat(layerFile)).size;
+  await rename(layerFile, join(blobs, layer));
+  const { Env } = JSON.parse(await run("image", "inspect", "--format", "{{json .Config}}", IMAGE)) as { Env: string[] };
+  const put = async (value: unknown) => {
+    const json = JSON.stringify(value);
+    await writeFile(join(blobs, hash(json)), json, { mode: 0o600 });
+    return { json, digest: "sha256:" + hash(json), size: Buffer.byteLength(json) };
+  };
+  await writeFile(join(folder, "oci-layout"), JSON.stringify({ imageLayoutVersion: "1.0.0" }), { mode: 0o600 });
+  const images: DockerOciImageBinding[] = [];
+  for (const [index, argv] of argvs.entries()) {
+    const config = await put({
+      architecture: "amd64",
+      os: "linux",
+      config: { User: ACCOUNT, Env, Entrypoint: argv.slice(0, 1), Cmd: argv.slice(1) },
+      rootfs: { type: "layers", diff_ids: ["sha256:" + layer] },
+    });
+    const manifest = await put({
+      schemaVersion: 2,
+      mediaType: OCI_MANIFEST_MEDIA_TYPE,
+      config: { mediaType: OCI_CONFIG_MEDIA_TYPE, digest: config.digest, size: config.size },
+      layers: [{ mediaType: OCI_LAYER_TAR_MEDIA_TYPE, digest: "sha256:" + layer, size: layerSize }],
+    });
+    await writeFile(join(folder, "index.json"), JSON.stringify({
+      schemaVersion: 2,
+      mediaType: OCI_INDEX_MEDIA_TYPE,
+      manifests: [{ mediaType: OCI_MANIFEST_MEDIA_TYPE, digest: manifest.digest, size: manifest.size }],
+    }), { mode: 0o600 });
+    const blob = (digest: string) => "blobs/sha256/" + digest.replace("sha256:", "");
+    await writeFile(join(folder, "manifest.json"), JSON.stringify([
+      { Config: blob(config.digest), RepoTags: null, Layers: [blob(layer)] },
+    ]), { mode: 0o600 });
+    const archive = join(folder, "inbox/image.tar");
+    await mkdir(dirname(archive), { recursive: true, mode: 0o700 });
+    await execFileAsync("tar", ["--format=ustar", "-cf", archive, "-C", folder, "oci-layout", "index.json", "manifest.json",
+      blob(config.digest), blob(manifest.digest), blob(layer)]);
+    await chmod(archive, 0o600);
+    const image = await deriveDockerOciImageBindingFromTarFile(archive, config.digest);
+    await take(image, index);
+    images.push(image);
+  }
+  await rm(folder, { recursive: true });
+  return images;
+}
 
 test("real local Docker daemon executes operator CLI upgrade with daemon-effective Config preflight, SIGTERM ExitCode 0, launcher initialize, and full cold restart", async (t) => {
   const realDockerBin = "/usr/bin/docker";
   const realDockerSock = "/run/docker.sock";
   let realDaemonId = "";
-  let realImageId = "";
   // CI must run this test. Elsewhere it needs what an ordinary computer may not have.
   const unavailable = (reason: string) => {
     assert(!process.env.CI && !process.env.TEST_SHARD, reason);
@@ -141,26 +215,17 @@ test("real local Docker daemon executes operator CLI upgrade with daemon-effecti
     realDaemonId = (
       await execFileAsync(realDockerBin, ["info", "--format", "{{.ID}}"])
     ).stdout.trim();
-    realImageId = (
-      await execFileAsync(realDockerBin, [
-        "inspect",
-        "--type",
-        "image",
-        "--format",
-        "{{.Id}}",
-        IMAGE,
-      ])
-    ).stdout.trim();
+    await execFileAsync(realDockerBin, ["image", "inspect", IMAGE]);
   } catch {
     return unavailable(`no local Docker daemon, or no image: docker pull ${IMAGE}`);
   }
-  // The containerd store needs one image for each release, with its own start command.
-  const engine = JSON.parse(
+  assert(realDaemonId.length > 0);
+  const storeMode = classifyDockerStoreMode(JSON.parse(
     (await execFileAsync(realDockerBin, ["info", "--format", "{{json .}}"])).stdout,
-  ) as unknown;
-  if (classifyDockerStoreMode(engine) !== DOCKER_STORE_CLASSIC)
-    return unavailable("this test needs Docker's classic image store");
-  assert(realDaemonId.length > 0 && /^sha256:[a-f0-9]{64}$/.test(realImageId));
+  ));
+  t.diagnostic(`image store: ${storeMode}`);
+  // The CI job names the store that it has set.
+  assert.equal(storeMode, process.env.PIRATE_TEST_DOCKER_STORE ?? storeMode);
   const realDockerSha256 = hash(await readFile(realDockerBin));
 
   const baseTmp = await releaseSafeTempRoot();
@@ -189,9 +254,9 @@ test("real local Docker daemon executes operator CLI upgrade with daemon-effecti
   const [upstreamPort, bridgeRelayPort, ingressHttpPort, ingressHttpsPort] =
     await reserveDistinctLoopbackPorts(4);
   const upstreamServerName = "pirate-app.internal";
-  const networkName = `pirate-upgrade-net-${suffix}`;
   const gen1ContainerName = `pirate-real-gen1-${suffix}`;
   const gen2ContainerName = `pirate-real-gen2-${suffix}`;
+  const networkName = gen1ContainerName;  // As the setup names it.
   const octet2 = 200 + (parseInt(suffix.slice(0, 2), 16) % 50);
   const octet3 = 10 + (parseInt(suffix.slice(2, 4), 16) % 230);
   const bridgeSubnet = `10.${octet2}.${octet3}.0/24`;
@@ -208,14 +273,19 @@ test("real local Docker daemon executes operator CLI upgrade with daemon-effecti
     bridgeSubnet,
     "--gateway",
     bridgeGateway,
+    "--label",
+    `io.pirate.installation=${installationId}`,
     networkName,
   ]);
+  const images: string[] = [];
   t.after(async () => {
     for (const cname of [gen1ContainerName, gen2ContainerName]) {
       await execFileAsync(realDockerBin, ["container", "rm", "-f", cname]).catch(
         () => {},
       );
     }
+    for (const image of images)
+      await execFileAsync(realDockerBin, ["image", "rm", image]).catch(() => {});
     await execFileAsync(realDockerBin, ["network", "rm", networkName]).catch(
       () => {},
     );
@@ -252,7 +322,7 @@ test("real local Docker daemon executes operator CLI upgrade with daemon-effecti
     keyAgent: join(root, "key-agent"),
     web2Signing: join(root, "web2-signing"),
     secrets: join(root, "secrets"),
-    plan: join(root, "plan"),
+    plan: join(root, "plans"),  // The setup measures with this name.
     admission: join(root, "admission"),
     state: join(root, "state"),
     database: join(root, "state/database"),
@@ -457,6 +527,7 @@ process.on("SIGINT", stop);
     sourceTree: string,
     migrationPlan: Record<string, unknown>,
     marker: string,
+    imageId: string,
   ) => {
     const files = new Map<string, Uint8Array>();
     const put = (path: string, content: string) =>
@@ -580,12 +651,76 @@ await import(${JSON.stringify(DISPOSABLE_CONTAINER_SCRIPT)});
         sourceHashes,
         artifactDigest: "0x" + canonicalDigest(inventory),
         sourceDigest: "0x" + canonicalDigest(sourceHashes),
-        imageId: realImageId,
+        imageId,
       },
       trust,
       signingKey,
     );
   };
+
+  const launch = (releaseRoot: string) => [
+    join(releaseRoot, "toolchain/node"),
+    join(releaseRoot, "full-launch.mjs"),
+    join(dirs.plan, "web2-launch.json"),
+  ];
+  const containerd = storeMode !== DOCKER_STORE_CLASSIC;
+  // The first release comes with the setup, the second with community-upgrade. A run
+  // that was interrupted after these steps does them again.
+  const twice = async <T>(fixture: string, input: object) => {
+    const run = async () => {
+      const child = execFileAsync("python3", ["-I", "-B", `test/fixtures/${fixture}`]);
+      child.child.stdin!.end(JSON.stringify(input));
+      return JSON.parse((await child).stdout) as T;
+    };
+    const first = await run();
+    assert.deepEqual(await run(), first);
+    return first;
+  };
+  let measured: Record<string, unknown> | undefined;
+  const [gen1Image, gen2Image] = await releaseImages(
+    realDockerBin,
+    join(root, "images"),
+    [launch(dirs.gen1Release), launch(dirs.gen2Release)],
+    async (image, index) => {
+      const daemonImage = containerd ? image.manifestDigest : image.configDigest;
+      images.push(daemonImage);
+      await assert.rejects(execFileAsync(realDockerBin, ["image", "inspect", daemonImage]));
+      const common = { work: join(root, "images"), node: process.execPath, imageId: image.configDigest };
+      if (index === 0) {
+        const setup = await twice<{
+          store: string; image: string; record: string | null; folders: string[];
+          measure: { network: string; config: Record<string, unknown> };
+        }>("web2-setup-image-steps.py", {
+          ...common,
+          installationId,
+          name: gen1ContainerName,
+          port: upstreamPort,
+          release: dirs.gen1Release,
+          state: root,
+          launch: { User: image.user, Entrypoint: image.entrypoint, Cmd: image.cmd },
+        });
+        assert.deepEqual(
+          [setup.store, setup.image, setup.record, setup.measure.network, setup.folders.length],
+          [storeMode, daemonImage, containerd ? image.manifestDigest : null, networkId, containerd ? 2 : 1],
+        );
+        measured = setup.measure.config;
+        return;
+      }
+      const upgrade = await twice<{
+        image: { daemonImage: string; containerd: boolean };
+        bind: { needed?: boolean; manifestDigest?: string };
+      }>("web2-upgrade-image-steps.py", {
+        ...common,
+        resourceDirectory: dirs.resources,
+        derivedManifest: image.manifestDigest,
+        tarSha256: hash(await readFile(join(common.work, "inbox/image.tar"))),
+      });
+      assert.deepEqual([upgrade.image.daemonImage, upgrade.image.containerd], [daemonImage, containerd]);
+      if (containerd) assert.equal(upgrade.bind.manifestDigest, image.manifestDigest);
+      else assert.deepEqual(upgrade.bind, { needed: false });
+    },
+  );
+  assert(gen1Image && gen2Image);
 
   const gen1Bootstrap = await buildDockerReleaseTree(
     dirs.gen1Release,
@@ -593,6 +728,7 @@ await import(${JSON.stringify(DISPOSABLE_CONTAINER_SCRIPT)});
     "1".repeat(40),
     gen1MigrationPlan,
     "docker-gen1",
+    gen1Image.configDigest,
   );
   const gen2Bootstrap = await buildDockerReleaseTree(
     dirs.gen2Release,
@@ -600,6 +736,7 @@ await import(${JSON.stringify(DISPOSABLE_CONTAINER_SCRIPT)});
     "2".repeat(40),
     gen2MigrationPlan,
     "docker-gen2",
+    gen2Image.configDigest,
   );
   const gen2BootstrapFile = join(dirs.secrets, "gen2-bootstrap.json");
   await writeFile(
@@ -620,7 +757,18 @@ await import(${JSON.stringify(DISPOSABLE_CONTAINER_SCRIPT)});
   const probeRealDockerConfigDigest = async (
     name: string,
     argv: string[],
+    image: DockerOciImageBinding,
   ): Promise<string> => {
+    const daemonImageId = storeMode === DOCKER_STORE_CLASSIC ? image.configDigest : image.manifestDigest;
+    const identity = verifyDaemonImageForSpec({
+      storeMode,
+      canonicalImageId: image.configDigest,
+      binding: image,
+      daemonImage: JSON.parse(
+        (await execFileAsync(realDockerBin, ["image", "inspect", daemonImageId])).stdout,
+      )[0],
+      expectedLaunch: { user: ACCOUNT, argv },
+    });
     const probeName = `${name}-measure-${randomBytes(4).toString("hex")}`;
     const probeId = (
       await execFileAsync(realDockerBin, [
@@ -647,7 +795,7 @@ await import(${JSON.stringify(DISPOSABLE_CONTAINER_SCRIPT)});
         `127.0.0.1:${upstreamPort}:8443`,
         "--entrypoint",
         argv[0]!,
-        realImageId,
+        identity.daemonImageId,
         ...argv.slice(1),
       ])
     ).stdout.trim();
@@ -662,7 +810,7 @@ await import(${JSON.stringify(DISPOSABLE_CONTAINER_SCRIPT)});
           ])
         ).stdout,
       )[0] as { Config: unknown };
-      return canonicalDigest(inspected.Config);
+      return canonicalContainerConfigDigest(inspected.Config, identity);
     } finally {
       await execFileAsync(realDockerBin, ["container", "rm", probeId]).catch(
         () => {},
@@ -673,20 +821,18 @@ await import(${JSON.stringify(DISPOSABLE_CONTAINER_SCRIPT)});
   const makeRealDockerSpec = async (
     releaseRoot: string,
     containerName: string,
+    image: DockerOciImageBinding,
   ): Promise<InstalledContainer> => {
-    const argv = [
-      join(releaseRoot, "toolchain/node"),
-      join(releaseRoot, "full-launch.mjs"),
-      join(dirs.plan, "web2-launch.json"),
-    ];
+    const argv = launch(releaseRoot);
     const configurationDigest = await probeRealDockerConfigDigest(
       containerName,
       argv,
+      image,
     );
     return {
       key: "application",
       name: containerName,
-      imageId: realImageId,
+      imageId: image.configDigest,
       configurationDigest,
       ingress: true,
       user: ACCOUNT,
@@ -719,8 +865,12 @@ await import(${JSON.stringify(DISPOSABLE_CONTAINER_SCRIPT)});
     };
   };
 
-  const gen1Spec = await makeRealDockerSpec(dirs.gen1Release, gen1ContainerName);
-  const gen2Spec = await makeRealDockerSpec(dirs.gen2Release, gen2ContainerName);
+  // As web2-host-compose.ts puts the setup's measurement into the policy.
+  const gen1Spec: InstalledContainer = {
+    ...(await makeRealDockerSpec(dirs.gen1Release, gen1ContainerName, gen1Image)),
+    configurationDigest: canonicalDigest({ ...measured, Image: gen1Image.configDigest }),
+  };
+  const gen2Spec = await makeRealDockerSpec(dirs.gen2Release, gen2ContainerName, gen2Image);
 
   const machineId = (await readFile("/etc/machine-id", "utf8")).trim();
   const hostFingerprint = canonicalDigest({

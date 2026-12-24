@@ -26,7 +26,9 @@ import type {
 import type { LiveCaptureSession, LiveUploadMetadata } from "./live-capture.ts";
 import { deviceStopped, endUnfinished, LiveEnding, lossEnding, uploadStopped, type LiveEndingText } from "./live-broadcast-ending.tsx";
 import { holdLive } from "../live/live-hold.ts";
-import { LiveUploadRejected } from "./live-client.ts";
+import { liveStatusLocale } from "../live-status-locale.ts";
+import { LiveDiskFull, LiveUploadRejected } from "./live-client.ts";
+import { noRoomToStart } from "./live-room-locale.ts";
 import { acquireScreenWakeLock } from "../wake-lock.ts";
 
 export class LiveStorageCheckFailed extends Error {}
@@ -681,6 +683,8 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
         ? { title: "Couldn’t check the purchase", line: "Nothing started." }
         : prior
           ? resumeRefused(failure, resumed)
+          : failure instanceof LiveDiskFull
+          ? noRoomToStart(liveStatusLocale(), failure.startByMs)
           : { title: "Couldn’t go live", tone: "failed", line: "Try again in a moment." });
       if (!broadcast()) void refreshActive();
     }
@@ -1037,7 +1041,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
         </Match>
         <Match when={stalled()}>
           {(stopped) => (
-            <LiveEnding action="Try again" line={stopped().line} onAction={tryAgain} onClose={props.onClose}
+            <LiveEnding action={stopped().action ?? "Try again"} locale={stopped().locale} line={stopped().line} onAction={tryAgain} onClose={props.onClose}
               phase={phase()} phone={phone()} title={stopped().title} tone={stopped().tone} />
           )}
         </Match>

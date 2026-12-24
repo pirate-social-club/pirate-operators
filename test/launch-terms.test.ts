@@ -100,6 +100,9 @@ test("the recognition configuration must carry both quotas and the same signed t
   assert.deepEqual(JSON.parse(same.stdout), { ok: true, check: "recognition-configuration", termsDigest: digest,
     compared: ["quotas", "limits", "validFrom", "expiresAt", "requestCap"], notInThisFile: [] });
 
+  // The daily number of songs can change with each deployment, so it is no term.
+  assert.equal((await compare({ ...body, dailySongs: 50 })).code, 0);
+
   const songs = signed(), cap = signed();
   songs.body.grant.limits.songs = 3;
   cap.body.moderation.requestCap = 2;

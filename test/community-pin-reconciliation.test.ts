@@ -85,6 +85,9 @@ async function readyAtPhase(
     start: () => runCommunityJob(ports, jobs, jobId, ready.revision),
     deliver: (wake: PublicationWakeMessage) =>
       runCommunityJob(ports, jobs, wake.jobId, wake.revision),
+    /** As a site's own queue does it, with the configuration it opened on. */
+    deliverOpened: (wake: PublicationWakeMessage) =>
+      runCommunityJob(ports, jobs, wake.jobId, wake.revision, { configuration: ports.managed.configuration }),
     advance(ms: number) {
       now += ms;
     },
@@ -541,4 +544,72 @@ test("failed enqueue, crash before enqueue, and simultaneous manual resume or cr
     assert.equal((await loadJob(s.db, s.jobId)).phase, "pin_lyrics");
     assert.equal(s.counts.execute.audio, 2);
   }
+});
+
+// Ways this can fail: the files are asked about one after the other; a slow file
+// is sent again; one that is not there is sent or ends the song; a slow small
+// file holds back what is already confirmed; a second delivery repeats a step.
+test("after a timeout all three files are looked at together, and none is sent again", async (t) => {
+  for (const slow of [null, "lyrics", "post_manifest"] as const) {
+    const s = await readyAtPhase(t, "pin_audio");
+    s.setIntercept(async (kind, _role, _req, forward) => {
+      await forward();
+      assert.equal(kind, "execute");
+      throw new DOMException("simulated timeout", "TimeoutError");
+    });
+    assert.equal(await s.start(), "uncertain");
+    let waiting = 0, together!: () => void;
+    const all = new Promise<void>((resolve) => { together = resolve; });
+    let timer: NodeJS.Timeout | undefined;
+    const alone = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error("the files were not asked about together")), 20_000);
+    });
+    alone.catch(() => {});
+    s.setIntercept(async (kind, role, _req, forward) => {
+      assert.equal(kind, "status", "nothing is sent again");
+      if (++waiting === 3) together();
+      await Promise.race([all, alone]);
+      return role === slow && waiting === 3 ? Response.json({ error: "pending" }, { status: 503 }) : forward();
+    });
+    const wake = s.pending.shift()!;
+    s.advance(2000);
+    const reached = slow === "lyrics" ? "pin_lyrics" : slow === "post_manifest" ? "pin_manifest" : "publication";
+    assert.equal(await s.deliverOpened(wake), reached);
+    clearTimeout(timer);
+    assert.equal((await loadJob(s.db, s.jobId)).phase, reached);
+    assert.equal(s.pending.length, 1);
+    if (slow) {
+      s.setIntercept(async (kind, _role, _req, forward) => {
+        assert.equal(kind, "status", "nothing is sent again");
+        return forward();
+      });
+      assert.equal(await s.deliverOpened(s.pending.shift()!), "publication");
+    }
+    // The late first wake finds nothing left to do.
+    assert.equal(await s.deliverOpened(wake), "publication");
+    assert.deepEqual(s.counts.execute, { audio: 1, lyrics: 1, post_manifest: 1 });
+    for (const step of ["pin_audio", "pin_lyrics", "pin_manifest"] as const)
+      assert.equal((await s.operation(step)).status, "confirmed", step);
+    assert.equal(s.app.f.posts.broadcasts(), 0);
+  }
+});
+
+test("a small file that never reached the service is not sent beside the audio, and is sent once in its own step", async (t) => {
+  const s = await readyAtPhase(t, "pin_audio");
+  s.setIntercept(async (_kind, role, _req, forward) => {
+    if (role !== "lyrics") await forward();
+    throw new Error("simulated lost answer");
+  });
+  assert.equal(await s.start(), "uncertain");
+  s.setIntercept(null);
+  s.advance(2000);
+  assert.equal(await s.deliverOpened(s.pending.shift()!), "pin_lyrics");
+  assert.deepEqual(s.counts.execute, { audio: 1, lyrics: 1, post_manifest: 1 });
+  assert.equal((await s.operation("pin_manifest")).status, "confirmed");
+  for (let round = 0; round < 4 && (await loadJob(s.db, s.jobId)).phase !== "publication"; round++) {
+    if (!s.pending.length) { s.advance(60_000); await s.cron(); }
+    await s.deliverOpened(s.pending.shift()!);
+  }
+  assert.equal((await loadJob(s.db, s.jobId)).phase, "publication");
+  assert.deepEqual(s.counts.execute, { audio: 1, lyrics: 2, post_manifest: 1 });
 });

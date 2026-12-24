@@ -428,16 +428,16 @@ test("attempt-scoped reservation HTTP & queue reuse cuts config reads across all
     assert.equal(h.timings[0]!.configReads, 2);
     assert.equal(h.timings[0]!.hostCalls, 2);
 
-    // 2. Reserve + abort-after-write retry idempotence: 3 config reads, 2 host reads, single row.
+    // 2. Reserve + abort-after-write retry idempotence: 2 config reads, 1 host read, single row. "Not yet" is not proved again.
     h.resetCounters();
     const reserveResp = await h.send("/v1/reservations", await h.wire(song.jobId, "intent_reserve"));
     assert.equal(reserveResp.status, 202, await reserveResp.clone().text());
-    assert.equal(h.configReads, 3);
-    assert.equal(h.admissionChecks, 6);
-    assert.deepEqual(h.hostActions, ["read", "read"]);
+    assert.equal(h.configReads, 2);
+    assert.equal(h.admissionChecks, 4);
+    assert.deepEqual(h.hostActions, ["read"]);
     assertAllowlistedReservationTiming(h.timings[0]!);
     assert.equal(h.timings[0]!.action, "intent_reserve");
-    assert.equal(h.timings[0]!.configReads, 3);
+    assert.equal(h.timings[0]!.configReads, 2);
 
     // Simulated host abort after Worker persisted queued reservation: retry with fresh nonce is idempotent.
     h.resetCounters();
@@ -445,13 +445,13 @@ test("attempt-scoped reservation HTTP & queue reuse cuts config reads across all
     assert.equal(reserveRetry.status, 202, await reserveRetry.clone().text());
     assert.equal((await rows(h.f.db, "shared_recognition_reservations")).length, 1);
 
-    // 3. Queue run for original identification: opening + pre-sample/pre-dispatch + disposition + ready_refresh = 5 config reads (down from 25!).
+    // 3. Queue run for original identification: opening + pre-sample/pre-dispatch + disposition = 4 config reads (down from 25!). A new recording cannot be ready yet.
     h.resetCounters();
     const beforeIdentifies = h.f.counts.identifies;
     await h.f.runShared(id);
     assert.equal(h.f.counts.identifies, beforeIdentifies + 1);
-    assert.equal(h.configReads, 5);
-    assert.equal(h.admissionChecks, 10);
+    assert.equal(h.configReads, 4);
+    assert.equal(h.admissionChecks, 8);
     // The authorization proves the intent at the host, so nothing asks for it just before.
     assert.deepEqual(h.hostActions, ["read", "audio", "authorize", "read", "read"]);
 

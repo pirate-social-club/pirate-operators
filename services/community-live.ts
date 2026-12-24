@@ -1,10 +1,11 @@
 import { payerLiveReview, reserveLiveOrder, type LiveOrderQuote, publicLivePayment, reservedPaymentLink } from "./community-live-evidence.ts";
 // Host start and private purchase binding adapted from the v26 live service.
-import { OtherPurchase, replayHours as REPLAY_HOURS } from "./community-live-receipt.ts";
+import { minRemainingSeconds, OtherPurchase, replayHours as REPLAY_HOURS } from "./community-live-receipt.ts";
 import { readPaidLiveBatch } from "./community-live-writer.ts";
 import {
   checkedPurchase, type LiveOrderShortfall, type LiveStartAdmission, type PurchaseBinding,
 } from "./community-live-start.ts";
+import { mediaRoom } from "../packages/community-media/room.ts";
 import { publicReport } from "../packages/community/public-report.ts";
 import { captureExpired, interruptionAt, segmentTiming, LIVE_GRACE_MS, LIVE_SILENCE_MS, type HostCapture } from "./community-live-health.ts";
 import {
@@ -45,6 +46,14 @@ interface LiveEnv extends LiveConfigEnvironment {
   LIVE_HOST_WALLET?: string;
   LIVE_SWARM_RECEIPT_DEBUG?: string;
   LIVE_WAIT_UNTIL?: (promise: Promise<unknown>) => void;
+  COMMUNITY_PIN_SERVICE?: { fetch(request: Request): Promise<Response> };
+}
+/** A broadcast is first written to this server's disk. Nobody pays for one that
+ * has no room, unless the host does not say how much there is. Ask only after
+ * looking for a payment already made, which is always shown first. */
+async function requireLiveRoom(env: LiveEnv, origin: string, details?: { startByMs: number }) {
+  if (await mediaRoom(env.COMMUNITY_PIN_SERVICE, origin) === 0)
+    throw new CommunityError("live_disk_full", 503, details);
 }
 interface LiveAuthorityRuntime {
   readonly config: CommunityConfig;
@@ -841,13 +850,14 @@ export async function communityLiveApi(
       insist(available(), "live_payment_unavailable", 503);
       if (paidStart && await latePayment(env, context.communityId, link.accountId, host, owner, now, paidStart)) return false;
       if (paidStart?.canOffer && !await paidStart.canOffer(binding, order)) return false;
+      await requireLiveRoom(env, context.origin);
       if (!await current()) return false;
       insist(available(), "live_payment_unavailable", 503);
       return true;
     }).catch(error => {
-      // These two describe public contract prices. Keep every other cause private.
+      // These describe public contract prices and a full disk. Keep every other cause private.
       if (error instanceof CommunityError &&
-          (error.code === "live_quote_settling" || error.code === "live_quote_changed")) throw error;
+          ["live_quote_settling", "live_quote_changed", "live_disk_full"].includes(error.code)) throw error;
       throw new CommunityError("live_payment_unavailable", 503);
     });
     insist(funding && now() < funding.expiresAtMs, "live_payment_not_found", 404);
@@ -883,8 +893,10 @@ export async function communityLiveApi(
       const scope = [env, context.communityId, setup.accountId, hostWallet, owner] as const;
       const released = await releasedOrders(...scope, paidStart);
       // The insert itself refuses beside a known order. Only an expired one needs the chain.
-      if (paidStart && !await currentReservedSetup(...scope, now))
+      if (paidStart && !await currentReservedSetup(...scope, now)) {
         insist(!await latePayment(...scope, now, paidStart), "live_reservation_unavailable", 409);
+        await requireLiveRoom(env, context.origin);
+      }
       return released;
     }).catch(error => {
       if (error instanceof CommunityError) throw error;
@@ -1168,7 +1180,7 @@ export async function communityLiveApi(
     insist(captureId, "live_capture_changed", 409);
     // Keep observation deadlines in memory only. Legacy adoption, a queued
     // INSERT or a delayed retry lookup can outlive the last verified read.
-    let validThrough = 0;
+    let validThrough = 0, startByMs = 0;
     const readPurchase = (reader: LiveStartAdmission) => checkedPurchase({
       owner: reader.owner,
       async read(scope) {
@@ -1178,6 +1190,8 @@ export async function communityLiveApi(
         if (p && await releasedOrder(env.MEDIA, context.communityId, id, p.order, p.tx) &&
           !await orderStarted(env.DB, context.communityId, id)) return null;
         if (p) validThrough = Math.min(p.verifiedAt + 60_000, p.observedAt + 60_000, p.fundedUntilMs - 1);
+        // The paid storage runs down. Later than this it no longer covers a replay.
+        if (p) startByMs = p.fundedUntilMs - minRemainingSeconds * 1000;
         return p;
       },
     }, binding, now);
@@ -1259,6 +1273,8 @@ export async function communityLiveApi(
     }
     insist(!active, "live_broadcast_active", 409);
     if (paidStart) {
+      // A refusal here leaves the payment as it is, for a start once there is room.
+      await requireLiveRoom(env, context.origin, { startByMs });
       const fresh = await readPurchase(paidStart);
       insist(paid && paid.binding === fresh.binding, "live_purchase_required", 409);
       requireSetupHost(env, session, livePorts, paidStart);

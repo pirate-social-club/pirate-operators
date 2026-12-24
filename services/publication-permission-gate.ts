@@ -31,6 +31,10 @@ const gatedSteps: ReadonlySet<string> = new Set([
 const UNSETTLED = `EXISTS(SELECT 1 FROM external_operations o WHERE o.job_id=publication_jobs.job_id AND (
   (o.step='publication' AND (o.status<>'planned' OR o.prepared_json IS NOT NULL)) OR
   (o.step IN ('pin_audio','pin_lyrics','pin_manifest') AND o.status NOT IN ('planned','confirmed'))))`;
+// Files stored before the catalog was ready do not hold their song back. If it
+// ends, they are removed again (early-pin-removal.ts).
+const SIGNED = `EXISTS(SELECT 1 FROM external_operations o WHERE o.job_id=publication_jobs.job_id AND
+  o.step='publication' AND (o.status<>'planned' OR o.prepared_json IS NOT NULL))`;
 // Under other terms any request that was begun has to be settled first.
 const BEGUN = `EXISTS(SELECT 1 FROM external_operations o WHERE o.job_id=publication_jobs.job_id AND (
   o.status NOT IN ('planned','confirmed') OR (o.step='publication' AND (o.status<>'planned' OR o.prepared_json IS NOT NULL))))`;
@@ -94,7 +98,7 @@ export async function permissionGate(
   }
   // An upload prepared or sent before the renewal has money of its own to settle.
   const unsettled = operations.some((row) =>
-    (permission === "revised" || row.step.startsWith("pin_")) &&
+    (permission === "revised" || (row.step.startsWith("pin_") && step !== "catalog_reserve")) &&
     row.status !== "planned" && row.status !== "confirmed");
   // Its owner's window says nothing about a request that is still open.
   if (outdated && unsettled) return goOn();
@@ -107,7 +111,7 @@ export async function permissionGate(
       ports.db
         .prepare(
           `UPDATE publication_jobs SET phase='failed',error_code=?,lease_token=NULL,lease_until=0,updated_at=?,revision=revision+1
-           WHERE job_id=? AND revision=? AND phase=? AND lease_until<=? AND NOT ${permission === "revised" ? BEGUN : UNSETTLED}`,
+           WHERE job_id=? AND revision=? AND phase=? AND lease_until<=? AND NOT ${permission === "revised" ? BEGUN : step === "catalog_reserve" ? SIGNED : UNSETTLED}`,
         )
         .bind(code, now, job.job_id, job.revision, job.phase, now),
       // What was never begun is closed. Anything begun keeps its own record.
@@ -208,7 +212,10 @@ export function watchPermission(ports: FirstSongDriverPorts, driver: Publication
       if (!refused(operation.step, job, result)) {
         // Still undecided: it waits again and is asked for at the next look.
         if (operation.step === "catalog_reserve" && result.kind === "unknown" && job &&
-          gatedSteps.has(job.phase) && permissionOf(ports, job) === "ended") ended.add(operation.step);
+          gatedSteps.has(job.phase) && permissionOf(ports, job) === "ended") {
+          ended.add(operation.step);
+          return { kind: "unknown" };
+        }
         return result;
       }
       ended.add(operation.step);

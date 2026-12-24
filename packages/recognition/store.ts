@@ -8,6 +8,7 @@ import {
   integer,
   token,
 } from "../community/common.ts";
+import type { ProviderResponse } from "../moderation/provider-http.ts";
 import {
   associationId,
   recordingId,
@@ -20,15 +21,21 @@ import {
   type RecordingState,
   type VerifiedPublication,
 } from "./model.ts";
+import { FAULT_ENDS_AFTER_MS, FAULT_LOOKS, LONGEST_PAUSE_MS, LOOKS_UNBROKEN_MS, servicePause, type FileFault } from "./provider-answers.ts";
 import { verificationFromReceipt } from "./verification.ts";
 
 /** Paid verifications that may follow a first inconclusive one at the quick
  * pace. After these the minute cron decides. */
 const QUICK_VERIFICATIONS = 5;
 
+export const CHECK_REPEATED = "verification_repeated";
+/** The provider refused the service, not the song. */
+export const SERVICE_FAILING = "catalog_service_failing";
+/** An upload that may have been stored is not listed after a pause. */
+export const UPLOAD_REPEATED = "catalog_upload_repeated";
 /** A request/worker-local primary session; no global mutable database state. */
 export class RecognitionStore {
-  private readonly database: D1Database;
+  readonly database: D1Database;
   readonly db: D1DatabaseSession;
   readonly namespace: string;
   readonly now: () => number;
@@ -282,8 +289,8 @@ export class RecognitionStore {
   /** The run a quick re-check would follow, or null when the minute cron should
    * decide. The Console can report a file ready before identification can see
    * it, so a verification may answer "not found" for a few seconds. Only while
-   * every retained answer says exactly that may a few more follow quickly; each
-   * is still charged and authorized as its own verification. Any other answer,
+   * every retained answer says exactly that may a few more follow quickly, under
+   * the song's one charge. Any other answer,
    * an unclear send, a withdrawal and every settled recording keep the cron's
    * pace. */
   async quickCheckAttempt(id: string): Promise<number | null> {
@@ -372,6 +379,68 @@ export class RecognitionStore {
       )
       .bind(token(), now + leaseMs, id, this.namespace, now, after ?? null, after ?? null)
       .first<Recording>();
+  }
+  /** Which enrollment of its audio this is. A deletion ends one, so a file with
+   * this number was stored by the song that has the recording now. */
+  async enrollment(id: string): Promise<number> {
+    const row = await this.database.withSession("first-primary")
+      .prepare("SELECT COALESCE(max(event_id),0) AS n FROM shared_recognition_events WHERE recording_id=? AND kind='deleted'")
+      .bind(id).first<{ n: number }>();
+    insist(row, "recognition_enrollment_unavailable", 503);
+    return row.n;
+  }
+  /** The part of the journal that belongs to the song that has the recording. */
+  private static readonly own = `own AS (SELECT event_id,kind,evidence_json,created_at FROM shared_recognition_events WHERE recording_id=?1
+    AND event_id>COALESCE((SELECT max(event_id) FROM shared_recognition_events WHERE recording_id=?1 AND kind='deleted'),0))`;
+  /** After an upload that was refused because the service is at fault. */
+  async uploadPaused(r: Recording): Promise<boolean> {
+    const row = await this.database.withSession("first-primary")
+      .prepare(`WITH ${RecognitionStore.own} SELECT count(*) AS n,max(created_at) AS at FROM own
+        WHERE kind='pending' AND json_extract(evidence_json,'$.reason')='${SERVICE_FAILING}'`)
+      .bind(r.recording_id).first<{ n: number; at: number | null }>();
+    return !!row?.at && this.now() - row.at < servicePause(row.n);
+  }
+  /** The song's last upload: when it was sent, and the answer saved for it. A
+   * stop after the answer was saved changes nothing. */
+  async lastUpload(r: Recording): Promise<{ sentAt: number; receipt: ProviderResponse | null } | null> {
+    const row = await this.database.withSession("first-primary")
+      .prepare(`WITH ${RecognitionStore.own}, sent AS (SELECT event_id,created_at FROM own u WHERE kind='upload_unknown'
+          AND NOT EXISTS(SELECT 1 FROM own x WHERE x.kind='upload_released' AND json_extract(x.evidence_json,'$.attempt')=json_extract(u.evidence_json,'$.attempt'))
+          ORDER BY event_id DESC LIMIT 1)
+        SELECT created_at AS sent,(SELECT evidence_json FROM own a WHERE a.kind='receipt:upload' AND a.event_id>sent.event_id ORDER BY a.event_id DESC LIMIT 1) AS answer FROM sent`)
+      .bind(r.recording_id).first<{ sent: number; answer: string | null }>();
+    return row && { sentAt: row.sent, receipt: row.answer === null ? null : JSON.parse(row.answer).receipt as ProviderResponse };
+  }
+  uploadOver(sentAt: number) {
+    return this.now() - sentAt >= LONGEST_PAUSE_MS;
+  }
+  /** Notes one look at which this song's own file was not right, and tells
+   * whether the song has had its twelve looks and its hour. The hour counts from
+   * the first such look since the last gap between two of them. */
+  async fileFault(r: Recording, fault: FileFault): Promise<boolean> {
+    const now = this.now(),
+      saved = await this.db.prepare(`INSERT INTO shared_recognition_events(recording_id,kind,evidence_json,created_at)
+        SELECT recording_id,'file_fault',?,? FROM shared_recognition_recordings WHERE recording_id=? AND namespace=? AND claim_token=? AND attempt=? AND state=?`)
+        .bind(canonical({ attempt: r.attempt, fault }), now, r.recording_id, this.namespace, r.claim_token, r.attempt, r.state).run();
+    insist(saved.meta.changes === 1, "recognition_claim_lost", 409);
+    const row = await this.database.withSession("first-primary")
+      .prepare(`WITH ${RecognitionStore.own}, looks AS (SELECT event_id,created_at,json_extract(evidence_json,'$.fault') AS fault,
+          created_at-lag(created_at) OVER (ORDER BY event_id) AS gap FROM own WHERE kind='file_fault')
+        SELECT count(*) AS n,min(created_at) AS since FROM looks WHERE fault=?2
+          AND event_id>=COALESCE((SELECT max(event_id) FROM looks WHERE gap>?3),0)`)
+      .bind(r.recording_id, fault, LOOKS_UNBROKEN_MS).first<{ n: number; since: number }>();
+    return !!row && row.n >= FAULT_LOOKS && now - row.since >= FAULT_ENDS_AFTER_MS;
+  }
+  /** Whether a check without a usable answer is due again. The pause grows with
+   * every send since the last answer that counted. */
+  async checkDue(r: Recording): Promise<boolean> {
+    const row = await this.database.withSession("first-primary")
+      .prepare(`SELECT sum(kind='verification_unknown')-sum(kind='verify_released') AS sends,
+          max(CASE WHEN kind='verification_unknown' THEN created_at END) AS sent
+        FROM shared_recognition_events WHERE recording_id=?1 AND event_id>
+          COALESCE((SELECT max(event_id) FROM shared_recognition_events WHERE recording_id=?1 AND kind='processing'),0)`)
+      .bind(r.recording_id).first<{ sends: number | null; sent: number | null }>();
+    return !!row?.sent && this.now() - row.sent >= servicePause(row.sends ?? 1);
   }
   async requireClaim(r: Recording) {
     const live = await this.get(r.recording_id);
@@ -474,29 +543,21 @@ export class RecognitionStore {
     // after expiry and accidentally let this worker adopt another worker's claim.
     return results[1]!.results[0]!;
   }
-  /** The spending identity of one logical upload or verification. It is
-   * derived from persisted state, so a new process recovers it before any
-   * charge: it changes only when a response for that effect is retained
-   * (a new verification after a known inconclusive one) or the source
-   * changes. Proven pre-send failures and released dispatches reuse it. The
-   * claim attempt stays the fence for transitions and receipts. */
+  /** The spending identity of a song's upload, and of its check. Each is charged
+   * once, however often it is sent: it changes only with the song that has the
+   * recording, or with the source. It comes from persisted state, so a new
+   * process finds it again before any charge. The claim attempt stays the fence
+   * for transitions and receipts. */
   async effectOperation(
     r: Recording,
     effect: "upload" | "verify",
     source: unknown,
   ) {
-    const row = await this.db
-      .prepare(
-        `SELECT count(*) AS received FROM shared_recognition_events WHERE recording_id=? AND kind=?`,
-      )
-      .bind(r.recording_id, `receipt:${effect}`)
-      .first<{ received: number }>();
-    insist(row, "recognition_effect_identity_unavailable", 503);
     return hashJson({
       purpose: "recognition-effect/2",
       recordingId: r.recording_id,
       effect,
-      round: integer(row.received, 0, Number.MAX_SAFE_INTEGER),
+      round: integer(await this.enrollment(r.recording_id), 0, Number.MAX_SAFE_INTEGER),
       sourceSha256: hashJson(source),
     });
   }
@@ -512,7 +573,7 @@ export class RecognitionStore {
    * prior state afterwards, the dispatch stays unknown. */
   async releaseDispatch(
     r: Recording,
-    prior: "pending" | "processing",
+    prior: "pending" | "processing" | "verification_unknown",
     effect: "upload" | "verify",
     operationId: string,
   ) {

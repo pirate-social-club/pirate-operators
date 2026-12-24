@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { canonicalDigest, readPrivateJSON, verifyRecord, type SignedRecord } from "./installed-records.ts";
 import { publicIngressFrom } from "./public-ingress.ts";
 import type { Web2UpgradeJournal } from "./web2-state-preserving-upgrade.ts";
-import { optionalWeb2Record, web2TargetDigest, type Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
+import { optionalWeb2Record, optionalWeb2RestoreRecord, web2TargetDigest, type Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
 import type { Web2HostAgentConfig } from "./web2-host-agent.ts";
 import type { Web2HostAdmission, Web2InstallPlan } from "./web2-profile-authority.ts";
 
@@ -97,7 +97,7 @@ export async function upgradeSigningGuard(
     assert(pending, "web2_agent_upgrade_already_promoted");
     const refusal = "web2_agent_upgrade_operation_mismatch";
     const directory = policy.bindingDirectory;
-    assert(await optionalWeb2Record(join(directory, "web2-restore-journal.json")) === null, refusal);
+    assert(await optionalWeb2RestoreRecord(join(directory, "web2-restore-journal.json")) === null, refusal);
     // The runner persists prepared before the first signature and advances
     // to staged only after all four. A rolled-back admission alone grants nothing.
     const op = await optionalWeb2Record<Web2UpgradeJournal>(join(directory, "web2-upgrade-journal.json"));

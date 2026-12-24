@@ -834,6 +834,20 @@ test("managed Web2 operations: plan validation, truthful deploy recovery, combin
     assert.equal(stage3.admissionReference, fixture.registration.admissionReference);
     assert.equal(stage3.releaseConfigured, false);
 
+    // A safe block that is behind or too old is told apart from a broken Worker.
+    for (const [error, status, code] of [
+      ["managed_canonical_unavailable", 503, "managed_canonical_unavailable"],
+      ["managed_registration_not_safe", 503, "managed_registration_not_safe"],
+      ["managed_canonical_unavailable", 409, "managed_web2_scoped_health_failed"],
+      ["managed_service_unavailable", 503, "managed_web2_scoped_health_failed"],
+    ] as const)
+      await assert.rejects(verifyManagedWeb2PublishingReady({
+        loaded, expectedServiceProfileHash: serviceProfileHash,
+        communityId: fixture.registration.scope.communityId,
+        grantSha256: fixture.registration.grant.sha256, pinCustody: "community",
+        transport: async () => Response.json({ error }, { status }),
+      }), { code });
+
     // Stage 3 fails closed for managed pinCustody without FILEBASE_IPFS_TOKEN and for mismatched profile hash.
     await assert.rejects(
       () =>

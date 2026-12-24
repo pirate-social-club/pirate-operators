@@ -23,10 +23,15 @@
  * 10. A cut comes inside Docker's own removal. Docker then lists the container
  *    as dead for ever, and every repeat refuses that state.
  * 11. The machine stops after the receipt and before the journal, and the new
- *    container is lost. The upgrade refuses, and the way back calls it opened. */
+ *    container is lost. The upgrade refuses, and the way back calls it opened.
+ * 12. The community has stored so many files that their list in the backup is
+ *    larger than 16 MiB. Giving up a restore then refuses to read it.
+ * 13. It stored as many files since the upgrade. The restore lists them in its
+ *    own journal and receipt, and no later command reads those. */
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { link, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
+import { writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -133,8 +138,8 @@ test("an upgrade cut after its receipt starts the stopped new container and fini
 });
 
 /** The new version never started, and the restore was cut before the swap. */
-async function restoreCutBeforeSwap(t: TestContext) {
-  const f = await createDisposableInstallationFixture(t), paths = at(f);
+async function restoreCutBeforeSwap(t: TestContext, seedObjects: Record<string, string> = {}) {
+  const f = await createDisposableInstallationFixture(t, { seedObjects }), paths = at(f);
   await inject(f, { injectRefusalNoEffect: "start" });
   await assertInjectedDockerFailureReached({ label: "failed start", result: await runOperatorCli(f.cliConfigPath, "upgrade"),
     docker: f.docker, injectedField: "injectRefusalNoEffect", journalPath: paths.journal, expectedJournalPhase: "starting" });
@@ -164,6 +169,23 @@ test("a restore cut before the swap can be given up when the new version never c
   const finished = await runOperatorCli(f.cliConfigPath, "upgrade");
   assert.equal(finished.exitCode, 0, finished.stderr);
   await assert.rejects(lstat(paths.journal), { code: "ENOENT" });
+  await serves(f);
+});
+
+test("a restore cut before the swap can be given up with 40,000 stored objects", async (t) => {
+  const { f, paths } = await restoreCutBeforeSwap(t, Object.fromEntries(
+    Array.from({ length: 40_000 }, (_, i) => [
+      `live/${"c".repeat(64)}/broadcast/${"b".repeat(64)}/media/segment-${String(i).padStart(8, "0")}.m4s`,
+      `piece ${i}`,
+    ]),
+  ));
+  const { backupManifestPath } = await readPrivateJSON<{ backupManifestPath: string }>(paths.restoring);
+  assert((await lstat(backupManifestPath)).size > 16 * 1024 ** 2);
+  const aborted = await runOperatorCli(f.cliConfigPath, "abort-restore-pre-swap");
+  assert.equal(aborted.exitCode, 0, aborted.stderr);
+  await assert.rejects(lstat(paths.restoring), { code: "ENOENT" });
+  const finished = await runOperatorCli(f.cliConfigPath, "upgrade");
+  assert.equal(finished.exitCode, 0, finished.stderr);
   await serves(f);
 });
 
@@ -260,6 +282,46 @@ async function cutRestore(f: Fixture, at: string, successorNeverOpened: boolean)
   const held = await readPrivateJSON<{ holder: { hostPid: number } }>(guard).catch(() => null);
   if (held) await writeFile(guard, JSON.stringify({ ...held, holder: { ...held.holder, hostPid: 1 } }));
 }
+
+test("a restore after 48,000 new objects can be given up, goes on after a cut, and a later upgrade can go back", async (t) => {
+  const f = await createDisposableInstallationFixture(t), paths = at(f);
+  const receipt = join(f.dirs.plan, "web2-restore-completed.json"), large = 16 * 1024 ** 2;
+  const succeeds = async (action: Parameters<typeof runOperatorCli>[1]) => {
+    const result = await runOperatorCli(f.cliConfigPath, action);
+    assert.equal(result.exitCode, 0, result.stderr);
+    return JSON.parse(result.stdout);
+  };
+  await succeeds("upgrade");
+  // Long names, so that each record is about as large as one of a Live piece.
+  const added = join(f.dirs.objects, "added", "n".repeat(120));
+  await mkdir(added, { recursive: true, mode: 0o700 });
+  for (let i = 0; i < 48_000; i++) writeFileSync(join(added, `${"p".repeat(120)}-${i}`), String(i), { mode: 0o600 });
+
+  await cutRestore(f, "swapping_database", false);
+  assert((await lstat(paths.restoring)).size > large);
+  await succeeds("abort-restore-pre-swap");
+  await serves(f);
+
+  await cutRestore(f, "swapping_database", false);
+  assert((await lstat(paths.restoring)).size > large);
+  assert.equal((await succeeds("status")).state, "restoring");
+  const refused = await runOperatorCli(f.cliConfigPath, "upgrade");
+  assert.match(refused.stderr, /web2_restore_in_progress/);
+  const restored = await succeeds("restore-backup");
+  // The new version also stored an object of its own when it started.
+  assert(restored.postUpgradeAddedObjectsCount >= 48_000);
+  await assert.rejects(lstat(paths.restoring), { code: "ENOENT" });
+  assert((await lstat(receipt)).size > large);
+  await serves(f);
+
+  // The receipt is still there when the next upgrade fails to start.
+  await inject(f, { injectRefusalNoEffect: "start" });
+  await assertInjectedDockerFailureReached({ label: "failed start", result: await runOperatorCli(f.cliConfigPath, "upgrade"),
+    docker: f.docker, injectedField: "injectRefusalNoEffect", journalPath: paths.journal, expectedJournalPhase: "starting" });
+  assert((await lstat(receipt)).size > large);
+  await succeeds("restore-backup");
+  await serves(f);
+});
 
 test("a job that waited at the stop goes back to the old version, and a damaged object still refuses", async (t) => {
   const f = await createDisposableInstallationFixture(t, {

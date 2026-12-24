@@ -384,7 +384,9 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
             throw Error("lost");
           }
           if (scenario === "lost-attach") assert.deepEqual([...grants], finishing);
-          if (scenario === "safe-behind" && events.filter(x => x === operation).length < 3) return { error: "managed_registration_not_safe" };
+          // First behind the registration, then past it but too old.
+          if (scenario === "safe-behind" && events.filter(x => x === operation).length < 3)
+            return { error: events.filter(x => x === operation).length < 2 ? "managed_registration_not_safe" : "managed_canonical_unavailable" };
           return { action: operation, commitment, targetDigest: hashJson({ accountId: base.accountId, prefix, profileHash: id,
             packageDir: fixed.packageDir, bindingDigest: hashJson(files.binding), operation }) };
         }

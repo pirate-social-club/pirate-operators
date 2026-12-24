@@ -23,7 +23,7 @@ import { ReservationStore } from "../packages/recognition/reservation-store.ts";
 import type { ProviderDeadlineTimer } from "../packages/moderation/provider-http.ts";
 import { providerDeadlineTimer } from "../packages/moderation/provider-http.ts";
 import { drive } from "./recognition-reservation-helpers.ts";
-import { html, minutes, stallFixture } from "./recognition-stall-fixture.ts";
+import { html, minutes, stallFixture, unknownMatch } from "./recognition-stall-fixture.ts";
 
 const attempts = (call: Record<string, unknown> | undefined) =>
   (JSON.parse(String(call!.receipt_json)).attempts ?? []) as Array<{ status: number; body: string; bodySha256: string }>;
@@ -61,6 +61,13 @@ test("a provider outage in one community delays, but does not block, every commu
 
 for (const [name, answer] of [
   ["HTTP 429", () => Response.json({ status: { code: 3015 } }, { status: 429 })],
+  // Changed: everything but codes 0, 1001 and 2004 used to keep the gate until an
+  // operator came, unless it was 429 or 5xx.
+  ...[400, 402, 404, 405, 408, 302].map(status => [`HTTP ${status}`, () => html(status)] as const),
+  ...[2005, 3000, 3001, 3014, 3015, 9999].map(code => [`code ${code}`, () => Response.json({ status: { code } })] as const),
+  ["HTTP 401", () => html(401)],
+  ["HTTP 403", () => html(403)],
+  ["code 3003", () => Response.json({ status: { code: 3003 } })],
   ["HTTP 502 with a web page", () => html(502)],
   ["a successful web page", () => html(200)],
   ["a truncated JSON body", () => new Response('{"status":{"co', { headers: { "content-type": "application/json" } })],
@@ -70,6 +77,7 @@ for (const [name, answer] of [
     s.identify.push(answer);
     const song = await s.song();
     await s.f.runShared(song.id);
+    assert.equal(await s.gate(), null, "the others go on meanwhile");
     // The catalog may move while the service waits. The repeat reads it afresh.
     await s.f.db.prepare("UPDATE shared_recognition_catalog_revision SET revision=revision+1").run();
     s.clock.offset += minutes(1);
@@ -117,7 +125,7 @@ test("repeats follow their schedule for a day, then the song ends with every ans
   } finally { await s.f.dispose(); }
 });
 
-test("one repeat is sent however many workers run, and a lost one is never sent again", { timeout: 60_000 }, async () => {
+test("one repeat is sent however many workers run, and a lost one is sent again after ten minutes", { timeout: 60_000 }, async () => {
   const s = await stallFixture();
   try {
     let lose!: (error: Error) => void, arrived!: () => void;
@@ -129,20 +137,23 @@ test("one repeat is sent however many workers run, and a lost one is never sent 
     const workers = Promise.all([s.f.runShared(song.id), s.f.runShared(song.id), s.f.runShared(song.id)]);
     await Promise.race([inFlight, workers]);
     assert.equal(s.sent.identifies, 2);
-    s.clock.offset += minutes(60);
+    s.clock.offset += minutes(9);
     await s.f.runShared(song.id);
     assert.equal(s.sent.identifies, 2);
     lose(new Error("simulated lost reply"));
     await workers;
     s.f.restart();
-    s.clock.offset += minutes(60);
-    await s.f.runShared(song.id);
-    assert.equal(s.sent.identifies, 2);
-    const call = await s.call(song.id);
+    const call = await s.call(song.id), charges = await s.read("quota_charges");
     assert.equal(call!.state, "unknown");
     assert.deepEqual(attempts(call).map(a => a.status), [503]);
-    // Changed: after ten minutes without an answer the service ends the song.
-    assert.deepEqual([(await s.reservation(song.id)).state, await s.gate()], ["held", null]);
+    // Changed: after ten minutes without an answer the song used to end. A lookup
+    // changes nothing at the provider, so it is asked again under its charge.
+    s.clock.offset += minutes(2);
+    await s.f.runShared(song.id);
+    assert.equal(s.sent.identifies, 3);
+    assert.equal((await s.reservation(song.id)).state, "enrollment_pending");
+    assert.deepEqual(attempts(await s.call(song.id)).map(a => a.status), [503, 0]);
+    assert.deepEqual(await s.read("quota_charges"), charges);
   } finally { await s.f.dispose(); }
 });
 
@@ -176,7 +187,9 @@ test("a repeat refused before sending keeps the earlier answer and its place in 
 });
 
 for (const [name, answer, forge] of [
-  ["a definite refusal", () => html(403), false],
+  // Changed: HTTP 400 is asked again.
+  ["audio without a fingerprint", () => Response.json({ status: { code: 2004 } }), false],
+  ["a match nobody knows", unknownMatch, false],
   ["an altered answer", () => html(503), true],
 ] as const) test(`${name} is never repeated`, { timeout: 60_000 }, async () => {
   const s = await stallFixture();
@@ -193,11 +206,23 @@ for (const [name, answer, forge] of [
   } finally { await s.f.dispose(); }
 });
 
+for (const [name, metadata] of [
+  ["names nothing", {}], ["lists nothing", { music: [], custom_files: null }],
+  ["names only video sound", { music: [{ acrid: "excluded", user_defined: { content_type: "video_audio" } }] }],
+] as const) test(`a match that ${name} is no match, and the song publishes`, { timeout: 120_000 }, async () => {
+  const s = await stallFixture();
+  try {
+    s.identify.push(Response.json({ status: { code: 0 }, metadata }));
+    assert.equal((await drive(s.f, (await s.song()).jobId)).phase, "published");
+    assert.equal(s.sent.uploads, 1);
+  } finally { await s.f.dispose(); }
+});
+
 test("the song at the gate is woken even when many earlier-sorted songs wait", { timeout: 60_000 }, async () => {
   const s = await stallFixture();
   try {
-    // Changed: a 503 or code 2004 no longer keeps a song at the gate; HTTP 403 still does.
-    s.identify.push(html(403));
+    // Changed: HTTP 400 no longer keeps a song at the gate either; a match nobody knows does.
+    s.identify.push(unknownMatch());
     const song = await s.song();
     await s.f.runShared(song.id);
     const store = new ReservationStore(s.f.db, s.f.profile.namespace);

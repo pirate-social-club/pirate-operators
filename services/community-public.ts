@@ -2,6 +2,7 @@ import type { PublicClient } from "viem";
 import { canonical, hashJson, insist } from "../packages/community/common.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import type { PublicSongView } from "../packages/community/application-api.ts";
+import { awaitingCatalog } from "../packages/community/confirmed-post.ts";
 import { songArtworkUrl } from "../packages/community/song-artwork.ts";
 import {
   fetchPublicIpfs,
@@ -92,6 +93,12 @@ export async function syncPublicSongs(
   insist(scan.caughtUp, "public_index_catching_up", 503);
   return { history, head: scan.head };
 }
+/** Which songs a caller takes. `posted` adds a song that is on the chain while its
+ * catalogue entry is still open: people can see and hear it, and nothing is built
+ * on it yet. It leaves again when its job was ended or the community's
+ * configuration has moved on. An entry that is refused for good does neither:
+ * docs/deferred/early-listing-limits.md. */
+type SongScope = "published" | "posted";
 /** The proved songs this site shows. A withdrawn song is not one of them. */
 export async function publicSongs(
   ...[db, config, ...rest]: Parameters<typeof publishedSongs>
@@ -121,8 +128,9 @@ export async function publishedSongs(
   ports: PublicReadPorts,
   postId?: string,
   snapshot?: VideoHead,
+  scope: SongScope = "published",
 ) {
-  return (await publicSongsAt(db, config, ports, postId, snapshot)).records;
+  return (await publicSongsAt(db, config, ports, postId, snapshot, false, scope)).records;
 }
 /** This height with its hash: the one the song index has just saved, or the
  * chain's when another check moved the index on. Missing it fails no answer. */
@@ -152,6 +160,7 @@ async function publicSongsAt(
   postId?: string,
   snapshot?: VideoHead,
   pin = false,
+  scope: SongScope = "published",
 ) {
   // The cursor can be ahead of the video snapshot. Never substitute its
   // newer Song revision for the one visible at the requested height.
@@ -191,9 +200,10 @@ async function publicSongsAt(
       const r=record.post.recognition;
       const ack=await db.withSession("first-primary").prepare(`SELECT o.state FROM publication_catalog_obligations o
         JOIN publication_jobs j ON j.job_id=o.job_id JOIN media_submissions s ON s.submission_id=j.submission_id
-        WHERE o.reservation_id=? AND o.intent_sha256=? AND o.state='complete' AND o.promotion_receipt_json IS NOT NULL
-        AND j.phase='published' AND s.post_id=? AND json_extract(o.intent_json,'$.communityId')=?`)
-        .bind(r!.reservationId,r!.intentSha256,record.post.postId,record.post.communityId).first<{state:string}>();
+        WHERE o.reservation_id=? AND o.intent_sha256=? AND s.post_id=? AND json_extract(o.intent_json,'$.communityId')=?
+        AND ((o.state='complete' AND o.promotion_receipt_json IS NOT NULL AND j.phase='published')
+          OR (?='posted' AND json_extract(o.intent_json,'$.configurationRevision')=? AND ${awaitingCatalog("j","o")}))`)
+        .bind(r!.reservationId,r!.intentSha256,record.post.postId,record.post.communityId,scope,config.configurationRevision).first<{state:string}>();
       if(!ack) {if(postId) insist(false,"catalog_pending",503);continue;}
     }
     visible.push(record);
@@ -264,8 +274,9 @@ export async function publicSongViews(
   db: D1Database,
   config: CommunityConfig,
   ports: PublicReadPorts,
+  scope: SongScope = "published",
 ) {
-  return (await publicSongViewsAt(db, config, ports)).views;
+  return (await publicSongViewsAt(db, config, ports, false, scope)).views;
 }
 /** The songs as the feed shows them, and with `pin` the block they were proved at. */
 export async function publicSongViewsAt(
@@ -273,9 +284,10 @@ export async function publicSongViewsAt(
   config: CommunityConfig,
   ports: PublicReadPorts,
   pin = false,
+  scope: SongScope = "published",
   postId?: string,
 ) {
-  const { records: published, block } = await publicSongsAt(db, config, ports, postId, undefined, pin),
+  const { records: published, block } = await publicSongsAt(db, config, ports, postId, undefined, pin, scope),
     changes = published.length ? await songChanges(db, config.communityId) : undefined,
     records = published.filter(({ post }) => !changes?.get(post.postId)?.withdrawnAt),
     views: PublicSongView[] = [];
@@ -333,7 +345,7 @@ export async function publicSongResource(
   // One song as the feed shows it. The feed lists only the newest, and a link
   // to an older one must still find it.
   if (!match[2]) {
-    const { views } = await publicSongViewsAt(db, config, ports, false, match[1]);
+    const { views } = await publicSongViewsAt(db, config, ports, false, "posted", match[1]);
     insist(views.length === 1, "public_song_not_found", 404);
     return Response.json(views[0], {
       headers: {
@@ -343,7 +355,7 @@ export async function publicSongResource(
       },
     });
   }
-  const records = await publicSongs(db, config, ports, match[1]);
+  const records = await publicSongs(db, config, ports, match[1], undefined, "posted");
   insist(records.length === 1, "public_song_not_found", 404);
   const record = records[0]!,
     headers = new Headers({

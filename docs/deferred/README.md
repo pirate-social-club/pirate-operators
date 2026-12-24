@@ -53,7 +53,11 @@ These are testnet research and expanded-release inputs. They establish no live d
 - [Supplemental song alignment](song-alignment.md)
 - [Portable storage boundary](storage-provider-boundary.md)
 - [Wallet payments: known gaps for after launch](wallet-payments-after-launch.md)
+- [Recognition: stalls that remain](recognition-remaining-stalls.md)
 - [Lives that an old page left open](live-without-heartbeats.md)
+- [Early listing and early pins: accepted limits](early-listing-limits.md)
+- [Files left in the recognition catalog](left-catalog-files.md)
+- [Recognition: answers that are not told apart](recognition-answer-gaps.md)
 - [Upgrades that cannot finish or go back by themselves](upgrade-recovery.md)
 
 A community sends at most 200 new videos a day to its owner's storage, first come, first served. One account can post 20, so ten accounts can use up a day and everybody else's videos wait. There is no share per member. This is accepted for launch.

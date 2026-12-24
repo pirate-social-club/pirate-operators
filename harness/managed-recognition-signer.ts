@@ -60,13 +60,14 @@ export async function signRecognitionConfiguration(
   const { body, profile } = await step("recognition_sign_body_refused", () => {
     const value = selected.body as SharedRecognitionConfiguration;
     insist(canonicalDigest(value) === pin.bodyDigest, "changed");
-    exact(object(value), ["schema", "profile", "binding", "journal", "quotas", "communities"]);
+    exact(object(value), ["schema", "profile", "binding", "journal", "quotas", "communities", ...(Object.hasOwn(value, "dailySongs") ? ["dailySongs"] : [])]);
     exact(object(value.journal), ["epoch", "restoreAnchorSha256"]);
     exact(object(value.quotas), ["service", "community"]);
     managedDigest(value.journal.epoch);
     managedDigest(value.journal.restoreAnchorSha256);
     integer(value.quotas.service, 1, 1_000_000);
     integer(value.quotas.community, 1, value.quotas.service);
+    if (Object.hasOwn(value, "dailySongs")) integer(value.dailySongs, 1, 1_000_000);
     const pinned = recognitionProfile(value.profile);
     insist(value.schema === "pirate.shared-recognition-service/1" &&
       canonical(pinned) === canonical(value.profile) &&

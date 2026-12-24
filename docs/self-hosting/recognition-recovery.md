@@ -35,8 +35,9 @@ Read these before doing anything.
 
 An identification is a lookup. It does not change the provider catalog, so an
 answer that says nothing about the song can be asked for again. The service
-repeats the lookup when the saved answer is HTTP 429, any HTTP 5xx, or a
-successful response whose body is not JSON. It also repeats the lookup when the
+repeats the lookup after every answer except codes 0, 1001 and 2004, and when no
+answer came within ten minutes. So the songs go on by themselves once the key,
+the account or the provider is repaired. It also repeats the lookup when the
 saved answer was a match or no match but the catalog has changed since, because
 no decision may rest on an outdated answer. Both count towards the same limit.
 
@@ -48,10 +49,9 @@ journaled before it is sent, and keeps the hash of every earlier answer, and the
 text of the first five, beside the new one.
 The provider may still count each repeat as a request.
 
-The service does not repeat a lookup that was sent and never answered, a
-readable answer such as code 2004, any other HTTP status, or an answer whose
-saved bytes no longer match their hash. It never repeats a catalog upload, and
-it never repeats a lookup for a song that already has a recording.
+The service does not repeat code 2004, or an answer whose saved bytes no longer
+match their hash. Code 0 that names nothing, or only video sound, is no match. It never repeats this lookup for a song
+that already has a recording. What happens to a song that has one is below.
 
 ## When the service ends a song by itself
 
@@ -60,8 +60,6 @@ leaves nothing uncertain. The service ends such a song when:
 
 - The answer is code 2004. It means the provider could not make a fingerprint
   from the audio, and the same audio gives the same answer again.
-- A lookup was sent at least ten minutes ago and no answer was saved. The lookup
-  is not sent again.
 - The 29 repeats are used up, or seven days have passed since the first lookup,
   for example because the community could not be reached.
 
@@ -70,8 +68,78 @@ and may submit it again. The service saves the reason with the role `service` in
 `shared_recognition_gate_events` and logs one alert with the status `refused`.
 Without that table it ends nothing, and the song waits for an operator.
 
-Every other readable answer, and any other HTTP status such as 401 or 403, may
-be about the service's own access. Such a song keeps the gate for an operator.
+A song that has a recording ends when the worker has marked that recording
+failed. A request without an answer is not a failure by itself.
+
+- At once: the provider refused the file with status 400, 411, 413, 415 or 422,
+  says that it cannot process the file, or answered the
+  check of the stored file and heard something else.
+- After an hour: several files carry the title and none is provably ours, or the
+  upload was answered with a conflict, 409. Until then an operator can read back
+  and adopt.
+- After twelve looks and an hour: the provider answers properly, but this one
+  file is not right. It is never heard, only an older file of the recording is
+  heard, it stays in processing, or it is gone from the listing.
+- After twelve looks and an hour: the song's own community is in the way. Its
+  publishing window is over, its own allowance is used up, or its server cannot be
+  reached.
+
+The hour counts from the first such look. It starts again after a gap of more
+than ten minutes between two of them, such as an outage. Only looks at which the
+provider answers properly count.
+
+No song ends while the service itself fails: an upload, a listing or a check is
+answered with status 401 to 405, 408, 429 or 5xx, code 3003, any code or status
+that is not known, a body that cannot be read, or not at all. The song keeps the
+gate. An upload or a check is sent again after 2.5, 4, 8 and then every 10
+minutes, and the listing is read once a minute. An upload that may have been
+stored is sent again after ten minutes, and only when the listing answers and
+does not show it. The alert usually has the reason `catalog_service_failing`.
+Repair the catalog token, the bucket or the account; the song then goes on by
+itself. All of this is one table in `packages/recognition/provider-answers.ts`.
+
+A song is charged once for its upload and once for its check, however often they
+are sent. Reading the listing and removing a file cost nothing. The provider may
+still count each request.
+
+If several files are listed, the service uses one that carries the recording's
+own marker, and nothing ends. A second one counts as the same recording.
+
+The gate opens with the end. The service then removes the song's file from the
+provider, and only files with that recording's own marker. No other song is
+identified until that is done, for at most ten minutes. After that the next
+songs go on, and the operator gets one alert with the status `file_left`. The
+same alert comes when an unclear upload is not listed at the end. Both the
+removed and the left file count for nothing if the provider still hears them, so
+the same song can be posted again.
+
+The service does not look for a left file again. A song that is posted again
+stores a file of its own and never uses the left one. Each file carries the
+number of its enrollment, which tells the two apart.
+
+Once every song with some audio has ended and none was ever public, another
+creator can post that audio. A public song keeps its place.
+
+A site can also end a song by itself, for example after a failed step. It then
+asks the service to cancel that song, so that the song stops nobody else's. It
+does so only for a song that failed for good, was never posted and has no post
+under way. The site repeats the request after 1, 2, 4 minutes and so on up to an
+hour, until the service has signed that the song is over or was never there. A
+second request changes nothing. A request to the provider whose outcome is
+unknown is settled first. The file of a cancelled song is removed like that of any
+other ended song: for at most ten minutes, and then it is left with a `file_left`
+alert. An older service refuses the request, and the song
+then stays there as before. The site logs each refusal as
+`community_ended_song_cancel`.
+
+A community that goes away after its song's first lookup was answered, or whose
+permission is over then, keeps the gate for an hour. After that the next songs
+go on. Nothing was stored for that song, so it stays, and is looked up again when
+its community is back. It ends after a week. A song whose recording is ready
+gives up the gate at once in that case.
+
+A match with a file the service does not know, and a saved answer that was
+altered, keep the gate for an operator.
 
 While an upload has no answer, the service looks for the file each minute. If
 exactly one file carries the recording's title and marker, it carries on with
@@ -85,7 +153,7 @@ gives the `reservationId`, the inspection result, the reason and how long it has
 been held. It names no community, answer or credential. A null `reservationId`
 means no song is at the gate but an unsettled recording still closes the catalog.
 
-The same alert has two more statuses, which need no resolution:
+The same alert has three more statuses, which need no resolution:
 
 - `waiting` with `identification_waiting`: songs wait for their next lookup
   without the gate, and the oldest was first looked up more than ten minutes
@@ -94,6 +162,12 @@ The same alert has two more statuses, which need no resolution:
   account's allowance. The songs go on by themselves.
 - `refused`: the service ended that song, as described above. If many songs are
   refused, check the provider before their creators submit again.
+- `file_left` with `catalog_file_left`: that song has ended, and a file titled
+  `pirate-` and its recording identity may still be at the provider. It holds
+  nobody up and its creator is not told. Remove the recording named in the note
+  soon, because until then an equal song could be missed. Never remove a file whose recording has
+  been posted again since, unless its file number differs from the recording's
+  `provider_file_id`.
 
 Each alert is saved in `shared_recognition_gate_events` before it is written to
 the log, so a lost log line or a restart does not lose it. Nothing sends the
@@ -105,14 +179,14 @@ An alert is not permission to act. Inspect first. An inspection reads only.
 | Inspection result | Meaning | Action |
 | --- | --- | --- |
 | `clear` | No song holds the gate. | None. Look elsewhere. |
-| `automatic` | The service can still finish or repeat this step. | Wait, then inspect again. |
-| `resolvable`, `identification_inconclusive` | The provider answered but could not identify the song, or refused the lookup, for example with status 401 or 403. | Check the credential and the account first. May be resolved. |
+| `automatic` | The service can still finish or repeat this step. | Wait, then inspect again. If it lasts, the song can be released, below. |
+| `resolvable`, `identification_inconclusive` | The provider could not make a fingerprint from the audio. The service normally ends such a song by itself. | May be resolved. |
 | `resolvable`, `identification_unavailable` | The repeats are used up, or an hour passed since the last one. The service normally ends or continues such a song by itself. | May be resolved. |
-| `resolvable`, `identification_unanswered` | A lookup was sent at least ten minutes ago and no answer was saved. The service normally ends such a song by itself. | May be resolved. |
+| `resolvable`, `identification_unanswered` | A lookup was sent at least ten minutes ago and no answer was saved. The service normally asks again by itself. | May be resolved. |
 | `resolvable`, `identification_superseded` | The catalog changed after the saved match or no match, and the repeats are used up or an hour passed. The song has no recording, so nothing was stored for it. | May be resolved. |
-| `resolvable`, `upload_rejected` | The provider refused the upload with status 400, 401, 403, 404, 405, 411, 413, 415 or 422, and every upload in the journal was either refused that way or never sent. | May be resolved. |
+| `resolvable`, `upload_rejected` | The provider refused the upload with status 400, 411, 413, 415 or 422, and no upload in the journal can have been stored. | May be resolved. |
 | `blocked`, `catalog_effect_uncertain` | An upload or its verification has no usable answer. | Do not resolve. Run a readback, below. |
-| `blocked`, any other reason | The evidence is ambiguous, incomplete or altered. | Do not resolve. Escalate. |
+| `blocked`, any other reason | The evidence is ambiguous, incomplete or altered. | Escalate, or release the song, below. |
 
 ## Inspect and resolve
 
@@ -175,6 +249,22 @@ changed or deleted. If that table is missing, the command refuses to run. If the
 provider's reply arrives after the song was refused, the service notes its hash
 once and changes nothing else.
 
+## Release a song that the service keeps
+
+An `automatic` or `blocked` inspection also gives a `releaseSha256` once the song
+was looked up more than ten minutes ago. Pass it as `--evidence` to
+`recognition-resolve` to end that song and open the gate. It stays the same
+while the service goes on trying, so there is time to review it. Use it when one
+song holds up all others and waiting does not help, for example when the
+provider answers with a server error for this one file only. During an outage of
+the provider it helps nobody: the next song would wait as well.
+
+Nothing becomes public by it. The author is told and can post the song again. The
+history records `operator_released`. If the song has a recording, the service
+then removes its file, or notes it with `file_left`. If the command answers
+`recognition_recovery_evidence_changed`, a worker has the recording just then:
+try again after two minutes.
+
 ## Read back and adopt an uncertain upload
 
 Use this only for `blocked` with `catalog_effect_uncertain`. It asks the provider
@@ -192,8 +282,8 @@ node harness/managed-machine.ts \
 | `adoptable` | Exactly one finished file is in the reviewed bucket, with this recording's title, installation, recording and audio hash. No other recording uses it. | Review, then adopt. |
 | `held`, `absent` | No such file is listed. This does not prove that the upload was not stored. | Leave it held. Read back again later. |
 | `held`, `processing` | The provider has the file and has not finished it. | Read back again later. |
-| `held`, `provider_failed` | The provider has the file and could not process it. | Escalate. |
-| `held`, `ambiguous` | Several files, or more than one page, match. | Escalate. |
+| `held`, `provider_failed` | The provider has the file and could not process it. | Wait. The service ends the song within an hour of the failure. |
+| `held`, `ambiguous` | Several files, or more than one page, match. | Escalate. If the recording has failed, the service ends the song after an hour. |
 | `held`, `mismatched` | A file has the title but not the marker, bucket or saved identity, or belongs to another recording. | Escalate. |
 | `held`, `unavailable` | The provider gave no usable listing. | Check the credential and provider, then read back again. |
 
@@ -211,7 +301,7 @@ journal and the file are all as reviewed. It then records the file and returns
 the recording to `processing`. The song keeps the gate. The service verifies by
 sound that the file is this song, as it does after any upload, and only then
 opens the gate and lets the song publish. If that check is answered and fails,
-the song is held again and cannot be adopted a second time.
+the service ends the song and removes the file.
 
 When the file was already known and only its verification had no answer, the
 service sends that verification again under its first operation and charge. The
@@ -239,27 +329,16 @@ pending, and nothing is published in either case.
 | `recognition_recovery_catalog_token_required` | The credential session has no catalog token. Start one for this operation. |
 | `recognition_recovery_audit_unavailable` | The recognition database has no history table. Apply the package's recognition migrations first. |
 | `recognition_recovery_evidence_changed` | Something moved since the inspection. Inspect and review again. |
-| `recognition_recovery_not_resolvable` | The state is `automatic` or `blocked`. Follow the table above. |
+| `recognition_recovery_not_resolvable` | The state is `automatic` or `blocked`. Follow the table above. Only its `releaseSha256` ends such a song. |
 | `recognition_recovery_installation_changed` | The database does not match the reviewed package. Stop and check the config. |
 | Any `install_` code | The live service, credentials or config differ from the reviewed installation. Stop, as for any managed command. |
 
 ## What still needs escalation
 
-These stay held, and every community waits, until a reviewed repair:
+These hold the gate, and every community waits, until an operator releases the
+song or a reviewed repair:
 
-- An upload with no answer and no listed file. The provider has no request
-  identity to ask about and no final answer for a file it never stored, so
-  nothing available here can prove absence.
-- Several catalog files with one title, or a file with the title but another
-  marker.
-- A file the provider could not process, or one whose verification was answered
-  and failed. Asking again would be a new paid lookup.
 - A match against a recording the service does not know, or no match for audio
-  that another creator already enrolled.
-- Altered or incomplete saved evidence.
-- A song whose community's authority or connection does not return. It reports
-  `automatic`, because the service can finish it as soon as that returns.
-- A recording that needs another lookup after the fixed lookup allowance is used
-  up. Each look for a missing file uses one, about one a minute, from that
-  community's allowance and from the one all communities share. Act on the
-  first alert.
+  that another creator has public, or had public before.
+- Altered or incomplete saved evidence of a lookup. Unclear evidence about the
+  upload of a failed recording does not hold the song: it ends after an hour.

@@ -16,6 +16,7 @@ import type { RewardsProfile } from "../packages/rewards/contracts.ts";
 export interface CommunityPrivatePracticeEnv extends StudyEnv {
   COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON?: string;
   REWARDS_PROFILE_JSON?: string;
+  NATIVE_APPLICATION_ORIGINAL_JSON?: string;
 }
 export function communityPrivatePractice(
   env: CommunityPrivatePracticeEnv,
@@ -38,8 +39,16 @@ export function communityPrivatePractice(
     },
   );
 }
+/** An installed site gets its activities with the owner's last approval. If the
+ * block of that approval is replaced, the chain again has the configuration
+ * before it, and the activities stop until the approval is back. */
+function requireApprovedLearning(env: CommunityPrivatePracticeEnv, config: CommunityConfig) {
+  insist(!env.NATIVE_APPLICATION_ORIGINAL_JSON || config.learningRecords.toLowerCase() ===
+    privateStudyV5Profile(env, config.communityId).contract.toLowerCase(),
+    "private_practice_approval_missing", 503);
+}
 export function requirePrivateStudy(
-  env: StudyEnv,
+  env: CommunityPrivatePracticeEnv,
   config: CommunityConfig,
   selection: PrivatePracticeProfile | null,
 ) {
@@ -52,9 +61,10 @@ export function requirePrivateStudy(
     "study_private_v5_runtime_required",
     503,
   );
+  requireApprovedLearning(env, config);
 }
 export function requirePrivateKaraoke(
-  env: StudyEnv,
+  env: CommunityPrivatePracticeEnv,
   config: CommunityConfig,
   selection: PrivatePracticeProfile | null,
 ) {
@@ -68,6 +78,7 @@ export function requirePrivateKaraoke(
     "karaoke_private_v5_runtime_required",
     503,
   );
+  requireApprovedLearning(env, config);
 }
 export function requirePrivateRewards(
   env: CommunityPrivatePracticeEnv,

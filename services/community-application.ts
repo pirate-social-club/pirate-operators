@@ -39,6 +39,7 @@ import {
   verifiedTelegramReferenceAudio,
 } from "./telegram-selected-post-catalog.ts";
 import { telegramAlarmScheduler } from "./telegram-alarm.ts";
+import { telegramCleanup } from "./telegram-cleanup.ts";
 import { hasWaitingTelegramWork } from "./telegram-runtime.ts";
 import { telegramSignupFreeMount } from "./telegram-signup-free-mount.ts";
 import type { CommunityImages } from "../packages/community-setup/community-images.ts";
@@ -53,6 +54,8 @@ import { canonicalPath, communityPinSourcePath } from "../packages/recognition/c
 import { withKaraokeRequestSession } from "./karaoke-request-session.ts";
 import { communityInstallFile } from "./community-install-files.ts";
 import { communityNotificationsApi } from "./community-notifications.ts";
+import { removeEarlyPins } from "./early-pin-removal.ts";
+import { cancelEndedSongs } from "./ended-song-cancel.ts";
 import { ScheduledJobs, urgent, usual } from "./scheduled-jobs.ts";
 import { communityProfilesApi } from "./community-profiles.ts";
 import { songChangeApi } from "./song-changes.ts";
@@ -177,6 +180,7 @@ import { communityReleaseApi } from "./community-release-api.ts";
 import { communityLiveApi, findLiveBroadcastBySlug, isLiveHost, liveHostWallet, liveFeedPosts } from "./community-live.ts";
 import { cleanupExpiredLiveReplayMedia } from "./community-live-retention.ts";
 import { cleanupUnfinishedUploads } from "./unfinished-upload-cleanup.ts";
+import { deleteOldSignIns } from "./old-sign-ins.ts";
 import type { LiveOrderQuote } from "./community-live-evidence.ts";
 import { withInstalledPaidLive } from "./live-paid-runtime.ts";
 import type { LiveStartAdmission } from "./community-live-start.ts";
@@ -2915,7 +2919,7 @@ async function communityFetchBusiness(
     }
     if (request.method === "GET" && url.pathname === "/api/public/community") {
       const [posts, livePosts, telegram] = await Promise.all([
-        songs?.posts ?? publicSongViews(env.DB, config, publicReads),
+        songs?.posts ?? publicSongViews(env.DB, config, publicReads, "posted"),
         // The page opens without it, and its next read of the feed has it.
         liveFeedPosts(env.DB, env.MEDIA, config.communityId, ports.now?.()).catch(() => undefined),
         connectedTelegramBot(env),
@@ -2943,7 +2947,7 @@ async function communityFetchBusiness(
       const feed: CommunityFeed = {
         schema: "pirate.community-feed/1",
         communityId: config.communityId,
-        posts: songs?.posts ?? (await publicSongViews(env.DB, config, publicReads)),
+        posts: songs?.posts ?? (await publicSongViews(env.DB, config, publicReads, "posted")),
         livePosts,
         ...telegram,
       };
@@ -3720,7 +3724,17 @@ async function maintainWeb2Community(
       ...await run("live_posts", () => recoverLivePublications(env)),
       ...(await Promise.all([
         run("replay_cleanup", () => cleanupExpiredLiveReplayMedia(env.DB, env.MEDIA, config.communityId, ports.now)),
-        run("upload_cleanup", () => cleanupUnfinishedUploads(env.DB, env.MEDIA, config.communityId, ports.now)),
+        run("upload_cleanup", async () => {
+          const [files, uploads, cancels] = await Promise.allSettled([
+            removeEarlyPins(env.DB, () => firstSongRuntime(env, config, freshAuthority(ports, deployment), deployment).release, ports.now?.()),
+            cleanupUnfinishedUploads(env.DB, env.MEDIA, config.communityId, ports.now),
+            cancelEndedSongs(env.DB, () => ports.releaseRuntime?.(config) ?? firstSongRuntime(env, config, freshAuthority(ports, deployment), deployment), config, ports.now?.()),
+          ]);
+          if (cancels.status === "rejected") throw cancels.reason;
+          if (uploads.status === "rejected") throw uploads.reason;
+          if (files.status === "rejected") throw files.reason;
+        }),
+        run("sign_in_cleanup", () => deleteOldSignIns(env.DB, ports.now)),
         (async () => [
           ...await run("study_history", () => deleteExpiredStudyHistory(env.DB, config.communityId, ports.now)),
           ...(await Promise.all([
@@ -3819,6 +3833,11 @@ export async function communityScheduled(
       deployment.directoryProfile.communityId,
       provided?.now,
     );
+  } catch (error) {
+    failures.push(error);
+  }
+  try {
+    await deleteOldSignIns(env.DB, provided?.now);
   } catch (error) {
     failures.push(error);
   }
@@ -4467,7 +4486,8 @@ export class TelegramSignupFreeStateImplementation {
    * always leaves another alarm, later each time up to a minute. */
   async alarm() {
     try {
-      await this.work();
+      const connected = await this.work();
+      await telegramCleanup(this.ctx.storage, connected?.alarm);
       this.#failedAlarms = 0;
     } catch (error) {
       const pause = Math.min(60_000, 1000 * 2 ** this.#failedAlarms++);
@@ -4475,6 +4495,7 @@ export class TelegramSignupFreeStateImplementation {
       throw error;
     }
   }
+  /** Answers with the connected bot, if there is one. */
   private async work() {
     if (this.env.COMMUNITY_TELEGRAM_SERVICE && !this.env.TELEGRAM_BOT_TOKEN) {
       const active = await this.env.COMMUNITY_TELEGRAM_SERVICE.fetch(
@@ -4501,9 +4522,12 @@ export class TelegramSignupFreeStateImplementation {
         throw new TelegramError("telegram_active_unavailable", 503);
       }
       const entry = this.composeDynamic(body.botId, body.generation);
-      await (await entry.mount).alarm();
-      return;
+      const mount = await entry.mount;
+      await mount.alarm();
+      return mount;
     }
-    await (await this.compose()).alarm();
+    const mount = await this.compose();
+    await mount.alarm();
+    return mount;
   }
 }

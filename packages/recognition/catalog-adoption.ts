@@ -9,6 +9,7 @@
 import { canonical, CommunityError, hashJson, hashText, insist, object } from "../community/common.ts";
 import { gateEvent, recordedEvent, requireGateHistory } from "./gate-watch.ts";
 import { exactCatalogFile, recordingId, type CatalogFile, type RecognitionCatalog, type Recording } from "./model.ts";
+import { RecognitionStore } from "./store.ts";
 import { decide, observe, originalCall, UNANSWERED_AFTER_MS, type Observation } from "./operator-recovery.ts";
 
 /** absent: not listed, which proves nothing about an upload that was sent.
@@ -48,10 +49,10 @@ function uncertainRecording(o: Observation, now: number): Recording | null {
   } catch { return null; }
 }
 
-async function listed(catalog: Catalog, r: Recording): Promise<CatalogFile | ReadbackFinding> {
+async function listed(catalog: Catalog, r: Recording, enrollment: number): Promise<CatalogFile | ReadbackFinding> {
   try {
-    const found = await catalog.find(r, new AbortController().signal, async () => {});
-    if (found.outcome === "none") return "absent";
+    const found = await catalog.find(r, new AbortController().signal, async () => {}, enrollment);
+    if (found.outcome === "none") return found.unproven ? "mismatched" : "absent";
     if (found.outcome === "ambiguous") return "ambiguous";
     if (found.outcome !== "exact") return "unavailable";
     const { file } = found;
@@ -73,7 +74,7 @@ const evidenceOf = (o: Observation, r: Recording, file: CatalogFile) => hashJson
 async function review(db: D1Database, namespace: string, catalog: Catalog, now: number) {
   const o = await observe(db, namespace), r = uncertainRecording(o, now);
   insist(r, "recognition_adoption_not_applicable", 409);
-  let found = await listed(catalog, r);
+  let found = await listed(catalog, r, await new RecognitionStore(db, namespace).enrollment(r.recording_id));
   if (typeof found !== "string" && await db.withSession("first-primary").prepare(`SELECT recording_id FROM shared_recognition_recordings
     WHERE namespace=? AND recording_id<>? AND (provider_file_id=? OR provider_match_id=?) LIMIT 1`)
     .bind(namespace, r.recording_id, found.fileId, found.matchId).first()) found = "mismatched";
@@ -111,7 +112,7 @@ export async function adoptCatalogFile(db: D1Database, namespace: string, catalo
       AND EXISTS(SELECT 1 FROM shared_recognition_reservations WHERE reservation_id=? AND recording_id=? AND state='enrollment_pending')
       AND EXISTS(SELECT 1 FROM shared_recognition_recordings WHERE recording_id=? AND namespace=? AND state=? AND lease_until<=?
         AND ${r.provider_file_id === null ? "provider_file_id IS NULL AND provider_match_id IS NULL" : "provider_file_id=? AND provider_match_id=?"})
-      AND (SELECT max(event_id) FROM shared_recognition_events WHERE recording_id=? AND kind<>'receipt:lookup')=?
+      AND (SELECT max(event_id) FROM shared_recognition_events WHERE recording_id=? AND kind NOT IN ('receipt:lookup','file_fault'))=?
       AND NOT EXISTS(SELECT 1 FROM shared_recognition_recordings WHERE namespace=? AND recording_id<>? AND (provider_file_id=? OR provider_match_id=?))`,
       [namespace, id, id, r.recording_id, r.recording_id, namespace, r.state, now, ...(r.provider_file_id === null ? [] : [r.provider_file_id, r.provider_match_id]),
         r.recording_id, o.events.at(-1)!.event_id, namespace, r.recording_id, found.fileId, found.matchId]),

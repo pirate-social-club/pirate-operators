@@ -15,15 +15,15 @@ import test from "node:test";
 import { Miniflare } from "miniflare";
 import { recognitionMigrations } from "../harness/managed-web2-operations.ts";
 import { runAlchemyD1Migrations } from "./fixtures/alchemy-d1-migrations.ts";
-import { html, minutes, stallFixture, type StallFixture } from "./recognition-stall-fixture.ts";
+import { html, minutes, stallFixture, unknownMatch, type StallFixture } from "./recognition-stall-fixture.ts";
 
 const events = (s: StallFixture) => s.read("gate_events");
 
 test("a gate held for more than ten minutes raises one redacted alert that survives a restart, then one each hour", { timeout: 120_000 }, async () => {
   const s = await stallFixture({ second: true });
   try {
-    // Changed: a 503 or code 2004 no longer keeps a song at the gate; HTTP 403 still does.
-    s.identify.push(Response.json({ status: { code: 2004, msg: "private provider text" } }, { status: 403 }));
+    // Changed: HTTP 400 no longer keeps a song at the gate either; a match nobody knows does.
+    s.identify.push(unknownMatch());
     const song = await s.song(0), other = await s.song(1, "distinct");
     await s.f.runShared(song.id);
     await s.f.runShared(other.id);
@@ -36,11 +36,11 @@ test("a gate held for more than ten minutes raises one redacted alert that survi
     const [alert, ...more] = s.alerts;
     assert.equal(more.length, 0);
     assert.deepEqual({ ...alert, heldMs: 0 }, { event: "recognition_gate_alert", reservationId: song.id,
-      status: "resolvable", reason: "identification_inconclusive", heldMs: 0 });
+      status: "blocked", reason: "match_unresolved", heldMs: 0 });
     assert.ok(alert!.heldMs >= minutes(11) && alert!.heldMs < minutes(12));
     const [row, ...rest] = await events(s);
     assert.equal(rest.length, 0);
-    assert.deepEqual([row!.kind, row!.holder, row!.reason, row!.actor_role, row!.held_ms], ["alert", song.id, "identification_inconclusive", "service", alert!.heldMs]);
+    assert.deepEqual([row!.kind, row!.holder, row!.reason, row!.actor_role, row!.held_ms], ["alert", song.id, "match_unresolved", "service", alert!.heldMs]);
     const text = JSON.stringify([alert, row]);
     for (const secret of [song.intent.communityId, song.intent.communityOrigin, song.intent.creatorKey, song.intent.audioSha256, "private provider text", "fixture-key", "explicit-fixture-token"])
       assert.ok(!text.includes(String(secret)));
@@ -57,8 +57,8 @@ test("a gate held for more than ten minutes raises one redacted alert that survi
 test("the next song at the gate starts its own ten minutes, and an open gate raises nothing", { timeout: 60_000 }, async () => {
   const s = await stallFixture();
   try {
-    // Changed: a 503 or code 2004 no longer keeps a song at the gate; HTTP 403 still does.
-    s.identify.push(html(403));
+    // Changed: HTTP 400 no longer keeps a song at the gate either; a match nobody knows does.
+    s.identify.push(unknownMatch());
     const song = await s.song();
     await s.f.recoverShared();
     s.clock.offset += minutes(20);
@@ -69,15 +69,15 @@ test("the next song at the gate starts its own ten minutes, and an open gate rai
     assert.equal(s.alerts.length, 0);
     s.clock.offset += minutes(11);
     await s.f.recoverShared();
-    assert.deepEqual(s.alerts.map(a => a.reason), ["identification_inconclusive"]);
+    assert.deepEqual(s.alerts.map(a => a.reason), ["match_unresolved"]);
   } finally { await s.f.dispose(); }
 });
 
 test("neither a queue outage nor a missing alert table stops the other half", { timeout: 60_000 }, async () => {
   const s = await stallFixture();
   try {
-    // Changed: a 503 or code 2004 no longer keeps a song at the gate; HTTP 403 still does.
-    s.identify.push(Response.json({ status: { code: 2004 } }, { status: 403 }));
+    // Changed: HTTP 400 no longer keeps a song at the gate either; a match nobody knows does.
+    s.identify.push(unknownMatch());
     const song = await s.song();
     await s.f.runShared(song.id);
     await s.f.recoverShared();

@@ -110,6 +110,28 @@ test("the link appears once the feed and the proof show the song", async () => {
   });
 });
 
+// Ways this can fail: the page waits for the job although the list has the song;
+// a list that cannot be read ends or fails the song; a job that ended as failed
+// gets a link; the finished copy cannot be closed.
+test("the link appears as soon as the list has a posted song, before its job has ended", async () => {
+  const page = await sent();
+  page.server.state.posted = true;
+  page.server.state.listsPosted = true;
+  page.answers({ phase: "catalog_confirm", errorCode: "catalog_pending" });
+  assert.deepEqual(await page.controller.observe(), posted);
+  page.server.state.inFeed = true;
+  const { postId } = page.server.uploads[0]!;
+  const published = { status: "published", submissionId, postId, postHref: `/#song-${postId}` };
+  assert.deepEqual(await page.controller.observe(), published);
+  page.answers({ phase: "failed", errorCode: null });
+  assert.deepEqual(await page.controller.observe(), posted);
+  page.answers({ phase: "uncertain", errorCode: "catalog_pending" });
+  assert.deepEqual(await page.controller.observe(), published);
+  await page.controller.close();
+  assert.equal(page.draft(), null);
+  assert.equal(page.server.publishes(), 1);
+});
+
 test("without the field, or with anything but true in it, every answer reads as before", async () => {
   for (const state of afterReceipt) {
     const page = await sent();

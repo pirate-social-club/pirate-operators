@@ -15,9 +15,10 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { readdirSync, readFileSync } from "node:fs";
+import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import {
   chmod,
+  chown,
   copyFile,
   lstat,
   mkdir,
@@ -41,6 +42,7 @@ import {
 } from "../deploy/linux/web2-append-only-migrations.ts";
 import {
   cleanupStaleBackupStagingDirectories,
+  collectObjectStorageInventory,
   createAndVerifyPreMigrationBackup,
   inspectQueueStateForRestore,
   readQueueStateSummary,
@@ -1426,6 +1428,25 @@ test("atomic D1 upgradeWeb2Schema applies 0022+0023 over populated b427d02b stat
   }
 });
 
+test("the backup lists 140,000 stored files", async () => {
+  const workDir = await mkdtemp(join(tmpdir(), "pw2-many-files-"));
+  try {
+    const blobs = join(workDir, "objects-site/blobs");
+    await mkdir(blobs, { recursive: true, mode: 0o700 });
+    for (let i = 0; i < 140_000; i++) writeFileSync(join(blobs, String(i)), String(i));
+    const inventory = await collectObjectStorageInventory(workDir);
+    assert.equal(inventory.length, 140_000);
+    const found = new Map(inventory.map((row) => [row.relativePath, row]));
+    for (const i of ["0", "139999"])
+      assert.deepEqual(found.get("objects-site/blobs/" + i), {
+        relativePath: "objects-site/blobs/" + i, size: i.length,
+        sha256: createHash("sha256").update(i).digest("hex"),
+      });
+  } finally {
+    await rm(workDir, { recursive: true, force: true });
+  }
+});
+
 test("WAL-backed populated pre-migration backup trial-restores to a separate directory, preserves private control files, accounts for R2 objects, and rejects corrupt/mismatched archives", async () => {
   const workDir = await mkdtemp(join(tmpdir(), "pw2-wal-backup-"));
   try {
@@ -1785,6 +1806,28 @@ test("WAL-backed populated pre-migration backup trial-restores to a separate dir
       /web2_restore_backup_custody_invalid/,
     );
     await chmod(created.manifestPath, 0o600);
+
+    // Only root can give a file away, as in the root shards.
+    if (process.getuid!() === 0) {
+      for (const path of [created.manifestPath, created.backupDir]) {
+        await chown(path, 1, 1);
+        await assert.rejects(
+          () =>
+            verifyPreMigrationBackupArchive({
+              manifestPath: created.manifestPath,
+              expectedManifestSha256: created.manifestSha256,
+              installationId: "wal-inst-1",
+              durableScope,
+              originalDigest,
+              priorPolicyDigest,
+              objectsRoot: objRoot,
+              trialVerifyRoot: backupsRoot,
+            }),
+          /web2_restore_backup_custody_invalid/,
+        );
+        await chown(path, 0, 0);
+      }
+    }
 
     const preObj = created.manifest.objectInventory[0]!;
     assert(preObj.blobRelPath);

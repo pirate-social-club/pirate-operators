@@ -1,4 +1,5 @@
 import type { VideoRole } from "../../packages/community-media/video-pin.ts";
+import { openRemoval, removeSongPin, type EarlyPinAuthority } from "./community-early-pins.ts";
 import { videoPins, videoPinSchema } from "./community-video-pins.ts";
 import assert from "node:assert/strict";
 import { mkdir } from "node:fs/promises";
@@ -44,6 +45,8 @@ export interface CommunityPinExecutorInputs {
   lease: OperationLease;
   installationId: string;
   send?: IpfsTransport;
+  /** Milliseconds; when a removal without an answer is over. */
+  now?: () => number;
 }
 
 const SCHEMA = `
@@ -136,6 +139,8 @@ export interface CommunityPinExecutor {
     > & { catalog: NonNullable<OwnerReleaseService["catalog"]> },
     beforePurchase: () => Promise<void>,
   ): Promise<Response>;
+  /** Takes back one file of a song that ended before it could be posted. */
+  remove(request: Request, authority: EarlyPinAuthority): Promise<Response>;
   /** Non-secret journal observation for evidence and service readback. */
   journal(operationId: string): Promise<CommunityPinJournalView | null>;
   close(): Promise<void>;
@@ -180,7 +185,21 @@ export async function openCommunityPinExecutor(
   }
   const send = input.send ?? ((request: Request) => fetch(request));
   let closed = false;
+  // One root can belong to several songs. An add and a removal never overlap,
+  // so no removal takes away what an add has just stored.
+  let adding = 0;
+  let removing: Promise<unknown> | undefined;
   const pinFor = (role?: VideoRole): CommunityPinExecutor["pin"] =>
+    async (...args) => {
+      while (removing) await removing.catch(() => {});
+      adding++;
+      try {
+        return await pinUnlocked(role)(...args);
+      } finally {
+        adding--;
+      }
+    };
+  const pinUnlocked = (role?: VideoRole): CommunityPinExecutor["pin"] =>
     async (operationId, grant, intent, bytes, mode, beforeAdd) => {
       await input.lease.assertHeld();
       assert(!closed, "community_pin_executor_closed");
@@ -264,6 +283,13 @@ export async function openCommunityPinExecutor(
           },
           mode,
           async () => {
+            // A removal whose answer was lost can still arrive, and would take
+            // this file away. Nothing is sent before it is over.
+            insist(
+              !(await openRemoval(db as unknown as D1Database, intent.uri, (input.now ?? Date.now)())),
+              "community_pin_removal_open",
+              503,
+            );
             const live = await input.vault.status();
             insist(
               live?.generation === generation &&
@@ -283,7 +309,7 @@ export async function openCommunityPinExecutor(
                 .bind(operationId, generation, operationId),
               db
                 .prepare(
-                  "UPDATE funded_pins SET state='running' WHERE operation_id=? AND state='prepared' RETURNING operation_id",
+                  "UPDATE funded_pins SET state='running' WHERE operation_id=? AND state='prepared' AND NOT EXISTS(SELECT 1 FROM video_pin_removals r WHERE r.operation_id=funded_pins.operation_id) RETURNING operation_id",
                 )
                 .bind(operationId),
             ]);
@@ -328,6 +354,18 @@ export async function openCommunityPinExecutor(
         beforeLocalPurchase: beforePurchase,
         localPin: executor.pin,
       });
+    },
+    async remove(request, authority) {
+      await input.lease.assertHeld();
+      // The site asks again; nobody waits for this.
+      insist(!adding && !removing, "early_pin_removal_busy", 503);
+      const work = removeSongPin(db as unknown as D1Database, input, send, request, authority);
+      removing = work;
+      try {
+        return await work;
+      } finally {
+        removing = undefined;
+      }
     },
     async journal(operationId) {
       await input.lease.assertHeld();
