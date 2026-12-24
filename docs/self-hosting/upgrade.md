@@ -40,7 +40,7 @@ It ends with `release_ready` and the folder, or with an `error` and what to do. 
 | `release_not_found` | There is no public release of this commit |
 | `release_digest_mismatch`, `release_file_changed` | The files are not the ones that the digest names. Compare both values. If they are right, somebody changed the files: do not use them, and tell the person who gave you the digest |
 | `download_interrupted` | No new data came for several tries. Repeat the command |
-| `disk_space_insufficient` | The files need about 1.3 GB, and 1 GiB must stay free |
+| `disk_space_insufficient` | The files need about 1.3 GB, and 2 GiB must stay free for the running site |
 
 People who can write to the repository can edit or replace a release after it was made. That can stop a download, but it cannot make this program accept other files, because the digest reached you by another route.
 

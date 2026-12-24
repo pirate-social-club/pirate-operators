@@ -13,7 +13,7 @@ const compiled = await build({
       import {publicIpfsCache} from './services/public-ipfs-cache.ts';
       const intent=${JSON.stringify(intent)};
       export default {async fetch(request,env){
-        const q=new URL(request.url).searchParams, base=publicIpfsCache(env.MEDIA);
+        const q=new URL(request.url).searchParams, base=publicIpfsCache(env.MEDIA,q.has('room')?async()=>Number(q.get('room')):undefined);
         const cache=q.get('mode')==='uncached'?undefined:{
           read:q.get('mode')==='read-failure'?async()=>{throw Error('R2 unavailable')}:base.read,
           write:q.get('mode')==='write-failure'?async()=>{throw Error('R2 unavailable')}:base.write
@@ -130,6 +130,23 @@ test("R2 failures do not reject authenticated gateway bytes and uncached calls s
     assert.equal((await f.read()).status, 200);
     assert.equal((await f.read("mode=uncached")).status, 503);
     assert.equal(f.requests(), 5);
+  } finally {
+    await f.mf.dispose();
+  }
+});
+
+test("a disk without room still plays from the gateway and keeps no copy", async () => {
+  const f = await fixture();
+  try {
+    for (const requests of [1, 2]) {
+      assert.equal((await f.read("room=" + (bytes.length - 1))).status, 200);
+      assert.equal(f.requests(), requests);
+      assert.equal(await f.bucket.get(key), null);
+    }
+    assert.equal((await f.read("room=" + bytes.length)).status, 200);
+    // A copy that is there is used, however full the disk is.
+    assert.equal((await f.read("room=0")).status, 200);
+    assert.equal(f.requests(), 3);
   } finally {
     await f.mf.dispose();
   }

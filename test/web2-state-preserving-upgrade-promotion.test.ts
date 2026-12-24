@@ -382,7 +382,11 @@ test("installed control service resumes gen-1 before upgrade, refuses in-progres
   };
 
   // 1. Gen-1 behavior preserved: control service boots, restores public ingress, serves gen-1 state, and shuts down cleanly!
+  // A power cut while an upgrade wrote its first journal left half of it.
+  const half = join(f.dirs.plan, "web2-upgrade-journal.json.tmp-" + "a1".repeat(12));
+  await writeFile(half, "{", { mode: 0o600 });
   const gen1Svc = await startControlService(f.gen1Bootstrap, f.priorPolicy);
+  await assert.rejects(() => lstat(half), { code: "ENOENT" });
   await verifyThroughPublicIngress([]);
   await gen1Svc.shutdown();
   await assert.rejects(() =>

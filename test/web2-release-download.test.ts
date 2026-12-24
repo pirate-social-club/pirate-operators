@@ -53,6 +53,8 @@ async function publicRelease(t: TestContext) {
   const asked: string[] = [];
   // How many bytes of image.tar each connection brings before it breaks.
   const line = { breaksAfter: [] as number[], redirect: "" };
+  // The free space of the disk, if it is not the real one.
+  const disk = { free: undefined as number | undefined };
   const server = createServer({ key: await readFile(join(base, "key")), cert: await readFile(join(base, "cert")) }, (request, reply) => {
     const name = request.url!.split("/").at(-1)!, body = offered[name];
     asked.push(name + (request.headers.range ? " " + request.headers.range : ""));
@@ -80,13 +82,14 @@ def load(name, path):
 linux, base, address, *args = sys.argv[1:]
 time.sleep = lambda seconds: None
 d = load("download", linux + "/web2-upgrade-host/download.py")
+${disk.free === undefined ? "" : `d.shutil.disk_usage = lambda folder: type("Usage", (), {"free": ${disk.free}})`}
 d.RELEASES, d.HOME = address + "/release-", Path(base) / "downloads"
 ${code}`, linux, base, `https://localhost:${port}`, ...args],
   { env: { PATH: "/usr/bin:/bin", SSL_CERT_FILE: join(base, "cert") } });
   const download = (...args: string[]) => start("sys.exit(d.main(args))", args.length ? args : [commit, digest]);
   const refused = (code: string, ...args: string[]) =>
     assert.rejects(download(...args), (error: { stderr: string }) => JSON.parse(error.stderr).error === code);
-  return { base, home, folder, files, index, digest, offered, asked, line, list, port, stop, start, download, refused };
+  return { base, home, folder, files, index, digest, offered, asked, line, disk, list, port, stop, start, download, refused };
 }
 
 test("a broken line goes on where it stopped, and a complete folder needs no network", async t => {
@@ -112,6 +115,24 @@ test("a dead line ends the command, and a repeat keeps what is there", async t =
   r.asked.length = 0;
   await r.download();
   assert(r.asked.every(row => row.startsWith("image.tar bytes=1")), r.asked.join());
+});
+
+test("a download never takes from the 2 GiB of the running site, and is refused before it begins", async t => {
+  const r = await publicRelease(t), reserve = 2 * 1024 ** 3;
+  r.disk.free = 1.5 * 1024 ** 3;
+  await r.refused("disk_space_insufficient");
+  assert.deepEqual(r.asked, [], "nothing was asked for");
+
+  // Room for the small list, but not for the files that it names.
+  r.disk.free = reserve + 1024 ** 2;
+  await r.refused("disk_space_insufficient");
+  assert.deepEqual([...new Set(r.asked)], ["shipment.json"]);
+
+  r.disk.free = reserve + Object.values(r.files).reduce((sum, data) => sum + data.length, 0);
+  await r.download();
+  // A complete folder needs no more room.
+  r.disk.free = 0;
+  await r.download();
 });
 
 test("TLS and connection errors are tried again after a growing pause", async t => {
