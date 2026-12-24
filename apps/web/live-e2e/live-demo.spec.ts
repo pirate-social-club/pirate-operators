@@ -292,6 +292,8 @@ test("owner broadcasts through the local community service and the public feed l
     await page.goto(origin);
     await page.getByRole("button", { name: "Post", exact: true }).click();
     await page.getByRole("button", { name: "Live", exact: true }).click();
+    await page.getByLabel("Live title").fill(title);
+    await page.getByRole("button", { name: "Continue", exact: true }).click();
     const preview = page.locator("[data-live-broadcast] video");
     await expect.poll(() => preview.evaluate((node: HTMLVideoElement) =>
       (node.srcObject as MediaStream | null)?.getTracks().filter(track => track.readyState === "live").length ?? 0),
@@ -302,8 +304,6 @@ test("owner broadcasts through the local community service and the public feed l
       const { sampleRate, channelCount } = stream.getAudioTracks()[0]!.getSettings();
       return { width, height, frameRate, sampleRate, channelCount };
     });
-    await page.getByLabel("Live title").fill(title);
-    await page.getByRole("button", { name: "Continue", exact: true }).click();
     const goLiveResponsePromise = page.waitForResponse(response => response.url().includes("/go-live") && response.request().method() === "POST");
     await page.getByRole("button", { name: "Go live", exact: true }).click({ timeout: 20_000 });
     const goLiveBody = await (await goLiveResponsePromise).json() as { broadcast: { id: string; postPath: string } };
