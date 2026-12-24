@@ -5,7 +5,7 @@
 // 4. The step that changes the server uses a connection that may be dead.
 import assert from "node:assert/strict";
 import { execFile, execFileSync, spawn } from "node:child_process";
-import { mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, rmdir, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { join } from "node:path";
 import test from "node:test";
@@ -24,6 +24,12 @@ test("questions share one connection, survive its loss, and the change of the se
   await writeFile(at("auth"), await readFile(at("user.pub")), { mode: 0o600 });
   await writeFile(at("known"), `[127.0.0.1]:${port} ` + await readFile(at("host.pub"), "utf8"));
   await writeFile(at("sshd"), `Port ${port}\nListenAddress 127.0.0.1\nHostKey ${at("host")}\nAuthorizedKeysFile ${at("auth")}\nPidFile none\nUsePAM no\nPasswordAuthentication no\nStrictModes no\n`);
+  // As root, as in the root shards, sshd wants this folder. Its service makes it at
+  // a start, and it may be missing where that has not run. An existing one stays.
+  if (process.getuid!() === 0) {
+    const made = await mkdir("/run/sshd", { mode: 0o755 }).then(() => true, error => { if (error.code !== "EEXIST") throw error; return false; });
+    if (made) t.after(() => rmdir("/run/sshd"));
+  }
   const server = spawn(sshd, ["-D", "-e", "-f", at("sshd")], { stdio: ["ignore", "ignore", "pipe"] });
   let log = "";
   server.stderr.on("data", part => { log += part; });
