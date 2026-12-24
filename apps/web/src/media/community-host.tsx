@@ -426,6 +426,9 @@ function CommunityHostView(
         .catch(() => {})
         .finally(() => setReading((current) => (current === file ? null : current)));
     },
+    opened: () => {
+      chose = true;
+    },
     unresolved: () => r.busy(), // The close callback pauses; it never discards this obligation.
     publish: () => r.post(input()),
     startAgain: (submissionId) =>

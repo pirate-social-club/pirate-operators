@@ -2,7 +2,7 @@
 // errors by kind; the copy lives here so Storybook and the Wizard agree.
 // Reference: Paper "Proposed · Simple setup", flow and recovery rows.
 import { For, Show, createSignal } from "solid-js";
-import { Button, IconGlobe, cn } from "../design-system.ts";
+import { Button, IconCheckCircle, IconGlobe, Spinner, cn } from "../design-system.ts";
 import {
   CopyButton,
   SetupAction,
@@ -171,8 +171,8 @@ export function ConnectDomainPage(props: ConnectDomainPageProps) {
         ? "The marked value doesn’t match. Copy it again."
         : has("changed")
           ? "The marked value changed. Copy it again."
-          : props.onContinue
-            ? "Your domain doesn’t lead to this server yet."
+          : has("points-elsewhere")
+            ? "The marked record points elsewhere. Copy the value again."
             : undefined;
   return (
     <SetupShell step="addresses">
@@ -253,7 +253,9 @@ export function RecordRow(props: RecordRowProps) {
       <Show when={props.status}>
         {(status) => (
           <span class={cn("text-sm", recordStatusClass(status()))} role="status">
-            {status()}
+            <Show when={status() === RECORD_STATUSES.found} fallback={status()}>
+              <IconCheckCircle aria-hidden="false" aria-label={RECORD_STATUSES.found} class="size-5" role="img" />
+            </Show>
           </span>
         )}
       </Show>
@@ -343,6 +345,7 @@ export function ConnectWalletPage(props: {
           <Show
             when={props.preflight === "unavailable"}
             fallback={
+              // No button until the window is known to open.
               <Show
                 when={props.preflight === "idle" || props.preflight === "checking"}
                 fallback={
@@ -359,9 +362,9 @@ export function ConnectWalletPage(props: {
                   </>
                 }
               >
-                <p class="text-base leading-6 text-muted-foreground" role="status">
-                  Checking signing window…
-                </p>
+                <div class="flex justify-center py-8">
+                  <Spinner class="size-14 text-primary" label="Checking signing window" />
+                </div>
               </Show>
             }
           >

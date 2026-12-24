@@ -32,6 +32,7 @@ import { signRecord } from "../deploy/linux/installed-records.ts";
 import { profileDigest } from "../deploy/linux/profile-canonical.ts";
 import { hashJson } from "../packages/community/common.ts";
 import { applyWeb2LiveToGraph, requireLiveContinuity, verifyLiveSigningPolicy } from "../deploy/linux/web2-live-release.ts";
+import { closedPaidOrders } from "../deploy/linux/web2-live-paid-release.ts";
 import { validateWeb2PolicyFeatures, type Web2RuntimeBindingPolicy } from "../deploy/linux/web2-runtime-binding.ts";
 import { privateDirectories } from "./fixtures/private-directories.ts";
 import { makeUpMigration } from "./fixtures/web2-next-migration.ts";
@@ -248,6 +249,12 @@ test("settled paid history does not block an upgrade", async t => {
   f.broadcast("cancelled", "unpublished", {}, null);
   f.event("cancelled", "uploading");
   await f.check();
+  // A returned site keeps the finished and expired orders of its former writer.
+  const former = { owner: "0x" + "88".repeat(20) };
+  f.order("former-sung", { ...former, tx: "0x" + "03".repeat(32) });
+  f.broadcast("former-sung", "ended");
+  f.order("former-abandoned", former);
+  await f.check();
   // Only a paid selection owns this state.
   f.order("open", { expires: now + 1 });
   await assert.rejects(f.check(), /web2_live_paid_/);
@@ -264,8 +271,12 @@ test("an upgrade refuses a capture, upload, open quote or unconsumed purchase", 
     ["upload in flight", /web2_live_paid_replay_unsettled/, f => { f.broadcast("x", "ended", {}, null); f.event("x", "uploading"); }],
     ["open quote", /web2_live_paid_quote_open/, f => f.order("x", { expires: now + 1 })],
     ["unconsumed purchase", /web2_live_paid_purchase_outstanding/, f => f.order("x", { tx: "0x" + "01".repeat(32) })],
-    ["order for another owner", /web2_live_paid_state_mismatch/, f => f.order("x", { owner: "0x" + "88".repeat(20) })],
-    ["order for another host", /web2_live_paid_state_mismatch/, f => f.order("x", { host: "0x" + "88".repeat(20) })],
+    ["order for another owner", /web2_live_paid_state_mismatch/, f => f.order("x", { owner: "0x" + "88".repeat(20), expires: now + 1 })],
+    ["purchase for another owner", /web2_live_paid_state_mismatch/, f => f.order("x", { owner: "0x" + "88".repeat(20), tx: "0x" + "01".repeat(32) })],
+    ["cancelled start for another owner", /web2_live_paid_state_mismatch/, f => {
+      f.order("x", { owner: "0x" + "88".repeat(20), tx: "0x" + "01".repeat(32) }); f.broadcast("x", "unpublished", {}, null);
+    }],
+    ["order for another host", /web2_live_paid_state_mismatch/, f => f.order("x", { host: "0x" + "88".repeat(20), expires: now + 1 })],
     ["feed key replaced at the same path", /web2_live_paid_state_mismatch/, f => f.broadcast("x", "ended", {}, 1, "99".repeat(20))],
     ["unreadable broadcast", /web2_live_paid_state_unavailable/, f => {
       f.broadcast("x", "ended"); f.db.exec("UPDATE live_broadcasts SET broadcast_json='{'");
@@ -458,6 +469,8 @@ test("a purchase released by its own verified record stops blocking an upgrade",
   // One release never speaks for another purchase.
   f.order("second", { tx: "0x" + "05".repeat(32) });
   await assert.rejects(f.check(), /web2_live_paid_purchase_outstanding/);
+  // A return reads the same records, to tell the owner only of what it ended itself.
+  assert.deepEqual(await closedPaidOrders(join(f.root, "d1", "application.sqlite"), f.objects, "scope", now, f.target.maintenanceDirectory), [release.order]);
 });
 
 test("an unverified release never frees a paid order", async t => {

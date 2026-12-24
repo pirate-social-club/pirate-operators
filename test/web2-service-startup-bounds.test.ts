@@ -858,7 +858,7 @@ process.on("SIGINT", stop);
   await writeFile(
     fakeDockerPath,
     `#!${process.execPath}
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import { hostname } from "node:os";
 
 const STATE = ${JSON.stringify(dockerStatePath)};
@@ -875,7 +875,12 @@ let i = 0;
 while (i < args.length && (args[i] === "--host" || args[i] === "--config")) i += 2;
 const cmd = args.slice(i);
 const load = () => JSON.parse(readFileSync(STATE, "utf8"));
-const save = (s) => writeFileSync(STATE, JSON.stringify(s) + "\\n");
+// Written beside it and renamed, so nobody reads half a file.
+const save = (s) => {
+  const next = STATE + "." + process.pid;
+  writeFileSync(next, JSON.stringify(s) + "\\n", { mode: 0o600 });
+  renameSync(next, STATE);
+};
 const isAlive = (pid) => {
   if (!pid || pid <= 0) return false;
   try { process.kill(pid, 0); return true; } catch { return false; }

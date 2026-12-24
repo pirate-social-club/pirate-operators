@@ -76,6 +76,14 @@ const unique = (rows: readonly unknown[]) => new Set(rows.map((row) => profileDi
 const EMPTY_LIST = Symbol("an empty list"), EMPTY_RECORD = Symbol("an empty record");
 
 /** One value in words. Text that could display as something else is refused. */
+/** Each raised amount beside the signed one in the practice record. */
+const SPEECH: Record<string, ["speechDailyUnits" | "speechMemberDailyUnits" | "speechGuestDailyUnits",
+  "dailyUnits" | "perAccountDailyUnits" | "telegramTrialUnits", string]> = {
+  speechDailyUnits: ["speechDailyUnits", "dailyUnits", "Speech allowance: units per day"],
+  speechMemberDailyUnits: ["speechMemberDailyUnits", "perAccountDailyUnits", "Speech allowance: units per account per day"],
+  speechGuestDailyUnits: ["speechGuestDailyUnits", "telegramTrialUnits", "Speech allowance: units for Telegram trials"],
+};
+
 function words(value: unknown, path: string): string {
   if (value === undefined) return "none";
   if (typeof value === "boolean") return value ? "on" : "off";
@@ -319,15 +327,16 @@ export function describeUpgrade(input: {
       extra.push(...rows.main);
       details.push(...rows.details);
       if (!rows.main.length) add("Practice", `${count(rows.details.length, "technical setting")} changed, listed under Details.`);
-    } else if (key === "speechDailyUnits") {
+    } else if (Object.hasOwn(SPEECH, key)) {
       // Without the field, the amount in the practice record counts, and never less.
+      const [name, field, label] = SPEECH[key]!;
       const total = (policy: Policy) => {
-        const signed = (policy.privatePractice ?? policy.privatePracticeTemplate)?.learning?.speechAdmission.dailyUnits,
-          units = policy.speechDailyUnits ?? signed;
+        const signed = (policy.privatePractice ?? policy.privatePracticeTemplate)?.learning?.speechAdmission[field],
+          units = policy[name] ?? signed;
         if (signed === undefined || !Number.isSafeInteger(units) || units! < signed) throw new UpgradeRefusal("web2_speech_units_invalid");
         return units;
       };
-      add("Speech allowance: units per day", `${words(total(prior), key)} → ${words(total(next), key)}`);
+      add(label, `${words(total(prior), key)} → ${words(total(next), key)}`);
     } else if (key === "telegram" && !prior.telegram?.enabled && same(next.telegram, {
       schema: "pirate.web2-telegram-policy/1", enabled: true, mode: "wizard-managed", stateRoot: next.target.stateRoot + "/data/telegram",
     })) {

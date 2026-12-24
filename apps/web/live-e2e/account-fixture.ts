@@ -626,8 +626,8 @@ export async function signInCurrent(page: Page) {
     await expect(
       page
         .getByRole("status")
-        .filter({ hasText: "Signed in. Choose a song to study or sing." }),
-    ).toHaveText("Signed in. Choose a song to study or sing.");
+        .filter({ hasText: "Signed in" }),
+    ).toHaveText("Signed in");
   }
 }
 export async function expectAccount(

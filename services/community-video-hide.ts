@@ -31,9 +31,33 @@ import {
 import { settleRevertedVideoHide } from "./community-video-revert.ts";
 import type { CommunityMedia } from "./community-media.ts";
 
-// Keep every signed attempt and refuse further automatic recovery at the
-// bound. A revert consumes a fee, unlike an attempt that lost its nonce.
+// Keep every signed attempt. Past the bound, or after a second revert, the next
+// one waits: a revert consumes a fee, unlike an attempt that lost its nonce.
 const MAX_PRIOR_HIDES = 8;
+const FIRST_REST_MS = 24 * 60 * 60_000;
+const LONGEST_REST_MS = 30 * FIRST_REST_MS;
+
+/** Refuses until the rest is over. Each rest is twice as long as the last. */
+async function restBeforeNextHide(
+  service: CommunityMedia,
+  record: MediaRecord,
+  code: string,
+) {
+  const now = service.ports.now();
+  let rest = record.removalRest;
+  if (rest?.until === undefined) {
+    const times = (rest?.times ?? 0) + 1;
+    rest = {
+      times,
+      until: now + Math.min(LONGEST_REST_MS, FIRST_REST_MS * 2 ** Math.min(times - 1, 10)),
+    };
+    await service.ports.repository.save(record, { removalRest: rest });
+  }
+  insist(now >= rest.until!, code, 409);
+}
+/** The next attempt is signed, so a later refusal starts a new rest. */
+const restUsed = ({ removalRest }: MediaRecord) =>
+  removalRest && { removalRest: { times: removalRest.times } };
 function hideId(postId: string, previous?: VideoOperation) {
   return hashJson({
     postId,
@@ -218,20 +242,20 @@ export async function replaceFailedHide(
   );
   if (reverted) {
     await settleRevertedVideoHide(record, operation, ports);
-    insist(
-      !history.some(
+    if (
+      history.some(
         (entry) =>
           entry.reason === "reverted" &&
           publicationOf(entry.operation).configurationRevision ===
             config.configurationRevision,
-      ),
-      "video_hide_revert_limit",
-      409,
-    );
+      )
+    )
+      await restBeforeNextHide(service, record, "video_hide_revert_limit");
   } else {
     await unsentHideNonce(operation, ports, current.retryAt);
   }
-  insist(history.length < MAX_PRIOR_HIDES, "video_hide_attempt_limit", 409);
+  if (history.length >= MAX_PRIOR_HIDES)
+    await restBeforeNextHide(service, record, "video_hide_attempt_limit");
   const next: ExternalOperation = {
     ...operation,
     operation_id: hideId(journal.postId, current),
@@ -252,6 +276,7 @@ export async function replaceFailedHide(
     retryAt: null,
   };
   return service.ports.repository.save(record, {
+    ...restUsed(record),
     videoPost: {
       ...journal,
       hide,
@@ -354,17 +379,17 @@ export async function replaceOutdatedHide(
       reason = "unsent";
     }
   }
-  insist(
-    reason !== "reverted" ||
-      !history.some(
-        (entry) =>
-          entry.reason === "reverted" &&
-          publicationOf(entry.operation).configurationRevision === signedFor,
-      ),
-    "video_hide_revert_limit",
-    409,
-  );
-  insist(history.length < MAX_PRIOR_HIDES, "video_hide_attempt_limit", 409);
+  if (
+    reason === "reverted" &&
+    history.some(
+      (entry) =>
+        entry.reason === "reverted" &&
+        publicationOf(entry.operation).configurationRevision === signedFor,
+    )
+  )
+    await restBeforeNextHide(service, record, "video_hide_revert_limit");
+  if (history.length >= MAX_PRIOR_HIDES)
+    await restBeforeNextHide(service, record, "video_hide_attempt_limit");
   // The manifest names the configuration, so this one has its own address.
   const bytes = new TextEncoder().encode(
     canonical(videoManifest(record, config, journal, true)),
@@ -407,6 +432,7 @@ export async function replaceOutdatedHide(
   const { hideOutdated: _, ...rest } = journal;
   return {
     record: await service.ports.repository.save(record, {
+      ...restUsed(record),
       videoPost: {
         ...rest,
         hide: {

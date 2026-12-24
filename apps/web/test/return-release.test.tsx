@@ -1,7 +1,8 @@
 // What the owner of a community that came back sees in Settings while Rewards is
 // still off, with only HTTP stubbed. Ways this can fail: drawings are offered
 // before the site can name the unfinished ones; the other work waits too; a
-// page that was opened earlier hides why the server refused.
+// page that was opened earlier hides why the server refused; the owner is not told
+// who paid for a Live that the lost writer took with it.
 import { render } from "@solidjs/web";
 import { afterEach, expect, test, vi } from "vitest";
 import { ReturnRelease } from "../src/live/return-release.tsx";
@@ -35,6 +36,13 @@ test("drawings wait for Rewards, payouts do not", async () => {
   await vi.waitFor(() => expect(document.body.textContent).toContain(wait));
   expect(button("Start drawings")).toBeUndefined();
   expect(button("Start payouts")).toBeDefined();
+});
+
+test("the owner reads which paid Live was lost with its writer", async () => {
+  const payer = "0x" + "ab".repeat(20);
+  open([{ held: ["broadcasts"], drawings: [], lostLives: [{ payer, paid: true }] }]);
+  await vi.waitFor(() => expect(document.body.textContent).toContain(`A Live that ${payer} paid for can’t start any more.`));
+  expect(document.body.textContent).toContain("ask nobody to pay again");
 });
 
 test("a page from before says why drawings cannot start", async () => {

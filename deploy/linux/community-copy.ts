@@ -13,6 +13,7 @@ import { backup, DatabaseSync } from "node:sqlite";
 import { DATABASES, FILES, leftOutReason, NEEDED_KEYS, NEEDED_RECORDS, RENEWED, type CopyRoot } from "./community-copy-files.ts";
 import { copyWriter, databaseWhole, REPORT } from "./community-copy-format.ts";
 import { privateDirectory } from "./backend-state.ts";
+import { accountAddress, type HostIdentities } from "./web2-host-keys.ts";
 import { PUBLIC_RETENTION_MS } from "../../packages/community-media/validation.ts";
 import { readFilesystemSpace, UPGRADE_SPACE_RESERVE, type ReadFilesystemSpace } from "./web2-upgrade-space.ts";
 
@@ -129,7 +130,37 @@ const STORED: [tables: string[], query: string][] = [
     FROM live_swarm_publication_events JOIN live_broadcasts USING(community_id,broadcast_id)
     WHERE admission_state IN ('live','ended') AND json_extract(broadcast_json,'$.replayUntilMs')>:now AND
       json_extract(broadcast_json,'$.replayLostAtMs') IS NULL)`],
+  // What was paid for a Live that has not begun. Without its setup the Live cannot start.
+  [["live_paid_orders", "live_broadcasts"], `SELECT key, key AS object FROM (
+    SELECT 'live/'||community_id||'/setup/'||setup_id||'.json' AS key FROM live_paid_orders o
+    WHERE tx IS NOT NULL AND NOT EXISTS(SELECT 1 FROM live_broadcasts b WHERE b.community_id=o.community_id AND
+      b.setup_id=o.setup_id AND b.admission_state<>'unpublished'))`],
 ];
+
+const IDENTITIES = "setup/public/identities.json";
+type Account = keyof HostIdentities["addresses"];
+/** Setup makes these keys once and checks them so again when a copy comes back: the
+ * length, and that an account's key gives the address that the identities name. */
+const KEYS = new Map<string, { length: number; account?: Account }>([
+  ...["channel", "media", "speech"].map(name => [`keys/roles/${name}.bin`, { length: 32 }] as const),
+  ["keys/roles/publisher.bin", { length: 32, account: "publisher" }], ["state/inputs/readback.key", { length: 64 }],
+  ...(["publisher", "operator", "live-feed"] as const).map(account => [`state/inputs/${account}.hex`, { length: 66, account }] as const),
+]);
+function keyWhole({ length, account }: { length: number; account?: Account }, body: Buffer, addresses: HostIdentities["addresses"]) {
+  if (body.length !== length || !account) return body.length === length;
+  try { return accountAddress(length === 32 ? Buffer.from("0x" + body.toString("hex")) : body) === addresses[account]; } catch { return false; }
+}
+async function accountAddresses(setup: string) {
+  const text = await readFile(join(setup, "public/identities.json"), "utf8").catch(error => {
+    if (absent(error)) throw new CopyRefused("copy_record_missing", { path: IDENTITIES });
+    throw error;
+  });
+  try {
+    const { addresses } = JSON.parse(text) as HostIdentities;
+    assert((["publisher", "operator", "live-feed"] as const).every(name => /^0x[0-9a-f]{40}$/.test(addresses[name])));
+    return addresses;
+  } catch { throw new CopyRefused("copy_record_damaged", { path: IDENTITIES }); }
+}
 /** The objects that the community's database names and the store's index does not. */
 function notIndexed(application: string, index: Set<string>, now: number) {
   const db = new DatabaseSync(application, { readOnly: true }), gone = new Set<string>();
@@ -248,6 +279,7 @@ export async function writeCommunityCopy(input: {
     if (free < needed) throw new CopyRefused("copy_space_insufficient", { freeBytes: free, neededBytes: needed });
   }
   await room((await scan()).databases);
+  const addresses = await accountAddresses(setup);
 
   const writer = copyWriter(input.out, input.site, input.publicKey);
   let count = 0;
@@ -257,7 +289,8 @@ export async function writeCommunityCopy(input: {
   });
   /** A small file that the site writes in place can change while it is read. */
   async function addFile(name: string, path: string) {
-    if ((await size(path)) > 16 * 1024 ** 2) return add(name, await openSource(path));
+    const key = KEYS.get(name);
+    if (!key && (await size(path)) > 16 * 1024 ** 2) return add(name, await openSource(path));
     for (let attempt = 1; ; attempt++) {
       let body: Buffer;
       try {
@@ -273,6 +306,7 @@ export async function writeCommunityCopy(input: {
         if (attempt === 5 || (error as Error).message !== "copy_source_changed") throw error;
         continue;
       }
+      if (key && !keyWhole(key, body, addresses)) throw new CopyRefused("copy_key_damaged", { path: name });
       await writer.file(name, body.length, [body]);
       count++;
       return;

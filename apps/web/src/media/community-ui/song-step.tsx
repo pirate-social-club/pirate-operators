@@ -6,10 +6,9 @@
 import { createSignal, onCleanup, Show } from "solid-js";
 
 import {
-  Button,
-  CardContent,
   IconButton,
   IconMusicNote,
+  IconPlus,
   IconUploadSimple,
   IconX,
   Input,
@@ -157,69 +156,56 @@ export function SongStep(props: {
     }));
   };
 
-  return (
-    <CardContent
-      class={cn(
-        "relative space-y-6 p-8",
-        controller.isMobile() && "px-0 pb-4 pt-1",
-        dragging() && "overflow-hidden",
-      )}
-      onDragEnter={(event) => {
-        event.preventDefault();
-        dragCounter += 1;
-        setDragging(true);
-      }}
-      onDragLeave={(event) => {
-        event.preventDefault();
-        dragCounter -= 1;
-        if (dragCounter <= 0) setDragging(false);
-      }}
-      onDragOver={(event) => event.preventDefault()}
-      onDrop={drop}
-    >
-      <Show when={dragging()}>
-        <div class="absolute inset-0 z-10 grid place-items-center rounded-[var(--radius-lg)] border-2 border-dashed border-primary bg-primary-subtle/80">
-          <div class="flex flex-col items-center gap-3">
-            <IconUploadSimple class="size-10 text-primary" />
-            <Type as="p" variant="body-strong" class="text-primary">
-              Drop a song to attach it
-            </Type>
-          </div>
-        </div>
-      </Show>
-
-      <div class="flex items-start gap-3">
-        <Show when={acceptsCover(props.release?.policy() ?? "")}>
-          <CoverField
-            file={song().coverUpload ?? null}
-            locked={coverLocked()}
-            onPreparing={(preparing) => props.onCoverPreparing?.(preparing)}
-            onChange={(file) =>
-              controller.song.update((current) => ({
-                ...current,
-                coverUpload: file,
-                coverLabel: file?.name,
-                coverSource: file ? "upload" : undefined,
-              }))
-            }
-          />
-        </Show>
-        <section class="min-w-0 flex-1">
-          <FieldLabel htmlFor="song-track-title" label="Title" required />
-          <Textarea
+  const coverField = () => (
+    <Show when={acceptsCover(props.release?.policy() ?? "")}>
+      <CoverField
+        large={!controller.isMobile()}
+        file={song().coverUpload ?? null}
+        locked={coverLocked()}
+        onPreparing={(preparing) => props.onCoverPreparing?.(preparing)}
+        onChange={(file) =>
+          controller.song.update((current) => ({
+            ...current,
+            coverUpload: file,
+            coverLabel: file?.name,
+            coverSource: file ? "upload" : undefined,
+          }))
+        }
+      />
+    </Show>
+  );
+  const setTitle = (value: string) => {
+    const title = value.replace(/[\r\n]+/g, " ");
+    controller.song.update((current) => ({ ...current, title }));
+  };
+  const titleField = () => (
+    <section class="min-w-0 flex-1">
+      <FieldLabel htmlFor="song-track-title" label="Title" required />
+      <Show
+        when={controller.isMobile()}
+        fallback={
+          <Input
             id="song-track-title"
-            class="min-h-[104px] resize-none text-lg font-semibold [field-sizing:content]"
             disabled={audioLocked()}
             maxlength={200}
-            onInput={(event) => {
-              const title = event.currentTarget.value.replace(/[\r\n]+/g, " ");
-              controller.song.update((current) => ({ ...current, title }));
-            }}
+            onInput={(event) => setTitle(event.currentTarget.value)}
             value={song().title ?? ""}
           />
-        </section>
-      </div>
-
+        }
+      >
+        <Textarea
+          id="song-track-title"
+          class="min-h-[104px] resize-none text-lg font-semibold [field-sizing:content]"
+          disabled={audioLocked()}
+          maxlength={200}
+          onInput={(event) => setTitle(event.currentTarget.value)}
+          value={song().title ?? ""}
+        />
+      </Show>
+    </section>
+  );
+  const otherFields = () => (
+    <>
       <section>
         <FieldLabel htmlFor="song-artist" label="Artist" />
         <Input
@@ -243,7 +229,7 @@ export function SongStep(props: {
             </Type>
           </Show>
         </div>
-        <div class="divide-y divide-border-soft rounded-[var(--radius-lg)] border border-border-soft">
+        <div class="divide-y divide-border-soft rounded-[var(--radius-2xl)] border border-input">
           <AudioRow
             name="Full song"
             inputLabel="Upload audio"
@@ -300,7 +286,61 @@ export function SongStep(props: {
           value={controller.fields.lyricsValue}
         />
       </section>
-    </CardContent>
+    </>
+  );
+
+  return (
+    <div
+      class={cn(
+        "relative",
+        controller.isMobile() && "pb-4 pt-1",
+        dragging() && "overflow-hidden",
+      )}
+      onDragEnter={(event) => {
+        event.preventDefault();
+        dragCounter += 1;
+        setDragging(true);
+      }}
+      onDragLeave={(event) => {
+        event.preventDefault();
+        dragCounter -= 1;
+        if (dragCounter <= 0) setDragging(false);
+      }}
+      onDragOver={(event) => event.preventDefault()}
+      onDrop={drop}
+    >
+      <Show when={dragging()}>
+        <div class="absolute inset-0 z-10 grid place-items-center rounded-[var(--radius-lg)] border-2 border-dashed border-primary bg-primary-subtle/80">
+          <div class="flex flex-col items-center gap-3">
+            <IconUploadSimple class="size-10 text-primary" />
+            <Type as="p" variant="body-strong" class="text-primary">
+              Drop a song to attach it
+            </Type>
+          </div>
+        </div>
+      </Show>
+
+      <Show
+        when={controller.isMobile()}
+        fallback={
+          <div class="flex items-start gap-6 lg:gap-8">
+            {coverField()}
+            <div class="min-w-0 flex-1 space-y-6">
+              {titleField()}
+              {otherFields()}
+            </div>
+          </div>
+        }
+      >
+        <div class="space-y-6">
+          <div class="flex items-start gap-3">
+            {coverField()}
+            {titleField()}
+          </div>
+          {otherFields()}
+        </div>
+      </Show>
+    </div>
   );
 }
 
@@ -320,7 +360,7 @@ function AudioRow(props: {
 }) {
   let input: HTMLInputElement | undefined;
   return (
-    <div class="flex min-h-16 items-center gap-3 px-4 py-2" data-audio-row={props.name} aria-busy={props.busy ? "true" : undefined}>
+    <div class="relative flex min-h-16 items-center gap-3 py-2 pe-3 ps-4" data-audio-row={props.name} aria-busy={props.busy ? "true" : undefined}>
       <IconMusicNote aria-hidden="true" class="size-5 shrink-0 text-muted-foreground" />
       <div class="min-w-0 flex-1">
         <Type as="p" variant="body-strong">{props.name}</Type>
@@ -334,13 +374,15 @@ function AudioRow(props: {
         <Show
           when={props.file}
           fallback={
-            <Button
+            // Its area covers the row, so a press anywhere on it chooses the file.
+            <IconButton
               aria-label={`Add ${props.name.toLowerCase()}`}
+              class="static after:absolute after:inset-0"
               onClick={() => input?.click()}
-              variant="secondary"
+              variant="ghost"
             >
-              Add
-            </Button>
+              <IconPlus class="size-5" />
+            </IconButton>
           }
         >
           <IconButton aria-label={props.removeLabel} onClick={() => props.onRemove()} variant="ghost">

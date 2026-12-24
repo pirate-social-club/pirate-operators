@@ -112,6 +112,8 @@ import {
 import type { Web2LaunchConfiguration } from "./web2-launch.ts";
 
 export const PUBLISHING_ACTIVATION_SAFETY_MARGIN_MS = 30_000;
+/** How long an operation waits for the service's own watcher. */
+const APP_WATCH_WAIT_MS = 10_000;
 
 /** Minimum host-admission time remaining (ms) required before starting a
  * previously stopped container to activate publishing and verify capabilities. */
@@ -713,6 +715,7 @@ export async function createWeb2Installation(
   }
   let closed = false,
     busy = false,
+    watcherWorks = false,
     edge: Awaited<ReturnType<typeof startPublicIngress>> | undefined;
   let ingressFailure: IngressStartupFailure | undefined;
   let inFlightActivation:
@@ -730,9 +733,15 @@ export async function createWeb2Installation(
     assert(!closed && !signal?.aborted, "web2_installer_closed_or_cancelled");
     await lease.assertHeld();
   };
-  const exclusive = async <T>(action: () => Promise<T>) => {
+  /** One operation at a time; a second one is refused. The service's own watcher
+   * is waited for, because nobody asked for its work and it mostly ends within
+   * a second. Only the first operation that waited goes on. */
+  const exclusive = async <T>(action: () => Promise<T>, byWatcher = false) => {
+    if (watcherWorks && !byWatcher)
+      await untilStopped(Promise.race([idle, delay(APP_WATCH_WAIT_MS, undefined, { ref: false })]));
     assert(!busy, "web2_installation_operation_in_progress");
     busy = true;
+    watcherWorks = byWatcher;
     idle = new Promise<void>((resolve) => {
       finish = resolve;
     });
@@ -740,6 +749,7 @@ export async function createWeb2Installation(
       return await action();
     } finally {
       busy = false;
+      watcherWorks = false;
       finish();
     }
   };
@@ -772,7 +782,7 @@ export async function createWeb2Installation(
   };
   const appWatch = createWeb2AppWatch({
     busy: () => busy || closed || signal?.aborted === true,
-    repair: () => exclusive(repairStoppedApp),
+    repair: () => exclusive(repairStoppedApp, true),
     answers: () => new Promise<boolean>((resolve) => {
       const { hostname, port } = new URL(ingress.upstream);
       const socket = connect({ host: hostname, port: Number(port), timeout: 2_000 });
@@ -1343,9 +1353,12 @@ export async function createWeb2Installation(
   let approved: { planDigest: string; again(): Promise<void> } | undefined;
   /** Only for a community that comes back from a copy, and only once. */
   async function finishReturn(record: SignedRecord<Web2InstallPlan>, body: Web2InstallPlan, current: () => Promise<HostCheck>) {
+    const bound = (name: string) => release.graph.applicationBindings.find((row) => row.name === name)?.text;
+    const paidOwner = bound("LIVE_PAID_OWNER"), hostWallet = bound("LIVE_HOST_WALLET");
     const finished = await finishCommunityReturn({
+      ...(paidOwner && hostWallet ? { live: { paidOwner, hostWallet } } : {}),
       maintenance: selected.target.maintenanceDirectory, plans: selected.planDirectory, hostFingerprint: selected.hostFingerprint,
-      stores: { database: release.graph.stateRoots.database!, telegram: release.graph.stateRoots.telegram,
+      stores: { database: release.graph.stateRoots.database!, objects: release.graph.stateRoots.objects, telegram: release.graph.stateRoots.telegram,
         // The signed release names no store of a practice that is switched on later.
         operator: release.graph.stateRoots.operator ?? selected.privatePracticeTemplate?.learning?.karaokeOperator?.stateRoot },
       plan: nativeCanonical({ schema: "pirate.web2-native-application-original/1", record,

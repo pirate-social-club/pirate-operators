@@ -121,6 +121,15 @@ test("before safe the same registration may move to another block, then settles 
     { code: "hosted_chain_reorganized" });
   assert.deepEqual(await stored(), first);
 
+  // Nor does a block that does not name itself yet replace the recorded one.
+  const unclosed = { ...f.runtime, client: { ...f.runtime.client,
+    getTransactionReceipt: async ({ hash }: { hash: Hex }) => { throw new TransactionReceiptNotFoundError({ hash }); },
+    getBlock: async (args: { blockNumber?: bigint }) => ({ ...await f.runtime.client.getBlock(args as never),
+      ...(args?.blockNumber !== undefined && { hash: "0x" + "f".repeat(64) }) }),
+  } as unknown as typeof f.runtime.client };
+  await assert.rejects(reconcileHostedOperation(unclosed, p.e, first, "setup"), { code: "settled_receipt_unavailable" });
+  assert.deepEqual(await stored(), first);
+
   // Moved: only the block changes. No signature, send or budget follows.
   parent = await f.fork(parent, 4, [raw]);
   // While the head is still behind the new block, only the replaced inclusion goes.

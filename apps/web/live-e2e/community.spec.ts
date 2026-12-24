@@ -57,10 +57,20 @@ test("a community that posts songs and videos but no text offers those without c
     await expect(composer.getByRole("button", { name: "Post a song", exact: true })).toBeVisible();
     await expect(composer.getByRole("button", { name: "Post a video", exact: true })).toBeVisible();
     await expect(page.getByText("Not available here.")).toHaveCount(0);
-    await composer.getByLabel("Choose a song file").setInputFiles({
+    // A computer is on the song form already, with the kinds above it.
+    const phone = viewport.width < 768;
+    await composer.getByLabel(phone ? "Choose a song file" : "Upload audio").setInputFiles({
       name: "harbor.mp3", mimeType: "audio/mpeg", buffer: Buffer.from([0xff, 0xfb, 0x90, 0x64]),
     });
-    await expect(composer.getByRole("button", { name: "Post a song", exact: true })).toHaveCount(0);
+    await expect(composer.locator("#song-track-title")).toHaveValue("harbor");
+    await expect(composer.getByRole("button", { name: "Post a song", exact: true })).toHaveCount(phone ? 0 : 1);
+    if (!phone) {
+      const kinds = composer.getByRole("group", { name: "Kind of post", exact: true });
+      await expect(kinds.getByRole("button", { name: "Post a song", exact: true })).toHaveAttribute("aria-pressed", "true");
+      await expect(composer.getByRole("button", { name: "Cancel", exact: true })).toBeVisible();
+      await noHorizontalOverflow(page);
+    }
+    await page.screenshot({ path: test.info().outputPath(`new-post-${viewport.width}.png`), fullPage: true });
     await page.goto("about:blank");
   }
 });
@@ -86,14 +96,15 @@ test("phone Live uses the full composer viewport", async ({ page }) => {
   await expect(composer).toBeVisible();
   expect(await composer.boundingBox()).toMatchObject({ x: 16, width: 358 });
   await page.getByRole("button", { name: "Live", exact: true }).click();
+  const full = { x: 0, y: 0, width: 390, height: 844 };
+  const naming = page.locator("[data-live-title]");
+  await expect(naming).toBeVisible();
+  expect(await naming.boundingBox()).toMatchObject(full);
+  await page.getByLabel("Live title").fill("Phone live");
+  await page.getByRole("button", { name: "Continue", exact: true }).click();
   const live = page.locator("[data-live-broadcast]");
   await expect(live).toBeVisible();
-  expect(await live.boundingBox()).toMatchObject({
-    x: 0,
-    y: 0,
-    width: 390,
-    height: 844,
-  });
+  expect(await live.boundingBox()).toMatchObject(full);
   expect(await page.evaluate(() => document.documentElement.scrollHeight)).toBe(844);
   await page.screenshot({
     path: test.info().outputPath("live-mobile-full-viewport.png"),
@@ -124,9 +135,10 @@ test("a designated host who is not the publisher gets a Live-only post form with
   await serve(page, true, false, false, "strict-origin", { membership: false, liveHost: true });
   await page.goto(origin + "/#/");
   await page.getByRole("button", { name: "Post", exact: true }).click();
-  await expect(page.locator("[data-live-broadcast]")).toBeVisible();
-  await expect(page.getByRole("button", { name: "Go live", exact: true })).toBeDisabled();
+  await expect(page.getByRole("button", { name: "Continue", exact: true })).toBeDisabled();
   await page.getByLabel("Live title").fill("Host only live");
+  await page.getByRole("button", { name: "Continue", exact: true }).click();
+  await expect(page.locator("[data-live-broadcast]")).toContainText("Host only live");
   await expect(page.getByRole("button", { name: "Go live", exact: true })).toBeEnabled();
   await expect(page.getByText(/payment|xBZZ/i)).toHaveCount(0);
 });
@@ -148,9 +160,10 @@ test("owner broadcasts, signed-out viewer watches live, and the same post become
   await page.goto(origin + "/#/join");
   await page.getByRole("button", { name: "Post", exact: true }).click();
   await page.getByRole("button", { name: "Live", exact: true }).click();
+  await page.getByLabel("Live title").fill("Browser integration live");
+  await page.getByRole("button", { name: "Continue", exact: true }).click();
   const host = page.locator("[data-live-broadcast]");
   await expect(host).toBeVisible();
-  await page.getByLabel("Live title").fill("Browser integration live");
   await page.getByRole("button", { name: "Go live", exact: true }).click();
   await expect(page.locator("[data-live-broadcasting]")).toBeVisible({ timeout: 15_000 });
   await expect.poll(() => {
@@ -1568,8 +1581,8 @@ for (const width of [390, 1280]) {
     await page.getByRole("button", { name: "Post", exact: true }).click();
     await page.getByRole("button", { name: "Live", exact: true }).click();
     const close = page.getByRole("button", { name: "Close live setup" });
-    await expect(close).toBeEnabled();
     await page.getByLabel("Live title").fill("Community session");
+    await page.getByRole("button", { name: "Continue", exact: true }).click();
     const preview = page.locator("[data-live-broadcast] video");
     await expect.poll(() => preview.evaluate((v: HTMLVideoElement) =>
       (v.srcObject as MediaStream | null)?.getTracks().filter(track => track.readyState === "live").length,

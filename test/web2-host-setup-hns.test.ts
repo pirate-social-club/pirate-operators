@@ -91,6 +91,9 @@ print(json.dumps({"fixed": s.fixed, "made": made, "request": s.identities(), "fa
   assert.deepEqual(named.request.redirect, { directory: join(base, "a-example/redirect"), hnsHostname: "club.18p", serverIpv4 });
   assert.deepEqual(named.facts.redirect, { hnsHostname: "club.18p" });
   assert.equal(named.clear, "ok");
+  // A return can stop before its copy is in place. A name that is added then finds its folder.
+  const returning = await steps({ returning: { copySha256: "2" } }, false);
+  assert.deepEqual(returning.made.filter((name: string) => !plain.made.includes(name)), ["redirect"]);
   // The shared listener gives Caddy no capability, so ports 80 and 443 must be open to it.
   assert.deepEqual((await steps({ hnsHostname: "club.18p" }, true)).clear, { error: "hns_unprivileged_ports_required" });
 });

@@ -1,7 +1,10 @@
 """Steps that install and check the permanent units."""
+from decimal import Decimal
 import hashlib
+import json
 import os
 from pathlib import Path
+import time
 
 from web2_host_setup_base import Stop, require
 from web2_host_setup_record import Record
@@ -10,6 +13,9 @@ from web2_host_setup_record import Record
 # release, so root takes the file only with these bytes.
 OPEN = "source/deploy/linux/web2-upgrade-host/open.py"
 OPEN_SHA256 = "056e0f188a4814c5c493791dcedb6e5297500898fcb2f547b156541d9cf6bf17"
+
+# How long a return waits for money, and how often it looks.
+FUNDING_SECONDS, FUNDING_EVERY = 3600, 30
 
 
 class UnitSteps(Record):
@@ -62,7 +68,35 @@ class UnitSteps(Record):
 
     def funded(self):
         # Read again on every run. The operator sends any funds elsewhere.
-        rows = self.node("web2-host-compose-cli.ts", "--action", "funding", "--request", self.host / "funding.json", installed=True)
-        if any(row["name"] == "publisher" and not row["funded"] for row in rows):
+        rows = self.balances()
+        if "returning" in self.c:
+            return self.await_funds(rows)
+        if self.short(rows):
             raise Stop("awaiting_funding", 3, accounts=rows)
+        return rows
+
+    def balances(self):
+        return self.node("web2-host-compose-cli.ts", "--action", "funding", "--request", self.host / "funding.json", installed=True)
+
+    def short(self, rows):
+        return next((row for row in rows if row["name"] == "publisher" and not row["funded"]), None)
+
+    def await_funds(self, rows):
+        """The account of a site that comes back has paid for posts. Say what is missing and go on when it is there."""
+        said, deadline = None, time.monotonic() + FUNDING_SECONDS
+        while row := self.short(rows):
+            missing = int(row["minimumWei"]) - int(row["balanceWei"])
+            shown = {"address": row["address"], "chainId": row["chainId"], "missingWei": str(missing)}
+            send = f"Send at least {Decimal(missing).scaleb(-18).normalize():f} test ETH on chain {row['chainId']} to {row['address']}. It pays for the community's posts. "
+            if time.monotonic() >= deadline:
+                raise Stop("awaiting_funding", 3, **shown, next=send + "Then run the same command again.")
+            if said != missing:
+                print(json.dumps({"status": "awaiting_funding", **shown, "next": send + "Setup goes on by itself once it is there. "
+                                  f"It waits for {FUNDING_SECONDS // 60} minutes. After that, run the same command again."}), flush=True)
+                said = missing
+            time.sleep(FUNDING_EVERY)
+            try:
+                rows = self.balances()
+            except Stop:
+                pass  # One failed read of the chain. The last balance still stands.
         return rows

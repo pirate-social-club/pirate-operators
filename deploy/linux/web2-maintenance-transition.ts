@@ -108,6 +108,10 @@ export function policyMaintenance(policy: Policy): Web2MaintenanceTransition | u
 }
 
 export function requireMaintenanceContinuity(prior: Policy, next: Policy) {
+  // An upgrade happens in the middle of a day, so neither limit may fall then.
+  const before = policySpeechUnits(prior), after = policySpeechUnits(next);
+  for (const key of ["speechMemberDailyUnits", "speechGuestDailyUnits"] as const)
+    assert((after[key] ?? 0) >= (before[key] ?? 0), "web2_speech_units_lowered");
   policyMaintenance(prior);
   const change = policyMaintenance(next);
   if (change) {
@@ -118,22 +122,45 @@ export function requireMaintenanceContinuity(prior: Policy, next: Policy) {
   }
 }
 
-/** The raised day's total of speech units, or undefined for the signed one. */
+/** Speech units a day that an upgrade may raise, and how the ledger reads each. */
+export const SPEECH_RAISES = {
+  speechDailyUnits: "SPEECH_DAILY_UNITS",
+  speechMemberDailyUnits: "SPEECH_MEMBER_DAILY_UNITS",
+  speechGuestDailyUnits: "SPEECH_GUEST_DAILY_UNITS",
+} as const;
+export type SpeechRaises = { [key in keyof typeof SPEECH_RAISES]?: number };
+export const speechRaiseKeys = Object.keys(SPEECH_RAISES) as (keyof SpeechRaises)[];
+/** Only the amounts that the value names. */
+export const speechRaises = (value: SpeechRaises): SpeechRaises =>
+  Object.fromEntries(speechRaiseKeys.filter((key) => value[key] !== undefined).map((key) => [key, value[key]]));
+
+/** The raised amounts. One that is absent stays as signed. */
 export function policySpeechUnits(
-  policy: Pick<Policy, "speechDailyUnits" | "privatePractice" | "privatePracticeTemplate">,
-): number | undefined {
-  if (!Object.hasOwn(policy, "speechDailyUnits")) return;
-  const units = policy.speechDailyUnits,
-    learning = (policy.privatePractice ?? policy.privatePracticeTemplate)?.learning;
-  assert(typeof units === "number" && Number.isSafeInteger(units) && learning?.speechBudget.className === "SpeechBudget" &&
-    units >= learning.speechAdmission.dailyUnits,
-    "web2_speech_units_invalid");
-  return units;
+  policy: Pick<Policy, keyof SpeechRaises | "privatePractice" | "privatePracticeTemplate">,
+): SpeechRaises {
+  if (!speechRaiseKeys.some((key) => Object.hasOwn(policy, key))) return {};
+  const learning = (policy.privatePractice ?? policy.privatePracticeTemplate)?.learning;
+  assert(learning?.speechBudget.className === "SpeechBudget", "web2_speech_units_invalid");
+  const signed = learning.speechAdmission, total = policy.speechDailyUnits ?? signed.dailyUnits;
+  // A site signed without a limit for one member cannot be given one here.
+  const range = {
+    speechDailyUnits: [signed.dailyUnits, Infinity],
+    speechMemberDailyUnits: [signed.perAccountDailyUnits ?? Infinity, total],
+    speechGuestDailyUnits: [signed.telegramTrialUnits, total - signed.websiteStudyReservedUnits],
+  } as const;
+  for (const key of speechRaiseKeys) {
+    if (!Object.hasOwn(policy, key)) continue;
+    const units = policy[key], [least, most] = range[key];
+    assert(typeof units === "number" && Number.isSafeInteger(units) && units >= least && units <= most,
+      "web2_speech_units_invalid");
+  }
+  return speechRaises(policy);
 }
 
 /** What the policy adds to the graph at materialization, and nothing else. */
 export function requireMaintenanceGraph(policy: Policy, graph: NativeGraph) {
-  assert(graph.speechDailyUnits === policySpeechUnits(policy), "web2_speech_units_launch_mismatch");
+  const raised = policySpeechUnits(policy);
+  assert(speechRaiseKeys.every((key) => graph[key] === raised[key]), "web2_speech_units_launch_mismatch");
   const change = policyMaintenance(policy);
   validateMaintenanceGraph(graph);
   assert(graph.installationId === policy.installationId &&

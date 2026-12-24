@@ -3921,6 +3921,14 @@ describe("Web2 owner upgrade approval", () => {
       assert.equal(raise(900, 1000), "900 → 1000");
       assert.equal(raise(900, 900), undefined);
       assert.throws(() => raise(900, 79), /web2_speech_units_invalid/);
+      practice.learning.speechAdmission.perAccountDailyUnits = 40;
+      for (const [field, label, signed] of [["speechMemberDailyUnits", "units per account per day", 40],
+        ["speechGuestDailyUnits", "units for Telegram trials", 5]] as const) {
+        const next = { ...plain, privatePracticeTemplate: practice, [field]: 50 };
+        const shown = describeUpgrade({ prior: { ...prior, privatePracticeTemplate: practice }, next, priorRelease, nextRelease,
+          priorMigrationPlan: priorPlan, nextMigrationPlan: nextPlan });
+        assert.equal(textOf(shown, "Speech allowance: " + label), `${signed} → 50`);
+      }
     });
 
     it("g: refuses an unknown field in the Dance consent terms and names every known one", async (t) => {

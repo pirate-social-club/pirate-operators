@@ -159,7 +159,9 @@ function remoteCheckout(
         return "0x" + BigInt(quote!).toString(16).padStart(64, "0");
       }
       case "eth_getLogs": return mined ? [event] : [];
-      case "eth_getTransactionByHash": return { ...where, ...v.tx, chainId: "0x64", value: "0x0" };
+      // One provider keeps its answer from before the block was closed, for ever.
+      case "eth_getTransactionByHash": return { ...where, ...(origin === a && { blockHash: "0x" + "f".repeat(64) }),
+        ...v.tx, chainId: "0x64", value: "0x0" };
       case "eth_getTransactionReceipt":
         return { ...where, transactionHash: tx, from: payer, to: buy.to, status: "0x1", logs: [event] };
       case "eth_getBlockByNumber":
@@ -272,7 +274,9 @@ function remoteCheckout(
       };
       const reserved = async () => {
         const response = await call("/api/live/reserved-setup", host);
-        return [response.status, await response.json()];
+        // The spare invitation is still open here. Only the order matters.
+        const { invitation: _, ...order } = await response.json() as Record<string, unknown>;
+        return [response.status, order];
       };
       settle();
       skew = Number(saved.expires_ms) - at() + 1;
@@ -480,12 +484,12 @@ export async function checkPaidOrders(
   waitFor: (condition: () => Promise<boolean>, message: string) => Promise<void>,
 ) {
   // What the host says about its disk: enough for an hour, unless a step says otherwise.
-  let bytes: number | undefined = LIVE_ROOM, below = 0, returned = false;
+  let bytes: number | undefined = LIVE_ROOM, below = 0, returned = false, writerFull = false;
   const room = (value = LIVE_ROOM, missing = 0) => { bytes = value; below = missing; };
   const silent = () => { bytes = undefined; };
   const env = { ...installed, COMMUNITY_PIN_SERVICE: { fetch: async (request: Request) => {
     assert.equal(new URL(request.url).pathname, "/v1/media-room");
-    return bytes === undefined ? new Response(null, { status: 503 }) : Response.json({ bytes, below });
+    return bytes === undefined ? new Response(null, { status: 503 }) : Response.json({ bytes, below, ...(writerFull ? { writerFull } : {}) });
   } }, UPGRADE_HOLD: { fetch: async () => returned ? Response.json({ schema: "pirate.community-return-hold/1",
     copySha256: "a".repeat(64), returnId: "b".repeat(64) }) : new Response(null, { status: 404 }) } } as unknown as CommunityEnv;
   const full = async (response: Response) =>
@@ -611,6 +615,11 @@ export async function checkPaidOrders(
     const asked = quotes;
     room(LIVE_ROOM - 1);
     await full(await post(invite, sponsor));
+    // A writer on this server has a disk of its own.
+    room();
+    writerFull = true;
+    await full(await post(invite, sponsor));
+    writerFull = false;
     silent();
     const unsaid = await post(invite, sponsor);
     assert.deepEqual([unsaid.status, await unsaid.json()], unknown);
@@ -796,7 +805,7 @@ export async function checkPaidOrders(
     const failed = await post(go, host);
     assert.equal(failed.status, 201);
     const failedId = ((await failed.json()) as { broadcast: { id: string } }).broadcast.id;
-    assert.deepEqual(await privateReply(await call(reservedPath, host)), { setupId: null });
+    assert.equal((await privateReply(await call(reservedPath, host)) as { setupId: unknown }).setupId, null);
     const reserveBeside = () => post(alternate.reservationPath, sponsor, undefined, async (scope) => ({
       ...(await quote(scope)), order: hash("d"), expiresAtMs: now + 300_000,
     }));
@@ -816,7 +825,7 @@ export async function checkPaidOrders(
     room();
     assert.equal(started.status, 201);
     assert.equal((await call(issue, host)).status, 404);
-    assert.deepEqual(await privateReply(await call(reservedPath, host)), { setupId: null });
+    assert.equal((await privateReply(await call(reservedPath, host)) as { setupId: unknown }).setupId, null);
     const result = (await started.json()) as { broadcast: { id: string; postId: string } };
     assert.deepEqual(observed.slice(previous), [tx, tx]);
     assert.ok(result.broadcast.id);
@@ -832,7 +841,7 @@ export async function checkPaidOrders(
     assert.equal(retryStart.status, 200);
     assert.equal(((await retryStart.json()) as typeof result).broadcast.id, result.broadcast.id);
     assert.equal(await count(), 1);
-    assert.deepEqual(await privateReply(await call(reservedPath, host)), { setupId: null });
+    assert.equal((await privateReply(await call(reservedPath, host)) as { setupId: unknown }).setupId, null);
     for (const who of [host, sponsor, unrelated]) {
       const session = await call("/api/session", who);
       assert.equal(session.status, 200);
@@ -1049,7 +1058,7 @@ export async function checkPaidOrders(
     assert.equal((await reserveExtra()).status, 409);
     ttl = minimum - 1;
     assert.equal(await verifyNext(), "released");
-    assert.deepEqual(await privateReply(await call(reservedPath, host)), { setupId: null });
+    assert.equal((await privateReply(await call(reservedPath, host)) as { setupId: unknown }).setupId, null);
     assert.equal((await releases()).length, 2);
     assert.deepEqual(await privateReply(await reserveExtra()), { reserved: true });
     await keptLedger();
@@ -1088,7 +1097,7 @@ export async function checkPaidOrders(
       await db.prepare("UPDATE live_broadcasts SET admission_state='ended',"+
         "broadcast_json=json_set(broadcast_json,'$.state','ended') WHERE broadcast_id=?").bind(id).run();
     }
-    assert.deepEqual(await privateReply(await call(reservedPath, host)), { setupId: null });
+    assert.equal((await privateReply(await call(reservedPath, host)) as { setupId: unknown }).setupId, null);
     assert.deepEqual(await paid(), both);
   } finally {
     writer.close();

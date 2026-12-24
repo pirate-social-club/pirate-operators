@@ -307,7 +307,7 @@ test.each(["manifestLoadError", "levelLoadError"])("expiry cancels a pending %s 
   ui.serve({ state: "ended", replayUntilMs: 1 });
   await advance(100);
   expect(ui.attribute("data-live-watch-state")).toBe("expired");
-  expect(ui.host.textContent).toContain("Replay unavailable");
+  expect(ui.host.textContent).toContain("This replay has ended");
   await advance(5_000);
   expect(players).toHaveLength(1);
   expect(players[0]!.destroyed).toBe(true);
@@ -390,26 +390,65 @@ test("the watch page says that the host's microphone is off, until it is on agai
   expect(ui.host.textContent).not.toContain("Mic off");
 });
 
-test("a replay says how long it is and until when it can be watched, and a live says neither", async () => {
+test("a viewer is never told when a replay ends, only that it has", async () => {
   const ui = await watch();
-  expect(ui.host.textContent).not.toMatch(/Replay|Available until/);
   const endedAtMs = Date.now() - 60_000, replayUntilMs = endedAtMs + 72 * 3_600_000;
   ui.serve({ state: "ended", startedAtMs: endedAtMs - 42 * 60_000, endedAtMs, replayUntilMs });
   await advance(2_000);
-  expect(ui.host.textContent).toContain("Replay · 42 minutes");
-  const line = [...ui.host.querySelectorAll("p")].find((node) => node.textContent?.startsWith("Available until "))!;
-  const day = String(new Date(replayUntilMs).getDate());
-  expect(line.textContent).toContain(day);
-  // A length the server does not know is left out, not guessed.
-  ui.serve({ state: "ended", replayUntilMs });
-  await advance(2_000);
-  expect(ui.host.textContent).toContain("Replay");
-  expect(ui.host.textContent).not.toMatch(/Replay ·|minute|NaN/);
-  // Once it is over, neither is promised.
+  expect(ui.host.querySelector('[aria-label="Watch replay"]')).not.toBeNull();
+  expect(ui.host.textContent).not.toMatch(/until|42 minutes|has ended/);
   ui.serve({ state: "ended", startedAtMs: endedAtMs - 42 * 60_000, endedAtMs, replayUntilMs: Date.now() - 1 });
   await advance(2_000);
-  expect(ui.host.textContent).toContain("This replay has ended.");
-  expect(ui.host.textContent).not.toContain("Available until");
+  expect(ui.host.textContent).toContain("This replay has ended");
+});
+
+// Ways to fail, before the code: somebody who saw the live end is left with a
+// frozen last picture, or a replay watched to its end says that a live ended.
+test("a viewer who saw the live end is offered the replay from its start", async () => {
+  const ui = await watch();
+  const video = ui.video()!;
+  let currentTime = 60;
+  Object.defineProperties(video, {
+    currentTime: { configurable: true, get: () => currentTime, set: (at: number) => { currentTime = at; } },
+    readyState: { configurable: true, get: () => 4 },
+  });
+  video.dispatchEvent(new Event("playing"));
+  ui.serve({ state: "ended", replayUntilMs: Number.MAX_SAFE_INTEGER });
+  await advance(2_000);
+  expect(ui.host.textContent).not.toContain("Live ended");
+  const end = () => { for (const name of ["pause", "ended"]) video.dispatchEvent(new Event(name)); flush(); };
+  end();
+  expect(ui.host.textContent).toContain("Live ended");
+  ui.play.mockClear();
+  [...ui.host.querySelectorAll("button")].find((node) => node.textContent?.trim() === "Watch replay")!.click();
+  flush();
+  expect(currentTime).toBe(0);
+  expect(ui.play).toHaveBeenCalledTimes(1);
+  video.dispatchEvent(new Event("playing"));
+  end();
+  expect(ui.host.textContent).not.toContain("Live ended");
+  expect(ui.host.querySelector('button[aria-label="Play"]')).not.toBeNull();
+});
+
+test("in Arabic a replay played to its end is not said to have run out of time", async () => {
+  history.replaceState(null, "", "/posts/watch?lang=ar");
+  try {
+    const ui = await watch();
+    ui.serve({ state: "ended", replayPending: true, replayUntilMs: Number.MAX_SAFE_INTEGER });
+    await advance(2_000);
+    ui.serve({ state: "ended", replayUntilMs: Number.MAX_SAFE_INTEGER });
+    await advance(2_000);
+    const video = ui.video()!;
+    for (const name of ["playing", "pause", "ended"]) video.dispatchEvent(new Event(name));
+    flush();
+    expect(ui.host.querySelector("h2")?.textContent).toBe("انتهت إعادة البث");
+    expect([...ui.host.querySelectorAll("button")].map((node) => node.textContent?.trim())).toContain("مشاهدة إعادة البث");
+    ui.serve({ state: "ended", replayUntilMs: 1 });
+    await advance(2_000);
+    expect(ui.host.querySelector("h2")?.textContent).toBe("انتهت مدة إعادة البث");
+  } finally {
+    history.replaceState(null, "", "/");
+  }
 });
 
 // "Gone" is final to a reader, so only the host's own answer may say it, and a
@@ -436,13 +475,13 @@ test("a post the host does not have is gone, and one that starts later opens by 
   expect(players).toHaveLength(1);
 });
 
-// A viewer who lost the connection must not see the red Live mark, nor read that
+// A viewer who lost the connection must not be told that it is live, nor read that
 // the post cannot be loaded. One late read is no loss, a live the host dropped
 // is not the viewer's, and a picture that cannot be decoded is not a connection.
 test("a viewer who loses the connection reads Reconnecting until it is back", async () => {
   const ui = await watch();
   const marks = () => [...ui.host.querySelectorAll('[role="status"]')].map((node) => node.textContent?.trim());
-  const live = () => [...ui.host.querySelectorAll("header div")].some((node) => node.textContent?.trim() === "Live");
+  const live = () => marks().includes("Live");
   const online = globalThis.fetch;
   const offline = vi.fn(async () => { throw new TypeError("Failed to fetch"); });
   const video = ui.video()!;
@@ -641,10 +680,14 @@ test("without ?lang=ar, Live watch ignores navigator.languages and saved prefere
   }
 });
 
-test("tapping Unmute sets video.muted to false on the element before calling play()", async () => {
+test("tapping for sound sets video.muted to false on the element before calling play()", async () => {
   const ui = await watch();
   const video = ui.video()!;
   expect(video.muted).toBe(true);
+  // Sound is offered once there is a picture.
+  Object.defineProperty(video, "readyState", { configurable: true, get: () => 2 });
+  video.dispatchEvent(new Event("loadeddata"));
+  flush();
   const mutedAtPlay: boolean[] = [];
   ui.play.mockImplementation(function (this: HTMLMediaElement) {
     mutedAtPlay.push(this.muted);
@@ -652,7 +695,7 @@ test("tapping Unmute sets video.muted to false on the element before calling pla
   });
 
   const unmute = [...ui.host.querySelectorAll("button")].find(
-    (button) => button.textContent?.trim() === "Unmute",
+    (button) => button.textContent?.trim() === "Tap for sound",
   )!;
   expect(unmute).toBeTruthy();
   unmute.click();
@@ -802,6 +845,32 @@ test("a phone viewer who paused is offered the way back to live, and one press t
   video.dispatchEvent(new Event("timeupdate"));
   flush();
   expect(button()).toBeUndefined();
+});
+
+test("a replay paused far from its end in the phone's own player offers Play, not a way to live", async () => {
+  const ui = await watchNativeHls();
+  ui.serve({ state: "ended", replayUntilMs: Number.MAX_SAFE_INTEGER });
+  await advance(2_000);
+  const video = ui.video()!;
+  let paused = false;
+  Object.defineProperties(video, {
+    currentTime: { configurable: true, get: () => 5, set: () => undefined },
+    seekable: { configurable: true, get: () => ({ length: 1, start: () => 0, end: () => 60 }) },
+    readyState: { configurable: true, get: () => 4 },
+    paused: { configurable: true, get: () => paused },
+  });
+  const button = (name: string) => [...ui.host.querySelectorAll("button")]
+    .find((node) => (node.getAttribute("aria-label") ?? node.textContent?.trim()) === name);
+  video.dispatchEvent(new Event("loadeddata"));
+  video.dispatchEvent(new Event("playing"));
+  paused = true;
+  video.dispatchEvent(new Event("pause"));
+  await advance(2_000);
+  expect(button("Back to live")).toBeUndefined();
+  expect(button("Play")).toBeDefined();
+  ui.play.mockClear();
+  button("Play")!.click();
+  expect(ui.play).toHaveBeenCalledTimes(1);
 });
 
 // A phone stops or stalls a live picture while the page is hidden. Returning must
