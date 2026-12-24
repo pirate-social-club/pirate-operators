@@ -2665,6 +2665,8 @@ test(
         }
       };
 
+      // A host signs and checks with its own policy. After the return that is the new one.
+      let hostPractice = privatePracticeTemplate;
       const resolvePrivatePracticeRevision = async () => {
         let raw = "";
         try {
@@ -2683,7 +2685,7 @@ test(
             releaseTrust,
           ),
           plan,
-          privatePracticeTemplate,
+          hostPractice,
         );
         return {
           learningContract: verified.learningRecords,
@@ -2772,7 +2774,7 @@ test(
           activationTransactionHash: input.activationTransactionHash,
           danceOwnerContextExpiresAtSeconds:
             input.danceOwnerContextExpiresAtSeconds,
-          privatePractice: privatePracticeTemplate,
+          privatePractice: hostPractice,
         });
         const signed = await signDynamic(
           "private-practice-activation",
@@ -4789,6 +4791,7 @@ test(
           machine: { daemonId: newDaemonId, docker: docker.docker, dockerSha256: docker.dockerSha256,
             resourceDirectory: join(machineRoot, "resources"), outputDirectory: join(machineRoot, "raw") },
         });
+        hostPractice = returnedPolicy.privatePracticeTemplate!;
         const signedReturnedPolicy = signRecord(returnedPolicy, releaseTrust, releasePkcs8);
         await mkdir(signedDir, { recursive: true, mode: 0o700 });
         await writeFile(bootstrapFile, canonical(signedBootstrap) + "\n", { mode: 0o600 });
@@ -4834,7 +4837,7 @@ test(
         await mkdir(dnsDirectory, { recursive: true, mode: 0o700 });
         // The host reads an activation that is only on the chain, as the installed service does.
         const readRevision = async () => await resolvePrivatePracticeRevision() ?? (await readConfirmedPendingPrivatePracticeActivation({
-          wizardDirectory: wizardStateDir, privatePracticeActivationFile, privatePracticeTemplate,
+          wizardDirectory: wizardStateDir, privatePracticeActivationFile, privatePracticeTemplate: hostPractice,
           draft: linuxWeb2DraftFrom((await readOriginalPlan())?.draft ?? originalPlan.draft), chain: chainAuthority }))?.revisionBinding;
         const [newFront, newInner] = await allocateDistinctLoopbackPorts(2) as [number, number];
         const { operator: owner } = await pair(async (pairingSecret) => startPairedOperator({
@@ -4843,6 +4846,7 @@ test(
           createRuntime: async (authorization) => createWeb2WizardRuntime({ ...inputs, authorization, custody: newLease,
             telegram: newTelegram.setup, speechCredential: newVault, installation: newInstall.port,
             publishing: { ...inputs.publishing!, resolvePrivatePracticeRevision: readRevision },
+            activation: { ...inputs.activation!, template: hostPractice },
             dns: await createWeb2DnsSetup({ directory: dnsDirectory, serverIpv4: "203.0.113.11", hostname: hostnameOrigin }) }),
         }));
         await owner.send("speech-save", { apiKey: SIM_API_KEY, requestId: "b".repeat(32), baseGeneration: null });
