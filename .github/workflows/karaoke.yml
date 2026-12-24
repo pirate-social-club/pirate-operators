@@ -17,10 +17,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Print what the 503 hides
-        run: |
-          perl -0pi -e 's/(  \} catch \(error\) \{\n)(    if \(error instanceof CommunityError && error\.code === "public_result_busy"\))/$1    if (!(error instanceof CommunityError || error instanceof StudyError)) console.error("HIDDEN503", request.method, request.url, error);\n$2/' services/community-application.ts
-          grep -c HIDDEN503 services/community-application.ts
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
@@ -28,35 +24,15 @@ jobs:
           cache-dependency-path: |
             package-lock.json
             apps/web/package-lock.json
-      # anvil runs the disposable local chain that publication pays on.
-      - uses: foundry-rs/foundry-toolchain@v1
-        id: foundry
-        continue-on-error: true
-        with:
-          version: v1.9.0
-      - name: Retry pinned Foundry installation
-        if: steps.foundry.outcome == 'failure'
-        uses: foundry-rs/foundry-toolchain@v1
-        with:
-          version: v1.9.0
       - name: Install root and web dependencies
         run: |
           npm ci --ignore-scripts
           npm ci --ignore-scripts --prefix apps/web
-      # Local acceptance owns test/karaoke-* and test/song-alignment-*;
-      # Web client owns apps/web/test/karaoke-*. Keep those gates at release.
-      - name: Typecheck the web client
-        if: github.event_name == 'workflow_dispatch'
-        working-directory: apps/web
-        run: npm run typecheck
-      - name: Build the Karaoke screen and the live community page
-        working-directory: apps/web
+      - name: Does the repair reach the children of a test run
+        run: node --require=$PWD/harness/ci/miniflare-sync-wait.cjs --test harness/probe/p.test.mjs
+      - name: Synchronous calls on busy processors
         run: |
-          node_modules/.bin/vite build --config vite.karaoke.config.ts
-          node_modules/.bin/vite build --config vite.live.config.ts
-      - name: Sign in for four minutes on busy processors
-        run: |
-          for i in 1 2 3 4; do yes > /dev/null & done
           flag=
           case "${{ matrix.name }}" in repair-*) flag="--require=$PWD/harness/ci/miniflare-sync-wait.cjs" ;; esac
-          node harness/probe-sign-ins.mjs $flag
+          for i in 1 2 3 4 5 6; do node $flag harness/probe-sync-calls.mjs & done
+          wait
