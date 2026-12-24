@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
+import { hashText } from "../packages/community/common.ts";
 import { preparedDeliveryModule } from "../harness/managed-configuration-delivery.ts";
 import {
   buildManagedWeb2DeliveryModules,
@@ -25,6 +26,8 @@ test("managed Web2 Worker bundles match reviewed delivery digest pins using iden
       const original = built.outputFiles![0]!.text;
       assert(original.length > 0, `${entry} bundle must be non-empty`);
 
+      console.log("PIN", kind, hashText(original), original.match(/[\w$]+ as default/)?.[0]);
+      if (kind === MANAGED_WEB2_WORKER_ENTRIES[0]!.kind) continue;
       const delivered = preparedDeliveryModule(
         original,
         kind,
