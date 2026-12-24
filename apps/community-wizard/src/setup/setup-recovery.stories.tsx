@@ -4,6 +4,7 @@ import {
   ApprovalPage,
   ConnectDomainPage,
   NamePage,
+  StorageLeftPage,
   StoragePage,
   type DnsRecordStatus,
 } from "./setup-pages.tsx";
@@ -63,7 +64,11 @@ export const KeyRejected: Story = {
 };
 export const StorageOtherBucket: Story = {
   name: "storage-other-bucket",
-  render: () => <StoragePage error="other-bucket" onBack={back} value="FBK3X9M2QW7RT5LP" />,
+  render: () => <StoragePage error="other-bucket" onBack={back} onOldStorageGone={() => {}} value="FBK3X9M2QW7RT5LP" />,
+};
+export const StorageFilesLeft: Story = {
+  name: "storage-files-left",
+  render: () => <StorageLeftPage files={["ipfs://bafybeig" + "a".repeat(51)]} onContinue={() => {}} />,
 };
 export const StorageNotChecked: Story = {
   name: "storage-not-checked",

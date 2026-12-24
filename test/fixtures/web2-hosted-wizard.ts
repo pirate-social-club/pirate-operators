@@ -927,6 +927,7 @@ export async function hostedWizardFixture(
           keyRef: "community-media",
           keyGeneration: 1,
           installationId: hostInstallationId,
+          openRemovals: () => (options.returnedRoots ?? []).map((root) => "ipfs://" + root),
           send: filebaseTransport,
         });
         inputs.speechCredential?.dispose();

@@ -270,7 +270,7 @@ const STORAGE_ERRORS = {
   empty: "Enter a key.",
   "not-saved": "Not saved. Enter the key again.",
   rejected: "That key didn’t work. Copy it again.",
-  "other-bucket": "That key can’t see your community’s files. Use a key of the same bucket as before.",
+  "other-bucket": "That key can’t see your community’s files. Use a key of the same bucket as before. If the old storage is gone, use this one: songs that aren’t posted yet then have to start again.",
   unreachable: "Couldn’t reach Filebase. Try again.",
   "saved-unchecked": "Key saved. Couldn’t reach Filebase.",
 } as const;
@@ -280,6 +280,8 @@ export function StoragePage(
     error?: keyof typeof STORAGE_ERRORS;
     filebaseUrl?: string;
     onBack?: () => void;
+    /** The second choice after "other-bucket". */
+    onOldStorageGone?: () => void;
   },
 ) {
   const inField = () => ["empty", "not-saved", "rejected", "other-bucket"].includes(props.error ?? "");
@@ -299,9 +301,30 @@ export function StoragePage(
         onAction={props.onContinue}
         onBack={props.onBack}
         onInput={props.onInput}
+        secondaryAction={
+          props.error === "other-bucket" && props.onOldStorageGone
+            ? { label: "Old storage is gone, use this one", onClick: props.onOldStorageGone }
+            : undefined
+        }
         title="Connect storage"
         value={props.value}
       />
+    </SetupShell>
+  );
+}
+
+/** Shown once, after the owner gave up the old storage. */
+export function StorageLeftPage(props: { files: readonly string[]; onContinue?: () => void }) {
+  return (
+    <SetupShell step="storage">
+      <SetupHeading
+        line="These files were to be removed. They couldn’t be removed from the old storage. If you can still open it, remove them there."
+        title="Key saved"
+      />
+      <ul class="flex flex-col gap-2">
+        <For each={props.files}>{(file) => <li class="break-all font-mono text-sm">{file}</li>}</For>
+      </ul>
+      <SetupAction label="Continue" onClick={props.onContinue} />
     </SetupShell>
   );
 }

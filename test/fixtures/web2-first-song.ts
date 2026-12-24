@@ -15,7 +15,7 @@ import { execFileSync } from "node:child_process";
 // Actual application/managed/catalog handlers, D1/R2 and local V3/Posts RPC.
 // External ACRCloud and IPFS/Filebase are explicit transport simulations.
 import assert from "node:assert/strict";
-import { readFile, mkdir, writeFile } from "node:fs/promises";
+import { readFile, mkdir, rename, writeFile } from "node:fs/promises";
 import { Miniflare } from "miniflare";
 import { sha256, hashTypedData, parseTransaction, type Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
@@ -113,6 +113,7 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
   let storage: Awaited<ReturnType<typeof communityStorageHost>> | undefined;
   let listener: Awaited<ReturnType<typeof listenCommunityRelease>> | undefined;
   let startLocal: (() => Promise<void>) | undefined;
+  let replaceStorage: (() => Promise<void>) | undefined;
   const close = async () => {
     await listener?.close();
     await local?.close();
@@ -702,16 +703,31 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
       insist(options.http && options.authorizationVersion === 2, "installed_catalog_fixture_required");
       storage = await communityStorageHost(scope.hostInstallationId);
       const host = storage;
-      const token = crypto.randomUUID();
+      let token: string = crypto.randomUUID();
       const send = async (request: Request) => {
         if (new URL(request.url).origin === "https://rpc.filebase.io")
           assert.equal(request.headers.get("authorization"), "Bearer " + token);
         else assert.equal(request.headers.has("authorization"), false);
         return pinTransport(request);
       };
-      const vault = await openCommunityMediaVault({ ...host, stateRoot: host.root, keyRef: "community-media", keyGeneration: 1,
+      const openVault = () => openCommunityMediaVault({ ...host, stateRoot: host.root, keyRef: "community-media", keyGeneration: 1,
         installationId: scope.hostInstallationId, send });
+      let vault = await openVault();
       assert.equal((await vault.checkAndSave({requestId:crypto.randomUUID().replaceAll("-",""), token, baseGeneration:null})).state, "saved");
+      // The site came back without its token, and the bucket is gone with all its files.
+      replaceStorage = async () => {
+        c.contents.clear();
+        const directory = host.root + "/community-media-vault";
+        await rename(directory, directory + "-lost");
+        await mkdir(directory, { mode: 0o700 });
+        await writeFile(directory + "/returned-tokens.json", JSON.stringify({ schema: "pirate.community-media-returned-tokens/1", last: 0, roots: ["bafyold"] }), { mode: 0o600 });
+        vault = await openVault();
+        token = crypto.randomUUID();
+        const asked = { requestId: crypto.randomUUID().replaceAll("-", ""), token, baseGeneration: null };
+        assert.deepEqual(await vault.checkAndSave(asked), { state: "other-bucket" });
+        assert.equal((await vault.checkAndSave({ ...asked, oldStorageGone: true })).state, "saved");
+        await startLocal!();
+      };
       const readbackKeyFile = host.root + "/fixture-readback.key";
       startLocal = async () => {
         await listener?.close();
@@ -1042,6 +1058,7 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
       publish,
       reserve,
       restartLocalPinner: startLocal,
+      replaceStorage: async () => { assert(replaceStorage); await replaceStorage(); },
       /** Installs a permission for another window everywhere the first one was,
        * as a renewal does. The owner signs it for the present configuration. */
       async installOwnerWindow(window: { validFrom: number; expiresAt: number }) {

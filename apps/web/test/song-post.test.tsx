@@ -702,6 +702,7 @@ describe("what the form says and offers", () => {
     ["held", "owner_budget_limits_changed", "Posting wasn’t available for this song."],
     ["failed", "recognition_music_match", "It matches an existing recording."],
     ["failed", "publication_permission_renewed", "Posting was paused."],
+    ["failed", "publication_storage_replaced", "The community’s storage was replaced."],
   ] as const)
     test(`a song ${phase} with ${code} can be edited with what was filled in`, async () => {
       const { server, store, open } = setup();

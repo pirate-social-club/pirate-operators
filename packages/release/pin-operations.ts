@@ -29,7 +29,9 @@ export type RetainedPin = Awaited<ReturnType<typeof reconcilePin>>;
 export type PinStatus =
   | { state: "confirmed"; pin: RetainedPin }
   | { state: "uncertain" }
-  | { state: "absent" };
+  | { state: "absent" }
+  /** A file of the song was in a bucket that is gone for good. */
+  | { state: "lost" };
 /** One add attempt for an immutable pin operation. Unknown responses keep their
  * quota reservation. Every later wakeup is retention/retrieval reconciliation;
  * absence from pin/ls never authorizes another non-idempotent add. */
