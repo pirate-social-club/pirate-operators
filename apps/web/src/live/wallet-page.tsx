@@ -3,9 +3,10 @@ import type { JSX } from "@solidjs/web";
 import { createMemo, lazy, Show } from "solid-js";
 import { Type } from "../design-system.ts";
 import { DeferredFeatureBoundary } from "../ui/deferred-feature-boundary.tsx";
+import { loadOnce } from "./load-once.ts";
 import { SignedOut } from "../ui/page-states.tsx";
 
-export const loadRewardWallet = () => import("./rewards.tsx");
+export const loadRewardWallet = loadOnce(() => import("./rewards.tsx"));
 const LazyRewardWallet = lazy(loadRewardWallet, {
   export: "LiveRewardWallet",
 });

@@ -28,9 +28,9 @@ import { sameValues } from "./same-values.ts";
 import { GateState } from "./gate-state.tsx";
 import { pageGate, type PageRoute } from "./page-state.ts";
 import { forgetNotOpen, watchForOpening } from "./open-watch.ts";
-import { dropEarly, readEarly } from "./early-read.ts";
-import { asksWhichAccount, forgetSignIn, maySignedIn, rememberSignIn } from "./last-sign-in.ts";
+import { asksWhichAccount, forgetSignIn, rememberSignIn } from "./last-sign-in.ts";
 import { SignInSheet, type SignInSheetState } from "./sign-in-sheet.tsx";
+import { loadOnce } from "./load-once.ts";
 import { isWalletPage, loadRewardWallet, WalletPage } from "./wallet-page.tsx";
 import {
   createSignInAttemptGuard,
@@ -109,8 +109,8 @@ import { DancePageLoading, danceLoadingKind } from "../dance/dance-page.tsx";
 /** The server's code while a new community waits to open. */
 const NOT_OPEN = "community_registration_confirming";
 
-const learningPages = () => import("./learning-pages.tsx");
-const dancePages = () => import("./dance-pages.tsx");
+const learningPages = loadOnce(() => import("./learning-pages.tsx"));
+const dancePages = loadOnce(() => import("./dance-pages.tsx"));
 const LazyLearningPageMount = lazy(learningPages, {
   export: "LearningPageMount",
 });
@@ -1132,7 +1132,6 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       before?.authorId !== next?.authorId ||
       before?.csrf !== next?.csrf
     ) {
-      if (before) dropEarly();
       invalidateDance();
       composerRuntime.invalidate();
       actionOwner.clear();
@@ -1666,7 +1665,6 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       }
     }
     sessionRead++;
-    dropEarly();
     invalidateDance();
     composerRuntime.invalidate();
     toast.clear();
@@ -1761,17 +1759,11 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     for (const answer of earlyPublic) answer.catch(() => undefined);
   }
   // An address that names a practice, a dance or the wallet needs that page's
-  // code, and a member's own first read. Neither waits for the other answers.
+  // code, whatever the server answers.
   const early = (load: () => Promise<unknown>) => void load().catch(() => undefined);
   if (location.pathname === "/wallet") early(loadRewardWallet);
-  else if (initialDance.kind === "dance") {
-    early(dancePages);
-    if (maySignedIn()) readEarly("/api/profile/owner");
-  } else if (opening()) {
-    early(learningPages);
-    if (initialPractice.kind === "study" && maySignedIn())
-      readEarly(`/api/study/song?postId=${encodeURIComponent(initialPractice.postId)}`);
-  }
+  else if (initialDance.kind === "dance") early(dancePages);
+  else if (opening()) early(learningPages);
   // Initial boot does not hold the user-action busy flag so startup never spins Post.
   // It starts once the page is built: a read writes state as it begins.
   queueMicrotask(() => void refresh());

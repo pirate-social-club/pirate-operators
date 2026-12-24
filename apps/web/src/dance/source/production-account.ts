@@ -1,6 +1,5 @@
 import type { OwnerProfile } from "../../../../../packages/community-profile/contracts.ts";
 import { createProfileClient, ProfileRequestError } from "../../shell/profiles/client.ts";
-import { takeEarly } from "../../live/early-read.ts";
 import { DanceClientError } from "../client.ts";
 import type { DanceAccount, DanceAccountPort } from "./ports.ts";
 
@@ -11,9 +10,6 @@ export interface DanceSessionProducer {
   current(): { communityId: string; generation: string; csrf: string; authorId: string } | null;
   subscribe(invalidated: () => void): () => void;
 }
-/** The profile may be on its way already. load() still compares its author. */
-const earlyOwner: typeof fetch = async (url, init) =>
-  (url === "/api/profile/owner" && (await takeEarly(url, init?.signal))) || fetch(url, init);
 export function createProductionDanceAccount(input: {
   session: DanceSessionProducer;
   owner?: (communityId: string, signal: AbortSignal) => Promise<OwnerProfile>;
@@ -49,7 +45,7 @@ export function createProductionDanceAccount(input: {
       const pending = new AbortController();
       requests.add(pending);
       try {
-        const owner = await (input.owner ?? ((id, s) => createProfileClient(id, input.fetcher ?? earlyOwner).owner(s)))(
+        const owner = await (input.owner ?? ((id, s) => createProfileClient(id, input.fetcher).owner(s)))(
           session.communityId, AbortSignal.any([signal, pending.signal]),
         );
         signal.throwIfAborted();

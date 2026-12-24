@@ -15,14 +15,6 @@ export function asksWhichAccount(address: string): boolean {
     return false;
   }
 }
-/** Somebody signed in here and did not sign out, so the session may still hold. */
-export function maySignedIn(): boolean {
-  try {
-    return (localStorage.getItem(KEY) ?? SIGNED_OUT) !== SIGNED_OUT;
-  } catch {
-    return false;
-  }
-}
 export function rememberSignIn(address: string) {
   keep(address.toLowerCase());
 }

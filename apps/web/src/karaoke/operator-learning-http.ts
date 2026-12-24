@@ -1,4 +1,3 @@
-import { takeEarly } from "../live/early-read.ts";
 import { practiceReadSignal } from "../live/practice-read.ts";
 import { ShownError } from "../ui/readable-error.ts";
 /** Owned same-origin operator transport. No central API, auth or persona port. */
@@ -137,7 +136,7 @@ export async function learningRequest<T>(
   let response: Response | undefined;
   let value: T & { error?: unknown };
   try {
-    response = (opening && (await takeEarly(path, signal))) || await fetch(path, {
+    response = await fetch(path, {
       method,
       credentials: "same-origin",
       cache: "no-store",

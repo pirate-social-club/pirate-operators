@@ -5,6 +5,7 @@ import { createDancePostingViewport, dancePostingAllowed } from "./dance-viewpor
 import { isServer } from "@solidjs/web";
 import {
   createEffect,
+  createMemo,
   createSignal,
   flush,
   For,
@@ -420,8 +421,9 @@ export function DanceSongPage(props: DanceSongPageProps) {
   );
   // The right to post can come or go while the page is open. Before the first
   // load there is nothing to ask again. New dance also waits for onCreateDance.
+  const asks = createMemo(() => Boolean(props.canCreateDance));
   createEffect(
-    () => Boolean(props.canCreateDance),
+    asks,
     () => {
       if (request && !request.signal.aborted) void askToCreate(request.signal);
     },

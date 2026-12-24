@@ -114,9 +114,10 @@ async function serve(page: Page) {
   await page.route(`${origin}/**`, async (route) => {
     const request = route.request(), path = new URL(request.url()).pathname, named = `${request.method()} ${path}`;
     if (path.startsWith("/api/") || path.startsWith("/.well-known/")) {
-      const from = Date.now() - state.began;
+      // A read left over from the cold run stays with that run.
+      const { began, rows } = state, from = Date.now() - began;
       await new Promise((done) => setTimeout(done, TIMES[named] ?? TIMES[path] ?? 200));
-      state.rows.push({ path: named, from, to: Date.now() - state.began });
+      rows.push({ path: named, from, to: Date.now() - began });
       const body = bodies[named] ?? bodies[path];
       return route.fulfill(body ? { json: body() } : { status: 404, json: { error: "not_found" } }).catch(() => undefined);
     }
