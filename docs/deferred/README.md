@@ -53,6 +53,7 @@ These are testnet research and expanded-release inputs. They establish no live d
 - [Supplemental song alignment](song-alignment.md)
 - [Portable storage boundary](storage-provider-boundary.md)
 - [Wallet payments: known gaps for after launch](wallet-payments-after-launch.md)
+- [A prize that was paid after the copy was made](prize-paid-after-copy.md)
 - [Recognition: stalls that remain](recognition-remaining-stalls.md)
 - [Lives that an old page left open](live-without-heartbeats.md)
 - [Early listing and early pins: accepted limits](early-listing-limits.md)

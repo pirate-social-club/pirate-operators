@@ -20,7 +20,8 @@ export {
 } from "./web2-host-inspect-continuity-baseline.ts";
 
 const CONTINUITY_TIMEOUT_MS = 10_000;
-const MAX_JSON_BYTES = 2 * 1024 * 1024;
+/** The feed carries 100 songs with up to 32,768 characters of lyrics each. */
+const MAX_JSON_BYTES = 16 * 1024 * 1024;
 const MAX_AUDIO_RANGE_BYTES = 64 * 1024;
 const MAX_AUTH_STDIN_BYTES = 4 * 1024;
 const SESSION_TOKEN_RE = /^[a-f0-9]{64}$/;

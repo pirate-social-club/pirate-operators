@@ -25,6 +25,9 @@
 //    recording was interrupted, or trying again reserves a second dance.
 // 9. Flip leaves the first camera running, strands the dancer when the other
 //    camera does not open, or opens a camera after they have left.
+// 10. The page is opened again after a reservation lost its answer, or a sent
+//    dance is opened without a connection. The panel says a recording was
+//    interrupted, though nothing was recorded or the take was already sent.
 import { render } from "@solidjs/web";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { DanceClientError } from "../src/dance/client.ts";
@@ -260,6 +263,43 @@ test("a connection lost while reserving says so, and trying again sends the same
   button("Try again")!.click();
   await vi.waitFor(() => expect(state()).toBe("camera"));
   expect(new Set(sent).size).toBe(1);
+});
+
+test("a reservation without an answer still says connection lost after a reload", async () => {
+  const fixture = freshSource();
+  const dispatch = fixture.client.dispatchPrepared!;
+  const sent: string[] = [];
+  let connected = false;
+  fixture.client.dispatchPrepared = async (entry, signal) => {
+    sent.push(entry.commandId);
+    if (!connected) throw new DanceClientError("dance_response_unknown", true);
+    return dispatch(entry, signal);
+  };
+  const before = mount(fixture);
+  await vi.waitFor(() => expect(before.host.textContent).toContain("Connection lost"));
+  disposers.splice(0).forEach((dispose) => dispose());
+  const { host, button, state } = mount(fixture);
+  await vi.waitFor(() => expect(host.textContent).toContain("Connection lost"));
+  expect(host.textContent).not.toContain("interrupted");
+  connected = true;
+  button("Try again")!.click();
+  await vi.waitFor(() => expect(state()).toBe("camera"));
+  expect(new Set(sent).size).toBe(1);
+});
+
+test("opening a sent dance without a connection says connection lost", async () => {
+  const fixture = freshSource();
+  await fixture.seed({
+    submission: "accepted",
+    upload: { requestId: "SIMULATED_original_media", recordingSha256: sha(16), bytes: 4, mediaId: "media", put: "acknowledged", status: null },
+  });
+  fixture.client.observe = async () => {
+    throw new DanceClientError("dance_read_unavailable");
+  };
+  const { host, button } = mount(fixture);
+  await vi.waitFor(() => expect(host.textContent).toContain("Connection lost"));
+  expect(host.textContent).not.toContain("interrupted");
+  expect(button("Try again")).toBeDefined();
 });
 
 function cameras(refuse?: "environment") {

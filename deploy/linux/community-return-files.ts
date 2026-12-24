@@ -1,0 +1,184 @@
+import assert from "node:assert/strict";
+import { createHash, randomBytes } from "node:crypto";
+import { copyFile, lstat, mkdir, open, readdir, readFile, rename, rm } from "node:fs/promises";
+import { dirname, join, relative } from "node:path";
+import type { Journal } from "../../apps/community-wizard/server/web2-journal.ts";
+import { hash, privateDirectory, syncDirectory } from "./backend-state.ts";
+import { DATABASES, type CopyRoot } from "./community-copy-files.ts";
+import { RETURN_GUARD } from "./maintenance-guard.ts";
+import type { HostIdentities } from "./web2-host-keys.ts";
+
+/** What a copy gives to the new machine. Everything else in it describes the old
+ * one: it is kept in `returned/`, and nothing there is ever read as current. */
+const BACK: Record<CopyRoot, RegExp[]> = {
+  state: [
+    ...DATABASES,
+    /^data\/objects\/([\w.-]+\/)*[\w.-]+$/,
+    /^inputs\/((publisher|operator|live-feed|drawing)\.hex|readback\.key|server\.(key|crt)|upstream-ca\.crt)$/,
+    /^service\/service-secrets\/managed-inputs\.json$/,
+    /^wizard\/web2-(wizard-(original|initialized)|signing-(selection|initialized|accepted|sidecar)|activation-sidecar)\.json$/,
+    /^wizard\/ens-mirror\/web2-ens-mirror-original\.json$/,
+    /^wizard\/telegram-bot\/state\.json$/,
+  ],
+  keys: [
+    /^roles\/((channel|media|speech|publisher)\.bin|service-auth\.txt)$/,
+    /^issuer\/(issuer-ed25519\.pkcs8\.der|issuer-public\.json)$/,
+    /^drawing\/drawing\.hex$/,
+    /^(redirect|redirects\/[\w.-]+)\/leaf\.(pem|key)$/,
+    /^names\/names\.json$/,
+  ],
+  setup: [/^public\/identities\.json$/],
+};
+/** A publishing renewal changed the keys and records of these sites in ways that
+ * a return does not follow yet. */
+const RENEWED = /^(wizard\/web2-renewal-[a-z0-9-]+\.json|plans\/web2-renewal-(promotion|cutover)\.json|plans\/renewal-archives\/.+|service\/service-secrets\/managed-inputs\.json\.renewal)$/;
+const IDENTITIES = "public/identities.json", JOURNAL = "wizard/web2-wizard-original.json",
+  SIGNING = "wizard/web2-signing-sidecar.json", ACTIVATION = "wizard/web2-activation-sidecar.json", READY = /^data\/readiness\//;
+const TOKEN = "inputs/swarm-auth.txt";
+
+export const comesBack = (root: CopyRoot, path: string) =>
+  !(root === "state" && READY.test(path)) && BACK[root].some((pattern) => pattern.test(path));
+
+/** The community stays registered. Its installation was on the lost machine, so
+ * the owner reviews and signs a new one. */
+export function returnedJournal(raw: string): Journal {
+  const journal = JSON.parse(raw) as Journal;
+  assert(journal.schema === "pirate.web2-wizard-original/1" && Number.isSafeInteger(journal.revision) &&
+    journal.enrollment?.operations.some((row) => row.kind === "registration" && row.state === "consumed"),
+  "community_return_not_registered");
+  return { ...journal, revision: journal.revision + 1, phase: "registered", pending: null, installDraft: null,
+    installPlan: null, installationCommitment: null, observation: null, installationReselection: null };
+}
+
+/** The owner's permission to publish stays. The host had put it in force for the
+ * lost machine's plan, with the managed service's profile. The Wizard does that
+ * again once the site runs. */
+export function returnedPublishing(raw: string) {
+  const saved = JSON.parse(raw) as { schema: string; attachment: object | null };
+  assert(saved.schema === "pirate.web2-signing-sidecar/1", "community_return_publishing_invalid");
+  return saved.attachment === null ? saved : { ...saved, attachmentPending: true };
+}
+
+/** What the owner approved for Study, Karaoke and Dance. The host signed it for
+ * the lost machine's plan, so the Wizard confirms it on the chain again. */
+export function returnedActivation(raw: string) {
+  const saved = JSON.parse(raw) as { schema: string; transactionHash: string | null };
+  assert(saved.schema === "pirate.web2-activation-sidecar/1", "community_return_activation_invalid");
+  return { ...saved, live: false, ...(saved.transactionHash === null ? {} : { confirmedOnChain: false, activationPending: true }) };
+}
+
+/** These come back changed. */
+const CHANGED: Record<string, (raw: string) => object> = {
+  [JOURNAL]: returnedJournal, [SIGNING]: returnedPublishing, [ACTIVATION]: returnedActivation,
+};
+
+async function files(root: string, folder = root): Promise<string[]> {
+  const found: string[] = [];
+  for (const entry of await readdir(folder, { withFileTypes: true })) {
+    const path = join(folder, entry.name);
+    if (entry.isDirectory()) found.push(...await files(root, path));
+    else {
+      assert(entry.isFile(), "community_return_file_invalid");
+      found.push(relative(root, path));
+    }
+  }
+  return found.sort();
+}
+async function write(target: string, from: { file: string } | { text: string }) {
+  await mkdir(dirname(target), { recursive: true, mode: 0o700 });
+  const part = target + ".returning";
+  await rm(part, { force: true });
+  if ("file" in from) await copyFile(from.file, part);
+  const file = await open(part, "file" in from ? "r+" : "wx", 0o600);
+  try {
+    if ("text" in from) await file.writeFile(from.text);
+    await file.chmod(0o600);
+    await file.sync();
+  } finally { await file.close(); }
+  await rename(part, target);
+}
+/** A power cut can take a file's name, or its folder's, until the folder above is
+ * synced. `keys` and `setup` can be on another filesystem than the site's data. */
+async function syncNames(root: string, paths: string[]) {
+  const folders = new Set<string>();
+  for (const path of paths) for (let at = dirname(path); !folders.has(at); at = dirname(at)) {
+    folders.add(at);
+    if (at === root) break;
+  }
+  for (const folder of folders) await syncDirectory(folder);
+}
+const readOr = async (path: string) => readFile(path, "utf8").catch((error: NodeJS.ErrnoException) => {
+  if (error.code === "ENOENT") return undefined;
+  throw error;
+});
+
+/** Puts an opened copy into the folders that a fresh setup just made. The guard
+ * is first, so nothing starts on a half placed community, and the identities are
+ * last, because setup takes their presence for a complete set. A cut run goes on
+ * with the same copy. After a finished one it changes nothing. Setup then deletes
+ * the opened copy, so what is placed must be on the disk before `placed.json` is. */
+export async function placeCommunityReturn(input: {
+  /** The opened copy: `state`, `keys` and `setup`. */
+  opened: string; copySha256: string; state: string; keys: string; setup: string;
+}) {
+  const { opened, copySha256 } = input, maintenance = join(input.state, "maintenance");
+  assert(/^[a-f0-9]{64}$/.test(copySha256), "community_return_copy_invalid");
+  for (const folder of [opened, input.state, input.keys, input.setup, maintenance]) await privateDirectory(folder);
+  const guard = join(maintenance, "maintenance-guard.json"), placed = join(input.state, "returned/placed.json");
+  const mark = JSON.stringify({ schema: RETURN_GUARD, copySha256 }) + "\n";
+  const finished = await readOr(placed);
+  if (finished !== undefined) {
+    const result = JSON.parse(finished) as { copySha256: string; placed: number; kept: string[] };
+    assert(result.copySha256 === copySha256, "community_return_other_copy");
+    await syncNames(input.state, [placed]); // The run that wrote it can have ended right after.
+    return result;
+  }
+  const names = Object.fromEntries(await Promise.all((["state", "keys", "setup"] as const).map(async (root) =>
+    [root, await files(join(opened, root))]))) as Record<CopyRoot, string[]>;
+  assert(!names.state.some((path) => RENEWED.test(path)), "community_return_after_renewal_unsupported");
+  assert(names.setup.includes(IDENTITIES) && names.state.includes(JOURNAL), "community_return_copy_incomplete");
+  const identities = JSON.parse(await readFile(join(opened, "setup", IDENTITIES), "utf8")) as HostIdentities;
+  const changed = new Map<string, string>();
+  for (const [path, change] of Object.entries(CHANGED)) if (names.state.includes(path))
+    changed.set(path, JSON.stringify(change(await readFile(join(opened, "state", path), "utf8"))));
+
+  const begun = await readOr(guard);
+  if (begun === undefined) {
+    // Setup made these folders empty. Anything in them belongs to another site.
+    for (const folder of ["data", "plans", "wizard", "service"]) assert(!(await files(join(input.state, folder))).length, "community_return_server_in_use");
+    assert(!(await lstat(join(input.setup, IDENTITIES)).catch(() => undefined)), "community_return_server_in_use");
+    await write(guard, { text: mark });
+    await syncDirectory(maintenance);
+  } else assert(begun === mark, "community_return_server_in_use");
+
+  const kept: string[] = [], written: Record<CopyRoot, string[]> = { state: [], keys: [], setup: [] };
+  let count = 0;
+  for (const root of ["state", "keys", "setup"] as const) for (const path of names[root]) {
+    if (root === "setup" && path === IDENTITIES) continue; // Last, below.
+    const from = join(opened, root, path);
+    if (!comesBack(root, path)) {
+      kept.push(`${root}/${path}`);
+      const target = join(input.state, "returned", root, path);
+      await write(target, { file: from });
+      written.state.push(target);
+      continue;
+    }
+    const target = join(input[root], path);
+    const text = root === "state" ? changed.get(path) : undefined;
+    await write(target, text === undefined ? { file: from } : { text });
+    written[root].push(target);
+    count++;
+  }
+  // The old token is revoked and is not in the copy. The storage node gets a new one.
+  const token = await readOr(join(input.state, TOKEN)) ?? randomBytes(32).toString("hex");
+  await write(join(input.state, TOKEN), { text: token });
+  written.state.push(join(input.state, TOKEN));
+  for (const root of ["state", "keys", "setup"] as const) await syncNames(input[root], written[root]);
+  await write(join(input.setup, IDENTITIES), { text: JSON.stringify({ ...identities,
+    swarmTokenSha256: createHash("sha256").update(token).digest("hex") }) + "\n" });
+  await syncNames(input.setup, [join(input.setup, IDENTITIES)]);
+  const result = { copySha256, placed: count + 1, kept, identitiesSha256: hash(await readFile(join(input.setup, IDENTITIES))) };
+  await write(placed, { text: JSON.stringify(result) });
+  await syncNames(input.state, [placed]);
+  return result;
+}

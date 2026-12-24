@@ -88,7 +88,7 @@ Paid storage has these limits. Tell the host and any sponsor before they rely on
 
 - It must be in the first signed policy of a fresh installation. It cannot be added, removed or swapped for storage you already hold by an upgrade, which stops with `web2_live_paid_fresh_only`. A site that has it can still take an upgrade, under [the rules below](BARE-SERVER-BUILDER.md#upgrade-a-site-with-paid-live).
 - The payer needs a direct browser wallet on Gnosis, chain `100`. A smart account is refused. The wallet needs xBZZ for storage and xDAI for fees. These are real funds, even though the community is on a testnet.
-- The payer signs in to the site first, and the purchase must come from that same address. Site sign-in uses the hosted signing window. Confirm that the payer’s address works in both places before you offer Live. That combination has not been demonstrated.
+- The payer signs in on the invitation and again on the payment link with the browser wallet that pays, and the purchase must come from that address. This sign-in lasts a day, belongs to that one link, makes no member and leaves a host in the same browser signed in. The hosted signing window is not used, because its accounts cannot pay on Gnosis. No payment with real funds has been made through these pages yet.
 
 ### Prepare Rewards
 
@@ -794,7 +794,7 @@ The next example is a complete `bindingPolicyBody` for a site with paid Live, St
       "contract": "<Learning address>",
       "releaseHash": "<artifactDigest>",
       "speechAdmission": {
-        "keyGeneration": "<name>", "dailyUnits": 400, "websiteStudyReservedUnits": 130, "telegramTrialUnits": 30, "perAccountDailyUnits": 40
+        "keyGeneration": "<name>", "dailyUnits": 400, "websiteStudyReservedUnits": 130, "telegramTrialUnits": 150, "perAccountDailyUnits": 40
       },
       "speechBudget": { "service": "operator", "className": "SpeechBudget" },
       "karaokeOperator": {

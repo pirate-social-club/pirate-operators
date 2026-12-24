@@ -131,6 +131,8 @@ import {
   makeContainerSpec,
   prepareDisposableSong,
   publishDisposableSong,
+  sendDisposableSong,
+  type DisposableSong,
   restoreWritable,
   seedDisposableSong,
   waitForUpstreamReady,
@@ -169,7 +171,11 @@ const sha256Hex = (bytes: Uint8Array) =>
 
 export async function createBranchBInstallation(
   t: TestContext,
-  options: { runtimeDirectory?: string } = {},
+  options: {
+    runtimeDirectory?: string;
+    /** Lyrics of further finished songs, each older than the next and song 1. */
+    earlierSongs?: string[];
+  } = {},
 ) {
   // The host Dance renderer listens on a Unix socket beside the readback key.
   // A short root keeps that path inside the kernel's 108-byte limit.
@@ -1016,6 +1022,30 @@ export async function createBranchBInstallation(
 
   // --- Song 1, its stems, a member's Dance reference and practice results.
   const audioBytes = realMp3(500);
+  const earlier: { song: DisposableSong; transactionHash: Hex }[] = [];
+  if (options.earlierSongs) {
+    // Many share a block. Each block moves the chain's clock on by a second, and
+    // the application refuses a safe block that is ahead of its own clock.
+    const anvil = (method: string, ...params: unknown[]) =>
+      hosted.client.request({ method: method as never, params: params as never });
+    await anvil("evm_setAutomine", false);
+    for (let at = 0; at < options.earlierSongs.length; at += 50) {
+      for (const [index, lyrics] of options.earlierSongs.slice(at, at + 50).entries()) {
+        const song = await prepareDisposableSong(hosted, input.config, {
+          authorId: owner.authorId,
+          audioBytes,
+          configurationRevision: 2,
+          lyrics,
+          postId: hashText(`earlier-song-${at + index}`) as Hex,
+        });
+        const transactionHash = await sendDisposableSong(publisherWallet, song);
+        earlier.push({ song, transactionHash });
+      }
+      await anvil("evm_mine");
+    }
+    await anvil("evm_setAutomine", true);
+    await hosted.mine(earlier.map((row) => row.transactionHash));
+  }
   const song = await prepareDisposableSong(hosted, input.config, {
     authorId: owner.authorId,
     audioBytes,
@@ -1095,6 +1125,16 @@ export async function createBranchBInstallation(
   await stopContainer(gen4ContainerId);
   await withStoppedState(async (db, media) => {
     const now = Date.now();
+    for (const row of earlier)
+      await seedDisposableSong({
+        db,
+        media,
+        ...row,
+        accountId: owner.accountId,
+        ownerWallet,
+        now: hosted.state.clock,
+        further: true,
+      });
     const { submissionId } = await seedDisposableSong({
       db,
       media,
@@ -1129,7 +1169,7 @@ export async function createBranchBInstallation(
         .run();
     }
 
-    // The member assessed two lines of a private Study lesson.
+    // The member finished a private Study lesson of two lines.
     const lessonId = "lesson-branch-b-1";
     await db
       .prepare(
@@ -1143,7 +1183,8 @@ export async function createBranchBInstallation(
         "lesson-request-1",
         JSON.stringify({ postId: song.postId }),
         JSON.stringify({
-          status: "active",
+          status: "completed",
+          completedAt: now - 49_000,
           cards: [{}, {}],
           privateV5: {
             schema: "pirate.study-private-entry/5",
@@ -1310,17 +1351,28 @@ export async function createBranchBInstallation(
       policyHash: hashJson(policy),
       current() {},
     });
-    await projectReadyMediaRoutineSelection({
-      db,
-      config,
-      reads: {
-        client: hosted.client,
-        profile: publicPostsProfile(deployment),
-        transport: communityIpfsTransport(deployment),
-      },
-      currentConfiguration: async () => structuredClone(config),
-      mediaId,
-    });
+    const project = () =>
+      projectReadyMediaRoutineSelection({
+        db,
+        config,
+        reads: {
+          client: hosted.client,
+          profile: publicPostsProfile(deployment),
+          transport: communityIpfsTransport(deployment),
+        },
+        currentConfiguration: async () => structuredClone(config),
+        mediaId,
+      });
+    // The index reads a part of many songs at a time.
+    while (
+      await project().then(
+        () => false,
+        (error: { code?: string }) => {
+          if (error.code === "public_index_catching_up") return true;
+          throw error;
+        },
+      )
+    );
   });
   // Actor processes own these roots; the upgrade must never touch their bytes.
   await writeFile(join(operatorRoot, "actor-state.bin"), randomBytes(512), {
@@ -1732,6 +1784,11 @@ export async function createBranchBInstallation(
     studyProfileHash,
     freshSafeBlock,
     writeOperation,
+    openControlService,
+    signIn,
+    approve,
+    proxyUrl: hosted.proxyUrl,
+    ready,
     restartControlService,
     reopenJournal,
     observe,

@@ -7,7 +7,7 @@ import {
   type Hex,
 } from "viem";
 import { CommunityError, insist } from "../community/common.ts";
-import { classifyLogError } from "../community/directory-log-pages.ts";
+import { scanChunkedLogs } from "../community/directory-log-pages.ts";
 import type {
   RewardsProfile,
   ConfirmedTransfer,
@@ -66,10 +66,10 @@ export function paymentGuardNonce(
   ).toString();
 }
 
-const LOG_WINDOW = 10_000n;
 /**
  * Every Paid event of one ID and recipient, whoever paid. An answer is complete or
- * an error: a range that is too large is split, and nothing is ever left out.
+ * an error: a piece that is too large is split, one that fails is asked again, and
+ * nothing is ever left out.
  */
 async function paidEvents(
   client: ReturnType<typeof createPublicClient>,
@@ -79,36 +79,25 @@ async function paidEvents(
   from: bigint,
   to: bigint,
 ) {
-  const read = (fromBlock: bigint, toBlock: bigint) =>
-    client.getContractEvents({
-      address,
-      abi: payOnceAbi,
-      eventName: "Paid",
-      args: { id, recipient: recipient as Hex },
-      fromBlock,
-      toBlock,
-      strict: true,
-    });
-  const found: Awaited<ReturnType<typeof read>> = [];
-  async function scan(first: bigint, last: bigint) {
-    try {
-      found.push(...(await read(first, last)));
-      return;
-    } catch (error) {
-      const kind = classifyLogError(error),
-        wide = last - first >= LOG_WINDOW;
-      if (
-        first === last ||
-        !(kind === "span" || kind === "results" || (kind === "timeout" && wide))
-      )
-        throw new CommunityError("reward_payment_search_failed", 503);
-      const step = wide ? LOG_WINDOW : (last - first + 1n) / 2n;
-      for (let at = first; at <= last; at += step)
-        await scan(at, at + step - 1n < last ? at + step - 1n : last);
-    }
+  try {
+    return await scanChunkedLogs(
+      from,
+      to,
+      (fromBlock, toBlock) =>
+        client.getContractEvents({
+          address,
+          abi: payOnceAbi,
+          eventName: "Paid",
+          args: { id, recipient: recipient as Hex },
+          fromBlock,
+          toBlock,
+          strict: true,
+        }),
+      { chunkBlocks: 10_000n },
+    );
+  } catch {
+    throw new CommunityError("reward_payment_search_failed", 503);
   }
-  if (from <= to) await scan(from, to);
-  return found;
 }
 
 /**

@@ -1,6 +1,6 @@
 # From a bare server to a working community site
 
-This guide takes one community from an empty Linux server to a public HTTPS site on MegaETH testnet, chain `6343`. Read it from top to bottom. Every command, value and file format for a first installation is on this page, and each operator command runs from an unpacked archive instead of a source checkout. Whether a command has been shown to start that way is stated [near the end](#the-22-operator-commands). Optional features and incidents have their own chapters in the [reference](BARE-SERVER-REFERENCE.md). Release building is in the [builder document](BARE-SERVER-BUILDER.md).
+This guide takes one community from an empty Linux server to a public HTTPS site on MegaETH testnet, chain `6343`. Read it from top to bottom. Every command, value and file format for a first installation is on this page, and each operator command runs from an unpacked archive instead of a source checkout. Whether a command has been shown to start that way is stated [near the end](#the-23-operator-commands). Optional features and incidents have their own chapters in the [reference](BARE-SERVER-REFERENCE.md). Release building is in the [builder document](BARE-SERVER-BUILDER.md).
 
 ## What you receive and from whom
 
@@ -37,7 +37,7 @@ Ask the `release_builder` to confirm these points in writing.
 1. Both archives come from the same commit. `sourceHead` and `sourceTree` are equal in `operator-tools.json` and `release-build-manifest.json`.
 2. The release was built from `0647af563dd4e337c753479025033e070cea4c1a` or a later commit that contains it. Earlier commits lack parts that this guide uses. The [builder document](BARE-SERVER-BUILDER.md#what-the-release-commit-contains) lists them.
 3. The release was built for exactly the activities you want, with Live and Rewards only if you selected them. They cannot be added later. If the release does not exist yet, ask for a date. The recorded build and packing took 12:39 on the builder’s machine, and making the Worker file was not timed.
-4. The operator tools hold the [22 commands](#the-22-operator-commands) listed below, and the start test of that exact archive passed. Ask for its table, `COMMAND-SMOKE.md`.
+4. The operator tools hold the [23 commands](#the-23-operator-commands) listed below, and the start test of that exact archive passed. Ask for its table, `COMMAND-SMOKE.md`.
 
 The `reviewer` accepts these open risks in writing. The command that creates the service keys has created and read back four keys on at least two staging installations. Refusal of a duplicate name has never been tested against the provider, and the command’s own page forbids use for a real installation until a recorded test of that passes. The registration commands completed one staging installation with an earlier release. The committed-lock registration and `observe-inclusion` have completed on a test server. The only command that signs the recognition settings is still labelled rehearsal-only. The three small Cloudflare tokens in step 4 have not been tried live. The setup program has prepared two sites on a test server that already had Docker and other sites, up to the point where the Wizard starts. Both then went live on the test network. Setup has not run on an empty server. If any of these is not acceptable, stop here.
 
@@ -130,7 +130,7 @@ const install = await read(); await install.verify(); console.log(install.proven
 
 It must print `owned-committed-lock`. An earlier form of this check accepted only one existing workstation. That limit is gone with this archive.
 
-The archive has 22 operator commands. The [list near the end](#the-22-operator-commands) shows where each is used and has a check that all are present. Run it now.
+The archive has 23 operator commands. The [list near the end](#the-23-operator-commands) shows where each is used and has a check that all are present. Run it now.
 
 Run every later operator command from this folder. In a new shell, repeat the `cd`, `export PATH` and `umask` lines, and set again every value you use, such as `RPC` and `DIRECTORY` from step 2. Some commands refuse any environment variable they do not expect, so define this Bash function in each shell. `OPERATOR_PROFILE` is the signed-in Infisical profile.
 
@@ -880,7 +880,7 @@ One unit is one recording in Study or on Telegram, one connection of a Karaoke t
 
 Setup refuses a misspelt field or an impossible value in `speechAdmission` with `host_setup_speech_admission_invalid`, before anything is signed.
 
-`telegramTrialUnits` is the most units that all Telegram guests together may use in a UTC day. Guests have no community account, so `perAccountDailyUnits` does not cover them. One guest can use up to 30 units a day, or `telegramTrialUnits` if that is lower. A member who also practises as a guest can use that much on top of the member limit. Set `0` to close trials. The example allows 30.
+`telegramTrialUnits` is the most units that all Telegram guests together may use in a UTC day. Guests have no community account, so `perAccountDailyUnits` does not cover them. One guest can use up to 30 units a day, or `telegramTrialUnits` if that is lower. A member who also practises as a guest can use that much on top of the member limit. Set `0` to close trials. The example allows 150, so several guests can practise on the same day.
 
 ```json
 {
@@ -911,7 +911,7 @@ Setup refuses a misspelt field or an impossible value in `speechAdmission` with 
     "contract": "<Learning address from launch-contracts-result.json>",
     "paymentToken": "<Karaoke test token>",
     "speechAdmission": {
-      "keyGeneration": "gen-1", "dailyUnits": 400, "websiteStudyReservedUnits": 130, "telegramTrialUnits": 30,
+      "keyGeneration": "gen-1", "dailyUnits": 400, "websiteStudyReservedUnits": 130, "telegramTrialUnits": 150,
       "perAccountDailyUnits": 40
     }
   },
@@ -1798,15 +1798,15 @@ The forced reset restarted the kernel without a clean stop. A power cut can also
 
 Skip this without Live. It covers storage paid for each stream. With storage you already hold, the host goes straight to the title and camera. In the first minutes after setup the live pages say “Waiting for the network to confirm this new community. Paying opens in a few minutes.” Nobody can pay before that ends. Then choose “Try again”, or open the link again.
 
-An order buys eight days of storage, and the site needs at least 96 hours left at the start, so pay less than four days before the event. The payer needs a direct browser wallet on Gnosis, chain `100`, with real xBZZ for the storage and a little xDAI for fees. Both are bought on public exchanges, and the amount is shown in the order. The payer signs in to the site with the same address. Nobody has shown yet that this works, so try it before you agree on a date.
+An order buys eight days of storage, and the site needs at least 96 hours left at the start, so pay less than four days before the event. The payer needs a direct browser wallet on Gnosis, chain `100`, with real xBZZ for the storage and a little xDAI for fees. Both are bought on public exchanges, and the amount is shown in the order. The payer signs in on the invitation and on the payment link with that same wallet, not with the site’s signing window. Never send xBZZ or xDAI to the address a member or the host signs in with: it cannot be spent on Gnosis. Browser tests with a simulated wallet cover this, and nobody has paid this way with real funds yet, so try it before you agree on a date.
 
 1. The host signs in with the `hostWallet` account and opens the site’s live page. Under “Set up a live stream”, enter a title and choose “Create invitation”.
-2. A sponsor opens the invitation link, signs in and chooses “Reserve”, and the host chooses “Check reservation”. A host who pays chooses “Reserve for myself”.
-3. The host chooses “Show payment link”, then “Copy payment link”, and sends it to the sponsor, or stays on the page to pay. The quote lasts 10 minutes, so everyone should be present.
-4. The payer opens the link. If the page says “Connect a wallet”, “Wrong account” or “Switch to Gnosis”, the payer puts that right first. The payer then chooses “Pay”. The price is shown rounded up; the wallet shows the exact amount. Keep the page open and visible.
+2. The payer opens the invitation link in the browser that has the wallet, signs in with it and chooses “Reserve”, and the host chooses “Check reservation”. A host who pays opens the link too, in the same browser or on another device, and stays signed in as host.
+3. The host chooses “Show payment link”, then “Copy payment link”, and sends it to the payer, or opens it where the paying wallet is. The quote lasts 10 minutes, so everyone should be present.
+4. The payer opens the link and signs in with the wallet once more, because each link has its own sign-in. If the page says “Connect a wallet”, “Wrong account” or “Switch to Gnosis”, the payer puts that right first. The payer then chooses “Pay”. The price is shown rounded up; the wallet shows the exact amount. Keep the page open and visible.
 5. The payer chooses “Approve … xBZZ”. The page waits for the approval by itself and then offers “Pay … xBZZ”. Never send tokens to the contract by hand.
 6. After the purchase is sent, the page checks it by itself, because both Gnosis endpoints must agree that it is final. Wait for “Paid”. If the page shows “Check again” after 5 minutes, it still checks once a minute, and the button checks at once. Never pay again.
-7. If a sponsor paid, the host’s own page finds the payment by itself. The host chooses “Open camera”, checks picture and sound and chooses “Go live”. Look at the post from another device.
+7. The host’s own page finds the payment by itself. The host chooses “Open camera”, checks picture and sound and chooses “Go live”. Look at the post from another device.
 8. The host presses the close mark, chooses “End live” and waits for “Live ended”. The remaining files are sent first. The time was not measured. Keep the page open, and after 5 minutes choose “End live” again. Then open the post every minute until the replay plays. After 30 minutes call the operator. The replay stays for 72 hours from the start.
 
 If the camera page closes, open Live again at once and choose “Resume live”. The site ends the broadcast about 40 seconds after it last heard from the camera. Other messages are in [Live messages and limits](BARE-SERVER-REFERENCE.md#live-messages-and-limits).
@@ -1854,9 +1854,9 @@ When a reply is lost, keep the original operation and look up its state. Do not 
 | `web2_service_home_mismatch` | `HOME` differs from the signed value. Correct the unit, not the policy |
 | A setup command stops with a code that is not on this page | Nothing was approved by that. Give the code and the last step’s name to the reviewer |
 
-## The 22 operator commands
+## The 23 operator commands
 
-The first 21 start from the unpacked archive without a source checkout, Git or an installed Node. The start test packed a real archive with a plain `npm ci` and the pinned Node `24.18.1`, unpacked it into a new empty folder and started each command there without arguments. The sandbox had no network, an empty home folder and no checkout, and `git` was masked. None failed. `community-copy.ts` came later and has not been through this test. The table shows the code with which each command refused to go on, which is the expected answer without arguments.
+The first 21 start from the unpacked archive without a source checkout, Git or an installed Node. The start test packed a real archive with a plain `npm ci` and the pinned Node `24.18.1`, unpacked it into a new empty folder and started each command there without arguments. The sandbox had no network, an empty home folder and no checkout, and `git` was masked. None failed. `community-copy.ts` and `community-return.ts` came later and have not been through this test. The table shows the code with which each command refused to go on, which is the expected answer without arguments.
 
 A clean start proves that the modules it loads are in the archive. It does not prove that a command finishes its work. Only `launch-digest.ts record` and `managed-install-cli.ts --action prebundle` ran to a successful end. The other 19 were tested only to that first refusal, and no command met a live service. The same test also loaded the modules of the guide’s inline scripts and `viem`, bundled the three Workers with the packed `esbuild`, and got `owned-committed-lock` from the package check.
 
@@ -1886,6 +1886,7 @@ The tested archive was a test build from commit `9c534f86d04192654be553d504ccb68
 | Repair of a stalled song | `recognition-recovery-cli.ts` | `managed-machine.ts` starts it | Yes | `recognition_recovery_arguments_required` |
 | 9 and 10, optional | `launch-managed-login.ts` | Requires the separate login project and an approved publishing prefix | Yes | `managed_login_arguments_refused` |
 | After setup, every day | `community-copy.ts` | [Keep a copy away from the server](self-hosting/community-copy.md) | Not tested | `copy_arguments_invalid` expected |
+| After the server is lost | `community-return.ts` | [Bring a community back](self-hosting/community-return.md) | Not tested | `return_arguments_invalid` expected |
 
 `operator-signing-helper-cli.ts` is not in the archive, and no step here needs it. It deploys a signing site. The operator of that site runs it from a source checkout, because it needs the `alchemy` program and a retained dependency folder. That folder exists in the home of one workstation only, and a checkout alone does not replace it. You receive the site’s address and `closureSha256` from them. [Its own page](self-hosting/operator-signing-helper-cli.md) has the steps.
 
@@ -1895,7 +1896,7 @@ for NAME in launch-contracts megaeth/deploy-community-activation create-install-
   launch-terms enrollment-origin-cli launch-registration-export launch-key-custody \
   managed-registration-cli launch-recognition-check managed-recognition-signer-cli managed-install-cli \
   launch-deploy managed-machine launch-approval4 recognition-recovery-cli \
-  launch-managed-login community-copy
+  launch-managed-login community-copy community-return
 do test -f "harness/$NAME.ts" || echo "missing $NAME"; done
 ```
 

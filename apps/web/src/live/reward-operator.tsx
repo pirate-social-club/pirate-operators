@@ -10,6 +10,7 @@ import {
 import { Button, Card, CardContent, CardHeader, Type } from "../design-system.ts";
 import {
   drawingsData,
+  moreReadyRewards,
   olderRewardSongs,
   rewardsData,
   type RewardOperatorView,
@@ -97,12 +98,29 @@ export function LiveRewardOperator(props: {
       readingSongs = false;
     }
   }
+  // How many pages of ready claims are shown. A refresh reads them all again,
+  // because a paid claim leaves its page.
+  let readyPages = 1;
+  async function readOverview() {
+    const next = await data.operator();
+    let { ready, readyNext = null } = next;
+    try {
+      for (let page = 1; page < readyPages && readyNext; page++) {
+        const more = await moreReadyRewards(readyNext);
+        ready = [...ready, ...more.ready];
+        readyNext = more.next;
+      }
+    } catch {
+      // The page stays usable, and "Show more" goes on from here.
+    }
+    return { ...next, ready, readyNext };
+  }
   async function refresh() {
     const serial = ++refreshSerial;
     let deadline: ReturnType<typeof setTimeout> | undefined;
     try {
       const next = await Promise.race([
-        data.operator(),
+        readOverview(),
         new Promise<never>((_resolve, reject) => {
           deadline = setTimeout(
             () => reject(Error("Reward confirmation refresh timed out.")),
@@ -358,6 +376,19 @@ export function LiveRewardOperator(props: {
                       </div>
                     )}
                   </For>
+                </Show>
+                <Show when={current().readyNext}>
+                  <Button
+                    variant="outline"
+                    disabled={busy()}
+                    onClick={() =>
+                      void run(async () => {
+                        readyPages++;
+                      })
+                    }
+                  >
+                    Show more
+                  </Button>
                 </Show>
               </CardContent>
             </Card>

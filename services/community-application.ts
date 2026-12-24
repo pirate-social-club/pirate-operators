@@ -186,6 +186,8 @@ import { deleteOldSignIns } from "./old-sign-ins.ts";
 import type { LiveOrderQuote } from "./community-live-evidence.ts";
 import { withInstalledPaidLive } from "./live-paid-runtime.ts";
 import type { LiveStartAdmission } from "./community-live-start.ts";
+import { heldAfterReturn, requireReleased, returnReleaseApi } from "./return-hold.ts";
+import type { UpgradeHold } from "./upgrade-hold.ts";
 import { createSwarmLiveTransport, type LiveConfigEnvironment, livePaidWriterMatches, paidLiveSelected, publicationConfiguration } from "./community-live-swarm.ts";
 import { adoptCuratedPublication } from "../packages/community/adopt-curated.ts";
 import {
@@ -309,7 +311,7 @@ export interface DancePrivatePracticeRuntimeInputs {
   renderer: Pick<Fetcher, "fetch">;
   verdictPublisher?: import("./dance-private-verdict-publisher.ts").DancePrivateVerdictPublisher;
 }
-export interface CommunityEnv extends FirstSongRuntimeEnv, StudyEnv {
+export interface CommunityEnv extends FirstSongRuntimeEnv, StudyEnv, UpgradeHold {
   QUICKNET_KARAOKE_SOURCE?: string;
   DB: D1Database;
   MEDIA: R2Bucket;
@@ -1382,6 +1384,7 @@ function privateKaraokePath(path: string) {
 }
 /** Everything from the invitation to the proof of payment. */
 function livePaymentPath(method: string, path: string) {
+  if (path.startsWith("/api/live/payer/")) return true;
   if (method === "POST") return path.startsWith("/api/live/setup") || path.startsWith("/api/live/payment-confirmation/");
   return method === "GET" && (
     /^\/api\/live\/setup\/[a-f0-9-]{36}(?:\/payment-link)?$/.test(path) ||
@@ -1988,6 +1991,7 @@ async function communityFetchBusiness(
         /^\/api\/operator\/rewards\/payments\/[^/]+\/(?:outcome|transaction|recover|reconcile|cancel)$/.test(url.pathname));
       const sourcesOptional = url.pathname === "/api/operator/rewards" ||
         url.pathname === "/api/operator/rewards/songs" ||
+        url.pathname === "/api/operator/rewards/ready" ||
         /^\/api\/operator\/rewards\/payments\/[^/]+\/dispatch$/.test(url.pathname);
       // What paying an accepted claim needs. Only these go on after the
       // community changed its publisher.
@@ -2115,6 +2119,7 @@ async function communityFetchBusiness(
           verification,
           sources,
           ...(sourcesError === undefined ? {} : { sourcesError }),
+          requireReleased: (work) => requireReleased(env, work),
           now: ports.now,
           confirmedCutoffTimestamp: groupSources ? readChainCutoffTimestamp :
             ports.rewards?.confirmedCutoffTimestamp ??
@@ -2392,6 +2397,19 @@ async function communityFetchBusiness(
       now: ports.now,
     });
     if (songChanged) return reply(songChanged);
+    const returned = await returnReleaseApi(request, env, {
+      context,
+      freshController: async () =>
+        checkedConfiguration(await freshAuthority(ports, deployment)()).controller,
+      rewards: () => {
+        const practice = communityPrivatePractice(env, deployment);
+        if (!practice?.activities.rewards) return null;
+        const profile = requirePrivateRewards(env, practice);
+        return new RewardStore(env.DB, profile);
+      },
+      now: ports.now,
+    });
+    if (returned) return reply(returned);
     if (url.pathname === "/api/operator/owner-curated") {
       insist(request.method === "POST" && !url.search, "not_found", 404);
       requestOrigin(request, context.origin);
@@ -3668,6 +3686,7 @@ async function maintainWeb2Drawing(
     return; // maintainWeb2Rewards reports an invalid selection.
   }
   if (profile.drawingWallet === undefined) return;
+  if (await heldAfterReturn(env, "drawings")) return;
   try {
     validateWeb2RewardsPolicy(env, profile);
     if (!await quicknetProgramStarted(env, profile)) return;

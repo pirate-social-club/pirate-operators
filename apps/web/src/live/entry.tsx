@@ -1,5 +1,6 @@
 import { askBeforeLeaving, liveHolds } from "./live-hold.ts";
 import { createUnreadNotifications } from "./notifications-seen.ts";
+import { createDancesToReview } from "./dances-to-review.ts";
 import { FeedWithLivestream } from "../shell/your-livestream.tsx";
 import { createSavedStudyHistory } from "../study/saved-history.ts";
 import { createSavedKaraokeHistory } from "../karaoke/saved-history.ts";
@@ -124,11 +125,14 @@ const LazyPublicVideoFeedSection = lazy(
 const LazyLiveWatchPage = lazy(() => import("../media/live-watch.tsx"), {
   export: "LiveWatchPage",
 });
-const LazyLivePaymentPage = lazy(() => import("./live-payment-status.tsx"), {
-  export: "LivePaymentPage",
+const LazyLivePayerPage = lazy(() => import("./live-payer.tsx"), {
+  export: "LivePayerPage",
 });
 const LazyComposerHost = lazy(() => import("../media/community-host.tsx"), {
   export: "CommunityComposerHost",
+});
+const LazyReturnRelease = lazy(() => import("./return-release.tsx"), {
+  export: "ReturnRelease",
 });
 const LazyLiveBroadcastMount = lazy(() => import("./live-broadcast-mount.tsx"), {
   export: "LiveBroadcastMount",
@@ -435,11 +439,12 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     pendingSignInLearning = undefined;
   }
   const sessionReady = () => sessionStatus() !== "pending";
-  // A changed route or sign-in disposes the old order and wallet listeners.
+  // A changed route disposes the old order and wallet listeners. Who is signed
+  // in to the site does not matter here: the payer has a session of their own.
   const paymentPage = createMemo(() => {
     const route = fragment(), community = boot()?.communityId;
     return location.pathname === "/" && /^#\/live-(?:invite|payment)\/[a-f0-9]{64}$/.test(route) &&
-      community && sessionReady() && !settling() ? {route, community, session: session()} : null;
+      community && sessionReady() ? {route, community} : null;
   });
   const sessionRetryMessage = "Couldn’t check your sign-in. Try again.";
   const featureContext = (): ShellFeatureContext => ({
@@ -665,7 +670,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   function sessionLost() {
     setSessionEnded(true);
     queueMicrotask(() => {
-      if (gate().kind !== "signed-out" && !practiceOpen()) toast.info("You were signed out");
+      if (gate().kind !== "signed-out" && gateRoute() !== "songs" && !practiceOpen()) toast.info("You were signed out");
     });
   }
   function pauseFeed() {
@@ -2444,6 +2449,21 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     />
   );
   const settingsServices = {
+    get returnRelease() {
+      const current = boot() && !settling() ? session() : null;
+      return current?.operator === true
+        ? () => (
+            <DeferredFeatureBoundary
+              feature="On hold"
+              loadingFallback={<></>}
+              exitLabel="Back to community"
+              exitHref="/"
+            >
+              <LazyReturnRelease csrf={current.csrf} />
+            </DeferredFeatureBoundary>
+          )
+        : undefined;
+    },
     get privateHistory() {
       return savedKaraokeHistory.available()
         ? savedKaraokeHistory.download
@@ -2549,6 +2569,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     <DeferredFeatureBoundary
       feature="Community videos"
       loadingFallback={null}
+      // It says so itself; the feed then waits for no videos.
+      onError={() => queueMicrotask(() => setPublicVideos([]))}
     >
       <LazyPublicVideoFeedSection
         refreshKey={videoFeedVersion()}
@@ -2572,6 +2594,15 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     communityId: () => boot()?.communityId ?? "",
     authorId: () => session()?.authorId,
     open: () => !walletPage && view() === "notifications",
+  });
+  /** The controller reviews this community's dances. */
+  const reviewsDances = createMemo(() =>
+    boot() && !settling() && session()?.operator === true &&
+    selectedDanceCapability(shownCapabilities(), boot()!.communityId) !== null);
+  const dancesToReview = createDancesToReview({
+    reviewer: () => reviewsDances() ? session()?.csrf : undefined,
+    shown: () => !walletPage && !practiceOpen() &&
+      (view() === "community" || (view() === "home" && !fullScreenHome())),
   });
   const appShell = () => (
     <CommunityAppShell
@@ -2750,6 +2781,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
             route={learningRoute()}
             artworkSrc={learningArtwork()}
             account={learningAccount()}
+            sessionEnded={sessionEnded()}
             csrf={session()?.csrf ?? ""}
             wallet={mossWallet}
             serviceMode={activityCapabilities()?.learningServiceMode}
@@ -2809,8 +2841,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       <Show when={!walletPage && !practiceOpen() && showsPage() && paymentPage()} keyed>
         {page => <DeferredFeatureBoundary feature="Live storage" loadingFallback={null}
             exitLabel="Back to community" onExit={() => navigateInApp("/#/community")}>
-          <LazyLivePaymentPage route={page.route} community={page.community} session={session()}
-            signIn={() => void startFreshSignIn()} leave={() => navigateInApp("/#/community")} />
+          <LazyLivePayerPage route={page.route} community={page.community} leave={() => navigateInApp("/#/community")} />
         </DeferredFeatureBoundary>}
       </Show>
       {/* One missed read is made good by the next. A second one is said. */}
@@ -2882,6 +2913,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
               linkedSong={linkedSong()}
               session={session()}
               sessionPending={!sessionReady()}
+              sessionEnded={sessionEnded()}
               accountHandle={accountHandle()}
               accountAvatarSrc={accountAvatarSrc()}
               settling={settling()}
@@ -2895,6 +2927,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
               canSignIn={signInAvailable()}
               rewards={Boolean(boot() && capabilities()?.rewards === true)}
               offers={rewardOffers()}
+              onManage={reviewsDances() ? () => openDance({ kind: "queue" }) : undefined}
+              manageCount={dancesToReview()}
               integrations={{
                 ...props.integrations,
                 version: 1,

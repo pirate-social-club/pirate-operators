@@ -55,6 +55,8 @@ export interface CommunityPageShellProps {
   /** What went wrong with the last action, said beside its button. */
   actionNotice?: string;
   onManage?: () => void;
+  /** What waits for the manager, beside Manage. */
+  manageCount?: string;
   /**
    * The viewer's profile for this community, drawn as a round button in the
    * banner beside More. The host owns what it opens.
@@ -346,6 +348,7 @@ export function CommunityPageShell(props: CommunityPageShellProps) {
           {
             id: "manage" as const,
             label: "Manage",
+            count: props.manageCount,
             run: () => props.onManage?.(),
           },
         ]
@@ -399,6 +402,9 @@ export function CommunityPageShell(props: CommunityPageShellProps) {
   };
   // Ordering is the authoritative community feed order; no invented score/time.
   const sortedPosts = createMemo(feedPosts);
+  /** Nothing to list so far, and the lead has not said what it holds. */
+  const videosPending = () =>
+    props.feedLead !== undefined && props.feedLeadCount === undefined;
   const songs = createMemo(() =>
     sortedPosts().filter((post) => post.kind === "song"),
   );
@@ -762,10 +768,14 @@ export function CommunityPageShell(props: CommunityPageShellProps) {
                         when={
                           sortedPosts().length > 0 ||
                           hasAgeLocks() ||
-                          (props.feedLead !== undefined && props.feedLeadCount !== 0)
+                          (props.feedLeadCount ?? 0) > 0
                         }
                         fallback={
-                          <ErrorState page tone="calm" title="No songs yet" />
+                          <Show when={videosPending()} fallback={
+                            <ErrorState page tone="calm" title="No songs yet" />
+                          }>
+                            <FeedPending />
+                          </Show>
                         }
                       >
                         <div

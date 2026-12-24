@@ -4,7 +4,9 @@ import { Button, Input } from "../design-system.ts";
 import { LiveBroadcastFlow, LiveStorageCheckFailed } from "../media/live-broadcast.tsx";
 import { TransactionLink } from "../media/live-storage-payment.tsx";
 import { browserLivePorts } from "../media/live-host-ports.ts";
-import { CheckoutUnavailable, diskFull, diskUnknown, liveCheckout, networkUnconfirmed, networkWait, reserveWaitEnded, stillSettling, whileSettling } from "./live-checkout.ts";
+import { CheckoutUnavailable, diskFull, diskUnknown, liveCheckout, liveHeld, networkUnconfirmed, networkWait } from "./live-checkout.ts";
+import { liveStatusLocale, liveStatusLocaleAttrs } from "../live-status-locale.ts";
+import { livePayerCatalog } from "./live-payer-locale.ts";
 import { LiveOrder, ShareLink } from "./live-payment-status.tsx";
 
 interface HostProps {
@@ -71,6 +73,8 @@ async function checkBrowserStreamingSupport(): Promise<boolean> {
 }
 
 function PaidLiveHost(props: HostProps) {
+  // The host's account is no Gnosis wallet, so whoever pays uses the link.
+  const locale = liveStatusLocale(), words = liveStatusLocaleAttrs(locale), payerWords = livePayerCatalog(locale);
   const lifetime = new AbortController();
   const csrf = props.csrf();
   const currentToken = () => {
@@ -82,7 +86,6 @@ function PaidLiveHost(props: HostProps) {
   const [title, setTitle] = createSignal("");
   const [busy, setBusy] = createSignal(true);
   const [problem, setProblem] = createSignal("");
-  const [waiting, setWaiting] = createSignal("");
   const [releaseNotice, setReleaseNotice] = createSignal("");
   const [released, setReleased] = createSignal<string>();
   const [loaded, setLoaded] = createSignal(false);
@@ -101,8 +104,9 @@ function PaidLiveHost(props: HostProps) {
   async function run(action: () => Promise<void>) {
     try { await action(); }
     catch (error) {
-      if (!lifetime.signal.aborted) setProblem(networkUnconfirmed(error) ? networkWait : stillSettling(error) ? reserveWaitEnded
+      if (!lifetime.signal.aborted) setProblem(networkUnconfirmed(error) ? networkWait
         : diskFull(error) ? "The server has no room for a live. Nothing was reserved. Make room, then try again."
+        : liveHeld(error) ? "Live is on hold. Nothing was reserved. The owner can start it again in Settings."
         : diskUnknown(error) ? "Couldn’t check the server for room right now. Nothing was reserved. Try again in a moment."
         : "Couldn’t check live storage. Try again before starting.");
     } finally {
@@ -173,9 +177,6 @@ function PaidLiveHost(props: HostProps) {
     currentToken();
     setReservation({setup, handle});
   }
-  /** What is happening. The warning about this browser and the recorded payment
-   * are not part of it: both are about money and stay beside a problem. */
-  const line = () => problem() || (waiting() && `${waiting()} Nothing is reserved yet.`);
   function camera(allowed: Capture) {
     // A resume never reserves a new order. A new capture rechecks readiness
     // for this setup even if the preview has been open for several minutes.
@@ -220,7 +221,7 @@ function PaidLiveHost(props: HostProps) {
         <Show when={reservation()} keyed fallback={
           <Show when={invitation()} keyed fallback={
             <>
-              <Show when={!line() && !captureNotice() && !releaseNotice()}><p>Pay for storage or invite a sponsor.</p></Show>
+              <Show when={!problem() && !captureNotice() && !releaseNotice()}><p {...words}>{payerWords.beforeInvite}</p></Show>
               <label class="grid gap-2">Live title
                 <Input maxlength={300} value={title()} disabled={busy()}
                   placeholder="Give your live a title" onInput={e => setTitle(e.currentTarget.value)} />
@@ -231,12 +232,8 @@ function PaidLiveHost(props: HostProps) {
             {invite => <>
               <h2 class="break-words font-semibold">{title()}</h2>
               <ShareLink label="Invitation link" route="live-invite" handle={invite} />
-              <Show when={!line() && !captureNotice()}><p>Share with one sponsor. Once they reserve, send the payment link.</p></Show>
+              <p {...words}>{payerWords.invite}</p>
               <Button disabled={busy()} onClick={() => void perform(() => recover())}>Check reservation</Button>
-              <Button disabled={busy()} variant="outline" onClick={() => void perform(async () => {
-                await whileSettling(() => client.reserve(invite), lifetime.signal, setWaiting);
-                await recover();
-              })}>Reserve for myself</Button>
             </>}
           </Show>
         }>
@@ -251,7 +248,6 @@ function PaidLiveHost(props: HostProps) {
         </Show>
       </Show>
       <Show when={releaseNotice()}><p role="status">{releaseNotice()}</p></Show>
-      <Show when={!problem() && line()}><p role="status">{line()}</p></Show>
       <Show when={problem()}><p role="alert">{problem()}</p></Show>
     </section>
   }>

@@ -194,7 +194,7 @@ test("leaving the page or changing the link ends the wait", async () => {
   }
 });
 
-test("a broadcaster waits, sees the settled price and still has to choose each payment step", async () => {
+test("a broadcaster finds the sponsor's reservation and sees the price without a way to pay it", async () => {
   const setup = { id: setupId, communityId: community, title: "Evening session", createdAtMs: 1 };
   const provider = { request: vi.fn(async ({ method }: { method: string }) => {
     if (method === "eth_accounts") return [payer];
@@ -209,7 +209,7 @@ test("a broadcaster waits, sees the settled price and still has to choose each p
     ["GET /api/live/setup/" + setupId]: [[200, { setup }]],
     ["GET " + link]: [[404, {}]],
     ["POST " + link]: [[200, { sponsorUrl: "/api/public/live-payment/" + handle }]],
-    [reservePath]: [wait("price_update"), [200, { reserved: true }]],
+    [reviewPath]: [[404, {}]],
   });
   await advance();
   const title = ui.root.querySelector<HTMLInputElement>("input")!;
@@ -217,21 +217,18 @@ test("a broadcaster waits, sees the settled price and still has to choose each p
   title.dispatchEvent(new Event("input", { bubbles: true }));
   await advance();
   await ui.click("Create invitation");
-  await ui.click("Reserve for myself");
-  expect(ui.text()).toMatch(/updating its storage price/);
-  // The invitation stays usable for a sponsor while the host waits.
+  expect(ui.button("Reserve for myself")).toBeUndefined();
   expect(ui.root.querySelector<HTMLInputElement>("input")!.value).toContain(invite);
-  await advance(5_000);
-  expect(ui.count(reservePath)).toBe(2);
-  expect(ui.count("POST /api/live/setup")).toBe(1);
+  await ui.click("Check reservation");
   await ui.click("Show payment link");
-  await appears(() => ui.button("Pay"), "pay offered");
-  expect(ui.text()).toContain("6.08 xBZZ");
-  expect(ui.button("Copy payment link")).toBeTruthy();
+  await appears(() => ui.button("Copy payment link"), "the link for the payer");
   await advance(60_000);
-  // Who is connected was read. Nothing was asked of anyone.
-  expect(new Set(provider.request.mock.calls.map(([call]) => call.method))).toEqual(new Set(["eth_accounts", "eth_chainId"]));
-  expect(ui.button("Pay")?.disabled).toBe(false);
+  expect(ui.text()).toContain("6.08 xBZZ");
+  expect(ui.button("Pay")).toBeUndefined();
+  expect(ui.count(reservePath)).toBe(0);
+  expect(ui.count("POST /api/live/setup")).toBe(1);
+  // The browser wallet beside the host's account is not even read.
+  expect(provider.request).not.toHaveBeenCalled();
 });
 
 test("a payer review waits for the reserved price and refuses a new one", async () => {
@@ -269,6 +266,22 @@ test("a full server says so before anything is reserved or paid, and can be trie
   expect(ui.text()).toMatch(/Don’t pay yet/);
   expect(ui.button("Pay")).toBeUndefined();
   expect(ui.button("Try again")).toBeTruthy();
+});
+
+test("a community whose owner holds Live after a return reserves nothing and offers no Pay", async () => {
+  const held: Reply = [409, { error: "community_return_broadcasts_held" }];
+  let ui = start(sponsor(invitation), { [reservePath]: [held, [200, { reserved: true }]] });
+  await ui.click("Reserve");
+  expect(ui.text()).toMatch(/Live is on hold/);
+  expect(ui.text()).toMatch(/Nothing is reserved/);
+  await ui.click("Try again");
+  expect(ui.text()).toMatch(/Ask the host for the payment link/);
+  unmount();
+  vi.useRealTimers();
+  ui = start(sponsor(payment), { [reviewPath]: [held] });
+  await appears(() => /Live is on hold/.test(ui.text()), "the refusal");
+  expect(ui.text()).toMatch(/Don’t pay yet/);
+  expect(ui.button("Pay")).toBeUndefined();
 });
 
 test("a server that cannot say whether it has room says so, and takes nothing until it can", async () => {

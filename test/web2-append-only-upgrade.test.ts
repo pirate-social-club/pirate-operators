@@ -12,6 +12,10 @@
 //    dependency & post-upgrade Dance media accounting, and corrupt/mismatched
 //    archive refusals.
 import test from "node:test";
+import { RETURN_HOLD } from "../services/return-hold-file.ts";
+import { finishCommunityReturn } from "../deploy/linux/community-return-finish.ts";
+import { assertStartAllowed, RETURN_GUARD } from "../deploy/linux/maintenance-guard.ts";
+import { readReturnedPlan, replaceReturnedPlan, type CommunityReturn } from "../deploy/linux/community-return-plan.ts";
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync } from "node:crypto";
 import { execFileSync } from "node:child_process";
@@ -870,7 +874,7 @@ test("atomic D1 upgradeWeb2Schema applies 0022+0023 over populated b427d02b stat
       },
     });
     const planId = "web2-" + draft.enrollment.enrollmentId.slice(2);
-    const makeSignedPlan = (generation: number, artifact: string, source: string) =>
+    const makeSignedPlan = (generation: number, artifact: string, source: string, host = "fp-1") =>
       issuer.sign<Web2InstallPlan>({
         schema: "pirate.linux-web2-install-plan/1",
         planId,
@@ -881,7 +885,7 @@ test("atomic D1 upgradeWeb2Schema applies 0022+0023 over populated b427d02b stat
         releaseArtifactDigest: artifact,
         releaseSourceDigest: source,
         targetDigest: "77".repeat(32),
-        hostFingerprint: "fp-1",
+        hostFingerprint: host,
         enrollment: {
           schema: "pirate.linux-web2-enrollment-evidence/1",
           transactionHash: regOp.transactionHash!,
@@ -1213,6 +1217,163 @@ test("atomic D1 upgradeWeb2Schema applies 0022+0023 over populated b427d02b stat
     assert.deepEqual(await attempts(), upgraded);
     await assert.rejects(startGen3, /Migration ledger changed/);
     assert.deepEqual(await attempts(), upgraded);
+
+    // This site was upgraded three times. Its server is lost, and a fresh setup on
+    // another machine wrote and signed its own first plan. Ways to fail: another
+    // machine, community or release gets in; the old plan is lost or half replaced;
+    // members' records no longer belong to the site; the first start then refuses.
+    await db.prepare(`INSERT INTO native_business_bindings(kind,record_id,account_id,request_id,original_digest,lesson_id)
+      VALUES('learning','lesson-1','acc-1','lesson-request',?,'lesson-1')`).bind(nativeDigest(origNative)).run();
+    const newOriginal = (host: string, plan = makeSignedPlan(1, "0x" + "5a".repeat(32), "0x" + "5b".repeat(32), host)) =>
+      nativeCanonical({ ...origNative, record: plan, release: makeAppRelease("0x" + "5a".repeat(32), "0x" + "5b".repeat(32)) });
+    const kept = await readReturnedPlan(db);
+    assert.equal(kept.original, origRaw);
+    assert.equal(kept.upgrade, nativeCanonical(gen4));
+    const permit: CommunityReturn = {
+      schema: "pirate.web2-community-return/1", installationId: "append-d1-inst", durableScope, communityId: identity,
+      copySha256: "9".repeat(64), originalDigest: kept.digest, hostFingerprint: "fp-2",
+    };
+    const returnedPlan = { ...livePlan, releaseSha256: "e".repeat(64) };
+    const asked: string[] = [];
+    const bringBack = (changed: Partial<Parameters<typeof replaceReturnedPlan>[0]> = {}) => replaceReturnedPlan({
+      db, permit: issuer.sign(permit), plan: newOriginal("fp-2"), migrationPlan: returnedPlan, hostFingerprint: "fp-2", kept,
+      assertStopped: async () => { asked.push("stopped"); },
+      assertApproved: async () => { asked.push("approved"); },
+      ...changed,
+    });
+    const storedNow = async () => JSON.stringify(await Promise.all(
+      ["native_application_original", "native_business_bindings", "_pirate_web2_active_release", "_pirate_linux_migrations",
+        "_pirate_web2_schema", "study_attempts"].map(async (table) => (await db.prepare(`SELECT * FROM ${table}`).all()).results)));
+    const untouched = await storedNow();
+    const otherPlan = makeSignedPlan(1, "0x" + "5a".repeat(32), "0x" + "5b".repeat(32), "fp-2").body;
+    for (const [changed, reason] of [
+      [{ hostFingerprint: "fp-3" }, /community_return_other_machine/],
+      [{ plan: newOriginal("fp-3") }, /community_return_other_machine/],
+      [{ permit: issuer.sign({ ...permit, communityId: "0x" + "12".repeat(32) }) }, /community_return_permit_changed/],
+      [{ permit: issuer.sign({ ...permit, originalDigest: "8".repeat(64) }) }, /community_return_permit_changed/],
+      [{ permit: makeTestIssuer().sign(permit) }, /./],
+      [{ plan: newOriginal("fp-2", issuer.sign({ ...otherPlan, enrollment: { ...otherPlan.enrollment, transactionHash: ("0x" + "13".repeat(32)) as Hex } } as Web2InstallPlan)) }, /./],
+      [{ migrationPlan: { ...returnedPlan, migrations: returnedPlan.migrations.slice(0, -1) } }, /community_return_other_release/],
+      [{ assertStopped: async () => { throw Error("still running"); } }, /still running/],
+      [{ assertApproved: async () => { throw Error("not signed"); } }, /not signed/],
+    ] as [Parameters<typeof bringBack>[0], RegExp][]) {
+      await assert.rejects(bringBack(changed), reason);
+      assert.equal(await storedNow(), untouched);
+    }
+    // The database changes after everything was checked: the transaction refuses.
+    await db.prepare("CREATE TABLE rogue_drift_table(id INTEGER PRIMARY KEY)").run();
+    await assert.rejects(bringBack(), /community_return_refusal/);
+    await db.prepare("DROP TABLE rogue_drift_table").run();
+    assert.equal(await storedNow(), untouched);
+
+    // The whole last part of a return, on the file of this same database, as the
+    // service runs it. Ways to fail: something changes before the owner's approval
+    // is checked; the site can start after a cut; a cut run cannot go on.
+    const firstPlan = newOriginal("fp-2");
+    const state = join(workDir, "returning"), maintenance = join(state, "maintenance"), plans = join(state, "plans");
+    for (const folder of ["", "maintenance", "plans", "returned", "data", "data/db", "wizard", "wizard/telegram-bot"])
+      await mkdir(join(state, folder), { mode: 0o700 });
+    const keep = (path: string, value: unknown) => writeFile(join(state, path), JSON.stringify(value), { mode: 0o600 });
+    const source = readdirSync(join(workDir, "d1"), { recursive: true, encoding: "utf8" }).filter((name) => name.endsWith(".sqlite"))
+      .map((name) => join(workDir, "d1", name));
+    const file = join(state, "data/db/community.sqlite");
+    let found = 0;
+    for (const [i, from] of source.entries()) {
+      // workerd still has the file open, so read a copy of it with its log.
+      const copy = join(workDir, `copied-${i}.sqlite`);
+      await copyFile(from, copy);
+      await copyFile(from + "-wal", copy + "-wal").catch(() => {});
+      const read = new DatabaseSync(copy);
+      if (read.prepare("SELECT 1 FROM sqlite_schema WHERE name='_pirate_web2_active_release'").get()) {
+        read.exec(`VACUUM INTO '${file}'`);
+        found++;
+      }
+      read.close();
+    }
+    assert.equal(found, 1);
+    await chmod(file, 0o600);
+    const readAt = Date.now(), guardFile = join(maintenance, "maintenance-guard.json"), botFile = join(state, "wizard/telegram-bot/state.json");
+    const site = { schema: "pirate.community-return-site/1", hostname: "community.example", own: ["127.0.0.9"], old: ["127.0.0.4"],
+      accounts: { publisher: { address: "0x01", transactions: 5 }, operator: { address: "0x02", transactions: 7 } }, readAt };
+    await keep("maintenance/maintenance-guard.json", { schema: RETURN_GUARD, copySha256: permit.copySha256 });
+    await keep("returned/placed.json", { copySha256: permit.copySha256 });
+    await keep("returned/site.json", site);
+    await keep("plans/web2-return.json", issuer.sign(permit));
+    await keep("wizard/telegram-bot/state.json", { schema: "pirate.web2-telegram-setup/1", state: "connected", generation: 3, botId: "9" });
+    const finish = (changed: Partial<Parameters<typeof finishCommunityReturn>[0]> = {}) => finishCommunityReturn({
+      maintenance, plans, stores: { database: join(state, "data/db") }, plan: firstPlan, migrationPlan: returnedPlan, hostFingerprint: "fp-2",
+      transactions: async (address) => address === "0x02" ? 7 : 5, assertStopped: async () => {}, assertApproved: async () => {},
+      now: () => readAt + 600_000, look: { addresses: async () => [], port: 1, timeoutMs: 1000 }, ...changed,
+    });
+    const digests = () => {
+      const read = new DatabaseSync(file, { readOnly: true });
+      try { return ["native_application_original", "native_business_bindings"].map((table) =>
+        read.prepare(`SELECT DISTINCT original_digest AS d FROM ${table}`).all().map((row) => row.d)); } finally { read.close(); }
+    };
+    const oldDigests = [[kept.digest], [kept.digest]], newDigest = nativeDigest(JSON.parse(firstPlan)), bot = await readFile(botFile, "utf8");
+    const blocked = () => assert.rejects(assertStartAllowed(maintenance), /deployment_in_maintenance/);
+    for (const [changed, reason] of [
+      [{ now: () => readAt + 1000 }, /community_return_too_early/],
+      [{ transactions: async (address) => address === "0x02" ? 7 : 6 }, /community_return_keys_in_use/],
+      [{ look: { addresses: async () => { throw Error("community_return_address_unread"); } } }, /community_return_address_unread/],
+      [{ assertStopped: async () => { throw Error("still running"); } }, /still running/],
+      [{ assertApproved: async () => { throw Error("not signed"); } }, /not signed/],
+    ] as [NonNullable<Parameters<typeof finish>[0]>, RegExp][]) {
+      await assert.rejects(finish(changed), reason);
+      assert.deepEqual(digests(), oldDigests);
+      assert.equal(await readFile(botFile, "utf8"), bot);
+      await blocked();
+      if (!changed.transactions) continue;
+      // The old server sent something. The next try waits again, and compares with the new counts.
+      await assert.rejects(finish(changed), /community_return_too_early/);
+      const later = { ...changed, now: () => readAt + 1_200_000 };
+      await assert.rejects(finish({ ...later, transactions: async () => 8 }), /community_return_keys_in_use/, "it still sends");
+      await assert.rejects(finish({ transactions: async () => 8, now: () => readAt + 1_800_000,
+        assertApproved: async () => { throw Error("past the counts"); } }), /past the counts/);
+      await keep("returned/site.json", site);
+    }
+    // Cut after settling, before the plan.
+    let approvals = 0;
+    await assert.rejects(finish({ assertApproved: async () => { if (++approvals === 2) throw Error("cut"); } }), /cut/);
+    assert.deepEqual(digests(), oldDigests);
+    assert.equal(JSON.parse(await readFile(botFile, "utf8")).state, "disconnected");
+    await blocked();
+    // Cut after the plan, before the hold and the start block.
+    await mkdir(join(plans, RETURN_HOLD));
+    await assert.rejects(finish(), { code: "EISDIR" });
+    assert.deepEqual(digests(), [[newDigest], [newDigest]]);
+    await blocked();
+    await rm(join(plans, RETURN_HOLD), { recursive: true });
+
+    assert.equal((await finish())?.replaced, false);
+    assert.deepEqual(digests(), [[newDigest], [newDigest]]);
+    const { returnId, ...hold } = JSON.parse(await readFile(join(plans, RETURN_HOLD), "utf8"));
+    assert.deepEqual(hold, { schema: "pirate.community-return-hold/1", copySha256: permit.copySha256 });
+    assert.match(returnId, /^[0-9a-f]{64}$/);
+    assert.deepEqual(JSON.parse(await readFile(join(state, "returned/plan.json"), "utf8")), kept, "the old plan is kept");
+    await assert.rejects(lstat(guardFile), { code: "ENOENT" });
+    await assertStartAllowed(maintenance);
+    assert.equal(await finish(), null, "it never runs twice");
+
+    asked.length = 0;
+    assert.deepEqual(await bringBack({ plan: firstPlan }), { digest: nativeDigest(JSON.parse(firstPlan)), replaced: true });
+    assert.deepEqual(asked, ["stopped", "approved"]);
+    assert.deepEqual(await bringBack({ plan: firstPlan }), { digest: nativeDigest(JSON.parse(firstPlan)), replaced: false });
+    await assert.rejects(bringBack({ plan: newOriginal("fp-2", issuer.sign({ ...otherPlan, generation: 2 })) }), /community_return_plan_changed/);
+    assert.deepEqual(await readReturnedPlan(db), { digest: nativeDigest(JSON.parse(firstPlan)), original: firstPlan, upgrade: null });
+    assert.equal(await db.prepare("SELECT original_digest FROM native_business_bindings WHERE record_id='lesson-1'").first("original_digest"),
+      nativeDigest(JSON.parse(firstPlan)));
+    assert.deepEqual(await attempts(), upgraded);
+    await assert.rejects(db.prepare("UPDATE native_application_original SET original_json='{}'").run(), /native_original_immutable/);
+    await assert.rejects(db.prepare("UPDATE native_business_bindings SET request_id='x'").run(), /native_business_binding_immutable/);
+    // The ordinary first start of the new machine, and a restart.
+    for (let start = 0; start < 2; start++) {
+      const first = await maintenanceBootstrap.fetch(new Request("http://maintenance.internal/initialize", { method: "POST" }),
+        { DB: db, MEDIA: media, MIGRATION_PLAN_JSON: JSON.stringify(returnedPlan), NATIVE_APPLICATION_ORIGINAL_JSON: firstPlan });
+      assert.equal(first.status, 200, await first.clone().text());
+    }
+    // The old machine's records no longer start this database.
+    await assert.rejects(startLive);
 
     // Use separate installations so the Live-only upgrade above remains covered.
     for (const privateDance of [false, true]) {

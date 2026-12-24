@@ -28,6 +28,8 @@ export interface RewardOperatorView {
     credit_id: string;
     amount_atomic: string;
   }[];
+  /** Where the ready claims behind these start. */
+  readyNext?: string | null;
   inventory: {
     received_atomic: string;
     reserved_atomic: string;
@@ -218,6 +220,11 @@ export const olderRewardSongs = (after: string) =>
   get<{ songs: RewardOperatorView["songs"]; next: string | null }>(
     `/api/operator/rewards/songs?after=${encodeURIComponent(after)}`,
     { timeoutMs: 20000 },
+  );
+export const moreReadyRewards = (after: string) =>
+  get<{ ready: RewardOperatorView["ready"]; next: string | null }>(
+    `/api/operator/rewards/ready?after=${encodeURIComponent(after)}`,
+    { timeoutMs: 15000 },
   );
 export function drawingsData(csrf: string) {
   const path = "/api/operator/rewards/drawings";

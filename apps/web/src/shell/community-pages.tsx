@@ -67,6 +67,8 @@ export interface CommunityPagesProps {
   session: CommunitySessionView | null;
   /** True until the first session read settles; `session` is not yet known. */
   sessionPending?: boolean;
+  /** The visitor was signed in a moment ago. */
+  sessionEnded?: boolean;
   accountHandle?: string | null;
   accountAvatarSrc?: string | null;
   settling: boolean;
@@ -90,6 +92,9 @@ export interface CommunityPagesProps {
   pendingSongCount?: number;
   /** Set while this host's own broadcast is on: back to its controls. */
   hostLive?: () => void;
+  /** For the controller: the dances that wait for a review, and how many. */
+  onManage?: () => void;
+  manageCount?: string;
   onBack?: () => void;
   onSignIn: () => void;
   onSignOut: () => void;
@@ -254,6 +259,7 @@ export function CommunityPages(props: CommunityPagesProps) {
       ? songLibrary({
           feed: props.feed,
           communityId: props.communityId,
+          communityName: props.name,
           account: props.session?.mossAddress,
           progress: props.integrations?.songProgress,
           currentUrl: new URL(location.href),
@@ -439,6 +445,8 @@ export function CommunityPages(props: CommunityPagesProps) {
           joinLabel={membership()?.label}
           actionNotice={membership()?.notice}
           canJoin={membership() !== undefined}
+          onManage={props.onManage}
+          manageCount={props.manageCount}
           createPostBusy={props.busy}
           createPostLabel="Post"
           profileControl={
@@ -532,6 +540,7 @@ export function CommunityPages(props: CommunityPagesProps) {
                     ? "loading"
                     : "signed-out"
               }
+              sessionEnded={props.sessionEnded}
               trending={collection().remaining}
               trendingState="ready"
               navigate={navigateFromSongs}
