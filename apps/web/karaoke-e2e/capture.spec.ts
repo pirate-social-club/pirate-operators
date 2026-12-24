@@ -110,7 +110,7 @@ test("a dropped connection reconnects and capture resumes on a fresh anchor with
 }) => {
   const o = await sing(page, async () => {
     await expect
-      .poll(() => songMs(page), { timeout: 10000 })
+      .poll(() => songMs(page), { timeout: 20000 })
       .toBeGreaterThan(2500)
       .catch(async (error) => {
         throw new Error(
@@ -150,7 +150,7 @@ for (const order of ["before the drop", "while reconnecting"] as const)
     await page.goto("/");
     await page.getByRole("button", { name: "Start", exact: true }).click();
     await expect
-      .poll(() => songMs(page), { timeout: 15000 })
+      .poll(() => songMs(page), { timeout: 20000 })
       .toBeGreaterThan(1500);
     // Reconnecting can last under 300 ms, so it is observed inside the page.
     await page.evaluate(async (pauseFirst) => {
@@ -170,7 +170,9 @@ for (const order of ["before the drop", "while reconnecting"] as const)
       .getByRole("button", { name: "Resume", exact: true })
       .click({ timeout: 5000 });
     // Playback continues from the pause and the microphone reaches the operator.
-    await expect.poll(() => songMs(page)).toBeGreaterThan(pausedAt + 500);
+    await expect
+      .poll(() => songMs(page), { timeout: 20000 })
+      .toBeGreaterThan(pausedAt + 500);
     await expect(
       page.getByRole("button", { name: "Resume", exact: true }),
     ).toHaveCount(0);

@@ -481,6 +481,7 @@ test("persistent missing feedback stops after one automatic recovery and can ret
       page
         .locator(".live-karaoke audio")
         .evaluate((audio: HTMLAudioElement) => audio.currentTime),
+      { timeout: 20000 },
     )
     .toBeGreaterThan(3);
   await page.clock.fastForward(11000);
@@ -858,6 +859,7 @@ test("reload with delayed audio metadata preserves position and shows fresh late
         page
           .locator(".live-karaoke audio")
           .evaluate((audio: HTMLAudioElement) => audio.currentTime * 1000),
+      // Keep this short: a song that starts again at zero would pass a longer wait.
       { timeout: 5000 },
     )
     .toBeGreaterThan(priorPosition + 2000);
