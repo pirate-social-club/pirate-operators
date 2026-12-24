@@ -198,6 +198,7 @@ test("after a replaced registration block the lost song comes back by itself, an
     assert.equal(audio.status, 200);
     assert.deepEqual(new Uint8Array(await audio.arrayBuffer()), first.audio);
   }
+  await tick(f);
   const back = await postOf(f, first.jobId), receipt = await chain.client.getTransactionReceipt({ hash: hashOf(posted) });
   assert.equal(back.prepared_json, posted.prepared_json, "nothing was signed again");
   assert.deepEqual([back.status, back.fee, back.actual],

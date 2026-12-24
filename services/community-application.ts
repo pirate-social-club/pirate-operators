@@ -3788,14 +3788,14 @@ async function maintainWeb2Community(
       ? await run("lost_posts", async () => {
           const { posting } = firstSongRuntime(env, config, freshAuthority(ports, deployment), deployment),
             clock = env.CLOCK_NOW ?? ports.now,
+            history = ports.publicReads?.configurationHistory,
             danceVerifier = env.DANCE_PRIVATE_V2_SOURCE_JSON
               ? parseCanonicalDanceSourceV2(env.DANCE_PRIVATE_V2_SOURCE_JSON).source.domain.verifier
               : undefined;
-          // First a post whose block was replaced. If the configuration changed
-          // since, it is open again after this and the next one ends it.
+          // First posts that were confirmed and whose block was replaced.
           const [restored, freed] = [
-            await restoreReplacedPosts(posting, { clock, danceVerifier }).then(() => null, (error: unknown) => ({ error })),
-            await freeOutdatedNonce(posting, { clock, history: ports.publicReads?.configurationHistory, danceVerifier })
+            await restoreReplacedPosts(posting, { clock, history, danceVerifier }).then(() => null, (error: unknown) => ({ error })),
+            await freeOutdatedNonce(posting, { clock, history, danceVerifier })
               .then(() => null, (error: unknown) => ({ error })),
           ];
           if (restored && freed) throw new AggregateError([restored.error, freed.error], "lost_posts_failed");

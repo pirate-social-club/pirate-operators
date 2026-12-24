@@ -317,7 +317,7 @@ export type StoredTransaction = Awaited<ReturnType<typeof stored>>;
 
 /** How the transaction ended and what it cost. Absence proves nothing, so this
  * is null until a receipt at a confirmed block says so. */
-async function outcome(tx: StoredTransaction, ports: PostingPorts, head: bigint) {
+export async function outcome(tx: StoredTransaction, ports: PostingPorts, head: bigint) {
   const receipt = await receiptOf(ports, tx.hash);
   if (!receipt || receipt.blockNumber > head) return null;
   const { transaction } = await canonicalReceiptTransaction(ports.client, {
@@ -350,7 +350,7 @@ const report = (event: string, post: StoredPost, tx: StoredTransaction, more: ob
     }),
   );
 
-async function settle(post: StoredPost, tx: StoredTransaction, ports: PostingPorts, cost: bigint) {
+export async function settle(post: StoredPost, tx: StoredTransaction, ports: PostingPorts, cost: bigint) {
   const held = await heldFee(post, ports, tx.maximumFee);
   if (held) await settleBudget(ports.db, post.operation_id + ":fee", [held.key], cost.toString());
 }

@@ -45,10 +45,11 @@ export async function retainCatalogPosting(db:D1Database,p:AcceptedIntent,postin
 }
 export async function retainCatalogChainReceipt(db:D1Database,p:AcceptedIntent) {
   // Join the actual confirmed durable operation. No publisher success assertion.
+  // The first receipt stays: the network may move the post to another block.
   await db.prepare(`UPDATE publication_catalog_obligations SET state='receipt',chain_receipt_json=(
       SELECT result_json FROM external_operations e WHERE e.job_id=publication_catalog_obligations.job_id AND e.step='publication' AND e.status='confirmed'
       AND e.operation_id=json_extract(posting_json,'$.operationId') AND e.provider_id=json_extract(posting_json,'$.transactionHash'))
-    WHERE job_id=? AND intent_sha256=? AND state IN ('posting','receipt') AND EXISTS(SELECT 1 FROM external_operations e
+    WHERE job_id=? AND intent_sha256=? AND state IN ('posting','receipt') AND chain_receipt_json IS NULL AND EXISTS(SELECT 1 FROM external_operations e
       WHERE e.job_id=publication_catalog_obligations.job_id AND e.step='publication' AND e.status='confirmed'
       AND e.operation_id=json_extract(posting_json,'$.operationId') AND e.provider_id=json_extract(posting_json,'$.transactionHash'))`)
     .bind(p.jobId,hashJson(p)).run();

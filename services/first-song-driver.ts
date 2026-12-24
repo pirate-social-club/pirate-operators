@@ -8,7 +8,6 @@ import { catalogOwner } from "../packages/community/owner-policy.ts";
 import { catalogPublication, type CatalogPublicationPorts } from "../packages/community/catalog-publication.ts";
 import { catalogObligation } from "../packages/community/catalog-outbox.ts";
 import { reservationReceipt } from "../packages/recognition/reservation-receipt.ts";
-import { sentAgain } from "./replaced-posts.ts";
 import {
   canonicalPosting,
   canonicalPublication,
@@ -196,19 +195,20 @@ export async function verifyMinedCatalogConfirmWithinOwnerWindow(input: {
     403,
   );
 }
-/** Whether the catalogue has already committed this song to the very post that
- * the network lost and this site sent again. The service compares the block too
- * and would refuse the same post in another one, so its signed answer, which the
- * site verified and kept, stands. The post itself was confirmed anew. */
+/** Whether the catalogue has already committed this song to this very post, and
+ * the network has moved the post to another block since. The service compares the
+ * block too and would refuse it, so its signed answer, which the site verified
+ * and kept, stands. The new receipt was read from the chain before (replaced-posts.ts). */
 async function keptCatalogCommit(db: D1Database, jobId: string, result: OperationResult) {
   const post = await db
     .withSession("first-primary")
-    .prepare("SELECT operation_id,prepared_json FROM external_operations WHERE job_id=? AND step='publication' AND status='confirmed'")
+    .prepare("SELECT operation_id,prepared_json,result_json FROM external_operations WHERE job_id=? AND step='publication' AND status='confirmed'")
     .bind(jobId)
-    .first<{ operation_id: string; prepared_json: string }>();
-  if (!post || !(await sentAgain(db, post.prepared_json))) return false;
+    .first<{ operation_id: string; prepared_json: string; result_json: string }>();
+  if (!post) return false;
   const kept = await catalogObligation(db, jobId);
-  if (kept.state !== "complete" || !kept.posting_json || !kept.promotion_receipt_json) return false;
+  if (kept.state !== "complete" || !kept.posting_json || !kept.promotion_receipt_json ||
+    kept.chain_receipt_json === post.result_json) return false;
   const posting = object(JSON.parse(kept.posting_json)),
     { replay } = JSON.parse(post.prepared_json) as { replay: { transactionHash?: string } },
     receipt = reservationReceipt(object(JSON.parse(kept.promotion_receipt_json)).payload);

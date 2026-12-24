@@ -32,7 +32,6 @@ import { confirmedPost } from "../packages/community/confirmed-post.ts";
 import { OUTDATED_POSTED, isOutdatedPosted } from "../packages/community/outdated-posted.ts";
 import { CONFIGURATION_OUTDATED, PERMISSION_RENEWED, permissionWaits } from "../packages/community/publication-permission.ts";
 import { resumeUnlessWaiting } from "./publication-permission-gate.ts";
-import { sentAgain } from "./replaced-posts.ts";
 import { jobProgress } from "../packages/community/publication-store.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import type {
@@ -226,7 +225,7 @@ export async function communityReleaseApi(
     // The network replaced the block of its post. The site sends it again, so
     // for its author the song is being posted, and nothing is asked of them.
     if (owned.post_json && !["failed", "held"].includes(owned.phase) &&
-        (owned.on_chain ? await postLost(owned.post_json) : await sentAgain(env.DB, owned.post_json))) {
+        owned.on_chain && await postLost(owned.post_json)) {
       const reposting = { ...owned, phase: "publication" }, progress = jobProgress(reposting);
       return reply({
         schema: "pirate.publication-job-view/1",
