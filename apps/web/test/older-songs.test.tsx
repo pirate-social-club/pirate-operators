@@ -181,11 +181,13 @@ test("150 authors keep their names over several pages, and each is asked for onc
 test("a failed page is tried again for somebody who waits at the end", async () => {
   await open("/#/community");
   await soon(() => expect(ends.size).toBeGreaterThan(0));
+  const real = setTimeout;
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   // The page's own work goes on in real time, only its waiting does not.
   const pass = async (ms: number) => {
     await vi.advanceTimersByTimeAsync(ms);
-    for (let n = 0; n < 50; n++) await new Promise<void>((done) => setImmediate(done));
+    // Two frames are drawn between one page and the next.
+    await new Promise((done) => real(done, 40));
   };
   try {
     failing = true;
