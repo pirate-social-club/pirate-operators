@@ -1,0 +1,109 @@
+name: probe-practice-speed
+on:
+  push:
+    branches: ['probe/practice-speed-*-20261224']
+permissions:
+  contents: read
+jobs:
+  web:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            apps/web/package-lock.json
+      - run: |
+          npm ci --ignore-scripts
+          npm ci --ignore-scripts --prefix apps/web
+          npm ci --ignore-scripts --prefix apps/community-wizard
+      - run: npx tsc --noEmit
+      - run: npm run typecheck
+        if: always()
+        working-directory: apps/web
+      - run: npm test
+        if: always()
+        working-directory: apps/web
+      - run: npm run test:components
+        if: always()
+        working-directory: apps/web
+      - run: npm run build && cat dist/budget.json
+        if: always()
+        working-directory: apps/web
+      - run: harness/ci/install-ci-deps.sh apt --profile playwright-chromium --app-dir apps/web --cache-dir "$RUNNER_TEMP/pw-apt"
+        if: always()
+      - run: harness/ci/install-ci-deps.sh playwright-browser --app-dir apps/web
+        if: always()
+      - name: Measure before (the base of the change)
+        if: always()
+        working-directory: apps/web
+        run: |
+          git checkout 3827a798e3f9b5461d79b57dfedb7c34724e0a35 -- src
+          npm run build:live | tail -40
+          npx playwright test --config playwright.live.config.ts --project live --workers 1 practice-speed || true
+          git checkout HEAD -- src
+      - name: Measure after
+        if: always()
+        working-directory: apps/web
+        run: |
+          npm run build:live | tail -40
+          npx playwright test --config playwright.live.config.ts --project live --workers 1 practice-speed
+      - run: npx playwright test --config playwright.live.config.ts --project live
+        if: always()
+        working-directory: apps/web
+      - run: npm run test:e2e:wallet
+        if: always()
+        working-directory: apps/web
+      - run: npm run test:e2e:owner-ui
+        if: always()
+        working-directory: apps/web
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: web-results
+          path: |
+            apps/web/test-results
+            .local/owner-ui-browser-20261111/results
+          include-hidden-files: true
+          if-no-files-found: warn
+  root:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            apps/web/package-lock.json
+            apps/community-wizard/package-lock.json
+      - uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.9.0
+      - run: |
+          npm ci --ignore-scripts
+          npm ci --ignore-scripts --prefix apps/web
+          npm ci --ignore-scripts --prefix apps/community-wizard
+          forge build
+      - run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy ffmpeg
+      - env:
+          TEST_SHARD: 1/1
+        run: |
+          sudo --preserve-env=PATH,HOME,TEST_SHARD unshare --net bash -c '
+            set -euo pipefail
+            ip link set lo up
+            TMPDIR="$(mktemp -d)"
+            PIRATE_TEST_RUN_PARENT="$(mktemp -d /run/pirate-root-tests.XXXXXXXX)"
+            export TMPDIR PIRATE_TEST_RUN_PARENT
+            node --require=./harness/ci/miniflare-sync-wait.cjs --test --test-concurrency=2 test/managed-worker-bundle-pins.test.ts test/community-capabilities-read-budget.test.ts test/public-slow-chain.test.ts test/web2-rewards-scope1.test.ts test/web2-scheduled-reward-reconciliation.test.ts
+          '
