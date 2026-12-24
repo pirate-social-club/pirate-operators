@@ -130,6 +130,9 @@ const LazyLivePaymentPage = lazy(() => import("./live-payment-status.tsx"), {
 const LazyComposerHost = lazy(() => import("../media/community-host.tsx"), {
   export: "CommunityComposerHost",
 });
+const LazyReturnRelease = lazy(() => import("./return-release.tsx"), {
+  export: "ReturnRelease",
+});
 const LazyLiveBroadcastMount = lazy(() => import("./live-broadcast-mount.tsx"), {
   export: "LiveBroadcastMount",
 });
@@ -2434,6 +2437,21 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     />
   );
   const settingsServices = {
+    get returnRelease() {
+      const current = boot() && !settling() ? session() : null;
+      return current?.operator === true
+        ? () => (
+            <DeferredFeatureBoundary
+              feature="On hold"
+              loadingFallback={<></>}
+              exitLabel="Back to community"
+              exitHref="/"
+            >
+              <LazyReturnRelease csrf={current.csrf} />
+            </DeferredFeatureBoundary>
+          )
+        : undefined;
+    },
     get privateHistory() {
       return savedKaraokeHistory.available()
         ? savedKaraokeHistory.download

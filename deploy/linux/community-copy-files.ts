@@ -21,6 +21,8 @@ export const NEEDED_KEYS = [...["channel", "media", "speech", "publisher"].map(n
 export const FILES: Record<CopyRoot, RegExp[]> = {
   state: [
     /^installation-owner\.json$/,
+    // The records of a machine that was lost before. A return keeps them here.
+    /^returned\/((placed|site|plan)\.json|(state|keys|setup)\/([\w.-]+\/)*[\w.-]+)$/,
     /^data\/readiness\/web2-initialize-receipt\.json$/,
     // Keys that host setup makes once. swarm-auth.txt is a token.
     each("inputs/", "(publisher|operator|live-feed|drawing)\\.hex|readback\\.key|server\\.(key|crt)|upstream-ca\\.crt|probe-plan\\.json"),
@@ -93,11 +95,13 @@ const KEY_BINDINGS = new Set(["COMMUNITY_PUBLISHER_PRIVATE_KEY", "DANCE_PUBLISHE
 
 /** Files whose path only the signed policy knows: keys to take, and tokens that
  * stay out even under the name of a file that is otherwise taken. */
-export function policyFiles(policy: Pick<Web2RuntimeBindingPolicy, "graph" | "live" | "telegram" | "pirateNames" | "privatePractice" | "privatePracticeTemplate">) {
-  const { graph, live, telegram, pirateNames } = policy;
+export function policyFiles(policy: Pick<Web2RuntimeBindingPolicy, "graph" | "ingress" | "live" | "telegram" | "pirateNames" | "privatePractice" | "privatePracticeTemplate">) {
+  const { graph, live, telegram, pirateNames } = policy, redirect = policy.ingress?.hnsRedirect;
   const present = (paths: (string | undefined)[]) => [...new Set(paths.filter(path => path !== undefined))];
   const practice = [policy.privatePractice, policy.privatePracticeTemplate];
   return {
+    // The community can come back without these, so their absence is told and refuses nothing.
+    ...(redirect && { handshake: { name: redirect.hnsHostname, key: redirect.tlsKeyFile, certificate: redirect.tlsCertFile } }),
     keys: present([
       graph.readbackKeyFile, graph.tls?.keyFile, graph.tls?.certificateFile,
       ...(graph.secretBindings ?? []).filter(row => KEY_BINDINGS.has(row.name)).map(row => row.path),

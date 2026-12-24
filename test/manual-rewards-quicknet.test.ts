@@ -699,6 +699,57 @@ test(costDuringRead
 }
 
 
+test("a prize transfer is no expense while a drawing is being opened", async () => {
+  const f = await manualRewardsFixture({
+    mode: "quicknet-6343", ticketWallet: "",
+    quicknet: { numerator: "1", denominator: "2", prizeAtomic: "500",
+      delayMs: 50000, sealMarginMs: 5000, verifierCodeHash: rewardHash(11) },
+  });
+  try {
+    await slotSchema(f.db);
+    const p = f.store.profile, funding = rewardHash(220), paid = rewardHash(221);
+    f.transfers.set(funding, {
+      ...f.receipt(funding, p.payoutWallet, "1000"), sender: p.operatorWallet, blockNumber: "90",
+    });
+    await f.payments.fund("funding_003", funding, 2, {
+      kind: "prefunding", sourceUsdcAtomic: "0", sourceTransactionHash: null, feeUsdcAtomic: "0",
+    });
+    // The copy knows the reserved pair. The chain had not confirmed the opening yet.
+    const offers = new RewardOffers(f.store, { ...f.sources,
+      resultSources: { accepted: [p.resultSourceHash], current: p.resultSourceHash },
+      closure: {
+        requires: () => true,
+        scan: async () => assert.fail("no close"),
+        verify: async () => assert.fail("no verification"),
+      },
+      quicknet: {
+        chain: { ...f.chain, balanceAt: async () => "1000" },
+        nextNonce: async () => "7",
+        admit: async () => assert.fail("no admission"),
+        verifySeal: async () => assert.fail("no seal"),
+        verifyRound: async () => assert.fail("no draw"),
+      },
+    }, f.now);
+    const opening = { offerId: "group_song_1", drawingId: "33755832", songKey: rewardHash(1),
+      ticketIds: [], opensAt: f.now() + 1000, cutoffAt: f.now() + 10000 };
+    await offers.reserveOpening(opening);
+    f.transfers.set(paid, { ...f.receipt(paid, f.principals[1].wallet, "500"), payOnce: true });
+    f.setPosition("101");
+    const treasury = new RewardTreasury(f.store, f.chain);
+    assert.equal((await treasury.audit()).unmatched.length, 1);
+    await assert.rejects(treasury.cost("expense_02", paid, 2), { code: "reward_cost_drawing_unfinished", status: 409 });
+    await f.store.statement(
+      `INSERT INTO reward_offers(program_id,offer_id,drawing_id,song_key,cutoff_at,opens_at,purchase_hash,ticket_ids_json,input_hash,purchase_evidence,state)
+       VALUES(?,?,?,?,?,?,?,'[]',?,'{}','no_prize')`, f.store.program, opening.offerId, opening.drawingId,
+      opening.songKey, opening.cutoffAt, opening.opensAt, rewardHash(222), rewardHash(223)).run();
+    await treasury.cost("expense_02", paid, 2);
+    assert.deepEqual(await treasury.unmatched(), []);
+  } finally {
+    await f.dispose();
+  }
+});
+
+
 test("two funded songs cannot consume the same sender pair or open on a seal slot", async () => {
   const f = await manualRewardsFixture({
     mode: "quicknet-6343", ticketWallet: "",
