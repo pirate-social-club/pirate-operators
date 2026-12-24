@@ -851,8 +851,8 @@ function SponsoredSendSheet(
           <Match when={step() === "verification"}>
             <Show when={!error()}>
               <Type>
-                Verify your palm with Very before sending. Your send details
-                will be kept for your return.
+                Verify your palm with the Very.org app before sending. Your send
+                details will be kept for your return.
               </Type>
             </Show>
             <Button disabled={busy()} onClick={() => void verify()}>

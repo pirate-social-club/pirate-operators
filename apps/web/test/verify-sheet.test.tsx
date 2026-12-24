@@ -63,7 +63,9 @@ async function open(device: VerifyDevice, initial: VerifyState = { step: "start"
 const startLine = "You need this to withdraw, vote or comment.";
 const choices = ["Scan your palm", "Scan your passport or ID"];
 const human = "Prove you’re human";
-const palmCode = "QR code for the Very app";
+const palm = "Scan your palm";
+const palmLine = "You must prove you’re a unique human.";
+const palmCode = "QR code for the Very.org app";
 const idCode = "QR code to scan your passport or ID";
 
 const linked = "It’s linked to another account.";
@@ -72,13 +74,13 @@ test.each<[VerifyDevice, string, VerifyState, string, string, string[], string |
   ["desktop", "start", { step: "start" }, human, startLine, [...choices, "Close"], null],
   ["iphone", "start", { step: "start" }, human, startLine, choices, null],
   ["android", "start", { step: "start" }, human, startLine, choices, null],
-  ["desktop", "palm", { step: "scan", method: "palm" }, human, "Scan with the Very app on your phone.", ["Back", "Close"], palmCode],
-  ["iphone", "palm", { step: "scan", method: "palm" }, human, "Use the Very app.", ["Open Very", "Back"], null],
-  ["android", "palm", { step: "scan", method: "palm" }, human, "Use the Very app.", ["Open Very", "Back"], null],
+  ["desktop", "palm", { step: "scan", method: "palm" }, palm, palmLine, ["Back", "Close"], palmCode],
+  ["iphone", "palm", { step: "scan", method: "palm" }, palm, palmLine, ["Open Very.org app", "Back"], null],
+  ["android", "palm", { step: "scan", method: "palm" }, palm, palmLine, ["Open Very.org app", "Back"], null],
   ["desktop", "passport or ID", { step: "scan", method: "id" }, human, "Scan with your phone. Have your passport or ID ready.", ["Back", "Close"], idCode],
   ["iphone", "passport or ID", { step: "scan", method: "id" }, human, "Have your passport or ID ready.", ["Continue", "Back"], null],
   ["android", "passport or ID", { step: "scan", method: "id" }, human, "Have your passport or ID ready.", ["Open ZKPassport", "Back"], null],
-  ["iphone", "waiting for Very", { step: "waiting", method: "palm" }, "Waiting for Very", "", ["Cancel"], null],
+  ["iphone", "waiting for Very.org", { step: "waiting", method: "palm" }, "Waiting for Very.org", "", ["Cancel"], null],
   ["desktop", "waiting for ZKPassport", { step: "waiting", method: "id" }, "Waiting for ZKPassport", "", ["Cancel", "Close"], null],
   ["iphone", "could not check", { step: "unchecked" }, "Couldn’t check", "", ["Try again", "Back"], null],
   ["iphone", "timed out", { step: "expired" }, "Scan timed out", "", ["Try again", "Back"], null],
@@ -153,5 +155,5 @@ test("Arabic reads right to left in Arabic", async () => {
   expect(sheet().getAttribute("dir")).toBe("rtl");
   expect(names()).toEqual(["امسح راحة يدك", "امسح جواز سفرك أو هويتك", "إغلاق"]);
   await ui.show({ step: "waiting", method: "palm" });
-  expect(announced().textContent).toBe("في انتظار Very");
+  expect(announced().textContent).toBe("في انتظار Very.org");
 });

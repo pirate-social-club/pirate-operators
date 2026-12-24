@@ -78,6 +78,10 @@ const checks = [
   ["wallet-screens-reward-operator--winners-phone", 390],
   ["wallet-screens-reward-operator--winners-phone-right-to-left", 390],
   ["wallet-parts-human-check--not-opened-phone", 390],
+  ["wallet-parts-human-check--start-android", 390],
+  ["wallet-parts-human-check--start-phone-arabic", 390],
+  ["wallet-parts-human-check--apple-code-computer", 1280],
+  ["wallet-parts-human-check--apple-code-computer-arabic", 1280],
   ["wallet-parts-human-check--timed-out-phone-arabic", 390],
   ["wallet-parts-human-check--loading-computer", 1280],
   ["wallet-flows-send--details-and-review", 1280],
@@ -222,7 +226,7 @@ async function verifyVisitorVote(page) {
   const dialog = page.getByRole("dialog");
   await up.click();
   await dialog.getByRole("button", { name: "Scan your palm" }).click();
-  await dialog.getByRole("button", { name: "Open Very" }).click();
+  await dialog.getByRole("button", { name: "Open Very.org app" }).click();
   const cancel = dialog.getByRole("button", { name: "Cancel" });
   await expect(cancel).toBeFocused();
   await cancel.click();
@@ -230,7 +234,7 @@ async function verifyVisitorVote(page) {
   await expect(votes).toHaveText("18");
   await up.press("Enter");
   await dialog.getByRole("button", { name: "Scan your palm" }).click();
-  await dialog.getByRole("button", { name: "Open Very" }).click();
+  await dialog.getByRole("button", { name: "Open Very.org app" }).click();
   await expect(up).toHaveAttribute("aria-pressed", "true");
   await expect(votes).toHaveText("19");
   await up.click();
