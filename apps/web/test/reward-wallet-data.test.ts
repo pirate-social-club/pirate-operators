@@ -78,3 +78,29 @@ test("a changing paginated credit list refuses duplicate accounting instead of d
   );
   assert.equal(pages, 2);
 });
+
+test("a claim and a new scan held up by other writers are sent again; another refusal is not", async (t) => {
+  const original = globalThis.fetch;
+  t.after(() => {
+    globalThis.fetch = original;
+  });
+  const sent: string[] = [];
+  let busy = 1;
+  let refusal = "reward_program_busy";
+  globalThis.fetch = async (input) => {
+    sent.push(String(input));
+    return busy-- > 0
+      ? Response.json({ error: refusal }, { status: 503 })
+      : Response.json({ outcome: "accepted" });
+  };
+  const data = rewardsData("fixture-csrf");
+  assert.equal((await data.claim("credit_0001")).outcome, "accepted");
+  assert.deepEqual(sent, Array(2).fill("/api/rewards/credits/credit_0001/claim"));
+  busy = 1;
+  await data.intent();
+  assert.equal(sent.length, 4);
+  busy = 1;
+  refusal = "reward_verification_unavailable";
+  await assert.rejects(data.claim("credit_0001"), { code: refusal, status: 503 });
+  assert.equal(sent.length, 5);
+});

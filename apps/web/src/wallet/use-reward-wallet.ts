@@ -103,6 +103,9 @@ function walletActionNotice(
       localized: true,
     };
   }
+  // Several scans in a row: the account has to wait before the next one.
+  if ((error as { code?: unknown } | null)?.code === "reward_scan_too_soon")
+    return { text: walletStatusMessage(locale, "scanTooSoon"), localized: true };
   if (error instanceof Error && error.message.trim()) {
     return { text: error.message, localized: false };
   }
@@ -563,14 +566,8 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
       return;
     }
     if (next.state === "subject_conflict") {
-      history.replaceState(null, "", "/wallet");
-      setIntent(null);
-      setVerifyingCreditId(null);
-      setVerifierOpened(false);
-      setQr("");
-      // The sheet stays and says so; another scan of this palm changes nothing.
-      setScanProblem("linked");
-      setPromptCreditId(creditId);
+      // Only this scan was refused. The prize can still be claimed with another palm.
+      endScan(creditId, "linked");
       try {
         await refreshWallet(() => currentVerification(serial), true);
       } catch (error) {

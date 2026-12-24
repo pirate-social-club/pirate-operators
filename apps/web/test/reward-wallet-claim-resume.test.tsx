@@ -848,6 +848,50 @@ describe("Wallet claim expiry and opening-state recovery", () => {
     expect(wallet.notice()).toBe(message);
   });
 
+  test("a scan that comes too soon after others says when to try again, and asks for nothing by itself", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    let intentCalls = 0;
+    const unused = async () => {
+      throw Error("unused");
+    };
+    const data: RewardsData = {
+      wallet: async () => makeView(),
+      credits: async () => [makeCredit(false)],
+      claim: async () => ({ outcome: "verification_missing", credit: makeCredit(false) }),
+      intent: async () => {
+        intentCalls += 1;
+        throw Object.assign(Error("That didn’t work. Try again."), {
+          status: 429,
+          code: "reward_scan_too_soon",
+        });
+      },
+      poll: unused,
+      operator: unused,
+      operation: unused,
+    };
+    const host = mount(() => (
+      <LiveRewardWallet csrf="csrf-too-soon" onExit={() => {}} data={data} />
+    ));
+    await vi.advanceTimersByTimeAsync(0);
+    Array.from(host.querySelectorAll("button"))
+      .find((b) => b.textContent?.trim() === "Claim")!
+      .click();
+    await confirmClaim();
+    await vi.advanceTimersByTimeAsync(0);
+    Array.from(
+      document.body.querySelectorAll<HTMLButtonElement>('[role="dialog"] button'),
+    )
+      .find((b) => b.textContent?.trim() === "Open Very")!
+      .click();
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[role="dialog"]')?.textContent).toBe(
+        "Couldn’t checkTry again in a minute.Try againCancel",
+      );
+    });
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(intentCalls).toBe(1);
+  });
+
   test("state === 'opening' with null launch_url from intent() or poll() says that Very didn’t open, stops polling and leaves a clean /wallet", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     let intentCalls = 0;

@@ -135,6 +135,8 @@ export interface LiveBroadcastFlowProps {
   readonly resumeHost?: ActiveLiveHost;
   /** Setup-time advisory shown before Go live, such as browser streaming support. */
   readonly setupNotice?: string;
+  /** The title typed so far, which outlives a look at another kind of post. */
+  readonly typedTitle?: { readonly read: () => string; readonly keep: (title: string) => void };
 }
 
 function requestId() {
@@ -185,7 +187,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   const locale = liveStatusLocale(), words = liveHostCatalog(locale);
   const [stream, setStream] = createSignal<MediaStream | null>(null);
   const [facingMode, setFacingMode] = createSignal<"user" | "environment">("user");
-  const [title, setTitle] = createSignal(props.initialSetup?.title ?? "");
+  const [title, setTitle] = createSignal(untrack(() => props.initialSetup?.title ?? props.typedTitle?.read() ?? ""));
   const [setup, setSetup] = createSignal<LiveSetupView | null>(props.initialSetup ?? null);
   const [host, setHost] = createSignal<HostPhase>({ phase: "preview" });
   const phase = () => host().phase;
@@ -1135,7 +1137,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
         </Match>
         <Match when={naming()}>
           <LiveTitle busy={busy()} error={error()} next="toCamera" notices={props.setupNotice ? [props.setupNotice] : []}
-            onClose={props.onClose} onContinue={() => { setError(""); setTitled(true); }} onTitle={setTitle}
+            onClose={props.onClose} onContinue={() => { setError(""); setTitled(true); }} onTitle={(text) => { setTitle(text); props.typedTitle?.keep(text); }}
             phone={phone()} title={title()} waiting={!asked()} />
         </Match>
         <Match when={stalled()}>

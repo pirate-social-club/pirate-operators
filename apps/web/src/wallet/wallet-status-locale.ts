@@ -17,6 +17,7 @@ const walletEn = {
   refreshFailedLine: "These are the numbers from before.",
   networkAction:
     "Could not reach the community. Check your connection and try again.",
+  scanTooSoon: "Try again in a minute.",
   stepFailed: "This step could not complete. Refresh to check again.",
   palmLinkIncomplete:
     "This palm verification link is incomplete. Press Claim to start again.",
@@ -83,6 +84,7 @@ const walletAr: MessageCatalog<WalletStatusKey> = {
   refreshFailedLine: "هذه هي الأرقام السابقة.\u200f",
   networkAction:
     "تعذّر الوصول إلى المجتمع. تحقّق من اتصالك وحاول مرة أخرى.",
+  scanTooSoon: "حاول مرة أخرى بعد دقيقة.",
   stepFailed: "تعذّر إكمال هذه الخطوة. حدّث المحفظة للتحقّق مرة أخرى.",
   palmLinkIncomplete:
     "رابط التحقّق براحة اليد غير مكتمل. اضغط على «المطالبة» للبدء من جديد.",

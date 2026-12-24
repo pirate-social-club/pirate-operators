@@ -37,7 +37,7 @@ const WAITS: Record<WaitKind, { title: string; line: string }> = {
   registering: { title: "Registering your community", line: "This can take several minutes." },
   activating: { title: "Turning on publishing", line: "This can take a few minutes." },
   "activating-activities": {
-    title: "Turning on Study, Karaoke, and Dance",
+    title: "Turning on Study, Karaoke and Dance",
     line: "This can take a few minutes.",
   },
   resuming: { title: "Picking up where setup stopped", line: "This takes a moment." },
