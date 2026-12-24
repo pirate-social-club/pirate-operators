@@ -349,7 +349,8 @@ test("a refused playlist costs only itself, and the next one carries the live on
   const f = await httpCapture((path, n) => path === "live.m3u8" && n === 1
     ? Response.json({ error: "invalid_live_media" }, { status: 400 }) : Response.json({ received: true }));
   await f.publish();
-  await vi.advanceTimersByTimeAsync(2_000);
+  // Nothing waits for an answer after the refusal, so a slow encoder is no failed upload.
+  await vi.advanceTimersByTimeAsync(25_000);
   expect(f.failed).not.toHaveBeenCalled();
   await f.emit("segment-2.m4s", "second");
   await f.emit("live.m3u8", later(2));
