@@ -55,8 +55,10 @@ export function assertVacant(plan: ReturnType<typeof resourcesFor>, account: Row
 }
 
 /** Whether the account still has the Workers and queues of a saved inventory.
- * A Worker that was deployed again has another time. */
-export function sameAccount(inventory: Row, live: Row) {
+ * A Worker that was deployed again has another time. Closing registration deploys
+ * that service's own Worker again, beside these looks, and reads it back itself.
+ * So its time does not count. That it is still there does. */
+export function sameAccount(inventory: Row, live: Row, registrationWorker: string | null) {
   const { reads } = inventory;
   check(Array.isArray(reads));
   const listed = (path: string): Row[] => {
@@ -68,7 +70,8 @@ export function sameAccount(inventory: Row, live: Row) {
       return result.map(object);
     });
   };
-  const workers = (rows: Row[]) => rows.map(row => canonical([row.name, row.deployed_on ?? null])).sort();
+  const workers = (rows: Row[]) => rows.map(row => canonical([row.name,
+    row.name === registrationWorker ? "closing" : row.deployed_on ?? null])).sort();
   check(Array.isArray(live.deployed) && Array.isArray(object(live.names).queues));
   return canonical([workers(listed("/workers/workers")), listed("/queues").map(row => String(row.queue_name)).sort()]) ===
     canonical([workers(live.deployed.map(object)), [...object(live.names).queues as string[]].sort()]);

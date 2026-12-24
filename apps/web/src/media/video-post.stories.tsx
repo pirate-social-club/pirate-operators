@@ -309,6 +309,42 @@ export const ChooseFileComputer: Story = {
   },
 };
 
+export const ChooseSongComputer: Story = {
+  name: "Choose a song, computer",
+  beforeEach: device(false),
+  render: () => <VideoPost />,
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement);
+    await expect(await page.findByText("North Pier")).toBeInTheDocument();
+    await expect(page.getByText("Pick a song first")).toBeInTheDocument();
+    await expect(page.getByRole("button", { name: "Next" })).toBeDisabled();
+  },
+};
+
+export const ReviewComputer: Story = {
+  name: "Review, computer",
+  beforeEach: device(false),
+  render: () => <VideoPost song />,
+  play: async ({ canvasElement }) => {
+    await userEvent.click(await button(canvasElement, "Next"));
+    await button(canvasElement, "Choose a video");
+    await userEvent.upload(
+      canvasElement.querySelector<HTMLInputElement>('input[type="file"]')!,
+      new File([new Uint8Array(8)], "take.mp4", { type: "video/mp4" }),
+    );
+    await button(canvasElement, "Post");
+    // The way back asks for another file and keeps the song.
+    await userEvent.click(await button(canvasElement, "Choose another video"));
+    await button(canvasElement, "Choose a video");
+    await userEvent.upload(
+      canvasElement.querySelector<HTMLInputElement>('input[type="file"]')!,
+      new File([new Uint8Array(8)], "take.mp4", { type: "video/mp4" }),
+    );
+    await button(canvasElement, "Post");
+    await button(canvasElement, "Change song");
+  },
+};
+
 /** The saved take on its way up; the simulated server never answers the bytes. */
 function UploadingPost() {
   let saved: MediaAttempt | null = null;

@@ -292,6 +292,8 @@ test("owner broadcasts through the local community service and the public feed l
     await page.goto(origin);
     await page.getByRole("button", { name: "Post", exact: true }).click();
     await page.getByRole("button", { name: "Live", exact: true }).click();
+    await page.getByLabel("Live title").fill(title);
+    await page.getByRole("button", { name: "Continue", exact: true }).click();
     const preview = page.locator("[data-live-broadcast] video");
     await expect.poll(() => preview.evaluate((node: HTMLVideoElement) =>
       (node.srcObject as MediaStream | null)?.getTracks().filter(track => track.readyState === "live").length ?? 0),
@@ -302,7 +304,6 @@ test("owner broadcasts through the local community service and the public feed l
       const { sampleRate, channelCount } = stream.getAudioTracks()[0]!.getSettings();
       return { width, height, frameRate, sampleRate, channelCount };
     });
-    await page.getByLabel("Live title").fill(title);
     const goLiveResponsePromise = page.waitForResponse(response => response.url().includes("/go-live") && response.request().method() === "POST");
     await page.getByRole("button", { name: "Go live", exact: true }).click({ timeout: 20_000 });
     const goLiveBody = await (await goLiveResponsePromise).json() as { broadcast: { id: string; postPath: string } };
@@ -817,6 +818,7 @@ test("publisher lease recovery admits one watchable post while browsers stay idl
     await page.getByRole("button", { name: "Post", exact: true }).click();
     await page.getByRole("button", { name: "Live", exact: true }).click();
     await page.getByLabel("Live title").fill(title);
+    await page.getByRole("button", { name: "Continue", exact: true }).click();
     const goLiveResponsePromise = page.waitForResponse(response => response.url().includes("/go-live") && response.request().method() === "POST");
     await page.getByRole("button", { name: "Go live", exact: true }).click({ timeout: 20_000 });
     const goLiveBody = await (await goLiveResponsePromise).json() as { broadcast: { id: string; postId: string; postPath: string } };
@@ -973,6 +975,7 @@ test("host retries a lost service acknowledgement and still finishes replay", as
     await page.getByRole("button", { name: "Post", exact: true }).click();
     await page.getByRole("button", { name: "Live", exact: true }).click();
     await page.getByLabel("Live title").fill("Recovered host upload");
+    await page.getByRole("button", { name: "Continue", exact: true }).click();
     const goLiveResponsePromise = page.waitForResponse(response => response.url().includes("/go-live") && response.request().method() === "POST");
     await page.getByRole("button", { name: "Go live", exact: true }).click({ timeout: 20_000 });
     const goLiveBody = await (await goLiveResponsePromise).json() as { broadcast: { id: string; postId: string; postPath: string } };
@@ -1098,6 +1101,7 @@ test("a second End click after an outage re-uploads the closing playlist and fin
     await page.getByRole("button", { name: "Post", exact: true }).click();
     await page.getByRole("button", { name: "Live", exact: true }).click();
     await page.getByLabel("Live title").fill("Recovered end broadcast");
+    await page.getByRole("button", { name: "Continue", exact: true }).click();
     const goLiveResponsePromise = page.waitForResponse(response => response.url().includes("/go-live") && response.request().method() === "POST");
     await page.getByRole("button", { name: "Go live", exact: true }).click({ timeout: 20_000 });
     const goLiveBody = await (await goLiveResponsePromise).json() as { broadcast: { id: string; postId: string; postPath: string } };
@@ -1254,6 +1258,7 @@ const goLive = async (page: Page, title: string) => {
   await page.getByRole("button", { name: "Post", exact: true }).click();
   await page.getByRole("button", { name: "Live", exact: true }).click();
   await page.getByLabel("Live title").fill(title);
+  await page.getByRole("button", { name: "Continue", exact: true }).click();
   const started = page.waitForResponse(response => response.url().includes("/go-live") && response.request().method() === "POST");
   await page.getByRole("button", { name: "Go live", exact: true }).click({ timeout: 20_000 });
   const { broadcast } = await (await started).json() as { broadcast: { postPath: string } };

@@ -112,6 +112,8 @@ import {
 import type { Web2LaunchConfiguration } from "./web2-launch.ts";
 
 export const PUBLISHING_ACTIVATION_SAFETY_MARGIN_MS = 30_000;
+/** How long an operation waits for the service's own watcher. */
+const APP_WATCH_WAIT_MS = 10_000;
 
 /** Minimum host-admission time remaining (ms) required before starting a
  * previously stopped container to activate publishing and verify capabilities. */
@@ -713,6 +715,7 @@ export async function createWeb2Installation(
   }
   let closed = false,
     busy = false,
+    watcherWorks = false,
     edge: Awaited<ReturnType<typeof startPublicIngress>> | undefined;
   let ingressFailure: IngressStartupFailure | undefined;
   let inFlightActivation:
@@ -730,9 +733,15 @@ export async function createWeb2Installation(
     assert(!closed && !signal?.aborted, "web2_installer_closed_or_cancelled");
     await lease.assertHeld();
   };
-  const exclusive = async <T>(action: () => Promise<T>) => {
+  /** One operation at a time; a second one is refused. The service's own watcher
+   * is waited for, because nobody asked for its work and it mostly ends within
+   * a second. Only the first operation that waited goes on. */
+  const exclusive = async <T>(action: () => Promise<T>, byWatcher = false) => {
+    if (watcherWorks && !byWatcher)
+      await untilStopped(Promise.race([idle, delay(APP_WATCH_WAIT_MS, undefined, { ref: false })]));
     assert(!busy, "web2_installation_operation_in_progress");
     busy = true;
+    watcherWorks = byWatcher;
     idle = new Promise<void>((resolve) => {
       finish = resolve;
     });
@@ -740,6 +749,7 @@ export async function createWeb2Installation(
       return await action();
     } finally {
       busy = false;
+      watcherWorks = false;
       finish();
     }
   };
@@ -772,7 +782,7 @@ export async function createWeb2Installation(
   };
   const appWatch = createWeb2AppWatch({
     busy: () => busy || closed || signal?.aborted === true,
-    repair: () => exclusive(repairStoppedApp),
+    repair: () => exclusive(repairStoppedApp, true),
     answers: () => new Promise<boolean>((resolve) => {
       const { hostname, port } = new URL(ingress.upstream);
       const socket = connect({ host: hostname, port: Number(port), timeout: 2_000 });
@@ -1288,14 +1298,21 @@ export async function createWeb2Installation(
     }
   }
   /** Checks the authority right before a start and once more after it. A caller
-   * whose ingress already runs gets one check. Returns the last one. */
+   * whose ingress already runs gets one check. `justMade` is the full check that
+   * the caller made with nothing in between. It serves as the one before the
+   * first start, and never after it or for a second try. Returns the last one. */
   async function ensurePublicIngress(
     current: () => Promise<HostCheck>,
     whileRunning = current,
+    justMade?: HostCheck,
   ) {
     let last: HostCheck | undefined;
-    const check = async () => { last = await current(); };
+    const check = async () => {
+      last = justMade ?? await current();
+      justMade = undefined;
+    };
     if (edge) {
+      justMade = undefined;
       last = await whileRunning();
       const actual = await processIdentity(edge.identity.hostPid);
       if (actual === null) edge = undefined;
@@ -1348,7 +1365,7 @@ export async function createWeb2Installation(
     const finished = await finishCommunityReturn({
       ...(paidOwner && hostWallet ? { live: { paidOwner, hostWallet } } : {}),
       maintenance: selected.target.maintenanceDirectory, plans: selected.planDirectory, hostFingerprint: selected.hostFingerprint,
-      stores: { database: release.graph.stateRoots.database!, telegram: release.graph.stateRoots.telegram,
+      stores: { database: release.graph.stateRoots.database!, objects: release.graph.stateRoots.objects, telegram: release.graph.stateRoots.telegram,
         // The signed release names no store of a practice that is switched on later.
         operator: release.graph.stateRoots.operator ?? selected.privatePracticeTemplate?.learning?.karaokeOperator?.stateRoot },
       plan: nativeCanonical({ schema: "pirate.web2-native-application-original/1", record,
@@ -1558,11 +1575,15 @@ export async function createWeb2Installation(
         // If nothing had to be started, that check is also the one before the
         // first question to the application.
         let justChecked = checked !== undefined && running === checked;
+        // The wait ends with a full check, right after the application's answer.
+        let atAnswer: HostCheck | undefined;
         const probe = await waitForUpstreamReadiness(body, originalBody, async (answered) => {
+          atAnswer = undefined;
           if (justChecked) justChecked = false;
-          else await (answered ? current() : here());
+          else if (answered) atAnswer = await current();
+          else await here();
         });
-        checked = await ensurePublicIngress(current);
+        checked = await ensurePublicIngress(current, current, atAnswer);
         // A running reply lets the Wizard register in this same request.
         // An address that stays unavailable gets the ordinary observation.
         if (neverStarted && !selected.activeUpgrade) {
@@ -2288,7 +2309,9 @@ export async function createWeb2Installation(
             "web2_activation_companion_changed",
             409,
           );
-        const after = await current();
+        // The host only: observation() below makes the full check once more
+        // before anything is recorded.
+        const after = await here();
         for (const row of after.resources) {
           insist(
             row.actual !== null &&

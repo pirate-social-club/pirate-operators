@@ -17,6 +17,13 @@ afterEach(() => {
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
+const onPhone = () =>
+  vi.stubGlobal("matchMedia", (media: string) => ({
+    matches: true,
+    media,
+    addEventListener() {},
+    removeEventListener() {},
+  }));
 function setup() {
   const server = service(), store = browser();
   const open = () => {
@@ -313,6 +320,7 @@ describe("a draft", () => {
   });
 
   test("comes back on the song form after the composer is closed", async () => {
+    onPhone(); // where New post asks for the file
     const server = service(), store = browser();
     const page = tab(server, store, { video: true });
     tabs.push(page);
@@ -1014,6 +1022,7 @@ test("keeps reading when the first look at an accepted song is lost", async () =
 });
 
 test("after Post another song the form stays, and the next visit starts at New post", async () => {
+  onPhone(); // where New post asks for the file
   const server = service(), store = browser();
   const page = tab(server, store, { video: true });
   tabs.push(page);

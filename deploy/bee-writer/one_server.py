@@ -12,7 +12,7 @@ import re
 import subprocess
 import time
 
-from writer_binding import Stop, compact, require, strict_json
+from writer_binding import BindingFile, Stop, compact, require, strict_json
 
 GIB = 1024 ** 3
 DISK = 8 * GIB  # Bee's own disk. Its cache is limited to about 2 GB of this.
@@ -115,6 +115,17 @@ class OneServerHost:
 
     def limit(self):
         self.run(["/usr/sbin/nft", "-f", str(self.etc / "network.nft")], "network_limit_failed")
+
+    def records(self):
+        """Whether the proxy can take an upload: the installer's own check of its record of paid storage. Read only."""
+        kept = BindingFile()
+        try:
+            kept.c = strict_json((self.etc / CHOICES).read_bytes(), "choices_invalid")
+            kept.proxy = self.account("pirate-writer-proxy")
+            kept.binding_kept(self.bindings)
+            return True
+        except (Stop, OSError):
+            return False
 
     def ask(self, path):
         """One answer of Bee, or None."""
@@ -228,6 +239,10 @@ ExecStart=/usr/bin/python3 -I -B {self.h.library / 'install-writer.py'} --watch
         self.h.systemctl("daemon-reload")
         self.h.systemctl("enable", "--now", WATCH + ".timer")
 
+    def viewers(self):
+        """All viewers together. A quarter of the line stays for the site, and Bee's own rate is not theirs either."""
+        return {"viewerMbit": self.c["lineMbit"] * 3 // 4 - RATE * 8} if "site" in self.c else {}
+
     def known_sites(self):
         """The site's entry, as the site's setup handed it over."""
         path = self.h.etc / SITES
@@ -257,6 +272,9 @@ def status(host):
         return {**row, "status": "disk_missing", "say": "The writer's own disk is not mounted. The site runs, but Live does not."}
     free = host.room(host.data)
     row["freeMiB"] = free // 1024 ** 2
+    if not host.records():
+        return {**row, "status": "records_damaged", "say": "The writer's record of paid storage is missing or damaged, so it takes no upload "
+                "and nobody can pay for a new Live. See README.md of the writer, section 'Lost or damaged binding file'."}
     ready, chain, peers = host.ask("/readiness"), host.ask("/chainstate"), host.ask("/peers")
     chain = chain if type(chain) is dict else {}
     block, tip = chain.get("block"), chain.get("chainTip")
@@ -283,15 +301,17 @@ def watch(host, run=Path("/run/pirate-writer"), now=time.time):
     seen = status(host)
     if seen["status"] == "not_installed":
         return seen
-    if not host.limited():  # Another program emptied the firewall.
-        host.limit()
+    # The report first: a firewall that cannot be repaired must not silence it.
     run.mkdir(mode=0o755, exist_ok=True)
     run.chmod(0o755)
     full = seen["status"] == "disk_missing" or seen.get("freeMiB", 0) * 1024 ** 2 < DISK_LOW
     new = run / "room.json.new"
-    new.write_text(compact({"schema": "pirate.writer-room/1", "site": seen["site"], "full": full, "at": int(now() * 1000)}))
+    new.write_text(compact({"schema": "pirate.writer-room/1", "site": seen["site"], "full": full,
+                            "records": seen["status"] != "records_damaged", "at": int(now() * 1000)}))
     new.chmod(0o644)
     os.replace(new, run / "room.json")
+    if not host.limited():  # Another program emptied the firewall.
+        host.limit()
     return seen
 
 

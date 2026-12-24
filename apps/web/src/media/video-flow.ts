@@ -592,7 +592,11 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
                     ? videoPostText("uploading")
                     : videoPostText("tryAgain"),
     posted: exit,
-    clearPreviewUrls,
+    /** Takes the chosen file away, and its preview only with it. */
+    dropFile: () => {
+      send({ type: "BACK_FROM_REVIEW" });
+      if (actor.getSnapshot().context.file === null) clearPreviewUrls();
+    },
     openSongSheet: () => send({ type: "OPEN_SONG" }),
     confirmSound: () => send({ type: "CONTINUE" }),
     chooseFile: (file?: File) => {

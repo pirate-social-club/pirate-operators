@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import {open,readFile,lstat,readdir,realpath} from "node:fs/promises";
+import {readFile,lstat,readdir,realpath} from "node:fs/promises";
 import {join,dirname} from "node:path";
-import {createHash} from "node:crypto";
 import {canonicalDigest,canonicalPublicKeyIdentity,readPrivateJSON,verifyRecord,type SignedRecord,type TrustAnchor} from "./installed-records.ts";
+import {readInstalledFiles} from "./installed-file-reader.ts";
 import {immutableRecord} from "./installed-records.ts";
 import {type OperationLease} from "./backend-state.ts";
 import {type NativeGraph,renderFullNativeConfig} from "./full-native-config.ts";
@@ -19,20 +19,6 @@ export interface FullRelease {
 export interface Web2BootstrapRelease extends Omit<FullRelease,"schema"|"graph"|"requiredRoles"> {
   schema:"pirate.linux-web2-bootstrap-release/1";
 }
-const digest=(bytes:Uint8Array)=>createHash("sha256").update(bytes).digest("hex");
-/** The caller owns the buffer and must not share it between concurrent calls.
- * A new buffer per chunk leaves the startup processes holding that memory. */
-const digestFile=async(path:string,buffer:Uint8Array,signal?:AbortSignal)=>{
-  const hash=createHash("sha256"),file=await open(path,"r");
-  try{
-    for(;;){
-      signal?.throwIfAborted();
-      const {bytesRead}=await file.read(buffer,0,buffer.byteLength,null);
-      if(bytesRead===0)return hash.digest("hex");
-      hash.update(buffer.subarray(0,bytesRead));
-    }
-  }finally{await file.close();}
-};
 export function installedExecutionPaths(release:FullRelease|Web2BootstrapRelease) {
   assert(release.root.startsWith("/") && release.sourceRoot===join(release.root,"source"),"single_installed_source_root_required");
   if("graph" in release)assert(release.graph.releaseRoot===release.root,"single_installed_release_root_required");
@@ -114,23 +100,20 @@ async function verifyInstalledArtifacts(release:FullRelease|Web2BootstrapRelease
   }
   await walk(release.root,"");assert.deepEqual(found.sort(),expected,"complete_release_pathset_changed");
   // The immutable inventory can contain tens of thousands of small dependency
-  // files. Bound concurrent reads instead of serializing every filesystem
-  // round-trip; check every original byte/path/mode and settle all reads before
-  // returning or refusing. There is no cached or skipped verification.
-  const entries=Object.entries(release.files);let next=0;
-  const verified=await Promise.allSettled(Array.from({length:Math.min(8,entries.length)},async()=>{
-   const buffer=Buffer.allocUnsafeSlow(64*1024); // one per worker, reused for every file it reads
-   for(;;){signal?.throwIfAborted();const index=next++;if(index>=entries.length)return;const [path,sha]=entries[index]!;
-    assert(!path.startsWith("/") && path.split("/").every(x=>x && x!=="." && x!==".."));
-    const file=join(release.root,path),{s,state}=await pathState(file);assert(s.isFile() && !s.isSymbolicLink());
-    assert.equal(await realpath(file),file,"installed_symlink_ancestor_refused");
-    assert(!(s.mode&0o222n),"immutable_installed_file_required");
-    assert.equal(await digestFile(file,buffer,signal),sha,"complete_release_bytes_changed");
-    states.set(path,state);filesVerified++;
-   }
-  }));
-  const failures=verified.filter((result):result is PromiseRejectedResult=>result.status==="rejected");
-  if(failures.length)throw failures[0]!.reason;
+  // files, so all cores read and hash them. Every original byte, path and mode
+  // is compared here, and no reader is left when this returns or refuses. There
+  // is no cached or skipped verification.
+  const entries=Object.entries(release.files);
+  for(const [path] of entries)assert(!path.startsWith("/") && path.split("/").every(x=>x && x!=="." && x!==".."));
+  const files=entries.map(([path])=>join(release.root,path));
+  await readInstalledFiles(files,(index,read)=>{
+    const [path,sha]=entries[index]!;
+    assert(read.regular);
+    assert.equal(read.realPath,files[index],"installed_symlink_ancestor_refused");
+    assert(!read.writable,"immutable_installed_file_required");
+    assert.equal(read.sha256,sha,"complete_release_bytes_changed");
+    states.set(path,read.state);filesVerified++;
+  },signal);
   for(const [path,sha] of Object.entries(release.sourceHashes)) {
     assert(!path.startsWith("/") && path.split("/").every(x=>x && x!=="." && x!==".."));
     assert.equal(release.files["source/"+path],sha,"installed_authored_source_missing");

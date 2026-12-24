@@ -126,6 +126,12 @@ export async function timed<T>(dir: string, name: string, run: () => Promise<T>)
       JSON.stringify({ name, startedAtMs, ms: Math.round(performance.now() - start), ok }) + "\n", { mode: 0o600 });
   }
 }
+/** How long to wait before looking again for what the owner does. The owner is
+ * usually there: every second for ten minutes, and then every three. */
+export function looks() {
+  const began = performance.now();
+  return () => performance.now() - began < 600_000 ? 1000 : 3000;
+}
 export const fresh = () => randomBytes(16).toString("hex");
 export function check(value: unknown): asserts value {
   insist(Boolean(value), "break_unconfirmed");

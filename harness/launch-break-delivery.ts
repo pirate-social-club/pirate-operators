@@ -2,7 +2,7 @@ import { lstat } from "node:fs/promises";
 import { join } from "node:path";
 import { bytes32, exact, hashJson, object } from "../packages/community/common.ts";
 import { createJSON } from "../deploy/linux/backend-state.ts";
-import { check, evidence, read, remember, type Context } from "./launch-break-inputs.ts";
+import { check, evidence, looks, read, remember, type Context } from "./launch-break-inputs.ts";
 import { ensureApprovals } from "./launch-break-approvals.ts";
 import { bindings, comparisons, windowOpen } from "./launch-break-rules.ts";
 import { dispatch, type Records } from "./launch-break-dispatch.ts";
@@ -87,8 +87,7 @@ export async function deliver(ctx: Context, records: Records) {
   }, evidence(state("initialized"), state("sealed")), async () => {
     // A finished seal needs no approval any more, however late the program goes on.
     if (await sealedAlready()) return;
-    await guard("init");
-    await guard("seal");
+    await guard("init", "seal");
   });
   const packet = await read(state("sealed")), sealDigest = hashJson(packet);
   check(packet.commitment === commitment);
@@ -116,6 +115,7 @@ export async function deliver(ctx: Context, records: Records) {
     for (;;) {
       const receipt = await io.host(p, "receipt", { receiver, packet });
       if (receipt.error === "install_receipt_unavailable") {
+        // Unlike the others, this look starts a program on the server.
         await io.wait(3000);
         continue;
       }
@@ -133,10 +133,10 @@ export async function deliver(ctx: Context, records: Records) {
     io.notice("Receipt saved. " + (learning
       ? "Do approval 4 as soon as its batch is compared. Its restart also starts publishing, and this program goes on after it."
       : "Waiting for approval 3 and its attachment."));
-    for (;;) {
+    for (const next = looks(); ;) {
       const records = await io.host(p, "activation");
       if (records.waiting === true) {
-        await io.wait(3000);
+        await io.wait(next());
         continue;
       }
       await remember(stateDir, active, object(records.activation));
@@ -147,7 +147,7 @@ export async function deliver(ctx: Context, records: Records) {
   }, evidence(state(active), state(active + "-applied")));
 
   const finish = await approvals("finish");
-  const ready = async () => { await finish("attach"); await finish("health"); };
+  const ready = () => finish("attach", "health");
   await step("attach-health", "repeat", async () => machine("attach-health", ready), evidence(path("attach-health-1")), ready);
   io.notice("Publishing health confirmed. Revoke the creation token. Continue at Hand over to the permanent service.");
 }

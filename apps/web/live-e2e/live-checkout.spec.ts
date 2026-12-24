@@ -42,6 +42,13 @@ async function expectPaymentLink(page: Page) {
   await expect(card(page).getByText("Price held until")).toBeVisible();
   expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(payment);
 }
+async function expectInvitation(page: Page) {
+  await page.context().grantPermissions(["clipboard-read", "clipboard-write"], { origin });
+  await expect(card(page).getByText("Evening session", { exact: true })).toBeVisible();
+  await button(page, "Copy link").click();
+  await expect(button(page, "Copied")).toBeVisible();
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(invitation);
+}
 const invitation = origin + "/#/live-invite/" + invite;
 const payment = origin + "/#/live-payment/" + handle;
 
@@ -86,7 +93,8 @@ function checkout(publicPhase: "review" | "expired" | "preparing" = "review") {
       if (path === "/api/live/reserved-setup") {
         expect(host && method === "GET").toBe(true);
         if (state.failed) return json({}, 503);
-        return json({ setupId: state.reserved ? setup().id : null });
+        return json(state.reserved ? { setupId: setup().id } : { setupId: null, ...(store.setups.size
+          ? { invitation: { title: setup().title, reservationPath: "/api/live/setup/reserve/" + invite } } : {}) });
       }
       if (path.endsWith("/go-live")) {
         expect(host && state.ready && method === "POST").toBe(true);
@@ -147,6 +155,12 @@ function checkout(publicPhase: "review" | "expired" | "preparing" = "review") {
         return json({ handle, chainId: 100, funding: { ...terms, transactions: [], phase: "review",
           review: state.drift ? { ...review, owner: payer } : review } });
       }
+      if (path.startsWith("/api/live/payment-progress/" + handle + "/")) {
+        expect(method).toBe("POST");
+        expect(path).toMatch(/\/(?:opened|sent)$/);
+        expect(payerOf(req, "live-payment/" + handle)).toBe(payer);
+        return json({ recorded: true });
+      }
       if (path === "/api/live/payment-confirmation/" + handle) {
         expect(method).toBe("POST");
         const by = payerOf(req, "live-payment/" + handle);
@@ -170,8 +184,12 @@ test("a paid host recovers the same reservation and waits for private readiness 
   await visit(page, "host", origin);
   await button(page, "Post").click();
   await page.getByLabel("Live title").fill("Evening session");
-  await button(page, "Create invitation").click();
-  await expect(page.getByLabel("Invitation link")).toHaveValue(invitation);
+  await button(page, "Continue to payment").click();
+  await expectInvitation(page);
+  // A reload, or another device, comes back to the same invitation.
+  await page.reload();
+  await expectInvitation(page);
+  expect(store.setups.size).toBe(1);
   expect(state.camera).toBe(0);
   await expect(button(page, "Go live")).toHaveCount(0);
   const sponsor = await browser.newPage();
@@ -183,10 +201,8 @@ test("a paid host recovers the same reservation and waits for private readiness 
     await expect(sponsor.getByText(/Ask the host for the payment link/)).toBeVisible();
     await expect(button(sponsor, "Go live")).toHaveCount(0);
   } finally { await sponsor.close(); }
-  await button(page, "Check reservation").click();
-  await expect(button(page, "Show payment link")).toBeVisible();
-  expect(state.issued).toBe(false);
-  await button(page, "Show payment link").click();
+  // The page finds the reservation by itself, and issues its link once.
+  await comeBack(page);
   await expectPaymentLink(page);
   await page.reload();
   await expectPaymentLink(page);
@@ -204,7 +220,7 @@ test("a paid host recovers the same reservation and waits for private readiness 
   await expect(details(page)).toHaveAttribute("href", purchaseUrl);
   await expect(button(page, "Open camera")).toBeVisible();
   await button(page, "Open camera").click();
-  await expect(page.getByLabel("Live title")).toHaveValue("Evening session");
+  await expect(page.getByRole("heading", { name: "Evening session" })).toBeVisible();
   await expect(button(page, "Go live")).toBeEnabled();
   expect(state.camera).toBe(1);
   await page.route(origin + "/api/live/payment-confirmation/" + handle,
@@ -231,8 +247,8 @@ test("an unavailable paid lookup on the publisher path never becomes free setup"
   state.failed = false;
   await button(page, "Try again").click();
   await page.getByLabel("Live title").fill("Host pays");
-  await button(page, "Create invitation").click();
-  await expect(button(page, "Check reservation")).toBeVisible();
+  await button(page, "Continue to payment").click();
+  await expect(button(page, "Copy link")).toBeVisible();
   await expect(button(page, "Reserve for myself")).toHaveCount(0);
 });
 
@@ -643,10 +659,10 @@ test("an unsupported host can share a reservation but cannot start or spend it",
   await button(page, "Post").click();
   await expect(page.getByText(/This browser may not stream/)).toBeVisible();
   await page.getByLabel("Live title").fill("Evening session");
-  await button(page, "Create invitation").click();
+  await button(page, "Continue to payment").click();
+  await expect(button(page, "Copy link")).toBeVisible();
   state.reserved = true;
-  await button(page, "Check reservation").click();
-  await button(page, "Show payment link").click();
+  await comeBack(page);
   await expectPaymentLink(page);
   await page.reload();
   await expect(page.getByText(/This browser may not stream/)).toBeVisible();
@@ -675,10 +691,10 @@ test("after a takeover the old camera closes without ending the new host’s str
   await visit(page, "host", origin);
   await button(page, "Post").click();
   await page.getByLabel("Live title").fill("Evening session");
-  await button(page, "Create invitation").click();
+  await button(page, "Continue to payment").click();
+  await expect(button(page, "Copy link")).toBeVisible();
   state.reserved = true;
-  await button(page, "Check reservation").click();
-  await button(page, "Show payment link").click();
+  await comeBack(page);
   state.ready = true;
   await button(page, "Open camera").click();
   await page.route(origin + "/api/live/broadcast/*/heartbeat", route =>
@@ -699,10 +715,10 @@ test("a failed recorder download keeps the paid setup available after reload", a
   await page.route(/\/live-capture-[^/]+\.js$/, route => route.abort(), {times: 1});
   await button(page, "Post").click();
   await page.getByLabel("Live title").fill("Evening session");
-  await button(page, "Create invitation").click();
+  await button(page, "Continue to payment").click();
+  await expect(button(page, "Copy link")).toBeVisible();
   state.reserved = true;
-  await button(page, "Check reservation").click();
-  await button(page, "Show payment link").click();
+  await comeBack(page);
   state.ready = true;
   await button(page, "Open camera").click();
   await button(page, "Go live").click();
@@ -727,10 +743,10 @@ test("a recorder outage while setup is open does not block Go live later", async
   await page.route(/\/live-capture-[^/]+\.js$/, blockCapture);
   await button(page, "Post").click();
   await page.getByLabel("Live title").fill("Evening session");
-  await button(page, "Create invitation").click();
+  await button(page, "Continue to payment").click();
+  await expect(button(page, "Copy link")).toBeVisible();
   state.reserved = true;
-  await button(page, "Check reservation").click();
-  await button(page, "Show payment link").click();
+  await comeBack(page);
   state.ready = true;
   await button(page, "Open camera").click();
   expect(blockedDuringSetup).toBe(0);
@@ -758,8 +774,8 @@ test("a MOSS host invites, and an ordinary wallet in the same browser signs in, 
   await page.goto(origin);
   await button(page, "Post").click();
   await page.getByLabel("Live title").fill("Evening session");
-  await button(page, "Create invitation").click();
-  await expect(page.getByLabel("Invitation link")).toHaveValue(invitation);
+  await button(page, "Continue to payment").click();
+  await expectInvitation(page);
   // Reserving here would bind the order to an address that cannot pay.
   await expect(button(page, "Reserve for myself")).toHaveCount(0);
 
@@ -784,8 +800,7 @@ test("a MOSS host invites, and an ordinary wallet in the same browser signs in, 
   await button(tab, "Reserve").click();
   await expect(tab.getByText(/Ask the host for the payment link/)).toBeVisible();
 
-  await button(page, "Check reservation").click();
-  await button(page, "Show payment link").click();
+  await comeBack(page);
   await expectPaymentLink(page);
   await expectNothingToPay(page);
   await expect(page.getByText(/Wrong account|Connect a wallet/)).toHaveCount(0);

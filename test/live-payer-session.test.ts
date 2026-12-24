@@ -15,6 +15,12 @@
 // 11. An upgrade changes the writer under an order that somebody can still use.
 // 12. An old link asks a payer to pay again, or the owner never learns who paid.
 // 13. The site takes no new paid Live after such a return.
+// And while a payment for an earlier price may still be on its way:
+// 14. Somebody else is asked to pay for another order of the same host.
+// 15. A host waits for good, waits although no wallet was opened, or longer with each report.
+// 16. Anyone but the payer of an order makes the host wait.
+// 17. The wallet is opened so late that the price ends in it.
+// 18. An order whose price ends during the next reservation is never looked at.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
@@ -46,7 +52,7 @@ type Auth = { cookie: string; csrf: string };
 
 type Community = Pick<Awaited<ReturnType<typeof communityRuntime>>, "db" | "media" | "dispose">;
 async function site(runtime?: Miniflare, returned?: { community: Community; owner: string; now: number }) {
-  const hold = { on: false }, owner = returned?.owner ?? firstOwner;
+  const hold = { on: false, quoting: () => {} }, owner = returned?.owner ?? firstOwner;
   const community: Community = returned?.community ?? await communityRuntime({ profiles: true, runtime });
   const { db } = community;
   const ddl = await readFile(new URL("../apps/community-wizard/infra/migrations/0031_live_paid_orders.sql", import.meta.url), "utf8");
@@ -79,8 +85,8 @@ async function site(runtime?: Miniflare, returned?: { community: Community; owne
     publicReads: { client: posts.client, profile: posts.profile },
     liveStartAdmission: { ...liveOrders(db, owner, { observe: async () => null, checkLocal: async () => true }, () => clock.now).admission,
       unpaid: async orders => new Set(orders.map(order => order.order)) },
-    liveOrderQuote: async () => ({ chainId: 100, order: "0x" + String(++quotes).padStart(64, "5"), pricePerBlock: "209528",
-      perChunk: String(209528n * 138240n), first: 10, last: 30, observedAtMs: clock.now, expiresAtMs: clock.now + 600_000 }),
+    liveOrderQuote: async () => { hold.quoting(); return { chainId: 100, order: "0x" + String(++quotes).padStart(64, "5"), pricePerBlock: "209528",
+      perChunk: String(209528n * 138240n), first: 10, last: 30, observedAtMs: clock.now, expiresAtMs: clock.now + 600_000 }; },
     releaseRuntime: () => ({ liveTransport: writer }) as ReturnType<NonNullable<CommunityDependencies["releaseRuntime"]>>,
   };
   const call = (path: string, options: { method?: string; body?: unknown; cookie?: string; csrf?: string; payer?: boolean; from?: string } = {}) => {
@@ -175,6 +181,66 @@ test("a payer neither reserves nor pays while broadcasts are held after a return
   assert.equal(offered.funding.review.payer, wallet.address.toLowerCase());
 });
 
+test("nobody is asked to pay for another order while an earlier payment may still arrive", { timeout: 180_000 }, async t => {
+  const s = await site(), hostAuth = await s.member(), minute = 60_000;
+  t.after(() => s.community.dispose());
+  let made = 0;
+  async function order() {
+    const invited = await s.invitation(hostAuth, "payer-setup-00000" + ++made);
+    return { ...invited, reserve: async (account = wallet) => s.post(invited.path, { payer: true, ...await s.payer(invited.link, account) }) };
+  }
+  const link = async (id: string) =>
+    (await s.read(await s.post(`/api/live/setup/${id}/payment-link`, hostAuth))).sponsorUrl!.split("/").at(-1)!;
+  const tell = (handle: string, step: string, who: Auth) => s.post(`/api/live/payment-progress/${handle}/${step}`, { payer: true, ...who });
+  const waiting = async () => s.read(await s.call("/api/live/reserved-setup", hostAuth));
+  const held = (untilMs: number) => ({ error: "live_payment_on_its_way", untilMs });
+
+  const first = await order(), second = await order(), third = await order(), fourth = await order();
+  assert.deepEqual(await s.read(await first.reserve()), { reserved: true });
+  const handle = await link(first.id), paying = await s.payer("live-payment/" + handle), ends = s.clock.now + 10 * minute;
+  // Neither the host nor another wallet can say so for the payer.
+  await s.read(await tell(handle, "opened", hostAuth), 401);
+  await s.read(await tell(handle, "opened", await s.payer("live-payment/" + handle, stranger)), 404);
+  await s.read(await tell(handle, "opened", { ...paying, csrf: hostAuth.csrf }), 403);
+  assert.deepEqual(await s.read(await tell(handle, "opened", paying)), { recorded: true });
+
+  // The price ends with the request still open in the wallet.
+  s.clock.now = ends;
+  assert.deepEqual(await s.read(await second.reserve(stranger), 409), held(ends + 10 * minute));
+  // The host also keeps the invitation that nobody has used yet.
+  const unused = { title: "Evening", reservationPath: fourth.path };
+  assert.deepEqual(await waiting(), { setupId: null, invitation: unused, heldUntilMs: ends + 10 * minute });
+  // It is confirmed there after all. The wait counts from the first report.
+  s.clock.now = ends + minute;
+  for (let again = 0; again < 2; again++) {
+    assert.deepEqual(await s.read(await tell(handle, "sent", paying)), { recorded: true });
+    assert.deepEqual(await s.read(await second.reserve(stranger), 409), held(ends + 31 * minute));
+    s.clock.now += 5 * minute;
+  }
+  // It never arrived, so the host goes on.
+  s.clock.now = ends + 31 * minute;
+  assert.deepEqual(await waiting(), { setupId: null, invitation: unused });
+  assert.deepEqual(await s.read(await second.reserve(stranger)), { reserved: true });
+
+  // Nobody opened a wallet for this one, and in its last seconds nobody can.
+  const quiet = await link(second.id), other = await s.payer("live-payment/" + quiet, stranger);
+  s.clock.now += 10 * minute - 30_000;
+  assert.deepEqual(await s.read(await tell(quiet, "opened", other), 409), { error: "live_price_ending" });
+  s.clock.now += 30_000;
+  assert.deepEqual(await s.read(await third.reserve()), { reserved: true });
+  // Its payer had the wallet open all the same. The new price waits for that payment.
+  const next = await link(third.id), review = "/api/live/payment-review/" + next;
+  const nextPayer = { payer: true, ...await s.payer("live-payment/" + next) };
+  await s.read(await s.call(review, nextPayer));
+  assert.deepEqual(await s.read(await tell(quiet, "sent", other)), { recorded: true });
+  assert.deepEqual(await s.read(await s.call(review, nextPayer), 409), held(s.clock.now + 30 * minute));
+
+  // This price ends while the next one is being read, so nobody has looked for its payment.
+  s.clock.now += 10 * minute - 1;
+  s.hold.quoting = () => { s.clock.now += 1; };
+  assert.deepEqual(await s.read(await fourth.reserve(stranger), 409), { error: "live_reservation_unavailable" });
+});
+
 test("a site that returns with a new writer can be upgraded and takes a new paid Live", { timeout: 180_000 }, async t => {
   const s = await site(), hostAuth = await s.member();
   t.after(() => s.community.dispose());
@@ -216,6 +282,10 @@ test("a site that returns with a new writer can be upgraded and takes a new paid
   }
   // Every installed site has the Rewards tables, and the owner's view reads one.
   copy.exec(await readFile(new URL("../apps/community-wizard/infra/migrations/0011_manual_rewards.sql", import.meta.url), "utf8"));
+  // Paid, and closed by the old server because its storage was too short for a replay.
+  const closed = ["0x" + "c".repeat(64)];
+  copy.prepare(`INSERT INTO live_paid_orders SELECT community_id,'short',account_id,host_wallet,owner,payer,?,price_per_block,per_chunk,
+    first_block,last_block,expires_ms,?,height,block_hash,log_index FROM live_paid_orders WHERE setup_id=?`).run(closed[0]!, "0x" + "4".repeat(64), open.id);
   copy.close();
   const newOwner = "0x" + "7".repeat(40), now = s.clock.now;
   let checks = 0;
@@ -242,7 +312,8 @@ test("a site that returns with a new writer can be upgraded and takes a new paid
   await assert.rejects(upgrade(firstOwner), /web2_live_paid_purchase_outstanding/);
   await assert.rejects(upgrade(), /web2_live_paid_state_mismatch/);
   for (let run = 0; run < 2; run++)
-    assert.deepEqual(settleCommunity(file, now + run, { paidOwner: newOwner, hostWallet: host.address, copySha256: "a".repeat(64) }).paidWithoutBroadcast, [open.id]);
+    assert.deepEqual(settleCommunity(file, now + run, { paidOwner: newOwner, hostWallet: host.address, copySha256: "a".repeat(64), closed }).paidWithoutBroadcast,
+      [open.id, "short"].sort());
   await upgrade();
 
   const db = openSqliteD1(file);
@@ -255,7 +326,7 @@ test("a site that returns with a new writer can be upgraded and takes a new paid
     await back.read(await back.post(`/api/live/payer/${path}/challenge`, { body: { address: wallet.address } }), 404);
   await back.read(await back.call("/api/public/live-payment/" + link), 404);
   await back.read(await back.post(`/api/live/setup/${open.id}/payment-link`, hostBack), 404);
-  // The owner reads who paid for a Live that cannot come any more.
+  // The owner reads who paid for a Live that cannot come any more, and nothing of the one closed before.
   const view = async () => (await returnReleaseApi(new Request(origin + "/api/operator/return", { headers: { cookie: hostBack.cookie } }), back.env, {
     context: { communityId: configuration.communityId, origin }, freshController: async () => host.address, rewards: () => null }) as { lostLives?: object[] }).lostLives;
   back.hold.on = true;
@@ -272,7 +343,7 @@ test("a site that returns with a new writer can be upgraded and takes a new paid
   await paid(back, next.id, "3");
   await assert.rejects(upgrade(newOwner, now + 700_000), /web2_live_paid_purchase_outstanding/);
   assert.deepEqual((await back.db.prepare("SELECT setup_id AS id,owner FROM live_paid_orders ORDER BY nonce").all<{ id: string; owner: string }>()).results
-    .map(row => [row.id, row.owner]).sort(), [[over.id, firstOwner], [late.id, firstOwner], [open.id, firstOwner], [next.id, newOwner]].sort());
+    .map(row => [row.id, row.owner]).sort(), [[over.id, firstOwner], [late.id, firstOwner], [open.id, firstOwner], ["short", firstOwner], [next.id, newOwner]].sort());
 });
 
 test("a payer signs in beside the host and can only reserve, review and confirm one Live", { timeout: 180_000 }, async t => {
@@ -356,7 +427,7 @@ test("a payer signs in beside the host and can only reserve, review and confirm 
   await s.read(await s.post(confirm, { payer: true, ...hostAsPayer }), 404);
 
   await t.test("every other route refuses the payer exactly as it refuses a visitor", async () => {
-    const own = /^\/api\/live\/(?:payer\/|setup\/reserve\/|payment-review\/|payment-confirmation\/)/;
+    const own = /^\/api\/live\/(?:payer\/|setup\/reserve\/|payment-review\/|payment-confirmation\/|payment-progress\/)/;
     const all = (await routes()).filter(path => !own.test(path));
     assert.ok(all.length > 100, String(all.length));
     const mustRefuse = new Set(["/api/session", "/api/live/active", "/api/live/reserved-setup", "/api/profile/owner"]);

@@ -3,6 +3,7 @@ import { expect, fn, userEvent, waitFor, within } from "storybook/test";
 import type { CommunitySessionView } from "../api-contract.ts";
 import { sponsorReview, type MountedFunding } from "../media/live-storage-review.ts";
 import { CheckoutUnavailable, type LiveCheckout } from "./live-checkout.ts";
+import { LiveBroadcastMount } from "./live-broadcast-mount.tsx";
 import { LiveOrder, LivePaymentPage } from "./live-payment-status.tsx";
 
 const handle = "7".repeat(64);
@@ -158,7 +159,7 @@ function RecordedPurchase(props: { failFirstRead?: boolean; failVerification?: b
   const funding = quote("preparing");
   let attempts = 0;
   return <HostOrder client={{
-    create: unexpected, reserve: unexpected, reserved: unexpected, paymentLink: unexpected, review: unexpected,
+    create: unexpected, reserve: unexpected, reserved: unexpected, paymentLink: unexpected, review: unexpected, progress: unexpected,
     status: async () => {
       if (props.failFirstRead && attempts++ === 0) throw new Error("Order unavailable");
       return { funding, view: sponsorReview(funding).view };
@@ -175,7 +176,7 @@ function RecordedPurchase(props: { failFirstRead?: boolean; failVerification?: b
 function openOrder(): LiveCheckout {
   const funding = quote("review");
   return {
-    create: unexpected, reserve: unexpected, reserved: unexpected, paymentLink: unexpected, review: unexpected,
+    create: unexpected, reserve: unexpected, reserved: unexpected, paymentLink: unexpected, review: unexpected, progress: unexpected,
     status: async () => ({ funding, view: sponsorReview(funding).view }),
     confirm: async () => ({ phase: "waiting" }),
   };
@@ -262,6 +263,47 @@ export const ReadyToPay: StoryObj<typeof meta> = {
     await expect(canvas.getByText("Paid in xDAI")).toBeVisible();
     await expect(canvas.getByText("Saturday studio session")).toBeVisible();
     await expect(canvas.queryByRole("button", { name: "Copy payment link" })).toBeNull();
+  },
+};
+
+/** Title first, then the invitation for whoever pays. */
+export const HostTitle: StoryObj<typeof meta> = {
+  beforeEach: () => {
+    const original = window.fetch;
+    let invitation: { title: string; reservationPath: string } | undefined;
+    window.fetch = async (input, init) => {
+      const path = String(input);
+      if (path === "/api/live/active") return Response.json({ active: null });
+      if (path === "/api/live/reserved-setup") return Response.json({ setupId: null, invitation });
+      if (path === "/api/live/setup") {
+        const { title } = JSON.parse(String(init?.body)) as { title: string };
+        invitation = { title, reservationPath: "/api/live/setup/reserve/" + invite };
+        return Response.json({ reservationPath: invitation.reservationPath, setup: { id: "11111111-1111-4111-8111-111111111111", title } });
+      }
+      return original(input, init);
+    };
+    return () => { window.fetch = original; };
+  },
+  render: () => (
+    <main class="min-h-dvh bg-background text-foreground md:p-8">
+      <LiveBroadcastMount csrf={() => "fixture"} host={{ mossAddress: payer, livePaid: true }} onClose={fn()} />
+    </main>
+  ),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement.ownerDocument.body);
+    await userEvent.type(await canvas.findByLabelText("Live title"), "Saturday studio session");
+    await expect(canvas.getByRole("button", { name: "Continue to payment" })).toBeEnabled();
+  },
+};
+export const HostInvites: StoryObj<typeof meta> = {
+  ...HostTitle,
+  play: async (context) => {
+    await HostTitle.play!(context);
+    const canvas = within(context.canvasElement.ownerDocument.body);
+    await userEvent.click(canvas.getByRole("button", { name: "Continue to payment" }));
+    await expect(await canvas.findByRole("button", { name: "Copy link" })).toBeEnabled();
+    await expect(canvas.getByText("Saturday studio session")).toBeVisible();
+    await expect(canvas.queryByRole("button", { name: /^(Pay|Approve)/ })).toBeNull();
   },
 };
 

@@ -14,8 +14,10 @@ import { copyWriter, readPublicKey } from "../deploy/linux/community-copy-format
 import { clearCopyWork, writeCommunityCopy } from "../deploy/linux/community-copy.ts";
 import { policyFiles } from "../deploy/linux/community-copy-files.ts";
 import { signRecord } from "../deploy/linux/installed-records.ts";
+import { createRedirectLeaf } from "../deploy/linux/web2-host-keys.ts";
 import type { Web2RuntimeBindingPolicy } from "../deploy/linux/web2-runtime-binding.ts";
 import { createKey, openCopy, pull, runCopyCommand } from "../harness/community-copy.ts";
+import { siteAddresses, siteIssuer, siteKeys } from "./fixtures/site-keys.ts";
 
 const SITE = "community-example";
 const root = join(import.meta.dirname, "..");
@@ -47,29 +49,23 @@ const NEVER_FOLDERS = {
   "setup/attended": "work of setup, with the owner's link",
   "setup/tools-k3_x9ab2": "downloaded release",
 };
-const KEPT = {
+const IDENTITIES = JSON.stringify({ addresses: siteAddresses });
+const KEPT: Record<string, string | Buffer> = {
+  ...siteKeys,
+  ...siteIssuer(),
   "state/installation-owner.json": "{}",
-  "state/inputs/publisher.hex": "publisher-key",
-  "state/inputs/operator.hex": "operator-key",
-  "state/inputs/live-feed.hex": "live-feed-key",
   "state/inputs/upstream-ca.crt": "certificate",
-  "keys/issuer/issuer-public.json": "{}",
   "state/wizard/telegram-bot/state.json": "{}",
   "state/plans/web2-original.json": "{\"original\":true}",
-  "keys/issuer/issuer-ed25519.pkcs8.der": "issuer-key",
-  "keys/roles/channel.bin": "channel-key",
-  "keys/roles/media.bin": "media-key",
-  "keys/roles/speech.bin": "speech-key",
-  "keys/roles/publisher.bin": "publisher-role-key",
   "keys/gen-2-0123456789abcdef-1798067670/owner-approval.json": "{}",
   "keys/custom/signing.key": "a key at a path that only the policy names",
-  "setup/public/identities.json": "{}",
+  "setup/public/identities.json": IDENTITIES,
   "setup/public/host-0123456789abcdef/provision.json": "{}",
   "state/wizard/web2-wizard-original.json": "{}",
 };
 const MARKER = "must-not-be-in-a-copy";
 
-async function put(folder: string, files: Record<string, string>) {
+async function put(folder: string, files: Record<string, string | Buffer>) {
   for (const [path, text] of Object.entries(files)) {
     await mkdir(join(folder, path, ".."), { recursive: true, mode: 0o700 });
     await writeFile(join(folder, path), text, { mode: 0o600 });
@@ -187,7 +183,7 @@ ${line}
   const about = await openCopy({ copy: done.copy, privateKeyFile: privateKey, folder: opened });
   assert.equal(about.site, SITE);
   assert.equal(`${SITE}-${about.createdAt.slice(0, 19).replaceAll(":", "-")}Z.copy`, basename(done.copy));
-  for (const [path, text] of Object.entries(KEPT)) assert.equal(await readFile(join(opened, path), "utf8"), text);
+  for (const [path, text] of Object.entries(KEPT)) assert.deepEqual(await readFile(join(opened, path)), typeof text === "string" ? Buffer.from(text) : text);
   assert.equal(await readFile(join(opened, "setup/steps.json"), "utf8"), "{\"choices\":1}");
   // Neither a token, nor an unknown file, nor a session is in it, under any name,
   // and the result lists each file with its reason.
@@ -442,7 +438,8 @@ for (const upload of [0, 1, 2]) test(`a community without media can be copied${[
 });
 
 // Ways to fail: a lost key is not told, also when it goes while the copy runs; it
-// refuses the whole copy; a site that has everything, or no such name, is accused.
+// refuses the whole copy; a site that has everything, or no such name, is accused;
+// a damaged key, or the key of another certificate, passes because it is there.
 test("a copy without the key or certificate of a Handshake name says so and keeps the rest", { timeout: 120_000 }, async t => {
   const folder = await realpath(await mkdtemp(join(tmpdir(), "community-copy-")));
   t.after(() => rm(folder, { recursive: true, force: true }));
@@ -460,8 +457,18 @@ test("a copy without the key or certificate of a Handshake name says so and keep
     return done.notComplete;
   };
   const gone = (what: string, file: string) => ({ object: `keys/redirects/example/${file}`, reason: `the ${what} of the Handshake name example is missing on the server` });
-  await put(folder, { "keys/redirects/example/leaf.key": "key", "keys/redirects/example/leaf.pem": "certificate" });
+  for (const place of [redirect, join(folder, "other")]) {
+    await mkdir(place, { recursive: true, mode: 0o700 });
+    await createRedirectLeaf(place, "club.77c");
+  }
   assert.deepEqual(await missing(named), []);
+  const key = await readFile(join(redirect, "leaf.key"));
+  for (const wrong of [await readFile(join(folder, "other/leaf.key")), key.subarray(0, 90), ""]) {
+    await writeFile(join(redirect, "leaf.key"), wrong);
+    assert.deepEqual(await missing(named),
+      [{ object: "keys/redirects/example/leaf.key", reason: "the key of the Handshake name example does not fit its certificate" }]);
+  }
+  await writeFile(join(redirect, "leaf.key"), key);
   // The room is asked for again after the last look at the folders, so this one was seen there.
   let looks = 0;
   assert.deepEqual(await missing(named, async () => { if (++looks === 2) await rm(join(redirect, "leaf.key")); return roomy(); }), [gone("key", "leaf.key")]);
@@ -512,14 +519,14 @@ test("no copy without the community's own database, a key that setup made or a r
     "keys/issuer/issuer-ed25519.pkcs8.der", "state/inputs/operator.hex", "state/inputs/live-feed.hex"]) {
     await rm(join(folder, path));
     await refused("copy_key_missing", { path });
-    await put(folder, { [path]: "key" });
+    await put(folder, { [path]: KEPT[path]! });
   }
   for (const [path, named] of [["setup/public/identities.json"], ["state/wizard/web2-wizard-original.json"],
     ["keys/issuer/issuer-public.json"], ["state/inputs/upstream-ca.crt"],
     ["setup/public/host-0123456789abcdef/provision.json", "setup/public/host-*/provision.json"]] as [string, string?][]) {
     await rm(join(folder, path));
     await refused("copy_record_missing", { path: named ?? path });
-    await put(folder, { [path]: "{}" });
+    await put(folder, { [path]: KEPT[path]! });
   }
   // Ways to fail: media is gone and the copy says nothing, also when the site has made and
   // filled a new index; a healthy site whose old media was removed is called not complete;
@@ -602,6 +609,56 @@ test("an index that the site has made anew and filled does not hide the songs th
   assert.deepEqual(await notComplete(), [{ object: "song/a", reason: "the site's index of media does not name it" }]);
 });
 
+// Ways to fail: a key that setup will refuse goes into a copy that is called good, and
+// the older copies are deleted; the right key of another account passes; damaged
+// identities blame a good key; the answer shows the key; an issuer's key that is damaged,
+// or of another issuer, passes because it is there.
+test("no copy with a key that a return would refuse", async t => {
+  const { folder, notComplete } = await smallSite(t);
+  await put(folder, { "state/inputs/readback.key": "a".repeat(64) });
+  assert.deepEqual(await notComplete(), []);
+  const operator = siteKeys["state/inputs/operator.hex"]!, record = "setup/public/identities.json";
+  const issuerKey = "keys/issuer/issuer-ed25519.pkcs8.der", issuerRecord = "keys/issuer/issuer-public.json", bent = Buffer.from(KEPT[issuerKey]!);
+  bent[bent.length - 1]! ^= 1;
+  for (const [path, text, code] of [
+    ["keys/roles/channel.bin", ""], ["keys/roles/media.bin", "short"], ["keys/roles/speech.bin", "x".repeat(33)],
+    ["keys/roles/publisher.bin", "x".repeat(32)], ["state/inputs/readback.key", "a".repeat(63)],
+    ["state/inputs/publisher.hex", operator], ["state/inputs/operator.hex", operator + "\n"],
+    ["state/inputs/operator.hex", operator.toUpperCase()], ["state/inputs/live-feed.hex", "0x" + "0".repeat(64)],
+    [record, "{}", "copy_record_damaged"], [record, IDENTITIES.slice(0, -5), "copy_record_damaged"],
+    [issuerKey, ""], [issuerKey, "issuer-key"], [issuerKey, bent], [issuerKey, siteIssuer()[issuerKey]],
+    [issuerRecord, "{}", "copy_record_damaged"], [issuerRecord, "{", "copy_record_damaged"],
+  ] as [string, string | Buffer, string?][]) {
+    await put(folder, { [path]: text });
+    await assert.rejects(notComplete(), (error: Error & { detail?: unknown }) => {
+      assert.deepEqual([error.message, error.detail], [code ?? "copy_key_damaged", { path }]);
+      return true;
+    });
+    await put(folder, { [path]: KEPT[path] ?? "a".repeat(64) });
+  }
+  assert.deepEqual(await notComplete(), []);
+});
+
+// Ways to fail: a payment whose Live can no longer start is not told; an unpaid order,
+// or one whose Live took place, is; a broadcast that never began counts as one that did.
+test("a paid Live that has not begun needs its setup in the copy", async t => {
+  const { database, notComplete } = await smallSite(t), one = "state/data/db/one.sqlite";
+  const migration = (name: string) => readFile(join(root, "apps/community-wizard/infra/migrations", name), "utf8");
+  const order = (id: string, paid: boolean) => `INSERT INTO live_paid_orders(community_id,setup_id,account_id,host_wallet,owner,payer,nonce,
+    price_per_block,per_chunk,first_block,last_block,expires_ms,tx,height,block_hash,log_index)
+    VALUES('c','${id}','a','h','o','p','${id}','1','1',1,2,3,${paid ? `'t-${id}',1,'b',1` : "NULL,NULL,NULL,NULL"});`;
+  const broadcast = (id: string, state: string) => `INSERT INTO live_broadcasts(community_id,broadcast_id,setup_id,account_id,post_id,slug,
+    admission_state,broadcast_json,created_at_ms,updated_at_ms) VALUES('c','${id}','${id}','a','${id}','${id}','${state}','{}',1,1);`;
+  await database(one, ["CREATE TABLE setup_schema(version INTEGER);", ...await Promise.all(["0011_manual_rewards.sql", "0029_live.sql",
+    "0031_live_paid_orders.sql"].map(migration)), "PRAGMA foreign_keys=OFF;", order("waiting", true), order("failed", true), order("done", true),
+    order("unpaid", false), broadcast("failed", "unpublished"), broadcast("done", "ended")].join("\n"));
+  const index = "state/data/objects/miniflare-R2BucketObject/index.sqlite", keys = ["failed", "waiting"].map(id => `live/c/setup/${id}.json`);
+  await database(index, "CREATE TABLE _mf_objects(blob_id TEXT,key TEXT,size INTEGER)");
+  assert.deepEqual((await notComplete()).map(row => row.object).sort(), keys);
+  await database(index, keys.map(key => `INSERT INTO _mf_objects VALUES(NULL,'${key}',0);`).join(""));
+  assert.deepEqual(await notComplete(), []);
+});
+
 // Ways to fail: the owner learns only at the return that no copy since the renewal can
 // come back; a site that was never renewed is told so.
 test("a copy of a site whose publishing permission was renewed says that it cannot come back", async t => {
@@ -625,7 +682,7 @@ test("no copy without a key that the site is configured with, also when it goes 
   const { publicKey } = await createKey(join(folder, "copy-key"));
   const configured = ["keys/drawing/drawing.hex", "state/inputs/live-feed.hex", "keys/custom/signing.key"];
   for (const path of configured) {
-    await put(folder, Object.fromEntries(configured.map(name => [name, "key"])));
+    await put(folder, Object.fromEntries(configured.map(name => [name, KEPT[name] ?? "key"])));
     // The setup record goes out first, after the last look, and fills more than one frame.
     let asked = 0;
     const out = new Writable({ write(_part, _encoding, done) { if (asked === 2) rmSync(join(folder, path), { force: true }); done(); } });
@@ -668,7 +725,7 @@ test("the server's script finds the installation, takes its lock and works as th
   const { privateKey: signer, publicKey: anchor } = generateKeyPairSync("ed25519");
   const spki = anchor.export({ format: "der", type: "spki" }), pkcs8 = signer.export({ format: "der", type: "pkcs8" });
   const trust = { keyId: "sha256:" + createHash("sha256").update(spki).digest("hex"), spki: spki.toString("base64") };
-  const signed = (body: unknown) => signRecord(body, trust, pkcs8);
+  const signed = (body: unknown) => signRecord(body, trust, pkcs8), issuer = siteIssuer();
   await put(folder, {
     "state/service/web2-local-installation.json": JSON.stringify({ trust, release: signed({ root: release }) }),
     "state/service/service-secrets/backend.json": JSON.stringify({ bindingPolicy: signed({
@@ -676,12 +733,10 @@ test("the server's script finds the installation, takes its lock and works as th
         { name: "COMMUNITY_PUBLISHER_PRIVATE_KEY", path: join(state, "inputs/publisher.hex") }] },
       live: { enabled: true, feedKeyFile: join(state, "inputs/feed.key"), nodeAuthTokenFile: join(state, "inputs/writer.txt") } }) }),
     "state/inputs/feed.key": "feed-key", "state/inputs/writer.txt": MARKER,
-    "state/inputs/publisher.hex": "publisher-key-marker",
-    "state/inputs/operator.hex": "operator-key", "state/inputs/live-feed.hex": "live-feed-key", "state/inputs/upstream-ca.crt": "certificate",
-    [`keys/${SITE}/issuer/issuer-public.json`]: "{}",
-    [`keys/${SITE}/issuer/issuer-ed25519.pkcs8.der`]: "issuer-key-marker",
-    ...Object.fromEntries(["channel", "media", "speech", "publisher"].map(name => [`keys/${SITE}/roles/${name}.bin`, "role-key"])),
-    [`setup/${SITE}/public/identities.json`]: "{\"hostname\":1}",
+    ...Object.fromEntries(Object.entries(siteKeys).map(([name, key]) => [name.replace(/^keys/, `keys/${SITE}`), key])),
+    "state/inputs/upstream-ca.crt": "certificate",
+    ...Object.fromEntries(Object.entries(issuer).map(([name, value]) => [name.replace(/^keys/, `keys/${SITE}`), value])),
+    [`setup/${SITE}/public/identities.json`]: IDENTITIES,
     [`setup/${SITE}/public/host-0123456789abcdef/provision.json`]: "{}", "state/wizard/web2-wizard-original.json": "{}",
     [`setup/${SITE}/steps.json`]: "{\"choices\":1}", [`setup/${SITE}/lock`]: "",
     [`setup/${SITE}/attended/output`]: "owner-link-marker",
@@ -726,11 +781,11 @@ exec unshare --mount bash -ec '
   const done = await run() as { copy: string; leftOut: { path: string; reason: string }[] };
   const opened = join(folder, "opened");
   await openCopy({ copy: done.copy, privateKeyFile: privateKey, folder: opened });
-  assert.equal(await readFile(join(opened, "keys/issuer/issuer-ed25519.pkcs8.der"), "utf8"), "issuer-key-marker");
-  assert.equal(await readFile(join(opened, "state/inputs/publisher.hex"), "utf8"), "publisher-key-marker");
+  assert.deepEqual(await readFile(join(opened, "keys/issuer/issuer-ed25519.pkcs8.der")), issuer["keys/issuer/issuer-ed25519.pkcs8.der"]);
+  assert.equal(await readFile(join(opened, "state/inputs/publisher.hex"), "utf8"), siteKeys["state/inputs/publisher.hex"]);
   assert.equal(await readFile(join(opened, "state/inputs/feed.key"), "utf8"), "feed-key");
   assert.equal(await readFile(join(opened, "setup/steps.json"), "utf8"), "{\"choices\":1}");
-  assert.equal(await readFile(join(opened, "setup/public/identities.json"), "utf8"), "{\"hostname\":1}");
+  assert.equal(await readFile(join(opened, "setup/public/identities.json"), "utf8"), IDENTITIES);
   assert.deepEqual(Object.fromEntries(done.leftOut.map(row => [row.path, row.reason])), {
     "state/inputs/writer.txt": "token", "setup/attended": "work of setup, with the owner's link", "setup/lock": "made again",
     "setup/tools-k3_x9ab2": "downloaded release", "setup/tmpk3_x9ab2": "work of a setup that was stopped" });

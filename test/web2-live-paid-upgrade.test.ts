@@ -32,6 +32,7 @@ import { signRecord } from "../deploy/linux/installed-records.ts";
 import { profileDigest } from "../deploy/linux/profile-canonical.ts";
 import { hashJson } from "../packages/community/common.ts";
 import { applyWeb2LiveToGraph, requireLiveContinuity, verifyLiveSigningPolicy } from "../deploy/linux/web2-live-release.ts";
+import { closedPaidOrders } from "../deploy/linux/web2-live-paid-release.ts";
 import { validateWeb2PolicyFeatures, type Web2RuntimeBindingPolicy } from "../deploy/linux/web2-runtime-binding.ts";
 import { privateDirectories } from "./fixtures/private-directories.ts";
 import { makeUpMigration } from "./fixtures/web2-next-migration.ts";
@@ -468,6 +469,8 @@ test("a purchase released by its own verified record stops blocking an upgrade",
   // One release never speaks for another purchase.
   f.order("second", { tx: "0x" + "05".repeat(32) });
   await assert.rejects(f.check(), /web2_live_paid_purchase_outstanding/);
+  // A return reads the same records, to tell the owner only of what it ended itself.
+  assert.deepEqual(await closedPaidOrders(join(f.root, "d1", "application.sqlite"), f.objects, "scope", now, f.target.maintenanceDirectory), [release.order]);
 });
 
 test("an unverified release never frees a paid order", async t => {

@@ -30,6 +30,9 @@ import { fragmentNavigationHref, type AppView } from "../shell/routing.ts";
  * Layout and drawer lifecycle: c7cb8783 ApplicationChrome (media-shell.tsx).
  * Session, destinations and capability inputs are the decentralized adapter.
  */
+// The dot belongs to the middle of a toast's one line.
+const ONE_LINE_TOASTS = "[&_span[aria-hidden]]:mt-2";
+
 export function CommunityAppShell(props: {
   name: string;
   communityId: string;
@@ -221,7 +224,7 @@ export function CommunityAppShell(props: {
     />
   );
   return (
-    <Show when={policy().mode !== "bare"} fallback={<>{props.children}<Toaster /></>}>
+    <Show when={policy().mode !== "bare"} fallback={<>{props.children}<Toaster class={ONE_LINE_TOASTS} /></>}>
       <div
         class="min-h-screen bg-background text-foreground"
         data-application-chrome
@@ -419,7 +422,7 @@ export function CommunityAppShell(props: {
             </div>
           </SidebarContent>
         </div>
-        <Toaster />
+        <Toaster class={ONE_LINE_TOASTS} />
       </div>
     </Show>
   );

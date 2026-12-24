@@ -325,6 +325,20 @@ export class MediaRepository {
       .all<{ body: string }>();
     return rows.results.map((r) => JSON.parse(r.body) as MediaRecord);
   }
+  /** Removals of public clips that were asked for before this time and are still
+   * not finished in storage or on the chain. */
+  async lateRemovals(before: number, limit: number) {
+    const rows = await this.db
+      .prepare(
+        `SELECT id,at FROM (SELECT id,coalesce(json_extract(body,'$.removedAt'),
+             json_extract(body,'$.readyAt'),json_extract(body,'$.createdAt')) AS at
+           FROM community_media WHERE community_id=? AND ${UNFINISHED_PUBLIC_REMOVAL})
+         WHERE at<=? ORDER BY at DESC, id DESC LIMIT ?`,
+      )
+      .bind(this.communityId, before, limit)
+      .all<{ id: string; at: number }>();
+    return rows.results;
+  }
   /** The account's own public videos that could not be posted. */
   async failedVideos(accountId: string, limit: number): Promise<MediaRecord[]> {
     const rows = await this.db

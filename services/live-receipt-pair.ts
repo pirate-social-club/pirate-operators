@@ -12,7 +12,7 @@ async function read(rpc: ReadRpc, order: Readonly<Order>, pin: string | null) {
   const observe: ReadRpc = async (method, params) => {
     const result = await rpc(method, params);
     if (result && typeof result === "object") {
-      if (method === "eth_getTransactionByHash" && "transactionIndex" in result)
+      if (method === "eth_getTransactionReceipt" && "transactionIndex" in result)
         index = result.transactionIndex;
       if (method === "eth_getBlockByNumber" && params[0] === "finalized" && "hash" in result)
         finalHash = result.hash;

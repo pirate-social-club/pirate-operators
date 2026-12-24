@@ -1,18 +1,25 @@
-import { createMemo, createSignal, onCleanup, onSettled, Show, untrack } from "solid-js";
+import { createEffect, createMemo, createSignal, Match, onCleanup, onSettled, Show, Switch, untrack } from "solid-js";
+import { checkUntilAnswered } from "../../../../packages/page/check-until-answered.ts";
 import type { ActiveLiveHost, LiveSetupView } from "../../../../packages/community/live.ts";
-import { Button, Input } from "../design-system.ts";
+import { Button } from "../design-system.ts";
 import { LiveBroadcastFlow, LiveStorageCheckFailed } from "../media/live-broadcast.tsx";
+import { LiveEnding } from "../media/live-broadcast-ending.tsx";
+import { LiveTitle } from "../media/live-title.tsx";
+import { createPhoneLayout } from "../media/reference/src/features/shell/composing-surface.tsx";
 import { TransactionLink } from "../media/live-storage-payment.tsx";
 import { browserLivePorts } from "../media/live-host-ports.ts";
-import { CheckoutUnavailable, diskFull, diskUnknown, liveCheckout, liveHeld, networkUnconfirmed, networkWait } from "./live-checkout.ts";
-import { liveStatusLocale, liveStatusLocaleAttrs } from "../live-status-locale.ts";
+import { CheckoutUnavailable, diskFull, diskUnknown, liveCheckout, liveHeld, networkUnconfirmed, networkWait, waitOver } from "./live-checkout.ts";
+import { liveStatusLocale } from "../live-status-locale.ts";
+import { message } from "../locale.ts";
 import { livePayerCatalog } from "./live-payer-locale.ts";
-import { LiveOrder, ShareLink } from "./live-payment-status.tsx";
+import { CopyLink, LiveOrder, PayFrame } from "./live-payment-status.tsx";
 
 interface HostProps {
   csrf: () => string;
   host: { mossAddress: string; livePaid?: true };
   onClose: () => void;
+  /** For a session that ended while this page was open. */
+  signIn?: () => void;
 }
 
 export function LiveBroadcastMount(props: HostProps) {
@@ -38,7 +45,9 @@ function UnpaidLiveHost(props: HostProps) {
   );
 }
 
-type Reservation = { setup: LiveSetupView; handle?: string };
+type Reservation = { setup: LiveSetupView; handle: string };
+const sessionEnded = (error: unknown) => error instanceof CheckoutUnavailable ? error.status === 401
+  : error instanceof Error && error.message === "session_required";
 type Capture = { setup: LiveSetupView; handle: string; tx: string } | { active: ActiveLiveHost };
 
 // Setup-time streaming check uses browser encoder APIs directly without
@@ -76,7 +85,8 @@ async function checkBrowserStreamingSupport(): Promise<boolean> {
 
 function PaidLiveHost(props: HostProps) {
   // The host's account is no Gnosis wallet, so whoever pays uses the link.
-  const locale = liveStatusLocale(), words = liveStatusLocaleAttrs(locale), payerWords = livePayerCatalog(locale);
+  const locale = liveStatusLocale(), words = livePayerCatalog(locale);
+  const phone = createPhoneLayout();
   const lifetime = new AbortController();
   const csrf = props.csrf();
   const currentToken = () => {
@@ -88,12 +98,24 @@ function PaidLiveHost(props: HostProps) {
   const [title, setTitle] = createSignal("");
   const [busy, setBusy] = createSignal(true);
   const [problem, setProblem] = createSignal("");
+  const [signedOut, setSignedOut] = createSignal(false);
   const [releaseNotice, setReleaseNotice] = createSignal("");
   const [released, setReleased] = createSignal<string>();
   const [loaded, setLoaded] = createSignal(false);
   const [invitation, setInvitation] = createSignal<string>();
   const [reservation, setReservation] = createSignal<Reservation>();
   const [capture, setCapture] = createSignal<Capture>();
+  /** An earlier payment may still arrive, so the next price has to wait. */
+  const [heldUntil, setHeldUntil] = createSignal<number>();
+  createEffect(heldUntil, until => {
+    if (!until) return;
+    const over = setTimeout(() => setHeldUntil(undefined), Math.max(0, until - Date.now()));
+    return () => clearTimeout(over);
+  });
+  const heldNotice = () => {
+    const until = heldUntil();
+    return until ? message(words, "earlierPayment", { time: waitOver(until) }) : "";
+  };
   let creation: { title: string; requestId: string } | undefined;
   onCleanup(() => lifetime.abort());
 
@@ -101,11 +123,13 @@ function PaidLiveHost(props: HostProps) {
     if (busy()) return;
     setBusy(true);
     setProblem("");
+    setSignedOut(false);
     await run(action);
   }
   async function run(action: () => Promise<void>) {
     try { await action(); }
     catch (error) {
+      if (!lifetime.signal.aborted) setSignedOut(sessionEnded(error));
       if (!lifetime.signal.aborted) setProblem(networkUnconfirmed(error) ? networkWait
         : diskFull(error) ? "The server has no room for a live. Nothing was reserved. Make room, then try again."
         : liveHeld(error) ? "Live is on hold. Nothing was reserved. The owner can start it again in Settings."
@@ -115,7 +139,7 @@ function PaidLiveHost(props: HostProps) {
       if (!lifetime.signal.aborted) setBusy(false);
     }
   }
-  async function recover(initial = false) {
+  async function recover() {
     if (!ports.active) throw new CheckoutUnavailable();
     const active = await ports.active();
     currentToken();
@@ -123,37 +147,63 @@ function PaidLiveHost(props: HostProps) {
       setCapture({active});
       return;
     }
-    const setup = await client.reserved();
-    if (setup) {
-      let handle: string | undefined;
-      try { handle = await client.paymentLink(setup, false); }
-      catch (e) {
+    const waiting = await client.reserved(until => setHeldUntil(until));
+    if (waiting?.setup) {
+      const { setup } = waiting;
+      const handle = await client.paymentLink(setup, false).catch((e: unknown) => {
         // A reservation can exist before its host issues the public link.
-        if (!(e instanceof CheckoutUnavailable) || e.status !== 404) throw e;
-      }
+        // Issuing it again gives the same link, and pays nothing.
+        if (e instanceof CheckoutUnavailable && e.status === 404) return client.paymentLink(setup, true);
+        throw e;
+      });
       currentToken();
       setReservation({setup, handle});
-    } else if (reservation()) {
+    } else {
+      currentToken();
       // The server released the order on screen. Reusing its request would
       // return the same setup, so the next invitation needs a new one.
-      creation = undefined;
-      setInvitation(undefined);
-      setReservation(undefined);
-    } else if (!initial) {
-      setProblem("No reservation yet. Ask the payer to use the invitation, then check again.");
+      if (reservation()) {
+        creation = undefined;
+        setInvitation(undefined);
+        setReservation(undefined);
+      }
+      if (!waiting && invitation()) {
+        // It was used and its order is over. It takes no second one.
+        creation = undefined;
+        setInvitation(undefined);
+        setProblem("This link no longer works. Continue for a new one.");
+      } else if (waiting && !loaded()) {
+        // One made before a reload, or on another device. Not the one just left.
+        setTitle(waiting.title);
+        setInvitation(waiting.invitation);
+      }
     }
     setLoaded(true);
   }
-  onSettled(() => { void run(() => recover(true)); });
+  onSettled(() => { void run(recover); });
+  // Whoever has the invitation reserves in their own time, on any device. The
+  // question only reads, except that it issues the link of a found reservation.
+  createEffect(() => !!invitation() && !reservation() && !capture(), waiting => {
+    if (!waiting) return;
+    const checks = checkUntilAnswered({
+      async ask() {
+        await recover().catch(error => { if (sessionEnded(error)) setSignedOut(true); throw error; });
+        setSignedOut(false);
+        return !!untrack(reservation) || !!untrack(capture);
+      },
+      justAsked: true, patienceMs: 5 * 60_000, onQuiet: () => {},
+    });
+    return () => checks.stop();
+  });
   /** The order being paid has the whole screen. A released one gives it back. */
   const paying = createMemo(() => {
     const handle = reservation()?.handle;
-    return handle !== undefined && handle !== released() ? handle : undefined;
+    return handle !== released() ? handle : undefined;
   });
   function renew() {
     setReleased(reservation()?.handle);
     setReleaseNotice("Your storage no longer covers a replay. Your payment is still recorded.");
-    void perform(() => recover());
+    void perform(recover);
   }
 
   // A host may reserve on one device and broadcast on another. This check
@@ -173,11 +223,6 @@ function PaidLiveHost(props: HostProps) {
     currentToken();
     setInvitation(created.invitation);
     setReleaseNotice("");
-  }
-  async function issue(setup: LiveSetupView) {
-    const handle = await client.paymentLink(setup, true);
-    currentToken();
-    setReservation({setup, handle});
   }
   function camera(allowed: Capture) {
     // A resume never reserves a new order. A new capture rechecks readiness
@@ -208,55 +253,40 @@ function PaidLiveHost(props: HostProps) {
       }} />;
   }
 
+  const notices = () => [releaseNotice(), heldNotice(), captureNotice()].filter(Boolean);
+  // A released order stays known until the server has been asked again.
+  const unread = () => !busy() && (!loaded() || !!reservation());
   return <Show when={capture()} keyed fallback={<Show when={paying()} keyed fallback={
-    <section aria-label="Live setup" class="mx-auto grid w-full min-w-0 max-w-lg gap-3 px-4 py-4 sm:gap-5 sm:px-5 sm:py-8">
-      <div class="flex items-center justify-between gap-3">
-        <h1 class="text-xl font-semibold">Set up a live stream</h1>
-        <Button variant="ghost" onClick={props.onClose}>Close</Button>
-      </div>
-      <Show when={loaded()} fallback={
-        <Show when={busy()} fallback={<Button onClick={() => void perform(() => recover(true))}>Try again</Button>}>
-          <p role="status">Checking for an existing stream…</p>
-        </Show>
-      }>
-        <Show when={captureNotice()}><p role="status">{captureNotice()}</p></Show>
-        <Show when={reservation()} keyed fallback={
-          <Show when={invitation()} keyed fallback={
-            <>
-              <Show when={!problem() && !captureNotice() && !releaseNotice()}><p {...words}>{payerWords.beforeInvite}</p></Show>
-              <label class="grid gap-2">Live title
-                <Input maxlength={300} value={title()} disabled={busy()}
-                  placeholder="Give your live a title" onInput={e => setTitle(e.currentTarget.value)} />
-              </label>
-              <Button disabled={busy() || !title().trim()} onClick={() => void perform(create)}>Create invitation</Button>
-            </>
-          }>
-            {invite => <>
-              <h2 class="break-words font-semibold">{title()}</h2>
-              <ShareLink label="Invitation link" route="live-invite" handle={invite} />
-              <p {...words}>{payerWords.invite}</p>
-              <Button disabled={busy()} onClick={() => void perform(() => recover())}>Check reservation</Button>
-            </>}
-          </Show>
-        }>
-          {row => <>
-            <h2 class="break-words font-semibold">{row.setup.title}</h2>
-            <Show when={!row.handle} fallback={
-              <Button disabled={busy()} onClick={() => void perform(() => recover())}>Try again</Button>
-            }>
-              <Button disabled={busy()} onClick={() => void perform(() => issue(row.setup))}>Show payment link</Button>
-            </Show>
-          </>}
-        </Show>
-      </Show>
-      <Show when={releaseNotice()}><p role="status">{releaseNotice()}</p></Show>
-      <Show when={problem()}><p role="alert">{problem()}</p></Show>
-    </section>
+    <Switch fallback={
+      <LiveTitle busy={busy()} error={problem()} next="toPayment" notices={notices()} onClose={props.onClose}
+        onContinue={() => void perform(create)} onTitle={setTitle} phone={phone()} title={title()}
+        waiting={!loaded() || !!reservation()} />
+    }>
+      <Match when={unread()}>
+        <LiveEnding title={signedOut() ? "Sign in again" : "Couldn’t open Live"}
+          line={[releaseNotice(), signedOut() ? "Then your live can be checked." : problem()].filter(Boolean).join(" ")}
+          action={signedOut() && props.signIn ? "Sign in" : "Try again"}
+          onAction={() => signedOut() && props.signIn ? props.signIn() : void perform(recover)}
+          onClose={props.onClose} phase="unread" phone={phone()} />
+      </Match>
+      <Match when={invitation()}>
+        {invite => <PayFrame locale={locale} onClose={props.onClose}
+          screen={{ title: words.whoPays, detail: words.invite, rows: [[words.stream, title().trim()]],
+            button: signedOut() && props.signIn ? { label: words.signIn, press: props.signIn } : undefined }}
+          extra={<>
+            <Show when={heldNotice()}><p class="text-center text-muted-foreground">{heldNotice()}</p></Show>
+            <Show when={captureNotice()}><p class="text-center text-muted-foreground">{captureNotice()}</p></Show>
+            <CopyLink route="live-invite" handle={invite()}
+              words={{ copy: words.copyLink, copied: words.copied, field: words.inviteLink }} />
+            <Button class="w-full" size="lg" variant="ghost" onClick={() => setInvitation(undefined)}>{words.changeTitle}</Button>
+          </>} />}
+      </Match>
+    </Switch>
   }>
     {handle => {
       const { setup } = untrack(reservation)!;
       return <LiveOrder handle={handle} community={setup.communityId} client={client}
-        payer={props.host.mossAddress} current={currentToken} leave={props.onClose}
+        payer={props.host.mossAddress} current={currentToken} leave={props.onClose} signIn={props.signIn}
         share={{ title: setup.title, warning: captureNotice() }}
         released={renew}
         ready={tx => setCapture({setup, handle, tx})} />;

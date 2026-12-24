@@ -5,6 +5,7 @@ import {
   type Abi,
   type Hex,
 } from "viem";
+import { agreesWithReceipt } from "../../packages/community/canonical-transaction.ts";
 import { check } from "../../packages/protocol/index.ts";
 import {
   pilotSpendWindow,
@@ -446,9 +447,7 @@ export async function pilotReceipt(
         ? eq(r.to, tx.to) && eq(t.to, tx.to)
         : r.to === null && t.to === null) &&
       r.blockHash === b.hash &&
-      t.blockHash === b.hash &&
-      t.blockNumber === r.blockNumber &&
-      t.transactionIndex === r.transactionIndex &&
+      agreesWithReceipt(t, r) &&
       quantity(t.nonce) === BigInt(row.index) &&
       t.input === tx.data &&
       quantity(t.value) === 0n &&

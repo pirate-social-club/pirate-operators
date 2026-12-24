@@ -37,6 +37,8 @@ import { Mp3WindowFailure } from "../packages/moderation/mp3-frames.ts";
 import { syncPublicSongs, type PublicReadPorts } from "./community-public.ts";
 import { hostRowFence, type HostRow } from "./dance-account-facts-store.ts";
 import { createDanceSongResources } from "./dance-song-resources.ts";
+import type { KeptSongProofs } from "./kept-song-proof.ts";
+import { together } from "../packages/community/post-chain.ts";
 import { preparePrivateDanceState } from "./dance-private-practice-state.ts";
 import {
   danceFencesHold,
@@ -314,6 +316,9 @@ export function createDancePrivateCatalogue(input: {
   reads: PublicReadPorts;
   policy: DancePrivatePolicyV2;
   referenceAccess?: DanceReferenceAccess;
+  /** Only for a request that shows the list: a moment ago's proof of its song.
+   * Its fence is still compared with the database every time. */
+  keptSongs?: KeptSongProofs;
   currentConfiguration?: () => Promise<CommunityConfig>;
   current?: () => void | Promise<void>;
   operator?: (
@@ -518,21 +523,18 @@ export function createDancePrivateCatalogue(input: {
         songShownFence(community, s.postId),
       );
     }
-    const published = await publication(target.songKey, s);
-    fences.push(selected.fence, published.fence, ...(await offer(s)));
-    let referenceGrant: {
-      target: DanceProductionTarget;
-      url: string;
-      expiresAt: number;
-      renewAt: number;
-    } | null = null;
-    if (reference) {
+    const proved = async () => {
+      const published = await publication(target.songKey, s);
+      return { published, offers: await offer(s) };
+    };
+    const leased = async () => {
+      if (!reference) return null;
       insist(
         input.referenceAccess && s.reference,
         "dance_reference_access_missing",
         503,
       );
-      const lease = await input.referenceAccess({
+      return input.referenceAccess({
         communityId: community,
         accountId: actor.accountId,
         resourceId: s.reference.resourceId,
@@ -544,6 +546,17 @@ export function createDancePrivateCatalogue(input: {
         reference,
         mediaEpoch: policy.mediaEpoch,
       });
+    };
+    // Neither needs the other. The song is still the first reason to refuse.
+    const [{ published, offers }, lease] = await together([proved(), leased()]);
+    fences.push(selected.fence, published.fence, ...offers);
+    let referenceGrant: {
+      target: DanceProductionTarget;
+      url: string;
+      expiresAt: number;
+      renewAt: number;
+    } | null = null;
+    if (lease) {
       const url = new URL(lease.url);
       insist(
         url.protocol === "https:" &&
@@ -855,7 +868,8 @@ export function createDancePrivateCatalogue(input: {
       ]);
       const known = proofs.get(id);
       if (known) return known;
-      const proof = await resources.publication(key, s);
+      const prove = () => resources.publication(key, s),
+        proof = await (input.keptSongs?.("songdance", hashText(id), config, prove) ?? prove());
       proofs.set(id, proof);
       return proof;
     };
