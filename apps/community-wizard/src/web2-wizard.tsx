@@ -2683,10 +2683,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                             {(storage) => (
                               <SettingsRow
                                 name="Filebase"
-                                onOpen={() => {
-                                  setStorageCheckError(undefined);
-                                  setSettingsDetail("storage");
-                                }}
+                                onOpen={() => setSettingsDetail("storage")}
                                 value={storageValue(storage())}
                               />
                             )}

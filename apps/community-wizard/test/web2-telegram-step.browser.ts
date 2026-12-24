@@ -457,7 +457,17 @@ test.describe("Telegram step", () => {
       await expect(settingsRow(page, "Telegram")).not.toContainText("harborlightsbot");
       await page.setViewportSize({ width: 390, height: 844 });
       await expect(settingsRow(page, "Telegram")).toContainText("Not connected");
+      // Also while a bot before this one still has to be disconnected.
+      await page.route("**/api/web2/state", async (route) => {
+        const response = await route.fetch();
+        const body = await response.json();
+        await route.fulfill({ response, json: { ...body, view: { ...body.view, telegram: { ...body.view.telegram, cleanupPending: true } } } });
+      });
+      await page.reload();
+      await openSettings(page);
+      await expect(settingsRow(page, "Telegram")).toContainText("Not connected");
       await w.checkLayout("telegram-pending", (name) => info.outputPath(name));
+      await page.unroute("**/api/web2/state");
       await settingsRow(page, "Telegram").click();
       await w.expectStillConnecting(tokenSaved);
       await expect(page.getByLabel("Bot token")).toHaveValue("");

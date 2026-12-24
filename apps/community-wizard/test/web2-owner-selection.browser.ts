@@ -762,7 +762,7 @@ test("Approval 4 is offered only while the chain has none, and one that took eff
     postRoom = { left: 3.9 * GB, low: true, live: true };
     wallet = { ...postingWallet, balance: { posts: 0, low: true, waitingSongs: 3 } };
     await page.clock.runFor(63_000);
-    await says(wallets, "Add funds", "Add funds. 3 posts are waiting.");
+    await says(wallets, "Add funds", "Add funds. 3 posts are waiting.", "Left0 posts");
     await says(space, "Almost full", "About 3 GB left, then new posts and new lives stop. Get a larger disk, or wait: most videos are deleted 30 days after they were posted.");
     postRoom = { left: 0, low: true, live: false };
     // Fees above the site's limit: posts are named only when one waits.

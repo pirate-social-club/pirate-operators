@@ -147,20 +147,31 @@ test.describe("Wizard session timer, expiry and live Filebase storage row", () =
       expect(w.posts.filter((a) => a === "storage-check")).toHaveLength(1);
 
       // A 503 storage-check error stays on the Filebase page without navigating to Setup stopped.
+      // The owner can leave while it runs, so the message waits on that page.
+      let answer!: () => void;
+      const left = new Promise<void>((resolve) => (answer = resolve));
       await page.route(
         "**/api/web2/storage-check",
-        (route) =>
-          route.fulfill({
+        async (route) => {
+          await left;
+          await route.fulfill({
             status: 503,
             contentType: "application/json",
             body: JSON.stringify({
               error: "Filebase check failed temporarily.",
               code: "media_storage_unavailable",
             }),
-          }),
+          });
+        },
         { times: 1 },
       );
       await storageSection.getByRole("button", { name: "Check storage", exact: true }).click();
+      await button("Back").click();
+      await expect(heading("Settings")).toBeVisible();
+      const failed = page.waitForResponse("**/api/web2/storage-check");
+      answer();
+      await failed;
+      await settingsRow(page, "Filebase").click();
       await expect(heading("Filebase")).toBeVisible();
       await expect(storageSection).toContainText("Filebase check failed temporarily.");
       await expect(storageSection.locator('[data-error-code="media_storage_unavailable"]')).toBeVisible();

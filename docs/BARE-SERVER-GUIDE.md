@@ -1758,7 +1758,7 @@ If a post or a removal is on its way during approval 4, the schedule repairs it:
 
 ### When network fees are high
 
-The site pays at most 0.03 gwei per unit of gas for a post. While the network asks for more, songs and videos wait. They are saved, and they go out by themselves once the fee falls, so nobody posts them again. A waiting song says “Waiting for lower fees.” In Settings, the “Posting wallet” row says “Network fees are too high.”, and adds “Posts are waiting.” when there are any. More money in the wallet does not help.
+The site pays at most 0.03 gwei per unit of gas for a post. While the network asks for more, songs and videos wait. They are saved, and they go out by themselves once the fee falls, so nobody posts them again. A waiting song says “Waiting for lower fees.” In Settings, the “Posting wallet” row says “Fees too high”. The page it opens says “Network fees are too high.”, and adds “Posts are waiting.” when there are any. More money in the wallet does not help.
 
 If the log says `publication_nonce_fee_too_low`, the network fee is above what one lost transaction may pay, and nobody can post until it falls. The site then sends that transaction again by itself. This can happen below 0.03 gwei, and then the row in Settings does not mention fees.
 

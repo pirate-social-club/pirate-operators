@@ -27,7 +27,7 @@ export function PostingWalletPage(props: { wallet: Web2PostingWalletView; onBack
       />
       <section aria-label="Posting wallet" class="flex flex-col rounded-lg border border-border px-3 py-1">
         <Show when={props.wallet.balance}>
-          {(balance) => <RecordRow label="Left" value={`About ${aboutPosts(balance().posts)}`} />}
+          {(balance) => <RecordRow label="Left" value={`${balance().posts ? "About " : ""}${aboutPosts(balance().posts)}`} />}
         </Show>
         <RecordRow label="Network" value={props.wallet.network} />
         <RecordRow copy label="Address" last value={props.wallet.address} wrap />
