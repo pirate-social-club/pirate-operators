@@ -19,6 +19,7 @@ import {
   MANAGED_KEY_AGENT_STOP_MS,
   MANAGED_KEY_CHANNEL_TIMEOUT_MS,
   startManagedKeyAgent,
+  waitForKeyService,
   type ManagedKeyChannelClock,
 } from "../deploy/linux/managed-key-channel.ts";
 
@@ -484,6 +485,32 @@ test("a running client reattaches to each restarted agent after one shared proof
   }
   f.client.dispose();
   await assert.rejects(f.read());
+});
+
+// Ways to fail: the caller takes a refusal for a key service that is away and
+// repeats it; the log or the answer has a path or a key; a request that did not
+// prove itself learns why it was refused.
+test("a refusal keeps its code for the caller and the log, and is not repeated", { timeout: 20_000 }, async (t) => {
+  const f = await reattachFixture(t);
+  const lines: string[] = [];
+  t.mock.method(process.stderr, "write", (text: unknown) => { lines.push(String(text)); return true; });
+  const logged = () => lines.splice(0).filter((line) => line.includes("key_service_refused")).map((line) => JSON.parse(line));
+  let asked = 0;
+  await assert.rejects(waitForKeyService(() => { asked++; return f.client.withKey("other", 1, async () => {}); }, () => false),
+    { code: "key_ref_denied", status: 409 });
+  assert.equal(asked, 1);
+  const line = { level: "error", event: "key_service_refused", action: "key" };
+  assert.deepEqual(logged(), [{ ...line, ref: "other", code: "key_ref_denied" }]);
+
+  // A fault of the system has no code of ours. The log names its kind, without the path.
+  await rm(join(f.agentDirectory, "../keys/master"));
+  await assert.rejects(f.read(), { message: "key_channel_incomplete" });
+  assert.deepEqual(logged(), [{ ...line, ref: "master", code: "ENOENT" }]);
+
+  await f.stopAgent();
+  await f.startAgent({ authenticationKey: randomBytes(32) });
+  await assert.rejects(f.read(), { message: "key_channel_incomplete" });
+  assert.deepEqual(logged(), []);
 });
 
 test("a recording waits for a key service that restarts, and is sent once", { timeout: 60_000 }, async (t) => {

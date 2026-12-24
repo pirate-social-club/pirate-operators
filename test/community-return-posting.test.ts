@@ -166,6 +166,6 @@ test("without the approval beside the inputs the key agent keeps the credential,
     if (asked.length >= 3) throw new Error("refused three times");
   };
   await assert.rejects(f.publish(await f.login(), { deliver }), /refused three times/);
-  assert(asked.length > 0 && asked.every((state) => /key_channel_incomplete/.test(state)), JSON.stringify(asked));
+  assert(asked.length > 0 && asked.every((state) => /install_handover_required/.test(state)), JSON.stringify(asked));
   assert.deepEqual([f.effects.pinAdds, f.chain.broadcastTransactions.length], [0, 0]);
 });
