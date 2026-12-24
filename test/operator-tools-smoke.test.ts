@@ -45,6 +45,7 @@ const stops: Record<string, [code: number, reason: string]> = {
   "recognition-recovery-cli": [1, '{"error":"recognition_recovery_arguments_required"}'],
   "enrollment-bootstrap": [2, '{"error":"bootstrap_arguments_invalid"}'],
   "enrollment-origin-cli": [2, '{"error":"origin_arguments_invalid"}'],
+  "community-copy": [1, '{"error":"copy_arguments_invalid"}'],
 };
 
 /** Modules that a deployment command loads only after its checks, so starting it does not reach them.
