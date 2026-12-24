@@ -605,6 +605,7 @@ describe("Offline paired Web2 release build comparator and OCI recipe runner", (
 
     const makeCommandRunner = (opts?: {
       badInspectUser?: boolean;
+      repeatedFiles?: boolean;
       failSmokeStart?: boolean;
       malformedCreateStdout?: boolean;
       log?: Array<{ executable: string; argv: string[] }>;
@@ -622,7 +623,9 @@ describe("Offline paired Web2 release build comparator and OCI recipe runner", (
           await writeFile(argv[iidIdx + 1]!, fakeImageId + "\n");
           return { stdout: "", stderr: "" };
         }
-        if (argv[0] === "image" && argv[1] === "history") return RELEASE_HISTORY;
+        if (argv[0] === "image" && argv[1] === "history") return opts?.repeatedFiles
+          ? { ...RELEASE_HISTORY, stdout: RELEASE_HISTORY.stdout.replace('"20480"', '"512000000"') }
+          : RELEASE_HISTORY;
         if (argv[0] === "image" && argv[1] === "inspect") {
           assert.equal(argv[argv.length - 1], fakeImageId);
           return {
@@ -680,6 +683,7 @@ describe("Offline paired Web2 release build comparator and OCI recipe runner", (
         "info --format",
         "build --network=none",
         "image inspect",
+        "image history",
         "container create",
         "container start",
         "container rm",
@@ -709,6 +713,22 @@ describe("Offline paired Web2 release build comparator and OCI recipe runner", (
         }),
       /web2_release_build_oci_inspect_mismatch/,
     );
+
+    // Negative: a later step stored the release again. No container is started from that image.
+    const fxRepeated = await createSyntheticReleaseBuildFixture();
+    t.after(() => fxRepeated.cleanup());
+    const repeatedCfg = join(fxRepeated.root, "repeated.json");
+    await writePrivate(repeatedCfg, JSON.stringify({ ...fxRepeated.config,
+      oci: { ...fxRepeated.config.oci, mode: "build-and-smoke", imageTag: "pirate-web2-candidate:repeated" } }) + "\n");
+    const repeatedLog: Array<{ executable: string; argv: string[] }> = [];
+    await assert.rejects(
+      () => buildAndVerifyWeb2Release(repeatedCfg, {
+        builder: fxRepeated.makeSyntheticBuilder().builder,
+        commandRunner: makeCommandRunner({ repeatedFiles: true, log: repeatedLog }),
+      }),
+      { message: "web2_release_build_oci_files_repeated" },
+    );
+    assert(repeatedLog.every((c) => c.argv[0] !== "container"));
 
     // Negative: failed CA smoke container start fails closed and cleans up the exact container ID.
     const fxBadSmoke = await createSyntheticReleaseBuildFixture();
