@@ -502,3 +502,65 @@ test("an unanswered session read holds back no link, and a tap asks again", asyn
   expect(sessionReads).toBeGreaterThan(1);
   expect(signOrLeave).toEqual([]);
 });
+
+test("an open tab reads new draws when a song is opened, at most once a minute", async ({ page }) => {
+  const state = await serveAccounts(page);
+  state.signedInAs("first");
+  const { postId } = state.firstLesson.song;
+  await page.clock.install();
+  await serveCapabilities(page, origin, {
+    schema: "pirate.community-capabilities/1", signIn: true, creatorConnection: false,
+    upload: false, publication: false, learningServiceMode: "internal", membership: false,
+    study: true, rewards: true, policyVersion: "fixture",
+  });
+  let reads = 0;
+  let answer: "none" | "draw" | "fault" = "none";
+  await page.route(origin + "/api/rewards/offers", (route) => {
+    reads++;
+    if (answer === "fault") return route.fulfill({ status: 503, json: { error: "unavailable" } });
+    return route.fulfill({ json: { practiceOnly: true, offers: answer === "none" ? [] : [{
+      offerId: "group_song", postId, drawingId: "34933571", ticketCount: 0,
+      mode: "quicknet-6343", opensAt: Date.now() - 60_000, cutoffAt: Date.now() + 3_600_000,
+    }] } });
+  });
+  const songs = page.getByRole("heading", { name: "Your songs", level: 1 });
+  const study = page.getByRole("navigation", { name: "Song activities" })
+    .getByRole("link", { name: "Study", exact: true });
+  const rewards = page.getByRole("button", { name: "Rewards, 1 activity", exact: true });
+  const openSong = async () => {
+    await page.goto(origin + "/#/songs");
+    await expect(songs).toBeVisible();
+    await page.goto(origin + "/#song-" + postId);
+    await expect(study).toBeVisible();
+  };
+  await page.goto(origin + "/#/songs");
+  await expect(songs).toBeVisible();
+  await expect.poll(() => reads).toBeGreaterThan(0);
+  const atStart = reads;
+
+  // Within the minute, opening a song asks nothing.
+  answer = "draw";
+  await openSong();
+  await expect(rewards).toHaveCount(0);
+  expect(reads).toBe(atStart);
+
+  // Time alone asks nothing either. The next song opened shows the new draw.
+  await page.goto(origin + "/#/songs");
+  await page.clock.fastForward(61_000);
+  await expect(songs).toBeVisible();
+  expect(reads).toBe(atStart);
+  await openSong();
+  await expect(rewards).toBeVisible();
+  expect(reads).toBe(atStart + 1);
+  await openSong();
+  expect(reads).toBe(atStart + 1);
+
+  // A read that fails takes no draw away.
+  answer = "fault";
+  await page.clock.fastForward(61_000);
+  const failed = page.waitForResponse(origin + "/api/rewards/offers");
+  await openSong();
+  await failed;
+  await expect(rewards).toBeVisible();
+  expect(reads).toBe(atStart + 2);
+});
