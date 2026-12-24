@@ -1694,9 +1694,9 @@ export async function createBranchBInstallation(
   /** Further songs with these lyrics, all on the chain when it returns. Many
    * share a block, because each block moves the chain's clock on by a second. */
   const publishSongs = async (lyrics: string[]) => {
-    const automine = (on: boolean) =>
-      hosted.client.request({ method: "evm_setAutomine" as never, params: [on] as never });
-    await automine(false);
+    const anvil = (method: string, ...params: unknown[]) =>
+      hosted.client.request({ method: method as never, params: params as never });
+    await anvil("evm_setAutomine", false);
     let sent: Hex[] = [];
     for (const [index, words] of lyrics.entries()) {
       const more = await prepareDisposableSong(hosted, input.config, {
@@ -1708,11 +1708,12 @@ export async function createBranchBInstallation(
       });
       sent.push(await sendDisposableSong(publisherWallet, more));
       if (sent.length === 50 || index === lyrics.length - 1) {
+        await anvil("anvil_mine", "0x2");
         await hosted.mine(sent);
         sent = [];
       }
     }
-    await automine(true);
+    await anvil("evm_setAutomine", true);
   };
 
   return {
