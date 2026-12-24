@@ -8,6 +8,8 @@
 // 6. Setup offers paid Live before the writer can sell one, or for another site.
 // 7. A later run of setup changes what the reviewer approved.
 // 8. A full writer disk is not told, or another site's or an old report counts.
+// 9. A payment is taken while the writer beside the site is silent or cannot take an upload.
+// 10. A site without a writer on its server is refused for want of a report.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -20,7 +22,11 @@ import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { promisify } from "node:util";
 import { publicIngressFrom, renderPublicIngress, startPublicIngress } from "../deploy/linux/public-ingress.ts";
-import { WRITER_PORT, writerDiskFull } from "../deploy/linux/writer-ingress.ts";
+import { communityPinSocket } from "../deploy/linux/community-release-path.ts";
+import { listenCommunityRelease } from "../deploy/linux/community-release-socket.ts";
+import { WRITER_PORT } from "../deploy/linux/writer-ingress.ts";
+import { readMediaDisk } from "../packages/community-media/room.ts";
+import { socketFetch } from "./fixtures/community-pin-socket.ts";
 import { ingressFixture } from "./fixtures/linux-web2-installation.ts";
 
 const run = promisify(execFile);
@@ -194,15 +200,32 @@ test("setup fills in the writer on this server only when a Live can be sold", as
     assert.deepEqual([(await setup(ready, live)).result, (await setup(ready, live)).calls], [null, []]);
 });
 
-test("only a fresh report about this site's writer says that its disk is full", async t => {
-  const file = join(await folder(t), "room.json"), now = Date.now();
-  const says = async (change: object) => {
-    await writeFile(file, JSON.stringify({ schema: "pirate.writer-room/1", site: "a.example", full: true, at: now, ...change }));
-    return writerDiskFull("a.example", file, now);
+test("the writer beside the site must say that it can take a Live, and one that is not there is not asked", async t => {
+  const base = await folder(t), file = join(base, "room.json"), origin = "https://a.example";
+  const ask = async (beside: boolean) => {
+    const key = join(await folder(t), "readback");
+    const listener = await listenCommunityRelease(key, origin, async () => new Response(null, { status: 503 }), undefined, base, beside, file);
+    t.after(() => listener.close());
+    return async () => {
+      const disk = await readMediaDisk({ fetch: request => socketFetch(communityPinSocket(key), request) }, origin);
+      // The room of the site's own disk is told whatever the writer says. The start of a paid Live needs it.
+      assert.equal(typeof disk?.bytes, "number");
+      return disk?.writerFull ? "full" : disk?.writerUnknown ? "unknown" : "room";
+    };
   };
-  assert.equal(await writerDiskFull("a.example", file, now), false);
-  assert.equal(await says({}), true);
-  for (const change of [{ full: false }, { site: "b.example" }, { at: now - 3_600_000 }, { schema: "other" }]) assert.equal(await says(change), false);
+  const beside = await ask(true), alone = await ask(false);
+  const says = async (change: object) => {
+    await writeFile(file, JSON.stringify({ schema: "pirate.writer-room/1", site: "a.example", full: false, records: true, at: Date.now(), ...change }));
+    return [await beside(), await alone()];
+  };
+  assert.deepEqual([await beside(), await alone()], ["unknown", "room"]);
+  assert.deepEqual(await says({}), ["room", "room"]);
+  assert.deepEqual(await says({ full: true }), ["full", "full"]);
+  // A watch installed before the check of the records does not name them.
+  assert.deepEqual(await says({ records: undefined }), ["room", "room"]);
+  for (const change of [{ records: false }, { records: "yes" }, { full: "no" }, { site: "b.example" }, { schema: "other" },
+    { at: Date.now() - 3_600_000 }, { at: Date.now() + 3_600_000 }, { at: null }, { full: true, at: Date.now() - 3_600_000 }])
+    assert.deepEqual(await says(change), ["unknown", "room"], JSON.stringify(change));
   await writeFile(file, "{");
-  assert.equal(await writerDiskFull("a.example", file, now), false);
+  assert.deepEqual([await beside(), await alone()], ["unknown", "room"]);
 });

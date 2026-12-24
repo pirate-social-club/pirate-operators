@@ -209,6 +209,7 @@ export async function openInstalledCommunityStorage(
       },
       () => binding.lease.assertHeld(),
       policy.graph.stateRoots.objects,
+      policy.ingress?.writer !== undefined,
     );
     return {
       vault,
