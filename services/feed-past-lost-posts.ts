@@ -85,7 +85,7 @@ const jobOf = (db: Pick<D1Database, "prepare">, postId: string) => db
 
 function manifestOf(progress: string) {
   const step = object(JSON.parse(progress)).pin_manifest;
-  return step === undefined ? undefined : object(object(step).pin).uri;
+  return step === undefined ? undefined : String(object(object(step).pin).uri);
 }
 
 async function pass({ event, transactionHash, job }: Post, ports: PostingPorts, clock: () => number) {

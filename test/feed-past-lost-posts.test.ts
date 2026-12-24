@@ -27,7 +27,7 @@ async function site(t: TestContext) {
   const f = await web2FirstSongFixture({ http: true, authorizationVersion: 2, localStorage: true });
   t.after(f.close);
   const said: string[] = [];
-  t.mock.method(console, "warn", (line: unknown) => { said.push(String(line)); });
+  for (const level of ["warn", "error"] as const) t.mock.method(console, level, (line: unknown) => { said.push(String(line)); });
   const { env, db } = f.application, { chain } = f, author = await f.login(), jobs: { jobId?: string }[] = [];
   Object.assign(env, { JOBS: { send: async (job: { jobId?: string }) => { jobs.push(job); } } });
   const tables = async () => {
@@ -78,7 +78,9 @@ async function site(t: TestContext) {
       if (await over()) return;
       await tick(deliver);
     }
-    assert.fail(`${what} does not end:\n${said.slice(-8).join("\n")}`);
+    const songs = await db.prepare(`SELECT j.phase,j.error_code,j.attempts,j.progress_json,
+      (SELECT json_group_array(json_array(e.step,e.status,e.error_code)) FROM external_operations e WHERE e.job_id=j.job_id) AS steps FROM publication_jobs j`).all();
+    assert.fail(`${what} does not end:\n${said.slice(-8).join("\n")}\n${JSON.stringify(songs.results)}`);
   };
   const postOf = async (jobId: string) => (await db
     .prepare("SELECT s.post_id FROM media_submissions s JOIN publication_jobs j ON j.submission_id=s.submission_id WHERE j.job_id=?")
@@ -233,7 +235,7 @@ test("after a second return the first bucket stays given up, and the second one 
   // As if the choice had come long after the first song, and long before the next.
   const logs = await client.getLogs({ address: s.f.application.deployment.posts.address, fromBlock: 0n }),
     times = await Promise.all([gone, slow].map(async ({ postId }) => {
-      const { blockNumber } = logs.find(({ topics }) => topics.includes(postId as Hex))!;
+      const { blockNumber } = logs.find(({ topics }) => (topics as readonly string[]).includes(postId))!;
       return Number((await client.getBlock({ blockNumber })).timestamp);
     }));
   assert.ok(times[0]! < times[1]!);
