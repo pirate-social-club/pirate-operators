@@ -9,7 +9,6 @@
 // - a song is passed over although its files are only slow: one of the new bucket,
 //   one that another gateway still has, or any at all while the owner has not
 //   given up the old bucket;
-// - a song is passed over whose files the site is just storing again;
 // - after a second return nothing says any more that the first bucket is gone. The
 //   feed stops again, a song that the first loss left without files waits for
 //   ever, or a song of the second bucket, which still exists, is passed over;
@@ -91,6 +90,9 @@ async function site(t: TestContext) {
   };
   const passed = async () => (await db.prepare("SELECT guard_id FROM transaction_guards WHERE guard_id LIKE 'files-lost:%'").all<{ guard_id: string }>())
     .results.map(({ guard_id }) => guard_id.split(":").at(-1));
+  /** What the index has read. The feed lists only songs that the site itself knows
+   * as published, so none that was posted after the copy. */
+  const indexed = async () => (await db.prepare("SELECT post_id FROM public_post_revisions").all<{ post_id: string }>()).results.map(({ post_id }) => post_id);
   /** A new song of the same recording goes out, and the feed shows it and not the lost one. */
   const goesOn = async (lost: string) => {
     const next = await publish(), { status, text } = await feed();
@@ -98,7 +100,7 @@ async function site(t: TestContext) {
     assert.ok(text.includes(next.postId), "the feed shows the next song");
     assert.equal(text.includes(lost), false, "and not the lost one");
   };
-  return { f, db, chain, copy, feed, tick, settle, publish, postOf, passed, goesOn, said };
+  return { f, db, chain, copy, feed, tick, settle, publish, postOf, passed, indexed, goesOn };
 }
 type Site = Awaited<ReturnType<typeof site>>;
 
@@ -118,22 +120,25 @@ test("the feed goes on past a song that was posted after the copy", { timeout: 3
   await s.goesOn(postId);
 });
 
-test("the feed goes on past a song that the copy knows as not signed", { timeout: 300_000 }, async (t) => {
-  const s = await site(t);
-  let back: (() => Promise<void>) | undefined;
-  const { jobId, postId } = await s.publish({ deliver: async (id, run) => {
-    if ((await loadJob(s.db, id)).phase === "publication") back ??= await s.copy();
-    await run();
-  } });
-  await back!();
-  assert.equal((await loadJob(s.db, jobId)).phase, "publication");
-  await s.f.replaceStorage();
-  await stops(s);
-  await s.settle("the song", async () => (await loadJob(s.db, jobId)).phase === "failed", true);
-  await s.settle("the feed", async () => (await s.feed()).status === 200, true);
-  assert.equal((await s.db.prepare("SELECT error_code FROM publication_jobs WHERE job_id=?").bind(jobId).first("error_code")), "publication_storage_replaced");
-  await s.goesOn(postId);
-});
+// The lost site has finished the song, so the recognition service holds it as posted.
+for (const [known, at] of [["as not signed", "publication"], ["as only begun", undefined]] as const)
+  test(`the feed goes on past a song that the copy knows ${known}`, { timeout: 300_000 }, async (t) => {
+    const s = await site(t);
+    let back: (() => Promise<void>) | undefined;
+    const { jobId, postId } = await s.publish({ deliver: async (id, run) => {
+      if (!at || (await loadJob(s.db, id)).phase === at) back ??= await s.copy();
+      await run();
+    } });
+    await back!();
+    assert.notEqual((await loadJob(s.db, jobId)).phase, "published");
+    await s.f.replaceStorage();
+    await stops(s);
+    await s.settle("the song", async () => (await loadJob(s.db, jobId)).phase === "failed", true);
+    await s.settle("the feed", async () => (await s.feed()).status === 200, true);
+    assert.equal(await s.db.prepare("SELECT error_code FROM publication_jobs WHERE job_id=?").bind(jobId).first("error_code"), "publication_storage_replaced");
+    assert.deepEqual(await s.passed(), [postId]);
+    await s.goesOn(postId);
+  });
 
 for (const [known, later] of [["as signed and not as sent", false], ["as signed for earlier settings", true]] as const)
   test(`the feed goes on past a song that the copy knows ${known}`, { timeout: 300_000 }, async (t) => {
@@ -197,26 +202,8 @@ for (const [why, given] of [["while the old bucket is not given up", false], ["w
     assert.deepEqual(await s.passed(), []);
     const { status, text } = await s.feed();
     assert.equal(status, 200, text);
-    assert.ok(text.includes(postId), "it is shown");
+    assert.deepEqual(await s.indexed(), [postId]);
   });
-
-test("a song whose files the site stores again itself is waited for and shown", { timeout: 300_000 }, async (t) => {
-  const s = await site(t);
-  let back: (() => Promise<void>) | undefined;
-  const { jobId, postId } = await s.publish({ deliver: async (_, run) => {
-    back ??= await s.copy();
-    await run();
-  } });
-  await back!();
-  assert.notEqual((await loadJob(s.db, jobId)).phase, "published");
-  await s.f.replaceStorage();
-  await stops(s);
-  for (let run = 0; run < 2; run++) await s.tick(); // Its own run comes later.
-  assert.deepEqual(await s.passed(), []);
-  await s.settle("the song", async () => (await s.feed()).status === 200 && (await loadJob(s.db, jobId)).phase === "published", true);
-  assert.ok((await s.feed()).text.includes(postId));
-  assert.deepEqual(await s.passed(), []);
-});
 
 test("after a second return the first bucket stays given up, and the second one does not", { timeout: 300_000 }, async (t) => {
   const s = await site(t), { contents, client } = s.chain, first = await s.copy(), gone = await s.publish();
@@ -246,7 +233,7 @@ test("after a second return the first bucket stays given up, and the second one 
   for (const [cid, bytes] of files) contents.set(cid, bytes);
   const { status, text } = await s.feed();
   assert.equal(status, 200, text);
-  assert.deepEqual([text.includes(slow.postId), text.includes(gone.postId)], [true, false]);
+  assert.deepEqual(await s.indexed(), [slow.postId]);
 });
 
 test("a song that the first loss left without files ends also after a second return", { timeout: 300_000 }, async (t) => {

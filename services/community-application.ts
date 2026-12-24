@@ -3962,11 +3962,8 @@ async function maintainWeb2Community(
             // Without an answer nothing is decided, and the next tick asks again.
             filesLost = async (jobId: string) => !!release.communityStorage && !!release.ownerGrant &&
               (await managedRequest(release.client, FILES_LOST_PATH, "release_files_lost", { jobId })).body.lost === true,
-            manifestLost = async (manifestUri: string, postedAt: number) => {
-              if (!release.communityStorage || !release.ownerGrant) return { lost: false, known: false };
-              const { body } = await managedRequest(release.client, FILES_LOST_PATH, "release_files_lost", { manifestUri, postedAt });
-              return { lost: body.lost === true, known: body.known === true };
-            },
+            manifestLost = async (manifestUri: string, postedAt: number) => !!release.communityStorage && !!release.ownerGrant &&
+              (await managedRequest(release.client, FILES_LOST_PATH, "release_files_lost", { manifestUri, postedAt })).body.lost === true,
             clock = env.CLOCK_NOW ?? ports.now,
             history = ports.publicReads?.configurationHistory,
             danceVerifier = env.DANCE_PRIVATE_V2_SOURCE_JSON

@@ -1,21 +1,19 @@
 import type { PublicClient } from "viem";
-import { CommunityError, object } from "../packages/community/common.ts";
+import { CommunityError } from "../packages/community/common.ts";
 import { fetchPublicIpfs } from "../packages/community/ipfs.ts";
 import { filesLostGuard, indexStoppedGuard, postsWithoutFiles } from "../packages/community/lost-files.ts";
 import { publicationEvent, verifiedPostsHead } from "../packages/community/post-chain.ts";
 import type { PostingPorts } from "../packages/community/publication-posting.ts";
+import { STORAGE_REPLACED } from "../packages/community/publication.ts";
 import type { ExternalOperation } from "../packages/community/publication-store.ts";
 import { syncPublicSongs, type PublicReadPorts } from "./community-public.ts";
 import { outcome, settle, stored, type StoredPost } from "./outdated-publisher-nonce.ts";
 import { loseFiles } from "./replaced-posts.ts";
 
-/** What the pin service knows of a manifest. `lost`: it is not in the present
- * bucket, and the owner has recorded an earlier one as gone. `known`: this site
- * had stored it itself, so it is known to be lost and not only not to be here. */
-export type ManifestLost = (uri: string, postedAt: number) => Promise<{ lost: boolean; known: boolean }>;
+/** Whether a manifest is in no present bucket and was in one that the owner has
+ * recorded as gone. Only the site's own pin service can tell. */
+export type ManifestLost = (uri: string, postedAt: number) => Promise<boolean>;
 
-/** A song in one of these phases can still store its manifest in the new bucket. */
-const STORES = new Set(["admission", "catalog_reserve", "pin_audio", "pin_lyrics", "registration", "pin_manifest", "publication", "uncertain"]);
 const ENDED = new Set(["published", "failed"]);
 /** Manifests read at a time. */
 const READS = 8;
@@ -53,11 +51,9 @@ export async function passLostPosts(
     const event = publicationEvent(log.args, reads.profile);
     if (marked.has(event.postId)) continue;
     const { timestamp } = await reads.client.getBlock({ blockNumber: log.blockNumber }),
-      answer = await manifestLost(event.manifestURI, Number(timestamp));
-    if (!answer.lost) continue;
-    const job = await jobOf(primary, event.postId);
-    if (!answer.known && job && STORES.has(job.phase) && [undefined, event.manifestURI].includes(manifestOf(job.progress_json))) continue;
-    lost.push({ event, transactionHash: log.transactionHash, job });
+      { transactionHash } = log;
+    if (await manifestLost(event.manifestURI, Number(timestamp)))
+      lost.push({ event, transactionHash, job: await jobOf(primary, event.postId) });
   }
   for (let at = 0; at < lost.length; at += READS) {
     // Another gateway may still have it. Then it is shown like any other.
@@ -77,39 +73,43 @@ interface Post {
 
 const jobOf = (db: Pick<D1Database, "prepare">, postId: string) => db
   .prepare(
-    `SELECT j.job_id,j.phase,j.progress_json FROM publication_jobs j JOIN media_submissions s ON s.submission_id=j.submission_id
+    `SELECT j.job_id,j.phase FROM publication_jobs j JOIN media_submissions s ON s.submission_id=j.submission_id
      WHERE s.post_id=?`,
   )
   .bind(postId)
-  .first<{ job_id: string; phase: string; progress_json: string }>();
-
-function manifestOf(progress: string) {
-  const step = object(JSON.parse(progress)).pin_manifest;
-  return step === undefined ? undefined : String(object(object(step).pin).uri);
-}
+  .first<{ job_id: string; phase: string }>();
 
 async function pass({ event, transactionHash, job }: Post, ports: PostingPorts, clock: () => number) {
-  const { db, client, config, profile } = ports;
-  if (job && !ENDED.has(job.phase)) {
-    const song = await db.withSession("first-primary")
-      .prepare(
-        `SELECT * FROM external_operations WHERE job_id=? AND step='publication'
-         AND json_extract(prepared_json,'$.replay.transactionHash')=?`,
-      )
-      .bind(job.job_id, transactionHash)
-      .first<ExternalOperation>();
-    if (song) {
-      // The copy knows its bytes. It is paid for, and its author may post it again.
-      const { operation_id, request_hash, prepared_json } = song,
-        post: StoredPost = { kind: "song", id: job.job_id, operation_id, request_hash, prepared_json: prepared_json! },
-        tx = await stored(post, ports), result = await outcome(tx, ports, await verifiedPostsHead(client, profile, config));
-      if (!result || result.refused) return;
-      await settle(post, tx, ports, result.cost);
-      await loseFiles(post, ports, tx.hash, tx.nonce, clock());
-      return;
-    }
+  const { db, client, config, profile } = ports,
+    mark = db.prepare("INSERT INTO transaction_guards(guard_id,valid) VALUES(?,1) ON CONFLICT DO NOTHING")
+      .bind(filesLostGuard(config.communityId, event.postId)),
+    song = job && !ENDED.has(job.phase) ? await db.withSession("first-primary")
+      .prepare("SELECT * FROM external_operations WHERE job_id=? AND step='publication' AND prepared_json IS NOT NULL")
+      .bind(job.job_id)
+      .first<ExternalOperation>() : null;
+  if (job && song && JSON.parse(song.prepared_json!).replay?.transactionHash === transactionHash) {
+    // The copy knows its bytes. It is paid for, and its author may post it again.
+    const { operation_id, request_hash, prepared_json } = song,
+      post: StoredPost = { kind: "song", id: job.job_id, operation_id, request_hash, prepared_json: prepared_json! },
+      tx = await stored(post, ports), result = await outcome(tx, ports, await verifiedPostsHead(client, profile, config));
+    if (!result || result.refused) return;
+    await settle(post, tx, ports, result.cost);
+    await loseFiles(post, ports, tx.hash, tx.nonce, clock());
+    return;
   }
-  await db.prepare("INSERT INTO transaction_guards(guard_id,valid) VALUES(?,1) ON CONFLICT DO NOTHING")
-    .bind(filesLostGuard(config.communityId, event.postId)).run();
+  // The lost site posted it, and the copy knows it as not signed. It cannot go on:
+  // its post is taken. The reservation stays as it is, as for any posted song.
+  const unsigned = job && !song && !ENDED.has(job.phase), now = clock();
+  await db.batch([
+    mark,
+    ...(unsigned ? [
+      db.prepare("UPDATE external_operations SET status='failed',error_code=?,completed_at=? WHERE job_id=? AND (step='catalog_reserve' OR status<>'confirmed')")
+        .bind(STORAGE_REPLACED, now, job.job_id),
+      db.prepare(
+        `UPDATE publication_jobs SET phase='failed',error_code=?,lease_token=NULL,lease_until=0,updated_at=?,revision=revision+1
+         WHERE job_id=? AND phase NOT IN ('published','failed')`,
+      ).bind(STORAGE_REPLACED, now, job.job_id),
+    ] : []),
+  ]);
   console.warn(JSON.stringify({ event: "public_post_files_lost", postId: event.postId, transactionHash }));
 }

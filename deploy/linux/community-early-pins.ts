@@ -54,22 +54,19 @@ const CLOCKS_MS = 10 * 60_000;
 
 /** Whether the manifest of a post on the chain was in a bucket that is gone. This
  * service stores every manifest before its post is sent, so one that it never sent
- * was stored by a lost site after the copy was made: `known` is false. If the site
- * was lost once more since then, only the time of the post tells which bucket that
- * was. One that was sent to a later bucket is not lost, however long it cannot be
- * read. */
+ * was stored by a lost site after the copy was made. If the site was lost once more
+ * since then, only the time of the post tells which bucket that was. One that was
+ * sent to a later bucket is not lost, however long it cannot be read. */
 async function manifestLost(db: D1Database, input: CommunityPinExecutorInputs, uri: string, postedAt: number) {
   const { through, notedAt, here } = await bucketsGone(db, input);
-  if (!through) return { lost: false, known: false };
+  if (!through) return false;
   // Only a record of the first lost site can lack its token number.
   const row = await db.prepare(
     `SELECT count(*) AS sent,max(COALESCE(c.generation,0)) AS latest
      FROM funded_pins f LEFT JOIN pin_credentials c ON c.operation_id=f.operation_id
      WHERE f.state<>'prepared' AND json_extract(f.intent_json,'$.uri')=?`,
   ).bind(uri).first<{ sent: number; latest: number | null }>();
-  return row!.sent
-    ? { lost: row!.latest! <= through, known: true }
-    : { lost: here || postedAt * 1000 < notedAt - CLOCKS_MS, known: false };
+  return row!.sent ? row!.latest! <= through : here || postedAt * 1000 < notedAt - CLOCKS_MS;
 }
 
 /** Whether a file of this song was in a bucket that is gone. Such a song can
@@ -86,7 +83,7 @@ export async function songFilesLost(
     exact(body, ["manifestUri", "postedAt"]);
     const { postedAt } = body;
     insist(typeof postedAt === "number" && Number.isSafeInteger(postedAt) && postedAt > 0, "invalid_request");
-    return Response.json(await manifestLost(db, input, ipfsUri(body.manifestUri), postedAt), { headers: { "cache-control": "no-store" } });
+    return Response.json({ lost: await manifestLost(db, input, ipfsUri(body.manifestUri), postedAt) }, { headers: { "cache-control": "no-store" } });
   }
   exact(body, ["jobId"]);
   const { through: gone } = await bucketsGone(db, input);
