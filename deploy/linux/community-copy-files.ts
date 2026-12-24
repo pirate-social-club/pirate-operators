@@ -18,6 +18,13 @@ export const DATABASES = [
 /** Setup makes these once, for every community. No other server can make them again. */
 export const NEEDED_KEYS = [...["channel", "media", "speech", "publisher"].map(name => `keys/roles/${name}.bin`), "keys/issuer/issuer-ed25519.pkcs8.der"];
 
+/** Setup and the Wizard write these on every server. A return reads them before anything else. */
+export const NEEDED_RECORDS: [record: string, pattern: RegExp][] = [
+  ["setup/public/identities.json", /^setup\/public\/identities\.json$/],
+  ["setup/public/host-*/provision.json", /^setup\/public\/host-[a-f0-9]{16}\/provision\.json$/],
+  ["state/wizard/web2-wizard-original.json", /^state\/wizard\/web2-wizard-original\.json$/],
+];
+
 export const FILES: Record<CopyRoot, RegExp[]> = {
   state: [
     /^installation-owner\.json$/,

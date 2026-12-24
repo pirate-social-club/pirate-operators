@@ -10,7 +10,7 @@ import { setTimeout as pause } from "node:timers/promises";
 import type { KeyObject } from "node:crypto";
 import type { Writable } from "node:stream";
 import { backup, DatabaseSync } from "node:sqlite";
-import { DATABASES, FILES, leftOutReason, NEEDED_KEYS, type CopyRoot } from "./community-copy-files.ts";
+import { DATABASES, FILES, leftOutReason, NEEDED_KEYS, NEEDED_RECORDS, type CopyRoot } from "./community-copy-files.ts";
 import { copyWriter, databaseWhole, REPORT } from "./community-copy-format.ts";
 import { privateDirectory } from "./backend-state.ts";
 import { readFilesystemSpace, UPGRADE_SPACE_RESERVE, type ReadFilesystemSpace } from "./web2-upgrade-space.ts";
@@ -111,6 +111,16 @@ function finishSnapshot(name: string, target: string) {
   } finally { db.close(); }
 }
 
+/** Whether the community ever stored a song, a video or a Live. */
+function hadMedia(application: string) {
+  const db = new DatabaseSync(application, { readOnly: true });
+  try {
+    return ["media_submissions", "community_media", "live_broadcasts"].some(table =>
+      db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(table) !== undefined &&
+      db.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get() !== undefined);
+  } finally { db.close(); }
+}
+
 /** An upgrade or a restore that is not finished. The database and the records can
  * then belong to different versions. */
 async function refuseUnfinished(state: string) {
@@ -200,6 +210,7 @@ export async function writeCommunityCopy(input: {
     // Without it the copy would look whole and could not bring the community back.
     for (const path of wantedKeys) throw new CopyRefused("copy_key_outside_folders", { path });
     for (const path of NEEDED_KEYS) if (!files.some(row => row.name === path)) throw new CopyRefused("copy_key_missing", { path });
+    for (const [path, pattern] of NEEDED_RECORDS) if (!files.some(row => pattern.test(row.name))) throw new CopyRefused("copy_record_missing", { path });
     return { databases, files, blobFolders, leftOut };
   }
 
@@ -230,6 +241,7 @@ export async function writeCommunityCopy(input: {
         });
       } catch (error) {
         if (absent(error) && (NEEDED_KEYS.includes(name) || input.policy.keys.includes(path))) throw new CopyRefused("copy_key_missing", { path: name });
+        if (absent(error) && NEEDED_RECORDS.some(([, pattern]) => pattern.test(name))) throw new CopyRefused("copy_record_missing", { path: name });
         if (absent(error)) { removed.push({ path: name, reason: REMOVED }); return; }
         if (attempt === 5 || (error as Error).message !== "copy_source_changed") throw error;
         continue;
@@ -288,8 +300,11 @@ export async function writeCommunityCopy(input: {
         if (late.length < wanted.filter(id => !lost(id)).length) { await closeLate(); continue; }
         for (const [number, { db }] of held.entries()) await snapshotDatabase(db, join(work, String(number)));
       } finally { release(); }
-      const application = [...databases.entries()].filter(([number, row]) => finishSnapshot(row.name, join(work, String(number)))).map(([, row]) => row.name);
-      if (application.length !== 1) throw new CopyRefused("copy_community_database_not_one", { found: application });
+      const application = [...databases.entries()].filter(([number, row]) => finishSnapshot(row.name, join(work, String(number))));
+      if (application.length !== 1) throw new CopyRefused("copy_community_database_not_one", { found: application.map(([, row]) => row.name) });
+      // Without the index nothing names the media, so nothing would say that all of it is gone.
+      const indexGone = !databases.some(row => row.name.startsWith(`state/${OBJECTS}/`)) &&
+        (blobFolders.length > 0 || hadMedia(join(work, String(application[0]![0]))));
 
       await writer.file(STEPS, input.steps.length, [input.steps]); count++;
       for (const row of files) await addFile(row.name, row.path);
@@ -305,6 +320,7 @@ export async function writeCommunityCopy(input: {
         lost(id) ? [[object, "its file is missing on the server"]]
           : lengths.get(id) !== length ? [[object, "its file has another length than the index says"]] : []))]
         .map(([object, reason]) => ({ object, reason }));
+      if (indexGone) notComplete.push({ object: `state/${OBJECTS}`, reason: "the index of all media is missing on the server" });
       // Setup makes this key once. A new one needs a new record at the name.
       const { handshake } = input.policy;
       for (const what of ["key", "certificate"] as const) {

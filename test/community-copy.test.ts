@@ -60,6 +60,8 @@ const KEPT = {
   "keys/gen-2-0123456789abcdef-1798067670/owner-approval.json": "{}",
   "keys/custom/signing.key": "a key at a path that only the policy names",
   "setup/public/identities.json": "{}",
+  "setup/public/host-0123456789abcdef/provision.json": "{}",
+  "state/wizard/web2-wizard-original.json": "{}",
 };
 const MARKER = "must-not-be-in-a-copy";
 
@@ -463,7 +465,7 @@ test("a copy without the key or certificate of a Handshake name says so and keep
 
 // Ways to fail: the copy looks whole and cannot bring the community back, or a
 // store that only happens to lie beside the database is counted as one.
-test("no copy without the community's own database, or without a key that setup made", async t => {
+test("no copy without the community's own database, a key that setup made or a record that a return reads", async t => {
   const folder = await realpath(await mkdtemp(join(tmpdir(), "community-copy-")));
   t.after(() => rm(folder, { recursive: true, force: true }));
   await put(folder, KEPT);
@@ -504,6 +506,22 @@ test("no copy without the community's own database, or without a key that setup 
     await refused("copy_key_missing", { path });
     await put(folder, { [path]: "key" });
   }
+  for (const [path, named] of [["setup/public/identities.json"], ["state/wizard/web2-wizard-original.json"],
+    ["setup/public/host-0123456789abcdef/provision.json", "setup/public/host-*/provision.json"]] as [string, string?][]) {
+    await rm(join(folder, path));
+    await refused("copy_record_missing", { path: named ?? path });
+    await put(folder, { [path]: "{}" });
+  }
+  // A site that never stored media has no index of it. After that, its absence means that the media is gone.
+  assert.deepEqual((await attempt()).notComplete, []);
+  const gone = [{ object: "state/data/objects", reason: "the index of all media is missing on the server" }];
+  await database("state/data/db/main/one.sqlite", "CREATE TABLE media_submissions(n INTEGER)");
+  assert.deepEqual((await attempt()).notComplete, []);
+  await database("state/data/db/main/one.sqlite", "INSERT INTO media_submissions VALUES(1)");
+  assert.deepEqual((await attempt()).notComplete, gone);
+  await database("state/data/db/main/one.sqlite", "DELETE FROM media_submissions");
+  await put(folder, { "state/data/objects/media/blobs/0a": "song" });
+  assert.deepEqual((await attempt()).notComplete, gone);
   assert.deepEqual((await readdir(join(folder, "state"))).filter(name => name.startsWith("copy-work")), []);
 });
 
@@ -572,6 +590,7 @@ test("the server's script finds the installation, takes its lock and works as th
     [`keys/${SITE}/issuer/issuer-ed25519.pkcs8.der`]: "issuer-key-marker",
     ...Object.fromEntries(["channel", "media", "speech", "publisher"].map(name => [`keys/${SITE}/roles/${name}.bin`, "role-key"])),
     [`setup/${SITE}/public/identities.json`]: "{\"hostname\":1}",
+    [`setup/${SITE}/public/host-0123456789abcdef/provision.json`]: "{}", "state/wizard/web2-wizard-original.json": "{}",
     [`setup/${SITE}/steps.json`]: "{\"choices\":1}", [`setup/${SITE}/lock`]: "",
     [`setup/${SITE}/attended/output`]: "owner-link-marker",
     // Left by a setup that was killed. The service account cannot look into it.
