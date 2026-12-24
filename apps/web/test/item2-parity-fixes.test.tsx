@@ -91,7 +91,7 @@ describe("Item 2 Paper and copy parity fixes", () => {
     expect(group!.className).toContain("mx-auto");
   });
 
-  test("styles the Open Very CTA as a primary button link on a phone while Very is not open", () => {
+  test("styles the Open Very CTA as a primary button link on a phone while the app is not open", () => {
     vi.spyOn(navigator, "userAgent", "get").mockReturnValue(
       "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1",
     );
@@ -116,7 +116,7 @@ describe("Item 2 Paper and copy parity fixes", () => {
     expect(dialog!.querySelector('section[data-route-path="/verify/very"][data-claim-sheet-state="ready"]')).not.toBeNull();
     const link = dialog!.querySelector('a[href^="https://verify.example"]');
     expect(link).not.toBeNull();
-    expect(link!.textContent).toBe("Open Very");
+    expect(link!.textContent).toBe("Open Very.org app");
     expect(link!.className).toContain("bg-primary");
     expect(dialog!.querySelector("main")).toBeNull();
   });

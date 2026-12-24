@@ -37,10 +37,10 @@ async function scheduledPoll(page: Page, mounted = false) {
   else await page.evaluate(() => window.rewardVerificationFixture.start());
   if (mounted) {
     await expect(
-      page.getByAltText("Scan with Very to verify this claim"),
+      page.getByAltText("Scan with Very.org to verify this claim"),
     ).toBeVisible();
     await expect(
-      page.getByRole("button", { name: "Cancel", exact: true }),
+      page.getByRole("dialog").getByRole("button", { name: "Close", exact: true }),
     ).toBeEnabled();
   } else {
     await expect
@@ -58,13 +58,13 @@ for (const [label, width, result] of [
   ["mobile late error", 390, "error"],
   ["desktop late verified", 1440, "verified"],
 ] as const) {
-  test(`mounted Cancel ignores scheduled ${label} response without restoring QR or polling`, async ({
+  test(`mounted Close ignores scheduled ${label} response without restoring QR or polling`, async ({
     page,
   }) => {
     await page.setViewportSize({ width, height: 900 });
     const errors = await setup(page, true);
     await scheduledPoll(page, true);
-    await page.getByRole("button", { name: "Cancel", exact: true }).click();
+    await page.getByRole("dialog").getByRole("button", { name: "Close", exact: true }).click();
     if (result === "error")
       await page.evaluate(() => window.rewardVerificationFixture.failPoll(0));
     else
@@ -76,7 +76,7 @@ for (const [label, width, result] of [
       0,
     );
     await expect(
-      page.getByAltText("Scan with Very to verify this claim"),
+      page.getByAltText("Scan with Very.org to verify this claim"),
     ).toHaveCount(0);
     await expect(
       page.getByRole("heading", { name: "Wallet", exact: true }),
@@ -325,7 +325,7 @@ for (const next of ["Scan again", "Cancel"] as const) {
     await page.evaluate(() => window.rewardVerificationFixture.settlePoll(0, "subject_conflict"));
     const sheet = page.getByRole("dialog", { name: "Palm already used" });
     await expect(sheet.getByText("It’s linked to another account.", { exact: true })).toBeVisible();
-    await expect(sheet.getByAltText("Scan with Very to verify this claim")).toHaveCount(0);
+    await expect(sheet.getByAltText("Scan with Very.org to verify this claim")).toHaveCount(0);
     // The sheet waits for the member. It asks for no new scan by itself.
     await page.clock.runFor(15000);
     await expect(sheet).toBeVisible();
@@ -339,7 +339,7 @@ for (const next of ["Scan again", "Cancel"] as const) {
       await expect(page.getByRole("button", { name: "Claim", exact: true })).toBeEnabled();
       expect((await snapshot(page)).records).toHaveLength(1);
     } else {
-      await expect(page.getByAltText("Scan with Very to verify this claim")).toBeVisible();
+      await expect(page.getByAltText("Scan with Very.org to verify this claim")).toBeVisible();
       expect((await snapshot(page)).records.map((r) => r.id)).toEqual(["intent_0001", "intent_0002"]);
       await page.clock.runFor(3000);
       await expect.poll(async () => (await snapshot(page)).polls.length).toBe(2);
@@ -386,7 +386,7 @@ test("current poll failure budget is silent until the fifth, then offers Try aga
       index,
     );
     if (index < 4) {
-      await expect(page.getByAltText("Scan with Very to verify this claim")).toBeVisible();
+      await expect(page.getByAltText("Scan with Very.org to verify this claim")).toBeVisible();
       await expect(page.getByText("Couldn’t check")).toHaveCount(0);
       await page.clock.runFor(3000);
       await expect
@@ -405,7 +405,7 @@ test("current poll failure budget is silent until the fifth, then offers Try aga
   await expect.poll(async () => (await snapshot(page)).polls.length).toBe(6);
   await page.evaluate(() => window.rewardVerificationFixture.settlePoll(5));
   await expect(
-    page.getByRole("button", { name: "Cancel", exact: true }),
+    page.getByRole("dialog").getByRole("button", { name: "Close", exact: true }),
   ).toBeEnabled();
   await expect(
     page.getByRole("button", { name: "Try again", exact: true }),
@@ -414,7 +414,7 @@ test("current poll failure budget is silent until the fifth, then offers Try aga
   expect(
     (await snapshot(page)).polls.every((p) => p.id === "intent_0001"),
   ).toBe(true);
-  await page.getByRole("button", { name: "Cancel", exact: true }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "Close", exact: true }).click();
   await page.clock.runFor(15000);
   expect((await snapshot(page)).polls).toHaveLength(6);
   expect(errors).toEqual([]);
@@ -436,7 +436,7 @@ test("a genuine current simulated verification result still resumes the original
   ).toBeVisible();
   await expect(page.locator('[data-route-path="/verify/very"]')).toHaveCount(0);
   await expect(
-    page.getByAltText("Scan with Very to verify this claim"),
+    page.getByAltText("Scan with Very.org to verify this claim"),
   ).toHaveCount(0);
   await page.clock.runFor(15000);
   expect((await snapshot(page)).claims).toEqual([

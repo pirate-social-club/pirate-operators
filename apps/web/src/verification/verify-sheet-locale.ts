@@ -10,8 +10,7 @@ const verifyEn = {
   scanWithPhoneHaveId: "Scan with your phone. Have your passport or ID ready.",
   openZkPassport: "Open ZKPassport",
   continue: "Continue",
-  back: "Back",
-  palmCode: "QR code for the Very app",
+  palmCode: "QR code for the Very.org app",
   idCode: "QR code to scan your passport or ID",
 } as const;
 
@@ -26,8 +25,7 @@ const verifyAr: MessageCatalog<VerifyKey> = {
   scanWithPhoneHaveId: "امسح الرمز بهاتفك. جهّز جواز سفرك أو هويتك.",
   openZkPassport: "افتح ZKPassport",
   continue: "متابعة",
-  back: "رجوع",
-  palmCode: "رمز QR لتطبيق Very",
+  palmCode: "رمز QR لتطبيق Very.org",
   idCode: "رمز QR لمسح جواز سفرك أو هويتك",
 };
 

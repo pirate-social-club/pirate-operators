@@ -19,7 +19,6 @@ import {
   type AuthContext,
 } from "../packages/community/accounts.ts";
 import { CommunityError, exact, hashJson, insist, jsonBody, object, publicId, text } from "../packages/community/common.ts";
-import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import {
   LIVE_BROADCAST_VERSION,
   LIVE_ROOM,
@@ -82,7 +81,6 @@ async function requireLiveOffer(env: LiveEnv, origin: string) {
   await requireLiveRoom(env, origin);
 }
 interface LiveAuthorityRuntime {
-  readonly config: CommunityConfig;
   readonly ports: {
     readonly ownerAuthorization?: unknown;
     readonly ownerVerification?: OwnerVerification;
@@ -196,6 +194,13 @@ async function invitedSetup(env: LiveEnv, communityId: string, hostWallet: strin
   const setup = validSetup(await readJson<StoredLiveSetup>(env.MEDIA, key(communityId, setupId)));
   return setup && setup.paidOwner === owner && setup.id === setupId && setup.communityId === communityId &&
     invitationHandle(setup, hostWallet, owner) === handle ? setup : null;
+}
+
+/** Only the host's latest invitation takes a new order. One made before the site
+ * kept the latest has no such record, and still does. */
+async function requireLatestInvitation(env: LiveEnv, setup: StoredLiveSetup) {
+  const latest = await readJson<{setupId?: unknown}>(env.MEDIA, latestInvitationKey(setup.communityId, setup.accountId));
+  insist(!latest || latest.setupId === setup.id, "live_invitation_replaced", 409);
 }
 
 /** Null once anyone has reserved with it: an invitation is good for one order. */
@@ -1030,8 +1035,15 @@ export async function communityLiveApi(
     insist(payer !== owner, "live_reservation_unavailable", 409);
     await reserveLiveOrder(env.DB, owner, {
       communityId: context.communityId, setupId, accountId: setup.accountId, hostWallet,
-    }, payer, orderQuote, eligible, now,
+    }, payer, async scope => {
+      const terms = await orderQuote(scope);
+      // The host may have made a new invitation while the price was read.
+      await requireLatestInvitation(env, setup);
+      return terms;
+    }, eligible, now,
+    // Not asked for an order that is already reserved: its payer goes on.
     async () => {
+      await requireLatestInvitation(env, setup);
       const scope = [env, context.communityId, setup.accountId, hostWallet, owner] as const;
       const released = await releasedOrders(...scope, paidStart);
       // The insert itself refuses beside a known order. Only an expired one needs the chain.

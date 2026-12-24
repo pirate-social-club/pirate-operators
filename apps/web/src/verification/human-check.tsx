@@ -3,11 +3,11 @@
 // and asks no service.
 import type { JSX } from "@solidjs/web";
 import { createEffect, Match, Show, Switch } from "solid-js";
-import { ModalDescription, ModalHeader, ModalTitle, Spinner } from "../design-system.ts";
+import { IconHandPalm, ModalDescription, ModalHeader, ModalTitle, Spinner } from "../design-system.ts";
 import { StatusGlyph } from "../ui/error-state.tsx";
 
 /** Late is calm: nothing went wrong, the time was over. */
-export type HumanCheckMark = "scan" | "waiting" | "failed" | "warning" | "late";
+export type HumanCheckMark = "palm" | "scan" | "waiting" | "failed" | "warning" | "late";
 
 function Drawn(props: { children: JSX.Element; class: string }) {
   return (
@@ -29,6 +29,9 @@ function Drawn(props: { children: JSX.Element; class: string }) {
 function Mark(props: { kind: HumanCheckMark }) {
   return (
     <Switch>
+      <Match when={props.kind === "palm"}>
+        <IconHandPalm class="size-16 shrink-0 text-foreground" />
+      </Match>
       <Match when={props.kind === "scan"}>
         <Drawn class="text-foreground">
           <path d="M4 16 V8 A4 4 0 0 1 8 4 H16 M40 4 H48 A4 4 0 0 1 52 8 V16 M52 40 V48 A4 4 0 0 1 48 52 H40 M16 52 H8 A4 4 0 0 1 4 48 V40" />
@@ -55,14 +58,26 @@ function Mark(props: { kind: HumanCheckMark }) {
   );
 }
 
-/** The code, or a spinner in its place, so nothing moves when it comes. */
-export function ScanCode(props: { src?: string; alt: string; loading: string }) {
+/** The code with what scans it, or a spinner in its place, so nothing moves when it comes. */
+export function ScanCode(props: { src?: string; alt: string; loading: string; caption?: string }) {
+  // The card is white in both themes, so its words are too dark for a token.
+  const caption = (shown: boolean) => (
+    <Show when={props.caption}>
+      <p class={`px-2 pb-3 pt-1 text-center text-sm font-semibold text-black/93.25 ${shown ? "" : "invisible"}`}>
+        {props.caption}
+      </p>
+    </Show>
+  );
   return (
     <Show
       when={props.src}
       fallback={
-        <div class="mx-auto grid aspect-square w-full max-w-88 place-items-center text-primary">
-          <Spinner class="size-14" label={props.loading} />
+        <div class="relative mx-auto w-full max-w-88 p-2 text-primary">
+          <div class="aspect-square w-full" />
+          {caption(false)}
+          <div class="absolute inset-0 grid place-items-center">
+            <Spinner class="size-14" label={props.loading} />
+          </div>
         </div>
       }
     >
@@ -77,6 +92,7 @@ export function ScanCode(props: { src?: string; alt: string; loading: string }) 
           alt={props.alt}
           class="block aspect-square h-auto w-full"
         />
+        {caption(true)}
       </div>
     </Show>
   );

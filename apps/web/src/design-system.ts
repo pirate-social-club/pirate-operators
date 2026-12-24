@@ -57,6 +57,7 @@ export {
   IconFire,
   IconGearSix,
   IconGift,
+  IconHandPalm,
   IconHouse,
   IconImage,
   IconLink,

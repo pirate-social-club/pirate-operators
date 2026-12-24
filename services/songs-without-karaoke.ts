@@ -10,6 +10,7 @@ import { publishedKaraokeManifest } from "../packages/karaoke/published-manifest
 import type { PublicReadPorts } from "./community-public.ts";
 import { ALIGNMENT_RETRY_MS } from "./karaoke-auto-alignment.ts";
 import { KARAOKE_MAX_SEGMENT_MS, publishedLyrics } from "./karaoke-song.ts";
+import { triesSpent } from "./karaoke-tries.ts";
 import { songChangeKey } from "./song-changes.ts";
 
 /** Raise this when publishedKaraokeManifest accepts other songs than before:
@@ -82,9 +83,10 @@ export async function judgeTimedSongs(
   }
 }
 
-/** An alignment that was lost or cannot be read is never bought again, so its
- * song has no Karaoke either. One still running long after any send ended was
- * cut off by a stop of the site: it may have been paid for, so it is lost too. */
+/** An alignment that cannot be read is never bought again, and one that was
+ * lost only a few times, so in the end its song has no Karaoke either. One still
+ * running long after any send ended was cut off by a stop of the site: it may
+ * have been paid for, so it is lost too. */
 export async function songsWithoutKaraoke(
   db: D1Database,
   communityId: string,
@@ -93,8 +95,8 @@ export async function songsWithoutKaraoke(
   const { results } = await db
     .prepare(
       `SELECT DISTINCT a.post_id ${currentAlignments}
-      AND (a.state IN ('uncertain','unavailable')
-        OR (a.state='running' AND COALESCE(a.started_at,0)<=?) OR (a.state='complete' AND k.value='"unusable"'))
+      AND (a.state='unavailable'
+        OR ((a.state='uncertain' OR (a.state='running' AND COALESCE(a.started_at,0)<=?)) AND ${triesSpent}) OR (a.state='complete' AND k.value='"unusable"'))
       ORDER BY a.post_id`,
     )
     .bind(communityId, nowMs - ALIGNMENT_RETRY_MS)

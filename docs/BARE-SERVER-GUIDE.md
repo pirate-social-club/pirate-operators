@@ -37,7 +37,7 @@ Ask the `release_builder` to confirm these points in writing.
 1. Both archives come from the same commit. `sourceHead` and `sourceTree` are equal in `operator-tools.json` and `release-build-manifest.json`.
 2. The release was built from `e5454a19c41fd0e71038403be0e03e968a166fd1` or a later commit that contains it. Earlier commits lack parts that this guide uses. They also refuse the [publishing terms](#publishing-terms) shown here with `invalid_integer`, because their largest numbers were smaller. The [builder document](BARE-SERVER-BUILDER.md#what-the-release-commit-contains) lists them.
 3. The release was built for exactly the activities you want, with Live and Rewards only if you selected them. They cannot be added later. If the release does not exist yet, ask for a date. The recorded build and packing took 12:39 on the builder’s machine, and making the Worker file was not timed.
-4. The operator tools hold the [26 commands](#the-26-operator-commands) listed below, and the start test of that exact archive passed. Ask for its table, `COMMAND-SMOKE.md`.
+4. The operator tools hold the [26 commands](#the-26-operator-commands) listed below, and the start test of that exact archive passed. The release build does this test itself. For an archive packed by hand, ask for its table, `COMMAND-SMOKE.md`.
 
 The `reviewer` accepts these open risks in writing. The command that creates the service keys has created and read back four keys on at least two staging installations. The provider’s refusal of a duplicate name was proven once, on 24 December 2026, on `https://app.infisical.com`. Two creates of one name at the same moment were not tried, and another Infisical site needs [its own test](create-install-roles.md#before-creating-keys) first. The registration commands completed one staging installation with an earlier release. The committed-lock registration and `observe-inclusion` have completed on a test server. The only command that signs the recognition settings is still labelled rehearsal-only. The three small Cloudflare tokens in step 4 have not been tried live. Setup has completed several sites on a test server that was emptied first, but no run on a newly rented server is recorded. If any of these is not acceptable, stop here.
 
@@ -81,6 +81,7 @@ Decide these before step 2. They are signed or stored once, and no upgrade, page
 | --- | --- | --- |
 | Hostname and community key | They are the site’s identity | A domain that the owner will keep |
 | Controller wallet | It alone posts songs, and it approves every upgrade. Without its passkey there are no more songs and no more upgrades | The owner’s own MOSS account with a passkey they will not lose, never a throwaway or test account |
+| Publisher, and the community’s configuration after approval 4 | The publisher signs and pays for every post. After any change to it, to the controller or to the configuration, posting stops and the site does not start again, with no way back in this release | Nothing. Setup makes the publisher’s key on the server. When fees are high, [wait](#when-network-fees-are-high) |
 | Handshake name and ENS name | An upgrade can add a missing one, but never change or remove one | Only names that the owner will keep |
 | Activities | Only Telegram can be added later | All that the community may ever want |
 | Paid Live: the host account (`hostWallet`), the two names of the storage writer and the two Gnosis addresses | Only the host account may broadcast. If it is lost, or one of the Gnosis addresses disappears, Live ends for good | A host account with a passkey that will not be lost, never a spare or test account, names under the community’s own domain, and two established providers |
@@ -527,7 +528,7 @@ The site makes its IPNS key once, in the Filebase account of the first Publish. 
 
 A site that stays gets a Filebase account of its own. Never give a test server a token of an account that holds a live name or a live site’s files, not even for another bucket. On 24 December 2026 [Filebase’s pages](https://filebase.com/docs/get-started/access-keys) said that it “currently issues one access key pair per account”, that scoped permissions are “on the roadmap”, and to consider “separate Filebase accounts for each isolated workload”. They call the RPC tokens [“bucket-specific”](https://filebase.com/docs/ipfs/rpc-api) and do not say what a token contains. The token we looked at has the shape of the account’s key pair with the name of the bucket, so treat every token as a key to the whole account. A new bucket in the same account separates nothing.
 
-The pair is changed by hand in the Filebase console, under Access Keys, with Rotate. The old one works “until you confirm rotation”. Expect that this then ends every token of the account at once, which the pages do not say. So first list everything that uses the account, give each its new token, and see that it works before you confirm. Confirm only when no post is still being published: a file that was sent with the old key and is not confirmed yet stays unconfirmed for good once that key has ended.
+The pair is changed by hand in the Filebase console, under Access Keys, with Rotate. The old one works “until you confirm rotation”. Expect that this then ends every token of the account at once, which the pages do not say. So first list everything that uses the account, give each its new token, and see that it works before you confirm. Only [when the key may be stolen](#if-somebody-else-may-have-the-publishers-key), confirm at once. Confirm only when no post is still being published: a file that was sent with the old key and is not confirmed yet stays unconfirmed for good once that key has ended.
 
 If a test server already had a token of the account with the live name, keep the name there with `ensKey`, and connect a new account under Connect storage. Before Publish, put a token of the old account in [a separate file](self-hosting/listener-publication.md#optional-ens-mirror-host-setup) on the live server, which then serves the name alone. Rotate the old account’s pair once no test server needs it.
 
@@ -1751,35 +1752,32 @@ This approval sends a transaction, so it is more than a signature. It also names
 
    `result_unknown` does not mean that nothing was sent. After that or any error, do not ask the owner again. Ask the reviewer. If the page was reloaded before the approval, use [the recheck](BARE-SERVER-REFERENCE.md#recheck-a-reloaded-activation) in place of a second `before`.
 
-Approval 4 changes the community’s configuration. Immediately before any later configuration change, check on the server that no removal of a public video and no song is unfinished. The commands only read.
+Approval 4 changes the community’s configuration. It is the only configuration change that this release supports. Never make another one on an installed site, and never change its publisher or its controller, not even with a tool written for that. The hosted services and the site accept no other configuration. New songs and videos stop at once, the site does not start again after its next stop, and an upgrade is refused. Putting the old values back does not help, because the contract counts that as one more change. This release has no way back.
 
-```sh
-. "$HOME/server.env"
-release_run web2-host-inspect-cli.ts "$INSTALLATION_FILE" > "$OUT/inspect-removals.json" &&
-jq '.publicRemovals' "$OUT/inspect-removals.json" &&
-jq -e '.publicRemovals.pending == 0' "$OUT/inspect-removals.json"
-```
+If a post or a removal is on its way during approval 4, the schedule repairs it: it sends a lost transaction once more so that the contract refuses it, then signs a removal again. The log names each such send as `publication_bytes_resent`. A lost song fails with `publication_configuration_outdated`, and its author can post it again. If the chain accepted the song before the change, its author is told that it is saved but does not show yet (`publication_outdated_posted`), and must not post it again.
 
-Check the songs from the same file:
+### When network fees are high
 
-```sh
-jq '.publications.countsByPhase' "$OUT/inspect-removals.json" &&
-jq -e '.publisher.lowBalanceJobs.count != null and
-  ([.publications.countsByPhase | to_entries[] | select(.key != "published" and .key != "failed") | .value] | add // 0) == 0' \
-  "$OUT/inspect-removals.json"
-```
+The site pays at most 0.03 gwei per unit of gas for a post. While the network asks for more, songs and videos wait. They are saved, and they go out by themselves once the fee falls, so nobody posts them again. A waiting song says “Waiting for lower fees.” On Status, the “Posting wallet” row says “Network fees are too high.”, and adds “Posts are waiting.” when there are any. More money in the wallet does not help.
 
-The first command lists how many songs are in each state. Every song must be `published` or `failed`. A song in any other state is unfinished, also when the chain has already accepted it. Wait and repeat both checks. If a song stays unfinished, ask the reviewer.
+If the log says `publication_nonce_fee_too_low`, the network fee is above what one lost transaction may pay, and nobody can post until it falls. The site then sends that transaction again by itself. This can happen below 0.03 gwei, and then the row on Status does not mention fees.
 
-The last line of each check must be `true`. After anything else, do not change the configuration. If `pending` is a number above 0, wait for the next scheduled runs and repeat the command. If the counts are missing or `null`, this release or this server cannot answer, which is not the same as zero. If nothing is printed, read `code` in the file: `unstable_sqlite_snapshot` means that the site was writing at that moment, so repeat the command.
+In both cases, wait. Do not change the publisher or the controller. If the fee stays high for days, tell the reviewer: a new release is needed, and no setting on the server replaces it.
 
-These checks do not cover videos that are still being published, or a move to another site address. Do not change the configuration while any post is unfinished. A song that was posted but does not show yet cannot be completed after the change.
+### If somebody else may have the publisher’s key
 
-If the configuration changes all the same while a post or a removal is on its way, the schedule repairs it: it sends a lost transaction once more so that the contract refuses it, then signs a removal again. The log names each such send as `publication_bytes_resent`. A lost song fails with `publication_configuration_outdated`, and its author can post it again. If the chain accepted the song before the change, its author is told that it is saved but does not show yet (`publication_outdated_posted`), and must not post it again.
+Whoever has this key can publish as the community and replace its posts on the chain, and can spend what is in the publisher’s wallet. Stopping the site or emptying the wallet does not end that, because they can pay the fees themselves. Tell the reviewer at once.
 
-If the log says `publication_nonce_fee_too_low`, the network fee is above what that transaction may pay, and nobody can post until it falls. If you cannot wait, change the publisher address in a new configuration. Leave the old address its money until everything it sent is settled.
+Do not change the publisher here either. Only a new publisher ends this for good, and a release that accepts one must come first. Until then the change would stop your own posts and the site. The owner keeps the passkey of the controller wallet safe, because only that wallet can make the change later.
 
-With Rewards, a new publisher address ends the current prize program. Before you change it, finish every open drawing and let the winners claim: no drawing can be opened, closed or settled afterwards, and no further prize can be claimed. Claims that were accepted before the change are still paid at `/operator/rewards`. Keep the signed Rewards profile as it is in the next release, or those claims cannot be paid. While the operator address or the learning contract differs from before, paying them is refused too, but they are not lost: they can be paid once both are the same as before.
+Send the publisher’s wallet no more money. Your own posts then wait once it is empty.
+
+If somebody else may also have been on the server, they may have the storage key and the speech key too. The owner ends both at the providers at once and sets or lowers the limits there, if the plan has them:
+
+- Storage: at Filebase, [rotate the key pair of the account](#a-filebase-account-for-each-site). Here confirm the rotation at once, before the site has the new key, because the old one works until then. A file that is on its way may then stay unconfirmed for good, and no new post can be stored until the new key is entered.
+- Speech: delete the key at ElevenLabs and make a new one. Until the new one is entered, nothing that needs speech recognition works.
+
+Enter the new keys on Status, in the rows “Filebase” and “ElevenLabs”, only when the reviewer says that the server is safe again, or they are lost in the same way.
 
 ### Attach and check health
 
@@ -1997,40 +1995,40 @@ When a reply is lost, keep the original operation and look up its state. Do not 
 
 ## The 26 operator commands
 
-21 of them start from the unpacked archive without a source checkout, Git or an installed Node. The start test packed a real archive with a plain `npm ci` and the pinned Node `24.18.1`, unpacked it into a new empty folder and started each command there without arguments. The sandbox had no network, an empty home folder and no checkout, and `git` was masked. None failed. The five marked “Not tested” came later and have not been through this test. The table shows the code with which each command refused to go on, which is the expected answer without arguments.
+All 26 start from the unpacked archive without a source checkout, Git or an installed Node. Every release build tests this on the archive that it has just packed. It unpacks the archive into an empty folder and starts each command there without arguments, with no network, an empty home folder and no checkout. Each must refuse with exactly the code in the table, which is the expected answer without arguments. If one does not, or if a test is skipped, the build produces no archive.
 
-A clean start proves that the modules it loads are in the archive. It does not prove that a command finishes its work. Only `launch-digest.ts record` and `managed-install-cli.ts --action prebundle` ran to a successful end. The other 19 were tested only to that first refusal, and no command met a live service. The same test also loaded the modules of the guide’s inline scripts and `viem`, bundled the three Workers with the packed `esbuild`, and got `owned-committed-lock` from the package check.
+A clean start proves that the modules it loads are in the archive. It does not prove that a command finishes its work, and the test meets no live service. The same test also loads the modules of the guide’s inline scripts and `viem`, bundles the three Workers with the packed `esbuild`, and expects `owned-committed-lock` from the package check.
 
-The tested archive was a test build from commit `9c534f86d04192654be553d504ccb68c79753bc8` with the packing change, and it was deleted. Some commands have changed since that commit. Your archive therefore needs its own result: a `COMMAND-SMOKE.md` from the `release_builder` that names your archive’s SHA-256.
+An archive that was packed by hand has not been through the release build. It needs its own result: a `COMMAND-SMOKE.md` from the `release_builder` that names its SHA-256.
 
-| Step | Command under `harness/` | Note | Starts from the archive | First refusal in the test |
-| --- | --- | --- | --- | --- |
-| 2 to 9, setup with one start | `launch-setup.ts` | [Its own page](self-hosting/launch-setup.md) | Not tested | `setup_arguments_required` expected |
-| 9, handoff | `launch-break.ts` | [Its own page](self-hosting/launch-break.md) | Not tested | `break_arguments_required` expected |
-| 2, contracts | `launch-contracts.ts` |  | Yes | `launch_contract_usage` |
-| 2, contracts | `megaeth/deploy-community-activation.ts` | `stock-command` prints it | Yes | `activation_deploy_directory_and_posts_required` |
-| 4, service keys | `create-install-roles.ts` |  | Yes | `roles_environment_refused` |
-| 4 to 10, digests | `launch-digest.ts` |  | Yes, and `record` ran to the end | `launch_arguments_invalid` |
-| 4 and 9, evidence | `launch-evidence-capture.ts` |  | Yes | `launch_arguments_invalid` |
-| 4 and 9, journal values | `launch-journal-values.ts` |  | Yes | `launch_arguments_invalid` |
-| 4, registration service | `enrollment-bootstrap.ts` |  | Yes | `bootstrap_arguments_invalid` |
-| 4 to 10, block age | `launch-safe-block.ts` |  | Yes | `launch_arguments_invalid` |
-| 5 and 9, terms | `launch-terms.ts` |  | Yes | `launch_arguments_invalid` |
-| 8 and 10, registration | `enrollment-origin-cli.ts` |  | Yes | `origin_arguments_invalid` |
-| 9, export | `launch-registration-export.ts` |  | Yes | `launch_arguments_invalid` |
-| 9, signing | `launch-key-custody.ts` |  | Yes | `custody_command_unknown` |
-| 9, signing | `managed-registration-cli.ts` |  | Yes | `registration_command_required` |
-| 9, signing | `launch-recognition-check.ts` |  | Yes | `launch_arguments_invalid` |
-| 9, signing | `managed-recognition-signer-cli.ts` | The custody command runs it | Yes | `recognition_sign_arguments_refused` |
-| 9, package and Worker file | `managed-install-cli.ts` |  | Yes, and `--action prebundle` ran to the end | `install_arguments_required` |
-| 9, deployment | `launch-deploy.ts` |  | Yes | `bootstrap_input_invalid` |
-| 9 and 10, later actions | `managed-machine.ts` |  | Yes | `machine_existing_operation_required` |
-| 10, approval 4 | `launch-approval4.ts` |  | Yes | `launch_arguments_invalid` |
-| Repair of a stalled song | `recognition-recovery-cli.ts` | `managed-machine.ts` starts it | Yes | `recognition_recovery_arguments_required` |
-| 9 and 10, optional | `launch-managed-login.ts` | Requires the separate login project and an approved publishing prefix | Yes | `managed_login_arguments_refused` |
-| After setup, every day | `community-copy.ts` | [Keep a copy away from the server](self-hosting/community-copy.md) | Not tested | `copy_arguments_invalid` expected |
-| After an upgrade | `workers-update.ts` | [Bring the Workers up to date](self-hosting/upgrade.md#bring-the-workers-at-cloudflare-up-to-date) | Not tested | `workers_arguments_invalid` expected |
-| After the server is lost | `community-return.ts` | [Bring a community back](self-hosting/community-return.md) | Not tested | `return_arguments_invalid` expected |
+| Step | Command under `harness/` | Note | Refusal without arguments |
+| --- | --- | --- | --- |
+| 2 to 9, setup with one start | `launch-setup.ts` | [Its own page](self-hosting/launch-setup.md) | `setup_arguments_required` |
+| 9, handoff | `launch-break.ts` | [Its own page](self-hosting/launch-break.md) | `break_arguments_required` |
+| 2, contracts | `launch-contracts.ts` |  | `launch_contract_usage` |
+| 2, contracts | `megaeth/deploy-community-activation.ts` | `stock-command` prints it | `activation_deploy_directory_and_posts_required` |
+| 4, service keys | `create-install-roles.ts` |  | `roles_environment_refused` |
+| 4 to 10, digests | `launch-digest.ts` |  | `launch_arguments_invalid` |
+| 4 and 9, evidence | `launch-evidence-capture.ts` |  | `launch_arguments_invalid` |
+| 4 and 9, journal values | `launch-journal-values.ts` |  | `launch_arguments_invalid` |
+| 4, registration service | `enrollment-bootstrap.ts` |  | `bootstrap_arguments_invalid` |
+| 4 to 10, block age | `launch-safe-block.ts` |  | `launch_arguments_invalid` |
+| 5 and 9, terms | `launch-terms.ts` |  | `launch_arguments_invalid` |
+| 8 and 10, registration | `enrollment-origin-cli.ts` |  | `origin_arguments_invalid` |
+| 9, export | `launch-registration-export.ts` |  | `launch_arguments_invalid` |
+| 9, signing | `launch-key-custody.ts` |  | `custody_command_unknown` |
+| 9, signing | `managed-registration-cli.ts` |  | `registration_command_required` |
+| 9, signing | `launch-recognition-check.ts` |  | `launch_arguments_invalid` |
+| 9, signing | `managed-recognition-signer-cli.ts` | The custody command runs it | `recognition_sign_arguments_refused` |
+| 9, package and Worker file | `managed-install-cli.ts` |  | `install_arguments_required` |
+| 9, deployment | `launch-deploy.ts` |  | `bootstrap_input_invalid` |
+| 9 and 10, later actions | `managed-machine.ts` |  | `machine_existing_operation_required` |
+| 10, approval 4 | `launch-approval4.ts` |  | `launch_arguments_invalid` |
+| Repair of a stalled song | `recognition-recovery-cli.ts` | `managed-machine.ts` starts it | `recognition_recovery_arguments_required` |
+| 9 and 10, optional | `launch-managed-login.ts` | Requires the separate login project and an approved publishing prefix | `managed_login_arguments_refused` |
+| After setup, every day | `community-copy.ts` | [Keep a copy away from the server](self-hosting/community-copy.md) | `copy_arguments_invalid` |
+| After an upgrade | `workers-update.ts` | [Bring the Workers up to date](self-hosting/upgrade.md#bring-the-workers-at-cloudflare-up-to-date) | `workers_arguments_invalid` |
+| After the server is lost | `community-return.ts` | [Bring a community back](self-hosting/community-return.md) | `return_arguments_invalid` |
 
 `operator-signing-helper-cli.ts` is not in the archive, and no step here needs it. It deploys a signing site. The operator of that site runs it from a source checkout, because it needs the `alchemy` program and a retained dependency folder. That folder exists in the home of one workstation only, and a checkout alone does not replace it. You receive the site’s address and `closureSha256` from them. [Its own page](self-hosting/operator-signing-helper-cli.md) has the steps.
 

@@ -79,6 +79,10 @@ function cameraStall(failure?: unknown): Stall {
 const errorCode = (failure: unknown) => failure instanceof Error ? failure.message : undefined;
 /** A camera that was lost is known to the server only after 10 seconds of silence. */
 const UNSURE_MS = 12_000;
+/** How often one Resume asks, a second apart. After about as long the server ends the live. */
+const RESUME_TRIES = 30;
+/** The recording of the page before is not settled yet, or could not be read back just then. */
+const UNSETTLED = new Set(["live_resume_pending", "live_resume_unavailable"]);
 /** `answered`: the server had already given the live back to this page. */
 function resumeRefused(failure: unknown, answered: boolean): LiveEndingText {
   const code = errorCode(failure), title = "Couldn’t resume";
@@ -689,6 +693,37 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   // After a camera or microphone stopped the way back is Resume, so the host is
   // free to leave. Files that wait for End live, or an end that was chosen, are not dropped.
   const asksFirst = () => cause() !== "device" || unacknowledged.size > 0;
+  /** A slow server may still work on files and pulses that the page before this
+   * one had sent. They delay Resume, and a late pulse moves the live on by a
+   * revision. Neither is another page, so ask again with what is true now. */
+  const resumeLive = async (stopped: ActiveLiveHost, resume: NonNullable<LiveBroadcastPorts["resume"]>) => {
+    let current = stopped;
+    for (let tries = 0;;) {
+      try {
+        return await resume(current);
+      } catch (failure) {
+        const code = errorCode(failure) ?? "", unsettled = UNSETTLED.has(code);
+        if (!ports.active || (!unsettled && code !== "live_capture_changed")) throw failure;
+        // One late pulse moves the revision once, and then the live falls silent
+        // again. Another page keeps moving it.
+        let { revision } = current, moves = 0;
+        for (let wait = unsettled;; wait = true) {
+          if (disposed || tries++ >= RESUME_TRIES) throw failure;
+          if (wait) await new Promise(resolve => setTimeout(resolve, 1_000));
+          const found = await ports.active().catch(() => undefined);
+          if (disposed) throw failure;
+          if (found === null) throw new Error("live_capture_expired");
+          if (!found) continue;
+          if (found.id !== current.id) throw failure;
+          if (found.revision !== revision) { revision = found.revision; moves++; }
+          if (moves > 1 || (!unsettled && !moves && found.interrupted)) throw failure;
+          if (!found.interrupted) continue;
+          current = found;
+          break;
+        }
+      }
+    }
+  };
   const goLive = async () => {
     const currentStream = stream();
     const prior = previous();
@@ -731,7 +766,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       if (disposed) return;
       let started: LiveBroadcastView;
       if (prior && ports.resume) {
-        started = await ports.resume(prior);
+        started = await resumeLive(prior, ports.resume);
         resumed = true;
       } else {
         const current = setup() ?? await ports.createSetup({ requestId: setupRequestId, title: title().trim() });

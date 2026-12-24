@@ -4,8 +4,9 @@
 //
 // Failures first: a published song waits for somebody to sign for it; a key
 // that is not saved yet, a full speech budget or a refusal spends the song's
-// one alignment; a lost answer or an ElevenLabs error buys a second, or is not
-// charged; a second tick buys a second; corrected words are never timed, or
+// one alignment; a lost answer, an ElevenLabs error or a stop of the site ends
+// Karaoke for the song, is tried again without end, at once or past the day's
+// budget, or is not charged; a second tick buys a second; corrected words are never timed, or
 // cost the first ones theirs; a smart-account host is turned away; or its
 // signing key overrules it.
 import assert from "node:assert/strict";
@@ -64,6 +65,10 @@ const LYRICS = [
   "The stars are bright",
 ];
 
+const HOUR = 3_600_000;
+const timed = async (text: string): Promise<Response> =>
+  Response.json(simulatedAlignment(text, DEFAULT_ALIGNMENT));
+
 /** A community that chose private Karaoke, and the host's speech proxy. */
 async function karaokeCommunity(
   options: Parameters<typeof web2FirstSongFixture>[0] = {},
@@ -83,8 +88,9 @@ async function karaokeCommunity(
   const host = {
     key: "",
     sent: [] as string[],
-    answer: async (text: string): Promise<Response> =>
-      Response.json(simulatedAlignment(text, DEFAULT_ALIGNMENT)),
+    answer: timed as (text: string) => Promise<Response>,
+    /** ElevenLabs answers, but the site has stopped waiting. */
+    late: false,
   };
   const proxy = communitySpeechService({
     vault: {
@@ -131,9 +137,13 @@ async function karaokeCommunity(
       fetch: async () => new Response("not_found", { status: 404 }),
     },
     COMMUNITY_SPEECH_SERVICE: {
-      fetch: (input: RequestInfo | URL, init?: RequestInit) => {
+      fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
         clock();
-        return proxy(new Request(input, init));
+        const request = new Request(input, init),
+          response = await proxy(request);
+        if (host.late && new URL(request.url).pathname !== "/ready")
+          throw new DOMException("timed out", "TimeoutError");
+        return response;
       },
     },
     COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON: JSON.stringify({
@@ -160,9 +170,17 @@ async function karaokeCommunity(
     host,
     alignments,
     tick: () => communityScheduled(env),
-    /** A refused song's wait before it is tried again, gone by. */
-    wait: () =>
-      db.exec("UPDATE song_alignments SET started_at=started_at-900000"),
+    /** A song's wait before it is tried again, gone by. */
+    wait: (ms = HOUR / 4) =>
+      db.exec(`UPDATE song_alignments SET started_at=started_at-${ms}`),
+    /** What a send without an answer leaves behind. */
+    cutOff: (state: "running" | "uncertain") =>
+      db
+        .prepare(
+          "UPDATE song_alignments SET state=?,response_json=NULL,result_json=NULL,completed_at=NULL,started_at=?",
+        )
+        .bind(state, Date.now())
+        .run(),
     async posted() {
       const feed = (await (await fetch("/api/feed")).json()) as {
         posts: { manifest: { postId: Hex } }[];
@@ -317,7 +335,7 @@ test(
 );
 
 test(
-  "a song whose host is not ready waits, and one that may have been paid for is never sent again",
+  "a song whose host is not ready waits, and one that was answered is never sent again",
   { timeout: 300_000 },
   async (t) => {
     const f = await karaokeCommunity();
@@ -393,41 +411,14 @@ test(
       ["planned"],
     );
 
-    // Anything else may have come after ElevenLabs did the work and charged
-    // for it, so the song is never sent again and the budget stays spent.
-    for (const [label, answer, state] of [
+    // An answer that settles the matter ends it at once, with that answer kept.
+    for (const [label, answer] of [
       [
-        "lost on its way back",
-        async () => {
-          throw new Error("socket hang up");
-        },
-        "uncertain",
-      ],
-      [
-        "an ElevenLabs outage",
+        "a recording ElevenLabs cannot use",
         async () =>
-          Response.json({ detail: { status: "down" } }, { status: 503 }),
-        "uncertain",
+          Response.json({ detail: { status: "invalid_audio" } }, { status: 400 }),
       ],
-      [
-        "an ElevenLabs error without a word",
-        async () => new Response(null, { status: 500 }),
-        "uncertain",
-      ],
-      [
-        "an ElevenLabs error in the proxy's own words",
-        async () =>
-          Response.json(
-            { error: "speech_credential_unavailable" },
-            { status: 503, headers: { [SPEECH_UNSENT_HEADER]: "true" } },
-          ),
-        "uncertain",
-      ],
-      [
-        "an answer nobody can use",
-        async () => Response.json({}),
-        "unavailable",
-      ],
+      ["an answer nobody can use", async () => Response.json({})],
     ] as const) {
       // Each is a song's first real answer, on a day with budget for it.
       await f.application.db.exec("DELETE FROM song_alignments");
@@ -437,18 +428,114 @@ test(
       assert.equal(f.host.sent.length, ++sent, label);
       assert.equal(f.budget.resolutions.at(-1)?.state, "unknown", label);
       f.budget.advance(86_400);
-      f.host.answer = async (text) =>
-        Response.json(simulatedAlignment(text, DEFAULT_ALIGNMENT));
-      await f.wait();
+      f.host.answer = timed;
+      await f.wait(48 * HOUR);
       await f.tick();
       assert.equal(f.host.sent.length, sent, label);
-      assert.deepEqual(
-        (await f.alignments()).map((row) => row.state),
-        [state],
+      const [row] = await f.alignments();
+      assert.equal(row!.state, "unavailable", label);
+      assert.equal(
+        JSON.parse(String(row!.response_json)).status,
+        (await answer()).status,
         label,
       );
       assert.deepEqual(await f.withoutKaraoke(), [postId], label);
     }
+  },
+);
+
+test(
+  "a song whose answer was lost is sent again by itself, later each time, within the day's budget, and three times at most",
+  { timeout: 300_000 },
+  async (t) => {
+    const f = await karaokeCommunity();
+    t.after(f.close);
+    f.host.key = "fixture-elevenlabs-key";
+    const states = async () => (await f.alignments()).map((row) => row.state);
+
+    f.host.answer = async () =>
+      Response.json({ detail: { status: "down" } }, { status: 503 });
+    await f.publish(await f.login());
+    const postId = await f.posted();
+    assert.equal(f.host.sent.length, 1);
+    assert.deepEqual(await states(), ["uncertain"]);
+    assert.equal(await f.withoutKaraoke(), undefined, "it is tried again");
+    f.budget.advance(86_400);
+    await f.tick();
+    assert.equal(f.host.sent.length, 1, "it has not waited yet");
+
+    // The day's one unit goes to other work: the try is kept for another day.
+    f.budget.admission.reserve({
+      communityId: f.budget.policy.communityId,
+      keyGeneration: f.budget.policy.keyGeneration,
+      channel: "website-karaoke",
+      requestId: "another-song",
+      payloadDigest: hashText("another song"),
+      units: 1,
+    });
+    assert(f.budget.admission.dispatch("another-song").dispatch);
+    for (let refused = 0; refused < 5; refused++) {
+      await f.wait();
+      await f.tick();
+      assert.equal(f.host.sent.length, 1, "no budget");
+      assert.deepEqual(await states(), ["planned"]);
+      assert.equal(await f.withoutKaraoke(), undefined);
+    }
+
+    // Three more sends, each after a longer pause and each charged.
+    let sent = 1;
+    for (const [label, pause, lose] of [
+      [
+        "a timeout on the way",
+        0.25 * HOUR,
+        () => {
+          f.host.answer = timed;
+          f.host.late = true;
+        },
+      ],
+      [
+        "ElevenLabs gave up waiting",
+        2 * HOUR,
+        () => {
+          f.host.late = false;
+          f.host.answer = async () => new Response(null, { status: 408 });
+        },
+      ],
+      [
+        "an outage in the proxy's own words",
+        12 * HOUR,
+        () => {
+          f.host.answer = async () =>
+            Response.json(
+              { error: "speech_credential_unavailable" },
+              { status: 503, headers: { [SPEECH_UNSENT_HEADER]: "true" } },
+            );
+        },
+      ],
+    ] as const) {
+      lose();
+      f.budget.advance(86_400);
+      await f.wait(pause - 60_000);
+      await f.tick();
+      assert.equal(f.host.sent.length, sent, `${label}: too early`);
+      await f.wait(60_000);
+      await Promise.all([f.tick(), f.tick()]);
+      assert.equal(f.host.sent.length, ++sent, label);
+      assert.deepEqual(await states(), ["uncertain"], label);
+    }
+    assert.deepEqual(
+      f.budget.resolutions.map((row) => row.state),
+      Array(4).fill("unknown"),
+      "each may have been paid for",
+    );
+
+    // Then it ends, and is named.
+    f.host.answer = timed;
+    f.budget.advance(86_400);
+    await f.wait(48 * HOUR);
+    await f.tick();
+    assert.equal(f.host.sent.length, 4);
+    assert.deepEqual(await f.withoutKaraoke(), [postId]);
   },
 );
 
@@ -486,7 +573,7 @@ test(
 );
 
 test(
-  "a song whose alignment a stop cut off is named once no send can be running, and never sent again",
+  "a song whose alignment a stop cut off is sent again once no send can be running, and keeps its answer",
   { timeout: 300_000 },
   async (t) => {
     const f = await karaokeCommunity();
@@ -494,20 +581,67 @@ test(
     f.host.key = "fixture-elevenlabs-key";
     await f.publish(await f.login());
     const postId = await f.posted();
-    // What a stop during the send leaves behind.
-    await f.application.db
-      .prepare(
-        "UPDATE song_alignments SET state='running',response_json=NULL,result_json=NULL,completed_at=NULL,started_at=?",
-      )
-      .bind(Date.now())
-      .run();
+    await f.cutOff("running");
     f.budget.advance(86_400);
     await f.tick();
-    assert.equal(await f.withoutKaraoke(), undefined, "it may still answer");
+    assert.equal(f.host.sent.length, 1, "it may still answer");
+    assert.equal(await f.withoutKaraoke(), undefined);
     await f.wait();
+    assert.equal(await f.withoutKaraoke(), undefined, "it is tried again");
+    await Promise.all([f.tick(), f.tick(), f.tick()]);
+    assert.equal(f.host.sent.length, 2);
+    assert.equal((await f.karaoke(postId)).status, 200);
+
+    const finished = await f.alignments();
+    f.budget.advance(86_400);
+    await f.wait(48 * HOUR);
     await f.tick();
-    assert.deepEqual(await f.withoutKaraoke(), [postId]);
-    assert.equal(f.host.sent.length, 1, "it may have been paid for");
+    assert.equal(f.host.sent.length, 2);
+    assert.equal((await f.alignments())[0]!.result_json, finished[0]!.result_json);
+  },
+);
+
+test(
+  "a song that an earlier release gave up is sent again once",
+  { timeout: 300_000 },
+  async (t) => {
+    const f = await karaokeCommunity();
+    t.after(f.close);
+    f.host.key = "fixture-elevenlabs-key";
+    await f.publish(await f.login());
+    const postId = await f.posted();
+    let sent = 1;
+    for (const state of ["uncertain", "running"] as const)
+      for (const [answer, end] of [
+        [async () => new Response(null, { status: 500 }), "uncertain"],
+        [timed, "complete"],
+      ] as const) {
+        const label = `${state}, then ${end}`;
+        await f.cutOff(state);
+        // An earlier release kept no count.
+        await f.application.db.exec(
+          "DELETE FROM karaoke_state WHERE key LIKE 'karaokeTries:%'",
+        );
+        await f.wait();
+        f.host.answer = answer;
+        for (let day = 0; day < 3; day++) {
+          f.budget.advance(86_400);
+          await f.tick();
+          if (!day) sent++;
+          assert.equal(f.host.sent.length, sent, label);
+          assert.deepEqual(
+            (await f.alignments()).map((row) => row.state),
+            [end],
+            label,
+          );
+          await f.wait(48 * HOUR);
+        }
+        assert.deepEqual(
+          await f.withoutKaraoke(),
+          end === "complete" ? undefined : [postId],
+          label,
+        );
+      }
   },
 );
 
