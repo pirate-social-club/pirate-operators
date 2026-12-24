@@ -190,8 +190,8 @@ test("a site that returns with a new writer can be upgraded and takes a new paid
   const over = await s.invitation(hostAuth, "payer-setup-000001");
   await reserve(s, over);
   await paid(s, over.id, "1");
-  await s.db.prepare(`INSERT INTO live_broadcasts(community_id,broadcast_id,setup_id,account_id,slug,admission_state,broadcast_json,created_at_ms,updated_at_ms)
-    SELECT community_id,'over',setup_id,account_id,'over','ended','{"id":"over","state":"ended"}',1,1 FROM live_paid_orders WHERE setup_id=?`).bind(over.id).run();
+  await s.db.prepare(`INSERT INTO live_broadcasts(community_id,broadcast_id,setup_id,account_id,post_id,slug,admission_state,broadcast_json,created_at_ms,updated_at_ms)
+    SELECT community_id,'over',setup_id,account_id,'over','over','ended','{"id":"over","state":"ended"}',1,1 FROM live_paid_orders WHERE setup_id=?`).bind(over.id).run();
   const late = await s.invitation(hostAuth, "payer-setup-000002");
   await reserve(s, late);
   s.clock.now += 700_000;

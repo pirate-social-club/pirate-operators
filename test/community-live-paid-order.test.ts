@@ -1260,6 +1260,7 @@ test("paid closing: accepted ENDLIST fences new media before End, preserving exa
 });
 
 test("a finished paid replay still plays when the site came back with another writer",async t=>{
+  const {createSwarmLiveTransport}=await import("../services/community-live-swarm.ts");
   const f=await start(t);
   await f.put("init.m4s");
   await f.put(segment(1));
