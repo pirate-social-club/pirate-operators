@@ -188,8 +188,8 @@ export function shouldPollWeb2State(input: {
 
 /** How often the page checks whether publishing has been delivered. */
 export const PUBLISHING_DELIVERY_POLL_MS = 15_000;
-/** The operator's program is about to open the next step, and the owner sits before the page. */
-export const OPERATOR_STEP_POLL_MS = 3_000;
+/** Registration opens within a minute of approval 1, while the owner sits before the page. */
+export const REGISTRATION_OPEN_POLL_MS = 3_000;
 /** A little more than the minute for which the server keeps its last read. */
 export const POSTING_WALLET_POLL_MS = 62_000;
 
