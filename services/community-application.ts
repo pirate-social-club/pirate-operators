@@ -4462,8 +4462,8 @@ export class TelegramSignupFreeStateImplementation {
    * always leaves another alarm, later each time up to a minute. */
   async alarm() {
     try {
-      await this.work();
-      await telegramCleanup(this.ctx.storage);
+      const connected = await this.work();
+      await telegramCleanup(this.ctx.storage, connected?.alarm);
       this.#failedAlarms = 0;
     } catch (error) {
       const pause = Math.min(60_000, 1000 * 2 ** this.#failedAlarms++);
@@ -4471,6 +4471,7 @@ export class TelegramSignupFreeStateImplementation {
       throw error;
     }
   }
+  /** Answers with the connected bot, if there is one. */
   private async work() {
     if (this.env.COMMUNITY_TELEGRAM_SERVICE && !this.env.TELEGRAM_BOT_TOKEN) {
       const active = await this.env.COMMUNITY_TELEGRAM_SERVICE.fetch(
@@ -4497,9 +4498,12 @@ export class TelegramSignupFreeStateImplementation {
         throw new TelegramError("telegram_active_unavailable", 503);
       }
       const entry = this.composeDynamic(body.botId, body.generation);
-      await (await entry.mount).alarm();
-      return;
+      const mount = await entry.mount;
+      await mount.alarm();
+      return mount;
     }
-    await (await this.compose()).alarm();
+    const mount = await this.compose();
+    await mount.alarm();
+    return mount;
   }
 }

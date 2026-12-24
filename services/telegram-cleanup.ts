@@ -12,6 +12,7 @@ import {
 import type { UpdateReceipt } from "./telegram-bot.ts";
 import { TelegramGrants } from "./telegram-grants.ts";
 import { isTerminalOutboxRow, type TelegramOutbound } from "./telegram-outbox.ts";
+import type { TelegramSpeechJob } from "./telegram-speech.ts";
 import { telegramTrialRetention } from "./telegram-retention.ts";
 import { hasWaitingTelegramWork } from "./telegram-runtime.ts";
 import { TelegramSqlJournal, type TelegramJournal } from "./telegram-store.ts";
@@ -86,18 +87,35 @@ async function deleteFinished(store: TelegramJournal, now: number) {
   });
 }
 
-/** Call at every alarm. It works once a day and always leaves the next alarm. */
+/** Recordings that the bot could grade now. */
+const gradable = (store: TelegramJournal) =>
+  store.entries<string>("job-ready:", 10_000).filter(({ value }) => {
+    const job = store.get<TelegramSpeechJob>(`speech-job:${value}`);
+    return job?.voice && job.nextAt <= Date.now();
+  }).length;
+
+/** Call at every alarm. It works once a day and always leaves the next alarm.
+ * `work` is one round of the bot's own work, when it is connected. */
 export async function telegramCleanup(
   storage: Pick<DurableObjectStorage, "sql" | "transactionSync"> &
     TelegramAlarmStorage,
+  work?: () => Promise<unknown>,
 ) {
   const store = new TelegramSqlJournal(storage),
     schedule = telegramAlarmScheduler(storage),
     [bot] = store.entries<BotRegistration>("bot:", 1);
   if (!bot) return;
-  const now = Date.now(),
-    due = store.get<number>(NEXT) ?? 0;
-  if (now < due) return schedule(due);
+  const due = store.get<number>(NEXT) ?? 0;
+  if (Date.now() < due) return schedule(due);
+  // After a long absence more can wait than one round takes. An old recording
+  // goes below, so first grade what can be graded.
+  if (work)
+    for (let left = gradable(store), before = Infinity; left && left < before; ) {
+      before = left;
+      await work();
+      left = gradable(store);
+    }
+  const now = Date.now();
   const unavailable = async (): Promise<never> => {
     throw new Error("telegram_cleanup_reads_nothing");
   };

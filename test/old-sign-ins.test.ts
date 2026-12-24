@@ -41,7 +41,15 @@ test("the minute job deletes unused challenges after a day and the rest after th
   await age(db, 25 * HOUR);
   const open = await ask();
   assert.equal(await count(db, "login_challenges"), 4);
+  // A script asked for many two days ago. Each run takes a part and the next
+  // one goes on, until none is left.
+  await db.prepare(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<1500)
+    INSERT INTO login_challenges(challenge_id,community_id,community_origin,subject,message,expires_at)
+    SELECT 'flood-'||i,'c','o','s','m',?+i/10 FROM n`).bind(Date.now() - 2 * DAY).run();
 
+  await communityScheduled(env);
+  const rest = await count(db, "login_challenges");
+  assert.ok(rest > 2 && rest < 1000, String(rest));
   await communityScheduled(env);
   const left = (await db.prepare("SELECT challenge_id FROM login_challenges").all<{ challenge_id: string }>())
     .results.map((row) => row.challenge_id);
@@ -50,16 +58,6 @@ test("the minute job deletes unused challenges after a day and the rest after th
   assert.equal(await count(db, "native_business_bindings WHERE kind='session'"), 1);
   const session = await f.application.fetch("/api/session", { headers: { cookie: live.cookie } });
   assert.equal(session.status, 200, await session.clone().text());
-
-  // A script asked for many. Each run takes a part, until none is left.
-  await db.prepare(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<1500)
-    INSERT INTO login_challenges(challenge_id,community_id,community_origin,subject,message,expires_at)
-    SELECT 'flood-'||i,'c','o','s','m',0 FROM n`).run();
-  await communityScheduled(env);
-  const rest = await count(db, "login_challenges");
-  assert.ok(rest > 2 && rest < 1502, String(rest));
-  await communityScheduled(env);
-  assert.equal(await count(db, "login_challenges"), 2);
 });
 
 test("the host can still confirm a live session after the cleanup, and not an ended one", async () => {
