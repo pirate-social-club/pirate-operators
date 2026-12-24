@@ -8,6 +8,9 @@
 // never the post's record, which only holds the bytes. What the chain then has
 // is written to the record. A refused post ends once a safe block has the
 // refusal, and not before. Nothing here signs.
+//
+// A song whose public files cannot be read waits instead, and its nonce with it:
+// the song index stops at a post it cannot read, and the feed with it.
 import {
   parseTransaction,
   recoverTransactionAddress,
@@ -18,6 +21,7 @@ import {
 } from "viem";
 import { amount, canonical, insist, object, token } from "../packages/community/common.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
+import { fetchPublicIpfs, type IpfsTransport, type PinIntent } from "../packages/community/ipfs.ts";
 import { outdatedPosted } from "../packages/community/outdated-posted.ts";
 import { observePublication, type FirstPublication } from "../packages/community/post-chain.ts";
 import type { PostingPorts } from "../packages/community/publication-posting.ts";
@@ -270,14 +274,33 @@ async function end(found: Found, tx: StoredTransaction, ports: PostingPorts, cos
 const say = (event: string, post: StoredPost, transactionHash: Hex, nonce: number) =>
   console.warn(JSON.stringify({ event, kind: post.kind, id: post.id, transactionHash, nonce }));
 
+/** All files of a song together, so that a silent gateway holds up no tick. */
+const FILES_MS = 10_000;
+async function filesReadable(db: D1Database, jobId: string, transport: IpfsTransport = fetch) {
+  const progress = object(JSON.parse((await db.withSession("first-primary")
+      .prepare("SELECT progress_json FROM publication_jobs WHERE job_id=?").bind(jobId).first<string>("progress_json"))!)),
+    deadline = AbortSignal.timeout(FILES_MS);
+  try {
+    await Promise.all(["pin_audio", "pin_lyrics", "pin_manifest"].map(async (step) => {
+      const { uri, sha256, byteLength } = object(object(progress[step]).pin) as unknown as PinIntent;
+      await fetchPublicIpfs(uri, sha256, byteLength, (request) =>
+        transport(new Request(request, { signal: AbortSignal.any([request.signal, deadline]) })));
+    }));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** Goes through the claimed nonces that no safe block is past yet. A site whose
  * posts are all settled asks the chain nothing. */
 export async function restoreReplacedPosts(
   ports: PostingPorts,
-  { clock = Date.now, history = async () => [], danceVerifier }: {
+  { clock = Date.now, history = async () => [], danceVerifier, transport }: {
     clock?: () => number;
     history?: () => Promise<readonly CommunityConfig[]>;
     danceVerifier?: Address;
+    transport?: IpfsTransport;
   } = {},
 ) {
   const { client, db } = ports, address = ports.config.publisher,
@@ -356,9 +379,17 @@ export async function restoreReplacedPosts(
       const tx = await stored(found.post, ports, danceVerifier),
         decide = (revision: bigint) => decideResend(tx, revision, ports, clock(), true),
         decision = await decide(present);
-      if (decision.kind === "send")
-        await resendStored(found.post, tx, ports, head, clock(), decision.reason, async () =>
-          decide((await presentRevision(ports)).present), true);
+      // One of an earlier configuration is refused, so it never reaches the index.
+      if (decision.kind === "send" && "song" in found && tx.revision === present &&
+        !(await filesReadable(db, found.post.id, transport)))
+        say("publication_files_unreadable", found.post, hash, open);
+      else if (decision.kind === "send")
+        await resendStored(found.post, tx, ports, head, clock(), decision.reason, async () => {
+          const again = await decide((await presentRevision(ports)).present);
+          // For another reason it has to be looked at from the beginning.
+          return again.kind === "send" && again.reason !== decision.reason
+            ? { kind: "wait", reason: "configuration_behind" } : again;
+        }, true);
     }
   } catch (error) {
     errors.push(error);
