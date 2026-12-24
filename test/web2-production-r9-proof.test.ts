@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
 import { chmod, mkdir, mkdtemp, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { DatabaseSync } from "node:sqlite";
 import { dirname, join } from "node:path";
 import { canonical, hashText } from "../packages/community/common.ts";
 import { preparePin } from "../packages/community/ipfs.ts";
@@ -315,7 +316,7 @@ test("a setup file that never left is sent by the repeat, and by the same call a
 
 // Ways to fail: the site that came back looks for its setup file in the lost bucket for
 // ever and cannot be activated; the file is sent again on every repeat; one error of
-// Filebase ends it for good; a file that arrived is sent twice; a key that was replaced
+// Filebase, or a power cut before the file is sent, ends it for good; a file that arrived is sent twice; a key that was replaced
 // and revoked is still needed.
 test("a setup file of a bucket that is gone is stored in the new one, also after an error or a change of the key", { timeout: 30000 }, async (t) => {
   const fixture = await custodyFixture();
@@ -325,7 +326,7 @@ test("a setup file of a bucket that is gone is stored in the new one, also after
     const bytes = new TextEncoder().encode(canonical({ schema: "disposable-configuration", name })), prepared = await preparePin(bytes, "application/json");
     return { operationId: hashText(name) as `0x${string}`, uri: prepared.uri, bytes, sha256: prepared.sha256 };
   };
-  const [first, second, third] = await Promise.all([file("first"), file("second"), file("third")]);
+  const [first, second, third, fourth] = await Promise.all([file("first"), file("second"), file("third"), file("fourth")]);
   const open = async () => {
     const vault = await openCommunityMediaVault({ stateRoot: directory, lease: fixture.lease, channel: fixture.key,
       keyRef: "community-media", keyGeneration: 1, installationId: fixture.installationId, send });
@@ -368,6 +369,14 @@ test("a setup file of a bucket that is gone is stored in the new one, also after
   await pins.pin(second);
   assert.deepEqual(await state(second), ["confirmed", 2, 6]);
 
+  // The power went after the file was marked as being sent and before it was.
+  const cut = new DatabaseSync(join(directory, "web2-configuration-pins/configuration-pins.sqlite"));
+  assert.equal(cut.prepare("INSERT INTO setup_pins(operation_id,uri,sha256,byte_length,generation,state,created_at) VALUES(?,?,?,?,2,'running',1)")
+    .run(fourth.operationId, fourth.uri, fourth.sha256, fourth.bytes.length).changes, 1);
+  cut.close();
+  await pins.pin(fourth);
+  assert.deepEqual(await state(fourth), ["confirmed", 2, 7]);
+
   // The file arrived without an answer, and its key was replaced and revoked since.
   filebase.failNextAdd("lost");
   await assert.rejects(pins.pin(third), /answer was lost/);
@@ -376,9 +385,9 @@ test("a setup file of a bucket that is gone is stored in the new one, also after
     { state: "saved", generation: 3, recovered: false });
   filebase.revoke("token-new-bucket");
   await pins.pin(third);
-  assert.deepEqual(await state(third), ["confirmed", 3, 7], "it is not sent twice");
-  for (const one of [first, second]) await pins.pin(one);
-  assert.equal(filebase.adds, 7);
+  assert.deepEqual(await state(third), ["confirmed", 3, 8], "it is not sent twice");
+  for (const one of [first, second, fourth]) await pins.pin(one);
+  assert.equal(filebase.adds, 8);
 });
 
 test("managed key channel signs the two install authorities and authenticates rediscovery", { timeout: 120000 }, async t => {
