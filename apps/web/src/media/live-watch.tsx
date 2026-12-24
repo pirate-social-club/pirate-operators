@@ -56,6 +56,8 @@ export function LiveWatchPage(props: {
   /** The same link may name a song. Until that is known it is not gone. */
   readonly song?: "reading" | "failed";
   readonly onRetry?: () => void;
+  /** How the app opens one of its own pages. Without it the link itself does. */
+  readonly onNavigate?: (href: string) => void;
   /** Opened inside the app: on a computer its sidebar stays beside the page. */
   readonly besideSidebar?: boolean;
   readonly locale?: LocaleCode;
@@ -202,14 +204,16 @@ export function LiveWatchPage(props: {
     props.onRetry?.();
     void readBroadcast(true);
   };
-  const [host, setHost] = createSignal<{ readonly name: string; readonly avatar?: string } | null>(null, { ownedWrite: true });
+  const [host, setHost] = createSignal<{ readonly name: string; readonly avatar?: string; readonly profile?: string } | null>(null, { ownedWrite: true });
   const authorId = createMemo(() => broadcast()?.authorId);
   createEffect(authorId, (author) => {
     setHost(null);
     if (!author) return;
     const read = new AbortController();
     const show = (name?: string | null, avatar?: string | null) => {
-      if (!read.signal.aborted) setHost({ name: name?.trim() || fallbackUserName(author), avatar: (name?.trim() && avatar) || undefined });
+      if (!read.signal.aborted) setHost(name?.trim()
+        ? { name: name.trim(), avatar: avatar ?? undefined, profile: "/#profile-" + author }
+        : { name: fallbackUserName(author) });
     };
     // The name as the server has it. A read that fails names the account as elsewhere.
     createProfileClient(broadcast()!.communityId).authors([author], read.signal)
@@ -600,9 +604,14 @@ export function LiveWatchPage(props: {
       // The page for reports knows nothing of this one, so the address goes along.
       ...(current && href ? [{
         label: t("report"), href, run: () => void navigator.clipboard?.writeText(address(current)).then(
-          () => toast.success("Link copied"), () => toast.error("Couldn’t copy the link.")),
+          () => toast.success(t("linkCopied")), () => toast.error(t("copyFailed"))),
       }] : []),
     ];
+  };
+  const openProfile = (event: MouseEvent, href: string) => {
+    if (!props.onNavigate || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    props.onNavigate(href);
   };
   const goBack = () => (props.onBack ?? (() => history.back()))();
   const words = { lang: statusAttrs.lang, dir: statusAttrs.dir } as const;
@@ -907,7 +916,21 @@ export function LiveWatchPage(props: {
                     </p>
                   </Show>
                   <Show when={host()}>
-                    {(shownHost) => <p class="max-w-full truncate text-lg font-semibold leading-7" data-live-host>{shownHost().name}</p>}
+                    {(shownHost) => (
+                      <p class="max-w-full truncate text-lg font-semibold leading-7" data-live-host>
+                        <Show when={shownHost().profile} fallback={shownHost().name}>
+                          {(href) => (
+                            <a
+                              class="pointer-events-auto hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                              href={href()}
+                              onClick={(event) => openProfile(event, href())}
+                            >
+                              {shownHost().name}
+                            </a>
+                          )}
+                        </Show>
+                      </p>
+                    )}
                   </Show>
                   <h1 dir="auto" class="line-clamp-2 max-w-full break-words text-base leading-5 text-white/90">{current().title}</h1>
                 </div>
@@ -926,12 +949,25 @@ export function LiveWatchPage(props: {
                 )}
               >
                 <Show when={host()}>
-                  {(shownHost) => <span aria-hidden="true"><Avatar fallback={shownHost().name} src={shownHost().avatar} size="md" /></span>}
+                  {(shownHost) => {
+                    const avatar = () => <Avatar fallback={shownHost().name} src={shownHost().avatar} size="md" />;
+                    // The name beside it is the same link, so only that one is read out.
+                    return (
+                      <Show when={shownHost().profile} fallback={<span aria-hidden="true">{avatar()}</span>}>
+                        {(href) => (
+                          <a aria-hidden="true" tabindex={-1} class="rounded-full" href={href()} onClick={(event) => openProfile(event, href())}>
+                            {avatar()}
+                          </a>
+                        )}
+                      </Show>
+                    );
+                  }}
                 </Show>
                 <Button
                   aria-label={t("share")}
                   class={cn("rounded-full p-0 text-white hover:bg-white/10", wide() ? "size-[52px] bg-black/30" : "size-14")}
-                  onClick={() => void shareCommunityLink(address(current()), current().title)}
+                  onClick={() => void shareCommunityLink(
+                    address(current()), current().title, undefined, { copied: t("linkCopied"), failed: t("copyFailed") })}
                   type="button"
                   variant="ghost"
                 >

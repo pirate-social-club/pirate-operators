@@ -1,6 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 import { randomUUID } from "node:crypto";
-import { origin, serveCommunity } from "./community-fixture.ts";
+import { origin, ownerAuthorId, serveCommunity } from "./community-fixture.ts";
 
 type Sound = "opus" | "aac";
 
@@ -181,6 +181,30 @@ test("the replay's line moves by touch and keyboard across the change from Opus 
   await page.getByRole("button", { name: "More options" }).click();
   const [report] = await Promise.all([context.waitForEvent("page"), page.getByRole("link", { name: "Report" }).click()]);
   await expect(report).toHaveURL("https://reports.example/");
+
+  // The host's name opens the profile.
+  await page.bringToFront();
+  await page.getByRole("link", { name: "harbor", exact: true }).click();
+  await expect(page).toHaveURL(origin + "/#profile-" + ownerAuthorId);
+  await expect(page.getByRole("heading", { name: "harbor", exact: true })).toBeVisible();
   await test.info().attach("line", { body: JSON.stringify({ afterTouch, afterKeys }), contentType: "application/json" });
   await context.close();
+});
+
+test("a host without a name has no profile to open, and the copied link is said in Arabic", async ({ page, context }) => {
+  await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin });
+  await page.addInitScript(() => Object.defineProperty(navigator, "share", { value: undefined }));
+  const { liveStore } = await serveCommunity(page, false, false, false, "strict-origin", { ownerDisplayName: null });
+  const id = randomUUID(), postId = "0x" + "a".repeat(64), now = Date.now();
+  liveStore.broadcasts.set(id, {
+    id, postId, setupId: randomUUID(), title: "Ended replay", state: "ended",
+    startedAtMs: now - 40_000, endedAtMs: now - 20_000, replayUntilMs: now - 10_000, files: new Map(),
+  });
+  liveStore.broadcastsByPost.set(postId, id);
+  await page.goto(origin + "/posts/fixture-live-aaaaaaaa/?lang=ar");
+  await expect(page.locator("[data-live-host]")).toHaveText(/^User [0-9A-Z]{6}$/);
+  await expect(page.locator('[data-live-watch] a[href*="#profile-"]')).toHaveCount(0);
+  await page.getByRole("button", { name: "مشاركة" }).click();
+  await expect(page.getByText("تم نسخ الرابط")).toBeVisible();
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(origin + "/posts/fixture-live-aaaaaaaa/");
 });
