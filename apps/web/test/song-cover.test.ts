@@ -136,7 +136,7 @@ test("what is not a cover is an ordinary recording without one", () => {
 });
 
 test("a recording is read once for its title and cover, and only its tag", async () => {
-  const bytes = tag(4, [{ id: "TIT2", body: [3, ...new TextEncoder().encode("Noćas")] }, picture(png)]);
+  const bytes = tag(4, [{ id: "TIT2", body: [3, ...new TextEncoder().encode("Noćas")] }, { id: "TPE1", body: [0, ...text("Low Tide Trio")] }, picture(png)]);
   const file = new File([bytes, new Uint8Array(1 << 20)], "take 3.final.mp3", { type: "audio/mpeg" });
   let read = 0;
   const slice = file.slice.bind(file);
@@ -149,9 +149,9 @@ test("a recording is read once for its title and cover, and only its tag", async
   assert.deepEqual([artwork?.name, artwork?.type, artwork?.size], ["take 3.final-cover.png", "image/png", png.length]);
   assert.ok(read < 4096, `${read} bytes`);
   // This browser cannot draw a picture: the recording is still usable.
-  assert.deepEqual(await readSongFile(file), { title: "Noćas", cover: null });
+  assert.deepEqual(await readSongFile(file), { title: "Noćas", artist: "Low Tide Trio", cover: null });
   const plain = new File([new Uint8Array([0xff, 0xfb])], "Low Tide.mp3");
-  assert.deepEqual(await readSongFile(plain), { title: "Low Tide", cover: null });
+  assert.deepEqual(await readSongFile(plain), { title: "Low Tide", artist: "", cover: null });
 });
 
 test("a chosen picture is redrawn, or refused with the reason", async () => {
@@ -189,7 +189,7 @@ const cover = (fill: number) => new File([new Uint8Array(image([0xff, 0xd8, 0xff
 const hash = async (file: Blob) =>
   "0x" + Buffer.from(await crypto.subtle.digest("SHA-256", await file.arrayBuffer())).toString("hex");
 
-function release(files: { cover?: File | null } = {}) {
+function release(files: { cover?: File | null; artist?: string } = {}) {
   const mp3 = (name: string) => new File([name], name + ".mp3", { type: "audio/mpeg" });
   return { title: "Fixture song", lyrics: "Fixture lyrics", language: "en",
     file: mp3("master"), instrumental: mp3("instrumental"), vocals: mp3("vocals"), ...files };
@@ -211,6 +211,7 @@ function studio() {
   const service = {
     /** What the community keeps. */
     cover: null as string | null,
+    artist: undefined as string | undefined,
     calls: [] as string[],
     /** Answers a cover request instead of the service, after it is handled. */
     cover_reply: undefined as (() => Response) | undefined,
@@ -229,9 +230,14 @@ function studio() {
       if (service.cover_reply) return service.cover_reply();
       return Response.json({ artwork: service.cover ? { sha256: service.cover, byteLength: 1 } : null });
     }
+    if (path.endsWith("/artist")) {
+      if (service.refuse) return service.refuse();
+      service.artist = JSON.parse(String(init?.body)).artist;
+      return Response.json({ artist: service.artist });
+    }
     if (path === "/api/uploads" && method === "POST") {
       // The release itself does not mention a cover: the service refuses it.
-      assert.equal(/cover|artwork/i.test(String(init?.body)), false);
+      assert.equal(/cover|artwork|artist/i.test(String(init?.body)), false);
       reserved = true;
       return Response.json({ submissionId, postId, state: "reserved" });
     }
@@ -283,6 +289,25 @@ test("the cover is uploaded once, before the recordings, and kept through a relo
   await reopened.publish();
   assert.deepEqual(covers(s.service.calls), ["PUT"]);
   assert.equal(s.saved()?.jobId, jobId);
+});
+
+test("the artist is sent once, before the recordings, and again after a refusal", async () => {
+  const s = studio();
+  s.service.refuse = () => Response.json({ error: "down" }, { status: 503 });
+  await assert.rejects(s.open().prepare(release({ artist: " The Tidewater " })));
+  assert.deepEqual(s.saved()?.artist, { name: "The Tidewater", stored: false });
+  s.service.refuse = undefined;
+  // A new page has only what was saved.
+  const reopened = s.open();
+  await reopened.restore();
+  await reopened.publish();
+  assert.equal(s.service.artist, "The Tidewater");
+  assert.deepEqual(s.service.calls.slice(0, 4), ["POST /api/uploads", "PUT artist", "PUT artist", "PUT audio"]);
+  assert.equal(s.saved()?.jobId, jobId);
+
+  const none = studio();
+  await none.open().prepare(release({ artist: "  " }));
+  assert.equal(none.service.calls.includes("PUT artist"), false);
 });
 
 test("a release without a cover makes no cover request", async () => {

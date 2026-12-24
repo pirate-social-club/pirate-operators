@@ -23,11 +23,11 @@ Collect everything in this table before you rent a server. Each item has a role,
 | Two computers | `service_operator` | The server, with Ubuntu 24.04 on x86-64, and a separate Linux x86-64 computer for the operator | Steps 1 and 3 | Your own. [Below](#choose-these-values-first) are the server’s requirements |
 | Song recognition | `service_operator` | An ACRCloud account in which you can create one project and one bucket | Step 4 | See the limit at the end of step 4 |
 | Test ETH | `service_operator` | About 0.02 test ETH on chain `6343` | Steps 2 and 6 | From the public MegaETH testnet faucet at `https://testnet.megaeth.com` (at the time of writing) |
-| Karaoke test token, not for songs only | `community_owner` | A token address on chain `6343` and its decimals | Step 5 | Nobody is named to supply one. The recorded installation used `0xc5321666f425812d1c12f44da7bfe08ceb00044b`. Get its issuer’s agreement and read its decimals before you use it |
+| Karaoke test token, not for songs only | `community_owner` | A token address on chain `6343` and its decimals | Step 5 | Nobody is named to supply one. The recorded installation used `0xc5321666f425812d1c12f44da7bfe08ceb00044b`. Get its issuer’s agreement and read its decimals before you use it. The site calls the token of `rewards.token` “test USDm” in notices and in the wallet, whatever its real name is |
 | Hostname, storage key and speech key | `community_owner` | A domain, a Filebase bucket with an IPFS RPC token, and an ElevenLabs key | Steps 3 and 7 | Your own accounts |
 | First song | `community_owner` | Three MP3 files of up to 25 MB each: the full song, the instrumental and the vocals. For Study and Telegram also the lyrics, with at least four different lines | After setup | Music you have the right to publish. One ordinary MP3 is not enough |
 | Acceptance and approvals | `reviewer` | Written acceptance of the open risks below, and a check of every digest before a signature or a send | All steps | A person other than the one who prepared the file. Nobody is named for outside teams |
-| Swarm writer and gateway, for Live only | `service_operator` | Two HTTPS addresses, and a running writer that accepts your site | Before step 5 | Nobody is named to run one. Without it, leave Live out |
+| Swarm writer and gateway, for Live only | `service_operator` | Two more DNS names that point to the server, and an HTTPS address for Gnosis | Before step 5 | [Installed on the site’s own server](#for-live-only-install-the-storage-writer). It needs no money of its own |
 | Very app ID and a test site, for Rewards only | `service_operator` | The public app ID, and a second site on which both wallets were tried | Before step 5 | Nobody is named for either. Without both, leave Rewards out |
 
 The six release files are `shipment.json`, `release-primary.tar`, `image.tar`, `release-build-manifest.json`, `bootstrap-body.json` and `web2-release-shipment-cli.py`. A shipment with a seventh file is another kind, and the setup program refuses it.
@@ -73,7 +73,7 @@ The `reviewer` accepts these open risks in writing. The command that creates the
 | Speech allowance | For example `400` units a day, `130` of them kept for Study and `30` for Telegram trials | Operator |
 | Dance texts | Rules, judging text, consent text and publicity text. Step 5 has a sample | Owner |
 
-The server needs Ubuntu 24.04 on x86-64, systemd, a public IPv4 address, administrator rights through SSH and nothing on ports 80 and 443. Before it changes anything, the setup program prints the free and required space of each filesystem that it will use, and stops if one is short. If they are all one filesystem, it asks for about three times the size of the shipment plus 6 GB, which is about 10 GB free for a 1.3 GB shipment. That is counted after the shipment has been copied to the server, so with the copy plan about 12 GB. Give a community a disk of 20 GB or more. Members’ videos may use all of it except the last 2 GB, which stay free for the site and its upgrades. The server keeps an ordinary video for 30 days after it was posted, and a dance that others can learn for good. When the disk is that full, the site goes on and only refuses new videos and dance recordings: the member reads that there is no room, and the owner sees it under Notifications until there is room again. A larger disk ends it. If space is short, setup stops with `disk_space_insufficient`, names each filesystem and has started no step. Processor count and memory have not been measured, so there is no tested minimum. The operator machine is a second Linux x86-64 computer.
+The server needs Ubuntu 24.04 on x86-64, systemd, a public IPv4 address, administrator rights through SSH and nothing on ports 80 and 443. Before it changes anything, the setup program prints the free and required space of each filesystem that it will use, and stops if one is short. If they are all one filesystem, it asks for about three times the size of the shipment plus 6 GB, which is about 10 GB free for a 1.3 GB shipment. That is counted after the shipment has been copied to the server, so with the copy plan about 12 GB. Give a community a disk of 20 GB or more. Members’ videos may use all of it except the last 2 GB, which stay free for the site and its upgrades. The server keeps an ordinary video for 30 days after it was posted, and a dance that others can learn for good. When the disk is that full, the site goes on and only refuses new videos and dance recordings: the member reads that there is no room, and the owner sees it under Notifications until there is room again. A larger disk ends it. If space is short, setup stops with `disk_space_insufficient`, names each filesystem and has started no step. Processor count and memory have not been measured, so there is no tested minimum. For paid Live on the same server take at least 4 processor cores, 8 GB of memory and 40 GB of disk. That is calculated from the writer’s fixed limits and has not been measured. The operator machine is a second Linux x86-64 computer.
 
 You need no external name reader and no mirror file. Those belong to sites with a name outside public DNS.
 
@@ -370,6 +370,80 @@ printf '%s  %s\n' "$SETUP_SHA256" web2-host-setup-cli.py | sha256sum --check -
 
 `verify` prints the image ID and exits with 0. The recorded check and unpacking on the server took under 5 seconds. A slow disk can need a minute or two. If `tar` finds no such file, the release was built without the setup program. In that case the server must be [set up by hand](BARE-SERVER-REFERENCE.md#set-up-the-server-by-hand), which is much longer.
 
+### For Live only: install the storage writer
+
+Do this before the setup program, because the writer first reads the Gnosis chain. That usually takes 3 to 10 minutes, and setup refuses paid Live until it is done. Paid Live can only be chosen in this first setup, never later.
+
+1. Point two more names to this server, one for uploads and one for viewers. If `ufw` is active, run `sudo ufw allow 1634/tcp`. If the provider has a firewall of its own, open TCP `1634` there too.
+2. Unpack the writer from the release that you just checked, and download Bee. The installer checks every program.
+
+   ```sh
+   mkdir "$HOME/writer" && cd "$HOME/writer"
+   tar -xf "$SHIPMENT/release-primary.tar" --strip-components=4 release/source/deploy/bee-writer
+   tar -xf "$SHIPMENT/release-primary.tar" --strip-components=2 release/toolchain/node
+   curl --fail --location --output bee https://github.com/ethersphere/bee/releases/download/v2.8.5/bee-linux-amd64
+   ```
+
+3. Write `writer.json` there. `site` is the hostname of the community. `lineMbit` is how fast this server can send, in Mbit/s, at least 100. Take it from the provider’s offer, and the smaller number if there are two. It decides [how many people can watch](#how-many-people-can-watch).
+
+   ```json
+   {
+     "site": "community.example",
+     "writerHost": "swarm-writer.community.example",
+     "gatewayHost": "swarm-gateway.community.example",
+     "gnosisRpcUrl": "https://gnosis-rpc.example",
+     "lineMbit": 500
+   }
+   ```
+
+4. Install it. It ends with exit code 3 and `awaiting_site`, because the site does not exist yet.
+
+   ```sh
+   sudo /usr/bin/python3 -I -B install-writer.py writer.json "$PWD"
+   ```
+
+5. Ask how far it is, as often as you like. Go on with setup meanwhile.
+
+   ```sh
+   sudo /usr/bin/python3 -I -B /opt/pirate-writer/install-writer.py --status
+   ```
+
+6. In step 5, the `live` section of `services.json` then holds only `hostWallet` and `gnosisRpcUrls`. Setup fills in the two addresses and the owner of the storage, and gives the writer the site’s values.
+7. Once setup is done, and again after each Live, keep a copy of the writer’s key away from the server. Whoever has it owns the storage that people paid for. Run this on the operator’s machine. It asks for a new password for the copy, and nothing readable is written to a disk. Then it opens the copy once and names the key that is inside, which must be the `paidOwner` that the installer printed. If anything fails, it says so and leaves no file.
+
+   ```sh
+   (
+     set -euo pipefail
+     umask 077
+     COPY="writer-$(date -u +%FT%H-%M-%SZ).tar.gz.gpg"
+     trap 'rm -f "$COPY.part"; test -e "$COPY" || echo "NO COPY WAS MADE" >&2' EXIT
+     ssh ADMIN@SERVER sudo -n tar -C / -czf - var/lib/pirate-writer-bee/keys var/lib/pirate-writer-bindings var/lib/pirate-writer-setup etc/pirate-writer |
+       gpg --symmetric --cipher-algo AES256 --output "$COPY.part"
+     gpg --decrypt "$COPY.part" | tar -xzOf - var/lib/pirate-writer-bee/keys/swarm.key etc/pirate-writer/bee.password |
+       sed -n 's/.*"address": *"\([0-9a-fA-F]\{40\}\)".*/The copy holds the key of 0x\1/p' | grep .
+     mv "$COPY.part" "$COPY"
+   )
+   ```
+
+   If `sudo` on the server asks for a password, this cannot work from outside. Then log in to the server, run `sudo -v`, run the same block there without `ssh ADMIN@SERVER`, fetch the file with `scp` and delete it on the server.
+
+#### How many people can watch
+
+A viewer needs 1.2 Mbit/s. All viewers together get three quarters of the line, less 40 Mbit/s that the storage writer may use itself, so the site always keeps a quarter.
+
+| `lineMbit` | People at the same time, about |
+| --- | --- |
+| 100 | 20 |
+| 250 | 90 |
+| 500 | 200 |
+| 1000 | 400 |
+
+All Lives and replays on this server count together. The table keeps a fifth in reserve for people who open the page at the same moment. When all places are taken, a player waits and asks again, so the picture can stop for some. The proxy was tested with 200 viewers and a stand-in for the storage. The rest is calculated, and nothing was measured on a real server yet.
+
+To change `lineMbit` later, correct `writer.json` and run the command of step 4 again, but not during a Live.
+
+The writer never stops the site. [Its limits, and what a restart, an upgrade or a lost server does to it](../deploy/bee-writer/README.md#beside-the-site-on-one-server), are on its own page.
+
 Write `choices.json` beside the program. Set `hostname`. The owner enters a Handshake or ENS name later, on [the names page](#choose-the-names). Leave out the activities you do not want, and keep `communityKey` from step 2. Study and Karaoke need Dance: without `"dance"`, they are refused with `study_and_karaoke_require_dance`. For Live, add `"live"` to `features`. For Rewards, add `"rewards"` and also set `"drawingSender": true`. Without `"rewards"`, that flag is refused with `drawing_sender_requires_rewards`. To let the owner connect a Telegram bot in the Wizard, add `"telegram"` to `features`. It needs nothing in `services.json`. Decide before the first run. A finished site can add it only [in an upgrade](../deploy/linux/README-web2-upgrade-prepare.md).
 
 ```json
@@ -495,6 +569,31 @@ reports no new errors. Repeat the checks after reboot.
 
 Weekly `fstrim` sends the same requests in a batch, so check the schedule with `systemctl list-timers --all fstrim.timer`
 and plan for a quiet time. An unknown status means setup could not verify it.
+
+### Let the server start without its boot partition
+
+Ubuntu's cloud images mount `/boot` and `/boot/efi` as disks that the server cannot start without. After a power cut such a disk can be late or damaged. The server then stops before anybody can log in, and the site stays down until somebody uses the provider's console. Look before setup.
+
+```sh
+grep -E '^[^#]+[[:space:]]/boot(/efi)?/?[[:space:]]' /etc/fstab
+```
+
+No output means that there is nothing to do. Otherwise each line needs `nofail` and a short limit in its fourth field. Setup and `community-upgrade` name the lines that lack them in a warning and go on. They never change `/etc/fstab`. Keep a copy of the file, then add `,nofail,x-systemd.device-timeout=10s` to the options that are there, for example:
+
+```text
+LABEL=BOOT  /boot      ext4  defaults,nofail,x-systemd.device-timeout=10s    0 2
+LABEL=UEFI  /boot/efi  vfat  umask=0077,nofail,x-systemd.device-timeout=10s  0 1
+```
+
+Leave the line of `/` as it is. Then run `sudo systemctl daemon-reload` and `sudo findmnt --verify`, which must report no new errors. The next start uses it.
+
+After a power cut, run `findmnt /boot`. If it prints nothing although the file has a line for it, run `sudo mount /boot` and, if there is a line for it, `sudo mount /boot/efi` before the next system update. Otherwise a new kernel is written to the wrong disk.
+
+### System updates during setup
+
+Leave Ubuntu's automatic updates on. They are security updates. A new server often updates itself in its first hour, and the update restarts services. So setup waits while an update runs and says `waiting_for_system_update`. No automatic update begins while setup works. As soon as the program ends, for whatever reason, or while it waits on the names page or for a typed answer, updates can run again. After half an hour of waiting it ends with `system_update_running`. Run the same command again later. Do not install packages by hand while setup works.
+
+Setup also writes `/etc/needrestart/conf.d/50-pirate-web2-<site>.conf`. With it an update does not restart the setup page, the site or an unfinished upgrade. [What that means for the site](#system-updates-on-the-permanent-site) is below.
 
 ### Run setup for the first time
 
@@ -837,7 +936,7 @@ One registration reserves `registrationGas` times `maxFeePerGas`, plus `extraFee
 
 ### Registration service
 
-`BOOTSTRAP_REQUEST` is a private file outside `directory`. Add `registrarRevision` beside the policy only when the revision is not `9`.
+`BOOTSTRAP_REQUEST` is a private file outside `directory`. Make `directory` first, with `mkdir -m 0700`. If it is missing or open to others, `plan` answers `bootstrap_directory_missing_or_not_private` and nothing has begun. Add `registrarRevision` beside the policy only when the revision is not `9`.
 
 ```json
 {
@@ -874,7 +973,7 @@ curl --fail --silent --show-error "$SIGNING_ORIGIN/operator-signing/manifest.jso
 
 Do not copy the published value without the independent one, because then the check compares the site with itself.
 
-`speechAdmission.perAccountDailyUnits` is the most speech units one member may use in a UTC day, from 1 to `dailyUnits`. Leave it out for no member limit: then one member can use most of the day, also of a day that is raised later. Decide before the first signing, because an upgrade refuses any change to `speechAdmission`. Only the total for all members together can be raised later, with [`community-upgrade --speech-units`](self-hosting/upgrade.md#raise-the-speech-units). Only this field reaches the signed host policy. The Wizard's learning settings have a field with the same name, but they make a plan for review with its own shape (`speechDailyUnits`, `websiteReservedUnits`, `telegramDailyUnits`), and nothing copies it to a host.
+`speechAdmission.perAccountDailyUnits` is the most speech units one member may use in a UTC day, from 1 to `dailyUnits`. Leave it out for no member limit: then one member can use most of the day, also of a day that is raised later. Decide that before the first signing, because an upgrade cannot add a member limit. An upgrade can [raise](self-hosting/upgrade.md#raise-the-speech-units) `dailyUnits`, `perAccountDailyUnits` and `telegramTrialUnits`. The units kept for Study stay as signed. Only this field reaches the signed host policy. The Wizard's learning settings have a field with the same name, but they make a plan for review with its own shape (`speechDailyUnits`, `websiteReservedUnits`, `telegramDailyUnits`), and nothing copies it to a host.
 
 One unit is one recording in Study or on Telegram, one connection of a Karaoke take to the speech service, which counts again if the line drops, or one song prepared for Karaoke. With songs of up to 4 minutes, the 400 units of the example cost at most about 4.50 dollars a day at the public ElevenLabs prices of December 2026 ($0.20 an hour for recordings, $0.22 for live Karaoke). Karaoke costs by the length of the song: with 10-minute songs a full day costs about 10 dollars, and with hour-long songs far more, about 60. To raise the 400 later, upgrade with [`--speech-units`](self-hosting/upgrade.md#raise-the-speech-units). When the units are used up, members read that practice is used up today and can go on after midnight UTC.
 
@@ -987,7 +1086,7 @@ sudo sha256sum /var/lib/pirate-web2-operator/*.json
 
 Those are two more fields of the same object in `choices.json`. Change nothing else there except the ENS fields, because setup refuses other changed choices.
 
-Setup compares the recognition key with the profile before anything is signed. A mistake there could not be corrected after registration. The operator sends the key to the server’s memory, straight from Infisical. `IDENTIFY_HOST` is the host in the binding.
+Setup compares the recognition key with the profile before anything is signed. A mistake there could not be corrected after registration. The operator sends the key to the server’s memory, straight from Infisical. Before that, the administrator logs in to the server with the account in `ADMIN_DESTINATION` and stays logged in until setup has started. Without an open login of that account, Ubuntu removes the file as soon as it has been sent. `IDENTIFY_HOST` is the host in the binding.
 
 ```sh
 (
@@ -1008,7 +1107,7 @@ Redirecting stdin from `/dev/null` makes setup stop cleanly at `awaiting_review`
 
 | It stops with | What to do |
 | --- | --- |
-| `awaiting_recognition_check` | There was no key file. Every run removes it, also one that stops. Send the key again and rerun |
+| `awaiting_recognition_check` | There was no key file. Every run removes it, also one that stops, and the server removes it when the last login of the account that sent it ends. Keep one open, send the key again and rerun |
 | `host_setup_recognition_access_key_raw_sha256`, `host_setup_recognition_access_key_mismatch` | The binding has the wrong key digest. Make the binding, the evidence, the profile and `services.json` again |
 | `preflight_refused` | Correct the listed check and rerun. The missing storage and speech keys are expected and are not listed |
 | `waiting_for_current_block` | The newest block is too old. Rerun after a minute |
@@ -1107,7 +1206,7 @@ The owner does this in the browser, except where another role is named.
 
 1. On “Name your community”, enter the public name and choose Continue. An avatar and a cover are optional.
 2. In “Connect storage”, paste the Filebase token into “Filebase key” and choose Save. In Filebase it is under Access Keys, for the IPFS RPC API and this one bucket. S3 keys fail, and copying one again does not help.
-3. In Addresses, choose “Add domain”. The page shows the hostname from `choices.json` and refuses any other. Choose Continue.
+3. In Domains, choose “Add” beside “Web2 domain”. The page shows the hostname from `choices.json` and refuses any other. Choose Continue.
 4. On “Connect your domain”, copy the type, name and value of each record into your DNS provider. The A record is there from step 3. Add the TXT record exactly. Some providers add the domain to the name for you, so do not add it twice.
 5. After the TXT record is saved, and not before, the administrator checks it on the server. An early miss can be cached, so wait a minute between tries.
 
@@ -1119,7 +1218,7 @@ The owner does this in the browser, except where another role is named.
    In the recorded run it resolved in 5 seconds. Other providers can need as long as the record’s time to live, which is often 5 to 60 minutes. After 30 minutes, compare the record at the provider with the page.
 
 6. Once both records resolve, choose Check. Afterwards remove only the TXT record.
-7. When the check succeeds, the page returns to Addresses and shows your domain. Choose Continue there. In “Connect speech”, paste the ElevenLabs key and choose Save. It needs the Speech to Text, Forced Alignment and User read permissions.
+7. When the check succeeds, the page returns to Domains and shows your domain. Choose Continue there. In “Connect speech”, paste the ElevenLabs key and choose Save. It needs the Speech to Text, Forced Alignment and User read permissions.
 
    Both key checks together took 5 seconds in the recorded run. If one shows no result after 2 minutes, choose “Check again” or “Check saved key” once. Do not paste a key again before that. The storage check proves access to the pin list only. The first song proves a real upload. To replace a key once the site runs, [open the setup page again](#open-the-setup-page-again) and choose Replace on Status.
 
@@ -1759,6 +1858,12 @@ If a song says “Waiting for funds to post.”, the operator sends the publishe
 
 All communities on one recognition service share a queue. A song that waits for its next check lets the others pass, but a song that needs the operator holds up new songs for all of them. Songs that are already public keep playing. The operator clears it as described in [Clear a stalled song check](BARE-SERVER-REFERENCE.md#clear-a-stalled-song-check). Its last action, `recognition-adopt`, can cost one paid recognition check each time it is run by hand.
 
+### System updates on the permanent site
+
+An automatic update may restart the key agent, and the site finds it again by itself. It does not restart the site, because a live that is running would end for good. The site then uses a replaced system library only after its next start. An upgrade of the community is such a start. Once a month, and after news of a serious fault in a system library, run `sudo needrestart -r l` while nobody is live. If it lists `$WEB_UNIT`, run `sudo systemctl restart "$WEB_UNIT"`. If it lists a service of the [storage writer](#for-live-only-install-the-storage-writer), restart that one in the same way. Visitors cannot reach the site for about a minute.
+
+A server that was set up by an earlier release gets these rules with its next `community-upgrade`.
+
 ### Check a reboot
 
 Both units start by themselves after a reboot. Prove it once while nobody is live and no song is being published, because the public site is down meanwhile. The administrator records the current boot first.
@@ -1800,9 +1905,9 @@ Skip this without Live. It covers storage paid for each stream. With storage you
 
 An order buys eight days of storage, and the site needs at least 96 hours left at the start, so pay less than four days before the event. The payer needs a direct browser wallet on Gnosis, chain `100`, with real xBZZ for the storage and a little xDAI for fees. Both are bought on public exchanges, and the amount is shown in the order. The payer signs in on the invitation and on the payment link with that same wallet, not with the site’s signing window. Never send xBZZ or xDAI to the address a member or the host signs in with: it cannot be spent on Gnosis. Browser tests with a simulated wallet cover this, and nobody has paid this way with real funds yet, so try it before you agree on a date.
 
-1. The host signs in with the `hostWallet` account and opens the site’s live page. Under “Set up a live stream”, enter a title and choose “Create invitation”.
-2. The payer opens the invitation link in the browser that has the wallet, signs in with it and chooses “Reserve”, and the host chooses “Check reservation”. A host who pays opens the link too, in the same browser or on another device, and stays signed in as host.
-3. The host chooses “Show payment link”, then “Copy payment link”, and sends it to the payer, or opens it where the paying wallet is. The quote lasts 10 minutes, so everyone should be present.
+1. The host signs in with the `hostWallet` account and opens the site’s live page. Enter a title, choose “Continue to payment”, then “Copy link”.
+2. The payer opens the invitation link in the browser that has the wallet, signs in with it and chooses “Reserve”, and the host’s page then shows the price by itself. A host who pays opens the link too, in the same browser or on another device, and stays signed in as host.
+3. The host chooses “Copy payment link” and sends it to the payer, or opens it where the paying wallet is. The quote lasts 10 minutes, so everyone should be present.
 4. The payer opens the link and signs in with the wallet once more, because each link has its own sign-in. If the page says “Connect a wallet”, “Wrong account” or “Switch to Gnosis”, the payer puts that right first. The payer then chooses “Pay”. The price is shown rounded up; the wallet shows the exact amount. Keep the page open and visible.
 5. The payer chooses “Approve … xBZZ”. The page waits for the approval by itself and then offers “Pay … xBZZ”. Never send tokens to the contract by hand.
 6. After the purchase is sent, the page checks it by itself, because both Gnosis endpoints must agree that it is final. Wait for “Paid”. If the page shows “Check again” after 5 minutes, it still checks once a minute, and the button checks at once. Never pay again.
@@ -1834,7 +1939,7 @@ When a reply is lost, keep the original operation and look up its state. Do not 
 | “That code didn’t work” | Copy the code again from the last line of the file. Ten wrong tries lock the page for 30 minutes |
 | “Code expired” or “Too many tries” | During setup, wait for the next code as in “Open the Wizard”. Once the permanent site runs, the administrator runs [`sudo community-open`](#open-the-setup-page-again) |
 | “Setup stopped” with your progress saved | The page no longer checks. The operator runs `setup` and `prompt`. Then choose “Try again” |
-| “The network replaced a block that this installation was checked against.” | Choose “Try again” once. Then stop, keep all records and call the reviewer |
+| “The network changed while this step was checked.” | Choose “Try again” once. Then stop, keep all records and call the reviewer |
 | “The registration service needs an update” | The registration service is too old to say whether it is open. Tell the operator, who has the person who runs that service update it. Leave the page open. It continues by itself afterwards |
 | “This server is set up for a different wallet.” | Nothing was approved. Choose “Use another wallet” and connect the one under “Wallet to use” |
 | “Lost connection to your server” | Check that the tunnel is open, then choose Reload |
@@ -1851,6 +1956,7 @@ When a reply is lost, keep the original operation and look up its state. Do not 
 | The setup service ended unexpectedly, or a service does not start because something exists or is in use | Delete nothing. The permanent unit repairs an ordinary crash by itself. Read [After an unclean exit](BARE-SERVER-REFERENCE.md#after-an-unclean-exit) |
 | `recognition_provider_binding_changed` | Stop and keep the records. Do not change the binding or the profile |
 | `bootstrap_inventory_incomplete` | The list of Workers or databases was not complete, or changed while it was read. `plan` created nothing. Run it once more, and give a second refusal to the reviewer |
+| “This server doesn’t match its signed installation.” | The administrator compares `HOME` of the service with the signed value and corrects the unit, not the policy. Then choose “Try again” |
 | `web2_service_home_mismatch` | `HOME` differs from the signed value. Correct the unit, not the policy |
 | A setup command stops with a code that is not on this page | Nothing was approved by that. Give the code and the last step’s name to the reviewer |
 

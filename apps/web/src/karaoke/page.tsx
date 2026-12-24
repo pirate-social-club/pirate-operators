@@ -894,7 +894,7 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
             ? value.result.body.ticketId
             : null;
       if (expected && actual !== expected) {
-        if (finished()) setResultError("Couldn’t load your result.");
+        if (finished()) setResultError("Couldn’t check right now.");
         else setResultPhase("unavailable");
         return;
       }
@@ -912,7 +912,7 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
     } catch (error) {
       if (isCurrentOwner()) {
         if (isLearningAuthorityLoss(error)) loseAuthority(error);
-        else if (finished()) setResultError("Couldn’t load your result.");
+        else if (finished()) setResultError("Couldn’t check right now.");
         else setResultPhase("unavailable");
       }
     }
@@ -976,7 +976,7 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
                       when={startPhase() === "checking"}
                       fallback={
                         <ActivityStatusShell
-                          title="Couldn’t confirm it"
+                          title="Couldn’t check if Karaoke started"
                           tone="uncertain"
                           error
                           exitIcon="close"
@@ -1036,7 +1036,7 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
                       : resultPhase() === "checking"
                       ? { title: "Checking your result…", loading: true }
                       : resultPhase() === "unavailable"
-                        ? { title: "Couldn’t load your result", tone: "retryable", error: true }
+                        ? { title: "Couldn’t load your result", tone: "failed", error: true }
                         : notice() && !finished() && take()
                           ? { title: notice()!, tone: "retryable", error: true }
                           : undefined

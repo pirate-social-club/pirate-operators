@@ -61,7 +61,8 @@ class Names:
             next="The file holds the link for the owner and exists once the page is open. This command waits until the owner has finished.")
         waiting = Stop("awaiting_names", 3, readThisFile=str(access))
         try:
-            done = h.release_tool("web2-host-names-cli.ts", "--action", "serve", "--request", config, check=False, seconds=OPEN)
+            with h.updates.on(h.hold_updates):
+                done = h.release_tool("web2-host-names-cli.ts", "--action", "serve", "--request", config, check=False, seconds=OPEN)
         except KeyboardInterrupt:
             raise waiting from None
         if done.returncode == 2:  # Closed before the owner finished.

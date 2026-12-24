@@ -55,6 +55,8 @@ export interface CommunityAccountProps {
   signIn: () => Promise<void>;
   logout: () => Promise<void>;
   canSignIn: boolean;
+  /** Drawn under the person's name. */
+  communityName?: string;
   /** The community posts videos, so a person's posts include theirs. */
   publicVideo?: boolean;
   /** Existing authenticated session can log out while profile/config reads fail. */
@@ -120,6 +122,7 @@ function activityDependencies(
               kind: "song",
               title: song.manifest.title,
               mediaTitle: song.manifest.title,
+              mediaArtist: song.artist,
               mediaSrc: songArtworkSrc(song),
               body: "",
               publishedAt: at ? new Date(at).toISOString() : undefined,
@@ -417,6 +420,7 @@ export function CommunityProfilePage(
           >
             <ProfileLayout
               name={value().displayName ?? fallbackUserName(value().authorId)}
+              communityName={props.communityName}
               avatarRef={value().avatarRef}
               coverRef={value().coverRef}
               bio={value().bio}
@@ -436,14 +440,6 @@ export function CommunityProfilePage(
                     </Show>
                   }
                 >
-                  <Show when={props.canGetHandle}>
-                    <Button
-                      class="w-full rounded-lg"
-                      onClick={() => props.getHandle?.()}
-                    >
-                      Claim handle
-                    </Button>
-                  </Show>
                   <a
                     class={buttonVariants({
                       variant: "outline",
@@ -461,6 +457,14 @@ export function CommunityProfilePage(
                   >
                     {canEdit() ? "Edit" : "Settings"}
                   </a>
+                  <Show when={props.canGetHandle}>
+                    <Button
+                      class="w-full rounded-lg"
+                      onClick={() => props.getHandle?.()}
+                    >
+                      Claim handle
+                    </Button>
+                  </Show>
                 </Show>
               }
             >

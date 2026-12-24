@@ -28,6 +28,7 @@ export interface PublishedMediaSong {
   /** Server-probed canonical sample count at 48 kHz. */
   durationSamples: number;
   title: string;
+  artist?: string;
   /** Server-owned locator from the verified Posts reader. */
   publication?: SongPublication;
   /** Catalog derivative-use permission; false blocks derivative video posts. */
@@ -182,6 +183,11 @@ export interface MediaRecord extends MediaBinding {
   pinWakes?: number;
   error?: string;
   erasePending?: boolean;
+  /** When a person took it down. From then on nobody gets it here. */
+  removedAt?: number;
+  /** Set once the removal of its public post has used up its quick attempts.
+   * `until` is when the next one may be signed, absent while one is out. */
+  removalRest?: { times: number; until?: number };
   submissionId?: string;
   submissionBindingCommitment?: string;
   trustedSubmittedAtMs?: number;
@@ -263,6 +269,8 @@ export interface MediaFeedItem {
   songKey: string;
   songRevision: number;
   title: string;
+  /** Who the song is by, when its community says so. */
+  artist?: string;
   readyAt: number;
   playbackUrl: string;
   durationMs: number;

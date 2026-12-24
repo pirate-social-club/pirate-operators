@@ -23,6 +23,7 @@ import {
 } from "../packages/telegram/contracts.ts";
 import type {
   TelegramCatalogPort,
+  TelegramEndedLesson,
   TelegramLessonView,
   TelegramTrialRecord,
 } from "../packages/telegram/study-contracts.ts";
@@ -33,6 +34,12 @@ import {
   type TelegramTrialGradingPort,
 } from "../packages/telegram/grading.ts";
 import { trialDebitKey, trialQuotaKey } from "./telegram-trial-quota.ts";
+
+/** What an installed site allows one guest. */
+export const TELEGRAM_GUEST_LIMITS = {
+  perUserDailySpeech: 30,
+  maxOpenLessons: 1,
+} as const;
 
 /** Guest lessons have their own table namespace and never call an account,
  * publication, qualification or reward writer. The established queue and
@@ -146,30 +153,68 @@ export class TelegramTrialLessons {
         record.state.status === "active" &&
         this.grants.now() >= record.state.startedAt + TELEGRAM_OPEN_MS
       ) {
-        record = {
-          ...record,
-          revision: record.revision + 1,
-          state: closeStudyLesson(
-            record.state,
-            "abandoned",
-            record.state.startedAt + TELEGRAM_OPEN_MS,
-            new Set(
-              record.state.currentAttemptId
-                ? [record.state.items[record.state.currentIndex!].line.lineId]
-                : [],
-            ),
-            "open_limit",
-          ),
-        };
-        this.grants.store.set(this.key(actor, id), record);
+        record = this.close(
+          record,
+          record.state.startedAt + TELEGRAM_OPEN_MS,
+          "open_limit",
+        );
       }
       return record;
     });
   }
+  private close(
+    record: TelegramTrialRecord,
+    at: number,
+    reason: "left" | "open_limit",
+  ): TelegramTrialRecord {
+    const closed = {
+      ...record,
+      revision: record.revision + 1,
+      state: closeStudyLesson(
+        record.state,
+        "abandoned",
+        at,
+        new Set(
+          record.state.currentAttemptId
+            ? [record.state.items[record.state.currentIndex!].line.lineId]
+            : [],
+        ),
+        reason,
+      ),
+    };
+    this.grants.store.set(this.key(record.actor, record.id), closed);
+    return closed;
+  }
+  /** Ends an open lesson. An answer still waiting for its grade is cancelled by
+   * its own next step, which finds the lesson closed or no longer current. */
+  end(actor: ChatActor, id: string): TelegramEndedLesson | null {
+    return this.grants.store.transaction(() => {
+      const record = this.reconcile(this.record(actor, id));
+      if (record.state.status !== "active") return null;
+      this.close(record, this.grants.now(), "left");
+      return { answerWaiting: record.state.currentAttemptId !== null };
+    });
+  }
+  /** What the lesson this request started has ended. A repeated request gets
+   * the same answer. */
+  replaced(actor: ChatActor, requestId: string) {
+    const id = this.grants.store.get<string>(
+      `trial-request:${actorKey(actor)}:${requestId}`,
+    );
+    return id ? (this.record(actor, id).replaced ?? null) : null;
+  }
   get(actor: ChatActor, id: string) {
     return this.view(this.reconcile(this.record(actor, id)));
   }
-  async start(actor: ChatActor, songKey: string, requestId: string) {
+  /** Starts a lesson, or goes on with the open one of the same song. At the
+   * limit the oldest open lesson of another song ends. `commit` runs in the
+   * same transaction, so if it throws, no lesson has ended or started. */
+  async start(
+    actor: ChatActor,
+    songKey: string,
+    requestId: string,
+    commit: (view: TelegramLessonView) => TelegramLessonView = (view) => view,
+  ) {
     this.grants.binding(actor);
     const song = await this.catalog.song(actor, songKey, null);
     telegramCheck(
@@ -205,7 +250,7 @@ export class TelegramTrialLessons {
           "telegram_request_conflict",
           409,
         );
-        return this.get(actor, previousId);
+        return commit(this.get(actor, previousId));
       }
       const rows = this.grants.store.entries<TelegramTrialRecord>(
         `trial:${actorKey(actor)}:`,
@@ -217,20 +262,20 @@ export class TelegramTrialLessons {
         ) {
           const existing = this.get(actor, row.value.id);
           if (existing.songKey === songKey && existing.status === "active")
-            return existing;
+            return commit(existing);
         }
       }
-      const open = rows.filter(
-        (row) =>
-          row.value.historyDeletedAt === null &&
-          this.grants.store.get<TelegramTrialRecord>(row.key)?.state.status ===
-            "active",
-      );
-      telegramCheck(
-        open.length < this.limits.maxOpenLessons,
-        "telegram_trial_open_limit",
-        429,
-      );
+      const open = rows
+        .map((row) => this.grants.store.get<TelegramTrialRecord>(row.key)!)
+        .filter(
+          (record) =>
+            record.historyDeletedAt === null &&
+            record.state.status === "active",
+        )
+        .sort((a, b) => a.state.startedAt - b.state.startedAt);
+      const ended = open
+        .slice(0, Math.max(0, open.length - this.limits.maxOpenLessons + 1))
+        .map((record) => this.end(actor, record.id));
       const id = "trial_" + crypto.randomUUID();
       const record: TelegramTrialRecord = {
         id,
@@ -240,10 +285,17 @@ export class TelegramTrialLessons {
         revision: 1,
         policy: this.grading.policyAt(this.grants.now()),
         historyDeletedAt: null,
+        ...(ended.length
+          ? {
+              replaced: {
+                answerWaiting: ended.some((lesson) => lesson?.answerWaiting),
+              },
+            }
+          : {}),
       };
       this.grants.store.set(this.key(actor, id), record);
       this.grants.store.set(requestKey, id);
-      return this.view(record);
+      return commit(this.view(record));
     });
   }
   reserve(actor: ChatActor, id: string, promptKey: string, attemptId: string) {

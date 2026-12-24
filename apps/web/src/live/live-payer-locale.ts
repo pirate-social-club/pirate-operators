@@ -3,8 +3,13 @@
 import type { LocaleCode, MessageCatalog } from "../locale.ts";
 
 const en = {
-  beforeInvite: "Storage is paid from a Gnosis wallet, yours or a sponsor’s.",
-  invite: "Open this link with the wallet that pays, or send it to a sponsor. Then check the reservation.",
+  whoPays: "Who pays?",
+  invite: "Open the link with a Gnosis wallet, or send it.",
+  stream: "Live stream",
+  copyLink: "Copy link",
+  copied: "Copied",
+  inviteLink: "Invitation link",
+  changeTitle: "Change title",
   opening: "Opening this link",
   signing: "Confirm in your wallet",
   signingDetail: "Signing in costs nothing.",
@@ -18,12 +23,20 @@ const en = {
   notFoundDetail: "Ask the host for a new link.",
   tryAgain: "Try again",
   otherWallet: "Use another wallet",
+  choose: "Choose the account",
+  chooseDetail: "Switch to it in your wallet, then sign in.",
+  signIn: "Sign in",
 } as const;
 type Key = keyof typeof en;
 
 const ar: MessageCatalog<Key> = {
-  beforeInvite: "تُدفع مساحة التخزين من محفظة Gnosis، محفظتك أو محفظة راعٍ.",
-  invite: "افتح هذا الرابط بالمحفظة التي ستدفع، أو أرسله إلى راعٍ. ثم تحقق من الحجز.",
+  whoPays: "من سيدفع؟",
+  invite: "افتح الرابط بمحفظة Gnosis، أو أرسله.",
+  stream: "البث المباشر",
+  copyLink: "نسخ الرابط",
+  copied: "تم النسخ",
+  inviteLink: "رابط الدعوة",
+  changeTitle: "تغيير العنوان",
   opening: "جارٍ فتح الرابط",
   signing: "أكّد في محفظتك",
   signingDetail: "تسجيل الدخول مجاني.",
@@ -37,6 +50,9 @@ const ar: MessageCatalog<Key> = {
   notFoundDetail: "اطلب رابطًا جديدًا من المضيف.",
   tryAgain: "حاول مرة أخرى",
   otherWallet: "استخدام محفظة أخرى",
+  choose: "اختر الحساب",
+  chooseDetail: "انتقل إليه في محفظتك، ثم سجّل الدخول.",
+  signIn: "تسجيل الدخول",
 };
 
 export const livePayerCatalog = (locale: LocaleCode): MessageCatalog<Key> => locale === "ar" ? ar : en;

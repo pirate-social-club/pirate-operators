@@ -8,7 +8,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
-import { openPublicPage } from "../services/community-application.ts";
+import { communityTick, openPublicPage } from "../services/community-application.ts";
 import { saveCheckedState } from "../services/public-checked-state.ts";
 import { createPublicResults } from "../services/public-song-feed.ts";
 import { publishedClips } from "./fixtures/published-clips.ts";
@@ -245,6 +245,20 @@ test("public pages stay open while the chain is only slow, and nothing else does
     const gone = await f.application.fetch(`/api/public/posts/${song}`),
       { posts } = (await (await f.application.fetch("/api/feed")).json()) as { posts: unknown[] };
     assert.deepEqual([gone.status, await gone.json(), posts], [404, { error: "public_song_not_found" }, []]);
+  });
+
+  await t.test("the community owner still reads that the chain cannot be read, and nobody else does", async () => {
+    await communityTick(env).catch(() => undefined);
+    await pass(65);
+    const jobs = async ({ cookie }: { cookie: string }) => {
+      const response = await f.application.fetch("/api/notifications", { headers: { cookie } });
+      assert.equal(response.status, 200, await response.clone().text());
+      const { items } = (await response.json()) as { items: { kind: string; job?: string }[] };
+      return items.flatMap(({ kind, job }) => (kind === "site_job_failing" ? [job] : []));
+    };
+    assert.deepEqual(await jobs(controller), ["authority"]);
+    assert.deepEqual(await jobs(owner), []);
+    assert.equal((await f.application.fetch("/api/notifications")).status, 401);
   });
 });
 

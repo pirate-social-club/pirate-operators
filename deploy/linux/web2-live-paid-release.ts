@@ -6,7 +6,7 @@
 import { createHash } from "node:crypto";
 import { lstat, readFile } from "node:fs/promises";
 import { join } from "node:path";
-import type { DatabaseSync } from "node:sqlite";
+import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { hashJson } from "../../packages/community/common.ts";
 import { listSqliteFiles, Web2HostInspectError, withPrivateSqliteSnapshot } from "./web2-host-inspect.ts";
@@ -86,4 +86,20 @@ export async function allPaidOrdersReleased(
   } catch {
     return false;
   }
+}
+
+/** The paid orders of a returned community that the lost server had closed itself. */
+export async function closedPaidOrders(
+  database: string, objectsRoot: string, scope: string, now: number, folder: string,
+): Promise<string[]> {
+  const db = new DatabaseSync(database, { readOnly: true });
+  let orders: PaidOrder[];
+  try {
+    if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='live_paid_orders'").get()) return [];
+    orders = db.prepare(`SELECT community_id AS communityId, setup_id AS setupId, nonce AS "order", tx
+      FROM live_paid_orders WHERE tx IS NOT NULL`).all().map(row => ({ ...row }) as unknown as PaidOrder);
+  } finally { db.close(); }
+  const closed: string[] = [];
+  for (const paid of orders) if (await allPaidOrdersReleased(objectsRoot, scope, [paid], now, folder)) closed.push(paid.order);
+  return closed;
 }

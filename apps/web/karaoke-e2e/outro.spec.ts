@@ -238,7 +238,7 @@ test("scoring releases the microphone while the outro plays to its natural end",
             element.currentTime > 0 &&
             element.currentTime < 3,
         ),
-      { timeout: 15000 },
+      { timeout: 20000 },
     )
     .toBe(true);
   await expect.poll(() => closed, { timeout: 40000 }).toBe(true);

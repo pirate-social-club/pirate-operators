@@ -205,6 +205,8 @@ async function publicSongsAt(
     typeof only === "object" ? chosen(only) : indexed(only),
   ]);
   const visible:typeof records=[];
+  // Shown while their catalogue entry is still open. Nothing is built on them.
+  const waiting=new Set<string>();
   for(const record of records) {
     if(record.post.schema==="pirate.community-post/4") {
       const r=record.post.recognition;
@@ -223,11 +225,12 @@ async function publicSongsAt(
           .bind(r!.reservationId,r!.intentSha256,record.post.postId).first(),"catalog_pending",503);
         continue;
       }
+      if(ack.state!=="complete") waiting.add(record.post.postId);
     }
     visible.push(record);
   }
   await sameSnapshot();
-  return { records: visible, block };
+  return { records: visible, block, waiting };
 }
 type PublicPost = Awaited<ReturnType<typeof publicSongs>>[number]["post"];
 /** A published post's pinned lyric manifest, bound to that exact post. */
@@ -380,7 +383,7 @@ export async function publicSongViewsAt(
   scope: SongScope = "published",
   postId?: Parameters<typeof publicSongsAt>[3],
 ) {
-  const { records: published, block } = await publicSongsAt(db, config, ports, postId, undefined, pin, scope),
+  const { records: published, block, waiting } = await publicSongsAt(db, config, ports, postId, undefined, pin, scope),
     changes = published.length ? await songChanges(db, config.communityId) : undefined,
     records = published.filter(({ post }) => !changes?.get(post.postId)?.withdrawnAt),
     views: PublicSongView[] = [];
@@ -390,7 +393,8 @@ export async function publicSongViewsAt(
     : undefined;
   const lyrics = await readableLyrics(records.map(({ post }) => post), ports);
   for (const [index, { post, transactionHash }] of records.entries()) {
-    const lyricsText = lyrics[index]?.sourceText;
+    const lyricsText = lyrics[index]?.sourceText,
+      artist = changes?.get(post.postId)?.artist;
     views.push({
       manifest: {
         schema: post.schema,
@@ -412,12 +416,13 @@ export async function publicSongViewsAt(
       ...(artwork?.has(post.postId)
         ? { artworkUrl: songArtworkUrl(post.postId) }
         : {}),
+      ...(artist ? { artist } : {}),
       postUrl: `/#song-${post.postId}`,
       transactionHash,
       ...(lyricsText !== undefined ? { lyricsText } : {}),
     });
   }
-  return { views, block };
+  return { views, block, published: records.filter(({ post }) => !waiting.has(post.postId)) };
 }
 /** The songs behind this one, newest first and not yet proved: from the
  * community's own index, so asking whether there are any waits for no chain. */

@@ -139,7 +139,7 @@ Everything in it is public. Setup refuses a field that the server decides, and a
 | `funding` | `publisherMinimumWei`, and `drawingMinimumWei` with a drawing sender |
 | `learning` | `contract`, `paymentToken` and `speechAdmission`. For Study or Karaoke |
 | `dance` | `source`, `captureTtlMs`, `rulesDocument`, `rubricText`, `consent`, `ownerWindow` and optional `reviewerConsent`. A consent has `version`, `text`, `publicityText` and `admission` |
-| `live` | `hostWallet`, `swarmNodeUrl`, `swarmGatewayUrl`, then `postageBatchId`, or `paidOwner` and `gnosisRpcUrls` |
+| `live` | `hostWallet`, `swarmNodeUrl`, `swarmGatewayUrl`, then `postageBatchId`, or `paidOwner` and `gnosisRpcUrls`. With [the writer on this server](../BARE-SERVER-GUIDE.md#for-live-only-install-the-storage-writer) only `hostWallet` and `gnosisRpcUrls` |
 | `rewards` | `token`, `decimals`, `operatorWallet`, `payoutWallet`, `veryAppId`, `rpcUrl` and `group` |
 | `mirrors` | Optional. The CIDs that the site names as mirrors, 1 to 16, without `ipfs://` |
 
@@ -229,7 +229,7 @@ Setup repeats the check on the server, on the composed file. Add both paths to t
 "recognition": { "binding": "/srv/recognition-binding.json", "credentials": "/dev/shm/recognition-key.json" }
 ```
 
-The credentials file must be named `recognition-key.json` and have mode 0600. Setup reads it once at the start of the run and removes it before anything else, so no exit leaves it behind: a finished run, a refusal, a signal or a crash. Keep it in `/dev/shm`, because removing a file does not wipe a disk. Setup passes the key to the check through a pipe and does not copy it.
+The credentials file must be named `recognition-key.json` and have mode 0600. Setup reads it once at the start of the run and removes it before anything else, so no exit leaves it behind: a finished run, a refusal, a signal or a crash. Keep it in `/dev/shm`, because removing a file does not wipe a disk. Ubuntu removes an account’s files there when its last login ends, so keep one open until setup has started. Setup passes the key to the check through a pipe and does not copy it.
 
 Create the file immediately before the run that needs it, and again after a refusal. A run that stops and still needs the key says so in `recognitionKey`. The result is recorded for that composed file, so later runs do not need the key. Setup does not touch the file if it refuses the choices themselves or is killed before it has started. Remove the file yourself then. The output has digests only. `identifyHostChecked` is `false` if `host` was left out.
 
@@ -248,6 +248,8 @@ After this point changed services are refused. If they are wrong, stop and ask t
 The registration service sends the publisher no gas, because `publisherInitialWei` must be `0`. Somebody has to fund that account by hand.
 
 The address is known at `awaiting_services`, so fund it while the contracts are being verified. Setup reads the balance before it opens the Wizard. Below `publisherMinimumWei` it stops at `awaiting_funding` and prints the address, chain and balance. Send test ETH on chain 6343 from an account that you choose, then run the command again.
+
+A community that [comes back from a copy](community-return.md) needs less, and setup waits for the money.
 
 A drawing sender is shown in the same list but does not stop setup. Fund it before the first drawing.
 

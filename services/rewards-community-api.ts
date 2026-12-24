@@ -32,7 +32,6 @@ import { RewardClaims } from "../packages/rewards/claims.ts";
 import { RewardPayments } from "../packages/rewards/payments.ts";
 import {
   REWARD_CLAIM_EXPIRY_MS,
-  isRewardCreditExpired,
   rewardAddress,
   rewardId,
   rewardAmount,
@@ -128,7 +127,6 @@ async function sungSongs(db: D1Database, wallet: string, offers: readonly OfferR
   );
 }
 const READY_PAGE = 500;
-const UNPAID_PAGE = 5000;
 /** Accepted credits that wait for a payment, ordered by account. A page ends
  * with a whole account, unless one account alone fills it. */
 async function readyCredits(store: RewardStore, account = "", credit = "") {
@@ -227,10 +225,14 @@ export async function rewardsCommunityApi(
         store.program, at, ports.profile.mode === "quicknet-6343" ? 1 : 0, at,
       )
       .all<OfferRow>();
-    const songs = await songsOf(rows.results.map((row) => row.song_key));
+    // Nobody is offered a prize while its drawing waits for the owner after a return.
+    const held = rows.results.length > 0 &&
+      await (ports.requireReleased?.("drawings") ?? Promise.resolve()).then(() => false, () => true);
+    const offers = held ? [] : rows.results;
+    const songs = await songsOf(offers.map((row) => row.song_key));
     return reply({
       practiceOnly: true,
-      offers: rows.results.map((r) => ({
+      offers: offers.map((r) => ({
         offerId: r.offer_id,
         postId: songs.find((s) => s.songKey === r.song_key)?.postId ?? null,
         drawingId: r.drawing_id,
@@ -398,51 +400,30 @@ export async function rewardsCommunityApi(
         ]);
       const checkedAt = (ports.now ?? Date.now)();
       const liabilities = { total: 0n, unclaimed: 0n, held: 0n, accepted: 0n };
-      for (let after = ""; ; ) {
-        const unpaid = (
-          await store
-            .statement(
-              `SELECT c.credit_id,c.amount_atomic,c.paid_atomic,c.claim_state,o.${store.claimStartColumn} AS claim_start_at
+      // Equal credits are counted, not added up: a sum in SQL would overflow.
+      const unpaid = await store
+        .statement(
+          `SELECT c.claim_state,c.amount_atomic,COUNT(*) AS credits
            FROM reward_credits c
            JOIN reward_offers o ON o.program_id=c.program_id AND o.offer_id=c.offer_id
-           WHERE c.program_id=? AND c.credit_id>? AND c.paid_atomic='0'
+           WHERE c.program_id=? AND c.paid_atomic='0'
              AND NOT (c.claim_state IN ('unclaimed','subject_conflict') AND o.${store.claimStartColumn} IS NOT NULL AND o.${store.claimStartColumn} + ? <= ?)
-           ORDER BY c.credit_id LIMIT ${UNPAID_PAGE}`,
-              store.program,
-              after,
-              REWARD_CLAIM_EXPIRY_MS,
-              checkedAt,
-            )
-            .all<{
-              credit_id: string;
-              amount_atomic: string;
-              paid_atomic: string;
-              claim_state: string;
-              claim_start_at: number | null;
-            }>()
-        ).results;
-        for (const credit of unpaid) {
-          if (
-            isRewardCreditExpired(
-              credit.claim_state,
-              credit.claim_start_at,
-              checkedAt,
-            )
-          )
-            continue;
-          const amount =
-            rewardAmount(credit.amount_atomic) - rewardAmount(credit.paid_atomic);
-          liabilities.total += amount;
-          liabilities[
-            credit.claim_state === "unclaimed"
-              ? "unclaimed"
-              : credit.claim_state === "subject_conflict"
-                ? "held"
-                : "accepted"
-          ] += amount;
-        }
-        if (unpaid.length < UNPAID_PAGE) break;
-        after = unpaid.at(-1)!.credit_id;
+           GROUP BY c.claim_state,c.amount_atomic`,
+          store.program,
+          REWARD_CLAIM_EXPIRY_MS,
+          checkedAt,
+        )
+        .all<{ claim_state: string; amount_atomic: string; credits: number }>();
+      for (const { claim_state, amount_atomic, credits } of unpaid.results) {
+        const amount = rewardAmount(amount_atomic) * BigInt(credits);
+        liabilities.total += amount;
+        liabilities[
+          claim_state === "unclaimed"
+            ? "unclaimed"
+            : claim_state === "subject_conflict"
+              ? "held"
+              : "accepted"
+        ] += amount;
       }
       const viewedOffers = offers.results.map(offerView);
       const closureOfferIds = new Set<string>();

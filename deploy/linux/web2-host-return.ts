@@ -5,10 +5,11 @@ import { join } from "node:path";
 import type { D1Database } from "@cloudflare/workers-types";
 import { createPublicClient, http, type Address } from "viem";
 import { createJSON, privateDirectory } from "./backend-state.ts";
-import { placeCommunityReturn } from "./community-return-files.ts";
+import { copiedRelease, placeCommunityReturn } from "./community-return-files.ts";
 import { returnedDatabase, type ReturnedSite } from "./community-return-finish.ts";
+import { copiedNames, copiedSpeechUnits, returnedRedirect } from "./community-return-names.ts";
 import { otherSites, type OtherSite } from "./community-return-other-site.ts";
-import { readReturnedPlan, type CommunityReturn } from "./community-return-plan.ts";
+import { madeByRelease, readReturnedPlan, type CommunityReturn, type ReturnMigrationPlan } from "./community-return-plan.ts";
 import { openSqliteD1 } from "./d1-sqlite.ts";
 import { canonicalDigest, readPrivateJSON, signRecord, verifyRecord, type SignedRecord } from "./installed-records.ts";
 import type { HostIdentities } from "./web2-host-keys.ts";
@@ -20,6 +21,10 @@ export interface PlaceReturn {
   hostname: string; serverIpv4: string;
   /** As a person typed it, to say that this server is destroyed. */
   oldServer: string;
+  /** The migration plan of the release that setup installs. */
+  migrationPlan: string;
+  /** The Handshake name in the choices file. */
+  hnsHostname?: string;
 }
 interface OldHost { dns: { serverIpv4: string }; rpcTransportUrl: string }
 /** The digest of the copy, beside what was in it. */
@@ -30,6 +35,13 @@ export async function placeHostReturn(input: PlaceReturn, look: Pick<OtherSite, 
   // The receiving script wrote it. A choices file of an earlier return names another one.
   const sent = await readFile(join(input.opened, SENT), "utf8").catch(() => "");
   assert(sent.trim() === input.copySha256, "community_return_other_copy");
+  const db = openSqliteD1(await returnedDatabase(join(input.opened, "state/data/db")));
+  try {
+    if (!await madeByRelease(db as unknown as D1Database, JSON.parse(await readFile(input.migrationPlan, "utf8")) as ReturnMigrationPlan))
+      return { otherRelease: { copy: await copiedRelease(input.opened) } };
+  } finally { db.close(); }
+  const names = await copiedNames(input.opened), speechUnits = await copiedSpeechUnits(input.opened);
+  if (names.hns && input.hnsHostname !== undefined && input.hnsHostname !== names.hns.name) return { otherName: names.hns.name };
   const publicFiles = join(input.opened, "setup/public");
   const hosts = await Promise.all((await readdir(publicFiles)).filter((name) => /^host-[a-f0-9]{16}$/.test(name))
     .map((name) => readPrivateJSON<OldHost>(join(publicFiles, name, "provision.json"), LIMIT)));
@@ -64,7 +76,9 @@ export async function placeHostReturn(input: PlaceReturn, look: Pick<OtherSite, 
   const placed = await placeCommunityReturn(input);
   await privateDirectory(returned);
   if (!saved) await createJSON(returned, "site", site);
-  return { placed: placed.placed, kept: placed.kept.length, accounts: site.accounts };
+  const hns = names.hns && await returnedRedirect(input.keys, names.hns, input.serverIpv4);
+  return { placed: placed.placed, kept: placed.kept.length, accounts: site.accounts, names: { hns, ens: names.ens },
+    ...(Object.keys(speechUnits).length ? { speechUnits } : {}) };
 }
 async function drawingAddress(keys: string) {
   const raw = await readFile(join(keys, "drawing/drawing.hex"), "utf8").catch((error: NodeJS.ErrnoException) => {

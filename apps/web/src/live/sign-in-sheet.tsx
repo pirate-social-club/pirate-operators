@@ -1,15 +1,21 @@
 import { createMemo, Show } from "solid-js";
 import { Button, Modal, ModalContent, ModalDescription, ModalTitle } from "../design-system.ts";
 import { StatusGlyph } from "../ui/error-state.tsx";
+import { liveStatusLocale, liveStatusLocaleAttrs } from "../live-status-locale.ts";
 
-export type SignInSheetState = "working" | "failed" | "unavailable" | "busy" | "held";
+export type SignInSheetState = "account" | "working" | "failed" | "unavailable" | "busy" | "held";
 
-const headings: Record<SignInSheetState, string> = {
+const headings: Record<Exclude<SignInSheetState, "account">, string> = {
   working: "Signing in…",
   failed: "Couldn’t sign in",
   unavailable: "Can’t sign in right now",
   busy: "Couldn’t sign in",
   held: "Couldn’t sign in",
+};
+/** The wallet remembers an account: sign in with it, or with another. */
+const choice = {
+  en: { title: "Sign in", keep: "Continue", another: "Use another account" },
+  ar: { title: "تسجيل الدخول", keep: "متابعة", another: "استخدام حساب آخر" },
 };
 /** Another use of the wallet has not ended, in another tab or in this one. */
 const reasons: Partial<Record<SignInSheetState, string>> = {
@@ -21,6 +27,10 @@ export interface SignInSheetProps {
   /** Null while the sheet is closed. */
   readonly state: SignInSheetState | null;
   readonly forceMobile?: boolean;
+  /** The remembered account, for "account". */
+  readonly account?: string;
+  /** True to sign in with that account, false to use another. */
+  readonly onAccount?: (known: boolean) => void;
   readonly onRetry?: () => void;
   readonly onClose?: () => void;
   /** Defaults to reloading the page. */
@@ -36,6 +46,12 @@ export function SignInSheet(props: SignInSheetProps) {
   // The last state stays drawn while the sheet moves out of view.
   const state = createMemo<SignInSheetState>((last) => props.state ?? last ?? "working");
   const working = () => state() === "working";
+  const locale = liveStatusLocale();
+  const words = choice[locale];
+  const heading = () => {
+    const now = state();
+    return now === "account" ? words.title : headings[now];
+  };
   const retries = () => state() === "failed" || state() === "busy";
 
   return (
@@ -48,26 +64,43 @@ export function SignInSheet(props: SignInSheetProps) {
     >
       <ModalContent
         class="flex h-[220px] outline-none w-full max-w-[440px] flex-col items-center justify-center gap-0 px-5 py-0 max-md:max-w-none"
-        hideCloseButton
+        hideCloseButton={working()}
+        hideCloseButtonOnMobile
       >
         <div
           class="flex flex-col items-center"
-          role={working() ? "status" : "alert"}
+          role={state() === "account" ? undefined : working() ? "status" : "alert"}
           aria-busy={working() ? "true" : undefined}
           data-sign-in-state={state()}
         >
-          <StatusGlyph
-            kind={working() ? "waiting" : "failed"}
-            class={working() ? "text-primary" : undefined}
-          />
-          <ModalTitle class="mt-4 text-center text-xl font-semibold leading-7">
-            {headings[state()]}
+          <Show when={state() !== "account"}>
+            <StatusGlyph
+              kind={working() ? "waiting" : "failed"}
+              class={working() ? "text-primary" : undefined}
+            />
+          </Show>
+          <ModalTitle
+            class={`text-center text-xl font-semibold leading-7 ${state() === "account" ? "" : "mt-4"}`}
+            {...(state() === "account" ? liveStatusLocaleAttrs(locale) : {})}
+          >
+            {heading()}
           </ModalTitle>
+          <Show when={state() === "account"}>
+            <ModalDescription class="text-center">
+              <span dir="ltr">{`${props.account?.slice(0, 6)}…${props.account?.slice(-4)}`}</span>
+            </ModalDescription>
+          </Show>
           <Show when={reasons[state()]}>
             {(reason) => <ModalDescription class="text-center">{reason()}</ModalDescription>}
           </Show>
         </div>
-        <Show when={!working()}>
+        <Show when={state() === "account"}>
+          <div class="mt-6 flex w-full shrink-0 flex-col gap-2" {...liveStatusLocaleAttrs(locale)}>
+            <Button size="lg" onClick={() => props.onAccount?.(true)}>{words.keep}</Button>
+            <Button size="lg" variant="outline" onClick={() => props.onAccount?.(false)}>{words.another}</Button>
+          </div>
+        </Show>
+        <Show when={!working() && state() !== "account"}>
           <Button
             class="mt-6 w-full shrink-0"
             size="lg"

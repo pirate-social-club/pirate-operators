@@ -1,14 +1,17 @@
 #!/usr/bin/python3 -IB
 """Upgrade the community on this server to a downloaded release.
 
-    sudo community-upgrade RELEASE RELEASE_DIGEST [--names] [--speech-units N] [--check] [--site NAME]
+    sudo community-upgrade RELEASE RELEASE_DIGEST [--names] [--speech-units N]
+        [--member-speech-units N] [--guest-speech-units N] [--check] [--site NAME]
 
 RELEASE is the commit of a public release, which is then downloaded, or a folder
 with its six files. RELEASE_DIGEST is the digest that the person who approved the
 release gave you, never one from the page of the download. --names first opens a
 page where the owner adds a Handshake name or an ENS name, which the upgrade then
 brings. --speech-units raises how many speech units all members together may use
-in a day. --check prepares and shows the upgrade and stops nothing.
+in a day, --member-speech-units how many one member may use, and
+--guest-speech-units how many all Telegram guests together. --check prepares and
+shows the upgrade and stops nothing.
 --site is needed only if the server has more than one community.
 
 Repeat the same command after any interruption. Exit codes: 0 done, 1 refused and
@@ -44,7 +47,8 @@ SOURCE = "source/deploy/linux/"
 NAME = "web2-upgrade-host-cli.py"
 RUN = Path("/run")  # Empty after each start of the server, and never full with the disk.
 ROUNDS, PAUSE = 6, 540  # After so many failures since that start, the boot unit waits longer.
-USAGE = "community-upgrade COMMIT_OR_FOLDER RELEASE_DIGEST [--names] [--speech-units N] [--check] [--site NAME]"
+USAGE = "community-upgrade COMMIT_OR_FOLDER RELEASE_DIGEST [--names] [--speech-units N] [--member-speech-units N] [--guest-speech-units N] [--check] [--site NAME]"
+SPEECH = {"--speech-units": "speechDailyUnits", "--member-speech-units": "speechMemberDailyUnits", "--guest-speech-units": "speechGuestDailyUnits"}
 FILES = {"release-primary.tar", "image.tar", "release-build-manifest.json", "bootstrap-body.json", "web2-release-shipment-cli.py"}
 UNSAFE = re.compile(r"""[\s"'`$%;&|<>\\*?\[\]{}()\x00-\x1f\x7f]""")  # The boot unit names the folder.
 
@@ -81,7 +85,7 @@ def goes_on(*_):
 
 
 def arguments(argv):
-    rest, flags, site, units = [], set(), None, None
+    rest, flags, site, units = [], set(), None, {}
     argv = list(argv)
     while argv:
         word = argv.pop(0)
@@ -89,8 +93,8 @@ def arguments(argv):
             flags.add(word)
         elif word == "--site" and argv:
             site = argv.pop(0)
-        elif word == "--speech-units" and argv and re.fullmatch("[1-9][0-9]{0,8}", argv[0]):
-            units = int(argv.pop(0))
+        elif word in SPEECH and argv and re.fullmatch("[1-9][0-9]{0,8}", argv[0]):
+            units[SPEECH[word]] = int(argv.pop(0))
         else:
             rest.append(word)
     if len(rest) != 2 or not re.fullmatch("[0-9a-f]{64}", rest[1]) or (site and not re.fullmatch("[a-z0-9][a-z0-9-]{0,99}", site)):
@@ -105,15 +109,14 @@ def arguments(argv):
 
 def make_room(site, digest, busy):
     """Old versions go before the download if there is no room for it."""
-    from base import say
-    from clean import clean
+    from clean import clean, not_removed
     from host import Host
     h = Host(site or only_site(SYSTEM), digest)
     try:
         h.open()
         return clean(h, busy)
     except Exception as error:
-        say(warning="old_versions_not_removed", reason=getattr(error, "reason", type(error).__name__))
+        not_removed(error)
         return False
     finally:
         h.unlock()
@@ -322,6 +325,7 @@ def upgrade(folder, digest, flags, site, units=None):
             return 0
         if (flags & {"--check", "--names"} or units) and begun:
             raise Stop("upgrade_has_begun", 5, stage=stage, next=f"Repeat it plainly: {shlex.join(command)}")
+        h.hold_updates(begun)
         if not begun and "--continue" not in flags:
             if stage == "rolled_back":
                 say(status="last_attempt_went_back", next="This run prepares a new attempt and asks the owner again.")
@@ -358,7 +362,7 @@ def main(argv):
     if isinstance(folder, str):
         folder = download(folder, digest, site)
         # Everything after this knows only the folder, also after a restart.
-        argv = [str(folder), digest, *sorted(flags), *(["--speech-units", str(units)] if units else []), *(["--site", site] if site else [])]
+        argv = [str(folder), digest, *sorted(flags), *(part for word, key in SPEECH.items() if key in units for part in (word, str(units[key]))), *(["--site", site] if site else [])]
     if Path(__file__).resolve() != LIBRARY / digest / NAME:
         try:
             program = install(folder, digest)

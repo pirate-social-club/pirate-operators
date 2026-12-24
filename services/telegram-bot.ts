@@ -217,7 +217,17 @@ export class TelegramBot {
   ): Promise<TelegramNativeMessage[]> {
     const actor = update.actor,
       grants = this.views.linking.grants,
-      study = this.views.study;
+      study = this.views.study,
+      linking = this.views.linkingAvailable;
+    // Without account linking no notice is ever sent and no reward is known.
+    const help = (): TelegramNativeMessage[] => [
+      {
+        kind: "text",
+        text: linking
+          ? "Use /songs to practise, /download to save the current song, or /settings for notifications."
+          : "Use /songs to practise, /stop to end a lesson, or /download to save the current song.",
+      },
+    ];
     if (update.kind === "command" && update.command === "start")
       grants.start(actor);
     grants.binding(actor);
@@ -249,6 +259,7 @@ export class TelegramBot {
       if (action.kind === "songs")
         return [await this.views.home(actor, action.page, action.older)];
       if (action.kind === "preferences") {
+        if (!linking) return help();
         if (action.key !== "reminders") await grants.assert(actor);
         grants.store.transaction(() => {
           const receipt = grants.store.get<UpdateReceipt>(receiptKey)!;
@@ -274,11 +285,18 @@ export class TelegramBot {
         });
         return [this.views.settings(actor)];
       }
-      const view =
-        action.kind === "song"
-          ? await study.start(actor, action.key, String(update.id), update.id)
-          : await study.resume(actor, update.id);
-      return this.views.prompt(view);
+      if (action.kind === "resume")
+        return this.views.resumed(await study.resume(actor, update.id));
+      const request = String(update.id),
+        view = await study.start(actor, action.key, request, update.id),
+        replaced =
+          view.mode === "trial"
+            ? study.options.trial.replaced(actor, request)
+            : null;
+      return [
+        ...(replaced ? [this.views.replaced(replaced)] : []),
+        ...(await this.views.resumed(view)),
+      ];
     }
     const command = update.kind === "command" ? update.command : "help";
     switch (command) {
@@ -286,12 +304,13 @@ export class TelegramBot {
       case "songs":
         return [await this.views.home(actor)];
       case "resume":
-        return this.views.prompt(await study.resume(actor, update.id));
+        return this.views.resumed(await study.resume(actor, update.id));
       case "download": {
         const { song } = await this.views.selected(actor);
         return [{ kind: "song", audio: song.publicAudio, title: song.title }];
       }
       case "rewards":
+        if (!linking) return help();
         return [await this.views.rewards(actor)];
       case "connect":
         if (!this.views.linkingAvailable)
@@ -312,6 +331,7 @@ export class TelegramBot {
           },
         ];
       case "settings":
+        if (!linking) return help();
         return [this.views.settings(actor)];
       case "history":
         return [await this.views.history(actor)];
@@ -332,7 +352,8 @@ export class TelegramBot {
           },
         ];
       }
-      case "stop":
+      case "stop": {
+        const ended = study.stop(actor, update.id);
         grants.setPreferences(actor, {
           reminders: false,
           rewards: false,
@@ -341,16 +362,16 @@ export class TelegramBot {
         return [
           {
             kind: "text",
-            text: "Notifications paused. Change them in /settings.",
+            text: ended
+              ? `Your lesson has ended.${ended.answerWaiting ? " Your last answer will not be graded." : ""} Use /songs to start another.${linking ? " Notifications are paused too. Change them in /settings." : ""}`
+              : linking
+                ? "Notifications paused. Change them in /settings."
+                : "You have no open lesson. Use /songs to start one.",
           },
         ];
+      }
       default:
-        return [
-          {
-            kind: "text",
-            text: "Use /songs to practise, /download to save the current song, or /settings for notifications.",
-          },
-        ];
+        return help();
     }
   }
   async processUpdate(key: string) {

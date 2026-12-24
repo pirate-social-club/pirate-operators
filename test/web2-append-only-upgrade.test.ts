@@ -1301,7 +1301,7 @@ test("atomic D1 upgradeWeb2Schema applies 0022+0023 over populated b427d02b stat
     await keep("plans/web2-return.json", issuer.sign(permit));
     await keep("wizard/telegram-bot/state.json", { schema: "pirate.web2-telegram-setup/1", state: "connected", generation: 3, botId: "9" });
     const finish = (changed: Partial<Parameters<typeof finishCommunityReturn>[0]> = {}) => finishCommunityReturn({
-      maintenance, plans, stores: { database: join(state, "data/db") }, plan: firstPlan, migrationPlan: returnedPlan, hostFingerprint: "fp-2",
+      maintenance, plans, stores: { database: join(state, "data/db") }, plan: firstPlan, migrationPlan: async () => returnedPlan, hostFingerprint: "fp-2",
       transactions: async (address) => address === "0x02" ? 7 : 5, assertStopped: async () => {}, assertApproved: async () => {},
       now: () => readAt + 600_000, look: { addresses: async () => [], port: 1, timeoutMs: 1000 }, ...changed,
     });
@@ -1327,7 +1327,7 @@ test("atomic D1 upgradeWeb2Schema applies 0022+0023 over populated b427d02b stat
       // The old server sent something. The next try waits again, and compares with the new counts.
       await assert.rejects(finish(changed), /community_return_too_early/);
       const later = { ...changed, now: () => readAt + 1_200_000 };
-      await assert.rejects(finish({ ...later, transactions: async () => 8 }), /community_return_keys_in_use/, "it still sends");
+      await assert.rejects(finish({ ...later, transactions: async () => 8 }), { name: "AssertionError", message: "community_return_keys_in_use" }, "it still sends");
       await assert.rejects(finish({ transactions: async () => 8, now: () => readAt + 1_800_000,
         assertApproved: async () => { throw Error("past the counts"); } }), /past the counts/);
       await keep("returned/site.json", site);

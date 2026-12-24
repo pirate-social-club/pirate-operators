@@ -42,6 +42,7 @@ import { telegramAlarmScheduler } from "./telegram-alarm.ts";
 import { telegramCleanup } from "./telegram-cleanup.ts";
 import { hasWaitingTelegramWork } from "./telegram-runtime.ts";
 import { telegramSignupFreeMount } from "./telegram-signup-free-mount.ts";
+import { TELEGRAM_GUEST_LIMITS } from "./telegram-trial.ts";
 import type { CommunityImages } from "../packages/community-setup/community-images.ts";
 import { web2ApplicationOriginal } from "./application-native-readback.ts";
 import { verifyNativeRecord } from "../packages/community/native-business-binding.ts";
@@ -202,6 +203,7 @@ import {
   type FirstSongPublicCheck,
   publicSongTitles,
   publicAuthorSongs,
+  publicSongs,
   publicSongViews,
   publicSongViewsAt,
   publicSongResource,
@@ -214,7 +216,8 @@ import { authenticatedRegistrationBlock } from "./community-registration-block.t
 import { attended, type PublicResultStore } from "./public-result-store.ts";
 import { watchChain } from "./public-chain-watch.ts";
 import { clipRefusal, hasClips, publicClip, publicClipFeed, type ReusedClips } from "./public-clips.ts";
-import { keptAuthority, reusedAuthority, type KeptAuthority } from "./member-reading.ts";
+import { keptSongProofs, type KeptSongProofs } from "./kept-song-proof.ts";
+import { keptAuthority, memberReading, reusedAuthority, type KeptAuthority } from "./member-reading.ts";
 import { retireCommunity } from "./public-result-local.ts";
 import { publicReading, requireOnlySlow, runningBroadcast, takingAway } from "./public-slow-chain.ts";
 import { createPublicResults, publicConfiguration, publicSongFeed } from "./public-song-feed.ts";
@@ -840,6 +843,8 @@ function web2PrivateDanceV2Factory(
   freshConfig: () => Promise<CommunityConfig>,
   now?: () => number,
   onInclusion?: () => boolean,
+  /** `showing` when the request only shows a member something. */
+  proofs?: { kept: KeptSongProofs; showing: boolean },
 ) {
   return async (config: CommunityConfig, opened = false, justRead = false) => {
     const currentProfile = communityPrivatePractice(env, deployment);
@@ -911,8 +916,10 @@ function web2PrivateDanceV2Factory(
         config: captured,
         song,
         video,
-        freshConfiguration: freshConfig,
+        // Whoever has just read the chain for this request need not read it twice.
+        freshConfiguration: justRead ? checkedConfig : freshConfig,
         current,
+        background: env.LIVE_WAIT_UNTIL,
         now,
       });
     const selectedInputs = resolveWeb2PrivateDanceV2Inputs(
@@ -927,13 +934,18 @@ function web2PrivateDanceV2Factory(
       "dance_private_v2_runtime_required",
       503,
     );
-    const songByPostId = createDancePublishedSongFactsByPostId({
+    // Only shown, and asked before a post: posting proves its song by itself.
+    const songFacts = createDancePublishedSongFactsByPostId({
       db: env.DB,
       config: captured,
       reads: publicReads,
       currentConfiguration: freshConfig,
+      ...(proofs ? { provedSong: provedSong(proofs.kept, env.DB, captured, publicReads) } : {}),
     });
+    const songByPostId: typeof songFacts = (postId) =>
+      proofs?.kept("songfacts", postId, captured, () => songFacts(postId)) ?? songFacts(postId);
     return createPrivatePracticeDance({
+      ...(proofs?.showing ? { keptSongs: proofs.kept } : {}),
       db: env.DB,
       bucket: env.MEDIA,
       config: captured,
@@ -961,6 +973,13 @@ function web2PrivateDanceV2Factory(
     });
   };
 }
+const provedSong =
+  (kept: KeptSongProofs, db: D1Database, config: CommunityConfig, reads: PublicReadPorts) =>
+  (postId: string) =>
+    kept("song", postId, config, () => publicSongs(db, config, reads, postId), (songs) => songs.length === 1);
+const songProofs = (env: CommunityEnv) =>
+  env.PUBLIC_RESULTS &&
+  keptSongProofs({ store: env.PUBLIC_RESULTS, db: env.DB, background: env.LIVE_WAIT_UNTIL ?? (() => {}) });
 /** `opening` says what a first installation may do before safe has reached its
  * registration or first activation. `included` serves it from the block it is
  * in. `posting` does so for a song or video too, unless that block was replaced.
@@ -1161,6 +1180,7 @@ function dependencies(
           }
         : {}),
     };
+  const keptSongs = songProofs(env);
   return {
     deployment,
     freshConfiguration:async()=> (await readHistory()).at(-1)!,
@@ -1180,6 +1200,7 @@ function dependencies(
               async () => (await readHistory()).at(-1)!,
               undefined,
               onInclusion,
+              keptSongs && { kept: keptSongs, showing: kept === "reused" },
             )
           : undefined
       : communityPrivateDanceDefaults(env, {
@@ -1672,7 +1693,7 @@ async function communityFetchBusiness(
         );
       }
       const response = await runtime.fetch(request, context, security, reused?.reuse);
-      if (response && publicRead)
+      if (response && (publicRead || publicControl))
         response.headers.set("server-timing", timing.header());
       if (response) return response;
     }
@@ -2862,6 +2883,16 @@ async function communityFetchBusiness(
             checkRelease(),
             checkRewards(),
           ]);
+      // Which wallet page to open, never whether a prize may be claimed or paid.
+      // Both answers say the same: Rewards that are chosen and not working now
+      // still have their wallet, whose balance and Send need none of them. Where
+      // the settings themselves are refused, that wallet has no balance to read:
+      // the member keeps the plain one, with their address and Receive.
+      let rewardsPage = !web2 && !!env.REWARDS_PROFILE_JSON;
+      if (web2 && privatePractice?.activities.rewards) {
+        try { validateWeb2RewardsPolicy(env, requirePrivateRewards(env, privatePractice)); rewardsPage = true; }
+        catch { /* No profile that the wallet's own read would accept. */ }
+      }
       let privateStudy=false;
       if(web2 && privatePractice?.activities.study) {
         try { requirePrivateStudy(env,config,privatePractice); privateStudy=true; }
@@ -2878,6 +2909,7 @@ async function communityFetchBusiness(
         ...(danceCapability ? { dance: danceCapability } : {}),
         ...(danceSongs ? { danceSongs } : {}),
         ...((!web2 && !forOpening && env.REWARDS_PROFILE_JSON) || privateRewards ? { rewards: true } : {}),
+        ...(rewardsPage ? { rewardsPage: true as const } : {}),
         study: web2 ? privateStudy : studyAvailable(env, config),
         ...(privateStudy ? {studyRuntime:"private-v5" as const} : {}),
         schema: "pirate.community-capabilities/1",
@@ -3141,6 +3173,7 @@ async function communityFetchBusiness(
         return reply(view);
       });
     }
+    const keptSongs = songProofs(env);
     const privateStudyRoute=web2 && url.pathname.startsWith("/api/study/");
     const privateHistory=privateStudyRoute && request.method==="POST" &&
       /^\/api\/study\/lessons\/[a-zA-Z0-9_-]{16,128}\/history$/.test(url.pathname);
@@ -3155,7 +3188,7 @@ async function communityFetchBusiness(
     if(privateStudyRoute) currentPrivateStudy();
     const study = await (privateStudyRoute ? studyV5PrivateHttp : studyCommunityApi)(
       request,
-      { ...karaokePorts, env },
+      { ...karaokePorts, env, ...(privateStudyRoute && keptSongs && memberReading(request) ? { provedSong: provedSong(keptSongs, env.DB, config, publicReads) } : {}) },
       context,
       security,
       ...(privateStudyRoute ? [currentPrivateStudy] as const : []),
@@ -4180,7 +4213,7 @@ export async function openPublicPage(env: CommunityEnv, now?: () => number) {
     now,
   });
 }
-const scheduledJobs = new ScheduledJobs();
+const scheduledJobs = new ScheduledJobs(() => Date.now());
 /** Less than the minute between two ticks, or two rounds in a long one. */
 const WARM_NOT_BEFORE_MS = 45_000;
 let warmedAt = -Infinity;
@@ -4415,7 +4448,7 @@ export class TelegramSignupFreeStateImplementation {
               env.TELEGRAM_SPEECH_ENDPOINT || undefined,
             ),
       },
-      trialLimits: { perUserDailySpeech: 30, maxOpenLessons: 1 },
+      trialLimits: TELEGRAM_GUEST_LIMITS,
       files: api,
       delivery: api,
       now,

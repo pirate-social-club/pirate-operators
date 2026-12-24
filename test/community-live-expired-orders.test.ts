@@ -20,6 +20,7 @@ import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { test, type TestContext } from "node:test";
 import { decodeFunctionData, encodeAbiParameters, encodeFunctionResult, parseAbi, parseAbiParameters, type Hex } from "viem";
+import { privateKeyToAccount } from "viem/accounts";
 import { hashText } from "../packages/community/common.ts";
 import { validateConfig } from "../packages/community/config-manifest.ts";
 import type { LiveOrderQuote } from "../services/community-live-evidence.ts";
@@ -30,11 +31,13 @@ import { firstSong } from "../services/first-song-profile.ts";
 import { withInstalledPaidLive } from "../services/live-paid-runtime.ts";
 import { createSwarmLiveTransport, publicationConfiguration } from "../services/community-live-swarm.ts";
 import { configuration as baseline } from "./fixtures/release-admission.ts";
+import { onPayerLink } from "./fixtures/live-paid-checkout.ts";
 import { communityRuntime } from "./community-runtime.ts";
 
 const word = (s: string) => ("0x" + createHash("sha256").update(s).digest("hex")) as Hex;
 const wallet = (n: string) => "0x" + n.repeat(20);
-const host = wallet("11"), owner = wallet("22"), sponsor = wallet("33");
+const host = wallet("11"), owner = wallet("22"), payerWallet = privateKeyToAccount(`0x${"33".repeat(32)}`);
+const sponsor = payerWallet.address.toLowerCase();
 const settings = validateConfig(baseline);
 const context = { communityId: settings.communityId, origin: settings.app.origin };
 const EXPIRED = 11, ACCEPTED_AT_ONCE = 4;
@@ -102,12 +105,14 @@ async function community(t: TestContext, count = EXPIRED, providersOnline?: { ur
     ...(providersOnline ? { LIVE_PAID_RPC_A: providersOnline.urls[0], LIVE_PAID_RPC_B: providersOnline.urls[1] } : {}),
   } as unknown as CommunityEnv;
   const releaseRuntime = () => ({ liveTransport }) as unknown as ReturnType<NonNullable<CommunityDependencies["releaseRuntime"]>>;
-  const call = async (path: string, who: typeof payer, method = "GET", body?: string) => {
-    const response = await communityFetch(new Request(context.origin + path, { method, body,
+  const send = (path: string, who: { headers: Record<string, string> }, method = "GET", body?: string) =>
+    communityFetch(new Request(context.origin + path, { method, body,
       headers: { ...who.headers, ...(body ? { "content-type": "application/json" } : {}) } }), application,
       // The stand-in for the providers has no prices, so the quote is given.
       providersOnline ? { ...withInstalledPaidLive(path, application, ports, releaseRuntime, providersOnline.wire), liveOrderQuote: quote }
         : { ...ports, releaseRuntime, liveStartAdmission: admission, liveOrderQuote: quote });
+  const call = async (...request: Parameters<typeof send>) => {
+    const response = await send(...request);
     return [response.status, await response.json()] as [number, Record<string, unknown>];
   };
   const [status, created] = await call("/api/live/setup", musician, "POST",
@@ -117,22 +122,39 @@ async function community(t: TestContext, count = EXPIRED, providersOnline?: { ur
     Object.assign(providers, { asked: [], paid: "", answer: () => true }, change);
   return {
     expired, providers, fresh,
-    goLive: () => call("/api/live/reserved-setup", musician),
-    pay: () => call(created.reservationPath as string, payer, "POST"),
+    invitation: { title: "Evening broadcast", reservationPath: created.reservationPath },
+    comeBack: () => call("/api/live/reserved-setup", musician),
+    /** Only the order that waits for the host, if there is one. */
+    goLive: async () => {
+      const [found, { invitation: _, ...order }] = await call("/api/live/reserved-setup", musician);
+      return [found, order] as [number, Record<string, unknown>];
+    },
+    // The payer signs in on the invitation with the wallet, and that session reserves.
+    pay: async () => {
+      const path = created.reservationPath as string, { origin, cookie, "x-csrf-token": csrf } = payer.headers;
+      const session = await onPayerLink(path, { origin, cookie, "x-csrf-token": csrf, accountId: payer.account, account: payerWallet },
+        (link, body) => send(link, { headers: { origin } }, "POST", body));
+      return call(path, { headers: { origin, cookie: session.cookie, "x-csrf-token": session["x-csrf-token"] } }, "POST");
+    },
     orders: async () => (await db.prepare("SELECT count(*) AS n FROM live_paid_orders").first<number>("n"))!,
   };
 }
 const unavailable = [503, { error: "live_payment_unavailable" }];
 
 test("many expired orders and a lost answer do not stop Live", { timeout: 60_000 }, async (t) => {
-  const { expired, providers, fresh, goLive, pay, orders } = await community(t);
-  assert.deepEqual(await goLive(), [200, { setupId: null }]);
+  const { expired, providers, fresh, goLive, comeBack, pay, orders, invitation } = await community(t);
+  // The host comes back, on any device, to the invitation nobody has used yet.
+  assert.deepEqual(await comeBack(), [200, { setupId: null, invitation }]);
   assert.deepEqual([...providers.asked].sort(), expired.map(({ order }) => order).sort(), "each order is asked about once");
   fresh({ answer: (order, time) => order !== expired[4]!.order || time > 1 });
   assert.deepEqual(await goLive(), [200, { setupId: null }]);
   fresh({ answer: (order, time) => order !== expired[0]!.order || time > 1 });
   assert.deepEqual(await pay(), [200, { reserved: true }]);
   assert.equal(await orders(), EXPIRED + 1);
+  const [found, order] = await comeBack();
+  assert.equal(found, 200);
+  assert.deepEqual(Object.keys(order), ["setupId"], "a reserved invitation is not offered again");
+  assert.ok(order.setupId);
 });
 
 test("nobody is asked to pay again while an answer is missing", { timeout: 60_000 }, async (t) => {

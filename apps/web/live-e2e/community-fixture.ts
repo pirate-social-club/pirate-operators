@@ -50,6 +50,7 @@ interface Release {
   errorCode?: string;
   master: Buffer | null;
   artwork: Buffer | null;
+  artist?: string;
   sealed: boolean;
   stems: Map<
     string,
@@ -94,7 +95,9 @@ export interface LiveFixtureBroadcast {
   startedAtMs: number;
   endedAtMs?: number;
   replayUntilMs: number;
+  replayPending?: boolean;
   files: Map<string, Buffer>;
+  reportUrl?: string;
 }
 export interface LiveFixtureStore {
   setups: Map<string, LiveFixtureSetup>;
@@ -131,10 +134,13 @@ function liveBroadcastView(broadcast: LiveFixtureBroadcast) {
     slug: `fixture-live-${broadcast.postId.slice(2, 10)}`,
     postPath: `/posts/fixture-live-${broadcast.postId.slice(2, 10)}/`,
     title: broadcast.title,
+    authorId: ownerAuthorId,
     state: broadcast.state,
+    ...(broadcast.reportUrl ? { reportUrl: broadcast.reportUrl } : {}),
     startedAtMs: broadcast.startedAtMs,
     ...(broadcast.endedAtMs ? { endedAtMs: broadcast.endedAtMs } : {}),
     replayUntilMs: broadcast.replayUntilMs,
+    ...(broadcast.replayPending ? { replayPending: true } : {}),
     playlistPath: "live.m3u8",
     createdAtMs: broadcast.startedAtMs,
     updatedAtMs: broadcast.endedAtMs ?? broadcast.startedAtMs,
@@ -292,6 +298,7 @@ export async function serveCommunity(
     ...(release.artwork
       ? { artworkUrl: `/api/public/posts/${release.postId}/artwork` }
       : {}),
+    ...(release.artist ? { artist: release.artist } : {}),
     postUrl: `/#song-${release.postId}`,
     transactionHash: hash("publication:" + release.jobId),
     lyricsText: release.body.lyrics,
@@ -638,7 +645,7 @@ export async function serveCommunity(
       });
     }
     const upload =
-      /^\/api\/uploads\/([^/]+)\/(audio|artwork|seal|stems)(?:\/(instrumental|vocals))?$/.exec(
+      /^\/api\/uploads\/([^/]+)\/(audio|artwork|artist|seal|stems)(?:\/(instrumental|vocals))?$/.exec(
         path,
       );
     if (upload) {
@@ -682,6 +689,13 @@ export async function serveCommunity(
             byteLength: row.artwork.byteLength,
           },
         });
+      }
+      if (upload[2] === "artist") {
+        csrf();
+        expect(method).toBe("PUT");
+        expect(row.sealed).toBe(false);
+        row.artist = request.postDataJSON().artist;
+        return json({ artist: row.artist });
       }
       if (upload[2] === "stems") {
         if (!upload[3]) {

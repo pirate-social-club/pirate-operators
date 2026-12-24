@@ -57,9 +57,10 @@ interface LiveEnv extends LiveConfigEnvironment, UpgradeHold {
  * without room for an hour, or while the host does not say how much there is. Ask only
  * after looking for a payment already made, which is always shown first. */
 async function requireLiveRoom(env: LiveEnv, origin: string) {
-  const room = await mediaRoom(env.COMMUNITY_PIN_SERVICE, origin);
-  insist(room !== undefined, "live_disk_unknown", 503);
-  insist(room >= LIVE_ROOM, "live_disk_full", 503);
+  const disk = await readMediaDisk(env.COMMUNITY_PIN_SERVICE, origin);
+  insist(disk, "live_disk_unknown", 503);
+  // A writer on this server has its own disk, and a live needs room on both.
+  insist(disk.bytes >= LIVE_ROOM && !disk.writerFull, "live_disk_full", 503);
 }
 /** A paid one needs less, and starts without an answer too. A refusal says how much is missing and how long it can wait. */
 async function requireStartRoom(env: LiveEnv, origin: string, startByMs: number) {
@@ -152,6 +153,10 @@ function invitationHandle(setup: StoredLiveSetup, host: string, owner: string) {
 function invitationKey(communityId: string, handle: string) {
   return `live/${communityId}/reservation/${hashJson(handle).slice(2)}.json`;
 }
+/** The host's latest invitation, so that any of their devices can go on with it. */
+function latestInvitationKey(communityId: string, accountId: string) {
+  return `live/${communityId}/invited/${hashJson(accountId).slice(2)}.json`;
+}
 function paymentPointer(communityId: string, handle: string) {
   return `live/${communityId}/payment-link/${hashJson(handle).slice(2)}.json`;
 }
@@ -176,6 +181,19 @@ async function invitedSetup(env: LiveEnv, communityId: string, hostWallet: strin
   const setup = validSetup(await readJson<StoredLiveSetup>(env.MEDIA, key(communityId, setupId)));
   return setup && setup.paidOwner === owner && setup.id === setupId && setup.communityId === communityId &&
     invitationHandle(setup, hostWallet, owner) === handle ? setup : null;
+}
+
+/** Null once anyone has reserved with it: an invitation is good for one order. */
+async function waitingInvitation(env: LiveEnv, communityId: string, accountId: string, hostWallet: string, owner: string) {
+  const pointer = await readJson<{setupId?: unknown}>(env.MEDIA, latestInvitationKey(communityId, accountId));
+  const setupId = pointer?.setupId;
+  if (typeof setupId !== "string" || !/^[a-f0-9-]{36}$/.test(setupId)) return null;
+  const setup = validSetup(await readJson<StoredLiveSetup>(env.MEDIA, key(communityId, setupId)));
+  if (!setup || setup.id !== setupId || setup.communityId !== communityId || setup.accountId !== accountId ||
+    setup.paidOwner !== owner) return null;
+  if (await env.DB.prepare("SELECT 1 FROM live_paid_orders WHERE community_id=? AND setup_id=? LIMIT 1")
+    .bind(communityId, setupId).first()) return null;
+  return { title: setup.title, reservationPath: "/api/live/setup/reserve/" + invitationHandle(setup, hostWallet, owner) };
 }
 
 // A start that never reached viewers leaves its paid storage usable.
@@ -676,7 +694,7 @@ function hostView(row: StoredLiveBroadcast) {
 function publicBroadcast(row: StoredLiveBroadcast, reportUrl?: string): PublicLiveBroadcastView {
   const { schema, communityId, postId, slug, postPath, title, state, startedAtMs, endedAtMs, replayUntilMs, playlistPath } = row;
   return { schema, communityId, postId, slug, postPath, title, state, startedAtMs, endedAtMs, replayUntilMs, playlistPath,
-    ...publicReport(reportUrl),
+    ...publicReport(reportUrl), ...(row.authorId ? { authorId: row.authorId } : {}),
     interrupted: hostView(row).interrupted, endReason: row.endReason, replayPending: row.replayPending,
     // An interrupted live has no sound for another reason.
     ...(state === "live" && row.hostCapture?.micOff && !hostView(row).interrupted ? { micOff: true as const } : {}) };
@@ -824,8 +842,9 @@ export async function communityLiveApi(
   const payer = await livePayerApi(request, env.DB, context, reply, now, async ({ kind, handle }) => {
     const host = liveHostWallet(env), owner = env.LIVE_PAID_OWNER;
     insist(checkout && host && owner, "live_payment_unavailable", 503);
-    return !!(kind === "live-invite" ? await invitedSetup(env, context.communityId, host, owner, handle)
-      : await storedPaymentLink(env, context.communityId, host, owner, handle));
+    if (kind === "live-invite") return (await invitedSetup(env, context.communityId, host, owner, handle))?.title ?? null;
+    const link = await storedPaymentLink(env, context.communityId, host, owner, handle);
+    return link && (validSetup(await readJson<StoredLiveSetup>(env.MEDIA, key(context.communityId, link.setupId)))?.title ?? null);
   });
   if (payer) return payer;
   if (url.pathname.startsWith("/api/live/payment-confirmation/")) {
@@ -868,9 +887,7 @@ export async function communityLiveApi(
     insist(request.method === "GET", "method_not_allowed", 405);
     insist(!url.search && request.body === null && !request.headers.has("x-live-capture"), "invalid_request", 400);
     const handle = /^\/api\/live\/payment-review\/([a-f0-9]{64})$/.exec(url.pathname)?.[1];
-    const session = asPayer(request)
-      ? await payerSession(request, env.DB, context, { kind: "live-payment", handle: handle ?? "" }, now())
-      : await accountSession(request, env.DB, context);
+    const session = await payerSession(request, env.DB, context, { kind: "live-payment", handle: handle ?? "" }, now());
     const host = liveHostWallet(env), owner = env.LIVE_PAID_OWNER;
     const address = /^0x(?!0{40}$)[0-9a-f]{40}$/;
     insist(handle && checkout &&
@@ -910,9 +927,9 @@ export async function communityLiveApi(
     insist(request.method === "POST", "method_not_allowed", 405);
     insist(!url.search, "invalid_request", 400);
     const handle = reservation[1]!;
-    const session = asPayer(request)
-      ? await payerWrite(request, env.DB, context, { kind: "live-invite", handle }, now())
-      : await authenticatedWrite(request, env.DB, context);
+    // Never a member's session, also for a page opened before the payer had one:
+    // a member's address cannot pay on Gnosis.
+    const session = await payerWrite(request, env.DB, context, { kind: "live-invite", handle }, now());
     await requireEmptyPost(request);
     const owner = env.LIVE_PAID_OWNER, hostWallet = liveHostWallet(env);
     insist(orderQuote && checkout &&
@@ -959,7 +976,11 @@ export async function communityLiveApi(
     const current = await currentReservedSetup(env, context.communityId, session.account_id, host, owner, now, paidStart)
       .catch(() => { throw new CommunityError("live_payment_unavailable", 503); });
     const setupId = current?.setupId ?? null;
-    let payload: { setupId: string | null } | { sponsorUrl: string } = { setupId };
+    const invitation = setupId || shareRead ? null
+      : await waitingInvitation(env, context.communityId, session.account_id, host, owner)
+        .catch(() => { throw new CommunityError("live_payment_unavailable", 503); });
+    let payload: { setupId: string | null; invitation?: { title: string; reservationPath: string } } | { sponsorUrl: string } =
+      { setupId, ...(invitation ? { invitation } : {}) };
     if (shareRead) {
       insist(setupId && setupId === shareRead[1], "live_payment_not_found", 404);
       // Only recover a previously issued handle. Never mint a pointer on GET.
@@ -1109,6 +1130,7 @@ export async function communityLiveApi(
       });
       const saved = await readJson<{setupId?: unknown}>(env.MEDIA, pointer);
       insist(saved?.setupId === setup.id, "live_order_unavailable", 503);
+      await writeJson(env.MEDIA, latestInvitationKey(context.communityId, session.account_id), { setupId: setup.id });
       const response = reply({ setup: view, reservationPath: "/api/live/setup/reserve/" + handle }, status);
       response.headers.set("cache-control", "private, no-store");
       return response;

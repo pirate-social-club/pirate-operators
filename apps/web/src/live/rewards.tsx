@@ -2,7 +2,7 @@
 import { createMemo, Show } from "solid-js";
 import { deviceRunsVerifierApp } from "../lib/verifier-device.ts";
 import { ErrorState } from "../ui/error-state.tsx";
-import { ListSkeleton } from "../ui/list-skeleton.tsx";
+import { WalletSkeleton } from "../ui/wallet-skeleton.tsx";
 import { Button, Type } from "../design-system.ts";
 import { liveStatusLocaleAttrs } from "../live-status-locale.ts";
 import {
@@ -72,7 +72,8 @@ export function LiveRewardWallet(props: LiveRewardWalletProps) {
   return (
     <main data-learner-wallet>
       <Show when={!wallet.view()}>
-        <Type as="h1" variant="h1">
+        <div class="mx-auto flex w-full max-w-[640px] flex-col gap-4">
+        <Type as="h1" variant="h2">
           {location.pathname === "/verify/very"
             ? "Claim your winnings"
             : "Wallet"}
@@ -104,8 +105,9 @@ export function LiveRewardWallet(props: LiveRewardWalletProps) {
             />
           }
         >
-          <ListSkeleton label="Loading wallets…" rows={3} />
+          <WalletSkeleton label="Loading wallets…" />
         </Show>
+        </div>
       </Show>
       <Show when={presentation()}>
         {(current) => (

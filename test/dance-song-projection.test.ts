@@ -380,6 +380,19 @@ test("server-owned song projection proves verified post terms and refuses revisi
       allowsDerivatives: true,
     });
 
+    // The operator corrects what is shown. A video is refused unless both
+    // answers name the song as the feed does.
+    await allowed.f.db
+      .prepare("INSERT INTO karaoke_state(key,value) VALUES(?,?)")
+      .bind(
+        `publicSong:${allowed.config.communityId}:${allowed.post.postId}`,
+        JSON.stringify({ title: "Corrected title", titledAt: 1, artist: "The Tidewater" }),
+      )
+      .run();
+    const corrected = { title: "Corrected title", artist: "The Tidewater" };
+    assert.deepEqual(await song(allowedKey, 1), { ...projectedAllowed, ...corrected });
+    assert.deepEqual(await byPostId(allowed.post.postId), { ...factsAllowed, ...corrected });
+
     const blockedSource = sourceFor(
         blocked.config,
         blocked.posts.profile.runtimeCodeHash,

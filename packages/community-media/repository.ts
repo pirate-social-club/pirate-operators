@@ -24,8 +24,9 @@ const defaultQuota = {
 const erasing = "json_extract(body,'$.erasePending')=1";
 const active = `(state NOT IN ('withdrawn','revoked','expired') OR ${erasing})`;
 /** Posted videos and dances that wait for a reviewer are finished: the member
- * can do nothing more about them. A removal holds its place until it is done. */
-const unfinished = `${active} AND (coalesce(${erasing},0) OR NOT (state='ready' AND
+ * can do nothing more about them. A removal holds its place until it is done, or
+ * until only its public post is left and that is tried at long intervals. */
+const unfinished = `${active} AND json_extract(body,'$.removalRest') IS NULL AND (coalesce(${erasing},0) OR NOT (state='ready' AND
   (purpose='public-feed' OR json_extract(body,'$.submissionId') IS NOT NULL)))`;
 const waiting = "(state='publishing' AND json_extract(body,'$.waitingSince') IS NOT NULL)";
 /** Those that may be sent to storage now, oldest first. The rest wait. One that
@@ -323,6 +324,20 @@ export class MediaRepository {
       .bind(this.communityId, limit)
       .all<{ body: string }>();
     return rows.results.map((r) => JSON.parse(r.body) as MediaRecord);
+  }
+  /** Removals of public clips that were asked for before this time and are still
+   * not finished in storage or on the chain. */
+  async lateRemovals(before: number, limit: number) {
+    const rows = await this.db
+      .prepare(
+        `SELECT id,at FROM (SELECT id,coalesce(json_extract(body,'$.removedAt'),
+             json_extract(body,'$.readyAt'),json_extract(body,'$.createdAt')) AS at
+           FROM community_media WHERE community_id=? AND ${UNFINISHED_PUBLIC_REMOVAL})
+         WHERE at<=? ORDER BY at DESC, id DESC LIMIT ?`,
+      )
+      .bind(this.communityId, before, limit)
+      .all<{ id: string; at: number }>();
+    return rows.results;
   }
   /** The account's own public videos that could not be posted. */
   async failedVideos(accountId: string, limit: number): Promise<MediaRecord[]> {

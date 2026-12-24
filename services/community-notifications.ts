@@ -7,6 +7,9 @@ import type { RewardsProfile } from "../packages/rewards/contracts.ts";
 import { RewardStore } from "../packages/rewards/store.ts";
 
 const LIMIT = 50;
+/** Taking a video out of storage and off the chain takes a few runs of the
+ * schedule at most. After this long the operator is told. */
+const REMOVAL_LATE_MS = 10 * 60_000;
 
 /** What a member has to look at, read from the records that already hold it, so
  * a restart or an upgrade loses nothing and a claimed prize leaves by itself.
@@ -31,7 +34,7 @@ export async function communityNotificationsApi(
     session = await accountSession(request, db, context),
     wallet = session.wallet.toLowerCase(),
     now = (ports.now ?? Date.now)();
-  const [prizes, dances, videos] = await Promise.all([
+  const [prizes, dances, videos, removals] = await Promise.all([
     ports.rewards
       ? new RewardStore(db, ports.rewards).claimable(session.account_id, wallet, now, LIMIT)
       : [],
@@ -41,9 +44,12 @@ export async function communityNotificationsApi(
     ports.dance
       ? new MediaRepository(db, context.communityId).failedVideos(session.account_id, LIMIT)
       : [],
+    ports.dance
+      ? new MediaRepository(db, context.communityId).lateRemovals(now - REMOVAL_LATE_MS, LIMIT)
+      : [],
   ]);
   const failing = ports.failing?.() ?? [],
-    operator = failing.length > 0 &&
+    operator = failing.length + removals.length > 0 &&
       (await ports.controller?.().catch(() => undefined))?.toLowerCase() === wallet;
   // The first two kinds are the ones Telegram notices already use.
   const items: CommunityNotification[] = [
@@ -72,6 +78,11 @@ export async function communityNotificationsApi(
       id: `${job}:${since}`,
       at: since,
       job,
+    })),
+    ...(operator ? removals : []).map(({ id, at }) => ({
+      kind: "removal_unfinished" as const,
+      id,
+      at,
     })),
   ].sort((a, b) => b.at - a.at);
   const value: CommunityNotifications = {

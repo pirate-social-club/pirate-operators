@@ -30,6 +30,7 @@ import machine  # noqa: E402
 import owner  # noqa: E402
 import prepare  # noqa: E402
 import switch  # noqa: E402
+import updates  # noqa: E402
 
 spec = importlib.util.spec_from_file_location("cli", LINUX / "web2-upgrade-host-cli.py")
 cli = importlib.util.module_from_spec(spec)
@@ -37,6 +38,8 @@ spec.loader.exec_module(cli)
 PLACE = tempfile.TemporaryDirectory()  # What the command writes on every server.
 cli.LIBRARY, cli.OPEN, cli.RUN = (Path(PLACE.name, name) for name in ("library", "community-open", "run"))
 cli.RUN.mkdir()
+SYSTEM_ROOT = Path(PLACE.name, "system")  # Its lock and rules for updates are real files.
+(SYSTEM_ROOT / "var/lib/apt").mkdir(parents=True)
 FAILURES = cli.RUN / "community-upgrade-site.failures"
 
 APPROVED = owner.Approved  # The other tests replace it.
@@ -53,6 +56,9 @@ class Cut(BaseException):
 
 
 class Server:
+    updates = updates.Updates(SYSTEM_ROOT)
+    hold_updates, id = host.Host.hold_updates, "site"
+
     def __init__(self, phases=BEFORE, fail_at=None, always=False, cut=None, after=False):
         self.files, self.loaded, self.running = dict(WHOLE[0]), dict(WHOLE[0]), dict(WHOLE[0])
         self.on, self.boot, self.journal, self.moving = {WEB, AGENT}, 1, None, None
@@ -96,7 +102,13 @@ class Server:
 
     # What the command uses of Host.
     def open(self): self.locked = 1
-    def unlock(self): self.locked = 0
+    def unlock(self):
+        self.updates.release()
+        self.locked = 0
+
+    def no_update(self, doing):
+        assert self.updates.fd is not None, f"an update of the server could begin during {doing}"
+
     def clear_copies(self): pass
     def drop_stop_rule(self, unit): pass
     def repeat(self): return "the same command"
@@ -140,6 +152,7 @@ class Server:
         self.effect("save " + stage, change)
 
     def systemctl(self, action, unit=None):
+        self.no_update(action)
         def change():
             if action == "disable":
                 self.on.discard(unit)
@@ -159,6 +172,7 @@ class Server:
         self.effect(f"{action} {unit}", change)
 
     def terminate(self, unit):
+        self.no_update("terminate")
         def change():
             if unit == WEB and self.late and self.running.get(WEB) == "web-1":
                 self.live = self.late  # Someone went live after the last look and before the stop.
@@ -180,6 +194,7 @@ class Server:
         """As web2-upgrade-cli.ts: a cut also leaves the lock of the tool."""
         if action == "release-control" and self.lock != "tool":
             return True
+        self.no_update(action)
         assert self.lock != "service", "the upgrade needs the control lock"
         self.effect(action + " takes the lock", lambda: setattr(self, "lock", "tool"))
         done = action == "release-control" or self.work(action, flags)
@@ -528,6 +543,48 @@ class Upgrade(unittest.TestCase):
                 self.assertEqual([line["mounts"] for line in said if line.get("warning") == "disk_mounted_with_discard"], [mounts] if mounts else [])
                 self.ends(s, 2)
 
+    def test_boot_mounts_that_can_keep_the_server_down_are_named(self):
+        with tempfile.TemporaryDirectory() as folder:
+            s = Server()
+            s.facts.update(stateRoot="/state", databaseDirectory="/state", maintenanceDirectory="/state", bindingDirectory="/state",
+                           databaseCopies={"maintenance": 3, "database": 2})
+            s.done["place"] = {"root": "/srv/release"}
+            s.as_service, s.docker_folders = lambda args: b"1", lambda: ["/docker"]
+            s.check_space, s.updates = s.real_check_space, updates.Updates(folder)
+            Path(folder, "etc").mkdir()
+            Path(folder, "etc/fstab").write_text("LABEL=BOOT /boot ext4 defaults 0 2\n")
+            (Path(folder) / "var/lib/apt").mkdir(parents=True)
+            with (mock.patch.object(base, "disk", lambda path: (1, 100 * 1024 ** 3)), mock.patch.object(base, "MOUNTS", Path(folder, "none"))):
+                self.assertEqual(command(s), 0)
+            said = [json.loads(line) for line in s.said.splitlines()]
+            self.assertEqual([line["mounts"] for line in said if line.get("warning") == "server_start_needs_boot_mounts"], [["/boot"]])
+
+    def test_a_running_update_of_the_server_is_waited_for(self):
+        """Before the stop the command gives up and the site runs on. With the site
+        down it goes on. In both cases updates are free again afterwards."""
+        with mock.patch.dict(host.UPDATE_WAIT, {False: 0, True: 0}):
+            s = Server()
+            other = updates.Updates(SYSTEM_ROOT)
+            self.assertTrue(other.hold(0, lambda: None))
+            try:
+                self.assertEqual((command(s), s.trace), (1, []))
+                self.assertIn("system_update_running", s.said)
+                self.assertIn("waiting_for_system_update", s.said)
+                # The boot unit must not take that for a decision.
+                s.done.update(owner=True, plan=PLAN)
+                self.assertEqual(command(s, "--continue"), 5)
+                self.assertEqual(s.running, WHOLE[0])
+                # Stopped by an earlier run: the site must not stay down for an update.
+                s.no_update = lambda doing: None
+                s.running, s.lock, s.on = {}, None, set()
+                s.done["stage"] = "held"
+                self.assertEqual(command(s, "--continue"), 0)
+                self.assertIn("system_update_still_runs", s.said)
+            finally:
+                other.release()
+            self.assertTrue(other.hold(0, lambda: None))
+            other.release()
+
     def test_the_old_version_returns_with_the_reason(self):
         s = Server()
         s.refuse.add("upgrade")  # As when a live began in the last moment.
@@ -791,18 +848,19 @@ class Upgrade(unittest.TestCase):
             self.assertEqual(attempt(), h.done["candidate"]["keys"])
             # Another number of speech units is another plan. A repeat keeps it without naming it.
             before = attempt()
-            for asked in (900, None):
+            for asked in ({"speechDailyUnits": 900}, {"speechMemberDailyUnits": 80}, None):
                 units = copy.speech_units(asked)
                 h.step("candidate", lambda: copy.candidate({}, units))
                 h.step("first", copy.first)
                 self.assertEqual(h.done["candidate"]["value"]["speechDailyUnits"], 900)
                 self.assertNotEqual(h.done["candidate"]["keys"], before)
+            self.assertEqual(h.done["candidate"]["value"]["speechMemberDailyUnits"], 80)  # Beside the other one.
             # One that the release refuses is not kept, so a repeat without it goes on:
             # with the number from before, or without any on a site that has no speech.
             for kept in (900, None):
                 if kept is None:
                     h.done.pop("speechUnits")
-                units = copy.speech_units(5)
+                units = copy.speech_units({"speechDailyUnits": 5})
                 h.step("candidate", lambda: copy.candidate({}, units))
                 with mock.patch.object(copy, "pass_config", side_effect=base.Stop("speech_units_invalid")), self.assertRaises(base.Stop):
                     h.step("first", copy.first)

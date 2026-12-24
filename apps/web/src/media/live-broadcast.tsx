@@ -1,12 +1,11 @@
 import type { JSX } from "@solidjs/web";
-import { createEffect, createSignal, Match, onCleanup, Show, Switch } from "solid-js";
+import { createEffect, createMemo, createSignal, Match, onCleanup, Show, Switch } from "solid-js";
 import {
   Button,
   FormNote,
   IconArrowsClockwise,
   IconMicrophone,
   IconX,
-  Input,
   Modal,
   ModalContent,
   ModalDescription,
@@ -30,6 +29,7 @@ import { holdLive } from "../live/live-hold.ts";
 import { liveStatusLocale } from "../live-status-locale.ts";
 import { LiveDiskFull, LiveUploadRejected } from "./live-client.ts";
 import { noRoomToStart } from "./live-room-locale.ts";
+import { LiveTitle } from "./live-title.tsx";
 import { acquireScreenWakeLock } from "../wake-lock.ts";
 
 export class LiveStorageCheckFailed extends Error {}
@@ -153,9 +153,8 @@ function combineStream(videoTrack: MediaStreamTrack, audioTracks: readonly Media
   } as unknown as MediaStream;
 }
 
-/** Production host live surface: camera preview with a title, then Go live,
- * live, and ended. LiveBroadcastMount handles any required storage checkout
- * before opening the camera. Controls float over the full-screen camera on
+/** Production host live surface: the title, then the camera, live, and ended.
+ * A paid setup has its title, and LiveBroadcastMount its storage, before this. Controls float over the full-screen camera on
  * phones. Desktop uses the centered dialog. */
 export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   // Both host mounts can supply a getter. One flow must keep one capture identity.
@@ -230,6 +229,11 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   let video: HTMLVideoElement | undefined;
   let disposed = false;
   const [previous, setPrevious] = createSignal<ActiveLiveHost | null>(props.resumeHost ?? null);
+  const [titled, setTitled] = createSignal(!!props.initialSetup);
+  /** The title comes first. A live to go back to has one already. */
+  const naming = createMemo(() => !titled() && !previous());
+  /** Until the first answer there may be a live to go back to. */
+  const [asked, setAsked] = createSignal(!ports.active || !ports.resume);
   /** Another page has the live. Until this is sure, it may be one that was
    * just closed or reloaded, and Resume opens in a moment. */
   const [elsewhere, setElsewhere] = createSignal(false);
@@ -259,6 +263,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       // Even the first lookup can fail. Keep the last known host and retry.
     }
     if (version !== refreshVersion) return;
+    setAsked(true);
     if (props.resumeHost && current !== undefined && current?.id !== props.resumeHost.id) {
       setPrevious({ ...props.resumeHost, interrupted: false });
       setError("This live can’t be resumed. Close the camera.");
@@ -362,24 +367,32 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   // One request id per flow, so a retried Go live reuses the same setup.
   const setupRequestId = requestId();
 
+  let previews = 0;
   const openPreview = async () => {
+    const mine = ++previews;
+    const unwanted = () => disposed || mine !== previews;
     // With no camera access the port throws at once, while setup is still being
     // drawn and state may not be written. Ask a moment later.
     await Promise.resolve();
-    if (disposed) return;
+    if (unwanted()) return;
     try {
       const opened = await ports.openPreview({ facingMode: "user" });
-      if (disposed) {
+      if (unwanted()) {
         opened?.getTracks().forEach((track) => track.stop());
         return;
       }
       setFacingMode("user");
       setStream(opened);
     } catch (failure) {
-      if (!disposed) setStall(cameraStall(failure));
+      if (!unwanted()) setStall(cameraStall(failure));
     }
   };
-  void openPreview();
+  createEffect(naming, (first) => {
+    if (!first) return void openPreview();
+    // Also when a live that could be resumed has ended meanwhile.
+    previews++;
+    cameraOff();
+  });
   createEffect(stream, (current) => {
     if (video) video.srcObject = current;
   });
@@ -796,61 +809,45 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   const closeButton = (light = false) => (
     <Button
       aria-label="Close live setup"
-      class={`size-10 rounded-full p-0 ${light ? "text-white hover:bg-white/10" : ""}`}
+      class={`rounded-full p-0 ${light ? "size-11 text-white hover:bg-white/10" : "size-10"}`}
       disabled={busy()}
       onClick={(event) => close(event.currentTarget)}
       type="button"
       variant="ghost"
     >
-      <IconX class="size-5" />
+      <IconX class={light ? "size-[22px]" : "size-5"} />
     </Button>
   );
-  const micButton = (light = false) => (
+  const micButton = (mobile = false) => (
     <Button
       aria-label={micOn() ? "Turn microphone off" : "Turn microphone on"}
-      class={`relative size-10 rounded-full p-0 ${light ? "text-white hover:bg-white/10" : ""}`}
+      class={`relative rounded-full p-0 text-white hover:bg-white/10 ${mobile ? "size-14" : "size-11"}`}
       onClick={switchMicrophone}
       type="button"
       variant="ghost"
     >
-      <IconMicrophone class="size-5" />
+      <IconMicrophone class={mobile ? "size-8" : "size-6"} />
       <Show when={!micOn()}>
-        <span aria-hidden="true" class="absolute h-6 w-0.5 -rotate-45 rounded-full bg-current" />
+        <span aria-hidden="true" class={`absolute w-0.5 -rotate-45 rounded-full bg-current ${mobile ? "h-9" : "h-7"}`} />
       </Show>
     </Button>
   );
   const flipButton = () => (
     <Button
       aria-label="Flip camera"
-      class="size-10 rounded-full p-0 text-white hover:bg-white/10"
+      class="size-14 rounded-full p-0 text-white hover:bg-white/10"
       disabled={flipping() || busy() || !stream() || encoderStoppedAtMs() !== undefined || phase() === "ended" || phase() === "interrupted"}
       onClick={() => void flipCamera()}
       type="button"
       variant="ghost"
     >
-      <IconArrowsClockwise class="size-5" />
+      <IconArrowsClockwise class="size-8" />
     </Button>
-  );
-  const titleField = (light = false) => (
-    <label class={`grid gap-2 text-sm font-medium ${light ? "text-white" : "text-foreground"}`}>
-      <span>Title <span class="text-destructive">*</span></span>
-      <Input
-        aria-label="Live title"
-        readonly={!!props.initialSetup}
-        aria-required="true"
-        class="h-12 rounded-xl border-border-soft bg-black/60 text-base"
-        maxlength={300}
-        onInput={(event) => setTitle(event.currentTarget.value)}
-        placeholder="Give your live a title"
-        value={title()}
-      />
-    </label>
   );
   const goLiveAction = (mobile: boolean) => (
     <Button
       class={mobile ? "h-12 w-full rounded-xl" : "min-w-28"}
-      // A host can enter the title while the camera preview is still opening.
-      disabled={busy() || flipping() || !stream() || (previous() ? !previous()?.interrupted : !title().trim())}
+      disabled={busy() || flipping() || !stream() || (!!previous() && !previous()?.interrupted)}
       loading={busy()}
       onClick={() => void goLive()}
       type="button"
@@ -858,21 +855,24 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       {previous() ? "Resume live" : "Go live"}
     </Button>
   );
-  const setupFields = (mobile: boolean) => (
-    <Show when={previous()} fallback={titleField(mobile)}>
-      {(live) => (
-        <div class="grid gap-2" role="status">
-          <span class="break-words font-medium">{live().title}</span>
-          <span>{live().interrupted ? "Live stopped. Resume with this camera."
-            : elsewhere() ? "Broadcasting on another page." : "Checking your live."}</span>
-        </div>
-      )}
-    </Show>
+  /** What this camera is for, and for a live to go back to how it stands. */
+  const heading = () => (
+    <div class="grid gap-1">
+      <h2 class={`break-words font-semibold ${phone() ? "text-xl leading-7" : "text-3xl leading-9"}`}>
+        {previous()?.title ?? title()}
+      </h2>
+      <Show when={previous()}>
+        {(live) => (
+          <p role="status">{live().interrupted ? "Live stopped. Resume with this camera."
+            : elsewhere() ? "Broadcasting on another page." : "Checking your live."}</p>
+        )}
+      </Show>
+    </div>
   );
   const reconnectingMark = () => (
     <Show when={phase() === "broadcasting" && reconnecting()}>
-      <div role="status" class="inline-flex items-center gap-2.5 rounded-full bg-black/60 px-3 py-1.5 text-sm font-semibold leading-5 text-white">
-        <Spinner decorative />
+      <div role="status" class="inline-flex items-center h-11 gap-2.5 rounded-full bg-black/70 px-4 text-[15px] font-semibold leading-5 text-white">
+        <Spinner class="size-5" decorative />
         Reconnecting
       </div>
     </Show>
@@ -894,16 +894,16 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       <div class="absolute inset-0 bg-neutral-900" aria-hidden="true" />
       <video autoplay class="absolute inset-0 h-full w-full object-cover" muted playsinline ref={setVideoElement} />
       <div class="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/70 via-black/10 to-black/20" aria-hidden="true" />
-      <header class="absolute inset-x-0 top-0 z-20 grid grid-cols-[3rem_1fr_3rem] items-center px-2 pt-[calc(env(safe-area-inset-top)+1rem)]">
-        <div class="justify-self-start self-start">{closeButton(true)}</div>
-        <div class="justify-self-center self-start pt-1">{reconnectingMark()}</div>
-        <div class="flex flex-col items-center gap-2 justify-self-end">
+      <header class="absolute inset-x-0 top-0 z-20 flex items-start justify-between pe-1 ps-4 pt-[calc(env(safe-area-inset-top)+0.5rem)]">
+        <div class="pt-1.5">{closeButton(true)}</div>
+        <div class="flex flex-col items-center gap-2">
           {flipButton()}
           {micButton(true)}
         </div>
       </header>
+      <div class="pointer-events-none absolute inset-0 z-10 grid place-items-center">{reconnectingMark()}</div>
       <Show when={error() || setupAdvisory()}>
-        <div class="absolute inset-x-4 top-32 z-20 grid gap-2 rounded-xl bg-background px-4 py-3">
+        <div class="absolute inset-x-4 top-[calc(env(safe-area-inset-top)+8.5rem)] z-20 grid gap-2 rounded-xl bg-background px-4 py-3">
           <Show when={setupAdvisory()}>
             {(message) => (
               <div role="status" class="grid gap-2">
@@ -917,7 +917,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       {liveStatus()}
       <Show when={!broadcast()}>
         <div class="absolute inset-x-0 bottom-0 z-20 grid gap-3 px-4 pb-[calc(env(safe-area-inset-bottom)+2rem)]">
-          {setupFields(true)}
+          {heading()}
           {goLiveAction(true)}
         </div>
       </Show>
@@ -928,7 +928,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     <div class="relative aspect-video overflow-hidden rounded-xl bg-neutral-900">
       <video autoplay class="h-full w-full object-cover" muted playsinline ref={setVideoElement} />
       <div class="absolute inset-0 grid place-items-center">{reconnectingMark()}</div>
-      <div class="absolute right-3 top-3">{micButton(true)}</div>
+      <div class={`absolute right-2 ${broadcast() ? "top-2" : "bottom-2"}`}>{micButton()}</div>
     </div>
   );
   const desktopSurface = () => (
@@ -936,15 +936,17 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       aria-label="Live"
       // A card while it is set up. Once live only the picture is left, and it grows.
       class={`live-broadcast-surface mx-auto grid w-full ${broadcast() ? "max-w-[760px] gap-4"
-        : "max-w-[544px] gap-5 rounded-2xl border border-border-soft bg-card p-5 shadow-lg md:p-6"}`}
+        : "max-w-[836px] gap-6 rounded-2xl border border-border-soft p-5 md:p-9"}`}
       data-live-broadcast
       data-live-stage={broadcast() ? "" : undefined}
       data-live-phase={phase()}
     >
-      <header class="flex items-center gap-3">
-        {closeButton()}
-        <Type as="h2" class={broadcast() ? "sr-only" : undefined} variant="h2">Live</Type>
-      </header>
+      <Show when={broadcast()} fallback={heading()}>
+        <header class="flex items-center gap-3">
+          {closeButton()}
+          <Type as="h2" class="sr-only" variant="h2">Live</Type>
+        </header>
+      </Show>
       <Show when={setupAdvisory()}>
         {(message) => (
           <div role="status" class="grid gap-2">
@@ -956,8 +958,8 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       {liveStatus()}
       {desktopCamera()}
       <Show when={!broadcast()}>
-        {setupFields(false)}
-        <div class="flex justify-end border-t border-border-soft pt-4">
+        <div class="flex justify-end gap-3 border-t border-border-soft pt-5">
+          <Button disabled={busy()} onClick={(event) => close(event.currentTarget)} type="button" variant="outline">Cancel</Button>
           {goLiveAction(false)}
         </div>
       </Show>
@@ -1050,6 +1052,11 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
               </Switch>
             </div>
           )}
+        </Match>
+        <Match when={naming()}>
+          <LiveTitle busy={busy()} error={error()} next="toCamera" notices={props.setupNotice ? [props.setupNotice] : []}
+            onClose={props.onClose} onContinue={() => { setError(""); setTitled(true); }} onTitle={setTitle}
+            phone={phone()} title={title()} waiting={!asked()} />
         </Match>
         <Match when={stalled()}>
           {(stopped) => (

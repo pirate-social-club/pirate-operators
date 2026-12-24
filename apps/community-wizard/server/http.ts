@@ -338,7 +338,7 @@ export function createWizardServer(
               (error.code === STATE_WRITER_CODE
                 ? stateWriterMessage(error.details)
                 : web2Corrections[error.code]) ??
-              "This step didn’t finish. Try again.",
+              UNKNOWN_FAULT,
           });
         }
       }
@@ -353,7 +353,7 @@ export function createWizardServer(
           error:
             web2Corrections[assertionCode] ??
             namespaceCorrections[assertionCode] ??
-            "This step didn’t finish. Try again.",
+            UNKNOWN_FAULT,
         });
       else if(error && typeof error==="object" && "code" in error && typeof error.code==="string" && namespaceCorrections[error.code])
         json(409,{code:error.code,error:namespaceCorrections[error.code]});
@@ -362,7 +362,7 @@ export function createWizardServer(
       else
         json(502, {
           error:
-            "This step didn’t finish. Try again. If this message returns, ask the administrator.",
+            UNKNOWN_FAULT,
         });
     }
   });
@@ -389,16 +389,23 @@ function codedAssertionError(error: unknown): string | null {
   return SAFE_ERROR_CODE.test(error.message) ? error.message : null;
 }
 
+/** Trying again does not help with many of the faults without their own text. */
+const UNKNOWN_FAULT = "This step didn’t finish. Try again. If this message returns, ask the administrator.";
 const web2Corrections: Record<string,string> = {
-  web2_signed_home_required: "Ask the administrator to check the service home directory against the signed installation.",
-  web2_storage_check_required: "Check the saved storage key or replace it before approving.",
-  web2_speech_check_required: "Check the saved speech key or replace it before approving.",
-  web2_speech_credential_required: "Save and verify the speech key before continuing.",
+  web2_signed_home_required: "This server doesn’t match its signed installation. Ask the administrator.",
+  web2_storage_check_required: "Check the saved Filebase key, or replace it.",
+  web2_speech_check_required: "Check the saved ElevenLabs key, or replace it.",
+  web2_speech_credential_required: "Save your ElevenLabs key first.",
   [STATE_WRITER_CODE]:stateWriterMessage(),
-  web2_state_writer_check_unavailable:"Couldn’t check the other containers on this server. Try again.",
-  backend_home_changed:"The service on this server is running with a different HOME than its signed settings require. Stop it with the host runbook's stop procedure and correct HOME for the service. After it is started again, reconcile before retrying.",
+  web2_state_writer_check_unavailable:"Couldn’t check what else runs on this server. Try again.",
+  community_return_too_early:"This server read the community’s accounts less than five minutes ago. Wait five minutes, then try again.",
+  community_return_old_site_answers:"The old server still answers at the community’s address. Nothing changed. Ask the administrator to destroy it, then try again.",
+  community_return_keys_in_use:"The old server is still running and still sends transactions with the community’s keys. Don’t try again before the administrator has destroyed it. Then wait five minutes.",
+  community_return_address_unread:"Couldn’t look up the community’s address. Try again in a minute.",
+  community_return_other_release:"This server runs another version than the lost server. Nothing changed. Stop and ask the administrator.",
+  backend_home_changed:"This server doesn’t match its signed installation. Ask the administrator.",
   web2_approval_expired:"This approval expired.",
-  owner_grant_outside_window:"Publishing limits expired. Update the host publishing grant to continue.",
+  owner_grant_outside_window:"Publishing has expired. Ask the administrator to renew it.",
   web2_activation_transaction_pending:"The network is still confirming the approval. Wait, then try again.",
   web2_activation_safe_block_pending:"The network is still confirming the approval. Wait, then try again.",
   web2_activation_approval_failed:"The network refused the approval. Nothing changed. Approve again.",
@@ -408,14 +415,14 @@ const web2Corrections: Record<string,string> = {
   web2_activation_configuration_mismatch:"Your community on the network has other settings than you approved. Stop and ask the administrator.",
   web2_activation_safe_block_reorganized:"The network changed while this step was checked. Try again.",
   web2_activation_onchain_effect_incomplete:"The network recorded only part of the approval. Stop and ask the administrator.",
-  web2_activation_contracts_not_deployed:"The Study, Karaoke and Dance contracts aren’t on the network. Stop and ask the administrator.",
-  web2_activation_learning_community_mismatch:"This server’s Learning contract belongs to a different community. Ask the reviewer to check the launch contracts.",
-  web2_activation_dance_community_mismatch:"This server’s Dance contract belongs to a different community. Ask the reviewer to check the launch contracts.",
-  web2_activation_dance_learning_mismatch:"This server’s Dance contract uses a different Learning contract. Ask the reviewer to check the launch contracts.",
-  web2_activation_community_check_unavailable:"Couldn’t check the Learning and Dance contracts on the network. Try again.",
-  hosted_directory_code_changed:"The community directory on the network doesn’t match this release. Ask the reviewer before continuing.",
-  hosted_chain_reorganized:"The network changed while this step was checked. Try again once. If this message returns, stop and ask the reviewer.",
-  install_chain_reorganized:"The network replaced a block that this installation was checked against. Try again once. If this message returns, stop and ask the reviewer.",
+  web2_activation_contracts_not_deployed:"Study, Karaoke and Dance aren’t on the network. Stop and ask the administrator.",
+  web2_activation_learning_community_mismatch:"Study and Karaoke on this server belong to another community. Stop and ask the administrator.",
+  web2_activation_dance_community_mismatch:"Dance on this server belongs to another community. Stop and ask the administrator.",
+  web2_activation_dance_learning_mismatch:"Dance on this server doesn’t match its Study and Karaoke. Stop and ask the administrator.",
+  web2_activation_community_check_unavailable:"Couldn’t check Study, Karaoke and Dance on the network. Try again.",
+  hosted_directory_code_changed:"The network doesn’t match this version of the app. Stop and ask the administrator.",
+  hosted_chain_reorganized:"The network changed while this step was checked. Try again. If this message returns, ask the administrator.",
+  install_chain_reorganized:"The network changed while this step was checked. Try again. If this message returns, ask the administrator.",
   web2_binding_policy_expired:"This server’s setup permission expired. Ask the administrator to renew it.",
   publisher_custody_binding_unavailable:"The server’s publishing key isn’t available. Ask the administrator.",
   web2_publishing_authority_unavailable:"Publishing isn’t available on this server yet. Ask the administrator.",

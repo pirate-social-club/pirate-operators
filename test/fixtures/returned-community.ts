@@ -6,12 +6,15 @@ import { createSocket } from "node:dgram";
 import dns from "node:dns/promises";
 import { once } from "node:events";
 import { createWriteStream } from "node:fs";
-import { access, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { access, chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import type { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
 import { writeCommunityCopy } from "../../deploy/linux/community-copy.ts";
 import { readPublicKey } from "../../deploy/linux/community-copy-format.ts";
-import { canonicalDigest, canonicalPublicKeyIdentity, type TrustAnchor } from "../../deploy/linux/installed-records.ts";
+import type { ReturnMigrationPlan } from "../../deploy/linux/community-return-plan.ts";
+import { selectWeb2PrivateDance, validateWeb2SchemaPlan } from "../../deploy/linux/web2-initialization.ts";
+import { canonicalDigest, canonicalPublicKeyIdentity, signRecord, type TrustAnchor } from "../../deploy/linux/installed-records.ts";
 import { permitHostReturn, placeHostReturn } from "../../deploy/linux/web2-host-return.ts";
 import type { Web2RuntimeBindingPolicy } from "../../deploy/linux/web2-runtime-binding.ts";
 import { createKey, openCopy } from "../../harness/community-copy.ts";
@@ -30,6 +33,14 @@ export async function nobodyAnswers() {
   return () => { dns.setServers(resolvers); server.close(); };
 }
 
+/** What a release writes about its tables into the community's database. */
+export async function recordRelease(db: DatabaseSync, plan: ReturnMigrationPlan) {
+  db.exec("CREATE TABLE _pirate_linux_migrations(ordinal INTEGER,name TEXT,sha256 TEXT); CREATE TABLE _pirate_web2_schema(singleton INTEGER,manifest_sha256 TEXT)");
+  for (const [i, { name, sha256 }] of plan.migrations.entries()) db.prepare("INSERT INTO _pirate_linux_migrations VALUES(?,?,?)").run(i + 1, name, sha256);
+  const { manifestSha256 } = await validateWeb2SchemaPlan(plan.web2Schema, { privateDance: selectWeb2PrivateDance(plan.migrations) });
+  db.prepare("INSERT INTO _pirate_web2_schema VALUES(1,?)").run(manifestSha256);
+}
+
 const FOLDERS = ["data", "plans", "admission", "wizard", "inputs"];
 
 /** Returns the policy that setup makes on the new server. It names the new
@@ -43,19 +54,23 @@ export async function returnToNewServer(site: {
   const { root, policy } = site, lost = (...path: string[]) => join(root, "lost", ...path);
   const put = async (path: string, value: unknown) => {
     await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-    await writeFile(path, typeof value === "string" ? value : JSON.stringify(value), { mode: 0o600 });
+    await writeFile(path, typeof value === "string" || value instanceof Uint8Array ? value : JSON.stringify(value), { mode: 0o600 });
   };
   const probes = await readFile(policy.graph.probePlanFile, "utf8");
   await mkdir(lost("state"), { recursive: true, mode: 0o700 });
   for (const name of FOLDERS) await rename(join(root, name), lost("state", name));
   await rename(join(root, "keys"), lost("keys"));
   await promisify(execFile)("chmod", ["-R", "go-rwx", lost()]);
-  for (const name of ["channel", "media", "speech", "publisher"])
-    await access(lost(`keys/roles/${name}.bin`)).catch(() => put(lost(`keys/roles/${name}.bin`), name));
+  const publisher = Buffer.from((await readFile(lost("state/inputs/publisher.hex"), "utf8")).slice(2), "hex");
+  for (const [name, value] of [["keys/roles/channel.bin", Buffer.alloc(32, 1)], ["keys/roles/media.bin", Buffer.alloc(32, 2)],
+    ["keys/roles/publisher.bin", publisher], ["state/inputs/upstream-ca.crt", "certificate"]] as const)
+    await access(lost(name)).catch(() => put(lost(name), value));
   await put(lost("keys/issuer/issuer-public.json"), { schema: "pirate.web2-host-issuer-public/1", trust: site.trust,
     issuerDigest: canonicalPublicKeyIdentity(site.trust) });
   await put(lost("setup/public/identities.json"), { hostname: site.hostname, addresses: site.addresses });
   await put(lost("setup/public/host-0123456789abcdef/provision.json"), { dns: { serverIpv4: "127.0.0.4" }, rpcTransportUrl: site.rpcUrl });
+  await put(lost("state/service/service-secrets/backend.json"), { bindingPolicy: signRecord(policy, site.trust,
+    await readFile(lost("keys/issuer/issuer-ed25519.pkcs8.der"))) });
 
   const { privateKey, publicKey } = await createKey(join(root, "copy-key")), copy = join(root, "a.copy"), opened = join(root, "opened");
   const written = await writeCommunityCopy({ site: policy.installationId, publicKey: readPublicKey(await readFile(publicKey)),
@@ -72,11 +87,12 @@ export async function returnToNewServer(site: {
     maintenanceDirectory, resourceDirectory, outputDirectory, ...Object.values(policy.graph.stateRoots),
     ...["operator", "dance-renderer", "telegram"].map((name) => join(root, "data", name))])
     await mkdir(path, { recursive: true, mode: 0o700 });
+  await chmod(join(root, "setup"), 0o755); // As setup makes it.
   await put(policy.graph.probePlanFile, probes);
   const copySha256 = "a".repeat(64);
   await put(join(opened, "copy-sha256"), copySha256 + "\n"); // The receiving script does it.
-  await placeHostReturn({ opened, copySha256, state: root, keys: join(root, "keys"), setup: join(root, "setup"),
-    hostname: site.hostname, serverIpv4: "127.0.0.9", oldServer: "127.0.0.4" });
+  assert("placed" in await placeHostReturn({ opened, copySha256, state: root, keys: join(root, "keys"), setup: join(root, "setup"),
+    hostname: site.hostname, serverIpv4: "127.0.0.9", oldServer: "127.0.0.4", migrationPlan: policy.graph.migrationPlanFile }));
   const now = Date.now(), body: Web2RuntimeBindingPolicy = { ...policy, target, issuedAt: now - 60_000, expiresAt: now + 86_400_000,
     hostFingerprint: canonicalDigest({ machineId: (await readFile("/etc/machine-id", "utf8")).trim(), daemonId: target.daemonId,
       installationId: policy.installationId, stateRoot: target.stateRoot }) };

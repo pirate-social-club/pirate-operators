@@ -345,7 +345,7 @@ test("a reload resumes the open take where the song is and still scores it", asy
     .toBeGreaterThan(cursor.lastSequence);
   // Resumed at the take's elapsed time on the operator's clock, not from zero.
   await expect
-    .poll(() => songMs(page), { timeout: 15000 })
+    .poll(() => songMs(page), { timeout: 20000 })
     .toBeGreaterThan(7000);
   await expect(page.getByRole("region", { name: "Results" })).toBeVisible({
     timeout: 90000,

@@ -385,7 +385,7 @@ export const ResultUnavailable: Story = {
   args: {
     ...PausedPrimed.args,
     singingStatus: "active",
-    centeredStatus: { title: "Couldn’t load your result", tone: "retryable", error: true },
+    centeredStatus: { title: "Couldn’t load your result", tone: "failed", error: true },
     centeredStatusAction: { label: "Check again", onClick: fn() },
   },
   play: async ({ canvasElement, args }) => {

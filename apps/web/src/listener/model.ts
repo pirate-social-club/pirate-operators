@@ -25,11 +25,14 @@ export interface ListenerCommunitySummary {
   readonly coverUrl?: string;
 }
 
+/** A list in its order, with null for a song that this page cannot show. */
+export type ListenerRows = readonly (PublicSongView | null)[];
+
 export interface ListenerSnapshot {
   readonly boot: CommunityClientConfig;
   readonly community: ListenerCommunitySummary;
   readonly feed: CommunityFeed;
-  readonly skippedPostCount: number;
+  readonly rows: ListenerRows;
   readonly authors?: ShellPostAuthors;
 }
 
@@ -356,10 +359,12 @@ function parseSongView(
   };
 }
 
-/** The songs of a list that this page can show. */
-function parseSongs(origin: string, communityId: string, rows: readonly unknown[]) {
-  const posts: PublicSongView[] = [];
-  for (const row of rows) {
+function parseSongs(
+  origin: string,
+  communityId: string,
+  raw: readonly unknown[],
+) {
+  const rows = raw.map((row) => {
     // Optional identity fields are authoritative even on an unusable post.
     for (const part of [row, isRecord(row) ? row.manifest : undefined]) {
       if (
@@ -370,10 +375,9 @@ function parseSongs(origin: string, communityId: string, rows: readonly unknown[
       )
         throw new Error("invalid_public_feed");
     }
-    const song = parseSongView(origin, row);
-    if (song) posts.push(song);
-  }
-  return posts;
+    return parseSongView(origin, row);
+  });
+  return { rows, posts: rows.filter((song) => song !== null) };
 }
 
 async function fetchPublicAuthors(
@@ -470,7 +474,7 @@ export async function fetchListenerCommunity(
     throw new Error("invalid_public_feed");
   }
 
-  const posts = parseSongs(origin, boot.communityId, rawFeed.posts);
+  const { rows, posts } = parseSongs(origin, boot.communityId, rawFeed.posts);
   const authors =
     posts.length > 0
       ? await fetchPublicAuthors(
@@ -497,7 +501,7 @@ export async function fetchListenerCommunity(
         ? { coverUrl: origin + COMMUNITY_COVER_PATH }
         : {}),
     },
-    skippedPostCount: rawFeed.posts.length - posts.length,
+    rows,
     feed: {
       schema: "pirate.community-feed/1",
       communityId: boot.communityId,
@@ -509,6 +513,7 @@ export async function fetchListenerCommunity(
 }
 
 export interface ListenerSongs {
+  readonly rows: ListenerRows;
   readonly posts: readonly PublicSongView[];
   /** Only the authors that were not known yet. */
   readonly authors?: ShellPostAuthors;
@@ -524,12 +529,13 @@ async function readSongs<T>(
   signal?: AbortSignal,
 ) {
   const { canonicalOrigin, communityId } = boot,
-    { rows, ...rest } = rowsOf(
+    { rows: raw, ...rest } = rowsOf(
       await fetchPublicJson<unknown>(fetcher, canonicalOrigin + path, signal, 20_000),
     ),
-    posts = parseSongs(canonicalOrigin, communityId, rows);
+    { rows, posts } = parseSongs(canonicalOrigin, communityId, raw);
   return {
     ...rest,
+    rows,
     posts,
     authors: await fetchPublicAuthors(
       canonicalOrigin,
@@ -568,7 +574,8 @@ export const fetchOlderSongs = (
     signal,
   );
 
-/** One song, however old. Null when the community does not have it (any more). */
+/** One song, however old. Null when the community does not have it (any more),
+ * and no song when this page does not know its format. */
 export async function fetchLinkedSong(
   snapshot: ListenerSnapshot,
   postId: string,
@@ -585,7 +592,7 @@ export async function fetchLinkedSong(
       fetcher,
       signal,
     );
-    if (found.posts[0]?.manifest.postId !== postId)
+    if (found.posts.some((song) => song.manifest.postId !== postId))
       throw new Error("invalid_public_song");
     return found;
   } catch (error) {

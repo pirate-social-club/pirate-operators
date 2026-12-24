@@ -2,7 +2,7 @@
 // admission buffer checks, durable restart recovery, single-flight observation,
 // and loopback HTTPS /api/capabilities verification.
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { createPublicClient, createWalletClient, http, keccak256, recoverTypedDataAddress, stringToHex, type Hex } from "viem";
@@ -195,6 +195,7 @@ async function createDockerStub(
 ) {
   const statePath = join(root, "docker-state.json");
   const logPath = join(root, "docker-log.jsonl");
+  const holdPath = join(root, "docker-hold");
   const configObj = {
     Labels: {
       "io.pirate.installation": installationId,
@@ -212,7 +213,7 @@ async function createDockerStub(
 
   const scriptPath = join(root, "fake-docker.mjs");
   const script = `#!${process.execPath}
-import { readFileSync, writeFileSync, appendFileSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, writeFileSync, appendFileSync } from "node:fs";
 import { hostname } from "node:os";
 
 const STATE_PATH = ${JSON.stringify(statePath)};
@@ -251,6 +252,10 @@ if (cmd[0] === "info") {
   const s = load();
   process.stdout.write(s.containerId + "\\n");
 } else if (cmd[0] === "inspect") {
+  const held = ${JSON.stringify(holdPath + "ing")};
+  let mine = false;
+  try { renameSync(${JSON.stringify(holdPath)}, held); mine = true; } catch {}
+  while (mine && existsSync(held)) await new Promise((r) => setTimeout(r, 20));
   const s = load();
   const row = {
     Id: s.containerId,
@@ -329,6 +334,15 @@ if (cmd[0] === "info") {
     readState,
     writeState,
     readLogs,
+    /** The next question about the container gets no answer until it is released.
+     * Later ones are answered. */
+    async holdNextAnswer() {
+      await writeFile(holdPath, "", { mode: 0o600 });
+      return {
+        held: () => existsSync(holdPath + "ing"),
+        release: () => rm(holdPath + "ing", { force: true }),
+      };
+    },
   };
 }
 
@@ -415,6 +429,7 @@ test("loopback HTTPS capability probe handles false-to-true warmup, >5s delayed 
   type ProbeMode =
     | "boot_and_warmup"
     | "delayed_true"
+    | "many_songs_without_dance"
     | "persistent_false"
     | "string_true"
     | "wrong_schema"
@@ -495,6 +510,22 @@ test("loopback HTTPS capability probe handles false-to-true warmup, >5s delayed 
             );
         }, 5_500);
         res.once("close", () => clearTimeout(timer));
+        return;
+      }
+      if (mode === "many_songs_without_dance") {
+        res
+          .writeHead(200, { "content-type": "application/json" })
+          .end(
+            JSON.stringify({
+              schema: "pirate.community-capabilities/1",
+              upload: true,
+              publication: true,
+              danceSongs: {
+                off: Array.from({ length: 10_000 }, (_, i) => "0x" + i.toString(16).padStart(64, "0")),
+                unsupported: [],
+              },
+            }),
+          );
         return;
       }
       if (mode === "persistent_false") {
@@ -584,6 +615,11 @@ test("loopback HTTPS capability probe handles false-to-true warmup, >5s delayed 
   const delayed = await waitForPublishingCapabilities(ingress, async () => {}, 10_000);
   assert.deepEqual(delayed, { upload: true, publication: true });
   assert.equal(seen, 1, "single slow successful capability call completed without socket timeout");
+
+  // The answer names each song with Dance off, so it grows with the songs.
+  mode = "many_songs_without_dance";
+  const many = await waitForPublishingCapabilities(ingress, async () => {}, 5_000);
+  assert.deepEqual(many, { upload: true, publication: true });
 
   // 3. Persistent false booleans retry until budget expires, then fail closed as inactive.
   mode = "persistent_false";
@@ -3410,5 +3446,106 @@ test(
     assert.equal(observed.state, "running");
     const { stopCount, startCount } = await h.docker.readState();
     assert.deepEqual([stopCount, startCount], [1, 1]);
+  },
+);
+
+// The service's watcher and an approval want the same lock. Ways it can go wrong:
+// 1. The approval is refused because the watcher is looking at that moment.
+// 2. A second operation is let in as well, or waits behind the first.
+// 3. A watcher that hangs holds the approval for minutes.
+// 4. A refused approval has changed something, or cannot be repeated.
+async function approvalWhileWatcherLooks(t: TestContext, approval: 3 | 4) {
+  const offline = approval === 4 ? await renewalInstallation() : undefined;
+  const h = await createInstallationHarness(t, offline
+    ? { offline, practice: renewalPractice(offline.draft, tmpdir()) } : {});
+  if (offline) {
+    offline.register();
+    await offline.retainFirst(join(h.planDir, "wizard"));
+    await h.writeSignedActivation(1, offline.first);
+  }
+  const application = spawn("sleep", ["600"], { stdio: "ignore" });
+  t.after(() => { application.kill("SIGKILL"); });
+  await once(application, "spawn");
+  await h.docker.writeState({ ...(await h.docker.readState()), pid: application.pid! });
+  await h.firstService.shutdownService();
+  const { service } = await h.openService();
+  t.after(() => service.shutdownService().catch(() => {}));
+  await service.resumeOriginal();
+  const digest = offline ? await h.activatePractice() : await h.writeSignedActivation(1);
+
+  // Somebody restarts the container. The watcher sees another process and asks Docker.
+  const before = await h.docker.readState();
+  const { held, release } = await h.docker.holdNextAnswer();
+  t.after(release);
+  await h.docker.writeState({ ...before, pid: process.pid });
+  application.kill("SIGKILL");
+  const deadline = Date.now() + 30_000;
+  while (!held()) {
+    assert(Date.now() < deadline, "the watcher did not look");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  const kind = offline ? "private-practice" : "publishing";
+  const record = (name: string) => join(h.planDir, `web2-${kind}-activation-${name}.json`);
+  const restarts = async () => {
+    const { stopCount, startCount } = await h.docker.readState();
+    return [stopCount - before.stopCount, startCount - before.startCount];
+  };
+  return {
+    service, selection: h.selection, release, record, restarts,
+    activate: () => offline ? service.activatePrivatePractice!(h.selection, digest)
+      : service.activatePublishing!(h.selection, digest),
+    async appliedOnce() {
+      assert.equal(JSON.parse(await readFile(record("applied"), "utf8")).activationDigest, digest);
+      assert.deepEqual(await restarts(), [1, 1]);
+    },
+  };
+}
+const inProgress = /web2_installation_operation_in_progress/;
+
+test(
+  "approval 4 waits for the service's own watcher",
+  { timeout: 365_000 },
+  async (t) => {
+    const { activate, release, appliedOnce } = await approvalWhileWatcherLooks(t, 4);
+    const activation = activate();
+    activation.catch(() => {});
+    await new Promise((resolve) => setTimeout(resolve, 3_000));
+    await release();
+    assert.equal((await activation).state, "running");
+    await appliedOnce();
+  },
+);
+
+test(
+  "of two operations that wait for the service's own watcher only the first goes on",
+  { timeout: 365_000 },
+  async (t) => {
+    const { service, selection, activate, release, appliedOnce } = await approvalWhileWatcherLooks(t, 3);
+    const both = Promise.allSettled([activate(), service.checkPublishingActivation!(selection)]);
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    await release();
+    const [first, second] = await both;
+    assert(first.status === "fulfilled", String((first as PromiseRejectedResult).reason));
+    assert.equal(first.value.state, "running");
+    assert(second.status === "rejected", "the second operation ran as well");
+    assert.match(String(second.reason), inProgress);
+    await appliedOnce();
+  },
+);
+
+test(
+  "approval 4 is refused after a short wait for a watcher that hangs, and the same approval then finishes",
+  { timeout: 365_000 },
+  async (t) => {
+    const { activate, release, record, restarts, appliedOnce } = await approvalWhileWatcherLooks(t, 4);
+    const asked = performance.now();
+    await assert.rejects(activate(), inProgress);
+    const waited = performance.now() - asked;
+    assert(waited > 9_000 && waited < 60_000, `it waited ${Math.round(waited)} ms`);
+    assert.deepEqual(await restarts(), [0, 0]);
+    for (const name of ["restart", "applied"]) await assert.rejects(lstat(record(name)), { code: "ENOENT" });
+    await release();
+    assert.equal((await activate()).state, "running");
+    await appliedOnce();
   },
 );

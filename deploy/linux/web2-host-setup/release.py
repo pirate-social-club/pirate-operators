@@ -389,7 +389,8 @@ class ReleaseSteps(SpaceSteps):
             self.directory(self.state / name)
         self.directory(self.release.parent)
         for name in ("", "roles", "agent", "agent/socket", "agent/control", "agent/handoff", "signed", "drawing",
-                     *(["redirect"] if "hnsHostname" in self.c else [])):
+                     # A return can stop before the copy is in place, and get its name after that.
+                     *(["redirect"] if {"hnsHostname", "returning"} & self.c.keys() else [])):
             self.directory(self.keys / name)
         self.write(self.state / "inputs/ingress-ca.pem", b"".join(Path(p).read_bytes() for p in self.h.roots), owned=True)
         entry = self.h.tmpfiles / f"pirate-web2-{self.id}.conf"

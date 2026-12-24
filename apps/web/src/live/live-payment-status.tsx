@@ -36,19 +36,23 @@ export function ShareLink(props: {label: string; route: "live-payment" | "live-i
   </label>;
 }
 
-function CopyPaymentLink(props: { handle: string }) {
+export function CopyLink(props: {
+  route: "live-payment" | "live-invite"; handle: string; variant?: "secondary";
+  words?: { copy: string; copied: string; field: string };
+}) {
+  const words = () => props.words ?? { copy: "Copy payment link", copied: "Copied", field: "Payment link" };
   const [state, setState] = createSignal<"ready" | "copied" | "select">("ready");
   const copy = async () => {
     try {
-      await navigator.clipboard.writeText(location.origin + "/#/live-payment/" + props.handle);
+      await navigator.clipboard.writeText(location.origin + "/#/" + props.route + "/" + props.handle);
       setState("copied");
     } catch { setState("select"); }
   };
   return <Show when={state() !== "select"} fallback={
-    <ShareLink label="Payment link" route="live-payment" handle={props.handle} />
+    <ShareLink label={words().field} route={props.route} handle={props.handle} />
   }>
-    <Button class="w-full" size="lg" variant="secondary" onClick={() => void copy()}>
-      {state() === "copied" ? "Copied" : "Copy payment link"}
+    <Button class="w-full" size="lg" variant={props.variant} onClick={() => void copy()}>
+      {state() === "copied" ? words().copied : words().copy}
     </Button>
   </Show>;
 }
@@ -160,6 +164,8 @@ function OtherWallet(props: { press: () => void }) {
   </Button>;
 }
 
+const streamRow = (title: string | undefined) => title ? [["Live stream", title] as const] : [];
+
 const confirmationWindowMs = 5 * 60_000;
 const dontPayAgain = "Don’t pay again.";
 /** A new community takes no payment before its registration is final. */
@@ -176,6 +182,8 @@ export function LiveOrder(props: {
   ready?: (tx: string) => void;
   released?: () => void;
   leave: () => void;
+  /** What the payer pays for. */
+  title?: string;
   /** The host's own stream. Its link can go to a sponsor while nothing is paid. */
   share?: { title: string; warning?: string };
 }) {
@@ -233,12 +241,13 @@ export function LiveOrder(props: {
   }
   onSettled(() => { void read(); });
 
-  // One payer for one order and account, whatever its status becomes.
+  // One payer for one order and account, whatever its status becomes. The host's
+  // page pays nothing: it asks for no order to sign and reads no wallet.
   const terms = createMemo(() => loaded()?.value);
   const account = createMemo(() => props.payer?.toLowerCase());
   const payer = createMemo<StoragePayer | undefined>(() => {
     const value = terms(), address = account();
-    if (!value || !address || replaced()) return;
+    if (!value || !address || replaced() || props.share) return;
     return untrack(() => createStoragePayer({
       handle: props.handle, terms: value.funding, client: props.client, payer: address, current: props.current,
       canPay: () => !!view()?.canPay,
@@ -361,13 +370,13 @@ export function LiveOrder(props: {
   const done = { label: "Done", press: () => props.leave() };
 
   /** The amount, with what it costs and until when. */
-  function price(value: Public, button?: Screen["button"], fee = "Paid in xDAI", step?: string): Screen {
+  function price(value: Public, button?: Screen["button"], fee = "Paid in xDAI", step?: string, detail?: string): Screen {
     return {
       amount: true, title: storagePrice(value.funding.amountDisplay) + " xBZZ",
       // Only here can someone still pay, so the warning goes before the usual line.
-      detail: props.share?.warning || "For this live stream and its replay",
+      detail: detail || props.share?.warning || "For this live stream and its replay",
       rows: [
-        ...(props.share && !step ? [["Live stream", props.share.title] as const] : []),
+        ...streamRow(props.share?.title ?? props.title),
         ...(step ? [["Step", step] as const] : []),
         ["Fee", fee], ["Price held until", time(value.funding.expiresAtMs, true)],
         // The storage runs from the payment. Paid too early, it ends too soon.
@@ -382,7 +391,7 @@ export function LiveOrder(props: {
     switch (step.kind) {
       case "looking": return step.again ? { mark: "waiting", title: "Checking your payment", detail: youCanLeave } : price(value, { label: "Pay" });
       case "ready": return price(value, { label: "Pay", press: () => void current.pay() });
-      case "elsewhere": return props.share ? price(value) : notFound({ label: "Check again", press: current.again });
+      case "elsewhere": return notFound({ label: "Check again", press: current.again });
       case "working":
         if (step.on === "payment") return { mark: "waiting", title: "Checking your payment", detail: youCanLeave };
         if (step.on === "price") return { mark: "waiting", title: "Getting the price", detail: step.asked ? undefined : "Nothing was sent." };
@@ -417,6 +426,10 @@ export function LiveOrder(props: {
     const now = view()!, current = payer();
     const said: Screen = now.message;
     if (now.refused === "not_found") return notFound(again);
+    // The host's price and link still hold. Only whether it is paid cannot be read.
+    if (now.refused === "sign_in" && props.share && now.open)
+      return price(value, props.signIn ? { label: "Sign in", press: props.signIn } : again, undefined, undefined,
+        "Sign in again to see when it’s paid.");
     if (now.refused === "sign_in") return { mark: "recoverable", title: "Sign in again",
       detail: "Then this payment can be checked.", button: props.signIn ? { label: "Sign in", press: props.signIn } : again };
     if (now.refused === "unchecked")
@@ -427,7 +440,8 @@ export function LiveOrder(props: {
       : { mark: "done", title: "Paid", detail: "The host can go live now.", button: done };
     // A request that is open in the wallet stays in view when the price runs out.
     if (current && !now.sent && (now.open || current.step().kind === "working")) return payScreen(current, value);
-    if (now.open) return price(value, props.signIn && { label: "Sign in to pay", press: props.signIn });
+    // The host's account cannot pay, so signing in here would lead nowhere.
+    if (now.open) return price(value, !props.share && props.signIn ? { label: "Sign in to pay", press: props.signIn } : undefined);
     if (now.failed) {
       const until = value.funding.expiresAtMs, after = until > Date.now() ? " after " + time(until, false) : "";
       return { mark: "failed", title: "Payment failed",
@@ -456,11 +470,7 @@ export function LiveOrder(props: {
     return view()?.tx ?? (view()?.open && step?.kind === "approval" ? step.hash : undefined);
   };
   /** The link can still be sent while nobody has begun to pay. */
-  const shares = () => {
-    const step = payer()?.step();
-    return !!props.share && !!view()?.open && step?.kind !== "working" && step?.kind !== "approval" &&
-      !(step?.kind === "problem" && step.about.sent);
-  };
+  const shares = () => !!props.share && !!view()?.open;
   /** This wallet cannot pay the order, and nothing was sent from it. */
   const wrongWallet = () => {
     const step = payer()?.step(), now = view();
@@ -479,7 +489,7 @@ export function LiveOrder(props: {
     {value => <PayFrame onClose={props.leave} held={held()} screen={screen(value)} tx={tx()} extra={<>
       <Show when={shares()}>
         <Show when={props.share?.warning && !screen(value).amount}><p class="text-center text-muted-foreground">{props.share?.warning}</p></Show>
-        <CopyPaymentLink handle={props.handle} />
+        <CopyLink route="live-payment" handle={props.handle} variant="secondary" />
       </Show>
       <Show when={wrongWallet() && props.otherWallet}>
         {press => <OtherWallet press={press()} />}
@@ -492,6 +502,7 @@ const shortAddress = (address: string) => address.slice(0, 6) + "…" + address.
 
 export function LivePaymentPage(props: {
   route: string; community: string; session: Pick<CommunitySessionView, "mossAddress" | "csrf"> | null;
+  title?: string;
   signIn: () => void; otherWallet?: () => void; leave: () => void;
 }) {
   const route = props.route;
@@ -524,9 +535,10 @@ export function LivePaymentPage(props: {
     const line = "Reserve with the account that pays.";
     if (!session) return { title: "Reserve storage", detail: line, button: { label: "Sign in", press: props.signIn } };
     const press = () => void reserve();
+    const rows = [...streamRow(props.title), ["Wallet", shortAddress(session.mossAddress)] as const];
     switch (reserving()) {
-      case "ready": return { title: "Reserve storage", detail: line, rows: [["Wallet", shortAddress(session.mossAddress)]], button: { label: "Reserve", press } };
-      case "waiting": return { title: "Reserve storage", detail: line, button: { label: "Reserve" } };
+      case "ready": return { title: "Reserve storage", detail: line, rows, button: { label: "Reserve", press } };
+      case "waiting": return { title: "Reserve storage", detail: line, rows, button: { label: "Reserve" } };
       case "reserved": return { mark: "done", title: "Reserved", detail: "Ask the host for the payment link.",
         button: { label: "Done", press: () => props.leave() } };
       case "settling": return { mark: "recoverable", title: "Couldn’t get the price", detail: "Try again in a few minutes.",
@@ -544,7 +556,7 @@ export function LivePaymentPage(props: {
   };
   return <Show when={route.startsWith("#/live-invite/")} fallback={
     <LiveOrder client={client} community={props.community} handle={handle} leave={props.leave}
-      payer={session?.mossAddress} current={current} signIn={props.signIn} otherWallet={props.otherWallet} />
+      payer={session?.mossAddress} current={current} signIn={props.signIn} otherWallet={props.otherWallet} title={props.title} />
   }>
     <PayFrame screen={screen()} onClose={props.leave} extra={
       <Show when={session && reserving() === "ready" && props.otherWallet}>

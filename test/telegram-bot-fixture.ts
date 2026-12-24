@@ -1,7 +1,10 @@
 import type { TelegramManagedPublication } from "../services/telegram-managed-publication.ts";
 import { sha256 } from "viem";
 import { actor, linkFixture } from "./telegram-fixture.ts";
-import { TelegramTrialLessons } from "../services/telegram-trial.ts";
+import {
+  TELEGRAM_GUEST_LIMITS,
+  TelegramTrialLessons,
+} from "../services/telegram-trial.ts";
 import {
   TelegramTrialSpeech,
   type TelegramSpeechAdmission,
@@ -29,6 +32,8 @@ export async function botFixture(
   options: {
     path?: string;
     dailySpeech?: number;
+    /** Speak as the installed bot does, which links no accounts. */
+    guestsOnly?: boolean;
     providerReceipts?: Map<string, { text: string; language: string }>;
     snapshot?: { key: string; value: string }[];
   } = {},
@@ -181,8 +186,8 @@ export async function botFixture(
     },
   } satisfies import("../packages/study/speech-transcriber.ts").StudyTranscriber;
   const trial = new TelegramTrialLessons(grants, catalog, {
-    perUserDailySpeech: options.dailySpeech ?? 20,
-    maxOpenLessons: 3,
+    ...TELEGRAM_GUEST_LIMITS,
+    ...(options.dailySpeech ? { perUserDailySpeech: options.dailySpeech } : {}),
   });
   const linked: TelegramLinkedStudyPort = Object.fromEntries(
     ["start", "get", "answer", "recover", "personal"].map((key) => [
@@ -254,6 +259,9 @@ export async function botFixture(
     catalog,
     linked,
     origin: "https://community.example",
+    ...(options.guestsOnly
+      ? { linkingAvailable: false, combineVoicePrompt: true }
+      : {}),
   });
   let botOptions = {
       views,

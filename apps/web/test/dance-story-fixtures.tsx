@@ -13,6 +13,7 @@ import {
   VideoCaptureError,
 } from "../src/dance/source/platform/capture-failure.ts";
 import { DanceClientError } from "../src/dance/client.ts";
+import { MediaHttpError } from "../src/media/client.ts";
 import {
   captureFixture,
   consent,
@@ -50,6 +51,7 @@ export type TakeFailureMode =
   | "take_turned"
   | "take_left"
   | "take_unusable"
+  | "take_refused"
   | "storage_full";
 // The capture layer's own errors, with its messages (platform/capture.ts), and
 // the browser's error when an IndexedDB write runs out of space.
@@ -71,7 +73,9 @@ const takeFailure = (mode: TakeFailureMode): Error =>
               "invalid_media",
               "This video’s format isn’t supported. Record it here or choose another.",
             )
-          : new DOMException("browser text", "QuotaExceededError");
+          : mode === "take_refused"
+            ? new MediaHttpError(429, "media_capacity_full_unfinished")
+            : new DOMException("browser text", "QuotaExceededError");
 const takeFails = (mode: DanceStoryMode): mode is TakeFailureMode =>
   mode.startsWith("take_") || mode === "storage_full";
 const fixtureUrl = new URL(

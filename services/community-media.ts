@@ -55,6 +55,7 @@ import { postGone } from "./replaced-posts.ts";
 /** What the chain has proved about one public clip. */
 export interface ProvedClip {
   readonly title: string;
+  readonly artist?: string;
   /** The published bytes, for a clip that is itself on the chain. */
   readonly published?: Awaited<ReturnType<typeof verifiedVideo>>;
   /** The block it was proved at. */
@@ -462,8 +463,9 @@ export class CommunityMedia {
       : await this.ports.repository.save(record, {
           state: "withdrawn",
           erasePending: true,
+          removedAt: this.ports.now(),
         });
-    await this.erase(removed);
+    await this.takeBack(removed);
     return this.statusOf(await this.ports.repository.get(id));
   }
   /** Trusted moderator entrypoint; HTTP adapter never accepts an actor assertion. */
@@ -480,8 +482,19 @@ export class CommunityMedia {
       : await this.ports.repository.save(record, {
           state: "revoked",
           erasePending: true,
+          removedAt: this.ports.now(),
         });
-    await this.erase(removed);
+    await this.takeBack(removed);
+  }
+  /** The saved state already keeps it from everybody here. Taking a sent video
+   * out of storage and off the chain takes many seconds, so the answer does not
+   * wait for that: `erasePending` lets the schedule finish it after a failure or
+   * a restart. One that was never sent has only local files, which free a place
+   * for the member's next upload before the answer. */
+  private async takeBack(removed: MediaRecord) {
+    const work = this.erase(removed);
+    if (removed.videoPost && this.ports.background) this.ports.background(work);
+    else await work;
   }
   erase(record: MediaRecord) {
     return eraseCommunityMedia(this, record);
@@ -572,7 +585,7 @@ export class CommunityMedia {
     requireMedia(record.purpose === "public-feed", "media_not_found", 404);
     if (record.publicationConsent) {
       const { song, published, block } = await this.publishedClip(record);
-      return { record, clip: { title: song.title, published, block } };
+      return { record, clip: { ...named(song), published, block } };
     }
     await this.presentable(record);
     const song = await this.usable(record);
@@ -581,7 +594,7 @@ export class CommunityMedia {
       "media_unavailable",
       410,
     );
-    return { record, clip: { title: song.title } };
+    return { record, clip: named(song) };
   }
   private async publishedClip(record: MediaRecord) {
     await this.presentable(record);
@@ -710,7 +723,7 @@ export class CommunityMedia {
     if (this.reuse) {
       await this.presentable(record, activeAuthors);
       const proof = await this.reuse.proof(record);
-      return proof && feedItem(record, proof.title);
+      return proof && feedItem(record, proof);
     }
     let song: PublishedMediaSong | undefined;
     if (record.publicationConsent) {
@@ -729,7 +742,7 @@ export class CommunityMedia {
       song = await this.usable(record);
     }
     if (!song || !(await this.visibility({ accountId: record.accountId }, song)).allowed) return;
-    return feedItem(record, song.title);
+    return feedItem(record, song);
   }
   /** The one video that a shared link names, under the feed's own rules. Unlike
    * there, a check that could not be made is an error, not a missing video. */
@@ -763,14 +776,16 @@ export class CommunityMedia {
   }
 }
 
-const feedItem = (record: MediaRecord, title: string): MediaFeedPage["items"][number] => ({
+/** What a clip says of its song. */
+const named = ({ title, artist }: Pick<ProvedClip, "title" | "artist">) => ({ title, ...(artist ? { artist } : {}) });
+const feedItem = (record: MediaRecord, song: Pick<ProvedClip, "title" | "artist">): MediaFeedPage["items"][number] => ({
   id: record.id,
   ...(record.videoPost?.transactionHash
     ? { postId: record.videoPost.postId, authorId: record.videoPost.authorId }
     : {}),
   songKey: record.songKey,
   songRevision: record.songRevision,
-  title,
+  ...named(song),
   readyAt: record.readyAt!,
   durationMs: record.rendition!.durationMs,
   playbackUrl: `/api/media/${record.id}/playback`,

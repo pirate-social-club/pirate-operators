@@ -154,7 +154,7 @@ except m.Stop as stop: print(json.dumps(stop.report))
     assert.deepEqual(await verify(false, { [path]: "1".repeat(64) }), { error: "setup_program_not_from_this_release" }, path);
 });
 
-async function composed(t: TestContext, features: HostFacts["features"]) {
+async function composed(t: TestContext, features: HostFacts["features"], release: { livePaid?: true } = {}) {
   const base = await root(t);
   await folders(base, "public", "state/inputs", "state/plans", "keys/roles", "tools", "bin");
   const identities = await createHostIdentities({ record: join(base, "public"), inputs: join(base, "state/inputs"),
@@ -164,7 +164,7 @@ async function composed(t: TestContext, features: HostFacts["features"]) {
   const directory = join(repo, "apps/community-wizard/infra/migrations");
   const names = communityMigrations(await readdir(directory), { rewards: true, ownerPublishing: true, v4: true, rewardClosure: true,
     media: true, dance: true, quicknet: true, privateDance: true, liveSwarm: true, studyGraderV5: true,
-    ...(supportsDrawing ? { drawingSender: true } : {}) });
+    ...(supportsDrawing ? { drawingSender: true } : {}), ...release });
   const { stdout } = await run("/usr/bin/python3", ["-B", join(linux, "split-migrations.py"), directory, JSON.stringify(names)],
     { maxBuffer: 64 * 1024 ** 2 });
   const migrations = JSON.parse(stdout) as { name: string; sha256: string }[];
@@ -342,6 +342,34 @@ test("speech limits that the services could not run are refused before there is 
     }, name);
 });
 
+// Ways this check can fail:
+// 1. A returned community falls back to its first units, or to some of them.
+// 2. The raise changes the signed limits, which the speech ledger then refuses for good.
+// 3. A raise that does not fit this services file is signed, or one without practice stops setup.
+test("speech units that upgrades had raised come back beside the signed limits", async t => {
+  const { compose, services } = await composed(t, ["study", "dance"]);
+  const raised = { speechDailyUnits: 90, speechMemberDailyUnits: 9, speechGuestDailyUnits: 20 };
+  const policy = (await compose({}, { speechUnits: raised })).provision.bindingPolicyBody;
+  assert.deepEqual({ ...policy, ...raised }, policy);
+  assert.deepEqual(policy.privatePracticeTemplate!.learning!.speechAdmission, services.learning!.speechAdmission);
+  const some = (await compose({}, { speechUnits: { speechMemberDailyUnits: 9 } })).provision.bindingPolicyBody;
+  assert.deepEqual([some.speechMemberDailyUnits, "speechDailyUnits" in some], [9, false]);
+  await assert.rejects(compose({}, { speechUnits: { speechDailyUnits: 49 } }), /web2_speech_units_invalid/);
+  const plain = await composed(t, ["dance"]);
+  assert(!("speechDailyUnits" in (await plain.compose({}, { speechUnits: raised })).provision.bindingPolicyBody));
+});
+
+// Ways to fail: a used site must first refill the first amount; a return asks for more than
+// a first setup did; a first setup asks for less than the services file says.
+test("a return asks the publisher for enough to post, and a first setup for the first amount", async t => {
+  const { compose } = await composed(t, []);
+  const asked = async (publisherMinimumWei: string, facts = {}) =>
+    (await compose({ funding: { publisherMinimumWei } }, facts)).funding.accounts[0]!.minimumWei;
+  assert.equal(await asked("10000000000000000"), "10000000000000000");
+  assert.equal(await asked("10000000000000000", { returning: true }), "100000000000000");
+  assert.equal(await asked("1000", { returning: true }), "1000");
+});
+
 test("a drawing sender composes with its key outside every state root", { skip: !supportsDrawing && "this release has no drawing sender" }, async t => {
   const { base, compose, services } = await composed(t, ["study", "karaoke", "rewards"]);
   await folders(base, "keys/drawing", "state/data/db");
@@ -427,6 +455,23 @@ test("a drawing sender that is also the controller is refused before anything is
       assert.equal(hostComposeError(error), "reward_drawing_wallet_role");
       return true;
     }));
+});
+
+test("the writer on this server fills in the Live values and joins the signed ingress", async t => {
+  const { compose } = await composed(t, ["live"], { livePaid: true });
+  const writer = { writerHost: "writer.example", gatewayHost: "gateway.example", paidOwner: "0x" + "7".repeat(40), siteNetwork: "172.18.0.0/16" };
+  const live = { hostWallet: "0x" + "9".repeat(40), gnosisRpcUrls: ["https://gnosis-a.example", "https://gnosis-b.example"] };
+  const policy = (await compose({ live }, { writer })).provision.bindingPolicyBody;
+  assert.deepEqual(policy.ingress!.writer, { writerHost: writer.writerHost, gatewayHost: writer.gatewayHost,
+    siteNetwork: writer.siteNetwork, siteIpv4: "203.0.113.10" });
+  const selected = policy.live as unknown as Record<string, unknown>;
+  assert.deepEqual([selected.swarmNodeUrl, selected.swarmGatewayUrl, selected.paidOwner],
+    ["https://writer.example", "https://gateway.example", writer.paidOwner]);
+  for (const origin of ["https://writer.example", ...live.gnosisRpcUrls]) assert(policy.graph.allowedOrigins.includes(origin), origin);
+  // Two sources for one value could disagree, and without a writer nothing is guessed.
+  await assert.rejects(compose({ live: { ...live, paidOwner: writer.paidOwner } }, { writer }));
+  await assert.rejects(compose({ live }));
+  assert.equal((await compose()).provision.bindingPolicyBody.ingress!.writer, undefined);
 });
 
 test("a services file for another community or feature selection is refused", async t => {
@@ -595,7 +640,7 @@ test("setup removes the provider key file on every exit", async t => {
   };
   assert.deepEqual(await attempt("finish"), { code: 0, killed: null, output: "" });
   // A run that stops says that the key has to be sent again.
-  const again = { recognitionKey: "Every run removes recognition-key.json, also one that stops. Send the key again, then run setup again." };
+  const again = { recognitionKey: "Every run removes recognition-key.json, also one that stops. The server removes it too when the last login of the account that sent it ends, so keep one open. Send the key again, then run setup again." };
   const paused = await attempt("pause"), refused = await attempt("refusal");
   assert.deepEqual([paused.code, JSON.parse(paused.output)], [3, { status: "some_pause", ...again }]);
   assert.deepEqual([refused.code, JSON.parse(refused.output)], [1, { error: "some_refusal", ...again }]);
@@ -683,6 +728,7 @@ class Accounts:
         return types.SimpleNamespace(pw_name=next(name for name in users if users[name] == number), pw_gid=number)
 sys.modules["web2_host_setup_host"].pwd = Accounts()
 class Machine(m.Host):
+    updates = type(m.Host.updates)(base / "system")
     setup = base / "s"
     def check(self): pass
     def own(self, path): pass

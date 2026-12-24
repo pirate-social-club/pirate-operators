@@ -9,6 +9,7 @@ import { createJSON, privateDirectory, syncDirectory } from "./backend-state.ts"
 import { RETURN_HOLD, type ReturnHold } from "../../services/return-hold-file.ts";
 import { otherSites, type OtherSite } from "./community-return-other-site.ts";
 import { readReturnedPlan, replaceReturnedPlan, type CommunityReturn, type ReturnMigrationPlan } from "./community-return-plan.ts";
+import { closedPaidOrders } from "./web2-live-paid-release.ts";
 import { settleCommunity, settleOperator, settleTelegram } from "./community-return-settle.ts";
 import { openSqliteD1 } from "./d1-sqlite.ts";
 import { readPrivateJSON, readPrivateText, type SignedRecord } from "./installed-records.ts";
@@ -71,9 +72,13 @@ async function disconnectBot(state: string, now: number) {
 export async function finishCommunityReturn(input: {
   maintenance: string; plans: string;
   /** The folders of the stores, as the signed release names them. */
-  stores: { database: string; telegram?: string; operator?: string };
+  stores: { database: string; objects?: string; telegram?: string; operator?: string };
   /** The original that this machine's setup wrote and signed. */
-  plan: string; migrationPlan: ReturnMigrationPlan; hostFingerprint: string;
+  plan: string; hostFingerprint: string;
+  /** With paid Live, as the signed release names them. */
+  live?: { paidOwner: string; hostWallet: string };
+  /** Read only for a return. */
+  migrationPlan(): Promise<ReturnMigrationPlan>;
   /** How many transactions the account has sent, from the chain. */
   transactions(address: string): Promise<number>;
   assertStopped(): Promise<void>;
@@ -97,6 +102,7 @@ export async function finishCommunityReturn(input: {
     site.own.length > 0 && site.old.length > 0 && site.accounts.operator, "community_return_site_invalid");
   assert(now - site.readAt >= APART, "community_return_too_early");
   await input.assertStopped();
+  const migrationPlan = await input.migrationPlan();
 
   const own = await returnedDatabase(input.stores.database), db = openSqliteD1(own);
   try {
@@ -114,16 +120,18 @@ export async function finishCommunityReturn(input: {
         // The next try compares with these, again after some minutes. So this
         // ends once the old server is destroyed, and never while it still sends.
         await replacePrivate(siteFile, { ...site, accounts: counts, readAt: (input.now ?? Date.now)() });
-        throw new Error("community_return_keys_in_use");
+        assert.fail("community_return_keys_in_use");
       }
     };
     await checked();
     await input.assertApproved(await web2NativeOriginal(input.plan)); // Before the first change.
-    const community = settleCommunity(own, now);
+    const closed = input.live && input.stores.objects
+      ? await closedPaidOrders(own, input.stores.objects, permit.body.durableScope, now, maintenance) : [];
+    const community = settleCommunity(own, now, input.live && { ...input.live, copySha256: guard.copySha256, closed });
     const telegram = (input.stores.telegram ? await databases(input.stores.telegram) : []).map((file) => settleTelegram(file, now));
     for (const file of input.stores.operator ? await databases(input.stores.operator) : []) settleOperator(file, site.accounts.operator.transactions);
     const botDisconnected = await disconnectBot(state, now);
-    const { replaced } = await replaceReturnedPlan({ db: d1, permit, plan: input.plan, migrationPlan: input.migrationPlan,
+    const { replaced } = await replaceReturnedPlan({ db: d1, permit, plan: input.plan, migrationPlan,
       hostFingerprint: input.hostFingerprint, kept, assertStopped: input.assertStopped,
       assertApproved: async (plan) => { await input.assertApproved(plan); await checked(); } });
     const hold: ReturnHold = { schema: "pirate.community-return-hold/1", copySha256: guard.copySha256,

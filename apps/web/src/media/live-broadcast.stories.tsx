@@ -114,10 +114,17 @@ function LiveBroadcastFixture(props: { failure?: Failure; paid?: boolean }) {
   );
 }
 
+const openCamera = async (canvas: ReturnType<typeof within>) => {
+  await userEvent.type(await canvas.findByLabelText("Live title"), "Saturday studio session");
+  await userEvent.click(canvas.getByRole("button", { name: "Continue" }));
+  await canvas.findByRole("heading", { name: "Saturday studio session" });
+};
 const goLive = async (canvasElement: HTMLElement) => {
   const canvas = within(canvasElement);
-  await userEvent.type(await canvas.findByLabelText("Live title"), "Saturday studio session");
-  await userEvent.click(canvas.getByRole("button", { name: "Go live" }));
+  await openCamera(canvas);
+  const start = canvas.getByRole("button", { name: "Go live" });
+  await waitFor(() => expect(start).toBeEnabled());
+  await userEvent.click(start);
   await canvas.findByText("You are live");
   return canvas;
 };
@@ -138,7 +145,7 @@ const meta = {
     docs: {
       description: {
         component:
-          "The standard host flow goes from camera preview to broadcast without checkout. Paid hosts check storage before opening the camera. See Live → Flows → Storage payment. These examples use a simulated camera and local data.",
+          "The standard host flow goes from the title to the camera and the broadcast without checkout. Paid hosts check storage before opening the camera. See Live → Flows → Storage payment. These examples use a simulated camera and local data.",
       },
     },
     viewport: {
@@ -152,13 +159,26 @@ const meta = {
 export default meta;
 type Story = StoryObj<typeof meta>;
 
+export const MobileTitle: Story = {
+  name: "Mobile title",
+  globals: { viewport: { value: "livePhone" } },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    const title = await canvas.findByLabelText("Live title");
+    await expect(canvas.getByRole("button", { name: "Continue" })).toBeDisabled();
+    await expect(canvasElement.querySelector("video")).toBeNull();
+    await userEvent.type(title, "Saturday studio session");
+    await expect(canvas.getByRole("button", { name: "Continue" })).toBeEnabled();
+  },
+};
+export const DesktopTitle: Story = { ...MobileTitle, name: "Desktop title", globals: { viewport: { value: "liveDesktop" } } };
 export const MobilePreview: Story = {
   name: "Mobile preview",
   globals: { viewport: { value: "livePhone" } },
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
-    const button = await canvas.findByRole("button", { name: "Go live" });
-    await expect(button).toBeDisabled();
+    await openCamera(canvas);
+    await waitFor(() => expect(canvas.getByRole("button", { name: "Go live" })).toBeEnabled());
     // This preview starts after any required storage reservation.
     await expect(canvas.queryByRole("region", { name: "Storage payment" })).toBeNull();
     await expect(canvas.queryByText(/payment|xBZZ|storage/i)).toBeNull();
@@ -169,7 +189,8 @@ export const DesktopPreview: Story = {
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
     await expect(canvas.getByRole("heading", { level: 1, name: "Broadcast studio" })).toBeInTheDocument();
-    await expect(await canvas.findByRole("button", { name: "Go live" })).toBeDisabled();
+    await openCamera(canvas);
+    await waitFor(() => expect(canvas.getByRole("button", { name: "Go live" })).toBeEnabled());
   },
   globals: { viewport: { value: "liveDesktop" } },
 };

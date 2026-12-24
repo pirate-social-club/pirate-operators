@@ -494,7 +494,7 @@ test.describe("practice link resilience", () => {
       }, { times: 1 });
       try {
         await page.goto(url);
-        await expect(page.getByText(kind === "study" ? "Loading Study" : "Loading karaoke", {exact: true}).filter({visible: true}).last()).toBeInViewport();
+        await expect(page.getByLabel(kind === "study" ? "Loading Study" : "Loading karaoke", {exact: true}).filter({visible: true}).last()).toBeInViewport();
         await expect(page.getByRole("button", { name: /^try again$/i })).toBeVisible({ timeout: 32_000 });
         expect(fixture.signInRequests).toEqual([]);
         await page.getByRole("button", { name: /^try again$/i }).click();

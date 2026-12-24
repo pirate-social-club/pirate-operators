@@ -1,19 +1,22 @@
 // What the app draws for a page state other than the page itself.
-import { Match, Switch } from "solid-js";
+import type { JSX } from "@solidjs/web";
+import { Match, Show, Switch } from "solid-js";
 import { CouldNotLoad, PageFrame, SignedOut } from "../ui/page-states.tsx";
 import { ListSkeleton } from "../ui/list-skeleton.tsx";
 import type { PageGate, PersonalPage } from "./page-state.ts";
 
-const HEADINGS: Record<PersonalPage, { title: string; path: string; inHeader?: boolean }> = {
-  wallet: { title: "Wallet", path: "/wallet", inHeader: true },
+const HEADINGS: Record<PersonalPage, { title: string; path: string; inHeader?: boolean; back?: string }> = {
+  wallet: { title: "Wallet", path: "/wallet" },
   profile: { title: "Profile", path: "/me", inHeader: true },
-  settings: { title: "Settings", path: "/settings" },
+  settings: { title: "Settings", path: "/settings", back: "#/account" },
   notifications: { title: "Notifications", path: "/notifications" },
   post: { title: "Post a song", path: "/publish" },
 };
 
 export function GateState(props: {
   gate: PageGate;
+  /** On a phone Settings has no header but its own, so its waits and failures carry it too. */
+  settings?: boolean;
   /** The failure was the connection itself. */
   offline?: boolean;
   detail?: string;
@@ -32,25 +35,44 @@ export function GateState(props: {
 }) {
   const failed = () => (props.gate.kind === "failed" ? props.gate : undefined);
   const signedOut = () => (props.gate.kind === "signed-out" ? props.gate : undefined);
+  const couldNotLoad = (thing: string) => (
+    <CouldNotLoad
+      thing={thing}
+      underTitle={props.settings}
+      offline={props.offline}
+      detail={props.detail}
+      busy={props.busy}
+      onRetry={props.onRetry}
+      onSignOut={props.onSignOut}
+    />
+  );
+  const inSettings = (children: JSX.Element) => (
+    <PageFrame title={HEADINGS.settings.title} routePath={HEADINGS.settings.path} backHref={HEADINGS.settings.back}>
+      {children}
+    </PageFrame>
+  );
   return (
     <Switch>
       <Match when={props.gate.kind === "loading"}>
-        <main class="mx-auto w-full max-w-[560px] px-4 pt-6 md:pt-12">
-          <ListSkeleton label="Loading" rows={5} />
-        </main>
+        <Show
+          when={props.settings}
+          fallback={
+            <main class="mx-auto w-full max-w-[560px] px-4 pt-6 md:pt-12">
+              <ListSkeleton label="Loading" rows={5} />
+            </main>
+          }
+        >
+          {inSettings(<ListSkeleton label="Loading" rows={5} />)}
+        </Show>
       </Match>
       <Match when={failed()}>
         {(state) => (
-          <main class="mx-auto w-full max-w-[560px] px-4">
-            <CouldNotLoad
-              thing={state().thing}
-              offline={props.offline}
-              detail={props.detail}
-              busy={props.busy}
-              onRetry={props.onRetry}
-              onSignOut={props.onSignOut}
-            />
-          </main>
+          <Show
+            when={props.settings}
+            fallback={<main class="mx-auto w-full max-w-[560px] px-4">{couldNotLoad(state().thing)}</main>}
+          >
+            {inSettings(couldNotLoad(state().thing))}
+          </Show>
         )}
       </Match>
       <Match when={signedOut()}>
@@ -59,6 +81,7 @@ export function GateState(props: {
             title={HEADINGS[state().page].title}
             routePath={HEADINGS[state().page].path}
             titleInHeader={props.titleInHeader && HEADINGS[state().page].inHeader}
+            backHref={HEADINGS[state().page].back}
             onClose={state().page === "post" ? props.onClose : undefined}
           >
             <SignedOut page={state().page} ended={props.ended} busy={props.busy} onSignIn={props.onSignIn}

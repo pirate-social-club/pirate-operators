@@ -10,9 +10,11 @@ import { setTimeout as pause } from "node:timers/promises";
 import type { KeyObject } from "node:crypto";
 import type { Writable } from "node:stream";
 import { backup, DatabaseSync } from "node:sqlite";
-import { DATABASES, FILES, leftOutReason, NEEDED_KEYS, type CopyRoot } from "./community-copy-files.ts";
+import { DATABASES, FILES, leftOutReason, NEEDED_KEYS, NEEDED_RECORDS, RENEWED, type CopyRoot } from "./community-copy-files.ts";
 import { copyWriter, databaseWhole, REPORT } from "./community-copy-format.ts";
 import { privateDirectory } from "./backend-state.ts";
+import { accountAddress, type HostIdentities } from "./web2-host-keys.ts";
+import { PUBLIC_RETENTION_MS } from "../../packages/community-media/validation.ts";
 import { readFilesystemSpace, UPGRADE_SPACE_RESERVE, type ReadFilesystemSpace } from "./web2-upgrade-space.ts";
 
 const WORK = /^copy-work-(\d+)$/;
@@ -111,6 +113,68 @@ function finishSnapshot(name: string, target: string) {
   } finally { db.close(); }
 }
 
+/** What must be in the store at `now`, by the rows that name it. The site removes
+ * unfinished uploads, old videos and old recordings, and keeps the rows of some of
+ * them. It removes the original of a video while it posts it, before the row says so. */
+const STORED: [tables: string[], query: string][] = [
+  [["media_submissions"], "SELECT object_key AS key, object_key AS object FROM media_submissions WHERE upload_state='sealed'"],
+  [["media_stems"], "SELECT object_key AS key, object_key AS object FROM media_stems WHERE state='sealed'"],
+  [["community_media"], `SELECT key, key AS object FROM (
+    SELECT json_extract(body,CASE WHEN state IN ('queued','processing') THEN '$.sourceKey' ELSE '$.renditionKey' END) AS key
+    FROM community_media WHERE state IN ('queued','processing','publishing') OR state='ready' AND expires_at>:now AND
+      (purpose='private-review' OR ready_at>:now-${PUBLIC_RETENTION_MS} OR json_extract(body,'$.danceIntent')='new_choreography'))
+    WHERE key IS NOT NULL`],
+  // One broadcast has thousands of files, so the answer names it once.
+  [["live_broadcasts", "live_swarm_publication_events"], `SELECT folder||'/swarm-version/'||printf('%08d',sequence)||'/'||path AS key, folder AS object FROM (
+    SELECT 'live/'||community_id||'/broadcast/'||broadcast_id AS folder, sequence, path
+    FROM live_swarm_publication_events JOIN live_broadcasts USING(community_id,broadcast_id)
+    WHERE admission_state IN ('live','ended') AND json_extract(broadcast_json,'$.replayUntilMs')>:now AND
+      json_extract(broadcast_json,'$.replayLostAtMs') IS NULL)`],
+  // What was paid for a Live that has not begun. Without its setup the Live cannot start.
+  [["live_paid_orders", "live_broadcasts"], `SELECT key, key AS object FROM (
+    SELECT 'live/'||community_id||'/setup/'||setup_id||'.json' AS key FROM live_paid_orders o
+    WHERE tx IS NOT NULL AND NOT EXISTS(SELECT 1 FROM live_broadcasts b WHERE b.community_id=o.community_id AND
+      b.setup_id=o.setup_id AND b.admission_state<>'unpublished'))`],
+];
+
+const IDENTITIES = "setup/public/identities.json";
+type Account = keyof HostIdentities["addresses"];
+/** Setup makes these keys once and checks them so again when a copy comes back: the
+ * length, and that an account's key gives the address that the identities name. */
+const KEYS = new Map<string, { length: number; account?: Account }>([
+  ...["channel", "media", "speech"].map(name => [`keys/roles/${name}.bin`, { length: 32 }] as const),
+  ["keys/roles/publisher.bin", { length: 32, account: "publisher" }], ["state/inputs/readback.key", { length: 64 }],
+  ...(["publisher", "operator", "live-feed"] as const).map(account => [`state/inputs/${account}.hex`, { length: 66, account }] as const),
+]);
+function keyWhole({ length, account }: { length: number; account?: Account }, body: Buffer, addresses: HostIdentities["addresses"]) {
+  if (body.length !== length || !account) return body.length === length;
+  try { return accountAddress(length === 32 ? Buffer.from("0x" + body.toString("hex")) : body) === addresses[account]; } catch { return false; }
+}
+async function accountAddresses(setup: string) {
+  const text = await readFile(join(setup, "public/identities.json"), "utf8").catch(error => {
+    if (absent(error)) throw new CopyRefused("copy_record_missing", { path: IDENTITIES });
+    throw error;
+  });
+  try {
+    const { addresses } = JSON.parse(text) as HostIdentities;
+    assert((["publisher", "operator", "live-feed"] as const).every(name => /^0x[0-9a-f]{40}$/.test(addresses[name])));
+    return addresses;
+  } catch { throw new CopyRefused("copy_record_damaged", { path: IDENTITIES }); }
+}
+/** The objects that the community's database names and the store's index does not. */
+function notIndexed(application: string, index: Set<string>, now: number) {
+  const db = new DatabaseSync(application, { readOnly: true }), gone = new Set<string>();
+  try {
+    for (const [tables, query] of STORED) {
+      if (!tables.every(table => db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(table) !== undefined)) continue;
+      const values: Record<string, number> = query.includes(":now") ? { now } : {};
+      for (const row of db.prepare(query).iterate(values))
+        if (!index.has(String(row.key))) gone.add(String(row.object));
+    }
+  } finally { db.close(); }
+  return [...gone];
+}
+
 /** An upgrade or a restore that is not finished. The database and the records can
  * then belong to different versions. */
 async function refuseUnfinished(state: string) {
@@ -151,6 +215,10 @@ function blobs(db: DatabaseSync) {
   assert(rows.every(([id]) => /^[0-9a-f]{1,128}$/.test(id)), "copy_object_index_invalid");
   return rows;
 }
+
+/** The names of all whole objects in the store. */
+const objectKeys = (db: DatabaseSync) => db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='_mf_objects'").get() === undefined
+  ? [] : db.prepare("SELECT key FROM _mf_objects").all().map(row => String(row.key));
 
 interface Source { path: string; name: string }
 
@@ -200,6 +268,7 @@ export async function writeCommunityCopy(input: {
     // Without it the copy would look whole and could not bring the community back.
     for (const path of wantedKeys) throw new CopyRefused("copy_key_outside_folders", { path });
     for (const path of NEEDED_KEYS) if (!files.some(row => row.name === path)) throw new CopyRefused("copy_key_missing", { path });
+    for (const [path, pattern] of NEEDED_RECORDS) if (!files.some(row => pattern.test(row.name))) throw new CopyRefused("copy_record_missing", { path });
     return { databases, files, blobFolders, leftOut };
   }
 
@@ -210,6 +279,7 @@ export async function writeCommunityCopy(input: {
     if (free < needed) throw new CopyRefused("copy_space_insufficient", { freeBytes: free, neededBytes: needed });
   }
   await room((await scan()).databases);
+  const addresses = await accountAddresses(setup);
 
   const writer = copyWriter(input.out, input.site, input.publicKey);
   let count = 0;
@@ -219,7 +289,8 @@ export async function writeCommunityCopy(input: {
   });
   /** A small file that the site writes in place can change while it is read. */
   async function addFile(name: string, path: string) {
-    if ((await size(path)) > 16 * 1024 ** 2) return add(name, await openSource(path));
+    const key = KEYS.get(name);
+    if (!key && (await size(path)) > 16 * 1024 ** 2) return add(name, await openSource(path));
     for (let attempt = 1; ; attempt++) {
       let body: Buffer;
       try {
@@ -230,10 +301,12 @@ export async function writeCommunityCopy(input: {
         });
       } catch (error) {
         if (absent(error) && (NEEDED_KEYS.includes(name) || input.policy.keys.includes(path))) throw new CopyRefused("copy_key_missing", { path: name });
+        if (absent(error) && NEEDED_RECORDS.some(([, pattern]) => pattern.test(name))) throw new CopyRefused("copy_record_missing", { path: name });
         if (absent(error)) { removed.push({ path: name, reason: REMOVED }); return; }
         if (attempt === 5 || (error as Error).message !== "copy_source_changed") throw error;
         continue;
       }
+      if (key && !keyWhole(key, body, addresses)) throw new CopyRefused("copy_key_damaged", { path: name });
       await writer.file(name, body.length, [body]);
       count++;
       return;
@@ -266,7 +339,7 @@ export async function writeCommunityCopy(input: {
       const { databases, files, blobFolders, leftOut } = await scan();
       if (round > 1) await room(databases);
       const { held, release } = holdMoment(databases);
-      let named: Map<string, { object: string; size: number }>;
+      let named: Map<string, { object: string; size: number }>, stored: Set<string>;
       try {
         named = new Map(held.filter(row => row.name.startsWith(`state/${OBJECTS}/`)).flatMap(row => blobs(row.db)));
         const wanted = [...named.keys()].filter(id => !copied.has(id) && !lost(id));
@@ -286,10 +359,15 @@ export async function writeCommunityCopy(input: {
           if (blob) late.push({ id, ...blob }); else missed(id);
         }
         if (late.length < wanted.filter(id => !lost(id)).length) { await closeLate(); continue; }
+        stored = new Set(held.filter(row => row.name.startsWith(`state/${OBJECTS}/`)).flatMap(row => objectKeys(row.db)));
         for (const [number, { db }] of held.entries()) await snapshotDatabase(db, join(work, String(number)));
       } finally { release(); }
-      const application = [...databases.entries()].filter(([number, row]) => finishSnapshot(row.name, join(work, String(number)))).map(([, row]) => row.name);
-      if (application.length !== 1) throw new CopyRefused("copy_community_database_not_one", { found: application });
+      const application = [...databases.entries()].filter(([number, row]) => finishSnapshot(row.name, join(work, String(number))));
+      if (application.length !== 1) throw new CopyRefused("copy_community_database_not_one", { found: application.map(([, row]) => row.name) });
+      // Without the disk of the media the store makes a new index at the first request, and
+      // the site soon fills it again. Only the community's own rows say what was in the old one.
+      const unnamed = notIndexed(join(work, String(application[0]![0])), stored, Date.now());
+      const indexGone = !databases.some(row => row.name.startsWith(`state/${OBJECTS}/`)) && (blobFolders.length > 0 || unnamed.length > 0);
 
       await writer.file(STEPS, input.steps.length, [input.steps]); count++;
       for (const row of files) await addFile(row.name, row.path);
@@ -305,6 +383,10 @@ export async function writeCommunityCopy(input: {
         lost(id) ? [[object, "its file is missing on the server"]]
           : lengths.get(id) !== length ? [[object, "its file has another length than the index says"]] : []))]
         .map(([object, reason]) => ({ object, reason }));
+      if (indexGone) notComplete.push({ object: `state/${OBJECTS}`, reason: "the index of all media is missing on the server" });
+      for (const object of unnamed) notComplete.push({ object, reason: "the site's index of media does not name it" });
+      if (files.some(row => row.name.startsWith("state/") && RENEWED.test(row.name.slice("state/".length))))
+        notComplete.push({ object: "publishing permission", reason: "it was renewed, and a return cannot bring such a site back yet" });
       // Setup makes this key once. A new one needs a new record at the name.
       const { handshake } = input.policy;
       for (const what of ["key", "certificate"] as const) {

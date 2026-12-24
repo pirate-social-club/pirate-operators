@@ -4,6 +4,7 @@ import { normalize } from "viem/ens";
 import { canonicalTld } from "../../../../packages/community/shared-identity.ts";
 import type { CommunityAddress } from "../../server/web2-hosted-origin.ts";
 import { DomainOptions, type Address, type Kind } from "./domain-options.tsx";
+import { DOMAIN_STATUSES, type DomainStatus } from "./setup-pages.tsx";
 import { SetupAction, SetupField, SetupHeading, SetupShell } from "./setup-shell.tsx";
 
 export type { CommunityAddress };
@@ -27,23 +28,23 @@ function candidate(kind: NameKind, input: string): CommunityAddress | undefined 
 export function addressCorrection(code?: string) {
   switch (code) {
     case "web2_verified_domain_selected":
-      return "A domain was verified in another window. Review it in Addresses before continuing.";
+      return "A domain was verified in another window. Check it in Domains.";
     case "web2_community_address_invalid":
-      return "Check the spelling of your name in Addresses.";
+      return "Check the spelling of your name in Domains.";
     case "web2_name_verification_invalid":
-      return "Couldn’t verify control of this name. Check that the connected wallet still controls it and try again.";
+      return "Couldn’t confirm that this wallet controls the name. Check the wallet, then try again.";
     case "web2_name_clock_skew":
-      return "Name check dated in the future. Sync the host, verifier and observer clocks, then retry.";
+      return "The clocks of this server, the name verifier and the observer differ. Ask the administrator to sync them.";
     case "web2_name_verifier_unavailable":
-      return "Couldn’t reach the name verifier. Try again later.";
+      return "Couldn’t check the name. Try again later.";
     case "web2_origin_already_reserved":
-      return "This name or installation is already reserved. Choose another name in Addresses or reopen the original installation.";
+      return "This name is already reserved. Choose another in Domains.";
     case "web2_origin_issuer_unavailable":
-      return "Couldn’t reserve the HTTPS address. Try again to resume this reservation.";
+      return "Couldn’t get your web address. Try again.";
     case "web2_origin_allocation_invalid":
-      return "The server couldn’t authenticate the reserved HTTPS address. Check the issuer settings and try again.";
+      return "Your web address couldn’t be confirmed. Ask the administrator.";
     case "web2_original_selection_changed":
-      return "This installation already has a selection. Continue with the original address and wallet.";
+      return "This server already has a community in setup. Reload the page.";
   }
 }
 
@@ -51,6 +52,8 @@ export function CommunityDomainsPage(props: {
   kinds: NameKind[];
   dns: boolean;
   verifiedDomain?: string;
+  /** Why the verified domain does not lead here yet. */
+  domainStatus?: DomainStatus;
   draft?: CommunityAddress;
   notice?: string;
   removeDomain: () => void;
@@ -80,7 +83,7 @@ export function CommunityDomainsPage(props: {
             <div class="min-w-0 flex-1 [overflow-wrap:anywhere]">
               <p class="text-base font-semibold">{address.name}</p>
               <p class="text-sm text-muted-foreground">
-                {address.confirmed ? "Domain control verified" : "Not verified yet"}
+                {!address.confirmed ? "Not verified yet" : props.domainStatus ? DOMAIN_STATUSES[props.domainStatus] : "Connected"}
               </p>
             </div>
             <button
@@ -95,10 +98,6 @@ export function CommunityDomainsPage(props: {
         )}
       />
       <Show when={props.verifiedDomain}>
-        <p class="text-sm text-muted-foreground">
-          Sign-in, posting and any connected Telegram bot will use this domain.
-          To choose a different address type, remove it from setup. Your DNS records stay unchanged.
-        </p>
         <Button class="self-start" variant="outline" disabled={props.busy} onClick={props.removeDomain}>
           Remove domain from setup
         </Button>

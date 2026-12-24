@@ -25,6 +25,8 @@ export type CommunityNotification = Readonly<{ id: string; at: number }> &
     /** `reason` is the host's own code, when it gave one. */
     | Readonly<{ kind: "video_failed"; reason?: string }>
     | Readonly<{ kind: "site_job_failing"; job: MaintenanceJob }>
+    /** Only for the operator: gone here, not yet from storage or the chain. */
+    | Readonly<{ kind: "removal_unfinished" }>
   );
 /** GET /api/notifications: the signed-in member's own list, newest first. */
 export interface CommunityNotifications {
@@ -104,6 +106,10 @@ export interface CommunityCapabilities {
     unsupported: string[];
   };
   rewards?: boolean;
+  /** The community has chosen Rewards, so the wallet opens its rewards page, also
+   * while they do not work and `rewards` is missing. Every reward action is still
+   * checked by the server. */
+  rewardsPage?: true;
   study?: boolean;
   /** Explicit private practice; login supplies no public publication grant. */
   studyRuntime?: "private-v5";
@@ -144,6 +150,8 @@ export interface PublicSongView {
   audioUrl: string;
   /** Present when the community keeps a cover for this song. */
   artworkUrl?: string;
+  /** Who it is by, when its community says so. Not in the signed manifest. */
+  artist?: string;
   postUrl: string;
   transactionHash: string;
   lyricsText?: string;

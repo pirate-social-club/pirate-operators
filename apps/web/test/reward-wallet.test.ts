@@ -174,8 +174,8 @@ test("wrong accounts cannot dispatch; Send opens the same testnet wallet without
   };
   await openRewardWallet(view, async () => moss);
   assert.equal(opened, 1);
-  // Only the payment names an account; opening the wallet still connects without a hint.
-  assert.deepEqual(connects, [[{ address: sender }], []]);
+  // Each names its own account, so the wallet can offer to switch to it.
+  assert.deepEqual(connects, [[{ address: sender }], [{ address: recipient }]]);
 });
 test("dollar amounts preserve sub-cent entitlements and never pass atomic values through floating point", () => {
   assert.equal(dollars("180000", 6), "$0.18");

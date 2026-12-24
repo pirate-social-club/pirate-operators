@@ -367,7 +367,7 @@ export const UploadStopped: Story = {
 };
 
 /** The member or the community has as many videos as fit. */
-function NoRoomPost() {
+function NoRoomPost(props: { code?: string }) {
   let saved: MediaAttempt | null = null;
   let refused = false;
   return (
@@ -392,7 +392,7 @@ function NoRoomPost() {
           if (init?.method === "PUT") return new Promise<Response>(() => {});
           const full = !refused;
           refused = true;
-          return Response.json(full ? { error: "media_capacity_full" } : UPLOADING, { status: full ? 429 : 200 });
+          return Response.json(full ? { error: props.code ?? "media_capacity_full" } : UPLOADING, { status: full ? 429 : 200 });
         },
       )}
     />
@@ -411,6 +411,20 @@ export const NoRoom: Story = {
     );
     await button(canvasElement, "Start over");
     await expect(within(canvasElement).queryByText(/Couldn’t confirm/)).toBeNull();
+  },
+};
+
+/** Failed videos count too, and the member can withdraw them in Settings. */
+export const TooManyUnfinished: Story = {
+  name: "Too many unfinished videos",
+  ...phone,
+  render: () => <NoRoomPost code="media_capacity_full_unfinished" />,
+  play: async ({ canvasElement }) => {
+    await waitFor(() =>
+      expect(within(canvasElement).getByRole("alert")).toHaveTextContent(
+        "Too many unfinished videos or dances. Withdraw a video in Settings, Your videos. Unfinished dances clear after 2 days.",
+      ),
+    );
   },
 };
 

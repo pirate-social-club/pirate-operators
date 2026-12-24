@@ -250,7 +250,7 @@ export function danceResultPresentation(result: DanceResult): {
     if (r.state === "expired")
       return {
         title: "Not reviewed",
-        detail: "Nobody checked it in 7 days. This isn’t a fail.",
+        detail: "Nobody checked it in 7 days.",
       };
     return {
       title: "Waiting for a reviewer",

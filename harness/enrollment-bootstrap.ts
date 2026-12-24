@@ -106,6 +106,8 @@ export async function bootstrapCommand(args: string[], simulation?: Simulation) 
     "bootstrap_arguments_invalid");
   const { scope, policy, identity, configurationGateway, staging, reviewed: values } = parse(await readPrivateJSON(request!));
   const { directory, prefix, rpcUrl } = scope;
+  // Nothing has begun without this folder, so do not call it an unconfirmed operation.
+  if (action === "plan") await privateDirectory(directory).catch(() => { throw new CommunityError("bootstrap_directory_missing_or_not_private"); });
   const deployment = join(directory, "deployment");
   const planId = identity.planId;
   return withPrivateTemporaryFolder(() => locked(directory, async () => {

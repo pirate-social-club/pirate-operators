@@ -39,6 +39,7 @@ try:
     s = Checked(Machine(), m.load_choices(sys.argv[2]))
     s.recorded()
     s.state = s.root / "state"
+    s.done["tools"] = "/tools/release"  # The step before it unpacked the release there.
     (s.root / "requests").mkdir(parents=True, exist_ok=True)
     s.step("returned", s.returned)
     s.remove_opened()
@@ -57,6 +58,91 @@ except m.Stop as stop: print(json.dumps(stop.report))`, program, choices, base, 
   const done = await setup(good, { terminal: true });
   assert.equal(done.fixed, copySha256);
   assert.equal(done.sent[0][0], "return-place");
-  assert.deepEqual([done.sent[0][1].opened, done.sent[0][1].oldServer, done.sent[0][1].copySha256], [opened, "203.0.113.5", copySha256]);
+  assert.deepEqual([done.sent[0][1].opened, done.sent[0][1].oldServer, done.sent[0][1].copySha256, done.sent[0][1].migrationPlan],
+    [opened, "203.0.113.5", copySha256, "/tools/release/migration-plan.json"]);
   assert(!(await readdir(base)).includes("opened"));
+});
+
+/** One step of the shipped program, with the answers of the release's checks invented. */
+async function step(t: { after(done: () => Promise<void>): void }, code: string, input: object) {
+  const base = await realpath(await mkdtemp(join(tmpdir(), "setup-return-")));
+  t.after(() => rm(base, { recursive: true, force: true }));
+  const { stdout } = await run("/usr/bin/python3", ["-I", "-B", "-c", `
+import importlib.util, json, sys
+from pathlib import Path
+s = importlib.util.spec_from_file_location("setup", sys.argv[1]); m = importlib.util.module_from_spec(s); s.loader.exec_module(m)
+given = json.loads(sys.argv[3])
+class Checked(m.Setup):
+    def docker_held(self): pass
+    def writers(self): pass
+    def node(self, script, *args, **options):
+        refusals = given["refusals"] if "provisioning" in script else []
+        return 0, json.dumps({"ok": not refusals, "refusals": refusals})
+class Machine(m.Host):
+    setup = keys = library = Path(sys.argv[2])
+s = Checked(Machine(), {"hostname": "a.example", "serverIpv4": "203.0.113.10", "serviceUser": "u", "features": [], "drawingSender": False,
+    "ports": {"front": 1, "inner": 2, "upstream": 3}, **given["choices"]})
+s.host = Path(sys.argv[2])
+try:
+    ${code}
+except m.Stop as stop: print(json.dumps(stop.report))`, program, base, JSON.stringify(input)]);
+  return stdout.trim().split("\n").map((line) => JSON.parse(line));
+}
+const returning = { returning: { copySha256: "a".repeat(64) } };
+
+// Ways to fail: a registered community cannot come back because the service that
+// registered it is gone; nobody is told that it is; a first setup goes on without it;
+// a return goes on without another service, or with a services file that names none.
+test("only a return goes on without the registration service, and says so", async (t) => {
+  const refused = (check: string, status: string) => ({ check, status });
+  const preflight = (choices: object, ...refusals: object[]) => step(t, "print(json.dumps(s.preflight()))", { choices, refusals });
+  const storage = refused("storage_provider", "REFUSE_MISSING_EVIDENCE");
+  for (const status of ["REFUSE_UNREACHABLE", "REFUSE_MISMATCH"]) {
+    const gone = refused("endpoint_reachability", status);
+    const [said, done] = await preflight(returning, storage, gone);
+    assert.deepEqual([said.status, done], ["registration_service_silent", true]);
+    assert.deepEqual(await preflight({}, storage, gone), [{ error: "preflight_refused", refusals: [gone] }]);
+  }
+  const unnamed = refused("endpoint_reachability", "REFUSE_MISSING_EVIDENCE"), signing = refused("signing_helper", "REFUSE_UNREACHABLE");
+  for (const other of [unnamed, signing])
+    assert.deepEqual(await preflight(returning, storage, other), [{ error: "preflight_refused", refusals: [other] }]);
+  assert.deepEqual(await preflight(returning, storage), [true]);
+});
+
+// Ways to fail: what the copy says of raised speech units does not reach the policy; a
+// site without them gets other files than before.
+test("the raised speech units of the copy go into what setup composes", async (t) => {
+  const facts = async (returned: object) => (await step(t, `s.state = s.release = s.run_dir = Path("/x"); s.units, s.name = {}, "n"
+    s.done = {"verify": {"plans": "/p"}, "caddy": "/c", "tools": "/t", "engine": {"daemonId": "d"}, "measure": {"network": "n", "config": {}},
+        "identities": {}, "returned": given["returned"]}
+    print(json.dumps(s.facts()))`, { choices: returning, returned }))[0];
+  const names = { hns: null, ens: null }, speechUnits = { speechDailyUnits: 90, speechMemberDailyUnits: 9 };
+  assert.deepEqual((await facts({ names, speechUnits })).speechUnits, speechUnits);
+  assert(!("speechUnits" in await facts({ names })));
+});
+
+// Ways to fail: a return stops although the money arrives; it goes on without it; the owner is not
+// told where, on which chain and how much; one failed read ends the wait; a first setup waits too.
+test("a return that is short of money says what is missing and goes on once it is there", async (t) => {
+  const address = "0x" + "a".repeat(40), minimumWei = "100000000000000";
+  const row = (balanceWei: string) => [{ name: "publisher", address, minimumWei, chainId: 6343, balanceWei, funded: BigInt(balanceWei) >= BigInt(minimumWei) }];
+  // An answer of null is a failed read. The last answer stays. The clock is invented, the waiting is the program's.
+  const funded = (choices: object, ...answers: unknown[]) => step(t, `import time
+    clock = [0]
+    time.monotonic, time.sleep = lambda: clock[0], lambda seconds: clock.__setitem__(0, clock[0] + seconds)
+    def node(script, *args, **options):
+        answer = given["answers"].pop(0) if len(given["answers"]) > 1 else given["answers"][0]
+        if answer is None: raise m.Stop("command_failed")
+        return answer
+    s.node = node
+    print(json.dumps({"rows": s.funded(), "waited": clock[0]}))`, { choices, answers });
+  const [said, done, ...more] = await funded(returning, row("40000000000000"), null, row("40000000000000"), row(minimumWei));
+  assert.deepEqual([said.status, said.address, said.chainId, said.missingWei], ["awaiting_funding", address, 6343, "60000000000000"]);
+  assert(said.next.includes(`Send at least 0.00006 test ETH on chain 6343 to ${address}.`) && said.next.includes("goes on by itself"));
+  assert.deepEqual([done, more], [{ rows: row(minimumWei), waited: 90 }, []]);
+  assert.deepEqual(await funded(returning, row(minimumWei)), [{ rows: row(minimumWei), waited: 0 }]);
+  const last = (await funded(returning, row("0"))).at(-1);
+  assert.deepEqual([last.status, last.missingWei], ["awaiting_funding", minimumWei]);
+  assert(last.next.endsWith("Then run the same command again."));
+  assert.deepEqual(await funded({}, row("0")), [{ status: "awaiting_funding", accounts: row("0") }]);
 });

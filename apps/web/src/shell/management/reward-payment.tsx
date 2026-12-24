@@ -183,7 +183,7 @@ export function RewardPayment(props: RewardPaymentProps) {
             when={cancelFailed()}
             fallback={
               <Show when={props.view.declined}>
-                <p role="status" class="text-center text-sm text-warning">You declined. Nothing was sent.</p>
+                <p role="status" class="text-center text-sm text-warning">Couldn’t confirm the payment. Check your wallet before you pay again.</p>
               </Show>
             }
           >

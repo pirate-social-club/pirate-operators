@@ -2,6 +2,7 @@ import { CommunityError } from "../packages/community/common.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import { songArtworkUrl } from "../packages/community/song-artwork.ts";
 import type { VideoHead } from "../packages/community-media/video-post.ts";
+import { keepSongs } from "./kept-song-proof.ts";
 import { newestSongsEnd, publicSongViewsAt, type publicSongViews, type PublicReadPorts } from "./community-public.ts";
 import { chainUnreachable, reported, watched } from "./public-chain-watch.ts";
 import { OPENED_AGE_MS, PublicResultStore, type PublicCheck } from "./public-result-store.ts";
@@ -20,7 +21,7 @@ export const createPublicResults = (
       chainUnreachable(error) ||
       (error instanceof CommunityError && error.code === "public_index_catching_up"),
     // Page sizes share their places: a caller chooses the size freely.
-    places: { playback: 8, clips: 2, authorclips: 2 },
+    places: { playback: 8, clips: 2, authorclips: 2, song: 8, songfacts: 8, songdance: 8 },
     ...(wait ? { wait } : {}),
   });
 
@@ -130,7 +131,8 @@ export async function publicSongFeed(
       ...(await watched(() => publicSongViewsAt(db, config, { ...reads, artwork: undefined }, true, "posted"))),
       older: await newestSongsEnd(db, communityId),
     }));
-    if (!settled) check.incomplete();
+    if (settled) keepSongs(store, config, songs, value.published, check.startedAt);
+    else check.incomplete();
     return { config, posts: value.views, older: value.older, songs, block: value.block };
   };
   const ask = () =>

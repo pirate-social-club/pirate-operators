@@ -107,9 +107,10 @@ function sendResult(
   if (asked === "unanswered") return checking;
   if (!payment.everDispatched)
     return { tone: "recoverable", title: "Not sent", line: `${line}. Nothing was sent.` };
-  // One attempt without a definite refusal may still have reached the network.
+  // The wallet answered "cancelled", also its answer when closed while sending.
+  // Trying again is safe: it is the same payment, which pays only once.
   if (current.transaction_hash === null && !sendUnsettled(payment))
-    return { tone: "recoverable", title: "Not sent", line: "You declined it in your wallet." };
+    return { tone: "recoverable", title: "Couldn’t confirm the send", line: "Check your wallet before you send again." };
   return checking;
 }
 

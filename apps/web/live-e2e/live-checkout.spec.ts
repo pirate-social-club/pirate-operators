@@ -37,10 +37,22 @@ async function expectPaymentLink(page: Page) {
   await page.context().grantPermissions(["clipboard-read", "clipboard-write"], { origin });
   await button(page, "Copy payment link").click();
   await expect(button(page, "Copied")).toBeVisible();
+  // Beside the link the host sees what it costs and until when.
+  await expect(card(page).getByText(price, { exact: true })).toBeVisible();
+  await expect(card(page).getByText("Price held until")).toBeVisible();
   expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(payment);
+}
+async function expectInvitation(page: Page) {
+  await page.context().grantPermissions(["clipboard-read", "clipboard-write"], { origin });
+  await expect(card(page).getByText("Evening session", { exact: true })).toBeVisible();
+  await button(page, "Copy link").click();
+  await expect(button(page, "Copied")).toBeVisible();
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(invitation);
 }
 const invitation = origin + "/#/live-invite/" + invite;
 const payment = origin + "/#/live-payment/" + handle;
+
+const stranger = "0x" + "9".repeat(40);
 
 function checkout(publicPhase: "review" | "expired" | "preparing" = "review") {
   const store = createLiveFixtureStore();
@@ -51,10 +63,13 @@ function checkout(publicPhase: "review" | "expired" | "preparing" = "review") {
   const setup = () => [...store.setups.values()][0]!;
   /** The wallet that signed in on each link, as the server's second cookie holds it. */
   const payers = new Map<string, string>(), challenges = new Map<string, string>();
-  const asWallet = (req: Request) =>
-    req.headers()["x-live-payer"] === "1" && payers.get("live-payment/" + handle) === payer;
+  let reservedBy = "";
   async function visit(page: Page, role: "host" | "publisher" | "payer" | "other" | "guest", target: string) {
     const host = role === "host" || role === "publisher";
+    // "other" is signed in as payer too, with a wallet that did not reserve.
+    const signedIn = (link: string) => role === "payer" ? payer : role === "other" ? stranger : payers.get(link);
+    /** Who asks as the payer. A member's session is nobody here, so the server answers 401. */
+    const payerOf = (req: Request, link: string) => req.headers()["x-live-payer"] === "1" ? signedIn(link) : undefined;
     await page.exposeFunction("openedCamera", () => state.camera++);
     await page.addInitScript(() => {
       const notify = (window as unknown as {openedCamera(): void}).openedCamera;
@@ -78,7 +93,8 @@ function checkout(publicPhase: "review" | "expired" | "preparing" = "review") {
       if (path === "/api/live/reserved-setup") {
         expect(host && method === "GET").toBe(true);
         if (state.failed) return json({}, 503);
-        return json({ setupId: state.reserved ? setup().id : null });
+        return json(state.reserved ? { setupId: setup().id } : { setupId: null, ...(store.setups.size
+          ? { invitation: { title: setup().title, reservationPath: "/api/live/setup/reserve/" + invite } } : {}) });
       }
       if (path.endsWith("/go-live")) {
         expect(host && state.ready && method === "POST").toBe(true);
@@ -99,16 +115,19 @@ function checkout(publicPhase: "review" | "expired" | "preparing" = "review") {
       if (/\/(?:reserve|payment-review)\//.test(path) && !host) expect(req.headers()["x-live-payer"]).toBe("1");
       if (path === "/api/live/setup/reserve/" + invite) {
         expect(method).toBe("POST");
-        if (state.reserved) return json({}, 409);
+        const by = payerOf(req, "live-invite/" + invite);
+        if (!by) return json({ error: "session_required" }, 401);
+        if (state.reserved && reservedBy !== by) return json({ error: "live_reservation_unavailable" }, 409);
         state.reserved = true;
+        reservedBy = by;
         return json({ reserved: true });
       }
       if (path.startsWith("/api/live/payer/")) {
         const [, link, action] = /^\/api\/live\/payer\/(live-(?:invite|payment)\/[a-f0-9]{64})(?:\/(\w+(?:-\w+)?))?$/.exec(path)!;
         const body = () => req.postDataJSON() as Record<string, string>;
         if (!action) {
-          const signedIn = role === "payer" || role === "other" ? payer : payers.get(link!);
-          return signedIn ? json({ payer: signedIn, csrf: "fixture-csrf" }) : json({ error: "session_required" }, 401);
+          const by = signedIn(link!);
+          return by ? json({ payer: by, csrf: "fixture-csrf", title: "Evening session" }) : json({ error: "session_required" }, 401);
         }
         if (action === "challenge") {
           challenges.set(link!, body().address!.toLowerCase());
@@ -117,7 +136,7 @@ function checkout(publicPhase: "review" | "expired" | "preparing" = "review") {
         if (action === "verify") {
           expect(body()).toEqual({ id: "a".repeat(64), signature: walletSignature });
           payers.set(link!, challenges.get(link!)!);
-          return json({ payer: payers.get(link!), csrf: "fixture-csrf" });
+          return json({ payer: payers.get(link!), csrf: "fixture-csrf", title: "Evening session" });
         }
         payers.delete(link!);
         return json({ signedOut: true });
@@ -130,13 +149,17 @@ function checkout(publicPhase: "review" | "expired" | "preparing" = "review") {
       }
       if (path === "/api/live/payment-review/" + handle) {
         expect(method).toBe("GET");
-        if (role !== "payer" && !asWallet(req)) return json({}, 404);
+        const by = payerOf(req, "live-payment/" + handle);
+        if (!by) return json({ error: "session_required" }, 401);
+        if (by !== payer) return json({ error: "live_payment_not_found" }, 404);
         return json({ handle, chainId: 100, funding: { ...terms, transactions: [], phase: "review",
           review: state.drift ? { ...review, owner: payer } : review } });
       }
       if (path === "/api/live/payment-confirmation/" + handle) {
         expect(method).toBe("POST");
-        if (!host && role !== "payer" && !asWallet(req)) return json({}, 404);
+        const by = payerOf(req, "live-payment/" + handle);
+        if (!host && !by) return json({ error: "session_required" }, 401);
+        if (!host && by !== payer) return json({ error: "live_payment_not_found" }, 404);
         if (state.expired) return json({ handle, chainId: 100, phase: "expired" });
         if (!state.paid && !state.ready) return json({ handle, chainId: 100, phase: "waiting" });
         return json({ handle, chainId: 100, phase: state.ready ? "ready" : "preparing",
@@ -155,8 +178,12 @@ test("a paid host recovers the same reservation and waits for private readiness 
   await visit(page, "host", origin);
   await button(page, "Post").click();
   await page.getByLabel("Live title").fill("Evening session");
-  await button(page, "Create invitation").click();
-  await expect(page.getByLabel("Invitation link")).toHaveValue(invitation);
+  await button(page, "Continue to payment").click();
+  await expectInvitation(page);
+  // A reload, or another device, comes back to the same invitation.
+  await page.reload();
+  await expectInvitation(page);
+  expect(store.setups.size).toBe(1);
   expect(state.camera).toBe(0);
   await expect(button(page, "Go live")).toHaveCount(0);
   const sponsor = await browser.newPage();
@@ -168,10 +195,8 @@ test("a paid host recovers the same reservation and waits for private readiness 
     await expect(sponsor.getByText(/Ask the host for the payment link/)).toBeVisible();
     await expect(button(sponsor, "Go live")).toHaveCount(0);
   } finally { await sponsor.close(); }
-  await button(page, "Check reservation").click();
-  await expect(button(page, "Show payment link")).toBeVisible();
-  expect(state.issued).toBe(false);
-  await button(page, "Show payment link").click();
+  // The page finds the reservation by itself, and issues its link once.
+  await comeBack(page);
   await expectPaymentLink(page);
   await page.reload();
   await expectPaymentLink(page);
@@ -189,7 +214,7 @@ test("a paid host recovers the same reservation and waits for private readiness 
   await expect(details(page)).toHaveAttribute("href", purchaseUrl);
   await expect(button(page, "Open camera")).toBeVisible();
   await button(page, "Open camera").click();
-  await expect(page.getByLabel("Live title")).toHaveValue("Evening session");
+  await expect(page.getByRole("heading", { name: "Evening session" })).toBeVisible();
   await expect(button(page, "Go live")).toBeEnabled();
   expect(state.camera).toBe(1);
   await page.route(origin + "/api/live/payment-confirmation/" + handle,
@@ -216,8 +241,8 @@ test("an unavailable paid lookup on the publisher path never becomes free setup"
   state.failed = false;
   await button(page, "Try again").click();
   await page.getByLabel("Live title").fill("Host pays");
-  await button(page, "Create invitation").click();
-  await expect(button(page, "Check reservation")).toBeVisible();
+  await button(page, "Continue to payment").click();
+  await expect(button(page, "Copy link")).toBeVisible();
   await expect(button(page, "Reserve for myself")).toHaveCount(0);
 });
 
@@ -628,10 +653,10 @@ test("an unsupported host can share a reservation but cannot start or spend it",
   await button(page, "Post").click();
   await expect(page.getByText(/This browser may not stream/)).toBeVisible();
   await page.getByLabel("Live title").fill("Evening session");
-  await button(page, "Create invitation").click();
+  await button(page, "Continue to payment").click();
+  await expect(button(page, "Copy link")).toBeVisible();
   state.reserved = true;
-  await button(page, "Check reservation").click();
-  await button(page, "Show payment link").click();
+  await comeBack(page);
   await expectPaymentLink(page);
   await page.reload();
   await expect(page.getByText(/This browser may not stream/)).toBeVisible();
@@ -660,10 +685,10 @@ test("after a takeover the old camera closes without ending the new host’s str
   await visit(page, "host", origin);
   await button(page, "Post").click();
   await page.getByLabel("Live title").fill("Evening session");
-  await button(page, "Create invitation").click();
+  await button(page, "Continue to payment").click();
+  await expect(button(page, "Copy link")).toBeVisible();
   state.reserved = true;
-  await button(page, "Check reservation").click();
-  await button(page, "Show payment link").click();
+  await comeBack(page);
   state.ready = true;
   await button(page, "Open camera").click();
   await page.route(origin + "/api/live/broadcast/*/heartbeat", route =>
@@ -684,10 +709,10 @@ test("a failed recorder download keeps the paid setup available after reload", a
   await page.route(/\/live-capture-[^/]+\.js$/, route => route.abort(), {times: 1});
   await button(page, "Post").click();
   await page.getByLabel("Live title").fill("Evening session");
-  await button(page, "Create invitation").click();
+  await button(page, "Continue to payment").click();
+  await expect(button(page, "Copy link")).toBeVisible();
   state.reserved = true;
-  await button(page, "Check reservation").click();
-  await button(page, "Show payment link").click();
+  await comeBack(page);
   state.ready = true;
   await button(page, "Open camera").click();
   await button(page, "Go live").click();
@@ -712,10 +737,10 @@ test("a recorder outage while setup is open does not block Go live later", async
   await page.route(/\/live-capture-[^/]+\.js$/, blockCapture);
   await button(page, "Post").click();
   await page.getByLabel("Live title").fill("Evening session");
-  await button(page, "Create invitation").click();
+  await button(page, "Continue to payment").click();
+  await expect(button(page, "Copy link")).toBeVisible();
   state.reserved = true;
-  await button(page, "Check reservation").click();
-  await button(page, "Show payment link").click();
+  await comeBack(page);
   state.ready = true;
   await button(page, "Open camera").click();
   expect(blockedDuringSetup).toBe(0);
@@ -743,8 +768,8 @@ test("a MOSS host invites, and an ordinary wallet in the same browser signs in, 
   await page.goto(origin);
   await button(page, "Post").click();
   await page.getByLabel("Live title").fill("Evening session");
-  await button(page, "Create invitation").click();
-  await expect(page.getByLabel("Invitation link")).toHaveValue(invitation);
+  await button(page, "Continue to payment").click();
+  await expectInvitation(page);
   // Reserving here would bind the order to an address that cannot pay.
   await expect(button(page, "Reserve for myself")).toHaveCount(0);
 
@@ -760,14 +785,16 @@ test("a MOSS host invites, and an ordinary wallet in the same browser signs in, 
   await expect(button(tab, "Reserve")).toHaveCount(0);
   await button(card(tab), "Sign in").click();
   await expect(card(tab).getByText("0x2222…2222")).toBeVisible();
+  // What is paid for is named before anything is reserved.
+  await expect(card(tab).getByText("Evening session", { exact: true })).toBeVisible();
   expect(calls.filter(call => call.method === "personal_sign")).toHaveLength(1);
   await button(tab, "Use another wallet").click();
+  await expect(card(tab).getByText("Switch to it in your wallet, then sign in.")).toBeVisible();
   await button(card(tab), "Sign in").click();
   await button(tab, "Reserve").click();
   await expect(tab.getByText(/Ask the host for the payment link/)).toBeVisible();
 
-  await button(page, "Check reservation").click();
-  await button(page, "Show payment link").click();
+  await comeBack(page);
   await expectPaymentLink(page);
   await expectNothingToPay(page);
   await expect(page.getByText(/Wrong account|Connect a wallet/)).toHaveCount(0);
@@ -775,9 +802,16 @@ test("a MOSS host invites, and an ordinary wallet in the same browser signs in, 
   await tab.goto("about:blank");
   await tab.goto(payment);
   // An invitation's session does not open a payment.
+  await expect(card(tab).getByText("Evening session", { exact: true })).toHaveCount(0);
   await button(card(tab), "Sign in to pay").click();
+  const named = card(tab).getByText("Evening session", { exact: true });
+  await expect(named).toBeVisible();
   await button(tab, "Pay").click();
+  await expect(card(tab).getByText("1 of 2")).toBeVisible();
+  await expect(named).toBeVisible();
   await button(tab, "Approve " + price).click();
+  await expect(card(tab).getByText("2 of 2")).toBeVisible({ timeout: 15_000 });
+  await expect(named).toBeVisible();
   await button(tab, "Pay " + price).click({ timeout: 15_000 });
   await expect(details(tab)).toHaveAttribute("href", purchaseUrl);
   expect(sends().map(tx => (tx as unknown as { from: string }).from)).toEqual([payer, payer]);
@@ -788,7 +822,8 @@ test("a MOSS host invites, and an ordinary wallet in the same browser signs in, 
   await expect(page.getByText("You can go live now.")).toBeVisible({timeout: 15_000});
   await expect(button(page, "Open camera")).toBeVisible();
   expect(hostCsrf).toBe("fixture-csrf");
-  expect(asked.filter(call => call.startsWith("host") && /reserve\//.test(call))).toEqual([]);
+  // The host's page reserves nothing and asks for no order to sign.
+  expect(asked.filter(call => call.startsWith("host") && /\/(?:reserve|payment-review)\//.test(call))).toEqual([]);
 });
 
 test("a payer without a wallet, and one who declines, are told so in English and Arabic", async ({page}) => {
