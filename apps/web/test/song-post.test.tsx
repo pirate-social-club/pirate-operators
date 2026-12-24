@@ -992,7 +992,7 @@ describe("what the form says and offers", () => {
       await page.fill();
       server.fail("reserve", { error: "media_capacity_full" });
       await page.tap("Post");
-      await until(() => page.alert() === "Couldn’t upload your song" + "النشر غير ممكن الآن. لم تفقد شيئًا مما أضفته. حاول لاحقًا.", "the Arabic words");
+      await until(() => page.alert() === "تعذّر رفع أغنيتك" + "النشر غير ممكن الآن. لم تفقد شيئًا مما أضفته. حاول لاحقًا.", "the Arabic words");
       expect(page.host.querySelector('[role="alert"] [dir="rtl"], [role="alert"][dir="rtl"]')).toBeTruthy();
     } finally {
       history.replaceState(null, "", "/");
