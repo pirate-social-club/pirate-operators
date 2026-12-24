@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { expect, test, type Locator, type Page } from "@playwright/test";
 import { MEDIA_VERSION } from "../../../packages/community-media/contracts.ts";
 import { songKeyOf } from "../../../packages/protocol/records.ts";
+import { fixtureOwner } from "./account-fixture.ts";
 
 const here = (path: string) =>
   resolve(fileURLToPath(new URL(path, import.meta.url)));
@@ -1416,6 +1417,24 @@ for (const [screen, viewport] of Object.entries(screens)) {
             })
           : route.fulfill({ contentType: "audio/wav", body: silence(20) }),
       );
+      // The person's own profile, and what the server knows of this song.
+      const samples = 20 * 48_000;
+      await page.route("**/api/profile/owner", (route) =>
+        route.fulfill({ json: fixtureOwner(COMMUNITY, "11111111-1111-4111-8111-111111111111", `0x${"d".repeat(64)}`) }));
+      await page.route("**/api/media/capability*", (route) =>
+        route.fulfill({ json: { publicPosting: { allowed: true, reason: "" }, privateReview: { allowed: true, reason: "" } } }));
+      await page.route(`**/api/media/songs/${song.postId}`, (route) =>
+        route.fulfill({ json: {
+          version: "pirate.community-video-song-facts/1", communityId: COMMUNITY, postId: song.postId, postRevision: 1,
+          songKey: keyOf(song.postId), songRevision: 1, audioRevision: 1, audioSha256: "5".repeat(64),
+          durationSamples: samples, title: song.title, audioUrl: `/api/public/posts/${song.postId}/audio`,
+        } }));
+      await page.route(`**/api/media/songs/${song.postId}/preflight`, (route) =>
+        route.fulfill({ json: {
+          state: "ready", song_post_id: song.postId, audio_revision: 1, canonical_duration_samples: samples,
+          interval_policy: { min_clip_duration_samples: 3 * 48_000, max_clip_duration_samples: 15 * 48_000, policy_revision: 1, sample_rate_hz: 48_000 },
+          interval: route.request().postDataJSON().interval ? { accepted: true } : null,
+        } }));
       const menu = page.getByRole("button", { name: "Post options" });
       const use = page.getByRole("menuitem", { name: "Use this song" });
       {
@@ -1437,6 +1456,7 @@ for (const [screen, viewport] of Object.entries(screens)) {
       await expect.poll(() => new URL(page.url()).hash).toBe("#/publish");
       const start = page.getByRole("dialog", { name: "Start", exact: true });
       await expect(start.getByText(song.title, { exact: true })).toBeVisible();
+      await expect(start.getByRole("button", { name: "Next", exact: true })).toBeEnabled();
       await page.screenshot({ path: test.info().outputPath(`use-song-start-${screen}.png`) });
     });
 
