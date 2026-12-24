@@ -26,7 +26,7 @@ import { sameValues } from "./same-values.ts";
 import { GateState } from "./gate-state.tsx";
 import { pageGate, type PageRoute } from "./page-state.ts";
 import { forgetNotOpen, watchForOpening } from "./open-watch.ts";
-import { rememberSignIn, signedInLast } from "./last-sign-in.ts";
+import { forgetSignIn, rememberSignIn, signedInLast } from "./last-sign-in.ts";
 import { SignInSheet, type SignInSheetState } from "./sign-in-sheet.tsx";
 import { isWalletPage, WalletPage } from "./wallet-page.tsx";
 import {
@@ -2329,6 +2329,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     savedKaraokeHistory.clear();
     try {
       toast.clear();
+      // Before the answer: it can be lost although the server signed out.
+      forgetSignIn();
       await post("/api/logout", {}, current.csrf);
       setSession(null);
       setSessionEnded(false);
@@ -2953,6 +2955,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                   setRewardOffers(null);
                   savedKaraokeHistory.clear();
                   toast.clear();
+                  forgetSignIn();
                   await post("/api/logout", {}, current.csrf);
                   setSession(null);
                   actionOwner.clear();
