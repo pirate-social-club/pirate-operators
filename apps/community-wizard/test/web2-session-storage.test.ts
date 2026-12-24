@@ -149,6 +149,12 @@ test("storageRowStatus projects saved observations, errors, and empty state with
     },
   );
 
+  // Too many files to count: no number, and not the old one from the save.
+  assert.equal(
+    storageRowStatus({ state: "saved", generation: 1, pinCount: 4, observation: { outcome: "ok", checkedAt: 1000 } }).detail,
+    "Connected",
+  );
+
   assert.deepEqual(
     storageRowStatus({
       state: "saved",

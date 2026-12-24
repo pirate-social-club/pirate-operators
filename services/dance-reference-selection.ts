@@ -19,7 +19,7 @@ import {
 } from "../packages/dance/contracts.ts";
 import { DanceStore, DANCE_DB_NOW } from "../packages/dance/store.ts";
 import { songKeyOf } from "../packages/protocol/records.ts";
-import { publicSongs, type PublicReadPorts } from "./community-public.ts";
+import { publicSongs, songsByKey, type PublicReadPorts } from "./community-public.ts";
 import { type HostRow } from "./dance-account-facts-store.ts";
 import type { DanceSelectedSong } from "./dance-selected-catalogue.ts";
 import { probeDanceSongAudio } from "./dance-song-projection.ts";
@@ -172,7 +172,7 @@ export async function projectReadyMediaRoutineSelection(
     configurationHistory: async () => history,
   };
 
-  const songs = await publicSongs(db, config, reads);
+  const songs = await publicSongs(db, config, reads, songsByKey(db, config, [media.songKey]));
   const matches = songs.filter(
     ({ post }) =>
       songKeyOf({

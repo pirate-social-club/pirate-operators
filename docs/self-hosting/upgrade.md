@@ -40,7 +40,7 @@ It ends with `release_ready` and the folder, or with an `error` and what to do. 
 | `release_not_found` | There is no public release of this commit |
 | `release_digest_mismatch`, `release_file_changed` | The files are not the ones that the digest names. Compare both values. If they are right, somebody changed the files: do not use them, and tell the person who gave you the digest |
 | `download_interrupted` | No new data came for several tries. Repeat the command |
-| `disk_space_insufficient` | The files need about 1.3 GB, and 1 GiB must stay free |
+| `disk_space_insufficient` | The files need about 1.3 GB, and 2 GiB must stay free for the running site |
 
 People who can write to the repository can edit or replace a release after it was made. That can stop a download, but it cannot make this program accept other files, because the digest reached you by another route.
 
@@ -68,7 +68,7 @@ An upgrade cannot change or remove a name that the site has.
 sudo community-upgrade COMMIT RELEASE_DIGEST --speech-units 900
 ```
 
-This sets how many speech units all members together may use in a UTC day. It cannot be lower than the amount that was signed when the site was set up, and it needs a new release, like a name. The owner sees the old and the new number before approving. Later upgrades keep it. If the upgrade goes back, the old version counts with its own amount again. What one unit is and costs is in [the guide](../BARE-SERVER-GUIDE.md#step-5-describe-the-services-to-the-server). The limits for one member, for Study and for Telegram guests stay as they were signed.
+This sets how many speech units all members together may use in a UTC day. It cannot be lower than the amount that was signed when the site was set up, and it needs a new release, like a name. The owner sees the old and the new number before approving. Later upgrades keep it. If the upgrade goes back, the old version counts with its own amount again. What one unit is and costs is in [the guide](../BARE-SERVER-GUIDE.md#step-5-describe-the-services-to-the-server). The limits for one member, for Study and for Telegram guests stay as they were signed. If the site was signed without a limit for one member (`perAccountDailyUnits`), one member can use most of a raised day, and that limit cannot be added later.
 
 ## The first time
 

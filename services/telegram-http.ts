@@ -1,3 +1,4 @@
+import { logUnnamedError } from "../packages/community/unnamed-error-log.ts";
 import {
   TelegramError,
   telegramCheck,
@@ -44,8 +45,9 @@ const reply = (value: unknown, status = 200, extra?: HeadersInit) => {
   for (const [key, value] of new Headers(extra)) headers.set(key, value);
   return new Response(JSON.stringify(value), { status, headers });
 };
-const failure = (error: unknown, extra?: HeadersInit) =>
-  reply(
+const failure = (request: Request, error: unknown, extra?: HeadersInit) => {
+  if (!(error instanceof TelegramError)) logUnnamedError(request, error);
+  return reply(
     {
       error:
         error instanceof TelegramError ? error.code : "telegram_unavailable",
@@ -53,6 +55,7 @@ const failure = (error: unknown, extra?: HeadersInit) =>
     error instanceof TelegramError ? error.status : 503,
     extra,
   );
+};
 const fields = (value: unknown, allowed: string[]): Record<string, unknown> => {
   telegramCheck(
     value &&
@@ -196,6 +199,7 @@ export function telegramCommunityRoutes(
         } catch (error) {
           // Retry the same account/browser transaction after an uncertain
           // backchannel response; never create another association silently.
+          if (!(error instanceof TelegramError)) logUnnamedError(request, error);
           return reply(
             {
               transactionId,
@@ -243,6 +247,7 @@ export function telegramCommunityRoutes(
       return reply({ error: "not_found" }, 404);
     } catch (error) {
       return failure(
+        request,
         error,
         setCookie ? { "set-cookie": setCookie } : undefined,
       );
@@ -332,7 +337,7 @@ export function telegramBrokerRoutes(broker: TelegramLoginBroker) {
       }
       return reply({ error: "not_found" }, 404);
     } catch (error) {
-      return failure(error);
+      return failure(request, error);
     }
   };
 }

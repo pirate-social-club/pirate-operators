@@ -169,9 +169,9 @@ test("a reviewed existing deployment binds one bounded machine handoff to its ac
   const unknown = sanitized("machine_outcome_unknown");
   await assert.rejects(launchManagedMachine(args, { ...ports, dispatch: async () =>
     JSON.stringify({ action: "health", commitment, sealDigest }) }), unknown);
-  // Only the refusals that waiting clears pass under their own names.
+  // Only the refusals that waiting clears, and a wrong clock, pass under their own names.
   const unsettled = { error: "managed_registration_not_safe" };
-  for (const wait of [unsettled, { error: "managed_canonical_unavailable" }])
+  for (const wait of [unsettled, { error: "managed_canonical_unavailable" }, { error: "install_clock_behind_chain" }])
     await assert.rejects(launchManagedMachine(args, { ...ports, dispatch: async () => JSON.stringify(wait) }), sanitized(wait.error));
   for (const other of [{ ...unsettled, detail: "fixture-sensitive" }, { error: "managed_canonical_scope_changed" }])
     await assert.rejects(launchManagedMachine(args, { ...ports, dispatch: async () => JSON.stringify(other) }), unknown);

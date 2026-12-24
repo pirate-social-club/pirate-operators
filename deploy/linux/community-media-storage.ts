@@ -40,7 +40,8 @@ export interface CommunityMediaStorageInputs {
 export interface CommunityMediaGeneration {
   generation: number;
   savedAt: number;
-  check: { pinCount: number; responseSha256: string; checkedAt: number };
+  /** Without a count and a digest if the bucket holds too many files to read. */
+  check: { pinCount?: number; responseSha256?: string; checkedAt: number };
   /** Latest durable observation of this credential at the provider. The save's
    * own passing check until a re-check records a newer one; a declined or
    * unavailable result here means the token is stored but currently refused
@@ -69,8 +70,13 @@ interface CipherRecord {
   tag: string;
   ciphertext: string;
   savedAt: number;
-  check: { pinCount: number; responseSha256: string; checkedAt: number };
+  /** Without a count and a digest if the bucket holds too many files to read. */
+  check: { pinCount?: number; responseSha256?: string; checkedAt: number };
 }
+const counted = (check: { pinCount?: number; responseSha256?: string }) =>
+  check.pinCount === undefined
+    ? {}
+    : { pinCount: check.pinCount, responseSha256: check.responseSha256 };
 const CREDENTIAL_ID = "filebase-ipfs-rpc";
 const fileName = (generation: number) =>
   evidenceId(CREDENTIAL_ID) + "-" + generation + ".json";
@@ -174,7 +180,9 @@ export async function createCommunityMediaStorage(
         : {
             outcome: "ok",
             checkedAt: record.check.checkedAt,
-            pinCount: record.check.pinCount,
+            ...(record.check.pinCount === undefined
+              ? {}
+              : { pinCount: record.check.pinCount }),
           },
     };
   }
@@ -251,8 +259,7 @@ export async function createCommunityMediaStorage(
               ciphertext: ciphertext.toString("base64url"),
               savedAt: now(),
               check: {
-                pinCount: outcome.pinCount,
-                responseSha256: outcome.responseSha256,
+                ...counted(outcome),
                 checkedAt: now(),
               },
             };
@@ -326,7 +333,7 @@ export async function createCommunityMediaStorage(
      * replace, while the previous generation stays usable until one passes. */
     async recheckActive(): Promise<
       | { state: "missing" }
-      | { state: "ok"; pinCount: number }
+      | { state: "ok"; pinCount?: number }
       | { state: "declined" }
       | { state: "unavailable" }
     > {
@@ -339,8 +346,7 @@ export async function createCommunityMediaStorage(
         return probe.state === "ok"
           ? {
               state: "ok" as const,
-              pinCount: probe.pinCount,
-              responseSha256: probe.responseSha256 as string,
+              ...counted(probe),
             }
           : probe.state === "declined"
             ? { state: "declined" as const }
@@ -358,18 +364,18 @@ export async function createCommunityMediaStorage(
           generation: record.generation,
           sequence,
           outcome: outcome.state === "ok" ? "ok" : outcome.state,
-          ...(outcome.state === "ok"
-            ? {
-                pinCount: outcome.pinCount,
-                responseSha256: outcome.responseSha256,
-              }
-            : {}),
+          ...(outcome.state === "ok" ? counted(outcome) : {}),
           checkedAt: now(),
         } satisfies ObservationRecord,
         input.lease,
       );
       return outcome.state === "ok"
-        ? { state: "ok", pinCount: outcome.pinCount }
+        ? {
+            state: "ok",
+            ...(outcome.pinCount === undefined
+              ? {}
+              : { pinCount: outcome.pinCount }),
+          }
         : outcome.state === "declined"
           ? { state: "declined" }
           : { state: "unavailable" };

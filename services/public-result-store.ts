@@ -50,6 +50,12 @@ export const withoutVisitor = (background: Background): Background => {
   return background;
 };
 
+/** The background a visitor's request has, for work that may outlast its
+ * answer. The scheduler has none: it waits for all it is given, and the next
+ * tick starts only after that. */
+export const attended = (background: Background | undefined) =>
+  background && !withoutVisitors.has(background) ? background : undefined;
+
 interface Run {
   readonly startedAt: number;
   readonly unattended: boolean;

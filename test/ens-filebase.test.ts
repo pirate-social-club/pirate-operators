@@ -11,6 +11,7 @@ import {
   type PublishEnsListenerInput,
   type RepublishEnsListenerInput,
 } from "../apps/community-wizard/server/ens-listener.ts";
+import { largeBucket } from "./fixtures/large-bucket.ts";
 
 function makeKey(seedByte: number) {
   const pubkeyProto = new Uint8Array(36);
@@ -414,6 +415,37 @@ test("publishEnsListener refuses implicit preexisting key adoption when expected
     );
   }
   assert.equal(writes, 0);
+});
+
+test("setup and renewal of the .eth page go on when one file is answered with a list of 20,000 others", async () => {
+  let pinned = false, published = 0, list = () => largeBucket([ROOT_CID]);
+  const fetcher: typeof fetch = async (input) => {
+    const { pathname } = new URL(reqUrl(input));
+    if (pathname === "/api/v0/key/list") return json({ Keys: [{ Name: "pirate-ens", Id: KEY_A.ipns }] });
+    if (pathname === "/api/v0/pin/ls")
+      return pinned ? list() : json({ Message: `path '${ROOT_CID}' is not pinned`, Code: 0, Type: "error" }, 500);
+    if (pathname === "/api/v0/dag/import") {
+      pinned = true;
+      return filebaseImportNdjson(ROOT_CID, CAR_BYTES.byteLength);
+    }
+    if (pathname === "/api/v0/name/resolve") return json({ Path: `/ipfs/${ROOT_CID}` });
+    if (pathname === "/api/v0/name/publish") {
+      published++;
+      return json({ Name: KEY_A.ipns, Value: `/ipfs/${ROOT_CID}` });
+    }
+    throw new Error(`unexpected ${pathname}`);
+  };
+  const result = { ipns: KEY_A.ipns, rootCid: ROOT_CID };
+  assert.deepEqual(await publishEnsListener(baseInput({ expectedIpns: KEY_A.ipns, fetcher })), result);
+  assert.deepEqual(await republishEnsListener(baseRepublishInput({ fetcher })), result);
+  assert.equal(published, 2);
+
+  // A long list without the page, or one that is cut off, still proves nothing.
+  for (const other of [() => largeBucket([OTHER_CID]), () => largeBucket([], 40)]) {
+    list = other;
+    await assert.rejects(republishEnsListener(baseRepublishInput({ fetcher })), /ens_filebase_invalid_response/);
+  }
+  assert.equal(published, 2);
 });
 
 test("publishEnsListener rejects generic 404/500 and malformed 200 on pin/ls, requiring explicit not-pinned", async () => {

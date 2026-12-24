@@ -195,11 +195,9 @@ class Copy:
         return {"issuedAt": int(now // 1000) * 1000, "expiresAt": max(self.h.facts["priorExpiresAt"], self.h.facts["priorAdmissionExpiresAt"])}
 
     def speech_units(self, asked):
-        """Kept for a repeat, which does not name them again."""
+        """A repeat does not name them again. first() keeps them, once they are checked."""
         h = self.h
-        if asked:
-            h.save("speechUnits", asked)
-        units = h.done.get("speechUnits")
+        units = asked or h.done.get("speechUnits")
         if "candidate" in h.done and h.done["candidate"].get("speechUnits") != units:
             h.drop("candidate")
             h.save("attempt", h.attempt())
@@ -248,6 +246,8 @@ class Copy:
         target = policy["target"]
         require("dockerBinaryTransition" not in target and target["dockerSha256"] == self.h.facts["dockerSha256"],
                 "docker_client_change_needs_its_own_operation")
+        if self.h.done["candidate"].get("speechUnits"):
+            self.h.save("speechUnits", self.h.done["candidate"]["speechUnits"])
         return row
 
     def all(self, ask=False, speech_units=None):

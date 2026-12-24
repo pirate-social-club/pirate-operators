@@ -1,4 +1,9 @@
+import { fileURLToPath } from "node:url";
 import { defineConfig } from "@playwright/test";
+
+// The guard drops only this exact flag. Otherwise Miniflare's helper thread
+// inherits it, and with a relative path never starts once a host has changed directory.
+const guard = `--require=${fileURLToPath(new URL("../../harness/ci/miniflare-sync-wait.cjs", import.meta.url))}`;
 
 const browser = {
   browserName: "chromium" as const,
@@ -62,14 +67,14 @@ export default defineConfig({
   ],
   webServer: [
     {
-      command: "KARAOKE_RESULTS_V2=1 LIVE_HOST_PORT=4180 LIVE_CHAIN_PORT=19146 node karaoke-e2e/live-host.ts",
+      command: `KARAOKE_RESULTS_V2=1 LIVE_HOST_PORT=4180 LIVE_CHAIN_PORT=19146 node ${guard} karaoke-e2e/live-host.ts`,
       url: "http://localhost:4180/__fixture/manifest",
       reuseExistingServer: false,
       timeout: 90000,
     },
     {
       command:
-        "KARAOKE_RESULTS_V4=1 LIVE_HOST_PORT=4181 LIVE_CHAIN_PORT=19147 node karaoke-e2e/live-host.ts",
+        `KARAOKE_RESULTS_V4=1 LIVE_HOST_PORT=4181 LIVE_CHAIN_PORT=19147 node ${guard} karaoke-e2e/live-host.ts`,
       url: "http://localhost:4181/__fixture/manifest",
       reuseExistingServer: false,
       timeout: 90000,

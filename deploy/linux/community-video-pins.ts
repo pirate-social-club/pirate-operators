@@ -17,6 +17,7 @@ import {
   readBounded,
   type IpfsTransport,
 } from "../../packages/community/ipfs.ts";
+import { pinEntries } from "../../packages/community/pin-list.ts";
 import { ipfsUri } from "../../packages/community/manifest-core.ts";
 import {
   VIDEO_PIN_LIMIT,
@@ -56,8 +57,8 @@ export async function removeRoot(
   send: IpfsTransport,
   now: () => number = Date.now,
 ) {
-  const rpc = async (verb: "ls" | "rm") => {
-    const response = await send(
+  const ask = (verb: "ls" | "rm") =>
+    send(
       new Request(
         "https://rpc.filebase.io/api/v0/pin/" + verb + "?arg=" + cid,
         {
@@ -68,7 +69,10 @@ export async function removeRoot(
         },
       ),
     );
-    const raw = await readBounded(response, verb === "ls" ? 1024 * 1024 : 65536, false);
+  /** The small answer to a removal, or to a question that was not answered with
+   * a list. Null if it says that this root is not pinned. */
+  const answer = async (verb: "ls" | "rm", response: Response) => {
+    const raw = await readBounded(response, 65536, false);
     const body = object(
       JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(raw)),
     );
@@ -86,8 +90,9 @@ export async function removeRoot(
       return null;
     insist(
       response.status === 200 &&
+        verb === "rm" &&
         Object.keys(body).length === 1 &&
-        Object.hasOwn(body, verb === "ls" ? "Keys" : "Pins"),
+        Object.hasOwn(body, "Pins"),
       "video_unpin_pending",
       503,
     );
@@ -97,30 +102,29 @@ export async function removeRoot(
     .prepare("SELECT 1 FROM video_pin_removal_attempts WHERE operation_id=?")
     .bind(id)
     .first();
-  const retained = async (afterAttempt: boolean) => {
-    const result = await rpc("ls");
-    if (!result) return false;
-    const keys = object(result.Keys);
-    if (!Object.hasOwn(keys, cid)) {
-      // A filtered lookup returning only unrelated roots is ambiguous on
-      // its own. Some providers return a bucket listing even with arg set.
-      const others = Object.entries(keys);
-      insist(!others.length || afterAttempt, "video_unpin_pending", 503);
-      for (const [other, pin] of others) {
-        ipfsUri("ipfs://" + other);
-        const type = object(pin).Type;
-        insist(
-          type === "recursive" || type === "direct" || type === "indirect",
-          "video_unpin_pending",
-          503,
-        );
+  const isRetained = async (afterAttempt: boolean) => {
+    const response = await ask("ls");
+    if (response.status !== 200) return (await answer("ls", response)) !== null;
+    insist(response.body, "ipfs_unavailable", 503);
+    // A filtered lookup returning only unrelated roots is ambiguous on
+    // its own. Some providers return a bucket listing even with arg set.
+    let retained = false, others = 0, unknown = false;
+    for await (const [root, pin] of pinEntries(response.body, true)) {
+      const type = object(pin).Type;
+      if (root === cid) {
+        insist(type === "recursive", "video_unpin_pending", 503);
+        retained = true;
+        continue;
       }
-      return false;
+      others++;
+      ipfsUri("ipfs://" + root);
+      unknown ||= type !== "recursive" && type !== "direct" && type !== "indirect";
     }
-    insist(object(keys[cid]).Type === "recursive", "video_unpin_pending", 503);
-    return true;
+    if (retained) return true;
+    insist(!others || (afterAttempt && !unknown), "video_unpin_pending", 503);
+    return false;
   };
-  if (!(await retained(!!attempted))) {
+  if (!(await isRetained(!!attempted))) {
     // An unobserved add can still land after a negative lookup.
     insist(
       confirmed || attempted,
@@ -144,7 +148,7 @@ export async function removeRoot(
     .bind(id).first<number>("sent_at");
   await db.prepare("INSERT INTO pin_removals_unanswered VALUES(?,?) ON CONFLICT(operation_id) DO UPDATE SET sent_at=excluded.sent_at")
     .bind(id, now()).run();
-  const result = await rpc("rm");
+  const result = await answer("rm", await ask("rm"));
   await (earlier === null
     ? db.prepare("DELETE FROM pin_removals_unanswered WHERE operation_id=?").bind(id)
     : db.prepare("UPDATE pin_removals_unanswered SET sent_at=? WHERE operation_id=?").bind(earlier, id)).run();
@@ -156,7 +160,7 @@ export async function removeRoot(
     "video_unpin_pending",
     503,
   );
-  insist(!(await retained(true)), "video_unpin_pending", 503);
+  insist(!(await isRetained(true)), "video_unpin_pending", 503);
 }
 
 /** The local executor serializes video pin and removal requests under its

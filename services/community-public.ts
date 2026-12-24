@@ -1,5 +1,5 @@
 import type { PublicClient } from "viem";
-import { canonical, hashJson, insist } from "../packages/community/common.ts";
+import { canonical, CommunityError, hashJson, insist } from "../packages/community/common.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import type { PublicSongView } from "../packages/community/application-api.ts";
 import { awaitingCatalog } from "../packages/community/confirmed-post.ts";
@@ -17,9 +17,11 @@ import {
   syncPublicPosts,
   indexedPublicPosts,
 } from "../packages/community/post-index.ts";
+import { proofsAtOnce } from "../packages/community/chain.ts";
 import { together, type PostsProfile } from "../packages/community/post-chain.ts";
 import type { VideoHead } from "../packages/community-media/video-post.ts";
 import { songChanges } from "./song-changes.ts";
+import { songPosts } from "./song-posts.ts";
 import {
   isRegistrationAnchorFallbackAllowed,
   postsIndexProfile,
@@ -33,6 +35,8 @@ export interface PublicReadPorts {
   registrationBlock?: () => Promise<bigint | undefined>;
   transport?: IpfsTransport;
   contentCache?: PublicIpfsCache;
+  /** Keeps work alive after the answer, as waitUntil does. */
+  background?: (work: Promise<unknown>) => void;
   configurationHistory?: () => Promise<readonly CommunityConfig[]>;
   /** The Directory block this request's configuration was read at. */
   configurationBlock?: () => Promise<VideoHead | undefined>;
@@ -59,37 +63,41 @@ export async function syncPublicSongs(
       ? await ports.configurationHistory()
       : [config]),
   ];
-  let indexProfile = ports.profile;
-  if (ports.registrationBlock) {
-    // Matches packages/community/post-index.ts scanKey ([6343, profile.address]);
-    // post-index.ts is kept untouched to preserve managed Worker bundle pins.
-    const existingCursor = await db
-      .prepare(
-        "SELECT next_block FROM chain_scan_state WHERE chain_id=? AND contract_address=?",
-      )
-      .bind(6343, ports.profile.address)
-      .first<{ next_block: string }>();
-    if (!existingCursor) {
-      let anchor: bigint | undefined;
-      try {
-        anchor = await ports.registrationBlock();
-      } catch (error) {
-        // Protocol, integrity, and unclassified errors fail closed; only
-        // positively identified availability or scan-budget failures fall back
-        // to scanning from the unclamped Posts deployment block.
-        if (!isRegistrationAnchorFallbackAllowed(error)) throw error;
+  const sync = async () => {
+    let indexProfile = ports.profile;
+    if (ports.registrationBlock) {
+      // Matches packages/community/post-index.ts scanKey ([6343, profile.address]).
+      const existingCursor = await db
+        .prepare(
+          "SELECT next_block FROM chain_scan_state WHERE chain_id=? AND contract_address=?",
+        )
+        .bind(6343, ports.profile.address)
+        .first<{ next_block: string }>();
+      if (!existingCursor) {
+        let anchor: bigint | undefined;
+        try {
+          anchor = await ports.registrationBlock();
+        } catch (error) {
+          // Protocol, integrity, and unclassified errors fail closed; only
+          // positively identified availability or scan-budget failures fall back
+          // to scanning from the unclamped Posts deployment block.
+          if (!isRegistrationAnchorFallbackAllowed(error)) throw error;
+        }
+        indexProfile = postsIndexProfile(ports.profile, anchor);
       }
-      indexProfile = postsIndexProfile(ports.profile, anchor);
     }
-  }
-  const scan = await syncPublicPosts(
-    db,
-    ports.client,
-    indexProfile,
-    history,
-    config,
-    ports.transport,
-  );
+    return syncPublicPosts(
+      db,
+      ports.client,
+      indexProfile,
+      history,
+      config,
+      ports.transport,
+    );
+  };
+  let scan = await sync();
+  // No saved place was still on the chain: read again from the registration.
+  if (scan.restarted) scan = await sync();
   insist(scan.caughtUp, "public_index_catching_up", 503);
   return { history, head: scan.head };
 }
@@ -108,12 +116,23 @@ export async function publicSongs(
   const changes = await songChanges(db, config.communityId);
   return records.filter(({ post }) => !changes.get(post.postId)?.withdrawnAt);
 }
+/** The same songs by title, for a reader that needs none of their files. */
+export async function publicSongTitles(
+  ...[db, config, ports, songs]: Parameters<typeof publishedSongs>
+) {
+  const records = await publicSongs(db, config, ports, songs),
+    changes = records.length ? await songChanges(db, config.communityId) : undefined;
+  return records.map(({ post }) => ({
+    postId: post.postId,
+    title: changes?.get(post.postId)?.title ?? post.title,
+  }));
+}
 /** Every proved song, withdrawn ones too: for work that started before. */
 export async function publishedSongs(
   db: D1Database,
   config: CommunityConfig,
   ports: PublicReadPorts,
-  postId?: string,
+  postId?: Parameters<typeof publicSongsAt>[3],
   snapshot?: VideoHead,
   scope: SongScope = "published",
 ) {
@@ -144,7 +163,7 @@ async function publicSongsAt(
   db: D1Database,
   config: CommunityConfig,
   ports: PublicReadPorts,
-  postId?: string,
+  postId?: string | ((head: bigint) => Promise<readonly string[]>),
   snapshot?: VideoHead,
   pin = false,
   scope: SongScope = "published",
@@ -160,6 +179,18 @@ async function publicSongsAt(
       503,
     );
   }
+  const indexed = (id?: string) =>
+    indexedPublicPosts(db, ports.client, ports.profile, history, config, head, id);
+  // One lookup for each song. A list in post-index.ts would change the bytes of
+  // a hosted Worker, which managed-configuration-delivery.ts pins.
+  const chosen = async (ids: readonly string[]) => {
+    const found: Awaited<ReturnType<typeof indexed>> = [],
+      atOnce = proofsAtOnce(ports.client, 16);
+    for (let at = 0; at < ids.length; at += atOnce)
+      found.push(...(await together(ids.slice(at, at + atOnce).map((id) => indexed(id)))).flat());
+    return found;
+  };
+  const only = typeof postId === "function" ? await postId(head) : postId;
   const sameSnapshot = async () => {
     if (!snapshot) return;
     const block = await ports.client.getBlock({ blockNumber: head });
@@ -171,15 +202,7 @@ async function publicSongsAt(
   // Asked together. A replaced block is still the first reason to refuse.
   const [, records] = await together([
     sameSnapshot(),
-    indexedPublicPosts(
-      db,
-      ports.client,
-      ports.profile,
-      history,
-      config,
-      head,
-      postId,
-    ),
+    typeof only === "object" ? chosen(only) : indexed(only),
   ]);
   const visible:typeof records=[];
   for(const record of records) {
@@ -191,7 +214,15 @@ async function publicSongsAt(
         AND ((o.state='complete' AND o.promotion_receipt_json IS NOT NULL AND j.phase='published')
           OR (?='posted' AND json_extract(o.intent_json,'$.configurationRevision')=? AND ${awaitingCatalog("j","o")}))`)
         .bind(r!.reservationId,r!.intentSha256,record.post.postId,record.post.communityId,scope,config.configurationRevision).first<{state:string}>();
-      if(!ack) {if(postId) insist(false,"catalog_pending",503);continue;}
+      if(!ack) {
+        // A song by its link: gone once its job was ended, because no later answer
+        // can find it. Anything else may still be finished.
+        if(typeof postId==="string") insist(scope==="posted" && await db.withSession("first-primary").prepare(`SELECT 1 AS found FROM publication_catalog_obligations o
+          JOIN publication_jobs j ON j.job_id=o.job_id JOIN media_submissions s ON s.submission_id=j.submission_id
+          WHERE o.reservation_id=? AND o.intent_sha256=? AND s.post_id=? AND j.phase='failed'`)
+          .bind(r!.reservationId,r!.intentSha256,record.post.postId).first(),"catalog_pending",503);
+        continue;
+      }
     }
     visible.push(record);
   }
@@ -228,6 +259,110 @@ export async function publicLyricManifest(
   );
   return manifest;
 }
+/** How long a whole list waits for its lyrics, whatever its length. */
+const LYRICS_WAIT_MS = 5_000;
+/** Lyrics files asked for at a time, over all lists of this process. */
+const LYRICS_AT_ONCE = 16;
+/** A list that has been silent this long was ended by the runtime, which runs
+ * no cleanup then. Its files are no longer under way. */
+const LIST_LOST_MS = 3_000;
+
+interface LyricsList {
+  alive: number;
+  readonly underWay: Set<string>;
+  /** It goes on after its answer. One list at a time does. */
+  behind: boolean;
+}
+const lyricsLists = new Set<LyricsList>();
+const otherLists = (own: LyricsList) => {
+  for (const list of lyricsLists) {
+    const silent = Date.now() - list.alive;
+    // Below zero the clock was set back. A living list is back at its next beat.
+    if (silent < 0 || silent > LIST_LOST_MS) lyricsLists.delete(list);
+  }
+  own.alive = Date.now();
+  lyricsLists.add(own);
+  return [...lyricsLists].filter((list) => list !== own);
+};
+
+/** The lyrics of these songs, in their order. One that cannot be read, or is
+ * not there in time, is left out until the next check. With `background` the
+ * reading goes on behind the answer, so that check finds the copy. */
+export async function readableLyrics(
+  posts: readonly PublicPost[],
+  ports: PublicReadPorts,
+) {
+  const lyrics = new Array<LyricManifest | undefined>(posts.length).fill(undefined),
+    send = ports.transport ?? ((request: Request) => fetch(request)),
+    refused = new Set<string>();
+  let late = false,
+    timer: ReturnType<typeof setTimeout> | undefined;
+  const read = async (index: number, transport: IpfsTransport) => {
+    try {
+      lyrics[index] = await publicLyricManifest(posts[index]!, transport, ports.contentCache);
+      return true;
+    } catch {
+      return false; // Only this song is shown without them.
+    }
+  };
+  const copiesOnly: IpfsTransport = async () => {
+    throw new CommunityError("public_copy_missing", 503);
+  };
+  /** A gateway that has refused is over its limit: not again in this check. */
+  const gateways: IpfsTransport = async (request) => {
+    const { origin } = new URL(request.url);
+    insist(!refused.has(origin), "public_gateway_refused", 503);
+    const response = await send(request);
+    if (response.status === 429) refused.add(origin);
+    return response;
+  };
+  const readAll = async () => {
+    // Copies first, so files that do not answer never keep these from a turn.
+    const found = await Promise.all(posts.map((_, index) => read(index, copiesOnly))),
+      missing = found.flatMap((there, index) => (there ? [] : [index]));
+    if (!missing.length) return;
+    const own: LyricsList = { alive: Date.now(), underWay: new Set(), behind: false },
+      beat = setInterval(() => otherLists(own), 1_000);
+    // It only says the list is alive, and must not keep a Node process so.
+    (beat as { unref?: () => void }).unref?.();
+    const goesOn = () =>
+      !late || (own.behind ||= !!ports.background && !otherLists(own).some((list) => list.behind));
+    const hasRoom = (file: string) => {
+      const lists = [own, ...otherLists(own)];
+      return (
+        lists.reduce((sum, list) => sum + list.underWay.size, 0) < LYRICS_AT_ONCE &&
+        !lists.some((list) => list.underWay.has(file))
+      );
+    };
+    const inTurn = async () => {
+      for (let index = missing.shift(); index !== undefined; index = missing.shift()) {
+        const file = posts[index]!.postId;
+        while (goesOn() && !hasRoom(file)) await new Promise((done) => setTimeout(done, 100));
+        if (!goesOn()) return;
+        own.underWay.add(file);
+        await read(index, gateways);
+        own.underWay.delete(file);
+      }
+    };
+    try {
+      await Promise.all(Array.from({ length: LYRICS_AT_ONCE }, inTurn));
+    } finally {
+      clearInterval(beat);
+      lyricsLists.delete(own);
+    }
+  };
+  const reading = readAll();
+  ports.background?.(reading);
+  await Promise.race([
+    reading,
+    new Promise<void>((done) => {
+      timer = setTimeout(() => { late = true; done(); }, LYRICS_WAIT_MS);
+    }),
+  ]);
+  clearTimeout(timer);
+  // A copy: a file that comes later must not change an answer already given.
+  return [...lyrics];
+}
 export async function publicSongViews(
   db: D1Database,
   config: CommunityConfig,
@@ -243,7 +378,7 @@ export async function publicSongViewsAt(
   ports: PublicReadPorts,
   pin = false,
   scope: SongScope = "published",
-  postId?: string,
+  postId?: Parameters<typeof publicSongsAt>[3],
 ) {
   const { records: published, block } = await publicSongsAt(db, config, ports, postId, undefined, pin, scope),
     changes = published.length ? await songChanges(db, config.communityId) : undefined,
@@ -253,10 +388,9 @@ export async function publicSongViewsAt(
   const artwork = records.length
     ? await ports.artwork?.posts().catch(() => undefined)
     : undefined;
-  for (const { post, transactionHash } of records) {
-    const lyricsText = (
-      await publicLyricManifest(post, ports.transport, ports.contentCache)
-    )?.sourceText;
+  const lyrics = await readableLyrics(records.map(({ post }) => post), ports);
+  for (const [index, { post, transactionHash }] of records.entries()) {
+    const lyricsText = lyrics[index]?.sourceText;
     views.push({
       manifest: {
         schema: post.schema,
@@ -284,6 +418,47 @@ export async function publicSongViewsAt(
     });
   }
   return { views, block };
+}
+/** For the readers above: the songs with these keys, however old. They are
+ * looked up once the index is up to date, so a song just posted is found too. */
+export const songsByKey =
+  (db: D1Database, config: CommunityConfig, songKeys: readonly string[]) =>
+  async () => [...(await songPosts(db, config, songKeys)).values()];
+/** Every song of one author at this height, newest first, not yet proved. */
+async function indexedAuthorPosts(
+  db: D1Database,
+  communityId: string,
+  authorId: string,
+  head: bigint,
+) {
+  const { results } = await db
+    .prepare(
+      `SELECT r.post_id,r.transaction_hash FROM public_post_revisions r WHERE r.community_id=? AND r.author_id=? AND r.quarantined=0 AND CAST(r.block_number AS INTEGER)<=CAST(? AS INTEGER) AND r.revision=(SELECT MAX(p.revision) FROM public_post_revisions p WHERE p.community_id=r.community_id AND p.post_id=r.post_id AND CAST(p.block_number AS INTEGER)<=CAST(? AS INTEGER)) ORDER BY CAST(r.block_number AS INTEGER) DESC,r.log_index DESC`,
+    )
+    .bind(communityId, authorId, head.toString(), head.toString())
+    .all<{ post_id: string; transaction_hash: string }>();
+  return results.map((row) => ({
+    postId: row.post_id,
+    transactionHash: row.transaction_hash,
+  }));
+}
+/** One author's songs, however old. `page` gets all of them that are shown here,
+ * newest first, and picks the ones to prove. */
+export async function publicAuthorSongs(
+  db: D1Database,
+  config: CommunityConfig,
+  ports: PublicReadPorts,
+  authorId: string,
+  page: (
+    songs: Awaited<ReturnType<typeof indexedAuthorPosts>>,
+  ) => Promise<readonly string[]>,
+) {
+  const { views } = await publicSongViewsAt(db, config, ports, false, "posted", async (head) => {
+    const songs = await indexedAuthorPosts(db, config.communityId, authorId, head),
+      changes = await songChanges(db, config.communityId);
+    return page(songs.filter((song) => !changes.get(song.postId)?.withdrawnAt));
+  });
+  return views;
 }
 export async function publicSongResource(
   request: Request,

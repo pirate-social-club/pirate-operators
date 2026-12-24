@@ -8,12 +8,13 @@ import {
 } from "../packages/community/ipfs.ts";
 import { ipfsUri } from "../packages/community/manifest-core.ts";
 import { bytes32, insist } from "../packages/community/common.ts";
+import { hasMediaRoom, type MediaRoom } from "../packages/community-media/room.ts";
 
 export function publicIpfsCacheKey(uri: string, digest: Hex) {
   return `public-ipfs/v1/${ipfsUri(uri).slice(7)}/${bytes32(digest)}`;
 }
 
-export function publicIpfsCache(media: R2Bucket): PublicIpfsCache {
+export function publicIpfsCache(media: R2Bucket, room?: MediaRoom): PublicIpfsCache {
   return {
     async read(uri, digest, maximum) {
       const stored = await media.get(publicIpfsCacheKey(uri, digest));
@@ -25,6 +26,8 @@ export function publicIpfsCache(media: R2Bucket): PublicIpfsCache {
       return readBoundedStream(stored.body, maximum);
     },
     async write(uri, digest, bytes) {
+      // Without room it is read from the gateway each time.
+      if (!await hasMediaRoom(room, bytes.byteLength)) return;
       await media.put(publicIpfsCacheKey(uri, digest), new Uint8Array(bytes), {
         sha256: hexToBytes(digest),
         httpMetadata: { contentType: "application/octet-stream" },
