@@ -15,7 +15,8 @@ import {
 import { dirname, join, normalize } from "node:path";
 
 const PLAN = ".local/draft-tests.json";
-// Summed test seconds. Two run at a time, so this is about five minutes.
+// Summed seconds of the tests chosen for being near. Two run at a time, so this
+// is about five minutes. Edited and named tests come on top.
 const BUDGET_SECONDS = 600;
 
 function select() {
@@ -50,26 +51,44 @@ function select() {
   );
   // The image probe has its own job, which also runs on drafts. The upgrade with a
   // real Docker has one in local.yml.
-  const near = globSync(["test/*.test.ts", "test/abi/*.test.ts"])
+  const inventory = globSync(["test/*.test.ts", "test/abi/*.test.ts"])
     .filter((file) =>
       file !== "test/linux-image-runtime-ca.test.ts" &&
       file !== "test/web2-upgrade-real-docker.test.ts")
-    .filter((file) => distance.has(file) && statSync(file).isFile())
+    .filter((file) => statSync(file).isFile());
+  // Name a long test, or the one that failed last, in the newest commit message:
+  //   Draft-Tests: test/web2-upgrade-stuck.test.ts test/early-song-pins.test.ts
+  const parents = git("log", "-1", "-z", "--format=%P", "HEAD").join("").trim().split(" ");
+  const message = git("log", "-1", "-z", "--format=%B", parents[1] ?? "HEAD").join("");
+  const named = new Set(
+    [...message.matchAll(/^Draft-Tests:(.*)$/gm)].flatMap(([, list]) =>
+      list.split(/[\s,]+/).filter(Boolean)),
+  );
+  for (const file of named)
+    if (!inventory.includes(file)) throw new Error(`Draft-Tests names no root test: ${file}`);
+  for (const file of named) distance.set(file, 0);
+  const near = inventory
+    .filter((file) => distance.has(file))
     .map((file) => ({ file, distance: distance.get(file), seconds: seconds[file] ?? 20 }))
     .sort(
       (a, b) =>
         a.distance - b.distance || a.seconds - b.seconds || (a.file < b.file ? -1 : 1),
     );
   let used = 0;
+  let total = 0;
   const files = [];
   const left = [];
   for (const test of near) {
-    // A test the change itself edits always runs.
-    if (test.distance > 0 && used + test.seconds > BUDGET_SECONDS) left.push(test.file);
-    else {
+    // A test that the change edits or the commit message names always runs.
+    if (test.distance > 0) {
+      if (used + test.seconds > BUDGET_SECONDS) {
+        left.push(test.file);
+        continue;
+      }
       used += test.seconds;
-      files.push(test.file);
     }
+    total += test.seconds;
+    files.push(test.file);
   }
   const touches = (pattern) => changed.some((file) => pattern.test(file));
   const outputs = {
@@ -81,9 +100,18 @@ function select() {
   };
   mkdirSync(".local", { recursive: true });
   writeFileSync(PLAN, JSON.stringify({ changed, files, left, outputs }, null, 2) + "\n");
-  console.log(`${changed.length} changed files, ${files.length} root tests, ~${Math.round(used)} test seconds`);
+  console.log(`${changed.length} changed files, ${files.length} root tests, ~${Math.round(total)} test seconds`);
   for (const file of files) console.log(`  run  ${file}`);
   for (const file of left) console.log(`  full suites only  ${file}`);
+  if (process.env.GITHUB_STEP_SUMMARY && left.length > 0)
+    appendFileSync(
+      process.env.GITHUB_STEP_SUMMARY,
+      `${left.length} root tests near this change were left out, over ${BUDGET_SECONDS} test seconds. ` +
+        "To run one, name it in the newest commit message after `Draft-Tests:`.\n\n" +
+        "<details><summary>Left out, nearest first</summary>\n\n" +
+        left.map((file) => `- \`${file}\` (${Math.round(seconds[file] ?? 20)} s)\n`).join("") +
+        "\n</details>\n",
+    );
   if (process.env.GITHUB_OUTPUT)
     for (const [name, value] of Object.entries(outputs))
       appendFileSync(process.env.GITHUB_OUTPUT, `${name}=${value}\n`);

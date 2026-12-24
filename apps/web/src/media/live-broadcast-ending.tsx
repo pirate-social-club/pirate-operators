@@ -2,7 +2,7 @@ import type { JSX } from "@solidjs/web";
 import { Match, Show, Switch } from "solid-js";
 import { Button, buttonVariants, IconCheckCircle, IconWarningCircle, IconX, Spinner, Type } from "../design-system.ts";
 import { liveStatusLocaleAttrs, type LocaleCode } from "../live-status-locale.ts";
-import type { liveHostCatalog } from "./live-host-locale.ts";
+import { liveHostCatalog } from "./live-host-locale.ts";
 import { StatusGlyph } from "../ui/error-state.tsx";
 
 type HostWords = ReturnType<typeof liveHostCatalog>;
@@ -52,19 +52,21 @@ export function LiveEnding(props: Omit<LiveEndingText, "action"> & {
   /** Something the host may still need, such as the purchase. */
   readonly children?: JSX.Element;
 }) {
+  const names = liveHostCatalog(props.locale ?? "en");
   const words = () => props.locale ? liveStatusLocaleAttrs(props.locale) : undefined;
   const focus = (element: HTMLElement) => queueMicrotask(() => {
     if (element.isConnected) element.focus();
   });
   const close = () => (
-    <Button aria-label="Close live setup" class="size-11 rounded-full p-0" disabled={props.tone === "wait"}
+    <Button aria-label={names.closeSetup} class="size-11 rounded-full p-0" disabled={props.tone === "wait"}
       onClick={(event) => props.onClose(event.currentTarget)} type="button" variant="ghost">
       <IconX class="size-5" />
     </Button>
   );
   return (
     <section
-      aria-label="Live"
+      {...words()}
+      aria-label={names.surface}
       class={props.phone
         ? "live-broadcast-surface flex h-dvh w-full flex-col bg-background px-4 pt-[env(safe-area-inset-top)] text-foreground"
         : "live-broadcast-surface relative mx-auto flex min-h-[380px] w-full max-w-[480px] flex-col gap-4 rounded-2xl border border-border bg-card p-6 text-foreground shadow-lg"}
@@ -75,7 +77,7 @@ export function LiveEnding(props: Omit<LiveEndingText, "action"> & {
       <Show when={props.phone} fallback={<div class="absolute end-3 top-3">{close()}</div>}>
         <header class="grid h-14 shrink-0 grid-cols-[2.75rem_1fr_2.75rem] items-center">
           {close()}
-          <span class="text-center text-lg font-semibold leading-7">Live</span>
+          <span class="text-center text-lg font-semibold leading-7">{names.surface}</span>
         </header>
       </Show>
       <div
