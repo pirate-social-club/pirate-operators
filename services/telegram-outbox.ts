@@ -7,6 +7,7 @@ import {
   type ChatActor,
 } from "../packages/telegram/contracts.ts";
 import {
+  TELEGRAM_MESSAGE_GONE,
   TelegramDeliveryError,
   type TelegramDelivery,
   type TelegramDeliveryPort,
@@ -309,7 +310,7 @@ export class TelegramOutbox {
   }
   /** The token no longer works, so nothing can be said now. */
   private noteLostReply(row: TelegramOutbound) {
-    if (row.payload.kind !== "pin")
+    if (row.payload.kind !== "pin" && row.payload.kind !== "unpin")
       this.grants.store.set(LOST_REPLY + actorKey(row.actor), row.actor);
   }
   private tellLostReply(actor: ChatActor) {
@@ -355,6 +356,34 @@ export class TelegramOutbox {
       return true;
     }
     return false;
+  }
+  /** The list to edit is gone, so the same row sends it as a new one. Once: it
+   * is no longer an edit. Call in a transaction. */
+  private sendInstead(key: string, now: number) {
+    const current = this.grants.store.get<TelegramOutbound>(key)!;
+    if (current.payload.kind !== "text" || !current.payload.editMessageId)
+      return false;
+    const { editMessageId: _gone, ...payload } = current.payload;
+    this.grants.store.set(key, {
+      ...current,
+      payload,
+      state: "pending",
+      tries: 0,
+      nextAt: now,
+    });
+    if (payload.home)
+      this.enqueue(
+        current.actor,
+        `${current.effectId}:pin`,
+        { kind: "pin", targetEffect: current.effectId },
+        current.grantId
+          ? {
+              grantId: current.grantId,
+              authorityVersion: current.authorityVersion!,
+            }
+          : undefined,
+      );
+    return true;
   }
   private escalateUnconfirmed(
     key: string,
@@ -577,6 +606,8 @@ export class TelegramOutbox {
         }
         if (disposition === "permanent") {
           this.grants.store.transaction(() => {
+            if (failure === TELEGRAM_MESSAGE_GONE && this.sendInstead(item.key, now))
+              return;
             const current = this.grants.store.get<TelegramOutbound>(item.key)!;
             this.grants.store.set(item.key, {
               ...current,
@@ -783,11 +814,21 @@ export class TelegramOutbox {
         `delivered:${actorKey(row.actor)}:${row.effectId}`,
         receipt.messageId,
       );
-      if (row.payload.kind === "text" && row.payload.home)
-        this.grants.store.set(
-          `home-message:${actorKey(row.actor)}`,
-          receipt.messageId,
-        );
+      // An edit may arrive after a newer list, and does not take its place.
+      if (
+        row.payload.kind === "text" &&
+        row.payload.home &&
+        !row.payload.editMessageId
+      ) {
+        const homeKey = `home-message:${actorKey(row.actor)}`,
+          old = this.grants.store.get<number>(homeKey);
+        this.grants.store.set(homeKey, receipt.messageId);
+        if (old && old !== receipt.messageId)
+          this.enqueue(row.actor, `${row.effectId}:unpin`, {
+            kind: "unpin",
+            messageId: old,
+          });
+      }
       if (row.payload.kind === "text")
         for (const button of row.payload.buttons?.flat() ?? [])
           if (button.data)

@@ -80,7 +80,7 @@ describe("a live host with a draft", () => {
     await begin(first, "Saved only");
     await attachStems(first);
     await first.tap("Post");
-    await until(() => first.alert().includes("Couldn’t upload your song."), "the failed upload");
+    await until(() => first.alert().includes("Couldn’t upload your song"), "the failed upload");
     shut(first);
 
     const second = open();

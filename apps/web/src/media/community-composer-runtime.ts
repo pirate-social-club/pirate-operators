@@ -35,8 +35,9 @@ import {
 import type { SongUploadProgress } from "./reference/src/features/posts/post-composer/types.ts";
 import { CoverError } from "./community-song-cover.ts";
 import { communityHttp, CommunityPortError } from "./community-http.ts";
+import { liveStatusLocale } from "../live-status-locale.ts";
 import { bindCommunitySongJob } from "./community-job-binding.ts";
-import { SONG_REPLY_LOST_TEXT, songFailureSentence, songSavedReason } from "./reference/src/features/posts/song-submission/song-failure.ts";
+import { SONG_NOT_UPLOADED, SONG_REPLY_LOST_TEXT, songFailureSentence, songSavedReason } from "./reference/src/features/posts/song-submission/song-failure.ts";
 
 export interface CommunityRuntimeOptions {
   current(): CommunityHostContext | null;
@@ -106,6 +107,9 @@ export function createCommunityComposerRuntime(
     const [error, setError] = createSignal<string | null>(null, {
       ownedWrite: true,
     });
+    /** The error is of a post that did not go through, not of Edit song or a read.
+     * A refused cover is not one: it is put right on the form. */
+    const [postFailed, setPostFailed] = createSignal(false, { ownedWrite: true });
     const [selectedId, setSelectedId] = createSignal<string>();
     const [draftVersion, setDraftVersion] = createSignal(0);
     const active = () =>
@@ -353,15 +357,17 @@ export function createCommunityComposerRuntime(
       if (code === "release_processing_unavailable")
         return "Posting is unavailable right now. Your song is saved. Try again.";
       if (code === "media_capacity_full")
-        return "The server has no room for new songs. Free some disk space or use a larger disk.";
+        return liveStatusLocale() === "ar"
+          ? "النشر غير ممكن الآن. لم تفقد شيئًا مما أضفته. حاول لاحقًا."
+          : "Posting isn’t possible right now. Nothing you added is lost. Try again later.";
       if (code === "unfinished_upload_limit")
         return "Too many unfinished songs. Try again tomorrow.";
-      if (!latest) return "Couldn’t upload your song.";
+      if (!latest) return SONG_NOT_UPLOADED;
       // The job is known; only this look at it failed.
       if (latest.jobId) return "Couldn’t check your song. Try again.";
       if (latest.pending === "seal")
         return SONG_REPLY_LOST_TEXT;
-      return "Couldn’t upload your song.";
+      return SONG_NOT_UPLOADED;
     };
     /** `quiet` is for a read the author did not ask for. */
     const run = async <T>(work: () => Promise<T>, quiet?: () => boolean) => {
@@ -370,13 +376,17 @@ export function createCommunityComposerRuntime(
       stopped = false;
       setBusy(true);
       setError(null);
+      setPostFailed(false);
       const result = (async () => await work())();
       main = result;
       try {
         return await result;
       } catch (failure) {
         if (stopped) throw new ReleaseStopped();
-        if (active() && !quiet?.()) setError(explain(failure));
+        if (active() && !quiet?.()) {
+          setError(explain(failure));
+          setPostFailed(posting !== null && !(failure instanceof CoverError));
+        }
         throw failure;
       } finally {
         if (main === result) main = null;
@@ -515,6 +525,7 @@ export function createCommunityComposerRuntime(
       uploading,
       uploadProgress,
       error,
+      postFailed,
       drafting,
       editing,
       selectedId,

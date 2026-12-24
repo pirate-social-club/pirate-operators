@@ -173,7 +173,7 @@ export async function checkRenewedWorker(
       serviceBindings: {
         ...services,
         COMMUNITY_PIN_SERVICE: async () =>
-          new LocalResponse(null, { status: 503 }),
+          LocalResponse.json({ bytes: 2 ** 40 }),
         MANAGED_RELEASE_SERVICE: async (req: LocalRequest) => {
           assert.equal(req.url, deployment.managedOrigin + "/health");
           assert.equal(req.method, "GET");

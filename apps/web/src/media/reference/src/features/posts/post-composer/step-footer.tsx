@@ -17,6 +17,7 @@ import {
   Type,
 } from "../../../../../../design-system.ts";
 import { cn } from "../../../../../../design-system.ts";
+import { wordsAttrs } from "../../../../../../live-status-locale.ts";
 import type { ComposerSteps } from "./composer-steps.ts";
 import { animateComposerBarEnter } from "./composer-motion.ts";
 import type { PostComposerController } from "./controller.ts";
@@ -153,7 +154,7 @@ export function PostComposerStepFooter(props: {
   const stepError = (className?: string) => (
     <Show when={!props.steps.isLast() && controller.submit.error}>
       {(message) => (
-        <div aria-live="polite" class={className} role="alert">
+        <div aria-live="polite" class={className} role="alert" {...wordsAttrs(message())}>
           <FormNote tone="warning">{message()}</FormNote>
         </div>
       )}

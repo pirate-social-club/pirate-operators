@@ -136,7 +136,7 @@ export function ManagementShell(props: ManagementShellProps) {
                     aria-current={item.id === props.active ? "page" : undefined}
                     class={cn(
                       "flex h-10 w-full items-center gap-3 rounded-xl px-3 text-start focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                      item.id === props.active ? "bg-muted font-medium" : "hover:bg-muted/60",
+                      item.id === props.active ? "bg-sidebar-accent font-medium" : "hover:bg-muted/60",
                     )}
                     onClick={() => props.onSection(item.id)}
                   >
@@ -167,7 +167,7 @@ export function ManagementShell(props: ManagementShellProps) {
           onBackClick={() => props.onBack()}
           trailingAction={props.badge ? <Badge text={props.badge} /> : undefined}
         />
-        <main class="flex min-w-0 flex-1 flex-col p-5 md:p-8">
+        <main class="flex min-w-0 flex-1 flex-col p-5 [--state-above:calc(env(safe-area-inset-top)_+_4.75rem)] [--state-below:1.25rem] md:p-8 md:[--state-above:5.5rem]">
           <div class="flex w-full max-w-[640px] flex-1 flex-col gap-6">
             {/* The phone header shows this name; only one h1 exists. */}
             <div class="flex items-center gap-2 max-md:sr-only">

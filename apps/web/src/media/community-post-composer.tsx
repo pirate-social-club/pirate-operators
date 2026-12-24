@@ -25,6 +25,7 @@ import type {
   PostComposerProps,
   SongFlowRuntime,
 } from "./reference/src/features/posts/post-composer/types.ts";
+import { SONG_NOT_POSTED } from "./reference/src/features/posts/song-submission/song-failure.ts";
 import { PostedSong } from "./reference/src/features/posts/song-submission/posted-song.tsx";
 import type {
   SongSubmissionHandover,
@@ -191,7 +192,7 @@ function ComposerSession(props: CommunityPostComposerProps) {
       setSubmittedSongId(receipt.submissionId);
     } catch (failure) {
       if (current() && !(failure instanceof ReleaseStopped))
-        setSongError("Couldn’t post your song.");
+        setSongError(SONG_NOT_POSTED);
     } finally {
       posting = false;
       if (current()) setSongBusy(false);

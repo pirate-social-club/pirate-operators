@@ -40,11 +40,11 @@ export const LiveHandshakeNotRunning: Story = {
 };
 export const Records: Story = {
   name: "handshake-records",
-  render: () => <HandshakePage name={name} onBack={back} records={recordsFor(name)} />,
+  render: () => <HandshakePage onBack={back} records={recordsFor(name)} />,
 };
 export const RecordsLongName: Story = {
   name: "handshake-records-long-name",
-  render: () => <HandshakePage name={longName} onBack={back} records={recordsFor(longName)} />,
+  render: () => <HandshakePage onBack={back} records={recordsFor(longName)} />,
   // Two lines at first, the whole name on tap, and closed again for the layout check.
   play: async ({ canvasElement }) => {
     for (const { at } of recordsFor(longName)) {

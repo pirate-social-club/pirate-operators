@@ -65,28 +65,30 @@ test("authenticated release HTTP retains one upload/job through reload and queue
           wakeups.push(jobId);
         },
       } satisfies import("../services/community-jobs.ts").PublicationWakeQueue,
-      disk: { bytes?: number } = {},
+      disk: { bytes?: number } = { bytes: 2 ** 40 },
       env = {
         DB: f.community.db, MEDIA: f.community.media, JOBS: jobs,
         COMMUNITY_PIN_SERVICE: { fetch: async () => disk.bytes === undefined
           ? new Response(null, { status: 503 }) : Response.json(disk) },
       },
       ready = async () => ({ config: configuration, ports: f.ports });
-    /** Refused with one byte too little and nothing stored, then done with just enough. */
+    /** Refused with one byte too little, or while the disk cannot be read, and nothing stored. Then done with just enough. */
     const withRoom = async (bytes: number, send: () => Promise<Response | null>) => {
       const stored = async () => [(await f.community.media.list()).objects.length,
         (await f.community.db.prepare("SELECT COUNT(*) AS n FROM media_submissions").first<{ n: number }>())!.n];
       const before = await stored();
-      disk.bytes = bytes - 1;
-      const refused = await send();
-      assert.deepEqual([refused!.status, await refused!.json()], [429, { error: "media_capacity_full" }]);
-      assert.deepEqual(await stored(), before);
+      for (const short of [undefined, bytes - 1]) {
+        disk.bytes = short;
+        const refused = await send();
+        assert.deepEqual([refused!.status, await refused!.json()], [429, { error: "media_capacity_full" }]);
+        assert.deepEqual(await stored(), before);
+      }
       disk.bytes = bytes;
       const done = await send();
       // What is already here is confirmed, however full the disk is by now.
       disk.bytes = 0;
       if (done!.status === 200) assert.equal((await send())!.status, 200);
-      disk.bytes = undefined;
+      disk.bytes = 2 ** 40;
       return done;
     };
     const call = async (

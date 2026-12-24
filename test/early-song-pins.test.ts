@@ -8,9 +8,15 @@
 // - the song is posted or shown before the catalog is ready;
 // - a song that can never be posted leaves its files public;
 // - the removal takes a file that another song of the same recording needs;
-// - a removal without an answer lands after another song has stored the file.
+// - a removal without an answer lands after another song has stored the file;
+// - a file without an answer arrives after its removal was taken as done,
+//   because its record was made long before it was sent.
 import assert from "node:assert/strict";
+import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import test from "node:test";
+import { privateKeyToAccount } from "viem/accounts";
+import { CATALOG_OWNER_POLICY_HASH, CATALOG_OWNER_POLICY_VERSION } from "../packages/community/owner-policy.ts";
+import { removeEarlyPins } from "../services/early-pin-removal.ts";
 import { communityQueue, communityScheduled } from "../services/community-application.ts";
 import { loadJob } from "../packages/community/publication-store.ts";
 import { web2FirstSongFixture } from "./fixtures/web2-first-song.ts";
@@ -220,4 +226,66 @@ for (const repeated of [false, true]) test(`a file is stored again only after it
   assert.equal(sent(), 2);
   assert.ok(f.chain.contents.has(cid));
   await f.assertPublicSong(again);
+});
+
+for (const arrives of [true, false]) test(`a file without an answer is looked for until an hour after its song was given up${arrives ? ", and removed if it arrives" : ""}`, { timeout: 240_000 }, async (t) => {
+  const f = await web2FirstSongFixture({ http: true, authorizationVersion: 2, localStorage: true });
+  t.after(f.close);
+  t.mock.method(console, "warn", () => {});
+  const owner = await f.login(), { jobId } = await identifiedSong(f, owner);
+  f.loseNextPinAcknowledgement("audio");
+  await deliver(f, jobId);
+  const cid = f.sentPins().find((pin) => pin.type === "audio/mpeg")!.uri.slice(7), bytes = f.chain.contents.get(cid)!;
+  assert.ok(f.chain.contents.delete(cid), "it has not arrived yet");
+  const audio = async () => (await pins(f, jobId)).find(([step]) => step === "pin_audio")![1];
+  assert.equal(await audio(), "uncertain");
+  await f.cancelRecognition(jobId);
+  assert.equal((await deliver(f, jobId)).phase, "failed");
+  const look = () => communityScheduled(f.application.env).catch(() => {});
+  // The song is given up 90 minutes after the file's record was made.
+  f.pinnerClock(90);
+  await look();
+  assert.equal(await audio(), "uncertain", "the age of the record proves nothing");
+  f.pinnerClock(149);
+  await f.restartLocalPinner!();
+  await look();
+  assert.equal(await audio(), "uncertain", "nor does an hour that is not over");
+  if (arrives) f.chain.contents.set(cid, bytes);
+  else f.pinnerClock(151);
+  await look();
+  assert.equal(await audio(), "failed");
+  assert.ok(!f.chain.contents.has(cid));
+  assert.equal(f.sentPins().filter((pin) => pin.uri === "ipfs://" + cid).length, 1);
+});
+
+// Ways to fail: the oldest removals are asked for each time, so as many stuck ones as fit
+// into one look hold up every later one for ever.
+test("removals that keep failing do not hold up the others", async () => {
+  const sqlite = new DatabaseSync(":memory:");
+  sqlite.exec(`CREATE TABLE publication_jobs(job_id TEXT, phase TEXT, lease_until INTEGER, authority_json TEXT, updated_at INTEGER);
+    CREATE TABLE external_operations(operation_id TEXT, job_id TEXT, step TEXT, status TEXT, prepared_json TEXT, started_at INTEGER,
+      completed_at INTEGER, error_code TEXT)`);
+  const authority = JSON.stringify({ policy: { version: CATALOG_OWNER_POLICY_VERSION, sha256: CATALOG_OWNER_POLICY_HASH } });
+  for (let n = 0; n < 9; n++) {
+    sqlite.prepare("INSERT INTO publication_jobs VALUES(?,'failed',0,?,?)").run(`job_${n}`, authority, n);
+    sqlite.prepare("INSERT INTO external_operations VALUES(?,?,'pin_audio','confirmed',NULL,1,2,NULL)").run(`operation_${n}`, `job_${n}`);
+  }
+  const statement = (sql: string, values: SQLInputValue[] = []) => ({
+    bind: (...bound: SQLInputValue[]) => statement(sql, bound),
+    all: async () => ({ results: sqlite.prepare(sql).all(...values) }),
+    run: async () => sqlite.prepare(sql).run(...values),
+  });
+  const db = { prepare: statement, withSession: () => db } as unknown as D1Database;
+  const publisher = privateKeyToAccount(`0x${"11".repeat(32)}`);
+  const release = () => ({ communityStorage: true, client: { origin: "https://site.example", publisher,
+    configuration: { publisher: publisher.address.toLowerCase(), communityId: `0x${"22".repeat(32)}`, configurationRevision: "1",
+      app: { origin: "https://site.example" } },
+    // The eight oldest can never be removed.
+    transport: async (request: Request) => (await request.text()).includes("job_8")
+      ? Response.json({ removed: true }) : Response.json({ error: "early_pin_removal_pending" }, { status: 503 }) } }) as unknown as ReturnType<Parameters<typeof removeEarlyPins>[1]>;
+  const state = () => sqlite.prepare("SELECT status FROM external_operations WHERE job_id='job_8'").get()!.status;
+  // Each look takes six of nine, so a hundred misses in a row do not happen.
+  for (let looks = 0; looks < 100 && state() === "confirmed"; looks++) await removeEarlyPins(db, release).catch(() => {});
+  assert.equal(state(), "failed");
+  assert.equal(sqlite.prepare("SELECT count(*) AS n FROM external_operations WHERE status='confirmed'").get()!.n, 8);
 });

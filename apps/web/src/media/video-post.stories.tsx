@@ -442,7 +442,7 @@ export const NoRoom: Story = {
   play: async ({ canvasElement }) => {
     await waitFor(() =>
       expect(within(canvasElement).getByRole("alert")).toHaveTextContent(
-        "There’s no room for another video. Remove one in Settings, or try later.",
+        "Posting isn’t possible right now. Try again later.",
       ),
     );
     await button(canvasElement, "Start over");

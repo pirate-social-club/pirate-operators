@@ -3,6 +3,7 @@
 import { closeSync, fsyncSync, openSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { readFile } from "node:fs/promises";
+import { setTimeout as delay } from "node:timers/promises";
 import { hash } from "../deploy/linux/backend-state.ts";
 import { canonical, CommunityError, exact, hashJson, insist, object } from "../packages/community/common.ts";
 import { megaethReadClient } from "../packages/community/chain.ts";
@@ -204,16 +205,23 @@ async function serving(loaded: LoadedManagedWeb2Package, cf: CloudRead, out: Sta
 export async function checkCommunity(loaded: LoadedManagedWeb2Package, confirmation?: SetupConfirmation, finishing = false) {
   const r = loaded.publishing.registrations[0]!.body;
   const expectedLearningRecords = managedPrivatePracticeTarget(loaded.publishing, r.scope.communityId);
-  const read = (initialSetup: boolean) => readPinnedManagedCommunity(r, { expectedLearningRecords, initialSetup })
-    .catch(async (error: unknown) => {
-      // The same refusal also means that this computer's clock is behind the
-      // chain. Waiting does not clear that, so it gets its own name.
-      if (error instanceof CommunityError && error.code === "managed_canonical_unavailable") {
-        const { timestamp } = await megaethReadClient(undefined, r.deployment.rpcUrl).getBlock({ blockTag: "safe" });
+  const read = async (initialSetup: boolean) => {
+    for (let tries = initialSetup ? 5 : 1; ; tries--) {
+      try { return await readPinnedManagedCommunity(r, { expectedLearningRecords, initialSetup }); }
+      catch (error) {
+        if (!(error instanceof CommunityError && error.code === "managed_canonical_unavailable")) throw error;
+        // The newest block is at most about two seconds old. With a clock that is
+        // a little behind, it can look newer than now, and a moment later not.
+        if (tries > 1) { await delay(1000); continue; }
+        // The same refusal also means that this computer's clock is further behind
+        // the chain. Waiting does not clear that, so it gets its own name.
+        const { timestamp } = await megaethReadClient(undefined, r.deployment.rpcUrl)
+          .getBlock({ blockTag: initialSetup ? "latest" : "safe" });
         insist(BigInt(Math.floor(Date.now() / 1000)) >= timestamp, "install_clock_behind_chain", 409);
+        throw error;
       }
-      throw error;
-    });
+    }
+  };
   let current = await read(confirmation === "included");
   // Before that, inclusion covers only the original configuration, never a later one.
   if (confirmation && !finishing && current.configurationRevision !== 1) current = await read(false);

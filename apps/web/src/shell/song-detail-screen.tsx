@@ -12,7 +12,6 @@ import {
   MobilePageHeader,
   Modal,
   ModalContent,
-  ModalDescription,
   ModalHeader,
   ModalTitle,
   Skeleton,
@@ -142,6 +141,7 @@ export function SongDetailScreen(props: SongDetailScreenProps) {
       <main
         class={cn(
           "mx-auto w-full min-w-0 max-w-[640px] px-5 pt-[calc(env(safe-area-inset-top)+4.5rem)] md:px-0 md:pt-6 md:pb-12",
+          "[--state-above:calc(env(safe-area-inset-top)_+_4.5rem)] [--state-below:3rem] md:[--state-above:5rem]",
           discussion() ? "pb-24" : "pb-12",
           props.mainClass,
         )}
@@ -241,7 +241,7 @@ export function SongDetailScreen(props: SongDetailScreenProps) {
                 when={props.error}
                 fallback={
                   <ErrorState
-                    page
+                    page="whole"
                     headingLevel="h1"
                     title="This post is gone"
                     tone="calm"
@@ -249,7 +249,7 @@ export function SongDetailScreen(props: SongDetailScreenProps) {
                 }
               >
                 <ErrorState
-                  page
+                  page="whole"
                   error
                   headingLevel="h1"
                   title="Couldn’t load this post"
@@ -457,17 +457,6 @@ export function SongDetailScreen(props: SongDetailScreenProps) {
                   {earnTerms()?.title ?? "Rewards"}
                 </ModalTitle>
               </div>
-              <Show
-                when={
-                  !earnTerms() &&
-                  earnActivities().length > 0 &&
-                  earnActivities().every((item) => item.rewards.length > 0)
-                }
-              >
-                <ModalDescription class="text-base leading-7 text-muted-foreground">
-                  Each activity pays its own rewards.
-                </ModalDescription>
-              </Show>
             </ModalHeader>
             <Show when={earnTerms()}>{(terms) => terms().content()}</Show>
             <Show when={!earnTerms() && earnActivities().length > 0}>

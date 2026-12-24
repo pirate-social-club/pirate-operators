@@ -15,7 +15,8 @@ import {
   Type,
   buttonVariants,
 } from "../design-system.ts";
-import { reportContent } from "./reference/community-more-menu.tsx";
+import { reportContent, shareCommunityLink } from "./reference/community-more-menu.tsx";
+import type { ContentAction } from "./reference/content-overflow-menu.tsx";
 import { CommunityPageShell } from "./reference/community-page-shell.tsx";
 import { ProfileLayout } from "./reference/profile-layout.tsx";
 import { ProfileActivity } from "./reference/profile-activity.tsx";
@@ -61,6 +62,8 @@ export interface CommunityPagesProps {
   reportUrl?: string;
   /** The @name of the connected Telegram bot. */
   telegramBot?: string;
+  /** The web address of this site. */
+  address?: string;
   avatarSrc?: string;
   bannerSrc?: string;
   communityId: string;
@@ -102,7 +105,11 @@ export interface CommunityPagesProps {
   /** For the controller: the dances that wait for a review, and how many. */
   onManage?: () => void;
   manageCount?: string;
+  /** For the wallet that pays the prizes: who won, and the payments. */
+  onRewards?: () => void;
   onBack?: () => void;
+  /** Set where the community's page is not Home itself. */
+  onHome?: () => void;
   onSignIn: () => void;
   onSignOut: () => void;
   onRefresh: () => void;
@@ -199,6 +206,22 @@ export function CommunityPages(props: CommunityPagesProps) {
     props.feed?.posts.find(
       (song) => song.manifest.postId === props.hash.slice(6),
     );
+  const report = (postId: string): ContentAction[] => {
+    const { reportUrl } = publicReport(props.reportUrl);
+    return reportUrl
+      ? [{
+          label: songPageText("report"),
+          run: () => void reportContent(reportUrl, `${location.origin}/#song-${postId}`),
+        }]
+      : [];
+  };
+  const songCardMenu = (song: { id: string; title: string }): ContentAction[] => [
+    {
+      label: songPageText("share"),
+      run: () => void shareCommunityLink(`${location.origin}/#song-${song.id}`, song.title),
+    },
+    ...report(song.id),
+  ];
   const cardPost = () =>
     posts().find((song) => song.id === props.hash.slice(6));
   const [songEdit, setSongEdit] = createSignal<{
@@ -447,7 +470,11 @@ export function CommunityPages(props: CommunityPagesProps) {
               ? { kind: "ready", posts: posts() }
               : { kind: props.error ? "error" : "loading" }
           }
+          address={props.address}
+          onBack={props.view === "community" ? props.onHome : undefined}
           feedEnd={songsEnd}
+          renderPost={(post, render) =>
+            render(undefined, post.kind === "song" ? songCardMenu(post) : undefined)}
           postActions={(post) => (post.kind === "song" ? songGift(post.id) : undefined)}
           feedErrorDescription={props.feedErrorMessage ?? undefined}
           onRetry={props.onRefresh}
@@ -465,6 +492,7 @@ export function CommunityPages(props: CommunityPagesProps) {
           canJoin={membership() !== undefined}
           onManage={props.onManage}
           manageCount={props.manageCount}
+          onRewards={props.onRewards}
           createPostBusy={props.busy}
           createPostLabel="Post"
           profileControl={
@@ -612,18 +640,7 @@ export function CommunityPages(props: CommunityPagesProps) {
                       );
                     },
                   },
-                  ...(publicReport(props.reportUrl).reportUrl
-                    ? [
-                        {
-                          label: "Report",
-                          run: () =>
-                            void reportContent(
-                              publicReport(props.reportUrl).reportUrl!,
-                              `${location.origin}/#song-${cardPost()!.id}`,
-                            ),
-                        },
-                      ]
-                    : []),
+                  ...report(cardPost()!.id),
                   ...(props.integrations?.songOperator
                     ? [
                         { label: "Edit song", run: () => editSong("title") },

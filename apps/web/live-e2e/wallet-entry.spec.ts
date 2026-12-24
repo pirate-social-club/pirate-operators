@@ -208,7 +208,7 @@ test("a community that cannot say whether it has rewards does not hide them", as
   await page.route(origin + "/api/capabilities", (route) => route.fulfill({ status: 503, json: { error: "peer_unavailable" } }));
   await page.route(origin + "/api/rewards/**", (route) => route.fulfill({ status: 503, json: { error: "peer_unavailable" } }));
   await page.goto(origin + "/wallet");
-  await expect(page.getByRole("heading", { name: "Wallet unavailable" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Couldn’t load your wallet" })).toBeVisible();
   await expect(page.locator("[data-member-wallet]")).toHaveCount(0);
 });
 
@@ -254,17 +254,18 @@ test("Your songs says so when nobody can tell who is signed in, and Try again as
   await expect(main.getByRole("button", { name: "Sign in", exact: true })).toHaveCount(0);
 });
 
-test("a visitor can still press Join when nobody can say what the community offers", async ({ page }) => {
+test("a visitor can still sign in, and is promised no Join, when nobody can say what the community offers", async ({ page }) => {
   await serveCommunity(page, false, false, false, "strict-origin", { songs: true });
   await page.route(origin + "/api/capabilities", (route) => route.fulfill({ status: 503, json: { error: "peer_unavailable" } }));
   const answered = page.waitForResponse(origin + "/api/capabilities");
   await page.goto(origin + "/#/community");
   await answered;
-  const join = page.getByRole("button", { name: "Join", exact: true }).first();
-  await expect(join).toBeEnabled();
+  const signIn = page.getByRole("button", { name: "Sign in", exact: true }).filter({ visible: true }).first();
+  await expect(signIn).toBeEnabled();
+  await expect(page.getByRole("button", { name: /^Join/ })).toHaveCount(0);
   // Signing in opens the wallet; the page itself shows nothing yet.
   await page.route("https://account.megaeth.com/**", (route) => route.fulfill({ contentType: "text/html", body: "" }));
   const wallet = page.waitForRequest((request) => new URL(request.url()).host === "account.megaeth.com");
-  await join.click();
+  await signIn.click();
   await wallet;
 });

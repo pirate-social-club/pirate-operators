@@ -107,7 +107,7 @@ If the owner must reload during a wait, the page first shows “Picking up where
 | The registration service needs an update | Tell the person who runs it. Setup continues by itself after the update. | The enrollment service has no usable `/readiness`. The Wizard logs `hosted_readiness_unsupported`. [Upgrade the service](../../deploy/linux/README-web2-upgrade.md#upgrading-the-wizard-and-the-enrollment-service) |
 | Registering your community | Waiting for the network to confirm | The page checks the same transaction every three seconds for up to 15 minutes |
 | Registering your community | Waiting for the network to confirm. | The registration is included but not safe. The page checks every three seconds with no time limit |
-| Turning on Study, Karaoke, and Dance | Confirming the transaction on the network | The page checks the same transaction every five seconds for up to 15 minutes |
+| Turning on Study, Karaoke and Dance | Confirming the transaction on the network | The page checks the same transaction every five seconds for up to 15 minutes |
 | Setup stopped | Waiting for network confirmation. | The checked block was too old for that step. Run `setup` and `prompt`, then choose Try again |
 | Setup stopped | Registration was not confirmed. | The page stopped checking. Try again continues the original registration |
 | Setup stopped | The network is still confirming activation. | The page stopped checking. Try again checks the saved transaction for another 15 minutes |

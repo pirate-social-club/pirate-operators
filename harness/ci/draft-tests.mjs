@@ -2,7 +2,7 @@
 //   node harness/ci/draft-tests.mjs select   (reads HEAD^1..HEAD, writes the plan)
 //   node harness/ci/draft-tests.mjs run      (runs the plan)
 // This is early feedback, never a gate: release-ready needs every root shard.
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import {
   appendFileSync,
   existsSync,
@@ -13,9 +13,11 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, join, normalize } from "node:path";
+import { parseTests, runTests } from "./lane-tests.mjs";
 
 const PLAN = ".local/draft-tests.json";
-// Summed test seconds. Two run at a time, so this is about five minutes.
+// Summed seconds of the tests chosen for being near. Two run at a time, so this
+// is about five minutes. Edited and named tests come on top.
 const BUDGET_SECONDS = 600;
 
 function select() {
@@ -23,7 +25,7 @@ function select() {
     execFileSync("git", args, { encoding: "utf8", maxBuffer: 1 << 26 })
       .split("\0")
       .filter(Boolean);
-  // A pull request is checked out as its merge with main, so the first parent is main.
+  // A pull request is checked out as its merge with its base, so the first parent is that base.
   const changed = git("diff", "--name-only", "-z", "HEAD^1", "HEAD");
 
   const importers = new Map();
@@ -50,62 +52,90 @@ function select() {
   );
   // The image probe has its own job, which also runs on drafts. The upgrade with a
   // real Docker has one in local.yml.
-  const near = globSync(["test/*.test.ts", "test/abi/*.test.ts"])
+  const inventory = globSync(["test/*.test.ts", "test/abi/*.test.ts"])
     .filter((file) =>
       file !== "test/linux-image-runtime-ca.test.ts" &&
       file !== "test/web2-upgrade-real-docker.test.ts")
-    .filter((file) => distance.has(file) && statSync(file).isFile())
+    .filter((file) => statSync(file).isFile());
+  // Name a long test, or the one that failed last, in the newest commit message:
+  //   Draft-Tests: test/web2-upgrade-stuck.test.ts test/early-song-pins.test.ts
+  //   Draft-Tests: test/managed-configuration-delivery.test.ts :: part of a case name
+  const parents = git("log", "-1", "-z", "--format=%P", "HEAD").join("").trim().split(" ");
+  const message = git("log", "-1", "-z", "--format=%B", parents[1] ?? "HEAD").join("");
+  const lines = [...message.matchAll(/^Draft-Tests:(.*)$/gm)].map(([, list]) => list.trim());
+  const named = lines.some(Boolean) ? parseTests(lines.join("\n")) : [];
+  for (const { file, only } of named) {
+    if (!inventory.includes(file)) throw new Error(`Draft-Tests names no root test: ${file}`);
+    if (!only) distance.set(file, 0);
+  }
+  const near = inventory
+    .filter((file) => distance.has(file))
     .map((file) => ({ file, distance: distance.get(file), seconds: seconds[file] ?? 20 }))
     .sort(
       (a, b) =>
         a.distance - b.distance || a.seconds - b.seconds || (a.file < b.file ? -1 : 1),
     );
   let used = 0;
+  let total = 0;
   const files = [];
   const left = [];
   for (const test of near) {
-    // A test the change itself edits always runs.
-    if (test.distance > 0 && used + test.seconds > BUDGET_SECONDS) left.push(test.file);
-    else {
+    // A test that the change edits or the commit message names always runs.
+    if (test.distance > 0) {
+      if (used + test.seconds > BUDGET_SECONDS) {
+        left.push(test.file);
+        continue;
+      }
       used += test.seconds;
-      files.push(test.file);
     }
+    total += test.seconds;
+    files.push(test.file);
   }
+  const whole = named.filter(({ only }) => !only).map(({ file }) => file);
+  // A file that runs whole keeps all its cases; the run then looks for the named ones.
+  const filtered = named.filter(({ file, only }) => only && !files.includes(file));
+  const expected = {};
+  for (const { file, only } of named)
+    if (only && files.includes(file)) (expected[file] ??= []).push(only);
   const touches = (pattern) => changed.some((file) => pattern.test(file));
   const outputs = {
-    root: files.length > 0,
+    root: files.length + filtered.length > 0,
     solidity: touches(/^(contracts\/|test\/solidity\/|foundry\.toml$)/),
     web: touches(/^apps\/web\//),
     wizard: touches(/^apps\/community-wizard\//),
     creator: touches(/^apps\/creator-spike\//),
   };
   mkdirSync(".local", { recursive: true });
-  writeFileSync(PLAN, JSON.stringify({ changed, files, left, outputs }, null, 2) + "\n");
-  console.log(`${changed.length} changed files, ${files.length} root tests, ~${Math.round(used)} test seconds`);
+  writeFileSync(PLAN, JSON.stringify({ changed, files, whole, expected, filtered, left, outputs }, null, 2) + "\n");
+  console.log(`${changed.length} changed files, ${files.length} root tests, ~${Math.round(total)} test seconds`);
   for (const file of files) console.log(`  run  ${file}`);
+  for (const { file, only } of filtered) console.log(`  run  ${file} :: ${only}`);
   for (const file of left) console.log(`  full suites only  ${file}`);
+  if (process.env.GITHUB_STEP_SUMMARY && left.length > 0)
+    appendFileSync(
+      process.env.GITHUB_STEP_SUMMARY,
+      `${left.length} root tests near this change were left out, over ${BUDGET_SECONDS} test seconds. ` +
+        "To run one, name it in the newest commit message after `Draft-Tests:`.\n\n" +
+        "<details><summary>Left out, nearest first</summary>\n\n" +
+        left.map((file) => `- \`${file}\` (${Math.round(seconds[file] ?? 20)} s)\n`).join("") +
+        "\n</details>\n",
+    );
   if (process.env.GITHUB_OUTPUT)
     for (const [name, value] of Object.entries(outputs))
       appendFileSync(process.env.GITHUB_OUTPUT, `${name}=${value}\n`);
 }
 
-function run() {
-  const { files } = JSON.parse(readFileSync(PLAN, "utf8"));
-  if (files.length === 0) throw new Error("No root test was selected");
-  const { status } = spawnSync(
-    process.execPath,
-    [
-      `--require=${join(import.meta.dirname, "miniflare-sync-wait.cjs")}`,
-      "--test",
-      "--test-concurrency=2",
-      ...files,
-    ],
-    { stdio: "inherit" },
-  );
-  process.exitCode = status ?? 1;
+async function run() {
+  const { files, whole, expected, filtered } = JSON.parse(readFileSync(PLAN, "utf8"));
+  const entries = [
+    ...files.map((file) => ({ kind: "root", file, named: whole.includes(file), expects: expected[file] })),
+    ...filtered,
+  ];
+  if (entries.length === 0) throw new Error("No root test was selected");
+  if (!(await runTests(entries))) process.exitCode = 1;
 }
 
 const mode = process.argv[2];
 if (mode === "select") select();
-else if (mode === "run") run();
+else if (mode === "run") await run();
 else throw new Error("Expected select or run");

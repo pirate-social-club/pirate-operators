@@ -1,6 +1,7 @@
 /** Production Web2 bootstrap composition. Dynamic issuer signatures stay inside
  * the already installed managed key agent; absent admission fails closed. */
 import { songsWaitingToPost } from "./web2-waiting-songs.ts";
+import { readPostRoom } from "./community-post-room.ts";
 import assert from "node:assert/strict";
 import { policyDockerBinary } from "./web2-docker-transition.ts";
 import { policyMaintenance } from "./web2-maintenance-transition.ts";
@@ -1048,6 +1049,7 @@ export async function createProductionWeb2BootstrapInputs(
           serviceHomeMatched: input.serviceHomeMatched === true,
           ensMirror: ensMirror ?? undefined,
           waitingSongs: (communityId) => songsWaitingToPost(bindingPolicy.graph.stateRoots.database!, communityId),
+          postRoom: () => readPostRoom(bindingPolicy),
           // The site runs without it, but Status must not hide that.
           ensMirrorDown: !named && !ensMirror && bindingPolicy.ensMirrorAdmissionSha256 !== undefined,
           ...(named ? {} : { handshake: redirect ? handshakeRecords(redirect, cfg.dns.serverIpv4) : null }),

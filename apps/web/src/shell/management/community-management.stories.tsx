@@ -285,6 +285,12 @@ export const CollectPrize: Story = {
     await expect(await page.findByRole("heading", { name: "Collected" })).toBeVisible();
     await userEvent.click(page.getByRole("button", { name: "Add prize money" }));
     await expect(await page.findByText("Send prize money to this address.")).toBeVisible();
+    // Focused so that it is read out, with no box round the words.
+    // A phone hides the heading, and the component tests have no screen.
+    if (!globalThis.matchMedia?.("(min-width: 48rem)").matches) return;
+    const heading = page.getByRole("heading", { name: "Prize money" }).firstElementChild!;
+    await expect(heading).toHaveFocus();
+    await expect(getComputedStyle(heading).outlineStyle).toBe("none");
   },
 };
 
@@ -296,6 +302,10 @@ export const PayWinners: Story = {
     await userEvent.click(await page.findByRole("button", { name: "Review $60" }));
     await userEvent.click(await page.findByRole("button", { name: "Approve in wallet" }));
     await expect(await page.findByText("$60 sent to 2 people.")).toBeVisible();
+    // The outcome is focused so that it is read out, with no box round the word.
+    const outcome = page.getByRole("heading", { name: "Paid" }).firstElementChild!;
+    await expect(outcome).toHaveFocus();
+    await expect(getComputedStyle(outcome).outlineStyle).toBe("none");
     await expect(args.onPay).toHaveBeenCalledOnce();
   },
 };
@@ -552,6 +562,7 @@ export const ManageFromMore: Story = {
       community={{ id: "harbor-collective", name: "Harbor Collective", posts: [] }}
       onManage={fn()}
       manageCount="3"
+      onRewards={fn()}
     />
   ),
   play: async ({ canvasElement }) => {
@@ -559,6 +570,7 @@ export const ManageFromMore: Story = {
     // One trigger is the phone's sheet, one the computer's menu; CSS shows one.
     await userEvent.click(page.getAllByRole("button", { name: "More community options" }).at(-1)!);
     await expect(await page.findByText("Manage")).toBeInTheDocument();
+    await expect(page.getByText("Rewards")).toBeInTheDocument();
   },
 };
 

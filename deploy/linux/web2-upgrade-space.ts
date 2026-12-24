@@ -3,20 +3,13 @@
 import { lstat, readdir, stat, statfs } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { insist } from "../../packages/community/common.ts";
+import { DISK_RESERVE, UPGRADE_DATABASE_COPIES } from "../../packages/community-media/room.ts";
 import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
 
 const MIB = 1024 ** 2;
 const GIB = 1024 ** 3;
 /** Left free on each filesystem after the upgrade, as in host setup. */
-export const UPGRADE_SPACE_RESERVE = 2 * GIB;
-
-/** Free room for whole copies of the database, also for the way back. The command
- * `community-upgrade` asks for the same numbers through web2-upgrade-host-facts.ts.
- * - maintenance: the backup, what the new version wrote (kept by a restore), and
- *   a trial copy, which a repeated restore makes while both are there.
- * - database: what the migration adds, because it can rewrite the largest table,
- *   and the old database, which a restore lays beside the new one. */
-export const UPGRADE_DATABASE_COPIES = { maintenance: 3, database: 2 } as const;
+export const UPGRADE_SPACE_RESERVE = DISK_RESERVE;
 
 export interface FilesystemSpace {
   device: number;

@@ -9,6 +9,7 @@ import { canonical, exact, hashJson, hashText, insist, object } from "../../pack
 import { parsePolicyDocument, policyDocument } from "../../packages/community/hosted-enrollment.ts";
 import { CATALOG_OWNER_POLICY_HASH, CATALOG_OWNER_POLICY_VERSION } from "../../packages/community/owner-policy.ts";
 import { DANCE_PRIVATE_MEDIA_POLICY } from "../../packages/dance/contracts.ts";
+import { publicReport } from "../../packages/community/public-report.ts";
 import { recognitionProfile } from "../../packages/recognition/intent.ts";
 import { quicknetOffchainSource } from "../../packages/rewards/quicknet-authority.ts";
 import { quicknetRelayOrigins, quicknetRuntimePin, web2RewardProfile } from "../../packages/rewards/validation.ts";
@@ -61,6 +62,8 @@ export interface HostFacts {
   ensMirrorAdmissionSha256?: string;
   /** The page that setup packed itself, so the operator cannot list it. */
   ensMirrorRootCid?: string;
+  /** The page where visitors report a post. Without one the site shows no Report. */
+  reportUrl?: string;
   /** The optional Handshake name that redirects to this site. */
   redirect?: HnsRedirectTls;
   /** The amounts that upgrades of a community that comes back had raised. */
@@ -262,6 +265,8 @@ export async function composeHost(input: {
   insist(facts.schema === "pirate.web2-host-facts/1" && identities.hostname === hostname, "host_setup_facts_invalid");
   refusePlaceholders(input.services);
   const services = hostServices(input.services, facts.features);
+  const { reportUrl } = publicReport(facts.reportUrl);
+  insist(facts.reportUrl === undefined || reportUrl, "host_setup_report_url_invalid");
   const { row, policy, deployment } = services;
   insist(row.communityId === identities.communityId, "host_setup_services_community_mismatch");
   const has = (name: Feature) => facts.features.includes(name);
@@ -400,6 +405,7 @@ export async function composeHost(input: {
         { name: "APPLICATION_PROFILE_HASH", text: hashJson(applicationProfile) },
         { name: "RECOGNITION_PROFILE_JSON", text: JSON.stringify(services.recognition) },
         ...(ensMirror ? [{ name: "COMMUNITY_MIRRORS_JSON", text: JSON.stringify(ensMirror.mirrors) }] : []),
+        ...(reportUrl ? [{ name: "PUBLIC_REPORT_URL", text: reportUrl }] : []),
       ],
       allowedOrigins: [...new Set(origins.map(value => endpoint(value).origin))],
       queueConfiguration: { name: "community-jobs", version: 1, scope, batchSize: 10, defaultDelaySeconds: 0, leaseMs: 30000,

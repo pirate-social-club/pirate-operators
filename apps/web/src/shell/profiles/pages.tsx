@@ -300,7 +300,7 @@ export function CommunityProfilePage(
           fallback={<CommunityAccountSettings {...props} profile />}
         >
           <main
-            class="mx-auto flex w-full max-w-[640px] flex-col gap-4 px-5 py-8"
+            class="mx-auto flex w-full max-w-[640px] flex-col gap-4 px-5 py-8 [--state-above:calc(var(--shell-above,0rem)_+_2rem)] [--state-below:calc(var(--shell-below,0rem)_+_2rem)] md:[--state-above:2rem]"
             data-persona-profile-state={view().kind}
           >
             <Show when={props.authorId}>
@@ -331,7 +331,7 @@ export function CommunityProfilePage(
                 when={!gone()}
                 fallback={
                   <ErrorState
-                    page
+                    page="whole"
                     tone="calm"
                     headingLevel="h1"
                     title="This profile is unavailable"
@@ -431,6 +431,7 @@ export function CommunityProfilePage(
                 props.authorId ? () => props.navigate("/#/community") : undefined
               }
               moreActions={moreActions()}
+              controlBesideName={owns()}
               settingsControl={
                 <Show
                   when={owns()}
@@ -443,7 +444,7 @@ export function CommunityProfilePage(
                   <a
                     class={buttonVariants({
                       variant: "outline",
-                      class: "w-full rounded-lg bg-transparent",
+                      class: "w-full rounded-lg bg-transparent md:w-32",
                     })}
                     href={fragmentNavigationHref(
                       "/#/settings",
@@ -459,7 +460,7 @@ export function CommunityProfilePage(
                   </a>
                   <Show when={props.canGetHandle}>
                     <Button
-                      class="w-full rounded-lg"
+                      class="w-full rounded-lg md:w-auto"
                       onClick={() => props.getHandle?.()}
                     >
                       Claim handle

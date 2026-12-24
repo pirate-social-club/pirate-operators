@@ -6,6 +6,7 @@ import { createSignal } from "solid-js";
 import type { Web2SpeechCredentialView, Web2SpeechOutcome } from "../server/web2-speech-setup.ts";
 import type { SaveRefusal } from "./setup/save-refusal.ts";
 import {
+  checksSavedSpeechFirst,
   confirmsSpeechSave,
   opensSpeechFirst,
   speechShownError,
@@ -100,6 +101,7 @@ export function createSpeechKey(ports: SpeechKeyPorts) {
       return confirmsSpeechSave({ ...current, busy: current.busy && !current.error });
     },
     error: () => speechShownError(state()),
+    checkFirst: () => checksSavedSpeechFirst(state()),
     /** The finish page shows this page instead. */
     open: () =>
       ports.live() &&

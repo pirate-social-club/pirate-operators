@@ -1,7 +1,7 @@
 import { RequestTiming } from "./request-timing.ts";
 import { nativeApplicationOriginal, web2ApplicationOriginal } from "./application-native-readback.ts";
 import {
-  communityFetch, communityQueue, communityTick, keptPublicAnswers, openPublicPage,
+  communityFetch, communityQueue, communityTick, keptPublicAnswers, openPublicPage, releaseFile,
   TelegramSignupFreeStateImplementation,
   web2PublishingActivationEnvironment,
   type CommunityEnv,
@@ -56,6 +56,9 @@ export default {
       });
     }
     try {
+      // A first visit asks for many of these at once, beside what it waits for.
+      const file=await releaseFile(request,env,deployment.origin);
+      if(file)return file;
       const timing=new RequestTiming();
       let original:Web2Original|undefined;
       const bound=await installedOriginal(env,deployment,async()=>

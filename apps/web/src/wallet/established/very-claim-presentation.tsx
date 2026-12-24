@@ -48,8 +48,9 @@ export function safeVerifierLaunchUrl(
   }
 }
 
-/** Why the check stopped. `noCode`: no code came, so Very could not open. */
-export type ScanProblem = "unchecked" | "timedOut" | "linked" | "noCode";
+/** Why the check stopped. `noCode`: no code came, so Very could not open.
+ * `tooSoon`: the account has to wait, and the check goes on by itself. */
+export type ScanProblem = "unchecked" | "timedOut" | "linked" | "noCode" | "tooSoon";
 
 type View = {
   step: string;
@@ -116,7 +117,7 @@ export function VeryClaimPrompt(props: {
   const view = (): View => {
     switch (props.problem) {
       case "linked":
-        return { step: "linked", mark: "failed", title: "palmUsed", line: "linked" };
+        return { step: "linked", mark: "failed", title: "palmUsed", line: "linked", action: "scanAgain" };
       case "timedOut":
         return phone
           ? { step: "timedOut", mark: "late", title: "timedOut", action: "tryAgain" }
@@ -127,6 +128,8 @@ export function VeryClaimPrompt(props: {
         return phone
           ? { step: "noCode", mark: "warning", title: "notOpened", action: "openVery" }
           : { step: "noCode", mark: "warning", title: "codeUnavailable", action: "newCode" };
+      case "tooSoon":
+        return { step: "refused", mark: "late", title: "title" };
     }
     if (props.notice)
       return phone
@@ -176,7 +179,7 @@ export function VeryClaimPrompt(props: {
           class="h-12 w-full"
           onClick={props.onCancel}
         >
-          {t(props.problem === "linked" ? "close" : "cancel")}
+          {t("cancel")}
         </Button>
       </HumanCheckBody>
     </CheckSheet>

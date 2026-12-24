@@ -11,3 +11,8 @@ export function filebasePinLs(url: URL, held: Iterable<string>) {
     Keys: Object.fromEntries((asked === null ? roots : [asked]).map((root) => [root, { Type: "recursive" }])),
   });
 }
+
+/** Its whole answer to name/resolve for a name that was never published, as read
+ * on 2026-12-24. What it says of an expired name, nobody has seen. */
+export const filebaseUnresolved = () =>
+  Response.json({ Message: "could not resolve name", Code: 0, Type: "error" }, { status: 500 });

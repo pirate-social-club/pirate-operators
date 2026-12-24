@@ -32,7 +32,7 @@ type Story = StoryObj<typeof meta>;
 const screen = (children: JSX.Element) => <div class="min-h-screen bg-background text-foreground">{children}</div>;
 
 /** The signed-out page as the app draws it: its heading, and no second Sign in in the shell. */
-const inShell = (view: AppView | "wallet", children: JSX.Element, canSignIn = false) => (
+const inShell = (view: AppView | "wallet", children: JSX.Element, canSignIn = false, couldNotLoad = false) => (
   <CommunityAppShell
     name="Harbor Collective"
     communityId="harbor"
@@ -43,11 +43,30 @@ const inShell = (view: AppView | "wallet", children: JSX.Element, canSignIn = fa
     ready
     busy={false}
     canSignIn={canSignIn}
+    couldNotLoad={couldNotLoad}
     onSignIn={fn()}
   >
     {children}
   </CommunityAppShell>
 );
+
+/** From its mark to its last button: the middle of a computer's window, and on a
+ * phone the middle between the page's header and the bottom bar, give or take a gap. */
+const inTheMiddle = async (canvasElement: HTMLElement, last: string) => {
+  const box = (element: Element) => element.getBoundingClientRect();
+  const mark = canvasElement.querySelector("[data-status-glyph]")!;
+  const button = within(canvasElement).getAllByRole("button", { name: last })
+    .filter((shown) => shown.checkVisibility()).at(-1)!;
+  const middle = (box(mark).top + box(button).bottom) / 2 + scrollY;
+  if (matchMedia("(min-width: 48rem)").matches) {
+    await expect(Math.abs(middle - innerHeight / 2)).toBeLessThan(8);
+    return;
+  }
+  const heading = canvasElement.querySelector("main h1");
+  const top = heading && heading.compareDocumentPosition(mark) & Node.DOCUMENT_POSITION_FOLLOWING
+    ? box(heading).bottom + scrollY : 64;
+  await expect(Math.abs(middle - (top + innerHeight - 80) / 2)).toBeLessThan(24);
+};
 
 export const NotOpen: Story = {
   name: "Not open yet",
@@ -64,7 +83,13 @@ export const NotOpenSlow: Story = {
 
 export const FailedToLoad: Story = {
   name: "Couldn't load",
-  render: () => inShell("community", <CouldNotLoad thing="songs" onRetry={fn()} />),
+  render: () => inShell("community", <CouldNotLoad thing="songs" onRetry={fn()} />, true, true),
+  play: async ({ canvasElement }) => {
+    // In the sidebar on a computer, at the top on a phone.
+    const shown = within(canvasElement).getAllByRole("button", { name: "Sign in" }).filter((button) => button.checkVisibility());
+    await expect(shown).toHaveLength(1);
+    await inTheMiddle(canvasElement, "Try again");
+  },
 };
 
 export const NoConnection: Story = {
@@ -103,13 +128,14 @@ export const FailedToRefreshInPlace: Story = {
 export const SessionEndedInPlace: Story = {
   name: "Session ended, in the app",
   render: () => inShell("wallet", <GateState gate={{ kind: "signed-out", page: "wallet" }} ended titleInHeader onRetry={fn()} onSignIn={fn()} />),
+  play: ({ canvasElement }) => inTheMiddle(canvasElement, "Sign in"),
 };
 
 // The app has no German or Arabic yet. These two show that the layout holds a
 // long title and mirrors; the words are Paper's.
 export const LongTranslation: Story = {
   render: () => inShell("settings", (
-    <ErrorState page tone="calm" lang="de"
+    <ErrorState page="whole" tone="calm" lang="de"
       title="Melde dich an, um deine Benachrichtigungseinstellungen zu ändern"
       primaryAction={{ label: "Anmelden", onClick: fn() }} />
   )),
@@ -119,7 +145,7 @@ export const RightToLeft: Story = {
   render: () => (
     <div dir="rtl" lang="ar">
       {inShell("wallet", (
-        <ErrorState page tone="calm" lang="ar" dir="rtl"
+        <ErrorState page="whole" tone="calm" lang="ar" dir="rtl"
           title="سجّل الدخول لعرض محفظتك"
           primaryAction={{ label: "تسجيل الدخول", onClick: fn() }} />
       ))}
@@ -163,10 +189,15 @@ export const SignedOutSettings: Story = {
 
 export const SignedOutNotifications: Story = {
   render: () => inShell("notifications", <GateState gate={{ kind: "signed-out", page: "notifications" }} onRetry={fn()} onSignIn={fn()} />),
+  play: ({ canvasElement }) => inTheMiddle(canvasElement, "Sign in"),
 };
 
 export const SignedOutPost: Story = {
   render: () => screen(<GateState gate={{ kind: "signed-out", page: "post" }} onRetry={fn()} onSignIn={fn()} onClose={fn()} />),
+  play: async ({ canvasElement }) => {
+    // Without a bottom bar on a phone, which only the app has.
+    if (matchMedia("(min-width: 48rem)").matches) await inTheMiddle(canvasElement, "Sign in");
+  },
 };
 
 export const SignedOutSongs: Story = {

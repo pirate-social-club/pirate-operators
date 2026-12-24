@@ -11,7 +11,7 @@ import {
   type PublishEnsListenerInput,
   type RepublishEnsListenerInput,
 } from "../apps/community-wizard/server/ens-listener.ts";
-import { filebaseMissing } from "./fixtures/filebase-pin-ls.ts";
+import { filebaseMissing, filebaseUnresolved } from "./fixtures/filebase-pin-ls.ts";
 import { largeBucket } from "./fixtures/large-bucket.ts";
 
 function makeKey(seedByte: number) {
@@ -676,7 +676,7 @@ test("republishEnsListener allows catch-up republish when IPNS record expired, b
         }
         if (url.pathname === "/api/v0/name/resolve") {
           if (!published) {
-            return json({ Message: "could not resolve name", Code: 0, Type: "error" }, 500);
+            return filebaseUnresolved();
           }
           return json({ Path: `/ipfs/${ROOT_CID}` });
         }
@@ -926,7 +926,7 @@ test("publishEnsListener awaits onKeyCreated after key/gen or lost-reply recover
               return new Response("gateway timeout", { status: 504 });
             }
             if (url.pathname === "/api/v0/name/resolve") {
-              return json({ Message: "could not resolve name", Type: "error" }, 500);
+              return filebaseUnresolved();
             }
             throw new Error(`unexpected ${url.pathname}`);
           },

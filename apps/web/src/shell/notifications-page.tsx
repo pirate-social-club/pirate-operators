@@ -11,7 +11,7 @@ export function NotificationsPage(props: ParentProps) {
   return (
     <main
       data-route-path="/notifications"
-      class="mx-auto flex w-full max-w-[560px] flex-col gap-2 px-4 pt-2 pb-8 md:pt-12"
+      class="mx-auto flex w-full max-w-[560px] flex-col gap-2 px-4 pt-2 pb-8 md:pt-12 [--state-above:calc(var(--shell-above,0rem)_+_3rem)] [--state-below:calc(var(--shell-below,0rem)_+_2rem)] md:[--state-above:5.5rem]"
     >
       <Type
         as="h1"
@@ -20,7 +20,7 @@ export function NotificationsPage(props: ParentProps) {
       >
         Notifications
       </Type>
-      {props.children ?? <ErrorState page tone="calm" title="Nothing yet" />}
+      {props.children ?? <ErrorState page="whole" tone="calm" title="Nothing yet" />}
     </main>
   );
 }

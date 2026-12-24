@@ -36,6 +36,7 @@ import {
 import { MAX_ARTWORK_BYTES } from "../../../../packages/community/artwork-image.ts";
 
 import {
+  CoverError,
   savedCover,
   storeCover,
   validCover,
@@ -779,7 +780,7 @@ export class CommunitySongController {
         error instanceof CommunityPortError &&
         [400, 409, 413, 415].includes(error.status)
       )
-        throw new SongFormError("That image didn’t work. Choose another.");
+        throw new CoverError("That image didn’t work. Choose another.");
       throw error;
     } finally {
       this.uploadAbort = undefined;

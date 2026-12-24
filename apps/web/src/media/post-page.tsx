@@ -6,6 +6,8 @@ import type { JSX } from "@solidjs/web";
 import { children, createContext, For, Show, useContext } from "solid-js";
 
 import { IconBroadcast, IconMusicNote, IconVideoCamera, Type, cn } from "../design-system.ts";
+import { liveStatusLocale, liveStatusLocaleAttrs } from "../live-status-locale.ts";
+import type { LocaleCode, MessageCatalog } from "../locale.ts";
 
 export type PostKind = "text" | "song" | "video" | "live";
 
@@ -25,30 +27,44 @@ function IconText(props: { class?: string }) {
   );
 }
 
+const en = {
+  heading: "New post", kinds: "Kind of post",
+  text: "Text", song: "Song", video: "Video", live: "Live",
+  postText: "Post text", postSong: "Post a song", postVideo: "Post a video",
+} as const;
+type Key = keyof typeof en;
+const ar: MessageCatalog<Key> = {
+  heading: "منشور جديد", kinds: "نوع المنشور",
+  text: "نص", song: "أغنية", video: "فيديو", live: "بث مباشر",
+  postText: "نشر نص", postSong: "نشر أغنية", postVideo: "نشر فيديو",
+};
+export const postPageCatalog = (locale: LocaleCode): MessageCatalog<Key> => locale === "ar" ? ar : en;
+
 const KINDS = {
-  text: { label: "Text", name: "Post text", icon: IconText },
-  song: { label: "Song", name: "Post a song", icon: IconMusicNote },
-  video: { label: "Video", name: "Post a video", icon: IconVideoCamera },
-  live: { label: "Live", name: undefined, icon: IconBroadcast },
+  text: { name: "postText", icon: IconText },
+  song: { name: "postSong", icon: IconMusicNote },
+  video: { name: "postVideo", icon: IconVideoCamera },
+  live: { name: undefined, icon: IconBroadcast },
 } as const;
 
 /** "New post" and the kinds; no row when there is only this one. */
 export function PostPageHead(props: { kind?: PostKind; only?: boolean }) {
   const kinds = useContext(PostKindsContext);
+  const locale = liveStatusLocale(), words = postPageCatalog(locale);
   const available = () => kinds?.available() ?? [];
   return (
-    <div class="flex flex-col gap-5">
+    <div {...liveStatusLocaleAttrs(locale)} class="flex flex-col gap-5">
       <Type as="h1" class="text-3xl leading-9 tracking-[-0.025em]" variant="h1">
-        New post
+        {words.heading}
       </Type>
       <Show when={!props.only && available().some((kind) => kind !== props.kind)}>
-        <div aria-label="Kind of post" class="flex w-fit max-w-full gap-1 rounded-2xl bg-card p-1" role="group">
+        <div aria-label={words.kinds} class="flex w-fit max-w-full gap-1 rounded-2xl bg-card p-1" role="group">
           <For each={available()}>
             {(kind) => {
-              const { label, name, icon: Icon } = KINDS[kind];
+              const { name, icon: Icon } = KINDS[kind];
               return (
                 <button
-                  aria-label={name}
+                  aria-label={name && words[name]}
                   aria-pressed={kind === props.kind ? "true" : "false"}
                   class={cn(
                     "flex h-10 w-28 min-w-0 cursor-pointer items-center justify-center gap-2 rounded-xl text-base outline-none focus-visible:ring-2 focus-visible:ring-ring",
@@ -63,7 +79,7 @@ export function PostPageHead(props: { kind?: PostKind; only?: boolean }) {
                   type="button"
                 >
                   <Icon class="size-5 shrink-0" />
-                  {label}
+                  {words[kind]}
                 </button>
               );
             }}

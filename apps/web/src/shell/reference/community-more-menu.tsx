@@ -15,6 +15,7 @@ import {
   SheetTrigger,
   toast,
 } from "../../design-system.ts";
+import { songPageText } from "../song-page-locale.ts";
 
 function ActionLabel(props: { action: CommunityMoreAction }) {
   return (
@@ -31,7 +32,7 @@ function ActionLabel(props: { action: CommunityMoreAction }) {
 export type CommunityManageAuthority = "available" | "pending" | "unavailable";
 
 export interface CommunityMoreAction {
-  readonly id: "share" | "unfollow" | "manage";
+  readonly id: "share" | "unfollow" | "manage" | "rewards";
   readonly label: string;
   /** What waits behind it. */
   readonly count?: string;
@@ -53,7 +54,7 @@ export async function shareCommunityLink(
   url: string,
   title: string,
   nav: ShareCapabilities = globalThis.navigator,
-  words = { copied: "Link copied", failed: "Couldn’t copy the link." },
+  words = { copied: songPageText("linkCopied"), failed: songPageText("copyFailed") },
 ): Promise<"shared" | "copied" | "dismissed" | "failed"> {
   if (nav.share !== undefined) {
     try {
@@ -88,9 +89,9 @@ export async function reportContent(reportUrl: string, address: string) {
   window.open(reportUrl, "_blank", "noopener,noreferrer");
   try {
     await copied;
-    toast.success("Link copied");
+    toast.success(songPageText("linkCopied"));
   } catch {
-    toast.error("Couldn’t copy the link.");
+    toast.error(songPageText("copyFailed"));
   }
 }
 

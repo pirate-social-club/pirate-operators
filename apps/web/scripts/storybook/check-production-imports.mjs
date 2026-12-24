@@ -39,6 +39,8 @@ const supportPaths = [
   "test/profile-composition-inputs.tsx",
   "test/shell-composition-inputs.tsx",
   "test/song-engagement.tsx",
+  // Puts ?lang=ar in the address for a story.
+  "test/story-language.ts",
   // Generated tone, picture and guide clock for the video post stories.
   "test/media-reference/story-doubles.ts",
   "test/media-reference/story-fixtures-media.ts",
@@ -47,7 +49,7 @@ const supportPaths = [
   // is when its line goes.
   "src/verification/verify-sheet.tsx",
   "src/verification/verify-sheet-locale.ts",
-  // Management is drawn but not mounted, apart from its review queue.
+  // Management is drawn but not mounted, apart from its review queue and winners.
   "src/shell/management/account-pages.tsx",
   "src/shell/management/community-management.fixtures.ts",
   "src/shell/management/community-management.tsx",
@@ -56,9 +58,7 @@ const supportPaths = [
   "src/shell/management/management-shell.tsx",
   "src/shell/management/payment-holds.ts",
   "src/shell/management/reward-payment.tsx",
-  "src/shell/management/reward-tasks.ts",
   "src/shell/management/rewards-pages.tsx",
-  "src/shell/management/rewards-section.tsx",
   "src/shell/management/settings-pages.tsx",
 ];
 

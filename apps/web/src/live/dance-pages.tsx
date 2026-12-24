@@ -61,7 +61,7 @@ export function DancePageMount(props: {
           fallback={
             <DancePage title="Dance" backLabel="Back to song" onBack={props.onBack}>
               <ErrorState
-                page
+                page="whole"
                 error
                 tone="calm"
                 title={props.route.kind === "invalid" ? "This isn’t here." : "Not available here."}

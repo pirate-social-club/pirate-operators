@@ -19,8 +19,8 @@ export interface ContentAction {
  * Controllers supply permitted actions; no handler means no menu.
  *
  * `inline` draws the 32px mark of a card's author row while keeping a 44px
- * touch target. The negative margins let the target overhang the row, so the
- * row keeps its text height instead of growing to the target's.
+ * touch target. The target overhangs the row above, below and before the mark,
+ * so the row keeps its text height and nothing stands outside the card.
  */
 export function ContentOverflowMenu(props: {
   label: string;
@@ -43,7 +43,7 @@ export function ContentOverflowMenu(props: {
         >
           <DropdownMenuTrigger
             aria-label={props.label}
-            class="group -my-2.5 -me-1.5 inline-flex size-11 shrink-0 items-center justify-center rounded-full text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            class="group -my-2.5 -ms-3 inline-flex size-11 shrink-0 items-center justify-end rounded-full text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
             <span class="grid size-8 place-items-center rounded-full group-hover:bg-muted">
               <IconDotsThree class="size-5" aria-hidden="true" />

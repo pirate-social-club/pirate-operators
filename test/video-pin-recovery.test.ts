@@ -93,7 +93,7 @@ const missing = (key = cid) => filebaseMissing(key);
 
 // Only the storage provider and gateways are simulated. Reopen the same
 // SQLite journal and encrypted fixture vault across interrupted calls.
-async function setup(t: TestContext, content = bytes) {
+async function setup(t: TestContext, content = bytes, token = "offline-fixture") {
   const cid = (
     content === bytes ? intent : await preparePin(content, "application/json")
   ).uri.slice(7);
@@ -110,6 +110,8 @@ async function setup(t: TestContext, content = bytes) {
     offline: false,
     kept: [] as string[],
     elsewhere: "",
+    accepted: token,
+    asked: [] as string[],
     loseAdd: false,
     loseRemove: false,
     list: undefined as undefined | (() => Response),
@@ -126,10 +128,11 @@ async function setup(t: TestContext, content = bytes) {
     if (url.pathname === "/api/v0/pin/ls") {
       if (url.searchParams.has("arg")) {
         provider.lookups++;
+        provider.asked.push(req.headers.get("authorization")!.slice("Bearer ".length));
         if (req.headers.get("authorization") === "Bearer wrong-bucket") {
           return filebasePinLs(url, [provider.elsewhere]);
         }
-        if (req.headers.get("authorization") !== "Bearer offline-fixture")
+        if (req.headers.get("authorization") !== "Bearer " + provider.accepted)
           return new Response(null, { status: 403 });
       }
       if (provider.offline) return new Response(null, { status: 503 });
@@ -138,6 +141,7 @@ async function setup(t: TestContext, content = bytes) {
     }
     if (url.pathname === "/api/v0/pin/rm") {
       assert.equal(url.searchParams.get("arg"), cid);
+      if (req.headers.get("authorization") !== "Bearer " + provider.accepted) return new Response(null, { status: 403 });
       provider.removals++;
       if (provider.remove) return provider.remove();
       provider.retained = false;
@@ -160,7 +164,7 @@ async function setup(t: TestContext, content = bytes) {
   });
   await vault.checkAndSave({
     requestId: crypto.randomUUID().replaceAll("-", ""),
-    token: "offline-fixture",
+    token,
     baseGeneration: null,
   });
   const stateRoot = join(host.root, "pins");
@@ -342,6 +346,50 @@ test("the word of the owner does not count if the token sees the files of the lo
   assert.equal(f.provider.removals, 1);
 });
 
+// Ways to fail: the ended key is asked for ever, so the removal stays open and holds a
+// place of the member; a key of another bucket is asked, and its "not pinned" ends the
+// removal or its own file with the same content is removed; a key whose bucket cannot be
+// read counts as one of the same bucket; a lost answer to the new key leaves it open.
+test("a removal goes through the key that replaced an ended one, and never through one of another bucket", async (t) => {
+  const key = (pair: string, bucket: string) => Buffer.from(`${pair}:secret-of-${pair}:${bucket}`).toString("base64");
+  const old = key("FIRST", "community-files"), other = key("SECOND", "other-files"), next = key("THIRD", "community-files");
+  const f = await setup(t, bytes, old);
+  assert.equal((await f.run()).status, 200);
+  // The account's pair was rotated, and every bucket now answers only to its new key.
+  await save(f.vault, other, 1);
+  f.provider.asked = [];
+  for (const retained of [true, false]) {
+    Object.assign(f.provider, { accepted: other, retained });
+    await assert.rejects(f.run(post, true));
+  }
+  await save(f.vault, "a-key-of-another-shape", 2);
+  f.provider.accepted = "a-key-of-another-shape";
+  await assert.rejects(f.run(post, true));
+  assert.deepEqual([new Set(f.provider.asked), f.provider.removals], [new Set([old]), 0]);
+
+  await save(f.vault, next, 3);
+  Object.assign(f.provider, { accepted: next, retained: true, loseRemove: true });
+  await assert.rejects(f.run(post, true), /lost remove/);
+  await f.restart();
+  assert.deepEqual(await (await f.run(post, true)).json(), { removed: true });
+  assert.deepEqual([f.provider.removals, f.provider.retained], [1, false]);
+});
+
+// Ways to fail: only the newest key is compared, so the one between it and the ended key,
+// which still opens the bucket, is passed over.
+test("a removal uses the newest key of its own bucket, also when a later key names another", async (t) => {
+  const key = (pair: string, bucket: string) => Buffer.from(`${pair}:secret-of-${pair}:${bucket}`).toString("base64");
+  const old = key("FIRST", "community-files"), next = key("SECOND", "community-files"), other = key("THIRD", "other-files");
+  const f = await setup(t, bytes, old);
+  assert.equal((await f.run()).status, 200);
+  await save(f.vault, next, 1);
+  await save(f.vault, other, 2);
+  f.provider.asked = [];
+  Object.assign(f.provider, { accepted: next, retained: true });
+  assert.deepEqual(await (await f.run(post, true)).json(), { removed: true });
+  assert.deepEqual([new Set(f.provider.asked), f.provider.removals], [new Set([next]), 1]);
+});
+
 test("a prepared copy cannot keep the last dispatched root pinned", async (t) => {
   const f = await setup(t);
   assert.equal((await f.run()).status, 200);
@@ -378,6 +426,51 @@ test("an unseen uncertain add stays pending until visible, then survives a lost 
   assert.equal(f.provider.adds, 1);
   assert.equal(f.provider.removals, 1);
 });
+
+// Ways this can fail: the site asks for ever; the hour counts from the upload's
+// record, which can be much older than its sending; a restart begins the hour
+// again; another answer than "not there" ends it; or an upload that arrives
+// within the hour, or was only seen after it, stays stored.
+test("the removal of a video whose upload never arrived ends an hour after it was asked for", async (t) => {
+  const f = await setup(t), minute = 60_000, start = Date.now();
+  t.mock.timers.enable({ apis: ["Date"], now: start });
+  const grant = windowGrant(Math.floor(start / 1000) - 60, Math.floor(start / 1000) + 5 * 3600);
+  f.provider.offline = true;
+  await assert.rejects(f.run(post, false, grant), /community_storage_access_unconfirmed/);
+  assert.equal(await f.state(), "prepared");
+  t.mock.timers.tick(120 * minute);
+  f.provider.offline = false;
+  f.provider.loseAdd = true;
+  assert.equal((await f.run(post, false, grant)).status, 202);
+  f.provider.retained = false;
+  await assert.rejects(f.run(post, true), /video_pin_outcome_unknown/, "sent a moment ago, prepared two hours ago");
+  t.mock.timers.tick(59 * minute);
+  await f.restart();
+  await assert.rejects(f.run(post, true), /video_pin_outcome_unknown/);
+  await assert.rejects(f.run(post, false, grant), /video_pin_withdrawn/);
+  t.mock.timers.tick(2 * minute);
+  f.provider.list = () => Response.json({ Keys: {} });
+  await assert.rejects(f.run(post, true), /video_unpin_pending/);
+  f.provider.list = undefined;
+  assert.deepEqual(await (await f.run(post, true)).json(), { removed: true });
+  const lookups = f.provider.lookups;
+  assert.equal((await f.run(post, true)).status, 200);
+  assert.deepEqual([f.provider.lookups, f.provider.adds, f.provider.removals], [lookups, 1, 0]);
+});
+
+for (const minutes of [30, 90])
+  test(`an upload that is seen ${minutes} minutes after the removal was asked for is removed`, async (t) => {
+    const f = await setup(t);
+    t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+    f.provider.loseAdd = true;
+    assert.equal((await f.run()).status, 202);
+    f.provider.retained = false;
+    await assert.rejects(f.run(post, true), /video_pin_outcome_unknown/);
+    t.mock.timers.tick(minutes * 60_000);
+    f.provider.retained = true;
+    assert.deepEqual(await (await f.run(post, true)).json(), { removed: true });
+    assert.deepEqual([f.provider.retained, f.provider.removals], [false, 1]);
+  });
 
 test("a lost removal reply can be reconciled against a nonempty bucket after restart", async (t) => {
   const f = await setup(t);

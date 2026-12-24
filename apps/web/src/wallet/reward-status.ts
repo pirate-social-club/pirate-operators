@@ -48,14 +48,15 @@ export function rewardSummary(view: RewardWalletView, credits: RewardCredit[]) {
   ) as Record<"earned" | "pending" | "claimable" | "held" | "awaiting", string>;
 }
 
-/** Null when there is nothing to say: the member did not sing for this one. */
-export function drawingStatus(drawing: RewardWalletView["drawings"][number]) {
-  if (drawing.qualified === false)
-    return "You did not qualify for this drawing.";
-  if (drawing.state === "no_prize") return "This drawing had no prize.";
+/** One word about a drawing. Null when there is nothing to say: the member did
+ * not sing for this one. What was won is a row of its own, so no word here
+ * speaks of a win. */
+export function drawingStatus(
+  drawing: RewardWalletView["drawings"][number],
+): "entered" | "notEntered" | "noPrize" | "checking" | null {
+  if (drawing.qualified === false) return "notEntered";
+  if (drawing.state === "no_prize") return "noPrize";
   if (drawing.qualified === null)
-    return drawing.sung === false ? null : "Still checking if you qualify.";
-  if (drawing.state === "open" || drawing.state === "closed")
-    return "The drawing hasn’t run. A prize isn’t guaranteed.";
-  return "Lottery winnings recorded.";
+    return drawing.sung === false ? null : "checking";
+  return "entered";
 }
