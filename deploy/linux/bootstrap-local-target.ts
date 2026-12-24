@@ -56,7 +56,7 @@ const PAGE_STYLE = "<style>" +
   "header{padding:22px 20px;border-bottom:1px solid oklch(.26 0 0);color:oklch(.65 .01 250);font-size:15px;line-height:20px;font-weight:500}" +
   "main{width:440px;max-width:100%;margin:auto;padding:20px;overflow-wrap:anywhere}" +
   "h1{margin:0 0 8px;font-size:32px;line-height:40px;letter-spacing:-.025em}p{margin:0 0 16px;color:oklch(.65 .01 250)}" +
-  "code{color:oklch(.87 .004 250)}form{margin-top:28px}label{font-size:14px;line-height:20px;font-weight:500}" +
+  "form+p{margin-top:28px;font-size:14px;line-height:20px}code{color:oklch(.87 .004 250)}form{margin-top:28px}label{font-size:14px;line-height:20px;font-weight:500}" +
   "input{display:block;width:100%;height:48px;margin:8px 0 28px;padding:0 12px;border:1px solid oklch(.36 .004 250);border-radius:8px;background:none;color:inherit;font:inherit}" +
   "button,a{display:block;width:fit-content;margin-inline-start:auto;padding:12px 28px;border:0;border-radius:999px;background:oklch(.546 .245 262.881);color:#fff;font:600 16px/24px Inter,system-ui,sans-serif;text-decoration:none;cursor:pointer}" +
   ":focus-visible{outline:2px solid oklch(.7 .15 262.881);outline-offset:2px}</style>";
@@ -84,7 +84,7 @@ const refusedCodePages = (siteRuns: boolean) => ({
 const PAIRING_LINK_SCRIPT =
   '<script>const code=location.hash.slice(1);if(/^[A-Za-z0-9_-]{43}$/.test(code)){history.replaceState(null,"","/");const form=document.forms[0];form.code.value=code;form.requestSubmit();}</script>';
 const PAIRING_PAGE_HTML =
-  pageHtml("Enter your setup code", "<p>It’s shown on your server. If you used this page before, your setup is saved and you need a new code.</p>" + PAIRING_FORM_HTML, false) + PAIRING_LINK_SCRIPT;
+  pageHtml("Enter your setup code", "<p>It’s shown on your server.</p>" + PAIRING_FORM_HTML + RETURNING_HTML, false) + PAIRING_LINK_SCRIPT;
 /** For a link that was clicked on another website, such as webmail. The refusal
  * protects the pairing attempts, so the owner has to enter the address. */
 const FOREIGN_LINK_HTML =
