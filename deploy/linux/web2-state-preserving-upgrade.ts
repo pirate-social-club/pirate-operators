@@ -162,6 +162,7 @@ import {
 import {
   applyWeb2PolicyFeatures,
   optionalWeb2Record,
+  optionalWeb2RestoreRecord,
   retainWeb2Record,
   requireLiveLedger,
   validateWeb2SuccessorFeatures,
@@ -3050,7 +3051,7 @@ async function runWeb2StatePreservingUpgrade(
   const completedPath = join(planDirectory, "web2-upgrade-completed.json");
   const restoreJournalPath = join(planDirectory, "web2-restore-journal.json");
   insist(
-    (await optionalWeb2Record<Web2RestoreJournal>(restoreJournalPath)) === null,
+    (await optionalWeb2RestoreRecord<Web2RestoreJournal>(restoreJournalPath)) === null,
     "web2_restore_in_progress",
     409,
   );
@@ -4749,7 +4750,7 @@ async function runStoppedWeb2Rollback(
 
   const journal = await optionalWeb2Record<Web2UpgradeJournal>(journalPath);
   insist(
-    (await optionalWeb2Record<Web2RestoreJournal>(
+    (await optionalWeb2RestoreRecord<Web2RestoreJournal>(
       join(planDirectory, "web2-restore-journal.json"),
     )) === null,
     "web2_restore_in_progress",
@@ -5223,7 +5224,7 @@ async function recoverCompletedWeb2Upgrade(
   const completedPath = join(planDirectory, "web2-upgrade-completed.json");
   const restoreJournalPath = join(planDirectory, "web2-restore-journal.json");
   insist(
-    (await optionalWeb2Record<Web2RestoreJournal>(restoreJournalPath)) === null,
+    (await optionalWeb2RestoreRecord<Web2RestoreJournal>(restoreJournalPath)) === null,
     "web2_restore_in_progress",
     409,
   );
@@ -5724,7 +5725,7 @@ export async function inspectWeb2UpgradeStatus(inputs: {
   const journal = await optionalWeb2Record<Web2UpgradeJournal>(
     join(planDirectory, "web2-upgrade-journal.json"),
   );
-  const restoreJournal = await optionalWeb2Record<Web2RestoreJournal>(
+  const restoreJournal = await optionalWeb2RestoreRecord<Web2RestoreJournal>(
     join(planDirectory, "web2-restore-journal.json"),
   );
   const launch = await optionalWeb2Record<Web2LaunchConfiguration>(
@@ -6295,9 +6296,9 @@ async function runWeb2BackupRestore(
     { priorPolicy: inputs.priorPolicy }, upgradeJournal, storedReceipt,
   );
   let restoreJournal =
-    await optionalWeb2Record<Web2RestoreJournal>(restoreJournalPath);
+    await optionalWeb2RestoreRecord<Web2RestoreJournal>(restoreJournalPath);
   const existingRestoreCompleted =
-    await optionalWeb2Record<Web2RestoreCompletedReceipt>(restoreCompletedPath);
+    await optionalWeb2RestoreRecord<Web2RestoreCompletedReceipt>(restoreCompletedPath);
   // The service refuses to open the site while the journal exists. A person who
   // finished the upgrade and opened it has removed that journal. It is also gone
   // when only the cleanup of a finished restore is left. A receipt beside a
@@ -7604,7 +7605,7 @@ async function runPreSwapWeb2RestoreAbort(
   const restoreJournalPath = join(planDirectory, "web2-restore-journal.json");
 
   const restoreJournal =
-    await optionalWeb2Record<Web2RestoreJournal>(restoreJournalPath);
+    await optionalWeb2RestoreRecord<Web2RestoreJournal>(restoreJournalPath);
   insist(restoreJournal !== null, "web2_restore_journal_missing", 409);
 
   const signedOriginalPlan =
@@ -8078,7 +8079,7 @@ const RUNTIME_ADDED_OWNER_BINDINGS = new Set([
 export async function assertNoInProgressWeb2Upgrade(
   planDirectory: string,
 ): Promise<void> {
-  const restoreJournal = await optionalWeb2Record<Web2RestoreJournal>(
+  const restoreJournal = await optionalWeb2RestoreRecord<Web2RestoreJournal>(
     join(planDirectory, "web2-restore-journal.json"),
   );
   if (restoreJournal) {
