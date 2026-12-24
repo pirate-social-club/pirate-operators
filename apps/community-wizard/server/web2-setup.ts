@@ -605,12 +605,21 @@ export async function createWeb2Setup(
       origin: journal.request.origin,
     };
   }
+  let ensMirrorTurn = 0;
+  /** The read asks the community's own site, which can take seconds just after a
+   * start. Nothing can be done with the mirror before the community is live, so
+   * until then no approval waits for it. A later read or action wins. */
   async function refreshEnsMirror(): Promise<void> {
+    const turn = ++ensMirrorTurn;
     if (!input.ensMirror || input.hostedOrigin || journal.hostedOrigin) {
       ensMirrorCache = null;
       return;
     }
-    ensMirrorCache = await input.ensMirror.read(ensMirrorSelection());
+    const read = input.ensMirror.read(ensMirrorSelection()).then((view) => {
+      if (turn === ensMirrorTurn) ensMirrorCache = view;
+    });
+    if (input.publishing && !publishing.snapshot()?.live) read.catch(() => {});
+    else await read;
   }
   let ensMirrorCache: Web2EnsMirrorView | null =
     input.ensMirror && !input.hostedOrigin && !journal.hostedOrigin
@@ -1891,6 +1900,7 @@ export async function createWeb2Setup(
         409,
       );
       outcome = await ensMirror.act(action, body, selection);
+      ensMirrorTurn++;
       ensMirrorCache = await ensMirror.readAfterAction(ensMirrorCache, selection, outcome);
     } finally {
       busy = false;

@@ -56,7 +56,8 @@ While registration is open, the service at Cloudflare holds the registrar key. I
 
 | What happens | When it closes |
 | --- | --- |
-| The registration is sent or included | At once |
+| The registration is in a block | As soon as that is read from the chain |
+| The registration is sent, but not in a block after 20 seconds | At once |
 | Nothing is sent | The program starts to close 11 minutes after opening, so that it is closed after 15 |
 | The program stops with an error | Before it ends |
 | The program is killed, or its terminal is closed | A second process closes it within a few minutes. Its log is `attempt-1/guard.log` |

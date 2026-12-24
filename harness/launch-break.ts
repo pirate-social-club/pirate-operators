@@ -28,6 +28,9 @@ const sections: Record<string, string> = {
   "attach-health": "Attach and check health",
 };
 
+/** How long a signed registration may take to its block before the service is closed without it. */
+const SENT_MS = 20_000;
+
 export async function runBreak(file: string, pin: string, ports: Ports, lookFile: string, lookPin: string,
   { checkOnly = false, rightsPin = pin, opened }: { checkOnly?: boolean; rightsPin?: string; opened?: RegistrationWindow } = {}) {
   let folder: string | undefined, window: RegistrationWindow | undefined = opened;
@@ -56,6 +59,9 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
   check(typeof root === "string" && selection.hostInstallationId === site);
   const preview = await read(join(root, "preview.json")), binding = object(preview.binding);
   check(hashJson(preview) === review && binding.hostInstallationId === site);
+  // The registration service's own Worker. The request does not name it, the preview does.
+  const { prefix: worker, accountId: workerAccount } = object(binding.target);
+  check(typeof worker === "string" && worker && typeof workerAccount === "string" && workerAccount);
   const community = bytes32(binding.communityId);
   const dir = join(root, "publishing-break");
   if (checkOnly) {
@@ -115,28 +121,33 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
     let early: ReturnType<typeof earlyEvidence> = Promise.resolve(null);
     try {
     await step("registration", "repeat", async () => {
-      for (let n = 0, answered = false; ; n++) {
+      for (let n = 0, answered = false, sentAtMs = 0; ; n++) {
         if (n % 60 === 0 && !answered) io.notice("Registration may be open. " + closeRegistration);
         const current = await io.host(plan, "registration");
+        // From here every way out closes the service first.
+        if (current.sent === true || current.state === "consumed") open = true;
         if (current.state === "consumed") {
           check(current.enrollmentId === binding.enrollmentId);
           await remember(dir, "transaction", { hash: bytes32(current.transactionHash) });
           return;
         }
         check(current.state === "waiting");
-        // A signed registration needs no key any more, so close now and keep
-        // waiting for its result. The same after the deadline, if one was sent.
-        if (!answered && (current.sent === true || service.due() || await service.closed())) {
+        // A signed registration needs no key any more. It is in a block within
+        // seconds, and the inclusion is then read while the service is still
+        // open, so that closing runs beside the next steps. If the block takes
+        // longer, close now and keep waiting for the result. The same after the
+        // deadline, if one was sent.
+        if (current.sent === true) sentAtMs ||= Date.now();
+        if (!answered && (sentAtMs && Date.now() - sentAtMs >= SENT_MS || service.due() || await service.closed())) {
           await close();
           if (!await service.sent()) throw new CommunityError("setup_window_elapsed", 409);
           answered = true;
           io.notice("The registration was sent. Waiting for its result. The owner keeps the setup page open, or opens it again.");
         }
-        await io.wait(3000);
+        await io.wait(sentAtMs && !answered ? 1000 : 3000);
       }
     }, evidence(path("transaction")));
-    // From here every way out closes the service first.
-    open = true;
+    open = true; // also when this start did not have to look
     io.notice('Checking inclusion with node harness/enrollment-origin-cli.ts observe-inclusion "$REQUEST" "$REVIEW"');
     const tx = (await read(path("transaction"))).hash;
     const observe = async () => {
@@ -264,9 +275,11 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
       const compared = await io.command("launch-terms", ["recognition", ...termsArgs, "--configuration", body,
         "--configuration-sha256", await sha(body)]);
       check(compared.ok === true && compared.termsDigest === hashJson(terms));
-      for (const [index, file] of [trust, signed, pins.binding.path, body].entries()) {
-        const digest = await io.command("launch-digest", ["record", "--file", file, "--sha256", await sha(file)]);
-        check(digest.ok === true && digest.canonicalDigest === Object.values(proof)[index]);
+      const digests = await Promise.allSettled([trust, signed, pins.binding.path, body].map(async file =>
+        io.command("launch-digest", ["record", "--file", file, "--sha256", await sha(file)])));
+      for (const [index, digest] of digests.entries()) {
+        if (digest.status === "rejected") throw digest.reason;
+        check(digest.value.ok === true && digest.value.canonicalDigest === Object.values(proof)[index]);
       }
       io.notice("Sign the recognition settings. Verified digests " + JSON.stringify(proof));
       if (!await exists("signed-recognition"))
@@ -320,7 +333,8 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
       await mkdir(join(dir, "state"), { mode: 0o700, recursive: true });
     }, evidence(path("profile"), path("draft")));
     await privateDirectory(join(dir, "state"));
-    await deliver(ctx, { proof, custody, reference, install, tx: bytes32(tx), hostTrust: object(selection.trust), early });
+    await deliver(ctx, { proof, custody, reference, install, tx: bytes32(tx), hostTrust: object(selection.trust),
+      registration: { worker, accountId: workerAccount }, early });
     await leftKey();
     } catch (error) {
       await leftKey().catch(() => {});

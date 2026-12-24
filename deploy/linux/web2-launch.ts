@@ -612,6 +612,10 @@ async function launch(
         planId: plan.planId,
       });
     await admission();
+    // The chain is read first of all, right before each process starts, and once
+    // more when the application is ready. In between nothing starts or opens
+    // before the next of these reads, so one here would only repeat the last.
+    if (stage === "pre-config" || (stage === "post-ready" && progress.phase === "initialize")) return;
     progress.step = stage + "-practice-binding";
     const privatePracticeBinding = (() => {
       const hasProfile = graph.applicationBindings.some(
