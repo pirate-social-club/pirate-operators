@@ -24,9 +24,12 @@ import type {
   LiveSetupView,
 } from "../../../../packages/community/live.ts";
 import type { LiveCaptureSession, LiveUploadMetadata } from "./live-capture.ts";
-import { deviceStopped, endUnfinished, LiveEnding, lossEnding, uploadStopped, type LiveEndingText } from "./live-broadcast-ending.tsx";
+import { LIVE_DISK_FULL } from "./live-client.ts";
+import { deviceStopped, endUnfinished, LiveEnding, lossEnding, serverFull, uploadStopped, type LiveEndingText } from "./live-broadcast-ending.tsx";
 import { holdLive } from "../live/live-hold.ts";
-import { LiveUploadRejected } from "./live-client.ts";
+import { liveStatusLocale } from "../live-status-locale.ts";
+import { LiveDiskFull, LiveUploadRejected } from "./live-client.ts";
+import { noRoomToStart } from "./live-room-locale.ts";
 import { acquireScreenWakeLock } from "../wake-lock.ts";
 
 export class LiveStorageCheckFailed extends Error {}
@@ -85,6 +88,9 @@ function resumeRefused(failure: unknown, answered: boolean): LiveEndingText {
     return { title, line: "Check your connection, then try again." };
   return { title, line: "Try again in a moment." };
 }
+
+const noRoom = (failure: unknown) =>
+  failure instanceof LiveUploadRejected && failure.status === LIVE_DISK_FULL;
 
 function lossOfControl(failure: unknown) {
   return failure instanceof Error &&
@@ -297,12 +303,14 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       }
     };
     const timer = heartbeat ? setInterval(() => void pulse(), 3_000) : undefined;
-    const reportFailure = () => {
+    const reportFailure = (failure?: unknown) => {
       if (stopped || disposed || phase() === "ending") return;
       const device = [...watchedTracks].find(track => track.readyState === "ended")?.kind;
       const ending = device ? deviceStopped(device === "audio" ? "microphone" : "camera") : uploadStopped;
+      const full = !device && noRoom(failure);
       stop();
-      setHost(state => state.phase === "broadcasting" ? { ...state, phase: "interrupted", incomplete: true, ending, cause: device ? "device" : "upload" } : state);
+      if (full) leaveCamera(serverFull);
+      else setHost(state => state.phase === "broadcasting" ? { ...state, phase: "interrupted", incomplete: true, ending, cause: device ? "device" : "upload" } : state);
       if (device && unacknowledged.size === 0) setConfirmEnd(false);
       setError("");
       cameraOff();
@@ -346,7 +354,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     session.error.catch(failure => {
       if (disposed || phase() === "ending" || capture() !== session) return;
       if (lossOfControl(failure)) lostCamera(errorCode(failure));
-      else reportFailure();
+      else reportFailure(failure);
     });
     if ([...watchedTracks].some(track => track.readyState === "ended")) reportFailure();
     else void pulse();
@@ -681,8 +689,8 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
         ? { title: "Couldn’t check the purchase", line: "Nothing started." }
         : prior
           ? resumeRefused(failure, resumed)
-          : errorCode(failure) === "live_disk_full"
-          ? { title: "No room for a live", line: "Your payment is kept. Make room on the server, then try again." }
+          : failure instanceof LiveDiskFull
+          ? noRoomToStart(liveStatusLocale(), failure.startByMs)
           : { title: "Couldn’t go live", tone: "failed", line: "Try again in a moment." });
       if (!broadcast()) void refreshActive();
     }
@@ -728,6 +736,12 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
         cameraOff();
         await sent;
       } catch (reason) {
+        if (noRoom(reason)) {
+          // Without its last files End would wait for them in vain. The server
+          // ends the live from a stopped camera, with everything it has.
+          void ports.heartbeat?.(current.id, true).catch(() => undefined);
+          return leaveCamera(serverFull);
+        }
         // Preserve deliberate End for an ordinary host with an acknowledged
         // prefix and only the closing playlist outstanding. A reserved setup
         // or resume must retain the same post even after a playlist PUT.
@@ -1039,7 +1053,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
         </Match>
         <Match when={stalled()}>
           {(stopped) => (
-            <LiveEnding action="Try again" line={stopped().line} onAction={tryAgain} onClose={props.onClose}
+            <LiveEnding action={stopped().action ?? "Try again"} locale={stopped().locale} line={stopped().line} onAction={tryAgain} onClose={props.onClose}
               phase={phase()} phone={phone()} title={stopped().title} tone={stopped().tone} />
           )}
         </Match>

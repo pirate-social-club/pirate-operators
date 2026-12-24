@@ -351,6 +351,8 @@ export function createCommunityComposerRuntime(
         return STILL_FINISHING;
       if (code === "release_processing_unavailable")
         return "Posting is unavailable right now. Your song is saved. Try again.";
+      if (code === "media_capacity_full")
+        return "The server has no room for new songs. Free some disk space or use a larger disk.";
       if (code === "unfinished_upload_limit")
         return "Too many unfinished songs. Try again tomorrow.";
       if (!latest) return "Couldn’t upload your song.";

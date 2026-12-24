@@ -60,6 +60,7 @@ import {
   bootstrapKey,
   type WithdrawalHead,
 } from "../services/study-linked-withdrawal-contract.ts";
+import { publicResults } from "../services/learning-sign-in.ts";
 import { guardLinkedWithdrawal } from "../services/study-linked-withdrawal.ts";
 
 const publisher = privateKeyToAccount(`0x${"12".repeat(32)}`);
@@ -454,7 +455,12 @@ test(
         tx_hash: null,
         policy_version: 4,
       });
-      assert.equal((await f.session(s.auth)).publicResults, "off");
+      // The learner's session ended with that sign-in, so ask for the account.
+      const { account_id } = (await f.db
+        .prepare("SELECT account_id FROM credential_bindings WHERE subject=?")
+        .bind(learner.address.toLowerCase())
+        .first<{ account_id: string }>())!;
+      assert.equal(await publicResults(f.db, account_id, true), "off");
       assert.equal(await f.read("authorizedSince", [learner.address]), 0n);
       // Signing in again is a fresh authorization, recorded normally.
       const again = await f.signIn(learner);

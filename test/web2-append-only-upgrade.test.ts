@@ -22,6 +22,7 @@ import { execFileSync } from "node:child_process";
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import {
   chmod,
+  chown,
   copyFile,
   lstat,
   mkdir,
@@ -1957,6 +1958,28 @@ test("WAL-backed populated pre-migration backup trial-restores to a separate dir
       /web2_restore_backup_custody_invalid/,
     );
     await chmod(created.manifestPath, 0o600);
+
+    // Only root can give a file away, as in the root shards.
+    if (process.getuid!() === 0) {
+      for (const path of [created.manifestPath, created.backupDir]) {
+        await chown(path, 1, 1);
+        await assert.rejects(
+          () =>
+            verifyPreMigrationBackupArchive({
+              manifestPath: created.manifestPath,
+              expectedManifestSha256: created.manifestSha256,
+              installationId: "wal-inst-1",
+              durableScope,
+              originalDigest,
+              priorPolicyDigest,
+              objectsRoot: objRoot,
+              trialVerifyRoot: backupsRoot,
+            }),
+          /web2_restore_backup_custody_invalid/,
+        );
+        await chown(path, 0, 0);
+      }
+    }
 
     const preObj = created.manifest.objectInventory[0]!;
     assert(preObj.blobRelPath);

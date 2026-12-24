@@ -26,8 +26,14 @@ import {
 export interface CommunityProfilePorts {
   db: D1Database;
   context: AuthContext;
-  /** Exact canonical publicSongViews producer; no private DB/journal fallback. */
-  publicPosts: () => Promise<{
+  /** The author's songs from the canonical public producer; no private DB/journal
+   * fallback. `page` gets all of them, newest first, and picks the ones to show. */
+  publicPosts: (
+    authorId: string,
+    page: (
+      songs: readonly { postId: string; transactionHash: string }[],
+    ) => Promise<readonly string[]>,
+  ) => Promise<{
     communityId: string;
     posts: readonly PublicSongView[];
   }>;
@@ -213,7 +219,20 @@ export async function communityProfilesApi(
     );
     const rawLimit = url.searchParams.get("limit") ?? "20";
     insist(/^(?:[1-9]|1[0-9]|20)$/.test(rawLimit), "invalid_profile_limit");
-    const catalogue = await ports.publicPosts();
+    let chosen: readonly string[] = [],
+      nextCursor: string | null = null;
+    const catalogue = await ports.publicPosts(profile.authorId, async (songs) => {
+      const page = await store.page(
+        profile.authorId,
+        songs,
+        Number(rawLimit),
+        url.searchParams.get("cursor"),
+        profile.revision,
+        now,
+      );
+      nextCursor = page.nextCursor;
+      return (chosen = page.items.map((song) => song.postId));
+    });
     insist(
       catalogue.communityId === ports.context.communityId,
       "profile_public_catalogue_unavailable",
@@ -221,62 +240,52 @@ export async function communityProfilesApi(
     );
     const records = catalogue.posts;
     insist(
-      records.length <= 100 &&
-        new Set(records.map((post) => post.manifest.postId)).size ===
+      new Set(records.map((post) => post.manifest.postId)).size ===
           records.length &&
         records.every(
           (post) =>
-            post.manifest.authorId &&
-            /^0x[0-9a-f]{64}$/.test(post.manifest.postId),
+            post.manifest.authorId === profile.authorId &&
+            chosen.includes(post.manifest.postId),
         ),
       "profile_public_catalogue_unavailable",
       503,
     );
-    const items = records
-      .filter((post) => post.manifest.authorId === profile.authorId)
-      .map((post) => {
-        const { manifest } = post;
-        bytes32(manifest.authorId);
-        insist(
-          post.audioUrl === `/api/public/posts/${manifest.postId}/audio` &&
-            post.postUrl === `/#song-${manifest.postId}`,
-          "profile_public_catalogue_unavailable",
-          503,
-        );
-        // Never spread a producer record into a public response: private additions
-        // in a future adapter must not silently cross the public boundary.
-        return {
-          manifest: {
-            schema: manifest.schema,
-            postId: manifest.postId,
-            authorId: manifest.authorId,
-            title: manifest.title,
-            language: manifest.language,
-            rating: manifest.rating,
-            ...(manifest.publishedAt ? { publishedAt: manifest.publishedAt } : {}),
-          },
-          audioUrl: post.audioUrl,
-          postUrl: post.postUrl,
-          transactionHash: post.transactionHash,
-          ...(post.lyricsText !== undefined
-            ? { lyricsText: post.lyricsText }
-            : {}),
-        };
-      });
-    const page = await store.page(
-      profile.authorId,
-      items,
-      Number(rawLimit),
-      url.searchParams.get("cursor"),
-      profile.revision,
-      now,
-    );
+    const items = records.map((post) => {
+      const { manifest } = post;
+      bytes32(manifest.authorId);
+      insist(
+        post.audioUrl === `/api/public/posts/${manifest.postId}/audio` &&
+          post.postUrl === `/#song-${manifest.postId}`,
+        "profile_public_catalogue_unavailable",
+        503,
+      );
+      // Never spread a producer record into a public response: private additions
+      // in a future adapter must not silently cross the public boundary.
+      return {
+        manifest: {
+          schema: manifest.schema,
+          postId: manifest.postId,
+          authorId: manifest.authorId,
+          title: manifest.title,
+          language: manifest.language,
+          rating: manifest.rating,
+          ...(manifest.publishedAt ? { publishedAt: manifest.publishedAt } : {}),
+        },
+        audioUrl: post.audioUrl,
+        postUrl: post.postUrl,
+        transactionHash: post.transactionHash,
+        ...(post.lyricsText !== undefined
+          ? { lyricsText: post.lyricsText }
+          : {}),
+      };
+    });
     return reply({
       schema: "pirate.community-profile-activity/1",
       communityId: ports.context.communityId,
       authorId: profile.authorId,
       profile,
-      ...page,
+      items,
+      nextCursor,
       window: "current-public-catalogue",
     });
   } catch (error) {

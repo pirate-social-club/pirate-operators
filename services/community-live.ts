@@ -2,12 +2,12 @@ import { requireReleased } from "./return-hold.ts";
 import type { UpgradeHold } from "./upgrade-hold.ts";
 import { payerLiveReview, reserveLiveOrder, type LiveOrderQuote, publicLivePayment, reservedPaymentLink } from "./community-live-evidence.ts";
 // Host start and private purchase binding adapted from the v26 live service.
-import { OtherPurchase, replayHours as REPLAY_HOURS } from "./community-live-receipt.ts";
+import { minRemainingSeconds, OtherPurchase, replayHours as REPLAY_HOURS } from "./community-live-receipt.ts";
 import { readPaidLiveBatch } from "./community-live-writer.ts";
 import {
   checkedPurchase, type LiveOrderShortfall, type LiveStartAdmission, type PurchaseBinding,
 } from "./community-live-start.ts";
-import { mediaRoom } from "../packages/community-media/room.ts";
+import { hasMediaRoom, mediaRoom } from "../packages/community-media/room.ts";
 import { publicReport } from "../packages/community/public-report.ts";
 import { captureExpired, interruptionAt, segmentTiming, LIVE_GRACE_MS, LIVE_SILENCE_MS, type HostCapture } from "./community-live-health.ts";
 import {
@@ -20,6 +20,7 @@ import { CommunityError, exact, hashJson, insist, jsonBody, object, publicId, te
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import {
   LIVE_BROADCAST_VERSION,
+  LIVE_ROOM,
   LIVE_VERSION,
   type LiveBroadcastView,
   type LiveSetupView,
@@ -50,11 +51,12 @@ interface LiveEnv extends LiveConfigEnvironment, UpgradeHold {
   LIVE_WAIT_UNTIL?: (promise: Promise<unknown>) => void;
   COMMUNITY_PIN_SERVICE?: { fetch(request: Request): Promise<Response> };
 }
-/** A broadcast is first written to this server's disk. Nobody pays for one that
- * has no room, unless the host does not say how much there is. Ask only after
+/** A broadcast is first written to this server's disk. Nobody pays for one or
+ * starts it without room for an hour, unless the host does not say how much there is. Ask only after
  * looking for a payment already made, which is always shown first. */
-async function requireLiveRoom(env: LiveEnv, origin: string) {
-  insist(await mediaRoom(env.COMMUNITY_PIN_SERVICE, origin) !== 0, "live_disk_full", 503);
+async function requireLiveRoom(env: LiveEnv, origin: string, details?: { startByMs: number }) {
+  if (!await hasMediaRoom(() => mediaRoom(env.COMMUNITY_PIN_SERVICE, origin), LIVE_ROOM))
+    throw new CommunityError("live_disk_full", 503, details);
 }
 interface LiveAuthorityRuntime {
   readonly config: CommunityConfig;
@@ -1181,7 +1183,7 @@ export async function communityLiveApi(
     insist(captureId, "live_capture_changed", 409);
     // Keep observation deadlines in memory only. Legacy adoption, a queued
     // INSERT or a delayed retry lookup can outlive the last verified read.
-    let validThrough = 0;
+    let validThrough = 0, startByMs = 0;
     const readPurchase = (reader: LiveStartAdmission) => checkedPurchase({
       owner: reader.owner,
       async read(scope) {
@@ -1191,6 +1193,8 @@ export async function communityLiveApi(
         if (p && await releasedOrder(env.MEDIA, context.communityId, id, p.order, p.tx) &&
           !await orderStarted(env.DB, context.communityId, id)) return null;
         if (p) validThrough = Math.min(p.verifiedAt + 60_000, p.observedAt + 60_000, p.fundedUntilMs - 1);
+        // The paid storage runs down. Later than this it no longer covers a replay.
+        if (p) startByMs = p.fundedUntilMs - minRemainingSeconds * 1000;
         return p;
       },
     }, binding, now);
@@ -1274,7 +1278,7 @@ export async function communityLiveApi(
     insist(!active, "live_broadcast_active", 409);
     if (paidStart) {
       // A refusal here leaves the payment as it is, for a start once there is room.
-      await requireLiveRoom(env, context.origin);
+      await requireLiveRoom(env, context.origin, { startByMs });
       const fresh = await readPurchase(paidStart);
       insist(paid && paid.binding === fresh.binding, "live_purchase_required", 409);
       requireSetupHost(env, session, livePorts, paidStart);
@@ -1425,8 +1429,14 @@ export async function communityLiveApi(
       insist(capture && /^segment-[1-9]\d*\.m4s$/.test(path) && segmentTiming(timing), "invalid_live_media", 400);
     const length = Number(request.headers.get("content-length") ?? "0");
     insist(Number.isSafeInteger(length) && length > 0 && length <= 16 * 1024 * 1024, "invalid_live_media", 400);
-    const body = await request.arrayBuffer();
+    // The page sends a refused segment again for 20 seconds. Only new segments are refused: the
+    // playlist, End and the replay still fit into the reserve.
+    const [body, room] = await Promise.all([
+      request.arrayBuffer(),
+      path.startsWith("segment-") ? mediaRoom(env.COMMUNITY_PIN_SERVICE, context.origin) : undefined,
+    ]);
     insist(body.byteLength === length, "invalid_live_media", 400);
+    insist(room === undefined || room >= length, "live_disk_full", 507);
     const uploadTransport = broadcastTransport(stored, configuredTransport);
     const captureHeader = Number(request.headers.get("x-live-capture-completed-at-ms"));
     const captureCompletedAtMs = Number.isSafeInteger(captureHeader) && captureHeader > 0 ? captureHeader : undefined;

@@ -25,10 +25,16 @@
  * 11. The machine stops after the receipt and before the journal, and the new
  *    container is lost. The upgrade refuses, and the way back calls it opened.
  * 12. The community has stored so many files that their list in the backup is
- *    larger than 16 MiB. Giving up a restore then refuses to read it. */
+ *    larger than 16 MiB. Giving up a restore then refuses to read it.
+ * 13. It stored as many files since the upgrade. The restore lists them in its
+ *    own journal and receipt, and no later command reads those.
+ * 14. Power fails after a restore by hand started the old version and before it
+ *    saved that. A job that waits then belongs to the old version, and every
+ *    repeat of the restore refuses it. */
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { link, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
+import { writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -280,6 +286,46 @@ async function cutRestore(f: Fixture, at: string, successorNeverOpened: boolean)
   if (held) await writeFile(guard, JSON.stringify({ ...held, holder: { ...held.holder, hostPid: 1 } }));
 }
 
+test("a restore after 48,000 new objects can be given up, goes on after a cut, and a later upgrade can go back", async (t) => {
+  const f = await createDisposableInstallationFixture(t), paths = at(f);
+  const receipt = join(f.dirs.plan, "web2-restore-completed.json"), large = 16 * 1024 ** 2;
+  const succeeds = async (action: Parameters<typeof runOperatorCli>[1]) => {
+    const result = await runOperatorCli(f.cliConfigPath, action);
+    assert.equal(result.exitCode, 0, result.stderr);
+    return JSON.parse(result.stdout);
+  };
+  await succeeds("upgrade");
+  // Long names, so that each record is about as large as one of a Live piece.
+  const added = join(f.dirs.objects, "added", "n".repeat(120));
+  await mkdir(added, { recursive: true, mode: 0o700 });
+  for (let i = 0; i < 48_000; i++) writeFileSync(join(added, `${"p".repeat(120)}-${i}`), String(i), { mode: 0o600 });
+
+  await cutRestore(f, "swapping_database", false);
+  assert((await lstat(paths.restoring)).size > large);
+  await succeeds("abort-restore-pre-swap");
+  await serves(f);
+
+  await cutRestore(f, "swapping_database", false);
+  assert((await lstat(paths.restoring)).size > large);
+  assert.equal((await succeeds("status")).state, "restoring");
+  const refused = await runOperatorCli(f.cliConfigPath, "upgrade");
+  assert.match(refused.stderr, /web2_restore_in_progress/);
+  const restored = await succeeds("restore-backup");
+  // The new version also stored an object of its own when it started.
+  assert(restored.postUpgradeAddedObjectsCount >= 48_000);
+  await assert.rejects(lstat(paths.restoring), { code: "ENOENT" });
+  assert((await lstat(receipt)).size > large);
+  await serves(f);
+
+  // The receipt is still there when the next upgrade fails to start.
+  await inject(f, { injectRefusalNoEffect: "start" });
+  await assertInjectedDockerFailureReached({ label: "failed start", result: await runOperatorCli(f.cliConfigPath, "upgrade"),
+    docker: f.docker, injectedField: "injectRefusalNoEffect", journalPath: paths.journal, expectedJournalPhase: "starting" });
+  assert((await lstat(receipt)).size > large);
+  await succeeds("restore-backup");
+  await serves(f);
+});
+
 test("a job that waited at the stop goes back to the old version, and a damaged object still refuses", async (t) => {
   const f = await createDisposableInstallationFixture(t, {
     seedObjects: { "public-checked-state/v1/site.json": "before the upgrade" } }), paths = at(f);
@@ -311,6 +357,37 @@ test("a job that waited at the stop goes back to the old version, and a damaged 
   await serves(f);
   const jobs = new DatabaseSync(join(f.dirs.jobs, "queue/a.sqlite"), { readOnly: true });
   try { assert.equal(jobs.prepare("SELECT count(*) AS n FROM _cf_KV").get()!.n, 2); } finally { jobs.close(); }
+});
+
+test("a restore by hand goes on after a power cut at the start of the old version while its job waits", async (t) => {
+  const f = await createDisposableInstallationFixture(t), paths = at(f);
+  const upgraded = await runOperatorCli(f.cliConfigPath, "upgrade");
+  assert.equal(upgraded.exitCode, 0, upgraded.stderr);
+  // The old version starts, and the restore ends before it can save that.
+  await inject(f, { injectLostReply: "start" });
+  assert.notEqual((await runOperatorCli(f.cliConfigPath, "restore-backup")).exitCode, 0);
+  const state = await f.docker.readState();
+  assert.equal(state.injectLostReply, null, "the old version was never started");
+  assert.deepEqual(state.containers.map((row) => [row.Name, row.State.Running]), [["/" + f.priorPolicy.body.target.containers[0]!.name, true]]);
+  assert.equal((await readPrivateJSON<{ phase: string }>(paths.restoring)).phase, "starting_predecessor");
+  await queueJob(f, "of-the-old");
+  await loseContainer(f);
+  const half = paths.restoring + ".tmp-" + "a1".repeat(12);
+  await writeFile(half, "{", { mode: 0o600 });
+
+  // What nobody recognizes still refuses.
+  await queueJob(f, "", "unknown");
+  const unknown = await runOperatorCli(f.cliConfigPath, "restore-backup");
+  assert.match(unknown.stderr, /web2_restore_queue_state_incompatible/);
+  const queue = new DatabaseSync(join(f.dirs.jobs, "queue/a.sqlite"));
+  try { queue.exec("DELETE FROM _cf_KV WHERE key='unknown'"); } finally { queue.close(); }
+
+  const restored = await runOperatorCli(f.cliConfigPath, "restore-backup");
+  assert.equal(restored.exitCode, 0, restored.stderr);
+  for (const path of [paths.restoring, paths.journal, paths.guard, half]) await assert.rejects(lstat(path), { code: "ENOENT" });
+  await serves(f);
+  const jobs = new DatabaseSync(join(f.dirs.jobs, "queue/a.sqlite"), { readOnly: true });
+  try { assert.equal(jobs.prepare("SELECT count(*) AS n FROM _cf_KV").get()!.n, 1); } finally { jobs.close(); }
 });
 
 test("a finished upgrade never counts as unopened, also when a restore by hand was cut", async (t) => {

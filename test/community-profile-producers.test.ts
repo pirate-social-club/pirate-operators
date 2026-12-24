@@ -97,7 +97,12 @@ async function fixture() {
       {
         db: db as unknown as D1Database,
         context: { communityId, origin },
-        publicPosts: async () => ({ communityId, posts }),
+        publicPosts: async (author, page) => {
+          const own = posts.filter((post) => post.manifest.authorId === author),
+            ids = await page(own.map(({ manifest, transactionHash }) =>
+              ({ postId: manifest.postId, transactionHash })));
+          return { communityId, posts: own.filter((post) => ids.includes(post.manifest.postId)) };
+        },
         now: () => now,
       },
     );
@@ -292,6 +297,39 @@ test("activity uses genuinely public records, allowlists fields and rejects forg
       ).response.status,
       410,
     );
+  } finally {
+    await f.dispose();
+  }
+});
+
+test("every song of an author with more than a hundred is reached page by page", async () => {
+  const f = await fixture();
+  try {
+    const ids = Array.from({ length: 130 }, (_, index) => `0x${(index + 1).toString(16).padStart(64, "0")}`);
+    f.setPosts(ids.map((id) => ({
+      manifest: {
+        schema: "pirate.community-post/3",
+        postId: id,
+        authorId: authorA,
+        title: "Fixture song",
+        language: "en",
+        rating: "general",
+      },
+      audioUrl: `/api/public/posts/${id}/audio`,
+      postUrl: `/#song-${id}`,
+      transactionHash: "fixture-receipt",
+    }) as PublicSongView));
+    const seen: string[] = [];
+    let cursor: string | null = null, pages = 0;
+    do {
+      const page = await f.call(
+        `/api/public/authors/${authorA}/activity?limit=20${cursor ? `&cursor=${cursor}` : ""}`,
+      );
+      assert.equal(page.response.status, 200);
+      seen.push(...page.body.items.map((item: PublicSongView) => item.manifest.postId));
+      cursor = page.body.nextCursor;
+    } while (cursor && ++pages < 10);
+    assert.deepEqual(seen, ids);
   } finally {
     await f.dispose();
   }

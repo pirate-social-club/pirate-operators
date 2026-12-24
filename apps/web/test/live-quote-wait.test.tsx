@@ -149,6 +149,39 @@ test("only a confirmed refusal repeats, never a lost reply, conflict or other ou
   }
 });
 
+test("a late answer of an older check does not put Pay back over the offered amount", async () => {
+  let late: ((accounts: string[]) => void) | undefined, hold = false;
+  vi.stubGlobal("ethereum", { async request({ method, params }: { method: string; params?: { data: string }[] }) {
+    switch (method) {
+      case "eth_accounts":
+        if (!hold) return [payer];
+        hold = false;
+        return new Promise<string[]>(resolve => { late = resolve; });
+      case "eth_requestAccounts": return [payer];
+      case "eth_chainId": return "0x64";
+      case "eth_getCode": return "0x";
+      case "eth_call": return "0x" + word(params![0]!.data.startsWith("0xdd62ed3e") ? 0n : total);
+      case "eth_estimateGas": case "eth_gasPrice": return "0x1";
+      case "eth_getBalance": return "0x100";
+      default: throw new Error("unexpected " + method);
+    }
+  } });
+  vi.stubGlobal("navigator", Object.assign(Object.create(navigator), {
+    locks: { request: (_: string, __: unknown, work: (lock: object) => unknown) => work({}) },
+  }));
+  const ui = start(sponsor(payment), {});
+  await appears(() => ui.button("Pay"), "pay offered");
+  hold = true;
+  document.dispatchEvent(new Event("visibilitychange"));
+  await appears(() => late, "the older check");
+  await ui.click("Pay");
+  await appears(() => ui.button("Approve 6.08 xBZZ"), "the offered amount");
+  late!([payer]);
+  await advance();
+  expect(ui.button("Approve 6.08 xBZZ")).toBeTruthy();
+  expect(ui.button("Pay")).toBeUndefined();
+});
+
 test("leaving the page or changing the link ends the wait", async () => {
   for (const leave of [unmount, () => { location.hash = "#/community"; }]) {
     const ui = start(sponsor(invitation), { [reservePath]: [wait("price_update")] });
@@ -236,6 +269,31 @@ test("a full server says so before anything is reserved or paid, and can be trie
   expect(ui.text()).toMatch(/Don’t pay yet/);
   expect(ui.button("Pay")).toBeUndefined();
   expect(ui.button("Try again")).toBeTruthy();
+});
+
+test("an open page asks again before it shows Pay, and offers none while the server is full", async () => {
+  const request = vi.fn(async ({ method }: { method: string }) => {
+    if (method === "eth_accounts") return [payer];
+    if (method === "eth_chainId") return "0x64";
+    throw new Error("the wallet was opened");
+  });
+  vi.stubGlobal("ethereum", { request });
+  const script: Record<string, Reply[]> = {};
+  const ui = start(sponsor(payment), script);
+  await appears(() => ui.button("Pay"), "pay offered");
+  const back = async () => { document.dispatchEvent(new Event("visibilitychange")); await advance(); };
+  // A lost answer says nothing about the disk. Pay asks again when it is pressed.
+  script[reviewPath] = ["lost"];
+  await back();
+  expect(ui.button("Pay")).toBeTruthy();
+  script[reviewPath] = [[503, { error: "live_disk_full" }]];
+  await back();
+  await appears(() => /No room for a live/.test(ui.text()), "the refusal");
+  expect(ui.button("Pay")).toBeUndefined();
+  await back();
+  await advance(60_000);
+  expect(ui.button("Pay")).toBeUndefined();
+  expect(ui.text()).toMatch(/Don’t pay yet/);
 });
 
 test("a price that is settling when the page opens is waited for, and Pay is offered after it", async () => {

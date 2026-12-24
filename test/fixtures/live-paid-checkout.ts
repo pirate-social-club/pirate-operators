@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { encodeAbiParameters, keccak256, parseAbiParameters, toFunctionSelector, toHex } from "viem";
+import { LIVE_ROOM } from "../../packages/community/live.ts";
 import type { FirstSongDriverPorts } from "../../services/first-song-driver.ts";
 import { withInstalledPaidLive } from "../../services/live-paid-runtime.ts";
 import {
@@ -393,7 +394,7 @@ function remoteCheckout(
       }
       settle();
       assert.equal((await call(review, sponsor)).status, 200, "the unchanged order is offered again");
-      room(0);
+      room(LIVE_ROOM - 1);
       assert.deepEqual(await reply(), [503, { error: "live_disk_full" }]);
       // The payment is found on a full disk too, and never offered again.
       mined = true;
@@ -572,7 +573,7 @@ export async function checkPaidOrders(
       assert.equal(result.status, 503);
     }
     const asked = quotes;
-    room(0);
+    room(LIVE_ROOM - 1);
     await full(await post(invite, sponsor));
     assert.equal(quotes, asked);
     room();
@@ -731,11 +732,17 @@ export async function checkPaidOrders(
       (await db.prepare("SELECT COUNT(*) AS n FROM live_broadcasts WHERE setup_id=?").bind(id).first())?.n;
     assert.equal(await count(), 0);
     finalized = 20;
-    room(0);
-    await full(await post(go, host));
+    // One byte less than an hour needs. The payment waits, and starts with that byte.
+    room(LIVE_ROOM - 1);
+    // Three days more than a start needs. The host learns when they are over.
+    ttl = minimum + 3 * 86_400;
+    const waits = await post(go, host);
+    assert.deepEqual([waits.status, await waits.json()],
+      [503, { error: "live_disk_full", startByMs: now + 3 * 86_400_000 - 5_000 }]);
+    ttl = minimum;
     assert.equal(await count(), 0);
     await check(host, "ready");
-    room(1);
+    room(LIVE_ROOM);
     // A start that fails before viewers see it does not use up the storage.
     const failed = await post(go, host);
     assert.equal(failed.status, 201);

@@ -746,6 +746,9 @@ async function swarmServiceHarness(
       return typeof value === "function" ? value.bind(target) : value;
     },
   }) : community.media;
+  // What the server says about its disk. Without a number it does not say.
+  let room: number | undefined;
+  const pinService = { fetch: async () => room === undefined ? new Response(null, { status: 503 }) : Response.json({ bytes: room }) };
   let liveTransport = createSwarmLiveTransport(transportDatabase(community.db), bucket, swarm), transportEnabled = true, allowLocalDiskFixture = false;
   const authority = async () => ({
     config: configuration,
@@ -762,7 +765,7 @@ async function swarmServiceHarness(
     try {
       return await communityLiveApi(
         new Request(context.origin + path, { method, headers, body, duplex: "half" } as RequestInit),
-        { DB: community.db, MEDIA: community.media, ...swarmEnv, UPGRADE_HOLD: upgradeHold }, context,
+        { DB: community.db, MEDIA: community.media, COMMUNITY_PIN_SERVICE: pinService, ...swarmEnv, UPGRADE_HOLD: upgradeHold }, context,
         (value, status = 200) => Response.json(value, { status }), authority,
       );
     } catch (error) {
@@ -804,6 +807,9 @@ async function swarmServiceHarness(
     },
     closeTransport() {
       liveTransport.close();
+    },
+    setRoom(value?: number) {
+      room = value;
     },
     setTransportEnabled(value: boolean) {
       transportEnabled = value;
@@ -1534,6 +1540,66 @@ test("a failed final Swarm playlist write does not mark the post ended, and a la
   } finally {
     harness.closeTransport();
     await harness.community.dispose();
+    await fixture.close();
+  }
+});
+
+test("a disk that fills during a broadcast ends it, and everything that was sent becomes the replay", { timeout: 60_000 }, async () => {
+  const fixture = await startSwarmFixture();
+  const h = await swarmServiceHarness(fixture);
+  const { db } = h.community;
+  try {
+    const b = await h.startBroadcast("fixture-live-disk-fills");
+    const path = `/api/public/live/${b.postId}`, owner = `/api/live/broadcast/${b.id}`;
+    const put = async (file: string, body: string, timing?: string) => {
+      const bytes = new TextEncoder().encode(body);
+      return (await h.call(`${owner}/file/${file}`, "PUT", bytes, {
+        ...h.ownerHeaders, "content-type": "application/octet-stream", "content-length": String(bytes.length),
+        "x-live-upload-order": "contiguous", ...(timing ? { "x-live-segment-timing": timing } : {}),
+      }))!;
+    };
+    const playlist = '#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:2.0,\nsegment-1.m4s\n';
+    // A server that does not say how much room it has refuses nothing.
+    assert.equal((await put("init.m4s", "fixture-init")).status, 201);
+    assert.equal((await put("segment-1.m4s", "fixture-first")).status, 201);
+    // The page sends the same segment again. A short want of room costs nothing.
+    for (const [room, status] of [[-1, 507], [0, 201]] as const) {
+      h.setRoom("fixture-second".length + room);
+      assert.equal((await put("segment-2.m4s", "fixture-second", "2.0,2026-12-13T03:00:01.231Z")).status, status);
+    }
+    const objects = async () => (await h.community.media.list()).objects.length;
+    const before = await objects();
+    h.setRoom(0);
+    const refused = await put("segment-3.m4s", "fixture-third", "2.0,2026-12-13T03:00:03.231Z");
+    assert.deepEqual([refused.status, await refused.json()], [507, { error: "live_disk_full" }]);
+    assert.equal(await objects(), before);
+    // The list of what was sent and the replay fit into the reserve.
+    assert.equal((await put("live.m3u8", playlist)).status, 201);
+    await waitFor(async () => (await h.call(path))?.status === 200, "never admitted");
+    await waitFor(async () => !(await db.prepare(
+      "SELECT 1 FROM live_swarm_publication_events WHERE broadcast_id=? AND status!='confirmed'",
+    ).bind(b.id).first()), "never confirmed");
+    await waitFor(async () => !(await db.prepare(
+      "SELECT lease_owner FROM live_swarm_publications WHERE broadcast_id=?",
+    ).bind(b.id).first<{ lease_owner: string | null }>())?.lease_owner, "publisher never settled");
+    // The page reports its stopped capture. Nobody presses End live.
+    assert.equal((await h.call(owner + "/heartbeat", "POST", '{"failed":true}', {
+      ...h.ownerHeaders, "content-type": "application/json" }))!.status, 200);
+    await db.prepare(
+      "UPDATE live_broadcasts SET broadcast_json=json_set(broadcast_json,'$.hostCapture.failedAtMs',?) WHERE broadcast_id=?",
+    ).bind(Date.now() - 31_000, b.id).run();
+    const recovery = createSwarmLiveTransport(db, h.community.media, h.swarm, { recoverOnStart: false });
+    try { await recovery.recover(); } finally { recovery.close(); }
+    const ended = await (await h.call(path))!.json() as { broadcast: { state: string } };
+    assert.equal(ended.broadcast.state, "ended");
+    const replay = await h.call(path + "/live.m3u8");
+    assert.equal(replay!.status, 200);
+    const text = await replay!.text();
+    assert.match(text, /#EXT-X-ENDLIST/);
+    assert.equal(text.split("#EXTINF").length, 3);
+  } finally {
+    h.closeTransport();
+    await h.community.dispose();
     await fixture.close();
   }
 });

@@ -27,6 +27,10 @@ async function within<T>(ms: number, run: (signal: AbortSignal) => Promise<T>, o
   }
 }
 
+/** The server has no room for more of this recording. It may have some again
+ * soon, so unlike any other refusal this one is tried again. */
+export const LIVE_DISK_FULL = 507;
+
 /** A definitive refusal of this PUT, even if the response body is unreadable. */
 export class LiveUploadRejected extends Error {
   readonly status: number;
@@ -36,14 +40,24 @@ export class LiveUploadRejected extends Error {
   }
 }
 
+/** The server has no room, and by when the paid storage can still start a live. */
+export class LiveDiskFull extends Error {
+  readonly startByMs?: number;
+  constructor(startByMs: unknown) {
+    super("live_disk_full");
+    if (Number.isSafeInteger(startByMs)) this.startByMs = startByMs as number;
+  }
+}
+
 async function parse<T>(response: Response): Promise<T> {
-  let body: { error?: unknown } | null = null;
+  let body: { error?: unknown; startByMs?: unknown } | null = null;
   try {
     body = await response.json();
   } catch {
     throw new Error("live_service_unavailable");
   }
   if (!response.ok) {
+    if (body?.error === "live_disk_full") throw new LiveDiskFull(body.startByMs);
     throw new Error(typeof body?.error === "string" ? body.error : "live_service_unavailable");
   }
   return body as T;
@@ -60,7 +74,8 @@ export function liveClient(csrf: () => string, transport: typeof fetch = fetch) 
     }
     const response = await transport(path, { ...init, headers, credentials: "same-origin" });
     const { status } = response;
-    if (init.method === "PUT" && status >= 400 && status < 500 && status !== 408 && status !== 429) {
+    if (init.method === "PUT" && (status === LIVE_DISK_FULL ||
+        (status >= 400 && status < 500 && status !== 408 && status !== 429))) {
       void response.body?.cancel().catch(() => {});
       throw new LiveUploadRejected(status);
     }
