@@ -13,6 +13,11 @@
 //    somebody else, or to nobody signed in.
 // 8. An early answer from before a sign-in is taken for the member who has just
 //    signed in: they are signed out again at once, or see an error.
+// 9. The code of the page waits until the application has run.
+// 10. A window that comes to the front while the first answer about the session
+//    is on its way starts a second one, and the page waits for that.
+// 11. What only decorates other pages is asked for beside an open practice page,
+//    or is never asked for once that page is closed.
 // Every run writes its request times to <page>-<run>.json. The bodies are
 // fixtures, so this measures the page and not the server.
 import { devices, expect, test, type Locator, type Page } from "@playwright/test";
@@ -20,6 +25,7 @@ import { readFile, writeFile } from "node:fs/promises";
 import { extname, resolve } from "node:path";
 import { fixtureOwner } from "./account-fixture.ts";
 import { holdFullAnswer, openingAnswer } from "./capabilities-fixture.ts";
+import { MEDIA_VERSION } from "../../../packages/community-media/contracts.ts";
 import { songKeyOf } from "../../../packages/protocol/records.ts";
 
 const { defaultBrowserType: _, ...phone } = devices["Pixel 7"];
@@ -81,7 +87,8 @@ const lesson = () => ({
 });
 
 async function serve(page: Page) {
-  const state = { cold: true, began: 0, started: false, out: false, rows: [] as { path: string; from: number; to: number }[] };
+  const state = { cold: true, began: 0, started: false, out: false, rows: [] as { path: string; from: number; to: number }[],
+    files: [] as { path: string; from: number; to: number }[] };
   const bodies: Record<string, () => object | null> = {
     "/.well-known/pirate-client.json": () => ({
       schema: "pirate.community-client-config/1", communityId, canonicalOrigin: origin, apiBase: "/api",
@@ -126,6 +133,10 @@ async function serve(page: Page) {
     "/api/rewards/credits": () => ({ object: "reward_credit_list", accountId, items: [], next_cursor: null }),
     "/api/rewards/offers": () => ({ practiceOnly: true, offers: [] }),
     "/api/notifications": () => ({ items: [] }),
+    "/api/media/feed": () => ({ version: MEDIA_VERSION, cursor: null, items: [{
+      id: "00000000-0000-4000-8000-000000000001", songKey, songRevision: 1, title: "Fixture song",
+      readyAt: Date.now(), playbackUrl: "/api/media/00000000-0000-4000-8000-000000000001/playback", durationMs: 4000,
+    }] }),
   };
   await page.route(`${origin}/**`, async (route) => {
     const request = route.request(), path = new URL(request.url()).pathname, named = `${request.method()} ${path}`;
@@ -134,12 +145,14 @@ async function serve(page: Page) {
       const { began, rows, out } = state, from = Date.now() - began;
       await new Promise((done) => setTimeout(done, (state.cold ? undefined : AGAIN[path]) ?? TIMES[named] ?? TIMES[path] ?? 200));
       rows.push({ path: named, from, to: Date.now() - began });
-      if (out && ["/api/session", "/api/profile/owner"].includes(path))
+      if (out && ["/api/session", "/api/profile/owner", "/api/rewards/wallet", "/api/rewards/credits"].includes(path))
         return route.fulfill({ status: 401, json: { error: "session_required" } }).catch(() => undefined);
       const body = bodies[named] ?? bodies[path];
       return route.fulfill(body ? { json: body() } : { status: 404, json: { error: "not_found" } }).catch(() => undefined);
     }
+    const { began, files } = state, from = Date.now() - began;
     if (state.cold) await new Promise((done) => setTimeout(done, COLD_FILE));
+    files.push({ path, from, to: Date.now() - began });
     const file = resolve("dist/live", path.startsWith("/app/assets/") ? path.slice(1) : "index.html");
     return route.fulfill({
       contentType: ({ ".js": "application/javascript", ".css": "text/css" } as Record<string, string>)[extname(file)] ?? "text/html",
@@ -169,14 +182,22 @@ const PAGES = [
   { name: "study", path: `/?study=${postId}`, usable: (page: Page) => page.getByText("Hold me close").first() },
   { name: "dance", path: `/dance/${communityId}/posts/${postId}`, usable: (page: Page) => page.getByRole("button", { name: /^Open Dance 1/ }) },
   { name: "wallet", path: "/wallet", usable: (page: Page) => page.getByText("$0.18").first() },
+  { name: "home", path: "/", usable: (page: Page) => page.locator("[data-media-post]").first() },
+  { name: "song", path: `/#song-${postId}`, usable: (page: Page) => page.getByRole("link", { name: "Study", exact: true }).first() },
 ] as const;
+
+/** What each page asks for beside the session, and the file that is its own. */
+const EARLY: Record<string, string[] | undefined> = {
+  wallet: ["/api/rewards/wallet", "/api/rewards/credits"], home: ["/api/media/feed"],
+};
+const CODE: Record<string, string | undefined> = { dance: "/dance-pages-", wallet: "/rewards-", home: "/home-feed-" };
 
 for (const { name, path, usable } of PAGES)
   test(name === "study" ? "study opens with a measured time" : `${name} can be used before the full answer about the community`, async ({ page }, info) => {
     const state = await serve(page), late: string[] = [];
     for (const run of ["cold", "warm"] as const) {
       await page.goto("about:blank");
-      Object.assign(state, { cold: run === "cold", rows: [], began: Date.now() });
+      Object.assign(state, { cold: run === "cold", rows: [], files: [], began: Date.now() });
       await page.goto(origin + path, { waitUntil: "commit" });
       await shown(usable(page));
       const usableMs = Date.now() - state.began, before = state.rows.map((row) => row.path);
@@ -191,6 +212,20 @@ for (const { name, path, usable } of PAGES)
       console.log("practice-speed " + JSON.stringify(measured));
       await writeFile(info.outputPath(`${name}-${run}.json`), JSON.stringify(measured, null, 2));
       if (name === "wallet") expect(before).toContain("GET /api/rewards/wallet");
+      const reads = (read: string) => state.rows.filter((row) => row.path === `GET ${read}`);
+      // Nothing of these waits for the session, and nothing is asked for twice.
+      for (const read of EARLY[name] ?? []) {
+        expect(reads(read), read).toHaveLength(1);
+        expect(reads(read)[0]!.from, read).toBeLessThan(reads("/api/session")[0]!.to);
+      }
+      // The page's own code leaves before the application's has arrived.
+      const code = CODE[name];
+      if (code && run === "cold") {
+        const own = state.files.filter((file) => file.path.includes(code) && file.path.endsWith(".js"));
+        const main = state.files.filter((file) => /\/index-[^/]*\.js$/.test(file.path));
+        expect(own, code).toHaveLength(1);
+        expect(own[0]!.from, code).toBeLessThan(Math.max(...main.map((file) => file.to)));
+      }
       // Study does not wait for that answer either, but its own reads take longer:
       // after a new lesson the session is asked for again.
       if (name !== "study" && before.includes("GET /api/capabilities")) late.push(run);
@@ -353,4 +388,110 @@ test("each opening read leaves once, although it left before the application was
   await expect(page.getByRole("button", { name: /^Open Dance 1/ })).toBeVisible();
   for (const path of ["/api/session", "/.well-known/pirate-client.json", "/api/public/community", "/api/capabilities/opening"])
     expect(state.rows.filter((row) => row.path === `GET ${path}`), path).toHaveLength(1);
+});
+
+test("a window that comes to the front does not ask for the session again before its first answer", async ({ page }) => {
+  const state = await serve(page);
+  state.cold = false;
+  let answer!: () => void, asked = 0;
+  const held = new Promise<void>((done) => { answer = done; });
+  await page.route(`${origin}/api/session`, async (route) => {
+    asked++;
+    await held;
+    return route.fallback();
+  });
+  const community = page.waitForResponse(`${origin}/api/public/community`);
+  await page.goto(`${origin}/dance/${communityId}/posts/${postId}`);
+  await community;
+  await page.waitForTimeout(500);
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await page.waitForTimeout(200);
+  expect(asked).toBe(1);
+  answer();
+  const dance = page.getByRole("button", { name: /^Open Dance 1/ });
+  await expect(dance).toBeVisible();
+  // Afterwards it does: somebody else may have signed in meanwhile.
+  await page.route(`${origin}/api/session`, (route) => {
+    asked++;
+    return route.fulfill({ status: 401, json: { error: "session_required" } });
+  });
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect.poll(() => asked).toBe(2);
+  await expect(dance).toHaveCount(0);
+});
+
+test("notifications and draws are asked for once a dance page is closed", async ({ page }) => {
+  const state = await serve(page);
+  state.cold = false;
+  const reads = (path: string) => state.rows.filter((row) => row.path === `GET ${path}`).length;
+  const others = ["/api/notifications", "/api/rewards/offers"];
+  await page.goto(`${origin}/dance/${communityId}/posts/${postId}`);
+  await expect(page.getByRole("button", { name: /^Open Dance 1/ })).toBeVisible();
+  await expect.poll(() => reads("/api/capabilities")).toBe(1);
+  await page.waitForTimeout(1000);
+  expect(others.map(reads)).toEqual([0, 0]);
+  await page.getByRole("button", { name: "Back to song", exact: true }).first().click();
+  await expect.poll(() => others.map(reads)).toEqual([1, 1]);
+});
+
+const otherWallet = {
+  schema: "pirate.learner-wallet/1", accountId: "33333333-3333-4333-8333-333333333333", address: hex("4", 40),
+  chainId: 6343, token: hex("6", 40), decimals: 6, balanceAtomic: "990000", operator: false, practiceOnly: true, drawings: [],
+};
+for (const early of ["another account's", "refused"] as const)
+  test(`an early wallet answer that is ${early} is not shown and is asked for again`, async ({ page }) => {
+    const state = await serve(page);
+    state.cold = false;
+    const named: (string | undefined)[] = [];
+    await page.addInitScript(() => {
+      const seen = window as unknown as { sawOther: boolean };
+      seen.sawOther = false;
+      new MutationObserver(() => {
+        if (document.body?.textContent?.includes("0.99")) seen.sawOther = true;
+      }).observe(document, { childList: true, subtree: true, characterData: true });
+    });
+    await page.route(`${origin}/api/rewards/wallet`, (route) => {
+      named.push(route.request().headers()["x-csrf-token"]);
+      if (named.length > 1) return route.fallback();
+      return early === "refused"
+        ? route.fulfill({ status: 401, json: { error: "session_required" } })
+        : route.fulfill({ json: otherWallet });
+    });
+    await page.goto(`${origin}/wallet`);
+    await expect(page.getByText("$0.18").first()).toBeVisible();
+    // The second question names the session, so the server refuses a changed one.
+    expect(named).toEqual([undefined, "fixture-csrf"]);
+    expect(await page.evaluate(() => (window as unknown as { sawOther: boolean }).sawOther)).toBe(false);
+    await expect(page.getByRole("link", { name: "Sign in again" })).toHaveCount(0);
+  });
+
+test("a visitor who opens the wallet signed out and signs in at once sees it", async ({ page }) => {
+  const state = await serve(page);
+  Object.assign(state, { cold: false, out: true });
+  await serveWallet(page);
+  await page.route(`${origin}/api/auth/challenge`, (route) =>
+    route.fulfill({ json: { id: "fixture-challenge", message: "Fixture sign-in" } }));
+  await page.route(`${origin}/api/auth/verify`, (route) => {
+    state.out = false;
+    return route.fulfill({ json: { authenticated: true, csrf: "fixture-csrf" } });
+  });
+  const refused = page.waitForResponse(`${origin}/api/rewards/wallet`);
+  await page.goto(`${origin}/wallet`);
+  expect((await refused).status()).toBe(401);
+  await page.getByRole("main").getByRole("button", { name: /sign in/i }).first().click();
+  await expect(page.getByText("$0.18").first()).toBeVisible();
+  await expect(page.getByText("You were signed out")).toHaveCount(0);
+  await expect(page.getByRole("link", { name: "Sign in again" })).toHaveCount(0);
+});
+
+test("the wallet page never loads the code for posting", async ({ page }) => {
+  const state = await serve(page);
+  state.cold = false;
+  await page.clock.install();
+  await page.goto(`${origin}/wallet`);
+  await expect(page.getByText("$0.18").first()).toBeVisible();
+  await expect.poll(() => state.rows.some((row) => row.path === "GET /api/capabilities")).toBe(true);
+  await page.clock.runFor(20_000);
+  await page.waitForTimeout(500);
+  expect(state.files.filter((file) => file.path.includes("/composer-feature-"))).toEqual([]);
 });

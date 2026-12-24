@@ -55,7 +55,7 @@ import {
   type CommunityLivePosts,
   type CommunitySessionView,
 } from "./api.ts";
-import { forgetEarlyReads } from "./early-read.ts";
+import { earlyRead, forgetEarlyReads } from "./early-read.ts";
 import { openingFeed } from "./opening-feed.ts";
 import "./style.css";
 import type { CommunityHostContext } from "../media/community-contracts.ts";
@@ -1166,7 +1166,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     } else if (before && confirmedAnonymous) sessionLost();
     setSessionStatus(ready ? "ready" : "unavailable");
     membership.sync();
-    if (next && capabilities()?.rewards && !walletPage) void loadRewardOffers();
+    if (next && capabilities()?.rewards && !walletPage) wantRewardOffers();
     else if (!next) {
       offersRequest++;
       setRewardOffers(null);
@@ -1355,7 +1355,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     // The videos are read without this answer, so it is no reason to read
     // them again under whoever is watching.
     membership.sync();
-    if (session() && caps?.rewards && !walletPage) void loadRewardOffers();
+    if (session() && caps?.rewards && !walletPage) wantRewardOffers();
     else {
       offersRequest++;
       setRewardOffers(null);
@@ -1594,6 +1594,15 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     // A failed read keeps the draws already shown; each ends at its own time.
     if (current === offersRequest && offers) setRewardOffers(offers);
   }
+  let offersLeft = false;
+  /** No practice page shows the draws, so they are read once it is closed. */
+  function wantRewardOffers() {
+    offersLeft = practiceOpen();
+    if (!offersLeft) void loadRewardOffers();
+  }
+  createEffect(practiceOpen, (open) => {
+    if (!open && offersLeft && session() && capabilities()?.rewards) wantRewardOffers();
+  });
   /** A song page was opened: new draws may have come since the last read. */
   function refreshRewardOffers() {
     if (session() && capabilities()?.rewards && !walletPage && Date.now() - offersReadAt >= 60_000)
@@ -1817,7 +1826,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     location.pathname === "/" && view() === "home"
   ) {
     void import("../media/home-feed.tsx").catch(() => undefined);
-    const answer = fetch("/api/media/feed", { credentials: "same-origin" });
+    const answer = earlyRead("/api/media/feed") ?? fetch("/api/media/feed", { credentials: "same-origin" });
     answer.catch(() => undefined);
     earlyVideos = { answer, at: performance.now() };
   }
@@ -2248,6 +2257,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   createEffect(
     () => {
       if (view() === "publish") return "now";
+      if (walletPage || practiceOpen()) return "no";
       const mayPost = session() && (session()?.publisher || videoPublishing());
       const waiting =
         view() === "home" && boot()?.publicVideo === true && !homeShown();
@@ -2455,31 +2465,39 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       await profileIntegration.controller()?.load();
     }
   };
+  // The first answer about the session is no older than the page. Asking again
+  // before it is there would only make the page wait for the second one.
   const recheckDanceSession = () => {
-    if (!walletPage && dancing().kind !== "none" && boot() && !busy() &&
+    if (!walletPage && dancing().kind !== "none" && boot() && sessionReady() && !busy() &&
       !settling() && document.visibilityState !== "hidden") void refreshSession();
   };
   const recheckWalletSession = async () => {
     if (walletPage && session() && !busy() && !settling() &&
       document.visibilityState !== "hidden") await refreshSession();
   };
+  /** A page also says that it is shown when it was only just opened. */
+  const restored = (recheck: () => unknown) => (event: PageTransitionEvent) => {
+    if (event.persisted) void recheck();
+  };
+  const recheckRestoredDance = restored(recheckDanceSession),
+    recheckRestoredWallet = restored(recheckWalletSession);
   const recheckRestoredHost = (event: PageTransitionEvent) => {
     if (event.persisted && boot() && broadcastHost()) void refreshSession();
   };
   window.addEventListener("pageshow", recheckRestoredHost);
   window.addEventListener("focus", recheckDanceSession);
-  window.addEventListener("pageshow", recheckDanceSession);
+  window.addEventListener("pageshow", recheckRestoredDance);
   document.addEventListener("visibilitychange", recheckDanceSession);
   window.addEventListener("focus", recheckWalletSession);
-  window.addEventListener("pageshow", recheckWalletSession);
+  window.addEventListener("pageshow", recheckRestoredWallet);
   document.addEventListener("visibilitychange", recheckWalletSession);
   onCleanup(() => {
     window.removeEventListener("pageshow", recheckRestoredHost);
     window.removeEventListener("focus", recheckDanceSession);
-    window.removeEventListener("pageshow", recheckDanceSession);
+    window.removeEventListener("pageshow", recheckRestoredDance);
     document.removeEventListener("visibilitychange", recheckDanceSession);
     window.removeEventListener("focus", recheckWalletSession);
-    window.removeEventListener("pageshow", recheckWalletSession);
+    window.removeEventListener("pageshow", recheckRestoredWallet);
     document.removeEventListener("visibilitychange", recheckWalletSession);
   });
   const [chooseHandleLoaded, setChooseHandleLoaded] = createSignal(false);
@@ -2728,6 +2746,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     communityId: () => boot()?.communityId ?? "",
     authorId: () => session()?.authorId,
     open: () => !walletPage && view() === "notifications",
+    covered: practiceOpen,
   });
   /** The controller reviews this community's dances. */
   const reviewsDances = createMemo(() =>

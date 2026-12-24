@@ -111,8 +111,10 @@ async function fixture(page: Page) {
       });
     const accountId = app.privateIds[owner];
     if (request.method() === "GET") {
+      // As the server does: a read may name no session, and gets the cookie's.
       if (
-        headers["x-csrf-token"] !== `csrf-${owner}` ||
+        (headers["x-csrf-token"] !== undefined &&
+          headers["x-csrf-token"] !== `csrf-${owner}`) ||
         (headers["x-pirate-reward-owner"] !== undefined &&
           headers["x-pirate-reward-owner"] !== accountId)
       ) {
