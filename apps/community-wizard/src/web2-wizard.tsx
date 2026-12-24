@@ -56,12 +56,13 @@ import {
   StoragePage,
   type DnsRecordStatus,
   type DnsRecordView,
+  type DomainStatus,
 } from "./setup/setup-pages.tsx";
 import { DifferentWalletPage, RegisterApprovalPage } from "./setup/wallet-pages.tsx";
 import { CommunityNameStep } from "./web2-identity.tsx";
 import { SpeechPage, SpeechRow } from "./setup/speech-pages.tsx";
 import { saveRefusal, type SaveRefusal } from "./setup/save-refusal.ts";
-import { keepSentActivation, sentActivation, type SentActivation } from "./setup/sent-activation.ts";
+import { askedActivationUntil, keepAskedActivation, keepSentActivation, sentActivation, type SentActivation } from "./setup/sent-activation.ts";
 import { SetupHeading, SetupNav, SetupShell, type SetupStep } from "./setup/setup-shell.tsx";
 import {
   ACTIVATION_OBSERVE_MS,
@@ -421,6 +422,8 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
       return false;
     }
     setBusy(true);
+    // The work can show another page before it fails.
+    const asked = shownPage();
     try {
       setSnapshot(await work());
       return true;
@@ -443,7 +446,6 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
       const speechBlocked = stopped.code === "web2_speech_credential_required" || stopped.code === "web2_speech_check_required";
       const storageBlocked = stopped.code === "web2_storage_check_required";
       if (stopped.code === "web2_signed_home_required") stopped.detail = stopped.message;
-      const asked = shownPage();
       // Do not offer a retry while the state read can still resolve the failure.
       const nextFailure: Failure | null = e instanceof WalletError
         ? { kind: "approval", error: e.kind, step: asked?.page === "approve" ? asked.kind : undefined }
@@ -737,6 +739,39 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     }
   }
 
+  const [checkingSent, setCheckingSent] = createSignal(false);
+  /** MOSS says "cancelled" whenever its window closes, also when the transaction
+   * is on its way. So the chain is read for a while before it is asked again,
+   * also after a reload. */
+  async function awaitSentActivation(requestDigest: Hex): Promise<Web2Snapshot | null> {
+    const until = askedActivationUntil(requestDigest, SENT_ACTIVATION_LOOK_MS) ?? Date.now() + SENT_ACTIVATION_LOOK_MS;
+    keepAskedActivation({ requestDigest, until });
+    setCheckingSent(true);
+    try {
+      for (;;) {
+        try {
+          const finished = await finishSentActivation();
+          if (finished || Date.now() >= until) {
+            keepAskedActivation(null);
+            return finished;
+          }
+        } catch (error) {
+          // Found and confirming: the page waits for it. Another fault says nothing yet.
+          if (isActivationPendingError(error) || Date.now() >= until) throw error;
+          const fresh = await api.state();
+          if (fresh.view.activation?.transactionHash || fresh.view.activation?.live) {
+            keepAskedActivation(null);
+            return fresh;
+          }
+          setSnapshot(fresh);
+        }
+        await new Promise((resolve) => setTimeout(resolve, OBSERVE_MS));
+      }
+    } finally {
+      setCheckingSent(false);
+    }
+  }
+
   // Where a fresh or reloaded session resumes before enrollment: the earliest
   // incomplete step. Afterwards the operator owns navigation.
   const activeScreen = (): Screen => {
@@ -745,7 +780,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     return openingScreen({
       name: Boolean(communityName()),
       storage: storageReady() && !pending(),
-      // A renamed community returns to Addresses, which saves the new name.
+      // A renamed community returns to Domains, which saves the new name.
       domain: dnsVerified()
         ? dns()?.selection?.name === communityName() ? "verified" : "none"
         : dns()?.selection ? "unverified" : "none",
@@ -859,8 +894,10 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     return list;
   };
   /** The A record was looked up, and it is missing or names another server. */
-  const pointsAway = () =>
-    dnsVerified() && records().some((record) => record.type === "A" && record.status !== undefined && record.status !== "found");
+  const pointsAway = (): DomainStatus | undefined => {
+    const status = dnsVerified() ? records().find((record) => record.type === "A")?.status : undefined;
+    return status === "not-found" || status === "points-elsewhere" ? status : undefined;
+  };
   async function selectDomain() {
     const next = domainDraft().trim().toLowerCase();
     if (!/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(next) || next.endsWith(".eth")) return setDomainError("invalid");
@@ -888,7 +925,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   }
   function chooseDomain(kind: NameKind | "web") {
     if (kind === "web") {
-      go(dns()?.selection && !dnsVerified() ? "records" : "add-domain");
+      go(dns()?.selection && (!dnsVerified() || pointsAway()) ? "records" : "add-domain");
     } else if (supportedNames().includes(kind)) go(kind);
   }
   async function leaveAddresses() {
@@ -995,11 +1032,10 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     clearPendingRequest();
     setPending(null);
     if (outcome?.state === "saved") storageDone();
-    else if (outcome?.state === "declined") setStorageError("rejected");
     else {
-      // Filebase did not answer, so nothing was saved. The key stays to try again.
+      // Nothing was saved. The key stays, to correct it or to try again.
       setToken(entered);
-      setStorageError("unreachable");
+      setStorageError(outcome?.state === "declined" ? "rejected" : "unreachable");
     }
   }
   /** Settles a save whose reply was lost, by its retained request id. */
@@ -1185,6 +1221,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   async function telegramAct(
     action: "telegram-connect" | "telegram-check" | "telegram-disconnect",
     input: Record<string, unknown>,
+    onRefused?: (refusal: TelegramRefusal) => void,
   ): Promise<Web2TelegramOutcome | null> {
     if (telegramBusy()) return null;
     setBusy(true);
@@ -1205,6 +1242,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
       if (refused?.settled && connecting) {
         clearPendingTelegramRequest();
         setPendingTelegram(null);
+        onRefused?.(refused);
       }
       try {
         setSnapshot(await api.state());
@@ -1332,7 +1370,10 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     setPendingTelegram(requestId);
     setTelegramToken("");
     const baseGeneration = tg?.generation ?? 0;
-    const outcome = await telegramAct("telegram-connect", { botToken: entered, requestId, baseGeneration });
+    const outcome = await telegramAct("telegram-connect", { botToken: entered, requestId, baseGeneration }, (refused) => {
+      // Nothing was saved, so the token stays. Another tab's bot needs a reload.
+      if (refused.code !== "web2_telegram_generation_changed") setTelegramToken(entered);
+    });
     if (!outcome) return;
     if (outcome.state === "connected") {
       clearPendingTelegramRequest();
@@ -1352,7 +1393,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     }
     clearPendingTelegramRequest();
     setPendingTelegram(null);
-    if (outcome.state === "unavailable") setTelegramToken(entered);
+    setTelegramToken(entered);
     setTelegramError(outcome.state === "declined" ? "rejected" : "unreachable");
   }
   async function disconnectTelegram() {
@@ -1499,6 +1540,9 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   /** How long the one status read after a lost registration reply is asked
    * again while the service answers with a temporary failure. */
   const STATUS_REREAD_BUDGET_MS = 60_000;
+  /** Sending takes seconds. Once included, the server's read finds it at once. */
+  const SENT_ACTIVATION_LOOK_MS = 30_000;
+  const CHECKING_SENT = { kind: "activating-activities", line: "Checking whether it was sent." } as const;
   const rereadSince = new Map<string, number>();
   /** When this page entered each bounded step. */
   const observedSince = new Map<string, number>();
@@ -1577,6 +1621,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     const v = view()!;
     const next = nextStage();
     if (installing()) return { page: "wait", kind: "installing" };
+    if (checkingSent()) return { page: "wait", ...CHECKING_SENT };
     // While the server works on a step, show its wait and start nothing new.
     if (v.busy && next.page !== "live")
       return {
@@ -1653,7 +1698,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
       return {
         page: "wait",
         kind: "registering",
-        line: "Checking your original registration status.",
+        line: "Checking your registration.",
         auto: [
           "register-host",
           async () => {
@@ -1740,7 +1785,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
       return {
         page: "wait",
         kind: "registering",
-        line: "Checking your original registration status.",
+        line: "Checking your registration.",
         auto: [
           "register-status",
           () => send("registration-status"),
@@ -1783,14 +1828,14 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
       return {
         page: "wait",
         kind: "registering",
-        line: "Waiting for the network before funding fees.",
+        line: "Waiting for the network to confirm.",
         auto: ["funding-settlement", () => send("registration-status"), { every: OBSERVE_MS }],
       };
     if (v.fundingAvailable && (topups.length < v.recipients.length || topups.some(unsent)))
       return {
         page: "wait",
         kind: "registering",
-        auto: ["topup", fund, { unsettled: "Funding did not reach every recipient." }],
+        auto: ["topup", fund, { unsettled: "Network fees didn’t arrive." }],
       };
     if (topups.some((op) => op.state === "dispatched"))
       return { page: "wait", kind: "registering", auto: ["topup-confirm", () => send("reconcile"), { every: OBSERVE_MS }] };
@@ -1849,13 +1894,15 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
           auto: [`activation-confirm:${returned.transactionHash}`, () => recordActivation(returned)],
         };
       if (!activationLooked()) {
+        const unanswered = askedActivationUntil(activation.requestDigest, SENT_ACTIVATION_LOOK_MS) !== null;
+        const askedDigest = activation.requestDigest;
         return {
           page: "wait",
-          kind: "resuming",
+          ...(unanswered ? CHECKING_SENT : { kind: "resuming" as const }),
           auto: [
             "activation-reconcile",
             async () => {
-              const finished = await finishSentActivation();
+              const finished = unanswered ? await awaitSentActivation(askedDigest) : await finishSentActivation();
               if (finished) return finished;
               resetAttempts();
               setActivationLooked(true);
@@ -1878,11 +1925,16 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
         approve: async () => {
           let transactionHash: Hex;
           try {
+            keepAskedActivation({ requestDigest });
             transactionHash = await executeActivationBatch(batch, requestDigest);
           } catch (unfinished) {
             let finished: Web2Snapshot | null;
+            const closed = unfinished instanceof WalletError && unfinished.kind === "not-finished";
+            if (!closed) keepAskedActivation(null);
             try {
-              finished = await finishSentActivation();
+              finished = closed
+                ? await awaitSentActivation(requestDigest)
+                : await finishSentActivation();
             } catch {
               // Not known yet. The page waits and looks again before it offers this.
               setActivationLooked(false);
@@ -1893,6 +1945,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
           }
           const returned = { transactionHash, requestDigest };
           keepSent(returned);
+          keepAskedActivation(null);
           try {
             return await recordActivation(returned);
           } catch (error) {
@@ -2239,7 +2292,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
             })()}
           </Match>
           <Match when={view()?.approvalBlock === "web2_signed_home_required"}>
-            <StatusPage kind="stopped" detail="Ask the administrator to check the service home directory against the signed installation." onAction={tryAgain} />
+            <StatusPage kind="stopped" code="web2_signed_home_required" detail="This server doesn’t match its signed installation. Ask the administrator." onAction={tryAgain} />
           </Match>
           <Match when={!continuation() || storageDetour() || speechDetour() || speechNeedsRepair() || view()?.approvalBlock === "web2_storage_check_required"}>
             <Switch>
@@ -2303,6 +2356,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                   kinds={supportedNames()}
                   dns={Boolean(dns())}
                   verifiedDomain={dnsVerified() ? hostname() : undefined}
+                  domainStatus={pointsAway()}
                   draft={supportedDraft()}
                   busy={busy() || Boolean(view()?.busy)}
                   notice={addressError()}
@@ -2330,9 +2384,10 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
               <Match when={activeScreen() === "addresses"}>
                 <AddressesPage
                   domain={dnsVerified() ? hostname() : undefined}
+                  domainStatus={pointsAway()}
                   handshakeName={handshake()?.hostname}
                   onAdd={() => go(dns()?.selection ? "records" : "add-domain")}
-                  onEdit={() => go("add-domain")}
+                  onEdit={() => go(pointsAway() ? "records" : "add-domain")}
                   onContinue={() => void leaveAddresses()}
                 />
               </Match>

@@ -106,7 +106,7 @@ test("paired name step saves community images and removes them across restarts",
     await page.screenshot({ path: info.outputPath("phone.png") });
     await button("Continue").click();
     await button("Save").click();
-    await expect(button("Add domain")).toBeVisible();
+    await expect(button("Add Web2 domain")).toBeVisible();
     const saved = runtime.web2.snapshot().identity!;
     expect(saved.images?.avatar).toBeTruthy();
     expect(saved.images?.cover).toBeTruthy();
@@ -165,7 +165,7 @@ test("paired name step saves community images and removes them across restarts",
     await button("Remove cover").click();
     await button("Continue").click();
     await button("Save").click();
-    await button("Add domain").click();
+    await button("Add Web2 domain").click();
     await page.getByLabel("Domain").fill("community.example");
     await button("Continue").click();
     await expect(page.getByRole("heading", { name: "Connect your domain" })).toBeVisible();
@@ -176,7 +176,7 @@ test("paired name step saves community images and removes them across restarts",
     await button("Remove avatar").click();
     await button("Continue").click();
     await button("Save").click();
-    await expect(page.getByRole("heading", { name: "Addresses" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Domains" })).toBeVisible();
     await page.reload();
     await button("Name").click();
     await expect(button("Add avatar")).toBeVisible();

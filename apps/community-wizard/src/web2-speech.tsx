@@ -71,12 +71,13 @@ export function createSpeechKey(ports: SpeechKeyPorts) {
     setPending(null);
     setLeft(null);
   }
-  function act(action: SpeechAction, input: Record<string, unknown>) {
+  function act(action: SpeechAction, input: Record<string, unknown>, onRefused?: (refusal: SaveRefusal) => void) {
     return ports.act(action, input, (refused) => {
       if (!refused) {
         if (action === "speech-check") setError("unreachable");
         return;
       }
+      onRefused?.(refused);
       // A refused reconcile never answers the original save.
       if (action === "speech-save" && refused.settled) forget();
       setError(action === "speech-reconcile" ? { ...refused, settled: false } : refused);
@@ -153,23 +154,28 @@ export function createSpeechKey(ports: SpeechKeyPorts) {
       const id = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
       retain(id);
       setKey("");
-      const outcome = await act("speech-save", {
-        apiKey: entered,
-        requestId: id,
-        baseGeneration: saved?.state === "saved" ? (saved.generation ?? null) : null,
-      });
+      const outcome = await act(
+        "speech-save",
+        {
+          apiKey: entered,
+          requestId: id,
+          baseGeneration: saved?.state === "saved" ? (saved.generation ?? null) : null,
+        },
+        // Nothing was saved, so the key stays. Another tab's key asks for it again.
+        (refused) => {
+          if (refused.settled && refused.code !== "speech_credential_generation_changed") setKey(entered);
+        },
+      );
       if (!outcome) return;
       forget();
-      if (outcome.state === "saved") finish();
-      else if (outcome.action === "speech-save" && outcome.state === "declined")
+      if (outcome.state === "saved") return finish();
+      // Nothing was saved. The key stays, to turn on what it needs or to try again.
+      setKey(entered);
+      if (outcome.action === "speech-save" && outcome.state === "declined")
         setError({
           declined: { reason: outcome.reason, ...(outcome.missing ? { missing: outcome.missing } : {}) },
         });
-      else {
-        // ElevenLabs did not answer, so nothing was saved. The key stays to try again.
-        setKey(entered);
-        setError("unreachable");
-      }
+      else setError("unreachable");
     },
     async checkSaved() {
       if (ports.busy()) return;
