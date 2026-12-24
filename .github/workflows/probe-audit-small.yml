@@ -1,0 +1,75 @@
+name: probe-audit-small
+on:
+  push:
+    branches: [probe/speech-sublimits-1-20261224]
+permissions:
+  contents: read
+jobs:
+  root:
+    strategy:
+      fail-fast: false
+      matrix:
+        tests:
+          - test/speech-member-daily-cap.test.ts test/web2-upgrade-prepare.test.ts test/speech-budget.test.ts test/speech-budget-worker.test.ts test/combined-speech-admission-unification.test.ts test/web2-upgrade-host.test.ts test/web2-host-agent.test.ts test/web2-host-successor-issuer.test.ts test/managed-worker-bundle-pins.test.ts test/telegram-repair3-speech.test.ts test/telegram-key-service-away.test.ts
+          - test/web2-upgrade-returned-activation.test.ts test/web2-state-preserving-upgrade.test.ts test/web2-state-preserving-upgrade-promotion.test.ts test/web2-post-g4-upgrade.test.ts test/web2-maintenance-restart.test.ts test/web2-packaged-entrypoints.test.ts test/web2-live-paid-installed-upgrade.test.ts test/web2-parked-song-upgrade.test.ts test/web2-upgrade-hold.test.ts test/web2-live-upgrade-plan.test.ts
+          - test/linux-web2-learning-dance-install.test.ts test/linux-web2-telegram-launcher.test.ts test/linux-web2-live-launcher.test.ts test/linux-web2-pirate-names-launcher.test.ts test/web2-branch-b-upgrade.test.ts test/web2-drawing-install.test.ts test/web2-scheduled-drawing.test.ts test/web2-host-setup.test.ts test/learning-runtime.test.ts test/telegram-installed-linux.test.ts test/linux-full-target-protocol.test.ts test/web2-community-activation-unit.test.ts test/web2-rewards-scope1.test.ts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            apps/web/package-lock.json
+            apps/community-wizard/package-lock.json
+      - uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.9.0
+      - run: |
+          npm ci --ignore-scripts & a=$!
+          npm ci --ignore-scripts --prefix apps/web & b=$!
+          npm ci --ignore-scripts --prefix apps/community-wizard & c=$!
+          wait $a; wait $b; wait $c
+          forge build
+          npm run build --prefix apps/community-wizard
+          harness/ci/install-caddy.sh
+          harness/ci/install-ci-deps.sh resolve-keys --profile ffmpeg
+      - run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy ffmpeg
+      - env:
+          TEST_SHARD: 1/1
+        run: |
+          mkdir -p .local
+          sudo --preserve-env=PATH,HOME,TEST_SHARD,PIRATE_CADDY_BINARY,PIRATE_CADDY_SHA256 unshare --net bash -c '
+            set -euo pipefail
+            ip link set lo up
+            TMPDIR="$(mktemp -d)"
+            PIRATE_TEST_RUN_PARENT="$(mktemp -d /run/pirate-root-tests.XXXXXXXX)"
+            export TMPDIR PIRATE_TEST_RUN_PARENT
+            node --require=./harness/ci/miniflare-sync-wait.cjs --test --test-concurrency=2 ${{ matrix.tests }}
+          '
+  types:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - run: |
+          npm ci --ignore-scripts & a=$!
+          npm ci --ignore-scripts --prefix apps/web & b=$!
+          npm ci --ignore-scripts --prefix apps/community-wizard & c=$!
+          wait $a; wait $b; wait $c
+          npx tsc --noEmit
+          cd apps/community-wizard
+          node_modules/.bin/tsc --noEmit
+          cd ../web
+          npm run typecheck
+          node --test test/readable-error.test.ts
