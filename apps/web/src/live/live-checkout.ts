@@ -104,6 +104,8 @@ export type Observation = {
   validUntilMs?: number;
   /** Two payments arrived. The time is for the storage that has to wait: this one if `own`. */
   second?: { own: boolean; untilMs: number };
+  /** Until when a payment for this or an earlier price may still arrive, once a wallet was opened. */
+  heldUntilMs?: number;
 };
 
 // Private reads are scoped to this page and its session. Only the host capture
@@ -146,6 +148,13 @@ export function liveCheckout(csrf: () => string, lifetime: AbortSignal, payer = 
       check(key.test(handle));
       const reply = await request<{ reserved: boolean }>(setupPath + "reserve/" + handle, { post: true });
       check(reply.reserved === true);
+    },
+    /** The payment of the order this wallet reserved. The server takes the payer's
+     * session along, so nobody signs twice. It refuses every other wallet. */
+    async carryOn(handle: string) {
+      check(key.test(handle));
+      const reply = await request<{ sponsorUrl: string }>("/api/live/payer/live-invite/" + handle + "/continue", { post: true });
+      return parseLink(publicPath, reply.sponsorUrl);
     },
     /**
      * The order that waits, or else the invitation that nobody has used yet.
@@ -204,10 +213,11 @@ export function liveCheckout(csrf: () => string, lifetime: AbortSignal, payer = 
       const body = await request<Observation & { handle: string; chainId: number }>(
         "/api/live/payment-confirmation/" + handle, { post: true, signal });
       check(body.handle === handle && body.chainId === 100);
-      const { phase, tx, validUntilMs, second } = body;
+      const { phase, tx, validUntilMs, second, heldUntilMs } = body;
       if (phase === "waiting" || phase === "expired") {
-        check(!known && Object.keys(body).length === 3);
-        return { phase };
+        check(!known && Object.keys(body).length === (heldUntilMs === undefined ? 3 : 4) &&
+          (heldUntilMs === undefined || Number.isSafeInteger(heldUntilMs)));
+        return { phase, ...(heldUntilMs === undefined ? {} : { heldUntilMs }) };
       }
       const now = Date.now();
       check((phase === "confirming" || phase === "preparing" || phase === "released" || phase === "ready") &&
