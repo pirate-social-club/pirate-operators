@@ -92,7 +92,7 @@ test("unavailable balance stays unknown; exact sub-cent assets and source Receiv
     }).totalBalanceLabel,
     port.balance,
   );
-  assert.equal(claimStep("subject_conflict").kind, "held");
+  assert.equal(claimStep("subject_conflict").kind, "unavailable");
   assert.equal(claimStep("expired").kind, "unavailable");
   // A prize that lapsed stays in Activity, without a plus and without a claim.
   const expiredCredit: RewardCredit = {
@@ -365,7 +365,6 @@ test("Activity has a plus for a confirmed payment only, and each drawing once", 
   assert.deepEqual(rows.map(({ id, state, end, more }) => [id, state, end, more ?? ""]), [
     ["running", "entered", "Entered", ""], ["unknown", "checking", "Checking", ""], ["missed", "notEntered", "Not entered", ""],
     ["none", "noPrize", "No prize", ""], ["settled", "entered", "Entered", ""],
-    ["held", "cannotClaim", "$0.03", "Your palm is linked to another account."],
     ["unconfirmed", "notConfirmed", "$0.03", "The payment may already be on its way."],
     ["waiting", "notPaid", "$0.03", "The community pays each prize by hand."],
     ["sending", "sending", "$0.03", ""], ["paid", "paid", "+$0.03", ""],

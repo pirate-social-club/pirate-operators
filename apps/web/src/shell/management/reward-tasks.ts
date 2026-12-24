@@ -21,7 +21,7 @@ export interface PastDrawing {
   readonly results: readonly { readonly song: string; readonly outcome: string }[];
 }
 
-export type WinnerStatus = "ready" | "paying" | "unclaimed" | "on_hold" | "paid" | "expired";
+export type WinnerStatus = "ready" | "paying" | "unclaimed" | "paid" | "expired";
 
 export interface RewardWinner {
   readonly id: string;

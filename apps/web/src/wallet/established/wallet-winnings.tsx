@@ -119,7 +119,7 @@ function ActivityRow(props: { view: ActivityView; onMore: () => void }) {
           <Type
             as="span"
             variant="caption"
-            class={cn("text-sm", props.view.state === "cannotClaim" && "text-warning")}
+            class="text-sm"
           >
             {props.view.line}
           </Type>
@@ -248,8 +248,6 @@ export function WalletWinnings(props: WalletWinningsProps) {
           await navigate(verifyToClaimUrl(creditId));
           return;
         }
-        // The palm belongs to another account, for every prize of this one.
-        if (step.kind === "held") break;
         if (step.kind === "unavailable") lapsed = true;
       }
       if (!alive) return;
@@ -439,7 +437,7 @@ export function WalletWinnings(props: WalletWinningsProps) {
         {(view) => (
           <Sheet
             dir={attrs().dir}
-            mark={view().state === "cannotClaim" ? "recoverable" : "uncertain"}
+            mark="uncertain"
             title={view().line}
             line={view().more!}
             onClose={() => setMore(undefined)}
@@ -460,7 +458,7 @@ export function WalletWinnings(props: WalletWinningsProps) {
 
 function Sheet(props: {
   dir?: "ltr" | "rtl";
-  mark?: "recoverable" | "uncertain";
+  mark?: "uncertain";
   title: string;
   line: string;
   onClose: () => void;

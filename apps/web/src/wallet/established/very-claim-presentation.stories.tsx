@@ -2,6 +2,7 @@ import type { Meta, StoryObj } from "storybook-solidjs-vite";
 import { onCleanup } from "solid-js";
 import { expect, fn, within } from "storybook/test";
 import type { LocaleCode } from "../../locale.ts";
+import { walletStatusMessage } from "../wallet-status-locale.ts";
 import {
   VeryClaimPresentation,
   VeryClaimPrompt,
@@ -30,12 +31,15 @@ function HumanCheckFixture(props: {
     value: props.device === "phone" ? "Story iPhone" : "Story computer",
   });
   onCleanup(() => Reflect.deleteProperty(navigator, "userAgent"));
-  const problem = (["unchecked", "timedOut", "linked", "noCode"] as const).find(
+  const problem = (["unchecked", "timedOut", "linked", "noCode", "tooSoon"] as const).find(
     (one) => one === props.step,
   );
   return problem || props.step === "start" || props.step === "loading" ? (
     <VeryClaimPrompt
       problem={problem}
+      notice={problem === "tooSoon" ? walletStatusMessage(props.locale ?? "en", "nextScan", {
+        time: props.locale === "ar" ? "٢٠ ثانية" : "20 seconds",
+      }) : undefined}
       locale={props.locale}
       busy={props.step === "loading"}
       onScanPalm={fn()}
@@ -107,6 +111,7 @@ export const FailedPhone = onPhone("failed", "Couldn’t check", "Try again");
 export const NotOpenedPhone = onPhone("notOpened", "Very didn’t open", "Open Very");
 export const TimedOutPhone = onPhone("timedOut", "Scan timed out", "Try again");
 export const PalmUsedPhone = onPhone("linked", "Palm already used", "Scan again");
+export const TooSoonPhone = onPhone("tooSoon", "Prove you’re human", "Cancel");
 export const CodeComputer = onComputer("code", "Prove you’re human", "Cancel");
 export const LoadingComputer = onComputer("loading", "Prove you’re human", "Cancel");
 export const ExpiredComputer = onComputer("timedOut", "Code expired", "New code");
@@ -118,5 +123,6 @@ export const FailedPhoneArabic = onPhone("failed", "تعذّر التحقّق", 
 export const NotOpenedPhoneArabic = onPhone("notOpened", "لم يُفتح Very", "افتح Very", "ar");
 export const TimedOutPhoneArabic = onPhone("timedOut", "انتهى وقت المسح", "حاول مرة أخرى", "ar");
 export const PalmUsedPhoneArabic = onPhone("linked", "راحة اليد مستخدمة من قبل", "امسح مرة أخرى", "ar");
+export const TooSoonPhoneArabic = onPhone("tooSoon", "أثبت أنك إنسان", "إلغاء", "ar");
 export const CodeComputerArabic = onComputer("code", "أثبت أنك إنسان", "إلغاء", "ar");
 export const ExpiredComputerArabic = onComputer("timedOut", "انتهت صلاحية الرمز", "رمز جديد", "ar");
