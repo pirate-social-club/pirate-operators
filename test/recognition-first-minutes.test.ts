@@ -29,7 +29,7 @@ const spending = (f: Fixture) => f.admissionGate().reservationCondition(f.regist
   { operationId: "first-minutes", requestHash: hashText("first-minutes"), asset: "pin_adds", requested: "1" });
 const enter = async (f: Fixture) => {
   const intent = await f.acceptCanonicalIntent();
-  await assert.rejects(f.recognitionClient().reserve(intent), { code: "recognition_catalog_pending" });
+  await assert.rejects(f.recognitionClient().reserve(intent), { code: "catalog_pending" });
   const ready = await f.waitRecognitionReady(intent);
   assert.deepEqual([ready.state, ready.recordingState], ["ready", "ready"]);
   assert.equal(f.providerEffects().uploads, 1);
@@ -62,7 +62,7 @@ test("a song is entered before safe has the first activation, with exactly the p
   await assert.rejects(f.recognitionClient().reserve(intent));
   assert.deepEqual(f.providerEffects(), { uploads: 0, identifies: 0, deletes: 0 });
   await f.setPrivatePracticeTargets({ [communityId]: pinned });
-  await assert.rejects(f.recognitionClient().reserve(intent), { code: "recognition_catalog_pending" });
+  await assert.rejects(f.recognitionClient().reserve(intent), { code: "catalog_pending" });
   assert.equal((await f.waitRecognitionReady(intent)).state, "ready");
   assert.equal(f.providerEffects().uploads, 1);
 });
