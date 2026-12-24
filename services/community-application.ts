@@ -190,6 +190,7 @@ import {
 import {
   checkFirstSongPublic,
   type FirstSongPublicCheck,
+  publicSongTitles,
   publicSongViews,
   publicSongResource,
   type PublicReadPorts,
@@ -2102,15 +2103,14 @@ async function communityFetchBusiness(
           songs:
             ports.rewards?.songs ??
             (async () =>
-              (await publicSongViews(env.DB, config, publicReads)).map(
+              (await publicSongTitles(env.DB, config, publicReads)).map(
                 (song) => ({
-                  title: song.manifest.title,
-                  postId: song.manifest.postId,
+                  ...song,
                   songKey: songKeyOf({
                     chainId: config.chainId,
                     posts: config.postsContract,
                     communityId: config.communityId,
-                    postId: bytes32(song.manifest.postId),
+                    postId: bytes32(song.postId),
                   }),
                 }),
               )),

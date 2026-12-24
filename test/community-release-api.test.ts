@@ -319,9 +319,12 @@ test("authenticated release HTTP retains one upload/job through reload and queue
           ? new Response("fixture missing lyrics", { status: 404 })
           : f.managed.service.pinTransport(request),
     };
-    await assert.rejects(
-      publicSongViews(f.community.db, configuration, unavailableLyrics),
-      /public_ipfs_unavailable/,
+    // The song is still shown, whole but for its lyrics.
+    const { lyricsText, ...withoutLyrics } = feed[0]!;
+    assert.ok(lyricsText);
+    assert.deepEqual(
+      await publicSongViews(f.community.db, configuration, unavailableLyrics),
+      [withoutLyrics],
     );
     assert.equal(
       await firstSongPublicReady(

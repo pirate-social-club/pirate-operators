@@ -101,6 +101,19 @@ export async function publicSongs(
   const changes = await songChanges(db, config.communityId);
   return records.filter(({ post }) => !changes.get(post.postId)?.withdrawnAt);
 }
+/** The same songs by title, for a reader that needs none of their files. */
+export async function publicSongTitles(
+  db: D1Database,
+  config: CommunityConfig,
+  ports: PublicReadPorts,
+) {
+  const records = await publicSongs(db, config, ports),
+    changes = records.length ? await songChanges(db, config.communityId) : undefined;
+  return records.map(({ post }) => ({
+    postId: post.postId,
+    title: changes?.get(post.postId)?.title ?? post.title,
+  }));
+}
 /** Every proved song, withdrawn ones too: for work that started before. */
 export async function publishedSongs(
   db: D1Database,
@@ -218,6 +231,36 @@ export async function publicLyricManifest(
   );
   return manifest;
 }
+/** Lyrics files read at a time, and how long a list waits for one of them. */
+const LYRICS_AT_ONCE = 16,
+  LYRICS_WAIT_MS = 10_000;
+/** The lyrics of these songs, in their order. A file that cannot be read now is
+ * left out, so it costs its own song the lyrics and no other song anything. */
+export async function readableLyrics(
+  posts: readonly PublicPost[],
+  ports: PublicReadPorts,
+) {
+  const read = async (post: PublicPost) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<undefined>((done) => {
+      timer = setTimeout(done, LYRICS_WAIT_MS, undefined);
+    });
+    try {
+      return await Promise.race([
+        publicLyricManifest(post, ports.transport, ports.contentCache),
+        late,
+      ]);
+    } catch {
+      return undefined;
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  const lyrics: (LyricManifest | undefined)[] = [];
+  for (let at = 0; at < posts.length; at += LYRICS_AT_ONCE)
+    lyrics.push(...(await Promise.all(posts.slice(at, at + LYRICS_AT_ONCE).map(read))));
+  return lyrics;
+}
 export async function publicSongViews(
   db: D1Database,
   config: CommunityConfig,
@@ -241,10 +284,9 @@ export async function publicSongViewsAt(
   const artwork = records.length
     ? await ports.artwork?.posts().catch(() => undefined)
     : undefined;
-  for (const { post, transactionHash } of records) {
-    const lyricsText = (
-      await publicLyricManifest(post, ports.transport, ports.contentCache)
-    )?.sourceText;
+  const lyrics = await readableLyrics(records.map(({ post }) => post), ports);
+  for (const [index, { post, transactionHash }] of records.entries()) {
+    const lyricsText = lyrics[index]?.sourceText;
     views.push({
       manifest: {
         schema: post.schema,
