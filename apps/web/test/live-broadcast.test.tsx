@@ -1613,9 +1613,11 @@ test("the running time is left out while the site's time is missing or in doubt"
   let answered: number | undefined;
   const site = siteWith(start, () => answered);
   const ui = await mountMobileLive({ now: site.now, goLive: site.goLive, heartbeat: vi.fn(site.heartbeat) });
+  await advance(500);
+  // One answer each time: the page asks every 3 seconds, and the clock is read half a second later.
   const beat = async (at: number | undefined) => {
     answered = at;
-    await advance(3_000);
+    await advance(2_500);
     await advance(500);
     return runningTime(ui.host);
   };
