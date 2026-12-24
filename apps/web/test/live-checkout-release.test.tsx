@@ -89,9 +89,11 @@ test("a released order explains itself and returns the host to a new setup", asy
   await page.see(title);
   title()!.value = "Evening session";
   title()!.dispatchEvent(new InputEvent("input", { bubbles: true }));
-  await page.press("Create invitation");
+  await page.press("Continue to payment");
+  await page.see(() => page.button("Copy link"));
   state.reserved = [...setups.values()].at(-1)!.id;
-  await page.press("Check reservation");
+  // Coming back from the payer's page is enough. Nothing has to be pressed.
+  await showAgain();
 
   // The purchase is on record, so the page looks by itself. A failed read keeps it.
   state.failed = true;
@@ -110,8 +112,8 @@ test("a released order explains itself and returns the host to a new setup", asy
   await page.see(title);
   expect(page.host.textContent).toMatch(released);
   expect(page.host.textContent).not.toMatch(/Getting storage ready/);
-  await page.press("Create invitation");
-  await page.see(() => page.button("Check reservation"));
+  await page.press("Continue to payment");
+  await page.see(() => page.button("Copy link"));
   expect(page.host.textContent).not.toMatch(released);
   expect(setups.size).toBe(2);
 });

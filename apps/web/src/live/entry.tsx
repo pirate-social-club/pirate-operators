@@ -3165,6 +3165,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                     <LazyLiveBroadcastMount
                       host={host}
                       onClose={closeBroadcast}
+                      signIn={() => void startFreshSignIn()}
                       csrf={() => session()?.csrf ?? ""}
                     />
                   </DeferredFeatureBoundary>}
