@@ -2,8 +2,11 @@ import assert from "node:assert/strict";
 import { winningViews } from "../apps/web/src/wallet/established/winnings-model.ts";
 import { hashText } from "../packages/community/common.ts";
 import type {
-  RewardChain, RewardCreditList, RewardPayment, RewardWalletView, VerificationIntent,
+  RewardChain, RewardCreditList, RewardPayment, RewardsProfile, RewardWalletView, VerificationIntent,
 } from "../packages/rewards/contracts.ts";
+import { RewardClaims } from "../packages/rewards/claims.ts";
+import { RewardStore } from "../packages/rewards/store.ts";
+import { rewardVeryProvider } from "../packages/rewards/very-provider.ts";
 import { minedPaymentGuard } from "./fixtures/quicknet-payment-guard.ts";
 import { publisherChangeJourney, type PublisherChange } from "./quicknet-publisher-change-journey.ts";
 
@@ -13,7 +16,7 @@ export async function walletJourney(input: {
   origin: string; signer: Session; learner: Session; peer: Session; offerId: string;
   cutoffAt: number; state: { now: number }; pool: RewardChain; veryUrls: string[];
   checkPending: (chain: RewardChain, nonce: string) => Promise<void>;
-  db: D1Database; send: (request: Request, chain: RewardChain, away: boolean) => Promise<Response>;
+  db: D1Database; profile: RewardsProfile; send: (request: Request, chain: RewardChain, away: boolean) => Promise<Response>;
   /** Set when the community changes its publisher after the claim is accepted. */
   publisherChange?: PublisherChange;
 }) {
@@ -214,6 +217,9 @@ export async function walletJourney(input: {
     assert.equal(late.error, "reward_credit_expired");
   }
   assert.deepEqual(await acknowledge(), paid);
+  // Only the schedule returns a lapsed share; a member's request does not.
+  assert.equal(await reserved(), "250");
+  await new RewardClaims(new RewardStore(db, input.profile), rewardVeryProvider(), () => state.now).expire();
   assert.equal(await reserved(), "0");
   assert.equal(await db.prepare("SELECT paid_atomic FROM reward_inventory").first("paid_atomic"), "250");
   assert.equal((await credit(peer)).payment_id, null);

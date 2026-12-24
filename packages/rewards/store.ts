@@ -1,4 +1,4 @@
-import { hashJson, insist, token } from "../community/common.ts";
+import { CommunityError, hashJson, insist, token } from "../community/common.ts";
 import { rewardProfileAncestors } from "./rehearsal.ts";
 import { isRewardCreditExpired, REWARD_CLAIM_EXPIRY_MS } from "./validation.ts";
 import type {
@@ -63,6 +63,8 @@ export interface PaymentRow {
   guard_log_index: number | null;
   latest_attempt_id: string | null;
 }
+/** Each lost try means that somebody else's write went through. */
+const ATOMIC_TRIES = 12;
 export class RewardStore {
   readonly db: D1Database;
   readonly profile: RewardsProfile;
@@ -87,15 +89,22 @@ export class RewardStore {
     ).first<{ present: number }>();
     insist(expiryColumn?.present === 1, "reward_schema_migration_required", 503);
     const hash = hashJson(this.profile);
-    await this.statement(
-      "INSERT INTO reward_programs(program_id,profile_hash) VALUES(?,?) ON CONFLICT DO NOTHING",
-      this.program,
-      hash,
-    ).run();
-    const row = await this.statement(
-      "SELECT profile_hash FROM reward_programs WHERE program_id=?",
-      this.program,
-    ).first<{ profile_hash: string }>();
+    // Every request comes through here, so it writes only the first time.
+    const stored = () =>
+      this.statement(
+        `SELECT p.profile_hash,i.program_id AS inventory FROM reward_programs p
+         LEFT JOIN reward_inventory i ON i.program_id=p.program_id WHERE p.program_id=?`,
+        this.program,
+      ).first<{ profile_hash: string; inventory: string | null }>();
+    let row = await stored();
+    if (!row) {
+      await this.statement(
+        "INSERT INTO reward_programs(program_id,profile_hash) VALUES(?,?) ON CONFLICT DO NOTHING",
+        this.program,
+        hash,
+      ).run();
+      row = await stored();
+    }
     // The stored hash is never rewritten. A reviewed rehearsal rollover is
     // accepted only when the stored profile is derivable from this one exactly.
     const accepted: string[] = [
@@ -107,18 +116,25 @@ export class RewardStore {
       "reward_program_configuration_changed",
       503,
     );
-    await this.statement(
-      "INSERT INTO reward_inventory(program_id) VALUES(?) ON CONFLICT DO NOTHING",
-      this.program,
-    ).run();
+    if (row.inventory === null)
+      await this.statement(
+        "INSERT INTO reward_inventory(program_id) VALUES(?) ON CONFLICT DO NOTHING",
+        this.program,
+      ).run();
   }
-  /** Program revision serializes read/compute/write batches without SQL numeric money casts. */
+  /** Program revision serializes read/compute/write batches without SQL numeric money casts.
+   * A build without statements writes nothing and holds nobody up. */
   async atomic<T>(
     build: () => Promise<{ statements: D1PreparedStatement[]; value: T; closeBeforeMs?: number }>,
   ): Promise<T> {
     await this.init();
     let lastError: unknown;
-    for (let retry = 0; retry < 8; retry++) {
+    for (let retry = 0; retry < ATOMIC_TRIES; retry++) {
+      // Another writer was first. An uneven pause lets each one through in turn.
+      if (retry > 0)
+        await new Promise((resolve) =>
+          setTimeout(resolve, Math.random() * Math.min(400, 10 * 2 ** retry)),
+        );
       const row = await this.statement(
         "SELECT revision FROM reward_programs WHERE program_id=?",
         this.program,
@@ -143,6 +159,15 @@ export class RewardStore {
       }
       const { statements, value } = built;
       lastError = undefined;
+      if (statements.length === 0 && built.closeBeforeMs === undefined) {
+        // Nothing to write: the reads stand if nobody committed meanwhile.
+        const now = await this.statement(
+          "SELECT revision FROM reward_programs WHERE program_id=?",
+          this.program,
+        ).first<{ revision: number }>();
+        if (now?.revision === row.revision) return value;
+        continue;
+      }
       const guard = token();
       try {
         await this.db.batch([
@@ -192,7 +217,8 @@ export class RewardStore {
       }
     }
     // Under sustained contention, report the invariant that kept failing.
-    throw lastError ?? new Error("reward_program_contention");
+    // Otherwise nothing was written, and the page sends the request again by itself.
+    throw lastError ?? new CommunityError("reward_program_busy", 503);
   }
   async offer(id: string): Promise<OfferRow> {
     const row = await this.statement(

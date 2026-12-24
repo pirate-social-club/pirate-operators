@@ -1,40 +1,28 @@
 // The Handshake name on online Status. It comes from the signed policy, so it
 // is only shown here. The redirect line is the server's report about itself: it
 // does not prove the records or that visitors reach the name.
-import { For, Show } from "solid-js";
-import { Button, IconGlobe } from "../design-system.ts";
+import { For } from "solid-js";
 import { RecordRow } from "./setup-pages.tsx";
-import { SetupHeading, SetupShell } from "./setup-shell.tsx";
+import { NameRow, SetupHeading, SetupShell } from "./setup-shell.tsx";
 
-const redirectText = (running: boolean | undefined) =>
-  running === undefined ? undefined : running ? "Redirect running" : "Redirect not running";
-
-export interface HandshakeNameProps {
+export interface HandshakeRowProps {
   name: string;
-  /** Whether the running site serves the redirect. Omit while not known. */
+  /** Whether the running site serves the redirect. The server leaves it out
+   * while its public entrance is not up, so nothing redirects then either. */
   redirectRunning?: boolean;
+  onOpen?: () => void;
 }
 
 /** One row on Status that opens the records. */
-export function HandshakeRow(props: HandshakeNameProps & { onOpen?: () => void }) {
+export function HandshakeRow(props: HandshakeRowProps) {
   return (
-    <section
-      aria-label="Handshake name"
-      class="flex items-center gap-4 rounded-2xl border border-border px-5 py-4"
-    >
-      <span aria-hidden="true" class="flex size-10 shrink-0 items-center justify-center rounded-lg bg-secondary">
-        <IconGlobe class="size-[22px]" />
-      </span>
-      <div class="min-w-0 flex-1">
-        <p class="text-base font-semibold leading-6 [overflow-wrap:anywhere]">{props.name}</p>
-        <Show when={redirectText(props.redirectRunning)}>
-          {(text) => <p class="text-sm leading-5 text-muted-foreground">{text()}</p>}
-        </Show>
-      </div>
-      <Button aria-label={`Records for ${props.name}`} onClick={props.onOpen} size="sm" variant="outline">
-        Records
-      </Button>
-    </section>
+    <NameRow
+      label="Handshake name"
+      name={props.name}
+      onOpen={props.onOpen}
+      openLabel={`Records for ${props.name}`}
+      problem={props.redirectRunning ? undefined : "Not running"}
+    />
   );
 }
 
@@ -46,19 +34,10 @@ export interface HandshakeRecord {
 }
 
 /** The records to copy into the name's DNS settings. Nothing is checked. */
-export function HandshakePage(
-  props: Pick<HandshakeNameProps, "name"> & { records: readonly HandshakeRecord[]; onBack?: () => void },
-) {
+export function HandshakePage(props: { records: readonly HandshakeRecord[]; onBack?: () => void }) {
   return (
     <SetupShell>
-      {/* A name can be one long word. */}
-      <div class="[overflow-wrap:anywhere]">
-        <SetupHeading
-          line={`Add these records where you manage ${props.name}.`}
-          onBack={props.onBack}
-          title="Handshake records"
-        />
-      </div>
+      <SetupHeading line="Add these to your name." onBack={props.onBack} title="Handshake records" />
       <div class="flex flex-col gap-5">
         <For each={props.records}>
           {(record) => (

@@ -9,6 +9,7 @@ import type { Web2Setup } from "../server/web2-setup.ts";
 import { isWeb2SessionEnded } from "../src/setup/setup-failure.ts";
 import { saveRefusal } from "../src/setup/save-refusal.ts";
 import {
+  checksSavedSpeechFirst,
   confirmsSpeechSave,
   opensSpeechFirst,
   speechErrorText,
@@ -58,6 +59,18 @@ test("the next press saves what was entered, and checks only an unanswered save"
     assert.equal(confirmsSpeechSave({ ...unanswered, requested: false, error }), false);
     assert.equal(speechShownError({ ...unanswered, requested: false, error }), error);
   }
+});
+
+test("a saved key that could not be checked is checked first, unless it was refused or another is entered", () => {
+  const unchecked = { state: "saved", observation: { outcome: "unavailable" } };
+  const state = { busy: false, entered: false, requested: false, saved: unchecked };
+  assert.equal(checksSavedSpeechFirst(state), true);
+  assert.equal(checksSavedSpeechFirst({ ...state, error: "unreachable" }), true);
+  assert.equal(checksSavedSpeechFirst({ ...state, entered: true }), false);
+  assert.equal(checksSavedSpeechFirst({ ...state, requested: true }), false);
+  assert.equal(checksSavedSpeechFirst({ ...state, saved: ok }), false);
+  const refused = { ...unchecked, definitiveObservation: { outcome: "declined" } };
+  assert.equal(checksSavedSpeechFirst({ ...state, saved: refused, error: "unreachable" }), false);
 });
 
 test("each refusal says what to fix, about the entered key or the saved one", () => {

@@ -364,8 +364,10 @@ describe("what the form says and offers", () => {
     await page.fill("Start over");
     server.fail("vocals", 503);
     await page.tap("Post");
-    await until(() => page.alert() === "Couldn’t upload your song.", "the failure");
+    await until(() => page.alert() === "Couldn’t upload your songNothing you added is lost.", "the failure");
     expect(page.button("Try again")).toBeDefined();
+    expect(page.button("Post")).toBeUndefined();
+    expect(page.title()).toBeUndefined();
     await page.tap("Edit song");
     await until(() => edited(store) && page.button("Post") && !page.button("Edit song"), "an open form");
     expect(page.title()).toBe("Start over");
@@ -466,12 +468,16 @@ describe("what the form says and offers", () => {
     await until(() => first.alert(), "the failure");
     const sent = store.saved() as CommunitySongDraft;
     expect(sent.cover).toBeUndefined();
-    first.choose("Upload cover art", picture());
-    await until(() => first.button("Replace cover art"), "the new cover");
-    await first.tap("Edit song");
-    await until(() => edited(store) && !first.button("Edit song"), "the open form");
-    expect(first.button("Replace cover art")).toBeDefined();
     shut(first);
+    // After a reload the saved song is on the form, which still takes a cover.
+    const again = open();
+    await until(() => again.button("Edit song"), "the saved song");
+    again.choose("Upload cover art", picture());
+    await until(() => again.button("Replace cover art"), "the new cover");
+    await again.tap("Edit song");
+    await until(() => edited(store) && !again.button("Edit song"), "the open form");
+    expect(again.button("Replace cover art")).toBeDefined();
+    shut(again);
     const second = open();
     await until(() => second.title() === "Edited later", "the form after a reload");
     expect(second.host.querySelector<HTMLTextAreaElement>("#song-lyrics")!.value).toBe("Fixture lyrics");
@@ -974,7 +980,7 @@ describe("what the form says and offers", () => {
       await page.fill();
       server.fail(code === "upload_in_progress" ? "audio" : "reserve", { error: code });
       await page.tap("Post");
-      await until(() => page.alert() === words, "the plain words");
+      await until(() => page.alert() === "Couldn’t upload your song" + words, "the plain words");
       expect(server.publishes()).toBe(0);
     });
 });
@@ -1120,11 +1126,12 @@ describe("an upload the community has since deleted", () => {
     server.fail("cover", { error: "artwork_already_final" });
     await second.tap("Post");
     await until(
-      () => second.alert() === "Still finishing the last upload. Try again in a few minutes.",
+      () => second.alert() === "Couldn’t upload your songStill finishing the last upload. Try again in a few minutes.",
       "the busy sentence",
     );
     expect(server.publishes()).toBe(0);
-    expect(second.button("Replace cover art")).toBeDefined();
+    await second.tap("Edit song");
+    await until(() => second.button("Replace cover art"), "the form with the new cover");
   });
 
   test("goes straight on with a new upload in the same press", async () => {
@@ -1245,10 +1252,10 @@ describe("an upload the community has since deleted", () => {
     expect(server.publishes()).toBe(1);
   });
 
-  const BUSY = "Still finishing the last upload. Try again in a few minutes.";
+  const BUSY = "Couldn’t upload your songStill finishing the last upload. Try again in a few minutes.";
 
   test("waits out a sweep that has taken an uploaded song, then posts it once", async () => {
-    const { server, open } = setup();
+    const { server, store, open } = setup();
     const page = open();
     await page.fill("Swept away");
     // Every file is in; the publish request made no job.
@@ -1259,9 +1266,10 @@ describe("an upload the community has since deleted", () => {
     await page.tap("Try again");
     await until(() => page.alert() === BUSY, "the wait");
     expect(page.button("Edit song")).toBeDefined();
-    expect(page.title()).toBe("Swept away");
-    expect(page.text()).toContain("master.mp3");
-    expect(page.text()).toContain("vocals.mp3");
+    const kept = store.saved() as CommunitySongDraft;
+    expect(kept.body.title).toBe("Swept away");
+    expect(kept.files.audio.name).toBe("master.mp3");
+    expect(kept.files.vocals.name).toBe("vocals.mp3");
     expect(server.publishes()).toBe(1);
     server.cleanUp();
     await page.tap("Try again");

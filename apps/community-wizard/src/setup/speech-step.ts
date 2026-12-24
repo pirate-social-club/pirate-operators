@@ -105,6 +105,21 @@ export function speechShownError(
   return saved.observation?.outcome === "unavailable" ? "saved-unchecked" : undefined;
 }
 
+/** The saved key was not refused and only its check failed, so the main press
+ * checks it again until a new key is entered. */
+export function checksSavedSpeechFirst(
+  state: SpeechSaveState & { saved?: SavedSpeechKey | null },
+): boolean {
+  const error = speechShownError(state);
+  return (
+    !state.entered &&
+    !state.requested &&
+    state.saved?.state === "saved" &&
+    (state.saved.definitiveObservation ?? state.saved.observation)?.outcome !== "declined" &&
+    (error === "saved-unchecked" || error === "unreachable")
+  );
+}
+
 /** A live page opens the key page first for a save this browser sent and the
  * operator has not left. The saved key never answers for it. */
 export function opensSpeechFirst(input: {
