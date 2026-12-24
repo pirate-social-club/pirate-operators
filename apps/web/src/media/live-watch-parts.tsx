@@ -21,6 +21,7 @@ export function ReplayLine(props: {
 }) {
   let line!: HTMLDivElement;
   let pointer: number | undefined;
+  onCleanup(() => { pointer = undefined; });
   const part = () => Math.min(1, Math.max(0, props.position / props.duration)) * 100;
   const at = (event: PointerEvent) => {
     const box = line.getBoundingClientRect();

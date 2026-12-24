@@ -95,6 +95,7 @@ export interface LiveFixtureBroadcast {
   startedAtMs: number;
   endedAtMs?: number;
   replayUntilMs: number;
+  replayPending?: boolean;
   files: Map<string, Buffer>;
   reportUrl?: string;
 }
@@ -139,6 +140,7 @@ function liveBroadcastView(broadcast: LiveFixtureBroadcast) {
     startedAtMs: broadcast.startedAtMs,
     ...(broadcast.endedAtMs ? { endedAtMs: broadcast.endedAtMs } : {}),
     replayUntilMs: broadcast.replayUntilMs,
+    ...(broadcast.replayPending ? { replayPending: true } : {}),
     playlistPath: "live.m3u8",
     createdAtMs: broadcast.startedAtMs,
     updatedAtMs: broadcast.endedAtMs ?? broadcast.startedAtMs,

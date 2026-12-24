@@ -93,7 +93,7 @@ export function LiveWatchPage(props: {
   const [sawLive, setSawLive] = createSignal(false);
   const [position, setPosition] = createSignal(0);
   const [duration, setDuration] = createSignal(0, { ownedWrite: true });
-  const [held, setHeld] = createSignal(false);
+  const [held, setHeld] = createSignal(false, { ownedWrite: true });
   const [ratio, setRatio] = createSignal(9 / 16);
   const [pointed, setPointed] = createSignal(false);
   const [full, setFull] = createSignal(false);
@@ -235,9 +235,12 @@ export function LiveWatchPage(props: {
   let startupPlayback = true;
   // True once this attachment's play request was accepted. A pause after that is the viewer's.
   let playbackAccepted = false;
-  const play = () => video?.play().catch((error: unknown) => {
-    if (!disposed && error instanceof DOMException && error.name === "NotAllowedError") setRefused(true);
-  });
+  const play = () => {
+    const media = video;
+    return media?.play().catch((error: unknown) => {
+      if (!disposed && video === media && error instanceof DOMException && error.name === "NotAllowedError") setRefused(true);
+    });
+  };
   const ensurePlayback = () => {
     if (!startupPlayback || !video || video.ended) return;
     if (video.paused) {
@@ -291,7 +294,7 @@ export function LiveWatchPage(props: {
     const seekable = media.seekable;
     if (!seekable || seekable.length === 0) {
       media.load();
-      void media.play().catch(() => undefined);
+      void play();
       return;
     }
     const last = seekable.length - 1;
@@ -330,7 +333,12 @@ export function LiveWatchPage(props: {
       if (performance.now() - pausedAtMs <= 1_000) viewerPaused = false;
       return;
     }
-    if (state() !== "ready" || broadcast()?.state !== "live" || viewerPaused || video.ended) return;
+    if (state() !== "ready") return;
+    if (broadcast()?.state !== "live" || viewerPaused || video.ended) {
+      // Nothing starts it again by itself, so a player the phone stopped offers Play.
+      setPaused(video.paused);
+      return;
+    }
     if (!video.paused && !farBehind(video)) return;
     // Resume where the viewer is at once, and move only after a fresh read.
     void play();
@@ -352,8 +360,13 @@ export function LiveWatchPage(props: {
     clearTimeout(retryTimer);
     clearPlayer();
     attachAttempt += 1;
-    // This video element starts anew.
-    for (const reset of [setPaused, setRefused, setFinished, setBuffering]) reset(false);
+    // This video element starts anew, unless the viewer had paused. The page asks
+    // for playback itself: a browser that refuses the attribute alone says nothing.
+    for (const reset of [setRefused, setFinished, setBuffering]) reset(false);
+    setPaused(viewerPaused);
+    startupPlayback = !viewerPaused;
+    playbackAccepted = false;
+    video.autoplay = !viewerPaused;
     document.addEventListener("visibilitychange", onVisibilityChange);
     const source = `/api/public/live/${current.postId}/${current.playlistPath}`;
     if (Hls.isSupported()) {
@@ -478,8 +491,6 @@ export function LiveWatchPage(props: {
       });
       player.loadSource(source);
       player.attachMedia(video);
-      // Loading a new source pauses the video without the viewer asking.
-      playbackAccepted = false;
       ensurePlayback();
       return;
     }
@@ -501,7 +512,7 @@ export function LiveWatchPage(props: {
         media.removeEventListener("error", onNativeError);
       };
       media.src = source;
-      void play();
+      ensurePlayback();
       return;
     }
     notePlaybackFailure();
@@ -548,9 +559,13 @@ export function LiveWatchPage(props: {
   /** Somebody who watched it live is told that it ended, and then offered the replay. */
   const liveEnded = () => !!replaying() && finished() && sawLive();
   const line = () => !!replaying() && picture() && !liveEnded() && duration() > 0;
+  // Taken away under the finger, the line never hears that it was let go.
+  createEffect(line, (shownLine) => { if (!shownLine) setHeld(false); });
+  /** Nothing moves until the viewer presses Play. */
+  const stopped = () => paused() || refused();
   // While a finger moves the line only the picture, the line and the time show.
   const bare = () => held() && !wide();
-  const controls = () => wide() && (pointed() || paused() || held());
+  const controls = () => wide() && (pointed() || stopped() || held());
   const togglePlay = () => {
     if (!video) return;
     if (video.paused) {
@@ -649,7 +664,7 @@ export function LiveWatchPage(props: {
           <Button class="h-12 w-[180px]" onClick={watchReplay} type="button">{t("watchReplay")}</Button>
         </div>
       </Match>
-      <Match when={refused() || (picture() && paused() && !held() && !behindLive())}>
+      <Match when={refused() || (paused() && !held() && !behindLive())}>
         <Button
           aria-label={t("play")}
           class="pointer-events-auto size-16 rounded-full bg-white/15 p-0 text-white hover:bg-white/25"
@@ -786,7 +801,7 @@ export function LiveWatchPage(props: {
                     autoplay
                     class="size-full object-contain"
                     muted={muted()}
-                    onClick={() => { if (replaying() && !liveEnded()) togglePlay(); }}
+                    onClick={() => { if (!liveEnded() && (replaying() || stopped())) togglePlay(); }}
                     playsinline
                     ref={(element) => {
                       video = element;
@@ -796,9 +811,12 @@ export function LiveWatchPage(props: {
                         bufferingTimer = setTimeout(() => { if (!element.paused) setBuffering(true); }, 700);
                       });
                       element.addEventListener("pause", () => {
+                        // A browser also pauses a video that leaves the page.
+                        if (!element.isConnected) return;
                         startupPlayback = false;
                         if (document.visibilityState === "hidden") return;
-                        viewerPaused = true;
+                        // Reaching the end pauses too, and that is not the viewer's.
+                        viewerPaused = !element.ended;
                         pausedAtMs = performance.now();
                         setPaused(true);
                       });
@@ -850,9 +868,9 @@ export function LiveWatchPage(props: {
                       wide() ? "left-3" : "left-16", !controls() && "pointer-events-none opacity-0",
                     )}
                   >
-                    <Show when={replaying() && !liveEnded() && (wide() || !paused())}>
-                      <Button class={roundControl} aria-label={t(paused() ? "play" : "pause")} onClick={togglePlay} type="button" variant="ghost">
-                        <Drawn d={paused() ? PLAY : PAUSE} class="size-7" />
+                    <Show when={replaying() && !liveEnded() && (wide() || !stopped())}>
+                      <Button class={roundControl} aria-label={t(stopped() ? "play" : "pause")} onClick={togglePlay} type="button" variant="ghost">
+                        <Drawn d={stopped() ? PLAY : PAUSE} class="size-7" />
                       </Button>
                     </Show>
                     <Show when={wide()}>
@@ -873,7 +891,7 @@ export function LiveWatchPage(props: {
                       label={t("position")}
                       position={position()}
                       duration={duration()}
-                      thick={controls() || paused() || held()}
+                      thick={controls() || stopped() || held()}
                       onHold={hold}
                       onSeek={seek}
                     />
