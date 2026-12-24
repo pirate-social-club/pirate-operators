@@ -9,6 +9,8 @@
 // 5. The two answers disagree: the later one takes an opened wallet away, also
 //    in the middle of a Send, whose result then has no place.
 // 6. New dance was refused before posting became possible, and stays away.
+// 7. A read that left before the session was known shows a member's content to
+//    somebody else, or to nobody signed in.
 // Every run writes its request times to <page>-<run>.json. The bodies are
 // fixtures, so this measures the page and not the server.
 import { devices, expect, test, type Page } from "@playwright/test";
@@ -16,20 +18,23 @@ import { readFile, writeFile } from "node:fs/promises";
 import { extname, resolve } from "node:path";
 import { fixtureOwner } from "./account-fixture.ts";
 import { holdFullAnswer, openingAnswer } from "./capabilities-fixture.ts";
+import { songKeyOf } from "../../../packages/protocol/records.ts";
 
 const { defaultBrowserType: _, ...phone } = devices["Pixel 7"];
 test.use(phone);
 
 const origin = "https://speed-community.example";
 const hex = (digit: string, length = 64) => "0x" + digit.repeat(length);
-const communityId = hex("2"), postId = hex("3"), songKey = hex("d"), authorId = hex("8");
+const communityId = hex("2"), postId = hex("3"), authorId = hex("8");
 const accountId = "11111111-1111-4111-8111-111111111111", address = hex("7", 40);
 const song = { chainId: 6343, postsContract: hex("1", 40), communityId, postId, lyricRevision: 1 };
+const songKey = songKeyOf({ chainId: song.chainId, posts: song.postsContract as `0x${string}`,
+  communityId: communityId as `0x${string}`, postId: postId as `0x${string}` });
 
-/** Milliseconds, measured on the installation. Unnamed reads take 200. Three are
+/** Milliseconds, measured on the installation. Unnamed reads take 200. Four are
  * estimates: the measured time, less the share the server tests save on it (the
- * song, the list opened again, and the preflight, which was never
- * measured itself and counted as the capability read before). */
+ * song, an open lesson, the list opened again, and the preflight, which was
+ * never measured itself and counted as the capability read before). */
 const TIMES: Record<string, number> = {
   "/.well-known/pirate-client.json": 480,
   "/api/public/community": 480,
@@ -37,7 +42,7 @@ const TIMES: Record<string, number> = {
   "/api/capabilities": 2800,
   "/api/capabilities/opening": 500,
   "/api/study/song": 280,
-  "GET /api/study/lessons": 650,
+  "GET /api/study/lessons": 300,
   "POST /api/study/lessons": 2000,
   "/api/profile/owner": 370,
   "/api/dance/catalogue": 1180,
@@ -83,6 +88,7 @@ async function serve(page: Page) {
     "/api/public/community": () => ({ communityId, name: "Speed fixture", posts: [{
       manifest: { schema: "pirate.community-post/2", ...song, authorId, title: "Fixture song", rating: "general", language: "en" },
       audioUrl: "/fixture.mp3", postUrl: "/posts/fixture", lyricsText: "Hold me close",
+      practice: { chainId: song.chainId, postsContract: song.postsContract, lyricRevision: song.lyricRevision },
     }] }),
     "/api/session": () => ({
       authenticated: true, authorId, mossAddress: address, csrf: "fixture-csrf", creator: null,
@@ -252,4 +258,41 @@ test("New dance goes again when the full answer says that nobody may post", asyn
   await expect(button).toBeVisible();
   await answer();
   await expect(button).toHaveCount(0);
+});
+
+for (const who of ["nobody", "another account"] as const)
+  test(`what a dance page asked early is not shown when the session is ${who}'s`, async ({ page }) => {
+    const state = await serve(page);
+    state.cold = false;
+    let answer!: () => void, asked = false;
+    const held = new Promise<void>((done) => { answer = done; });
+    await page.route(`${origin}/api/session`, async (route) => {
+      asked = true;
+      await held;
+      return who === "nobody"
+        ? route.fulfill({ status: 401, json: { error: "session_required" } })
+        : route.fulfill({ json: { authenticated: true, authorId: hex("9"), mossAddress: hex("4", 40), csrf: "other-csrf",
+            creator: null, pendingConnection: null, publicResults: "unavailable", publisher: false } });
+    });
+    const owner = page.waitForResponse(`${origin}/api/profile/owner`);
+    await page.goto(`${origin}/dance/${communityId}/posts/${postId}`);
+    await owner;
+    expect(asked).toBe(true);
+    const dance = page.getByRole("button", { name: /^Open Dance 1/ });
+    await page.waitForTimeout(500);
+    await expect(dance).toHaveCount(0);
+    answer();
+    if (who === "nobody") await expect(page.getByRole("button", { name: /sign in/i }).first()).toBeVisible();
+    await page.waitForTimeout(1000);
+    await expect(dance).toHaveCount(0);
+    expect(state.rows.map((row) => row.path)).not.toContain("GET /api/dance/catalogue");
+  });
+
+test("each opening read leaves once, although it left before the application was there", async ({ page }) => {
+  const state = await serve(page);
+  state.began = Date.now();
+  await page.goto(`${origin}/dance/${communityId}/posts/${postId}`);
+  await expect(page.getByRole("button", { name: /^Open Dance 1/ })).toBeVisible();
+  for (const path of ["/api/session", "/.well-known/pirate-client.json", "/api/public/community", "/api/capabilities/opening"])
+    expect(state.rows.filter((row) => row.path === `GET ${path}`), path).toHaveLength(1);
 });

@@ -847,6 +847,14 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         last?.postId === postId ? state && { postId, state } : last);
     readLinkedSong(postId).then(() => settle(), () => settle("failed"));
   }
+  /** What the community's public answer calls this song in Study and Dance. */
+  const songNames = (postId: string) => {
+    const community = boot()?.communityId,
+      known = feed()?.posts.find((song) => song.manifest.postId === postId)?.practice;
+    return community && known
+      ? { chainId: known.chainId, postsContract: known.postsContract, communityId: community, postId, lyricRevision: known.lyricRevision }
+      : undefined;
+  };
   const linkedSong = () => {
     const lookup = songLookup();
     return lookup && { state: lookup.state, retry: () => lookUpSong(lookup.postId, true) };
@@ -1245,7 +1253,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     liveDueAt = 0,
     liveMissingUntil = 0,
     feedReadsOpen = 0,
-    feedDueAt = 0;
+    feedDueAt = 0,
+    /** When the songs on show arrived; a failed read leaves it. */
+    songsShownAt = -Infinity;
   // Set while the songs are out of sight, so whoever comes back to them does
   // not wait for them to be due.
   let feedLeft = false;
@@ -1272,7 +1282,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     if (before && !songs && !live) return before;
     if (songs) {
       feedShown = read;
-      feedDueAt = performance.now() + FEED_FRESH_MS;
+      songsShownAt = performance.now();
+      feedDueAt = songsShownAt + FEED_FRESH_MS;
     }
     if (live) liveShown = read;
     const { livePosts, ...rest } = next;
@@ -2778,6 +2789,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                 boot()?.communityId ?? "",
               )}
               loading={!boot() || (!canShow() && !activityCapabilities()) || sessionStatus() === "pending"}
+              songNames={songNames}
               postingConfirmed={videoPublishing()}
               onCreateDance={newDanceOffered() ? openNewDanceComposer : undefined}
               onOpenQueue={() => openDance({ kind: "queue" })}
@@ -2867,6 +2879,12 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
             }}
             onExit={closeStudy}
             onConnect={() => void startFreshSignIn()}
+            studySongAtMount={(postId) => {
+              const known = songNames(postId);
+              // Its lyrics may be revised, so only a list of the last minute counts.
+              return known?.lyricRevision !== undefined && performance.now() - songsShownAt < 60_000
+                ? { ...known, lyricRevision: known.lyricRevision } : undefined;
+            }}
             studyLessonAtMount={(postId) => {
               const route = activityRoute(new URL(location.href));
               return route.kind === "study" && route.postId === postId ? route.lessonId : undefined;

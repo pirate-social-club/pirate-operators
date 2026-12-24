@@ -215,7 +215,8 @@ import { attended, type PublicResultStore } from "./public-result-store.ts";
 import { watchChain } from "./public-chain-watch.ts";
 import { clipRefusal, hasClips, publicClip, publicClipFeed, type ReusedClips } from "./public-clips.ts";
 import { keptSongProofs, type KeptSongProofs } from "./kept-song-proof.ts";
-import { keptAuthority, memberReading, reusedAuthority, type KeptAuthority } from "./member-reading.ts";
+import { songAhead } from "./song-ahead.ts";
+import { expectedAuthority, keptAuthority, memberReading, reusedAuthority, type KeptAuthority } from "./member-reading.ts";
 import { retireCommunity } from "./public-result-local.ts";
 import { publicReading, requireOnlySlow, runningBroadcast, takingAway } from "./public-slow-chain.ts";
 import { createPublicResults, publicConfiguration, publicSongFeed } from "./public-song-feed.ts";
@@ -399,6 +400,8 @@ export interface CommunityDependencies {
   deployment?: CommunityDeploymentProfile;
   /** Fresh canonical read for asynchronous publication fences; no request memo. */
   freshConfiguration?():Promise<CommunityConfig>;
+  /** The chain's answer now, also where this request reads on a kept one. */
+  liveConfiguration?(): Promise<CommunityConfig>;
   /** Whether a configuration this request has read stands on a chain that is
    * only slow to confirm. It may then show and take away, and grant nothing. */
   onlySlow?(): boolean;
@@ -1157,6 +1160,7 @@ function dependencies(
   return {
     deployment,
     freshConfiguration:async()=> (await readHistory()).at(-1)!,
+    liveConfiguration: async () => (await readHistorySnapshot()).history.at(-1)!,
     privateDance: isWeb2Deployment(deployment)
       ? env.DANCE_PRODUCTION_INPUTS
         ? communityPrivateDanceDefaults(env, {
@@ -2745,6 +2749,9 @@ async function communityFetchBusiness(
             background: env.LIVE_WAIT_UNTIL ?? (() => {}),
           }
         : undefined;
+    const expected = web2 && env.PUBLIC_RESULTS && request.method === "POST" && url.pathname === "/api/study/lessons"
+      ? expectedAuthority(env.PUBLIC_RESULTS, context.communityId) : undefined;
+    const lessonSong = expected && songAhead({ request, db: env.DB, context, reads: publicReads, expected });
     if (kept && (url.pathname === "/api/feed" || url.pathname === "/api/public/community"))
       songs = await publicSongFeed({ ...kept, db: env.DB });
     config =
@@ -3150,9 +3157,20 @@ async function communityFetchBusiness(
       if(!privateHistory) requirePrivateStudy(env,config,privatePractice);
     };
     if(privateStudyRoute) currentPrivateStudy();
+    const shownSong = privateStudyRoute && keptSongs && memberReading(request)
+      ? provedSong(keptSongs, env.DB, config, publicReads)
+      : lessonSong && ((postId: string) => lessonSong(postId, config));
+    const { liveConfiguration } = ports;
+    let confirmed: Promise<void> | undefined;
+    const confirmAuthority = privateStudyRoute && liveConfiguration && memberReading(request)
+      ? () => (confirmed ??= (async () => {
+          insist(canonical(checkedConfiguration(await liveConfiguration())) === canonical(config),
+            "community_authority_changed", 409);
+        })())
+      : undefined;
     const study = await (privateStudyRoute ? studyV5PrivateHttp : studyCommunityApi)(
       request,
-      { ...karaokePorts, env, ...(privateStudyRoute && keptSongs && memberReading(request) ? { provedSong: provedSong(keptSongs, env.DB, config, publicReads) } : {}) },
+      { ...karaokePorts, env, ...(shownSong ? { provedSong: shownSong } : {}), ...(confirmAuthority ? { confirmAuthority } : {}) },
       context,
       security,
       ...(privateStudyRoute ? [currentPrivateStudy] as const : []),
