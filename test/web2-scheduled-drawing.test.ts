@@ -8,6 +8,7 @@ import {
   CATALOG_OWNER_POLICY_HASH, CATALOG_OWNER_POLICY_VERSION,
 } from "../packages/community/owner-policy.ts";
 import { parseWeb2Configuration } from "../packages/community/web2-config-manifest.ts";
+import { songKeyOf } from "../packages/protocol/records.ts";
 import type { RewardChain, RewardsProfile } from "../packages/rewards/contracts.ts";
 import { quicknetOffchainSource } from "../packages/rewards/quicknet-authority.ts";
 import type { Web2RuntimeBindingPolicy } from "../deploy/linux/web2-runtime-binding.ts";
@@ -20,9 +21,12 @@ import {
 } from "../services/community-application.ts";
 import { ScheduledJobs } from "../services/scheduled-jobs.ts";
 import type { CommunityPrivateDance } from "../services/community-private-dance.ts";
+import { communityIpfsTransport } from "../services/community-deployment-profile.ts";
 import { publicPostsProfile } from "../services/first-song-runtime.ts";
+import { publicIpfsCache, publicIpfsCacheKey } from "../services/public-ipfs-cache.ts";
 import { quicknetOperatorAuthority } from "../services/quicknet-offchain-authority.ts";
 import { communityRuntime } from "./community-runtime.ts";
+import { web2FirstSongFixture } from "./fixtures/web2-first-song.ts";
 import { installedAuthorityFixture } from "./quicknet-authority-fixture.ts";
 import { installedEvidence } from "./quicknet-installed-evidence.ts";
 
@@ -99,11 +103,18 @@ function anchorChain(now: () => number) {
   return { state, sent, mine, request };
 }
 
-async function installation(managed = true) {
-  const f = installedAuthorityFixture(), { deployment, learning } = f;
-  const runtime = await communityRuntime(), { db } = runtime;
+/** With `site`, the community that published real songs, read as installed. */
+async function installation(managed = true, site?: Awaited<ReturnType<typeof web2FirstSongFixture>>) {
+  const f = installedAuthorityFixture(), deployment = site?.application.deployment ?? f.deployment;
+  const learning = site ? { ...f.learning, karaokeOperator: { ...f.learning.karaokeOperator,
+    origin: deployment.origin, rpcUrl: deployment.rpcUrl,
+    issuerAddress: site.chain.current().publisher as Hex,
+    communityAddress: site.chain.current().controller as Hex } } : f.learning;
+  const runtime = site
+    ? { db: site.application.db, media: site.application.env.MEDIA, dispose: site.close }
+    : await communityRuntime(), { db } = runtime;
   try {
-    for (const file of ["0011_manual_rewards.sql", "0014_reward_closure_snapshots.sql",
+    for (const file of [...(site ? [] : ["0011_manual_rewards.sql"]), "0014_reward_closure_snapshots.sql",
       "0024_reward_claim_expiry.sql", "0030_quicknet.sql", "0032_drawing_sender.sql"]) {
       const sql = await readFile(new URL("../apps/community-wizard/infra/migrations/" + file, import.meta.url), "utf8");
       await db.batch(sql.replace(/--[^\n]*/g, "").split(";").map((s) => s.trim()).filter(Boolean)
@@ -112,7 +123,8 @@ async function installation(managed = true) {
     const op = learning.karaokeOperator, directory = deployment.directoryProfile;
     const recognition = { schema: "pirate.recognition-profile/1" as const, namespace: hashText("namespace"),
       origin: "https://recognition.example", signer: ("0x" + "3a".repeat(20)) as Hex, providerBindingSha256: hashText("provider") };
-    const config = parseWeb2Configuration({
+    // The song community has no learning contract yet. A drawing needs one named.
+    const config = site ? { ...site.chain.current(), learningRecords: learning.contract } : parseWeb2Configuration({
       schema: "pirate.community-config/4", chainId: 6343, directory: directory.directory,
       communityKey: directory.communityKey, communityId: directory.communityId,
       installationId: directory.installationId, configurationRevision: 2, postsContract: deployment.posts.address,
@@ -172,9 +184,12 @@ async function installation(managed = true) {
     const ports: CommunityDependencies = {
       deployment, configuration: async () => config, freshConfiguration: async () => config,
       verifyLogin: async () => true, creatorHealth: async () => false, now,
-      publicReads: { profile: publicPostsProfile(deployment), client } as CommunityDependencies["publicReads"],
+      publicReads: (site ? {
+        profile: publicPostsProfile(deployment), client: site.chain.client,
+        transport: communityIpfsTransport(deployment), contentCache: publicIpfsCache(runtime.media),
+      } : { profile: publicPostsProfile(deployment), client }) as CommunityDependencies["publicReads"],
       rewards: { chain, quicknetFetch: anchors.request,
-        songs: async () => [{ songKey, title: "Scheduled song" }] },
+        ...(site ? {} : { songs: async () => [{ songKey, title: "Scheduled song" }] }) },
       privateDance: async () => ({ communityId: config.communityId, privateV2: { policyHash },
         requireSpace: async () => {}, tick: () => media.tick() }) as unknown as CommunityPrivateDance,
     };
@@ -202,8 +217,8 @@ async function installation(managed = true) {
         .all<{ kind: string }>()).results.map((r) => r.kind),
       fund: () => post("/api/operator/rewards/funding", { id: "funding_1", hash: deposit, logIndex: 2,
         kind: "prefunding", sourceUsdcAtomic: "0", sourceTransactionHash: null, feeUsdcAtomic: "0" }),
-      open: () => post("/api/operator/rewards/drawings",
-        { action: "open", offerId: "drawing_01", songKey, opensAt, cutoffAt }),
+      open: (song: string = songKey) => post("/api/operator/rewards/drawings",
+        { action: "open", offerId: "drawing_01", songKey: song, opensAt, cutoffAt }),
       dispose: runtime.dispose,
     };
   } catch (error) {
@@ -255,6 +270,30 @@ test("scheduled runs attach, close and seal an opened drawing past stalled media
   assert.equal(await f.one("SELECT seal_hash AS v FROM reward_anchor_slots"), f.anchors.sent[1].hash);
   assert.ok(f.anchors.sent.every((tx) => tx.nonce === 7 || tx.nonce === 8));
   assert.equal(await f.one("SELECT COUNT(*) AS v FROM reward_payments"), 0);
+});
+
+test("a drawing opens on a published song whose lyrics file cannot be read", { timeout: 180000 }, async (t) => {
+  const site = await web2FirstSongFixture({ http: true, authorizationVersion: 2, lyrics: "One line\nAnother line" });
+  let close = site.close;
+  t.after(() => close());
+  const { submissionId } = await site.publish(await site.login()),
+    { db, env, fetch: call } = site.application,
+    { post_id: postId } = (await db.prepare("SELECT post_id FROM media_submissions WHERE submission_id=?")
+      .bind(submissionId).first<{ post_id: Hex }>())!,
+    { post } = await (await call(`/api/public/posts/${postId}/proof`)).json() as {
+      post: { communityId: Hex; postsContract: Hex; media: { role: string; uri: string; sha256: Hex }[] } },
+    file = post.media.find((media) => media.role === "lyrics")!;
+  assert.ok(site.chain.contents.delete(file.uri.slice(7)));
+  await env.MEDIA.delete(publicIpfsCacheKey(file.uri, file.sha256));
+
+  const f = await installation(true, site);
+  close = f.dispose;
+  await f.fund();
+  const song = songKeyOf({ chainId: 6343, posts: post.postsContract, communityId: post.communityId, postId });
+  await f.open(song);
+  assert.equal(await f.one("SELECT json_extract(terms_json,'$.songKey') AS v FROM reward_drawing_intents"), song);
+  assert.deepEqual(await f.kinds(), ["open"]);
+  assert.equal(f.anchors.sent.length, 1);
 });
 
 test("overlapping runs resend one stored seal after its deadline and release the prize once",
