@@ -450,6 +450,11 @@ async function optionalPrivateBytes(
   }
 }
 
+/** The manifest has a record for each stored object, so its size has no limit.
+ * The journal pins its digest. */
+const backupManifestBytes = (path: string) =>
+  optionalPrivateBytes(path, Number.POSITIVE_INFINITY);
+
 async function writeAtomicPrivateJson(path: string, value: unknown) {
   await writeAtomicPrivateBytes(path, Buffer.from(JSON.stringify(value) + "\n"));
 }
@@ -4346,7 +4351,7 @@ async function runWeb2StatePreservingUpgrade(
     });
     if (predecessor) {
       verifyHopArchive(createdBackup.manifest, journal.predecessorDigest!, upgradeDigest);
-      const bytes = await optionalPrivateBytes(createdBackup.manifestPath, 16 * 1024 ** 2);
+      const bytes = await backupManifestBytes(createdBackup.manifestPath);
       insist(bytes && hash(bytes) === createdBackup.manifestSha256,
         "web2_restore_backup_manifest_digest_mismatch", 409);
     }
@@ -4389,7 +4394,7 @@ async function runWeb2StatePreservingUpgrade(
       if (predecessor) verifyHopArchive(verified.manifest, journal.predecessorDigest!, upgradeDigest);
     } else if (predecessor) {
       // D1 may already have advanced. Check only the immutable manifest here.
-      const bytes = await optionalPrivateBytes(backupInfo.manifestPath, 16 * 1024 ** 2);
+      const bytes = await backupManifestBytes(backupInfo.manifestPath);
       insist(bytes && hash(bytes) === backupInfo.manifestSha256, "web2_restore_backup_manifest_digest_mismatch", 409);
       verifyHopArchive(JSON.parse(bytes.toString("utf8")), journal.predecessorDigest!, upgradeDigest);
     }
@@ -5749,7 +5754,7 @@ export async function inspectWeb2UpgradeStatus(inputs: {
         (!successorPolicy || (restoreJournal.targetGeneration === successorPolicy.generation &&
           restoreJournal.successorPolicyDigest === canonicalDigest(inputs.successorPolicy))),
         conflict, 409);
-      const bytes = await optionalPrivateBytes(restoreJournal.backupManifestPath, 16 * 1024 ** 2);
+      const bytes = await backupManifestBytes(restoreJournal.backupManifestPath);
       insist(bytes && hash(bytes) === restoreJournal.backupManifestSha256, conflict, 409);
       const manifest = JSON.parse(bytes.toString("utf8")) as Web2PreMigrationBackupManifest;
       insist(manifest.previousGeneration === priorPolicy.generation &&
@@ -7628,18 +7633,11 @@ async function runPreSwapWeb2RestoreAbort(
     409,
   );
 
-  const manifestFile = await privateFile(
+  const manifestBytes = await backupManifestBytes(
     restoreJournal.backupManifestPath,
-    16 * 1024 ** 2,
   );
-  let manifestBytes: Buffer;
-  try {
-    manifestBytes = await manifestFile.readFile();
-  } finally {
-    await manifestFile.close();
-  }
   insist(
-    hash(manifestBytes) === restoreJournal.backupManifestSha256,
+    manifestBytes && hash(manifestBytes) === restoreJournal.backupManifestSha256,
     "web2_restore_backup_manifest_mismatch",
     409,
   );

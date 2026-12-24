@@ -681,6 +681,8 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
         ? { title: "Couldn’t check the purchase", line: "Nothing started." }
         : prior
           ? resumeRefused(failure, resumed)
+          : errorCode(failure) === "live_disk_full"
+          ? { title: "No room for a live", line: "Your payment is kept. Make room on the server, then try again." }
           : { title: "Couldn’t go live", tone: "failed", line: "Try again in a moment." });
       if (!broadcast()) void refreshActive();
     }

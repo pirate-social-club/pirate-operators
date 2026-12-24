@@ -29,7 +29,7 @@ type Estimate = { state: "estimate"; action: Action; feeWei: bigint; validUntilM
 type Submission = { state: "pending" | "unknown"; action: Action; hash?: string };
 type Block = "cancelled" | "hidden" | "stale" | "expired" | "changed" | "check_required" |
   "account" | "chain" | "not_eoa" | "token_balance" | "allowance" | "gas_balance" |
-  "unavailable" | "rejected" | "approval_failed" | "settling" | "price_changed";
+  "unavailable" | "rejected" | "approval_failed" | "settling" | "price_changed" | "disk_full";
 
 export type WalletResult = Estimate | Submission |
   { state: "purchase_mined" | "purchase_failed"; hash: string } |
@@ -144,11 +144,12 @@ export function createLiveStorageWallet(options: WalletOptions) {
     }
 
     async function refresh() {
-      // Every refresh precedes a dispatch, so either refusal leaves nothing pending.
+      // Every refresh precedes a dispatch, so each refusal leaves nothing pending.
       const fresh = await wait(() => readCurrent(active)).catch((error: unknown) => {
         const code = error && typeof error === "object" && "code" in error ? error.code : undefined;
         if (code === "live_quote_settling") throw new Stop("settling");
         if (code === "live_quote_changed") throw new Stop("price_changed");
+        if (code === "live_disk_full") throw new Stop("disk_full");
         throw error;
       });
       try {

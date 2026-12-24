@@ -5,6 +5,7 @@ import { atStage, atStageSync } from "../moderation/failure-stage.ts";
 import { providerFetch, providerJson, type ProviderDeadlineTimer, type ProviderResponse, type ProviderTransport } from "../moderation/provider-http.ts";
 import type { RecognitionWindow } from "./canonical-intent.ts";
 import type { AcceptedIntent } from "./intent.ts";
+import { providerAnswer } from "./provider-answers.ts";
 import type { RecognitionStore } from "./store.ts";
 /** Raw receipt is durably retained by identifyMp3's receipt callback before interpretation. */
 export interface OriginalIdentification {
@@ -56,23 +57,21 @@ export function originalIdentification(options:{credentials:AcrCredentials;trans
 }
 /** What one saved identification answer establishes.
  * conclusive: the provider reported a match or no match.
- * transient: 429, any 5xx, or a success that is not JSON. It says nothing about
- *   the song, and an identification changes nothing at the provider, so the same
+ * transient: every other status or code, a success that is not JSON, or none.
+ *   The service is at fault. It says nothing about the song, and an identification changes nothing at the provider, so the same
  *   lookup may be repeated.
- * inconclusive: a definite answer without an identification, such as code 2004.
- * invalid: altered or unreadable. It supports no decision. */
+ * inconclusive: code 2004, the audio has no fingerprint.
+ * invalid: altered. It supports no decision. */
 export type IdentificationAnswer = "conclusive" | "transient" | "inconclusive" | "invalid";
 export function identificationAnswer(receipt:ProviderResponse):IdentificationAnswer {
   if(!Number.isInteger(receipt.status) || typeof receipt.contentType!=="string" || typeof receipt.body!=="string" ||
     hashText(receipt.body)!==receipt.bodySha256) return "invalid";
-  if(receipt.status===429 || (receipt.status>=500 && receipt.status<=599)) return "transient";
-  if(receipt.status<200 || receipt.status>=300) return "inconclusive";
-  let body:Record<string,unknown>;
-  try {body=providerJson(receipt);} catch {return "transient";}
-  const status=body.status, code=typeof status==="object" && status!==null ? (status as {code?:unknown}).code : undefined;
-  if(code===0 || code===1001) return "conclusive";
-  return Number.isSafeInteger(code) ? "inconclusive" : "invalid";
+  if(providerAnswer("lookup",receipt).cause==="service") return "transient";
+  return object(object(providerJson(receipt)).status).code===2004 ? "inconclusive" : "conclusive";
 }
+/** Saved in place of an answer that never came. A lookup changes nothing at the
+ * provider, so it is asked again like one whose answer was no use. */
+export const NO_ANSWER:ProviderResponse={status:0,contentType:"",requestId:null,body:"",bodySha256:hashText("")};
 /** An answer superseded by a repeat of the same lookup, kept beside the newer one. */
 export interface SupersededAnswer {
   startedAt:number; status:number; contentType:string; requestId:string|null; bodySha256:string;
@@ -133,14 +132,26 @@ export function lookupRepeat(call:{state:string;receipt_json:string|null;started
     requestId:saved.requestId,bodySha256:saved.bodySha256,body:saved.body.length<=KEPT_BODY&&attempts.filter(a=>a.body!==null).length<KEPT_BODIES?saved.body:null,
     ...(commercialMatch(saved)?{music:true as const}:{})}]};
 }
-/** Only a raw no-match permits a new enrollment. The adapter's video-only
- * fallback is not a no-match here. Validate all rows before using any hit. */
+/** The recording a heard file was stored for: by our marker, or by its title. */
+export function markedRecording(row:Record<string,unknown>,meta:Record<string,unknown>):string|null {
+  if(typeof meta.recording_id==="string") return meta.recording_id;
+  const title=typeof row.title==="string"?/^pirate-([0-9a-f]{64})$/.exec(row.title):null;
+  return title?`0x${title[1]}`:null;
+}
+/** A success that lists no music and no file of ours, or only video sound. */
+function namesNothing(metadata:unknown) {
+  const lists=object(metadata??{});
+  return [lists.music??[],lists.custom_files??[]].every(rows=>Array.isArray(rows)&&rows.every(row=>row?.user_defined?.content_type==="video_audio"));
+}
+/** Only a no-match permits a new enrollment, and a match that names nothing that
+ * counts is one. Validate all rows before using any hit. */
 export function originalMatches(receipt:ProviderResponse) {
   const body=providerJson(receipt), code=object(body.status).code;
   if(code===1001) return null;
   insist(code===0,"recognition_original_inconclusive",409);
+  if(namesNothing(body.metadata)) return null;
   insist(parseAcrResponse(receipt).code===0,"recognition_candidates_invalid",503);
-  const metadata=object(body.metadata), privateIds:string[]=[];
+  const metadata=object(body.metadata), privateIds:string[]=[], marks:unknown[]=[];
   let music=false;
   for(const kind of ["music","custom_files"]) {
     const rows=metadata[kind]??[];
@@ -150,11 +161,27 @@ export function originalMatches(receipt:ProviderResponse) {
       insist(typeof row.acrid==='string'&&row.acrid.trim().length>0,"recognition_candidates_invalid",503);
       if(meta.content_type==='video_audio') continue;
       if(kind==="music") music=true;
-      else privateIds.push(row.acrid);
+      else {privateIds.push(row.acrid);marks.push(markedRecording(row,meta));}
     }
   }
   insist(music||privateIds.length>0,"recognition_original_ambiguous",409);
-  return {music,privateIds};
+  return {music,privateIds,marks};
+}
+/** The private hits that are still a recording of this service. A file that was
+ * removed, or was left behind when its song ended, can still be heard for a
+ * while. Nothing is published from it, so it stands in nobody's way: neither
+ * its author, who posts the song again, nor anybody else. A second file of a
+ * recording that is ready counts as that recording. A hit the service does not
+ * know at all is kept, and decides nothing. */
+export async function standingHits(db:D1Database,namespace:string,hits:{privateIds:string[];marks:unknown[]}) {
+  if(!hits.privateIds.length) return [];
+  const {results}=await db.withSession("first-primary").prepare(`SELECT CASE
+        WHEN k.state<>'deleted' THEN h.value WHEN m.state='ready' THEN m.provider_match_id
+        WHEN k.state='deleted' OR m.state='deleted' THEN NULL ELSE h.value END AS id
+      FROM json_each(?1) h LEFT JOIN shared_recognition_recordings k ON k.namespace=?2 AND k.provider_match_id=h.value
+      LEFT JOIN shared_recognition_recordings m ON m.namespace=?2 AND m.recording_id=json_extract(?3,'$['||h.key||']') ORDER BY h.key`)
+    .bind(JSON.stringify(hits.privateIds),namespace,JSON.stringify(hits.marks)).all<{id:string|null}>();
+  return [...new Set(results.flatMap(r=>r.id===null?[]:[r.id]))];
 }
 /** Only one unambiguous private recording can authorize same-creator reuse.
  * The refusal write independently checks every private hit under the gate. */
@@ -162,8 +189,10 @@ export async function originalDisposition(store:RecognitionStore,intent:Accepted
   const hits=originalMatches(receipt);
   if(earlierCommercialMatch(receipt)) return "music_match" as const;
   if(!hits) return null;
-  if(!hits.music && hits.privateIds.length===1) {
-    const r=await store.matched(hits.privateIds[0]!);
+  const standing=await standingHits(store.database,store.namespace,hits);
+  if(!hits.music && !standing.length) return null;
+  if(!hits.music && standing.length===1) {
+    const r=await store.matched(standing[0]!);
     insist(r,"recognition_original_ambiguous",409);
     if(r.creator_key===intent.creatorKey) return {id:r.recording_id,evidence:hashJson(receipt)};
   }

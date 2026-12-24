@@ -3,10 +3,12 @@ import { canonical, CommunityError, exact, hashJson, hashText, insist, integer, 
 import { authorizeRecognitionRequest, recognitionAuthority, type RecognitionAuthority, type RecognitionAction } from "../packages/recognition/authorization.ts";
 import { acceptedIntent, recognitionProfile, reservationId, type AcceptedIntent, type PostingBinding, type RecognitionProfile } from "../packages/recognition/intent.ts";
 import { RecognitionStore } from "../packages/recognition/store.ts";
-import { ReservationStore, type ReservationSnapshot } from "../packages/recognition/reservation-store.ts";
-import { ORIGINAL_UNRESOLVED, signReservation, type ReservationReceipt } from "../packages/recognition/reservation-receipt.ts";
-import { LOOKUP_REPEAT_DELAYS_MS, lookupRepeat, originalDisposition, type OriginalIdentification } from "../packages/recognition/original-identification.ts";
+import { DAILY_SONGS, ReservationStore, type ReservationSnapshot } from "../packages/recognition/reservation-store.ts";
+import {ENOUGH_HEADER,ENOUGH_IDENTIFIED,ORIGINAL_UNRESOLVED, signReservation, type ReservationReceipt} from "../packages/recognition/reservation-receipt.ts";
+import { LOOKUP_REPEAT_DELAYS_MS, lookupRepeat, NO_ANSWER, originalDisposition, type OriginalIdentification } from "../packages/recognition/original-identification.ts";
 import { ABANDONED_AFTER_MS, refuseUnresolved, UNANSWERED_AFTER_MS } from "../packages/recognition/operator-recovery.ts";
+import { isOfCommunity, ofCommunity } from "../packages/recognition/provider-answers.ts";
+import { endFailedEnrollment } from "../packages/recognition/failed-enrollment.ts";
 import { logGateAlert, type RecognitionGateAlertSink } from "../packages/recognition/gate-watch.ts";
 import type { VerifiedPublication } from "../packages/recognition/model.ts";
 import { noteRecognitionFailure, recognitionFailureEvent, recognitionReservationTimingEvent, reportRecognitionFailure, reportRecognitionReservationTiming, type RecognitionFailureSink, type RecognitionFailureStage, type RecognitionReservationTimingSink } from "../packages/recognition/failure-diagnostics.ts";
@@ -14,6 +16,14 @@ import type { CanonicalAttemptObserver } from "../packages/recognition/canonical
 
 export const RESERVATION_REQUEST_BUDGET_MS = 24_000;
 export const RESERVATION_HEAVY_WRITE_BUDGET_MS = 20_000;
+/** How long a status question about a song that is still being recognized is
+ * held, so that it is answered when the song is ready rather than at the
+ * community's next question. A community delivers its jobs one after another
+ * and gives up on an answer after 30 seconds, so this stays short. */
+export const STATUS_HOLD_MS = 8_000;
+const STATUS_LOOK_MS = 1_000;
+/** Recognition is still under way: the answer "not yet" permits nothing. */
+const underWay=(r:Pick<ReservationSnapshot,"state">)=>r.state==='queued'||r.state==='identification_unknown'||r.state==='enrollment_pending';
 
 export interface ReservationAttempt {
   readonly authority:RecognitionAuthority;
@@ -38,14 +48,17 @@ export interface SharedReservationPorts {
   verifyIntent(authority:RecognitionAuthority,jobId:string):Promise<AcceptedIntent>;
   verifyPosting(authority:RecognitionAuthority,intent:AcceptedIntent,posting:unknown):Promise<PostingBinding>;
   verifyPublication(authority:RecognitionAuthority,intent:AcceptedIntent,posting:PostingBinding):Promise<VerifiedPublication>;
-  verifyCancellation(authority:RecognitionAuthority,intent:AcceptedIntent):Promise<string>;
   original:OriginalIdentification;
   quotas:{service:number;community:number};
+  /** New songs each community may have looked up in 24 hours. */
+  dailySongs?:number;
   wake(reservationId:string):Promise<void>;
   wakeRecording(recordingId:string):Promise<void>;
   now?:()=>number;
   /** Soft request deadline checked before external awaits prior to D1 writes. */
   requestBudgetMs?:number;
+  /** Overrides STATUS_HOLD_MS; zero answers at once. */
+  statusHoldMs?:number;
   /** Allowlisted failure events; defaults to one JSON line on console.error. */
   diagnostics?:RecognitionFailureSink;
   /** Allowlisted per-request timing events; defaults to one JSON line on console.info. */
@@ -69,6 +82,7 @@ export function sharedReservationService(ports:SharedReservationPorts) {
     store=()=>new ReservationStore(ports.db,profile.namespace);
   insist(ports.signer.address.toLowerCase()===profile.signer,"recognition_signing_pin_mismatch",503);
   integer(ports.quotas.service,1,1000000);integer(ports.quotas.community,1,1000000);
+  const dailySongs=integer(ports.dailySongs??DAILY_SONGS,1,1000000);
   const validateAuthority=(loaded:RecognitionAuthority|null)=>{
     const a=loaded?recognitionAuthority(loaded):null;
     insist(a?.enabled&&a.namespace===profile.namespace&&a.profileSha256===profile.sha256,"recognition_pairing_changed",403);return a;
@@ -79,9 +93,10 @@ export function sharedReservationService(ports:SharedReservationPorts) {
     insist(canonical(acceptedIntent(await ports.verifyIntent(a,p.jobId)))===canonical(p),"recognition_intent_changed",403);
     insist(canonical(await authority(a.communityId))===canonical(a),"recognition_pairing_changed",403);
   };
-  /** Ends the song if its lookup can no longer be finished. */
+  /** Ends the song if its lookup or its enrollment can no longer be finished. */
   const refused=async(s:ReservationStore,r:ReservationSnapshot)=>{
-    const done=await refuseUnresolved(ports.db,r,await s.call(r.reservation_id),r.catalog_revision,now());
+    const done=r.state==='enrollment_pending'?await endFailedEnrollment(ports.db,profile.namespace,r.reservation_id,now())
+      :await refuseUnresolved(ports.db,r,await s.call(r.reservation_id),r.catalog_revision,now());
     if(!done) return false;
     try {(ports.gateAlerts??logGateAlert)({event:"recognition_gate_alert",reservationId:r.reservation_id,status:"refused",reason:done.reason,heldMs:done.ageMs});}
     catch { /* The saved refusal stands without its log line. */ }
@@ -101,24 +116,39 @@ export function sharedReservationService(ports:SharedReservationPorts) {
     const p=acceptedIntent(JSON.parse(r.intent_json));
     // What this database alone decides comes first: a community that cannot be
     // reached, or an ended permission, must hold up nobody else.
-    if(r.state==='queued') await s.yieldUndispatched(p);
+    if(r.state==='queued') {
+      await s.yieldUndispatched(p);
+      // Over its number of a day the song only waits, and costs nothing.
+      if(!await s.roomToday(id,dailySongs,now())) return "catalog_pending";
+    }
     else if(r.state==='identification_unknown') {
+      let saved=await s.call(id);
+      if(saved?.state==='unknown'&&now()-saved.started_at>=UNANSWERED_AFTER_MS) {
+        await s.received(id,saved.operation_id,NO_ANSWER,now());
+        saved=await s.call(id);
+      }
       if(await refused(s,r)) return 'held';
-      const saved=await s.call(id),again=saved?lookupRepeat(saved,now(),r.catalog_revision):null;
+      const again=saved?lookupRepeat(saved,now(),r.catalog_revision):null;
       if(saved&&again&&again.kind!=='none') await s.yieldWaiting(id,saved);
       if(again?.kind==='waiting') return "catalog_pending";
       if(again?.kind==='due') await s.requireOpen(id);
+    } else if(r.state==='enrollment_pending'&&r.recording_state==='failed'&&await refused(s,r)) {
+      // Its file goes next: until then no other song is identified.
+      await ports.wakeRecording(r.recording_id!);
+      return 'held';
     }
-    const attempt=ports.beginAttempt?await ports.beginAttempt(community):null;
-    const a=attempt?validateAuthority(attempt.authority):await authority(community);
-    const verifyIntentAndAuthority=async()=>{
+    const {attempt,a}=await ofCommunity(async()=>{
+      const attempt=ports.beginAttempt?await ports.beginAttempt(community):null;
+      return {attempt,a:attempt?validateAuthority(attempt.authority):await authority(community)};
+    });
+    const verifyIntentAndAuthority=()=>ofCommunity(async()=>{
       if(attempt) {
         insist(canonical(acceptedIntent(await attempt.verifyIntent(p.jobId)))===canonical(p),"recognition_intent_changed",403);
         await attempt.verifyFreshAuthority();
       } else {
         await fresh(a,p);
       }
-    };
+    });
     // Before the provider: the site proves the intent within its authorization,
     // and the final check asks for it again. The pairing is this service's own.
     const beforeProvider=async(check:'freshness'|'final')=>{
@@ -128,8 +158,10 @@ export function sharedReservationService(ports:SharedReservationPorts) {
     let refreshedBeforeReady=false;
     // Any other state goes straight to the live question before refreshReady.
     if(r.state==='queued'||r.state==='identification_unknown') {
-      if(attempt) insist(canonical(acceptedIntent(await attempt.verifyIntent(p.jobId)))===canonical(p),"recognition_intent_changed",403);
-      else await fresh(a,p);
+      await ofCommunity(async()=>{
+        if(attempt) insist(canonical(acceptedIntent(await attempt.verifyIntent(p.jobId)))===canonical(p),"recognition_intent_changed",403);
+        else await fresh(a,p);
+      });
       stage='journal_begin';
       let call=await s.call(id);operationId=call?.operation_id;
       if(!call) {
@@ -171,7 +203,7 @@ export function sharedReservationService(ports:SharedReservationPorts) {
           // twice, and publishing needs a valid permission of its own.
           await beforeProvider(check);
           insist(!(await s.call(id)),"recognition_original_journal_changed",409);
-        },{dispatching:()=>s.dispatch(id,start.operation_id,start.request_sha256,now()),release:()=>s.release(id,start.operation_id)});
+        },{dispatching:()=>s.dispatch(id,start.operation_id,start.request_sha256,now(),dailySongs),release:()=>s.release(id,start.operation_id)});
         call=await s.call(id);
         insist(call?.operation_id===start.operation_id,"recognition_original_journal_changed",409);
       }
@@ -208,13 +240,19 @@ export function sharedReservationService(ports:SharedReservationPorts) {
       refreshedBeforeReady=true;
       const enrolled=await s.disposition(p,call,matched);
       if(enrolled.recording_id) await ports.wakeRecording(enrolled.recording_id);
+      // A new recording has its upload still to come, so nothing can be ready.
+      if(enrolled.recording_state!=='ready') return "catalog_pending";
     }
     stage='ready_refresh';
-    if(attempt && refreshedBeforeReady) await attempt.verifyFreshAuthority();
+    if(attempt && refreshedBeforeReady) await ofCommunity(()=>attempt.verifyFreshAuthority());
     else await verifyIntentAndAuthority();
     const current=await s.refreshReady(id,community);
     return current?.state==='ready'?"ready":"catalog_pending";
-    } catch(error) {noteRecognitionFailure(error,{stage,reservationId:id,operationId});throw error;}
+    } catch(error) {
+      // It must not hold up the others while its community stays away.
+      if(isOfCommunity(error)) await store().yieldAway(id,now()).catch(()=>{});
+      noteRecognitionFailure(error,{stage,reservationId:id,operationId});throw error;
+    }
   };
   return {
     run,
@@ -280,7 +318,8 @@ export function sharedReservationService(ports:SharedReservationPorts) {
             await fresh(a,p);
           }
         };
-        exact(body,["jobId",...(action==='intent_bind'||action==='intent_commit'?["posting"]:[])]);
+        const cancelling=action==='intent_cancel';
+        exact(body,["jobId",...(action==='intent_bind'||action==='intent_commit'?["posting"]:[]),...(cancelling&&"intent" in body?["intent"]:[])]);
         stage='intent_read';
         // Once a song is ready, its stored intent stands in for the first of two
         // equal questions to the community. The receipt fence still asks the last
@@ -288,8 +327,14 @@ export function sharedReservationService(ports:SharedReservationPorts) {
         // compares it with the live one in the posting and again before its write.
         const jobId=text(body.jobId,128),stored=action==='intent_status'||action==='intent_bind'?await s.pastRecognition(a.communityId,jobId):null,
           past=action==='intent_bind'&&stored?.state==='committed'?null:stored;
-        const p=acceptedIntent(past?JSON.parse(past.intent_json):await measure('intentMs',()=>readIntent(jobId)));
-        insist(p.communityId===a.communityId&&p.communityOrigin===a.communityOrigin&&p.configurationRevision===a.configurationRevision&&
+        // A site no longer answers for a song it has ended. Its publisher signed
+        // this request, and the intent is the one that was accepted here.
+        const ended=cancelling?await s.acceptedJob(a.communityId,jobId)??("intent" in body?acceptedIntent(body.intent):null):null;
+        insist(!cancelling||ended,"recognition_reservation_not_found",404);
+        const p=ended??acceptedIntent(past?JSON.parse(past.intent_json):await measure('intentMs',()=>readIntent(jobId)));
+        insist(!cancelling||p.jobId===jobId,"recognition_reservation_conflict",409);
+        insist(p.communityId===a.communityId&&p.communityOrigin===a.communityOrigin&&
+          (cancelling?p.configurationRevision<=a.configurationRevision:p.configurationRevision===a.configurationRevision)&&
           p.namespace===profile.namespace&&p.profileSha256===profile.sha256,"recognition_intent_scope_mismatch",403);
         const id=reservationId(p);reservation=id;
         insist(!past||(past.reservation_id===id&&p.jobId===jobId),"recognition_reservation_conflict",409);
@@ -301,7 +346,7 @@ export function sharedReservationService(ports:SharedReservationPorts) {
           writeStarted=true;
           r=await measure('writeMs',async()=>{const accepted=await s.accept(p);await ports.wake(id);return accepted;});
         } else {stage='reservation_read';r=await s.snapshot(id,a.communityId);}
-        if(action==='intent_status'&&!r) {
+        if((action==='intent_status'||cancelling)&&!r) {
           // A joined snapshot can disappear while a reservation still exists.
           // Check both original unique identities directly on a fresh primary.
           const absent=async()=>await ports.db.withSession('first-primary').prepare(`SELECT reservation_id FROM shared_recognition_reservations
@@ -319,7 +364,7 @@ export function sharedReservationService(ports:SharedReservationPorts) {
           const receipt=await measure('signMs',()=>signReservation(ports.signer,payload));
           stage='receipt_fence';
           await measure('fenceMs',async()=>{
-            await verifyFreshIntentAndAuthority(p);
+            await (cancelling?verifyFreshAuthority():verifyFreshIntentAndAuthority(p));
             insist(await absent()&&payload.expiresAt>Math.floor(now()/1000),"recognition_reservation_changed",409);
           });
           emitTiming('ok',200);
@@ -351,19 +396,27 @@ export function sharedReservationService(ports:SharedReservationPorts) {
             r=await measure('writeMs',()=>s.promote(p,posting,publication));
           }
         } else if(action==='intent_cancel') {
-          stage='cancellation_verify';
-          const evidence=await measure('verifyMs',()=>ports.verifyCancellation(a,p));
           stage='freshness';
-          await measure('preWriteMs',()=>verifyFreshIntentAndAuthority(p));
+          await measure('preWriteMs',verifyFreshAuthority);
           stage='reservation_write';
           writeStarted=true;
           r=await measure('writeMs',async()=>{
-            await s.cancel(p,evidence);
+            await s.cancel(p,hashJson({cancelled:id,requestSha256:wireHash}));
             const next=await s.snapshot(id,a.communityId);
             if(next?.recording_id) await ports.wakeRecording(next.recording_id);
             return next;
           });
-        } else if(!past) {stage='reservation_read';r=await s.refreshReady(id,a.communityId);}
+        } else if(!past) {
+          stage='reservation_read';
+          r=await s.refreshReady(id,a.communityId);
+          const enough=request.headers.get(ENOUGH_HEADER)===ENOUGH_IDENTIFIED;
+          if(action==='intent_status') for(let left=ports.statusHoldMs??STATUS_HOLD_MS;left>0&&r&&underWay(r)&&r.recording_state!=='failed'&&
+            !(enough&&r.state==='enrollment_pending');left-=STATUS_LOOK_MS) {
+            await new Promise(resolve=>setTimeout(resolve,Math.min(left,STATUS_LOOK_MS)));
+            r=await s.snapshot(id,a.communityId);
+            if(r?.state==='enrollment_pending'&&r.recording_state==='ready') r=await s.refreshReady(id,a.communityId);
+          }
+        }
         insist(r,"recognition_reservation_not_found",404);
         const state=await s.receiptState(p,r);
         // An operator refusal names no recording: this song never gained one, and
@@ -384,8 +437,11 @@ export function sharedReservationService(ports:SharedReservationPorts) {
           insist(canonical(publication)===r.publication_json,"recognition_published_facts_changed",409);
         }
         stage='receipt_fence';
-        await measure('fenceMs',async()=>{
-          await verifyFreshIntentAndAuthority(p);
+        // "Not yet" lets the community post nothing, so it needs no second proof,
+        // and a song that has moved on meanwhile does not make it an error. An
+        // identified song's files are stored on the pinner's own proof.
+        if(!((action==='intent_status'||action==='intent_reserve')&&underWay(r))) await measure('fenceMs',async()=>{
+          await (cancelling?verifyFreshAuthority():verifyFreshIntentAndAuthority(p));
           insist(canonical(await s.snapshot(id,a.communityId))===before&&payload.expiresAt>Math.floor(now()/1000),"recognition_reservation_changed",409);
         });
         const status=r.state==='committed'||r.state==='ready'||r.state==='committing'?200:202;
@@ -410,10 +466,11 @@ export function sharedReservationService(ports:SharedReservationPorts) {
         WHERE r.namespace=? AND r.state='identification_unknown' ORDER BY r.reservation_id>=? DESC,r.reservation_id LIMIT 500`)
         .bind(profile.namespace,start).all<{id:string;community:string;state:string;started_at:number;repeats:number;since:number}>();
       const others=await primary.prepare(`SELECT reservation_id AS id,reservation_id IN (SELECT reservation_id FROM shared_recognition_original_gate WHERE namespace=?) AS holds
-        FROM shared_recognition_reservations WHERE namespace=? AND (state IN ('queued','enrollment_pending')
-          OR (state='identification_unknown' AND reservation_id IN (SELECT reservation_id FROM shared_recognition_original_gate WHERE namespace=?)))
+        FROM shared_recognition_reservations WHERE namespace=? AND (state='enrollment_pending'
+          OR (state='queued' AND community_id NOT IN (${ReservationStore.fullToday}))
+          OR (state IN ('queued','identification_unknown') AND reservation_id IN (SELECT reservation_id FROM shared_recognition_original_gate WHERE namespace=?)))
         ORDER BY holds DESC,state='enrollment_pending' DESC,reservation_id>=? DESC,reservation_id LIMIT ${WOKEN}`)
-        .bind(profile.namespace,profile.namespace,profile.namespace,start).all<{id:string;holds:number}>();
+        .bind(profile.namespace,profile.namespace,...ReservationStore.fullTodayBinds(profile.namespace,dailySongs,at),profile.namespace,start).all<{id:string;holds:number}>();
       const ending:string[]=[],due:string[]=[],perCommunity=new Map<string,number>();
       for(const c of lookups.results) {
         const delay=LOOKUP_REPEAT_DELAYS_MS[c.repeats];

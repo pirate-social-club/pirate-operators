@@ -1,5 +1,5 @@
 import { canonical, hashJson, hashText, insist } from "../community/common.ts";
-import { earlierCommercialMatch, identificationAnswer, originalMatches, supersededAnswers, type SupersededAnswer } from "./original-identification.ts";
+import { earlierCommercialMatch, identificationAnswer, originalMatches, standingHits, supersededAnswers, type SupersededAnswer } from "./original-identification.ts";
 import { gateEvent, hasGateHistory } from "./gate-watch.ts";
 import type { ProviderResponse } from "../moderation/provider-http.ts";
 import { operatorResolved } from "./operator-recovery.ts";
@@ -27,14 +27,29 @@ function musicEvidence(p: AcceptedIntent, call: OriginalCall, earlier: boolean) 
   const operation=originalOperationId(reservationId(p)), request=hashJson({intent:hashJson(p),operation});
   insist(call.state==="received" && call.receipt_json && call.operation_id===operation &&
     call.request_sha256===request,"recognition_original_unknown",409);
-  const receipt=JSON.parse(call.receipt_json), hits=earlier?{privateIds:[] as string[]}:originalMatches(receipt);
+  const receipt=JSON.parse(call.receipt_json), hits=earlier?{privateIds:[] as string[],marks:[] as unknown[]}:originalMatches(receipt);
   insist(hits,"recognition_original_receipt_conflict",409);
   // Keep the internal reason distinct without revealing a private hit on the
   // wire. The refusal remains verifiable after source withdrawal.
   const reason=hits.privateIds.length ? "recognition_original_creator_conflict" : "recognition_music_match";
-  return {digest:hashJson({reason,request,receipt}),privateIds:hits.privateIds};
+  return {digest:hashJson({reason,request,receipt}),hits};
 }
 
+/** New songs of one community that may be looked up in 24 hours, unless the
+ * service's configuration says another number. */
+export const DAILY_SONGS=300;
+const DAY_MS=24*60*60_000;
+/** firstLookupAt() for a call row c. */
+const FIRST_LOOKUP=`COALESCE(CASE WHEN json_valid(c.receipt_json) THEN json_extract(c.receipt_json,'$.attempts[0].startedAt') END,c.started_at)`;
+/** True while the community of one song has had fewer first lookups in the last
+ * 24 hours than it may. A song counts once, from its first lookup: a repeat
+ * keeps that time in its answer. Binds reservation, since, since, limit. */
+const ROOM=`(SELECT count(*) FROM shared_recognition_reservations own
+  JOIN shared_recognition_reservations n ON n.namespace=own.namespace AND n.community_id=own.community_id
+  JOIN shared_recognition_original_calls c ON c.reservation_id=n.reservation_id
+  WHERE own.reservation_id=? AND c.started_at>? AND ${FIRST_LOOKUP}>?)<?`;
+/** How long an answered lookup keeps the gate for a community that is away. */
+export const COMMUNITY_AWAY_ENDS_AFTER_MS=60*60_000;
 export class ReservationStore {
   readonly database: D1Database;
   readonly namespace: string;
@@ -55,6 +70,12 @@ export class ReservationStore {
     return this.database.withSession("first-primary").prepare(`SELECT reservation_id,intent_json,state FROM shared_recognition_reservations
       WHERE namespace=? AND community_id=? AND job_id=? AND state IN ('ready','committing','committed')`)
       .bind(this.namespace,community,jobId).first<Pick<Reservation,"reservation_id"|"intent_json"|"state">>();
+  }
+  /** The intent this service accepted for one job, whatever became of it. */
+  async acceptedJob(community: string, jobId: string) {
+    const row=await this.database.withSession("first-primary").prepare("SELECT intent_json FROM shared_recognition_reservations WHERE namespace=? AND community_id=? AND job_id=?")
+      .bind(this.namespace,community,jobId).first<{intent_json:string}>();
+    return row?acceptedIntent(JSON.parse(row.intent_json)):null;
   }
   async accept(input: AcceptedIntent) {
     const p=acceptedIntent(input), id=reservationId(p);
@@ -95,6 +116,16 @@ export class ReservationStore {
     const row=await this.database.withSession("first-primary").prepare(`SELECT ${ReservationStore.open} AS open`).bind(this.namespace,id,this.namespace).first<{open:number}>();
     insist(row?.open===1,"recognition_catalog_pending",409);
   }
+  /** A look only, as above: dispatching counts again. */
+  async roomToday(id: string, dailySongs: number, now: number) {
+    const row=await this.database.withSession("first-primary").prepare(`SELECT ${ROOM} AS room`).bind(id,now-DAY_MS,now-DAY_MS,dailySongs).first<{room:number}>();
+    return row?.room===1;
+  }
+  /** Communities whose songs all wait for tomorrow. */
+  static readonly fullToday=`SELECT n.community_id FROM shared_recognition_original_calls c JOIN shared_recognition_reservations n ON n.reservation_id=c.reservation_id
+    WHERE n.namespace=? AND c.started_at>? AND ${FIRST_LOOKUP}>?
+    GROUP BY n.community_id HAVING count(*)>=?`;
+  static fullTodayBinds(namespace: string, dailySongs: number, now: number) { return [namespace,now-DAY_MS,now-DAY_MS,dailySongs]; }
   /** Both non-resetting charges, made while the gate is open to this song. The
    * gate itself is taken by dispatch() at the send boundary, so a failure before
    * it sends nothing, holds nobody up and leaves the reservation queued: the next
@@ -147,16 +178,18 @@ export class ReservationStore {
   /** The last step before the provider request: take the gate, journal the call
    * as unknown and move the reservation out of queued, in one transaction.
    * Only one run can insert it; any other run stops here without sending. From
-   * this point an unanswered request is unknown and recovers only from a receipt. */
-  async dispatch(id: string, operation: string, request: string, now: number) {
+   * this point an unanswered request is unknown and recovers only from a receipt.
+   * The community's songs of the last 24 hours are counted here, with the send. */
+  async dispatch(id: string, operation: string, request: string, now: number, dailySongs = DAILY_SONGS) {
+    const room=[id,now-DAY_MS,now-DAY_MS,dailySongs];
     const results=await this.database.batch([
       this.take(id,`EXISTS(SELECT 1 FROM shared_recognition_reservations WHERE reservation_id=? AND state='queued')
-        AND NOT EXISTS(SELECT 1 FROM shared_recognition_original_calls WHERE reservation_id=?)`,[id,id]),
+        AND NOT EXISTS(SELECT 1 FROM shared_recognition_original_calls WHERE reservation_id=?) AND ${ROOM}`,[id,id,...room]),
       this.database.prepare(`INSERT INTO shared_recognition_original_calls(operation_id,reservation_id,request_sha256,catalog_revision,state,started_at)
         SELECT ?,?,?,revision,'unknown',? FROM shared_recognition_catalog_revision c WHERE namespace=?
         AND EXISTS(SELECT 1 FROM shared_recognition_original_gate WHERE namespace=? AND reservation_id=?)
-        AND EXISTS(SELECT 1 FROM shared_recognition_reservations WHERE reservation_id=? AND state='queued') ON CONFLICT DO NOTHING`)
-        .bind(operation,id,request,now,this.namespace,this.namespace,id,id),
+        AND EXISTS(SELECT 1 FROM shared_recognition_reservations WHERE reservation_id=? AND state='queued') AND ${ROOM} ON CONFLICT DO NOTHING`)
+        .bind(operation,id,request,now,this.namespace,this.namespace,id,id,...room),
       this.database.prepare(`UPDATE shared_recognition_reservations SET state='identification_unknown' WHERE reservation_id=? AND state='queued'
         AND EXISTS(SELECT 1 FROM shared_recognition_original_calls WHERE reservation_id=? AND operation_id=?)`).bind(id,id,operation),
     ]);
@@ -184,6 +217,27 @@ export class ReservationStore {
     await this.give(id,`EXISTS(SELECT 1 FROM shared_recognition_original_calls WHERE reservation_id=? AND operation_id=? AND state='received' AND receipt_json=? AND started_at=?)
       AND EXISTS(SELECT 1 FROM shared_recognition_reservations WHERE reservation_id=? AND state='identification_unknown' AND recording_id IS NULL)`,
       [id,call.operation_id,call.receipt_json,call.started_at,id]).run();
+  }
+  /** The song's own community cannot be asked, or its permission is over. A song
+   * whose recording is ready needs the gate no more. One whose lookup was
+   * answered an hour ago gives it up, and its answer counts as outdated with
+   * that: nothing was sent to the catalog, so it asks again when it can. */
+  async yieldAway(id: string, now: number) {
+    const call=await this.call(id), given: D1PreparedStatement[]=[
+      this.give(id,`EXISTS(SELECT 1 FROM shared_recognition_reservations s JOIN shared_recognition_recordings r ON r.recording_id=s.recording_id
+        WHERE s.reservation_id=? AND s.state='enrollment_pending' AND r.state='ready')`,[id])];
+    if(call?.state==="received" && call.receipt_json && now-call.started_at>=COMMUNITY_AWAY_ENDS_AFTER_MS &&
+      identificationAnswer(JSON.parse(call.receipt_json) as ProviderResponse)==="conclusive") {
+      const own=`EXISTS(SELECT 1 FROM shared_recognition_reservations WHERE reservation_id=? AND state='identification_unknown' AND recording_id IS NULL)
+        AND EXISTS(SELECT 1 FROM shared_recognition_original_calls WHERE reservation_id=? AND operation_id=? AND state='received' AND receipt_json=? AND started_at=? AND catalog_revision=?)`,
+        binds=[id,id,call.operation_id,call.receipt_json,call.started_at,call.catalog_revision];
+      given.push(
+        this.database.prepare(`UPDATE shared_recognition_catalog_revision SET revision=revision+1 WHERE namespace=? AND revision=?
+          AND EXISTS(SELECT 1 FROM shared_recognition_original_gate WHERE namespace=? AND reservation_id=?) AND ${own}`)
+          .bind(this.namespace,call.catalog_revision,this.namespace,id,...binds),
+        this.give(id,`${own} AND EXISTS(SELECT 1 FROM shared_recognition_catalog_revision WHERE namespace=? AND revision>?)`,[...binds,this.namespace,call.catalog_revision]));
+    }
+    await this.database.batch(given);
   }
   /** Saves the one outstanding answer, and gives up the gate with it when the
    * answer says nothing about the song. Answers superseded by a repeat are
@@ -262,8 +316,9 @@ export class ReservationStore {
    * Release only the gate for this exact call at the observed catalog revision. */
   async refuseMusic(p: AcceptedIntent, call: OriginalCall) {
     insist(p.namespace===this.namespace,"recognition_namespace_mismatch",403);
-    const id=reservationId(p), {digest:evidence,privateIds}=musicEvidence(p,call,
-      call.receipt_json!==null && earlierCommercialMatch(JSON.parse(call.receipt_json)));
+    const id=reservationId(p), {digest:evidence,hits}=musicEvidence(p,call,
+      call.receipt_json!==null && earlierCommercialMatch(JSON.parse(call.receipt_json))),
+      privateIds=await standingHits(this.database,this.namespace,hits);
     // Provider IDs are unique within a namespace. Every private hit must
     // still refer to a live recording by another creator at the write.
     // A missing, withdrawn or potentially reusable hit keeps the gate.
@@ -300,6 +355,13 @@ export class ReservationStore {
     const guard=`EXISTS(SELECT 1 FROM shared_recognition_original_gate g JOIN shared_recognition_catalog_revision c ON c.namespace=g.namespace
       WHERE g.namespace=? AND g.reservation_id=? AND c.revision=?)`;
     await this.database.batch([
+      // The same audio from another creator. It is free once every song that had
+      // it has ended and none was ever public; a public one keeps its place.
+      this.database.prepare(`UPDATE shared_recognition_recordings SET creator_key=? WHERE ?=0 AND recording_id=? AND namespace=? AND creator_key<>?
+        AND audio_sha256=? AND audio_bytes=? AND state='deleted' AND ${guard}
+        AND NOT EXISTS(SELECT 1 FROM shared_recognition_publications e WHERE e.recording_id=shared_recognition_recordings.recording_id)
+        AND NOT EXISTS(SELECT 1 FROM shared_recognition_reservations e WHERE e.recording_id=shared_recognition_recordings.recording_id AND e.state NOT IN ('held','cancelled'))`)
+        .bind(p.creatorKey,matched?1:0,rid,p.namespace,p.creatorKey,p.audioSha256,p.audioBytes,p.namespace,id,call.catalog_revision),
       this.database.prepare(`INSERT INTO shared_recognition_recordings(recording_id,namespace,creator_key,audio_sha256,audio_bytes,state)
         SELECT ?,?,?,?,?,'pending' WHERE ?=0 AND ${guard} ON CONFLICT DO NOTHING`)
         .bind(rid,p.namespace,p.creatorKey,p.audioSha256,p.audioBytes,matched?1:0,p.namespace,id,call.catalog_revision),
@@ -366,15 +428,18 @@ export class ReservationStore {
     insist(row?.state==='committed' && row.publication_json===json,"recognition_promotion_pending",409);
     return row;
   }
+  /** Its community has ended this song. Binding a post and cancelling exclude
+   * each other in this row, so a cancelled song can never be posted. A request
+   * whose outcome is unknown is settled first, and a failed recording ends its
+   * song here by itself. A song that has ended already stays as it is. */
   async cancel(p: AcceptedIntent, evidence: string) {
-    // No expiry path. Canonical verifier must prove no signed/public posting can have effect.
     const id=reservationId(p);
     await this.database.prepare(`UPDATE shared_recognition_reservations SET state='cancelled',disposition_sha256=?
-      WHERE reservation_id=? AND posting_json IS NULL AND state IN ('queued','ready','enrollment_pending')
+      WHERE reservation_id=? AND posting_json IS NULL AND state IN ('queued','identification_unknown','ready','enrollment_pending')
       AND (recording_id IS NULL OR EXISTS(SELECT 1 FROM shared_recognition_recordings r WHERE r.recording_id=shared_recognition_reservations.recording_id
-        AND r.state NOT IN ('upload_unknown','verification_unknown')))
+        AND r.state NOT IN ('upload_unknown','verification_unknown','failed')))
       AND NOT EXISTS(SELECT 1 FROM shared_recognition_original_calls WHERE reservation_id=? AND state='unknown')`)
       .bind(evidence,id,id).run();
-    insist((await this.snapshot(id,p.communityId))?.state==='cancelled',"recognition_effect_unresolved",409);
+    insist(["cancelled","held"].includes((await this.snapshot(id,p.communityId))?.state??""),"recognition_effect_unresolved",409);
   }
 }
