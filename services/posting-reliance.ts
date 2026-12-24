@@ -10,6 +10,8 @@ import { logUnnamedError } from "../packages/community/unnamed-error-log.ts";
 interface Relied {
   readonly blockNumber: bigint;
   readonly blockHash: Hex;
+  /** The configuration revision that this block holds. */
+  readonly revision: number;
   replaced: boolean;
 }
 const relied = new Map<string, Relied>();
@@ -32,9 +34,12 @@ export async function reliedBlockReplaced(client: PublicClient, communityId: str
 export const postingOnInclusion = (communityId: string) => relied.has(communityId);
 /** What was found so far, without asking the chain. */
 export const knownReplaced = (communityId: string) => relied.get(communityId)?.replaced === true;
-export function relyOn(communityId: string, block: { blockNumber: bigint; blockHash: Hex }) {
+export function relyOn(communityId: string, block: { blockNumber: bigint; blockHash: Hex }, revision: number) {
   if (!knownReplaced(communityId))
-    relied.set(communityId, { blockNumber: block.blockNumber, blockHash: block.blockHash, replaced: false });
+    relied.set(communityId, { blockNumber: block.blockNumber, blockHash: block.blockHash, revision, replaced: false });
 }
-/** A safe block holds the community again. */
-export const registrationSettled = (communityId: string) => void relied.delete(communityId);
+/** A safe block holds the community with this revision, so nothing up to it
+ * stands on a newer block any more. */
+export function registrationSettled(communityId: string, revision = Infinity) {
+  if ((relied.get(communityId)?.revision ?? Infinity) <= revision) relied.delete(communityId);
+}

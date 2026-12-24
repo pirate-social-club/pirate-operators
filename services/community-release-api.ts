@@ -32,6 +32,7 @@ import { confirmedPost } from "../packages/community/confirmed-post.ts";
 import { OUTDATED_POSTED, isOutdatedPosted } from "../packages/community/outdated-posted.ts";
 import { CONFIGURATION_OUTDATED, PERMISSION_RENEWED, permissionWaits } from "../packages/community/publication-permission.ts";
 import { resumeUnlessWaiting } from "./publication-permission-gate.ts";
+import { sentAgain } from "./replaced-posts.ts";
 import { jobProgress } from "../packages/community/publication-store.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import type {
@@ -72,6 +73,8 @@ export async function communityReleaseApi(
   recoverOriginal:()=>Promise<ReleaseRuntime> = ready,
   /** Whether posts wait until this new community is in a safe block. */
   postingWaits: () => Promise<boolean> = async () => false,
+  /** Whether the chain has lost a post that was confirmed. */
+  postLost: (preparedPost: string) => Promise<boolean> = async () => false,
 ) {
   const room = () => mediaRoom(env.COMMUNITY_PIN_SERVICE, context.origin);
   const url = new URL(request.url),
@@ -169,6 +172,7 @@ export async function communityReleaseApi(
     insist(/^[A-Za-z0-9:_-]+$/.test(id), "invalid_job_identity", 400);
     const owned = await env.DB.prepare(
       `SELECT j.job_id,j.submission_id,s.post_id,s.metadata_json,j.phase,j.error_code,j.attempts,j.authority_json,j.progress_json,
+        (SELECT p.prepared_json FROM external_operations p WHERE p.job_id=j.job_id AND p.step='publication') AS post_json,
         ${confirmedPost("j")} AS on_chain FROM publication_jobs j JOIN media_submissions s ON s.submission_id=j.submission_id WHERE j.job_id=? AND s.account_id=?`,
     )
       .bind(id, session.account_id)
@@ -182,6 +186,7 @@ export async function communityReleaseApi(
         attempts: number;
         authority_json: string;
         progress_json: string;
+        post_json: string | null;
         on_chain: number;
       }>();
     insist(owned, "publication_job_not_found", 404);
@@ -218,6 +223,22 @@ export async function communityReleaseApi(
     const posted = (!obligation || obligation.state!=="complete") && await isOutdatedPosted(env.DB,id);
     // Asked only while nothing has started the song: usually that is seconds.
     const waitsForBlock = !owned.attempts && !owned.error_code && await postingWaits().catch(() => false);
+    // The network replaced the block of its post. The site sends it again, so
+    // for its author the song is being posted, and nothing is asked of them.
+    if (owned.post_json && !["failed", "held"].includes(owned.phase) &&
+        (owned.on_chain ? await postLost(owned.post_json) : await sentAgain(env.DB, owned.post_json))) {
+      const reposting = { ...owned, phase: "publication" }, progress = jobProgress(reposting);
+      return reply({
+        schema: "pirate.publication-job-view/1",
+        jobId: owned.job_id,
+        submissionId: owned.submission_id,
+        postId: owned.post_id,
+        phase: reposting.phase,
+        errorCode: null,
+        ...(progress ? { progress } : {}),
+        resumable: false,
+      } satisfies CommunityJobView);
+    }
     const view: CommunityJobView = {
       schema: "pirate.publication-job-view/1",
       jobId: owned.job_id,

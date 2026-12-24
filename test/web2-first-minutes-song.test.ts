@@ -8,16 +8,22 @@
 //   newer block than the safe one has it, and something is stored or sent;
 // - the chain replaces the registration's block after a song went out, the
 //   owner is not told, and the site goes on posting;
+// - the network takes the registration in again but not the song's post: its
+//   author goes on reading that it is published, it never comes back, or its
+//   nonce stays taken and every later song and video is refused;
+// - it is sent again as another transaction, or paid for twice;
+// - the settings change before it is back, and it stays open for ever;
 // - the recognition service still waits for the safe block, and the song ends
 //   or is posted twice instead of being only slower;
-// - the owner's last approval changes the settings before the song has started,
-//   and it stays in processing for ever, or its author cannot post it again.
+// - the owner's last approval changes the settings while the song's catalogue
+//   request is open, and it stays in processing for ever, or its author cannot post it again.
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { Hex } from "viem";
-import { communityScheduled } from "../services/community-application.ts";
+import { communityQueue, communityScheduled } from "../services/community-application.ts";
 import { loadJob, type PublicationJob } from "../packages/community/publication-store.ts";
 import { postingOnInclusion, registrationSettled, reliedBlockReplaced, relyOn } from "../services/posting-reliance.ts";
+import { clipHost, clipSong } from "./fixtures/published-clips.ts";
 import { web2FirstSongFixture } from "./fixtures/web2-first-song.ts";
 import { web2Other } from "./fixtures/web2-first-song-chain.ts";
 
@@ -25,7 +31,7 @@ type Fixture = Awaited<ReturnType<typeof web2FirstSongFixture>>;
 const saved = async (db: D1Database, id: string) =>
   await loadJob(db, id) as PublicationJob & { attempts: number; error_code: string | null };
 const newSite = async (t: { after(work: () => Promise<void>): void }, newest: Partial<Fixture["newest"]> = {}) => {
-  const f = await web2FirstSongFixture({ http: true, localStorage: true, authorizationVersion: 2, nativeOriginal: true });
+  const f = await web2FirstSongFixture({ http: true, localStorage: true, authorizationVersion: 2, nativeOriginal: true, song: clipSong });
   t.after(f.close);
   // Every test is a new process with the same community.
   registrationSettled(f.chain.profile.communityId);
@@ -39,6 +45,31 @@ const view = async (f: Fixture, cookie: string, id: string) => {
   return await response.json() as { phase: string; errorCode: string | null; resumable: boolean };
 };
 const stopped = new Error("the test has seen enough");
+type Queued = Parameters<typeof communityQueue>[0];
+const deliver = (f: Fixture, body: object) =>
+  communityQueue({ messages: [{ body, ack() {}, retry() {} }] } as unknown as Queued, f.application.env);
+/** The network replaces the registration's block, and keeps only the registration. */
+async function replaceRegistration({ chain }: Fixture) {
+  const old = chain.enrolled.receipt.blockHash;
+  assert.equal(await chain.rpc("evm_revert", [chain.beforeRegistration]), true);
+  await chain.rpc("evm_increaseTime", [1]);
+  await chain.client.sendRawTransaction({ serializedTransaction: chain.original.rawTransaction });
+  const receipt = await chain.client.waitForTransactionReceipt({ hash: chain.original.transactionHash });
+  assert.notEqual(receipt.blockHash, old, "the registration is in another block");
+  await chain.rpc("anvil_mine", ["0x40", "0x0"]);
+  await chain.holdSafe(receipt.blockNumber - 1n);
+}
+const postOf = async (f: Fixture, id: string) => (await f.application.db.prepare(
+  `SELECT e.operation_id,e.status,e.prepared_json,r.status AS fee,r.amount,r.actual FROM external_operations e
+   JOIN spending_reservations r ON r.reservation_id=e.operation_id||':fee' AND r.asset='post_fee_wei'
+   WHERE e.job_id=? AND e.step='publication'`,
+).bind(id).first<{ operation_id: string; status: string; prepared_json: string; fee: string; amount: string; actual: string | null }>())!;
+const hashOf = (post: { prepared_json: string }) => JSON.parse(post.prepared_json).replay.transactionHash as Hex;
+/** Other jobs of the tick may report their own errors. */
+const tick = async (f: Fixture) => {
+  await communityScheduled(f.application.env).catch(() => {});
+  await f.chain.mine({ method: "anvil_mine", params: ["0x40", "0x0"] });
+};
 
 test("a song posted before the registration is safe is public without waiting for it", { timeout: 240_000 }, async (t) => {
   const f = await newSite(t);
@@ -109,24 +140,22 @@ for (const [when, from] of [["before the song has started", "catalog_reserve"], 
     assert.ok(effects, `the song reached ${from}`);
   });
 
-test("after a replaced registration block the site says so and posts only once safe has it", { timeout: 240_000 }, async (t) => {
+test("after a replaced registration block the lost song comes back by itself, and the next song and a video follow", { timeout: 300_000 }, async (t) => {
   const f = await newSite(t);
-  t.mock.method(console, "warn", () => {});
-  const said: string[] = [];
+  const warned: string[] = [], said: string[] = [];
+  t.mock.method(console, "warn", (line: unknown) => { warned.push(String(line)); });
   t.mock.method(console, "error", (line: unknown) => { said.push(String(line)); });
   const replaced = () => said.filter((line) => line.includes("community_registration_replaced")).length;
   const { chain } = f, { env, db } = f.application, author = await f.login();
-  await f.publish(author);
+  const first = await f.publish(author), posted = await postOf(f, first.jobId);
   assert.equal(replaced(), 0);
+  assert.equal((await view(f, author.cookie, first.jobId)).phase, "published");
 
-  const old = chain.enrolled.receipt.blockHash;
-  assert.equal(await chain.rpc("evm_revert", [chain.beforeRegistration]), true);
-  await chain.rpc("evm_increaseTime", [1]);
-  await chain.client.sendRawTransaction({ serializedTransaction: chain.original.rawTransaction });
-  const receipt = await chain.client.waitForTransactionReceipt({ hash: chain.original.transactionHash });
-  assert.notEqual(receipt.blockHash, old, "the registration is in another block");
-  await chain.rpc("anvil_mine", ["0x40", "0x0"]);
-  await chain.holdSafe(receipt.blockNumber - 1n);
+  await replaceRegistration(f);
+  await assert.rejects(chain.client.getTransactionReceipt({ hash: hashOf(posted) }), "the song's post is gone");
+  // Its author reads it at once, before any work of the site.
+  const { phase, errorCode, resumable } = await view(f, author.cookie, first.jobId);
+  assert.deepEqual([phase, errorCode, resumable], ["publication", null, false]);
 
   // The tick tells the owner, also when nobody posts.
   await assert.rejects(communityScheduled(env), /community_registration_confirming/);
@@ -135,19 +164,105 @@ test("after a replaced registration block the site says so and posts only once s
   assert.deepEqual([line.event, line.route, line.message], ["unnamed_error", "posting", "community_registration_replaced"]);
 
   const effects = { ...f.effects };
-  await assert.rejects(f.publish(author, {
+  let rounds = 0;
+  const second = await f.publish(author, {
     async deliver(id, run) {
-      for (let n = 0; n < 3; n++) await run();
-      const { attempts, error_code } = await saved(db, id);
-      assert.deepEqual([attempts, error_code], [0, null], "the next song has not begun");
-      assert.deepEqual(f.effects, effects);
-      assert.equal((await view(f, author.cookie, id)).errorCode, "community_registration_confirming", "its author reads why");
-      chain.releaseSafe();
+      if (!rounds++) {
+        for (let n = 0; n < 3; n++) await run();
+        const { attempts, error_code } = await saved(db, id);
+        assert.deepEqual([attempts, error_code], [0, null], "the next song has not begun");
+        assert.deepEqual(f.effects, effects, "and nothing is sent again before the registration is safe");
+        assert.equal((await view(f, author.cookie, id)).errorCode, "community_registration_confirming", "its author reads why");
+        chain.releaseSafe();
+        await tick(f);
+        assert.equal((await chain.client.getTransactionReceipt({ hash: hashOf(posted) })).status, "success", "the same bytes");
+        assert.equal(f.effects.broadcasts - effects.broadcasts, 1, "sent once");
+        await deliver(f, { jobId: first.jobId });
+        await deliver(f, { jobId: first.jobId });
+      }
       await run();
-      assert.ok((await saved(db, id)).attempts > 0, "it goes on once a safe block has the registration");
-      throw stopped;
     },
-  }), stopped);
+  });
+  assert.equal((await view(f, author.cookie, first.jobId)).phase, "published");
+  assert.equal(second.job.phase, "published");
+  assert.equal(f.effects.broadcasts - effects.broadcasts, 2, "each of the two once");
+  await f.assertPublicSong(first);
+  await f.assertPublicSong(second);
+  const back = await postOf(f, first.jobId), receipt = await chain.client.getTransactionReceipt({ hash: hashOf(posted) });
+  assert.equal(back.prepared_json, posted.prepared_json, "nothing was signed again");
+  assert.deepEqual([back.status, back.fee, back.actual],
+    ["confirmed", "settled", (receipt.gasUsed * receipt.effectiveGasPrice).toString()], "one fee, from the receipt that counts");
+  const total = await db.prepare(
+    `SELECT b.reserved,b.spent,(SELECT sum(CAST(r.actual AS INTEGER)) FROM spending_reservations r
+       WHERE r.scope=b.scope AND r.period=b.period AND r.asset=b.asset) AS paid
+     FROM spending_budgets b WHERE b.asset='post_fee_wei' AND b.spent<>'0'`,
+  ).first<{ reserved: string; spent: string; paid: number }>();
+  assert.deepEqual([total?.reserved, total?.spent], ["0", String(total?.paid)], "the owner's limit counts it once");
+  assert.equal(warned.filter((text) => text.includes("publication_bytes_resent")).length, 1);
+
+  const { unposted } = await clipHost(f), video = await unposted();
+  const state = async () => (await db.prepare("SELECT state,body FROM community_media WHERE id=?")
+    .bind(video).first<{ state: string; body: string }>())!;
+  for (let n = 0; n < 10 && (await state()).state !== "ready"; n++) {
+    await deliver(f, { kind: "community-media/1", mediaId: video });
+    await chain.mine({ method: "anvil_mine", params: ["0x2", "0x0"] });
+  }
+  const shown = await state();
+  assert.equal(shown.state, "ready", shown.body);
+  const feed = await f.application.fetch("/api/media/feed");
+  assert.deepEqual((await feed.json() as { items: { id: string }[] }).items.map(({ id }) => id), [video]);
+});
+
+test("a lost video comes back too, and a lost song of earlier settings ends with a reason", { timeout: 300_000 }, async (t) => {
+  const f = await newSite(t);
+  t.mock.method(console, "warn", () => {});
+  t.mock.method(console, "error", () => {});
+  const { chain } = f, { db } = f.application, author = await f.login();
+  chain.releaseSafe();
+  await f.publish(author);
+  const { unposted } = await clipHost(f), video = await unposted();
+  const state = async () => (await db.prepare("SELECT state FROM community_media WHERE id=?").bind(video).first<string>("state"))!;
+  const post = async () => {
+    for (let n = 0; n < 10 && (await state()) !== "ready"; n++) {
+      await deliver(f, { kind: "community-media/1", mediaId: video });
+      await chain.mine({ method: "anvil_mine", params: ["0x2", "0x0"] });
+    }
+    assert.equal(await state(), "ready");
+  };
+  const status = async () => {
+    const answer = await f.application.fetch(`/api/media/${video}`, { headers: { cookie: author.cookie } });
+    assert.equal(answer.status, 200, await answer.clone().text());
+    return (await answer.json() as { state: string }).state;
+  };
+  // A block above the safe one is replaced: only the video is lost.
+  let before = await chain.rpc("evm_snapshot");
+  await chain.holdSafe();
+  await post();
+  assert.equal(await status(), "ready");
+  assert.equal(await chain.rpc("evm_revert", [before]), true);
+  await chain.rpc("anvil_mine", ["0x40", "0x0"]);
+  assert.equal(await status(), "processing", "its author does not read that it is posted");
+  let sent = f.effects.broadcasts;
+  await tick(f);
+  await post();
+  assert.equal(f.effects.broadcasts - sent, 1, "the same post, once");
+  assert.equal(await status(), "ready");
+
+  // The same for a song, but the settings change before it is back.
+  before = await chain.rpc("evm_snapshot");
+  await chain.holdSafe();
+  const lost = await f.publish(author);
+  assert.equal(await chain.rpc("evm_revert", [before]), true);
+  await chain.rpc("anvil_mine", ["0x40", "0x0"]);
+  await chain.nextRevision();
+  chain.releaseSafe();
+  sent = f.effects.broadcasts;
+  for (let n = 0; n < 4 && (await saved(db, lost.jobId)).phase !== "failed"; n++) await tick(f);
+  const { phase, errorCode, resumable } = await view(f, author.cookie, lost.jobId);
+  assert.deepEqual([phase, errorCode, resumable], ["failed", "publication_configuration_outdated", false]);
+  assert.equal(f.effects.broadcasts - sent, 1, "the contract refuses it, which frees its nonce");
+  const again = await f.publish(author);
+  assert.equal(again.job.phase, "published", "its author can post it again");
 });
 
 test("a block that a post stood on is watched until a safe block has the community", { timeout: 120_000 }, async (t) => {
@@ -159,7 +274,7 @@ test("a block that a post stood on is watched until a safe block has the communi
   const snapshot = await rpc("evm_snapshot");
   await rpc("evm_mine");
   const block = await client.getBlock();
-  relyOn(id, { blockNumber: block.number, blockHash: block.hash });
+  relyOn(id, { blockNumber: block.number, blockHash: block.hash }, 2);
   assert.equal(await reliedBlockReplaced(client, id), false);
   await rpc("evm_revert", [snapshot]);
   await rpc("evm_increaseTime", [7]);
@@ -168,9 +283,11 @@ test("a block that a post stood on is watched until a safe block has the communi
   assert.equal(next.number, block.number);
   assert.equal(await reliedBlockReplaced(client, id), true);
   // A later look at the new block does not make it trusted.
-  relyOn(id, { blockNumber: next.number, blockHash: next.hash });
+  relyOn(id, { blockNumber: next.number, blockHash: next.hash }, 2);
   assert.equal(await reliedBlockReplaced(client, id), true);
-  registrationSettled(id);
+  registrationSettled(id, 1);
+  assert.equal(await reliedBlockReplaced(client, id), true, "a safe block has only the registration");
+  registrationSettled(id, 2);
   assert.equal(await reliedBlockReplaced(client, id), false);
   assert.equal(postingOnInclusion(id), false);
 });
@@ -186,7 +303,10 @@ test("a song posted before the owner's last approval ends with a reason and can 
     async deliver(id, run) {
       if (!early) {
         early = id;
-        // The approval changes the configuration before the first delivery.
+        await run();
+        const begun = await db.prepare("SELECT status FROM external_operations WHERE job_id=? AND step='catalog_reserve'")
+          .bind(id).first<string>("status");
+        assert.ok(begun && ["running", "uncertain"].includes(begun), `its catalogue request is open: ${begun}`);
         await chain.nextRevision();
         chain.releaseSafe();
       }
@@ -198,7 +318,9 @@ test("a song posted before the owner's last approval ends with a reason and can 
   // The page tells the author why, and offers Start again, for this very code.
   const { phase, errorCode, resumable } = await view(f, author.cookie, early);
   assert.deepEqual([phase, errorCode, resumable], ["failed", "publication_configuration_outdated", false]);
-  assert.deepEqual(f.effects, before, "nothing was sent, uploaded or pinned for it");
+  assert.equal(f.effects.broadcasts, before.broadcasts, "nothing was sent for it");
+  // The sweep cancels its request and removes the files it had stored early.
+  for (let n = 0; n < 3; n++) await tick(f);
   const open = await db.prepare("SELECT COUNT(*) AS n FROM external_operations WHERE job_id=? AND status NOT IN ('confirmed','failed')")
     .bind(early).first<number>("n");
   assert.equal(open, 0, "nothing of it stays open");

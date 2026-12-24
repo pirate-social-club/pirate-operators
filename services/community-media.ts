@@ -50,6 +50,7 @@ import {
 import { CONFIGURATION_OUTDATED } from "../packages/community/publication-permission.ts";
 import { reconcileMediaArtifact } from "./community-media-reconciliation.ts";
 import { atMost, CLIPS_AT_A_TIME } from "./at-most.ts";
+import { postGone } from "./replaced-posts.ts";
 
 /** What the chain has proved about one public clip. */
 export interface ProvedClip {
@@ -522,7 +523,14 @@ export class CommunityMedia {
     };
   }
   async status(id: string, actor: MediaActor) {
-    return this.statusOf(await this.owned(id, actor));
+    const record = await this.owned(id, actor),
+      { video, repository } = this.ports,
+      { transactionHash, operation } = record.videoPost ?? {};
+    // Not final while the network can still lose the post: it is sent again.
+    if (record.state === "ready" && video && transactionHash && operation &&
+      await postGone(repository.db, video.reads.client, operation.prepared_json))
+      return this.statusOf({ ...record, state: "publishing" });
+    return this.statusOf(record);
   }
   /** Opens playback. A permanent public clip and its song are proved together,
    * so the song is not proved a second time for the same bytes. */

@@ -90,6 +90,7 @@ import {
 } from "../packages/community/web2-installation-readback.ts";
 import { includedWeb2Configuration, notYetSafe } from "./community-included-configuration.ts";
 import { knownReplaced, postingOnInclusion, registrationSettled, relyOn, reliedBlockReplaced, sayRegistrationReplaced } from "./posting-reliance.ts";
+import { postGone, restoreReplacedPosts } from "./replaced-posts.ts";
 import { recoverableWeb2Registration } from "../packages/community-setup/linux-web2-profile.ts";
 import type { Web2CommunityConfig } from "../packages/community/web2-config-manifest.ts";
 import {
@@ -956,6 +957,7 @@ function web2PrivateDanceV2Factory(
         await env.JOBS.send(job, options);
       },
       now,
+      onInclusion,
     });
   };
 }
@@ -1081,7 +1083,7 @@ function dependencies(
         if (moved) sayRegistrationReplaced();
         insist(opening === "included" || (opening === "posting" && !moved && !replaced),
           "community_registration_confirming", 503);
-        if (opening === "posting") relyOn(communityId, log);
+        if (opening === "posting") relyOn(communityId, log, observed.history.length);
         return {
           history: [...observed.history],
           provisional: true,
@@ -1096,8 +1098,8 @@ function dependencies(
       }
     }
     if (!settled) throw refusal;
-    insist(!replaced || !behind, "community_registration_confirming", 503);
-    if (web2 && !behind) registrationSettled(communityId);
+    if (web2) registrationSettled(communityId, settled.history.length);
+    insist(!replaced || !knownReplaced(communityId), "community_registration_confirming", 503);
     return web2 && behind ? { ...settled, once: true } : settled;
   };
   let inclusion = false;
@@ -2564,6 +2566,7 @@ async function communityFetchBusiness(
         return {config,ports:runtime};
       },
       async () => !!(await ports.postingWaits?.()),
+      async (post) => !!ports.publicReads && postGone(env.DB, ports.publicReads.client, post),
     );
     if (release) return release;
     // A loopback challenge can prove that a just restarted process loaded
@@ -3782,17 +3785,22 @@ async function maintainWeb2Community(
   // holds up nothing else.
   const nonces =
     env.OWNER_GRANT_JSON && env.OWNER_AUTHORIZATION_JSON
-      ? await run("lost_posts", async () =>
-          freeOutdatedNonce(
-            firstSongRuntime(env, config, freshAuthority(ports, deployment), deployment).posting,
-            {
-              clock: env.CLOCK_NOW ?? ports.now,
-              history: ports.publicReads?.configurationHistory,
-              danceVerifier: env.DANCE_PRIVATE_V2_SOURCE_JSON
-                ? parseCanonicalDanceSourceV2(env.DANCE_PRIVATE_V2_SOURCE_JSON).source.domain.verifier
-                : undefined,
-            },
-          ))
+      ? await run("lost_posts", async () => {
+          const { posting } = firstSongRuntime(env, config, freshAuthority(ports, deployment), deployment),
+            clock = env.CLOCK_NOW ?? ports.now,
+            danceVerifier = env.DANCE_PRIVATE_V2_SOURCE_JSON
+              ? parseCanonicalDanceSourceV2(env.DANCE_PRIVATE_V2_SOURCE_JSON).source.domain.verifier
+              : undefined;
+          // First a post whose block was replaced. If the configuration changed
+          // since, it is open again after this and the next one ends it.
+          const [restored, freed] = [
+            await restoreReplacedPosts(posting, { clock, danceVerifier }).then(() => null, (error: unknown) => ({ error })),
+            await freeOutdatedNonce(posting, { clock, history: ports.publicReads?.configurationHistory, danceVerifier })
+              .then(() => null, (error: unknown) => ({ error })),
+          ];
+          if (restored && freed) throw new AggregateError([restored.error, freed.error], "lost_posts_failed");
+          if (restored ?? freed) throw (restored ?? freed)!.error;
+        })
       : [];
   // Start media only after checking fresh community authority. Await every
   // part before reporting failures to the persistent scheduler.
