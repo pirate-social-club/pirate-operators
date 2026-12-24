@@ -1,0 +1,111 @@
+name: probe-practice-speed
+on:
+  push:
+    branches: ['probe/practice-speed-*-20261224']
+permissions:
+  contents: read
+jobs:
+  types:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            apps/web/package-lock.json
+      - run: npm ci --ignore-scripts
+      - run: npx tsc --noEmit
+  before-times:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            apps/web/package-lock.json
+      - run: |
+          npm ci --ignore-scripts & a=$!
+          npm ci --ignore-scripts --prefix apps/web & b=$!
+          wait $a; wait $b
+      - run: harness/ci/install-ci-deps.sh apt --profile playwright-chromium --app-dir apps/web --cache-dir "$RUNNER_TEMP/pw-apt"
+      - run: harness/ci/install-ci-deps.sh playwright-browser --app-dir apps/web
+      - name: The times before, measured the new way
+        run: |
+          git checkout e371e2764b3f886ade07768d38d2d3c5ad0d4d47 -- apps/web/src apps/web/vite.live.config.ts apps/web/live-e2e/practice-speed.spec.ts
+          python3 - <<'P'
+          p="apps/web/live-e2e/practice-speed.spec.ts"; s=open(p).read()
+          for a,b in [('await usable(page).waitFor();','await shown(usable(page));'),
+            ('await page.getByRole("button", { name: "New dance" }).waitFor();','await shown(page.getByRole("button", { name: "New dance" }));'),
+            ('const PAGES = [','async function shown(what: any) { while (!(await what.isVisible())) await new Promise((done) => setTimeout(done, 20)); }\nconst PAGES = [')]:
+              assert s.count(a)==1,a; s=s.replace(a,b)
+          open(p,"w").write(s)
+          P
+          cd apps/web && npm run build:live > /dev/null
+          npx playwright test --config playwright.live.config.ts --project=live practice-speed
+  old-study:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            apps/web/package-lock.json
+      - run: |
+          npm ci --ignore-scripts & a=$!
+          npm ci --ignore-scripts --prefix apps/web & b=$!
+          wait $a; wait $b
+      - run: harness/ci/install-ci-deps.sh apt --profile playwright-chromium --app-dir apps/web --cache-dir "$RUNNER_TEMP/pw-apt"
+      - run: harness/ci/install-ci-deps.sh playwright-browser --app-dir apps/web
+      - run: |
+          git checkout e371e2764b3f886ade07768d38d2d3c5ad0d4d47 -- apps/web/src apps/web/vite.live.config.ts
+          cd apps/web && npm run build:live > /dev/null
+          npx playwright test --config playwright.live.config.ts --project=live learning-entry -g "older than the lesson" | tee out.txt || true
+          grep -q "1 failed" out.txt
+  server:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            apps/web/package-lock.json
+      - uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.9.0
+      - run: |
+          npm ci --ignore-scripts & a=$!
+          npm ci --ignore-scripts --prefix apps/web & b=$!
+          forge build > /dev/null & c=$!
+          (sudo apt-get update -q; sudo apt-get install -qy ffmpeg) > /dev/null & d=$!
+          wait $a; wait $b; wait $c; wait $d
+      - run: |
+          sudo --preserve-env=PATH,HOME unshare --net bash -c '
+            set -euo pipefail
+            ip link set lo up
+            export TMPDIR="$(mktemp -d)" PIRATE_TEST_RUN_PARENT="$(mktemp -d /run/pirate-root-tests.XXXXXXXX)"
+            node --require=./harness/ci/miniflare-sync-wait.cjs --test --test-concurrency=2 test/dance-default-enabled.test.ts test/managed-worker-bundle-pins.test.ts
+          '
