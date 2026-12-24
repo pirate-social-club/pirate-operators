@@ -198,7 +198,7 @@ import { authenticatedRegistrationBlock } from "./community-registration-block.t
 import type { PublicResultStore } from "./public-result-store.ts";
 import { watchChain } from "./public-chain-watch.ts";
 import { clipRefusal, hasClips, publicClip, publicClipFeed, type ReusedClips } from "./public-clips.ts";
-import { memberReading, reusedAuthority } from "./member-reading.ts";
+import { keptAuthority, reusedAuthority, type KeptAuthority } from "./member-reading.ts";
 import { retireCommunity } from "./public-result-local.ts";
 import { publicReading, requireOnlySlow, runningBroadcast, takingAway } from "./public-slow-chain.ts";
 import { createPublicResults, publicConfiguration, publicSongFeed } from "./public-song-feed.ts";
@@ -948,8 +948,8 @@ function dependencies(
   /** Asked only when the safe block is too old: whether this request may go on
    * while the chain is only slow to confirm. */
   slowAllowed: () => Promise<boolean> = async () => false,
-  /** May stand on a configuration this process proved a short while ago. */
-  reuse = false,
+  /** Whether it may stand on a configuration this process proved just now. */
+  kept: KeptAuthority = "untouched",
 ): CommunityDependencies {
   const deployment=deploymentProfile(env);
   const privatePractice=communityPrivatePractice(env,deployment);
@@ -1068,7 +1068,7 @@ function dependencies(
   };
   const readOrReuse = () =>
     isWeb2Deployment(deployment) && env.PUBLIC_RESULTS
-      ? reusedAuthority(env.PUBLIC_RESULTS, deployment.directoryProfile.communityId, reuse, readHistorySnapshot)
+      ? reusedAuthority(env.PUBLIC_RESULTS, deployment.directoryProfile.communityId, kept, readHistorySnapshot)
       : readHistorySnapshot();
   const readHistory = async (): Promise<CommunityConfig[]> =>
     (await readOrReuse()).history;
@@ -1308,7 +1308,7 @@ export async function communityFetch(
         (paidLiveSelected(businessEnv) && livePaymentPath(request.method, pathname)) ? "settled" : "included",
       async () => takingAway(request) || runningBroadcast(request) ||
         publicReading(request, env.DB, deployment.directoryProfile.communityId),
-      memberReading(request));
+      keptAuthority(request));
     let actual = base;
     if (isWeb2Deployment(deployment)) {
       insist(!request.headers.has("X-Pirate-Native-Request"), "web2_native_profile_unqualified", 503);
