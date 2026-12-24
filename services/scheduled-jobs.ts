@@ -29,6 +29,8 @@ interface JobState {
   /** When the failures in a row began. */
   since: number;
   readonly codes: Set<string>;
+  /** Why it failed last. */
+  code?: string;
 }
 
 /** Codes only: a provider's own words can quote a request or signed bytes. */
@@ -81,6 +83,7 @@ export class ScheduledJobs {
         { quick, longestMs } = pause(code),
         now = this.now();
       if (!state.failures++) state.since = startedAt;
+      state.code = code;
       const repeat = state.failures <= quick,
         slow = Math.min(longestMs, MINUTE_MS * 2 ** Math.min(20, state.failures - quick - 1));
       state.dueAt = now + (repeat ? QUICK_MS : slow - EARLY_MS);
@@ -100,9 +103,11 @@ export class ScheduledJobs {
   }
 
   /** What has been failing for longer than a moment, for the operator. */
-  failing(): { job: MaintenanceJob; since: number }[] {
+  failing(): { job: MaintenanceJob; since: number; code?: string }[] {
     const now = this.now();
-    return [...this.states].flatMap(([job, { failures, since }]) =>
-      failures && now - since >= NOTICE_MS ? [{ job, since }] : []);
+    return [...this.states].flatMap(([job, { failures, since, code }]) =>
+      failures && now - since >= NOTICE_MS
+        // Only here does the notice say why: the words that stay are a member's.
+        ? [{ job, since, ...(job === "practice_cleanup" && { code }) }] : []);
   }
 }

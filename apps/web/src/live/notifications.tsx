@@ -75,7 +75,7 @@ export function LiveNotifications(props: {
     if (item.kind === "site_job_failing" && item.job === "live_storage")
       return { ...shared, tone: "problem", text: "Storage for a live isn’t ready, so nobody can pay for one. Check the storage writer on the server." };
     if (item.kind === "site_job_failing")
-      return { ...shared, tone: "problem", text: `${jobNames[item.job] ?? "Background work"} isn’t working. The site keeps trying.` };
+      return { ...shared, tone: "problem", text: `${jobNames[item.job] ?? "Background work"} isn’t working. The site keeps trying.${item.reason ? ` Reason: ${item.reason}.` : ""}` };
     if (item.kind === "removal_unfinished")
       return {
         ...shared,
