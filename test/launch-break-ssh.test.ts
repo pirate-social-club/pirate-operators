@@ -12,8 +12,10 @@ import test from "node:test";
 import { sharedConnection } from "../harness/launch-break-terminal.ts";
 
 const sshd = "/usr/sbin/sshd", missing = await readdir("/usr/sbin").then(names => names.includes("sshd") ? false : "needs " + sshd);
+// The root shards run under sudo, which passes on TEST_SHARD but not CI.
+const required = process.env.CI || process.env.TEST_SHARD;
 
-test("questions share one connection, survive its loss, and the change of the server has its own", { skip: process.env.CI ? false : missing, timeout: 60_000 }, async t => {
+test("questions share one connection, survive its loss, and the change of the server has its own", { skip: required ? false : missing, timeout: 60_000 }, async t => {
   // A socket path may have about 100 letters.
   const dir = await mkdtemp("/tmp/ssh-"), at = (name: string) => join(dir, name);
   const port = await new Promise<number>(done => { const probe = createServer().listen(0, "127.0.0.1", () => {
