@@ -106,7 +106,8 @@ export function createCommunityComposerRuntime(
     const [error, setError] = createSignal<string | null>(null, {
       ownedWrite: true,
     });
-    /** The error is of a post that did not go through, not of Edit song or a read. */
+    /** The error is of a post that did not go through, not of Edit song or a read.
+     * A refused cover is not one: it is put right on the form. */
     const [postFailed, setPostFailed] = createSignal(false, { ownedWrite: true });
     const [selectedId, setSelectedId] = createSignal<string>();
     const [draftVersion, setDraftVersion] = createSignal(0);
@@ -381,7 +382,7 @@ export function createCommunityComposerRuntime(
         if (stopped) throw new ReleaseStopped();
         if (active() && !quiet?.()) {
           setError(explain(failure));
-          setPostFailed(posting !== null);
+          setPostFailed(posting !== null && !(failure instanceof CoverError));
         }
         throw failure;
       } finally {

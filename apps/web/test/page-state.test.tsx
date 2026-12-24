@@ -220,9 +220,10 @@ test.each([
   // The page itself asks for one thing. Signing in is in the header and the sidebar.
   const content = host.querySelector("#app-content")!;
   expect(buttons("Sign in").filter((button) => content.contains(button))).toHaveLength(0);
-  const outside = buttons("Sign in").filter((button) => !content.contains(button));
-  // Settings has a header of its own on a phone.
-  expect(outside).toHaveLength(url === "/#/settings" ? 1 : 2);
+  // Settings has a header of its own on a phone. The session is read on its own.
+  await vi.waitFor(() =>
+    expect(buttons("Sign in").filter((button) => !content.contains(button)))
+      .toHaveLength(url === "/#/settings" ? 1 : 2), { timeout: 30_000, interval: 100 });
   expect(content.textContent).not.toMatch(RAW);
   server.community = "open";
   buttons("Try again")[0]!.click();

@@ -250,7 +250,8 @@ function CommunityBanner(props: {
         )}
       </Show>
       <div class="absolute inset-x-0 top-0 flex items-center justify-between px-3 pb-3 pt-[calc(env(safe-area-inset-top)+0.75rem)] md:p-5">
-        <Show when={props.onBack} fallback={<div />}>
+        <div>
+        <Show when={props.onBack}>
           {(onBack) => (
             <IconButton
               aria-label="Go back"
@@ -262,6 +263,7 @@ function CommunityBanner(props: {
             </IconButton>
           )}
         </Show>
+        </div>
         <div class="flex items-center gap-2" data-community-banner-actions>
           {props.sortControl}
           {/* More is there for every viewer; its rows follow the viewer:
