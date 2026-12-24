@@ -67,6 +67,16 @@ class Copy:
         if needs:
             require_space(needs)
 
+    def room(self, check):
+        """Old versions go early only if the new one has no room beside them."""
+        try:
+            check()
+        except Stop as short:
+            from clean import clean
+            if short.reason != "disk_space_insufficient" or not clean(self.h, self.folder):
+                raise
+            check()
+
     def child(self, action, feed=b""):
         """The service account reads and unpacks the shipment. Root takes what it
         answers only if the manifest that root has read says the same."""
@@ -174,7 +184,7 @@ class Copy:
         require(release["planDirectory"] == now["bindingDirectory"], "release_plan_directory_changed",
                 installed=now["bindingDirectory"], release=release["planDirectory"])
         h.check_docker()  # Before anyone is asked to sign. Switch checks again.
-        h.check_space()  # The next two copy the database.
+        self.room(h.check_space)  # The next two copy the database.
         h.check_live()
         h.check_rewards()
 
@@ -184,23 +194,36 @@ class Copy:
         now = time.time() * 1000
         return {"issuedAt": int(now // 1000) * 1000, "expiresAt": max(self.h.facts["priorExpiresAt"], self.h.facts["priorAdmissionExpiresAt"])}
 
-    def candidate(self, names):
+    def speech_units(self, asked):
+        """Kept for a repeat, which does not name them again."""
+        h = self.h
+        if asked:
+            h.save("speechUnits", asked)
+        units = h.done.get("speechUnits")
+        if "candidate" in h.done and h.done["candidate"].get("speechUnits") != units:
+            h.drop("candidate")
+            h.save("attempt", h.attempt())
+        return units
+
+    def candidate(self, names, units=None):
         h, now = self.h, int(time.time() * 1000)
         latest = min(h.facts["priorExpiresAt"], h.done["window"]["expiresAt"])
         require(now < latest, "installed_window_ended", ended=utc(latest),
                 next="The signed window of the installed version has ended. This command cannot renew it. The site was not stopped.")
         # A release that went back leaves its signed records, and the issuer refuses
         # any other plan beside them. So each release has its folder, each window,
-        # and names that the owner changed after the host had signed.
+        # and names or speech units that changed after the host had signed.
+        choices = {**names, **({"speechUnits": units} if units else {})}
         keys = KEYS / h.id / (f"gen-{h.facts['nextGeneration']}-{h.release[:16]}-{h.done['window']['issuedAt'] // 1000}"
-                              + (f"-{canonical_digest(names)[:8]}" if names else ""))
+                              + (f"-{canonical_digest(choices)[:8]}" if choices else ""))
         return {"value": {
             "installedReleaseRoot": h.done["place"]["root"], "imageId": h.done["verify"]["imageId"],
             "successorContainers": h.done["measure"], **h.done["window"],
             **({"expectedTelegram": h.facts["telegram"]} if h.facts["telegram"] else {}),
             **self.named(names),
+            **({"speechDailyUnits": units} if units else {}),
             "signingAdmissionPaths": {"bootstrapFile": str(keys / "bootstrap.json"), "bindingPolicyFile": str(keys / "binding-policy.json")},
-        }, "restartDeadlineAt": min(latest, now + WEEK), "keys": str(keys), "names": names}
+        }, "restartDeadlineAt": min(latest, now + WEEK), "keys": str(keys), "names": names, **({"speechUnits": units} if units else {})}
 
     def pass_config(self, number, signed=None):
         # A failed run can leave a partial folder, which the preparer refuses.
@@ -227,20 +250,20 @@ class Copy:
                 "docker_client_change_needs_its_own_operation")
         return row
 
-    def all(self, ask=False):
+    def all(self, ask=False, speech_units=None):
         h = self.h
         h.step("release", self.release)
-        self.check_space()
+        self.room(self.check_space)
         for name, action in (("receive", self.receive), ("verify", lambda: self.child("verify")), ("image", self.image),
                              ("parent", self.parent), ("place", lambda: self.child("place", json.dumps(h.done["image"]["view"]).encode()))):
             if name in ("image", "place") and name not in h.done:
-                self.check_space()
+                self.room(self.check_space)
             h.step(name, action)
         self.look()
-        names = self.names(ask)
+        names, units = self.names(ask), self.speech_units(speech_units)
         for name in ("bind", "measure", "window"):
             h.step(name, getattr(self, name))
-        h.step("candidate", lambda: self.candidate(names))
+        h.step("candidate", lambda: self.candidate(names, units))
         h.step("first", self.first)
         h.check_space()  # Before anyone signs for an upgrade that cannot start.
         first = h.done["first"]
@@ -267,5 +290,6 @@ def plain_diff(d, release, deadline):
         f"Files:     {files['changedCount']} changed, {files['addedCount']} added, {files['removedCount']} removed",
         "Database:  " + ("no change" if moves["mode"] == "same_schema" else "adds " + ", ".join(m["name"] for m in moves["appendedMigrations"])),
         *(f"New name:  {names[kind]}" for kind in ("hns", "ens") if kind in names),
+        *([f"Speech:    {d['speechDailyUnits']} units a day for all members together"] if "speechDailyUnits" in d else []),
         f"Deadline:  the switch must begin before {utc(deadline)}",
         "The site is offline during the switch. If the new version does not pass its check, the old version and its data come back."])

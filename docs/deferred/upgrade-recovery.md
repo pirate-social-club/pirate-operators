@@ -1,0 +1,13 @@
+# Upgrades that cannot finish or go back by themselves
+
+In these cases both services stay stopped, or the site does not answer, until a person acts. The boot unit keeps trying where it still exists, and the journal gives the reason.
+
+- The power fails after the upgrade tool has written `completed` and before it removes its journal, and the new container is then lost or never answers: the command ends with `upgrade_cleanup_unfinished`, and only `restore-backup --successor-never-opened` by hand brings the old version back.
+- The tool refuses `rollback` or `restore-backup` for good, or the new site or its key agent fails for good after the stage `forward`: the command repeats the same step or has already removed its boot unit, and never goes back by itself.
+- The power stays off until the signed time of the versions has passed: neither key agent starts, because the old one's time never ends later than the new one's.
+- The old version is from before 22 December 2026 (4c872183), the power fails while the new key agent runs, and that agent then never starts again: the old agent does not take over the lock that it left.
+
+Two smaller gaps in the clean-up after an upgrade cost time, but not the site:
+
+- A repeat with the commit after a finished clean-up downloads the whole release again before it answers `done`.
+- If a release has no room, the clean-up before it also drops another release that is prepared but not begun, and the owner must approve that one again.

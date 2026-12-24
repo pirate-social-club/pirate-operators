@@ -7,8 +7,7 @@ import {
 } from "../packages/karaoke/elevenlabs-realtime.ts";
 import type { ResultStore } from "./learning-transactions.ts";
 import {
-  SPEECH_MEMBER_LIMIT,
-  speechMemberLimitReached,
+  speechDayLimit,
 } from "./study-speech-admission.ts";
 import {
   reserveCommunitySpeech,
@@ -86,8 +85,8 @@ export function admittedKaraokeAdapter(options: {
       options.member,
     ).catch((error: unknown) => {
       // Trying again today cannot succeed, so the relay stops asking.
-      if (speechMemberLimitReached(error))
-        input.onTerminalError?.(SPEECH_MEMBER_LIMIT);
+      const limit = speechDayLimit(error);
+      if (limit) input.onTerminalError?.(limit);
       throw error;
     });
     const resolve = async (

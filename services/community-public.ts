@@ -231,8 +231,9 @@ export async function publicSongViewsAt(
   config: CommunityConfig,
   ports: PublicReadPorts,
   pin = false,
+  postId?: string,
 ) {
-  const { records: published, block } = await publicSongsAt(db, config, ports, undefined, undefined, pin),
+  const { records: published, block } = await publicSongsAt(db, config, ports, postId, undefined, pin),
     changes = published.length ? await songChanges(db, config.communityId) : undefined,
     records = published.filter(({ post }) => !changes?.get(post.postId)?.withdrawnAt),
     views: PublicSongView[] = [];
@@ -279,7 +280,7 @@ export async function publicSongResource(
   ports: PublicReadPorts,
 ) {
   const url = new URL(request.url),
-    match = /^\/api\/public\/posts\/(0x[0-9a-f]{64})\/(audio|proof|artwork)$/.exec(
+    match = /^\/api\/public\/posts\/(0x[0-9a-f]{64})(?:\/(audio|proof|artwork))?$/.exec(
       url.pathname,
     );
   if (!match) return null;
@@ -288,6 +289,19 @@ export async function publicSongResource(
     "method_not_allowed",
     405,
   );
+  // One song as the feed shows it. The feed lists only the newest, and a link
+  // to an older one must still find it.
+  if (!match[2]) {
+    const { views } = await publicSongViewsAt(db, config, ports, false, match[1]);
+    insist(views.length === 1, "public_song_not_found", 404);
+    return Response.json(views[0], {
+      headers: {
+        "cache-control": "no-store",
+        "x-content-type-options": "nosniff",
+        "access-control-allow-origin": "*",
+      },
+    });
+  }
   const records = await publicSongs(db, config, ports, match[1]);
   insist(records.length === 1, "public_song_not_found", 404);
   const record = records[0]!,

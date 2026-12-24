@@ -148,6 +148,8 @@ export interface ManagedWeb2DeployIntent {
   readonly startedAt: number;
   readonly updatedAt: number;
   readonly lastErrorCode?: string;
+  /** The deployment saves `creation-began.json` directly before it creates anything. */
+  readonly marksCreation?: true;
   readonly recoveredFromInterruptedDeploy?: boolean;
 }
 
@@ -474,7 +476,7 @@ async function deploy(input: Deployment): Promise<ManagedWeb2DeployOutcome> {
   const startedAt = now();
   let intent: ManagedWeb2DeployIntent = {
     schema: "pirate.managed-web2-deploy-intent/1", profileHash: loaded.profileHash, planDigest,
-    phase: "dispatching", liveDeployExecuted: true, startedAt, updatedAt: startedAt,
+    phase: "dispatching", liveDeployExecuted: true, startedAt, updatedAt: startedAt, marksCreation: true,
   };
   await writePrivateJsonAtomic(state.intentPath, intent);
   try {

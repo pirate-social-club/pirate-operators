@@ -309,6 +309,18 @@ test("a linked member at their own daily limit is told so, without another promp
       text: "You have reached your daily speech practice limit. Try again tomorrow.",
     },
   ]);
+  const community = await f.views.outcome({
+    actor,
+    grade: null,
+    failure: "speech_budget_exhausted",
+    resultView: f.study.session(actor).view,
+  } as unknown as Parameters<typeof f.views.outcome>[0]);
+  assert.deepEqual(community, [
+    {
+      kind: "text",
+      text: "The daily speech practice limit is reached. Try again tomorrow.",
+    },
+  ]);
 });
 
 test("the bot without account linking offers no Rewards or Dance notices", async (t) => {

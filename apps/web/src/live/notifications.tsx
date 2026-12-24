@@ -66,6 +66,8 @@ export function LiveNotifications(props: {
         // Never /wallet?claim=, which claims as it loads.
         href: "/wallet",
       };
+    if (item.kind === "site_job_failing" && item.job === "media_space")
+      return { ...shared, tone: "problem", text: "The server has no room for new videos. Free some disk space or use a larger disk." };
     if (item.kind === "site_job_failing")
       return { ...shared, tone: "problem", text: `${jobNames[item.job] ?? "Background work"} isn’t working. The site keeps trying.` };
     if (item.kind === "video_failed")

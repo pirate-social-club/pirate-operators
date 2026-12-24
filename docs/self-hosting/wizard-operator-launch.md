@@ -132,8 +132,8 @@ All answers below are `true` unless another value is shown.
 | `before-delivery` | `windowLeftOpen`, `enrollmentClosed` | Approval 2 is done, the registration is safe, and enrollment is disarmed and observed as closed |
 | `pair-again` | The new pairing code, with `--code` | Stopped-host delivery is done, the service has restarted and the forward is open again |
 | `before-publishing` | `deliveryRecorded`, `agentStartedFirst`, `termsCompared` | Delivery is recorded, the key agent started first, and the limits and dates under Details match the accepted terms |
-| `before-activation` | `attachPassed`, `healthPassed`, `batchCompared` | Approval 3 is done and the saved batch matches the launch plan |
-| `setup-finished` | `setupFinished`, `walletWindowsClosed` | Approval 4 is done and the page says setup is finished |
+| `before-activation` | `batchCompared` | Approval 3 is done and the saved batch matches the launch plan |
+| `setup-finished` | `setupFinished`, `walletWindowsClosed`, `attachPassed`, `healthPassed` | Approval 4 is done, the page says setup is finished, and `attach` and `health` have passed after it |
 | `confirm-top-up` | `publisherFunded`, `siteStarted` | The publisher is funded and the main unit serves the site. The site tab opens after this |
 | `signed-in` | `ownerSignedIn`, `noPromptOpen` | The owner signed in on the community page |
 | `confirm-start` | `intendedOwnerSignedIn`, `publisherFunded`, `noEarlierAttempt`, and `handle` | Everything is ready for the one post |

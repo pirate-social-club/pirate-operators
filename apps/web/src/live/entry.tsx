@@ -76,6 +76,7 @@ import { HomeWaiting } from "../media/home-waiting.tsx";
 import type { FeedActivity } from "../media/MediaFeed.tsx";
 import {
   appView,
+  linkedVideo,
   activityRoute,
   activityUrl,
   withoutActivity,
@@ -247,7 +248,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     capabilities() ?? (capabilitiesReady() ? null : openingCapabilities());
   const canShow = () => capabilitiesReady() || shownCapabilities() !== null;
   let firstRead = opening() ? { signal: practiceReadSignal() } : undefined;
-  const openingFailed = () => error() || sessionStatus() === "unavailable" ||
+  const [linkFailed, setLinkFailed] = createSignal(false);
+  const openingFailed = () => linkFailed() || error() || sessionStatus() === "unavailable" ||
     (capabilitiesReady() && !capabilities());
   const [studyLesson, setStudyLesson] = createSignal<string | undefined>();
   const [liveWatchPostId, setLiveWatchPostId] = createSignal<string | undefined>();
@@ -370,7 +372,11 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         currentFeed &&
         !currentFeed.posts.some((post) => post.manifest.postId === postId)
       ) {
+        // A broadcast, or a song older than the feed lists. If it is a song,
+        // it joins the feed and this runs again.
         setLiveWatchPostId(postId);
+        if (!currentFeed.livePosts?.some((post) => post.postId === postId))
+          void readLinkedSong(postId).catch(() => {});
         return;
       }
       setLiveWatchPostId(undefined);
@@ -548,6 +554,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     const gen = bootGeneration,
       read = ++feedReads;
     try {
+      // The feed does not list this one, so it is read again by itself.
+      if (linkedSongs.delete(postId)) await readLinkedSong(postId);
       const next = await readFeed();
       if (gen === bootGeneration && next.communityId === boot()?.communityId && isValidFeedPosts(next.posts))
         showFeed(read, next);
@@ -732,6 +740,71 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       document.getElementById("app-content")?.focus(),
     );
   }
+  /** The feed lists the newest songs. These came from a link to an older one,
+   * and stand behind them in every feed shown after it. */
+  const linkedSongs = new Map<string, CommunityFeed["posts"][number]>();
+  const notSongs = new Set<string>();
+  const mayBeOlderSong = (postId: string) =>
+    /^0x[0-9a-f]{64}$/.test(postId) && !notSongs.has(postId);
+  const linkReads = new Map<string, Promise<CommunityFeed | undefined>>();
+  /** The feed with the song in it, or nothing if there is no such song. */
+  function readLinkedSong(postId: string) {
+    let read = linkReads.get(postId);
+    if (!read) {
+      read = requestLinkedSong(postId).finally(() => linkReads.delete(postId));
+      linkReads.set(postId, read);
+    }
+    return read;
+  }
+  async function requestLinkedSong(postId: string): Promise<CommunityFeed | undefined> {
+    const communityId = boot()?.communityId;
+    if (!mayBeOlderSong(postId)) return;
+    let song: unknown;
+    try {
+      song = await get<unknown>(`/api/public/posts/${postId}`, { timeoutMs: 20_000 });
+    } catch (failure) {
+      if (!(failure instanceof CommunityRequestError && failure.status === 404)) throw failure;
+      notSongs.add(postId);
+      return;
+    }
+    const found = [song];
+    if (!isValidFeedPosts(found) || found[0]!.manifest.postId !== postId)
+      throw new Error("linked_song_invalid");
+    const before = feed();
+    if (!before || before.communityId !== communityId) return;
+    linkedSongs.set(postId, found[0]!);
+    const shown = withLinkedSongs(before);
+    setFeed(shown);
+    return shown;
+  }
+  function withLinkedSongs(shown: CommunityFeed): CommunityFeed {
+    const older = [...linkedSongs.values()].filter(({ manifest }) =>
+      !shown.posts.some((post) => post.manifest.postId === manifest.postId));
+    return older.length ? { ...shown, posts: [...shown.posts, ...older] } : shown;
+  }
+  let linkReading: string | undefined;
+  /** Holds the opening state of Study or Karaoke while the song is looked up. */
+  function openLinkedSong(postId: string) {
+    setOpening(true);
+    if (linkReading === postId) return;
+    linkReading = postId;
+    setLinkFailed(false);
+    const current = () => {
+      if (linkReading !== postId) return false;
+      linkReading = undefined;
+      return true;
+    };
+    readLinkedSong(postId).then(
+      (shown) => {
+        if (!current()) return;
+        setOpening(false);
+        syncActivity(shown);
+      },
+      () => {
+        if (current()) setLinkFailed(true);
+      },
+    );
+  }
   function syncActivity(posts = feed(), caps = shownCapabilities()) {
     const requestedDance = danceRoute(new URL(location.href));
     const requested = activityRoute(new URL(location.href));
@@ -763,7 +836,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       (post) => post.manifest.postId === requested.postId,
     );
     if (!song) {
-      setRouteNotice("This isn’t here");
+      if (mayBeOlderSong(requested.postId)) openLinkedSong(requested.postId);
+      else setRouteNotice("This isn’t here");
       return;
     }
     if ((requested.kind === "study" && !caps?.study) || (requested.kind === "sing" && !karaokeAvailable(caps))) {
@@ -838,6 +912,14 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     const song = feed()?.posts.find(
       (item) => item.manifest.postId === requested.postId,
     );
+    if (!song && feed() && mayBeOlderSong(requested.postId)) {
+      const from = location.href;
+      void readLinkedSong(requested.postId).then(
+        (shown) => { if (shown && from === location.href) navigateLearning(href); },
+        () => {},
+      );
+      return;
+    }
     const caps = shownCapabilities();
     if (
       !song ||
@@ -875,7 +957,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       if (opening()) {
         if (openingFailed() || committedGen !== bootGeneration) return;
         syncActivity();
-        setOpening(false);
+        if (linkReading === undefined) setOpening(false);
         return;
       }
       const pending = pendingLearning;
@@ -1065,6 +1147,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       committedGen = 0;
       setBoot(null);
       setFeed(null);
+      linkedSongs.clear();
       setName("");
       setCommunityAvatar(undefined);
       setCommunityCover(undefined);
@@ -1116,11 +1199,11 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     if (live) liveShown = read;
     const { livePosts, ...rest } = next;
     const broadcasts = live ? livePosts : before?.livePosts;
-    const shown = renewFeed(found, {
+    const shown = renewFeed(found, withLinkedSongs({
       ...rest,
       posts: songs || !before ? next.posts : before.posts,
       ...(broadcasts ? { livePosts: broadcasts } : {}),
-    });
+    }));
     setFeed(shown);
     setFeedMisses(0);
     return shown;
@@ -1283,6 +1366,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       stagedCapabilities.gen === gen &&
       stagedCapabilities.ready;
     if (switched) {
+      linkedSongs.clear();
+      notSongs.clear();
       clearScopedState({
         clearPublic: false,
         clearCapabilities: !stagedReady,
@@ -2251,7 +2336,14 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     !walletPage && !practiceOpen() && view() === "home" &&
     (videoHome() || homeWaiting());
   // Home opens on the video it was left on.
-  let lastVideo: string | undefined;
+  let lastVideo: { id: string; linked?: string } | undefined;
+  /** A shared link opens on its own video, until one was left on that link. */
+  const openVideo = () => {
+    const linked = linkedVideo(fragment());
+    return linked && lastVideo?.linked !== linked ? linked : lastVideo?.id;
+  };
+  // One text, so that a further page by the same people asks for no names.
+  const [homeAuthors, setHomeAuthors] = createSignal("", { ownedWrite: true });
   // Nobody is named until the session has answered, nor while one is changing.
   const keptVideos = createKeptFeed(() => {
     const communityId = boot()?.communityId;
@@ -2277,11 +2369,12 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           mossAddress: current.mossAddress,
           csrf: current.csrf,
           authorityKey: `${communityId}:${current.authorId}:${current.csrf}`,
+          operator: current.operator === true,
         }
       : null;
   });
   const onVideoRemoved = (id: string) => {
-    if (lastVideo === id) lastVideo = undefined;
+    if (lastVideo?.id === id) lastVideo = undefined;
     keptVideos.drop(id);
     setVideoFeedVersion((value) => value + 1);
   };
@@ -2343,15 +2436,17 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
             communityId={communityId}
             songs={feed()?.posts ?? []}
             livePosts={feed()?.livePosts}
-            nameOf={(authorId) => authorJoinResolver({ communityId }, authors?.())(authorId).handle}
+            authorOf={(authorId) => authorJoinResolver({ communityId }, authors?.())(authorId)}
+            linked={linkedVideo(fragment())}
+            onItems={(items) => setHomeAuthors(feedAuthorIds(undefined, items).join())}
             communityName={name()}
             activities={feedActivities}
             navigate={navigateInApp}
-            startAt={lastVideo}
+            startAt={openVideo()}
             kept={keptVideos}
             transport={videoTransport}
             onShown={() => setHomeShown(true)}
-            onVideo={(id) => { lastVideo = id; }}
+            onVideo={(id) => { lastVideo = { id, linked: linkedVideo(fragment()) }; }}
             moreBelowHeader={!session() && signInAvailable()}
             moderation={videoModeration()}
             onRevoked={onVideoRemoved}
@@ -2627,7 +2722,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       <Show when={opening() && !studying() && !singing()}>
         <div class="live-study-overlay">
           <PracticeOpening
-            karaoke={initialPractice.kind === "sing"}
+            karaoke={activityRoute(new URL(location.href)).kind === "sing"}
             failed={openingFailed()}
             offline={offline()}
             onExit={closeStudy}
@@ -2668,7 +2763,10 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
               ? `${session()?.csrf ?? "anonymous"}:${authorProfileRefresh()}`
               : (session()?.csrf ?? "anonymous")
           }
-          authorIds={feedAuthorIds(feed(), publicVideos())}
+          authorIds={feedAuthorIds(feed(), [
+            ...(publicVideos() ?? []),
+            ...homeAuthors().split(",").map((authorId) => ({ authorId })),
+          ])}
           navigate={(href) =>
             location.assign(
               fragmentNavigationHref(href, new URL(location.href)),
@@ -2915,6 +3013,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
             onExit={() => navigateInApp("/#/community")}
           >
             <LazyLiveWatchPage
+              besideSidebar
               postId={postId()}
               onBack={() => navigateInApp("/#/community")}
             />

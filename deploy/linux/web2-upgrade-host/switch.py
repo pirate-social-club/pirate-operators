@@ -14,8 +14,9 @@ class Switch:
     A unit of our own repeats the command at boot. It is there from just before
     the stop until the end, so a power cut needs nobody."""
 
-    def __init__(self, h, plan):
-        self.h, self.p = h, plan
+    def __init__(self, h, plan, begins=lambda: None):
+        """`begins` is called when nothing may stop this any more."""
+        self.h, self.p, self.begins = h, plan, begins
         self.web, self.agent = plan["web"], plan["agent"]
         self.down = False
 
@@ -40,8 +41,11 @@ class Switch:
         stage = self.h.stage()
         if stage not in ("done", "rolled_back"):
             self.h.check_docker()  # Neither release can start with another client.
+        if stage != "ready" or not self.h.active(self.web):
+            self.begins()  # An earlier run has stopped the site.
         if stage == "ready":
             self.check_approval()
+            self.begins()
             self.h.arm()
             self.hold()
             stage = self.mark("held")
@@ -129,13 +133,16 @@ class Switch:
             self.h.write_unit(unit, data)
 
     def agent_released(self):
-        """An agent that was killed leaves its lock. Its own next start may take
-        over that lock, so let the same agent start and stop cleanly once."""
+        """An agent that was killed leaves its lock. Its own next start takes over
+        that lock, so let the same agent start and stop cleanly once. If it cannot
+        start any more, the other agent takes over the lock of a dead one too, unless
+        its release is from before 22 December 2026 (4c872183)."""
         if self.h.agent_leftovers():
-            self.h.systemctl("start", self.agent)
+            try:
+                self.h.systemctl("start", self.agent)
+            except Stop as failure:
+                say(status="agent_left_its_lock", reason=failure.reason)
             self.h.terminate(self.agent)
-            left = self.h.agent_leftovers()
-            require(not left, "agent_did_not_release", 5, found=left)
 
     def start(self, unit, side):
         self.h.systemctl("daemon-reload")
@@ -146,6 +153,8 @@ class Switch:
     def upgrade(self):
         """`forward`, `back` or `undo`. A new version that fails twice goes back.
         Nobody has reached it, because the site opens only in `settle`."""
+        # The tool asks for a recent safe block once more, and may wait for it.
+        wait = ("--wait-for-chain-until", str(self.h.done["candidate"]["restartDeadlineAt"]))
         for _attempt in (1, 2):
             state = self.h.status()
             if state["state"] in ("rolling_back", "restoring"):
@@ -153,11 +162,19 @@ class Switch:
             if state["state"] == "idle" and self.h.approval_expired():
                 say(status="last_moment_to_begin_passed")
                 return "back"  # Nothing has been upgraded, so the old site can return.
-            self.replace(self.agent, "new")
-            if not self.h.active(self.agent):
-                self.start(self.agent, "new")
-            # The tool asks for a recent safe block once more, and may wait for it.
-            if self.h.tool("upgrade", "--wait-for-chain-until", str(self.h.done["candidate"]["restartDeadlineAt"])):
+            # The tool removes the journal of a complete upgrade before it needs an agent.
+            if state["state"] == "completed" and self.h.tool("upgrade", *wait):
+                return "forward"
+            try:
+                self.replace(self.agent, "new")
+                if not self.h.active(self.agent):
+                    self.start(self.agent, "new")
+            except Stop as failure:
+                # Broken, or its signed time has passed. The way back needs no agent.
+                say(status="new_key_agent_does_not_start", reason=failure.reason)
+                self.h.terminate(self.agent)
+                continue
+            if self.h.tool("upgrade", *wait):
                 return "forward"
             state = self.h.status()
             if state["state"] == "idle":
@@ -165,6 +182,9 @@ class Switch:
             if state["state"] != "completed" and state["journalPhase"] != "starting":
                 return "undo"
             # The reply was lost, or the new version did not answer yet.
+        state = self.h.status()
+        if state["state"] == "idle":
+            return "back"
         if state["state"] == "completed":
             self.require_cleaned(state)
             return "forward"

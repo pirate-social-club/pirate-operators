@@ -1,4 +1,5 @@
 import { execFile, spawnSync } from "node:child_process";
+import { lstatSync, mkdtempSync, rmSync } from "node:fs";
 import { readFile, realpath } from "node:fs/promises";
 import { hash } from "../deploy/linux/backend-state.ts";
 import { verifyRecord, type SignedRecord, type TrustAnchor } from "../deploy/linux/installed-records.ts";
@@ -18,12 +19,35 @@ import { infisicalTarget } from "../packages/community/infisical-target.ts";
 import { infisicalRoleStore, postOnce } from "./create-install-roles.ts";
 import { isCode } from "./launch-cli.ts";
 import { quote, serverScript } from "./launch-break-server.ts";
-import { openInfisicalCli } from "./launch-deploy.ts";
+import { readSecret } from "./launch-deploy.ts";
+import { keptLogins } from "./launch-login.ts";
 import { clearLeftKey } from "./launch-key-custody.ts";
 import { preflightManagedInfisicalGate } from "./managed-gate-lifetime.ts";
 import { startGuard } from "./launch-registration-guard.ts";
 import { unanswered, unopened } from "./launch-registration-window.ts";
 import type { Ports } from "./launch-break-inputs.ts";
+
+/** Every question of one run to its server uses one connection while it is
+ * open. Its socket is in a new private folder, so no other run and no other
+ * server can meet it. `end` closes it. After a kill it ends within a minute.
+ * `stage` changes the server, so it never relies on a connection that may have
+ * died unnoticed: a lost reply there would leave the result unknown. */
+export function sharedConnection(destination: string[], runtime: string | undefined) {
+  const common = ["-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-oClearAllForwardings=yes", "-oForwardAgent=no",
+    "-oConnectTimeout=15", "-oServerAliveInterval=5", "-oServerAliveCountMax=3"];
+  // Without the private memory folder of this login each question connects anew.
+  const info = runtime && /^\/[A-Za-z0-9_/-]{1,40}$/.test(runtime) ? lstatSync(runtime, { throwIfNoEntry: false }) : undefined;
+  let folder = info?.isDirectory() && info.uid === process.getuid!() && !(info.mode & 0o077) ? mkdtempSync(join(runtime!, "pirate-")) : undefined;
+  const options = (action: string) => [...common, ...(folder && action !== "stage"
+    ? ["-oControlMaster=auto", "-oControlPersist=60", "-oControlPath=" + join(folder, "c")] : ["-oControlMaster=no", "-oControlPath=none"])];
+  return { options, end() {
+    if (!folder) return;
+    spawnSync("/usr/bin/ssh", [...options("end"), "-O", "exit", ...destination],
+      { env: { PATH: "/usr/bin:/bin", ...(process.env.HOME ? { HOME: process.env.HOME } : {}) }, timeout: 5000, stdio: "ignore" });
+    rmSync(folder, { recursive: true, force: true });
+    folder = undefined;
+  } };
+}
 
 const folder = fileURLToPath(new URL("../", import.meta.url)).slice(0, -1);
 const login = ["PATH", "HOME", "TMPDIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
@@ -37,7 +61,7 @@ function environment() {
 }
 
 const waits = new Set<string>([...unanswered, ...unopened, "registration_inclusion_unconfirmed", "registration_export_observation_changed",
-  "install_receipt_unavailable"]);
+  "install_receipt_unavailable", "managed_registration_not_safe"]);
 export function lostRead(result: { status: number | null; signal: string | null; stdout: string; error?: Error }) {
   return result.status === 255 || (result.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT" ||
     (result.status === 0 && !result.stdout?.trim() && !result.signal);
@@ -49,7 +73,8 @@ const lastReply = (text: string) => {
 // Never relay a child stream, argv, SDK exception or provider message. Only a
 // code of ours passes, under the name of the command that gave it.
 // Not synchronous, because closing the registration runs beside other commands.
-async function invoke(who: string, program: string, args: string[], env: NodeJS.ProcessEnv, input = "", readOnly = false) {
+async function invoke(who: string, program: string, args: string[], env: NodeJS.ProcessEnv, input: string | Promise<string> = "", readOnly = false,
+  firstRow?: (row: Record<string, unknown>) => void) {
   const result = await new Promise<{ status: number | null; signal: string | null; stdout: string; stderr: string; error?: Error }>(done => {
     const child = execFile(program, args, { encoding: "utf8", env, timeout: readOnly ? 60000 : 30 * 60_000,
       maxBuffer: 16 * 1024 ** 2, cwd: process.cwd() }, (error, stdout, stderr) => {
@@ -60,7 +85,16 @@ async function invoke(who: string, program: string, args: string[], env: NodeJS.
     });
     // A child that ends before it reads its input reports that by its status.
     child.stdin!.on("error", () => {});
-    child.stdin!.end(input);
+    Promise.resolve(input).then(text => child.stdin!.end(text));
+    let seen = "";
+    if (firstRow) child.stdout!.on("data", part => {
+      if (seen.includes("\n")) return;
+      seen += part;
+      if (!seen.includes("\n")) return;
+      // A refusal is no plan. It is reported when the command ends.
+      const row = lastReply(seen.slice(0, seen.indexOf("\n")));
+      if (row.phase !== undefined) firstRow(row);
+    });
   });
   if (readOnly && lostRead(result))
     return { connectionLost: true };
@@ -68,7 +102,7 @@ async function invoke(who: string, program: string, args: string[], env: NodeJS.
     terminal.notice(who + " was stopped before it answered.");
     throw new CommunityError("break_interrupted");
   }
-  if (result.status === 0) try { return object(JSON.parse(result.stdout)); }
+  if (result.status === 0) try { return object(JSON.parse(firstRow ? result.stdout.trim().split("\n").at(-1)! : result.stdout)); }
   catch { throw new CommunityError("break_child_reply_unreadable"); }
   const reply = [result.stderr, result.stdout].map(lastReply).find(row => row.error !== undefined) ?? {};
   if (waits.has(String(reply.error))) return { error: reply.error };
@@ -76,6 +110,35 @@ async function invoke(who: string, program: string, args: string[], env: NodeJS.
   const codes = [reply.error, reply.stockCode].filter(isCode);
   terminal.notice(who + " refused" + (codes.length ? ": " + codes.join(", ") : " and gave no reason that can be shown") + ".");
   throw new CommunityError(codes[0] ?? "break_child_refused");
+}
+
+/** One process that plans, waits for the review and then opens. */
+export function conversation(args: string[], env: NodeJS.ProcessEnv): ReturnType<Ports["opening"]> {
+  let answer!: (text: string) => void, first!: (row: Record<string, unknown>) => void;
+  const input = new Promise<string>(done => { answer = done; }), row = new Promise<Record<string, unknown>>(done => { first = done; });
+  const finished = invoke("enrollment-origin-cli", process.execPath, args, env, input, false, first);
+  // Without an answer nobody waits for its end.
+  finished.catch(() => {});
+  return { planned: Promise.race([row, finished]), arm(review) { answer(review + "\n"); return finished; }, drop: () => answer("") };
+}
+
+const site = infisicalTarget("https://app.infisical.com", "staging");
+const logins = keptLogins<Awaited<ReturnType<typeof preflightManagedInfisicalGate>>>();
+const asOperator = () => preflightManagedInfisicalGate({ env: { ...environment(), INFISICAL_AUTH_MODE: "cli", INFISICAL_SITE_URL: site.siteUrl } });
+const operatorRead = (at: Parameters<typeof readSecret>[1]) => logins.use("operator", asOperator, sdk => readSecret(sdk, at));
+const connections = new Map<string, ReturnType<typeof sharedConnection>>();
+/** At every end of the program: drops the logins and closes the shared connection. */
+export function endTerminal() {
+  logins.end();
+  for (const connection of connections.values()) connection.end();
+  connections.clear();
+}
+/** The same after Ctrl-C, a closed terminal or a request to stop. The signal then ends the program as before. */
+export function endOnSignals() {
+  for (const signal of ["SIGINT", "SIGHUP", "SIGTERM"] as const) process.once(signal, () => {
+    endTerminal();
+    process.kill(process.pid, signal);
+  });
 }
 
 export const terminal: Ports = {
@@ -134,8 +197,7 @@ export const terminal: Ports = {
     if (capture) {
       insist(name === "launch-evidence-capture", "break_capture_required");
       const secretName = args[0] === "catalog" ? "ACRCLOUD_CATALOG_TOKEN" : "CLOUDFLARE_API_TOKEN";
-      const read = await openInfisicalCli("https://app.infisical.com", env);
-      const value = await read({ projectId: capture.automationProject, secretName,
+      const value = await operatorRead({ projectId: capture.automationProject, secretName,
         secretPath: "/services/" + capture.prefix + "/automation", environment: "staging" });
       return invoke(name + " " + args[0], process.execPath, [join(folder, "harness/launch-evidence-capture.ts"), ...args],
         { PATH: "/usr/bin:/bin", [secretName]: value });
@@ -143,39 +205,43 @@ export const terminal: Ports = {
     const action = args[args.indexOf("--action") + 1]!;
     return invoke(name + (/^[a-z-]{1,40}$/.test(action) && !action.startsWith("-") ? " " + action : ""), process.execPath, [join(folder, "harness/" + name + ".ts"), ...args], env);
   },
+  opening: request => conversation([join(folder, "harness/enrollment-origin-cli.ts"), "plan-and-arm", request], environment()),
   leftKey: () => clearLeftKey(),
   guard(request, review, closeAtMs, log) {
     check(startGuard({ request, review, closeAtMs, log, env: environment() }));
   },
   async approvals(plan) {
-    const target = infisicalTarget("https://app.infisical.com", "staging");
-    const env = environment();
-    check(env.INFISICAL_PROFILE === plan.operatorProfile);
-    const read = await openInfisicalCli(target.siteUrl, env);
-    const login = (secretName: string) => read({ projectId: plan.projectId, secretPath: "/services/" + plan.prefix + "/bootstrap",
-      environment: target.environment, secretName });
-    const client = await login("INFISICAL_CLIENT_ID");
-    check(client === plan.clientId);
-    const machine = await preflightManagedInfisicalGate({ env: {
-      INFISICAL_AUTH_MODE: "machine", INFISICAL_SITE_URL: target.siteUrl, INFISICAL_CLIENT_ID: client,
-      INFISICAL_CLIENT_SECRET: await login("INFISICAL_CLIENT_SECRET"),
-    } });
-    const reader = infisicalRoleStore(machine, plan.automationProject, async () => { throw Error(); }, target);
-    const operator = () => preflightManagedInfisicalGate({
-      env: { ...env, INFISICAL_AUTH_MODE: "cli", INFISICAL_SITE_URL: target.siteUrl },
-    });
-    return { has: reader.has, read: reader.read, async replace({ secretPath, secretName }, secretValue) {
-      await (await operator()).secrets().updateSecret(secretName, { projectId: plan.automationProject,
-        environment: target.environment, secretPath, secretValue });
-    }, async writer() {
-      return infisicalRoleStore(await operator(), plan.automationProject, recognizeDenial(postOnce), target);
-    } };
+    check(environment().INFISICAL_PROFILE === plan.operatorProfile);
+    const at = (secretName: string) => ({ projectId: plan.projectId, secretPath: "/services/" + plan.prefix + "/bootstrap",
+      environment: site.environment, secretName });
+    const asMachine = async () => {
+      const client = await operatorRead(at("INFISICAL_CLIENT_ID"));
+      check(client === plan.clientId);
+      return preflightManagedInfisicalGate({ env: {
+        INFISICAL_AUTH_MODE: "machine", INFISICAL_SITE_URL: site.siteUrl, INFISICAL_CLIENT_ID: client,
+        INFISICAL_CLIENT_SECRET: await operatorRead(at("INFISICAL_CLIENT_SECRET")),
+      } });
+    };
+    type Store = ReturnType<typeof infisicalRoleStore>;
+    const machine = <R>(ask: (store: Store) => Promise<R>) => logins.use("machine", asMachine,
+      sdk => ask(infisicalRoleStore(sdk, plan.automationProject, async () => { throw Error(); }, site)));
+    return { has: where => machine(store => store.has(where)), read: where => machine(store => store.read(where)),
+      async replace({ secretPath, secretName }, secretValue) {
+        await logins.use("operator", asOperator, sdk => sdk.secrets().updateSecret(secretName, { projectId: plan.automationProject,
+          environment: site.environment, secretPath, secretValue }));
+      }, async writer() {
+        // Logged in before the caller records that it sends.
+        await logins.get("operator", asOperator);
+        return { create: (where, value) => logins.use("operator", asOperator,
+          sdk => infisicalRoleStore(sdk, plan.automationProject, recognizeDenial(postOnce), site).create(where, value)) };
+      } };
   },
   async host(plan, action, data) {
     const env = environment();
     const script = serverScript(plan, action, data);
-    const result = await invoke("The server (" + action + ")", "/usr/bin/ssh", ["-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
-      "-oClearAllForwardings=yes", "-oForwardAgent=no", "-oConnectTimeout=15", "-oServerAliveInterval=5", "-oServerAliveCountMax=3", "--", plan.admin,
+    const connection = connections.get(plan.admin) ?? sharedConnection(["--", plan.admin], env.XDG_RUNTIME_DIR);
+    connections.set(plan.admin, connection);
+    const result = await invoke("The server (" + action + ")", "/usr/bin/ssh", [...connection.options(action), "--", plan.admin,
       "/bin/bash -c " + quote(script)], env, action === "stage" && data
         ? JSON.stringify(data.receiver) + "\n" + JSON.stringify(data.packet) + "\n" : "", action !== "stage");
     if ("connectionLost" in result) check(action !== "stage");

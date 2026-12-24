@@ -198,6 +198,8 @@ import { authenticatedRegistrationBlock } from "./community-registration-block.t
 import type { PublicResultStore } from "./public-result-store.ts";
 import { watchChain } from "./public-chain-watch.ts";
 import { clipRefusal, hasClips, publicClip, publicClipFeed, type ReusedClips } from "./public-clips.ts";
+import { retireCommunity } from "./public-result-local.ts";
+import { publicReading, requireOnlySlow, runningBroadcast, takingAway } from "./public-slow-chain.ts";
 import { createPublicResults, publicConfiguration, publicSongFeed } from "./public-song-feed.ts";
 import { saveCheckedState } from "./public-checked-state.ts";
 import { openCheckedState } from "./public-state-opening.ts";
@@ -268,6 +270,7 @@ import {
   type CommunityQueueJob,
 } from "./community-private-dance.ts";
 import { MediaRepository } from "../packages/community-media/repository.ts";
+import { mediaRoom } from "../packages/community-media/room.ts";
 import type { CommunityMediaPorts } from "./community-media-ports.ts";
 import type { DancePrivatePolicyV2 } from "./dance-private-catalogue.ts";
 import { canonicalDanceRewardSource } from "./dance-reward-source.ts";
@@ -378,6 +381,9 @@ export interface CommunityDependencies {
   deployment?: CommunityDeploymentProfile;
   /** Fresh canonical read for asynchronous publication fences; no request memo. */
   freshConfiguration?():Promise<CommunityConfig>;
+  /** Whether a configuration this request has read stands on a chain that is
+   * only slow to confirm. It may then show and take away, and grant nothing. */
+  onlySlow?(): boolean;
   /** Required server-side connected composition: authenticate explicit action,
    * reconstruct account/wallet/scope/cutoff/nonce, compare predecessor, and
    * retain the same actionId across uncertain retries. Never trust body facts. */
@@ -919,6 +925,7 @@ function web2PrivateDanceV2Factory(
       }),
       renderer: selectedInputs.renderer,
       video,
+      room: () => mediaRoom(env.COMMUNITY_PIN_SERVICE, captured.app.origin),
       song,
       songByPostId,
       currentConfiguration: freshConfig,
@@ -939,6 +946,9 @@ function dependencies(
   env: CommunityEnv,
   timing = new RequestTiming(),
   opening: "included" | "settled" = "settled",
+  /** Asked only when the safe block is too old: whether this request may go on
+   * while the chain is only slow to confirm. */
+  slowAllowed: () => Promise<boolean> = async () => false,
 ): CommunityDependencies {
   const deployment=deploymentProfile(env);
   const privatePractice=communityPrivatePractice(env,deployment);
@@ -960,6 +970,7 @@ function dependencies(
       evidence: Awaited<ReturnType<typeof readWeb2Community>>["configurationEvidence"];
     };
   }
+  let slow = false;
   const readSettledSnapshot = async (): Promise<HistoryRead> => {
     if (isWeb2Deployment(deployment)) {
       const profile = parseWeb2ProfileDocument(deployment.directoryProfile),
@@ -977,9 +988,14 @@ function dependencies(
             cache: configurationBytes,
             checkpoints: directoryCheckpoints,
             origin: deployment.origin,
+            slowAllowed,
           })
         : await readWeb2Community(client, profile, policy, transport, configurationBytes, directoryCheckpoints);
-      insist(read.eligibility.status === "available", "community_authority_unavailable", 503);
+      if (read.eligibility.status !== "available") {
+        insist(await slowAllowed(), "community_authority_unavailable", 503);
+        await requireOnlySlow(client, profile, read, policy);
+        slow = true;
+      }
       return {
         history: [...read.history],
         web2Registration: {
@@ -1005,10 +1021,15 @@ function dependencies(
   };
   const readHistorySnapshot = async (): Promise<HistoryRead> => {
     let settled: HistoryRead | undefined, refusal: unknown;
+    const startedAt = env.PUBLIC_RESULTS?.now();
     try {
       settled = await readSettledSnapshot();
     } catch (error) {
       refusal = error;
+      // Whichever request finds it, it ends the kept answers of all of them.
+      if (env.PUBLIC_RESULTS && isWeb2Deployment(deployment) &&
+          error instanceof CommunityError && error.code === "community_configuration_changed")
+        retireCommunity(env.PUBLIC_RESULTS, deployment.directoryProfile.communityId, startedAt!);
     }
     const web2 = isWeb2Deployment(deployment) && !!env.NATIVE_APPLICATION_ORIGINAL_JSON;
     // The activities are bound once the owner has approved them. Until safe has
@@ -1117,6 +1138,7 @@ function dependencies(
       return (await configurationHistory()).at(-1)!;
     },
     awaitsSafe: async () => !!(await loadHistorySnapshot()).provisional,
+    onlySlow: () => slow,
     settledConfiguration: async () => (await readSettledSnapshot()).history.at(-1)!,
     publicReads: ordinaryPublicReads,
     async verifyLogin(address, proof, signature) {
@@ -1274,7 +1296,9 @@ export async function communityFetch(
     const { pathname } = new URL(request.url);
     const base = provided ?? dependencies(businessEnv, timing,
       /^\/api\/(?:operator\/)?rewards(?:\/|$)/.test(pathname) ||
-        (paidLiveSelected(businessEnv) && livePaymentPath(request.method, pathname)) ? "settled" : "included");
+        (paidLiveSelected(businessEnv) && livePaymentPath(request.method, pathname)) ? "settled" : "included",
+      async () => takingAway(request) || runningBroadcast(request) ||
+        publicReading(request, env.DB, deployment.directoryProfile.communityId));
     let actual = base;
     if (isWeb2Deployment(deployment)) {
       insist(!request.headers.has("X-Pirate-Native-Request"), "web2_native_profile_unqualified", 503);
@@ -1383,7 +1407,7 @@ async function communityFetchBusiness(
         (url.pathname === "/api/public/community/avatar.jpg" ||
           url.pathname === "/api/public/community/cover.jpg")) ||
       ((request.method === "GET" || request.method === "HEAD") &&
-        /^\/api\/public\/posts\/(0x[0-9a-f]{64})\/(audio|proof|artwork)$/.test(
+        /^\/api\/public\/posts\/(0x[0-9a-f]{64})(?:\/(audio|proof|artwork))?$/.test(
           url.pathname,
         ) &&
         !url.search);
@@ -1502,6 +1526,11 @@ async function communityFetchBusiness(
         request.method === "GET" || request.method === "HEAD"
           ? /^\/api\/media\/([a-f0-9-]{36})\/playback$/.exec(url.pathname)?.[1]
           : undefined;
+      // The one video a shared link names, proved as it is for playback.
+      const linkedId =
+        request.method === "GET" && url.pathname === "/api/media/feed"
+          ? (url.searchParams.get("video") ?? undefined)
+          : undefined;
       const isPublicClip = (id: string) =>
         new MediaRepository(env.DB, context.communityId).isPublicClip(id);
       const publicRead =
@@ -1543,10 +1572,11 @@ async function communityFetchBusiness(
           },
           limit = Number(url.searchParams.get("limit") ?? 20);
         try {
-          if (clipId !== undefined) reused = await publicClip(clips, clipId, (ports.now ?? Date.now)());
+          const oneId = clipId ?? linkedId;
+          if (oneId !== undefined) reused = await publicClip(clips, oneId, (ports.now ?? Date.now)());
           // Only first pages are kept: a cursor comes from the reader. So does an
           // author, and one without a video here takes no place.
-          else if (!url.searchParams.has("cursor") && Number.isInteger(limit) && limit >= 1 && limit <= 50) {
+          else if (!url.searchParams.has("video") && !url.searchParams.has("cursor") && Number.isInteger(limit) && limit >= 1 && limit <= 50) {
             const author = url.searchParams.get("author") ?? undefined;
             if (author === undefined || (await hasClips(clips, author)))
               reused = await publicClipFeed(clips, limit, author);
@@ -2285,7 +2315,7 @@ async function communityFetchBusiness(
                 ),
               () => "pending" as const,
             ),
-        publisher: await sessionPublisher(
+        publisher: !ports.onlySlow?.() && await sessionPublisher(
           session.account_id,
           session.wallet,
           sessionConfig,
@@ -2295,7 +2325,7 @@ async function communityFetchBusiness(
         ...(sessionConfig?.controller.toLowerCase() === session.wallet.toLowerCase()
           ? { operator: true }
           : {}),
-        danceBootstrap: await sessionDanceBootstrap(
+        danceBootstrap: !ports.onlySlow?.() && await sessionDanceBootstrap(
           session.wallet,
           sessionConfig,
         ),
@@ -3664,6 +3694,13 @@ async function maintainWeb2Community(
   // part before reporting failures to the persistent scheduler.
   const parts = await Promise.all([
     run("media", () => maintainWeb2Media(env, deployment, ports, config, provided)),
+    // Not work of its own: it fails while uploads are refused for want of space,
+    // so the operator hears of it as of any other fault.
+    run("media_space", async () => {
+      // Why there is no runtime is told by the job above, not as a full disk.
+      const runtime = await web2DanceRuntime(env, deployment, ports, config, provided).catch(() => null);
+      await runtime?.requireSpace();
+    }, () => ({ quick: 0, longestMs: 60_000 })),
     (async () => [
       ...await run("posts", async () => recoverCommunityJobs(env.DB, env.JOBS, ports.now?.(), installedPermissionValid(
         env.OWNER_GRANT_JSON, env.OWNER_AUTHORIZATION_JSON, ports.now?.() ?? Date.now()))),

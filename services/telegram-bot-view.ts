@@ -231,7 +231,10 @@ export class TelegramBotViews {
             text: "You have reached your daily speech practice limit. Try again tomorrow.",
           },
         ];
-      if (job.failure === "speech_capacity_unavailable")
+      if (
+        job.failure === "speech_capacity_unavailable" ||
+        job.failure === "speech_budget_exhausted"
+      )
         return [
           {
             kind: "text",

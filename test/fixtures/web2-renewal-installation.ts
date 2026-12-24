@@ -309,8 +309,8 @@ export async function renewalInstallation(joined = false) {
       return pin;
     },
     second: await attachment(b),
-    register() {
-      registered = true;
+    register(onChain = true) {
+      registered = onChain;
       directoryState.safe = safeHead;
     },
     setNow(value: bigint) {

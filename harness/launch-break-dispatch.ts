@@ -7,6 +7,7 @@ import { check, evidence, fresh, read, remember, type Context } from "./launch-b
 import { withBreakJournal } from "./launch-break-journal.ts";
 import { comparisons, assertVacant, sameAccount, resourcesFor, windowOpen } from "./launch-break-rules.ts";
 import { freshLook } from "./launch-break-approvals.ts";
+import { withInstallationState } from "./managed-web2-operations.ts";
 
 type Row = Record<string, unknown>;
 export type Records = { proof: { trust: string; registration: string; binding: string; body: string };
@@ -96,9 +97,17 @@ export async function dispatch(ctx: Context, records: Records) {
     log.compare("deployment", "pinned+intent+clock", bootstrap(commitment, planDigest, stamp), "bootstrap", raw);
     return { log, stamp, commitment, planDigest, approval: hashJson(parseBootstrapPlan(raw)) };
   };
-  await step("inventory-to-dispatch", "recover", async recovering => {
+  /** An intent of older tools has no marker, so it counts as created. */
+  const mayHaveCreated = async () => {
     const files = await readdir(stateDir);
-    if (files.includes("bootstrap-dispatch.json")) {
+    if (!files.includes("deploy-intent.json")) return false;
+    const intent = await read(state("deploy-intent"));
+    return intent.phase !== "dispatching" || intent.marksCreation !== true || files.includes("creation-began.json");
+  };
+  await step("inventory-to-dispatch", "recover", async recovering => {
+    // The deployment saves its intent, and then a marker directly before it creates
+    // anything. Without them nothing was created, and it begins again.
+    if (await mayHaveCreated()) {
       check(recovering);
       const { commitment, planDigest, approval } = await verify();
       const sent = await read(claim);
@@ -106,9 +115,18 @@ export async function dispatch(ctx: Context, records: Records) {
       if (!(await readdir(dir)).includes("dispatch-result.json")) await createJSON(dir, "dispatch-result", { recovering: true });
       return;
     }
-    // The stock exclusive dispatch file is never moved or deleted. Preserve
-    // unfinished local inputs before a fresh numbered inventory attempt.
-    check(files.every(name => ["catalog-custody.json", "installation.json"].includes(name)));
+    // Everything is kept, in the folder of the next attempt. A power cut can also
+    // leave files that never got their name.
+    const movable = async () => {
+      const files = await readdir(stateDir);
+      check(files.every(name => ["catalog-custody.json", "installation.json", "bootstrap-dispatch.json", "bootstrap-outcome.json", "deploy-intent.json"].includes(name) ||
+        name.startsWith(".unfinished-") || /^deploy-intent\.json\.\d+\.\d+\.tmp$/.test(name)));
+      return files;
+    };
+    if ((await movable()).includes("bootstrap-dispatch.json")) {
+      check(recovering);
+      io.notice("The last deployment stopped before it created anything. It begins again, with new captures.");
+    }
     const existing = await readdir(dir);
     check(!existing.includes("dispatch-result.json"));
     const number = existing.filter(n => /^attempt-[0-9]+$/.test(n)).length + 1;
@@ -117,7 +135,13 @@ export async function dispatch(ctx: Context, records: Records) {
     await withBreakJournal(attempt, hash(p.review), async run => {
       await run("inventory", "once", async () => {
         io.notice("Prove that nobody else writes to the catalog. Fresh catalog and inventory attempt " + number);
-        for (const name of files) await rename(join(stateDir, name), join(attempt, "previous-" + name));
+        // A deployment that outlived its program holds this lock. Later it finds
+        // other files than it was started with, and refuses.
+        await withInstallationState(stateDir, async () => {
+          check(!await mayHaveCreated());
+          // Read again: that deployment may have added files until now.
+          for (const name of await movable()) await rename(join(stateDir, name), join(attempt, "previous-" + name));
+        });
         for (const name of ["capture-time", "config", "inventory", "candidate", "initial", "empty", "bootstrap"])
           if (existing.includes(name + ".json")) await rename(path(name), join(attempt, "previous-" + name + ".json"));
         const saved = await records.early, recent = saved && Date.now() - saved.stamp < EARLY_MS;

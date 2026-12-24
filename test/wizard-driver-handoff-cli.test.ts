@@ -431,7 +431,7 @@ test("CLI subprocess generates all five STEP-ready.json files accepted by wizard
     activationHeld: () => index === 4 && !remounted,
     observeInstallation: async () => { revision++; observed = true; return true; },
     preparePublishing: async () => { revision++; reviewed = true; return true; },
-    goto: async () => { mountedRevision = revision; if (healthy) remounted = true; },
+    goto: async () => { mountedRevision = revision; if (index === 4) remounted = true; },
     hasPairingForm: async () => true,
     submitPairingCode: async () => true,
     currentHeading: async () => (index === 4 && !remounted ? "Setup stopped" : stages[index]![0]),
@@ -450,7 +450,7 @@ test("CLI subprocess generates all five STEP-ready.json files accepted by wizard
       } else {
         assert.equal(checkpoint, undefined);
       }
-      if (index === 4) assert(healthy && remounted);
+      if (index === 4) assert(!healthy && remounted);
       open = true;
       return true;
     },

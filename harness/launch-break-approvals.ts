@@ -6,6 +6,7 @@ import type { RoleLocation, RoleStore, PostOnce } from "./create-install-roles.t
 import { check, evidence, read, remember } from "./launch-break-inputs.ts";
 import type { Step } from "./launch-break-journal.ts";
 import { pinnedJSON } from "./launch-cli.ts";
+import { LoginRefused } from "./launch-login.ts";
 
 const hour = 3600000;
 const operations = ["recover", "init", "seal", "attach", "health"];
@@ -60,6 +61,7 @@ export class Denied extends Error {}
 export class Held extends Error {}
 export const recognizeDenial = (send: PostOnce): PostOnce => async (...args) => {
   const response = await send(...args);
+  if (response.status === 401) throw new LoginRefused();
   if (response.status === 403) throw new Denied();
   if (response.status === 200) {
     let reply: unknown;
