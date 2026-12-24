@@ -432,19 +432,22 @@ test("a hide is not touched while the node reports an earlier revision than it w
       return Response.json(message.action === "pin" ? { retained: message.intent } : { removed: true });
     },
   } as unknown as Fetcher;
-  // The hide is signed and its transaction is lost on the way.
+  // The hide is signed for the new revision, and its transaction is lost on the way.
+  const old = f.application.configuration().configurationRevision;
+  await f.chain.holdSafe();
+  await f.chain.nextRevision();
   f.chain.dropNextBroadcast();
   assert.equal((await withdraw(author, id)).status, 200);
   const signed = await recordOf(clips, id);
   assert.equal(signed.erasePending, true);
-  assert.ok(signed.videoPost.hide);
+  const { hide } = signed.videoPost;
+  assert.equal(JSON.parse(hide.request_json).publication.configurationRevision, old + 1);
+  // Its nonce is open in every block that is asked about.
+  await f.chain.mine({ method: "anvil_mine", params: ["0x4", "0x0"] });
 
-  // That proves nothing about the hide, so the run waits.
-  const { hide } = signed.videoPost,
-    request = JSON.parse(hide.request_json);
-  request.publication.configurationRevision = 9;
-  const ahead = { ...signed, videoPost: { ...signed.videoPost, hide: { ...hide, request_json: JSON.stringify(request) } } };
-  await db.prepare("UPDATE community_media SET body=? WHERE id=?").bind(JSON.stringify(ahead), id).run();
+  // The site now asks a node that has not seen the new revision. That proves
+  // nothing about the hide, so the run waits.
+  f.chain.lagCalls(true);
   const fees = async () =>
       (await db.prepare("SELECT * FROM spending_reservations ORDER BY reservation_id").all()).results,
     sent = f.chain.effects.broadcasts,
@@ -454,9 +457,17 @@ test("a hide is not touched while the node reports an earlier revision than it w
   assert.deepEqual(await fees(), paid);
   const after = await recordOf(clips, id);
   assert.equal(after.erasePending, true);
-  assert.deepEqual(after.videoPost.hide, ahead.videoPost.hide);
+  assert.deepEqual(after.videoPost.hide, hide);
   assert.equal(await env.MEDIA.head(signed.renditionKey), null, "its file is gone all the same");
   assert.deepEqual(await errorOf(await play(clips, id)), removed);
+
+  // Only that held it. A node that has caught up gets the same bytes, once.
+  f.chain.lagCalls(false);
+  f.chain.releaseSafe();
+  await assert.rejects(communityScheduled(env)); // The policy does not match.
+  assert.equal(f.chain.effects.broadcasts, sent + 1);
+  const { transactionHash } = JSON.parse(hide.prepared_json).replay as { transactionHash: Hex };
+  assert.equal((await f.chain.client.waitForTransactionReceipt({ hash: transactionHash })).status, "success");
 });
 
 // What became of the hide that was signed before the new revision.
