@@ -2093,10 +2093,13 @@ const config :Workerd.Config = (
     fixtures.videoSha,
   );
   const retryEvents: Array<{ id: string; code: string; delaySeconds: number }> = [];
+  const began = Date.now();
+  const say = (what: string) => console.log(`PROBE ${what} at ${Date.now() - began} ms`);
   const runWithQueueRetry = async (mediaId: string) => {
     for (let attempt = 1; attempt <= 5; attempt++) {
       try {
         await mediaService.process(mediaId);
+        say(`rendered, try ${attempt}`);
         return;
       } catch (error) {
         assert.ok(
@@ -2104,6 +2107,7 @@ const config :Workerd.Config = (
           `unexpected non-retryable error: ${String(error)}`,
         );
         const delaySec = mediaRetryDelaySeconds(error.code, attempt);
+        say(`${error.code}, try ${attempt}, the queue would wait ${delaySec} s,`);
         retryEvents.push({ id: mediaId, code: error.code, delaySeconds: delaySec });
         // Confirm member never sees state === "failed" during contention retry!
         const currentRec = await repo.get(mediaId);
@@ -2115,7 +2119,8 @@ const config :Workerd.Config = (
     }
     assert.fail(`take ${mediaId} did not finish within retry bound`);
   };
-  await Promise.all([runWithQueueRetry(takeC1Id), runWithQueueRetry(takeC2Id)]);
+  const both = await Promise.allSettled([runWithQueueRetry(takeC1Id), runWithQueueRetry(takeC2Id)]);
+  for (const one of both) if (one.status === "rejected") throw one.reason;
   assert.equal((await repo.get(takeC1Id)).state, "ready");
   assert.equal((await repo.get(takeC2Id)).state, "ready");
   assert.ok(
