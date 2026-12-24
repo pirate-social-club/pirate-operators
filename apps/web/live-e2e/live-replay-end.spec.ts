@@ -1,6 +1,6 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Browser, type Page } from "@playwright/test";
 import { randomUUID } from "node:crypto";
-import { origin, serveCommunity } from "./community-fixture.ts";
+import { origin, ownerAuthorId, serveCommunity, type LiveFixtureBroadcast } from "./community-fixture.ts";
 
 type Sound = "opus" | "aac";
 
@@ -120,4 +120,213 @@ for (const resumed of ["opus", "aac"] as const) test(`replay ends naturally when
   expect(result.frames).toEqual(expect.arrayContaining([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]));
   expect(result.time).toBeCloseTo(10.5, 1);
   expect(result, JSON.stringify(result)).toMatchObject({ ended: true, trusted: true });
+});
+
+// Ways this can fail: a finger that scrolls or pauses instead of seeking, a line that
+// is deaf to the keyboard, or a player that stops where the sound changes from Opus to
+// AAC. No end date is shown, and a name without an ending gets none.
+test("the replay's line moves by touch and keyboard across the change from Opus to AAC", async ({ browser }) => {
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true });
+  const page = await context.newPage();
+  const files = await replayFiles(page, false, "aac");
+  const { liveStore } = await serveCommunity(page, false, false, false, "strict-origin", { ownerDisplayName: "harbor" });
+  await context.route("https://reports.example/**", route => route.fulfill({ contentType: "text/html", body: "<title>Reports</title>" }));
+  const id = randomUUID(), postId = "0x" + "a".repeat(64), now = Date.now();
+  liveStore.broadcasts.set(id, {
+    id, postId, setupId: randomUUID(), title: "Resumed replay", state: "ended", reportUrl: "https://reports.example/",
+    startedAtMs: now - 40_000, endedAtMs: now, replayUntilMs: now + 60_000, files,
+  });
+  liveStore.broadcastsByPost.set(postId, id);
+  await page.goto(origin + "/posts/fixture-live-aaaaaaaa/");
+  const video = page.locator('[aria-label="Watch replay"] video'), line = page.getByRole("slider", { name: "Position" });
+  const at = () => video.evaluate((node: HTMLVideoElement) => node.currentTime);
+  const sound = () => video.evaluate(node => (node as HTMLVideoElement & { webkitAudioDecodedByteCount: number }).webkitAudioDecodedByteCount);
+  await expect(line).toBeVisible();
+  await expect(line).toHaveAttribute("aria-valuemax", "10");
+  await expect(page.locator("[data-live-host]")).toHaveText("harbor");
+  await expect(page.locator("[data-live-watch]")).not.toContainText(/until/i);
+
+  // A finger, from the Opus part into the AAC part.
+  const cdp = await context.newCDPSession(page);
+  const touch = (type: "touchStart" | "touchMove" | "touchEnd", part = 0) =>
+    cdp.send("Input.dispatchTouchEvent", { type, touchPoints: type === "touchEnd" ? [] : [{ x: 390 * part, y: 844 - 12 }] });
+  await touch("touchStart", 0.1);
+  for (const part of [0.3, 0.5, 0.7]) await touch("touchMove", part);
+  await expect(page.getByText(/^0:07 \/ 0:10$/)).toBeVisible();
+  await expect(page.locator("[data-live-host]")).toBeHidden();
+  await touch("touchEnd");
+  await expect(page.locator("[data-live-host]")).toBeVisible();
+  const before = await sound();
+  await expect.poll(at).toBeGreaterThan(7.6);
+  const afterTouch = await at();
+  expect(afterTouch).toBeLessThan(10);
+  expect(await sound()).toBeGreaterThan(before);
+
+  // The keyboard, back into Opus and forward into AAC.
+  await line.focus();
+  await page.keyboard.press("Home");
+  await expect.poll(at).toBeLessThan(3);
+  await page.keyboard.press("ArrowRight");
+  await expect.poll(at).toBeGreaterThan(5);
+  const afterKeys = await at();
+  await expect.poll(at).toBeGreaterThan(afterKeys + 0.3);
+
+  // A tap on the picture pauses, and Play goes on.
+  await page.touchscreen.tap(195, 300);
+  await expect.poll(() => video.evaluate((node: HTMLVideoElement) => node.paused)).toBe(true);
+  await page.getByRole("button", { name: "Play", exact: true }).click();
+  await expect.poll(() => video.evaluate((node: HTMLVideoElement) => node.paused)).toBe(false);
+
+  // Report, in two presses.
+  await page.getByRole("button", { name: "More options" }).click();
+  const [report] = await Promise.all([context.waitForEvent("page"), page.getByRole("link", { name: "Report" }).click()]);
+  await expect(report).toHaveURL("https://reports.example/");
+
+  // The host's name opens the profile.
+  await page.bringToFront();
+  await page.getByRole("link", { name: "harbor", exact: true }).click();
+  await expect(page).toHaveURL(origin + "/#profile-" + ownerAuthorId);
+  await expect(page.getByRole("heading", { name: "harbor", exact: true })).toBeVisible();
+  await test.info().attach("line", { body: JSON.stringify({ afterTouch, afterKeys }), contentType: "application/json" });
+  await context.close();
+});
+
+test("a host without a name has no profile to open, and the copied link is said in Arabic", async ({ page, context }) => {
+  await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin });
+  await page.addInitScript(() => Object.defineProperty(navigator, "share", { value: undefined }));
+  const { liveStore } = await serveCommunity(page, false, false, false, "strict-origin", { ownerDisplayName: null });
+  const id = randomUUID(), postId = "0x" + "a".repeat(64), now = Date.now();
+  liveStore.broadcasts.set(id, {
+    id, postId, setupId: randomUUID(), title: "Ended replay", state: "ended",
+    startedAtMs: now - 40_000, endedAtMs: now - 20_000, replayUntilMs: now - 10_000, files: new Map(),
+  });
+  liveStore.broadcastsByPost.set(postId, id);
+  await page.goto(origin + "/posts/fixture-live-aaaaaaaa/?lang=ar");
+  await expect(page.locator("[data-live-host]")).toHaveText(/^User [0-9A-Z]{6}$/);
+  await expect(page.locator('[data-live-watch] a[href*="#profile-"]')).toHaveCount(0);
+  await page.getByRole("button", { name: "مشاركة" }).click();
+  await expect(page.getByText("تم نسخ الرابط")).toBeVisible();
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(origin + "/posts/fixture-live-aaaaaaaa/");
+});
+
+/** A phone that wants a tap for each video with sound. Its `autoplay` is refused
+ * without a word, play() with NotAllowedError. This shows the page's side only:
+ * it is not Safari. */
+async function wantsTapPerVideo(page: Page) {
+  await page.addInitScript(() => {
+    const tapped = new WeakSet<HTMLMediaElement>();
+    let tap = false;
+    addEventListener("click", event => {
+      if (!event.isTrusted) return;
+      tap = true;
+      setTimeout(() => { tap = false; });
+    }, true);
+    const media = HTMLMediaElement.prototype, play = media.play;
+    media.play = function () {
+      if (tap) tapped.add(this);
+      return this.muted || tapped.has(this) ? play.call(this)
+        : Promise.reject(new DOMException("play() needs a tap", "NotAllowedError"));
+    };
+    Object.defineProperty(media, "autoplay", { configurable: true, get: () => false, set: () => undefined });
+    new MutationObserver(() => {
+      for (const video of document.querySelectorAll("video[autoplay]")) video.removeAttribute("autoplay");
+    }).observe(document, { childList: true, subtree: true });
+  });
+}
+
+/** A viewer on such a phone who watches a live with the sound on. */
+async function liveWithSound(browser: Browser) {
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true });
+  const page = await context.newPage();
+  const files = await replayFiles(page);
+  await wantsTapPerVideo(page);
+  const { liveStore } = await serveCommunity(page, false, false, false, "strict-origin", { ownerDisplayName: "harbor" });
+  const id = randomUUID(), postId = "0x" + "a".repeat(64), now = Date.now();
+  const broadcast: LiveFixtureBroadcast = {
+    id, postId, setupId: randomUUID(), title: "A phone's rules", state: "live", reportUrl: "https://reports.example/",
+    startedAtMs: now - 10_000, replayUntilMs: now + 600_000, files,
+  };
+  liveStore.broadcasts.set(id, broadcast);
+  liveStore.broadcastsByPost.set(postId, id);
+  await page.goto(origin + "/posts/fixture-live-aaaaaaaa/");
+  await page.getByRole("button", { name: "Tap for sound" }).tap();
+  const video = page.locator("[data-live-watch] video"), playButton = page.getByRole("button", { name: "Play", exact: true });
+  const playback = () => video.evaluate((node: HTMLVideoElement) => ({ paused: node.paused, muted: node.muted, at: node.currentTime }));
+  const moves = async () => {
+    const { at } = await playback();
+    await expect.poll(async () => (await playback()).at).toBeGreaterThan(at + 0.2);
+    expect(await playback()).toMatchObject({ paused: false, muted: false });
+  };
+  await moves();
+  return { context, page, broadcast, playButton, playback, moves };
+}
+
+for (const next of ["ended", "live"] as const) test(`a phone that refuses sound offers Play on a new player: ${next}`, async ({ browser }) => {
+  const viewer = await liveWithSound(browser);
+  viewer.broadcast.replayPending = true;
+  await expect(viewer.page.getByText("Preparing the replay")).toBeVisible();
+  viewer.broadcast.state = next;
+  viewer.broadcast.replayPending = false;
+  await expect(viewer.playButton).toBeVisible();
+  expect(await viewer.playback()).toMatchObject({ paused: true, muted: false });
+  // The picture itself does the same as the button.
+  if (next === "live") await viewer.page.touchscreen.tap(195, 250);
+  else await viewer.playButton.tap();
+  await viewer.moves();
+  await expect(viewer.playButton).toBeHidden();
+  if (next === "ended") {
+    // What ends in this player is the replay. The live ended before it.
+    await viewer.page.locator("video").evaluate((node: HTMLVideoElement) => { node.currentTime = 10; });
+    await expect(viewer.page.getByText("This replay has ended")).toBeVisible();
+    await expect(viewer.page.getByText("Live ended")).toHaveCount(0);
+    await viewer.page.getByRole("button", { name: "Watch replay" }).tap();
+    await viewer.moves();
+  }
+  await viewer.context.close();
+});
+
+test("a replay the phone paused in the background offers Play on return", async ({ browser }) => {
+  const viewer = await liveWithSound(browser);
+  viewer.broadcast.state = "ended";
+  await expect(viewer.page.getByRole("slider", { name: "Position" })).toBeVisible();
+  const show = (visibility: string) => viewer.page.evaluate(next => {
+    Object.defineProperty(document, "visibilityState", { configurable: true, get: () => next });
+    document.dispatchEvent(new Event("visibilitychange"));
+  }, visibility);
+  await show("hidden");
+  await viewer.page.locator("video").evaluate((node: HTMLVideoElement) => new Promise(done => {
+    node.addEventListener("pause", () => setTimeout(done), { once: true });
+    node.pause();
+  }));
+  await show("visible");
+  await expect(viewer.playButton).toBeVisible();
+  await viewer.playButton.tap();
+  await viewer.moves();
+  await viewer.context.close();
+});
+
+for (const why of ["the end", "expiry"] as const) test(`a replay's line taken away under the finger by ${why} gives the page back`, async ({ browser }) => {
+  const viewer = await liveWithSound(browser), { page } = viewer;
+  viewer.broadcast.state = "ended";
+  const line = page.getByRole("slider", { name: "Position" });
+  await expect(line).toBeVisible();
+  const cdp = await viewer.context.newCDPSession(page);
+  await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: why === "expiry" ? 40 : 360, y: 844 - 12 }] });
+  const around = [
+    page.getByRole("button", { name: "Back", exact: true }), page.getByRole("button", { name: "More options" }),
+    page.getByRole("button", { name: "Share" }), page.locator("[data-live-host]"),
+  ];
+  for (const part of around) await expect(part).toBeHidden();
+  if (why === "expiry") viewer.broadcast.replayUntilMs = Date.now() - 1;
+  // The finger is still down.
+  await expect(page.getByText(why === "expiry" ? "This replay has ended" : "Live ended")).toBeVisible();
+  await expect(line).toHaveCount(0);
+  for (const part of around) await expect(part).toBeVisible();
+  await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+  if (why === "the end") {
+    await page.getByRole("button", { name: "Watch replay" }).tap();
+    await viewer.moves();
+    await expect(line).toBeVisible();
+  }
+  await viewer.context.close();
 });
