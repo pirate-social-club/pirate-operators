@@ -123,7 +123,8 @@ export async function placeCommunityReturn(input: {
 }) {
   const { opened, copySha256 } = input, maintenance = join(input.state, "maintenance");
   assert(/^[a-f0-9]{64}$/.test(copySha256), "community_return_copy_invalid");
-  for (const folder of [opened, input.state, input.keys, input.setup, maintenance]) await privateDirectory(folder);
+  // The setup folder itself belongs to root, and everyone may read its list.
+  for (const folder of [opened, input.state, input.keys, dirname(join(input.setup, IDENTITIES)), maintenance]) await privateDirectory(folder);
   const guard = join(maintenance, "maintenance-guard.json"), placed = join(input.state, "returned/placed.json");
   const mark = JSON.stringify({ schema: RETURN_GUARD, copySha256 }) + "\n";
   const finished = await readOr(placed);

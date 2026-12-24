@@ -13,7 +13,7 @@ import type { CanonicalVideoSongFacts } from "../packages/community-media/contra
 import { songKeyOf } from "../packages/protocol/records.ts";
 import { readMp3Probe } from "../packages/moderation/mp3-windows.ts";
 import { publicSongs, publishedSongs, type PublicReadPorts } from "./community-public.ts";
-import { songChange } from "./song-changes.ts";
+import { songChange, type SongChange } from "./song-changes.ts";
 import { songPosts } from "./song-posts.ts";
 import type { CommunityMediaPorts } from "./community-media-ports.ts";
 
@@ -171,6 +171,12 @@ function validatedProjectionScope(input: DancePublishedSongProjectionInput) {
   return { config, source, verifiedSongs, measurePost };
 }
 
+/** What the community shows of a song in place of its signed post. */
+const corrected = ({ title, artist }: SongChange) => ({
+  ...(title ? { title } : {}),
+  ...(artist ? { artist } : {}),
+});
+
 /** Exact song facts for the existing media capability/reservation port. This
  * rereads the fresh authenticated configuration and verified Posts proof on
  * every use; the public history cache may supply older revisions, but never
@@ -201,8 +207,7 @@ export function createDancePublishedSongProjection(
     const change = await songChange(input.db, config.communityId, post.postId);
     return {
       ...await measurePost(post),
-      ...(change.title ? { title: change.title } : {}),
-      ...(change.artist ? { artist: change.artist } : {}),
+      ...corrected(change),
       ...(change.withdrawnAt ? { withdrawn: true as const } : {}),
       publication: { postId: post.postId, manifestSha256: hashJson(post) },
     };
@@ -214,7 +219,7 @@ export function createDancePublishedSongProjection(
 export function createDancePublishedSongFactsByPostId(
   input: DancePublishedSongProjectionInput,
 ): NonNullable<CommunityMediaPorts["songByPostId"]> {
-  const { verifiedSongs, measurePost } = validatedProjectionScope(input);
+  const { config, verifiedSongs, measurePost } = validatedProjectionScope(input);
   return async (postId): Promise<CanonicalVideoSongFacts> => {
     bytes32(postId);
     const records = await verifiedSongs(publicSongs, postId);
@@ -224,6 +229,7 @@ export function createDancePublishedSongFactsByPostId(
     return {
       version: "pirate.community-video-song-facts/1",
       ...base,
+      ...corrected(await songChange(input.db, config.communityId, post.postId)),
       postId: post.postId,
       postRevision: post.revision,
       audioRevision: post.revision,

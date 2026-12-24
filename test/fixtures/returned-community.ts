@@ -6,7 +6,7 @@ import { createSocket } from "node:dgram";
 import dns from "node:dns/promises";
 import { once } from "node:events";
 import { createWriteStream } from "node:fs";
-import { access, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { access, chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { writeCommunityCopy } from "../../deploy/linux/community-copy.ts";
@@ -72,6 +72,7 @@ export async function returnToNewServer(site: {
     maintenanceDirectory, resourceDirectory, outputDirectory, ...Object.values(policy.graph.stateRoots),
     ...["operator", "dance-renderer", "telegram"].map((name) => join(root, "data", name))])
     await mkdir(path, { recursive: true, mode: 0o700 });
+  await chmod(join(root, "setup"), 0o755); // As setup makes it.
   await put(policy.graph.probePlanFile, probes);
   const copySha256 = "a".repeat(64);
   await put(join(opened, "copy-sha256"), copySha256 + "\n"); // The receiving script does it.

@@ -262,6 +262,16 @@ test("scheduled runs attach, close and seal an opened drawing past stalled media
     assert.equal(url, "http://upgrade-hold/web2-return-hold.json");
     return hold.answer();
   } } as unknown as Fetcher;
+  // Nor is a prize offered that this server would not draw.
+  f.at(f.opensAt + MINUTE);
+  const offered = async (answer: () => Response) => {
+    hold.answer = answer;
+    return ((await f.read("/api/rewards/offers")).offers as { offerId: string }[]).map(({ offerId }) => offerId);
+  };
+  const returned = hold.answer;
+  assert.deepEqual(await offered(() => new Response("", { status: 404 })), ["drawing_01"]);
+  assert.deepEqual(await offered(() => new Response("", { status: 500 })), []);
+  assert.deepEqual(await offered(returned), []);
   f.at(f.cutoffAt);
   for (const answer of [hold.answer, () => new Response("{", { status: 200 }), () => new Response("", { status: 500 }),
     () => Response.json({}), () => { throw Error("unreadable"); }]) {

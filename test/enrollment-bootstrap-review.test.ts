@@ -43,7 +43,7 @@ async function operation(t: TestContext) {
   };
   return { directory, request, refusal };
 }
-const accepted = "ENOENT";
+const accepted = "bootstrap_directory_missing_or_not_private";
 
 test("a request can depart from revision 9 only by repeating the reviewed value, and never from zero gas", async (t) => {
   const { request, refusal } = await operation(t);
@@ -93,9 +93,9 @@ test("create stops when the approved plan and the reviewed values differ", async
   const planned = (input: ReturnType<typeof request>, saved?: object) => ({
     planId: hashJson({ request: input, stage: "managed" }), packageDigest: hashText("package"),
     policyHash: policyHash(parsePolicyDocument(input.policy)), ...(saved ? { reviewed: saved } : {}) });
-  assert.equal(await attempt(planned(value, reviewed)), accepted);
+  assert.equal(await attempt(planned(value, reviewed)), "ENOENT");
   const standard = request({}, {});
-  assert.equal(await attempt(planned(standard), standard), accepted);
+  assert.equal(await attempt(planned(standard), standard), "ENOENT");
 
   const changed = "bootstrap_review_changed";
   assert.equal(await attempt(planned(value, reviewed), value, hashText("another review")), changed);

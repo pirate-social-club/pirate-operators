@@ -225,10 +225,14 @@ export async function rewardsCommunityApi(
         store.program, at, ports.profile.mode === "quicknet-6343" ? 1 : 0, at,
       )
       .all<OfferRow>();
-    const songs = await songsOf(rows.results.map((row) => row.song_key));
+    // Nobody is offered a prize while its drawing waits for the owner after a return.
+    const held = rows.results.length > 0 &&
+      await (ports.requireReleased?.("drawings") ?? Promise.resolve()).then(() => false, () => true);
+    const offers = held ? [] : rows.results;
+    const songs = await songsOf(offers.map((row) => row.song_key));
     return reply({
       practiceOnly: true,
-      offers: rows.results.map((r) => ({
+      offers: offers.map((r) => ({
         offerId: r.offer_id,
         postId: songs.find((s) => s.songKey === r.song_key)?.postId ?? null,
         drawingId: r.drawing_id,

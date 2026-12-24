@@ -34,7 +34,7 @@ function PostLink(props: { readonly post: PostSummary; readonly labels: ContentL
       <a class="block rounded-[var(--radius-lg)] border border-border-soft bg-card p-4 hover:bg-card-hover" href={paths.page.post(props.post.slug)}>
         <Type as="span" variant="body-strong" class="block">{props.post.title}</Type>
         <Type as="span" variant="caption" class="block">
-          {props.labels.by} <bdi>@{props.post.author.handle}</bdi>
+          {props.labels.by} <bdi>{props.post.author.handle}</bdi>
         </Type>
       </a>
     </li>
@@ -64,7 +64,7 @@ export function PostContent(props: { readonly post: PublicPost; readonly labels:
           {/* CardTitle allows h2-h6; the post title is the page's h1, with CardTitle's classes. */}
           <Type as="h1" variant="h3" class="text-balance">{props.post.title}</Type>
           <Type as="p" variant="caption">
-            {props.labels.by} <bdi>@{props.post.author.handle}</bdi>
+            {props.labels.by} <bdi>{props.post.author.handle}</bdi>
             {" · "}
             <time datetime={props.post.publishedAt}>{props.post.publishedAt.slice(0, 10)}</time>
           </Type>

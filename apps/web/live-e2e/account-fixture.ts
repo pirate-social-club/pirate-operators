@@ -5,7 +5,7 @@
 // way services/study-community-api.ts does. Server cryptography, D1 and the
 // real lesson service have their own tests.
 import { openingAnswer } from "./capabilities-fixture.ts";
-import { expect, type Page } from "@playwright/test";
+import { expect, type Page, type Route } from "@playwright/test";
 import { readFile } from "node:fs/promises";
 import { extname, resolve } from "node:path";
 import type {
@@ -72,6 +72,7 @@ export async function serveAccounts(page: Page) {
     wallet: Account = "first",
     walletRemembers = false,
     logoutReplyLost = false,
+    sessionHold: { began: () => void; wait: Promise<void> } | undefined,
     challenge: Account | null = null,
     sessionFailures = 0;
   let historyRequests = 0,
@@ -99,7 +100,8 @@ export async function serveAccounts(page: Page) {
     Object.entries(manifest).find(([name]) =>
       name.includes("@megaeth-labs/wallet-sdk"),
     )![1].file;
-  await page.route(`${origin}/**`, async (route) => {
+  const signedInNow = () => cookie;
+  const serve = async (route: Route) => {
     const request = route.request(),
       url = new URL(request.url()),
       path = url.pathname;
@@ -165,6 +167,13 @@ export async function serveAccounts(page: Page) {
       if (sessionFailures > 0) {
         sessionFailures--;
         return json({ error: "session_unavailable" }, 503);
+      }
+      const hold = sessionHold,
+        cookie = signedInNow();
+      sessionHold = undefined;
+      if (hold) {
+        hold.began();
+        await hold.wait;
       }
       return cookie
         ? json({
@@ -346,7 +355,8 @@ export async function serveAccounts(page: Page) {
         )[extname(file)] ?? "text/html",
       body: await readFile(file),
     });
-  });
+  };
+  await page.route(`${origin}/**`, serve);
   return {
     counts,
     privateIds,
@@ -364,6 +374,19 @@ export async function serveAccounts(page: Page) {
     /** The wallet stays connected to its account, as the real one does. */
     walletStaysConnected() {
       walletRemembers = true;
+    },
+    /** Another tab of the same browser. */
+    async secondTab() {
+      const tab = await page.context().newPage();
+      await tab.route(`${origin}/**`, serve);
+      return tab;
+    },
+    /** The next session read is decided at once and answered on release. */
+    holdSessionReply() {
+      let release!: () => void, began!: () => void;
+      const begun = new Promise<void>((resolve) => { began = resolve; });
+      sessionHold = { began, wait: new Promise<void>((resolve) => { release = resolve; }) };
+      return { begun, release };
     },
     /** The server signs out, but the page never hears it. */
     loseLogoutReply() {
