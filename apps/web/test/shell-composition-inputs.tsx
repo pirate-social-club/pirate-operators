@@ -28,6 +28,7 @@ export const shellCompositionCases = [
   "community-publisher",
   "community-telegram",
   "community-live",
+  "community-visitor",
   "song-detail",
   "song-detail-rewards",
   "song-detail-rewards-visitor",
@@ -131,6 +132,7 @@ export function ShellCompositionPreview(props: {
     if (props.scenario.startsWith("song-detail")) return "song";
     if (props.scenario.startsWith("profile-")) return "account";
     if (props.scenario.startsWith("library-")) return "songs";
+    if (props.scenario === "community-visitor") return "community";
     return props.scenario === "settings" ? "settings" : "home";
   };
   const session = () =>
@@ -143,6 +145,7 @@ export function ShellCompositionPreview(props: {
       "community-videos",
       "community-videos-waiting",
       "community-long-title",
+      "community-visitor",
       "song-detail-web2-long-title",
       "song-detail-unavailable",
       "song-detail-rewards-visitor",
@@ -288,6 +291,11 @@ export function ShellCompositionPreview(props: {
           }
           integrations={projection()}
           context={context}
+          {...(props.scenario === "community-visitor" ? {
+            address: "harbor.example",
+            reportUrl: "https://reports.example/form",
+            onHome: () => record("home"),
+          } : {})}
           onBack={() => record("back")}
           onNavigate={(href) => record(href)}
           onLearningLink={(href) => record(href)}

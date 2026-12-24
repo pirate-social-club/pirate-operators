@@ -5,6 +5,7 @@ import { Button } from "../design-system.ts";
 import { LiveBroadcastFlow, LiveStorageCheckFailed } from "../media/live-broadcast.tsx";
 import { LiveEnding } from "../media/live-broadcast-ending.tsx";
 import { LiveTitle } from "../media/live-title.tsx";
+import { PostKindsContext, type PostKinds } from "../media/post-page.tsx";
 import { createPhoneLayout } from "../media/reference/src/features/shell/composing-surface.tsx";
 import { TransactionLink } from "../media/live-storage-payment.tsx";
 import { browserLivePorts } from "../media/live-host-ports.ts";
@@ -18,13 +19,18 @@ interface HostProps {
   csrf: () => string;
   host: { mossAddress: string; livePaid?: true };
   onClose: () => void;
+  /** The row of kinds above the title. */
+  kinds?: PostKinds;
   /** For a session that ended while this page was open. */
   signIn?: () => void;
 }
 
 export function LiveBroadcastMount(props: HostProps) {
-  if (props.host.livePaid === true) return <PaidLiveHost {...props} />;
-  return <UnpaidLiveHost {...props} />;
+  return (
+    <PostKindsContext value={props.kinds ?? null}>
+      {props.host.livePaid === true ? <PaidLiveHost {...props} /> : <UnpaidLiveHost {...props} />}
+    </PostKindsContext>
+  );
 }
 
 function UnpaidLiveHost(props: HostProps) {

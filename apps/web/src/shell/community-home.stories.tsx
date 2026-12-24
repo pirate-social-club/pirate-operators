@@ -1,5 +1,6 @@
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
 import { expect, within } from "storybook/test";
+import { inArabic } from "../../test/story-language.ts";
 import { ShellCompositionPreview } from "../../test/shell-composition-inputs.tsx";
 
 // Reuses the original community song feed story structure and
@@ -63,6 +64,30 @@ export const VideosWaiting: Story = {
 export const NoSongsYet: Story = { args: { scenario: "community-empty" } };
 export const SignedInPublisher: Story = {
   args: { scenario: "community-publisher" },
+};
+/** The site's address under the name, and Share and Report on a song. A phone also has the way back. */
+export const Visitor: Story = {
+  args: { scenario: "community-visitor" },
+  play: async ({ canvasElement, userEvent }) => {
+    const page = within(canvasElement);
+    const [song] = await page.findAllByRole("article");
+    await expect(page.getByText("harbor.example")).toBeVisible();
+    const back = page.queryByRole("button", { name: "Go back" });
+    await expect(!!back).toBe(!matchMedia("(min-width: 48rem)").matches);
+    await userEvent.click(within(song!).getByRole("button", { name: "Post options" }));
+    const menu = within(await within(canvasElement.ownerDocument.body).findByRole("menu"));
+    await expect(menu.getAllByRole("menuitem").map((item) => item.textContent)).toEqual(["Share", "Report"]);
+  },
+};
+export const VisitorArabic: Story = {
+  args: { scenario: "community-visitor" },
+  beforeEach: inArabic,
+  play: async ({ canvasElement, userEvent }) => {
+    const [song] = await within(canvasElement).findAllByRole("article");
+    await userEvent.click(within(song!).getByRole("button", { name: "Post options" }));
+    const menu = within(await within(canvasElement.ownerDocument.body).findByRole("menu"));
+    await expect(menu.getAllByRole("menuitem").map((item) => item.textContent)).toEqual(["مشاركة", "إبلاغ"]);
+  },
 };
 /** The link is there only while a bot is connected. Phones keep it under About. */
 export const TelegramConnected: Story = {

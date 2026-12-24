@@ -12,6 +12,7 @@ import {
   buttonVariants,
   cn,
 } from "../../../../../../design-system.ts";
+import { wordsAttrs } from "../../../../../../live-status-locale.ts";
 import { StatusGlyph } from "../../../../../../ui/error-state.tsx";
 import { PostKindsContext, PostPageHead } from "../../../../../post-page.tsx";
 import { createPhoneLayout } from "../../shell/composing-surface.tsx";
@@ -218,8 +219,8 @@ export function SongState(props: { mark: SongMark; title: string; detail: string
         <Match when={glyph()}>{(kind) => <StatusGlyph kind={kind()} size="page" />}</Match>
       </Switch>
       <div class="flex flex-col items-center gap-1">
-        <Type as="h3" variant="h3">{props.title}</Type>
-        <Type class="text-muted-foreground" variant="body">{props.detail}</Type>
+        <Type as="h3" variant="h3" {...wordsAttrs(props.title)}>{props.title}</Type>
+        <Type class="text-muted-foreground" variant="body" {...wordsAttrs(props.detail)}>{props.detail}</Type>
       </div>
     </div>
   );

@@ -62,11 +62,14 @@ export interface CommunityPageShellProps {
    * banner beside More. The host owns what it opens.
    */
   profileControl?: JSX.Element;
+  /** The web address of this site, beside the number of members. */
+  address?: string;
   /** The community's public address for Share; the current page when absent. */
   shareUrl?: string;
   onCreatePost?: () => void;
   createPostBusy?: boolean;
   createPostLabel?: string;
+  /** The way back on a phone. A computer has the sidebar. */
   onBack?: () => void;
   canJoin?: boolean;
   /**
@@ -251,11 +254,11 @@ function CommunityBanner(props: {
           {(onBack) => (
             <IconButton
               aria-label="Go back"
-              class="size-10 bg-background/75 text-foreground backdrop-blur-sm"
+              class="size-10 bg-background/75 text-foreground backdrop-blur-sm md:hidden"
               onClick={() => onBack()()}
               variant="ghost"
             >
-              <IconArrowLeft class="size-5" />
+              <IconArrowLeft class="size-5 rtl:rotate-180" />
             </IconButton>
           )}
         </Show>
@@ -281,13 +284,14 @@ export function CommunityPageShell(props: CommunityPageShellProps) {
     ownedWrite: true,
   });
   const community = () => props.community;
-  /** "1,204 members · Owner", of which only what is known is said. */
+  /** "harbor.club · 1,204 members · Owner", of which only what is known is said. */
   const facts = () => {
     const { members, owned } = community();
     return [
+      ...(props.address ? [props.address] : []),
       ...(members !== undefined ? [`${formatCount(members)} members`] : []),
       ...(owned ? ["Owner"] : []),
-    ].join(" · ");
+    ];
   };
   const hasAbout = () =>
     !!(
@@ -554,7 +558,14 @@ export function CommunityPageShell(props: CommunityPageShellProps) {
                     </Type>
                   </Show>
                   <Type class="mt-1 block truncate text-sm" variant="caption">
-                    {facts()}
+                    <For each={facts()}>
+                      {(fact, index) => (
+                        <>
+                          {index() > 0 ? " · " : ""}
+                          <bdi>{fact}</bdi>
+                        </>
+                      )}
+                    </For>
                   </Type>
                 </div>
               </div>

@@ -36,7 +36,7 @@ import type { SongUploadProgress } from "./reference/src/features/posts/post-com
 import { CoverError } from "./community-song-cover.ts";
 import { communityHttp, CommunityPortError } from "./community-http.ts";
 import { bindCommunitySongJob } from "./community-job-binding.ts";
-import { SONG_REPLY_LOST_TEXT, songFailureSentence, songSavedReason } from "./reference/src/features/posts/song-submission/song-failure.ts";
+import { SONG_NOT_UPLOADED, SONG_REPLY_LOST_TEXT, songFailureSentence, songSavedReason } from "./reference/src/features/posts/song-submission/song-failure.ts";
 
 export interface CommunityRuntimeOptions {
   current(): CommunityHostContext | null;
@@ -106,6 +106,8 @@ export function createCommunityComposerRuntime(
     const [error, setError] = createSignal<string | null>(null, {
       ownedWrite: true,
     });
+    /** The error is of a post that did not go through, not of Edit song or a read. */
+    const [postFailed, setPostFailed] = createSignal(false, { ownedWrite: true });
     const [selectedId, setSelectedId] = createSignal<string>();
     const [draftVersion, setDraftVersion] = createSignal(0);
     const active = () =>
@@ -356,12 +358,12 @@ export function createCommunityComposerRuntime(
         return "The server has no room for new songs. Free some disk space or use a larger disk.";
       if (code === "unfinished_upload_limit")
         return "Too many unfinished songs. Try again tomorrow.";
-      if (!latest) return "Couldn’t upload your song.";
+      if (!latest) return SONG_NOT_UPLOADED;
       // The job is known; only this look at it failed.
       if (latest.jobId) return "Couldn’t check your song. Try again.";
       if (latest.pending === "seal")
         return SONG_REPLY_LOST_TEXT;
-      return "Couldn’t upload your song.";
+      return SONG_NOT_UPLOADED;
     };
     /** `quiet` is for a read the author did not ask for. */
     const run = async <T>(work: () => Promise<T>, quiet?: () => boolean) => {
@@ -370,13 +372,17 @@ export function createCommunityComposerRuntime(
       stopped = false;
       setBusy(true);
       setError(null);
+      setPostFailed(false);
       const result = (async () => await work())();
       main = result;
       try {
         return await result;
       } catch (failure) {
         if (stopped) throw new ReleaseStopped();
-        if (active() && !quiet?.()) setError(explain(failure));
+        if (active() && !quiet?.()) {
+          setError(explain(failure));
+          setPostFailed(posting !== null);
+        }
         throw failure;
       } finally {
         if (main === result) main = null;
@@ -515,6 +521,7 @@ export function createCommunityComposerRuntime(
       uploading,
       uploadProgress,
       error,
+      postFailed,
       drafting,
       editing,
       selectedId,
