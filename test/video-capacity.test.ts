@@ -11,7 +11,7 @@ import { copyNeeds, DISK_RESERVE, mediaDisk, mediaRoom, postRoom, readMediaDisk,
 import { CommunityError } from "../packages/community/common.ts";
 import { VIDEO_CONSENT } from "../packages/community-media/contracts.ts";
 import { BoundMediaProcessor, communityMediaRender } from "../packages/community-media/processor-transport.ts";
-import { MAX_MEDIA_BYTES, MediaError, PUBLIC_RETENTION_MS } from "../packages/community-media/validation.ts";
+import { MAX_MEDIA_BYTES, MediaError, PUBLIC_RETENTION_MS, sha256 } from "../packages/community-media/validation.ts";
 import { songKeyOf } from "../packages/protocol/records.ts";
 import { ScheduledJobs } from "../services/scheduled-jobs.ts";
 import { publicIpfsCache, publicIpfsCacheKey } from "../services/public-ipfs-cache.ts";
@@ -820,21 +820,29 @@ test("a video waits for an empty wallet or a long row as long as it takes, and i
 
 test("a video that fails late is told to its author for thirty days, and then goes", async (t) => {
   const f = await videos(t);
-  const { id } = await f.reserve({ ...upload, requestId: "fails_late" });
-  await f.service.upload(id, actor, f.source);
+  // It has the parts of a video, so its file stays for another try.
+  const source = new TextEncoder().encode("....ftypisom....moov....");
+  const { id } = await f.reserve({
+    ...upload, requestId: "fails_late", bytes: source.length, recordingSha256: await sha256(source),
+  });
+  await f.service.upload(id, actor, source);
   f.setNow(f.now() + LONG);
   f.ports.processor = { render: async () => { throw new MediaError("media_video_invalid", 422); } };
   await f.service.process(id);
   const told = async () => (await f.repository.failedVideos(actor.accountId, 5)).map((video) => video.id);
-  await f.service.recover();
-  assert.deepEqual(await told(), [id]);
-  const status = await f.service.status(id, actor);
-  // These bytes are no video, so there is nothing to try again.
-  assert.deepEqual([status.state, status.canRetry], ["failed", false]);
-  f.setNow(f.now() + PUBLIC_RETENTION_MS);
+  const files = async () => (await f.media.list({ prefix: f.service.prefix(id) })).objects.length;
+  for (const later of [0, PUBLIC_RETENTION_MS - 1]) {
+    f.setNow(f.now() + later);
+    await f.service.recover();
+    assert.deepEqual(await told(), [id]);
+    const status = await f.service.status(id, actor);
+    assert.deepEqual([status.state, status.canRetry], ["failed", true]);
+    assert.equal(await files(), 1);
+  }
+  f.setNow(f.now() + 1);
   await f.service.recover();
   assert.deepEqual(await told(), []);
-  assert.equal((await f.media.list({ prefix: f.service.prefix(id) })).objects.length, 0);
+  assert.equal(await files(), 0);
 });
 
 test("a waiting video whose song was withdrawn fails with that reason", async (t) => {
