@@ -15,21 +15,30 @@ export async function hasMediaRoom(room: MediaRoom | undefined, bytes: number) {
   return free === undefined || free >= bytes;
 }
 
-/** Bytes of room, or nothing if the host does not say. */
-export async function mediaRoom(
-  host: { fetch(request: Request): Promise<Response> } | undefined,
-  origin: string,
-): Promise<number | undefined> {
+/** `below`: how much of the reserve itself is used up. */
+export interface MediaDisk { bytes: number; below: number }
+export const mediaDisk = (free: number): MediaDisk =>
+  ({ bytes: Math.max(0, free - DISK_RESERVE), below: Math.max(0, DISK_RESERVE - free) });
+
+type MediaHost = { fetch(request: Request): Promise<Response> } | undefined;
+const size = (value: unknown): value is number =>
+  typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+
+/** What the host says of its disk, or nothing if it does not say. */
+export async function readMediaDisk(host: MediaHost, origin: string): Promise<MediaDisk | undefined> {
   try {
     const response = await host?.fetch(
       new Request(origin + MEDIA_ROOM_PATH, { signal: AbortSignal.timeout(2_000) }),
     );
     if (response?.status !== 200) return undefined;
-    const { bytes } = (await response.json()) as { bytes?: unknown };
-    return typeof bytes === "number" && Number.isSafeInteger(bytes) && bytes >= 0
-      ? bytes
-      : undefined;
+    const { bytes, below } = (await response.json()) as { bytes?: unknown; below?: unknown };
+    return size(bytes) ? { bytes, below: size(below) ? below : 0 } : undefined;
   } catch {
     return undefined;
   }
+}
+
+/** Bytes of room, or nothing if the host does not say. */
+export async function mediaRoom(host: MediaHost, origin: string): Promise<number | undefined> {
+  return (await readMediaDisk(host, origin))?.bytes;
 }

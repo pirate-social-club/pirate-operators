@@ -6,7 +6,7 @@ import test, { type TestContext } from "node:test";
 import { communityPinSocket } from "../deploy/linux/community-release-path.ts";
 import { listenCommunityRelease } from "../deploy/linux/community-release-socket.ts";
 import { readFilesystemSpace } from "../deploy/linux/web2-upgrade-space.ts";
-import { DISK_RESERVE, mediaRoom } from "../packages/community-media/room.ts";
+import { DISK_RESERVE, mediaDisk, mediaRoom, readMediaDisk } from "../packages/community-media/room.ts";
 import { CommunityError } from "../packages/community/common.ts";
 import { VIDEO_CONSENT } from "../packages/community-media/contracts.ts";
 import { MAX_MEDIA_BYTES, MediaError, PUBLIC_RETENTION_MS } from "../packages/community-media/validation.ts";
@@ -238,6 +238,10 @@ test("the host answers with the free disk less a reserve for the site", async (t
   // Other programs write to this disk at the same time.
   assert.ok(Math.abs(room - Math.max(0, free - DISK_RESERVE)) < 1024 ** 3);
   assert.equal(await mediaRoom(host, "https://other.test"), undefined);
+  const below = (await readMediaDisk(host, origin))!.below;
+  assert.ok(Math.abs(below - Math.max(0, DISK_RESERVE - free)) < 1024 ** 3);
+  assert.deepEqual(mediaDisk(DISK_RESERVE - 7), { bytes: 0, below: 7 });
+  assert.deepEqual(mediaDisk(DISK_RESERVE + 7), { bytes: 7, below: 0 });
 });
 
 test("twenty videos a day for one member, removed ones included and failed ones not", async (t) => {

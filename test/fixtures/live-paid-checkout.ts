@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { encodeAbiParameters, keccak256, parseAbiParameters, toFunctionSelector, toHex } from "viem";
-import { LIVE_ROOM } from "../../packages/community/live.ts";
+import { LIVE_ROOM, LIVE_START_ROOM } from "../../packages/community/live.ts";
 import type { FirstSongDriverPorts } from "../../services/first-song-driver.ts";
 import { withInstalledPaidLive } from "../../services/live-paid-runtime.ts";
 import {
@@ -449,11 +449,11 @@ export async function checkPaidOrders(
   waitFor: (condition: () => Promise<boolean>, message: string) => Promise<void>,
 ) {
   // What the host says about its disk. Without a number it does not say.
-  let bytes: number | undefined;
-  const room = (value?: number) => { bytes = value; };
+  let bytes: number | undefined, below = 0;
+  const room = (value?: number, missing = 0) => { bytes = value; below = missing; };
   const env = { ...installed, COMMUNITY_PIN_SERVICE: { fetch: async (request: Request) => {
     assert.equal(new URL(request.url).pathname, "/v1/media-room");
-    return bytes === undefined ? new Response(null, { status: 503 }) : Response.json({ bytes });
+    return bytes === undefined ? new Response(null, { status: 503 }) : Response.json({ bytes, below });
   } } } as unknown as CommunityEnv;
   const full = async (response: Response) =>
     assert.deepEqual([response.status, await response.json()], [503, { error: "live_disk_full" }]);
@@ -732,25 +732,33 @@ export async function checkPaidOrders(
       (await db.prepare("SELECT COUNT(*) AS n FROM live_broadcasts WHERE setup_id=?").bind(id).first())?.n;
     assert.equal(await count(), 0);
     finalized = 20;
-    // One byte less than an hour needs. The payment waits, and starts with that byte.
-    room(LIVE_ROOM - 1);
+    // A song may have taken room since the payment, so a start needs a quarter of
+    // the hour. One byte less waits, and the host learns how much is missing.
+    room(LIVE_START_ROOM - 1);
     // Three days more than a start needs. The host learns when they are over.
     ttl = minimum + 3 * 86_400;
     const waits = await post(go, host);
     assert.deepEqual([waits.status, await waits.json()],
-      [503, { error: "live_disk_full", startByMs: now + 3 * 86_400_000 - 5_000 }]);
+      [503, { error: "live_disk_full", startByMs: now + 3 * 86_400_000 - 5_000, missingBytes: 1 }]);
+    // Below the reserve, what is missing there has to be freed as well.
+    room(0, 5_000);
+    assert.equal(((await (await post(go, host)).json()) as { missingBytes: number }).missingBytes, LIVE_START_ROOM + 5_000);
     ttl = minimum;
     assert.equal(await count(), 0);
     await check(host, "ready");
-    room(LIVE_ROOM);
+    room(LIVE_START_ROOM);
     // A start that fails before viewers see it does not use up the storage.
     const failed = await post(go, host);
     assert.equal(failed.status, 201);
     const failedId = ((await failed.json()) as { broadcast: { id: string } }).broadcast.id;
     assert.deepEqual(await privateReply(await call(reservedPath, host)), { setupId: null });
-    const beside = await post(alternate.reservationPath, sponsor, undefined, async (scope) => ({
+    const reserveBeside = () => post(alternate.reservationPath, sponsor, undefined, async (scope) => ({
       ...(await quote(scope)), order: hash("d"), expiresAtMs: now + 300_000,
     }));
+    // The room that is enough for this start is not enough to pay for another.
+    await full(await reserveBeside());
+    room(LIVE_ROOM);
+    const beside = await reserveBeside();
     assert.equal(beside.status, 409);
     assert.equal((await post("/api/live/broadcast/" + failedId + "/end", host, "{}")).status, 200);
     await checkExclusive();
