@@ -67,7 +67,7 @@ async function main() {
   ]
     .map((file) => file.replaceAll("\\", "/"))
     .sort()
-    .filter((file) => file !== "test/linux-image-runtime-ca.test.ts");
+    .filter((file) => JSON.parse(readFileSync("harness/ci/chosen-root-tests.json", "utf8")).includes(file));
   if (
     inventory.length === 0 ||
     new Set(inventory).size !== inventory.length ||
