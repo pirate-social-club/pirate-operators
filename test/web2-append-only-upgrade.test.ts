@@ -1318,7 +1318,7 @@ test("atomic D1 upgradeWeb2Schema applies 0022+0023 over populated b427d02b stat
       [{ look: { addresses: async () => { throw Error("community_return_address_unread"); } } }, /community_return_address_unread/],
       [{ assertStopped: async () => { throw Error("still running"); } }, /still running/],
       [{ assertApproved: async () => { throw Error("not signed"); } }, /not signed/],
-    ] as [Parameters<typeof finish>[0], RegExp][]) {
+    ] as [NonNullable<Parameters<typeof finish>[0]>, RegExp][]) {
       await assert.rejects(finish(changed), reason);
       assert.deepEqual(digests(), oldDigests);
       assert.equal(await readFile(botFile, "utf8"), bot);
