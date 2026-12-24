@@ -4,6 +4,7 @@ on:
     branches: ["probe/visitor-pages-20261224"]
 permissions:
   contents: read
+concurrency: { group: probe-visitor-pages, cancel-in-progress: true }
 jobs:
   run:
     runs-on: ubuntu-24.04
