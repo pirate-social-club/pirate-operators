@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, open, readdir, readFile, readlink, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { createServer } from "node:tls";
@@ -134,9 +134,37 @@ test("the operator's next transaction number never goes back", async (t) => {
   assert.throws(() => settleOperator(file, -1), /community_return_nonce_invalid/);
 });
 
+/** What a power cut would take below `roots`. A file stays if its own bytes are synced,
+ * and each folder above it was synced while it held the name. The real syncs run. */
+async function watchSyncs(t: { after(done: () => void): void }, roots: string[], reached: (path: string) => Promise<void>) {
+  const probe = await open(roots[0]!), kind = Object.getPrototypeOf(probe) as { sync(this: { fd: number }): Promise<void> }, real = kind.sync;
+  await probe.close();
+  const bytes = new Set<number>(), names = new Map<string, Set<string>>();
+  t.after(() => { kind.sync = real; });
+  kind.sync = async function () {
+    const path = await readlink(`/proc/self/fd/${this.fd}`), info = await stat(path);
+    if (info.isFile()) await reached(path);
+    const held = info.isDirectory() ? await readdir(path) : [];
+    await real.call(this);
+    if (info.isDirectory()) names.set(path, new Set(held)); else bytes.add(info.ino);
+  };
+  return async () => {
+    const lost: string[] = [];
+    for (const root of roots) for (const name of await readdir(root, { recursive: true })) {
+      const path = join(root, name), info = await stat(path);
+      if (!info.isFile() || path.endsWith(".returning")) continue;
+      let safe = bytes.has(info.ino);
+      for (let at = path; at !== root; at = dirname(at)) safe &&= names.get(dirname(at))?.has(basename(at)) ?? false;
+      if (!safe) lost.push(path);
+    }
+    return lost;
+  };
+}
+
 // Ways to fail: records of the old machine are taken for current ones; a site can
 // start half placed; a cut run cannot go on; another copy or a used server gets in;
-// the owner cannot open the Wizard after a power cut; the old storage token stays.
+// the owner cannot open the Wizard after a power cut; the old storage token stays;
+// a power cut takes what is placed, although a record says that all of it is there.
 test("a copy is put on a fresh server, blocked until it is finished, with a new storage token", async (t) => {
   const top = await folder(t), at = (...path: string[]) => join(top, ...path);
   const put = async (path: string, text: string) => {
@@ -165,6 +193,14 @@ test("a copy is put on a fresh server, blocked until it is finished, with a new 
   };
   const target = await fresh("new"), text = (path: string) => readFile(at("new", path), "utf8");
 
+  // Setup takes the identities for a complete set, and deletes the opened copy after `placed.json`.
+  const finishing: string[] = [];
+  const lost = await watchSyncs(t, [target.state, target.keys, target.setup], async (path) => {
+    if (!/\/(identities|placed)\.json\.returning$/.test(path)) return;
+    finishing.push(basename(path, ".returning"));
+    assert.deepEqual(await lost(), [], path);
+  });
+
   const used = await fresh("used");
   await put(at("used/state/plans/web2-original.json"), "another site");
   await assert.rejects(placeCommunityReturn(used), /community_return_server_in_use/);
@@ -184,6 +220,8 @@ test("a copy is put on a fresh server, blocked until it is finished, with a new 
   const token = await text("state/inputs/swarm-auth.txt").catch(() => undefined);
 
   const result = await placeCommunityReturn(target);
+  assert.deepEqual([...new Set(finishing)], ["identities.json", "placed.json"]);
+  assert.deepEqual(await lost(), []);
   for (const [path, value] of Object.entries(back)) {
     assert.equal(await text(path), value);
     assert.equal((await stat(at("new", path))).mode & 0o777, 0o600);

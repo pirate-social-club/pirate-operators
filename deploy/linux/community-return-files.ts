@@ -74,6 +74,16 @@ async function write(target: string, from: { file: string } | { text: string }) 
   } finally { await file.close(); }
   await rename(part, target);
 }
+/** A power cut can take a file's name, or its folder's, until the folder above is
+ * synced. `keys` and `setup` can be on another filesystem than the site's data. */
+async function syncNames(root: string, paths: string[]) {
+  const folders = new Set<string>();
+  for (const path of paths) for (let at = dirname(path); !folders.has(at); at = dirname(at)) {
+    folders.add(at);
+    if (at === root) break;
+  }
+  for (const folder of folders) await syncDirectory(folder);
+}
 const readOr = async (path: string) => readFile(path, "utf8").catch((error: NodeJS.ErrnoException) => {
   if (error.code === "ENOENT") return undefined;
   throw error;
@@ -82,7 +92,8 @@ const readOr = async (path: string) => readFile(path, "utf8").catch((error: Node
 /** Puts an opened copy into the folders that a fresh setup just made. The guard
  * is first, so nothing starts on a half placed community, and the identities are
  * last, because setup takes their presence for a complete set. A cut run goes on
- * with the same copy. After a finished one it changes nothing. */
+ * with the same copy. After a finished one it changes nothing. Setup then deletes
+ * the opened copy, so what is placed must be on the disk before `placed.json` is. */
 export async function placeCommunityReturn(input: {
   /** The opened copy: `state`, `keys` and `setup`. */
   opened: string; copySha256: string; state: string; keys: string; setup: string;
@@ -96,6 +107,7 @@ export async function placeCommunityReturn(input: {
   if (finished !== undefined) {
     const result = JSON.parse(finished) as { copySha256: string; placed: number; kept: string[] };
     assert(result.copySha256 === copySha256, "community_return_other_copy");
+    await syncNames(input.state, [placed]); // The run that wrote it can have ended right after.
     return result;
   }
   const names = Object.fromEntries(await Promise.all((["state", "keys", "setup"] as const).map(async (root) =>
@@ -114,26 +126,33 @@ export async function placeCommunityReturn(input: {
     await syncDirectory(maintenance);
   } else assert(begun === mark, "community_return_server_in_use");
 
-  const kept: string[] = [];
+  const kept: string[] = [], written: Record<CopyRoot, string[]> = { state: [], keys: [], setup: [] };
   let count = 0;
   for (const root of ["state", "keys", "setup"] as const) for (const path of names[root]) {
     if (root === "setup" && path === IDENTITIES) continue; // Last, below.
     const from = join(opened, root, path);
     if (!comesBack(root, path)) {
       kept.push(`${root}/${path}`);
-      await write(join(input.state, "returned", root, path), { file: from });
+      const target = join(input.state, "returned", root, path);
+      await write(target, { file: from });
+      written.state.push(target);
       continue;
     }
-    await write(join(input[root], path), root === "state" && path === JOURNAL ? { text: JSON.stringify(journal) } : { file: from });
+    const target = join(input[root], path);
+    await write(target, root === "state" && path === JOURNAL ? { text: JSON.stringify(journal) } : { file: from });
+    written[root].push(target);
     count++;
   }
   // The old token is revoked and is not in the copy. The storage node gets a new one.
   const token = await readOr(join(input.state, TOKEN)) ?? randomBytes(32).toString("hex");
   await write(join(input.state, TOKEN), { text: token });
+  written.state.push(join(input.state, TOKEN));
+  for (const root of ["state", "keys", "setup"] as const) await syncNames(input[root], written[root]);
   await write(join(input.setup, IDENTITIES), { text: JSON.stringify({ ...identities,
     swarmTokenSha256: createHash("sha256").update(token).digest("hex") }) + "\n" });
+  await syncNames(input.setup, [join(input.setup, IDENTITIES)]);
   const result = { copySha256, placed: count + 1, kept, identitiesSha256: hash(await readFile(join(input.setup, IDENTITIES))) };
   await write(placed, { text: JSON.stringify(result) });
-  await syncDirectory(dirname(placed));
+  await syncNames(input.state, [placed]);
   return result;
 }
