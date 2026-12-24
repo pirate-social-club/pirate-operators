@@ -3975,17 +3975,14 @@ async function maintainWeb2Rewards(
     ports.now,
   );
 }
-/** Deletes what this server no longer keeps. It signs, sends and pays nothing
- * and takes nothing away that the public still sees, so the community's
- * identity is enough and no chain is needed. The rest of the work, stored
- * broadcasts and lessons included, signs or publishes, and waits for fresh
- * authority. With it, `posting` is the part of the clean-up that uses the
- * owner's permission, and `then` is what follows the old lessons.
+/** Deletes what this server no longer keeps. What members practised, a Live's
+ * replay and an unfinished song cannot be brought back, so they go only with
+ * fresh authority: that has just held the server's clock against the chain's
+ * newest safe block. A clock that runs ahead, or a chain that is out, deletes
+ * none of them. Old sign-ins need no chain and go without it.
  *
- * What members practised is theirs for thirty days and cannot be brought back,
- * so it goes only with fresh authority too: that has just held the server's
- * clock against the chain's newest safe block. A clock that runs ahead, or a
- * chain that is out, deletes none of it. */
+ * With authority, `posting` is the part of the clean-up that uses the owner's
+ * permission, and `then` is what follows the old lessons. */
 async function cleanOwnRecords(
   env: CommunityEnv,
   { directoryProfile: { communityId } }: CommunityDeploymentProfile,
@@ -3994,17 +3991,17 @@ async function cleanOwnRecords(
   proven?: { posting: () => Promise<unknown>; then: () => Promise<unknown[]> },
 ) {
   return (await Promise.all([
-    run("replay_cleanup", () => cleanupExpiredLiveReplayMedia(env.DB, env.MEDIA, communityId, now)),
-    run("upload_cleanup", async () => {
-      const [sent, uploads] = await Promise.allSettled([
-        proven?.posting(),
-        cleanupUnfinishedUploads(env.DB, env.MEDIA, communityId, now),
-      ]);
-      if (sent.status === "rejected") throw sent.reason;
-      if (uploads.status === "rejected") throw uploads.reason;
-    }),
     run("sign_in_cleanup", () => deleteOldSignIns(env.DB, now)),
     ...(proven ? [
+      run("replay_cleanup", () => cleanupExpiredLiveReplayMedia(env.DB, env.MEDIA, communityId, now)),
+      run("upload_cleanup", async () => {
+        const [sent, uploads] = await Promise.allSettled([
+          proven.posting(),
+          cleanupUnfinishedUploads(env.DB, env.MEDIA, communityId, now),
+        ]);
+        if (sent.status === "rejected") throw sent.reason;
+        if (uploads.status === "rejected") throw uploads.reason;
+      }),
       run("practice_cleanup", async () => {
         const [practice, telegram] = await Promise.allSettled([
           env.KARAOKE_OPERATOR && call(env.KARAOKE_OPERATOR, "/practice-cleanup", {}),

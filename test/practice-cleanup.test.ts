@@ -14,6 +14,8 @@
 // - the fixtures' controls answer on an installed site;
 // - a server whose clock runs fast deletes what is still promised, in either
 //   minute job or when a member asks for a download;
+// - it also takes a Live replay before its three days are over, which may have
+//   been paid for, or a song that somebody is still preparing;
 // - after a long outage of the chain, or once a slow clock is right again,
 //   nothing deletes what is due.
 // The operator is the real installed worker in workerd on its real clock, which
@@ -254,7 +256,8 @@ test("the first runs after an update clear what is already too old, a part at a 
   assert.ok(records.some(({ key }) => key === "result:" + left));
 });
 
-/** An installed site with a take and a Study lesson that both end now. The
+/** An installed site with a take, a Study lesson and a Live that all end now,
+ * and a song that somebody began to upload and has not sent. The
  * chain, the site and the practice service each have a clock of their own. */
 async function keptPractice(t: TestContext) {
   const f = await web2FirstSongFixture();
@@ -279,6 +282,20 @@ async function keptPractice(t: TestContext) {
     completedAt: endedAt, status: "completed", completionReason: "all_resolved", terminalAbsences: null,
     presentationCount: 0, currentIndex: null, currentAttemptId: null, lastAttemptId: null, takeNumber: 0,
   }), endedAt - 10_000).run();
+  const live = crypto.randomUUID(), liveFile = `live/${communityId}/broadcast/${live}/media/segment-0001.m4s`,
+    upload = crypto.randomUUID(), uploadFile = `staging/${upload}/audio`, livePost = digest({ clock: "live" });
+  await db.batch([
+    db.prepare(`INSERT INTO live_broadcasts(community_id,broadcast_id,setup_id,account_id,post_id,slug,admission_state,
+      broadcast_json,revision,admitted_at_ms,created_at_ms,updated_at_ms) VALUES(?,?,'clock-setup','clock-member',?,'clock-live','ended',?,0,?,?,?)`)
+      .bind(communityId, live, livePost, JSON.stringify({ id: live, communityId, state: "ended",
+        endedAtMs: endedAt, replayUntilMs: endedAt + 3 * DAY * 1000 }), endedAt, endedAt, endedAt),
+    db.prepare("INSERT INTO community_accounts VALUES('clock-member','clock-author',0)"),
+    db.prepare(`INSERT INTO media_submissions(submission_id,account_id,author_id,post_id,idempotency_key,request_hash,metadata_json,
+      captured_wallet,creator_json,audio_sha256,audio_bytes,object_key,upload_state,created_at)
+      VALUES(?,'clock-member','clock-author',?,'clock-upload','x','{}','x','null','x',1,?,'reserved',?)`)
+      .bind(upload, digest({ clock: "song" }), uploadFile, endedAt),
+  ]);
+  for (const file of [liveFile, uploadFile]) await env.MEDIA.put(file, new Uint8Array([1]));
   return {
     operator, take,
     /** Both services run on the one server, so on one clock. */
@@ -297,25 +314,27 @@ async function keptPractice(t: TestContext) {
       const words = (await operator.records()).some(({ key }) => key === "words:" + take);
       const row = await db.prepare("SELECT history_deleted_at FROM study_lessons WHERE lesson_id=?")
         .bind(lessonId).first<{ history_deleted_at: number | null }>();
-      return { karaoke: words, study: row!.history_deleted_at === null };
+      return { karaoke: words, study: row!.history_deleted_at === null,
+        replay: !!await env.MEDIA.head(liveFile), song: !!await env.MEDIA.head(uploadFile) };
     },
   };
 }
-const both = { karaoke: true, study: true }, neither = { karaoke: false, study: false };
+const all = { karaoke: true, study: true, replay: true, song: true };
+const none = { karaoke: false, study: false, replay: false, song: false };
 
 test("a server clock that is 31 days fast deletes nothing, in the minute job or for a download", { timeout: 300_000 }, async (t) => {
   const site = await keptPractice(t);
   await site.serverAt(31);
   assert.match(await site.minute(), /community_authority_unavailable/);
-  assert.deepEqual(await site.kept(), both);
+  assert.deepEqual(await site.kept(), all);
   const refused = await site.operator.download(site.take);
   assert.deepEqual([refused.status, await refused.json()], [400, { error: "history_not_found" }]);
-  assert.deepEqual(await site.kept(), both);
+  assert.deepEqual(await site.kept(), all);
 
   // Somebody sets the clock right. The member still has everything.
   await site.serverAt(0);
   await site.minute();
-  assert.deepEqual(await site.kept(), both);
+  assert.deepEqual(await site.kept(), all);
   const history = await site.operator.download(site.take);
   assert.equal(history.status, 200);
   assert.ok(JSON.stringify(await history.json()).includes(HEARD));
@@ -326,11 +345,11 @@ test("a chain outage of forty days deletes nothing, and the first tick after it 
   for (const day of [10, 29, 31, 40]) {
     await site.serverAt(day);
     assert.match(await site.minute(), /community_authority_unavailable/);
-    assert.deepEqual(await site.kept(), both, "day " + day);
+    assert.deepEqual(await site.kept(), all, "day " + day);
   }
   await site.chainAt(40);
   await site.minute();
-  assert.deepEqual(await site.kept(), neither);
+  assert.deepEqual(await site.kept(), none);
 });
 
 test("a slow server clock deletes late, not early and not never", { timeout: 300_000 }, async (t) => {
@@ -338,10 +357,10 @@ test("a slow server clock deletes late, not early and not never", { timeout: 300
   await site.chainAt(31);
   await site.serverAt(29);
   await site.minute();
-  assert.deepEqual(await site.kept(), both);
+  assert.deepEqual(await site.kept(), all);
   await site.serverAt(31);
   await site.minute();
-  assert.deepEqual(await site.kept(), neither);
+  assert.deepEqual(await site.kept(), none);
 });
 
 test("an installed practice service has no fixture controls", { timeout: 120_000 }, async (t) => {
