@@ -1240,15 +1240,24 @@ test("a browser that makes AAC broadcasts AAC, and the live and its replay play 
     expect({ aac: header.includes("mp4a"), opus: header.includes("Opus") }).toEqual({ aac: true, opus: false });
 
     const viewer = await (await browser.newContext({ ignoreHTTPSErrors: true })).newPage();
-    const heard = () => viewer.locator("video").evaluate((video: HTMLVideoElement & { webkitAudioDecodedByteCount: number }) =>
-      video.currentTime > 0 && video.getVideoPlaybackQuality().totalVideoFrames > 0 && video.webkitAudioDecodedByteCount > 0);
+    // What the player has done so far, so that a failure says which part is missing.
+    const playback = () => viewer.evaluate(() => {
+      const video = document.querySelector<HTMLVideoElement & { webkitAudioDecodedByteCount: number }>("video");
+      return {
+        moved: !!video && video.currentTime > 0,
+        pictures: (video?.getVideoPlaybackQuality().totalVideoFrames ?? 0) > 0,
+        sound: (video?.webkitAudioDecodedByteCount ?? 0) > 0,
+        error: video?.error?.message ?? (window as { __pirateLiveMeasurements?: { playbackError?: string } }).__pirateLiveMeasurements?.playbackError,
+      };
+    });
+    const played = { moved: true, pictures: true, sound: true, error: undefined };
     await viewer.goto(origin + broadcast.postPath);
-    await expect.poll(heard, { timeout: 20_000 }).toBe(true);
+    await expect.poll(playback, { timeout: 20_000 }).toEqual(played);
     await endLive(page);
     await expect(page.locator("[data-live-ended]")).toBeVisible({ timeout: 20_000 });
     await viewer.reload();
     await expect(viewer.getByLabel("Watch replay")).toBeVisible({ timeout: 15_000 });
-    await expect.poll(heard, { timeout: 15_000 }).toBe(true);
+    await expect.poll(playback, { timeout: 15_000 }).toEqual(played);
     await writeFile(test.info().outputPath("live-aac.json"), JSON.stringify({ productCommit: gitText(["rev-parse", "HEAD"]), init: "mp4a", live: "played", replay: "played" }));
   } finally {
     await browser?.close();
