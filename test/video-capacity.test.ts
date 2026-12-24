@@ -239,6 +239,16 @@ test("the host answers with the free disk less a reserve for the site", async (t
   // Other programs write to this disk at the same time.
   assert.ok(Math.abs(room - mediaDisk(free, 0).uploads) < 1024 ** 3);
   assert.equal(await mediaRoom(host, "https://other.test"), 0);
+  // A disk that stalls for three seconds refuses no post, and holds up no segment of a Live.
+  const slow = { fetch: async (request: Request) => {
+    await new Promise((resolve, reject) => {
+      setTimeout(resolve, 3_000);
+      request.signal.addEventListener("abort", () => reject(request.signal.reason));
+    });
+    return host.fetch(request);
+  } } as Fetcher;
+  assert.ok((await mediaRoom(slow, origin))! + 1024 ** 3 > room);
+  assert.equal(await readMediaDisk(slow, origin), undefined);
   const below = (await readMediaDisk(host, origin))!.below;
   assert.ok(Math.abs(below - Math.max(0, DISK_RESERVE - free)) < 1024 ** 3);
   assert.deepEqual(mediaDisk(DISK_RESERVE - 7, 0), { bytes: 0, uploads: 0, below: 7 });
