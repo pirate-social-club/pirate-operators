@@ -85,10 +85,11 @@ test("signed out is calm, not a fault, and its Sign in signs in", async () => {
 
 const postProps = { communityName: "Harbor Collective", onBack: () => {}, onOpenCommunity: () => {} };
 
-test("a post loads as rows", async () => {
+test("a post loads without the shape of a song, with Back above", async () => {
   const host = await mount(() => <SongDetailScreen {...postProps} loading />);
-  expect(host.querySelector('[role="status"] h1')!.textContent).toBe("Loading song…");
-  expect(host.querySelectorAll("[data-list-skeleton-row]")).toHaveLength(3);
+  expect(host.querySelector('[role="status"] h1')!.textContent).toBe("Loading post…");
+  expect(host.querySelectorAll("[data-list-skeleton-row]")).toHaveLength(0);
+  expect(host.querySelector('button[aria-label^="Back"]')).not.toBeNull();
 });
 
 test("a post that cannot be read has a red cross and only Try again, with Back above", async () => {

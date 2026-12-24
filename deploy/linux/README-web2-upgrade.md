@@ -55,7 +55,7 @@ room for one copy at a time, and 16 MiB more.
 | Refusal | What to do |
 | --- | --- |
 | `web2_live_paid_capture_active` | End the broadcast. |
-| `web2_live_paid_replay_unsettled` | Leave the current release running until the replay is final. When the message gives a time, recovery looks for a missing replay until then. Once the deadline passes, a pending replay no longer blocks the upgrade, even on older releases. The next recovery run records a missing replay as lost. Active uploads and invalid deadlines still block upgrades. |
+| `web2_live_paid_replay_unsettled` | Leave the current release running until the replay is final. A replay that nothing has begun to close does not block: the new release closes it. When the message gives a time, recovery looks for a missing replay until then. Once the deadline passes, a pending replay no longer blocks the upgrade, even on older releases. The next recovery run records a missing replay as lost. Active uploads and invalid deadlines still block upgrades. |
 | `web2_live_paid_quote_open` | Wait for the quote to expire, at most ten minutes. |
 | `web2_live_paid_purchase_outstanding` | Go live with it and wait until that live has ended. Or the host opens Live again from about four days after the payment: the server then releases the order, which can no longer be used. Waiting alone does not release it. |
 | `web2_live_paid_state_mismatch` | An order that is still open, or a feed, belongs to another identity. Restore the original key file; do not edit rows. Orders that ended, expired or were settled by a return do not count. |

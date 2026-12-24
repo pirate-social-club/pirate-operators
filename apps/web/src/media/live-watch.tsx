@@ -387,8 +387,9 @@ export function LiveWatchPage(props: {
         // (about 6 s on the public network), several segments at a time. Holding fewer than six
         // segments ran dry between writes and stalled about four times a minute. Start six
         // segments back, play slightly faster when behind, and jump forward past ten.
-        liveSyncDurationCount: 6,
-        liveMaxLatencyDurationCount: 10,
+        // Seconds, not target durations: one long piece raises the target for the rest of the live.
+        liveSyncDuration: 12,
+        liveMaxLatencyDuration: 20,
         maxLiveSyncPlaybackRate: 1.2,
       });
       hls = player;
