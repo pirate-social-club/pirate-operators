@@ -1,0 +1,65 @@
+name: probe-setup-included-health
+on:
+  push:
+    branches: [probe/setup-included-health-20261224]
+permissions:
+  contents: read
+jobs:
+  root:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: install, before: "", tests: "test/managed-install.test.ts"}
+          - {name: confirmation, before: "", tests: "test/managed-install-confirmation.test.ts test/managed-machine.test.ts"}
+          - {name: break, before: "", tests: "test/launch-break-rules.test.ts test/launch-break.test.ts"}
+          - {name: service, before: "", tests: "test/managed-publishing-rev2-successor.test.ts test/managed-worker-bundle-pins.test.ts"}
+          - {name: operations, before: "", tests: "test/managed-web2-operations.test.ts"}
+          - {name: old-install, before: "base", tests: "test/managed-install.test.ts"}
+          - {name: old-confirmation, before: "base", tests: "test/managed-install-confirmation.test.ts"}
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - if: matrix.before != ''
+        run: |
+          git checkout 07541046 -- harness/managed-install-cloud.ts harness/managed-install.ts harness/launch-break-delivery.ts
+          git diff --stat HEAD
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            apps/web/package-lock.json
+            apps/community-wizard/package-lock.json
+      - uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.9.0
+      - run: |
+          npm ci --ignore-scripts & a=$!
+          npm ci --ignore-scripts --prefix apps/web & b=$!
+          npm ci --ignore-scripts --prefix apps/community-wizard & c=$!
+          wait $a; wait $b; wait $c
+          forge build
+          npm run build --prefix apps/community-wizard
+          harness/ci/install-caddy.sh
+          harness/ci/install-ci-deps.sh resolve-keys --profile ffmpeg
+      - run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy ffmpeg
+      - env:
+          TEST_SHARD: 1/1
+        run: |
+          sudo --preserve-env=PATH,HOME,TEST_SHARD,PIRATE_CADDY_BINARY,PIRATE_CADDY_SHA256 unshare --net bash -c '
+            set -euo pipefail
+            ip link set lo up
+            mkdir -p /run/sshd
+            TMPDIR="$(mktemp -d)"
+            PIRATE_TEST_RUN_PARENT="$(mktemp -d /run/pirate-root-tests.XXXXXXXX)"
+            export TMPDIR PIRATE_TEST_RUN_PARENT
+            node --test --test-concurrency=2 ${{ matrix.tests }}
+          '
