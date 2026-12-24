@@ -285,6 +285,11 @@ export const CollectPrize: Story = {
     await expect(await page.findByRole("heading", { name: "Collected" })).toBeVisible();
     await userEvent.click(page.getByRole("button", { name: "Add prize money" }));
     await expect(await page.findByText("Send prize money to this address.")).toBeVisible();
+    // Focused so that it is read out, with no box round the words.
+    if (!matchMedia("(min-width: 48rem)").matches) return;
+    const heading = page.getByRole("heading", { name: "Prize money" }).firstElementChild!;
+    await expect(heading).toHaveFocus();
+    await expect(getComputedStyle(heading).outlineStyle).toBe("none");
   },
 };
 
