@@ -1,0 +1,45 @@
+name: probe-design-post-setup
+# Probe branch only, never to be merged.
+on:
+  push:
+    branches: ["probe/design-post-setup-*"]
+permissions:
+  contents: read
+jobs:
+  pictures:
+    name: Pictures ${{ matrix.app }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - app: web
+            titles: "^Community/(Parts/New post|Flows/Song composer|Flows/Video post|Screens/Posted song)"
+    defaults:
+      run:
+        working-directory: apps/${{ matrix.app }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            apps/*/package-lock.json
+      - run: |
+          npm ci --ignore-scripts --prefix ../.. & a=$!
+          npm ci --ignore-scripts & b=$!
+          wait $a; wait $b
+      - run: |
+          npx playwright install --with-deps chromium & a=$!
+          npm run build-storybook -- --output-dir "$RUNNER_TEMP/sb"; wait $a
+          node ../../harness/probe-shoot.mjs "$RUNNER_TEMP/sb" pics "${{ matrix.titles }}"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pics-${{ matrix.app }}
+          path: apps/${{ matrix.app }}/pics
+  suite:
+    uses: ./.github/workflows/web.yml
