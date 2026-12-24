@@ -438,7 +438,7 @@ test(
     await assertCliRefusal({
       label: "key agent admits another policy",
       result: await upgrade(),
-      expectedErrorId: "key_channel_incomplete",
+      expectedErrorId: "web2_record_signing_denied",
       journalPath: f.journalPath,
       expectedJournalPhase: "prepared",
     });

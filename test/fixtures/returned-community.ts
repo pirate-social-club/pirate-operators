@@ -55,7 +55,7 @@ export function composedPractice(policy: Web2RuntimeBindingPolicy, placed: { lea
   return composed;
 }
 
-const FOLDERS = ["data", "plans", "admission", "wizard", "inputs"];
+const FOLDERS = ["data", "plans", "admission", "wizard", "inputs", "service"];
 
 /** Returns the policy that setup makes on the new server. It names the new
  * machine; what the community chose stays. */
@@ -97,7 +97,7 @@ export async function returnToNewServer(site: {
   // Setup on the new server.
   const target = { ...policy.target, ...site.machine }, { maintenanceDirectory, resourceDirectory, outputDirectory } = target;
   await rm(maintenanceDirectory, { recursive: true });
-  for (const path of [...FOLDERS.map((name) => join(root, name)), join(root, "service"), join(root, "keys"), join(root, "setup/public"),
+  for (const path of [...FOLDERS.map((name) => join(root, name)), join(root, "service/service-secrets"), join(root, "keys"), join(root, "setup/public"),
     maintenanceDirectory, resourceDirectory, outputDirectory, ...Object.values(policy.graph.stateRoots),
     ...["operator", "dance-renderer", "telegram"].map((name) => join(root, "data", name))])
     await mkdir(path, { recursive: true, mode: 0o700 });

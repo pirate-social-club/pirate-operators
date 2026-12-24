@@ -1199,6 +1199,7 @@ export const KNOWN_SAFE_CLI_ERROR_IDS: ReadonlySet<string> = new Set([
   "key_agent_changed",
   "key_agent_authentication_failed",
   "key_ref_denied",
+  "web2_record_signing_denied",
 ]);
 
 /** Extract only a known-safe nonsecret error identifier or supported Node errno

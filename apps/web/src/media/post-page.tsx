@@ -33,7 +33,7 @@ const KINDS = {
 } as const;
 
 /** "New post" and the kinds; no row when there is only this one. */
-export function PostPageHead(props: { kind?: PostKind }) {
+export function PostPageHead(props: { kind?: PostKind; only?: boolean }) {
   const kinds = useContext(PostKindsContext);
   const available = () => kinds?.available() ?? [];
   return (
@@ -41,7 +41,7 @@ export function PostPageHead(props: { kind?: PostKind }) {
       <Type as="h1" class="text-3xl leading-9 tracking-[-0.025em]" variant="h1">
         New post
       </Type>
-      <Show when={available().some((kind) => kind !== props.kind)}>
+      <Show when={!props.only && available().some((kind) => kind !== props.kind)}>
         <div aria-label="Kind of post" class="flex w-fit max-w-full gap-1 rounded-2xl bg-card p-1" role="group">
           <For each={available()}>
             {(kind) => {
@@ -74,15 +74,43 @@ export function PostPageHead(props: { kind?: PostKind }) {
   );
 }
 
-export function PostPage(props: { kind?: PostKind; children: JSX.Element; footer?: JSX.Element }) {
+export function PostPage(props: {
+  kind?: PostKind;
+  /** Another kind would lose what is chosen here, so none is offered. */
+  only?: boolean;
+  children: JSX.Element;
+  footer?: JSX.Element;
+}) {
   const footer = children(() => props.footer);
   return (
     <div class="mx-auto flex w-full max-w-[760px] flex-col gap-8" data-post-page>
-      <PostPageHead kind={props.kind} />
+      <PostPageHead kind={props.kind} only={props.only} />
       {props.children}
       <Show when={footer()}>
         <div class="flex flex-col items-end gap-3 border-t border-border-soft pt-5">{footer()}</div>
       </Show>
     </div>
+  );
+}
+
+/** A video on a computer: its upright frame, and the song beside it. */
+export function VideoPostPage(props: {
+  frame: JSX.Element;
+  only?: boolean;
+  children: JSX.Element;
+  footer: JSX.Element;
+}) {
+  return (
+    <PostPage kind="video" only={props.only} footer={<div class="flex gap-3">{props.footer}</div>}>
+      <div class="flex gap-6 max-md:flex-col lg:gap-8">
+        <div
+          class="relative grid aspect-[9/16] w-40 shrink-0 place-items-center self-start overflow-hidden rounded-[var(--radius-2xl)] border border-border-soft bg-card lg:w-60"
+          data-video-review-frame
+        >
+          {props.frame}
+        </div>
+        <div class="grid min-w-0 flex-1 content-start gap-4">{props.children}</div>
+      </div>
+    </PostPage>
   );
 }
