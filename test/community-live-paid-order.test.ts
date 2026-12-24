@@ -674,6 +674,35 @@ for (const which of ["older","newest"] as const) {
   });
 }
 
+test("paid interruption: Resume settles a playlist whose file the storage refused for a second",async t=>{
+  const f=await start(t),pieces=31,media=new Set(["init.m4s",...Array.from({length:pieces},(_,i)=>segment(i+1))].map(name=>sha(bytes(name))));
+  await f.put("init.m4s");
+  for(let n=1;n<=pieces;n++) await f.put(segment(n));
+  await f.play(1);
+  await f.drain();
+  // Only a playlist too long for a feed slot is a file, and it is stored before it has a slot.
+  let refusedFrom:number|undefined,refusals=0;
+  f.bee.control.beforeFile=async reference=>{
+    if(media.has(reference)) return;
+    if(performance.now()-(refusedFrom??=performance.now())<1_000) { refusals++; throw new Error("fixture storage refuses"); }
+  };
+  await f.play(pieces);
+  await f.drain();
+  const last=async()=>(await snapshots(f)).at(-1)!;
+  assert.equal((await last()).status,"failed");
+  assert.equal(refusals,3);
+  assert.equal(f.bee.feeds.length,1);
+  await pause(Math.max(0,refusedFrom!+1_000-performance.now()));
+  const {revision}=await f.interrupt(11_000),epoch=crypto.randomUUID();
+  await f.route("/resume",JSON.stringify({revision}),f.worker(),epoch);
+  const {current}=await f.state();
+  assert.equal(current.hostCapture.id,epoch);
+  assert.equal(current.hostCapture.continuation?.offset,pieces);
+  assert.equal((await last()).status,"confirmed");
+  assert.equal(f.bee.feeds.length,2);
+  assert.equal(f.bee.history.at(-1),render(manifest(pieces)));
+});
+
 test("paid interruption: Resume that can publish nothing more answers at once, and the next one succeeds",async t=>{
   const f=await start(t);
   await f.put("init.m4s");
