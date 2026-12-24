@@ -165,6 +165,8 @@ test("a new song moves the feed on and no older one falls out", async () => {
 });
 
 test("a song that the operator withdraws leaves the older ones too", async () => {
+  // The menu calls it, and jsdom has none.
+  Element.prototype.scrollIntoView ??= () => {};
   signedIn = operator = true;
   await open("/#/community");
   await soon(() => expect(ends.size).toBeGreaterThan(0));
