@@ -12,6 +12,7 @@ import {
   ModalHeader,
   ModalTitle,
   Spinner,
+  toast,
 } from "../design-system.ts";
 import { createPhoneLayout } from "./reference/src/features/shell/composing-surface.tsx";
 import type {
@@ -23,7 +24,7 @@ import type {
 import type { LiveCaptureSession, LiveUploadMetadata } from "./live-capture.ts";
 import { LIVE_DISK_FULL } from "./live-client.ts";
 import { endUnfinished, LiveEnding, liveStopped, lossEnding, serverFull, type LiveEndingText } from "./live-broadcast-ending.tsx";
-import { holdLive } from "../live/live-hold.ts";
+import { holdLive, holdTab } from "../live/live-hold.ts";
 import { liveStatusLocale, liveStatusLocaleAttrs, wordsAttrs } from "../live-status-locale.ts";
 import { clock } from "./live-clock.ts";
 import { liveHostCatalog } from "./live-host-locale.ts";
@@ -102,8 +103,9 @@ export interface LivePreviewOptions {
   readonly audio?: boolean;
 }
 export interface LiveBroadcastPorts {
-  /** The time at the site, which also says when a live started. */
-  readonly now?: () => number;
+  /** The time at the site, which also says when a live started. Undefined
+   * while it is not known. */
+  readonly now?: () => number | undefined;
   readonly openPreview: (options?: LivePreviewOptions) => Promise<MediaStream | null>;
   readonly createSetup: (input: { requestId: string; title: string }) => Promise<LiveSetupView>;
   readonly active?: () => Promise<ActiveLiveHost | null>;
@@ -156,16 +158,19 @@ function combineStream(videoTrack: MediaStreamTrack, audioTracks: readonly Media
 }
 
 /** How long the live runs, from its start at the site. A resume or another
- * device shows the same, and a lost connection does not stop it. */
-function LiveClock(props: { readonly now: () => number; readonly startedAtMs: number; readonly label: string }) {
+ * device shows the same, and a lost connection does not stop it. Without the
+ * site's time there is none, rather than a wrong one. */
+function LiveClock(props: { readonly now: () => number | undefined; readonly startedAtMs: number; readonly label: string }) {
   const [at, setAt] = createSignal(untrack(() => props.now()));
   const timer = setInterval(() => setAt(props.now()), 500);
   onCleanup(() => clearInterval(timer));
   return (
     <div role="timer" class="inline-flex h-8 items-center gap-2 rounded-full bg-black/70 px-3 text-[15px] font-semibold leading-5 text-white">
       <span aria-hidden="true" class="size-2 rounded-full bg-destructive" />
-      <span class="sr-only">{props.label} </span>
-      <span class="tabular-nums" dir="ltr">{clock((at() - props.startedAtMs) / 1000)}</span>
+      <span class={at() === undefined ? "" : "sr-only"}>{props.label} </span>
+      <Show when={at() !== undefined}>
+        <span class="tabular-nums" dir="ltr">{clock((at()! - props.startedAtMs) / 1000)}</span>
+      </Show>
     </div>
   );
 }
@@ -328,9 +333,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       if (device && unacknowledged.size === 0) setConfirmEnd(false);
       setError("");
       cameraOff();
-      void heartbeat?.(id, true).catch(failure => {
-        if (!disposed && phase() === "interrupted" && capture() === session && lossOfControl(failure)) lostCamera(errorCode(failure));
-      });
+      if (heartbeat) void untilOver(() => heartbeat(id, true), session);
     };
     const onTrackEnded = (event: Event) => {
       if (switchingVideoTracks.has(event.currentTarget as MediaStreamTrack)) return;
@@ -373,6 +376,30 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     if ([...watchedTracks].some(track => track.readyState === "ended")) reportFailure();
     else void pulse();
   };
+  /** The server ends a stopped live by itself, or another page resumes it. A
+   * repeated word that this camera failed changes nothing there, and its answer
+   * tells, so that no question about it stays open. */
+  const untilOver = async (tell: () => Promise<void>, session: LiveCaptureSession) => {
+    const mine = () => !disposed && capture() === session;
+    // End live gets its own answer.
+    const waiting = () => {
+      const state = host();
+      return mine() && state.phase === "interrupted" ? state : undefined;
+    };
+    for (let first = true; first || mine(); first = false) {
+      try {
+        if (first || waiting()) await tell();
+      } catch (failure) {
+        const stopped = waiting(), code = errorCode(failure);
+        if (stopped && code === "live_capture_changed") return lostCamera(code);
+        if (stopped && lossOfControl(failure))
+          return leaveCamera({ title: words.ended, action: words.done, locale,
+            line: stopped.cause === "end" ? words.endedItself : stopped.ending.line });
+      }
+      await new Promise<void>(resolve => { overTimer = setTimeout(resolve, 3_000); });
+    }
+  };
+  let overTimer: ReturnType<typeof setTimeout> | undefined;
   // One request id per flow, so a retried Go live reuses the same setup.
   const setupRequestId = requestId();
 
@@ -427,8 +454,18 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     () => broadcast()?.state === "live" && phase() !== "blocked",
     (live) => live ? holdLive(() => askToEnd(), asksFirst) : undefined,
   );
+  // The tab asks for as long as the server has the live open, also while it ends.
+  createEffect(
+    () => broadcast()?.state === "live" && phase() !== "blocked",
+    (open) => open ? holdTab() : undefined,
+  );
   onCleanup(() => {
+    // Resume is the way on from a stopped camera, so leaving is free, but it
+    // does not end the live. State may not be written here.
+    if (untrack(() => broadcast()?.state === "live" && phase() !== "blocked"))
+      queueMicrotask(() => toast.warning(words.stillOpen, { description: words.endsItself, duration: 10_000 }));
     disposed = true;
+    clearTimeout(overTimer);
     clearTimeout(elsewhereTimer);
     stopRefreshing();
     stopPulses?.();
@@ -892,7 +929,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   );
   const runningTime = () => (
     <Show when={broadcast()}>
-      {(live) => <LiveClock label={words.surface} now={ports.now ?? Date.now} startedAtMs={live().startedAtMs} />}
+      {(live) => <LiveClock label={words.surface} now={ports.now ?? (() => undefined)} startedAtMs={live().startedAtMs} />}
     </Show>
   );
   const reconnectingMark = () => (

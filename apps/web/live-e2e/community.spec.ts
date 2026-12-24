@@ -1650,6 +1650,13 @@ for (const width of [390, 1280]) {
       await expect(broadcasting).toBeVisible();
     }
     expect(broadcast.state).toBe("live");
+    // The browser asks before a reload, and staying keeps the live on.
+    const asked = page.waitForEvent("dialog");
+    await page.evaluate(() => { setTimeout(() => location.reload()); });
+    const question = await asked;
+    expect(question.type()).toBe("beforeunload");
+    await question.dismiss();
+    await expect(broadcasting).toBeVisible();
     await end.click();
     await expect(dialog).toBeVisible();
     await expect(keep).toBeInViewport();
@@ -1673,6 +1680,10 @@ for (const width of [390, 1280]) {
     expect(ends).toBe(1);
     expect(broadcast.state).toBe("ended");
     expect(broadcast.files.get("live.m3u8")?.toString()).toContain("#EXT-X-ENDLIST");
+    const questions: string[] = [];
+    page.on("dialog", (dialog) => { questions.push(dialog.type()); void dialog.accept(); });
+    await page.reload();
+    expect(questions).toEqual([]);
   });
 }
 
