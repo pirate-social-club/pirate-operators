@@ -485,7 +485,7 @@ export async function resendStored(
   decideAgain: () => Promise<ResendDecision>,
   /** They own the nonce, so they may have been included and paid for already.
    * A settled fee is not held twice. */
-  claimed = false,
+  owned = false,
 ) {
   const { client, db } = ports;
   const address = ports.config.publisher;
@@ -512,7 +512,7 @@ export async function resendStored(
   insist((await recordsOf(ports, tx.hash)) === 1, "publication_nonce_record_ambiguous", 503);
   if (post.kind !== "dance") {
     const fee = await heldFee(post, ports, tx.maximumFee);
-    if (fee?.status !== "reserved" && !(claimed && fee?.status === "settled")) return;
+    if (fee?.status !== "reserved" && !(owned && fee?.status === "settled")) return;
   }
   if (await receiptOf(ports, tx.hash)) return;
   try {
