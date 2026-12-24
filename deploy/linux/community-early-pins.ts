@@ -7,11 +7,7 @@ import { pinOperationId, type ReleaseRole } from "../../packages/release/artifac
 import type { OwnerBudgetGrant } from "../../packages/release/owner-grant.ts";
 import { ownerReleaseKey, ownerReleaseRoles } from "../../packages/release/owner-release.ts";
 import type { CommunityPinExecutorInputs } from "./community-publication-pins.ts";
-import { removalImpossible, removeRoot } from "./community-video-pins.ts";
-
-/** An add or a removal whose answer was lost can still arrive. After this it
- * cannot. */
-const LATE_ADD_MS = 60 * 60_000;
+import { LATE_ADD_MS, removalImpossible, removeRoot } from "./community-video-pins.ts";
 
 export interface EarlyPinAuthority {
   origin: string;

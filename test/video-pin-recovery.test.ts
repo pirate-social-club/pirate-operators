@@ -373,6 +373,51 @@ test("an unseen uncertain add stays pending until visible, then survives a lost 
   assert.equal(f.provider.removals, 1);
 });
 
+// Ways this can fail: the site asks for ever; the hour counts from the upload's
+// record, which can be much older than its sending; a restart begins the hour
+// again; another answer than "not there" ends it; or an upload that arrives
+// within the hour, or was only seen after it, stays stored.
+test("the removal of a video whose upload never arrived ends an hour after it was asked for", async (t) => {
+  const f = await setup(t), minute = 60_000, start = Date.now();
+  t.mock.timers.enable({ apis: ["Date"], now: start });
+  const grant = windowGrant(Math.floor(start / 1000) - 60, Math.floor(start / 1000) + 5 * 3600);
+  f.provider.offline = true;
+  await assert.rejects(f.run(post, false, grant), /community_storage_access_unconfirmed/);
+  assert.equal(await f.state(), "prepared");
+  t.mock.timers.tick(120 * minute);
+  f.provider.offline = false;
+  f.provider.loseAdd = true;
+  assert.equal((await f.run(post, false, grant)).status, 202);
+  f.provider.retained = false;
+  await assert.rejects(f.run(post, true), /video_pin_outcome_unknown/, "sent a moment ago, prepared two hours ago");
+  t.mock.timers.tick(59 * minute);
+  await f.restart();
+  await assert.rejects(f.run(post, true), /video_pin_outcome_unknown/);
+  await assert.rejects(f.run(post, false, grant), /video_pin_withdrawn/);
+  t.mock.timers.tick(2 * minute);
+  f.provider.list = () => Response.json({ Keys: {} });
+  await assert.rejects(f.run(post, true), /video_unpin_pending/);
+  f.provider.list = undefined;
+  assert.deepEqual(await (await f.run(post, true)).json(), { removed: true });
+  const lookups = f.provider.lookups;
+  assert.equal((await f.run(post, true)).status, 200);
+  assert.deepEqual([f.provider.lookups, f.provider.adds, f.provider.removals], [lookups, 1, 0]);
+});
+
+for (const minutes of [30, 90])
+  test(`an upload that is seen ${minutes} minutes after the removal was asked for is removed`, async (t) => {
+    const f = await setup(t);
+    t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+    f.provider.loseAdd = true;
+    assert.equal((await f.run()).status, 202);
+    f.provider.retained = false;
+    await assert.rejects(f.run(post, true), /video_pin_outcome_unknown/);
+    t.mock.timers.tick(minutes * 60_000);
+    f.provider.retained = true;
+    assert.deepEqual(await (await f.run(post, true)).json(), { removed: true });
+    assert.deepEqual([f.provider.retained, f.provider.removals], [false, 1]);
+  });
+
 test("a lost removal reply can be reconciled against a nonempty bucket after restart", async (t) => {
   const f = await setup(t);
   await f.run();
