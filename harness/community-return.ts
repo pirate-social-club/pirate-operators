@@ -4,7 +4,7 @@
  *
  *   community-return.ts --copy FILE --private-key FILE --work NEW_FOLDER --server ADMIN@HOST --site SITE
  *
- * See docs/self-hosting/community-copy.md. */
+ * See docs/self-hosting/community-return.md. */
 import { spawn, type ChildProcess } from "node:child_process";
 import { rmSync } from "node:fs";
 import { lstat, open, rm } from "node:fs/promises";

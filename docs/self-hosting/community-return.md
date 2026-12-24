@@ -1,0 +1,77 @@
+# Bring a community back after its server is lost
+
+This puts a [copy](community-copy.md) of a community on a fresh server. The community keeps its identity, accounts, songs, lessons, records and keys. It is not registered again. The owner signs one new installation plan.
+
+It works in tests with stand-in parts. It has not yet been done from start to finish on a real server.
+
+## Before you begin
+
+The old server must be destroyed. Nothing here can prove that it is. The command and setup look for a site that still answers under the community's hostname, and for accounts of the site that still send transactions. A server that is only switched off or cut off shows neither. When it comes back, it can pay, post and stream beside the new one, with the same keys.
+
+Do not bring the same copy back on two servers. Each of them would believe that it is the only one.
+
+Revoke the old Telegram, Swarm, Filebase and speech tokens at their providers, and make new ones. They are not in the copy, and setup cannot tell whether the old ones still work.
+
+You need:
+
+- a copy, and the private key that opens it;
+- the same release as on the lost server. Bring the community back first and upgrade it afterwards;
+- the choices file of the first setup, with the new server's address;
+- an empty server for the site, with room for the media twice while setup runs;
+- the community owner's wallet.
+
+This cannot bring back a site whose publishing permission was renewed. Setup then refuses with `community_return_after_renewal_unsupported`. A community that uses Study, Karaoke or Dance comes back, but its permission cannot be renewed on the new server yet.
+
+A copy that says `copy_report_missing` when it is opened is from an older version of the copy command and cannot be used here.
+
+## 1. Point the hostname at the new server
+
+Change the DNS record from the old address to the new one, and wait until the old address is gone from it. A Handshake name has its own `A` record in its zone. Change that one too, and leave its `TLSA` record as it is, unless the copy says that the key is missing.
+
+## 2. Send the copy
+
+On the machine that has the copy and the private key:
+
+```sh
+node harness/community-return.ts --copy FILE --private-key community-copy-key \
+  --work NEW_FOLDER --server ADMIN@SERVER --site SITE
+```
+
+It opens the copy into `NEW_FOLDER`, sends it and removes that folder. Meanwhile the community's keys lie there in the open, so use a machine that may hold them. The private key itself is not sent.
+
+Read `notComplete` in the answer. It names media and Handshake files that were already missing when the copy was made. They stay missing. If an older copy is whole, decide now which of the two you want.
+
+## 3. Run setup
+
+Add the `returning` part of that answer to the choices file, then run [setup](host-setup.md) at a terminal as for a new server. It cannot be confirmed by a script.
+
+Setup asks for the address of the old server. By typing it you confirm that the old server is destroyed, that no other server is bringing this community back and that the old tokens are revoked. Setup compares the address with the one in the copy. It puts everything in place, removes the opened copy and goes on to the Wizard. The site cannot start yet, also not after a restart of the server.
+
+## 4. The owner approves the new plan
+
+The owner opens the Wizard, enters the speech key again and signs the plan. The Wizard then ends what the old server had begun, puts the new plan in the place of the old one and starts the site. The old plan is kept in `returned/plan.json`.
+
+It refuses, and changes nothing, in these cases:
+
+| Answer | What it means |
+| --- | --- |
+| `community_return_too_early` | Setup read the accounts less than five minutes ago. Wait and try again. |
+| `community_return_old_site_answers` | Another server still answers under the community's hostname. Destroy it. |
+| `community_return_keys_in_use` | An account of the site sent a transaction since setup read it. The old server is still running. |
+| `community_return_address_unread` | The hostname could not be looked up. Try again. |
+
+After a power cut the Wizard opens again. Continue there.
+
+## 5. The owner starts what is on hold
+
+Everybody has to sign in again, the owner too. Telegram and Filebase are connected again in the Wizard.
+
+Live broadcasts, prize payouts and drawings stay on hold, because the old server may have done some of that after the copy was made. The owner signs in on the community's site with their wallet, opens Settings and starts each of them. Nobody else sees this or can do it. Whoever has root on the server could still go around it.
+
+Before starting payouts, compare the payout wallet's history with the date of the copy. A prize that was paid after the copy is not in the records. The site cannot enter it afterwards, and would offer to pay it again.
+
+Before starting drawings, read which drawing goes on. Its entries are shown when they are final, which is after it closed. If its deadline passed in the meantime, it can no longer be completed and ends without a prize. A result that was drawn after the copy was made is not in the records either.
+
+## What is lost
+
+Everything after the copy: new accounts, posts that are not on the chain, lessons, results and entries. Broadcasts that were running have ended, and what was not yet stored of their recordings is gone. Telegram messages that were waiting are not sent.

@@ -4,7 +4,7 @@ If the server is lost, its accounts, private lessons and media, reward and Live 
 
 The copy opens only with the private key that `key` makes, which lies wherever you put it and never on the server, and without that key every copy is worthless.
 
-A command that starts a new server from a copy does not exist yet. Until it does, a copy keeps what could not be made again.
+To start a new server from a copy, see [Bring a community back](community-return.md).
 
 ## Once: make the key
 

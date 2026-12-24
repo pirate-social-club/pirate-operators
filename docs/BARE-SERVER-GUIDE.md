@@ -1886,7 +1886,7 @@ The tested archive was a test build from commit `9c534f86d04192654be553d504ccb68
 | Repair of a stalled song | `recognition-recovery-cli.ts` | `managed-machine.ts` starts it | Yes | `recognition_recovery_arguments_required` |
 | 9 and 10, optional | `launch-managed-login.ts` | Requires the separate login project and an approved publishing prefix | Yes | `managed_login_arguments_refused` |
 | After setup, every day | `community-copy.ts` | [Keep a copy away from the server](self-hosting/community-copy.md) | Not tested | `copy_arguments_invalid` expected |
-| After the server is lost | `community-return.ts` |  | Not tested | `return_arguments_invalid` expected |
+| After the server is lost | `community-return.ts` | [Bring a community back](self-hosting/community-return.md) | Not tested | `return_arguments_invalid` expected |
 
 `operator-signing-helper-cli.ts` is not in the archive, and no step here needs it. It deploys a signing site. The operator of that site runs it from a source checkout, because it needs the `alchemy` program and a retained dependency folder. That folder exists in the home of one workstation only, and a checkout alone does not replace it. You receive the site’s address and `closureSha256` from them. [Its own page](self-hosting/operator-signing-helper-cli.md) has the steps.
 
