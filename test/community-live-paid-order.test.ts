@@ -681,18 +681,18 @@ test("paid interruption: Resume settles a playlist whose file the storage refuse
   await f.play(1);
   await f.drain();
   // Only a playlist too long for a feed slot is a file, and it is stored before it has a slot.
-  let refusedFrom:number|undefined,refusals=0;
+  // Its three attempts take about a second. Count them, so that a slow machine tests the same.
+  let attempts=0;
   f.bee.control.beforeFile=async reference=>{
     if(media.has(reference)) return;
-    if(performance.now()-(refusedFrom??=performance.now())<1_000) { refusals++; throw new Error("fixture storage refuses"); }
+    if(++attempts<=3) throw new Error("fixture storage refuses");
   };
   await f.play(pieces);
   await f.drain();
   const last=async()=>(await snapshots(f)).at(-1)!;
   assert.equal((await last()).status,"failed");
-  assert.equal(refusals,3);
+  assert.equal(attempts,3);
   assert.equal(f.bee.feeds.length,1);
-  await pause(Math.max(0,refusedFrom!+1_000-performance.now()));
   const {revision}=await f.interrupt(11_000),epoch=crypto.randomUUID();
   await f.route("/resume",JSON.stringify({revision}),f.worker(),epoch);
   const {current}=await f.state();
