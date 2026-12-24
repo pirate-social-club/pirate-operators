@@ -299,7 +299,10 @@ test("an operator can release a cancelled song whose file cannot be removed", { 
     const song = await s.enrolled(), other = await s.song(1, "distinct"), op = await operator(s), id = String((await s.read("recordings"))[0]!.recording_id);
     await s.f.db.prepare("UPDATE shared_recognition_reservations SET state='cancelled',disposition_sha256=? WHERE reservation_id=?").bind(wrong, song.id).run();
     s.removal.fails = true;
-    for (let n = 0; n < 3; n++) { s.clock.offset += minutes(11); await s.f.runRecording(id); }
+    // Changed: the service itself now gives up ten minutes after its first try.
+    // Until then an operator can already release the song.
+    s.clock.offset += minutes(11);
+    await s.f.runRecording(id);
     assert.equal((await s.read("recordings"))[0]!.state, "deleting");
     const reviewed = { reservation: song.id, evidence: String((await op.inspect()).releaseSha256) };
     assert.equal((await op.run("recognition-resolve", reviewed)).alreadyResolved, false);

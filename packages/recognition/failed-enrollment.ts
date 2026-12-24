@@ -117,13 +117,16 @@ export async function endedRecording(db: D1Database, recordingId: string): Promi
   return { reservationId, reason, at: row.created_at };
 }
 
-/** A song that was cancelled after its recording had failed, and before it was
- * ended. Its recording has no known file and would wait for ever. */
-export async function cancelledRecording(db: D1Database, r: { recording_id: string; state: string; provider_file_id: string | null }, now: number): Promise<EndedRecording | null> {
-  if (r.state !== "failed" || r.provider_file_id !== null) return null;
-  const row = await db.withSession("first-primary").prepare(`SELECT reservation_id FROM shared_recognition_reservations
-    WHERE recording_id=? AND state='cancelled' ORDER BY rowid DESC LIMIT 1`).bind(r.recording_id).first<{ reservation_id: string }>();
-  return row && { reservationId: row.reservation_id, reason: "catalog_unanswered", at: now };
+/** A cancelled song whose recording is being removed, or had failed without a
+ * known file before the song was ended. The time counts from that step. A removal
+ * begins once, so trying it again never starts the ten minutes anew. */
+export async function cancelledRecording(db: D1Database, r: { recording_id: string; state: string; provider_file_id: string | null }): Promise<EndedRecording | null> {
+  if (r.state !== "deleting" && (r.state !== "failed" || r.provider_file_id !== null)) return null;
+  const row = await db.withSession("first-primary").prepare(`SELECT q.reservation_id,e.created_at FROM shared_recognition_reservations q
+    JOIN shared_recognition_events e ON e.recording_id=q.recording_id AND e.kind=?
+    WHERE q.recording_id=? AND q.state='cancelled' ORDER BY e.event_id DESC,q.rowid DESC LIMIT 1`)
+    .bind(r.state, r.recording_id).first<{ reservation_id: string; created_at: number }>();
+  return row && { reservationId: row.reservation_id, reason: "catalog_unanswered", at: row.created_at };
 }
 
 /** Tells the operator, once, that a file may still be at the provider. */

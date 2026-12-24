@@ -18,7 +18,7 @@ type Answer = Response | Error | ((request: Request) => Response | Promise<Respo
 export async function stallFixture(options: { second?: boolean; providerTimer?: ProviderDeadlineTimer; windowSeconds?: number; dailySongs?: () => number | undefined } = {}) {
   const clock = { offset: 0 }, now = () => Date.now() + clock.offset;
   const failures: RecognitionFailureEvent[] = [], alerts: RecognitionGateAlert[] = [], identify: Answer[] = [], upload: Answer[] = [];
-  const sent = { identifies: 0, uploads: 0, deletes: 0 }, removal = { fails: false };
+  const sent = { identifies: 0, uploads: 0, deletes: 0 }, removal = { fails: false, status: 503 };
   // Distinct songs have distinct fingerprints: the catalog matches only the
   // verification that follows an upload, never another song's original.
   let verify: string | undefined;
@@ -42,7 +42,7 @@ export async function stallFixture(options: { second?: boolean; providerTimer?: 
         }
         if (request.method === "DELETE") {
           sent.deletes++;
-          if (removal.fails) return new Response(null, { status: 503 });
+          if (removal.fails) return new Response(null, { status: removal.status });
         }
         if (request.method !== "POST") return inner.request(request);
         sent.uploads++;

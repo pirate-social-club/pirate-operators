@@ -285,7 +285,7 @@ export async function advanceEnrollment(
         });
         return "deleted";
       }
-      const ended = await endedRecording(store.database, id) ?? await cancelledRecording(store.database, r, store.now());
+      const ended = await endedRecording(store.database, id) ?? await cancelledRecording(store.database, r);
       // The next songs wait for this removal, so it does not go on for ever.
       // The note comes first: a stop between the two repeats only the second.
       const leave = async () => {

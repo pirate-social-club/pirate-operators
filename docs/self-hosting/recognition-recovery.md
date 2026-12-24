@@ -126,7 +126,9 @@ does so only for a song that failed for good, was never posted and has no post
 under way. The site repeats the request after 1, 2, 4 minutes and so on up to an
 hour, until the service has signed that the song is over or was never there. A
 second request changes nothing. A request to the provider whose outcome is
-unknown is settled first. An older service refuses the request, and the song
+unknown is settled first. The file of a cancelled song is removed like that of any
+other ended song: for at most ten minutes, and then it is left with a `file_left`
+alert. An older service refuses the request, and the song
 then stays there as before. The site logs each refusal as
 `community_ended_song_cancel`.
 

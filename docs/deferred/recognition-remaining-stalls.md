@@ -2,20 +2,19 @@
 
 One bad song should never stop the songs of others. The service ends most such
 songs by itself, as described in
-[recognition recovery](../self-hosting/recognition-recovery.md). One case is
-left. It was found by reading the source and has not been seen in use.
+[recognition recovery](../self-hosting/recognition-recovery.md).
 
-## A cancelled song whose file cannot be deleted
+A cancelled song whose file the provider never deletes was such a stall. It now
+has the same limit as every other ended song: after ten minutes the next songs go
+on, and the operator gets a `file_left` alert.
 
-When a song is cancelled, the service deletes its file from the provider, and
-the recording stays in `deleting` until that has worked. If the provider refuses
-the deletion for good, the recording stays there and no other song is
-identified. A failed recording holds others up for at most ten minutes in the
-same situation.
+Some songs still hold the gate until an operator releases them. The alert about a
+gate that is held for more than ten minutes names the song:
 
-A possible repair is to give `deleting` the same limit and the same `file_left`
-alert.
+- a song that matches a file the service does not know, or whose saved answer was
+  altered;
+- a song whose upload the provider always answers with a server error;
+- a song that matches two public songs of its own author, or music together with
+  one of them.
 
-The alert about a gate that is held for more than ten minutes tells the
-operator, who can release the song. The next songs then go on after at most ten
-more minutes.
+The release works only for a song that is at the gate.

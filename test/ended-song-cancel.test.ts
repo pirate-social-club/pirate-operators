@@ -7,6 +7,7 @@
 // - its author cannot post the same song again;
 // - a lost answer leaves the song open, or a second request changes something;
 // - a song with a post in flight is cancelled;
+// - the provider never removes its file, and the service stays closed for all;
 // - an older service that refuses the request makes the site change anything,
 //   or is asked at every look.
 import assert from "node:assert/strict";
@@ -55,6 +56,33 @@ test("an ended song is cancelled once at the service although the answer was los
     assert.equal((await drive(s.f, again.jobId, 0)).phase, "published");
     assert.equal((await loadJob(song.app.f.community.db, song.jobId)).phase, "failed");
     assert.equal((await s.reservation(song.id)).state, "cancelled");
+  } finally { await s.f.dispose(); }
+});
+
+for (const holds of [true, false]) test(`a cancelled song ${holds ? "at the gate" : "that had given up the gate"} whose file is never removed holds nobody up after ten minutes`, { timeout: 300_000 }, async () => {
+  const s = await stallFixture({ second: true });
+  try {
+    Object.assign(s.removal, { fails: true, status: 403 });
+    const song = holds ? await s.enrolled() : await s.song(), a = await site(song);
+    const service = async () => { await s.f.recoverShared(); for (let n = 0; n < 6 && s.f.wakes.length; n++) await s.f.deliverShared(); };
+    for (let n = 0; !holds && n < 20 && (await s.reservation(song.id)).state !== "ready"; n++) { await service(); await s.status(song); }
+    assert.deepEqual([(await s.reservation(song.id)).state, await s.gate()], holds ? ["enrollment_pending", song.id] : ["ready", null]);
+    await a.end();
+    await a.look();
+    assert.equal((await s.reservation(song.id)).state, "cancelled");
+    const other = await s.song(1, "distinct"), state = async () => (await s.read("recordings")).find(r => r.recording_id === recording)!.state,
+      recording = (await s.reservation(song.id)).recording_id, left = () => s.alerts.filter(e => e.status === "file_left").map(e => [e.reservationId, e.reason]);
+    for (let minute = 0; minute < 7; minute++) { await service(); s.clock.offset += minutes(1); }
+    await service();
+    assert.deepEqual([await state(), left(), (await s.reservation(other.id)).state], ["deleting", [], "queued"]);
+    assert.ok(s.sent.deletes > 1, "the removal is tried again");
+    s.clock.offset += minutes(5);
+    assert.equal((await drive(s.f, other.jobId, 1)).phase, "published");
+    assert.deepEqual([await state(), left()], ["deleted", [[song.id, "catalog_file_left"]]]);
+    // Its author can post it again. The new song has a file of its own.
+    const uploads = s.sent.uploads;
+    assert.equal((await drive(s.f, (await s.song()).jobId, 0)).phase, "published");
+    assert.deepEqual([s.sent.uploads, left().length], [uploads + 1, 1]);
   } finally { await s.f.dispose(); }
 });
 
