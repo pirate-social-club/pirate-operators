@@ -65,6 +65,8 @@ export interface CommunityMediaPorts {
   /** Invoked when a public-feed record with danceIntent === "new_choreography" becomes ready. */
   onRoutineReady?(media: MediaRecord): Promise<void>;
   enqueue(id: string, delaySeconds?: number): Promise<void>;
+  /** Keeps work alive after the answer. Without it the answer waits. */
+  background?(work: Promise<unknown>): void;
   /** Waits between looks for the receipt of a post just sent. */
   receiptPause?: import("./posting-receipt.ts").ReceiptPause;
   /** Per-step timing; defaults to one JSON line on console.info. */
