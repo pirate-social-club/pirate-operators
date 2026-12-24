@@ -1718,6 +1718,29 @@ test("after an end whose answer was lost, the page says only what the server kno
   expect(saved.host.textContent).not.toContain("by itself");
   unmount();
 
+  // The same without an earlier stop, with the heartbeat asking.
+  for (const answer of ["lost at once", "still open when the heartbeat sees the end"]) {
+    let lose!: () => void;
+    const ui = await mountMobileLive({ readBroadcast: async () => ({ ...ended, publication: publication(2_000) }) });
+    ui.endBroadcast.mockImplementationOnce(() => new Promise((_, reject) => { lose = () => reject(new TypeError("Failed to fetch")); }));
+    await ui.end();
+    await advance();
+    ui.heartbeat.mockRejectedValue(new Error("live_broadcast_ended"));
+    if (answer !== "lost at once") await advance(3_000);
+    expect(ui.host.textContent).toContain("Ending live");
+    lose();
+    await advance();
+    expect(ui.host.textContent).not.toContain("This camera stopped");
+    await advance(3_000);
+    await advance();
+    expect(ui.host.textContent).toContain("Watch the replay until");
+    expect(ui.host.querySelector("a")?.getAttribute("href")).toBe(sampleBroadcast.postPath);
+    const asked = ui.heartbeat.mock.calls.length;
+    await advance(10_000);
+    expect(ui.heartbeat.mock.calls).toHaveLength(asked);
+    unmount();
+  }
+
   // Nothing was published, so prepared storage can carry a new stream.
   const unused = await lost("live_broadcast_ended", async () => ({ ...ended, publication: publication() }), sampleSetup);
   expect(unused.host.textContent).toContain("No replay was saved.");
@@ -1761,6 +1784,40 @@ test("a stopped live asks more and more slowly while the server does not answer"
   expect(await asked(9_000)).toBe(3);
 });
 
+test("a stopped live asks at once when the tab or the connection comes back", async () => {
+  const online = () => window.dispatchEvent(new Event("online"));
+  const tab = () => document.dispatchEvent(new Event("visibilitychange"));
+  for (const comeBack of [online, tab]) {
+    const ui = await mountMobileLive();
+    ui.heartbeat.mockRejectedValue(new TypeError("Failed to fetch"));
+    ui.failUpload(new Error("live_upload_timeout"));
+    await advance();
+    await advance(100_000);
+    const before = ui.heartbeat.mock.calls.length;
+    // A tab that goes away asks nothing.
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    tab();
+    await advance();
+    expect(ui.heartbeat.mock.calls).toHaveLength(before);
+    visibility.mockReturnValue("visible");
+    comeBack();
+    await advance();
+    expect(ui.heartbeat.mock.calls).toHaveLength(before + 1);
+    // The connection needs a moment. It is as patient as at the start.
+    await advance(3_000);
+    expect(ui.heartbeat.mock.calls).toHaveLength(before + 2);
+    ui.heartbeat.mockRejectedValue(new Error("live_capture_expired"));
+    comeBack();
+    await advance();
+    expect(ui.host.textContent).toContain("Live ended");
+    const asked = ui.heartbeat.mock.calls.length;
+    comeBack();
+    await advance(30_000);
+    expect(ui.heartbeat.mock.calls).toHaveLength(asked);
+    unmount();
+  }
+});
+
 test("leaving the page of a stopped camera says what is known of the live", async () => {
   const shown = () => document.body.textContent ?? "";
   const toasts = document.body.appendChild(document.createElement("div"));
@@ -1768,7 +1825,7 @@ test("leaving the page of a stopped camera says what is known of the live", asyn
   const resumable = async () => ({ ...interrupted, id: sampleBroadcast.id });
   try {
     for (const [readBroadcast, active, said] of [
-      [async () => sampleBroadcast, resumable, "Your live is still open|Open Live to resume it, or it ends by itself in a minute or two."],
+      [async () => sampleBroadcast, resumable, "Your live is still open|Resume within 30 seconds."],
       // Before the first playlist is confirmed there is nothing to resume.
       [async () => sampleBroadcast, async () => null, "Your live is still open|It ends by itself in a minute or two."],
       [unavailable, unavailable, "Your live may still be open|It ends by itself in a minute or two."],
@@ -1786,7 +1843,7 @@ test("leaving the page of a stopped camera says what is known of the live", asyn
       await advance();
       for (const words of said.split("|")) expect(shown()).toContain(words);
       if (!said) expect(shown()).not.toContain("by itself");
-      if (!said.includes("resume")) expect(shown()).not.toContain("Open Live to resume");
+      if (!said.includes("Resume")) expect(shown()).not.toContain("Resume within");
       toast.clear();
       await advance(1_000);
     }
