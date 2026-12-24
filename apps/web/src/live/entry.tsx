@@ -1980,8 +1980,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   // chooses it from New post; one who cannot gets it straight away. Once up,
   // only closing it, leaving the page or a changed session takes it down.
   const [liveChosen, setLiveChosen] = createSignal(false);
-  /** What the host typed for a live, while they look at another kind of post. */
-  const [liveTitle, setLiveTitle] = createSignal<{ authorId: string; text: string }>();
+  /** What the host typed for a live, while they look at another kind of post.
+   * It belongs to their session: a replaced one starts empty. */
+  const [liveTitle, setLiveTitle] = createSignal<{ csrf: string; text: string }>();
   createEffect(
     () => view() === "publish",
     (publishing) => {
@@ -2310,9 +2311,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     ownerKey: null, join: null, joining: false, joinUncertain: false, error: null,
   }, { ownedWrite: true });
   let joinIntent = 0;
-  // As with Sign in, only the community's own no takes Join away.
+  // Most sites have no Join, so a read that failed does not offer it. Sign in stays.
   const membershipSupported = () =>
-    Boolean(boot() && capabilitiesReady() && capabilities()?.membership !== false);
+    Boolean(boot() && capabilitiesReady() && capabilities() && capabilities()!.membership !== false);
   const memberIdentity = () => {
     const config = boot(), current = settling() ? null : session();
     return membershipSupported() && !walletPage && config && current ? {
@@ -3280,8 +3281,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                       onClose={closeBroadcast}
                       kinds={liveKinds}
                       typedTitle={{
-                        read: () => (liveTitle()?.authorId === host.authorId ? liveTitle()!.text : ""),
-                        keep: (text) => setLiveTitle({ authorId: host.authorId, text }),
+                        read: () => (liveTitle()?.csrf === host.csrf ? liveTitle()!.text : ""),
+                        keep: (text) => setLiveTitle({ csrf: host.csrf, text }),
                       }}
                       signIn={() => void startFreshSignIn()}
                       csrf={() => session()?.csrf ?? ""}
