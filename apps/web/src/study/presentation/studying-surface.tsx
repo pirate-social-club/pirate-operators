@@ -164,7 +164,7 @@ function StudyResultBox(props: { correct: boolean; heard?: string }) {
 
 function SayItBackState(props: { state: Extract<StudyingSurfaceState, { kind: "say_it_back" }> }) {
   return (
-    <div class="mx-auto flex w-full max-w-[640px] flex-1 flex-col gap-6 px-4 pb-10 pt-7">
+    <div class="mx-auto flex w-full max-w-[640px] flex-1 flex-col gap-6 px-4 pb-10 pt-7 md:pt-[25dvh]">
       <StudyPrompt instruction="Say it back:" prompt={props.state.exercise.prompt} />
 
       {/* A miss shows only what was heard; the owner dropped the word diff and
@@ -190,7 +190,7 @@ function MultipleChoiceState(props: {
   state: Extract<StudyingSurfaceState, { kind: "multiple_choice" }>;
 }) {
   return (
-    <div class="mx-auto flex w-full max-w-[640px] flex-1 flex-col gap-6 px-4 pb-10 pt-7">
+    <div class="mx-auto flex w-full max-w-[640px] flex-1 flex-col gap-6 px-4 pb-10 pt-7 md:pt-[25dvh]">
       <StudyPrompt
         instruction={props.state.exercise.question}
         prompt={props.state.exercise.prompt}

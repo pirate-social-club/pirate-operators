@@ -135,7 +135,7 @@ export function CommunityAppShell(props: {
         : [];
   const items = (): SidebarItem[] => [
     { id: "home", label: "For You", href: "/#/", iconKind: "home" },
-    { id: "songs", label: "Your Songs", href: "/#/songs", iconKind: "songs" },
+    { id: "songs", label: "Your songs", href: "/#/songs", iconKind: "songs" },
     { id: "wallet", label: "Wallet", href: "/wallet", iconKind: "wallet" },
     {
       id: "notifications",
@@ -407,7 +407,7 @@ export function CommunityAppShell(props: {
                 activeItem={mobileActive()}
                 labels={{
                   home: "For You",
-                  songs: "Your Songs",
+                  songs: "Your songs",
                   wallet: "Wallet",
                   notifications: "Notifications",
                   profile: "Profile",
