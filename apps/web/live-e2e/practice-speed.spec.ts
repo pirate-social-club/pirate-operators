@@ -26,10 +26,10 @@ const communityId = hex("2"), postId = hex("3"), songKey = hex("d"), authorId = 
 const accountId = "11111111-1111-4111-8111-111111111111", address = hex("7", 40);
 const song = { chainId: 6343, postsContract: hex("1", 40), communityId, postId, lyricRevision: 1 };
 
-/** Milliseconds, measured on the installation. Unnamed reads take 200. Three are
- * estimates: what the server tests save on them, taken off the measured time (the
- * song, the list opened again, and the preflight, which was never measured and
- * counted as the capability read before). */
+/** Milliseconds, measured on the installation. Unnamed reads take 200. Four are
+ * estimates: the measured time, less the share the server tests save on it (the
+ * song, a new lesson, the list opened again, and the preflight, which was never
+ * measured itself and counted as the capability read before). */
 const TIMES: Record<string, number> = {
   "/.well-known/pirate-client.json": 480,
   "/api/public/community": 480,
@@ -38,7 +38,7 @@ const TIMES: Record<string, number> = {
   "/api/capabilities/opening": 500,
   "/api/study/song": 280,
   "GET /api/study/lessons": 650,
-  "POST /api/study/lessons": 2000,
+  "POST /api/study/lessons": 1240,
   "/api/profile/owner": 370,
   "/api/dance/catalogue": 1180,
   [`/api/media/songs/${postId}`]: 1160,
