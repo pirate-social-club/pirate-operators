@@ -50,6 +50,8 @@ export interface RewardsApiPorts {
   sources?: RewardSources;
   /** Why the sources are missing. Nothing new may be paid until they return. */
   sourcesError?: unknown;
+  /** Throws while the owner has not released this work after a return. */
+  requireReleased?: (work: "drawings" | "payouts") => Promise<void>;
   now?: () => number;
   songs?: () => Promise<{ songKey: string; title: string; postId?: string }[]>;
   /** Safe-confirmed timestamp in Unix milliseconds; absence never unlocks closing. */
@@ -260,6 +262,7 @@ export async function rewardsCommunityApi(
       insist(ports.sources, "reward_sources_not_qualified", 503);
       const drawings = new ManagedDrawings(store, ports.sources, ports.now);
       if (request.method === "GET") return reply(await drawings.status());
+      await ports.requireReleased?.("drawings");
       const body = await jsonBody(request);
       if (body.action === "open") {
         exact(body, ["action", "offerId", "songKey", "opensAt", "cutoffAt"]);
@@ -518,6 +521,7 @@ export async function rewardsCommunityApi(
         );
         if (body.action === "pay" && ports.sourcesError !== undefined)
           throw ports.sourcesError;
+        if (body.action === "pay") await ports.requireReleased?.("payouts");
         return reply(
           await payments.dispatch(id, body.action, text(body.attemptId, 128)),
         );

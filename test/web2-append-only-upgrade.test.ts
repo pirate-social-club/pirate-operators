@@ -12,7 +12,8 @@
 //    dependency & post-upgrade Dance media accounting, and corrupt/mismatched
 //    archive refusals.
 import test from "node:test";
-import { finishCommunityReturn, RETURN_HOLD } from "../deploy/linux/community-return-finish.ts";
+import { RETURN_HOLD } from "../services/return-hold.ts";
+import { finishCommunityReturn } from "../deploy/linux/community-return-finish.ts";
 import { assertStartAllowed, RETURN_GUARD } from "../deploy/linux/maintenance-guard.ts";
 import { readReturnedPlan, replaceReturnedPlan, type CommunityReturn } from "../deploy/linux/community-return-plan.ts";
 import assert from "node:assert/strict";
@@ -1328,15 +1329,15 @@ test("atomic D1 upgradeWeb2Schema applies 0022+0023 over populated b427d02b stat
     assert.equal(JSON.parse(await readFile(botFile, "utf8")).state, "disconnected");
     await blocked();
     // Cut after the plan, before the hold and the start block.
-    await mkdir(join(maintenance, RETURN_HOLD));
+    await mkdir(join(plans, RETURN_HOLD));
     await assert.rejects(finish(), { code: "EISDIR" });
     assert.deepEqual(digests(), [[newDigest], [newDigest]]);
     await blocked();
-    await rm(join(maintenance, RETURN_HOLD), { recursive: true });
+    await rm(join(plans, RETURN_HOLD), { recursive: true });
 
     assert.equal((await finish())?.replaced, false);
     assert.deepEqual(digests(), [[newDigest], [newDigest]]);
-    assert.deepEqual(JSON.parse(await readFile(join(maintenance, RETURN_HOLD), "utf8")),
+    assert.deepEqual(JSON.parse(await readFile(join(plans, RETURN_HOLD), "utf8")),
       { schema: "pirate.community-return-hold/1", broadcasts: true, drawings: true, payouts: true });
     assert.deepEqual(JSON.parse(await readFile(join(state, "returned/plan.json"), "utf8")), kept, "the old plan is kept");
     await assert.rejects(lstat(guardFile), { code: "ENOENT" });

@@ -180,6 +180,8 @@ import { cleanupUnfinishedUploads } from "./unfinished-upload-cleanup.ts";
 import type { LiveOrderQuote } from "./community-live-evidence.ts";
 import { withInstalledPaidLive } from "./live-paid-runtime.ts";
 import type { LiveStartAdmission } from "./community-live-start.ts";
+import { heldAfterReturn, requireReleased } from "./return-hold.ts";
+import type { UpgradeHold } from "./upgrade-hold.ts";
 import { createSwarmLiveTransport, type LiveConfigEnvironment, livePaidWriterMatches, paidLiveSelected, publicationConfiguration } from "./community-live-swarm.ts";
 import { adoptCuratedPublication } from "../packages/community/adopt-curated.ts";
 import {
@@ -296,7 +298,7 @@ export interface DancePrivatePracticeRuntimeInputs {
   renderer: Pick<Fetcher, "fetch">;
   verdictPublisher?: import("./dance-private-verdict-publisher.ts").DancePrivateVerdictPublisher;
 }
-export interface CommunityEnv extends FirstSongRuntimeEnv, StudyEnv {
+export interface CommunityEnv extends FirstSongRuntimeEnv, StudyEnv, UpgradeHold {
   QUICKNET_KARAOKE_SOURCE?: string;
   DB: D1Database;
   MEDIA: R2Bucket;
@@ -2079,6 +2081,7 @@ async function communityFetchBusiness(
           verification,
           sources,
           ...(sourcesError === undefined ? {} : { sourcesError }),
+          requireReleased: (work) => requireReleased(env, work),
           now: ports.now,
           confirmedCutoffTimestamp: groupSources ? readChainCutoffTimestamp :
             ports.rewards?.confirmedCutoffTimestamp ??
@@ -3616,6 +3619,7 @@ async function maintainWeb2Drawing(
     return; // maintainWeb2Rewards reports an invalid selection.
   }
   if (profile.drawingWallet === undefined) return;
+  if (await heldAfterReturn(env, "drawings")) return;
   try {
     validateWeb2RewardsPolicy(env, profile);
     if (!await quicknetProgramStarted(env, profile)) return;

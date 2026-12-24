@@ -1,3 +1,4 @@
+import { requireReleased } from "../services/return-hold.ts";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { hashText, CommunityError } from "../packages/community/common.ts";
@@ -59,6 +60,7 @@ test("actual account cookies, Origin and CSRF protect credits, verification inte
       body: unknown = {},
       csrf = true,
       origin = context.origin,
+      using = ports,
     ) {
       const headers = new Headers();
       if (who !== undefined)
@@ -76,7 +78,7 @@ test("actual account cookies, Origin and CSRF protect credits, verification inte
             headers,
             ...(method !== "GET" ? { body: JSON.stringify(body) } : {}),
           }),
-          ports,
+          using,
           context,
           new Headers(),
         ))!;
@@ -234,6 +236,13 @@ test("actual account cookies, Origin and CSRF protect credits, verification inte
     assert.equal(won.song_title, "Fixture song");
     assert.ok(Number.isSafeInteger(won.won_at) && won.won_at > 0);
     const attempt = { action: "pay", attemptId: "attempt_001" };
+    // After a return from a copy, no payout begins until the owner releases them.
+    const holding = { ...ports, requireReleased: (work: "drawings" | "payouts") => requireReleased({ UPGRADE_HOLD: {
+      fetch: async () => Response.json({ schema: "pirate.community-return-hold/1", broadcasts: false, drawings: false, payouts: true }),
+    } as unknown as Fetcher }, work) };
+    const refused = await call(2, base + "/dispatch", "POST", attempt, true, context.origin, holding);
+    assert.deepEqual([refused.status, await refused.json()], [409, { error: "community_return_payouts_held" }]);
+    assert.equal(await payout(), "awaiting_payment");
     assert.equal(
       (await call(0, base + "/dispatch", "POST", attempt)).status,
       403,

@@ -1,3 +1,5 @@
+import { requireReleased } from "./return-hold.ts";
+import type { UpgradeHold } from "./upgrade-hold.ts";
 import { payerLiveReview, reserveLiveOrder, type LiveOrderQuote, publicLivePayment, reservedPaymentLink } from "./community-live-evidence.ts";
 // Host start and private purchase binding adapted from the v26 live service.
 import { OtherPurchase, replayHours as REPLAY_HOURS } from "./community-live-receipt.ts";
@@ -36,7 +38,7 @@ import {
 import { sharePlaylistRead } from "./community-live-playlist-share.ts";
 import { localPublication, type LiveMediaTransport } from "./community-live-transport.ts";
 
-interface LiveEnv extends LiveConfigEnvironment {
+interface LiveEnv extends LiveConfigEnvironment, UpgradeHold {
   PUBLIC_REPORT_URL?: string;
   DB: D1Database;
   MEDIA: R2Bucket;
@@ -1214,6 +1216,7 @@ export async function communityLiveApi(
       }
       insist(false, "live_admission_migration_required", 503);
     }
+    await requireReleased(env, "broadcasts");
     const broadcastId = crypto.randomUUID();
     const postId = publicId();
     const slug = liveSlug(stored.title, postId);

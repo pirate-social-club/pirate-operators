@@ -229,6 +229,26 @@ test("scheduled runs attach, close and seal an opened drawing past stalled media
   await f.schedule();
   assert.equal(await f.one("SELECT state AS v FROM reward_offers"), "open");
 
+  // The site came back from a copy: nothing is signed until the owner releases it.
+  const sent = f.anchors.sent.length, hold = { answer: () => Response.json({ schema: "pirate.community-return-hold/1",
+    broadcasts: false, drawings: true, payouts: false }) };
+  f.env.UPGRADE_HOLD = { fetch: async (url: string) => {
+    assert.equal(url, "http://upgrade-hold/web2-return-hold.json");
+    return hold.answer();
+  } } as unknown as Fetcher;
+  f.at(f.cutoffAt);
+  for (const answer of [hold.answer, () => new Response("{", { status: 200 }), () => new Response("", { status: 500 }),
+    () => Response.json({}), () => { throw Error("unreadable"); }]) {
+    hold.answer = answer;
+    await f.schedule();
+    await assert.rejects(f.post("/api/operator/rewards/drawings", { action: "close", offerId: "drawing_01" }),
+      /community_return_drawings_held/);
+    assert.equal(f.anchors.sent.length, sent);
+    assert.equal(await f.one("SELECT state AS v FROM reward_offers"), "open");
+  }
+  // A site that never came back has no such file, and goes on below.
+  hold.answer = () => new Response(null, { status: 404 });
+
   // At the cutoff, media never returns and the payment reader is down.
   f.at(f.cutoffAt);
   let release = () => {};

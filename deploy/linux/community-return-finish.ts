@@ -5,6 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import type { D1Database } from "@cloudflare/workers-types";
 import { web2NativeOriginal, type Web2NativeOriginal } from "../../packages/community/web2-native-business-binding.ts";
 import { createJSON, privateDirectory, syncDirectory } from "./backend-state.ts";
+import { RETURN_HOLD, type ReturnHold } from "../../services/return-hold.ts";
 import { otherSites, type OtherSite } from "./community-return-other-site.ts";
 import { readReturnedPlan, replaceReturnedPlan, type CommunityReturn, type ReturnMigrationPlan } from "./community-return-plan.ts";
 import { settleCommunity, settleOperator, settleTelegram } from "./community-return-settle.ts";
@@ -27,14 +28,6 @@ export interface ReturnedSite {
   readAt: number;
 }
 const APART = 5 * 60_000;
-
-/** Payouts, drawings and broadcasts stay held on the open site until the owner
- * releases them. It is written before the start block goes. */
-export const RETURN_HOLD = "community-return-hold.json";
-export interface ReturnHold {
-  schema: "pirate.community-return-hold/1";
-  broadcasts: boolean; drawings: boolean; payouts: boolean;
-}
 
 async function databases(root: string) {
   const names = await optional(readdir(root, { recursive: true, withFileTypes: true })) ?? [];
@@ -120,7 +113,8 @@ export async function finishCommunityReturn(input: {
       hostFingerprint: input.hostFingerprint, kept, assertStopped: input.assertStopped,
       assertApproved: async (plan) => { await input.assertApproved(plan); await checked(); } });
     const hold: ReturnHold = { schema: "pirate.community-return-hold/1", broadcasts: true, drawings: true, payouts: true };
-    if (!await optional(readFile(join(maintenance, RETURN_HOLD)))) await createJSON(maintenance, RETURN_HOLD.slice(0, -5), hold);
+    // Held on the open site until the owner releases them. Written before the start block goes.
+    if (!await optional(readFile(join(input.plans, RETURN_HOLD)))) await createJSON(input.plans, RETURN_HOLD.slice(0, -5), hold);
     await rm(guardFile);
     await syncDirectory(maintenance);
     return { replaced, ...community, telegram, botDisconnected };
