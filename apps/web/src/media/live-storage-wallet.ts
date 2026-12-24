@@ -29,7 +29,7 @@ type Estimate = { state: "estimate"; action: Action; feeWei: bigint; validUntilM
 type Submission = { state: "pending" | "unknown"; action: Action; hash?: string };
 type Block = "cancelled" | "hidden" | "stale" | "expired" | "changed" | "check_required" |
   "account" | "chain" | "not_eoa" | "token_balance" | "allowance" | "gas_balance" |
-  "unavailable" | "rejected" | "approval_failed" | "settling" | "price_changed" | "disk_full";
+  "unavailable" | "rejected" | "approval_failed" | "settling" | "price_changed" | "disk_full" | "disk_unknown";
 
 export type WalletResult = Estimate | Submission |
   { state: "purchase_mined" | "purchase_failed"; hash: string } |
@@ -150,6 +150,7 @@ export function createLiveStorageWallet(options: WalletOptions) {
         if (code === "live_quote_settling") throw new Stop("settling");
         if (code === "live_quote_changed") throw new Stop("price_changed");
         if (code === "live_disk_full") throw new Stop("disk_full");
+        if (code === "live_disk_unknown") throw new Stop("disk_unknown");
         throw error;
       });
       try {
