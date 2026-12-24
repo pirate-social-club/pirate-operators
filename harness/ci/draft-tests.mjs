@@ -48,9 +48,12 @@ function select() {
   const { seconds } = JSON.parse(
     readFileSync("harness/ci/root-test-durations.json", "utf8"),
   );
-  // The image probe has its own job, which also runs on drafts.
+  // The image probe has its own job, which also runs on drafts. The upgrade with a
+  // real Docker has one in local.yml.
   const near = globSync(["test/*.test.ts", "test/abi/*.test.ts"])
-    .filter((file) => file !== "test/linux-image-runtime-ca.test.ts")
+    .filter((file) =>
+      file !== "test/linux-image-runtime-ca.test.ts" &&
+      file !== "test/web2-upgrade-real-docker.test.ts")
     .filter((file) => distance.has(file) && statSync(file).isFile())
     .map((file) => ({ file, distance: distance.get(file), seconds: seconds[file] ?? 20 }))
     .sort(
