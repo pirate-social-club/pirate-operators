@@ -1,0 +1,163 @@
+name: probe-practice-speed
+permissions:
+  contents: read
+jobs:
+  types:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '24'
+        cache: npm
+        cache-dependency-path: 'package-lock.json
+
+          apps/web/package-lock.json
+
+          apps/community-wizard/package-lock.json
+
+          '
+    - run: 'npm ci --ignore-scripts & a=$!
+
+        npm ci --ignore-scripts --prefix apps/web & b=$!
+
+        npm ci --ignore-scripts --prefix apps/community-wizard & c=$!
+
+        wait $a; wait $b; wait $c
+
+        '
+    - run: npx tsc --noEmit
+    - run: npm run typecheck
+      if: always()
+      working-directory: apps/web
+    - run: npm test
+      if: always()
+      working-directory: apps/web
+    - run: npm run test:components
+      if: always()
+      working-directory: apps/web
+    - run: npm run build && cat dist/budget.json
+      if: always()
+      working-directory: apps/web
+  root:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - name: practice
+          tests: test/community-web2-private-study.test.ts test/community-private-practice-profile.test.ts
+        - name: study-runtime
+          tests: test/study-private-v5-runtime.test.ts test/dance-private-session.test.ts test/study-line-selection.test.ts test/speech-member-daily-cap.test.ts
+        - name: pins
+          tests: test/managed-worker-bundle-pins.test.ts
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '24'
+        cache: npm
+        cache-dependency-path: 'package-lock.json
+
+          apps/web/package-lock.json
+
+          apps/community-wizard/package-lock.json
+
+          '
+    - uses: foundry-rs/foundry-toolchain@v1
+      with:
+        version: v1.9.0
+    - run: 'npm ci --ignore-scripts & a=$!
+
+        npm ci --ignore-scripts --prefix apps/web & b=$!
+
+        npm ci --ignore-scripts --prefix apps/community-wizard & c=$!
+
+        wait $a; wait $b; wait $c
+
+        '
+    - run: forge build
+    - run: 'sudo apt-get update -q
+
+        sudo apt-get install -qy ffmpeg
+
+        '
+    - env:
+        TEST_SHARD: 1/1
+        TESTS: ${{ matrix.tests }}
+      run: "sudo --preserve-env=PATH,HOME,TEST_SHARD,TESTS unshare --net bash -c '\n  set -euo pipefail\n  ip link set lo up\n  TMPDIR=\"$(mktemp -d)\"\n  PIRATE_TEST_RUN_PARENT=\"$(mktemp -d /run/pirate-root-tests.XXXXXXXX)\"\n  export TMPDIR PIRATE_TEST_RUN_PARENT\n  node --require=./harness/ci/miniflare-sync-wait.cjs --test --test-concurrency=2 $TESTS\n'\n"
+  live:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard:
+        - 1
+        - 2
+        - 3
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '24'
+        cache: npm
+        cache-dependency-path: 'package-lock.json
+
+          apps/web/package-lock.json
+
+          apps/community-wizard/package-lock.json
+
+          '
+    - run: 'npm ci --ignore-scripts
+
+        npm ci --ignore-scripts --prefix apps/web
+
+        '
+    - run: harness/ci/install-ci-deps.sh apt --profile playwright-chromium --app-dir apps/web --cache-dir "$RUNNER_TEMP/pw-apt"
+    - run: harness/ci/install-ci-deps.sh playwright-browser --app-dir apps/web
+    - working-directory: apps/web
+      run: 'npm run build:live > /dev/null
+
+        npx playwright test --config playwright.live.config.ts --project=live --shard=${{ matrix.shard }}/3
+
+        '
+  owner-ui:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '24'
+        cache: npm
+        cache-dependency-path: 'package-lock.json
+
+          apps/web/package-lock.json
+
+          apps/community-wizard/package-lock.json
+
+          '
+    - run: 'npm ci --ignore-scripts
+
+        npm ci --ignore-scripts --prefix apps/web
+
+        '
+    - run: harness/ci/install-ci-deps.sh apt --profile playwright-chromium --app-dir apps/web --cache-dir "$RUNNER_TEMP/pw-apt"
+    - run: harness/ci/install-ci-deps.sh playwright-browser --app-dir apps/web
+    - working-directory: apps/web
+      run: 'npm run test:e2e:owner-ui
+
+        '
+on:
+  push:
+    branches:
+    - probe/practice-speed-*-20261224
