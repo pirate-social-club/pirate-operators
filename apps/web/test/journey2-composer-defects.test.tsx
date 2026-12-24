@@ -358,6 +358,7 @@ describe("Journey 2 defects (failing-first regressions)", () => {
       ["unavailable", "Can’t sign in right now", ["Reload"]],
       ["busy", "Couldn’t sign inYour wallet is busy in another tab.", ["Try again"]],
       ["held", "Couldn’t sign inReload this page to use your wallet again.", ["Reload"]],
+      ["waiting", "Waiting for the networkSign-in goes on by itself.", []],
     ] as const) {
       const onRetry = vi.fn(), onReload = vi.fn(), onClose = vi.fn();
       const host = document.createElement("div");

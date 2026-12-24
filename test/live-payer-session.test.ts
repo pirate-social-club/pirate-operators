@@ -21,6 +21,10 @@
 // 16. Anyone but the payer of an order makes the host wait.
 // 17. The wallet is opened so late that the price ends in it.
 // 18. An order whose price ends during the next reservation is never looked at.
+// 19. Going on from the invitation gives the payment to a wallet that did not
+//     reserve it, to a member, before a reservation, or for longer than a day.
+// 21. Whoever has paid is asked to reserve again when they open the link later.
+// 20. A page names a time from which paying works again, and it does not yet.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
@@ -204,6 +208,13 @@ test("nobody is asked to pay for another order while an earlier payment may stil
   await s.read(await tell(handle, "opened", { ...paying, csrf: hostAuth.csrf }), 403);
   assert.deepEqual(await s.read(await tell(handle, "opened", paying)), { recorded: true });
 
+  // The payer declines it. The same order is offered again at once, and its wallet can open again.
+  await s.read(await s.call("/api/live/payment-review/" + handle, { payer: true, ...paying }));
+  assert.deepEqual(await s.read(await tell(handle, "opened", paying)), { recorded: true });
+  // A new price would already have to wait until ten minutes after this one.
+  assert.deepEqual(await s.read(await s.post("/api/live/payment-confirmation/" + handle, { payer: true, ...paying })),
+    { handle, chainId: 100, phase: "waiting", heldUntilMs: ends + 10 * minute });
+
   // The price ends with the request still open in the wallet.
   s.clock.now = ends;
   assert.deepEqual(await s.read(await second.reserve(stranger), 409), held(ends + 10 * minute));
@@ -217,6 +228,10 @@ test("nobody is asked to pay for another order while an earlier payment may stil
     assert.deepEqual(await s.read(await second.reserve(stranger), 409), held(ends + 31 * minute));
     s.clock.now += 5 * minute;
   }
+  // Whoever still has the old order open reads the same time there, payer and host.
+  const over = { handle, chainId: 100, phase: "expired", heldUntilMs: ends + 31 * minute };
+  assert.deepEqual(await s.read(await s.post("/api/live/payment-confirmation/" + handle, { payer: true, ...paying })), over);
+  assert.deepEqual(await s.read(await s.post("/api/live/payment-confirmation/" + handle, hostAuth)), over);
   // It never arrived, so the host goes on.
   s.clock.now = ends + 31 * minute;
   assert.deepEqual(await waiting(), { setupId: null, invitation: unused });
@@ -467,6 +482,82 @@ test("a payer signs in beside the host and can only reserve, review and confirm 
   assert.deepEqual(await s.tally(), { ...before, sessions: Number(before.sessions) - 1 });
   s.clock.now += 86_400_001;
   await s.read(await s.call("/api/live/payer/live-payment/" + handle, again), 401);
+});
+
+test("the wallet that reserved goes on to its own payment, and nobody else does", { timeout: 120_000 }, async t => {
+  const s = await site();
+  t.after(() => s.community.dispose());
+  const hostAuth = await s.member();
+  const first = await s.invitation(hostAuth, "payer-setup-000001"), second = await s.invitation(hostAuth, "payer-setup-000002");
+  const carry = (link: string, who: object) => s.post(`/api/live/payer/${link}/continue`, who);
+  const links = async () => (await s.community.media.list({ prefix: `live/${configuration.communityId}/payment-link/` })).objects.length;
+  const payer = await s.payer(first.link), beside = { cookie: hostAuth.cookie + "; " + payer.cookie, csrf: payer.csrf };
+
+  // Nothing is reserved, so there is nothing to go on to and nothing is made.
+  await s.read(await carry(first.link, beside), 404);
+  assert.equal(await links(), 0);
+  await s.read(await s.post(first.path, { payer: true, ...beside }));
+
+  // The invitation can be in anyone's hands. Only the session of the wallet that reserved counts.
+  await s.read(await carry(first.link, await s.payer(first.link, stranger)), 404);
+  await s.read(await carry(first.link, await s.payer(first.link, host)), 404);
+  await s.read(await carry(second.link, await s.payer(second.link)), 404);
+  await s.read(await carry(second.link, beside), 401);
+  await s.read(await carry(first.link, hostAuth), 401);
+  await s.read(await carry(first.link, await s.member(wallet)), 401);
+  await s.read(await carry(first.link, { ...beside, csrf: hostAuth.csrf }), 403);
+  await s.read(await carry(first.link, { ...beside, from: "https://elsewhere.invalid" }), 403);
+  await s.read(await s.call(`/api/live/payer/${first.link}/continue`, beside), 405);
+  assert.equal(await links(), 0);
+
+  // Five minutes later the new session still ends with the one it came from.
+  const before = await s.tally();
+  s.clock.now += 300_000;
+  const moved = await carry(first.link, beside), cookie = moved.headers.get("set-cookie")!;
+  assert.match(cookie, /^__Host-live_payer=[a-f0-9]{64}; Path=\/; Secure; HttpOnly; SameSite=Strict; Max-Age=86100$/);
+  const { sponsorUrl, ...rest } = await s.read(moved);
+  assert.deepEqual(rest, {});
+  const link = "live-payment/" + sponsorUrl!.split("/").at(-1)!;
+  assert.notEqual(cookie.split(";")[0], payer.cookie);
+  const opened = { cookie: hostAuth.cookie + "; " + cookie.split(";")[0]! };
+  const session = await s.read(await s.call("/api/live/payer/" + link, opened));
+  assert.equal(session.payer, wallet.address.toLowerCase());
+  const review = "/api/live/payment-review/" + sponsorUrl!.split("/").at(-1)!;
+  const offered = await s.read(await s.call(review, { payer: true, ...opened })) as unknown as { funding: { review: { payer: string } } };
+  assert.equal(offered.funding.review.payer, wallet.address.toLowerCase());
+  // It opens the payment alone, and the invitation's session still opens the invitation alone.
+  await s.read(await s.call("/api/live/payer/" + first.link, opened), 401);
+  await s.read(await s.call(review, { payer: true, ...beside }), 401);
+  await s.read(await carry(link, { ...opened, csrf: session.csrf }), 404);
+
+  // The host's page issues the same link, and a lost reply is asked for again. One order, one link.
+  assert.equal((await s.read(await s.post(`/api/live/setup/${first.id}/payment-link`, hostAuth))).sponsorUrl, sponsorUrl);
+  assert.equal((await s.read(await carry(first.link, beside))).sponsorUrl, sponsorUrl);
+  assert.equal(await links(), 1);
+  assert.equal(await s.db.prepare("SELECT COUNT(*) AS n FROM live_paid_orders").first("n"), 1);
+  assert.deepEqual(await s.tally(), before);
+
+  // The payer paid and left, and the price ended before any page had recorded it.
+  // The one link leads to that payment, and no way leads to a second reservation.
+  s.clock.now += 600_001;
+  const status = async () => {
+    const again = await carry(first.link, await s.payer(first.link)), who = again.headers.get("set-cookie")!.split(";")[0]!;
+    assert.equal((await s.read(again)).sponsorUrl, sponsorUrl);
+    await s.read(await s.call("/api/live/payer/" + link, { cookie: who }));
+    return (await s.read(await s.call(sponsorUrl!)) as unknown as { funding: { phase: string } }).funding.phase;
+  };
+  assert.equal(await status(), "expired");
+  await s.db.prepare("UPDATE live_paid_orders SET tx=?,height=11,block_hash=?,log_index=0 WHERE setup_id=?")
+    .bind("0x" + "1".repeat(64), "0x" + "b".repeat(64), first.id).run();
+  assert.equal(await status(), "preparing");
+  // Used by a live that is over.
+  await s.db.prepare(`INSERT INTO live_broadcasts(community_id,broadcast_id,setup_id,account_id,post_id,slug,admission_state,broadcast_json,created_at_ms,updated_at_ms)
+    SELECT community_id,'over',setup_id,account_id,'over','over','ended','{"id":"over","state":"ended"}',1,1 FROM live_paid_orders WHERE setup_id=?`).bind(first.id).run();
+  assert.equal(await status(), "preparing");
+  // Another wallet still learns nothing.
+  await s.read(await carry(first.link, await s.payer(first.link, stranger)), 404);
+  s.clock.now += 86_400_000;
+  await s.read(await s.call("/api/live/payer/" + link, opened), 401);
 });
 
 test("a restored database keeps no session or challenge of a payer", { timeout: 120_000 }, async t => {

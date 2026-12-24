@@ -287,7 +287,8 @@ export async function readMediaBody(
       chunks.push(value);
     }
   } catch (error) {
-    await reader.cancel().catch(() => {});
+    // Not waited for: one of two copies of a body ends only with the other.
+    void reader.cancel().catch(() => {});
     throw error;
   }
   const bytes = new Uint8Array(total);
