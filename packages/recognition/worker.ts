@@ -274,6 +274,7 @@ export async function advanceEnrollment(
       : await store.transition(r!, "failed", { reason: "catalog_upload_rejected" });
     return outcome === "refused" ? ("waiting" as const) : ("failed" as const);
   };
+  const early = new AbortController();
   try {
     signal.throwIfAborted();
     const enrollment = await store.enrollment(id);
@@ -338,6 +339,18 @@ export async function advanceEnrollment(
         answered = sent?.receipt ? uploadOutcome(sent.receipt) : "unknown";
       // The answer was saved, and the run stopped before it could act on it.
       if (answered === "refused" || answered === "rejected") return await notTaken(answered);
+      const openAudio = async (reading: AbortSignal) => {
+        const scope = await openScope(publication), audioStarted = store.now();
+        const audio = await ofCommunity(() => scope.readAudio(publication, reading));
+        stages.audioMs += Math.max(0, store.now() - audioStarted);
+        return { scope, audio };
+      };
+      // A new song is hardly ever listed already, so its audio is read beside the
+      // first lookup. A later run reads it only once the lookup asks for it.
+      const beside = r.state === "pending" && r.attempt === 1
+        ? openAudio(AbortSignal.any([signal, early.signal])) : undefined;
+      // Only an upload needs it. Until then its failure is nobody's.
+      beside?.catch(() => {});
       const lookupStarted = store.now();
       const found = await deps.catalog.find(r, signal, beforeSend("lookup"), enrollment);
       stages.lookupMs += Math.max(0, store.now() - lookupStarted);
@@ -366,10 +379,7 @@ export async function advanceEnrollment(
         r = await store.transition(r, "pending", { reason: UPLOAD_REPEATED });
       }
       timedEffect = "upload";
-      const scope = await openScope(publication);
-      const audioStarted = store.now();
-      const audio = await ofCommunity(() => scope.readAudio(publication, signal));
-      stages.audioMs += Math.max(0, store.now() - audioStarted);
+      const { scope, audio } = await (beside ?? openAudio(signal));
       insist(
         audio.byteLength === r.audio_bytes && sha256(audio) === r.audio_sha256,
         "recognition_audio_changed",

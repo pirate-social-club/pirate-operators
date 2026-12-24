@@ -1,6 +1,6 @@
 import { requireOwnerGrantTime, type ActiveGrantWindow } from "../packages/release/owner-grant.ts";
 import { hexToBytes, keccak256, zeroAddress, type Address, type Hex } from "viem";
-import { bytes32, canonical, exact, hashJson, insist, integer, object, text } from "../packages/community/common.ts";
+import { bytes32, canonical, CommunityError, exact, hashJson, insist, integer, object, text } from "../packages/community/common.ts";
 import { address } from "../packages/community/manifest-core.ts";
 import { readWeb2Community } from "../packages/community/web2-directory-reader.ts";
 import { parseWeb2ProfileDocument } from "../packages/community/web2-directory.ts";
@@ -52,7 +52,7 @@ function matchesLearningResultsV5Template(code: Hex): boolean {
  * managed configuration. An admission hash alone is never independent evidence. */
 export async function readPinnedManagedCommunity(
   input: ManagedPublishingRegistration,
-  options?: { expectedLearningRecords?: Address; initialSetup?: boolean },
+  options?: { expectedLearningRecords?: Address; initialSetup?: boolean; newest?: boolean },
 ) {
   const r = structuredClone(input), d = r.deployment, p = parseWeb2ProfileDocument(d.directoryProfile),
     plan = parsePlan(r.registrationOriginal.plan), tx = parseWeb2RegistrationTransaction(r.registrationOriginal.rawTransaction),
@@ -75,7 +75,7 @@ export async function readPinnedManagedCommunity(
     observeWeb2Registration(client, original, "latest"),
     client.getBlock({ blockTag: "safe" }),
   ]) : null;
-  let provisional = false;
+  let provisional = options?.newest === true;
   if (initial) {
     const [included, safe] = initial;
     insist(included.status === "consumed" && safe.number !== null, "managed_registration_not_safe", 503);
@@ -135,6 +135,26 @@ export async function readPinnedManagedCommunity(
     head.hash === read.blockHash && head.timestamp <= BigInt(Math.floor(Date.now() / 1000)) &&
     BigInt(Math.floor(Date.now() / 1000)) - head.timestamp <= BigInt(d.freshness.maxSafeBlockAgeSeconds), "managed_pinned_deployment_unavailable", 503);
   return c;
+}
+/** For a song's catalog entry only, never for spending: reads the safe block, and
+ * the newest one while safe is still behind a community's registration or its
+ * first activation. What the newest block holds must be the same signed
+ * registration, or its exact successor, as at the safe block. */
+export async function readPostingManagedCommunity(r: ManagedPublishingRegistration, expectedLearningRecords?: Address) {
+  let config;
+  try {
+    config = await readPinnedManagedCommunity(r, { expectedLearningRecords });
+  } catch (error) {
+    if (!(error instanceof CommunityError) || error.code !== "managed_registration_not_safe") throw error;
+    return { config: await readPinnedManagedCommunity(r, { expectedLearningRecords, initialSetup: true }), onInclusion: true };
+  }
+  // The operator pins this target before the owner activates it. Safe answers
+  // with the revision before until it has the activation.
+  if (config.configurationRevision === 1 && expectedLearningRecords) {
+    const newest = await readPinnedManagedCommunity(r, { expectedLearningRecords, newest: true });
+    if (newest.configurationRevision === 2) return { config: newest, onInclusion: true };
+  }
+  return { config, onInclusion: false };
 }
 export interface SharedRecognitionConfiguration {
   schema: "pirate.shared-recognition-service/1";
@@ -215,13 +235,14 @@ export function configuredRecognitionRuntime(env: SharedRecognitionEnv, purpose:
       insist((await admissions.observation(r, selectionFor(r).selectionDigest)).state === "attached", "recognition_admission_unattached", 503);
       if (purpose === "effect") requireOwnerGrantTime(r.grant);
     };
+    let onInclusion = false;
     const currentConfiguration = async () => {
       insist(env.RECOGNITION_CONFIGURATION_JSON === canonical(record) || canonical(JSON.parse(env.RECOGNITION_CONFIGURATION_JSON)) === canonical(record),
         "recognition_configuration_changed", 409);
       await admitted();
-      const config = await readPinnedManagedCommunity(r, {
-        expectedLearningRecords: managedPrivatePracticeTarget(publishing, r.scope.communityId),
-      });
+      const read = await readPostingManagedCommunity(r, managedPrivatePracticeTarget(publishing, r.scope.communityId)),
+        { config } = read;
+      ({ onInclusion } = read);
       await admitted();
       insist(canonical(config.policies.recognition) === canonical(c.profile), "recognition_profile_changed", 403);
       return config;
@@ -241,7 +262,9 @@ export function configuredRecognitionRuntime(env: SharedRecognitionEnv, purpose:
     const client = megaethReadClient(undefined, d.rpcUrl);
     communities.set(r.scope.communityId, canonicalCommunityClient({ signer, currentConfiguration,
       chain: { client, ownerVerification: { client, currentConfiguration, now: () => Math.floor(Date.now() / 1000),
-        maxSafeBlockAgeSeconds: BigInt(d.freshness.maxSafeBlockAgeSeconds) },
+        maxSafeBlockAgeSeconds: BigInt(d.freshness.maxSafeBlockAgeSeconds),
+        // An attempt asks this after its opening read, so both use the same kind of block.
+        get setup() { return onInclusion; } },
         posts: { ...d.posts, deploymentBlock: BigInt(d.posts.deploymentBlock) }, ipfs: communityIpfsTransport(d) } }));
   }
   return sharedRecognitionRuntime({ db: env.DB, queue: env.JOBS, profile: c.profile, signer, credentials, binding: c.binding,
