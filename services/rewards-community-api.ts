@@ -558,6 +558,8 @@ export async function rewardsCommunityApi(
     }
     // A managed pair has one writer. The attended offer routes are not a second one.
     insist(!managed, "reward_drawing_managed", 409);
+    // Everything from here on opens, closes or settles a drawing.
+    await ports.requireReleased?.("drawings");
     insist(ports.sources, "reward_sources_not_qualified", 503);
     const offers = new RewardOffers(store, ports.sources, ports.now);
     const group = ports.profile.mode === "quicknet-6343";

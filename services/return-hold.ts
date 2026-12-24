@@ -1,5 +1,5 @@
 import { accountSession, authenticatedWrite, type AuthContext } from "../packages/community/accounts.ts";
-import { CommunityError, exact, insist, jsonBody, text } from "../packages/community/common.ts";
+import { CommunityError, exact, insist, jsonBody } from "../packages/community/common.ts";
 import { current } from "../packages/rewards/group-slots.ts";
 import type { OfferRow, RewardStore } from "../packages/rewards/store.ts";
 import { RETURN_HOLD, type ReturnHold } from "./return-hold-file.ts";
@@ -17,12 +17,12 @@ async function returnHold(env: UpgradeHold): Promise<ReturnHold | null> {
   if (answer.status === 404) return null;
   insist(answer.ok, "community_return_unread", 503);
   const hold = await answer.json<Partial<ReturnHold>>();
-  insist(hold.schema === "pirate.community-return-hold/1" && typeof hold.copySha256 === "string" &&
-    /^[0-9a-f]{64}$/.test(hold.copySha256), "community_return_unread", 503);
+  insist(hold.schema === "pirate.community-return-hold/1" && typeof hold.returnId === "string" &&
+    /^[0-9a-f]{64}$/.test(hold.returnId), "community_return_unread", 503);
   return hold as ReturnHold;
 }
 /** They share karaoke_state, so an installed community needs no migration. */
-const key = (hold: ReturnHold, work: HeldWork) => `communityReturn:${hold.copySha256}:${work}`;
+const key = (hold: ReturnHold, work: HeldWork) => `communityReturn:${hold.returnId}:${work}`;
 const released = async (db: D1Database, hold: ReturnHold, work: HeldWork) =>
   await db.withSession("first-primary").prepare("SELECT 1 AS yes FROM karaoke_state WHERE key=?")
     .bind(key(hold, work)).first("yes") === 1;
@@ -40,26 +40,32 @@ export async function requireReleased(env: Held, work: HeldWork) {
   if (await heldAfterReturn(env, work)) throw new CommunityError(`community_return_${work}_held`, 409);
 }
 
-/** The one drawing that the copy left unfinished. Entries exist from its closing on. */
+/** A drawing that the copy left unfinished. Entries exist from its closing on. */
 export interface ReturnedDrawing {
   offerId: string; songKey: string | null; cutoffAt: number | null;
   entries: { accountId: string; wallet: string }[] | null;
 }
-async function returnedDrawing(store: RewardStore): Promise<ReturnedDrawing | null> {
-  const slot = await current(store);
-  if (!slot || slot.disposed) return null;
-  const row = await store.statement("SELECT * FROM reward_offers WHERE program_id=? AND offer_id=?",
-    slot.program_id, slot.offer_id).first<OfferRow>();
-  if (row?.state === "settled" || row?.state === "no_prize") return null;
-  const terms = row ? null : await store.statement(
-    "SELECT terms_json FROM reward_drawing_intents WHERE program_id=? AND offer_id=? AND kind='open'",
-    slot.program_id, slot.offer_id).first<string>("terms_json");
-  const opened = terms ? JSON.parse(terms) as { songKey: string; cutoffAt: number } : null;
-  return {
-    offerId: slot.offer_id, songKey: row?.song_key ?? opened?.songKey ?? null, cutoffAt: row?.cutoff_at ?? opened?.cutoffAt ?? null,
-    entries: row?.entries_json ? (JSON.parse(row.entries_json) as { accountId: string; wallet: string }[])
+/** A server that signs drawings itself has one at most. The operator's own wallet
+ * can have opened the next one before the last was settled. */
+async function returnedDrawings(store: RewardStore): Promise<ReturnedDrawing[]> {
+  const { results } = await store.statement(
+    "SELECT * FROM reward_offers WHERE program_id=? AND state NOT IN ('settled','no_prize')", store.program).all<OfferRow>();
+  const drawings: ReturnedDrawing[] = results.map((row) => ({
+    offerId: row.offer_id, songKey: row.song_key, cutoffAt: row.cutoff_at,
+    entries: row.entries_json ? (JSON.parse(row.entries_json) as { accountId: string; wallet: string }[])
       .map(({ accountId, wallet }) => ({ accountId, wallet })) : null,
-  };
+  }));
+  // Its opening was begun, but the chain had not confirmed it when the copy was made.
+  const slot = store.profile.mode === "quicknet-6343" ? await current(store) : null;
+  if (slot && !slot.disposed && !await store.statement("SELECT 1 AS yes FROM reward_offers WHERE program_id=? AND offer_id=?",
+    slot.program_id, slot.offer_id).first()) {
+    const terms = store.profile.drawingWallet === undefined ? null : await store.statement(
+      "SELECT terms_json FROM reward_drawing_intents WHERE program_id=? AND offer_id=? AND kind='open'",
+      slot.program_id, slot.offer_id).first<string>("terms_json");
+    const opened = terms ? JSON.parse(terms) as { songKey: string; cutoffAt: number } : null;
+    drawings.push({ offerId: slot.offer_id, songKey: opened?.songKey ?? null, cutoffAt: opened?.cutoffAt ?? null, entries: null });
+  }
+  return drawings.sort((a, b) => a.offerId < b.offerId ? -1 : 1);
 }
 
 /** GET /api/operator/return, and POST /api/operator/return/release. */
@@ -67,7 +73,7 @@ export async function returnReleaseApi(request: Request, env: Held, ports: {
   context: AuthContext;
   /** The owner's wallet, read from the chain for this request. */
   freshController(): Promise<string>;
-  /** Null without drawings that this server signs. */
+  /** Null without Rewards. */
   rewards(): RewardStore | null;
   now?: () => number;
 }) {
@@ -81,16 +87,16 @@ export async function returnReleaseApi(request: Request, env: Held, ports: {
   const hold = await returnHold(env).catch(() => { throw new CommunityError("community_return_unread", 503); });
   if (!hold) {
     insist(!releasing, "community_return_not_held", 409);
-    return { held: [], drawing: null };
+    return { held: [], drawings: [] };
   }
-  const store = ports.rewards(), drawing = store ? await returnedDrawing(store) : null;
+  const store = ports.rewards(), drawings = store ? await returnedDrawings(store) : [];
   if (releasing) {
-    const body = await jsonBody(request, 1024), work = HELD_WORK.find((name) => name === body.work);
+    const body = await jsonBody(request, 65536), work = HELD_WORK.find((name) => name === body.work);
     insist(work, "invalid_return_release");
-    exact(body, work === "drawings" ? ["work", "offerId"] : ["work"]);
-    // Only the drawing that the owner was shown.
-    const offerId = work !== "drawings" || body.offerId === null ? null : text(body.offerId, 128);
-    if (work === "drawings") insist(offerId === (drawing?.offerId ?? null), "community_return_drawing_changed", 409);
+    exact(body, work === "drawings" ? ["work", "offerIds"] : ["work"]);
+    // Only the drawings that the owner was shown.
+    const offerIds = work === "drawings" ? drawings.map((drawing) => drawing.offerId) : undefined;
+    if (offerIds) insist(JSON.stringify(body.offerIds) === JSON.stringify(offerIds), "community_return_drawing_changed", 409);
     const at = (ports.now ?? Date.now)();
     // The session is checked again after the chain was read. The first release stays.
     const { meta } = await env.DB.prepare(`INSERT INTO karaoke_state(key,value) SELECT ?,? WHERE EXISTS(
@@ -98,11 +104,11 @@ export async function returnReleaseApi(request: Request, env: Held, ports: {
         WHERE s.session_hash=? AND s.csrf_token=? AND s.community_id=? AND s.community_origin=? AND s.expires_at>?
           AND b.namespace='moss' AND b.network=6343 AND b.subject=?)
       ON CONFLICT(key) DO UPDATE SET value=karaoke_state.value`)
-      .bind(key(hold, work), JSON.stringify({ releasedAt: at, accountId: session.account_id, offerId }),
+      .bind(key(hold, work), JSON.stringify({ releasedAt: at, accountId: session.account_id, offerIds }),
         session.session_hash, session.csrf_token, context.communityId, context.origin, at, controller).run();
     insist(meta.changes, "session_required", 401);
   }
   const held: HeldWork[] = [];
   for (const work of HELD_WORK) if (!await released(env.DB, hold, work)) held.push(work);
-  return { held, drawing: held.includes("drawings") ? drawing : null };
+  return { held, drawings: held.includes("drawings") ? drawings : [] };
 }

@@ -1323,6 +1323,14 @@ test("atomic D1 upgradeWeb2Schema applies 0022+0023 over populated b427d02b stat
       assert.deepEqual(digests(), oldDigests);
       assert.equal(await readFile(botFile, "utf8"), bot);
       await blocked();
+      if (!changed.transactions) continue;
+      // The old server sent something. The next try waits again, and compares with the new counts.
+      await assert.rejects(finish(changed), /community_return_too_early/);
+      const later = { ...changed, now: () => readAt + 1_200_000 };
+      await assert.rejects(finish({ ...later, transactions: async () => 8 }), /community_return_keys_in_use/, "it still sends");
+      await assert.rejects(finish({ transactions: async () => 8, now: () => readAt + 1_800_000,
+        assertApproved: async () => { throw Error("past the counts"); } }), /past the counts/);
+      await keep("returned/site.json", site);
     }
     // Cut after settling, before the plan.
     let approvals = 0;
@@ -1339,8 +1347,9 @@ test("atomic D1 upgradeWeb2Schema applies 0022+0023 over populated b427d02b stat
 
     assert.equal((await finish())?.replaced, false);
     assert.deepEqual(digests(), [[newDigest], [newDigest]]);
-    assert.deepEqual(JSON.parse(await readFile(join(plans, RETURN_HOLD), "utf8")),
-      { schema: "pirate.community-return-hold/1", copySha256: JSON.parse(await readFile(join(state, "returned/placed.json"), "utf8")).copySha256 });
+    const { returnId, ...hold } = JSON.parse(await readFile(join(plans, RETURN_HOLD), "utf8"));
+    assert.deepEqual(hold, { schema: "pirate.community-return-hold/1", copySha256: permit.copySha256 });
+    assert.match(returnId, /^[0-9a-f]{64}$/);
     assert.deepEqual(JSON.parse(await readFile(join(state, "returned/plan.json"), "utf8")), kept, "the old plan is kept");
     await assert.rejects(lstat(guardFile), { code: "ENOENT" });
     await assertStartAllowed(maintenance);

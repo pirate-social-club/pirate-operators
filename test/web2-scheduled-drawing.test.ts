@@ -234,7 +234,7 @@ test("scheduled runs attach, close and seal an opened drawing past stalled media
 
   // The site came back from a copy: nothing is signed until the owner releases it.
   const sent = f.anchors.sent.length, hold = { answer: () => Response.json({ schema: "pirate.community-return-hold/1",
-    copySha256: "a".repeat(64) }) };
+    copySha256: "a".repeat(64), returnId: "b".repeat(64) }) };
   f.env.UPGRADE_HOLD = { fetch: async (url: string) => {
     assert.equal(url, "http://upgrade-hold/web2-return-hold.json");
     return hold.answer();
@@ -250,17 +250,17 @@ test("scheduled runs attach, close and seal an opened drawing past stalled media
     assert.equal(await f.one("SELECT state AS v FROM reward_offers"), "open");
   }
   // The owner is shown this drawing, releases it by name, and it goes on below.
-  hold.answer = () => Response.json({ schema: "pirate.community-return-hold/1", copySha256: "a".repeat(64) });
+  hold.answer = () => Response.json({ schema: "pirate.community-return-hold/1", copySha256: "a".repeat(64), returnId: "b".repeat(64) });
   await f.env.DB.prepare("CREATE TABLE IF NOT EXISTS karaoke_state(key TEXT PRIMARY KEY, value TEXT NOT NULL)").run();
   const owned = (path: string, body?: object) => returnReleaseApi(new Request(f.origin + "/api/operator/return" + path,
     { headers: f.headers, ...(body && { method: "POST", body: JSON.stringify(body) }) }), f.env, { ...f.owner,
     freshController: async () => f.profile.operatorWallet, rewards: () => new RewardStore(f.env.DB, f.profile), now: f.ports.now });
   assert.deepEqual(await owned(""), { held: ["broadcasts", "payouts", "drawings"],
-    drawing: { offerId: "drawing_01", songKey, cutoffAt: f.cutoffAt, entries: null } });
-  for (const offerId of [null, "drawing_02"])
-    await assert.rejects(owned("/release", { work: "drawings", offerId }), /community_return_drawing_changed/);
+    drawings: [{ offerId: "drawing_01", songKey, cutoffAt: f.cutoffAt, entries: null }] });
+  for (const offerIds of [[], ["drawing_02"], ["drawing_01", "drawing_02"], "drawing_01"])
+    await assert.rejects(owned("/release", { work: "drawings", offerIds }), /community_return_drawing_changed/);
   assert.equal(await heldAfterReturn(f.env, "drawings"), true);
-  assert.deepEqual(await owned("/release", { work: "drawings", offerId: "drawing_01" }), { held: ["broadcasts", "payouts"], drawing: null });
+  assert.deepEqual(await owned("/release", { work: "drawings", offerIds: ["drawing_01"] }), { held: ["broadcasts", "payouts"], drawings: [] });
 
   // At the cutoff, media never returns and the payment reader is down.
   f.at(f.cutoffAt);

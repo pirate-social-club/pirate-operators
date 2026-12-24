@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import { readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -45,6 +46,13 @@ export async function returnedDatabase(folder: string) {
   assert(own.length === 1, "community_return_database_not_one");
   return own[0]!;
 }
+async function replacePrivate(file: string, value: object) {
+  const part = file + ".returning";
+  await rm(part, { force: true });
+  await writeFile(part, JSON.stringify(value) + "\n", { mode: 0o600, flag: "wx", flush: true });
+  await rename(part, file);
+  await syncDirectory(dirname(file));
+}
 /** The old bot's token is not here, so it is not connected. Its number stays used,
  * and the next connection takes over the members' chats. */
 async function disconnectBot(state: string, now: number) {
@@ -52,13 +60,8 @@ async function disconnectBot(state: string, now: number) {
   const bot = await optional(readPrivateJSON<{ schema: string; state: string; generation: number; lastAllocatedGeneration?: number; botId?: string }>(file, 65536));
   if (!bot || bot.state === "disconnected") return false;
   assert(bot.schema === "pirate.web2-telegram-setup/1" && Number.isSafeInteger(bot.generation), "community_return_telegram_invalid");
-  const part = file + ".returning";
-  await rm(part, { force: true });
-  await writeFile(part, JSON.stringify({ schema: bot.schema, state: "disconnected", generation: bot.generation,
-    lastAllocatedGeneration: Math.max(bot.generation, bot.lastAllocatedGeneration ?? 0), disconnectedAt: now, updatedAt: now }) + "\n",
-  { mode: 0o600, flag: "wx", flush: true });
-  await rename(part, file);
-  await syncDirectory(join(state, "wizard/telegram-bot"));
+  await replacePrivate(file, { schema: bot.schema, state: "disconnected", generation: bot.generation,
+    lastAllocatedGeneration: Math.max(bot.generation, bot.lastAllocatedGeneration ?? 0), disconnectedAt: now, updatedAt: now });
   return true;
 }
 
@@ -89,7 +92,7 @@ export async function finishCommunityReturn(input: {
   assert(placed?.copySha256 === guard.copySha256, "community_return_not_placed");
   const permit = await readPrivateJSON<SignedRecord<CommunityReturn>>(join(input.plans, "web2-return.json"));
   assert(permit.body.copySha256 === guard.copySha256, "community_return_other_copy");
-  const site = await readPrivateJSON<ReturnedSite>(join(returned, "site.json"), 65536);
+  const siteFile = join(returned, "site.json"), site = await readPrivateJSON<ReturnedSite>(siteFile, 65536);
   assert(site.schema === "pirate.community-return-site/1" && Number.isSafeInteger(site.readAt) &&
     site.own.length > 0 && site.old.length > 0 && site.accounts.operator, "community_return_site_invalid");
   assert(now - site.readAt >= APART, "community_return_too_early");
@@ -105,8 +108,14 @@ export async function finishCommunityReturn(input: {
       const others = await otherSites({ ...input.look, hostname: site.hostname, own: site.own, old: site.old });
       assert(!others.length, "community_return_old_site_answers");
       // Nothing here has sent yet, so whoever did has the same keys.
-      for (const { address, transactions } of Object.values(site.accounts))
-        assert(await input.transactions(address) === transactions, "community_return_keys_in_use");
+      const counts = Object.fromEntries(await Promise.all(Object.entries(site.accounts).map(async ([name, { address }]) =>
+        [name, { address, transactions: await input.transactions(address) }] as const)));
+      if (Object.entries(site.accounts).some(([name, { transactions }]) => counts[name]!.transactions !== transactions)) {
+        // The next try compares with these, again after some minutes. So this
+        // ends once the old server is destroyed, and never while it still sends.
+        await replacePrivate(siteFile, { ...site, accounts: counts, readAt: (input.now ?? Date.now)() });
+        throw new Error("community_return_keys_in_use");
+      }
     };
     await checked();
     await input.assertApproved(await web2NativeOriginal(input.plan)); // Before the first change.
@@ -117,7 +126,8 @@ export async function finishCommunityReturn(input: {
     const { replaced } = await replaceReturnedPlan({ db: d1, permit, plan: input.plan, migrationPlan: input.migrationPlan,
       hostFingerprint: input.hostFingerprint, kept, assertStopped: input.assertStopped,
       assertApproved: async (plan) => { await input.assertApproved(plan); await checked(); } });
-    const hold: ReturnHold = { schema: "pirate.community-return-hold/1", copySha256: guard.copySha256 };
+    const hold: ReturnHold = { schema: "pirate.community-return-hold/1", copySha256: guard.copySha256,
+      returnId: randomBytes(32).toString("hex") };
     // Held on the open site until the owner releases them. Written before the start block goes.
     if (!await optional(readFile(join(input.plans, RETURN_HOLD)))) await createJSON(input.plans, RETURN_HOLD.slice(0, -5), hold);
     await rm(guardFile);

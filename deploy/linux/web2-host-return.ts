@@ -22,9 +22,14 @@ export interface PlaceReturn {
   oldServer: string;
 }
 interface OldHost { dns: { serverIpv4: string }; rpcTransportUrl: string }
+/** The digest of the copy, beside what was in it. */
+const SENT = "copy-sha256";
 const LIMIT = 16 * 1024 ** 2;
 
 export async function placeHostReturn(input: PlaceReturn, look: Pick<OtherSite, "addresses" | "port" | "timeoutMs"> = {}) {
+  // The receiving script wrote it. A choices file of an earlier return names another one.
+  const sent = await readFile(join(input.opened, SENT), "utf8").catch(() => "");
+  assert(sent.trim() === input.copySha256, "community_return_other_copy");
   const publicFiles = join(input.opened, "setup/public");
   const hosts = await Promise.all((await readdir(publicFiles)).filter((name) => /^host-[a-f0-9]{16}$/.test(name))
     .map((name) => readPrivateJSON<OldHost>(join(publicFiles, name, "provision.json"), LIMIT)));

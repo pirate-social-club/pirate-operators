@@ -43,7 +43,7 @@ Read `notComplete` in the answer. It names media and Handshake files that were a
 
 ## 3. Run setup
 
-Add the `returning` part of that answer to the choices file, then run [setup](host-setup.md) at a terminal as for a new server. It cannot be confirmed by a script.
+Add the `returning` part of that answer to the choices file, in the place of one from an earlier return. Setup refuses with `community_return_other_copy` if it does not name the copy that was sent. Then run [setup](host-setup.md) at a terminal as for a new server. It cannot be confirmed by a script.
 
 Setup asks for the address of the old server. By typing it you confirm that the old server is destroyed, that no other server is bringing this community back and that the old tokens are revoked. Setup compares the address with the one in the copy. It puts everything in place, removes the opened copy and goes on to the Wizard. The site cannot start yet, also not after a restart of the server.
 
@@ -57,7 +57,7 @@ It refuses, and changes nothing, in these cases:
 | --- | --- |
 | `community_return_too_early` | Setup read the accounts less than five minutes ago. Wait and try again. |
 | `community_return_old_site_answers` | Another server still answers under the community's hostname. Destroy it. |
-| `community_return_keys_in_use` | An account of the site sent a transaction since setup read it. The old server is still running. |
+| `community_return_keys_in_use` | An account of the site sent a transaction since it was last looked at. The old server is still running. Destroy it, wait five minutes and try again. The accounts are then compared with what they had at this refusal. |
 | `community_return_address_unread` | The hostname could not be looked up. Try again. |
 
 After a power cut the Wizard opens again. Continue there.
@@ -70,7 +70,9 @@ Live broadcasts, prize payouts and drawings stay on hold, because the old server
 
 Before starting payouts, compare the payout wallet's history with the date of the copy. A prize that was paid after the copy is not in the records. The site cannot enter it afterwards, and would offer to pay it again.
 
-Before starting drawings, read which drawing goes on. Its entries are shown when they are final, which is after it closed. If its deadline passed in the meantime, it can no longer be completed and ends without a prize. A result that was drawn after the copy was made is not in the records either.
+While broadcasts are on hold, nobody can reserve or pay for the storage of a Live, because it could not start.
+
+Before starting drawings, read which drawings go on. The entries are shown when they are final, which is after a drawing closed. If its deadline passed in the meantime, it can no longer be completed and ends without a prize. A result that was drawn after the copy was made is not in the records either.
 
 ## What is lost
 

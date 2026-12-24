@@ -7,8 +7,9 @@ async function serveReturn(page: Page, operator: boolean, held = ["broadcasts", 
   const state = { held, offerId: "drawing_01", refuse: null as null | { status: number; error: string } },
     calls: { csrf?: string; body: unknown }[] = [];
   let reads = 0;
-  const view = () => ({ held: state.held, drawing: state.held.includes("drawings")
-    ? { offerId: state.offerId, cutoffAt: 1_800_000_000_000, entries: [{ accountId: "a", wallet }] } : null });
+  const view = () => ({ held: state.held, drawings: state.held.includes("drawings")
+    ? [{ offerId: state.offerId, cutoffAt: 1_800_000_000_000, entries: [{ accountId: "a", wallet }] },
+      { offerId: "drawing_09", cutoffAt: null, entries: null }] : [] });
   await serveCommunity(page, true, false, false, "strict-origin", { songs: true, membership: false, operator });
   await page.route("**/api/operator/return**", async (route) => {
     const request = route.request();
@@ -62,15 +63,16 @@ test("the owner starts each held work after its warning, and a changed drawing i
   await hold.getByRole("button", { name: "Start drawings" }).click();
   dialog = page.getByRole("dialog", { name: "Start drawings" });
   await expect(dialog.getByText(/drawing_01/)).toBeVisible();
-  await expect(dialog.getByText(/missed its deadline cannot be completed/)).toBeVisible();
+  await expect(dialog.getByText(/missed its deadline cannot be completed/)).toHaveCount(2);
+  await expect(dialog.getByText(/drawing_09/)).toBeVisible();
   await expect(dialog.getByRole("list", { name: "Entries" })).toHaveText(wallet);
   state.offerId = "drawing_02";
   state.refuse = { status: 409, error: "community_return_drawing_changed" };
   await dialog.getByRole("button", { name: "Start drawings" }).click();
-  await expect(dialog.getByRole("alert")).toContainText("The drawing changed.");
+  await expect(dialog.getByRole("alert")).toContainText("The drawings changed.");
   await expect(dialog.getByText(/drawing_02/)).toBeVisible();
   state.refuse = null;
   await dialog.getByRole("button", { name: "Start drawings" }).click();
   await expect(dialog).toHaveCount(0);
-  expect(calls.at(-1)?.body).toEqual({ work: "drawings", offerId: "drawing_02" });
+  expect(calls.at(-1)?.body).toEqual({ work: "drawings", offerIds: ["drawing_02", "drawing_09"] });
 });

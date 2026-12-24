@@ -36,6 +36,8 @@ part=$(mktemp -d "$base/.$site-XXXXXX")
 trap 'rm -rf -- "$part"' EXIT
 tar --extract --no-same-owner --no-same-permissions --directory "$part" --file -
 [ "$(find "$part" -type f | wc -l)" = "$files" ] && [ -z "$(find "$part" ! -type f ! -type d -print -quit)" ] || stop return_incomplete
+# Setup compares it with the choices file, which can be of an earlier return.
+printf '%s\n' "$digest" > "$part/copy-sha256"
 find "$part" -type d -exec chmod 700 {} +
 find "$part" -type f -exec chmod 600 {} +
 sync -f "$part"

@@ -58,6 +58,12 @@ async function requireLiveRoom(env: LiveEnv, origin: string, details?: { startBy
   if (!await hasMediaRoom(() => mediaRoom(env.COMMUNITY_PIN_SERVICE, origin), LIVE_ROOM))
     throw new CommunityError("live_disk_full", 503, details);
 }
+/** Nobody pays for a Live that cannot start: none starts after a return from a
+ * copy until the owner releases them. Ask where the room is asked for. */
+async function requireLiveOffer(env: LiveEnv, origin: string) {
+  await requireReleased(env, "broadcasts");
+  await requireLiveRoom(env, origin);
+}
 interface LiveAuthorityRuntime {
   readonly config: CommunityConfig;
   readonly ports: {
@@ -853,14 +859,14 @@ export async function communityLiveApi(
       insist(available(), "live_payment_unavailable", 503);
       if (paidStart && await latePayment(env, context.communityId, link.accountId, host, owner, now, paidStart)) return false;
       if (paidStart?.canOffer && !await paidStart.canOffer(binding, order)) return false;
-      await requireLiveRoom(env, context.origin);
+      await requireLiveOffer(env, context.origin);
       if (!await current()) return false;
       insist(available(), "live_payment_unavailable", 503);
       return true;
     }).catch(error => {
-      // These describe public contract prices and a full disk. Keep every other cause private.
+      // These describe public contract prices, a full disk and a hold after a return. Keep every other cause private.
       if (error instanceof CommunityError &&
-          ["live_quote_settling", "live_quote_changed", "live_disk_full"].includes(error.code)) throw error;
+          ["live_quote_settling", "live_quote_changed", "live_disk_full", "community_return_broadcasts_held"].includes(error.code)) throw error;
       throw new CommunityError("live_payment_unavailable", 503);
     });
     insist(funding && now() < funding.expiresAtMs, "live_payment_not_found", 404);
@@ -898,7 +904,7 @@ export async function communityLiveApi(
       // The insert itself refuses beside a known order. Only an expired one needs the chain.
       if (paidStart && !await currentReservedSetup(...scope, now)) {
         insist(!await latePayment(...scope, now, paidStart), "live_reservation_unavailable", 409);
-        await requireLiveRoom(env, context.origin);
+        await requireLiveOffer(env, context.origin);
       }
       return released;
     }).catch(error => {

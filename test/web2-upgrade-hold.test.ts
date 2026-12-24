@@ -180,7 +180,7 @@ test("the running site sees the hold of a return, and holds when it cannot read 
   await start();
   const held = async () => (await ask<{ held: boolean }>("/returned")).held;
   assert.equal(await held(), false);
-  for (const text of [JSON.stringify({ schema: "pirate.community-return-hold/1", copySha256: scope }), '{"schema":']) {
+  for (const text of [JSON.stringify({ schema: "pirate.community-return-hold/1", copySha256: scope, returnId: scope }), '{"schema":']) {
     await writeFile(returnHold, text, { mode: 0o600 });
     assert.equal(await held(), true, text);
   }

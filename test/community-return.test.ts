@@ -264,6 +264,7 @@ test("setup reads the accounts once, needs the old server's address, and permits
     enrollment: { operations: [{ kind: "registration", state: "consumed" }] } });
   await put("opened/state/data/db/x/metadata.sqlite", "");
   await put("opened/keys/roles/channel.bin", "channel");
+  await put("opened/copy-sha256", "a".repeat(64) + "\n");
   const file = at("opened/state/data/db/x/community.sqlite"), db = new DatabaseSync(file);
   db.exec("CREATE TABLE application_identity(id INTEGER); CREATE TABLE native_application_original(singleton INTEGER,original_digest TEXT,original_json TEXT)");
   db.prepare("INSERT INTO native_application_original VALUES(1,?,?)").run("d".repeat(64),
@@ -276,6 +277,7 @@ test("setup reads the accounts once, needs the old server's address, and permits
   const place = (changed: Partial<typeof input> = {}) =>
     placeHostReturn({ ...input, ...changed }, { addresses: async () => [], port: 1, timeoutMs: 1000 });
   for (const oldServer of ["", "yes", "127.0.0.9"]) await assert.rejects(place({ oldServer }), /community_return_old_server_not_confirmed/);
+  await assert.rejects(place({ copySha256: "b".repeat(64) }), /community_return_other_copy/, "a choices file of an earlier return");
   await assert.rejects(place({ hostname: "other.example" }), /community_return_other_hostname/);
   chain = 1;
   await assert.rejects(place(), /community_return_chain_unreadable/);
@@ -346,6 +348,7 @@ test("an opened copy reaches the server whole and private, once, and nothing of 
   assert.equal(sent.returning.copySha256, (await readFile(copy)).subarray(-32).toString("hex"));
   await assert.rejects(stat(at("work")), { code: "ENOENT" });
   assert.equal((await stat(target)).mode & 0o777, 0o700);
+  assert.equal((await readFile(join(target, "copy-sha256"), "utf8")).trim(), sent.returning.copySha256);
   for (const [path, text] of Object.entries(files)) {
     assert.equal(await readFile(join(target, path), "utf8"), text);
     assert.equal((await stat(join(target, path))).mode & 0o777, 0o600);

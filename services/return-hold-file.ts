@@ -4,7 +4,9 @@
 export const RETURN_HOLD = "web2-return-hold.json";
 export interface ReturnHold {
   schema: "pirate.community-return-hold/1";
-  /** Names this return. The releases are in the database, and so in the next
-   * copy: there they must not count for the return after this one. */
   copySha256: string;
+  /** Random, made with this file on the new server. A release names it. The
+   * releases are in the database, and so in the next copy: there they must not
+   * count for the return after this one, whatever digest setup was given. */
+  returnId: string;
 }

@@ -4,7 +4,7 @@ import { Button, Input } from "../design-system.ts";
 import { LiveBroadcastFlow, LiveStorageCheckFailed } from "../media/live-broadcast.tsx";
 import { TransactionLink } from "../media/live-storage-payment.tsx";
 import { browserLivePorts } from "../media/live-host-ports.ts";
-import { CheckoutUnavailable, diskFull, liveCheckout, networkUnconfirmed, networkWait, reserveWaitEnded, stillSettling, whileSettling } from "./live-checkout.ts";
+import { CheckoutUnavailable, diskFull, liveCheckout, liveHeld, networkUnconfirmed, networkWait, reserveWaitEnded, stillSettling, whileSettling } from "./live-checkout.ts";
 import { LiveOrder, ShareLink } from "./live-payment-status.tsx";
 
 interface HostProps {
@@ -103,6 +103,7 @@ function PaidLiveHost(props: HostProps) {
     catch (error) {
       if (!lifetime.signal.aborted) setProblem(networkUnconfirmed(error) ? networkWait : stillSettling(error) ? reserveWaitEnded
         : diskFull(error) ? "The server has no room for a live. Nothing was reserved. Make room, then try again."
+        : liveHeld(error) ? "Live is on hold. Nothing was reserved. The owner can start it again in Settings."
         : "Couldn’t check live storage. Try again before starting.");
     } finally {
       if (!lifetime.signal.aborted) setBusy(false);

@@ -14,11 +14,11 @@ import { CommunityRequestError, get, post } from "./api.ts";
 type Work = "broadcasts" | "payouts" | "drawings";
 interface Returned {
   held: Work[];
-  drawing: {
+  drawings: {
     offerId: string;
     cutoffAt: number | null;
     entries: { accountId: string; wallet: string }[] | null;
-  } | null;
+  }[];
 }
 const path = "/api/operator/return";
 const words: Record<Work, { name: string; start: string; before: string }> = {
@@ -35,7 +35,7 @@ const words: Record<Work, { name: string; start: string; before: string }> = {
   drawings: {
     name: "Drawings",
     start: "Start drawings",
-    before: "This server can open and finish drawings again.",
+    before: "Drawings can be opened and finished again.",
   },
 };
 
@@ -71,7 +71,7 @@ export function ReturnRelease(props: { csrf: string }) {
     try {
       const next = await post<Returned>(
         path + "/release",
-        work === "drawings" ? { work, offerId: view()?.drawing?.offerId ?? null } : { work },
+        work === "drawings" ? { work, offerIds: view()?.drawings.map((drawing) => drawing.offerId) ?? [] } : { work },
         props.csrf,
         undefined,
         30000,
@@ -84,7 +84,7 @@ export function ReturnRelease(props: { csrf: string }) {
       const known = failure instanceof CommunityRequestError ? failure : null;
       if (known?.code === "community_return_drawing_changed") {
         await load();
-        setError("The drawing changed. Look at it again before you start it.");
+        setError("The drawings changed. Look at them again before you start them.");
       } else
         setError(
           known?.status === 403
@@ -97,7 +97,7 @@ export function ReturnRelease(props: { csrf: string }) {
       if (active) setPending(false);
     }
   }
-  const drawing = () => (asked() === "drawings" ? view()?.drawing : null);
+  const drawings = () => (asked() === "drawings" ? (view()?.drawings ?? []) : []);
   return (
     <>
       <Show when={unread()}>
@@ -145,19 +145,19 @@ export function ReturnRelease(props: { csrf: string }) {
                 <ModalTitle>{words[work].start}</ModalTitle>
                 <ModalDescription>{words[work].before}</ModalDescription>
               </ModalHeader>
-              <Show when={drawing()}>
+              <For each={drawings()}>
                 {(open) => (
                   <div class="flex flex-col gap-2">
                     <Type>
-                      {`An unfinished drawing goes on: ${open().offerId}. `}
-                      {open().cutoffAt === null
+                      {`An unfinished drawing goes on: ${open.offerId}. `}
+                      {open.cutoffAt === null
                         ? ""
-                        : `Its entries end ${new Date(open().cutoffAt!).toLocaleString()}. `}
+                        : `Its entries end ${new Date(open.cutoffAt!).toLocaleString()}. `}
                       A drawing that missed its deadline cannot be completed any more and ends
                       without a prize.
                     </Type>
                     <Show
-                      when={open().entries}
+                      when={open.entries}
                       fallback={
                         <Type class="text-muted-foreground">
                           Its entries are not final, so they can’t be shown yet.
@@ -175,7 +175,7 @@ export function ReturnRelease(props: { csrf: string }) {
                     </Show>
                   </div>
                 )}
-              </Show>
+              </For>
               <Show when={error()}>
                 <Type role="alert" class="text-destructive-text">
                   {error()}

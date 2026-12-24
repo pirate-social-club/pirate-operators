@@ -95,6 +95,7 @@ test("an upgraded community comes back from its copy on a new machine", { timeou
   for (const path of ["data", "plans", "service", "keys", "setup/public", "maintenance"]) await mkdir(join(root, path), { recursive: true, mode: 0o700 });
   await rm(join(root, "service"), { recursive: true });
   await mkdir(join(root, "service"), { mode: 0o700 });
+  await writeFile(join(opened, "copy-sha256"), sha("a") + "\n", { mode: 0o600 }); // The receiving script does it.
   await placeHostReturn({ opened, copySha256: sha("a"), state: root, keys: join(root, "keys"), setup: join(root, "setup"),
     hostname: f.originHost, serverIpv4: "127.0.0.9", oldServer: "127.0.0.4" });
   const gen5 = f.gen5PolicyBody, body: Web2RuntimeBindingPolicy = { ...gen5, generation: 1,
@@ -136,7 +137,8 @@ test("an upgraded community comes back from its copy on a new machine", { timeou
 
   // Everyone who was signed in signs in again; what they had is there.
   await assert.rejects(lstat(join(dirs.maintenance, "maintenance-guard.json")), { code: "ENOENT" });
-  assert.equal(JSON.parse(await readFile(join(dirs.plan, RETURN_HOLD), "utf8")).copySha256, sha("a"));
+  const { returnId, copySha256: heldCopy } = JSON.parse(await readFile(join(dirs.plan, RETURN_HOLD), "utf8"));
+  assert.equal(heldCopy, sha("a"));
   // Signed in on the lost server, and in the copy, is not signed in here.
   await f.ready();
   for (const { cookie } of [f.owner, f.member])
@@ -175,8 +177,8 @@ test("an upgraded community comes back from its copy on a new machine", { timeou
   await openCopy({ copy: again, privateKeyFile: privateKey, folder: join(root, "opened-again") });
   const copied = openSqliteD1(await returnedDatabase(join(root, "opened-again/state/data/db")));
   t.after(() => copied.close());
-  const held = (copySha256: string) => heldAfterReturn({ DB: copied as unknown as D1Database, UPGRADE_HOLD: {
-    fetch: async () => Response.json({ schema: "pirate.community-return-hold/1", copySha256 }) } as unknown as Fetcher }, "payouts");
-  assert.deepEqual([await held(sha("a")), await held(sha("b"))], [false, true]);
+  const held = (returnId: string) => heldAfterReturn({ DB: copied as unknown as D1Database, UPGRADE_HOLD: {
+    fetch: async () => Response.json({ schema: "pirate.community-return-hold/1", copySha256: sha("a"), returnId }) } as unknown as Fetcher }, "payouts");
+  assert.deepEqual([await held(returnId), await held(sha("b"))], [false, true]);
   await service.close();
 });

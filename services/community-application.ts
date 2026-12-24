@@ -2391,7 +2391,7 @@ async function communityFetchBusiness(
         const practice = communityPrivatePractice(env, deployment);
         if (!practice?.activities.rewards) return null;
         const profile = requirePrivateRewards(env, practice);
-        return profile.drawingWallet === undefined ? null : new RewardStore(env.DB, profile);
+        return new RewardStore(env.DB, profile);
       },
       now: ports.now,
     });

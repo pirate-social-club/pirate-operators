@@ -760,7 +760,7 @@ async function swarmServiceHarness(
   });
   let returnHeld = false;
   const upgradeHold = { fetch: async () => returnHeld ? Response.json({ schema: "pirate.community-return-hold/1",
-    copySha256: "a".repeat(64) }) : new Response(null, { status: 404 }) } as unknown as Fetcher;
+    copySha256: "a".repeat(64), returnId: "b".repeat(64) }) : new Response(null, { status: 404 }) } as unknown as Fetcher;
   const call = async (path: string, method = "GET", body?: BodyInit, headers: Record<string, string> = {}) => {
     try {
       return await communityLiveApi(
