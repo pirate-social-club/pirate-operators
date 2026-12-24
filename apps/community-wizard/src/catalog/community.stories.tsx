@@ -35,7 +35,7 @@ export const RecoverDns: Story = {
     await click("Continue");
     await click("Check");
     await expect(await screen.findByRole("alert")).toHaveTextContent("marked record");
-    await expect(within(screen.getByRole("region", { name: "TXT record" })).getByText("Found")).toBeVisible();
+    await expect(within(screen.getByRole("region", { name: "TXT record" })).getByRole("img", { name: "Found" })).toBeVisible();
     await expect(
       within(screen.getByRole("region", { name: "A record" })).getByText("Not found yet"),
     ).toBeVisible();

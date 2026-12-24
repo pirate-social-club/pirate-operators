@@ -70,10 +70,7 @@ export function CommunityDomainsPage(props: {
   };
   return (
     <SetupShell step="addresses">
-      <SetupHeading title="Domains" line="Choose one address for your community." />
-      <Show when={props.notice}>
-        <p class="text-sm leading-5 text-destructive-text" role="alert">{props.notice}</p>
-      </Show>
+      <SetupHeading title="Domains" line="Choose one address for your community." error={props.notice} />
       <DomainOptions
         rows={rows()}
         addresses={selected()}
@@ -82,7 +79,7 @@ export function CommunityDomainsPage(props: {
           <>
             <div class="min-w-0 flex-1 [overflow-wrap:anywhere]">
               <p class="text-base font-semibold">{address.name}</p>
-              <p class="text-sm text-muted-foreground">
+              <p class={address.confirmed && !props.domainStatus ? "text-sm text-success" : "text-sm text-warning"}>
                 {!address.confirmed ? "Not verified yet" : props.domainStatus ? DOMAIN_STATUSES[props.domainStatus] : "Connected"}
               </p>
             </div>
@@ -125,7 +122,6 @@ export function AddCommunityAddressPage(props: {
     <SetupShell step="addresses">
       <SetupHeading
         title={ens() ? "Add an ENS name" : "Add a Handshake TLD"}
-        line="Verify control with your wallet to reserve an HTTPS address for sign-in and posting. This step leaves name records unchanged."
         onBack={props.back}
       />
       <SetupField
