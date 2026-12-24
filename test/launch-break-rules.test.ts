@@ -45,6 +45,8 @@ test("a refusal reaches the operator by its own name, and nothing else that a co
   const refusal = (error: string, more = {}) => JSON.stringify({ error, ...more });
   const cases: [said: string, end: string, notice: string][] = [
     [refusal("enrollment_readback_failed"), "answer enrollment_readback_failed", ""],
+    // A person can do nothing about this one. The program waits.
+    [refusal("managed_registration_not_safe"), "answer managed_registration_not_safe", ""],
     [refusal("enrollment_change_interrupted"), "stop enrollment_change_interrupted", "refused: enrollment_change_interrupted."],
     [refusal("a_code_nobody_explains"), "stop a_code_nobody_explains", "refused: a_code_nobody_explains."],
     // A command of ours that ran another one gives both names.

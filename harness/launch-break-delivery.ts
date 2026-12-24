@@ -24,10 +24,20 @@ export async function deliver(ctx: Context, records: Records) {
     store: () => io.approvals(p), wait: ms => io.wait(ms),
     paste: (values, digest) => io.paste(p, values, digest),
   });
-  const machine = async (operation: string) => {
-    const result = await io.command("launch-managed-login", ["--installation", installationId, operation,
+  /** `ready` checks the approval again before each repeat. */
+  const machine = async (operation: string, ready?: (operation: string) => Promise<void>) => {
+    const send = () => io.command("launch-managed-login", ["--installation", installationId, operation,
       "--login-project", projectId, "--config", cfg, "--commitment", commitment, "--project", automationProject,
       ...(operation === "init-seal" ? records.custody : [])]);
+    let result = await send();
+    // After approval 4 the newest configuration is a later one, and that is read
+    // only at the safe block. Soon after the registration it is still behind.
+    for (let n = 0; ready && result.error === "managed_registration_not_safe"; n++) {
+      if (n % 20 === 0) io.notice("The network has not yet settled the registration. The program waits and goes on by itself. Nobody has to do anything.");
+      await io.wait(15_000);
+      await ready(operation);
+      result = await send();
+    }
     if (operation === "init-seal") {
       check(result.ok === true && result.command === operation && result.keyRemoved === true &&
         result.commandProcesses === "stopped" && result.digest === hashJson(await read(state("sealed"))));
@@ -118,9 +128,11 @@ export async function deliver(ctx: Context, records: Records) {
       return;
     }
   }, evidence(state("delivery")));
-  const active = "web2-publishing-activation";
+  const active = "web2-publishing-activation", learning = Object.hasOwn(await source("services"), "learning");
   await step("activation", "repeat", async () => {
-    io.notice("Receipt saved. Waiting for approval 3 and its attachment. Hold approval 4.");
+    io.notice("Receipt saved. " + (learning
+      ? "Do approval 4 as soon as its batch is compared. Its restart also starts publishing, and this program goes on after it."
+      : "Waiting for approval 3 and its attachment."));
     for (;;) {
       const records = await io.host(p, "activation");
       if (records.waiting === true) {
@@ -135,8 +147,7 @@ export async function deliver(ctx: Context, records: Records) {
   }, evidence(state(active), state(active + "-applied")));
 
   const finish = await approvals("finish");
-  await step("attach", "repeat", async () => machine("attach"), evidence(path("attach-1")), () => finish("attach"));
-  await step("health", "repeat", async () => machine("health"), evidence(path("health-1")), () => finish("health"));
-  io.notice("Publishing health confirmed. Revoke the creation token. Continue at " +
-    (Object.hasOwn(await source("services"), "learning") ? "Approval 4, Turn on Study, Karaoke, and Dance." : "Hand over to the permanent service."));
+  await step("attach", "repeat", async () => machine("attach", finish), evidence(path("attach-1")), () => finish("attach"));
+  await step("health", "repeat", async () => machine("health", finish), evidence(path("health-1")), () => finish("health"));
+  io.notice("Publishing health confirmed. Revoke the creation token. Continue at Hand over to the permanent service.");
 }

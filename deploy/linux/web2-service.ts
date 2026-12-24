@@ -26,7 +26,7 @@ import { readConsumedWeb2Original, requiresWeb2RecoveryOriginal } from "./web2-r
 import type { HostedOriginPorts } from "../../apps/community-wizard/server/web2-hosted-origin.ts";
 import type { Journal } from "../../apps/community-wizard/server/web2-journal.ts";
 import { privateDirectory } from "./backend-state.ts";
-import { acceptStartHandover } from "./web2-start-handover.ts";
+import { acceptStartHandover, scopeAfterStart } from "./web2-start-handover.ts";
 import { readOwnerLinkRequest } from "./web2-owner-link.ts";
 import { assertSharedDirectories } from "./shared-ingress.ts";
 import { requireBootParent } from "./local-installation.ts";
@@ -301,6 +301,12 @@ export async function createWeb2BootstrapInstallation(
       finish();
     }
   }
+  // The page repeats the reads that only observe every few seconds. They compare
+  // every release path with the check of the service start and read all bytes
+  // only if one moved. Everything that writes, starts or activates reads all
+  // release files itself, as does a service whose start handed no check over.
+  const observingScope = () => verificationScope
+    ? scopeAfterStart(verificationScope) : createInstalledArtifactVerificationScope();
   const port: LinuxWeb2Installation = {
     handshakeRedirectServed: () => installation?.handshakeRedirectServed?.(),
     stateWriterConflicts: () => exclusive(() => binder.stateWriterConflicts()),
@@ -311,7 +317,7 @@ export async function createWeb2BootstrapInstallation(
           "original_web2_runtime_unavailable",
           503,
         );
-        const scope = createInstalledArtifactVerificationScope();
+        const scope = observingScope();
         insist(
           await binder.retained(undefined, undefined, scope),
           "original_web2_runtime_unavailable",
@@ -330,7 +336,9 @@ export async function createWeb2BootstrapInstallation(
         const draft = linuxWeb2DraftFrom(value);
         const host = await binder.bind(draft, reselection, scope);
         installation ??= await createWeb2Installation(host, signal, scope);
-        return installation.prepare(draft, undefined, scope);
+        const plan = await installation.prepare(draft, undefined, scope);
+        await installation.openPublicAddress({ planId: plan.planId, planDigest: plan.planDigest }, scope);
+        return plan;
       }),
     apply: (selection) =>
       exclusive(async () => {
@@ -444,7 +452,7 @@ export async function createWeb2BootstrapInstallation(
     status: (selection) =>
       exclusive(async () => {
         insist(installation, "original_web2_runtime_unavailable", 503);
-        const scope = createInstalledArtifactVerificationScope();
+        const scope = observingScope();
         insist(
           await binder.retained(
             undefined,

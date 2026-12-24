@@ -537,27 +537,34 @@ export async function runWizardDriverFlow(
       return block("wait_publish", "ambiguous_publishing_state");
     }
 
-    if (input.mode === "resume" && !handoffs.healthy && view.publishing?.attached) {
+    if (input.mode === "resume" && view.publishing?.attached && !handoffs.healthy) {
       if (!opened.has("enable_publishing")) return block("health", "identity_mismatch");
-      if (view.activation && !browser.activationHeld()) {
-        if (waitStart === null) waitStart = Date.now();
-        if (Date.now() - waitStart >= stepTimeoutMs) return block("health", "step_timeout");
-        await sleep(pollIntervalMs);
+      if (!view.activation || view.activation.live) {
+        // The restart of the last approval proves publishing, so the operator checks it after that.
+        try { await handoffs.health(view); }
+        catch { return block("health", "handoff_unverified"); }
+        waitStart = null;
         continue;
       }
-      try { await handoffs.health(view); }
-      catch { return block("health", "handoff_unverified"); }
-      // The refused automatic preparation left no request in flight.
-      if (view.activation) {
+      if (!handoffs.activating) {
+        if (!browser.activationHeld()) {
+          if (waitStart === null) waitStart = Date.now();
+          if (Date.now() - waitStart >= stepTimeoutMs) return block("approve_activate", "step_timeout");
+          await sleep(pollIntervalMs);
+          continue;
+        }
+        try { await handoffs.activate(view); }
+        catch { return block("approve_activate", "handoff_unverified"); }
+        // The refused automatic preparation left no request in flight.
         await browser.goto(mountedUrl);
-        if (!(await waitForHeadingChange(null))) return block("health", "step_timeout");
+        if (!(await waitForHeadingChange(null))) return block("approve_activate", "step_timeout");
+        waitStart = null;
+        continue;
       }
-      waitStart = null;
-      continue;
     }
 
     if (
-      handoffs.healthy && view.activation &&
+      handoffs.activating && view.activation &&
       !view.activation.live &&
       view.activation.prepared && !view.activation.pending && !view.activation.confirmedOnChain &&
       view.activation.requestDigest && view.activation.batch &&
