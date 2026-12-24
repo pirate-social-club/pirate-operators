@@ -62,4 +62,5 @@ Draft-Tests: test/early-song-pins.test.ts
 Draft-Tests: test/web2-upgrade-stuck.test.ts :: part of a case name
 ```
 
-The run is red when a named file or filter runs no case.
+The run is red when a named file or filter runs no case. A file that the change edits
+runs whole and once; a case named in it must be among those that ran.
