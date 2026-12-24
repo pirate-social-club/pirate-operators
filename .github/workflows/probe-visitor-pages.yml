@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [types, setup, return, web, stories]
+        part: [types, tests-1, tests-2, tests-3, home, community-1, community-2, live-rest, owner-ui]
     defaults: { run: { working-directory: apps/web } }
     steps:
       - uses: actions/checkout@v4
@@ -88,7 +88,7 @@ jobs:
           part=${{ matrix.part }}
           case "$part" in
             home) set -- live-e2e/home-feed.spec.ts ;;
-            live-rest) set -- live-e2e/live-checkout.spec.ts live-e2e/live-replay-end.spec.ts live-e2e/first-listen-journey.spec.ts live-e2e/media-session.spec.ts live-e2e/song-cover.spec.ts live-e2e/publish-bootstrap.spec.ts live-e2e/community-images.spec.ts live-e2e/song-operator.spec.ts ;;
+            live-rest) set -- live-e2e/wallet-entry.spec.ts live-e2e/live-checkout.spec.ts live-e2e/live-replay-end.spec.ts live-e2e/first-listen-journey.spec.ts live-e2e/media-session.spec.ts live-e2e/song-cover.spec.ts live-e2e/publish-bootstrap.spec.ts live-e2e/community-images.spec.ts live-e2e/song-operator.spec.ts ;;
             *) set -- live-e2e/community.spec.ts --shard="${part#community-}/2" ;;
           esac
           npx playwright test --config playwright.live.config.ts --no-deps "$@"
