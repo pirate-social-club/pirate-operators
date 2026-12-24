@@ -1,10 +1,9 @@
 /** @jsxImportSource @solidjs/web */
 import type { JSX } from "@solidjs/web";
-import { Match, Show, Switch, children, createMemo } from "solid-js";
+import { Match, Show, Switch, children, createMemo, useContext } from "solid-js";
 
 import {
   Button,
-  Card,
   IconButton,
   IconCheckCircle,
   IconClock,
@@ -14,6 +13,7 @@ import {
   cn,
 } from "../../../../../../design-system.ts";
 import { StatusGlyph } from "../../../../../../ui/error-state.tsx";
+import { PostKindsContext, PostPageHead } from "../../../../../post-page.tsx";
 import { createPhoneLayout } from "../../shell/composing-surface.tsx";
 import {
   PendingSongs,
@@ -225,45 +225,50 @@ export function SongState(props: { mark: SongMark; title: string; detail: string
   );
 }
 
-/** The page around a song's state: full screen on a phone, one card of one height on a computer. */
+/** The page around a song's state. On a phone it is full screen, with its button at
+ * the bottom; on a computer the mark stands at one height, with its button below. */
 export function SongStateFrame(props: {
   closeLabel: string;
   onClose: () => void;
+  /** Files are on their way, so no other kind of post is offered. */
+  uploading?: boolean;
   action?: JSX.Element;
   children: JSX.Element;
 }): JSX.Element {
   const phone = createPhoneLayout();
   const body = children(() => props.children);
   const action = children(() => props.action);
-  const header = () => (
-    <header
-      class={
-        phone()
-          ? "sticky top-0 z-20 -mx-4 grid min-h-14 grid-cols-[2.75rem_1fr_2.75rem] items-center bg-background px-3 pt-[env(safe-area-inset-top)]"
-          : "-ms-2 flex items-center gap-2"
-      }
-    >
-      <IconButton aria-label={props.closeLabel} data-posted-song-close onClick={() => props.onClose()} type="button" variant="ghost">
-        <IconX class="size-5" />
-      </IconButton>
-      <Type as="h2" class={phone() ? "text-center" : undefined} variant={phone() ? "h3" : "h2"}>
-        Song
-      </Type>
-    </header>
+  const kinds = useContext(PostKindsContext);
+  const close = () => (
+    <IconButton aria-label={props.closeLabel} data-posted-song-close onClick={() => props.onClose()} type="button" variant="ghost">
+      <IconX class="size-5" />
+    </IconButton>
   );
   return (
     <Show
       when={phone()}
       fallback={
-        <Card class="flex min-h-[28rem] w-full flex-col gap-5 p-5 md:p-6">
-          {header()}
-          <div class="flex flex-1 items-center justify-center py-8">{body()}</div>
-          {action()}
-        </Card>
+        <div class="relative mx-auto w-full max-w-[760px]" data-post-page>
+          <Show when={!props.uploading && kinds?.overStatus()} fallback={<h1 class="sr-only">Song</h1>}>
+            <PostPageHead kind="song" />
+          </Show>
+          <div class="absolute end-0 top-0">{close()}</div>
+          <div class="flex min-h-[28rem] flex-col items-center gap-6 pt-32">
+            {body()}
+            <Show when={action()}>
+              <div class="[&>*]:w-auto [&>*]:min-w-32">{action()}</div>
+            </Show>
+          </div>
+        </div>
       }
     >
       <div class="flex min-h-dvh flex-col">
-        {header()}
+        <header class="sticky top-0 z-20 -mx-4 grid min-h-14 grid-cols-[2.75rem_1fr_2.75rem] items-center bg-background px-3 pt-[env(safe-area-inset-top)]">
+          {close()}
+          <Type as="h2" class="text-center" variant="h3">
+            Song
+          </Type>
+        </header>
         <div class="flex flex-1 items-center justify-center py-8">{body()}</div>
         <Show when={action()}>
           <footer class="sticky bottom-0 z-20 -mx-4 flex flex-col gap-2 border-t border-border-soft bg-background px-4 pb-[calc(env(safe-area-inset-bottom)+1rem)] pt-3">
