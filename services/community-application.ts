@@ -2219,7 +2219,7 @@ async function communityFetchBusiness(
         const current = await configuration();
         return {
           communityId: current.communityId,
-          posts: await publicSongViews(env.DB, current, publicReads),
+          posts: await publicSongViews(env.DB, current, publicReads, "posted"),
         };
       },
       now: ports.now,

@@ -4,6 +4,7 @@
 // Ways this can fail:
 // - the feed waits for the catalogue although the chain has confirmed the post;
 // - the feed lists the song and its audio, cover or proof address refuses it;
+// - its author's page leaves it out, or keeps it after the feed has let it go;
 // - Karaoke, Study or Dance can already build on it;
 // - it stays in the feed after its job was ended, or after the configuration
 //   moved on so that no worker can finish the entry;
@@ -28,6 +29,8 @@ test("a posted song shows and plays while its catalogue entry is open, and nothi
   const { app, jobId, intent } = await submit(f),
     { community: { db }, posts, configuration } = app.f,
     reads = app.ports.publicReads!,
+    authorId = (await db.prepare("SELECT author_id FROM media_submissions WHERE post_id=?")
+      .bind(intent.postId).first<string>("author_id"))!,
     refreshes: Promise<unknown>[] = [];
   // The answer a site keeps between readers, beside the route that keeps none.
   const kept = {
@@ -41,6 +44,9 @@ test("a posted song shows and plays while its catalogue entry is open, and nothi
     assert.equal(response.status, 200, await response.clone().text());
     const ids = ((await response.json()) as { posts: { manifest: { postId: string } }[] }).posts.map((post) => post.manifest.postId);
     assert.deepEqual((await publicSongFeed(kept)).posts.map((post) => post.manifest.postId), ids);
+    const page = await app.call(`/api/public/authors/${authorId}/activity`);
+    assert.equal(page.status, 200, await page.clone().text());
+    assert.deepEqual(((await page.json()) as { items: { manifest: { postId: string } }[] }).items.map((post) => post.manifest.postId), ids, "the author's page shows what the feed shows");
     return ids;
   };
   const status = async (resource: string) =>
