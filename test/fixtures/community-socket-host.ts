@@ -13,7 +13,7 @@ import { acquireWeb2ServiceControl } from "../../deploy/linux/web2-service-lease
 
 const root = process.argv[2]!;
 const installationId = "socket-restart-fixture";
-for (const name of ["control", "state"])
+for (const name of ["control", "state", "objects"])
   await mkdir(join(root, name), { mode: 0o700, recursive: true });
 
 const control = await acquireWeb2ServiceControl(join(root, "control"), installationId, {
@@ -30,7 +30,7 @@ const policy = signRecord(
   {
     installationId,
     origin: "https://fixture.test",
-    graph: { readbackKeyFile },
+    graph: { readbackKeyFile, stateRoots: { objects: join(root, "objects") } },
     telegram: {
       schema: "pirate.web2-telegram-policy/1",
       enabled: true,
