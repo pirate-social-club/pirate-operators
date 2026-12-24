@@ -162,6 +162,8 @@ class ComposeSteps(WriterSteps):
             facts["ensMirrorAdmissionFile"] = self.c["ensMirrorAdmissionFile"]
         if self.redirect():
             facts["redirect"] = self.redirect()["tls"]
+        if "returning" in self.c:
+            facts["returning"] = True
         if self.done.get("returned", {}).get("speechUnits"):
             facts["speechUnits"] = self.done["returned"]["speechUnits"]
         return facts

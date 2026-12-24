@@ -64,6 +64,8 @@ export interface HostFacts {
   redirect?: HnsRedirectTls;
   /** The amounts that upgrades of a community that comes back had raised. */
   speechUnits?: SpeechRaises;
+  /** This community comes back from a copy, so its publisher has paid for posts already. */
+  returning?: true;
   /** The Swarm writer on this same server, as its own installer reported it. */
   writer?: { writerHost: string; gatewayHost: string; paidOwner: string; siteNetwork: string };
 }
@@ -73,6 +75,10 @@ export interface HostFiles {
   lifetimes: Json; preflight: Json; applicationProfile: Json; funding: Funding;
   ensMirror?: HostEnsMirror;
 }
+/** 0.0001 test ETH, enough for a returning site to go on posting. A post cost about
+ * 378,000,000,000 wei on the test network (2026-12-23), so this is about 260 posts at
+ * that price. It also covers three posts at the most that the site ever pays for one. */
+const RETURN_PUBLISHER_WEI = 100_000_000_000_000n;
 /** Accounts that someone else must fund. Setup only reads their balances. */
 export interface Funding { rpcUrl: string; accounts: { name: string; address: string; minimumWei: string }[] }
 
@@ -459,13 +465,15 @@ export async function composeHost(input: {
     capturedRoots: [paths.state, release],
     systemd: { unitName: facts.units.agent, systemDirectory: paths.systemd, serviceUser: facts.serviceUser },
   } satisfies Web2HostAgentConfig;
+  const first = BigInt(services.publisherMinimumWei);
+  const publisherMinimumWei = String(facts.returning && first > RETURN_PUBLISHER_WEI ? RETURN_PUBLISHER_WEI : first);
   const lifetimes: Json = { hostProvisionConfig: provision, hostAdmission: { issuedAt, expiresAt },
     ownerPublishingGrant: services.window, ...(danceWindow ? { danceOwnerWindow: danceWindow } : {}) };
   assert(socket.length < 104 && temporary.length < 104, "host_setup_socket_path_too_long");
   return {
     provision, applicationProfile, lifetimes, ...(ensMirror ? { ensMirror } : {}),
     funding: { rpcUrl: services.rpcUrl, accounts: [
-      { name: "publisher", address: publisher, minimumWei: services.publisherMinimumWei },
+      { name: "publisher", address: publisher, minimumWei: publisherMinimumWei },
       ...(drawing ? [{ name: "drawing", address: drawing.drawingWallet, minimumWei: services.drawingMinimumWei! }] : []),
     ] },
     temporaryAgent: { ...agent, socket: temporary },
