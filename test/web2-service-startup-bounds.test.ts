@@ -1397,8 +1397,8 @@ test(
     );
     assert.equal(
       statusScans,
-      1,
-      `expected 1 scan in port.status(), got ${statusScans}`,
+      0,
+      `expected no full scan of an unchanged release in port.status(), got ${statusScans}`,
     );
     assert.ok(
       statusRpc >= 2,
@@ -1467,7 +1467,7 @@ test(
       `independent readback must remain active on retained startup (saw ${retainedStartupUpstream})`,
     );
 
-    // 7. Subsequent port.status(selection) must not inherit startup scope: 1 fresh scan.
+    // 7. Subsequent port.status(selection) compares every path with the startup check: no full scan while nothing moved.
     const port2 = h.getPort();
     assert(port2);
     capture.reset();
@@ -1475,8 +1475,8 @@ test(
     assert.equal(postRestartStatus.state, "running");
     assert.equal(
       capture.count(),
-      1,
-      "later port.status() after restart must perform 1 fresh scan",
+      0,
+      "later port.status() after restart must not read an unchanged release again",
     );
 
     // 8. Tampering a file on disk between operations is caught immediately by every next operation.
