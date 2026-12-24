@@ -20,6 +20,8 @@
 //    show them, or are never asked for once that page is closed.
 // 12. A page counts on one early answer coming before another, and fails for good
 //    when they come the other way round.
+// 13. The early reads of the wallet wait for quick settings that never come, and
+//    the page waits with them although it has the full answer.
 // Every run writes its request times to <page>-<run>.json. The bodies are
 // fixtures, so this measures the page and not the server.
 import { devices, expect, test, type Locator, type Page } from "@playwright/test";
@@ -521,6 +523,20 @@ for (const { name, path, usable } of PAGES) {
     await expect(usable(page)).toBeVisible();
   });
 }
+
+test("the wallet opens with the full answer while the quick settings never come", async ({ page }) => {
+  const state = await serve(page);
+  state.cold = false;
+  let hanging = 0;
+  // Asked, and neither answered nor failed.
+  await page.route(`${origin}/api/capabilities/opening`, () => { hanging++; });
+  await page.goto(`${origin}/wallet`);
+  await expect(page.getByText("$0.18").first()).toBeVisible({ timeout: 10_000 });
+  await page.waitForTimeout(500);
+  expect(hanging).toBe(1);
+  for (const read of ["/api/rewards/wallet", "/api/rewards/credits"])
+    expect(state.rows.filter((row) => row.path === `GET ${read}`), read).toHaveLength(1);
+});
 
 test("a community without rewards is not asked for them by the wallet page", async ({ page }) => {
   const state = await serve(page);

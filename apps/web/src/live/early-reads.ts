@@ -25,15 +25,19 @@ if (!page.pirateEarlyReads) {
   const reads: EarlyReads = (page.pirateEarlyReads = new Map());
   const ask = (path: string, when?: Promise<unknown>) => {
     const stop = new AbortController();
-    const send = () => fetch(path, {
-      credentials: "same-origin",
-      headers: { accept: "application/json" },
-      cache: "no-store",
-      signal: stop.signal,
-    });
+    const state = { waits: !!when };
+    const send = () => {
+      state.waits = false;
+      return fetch(path, {
+        credentials: "same-origin",
+        headers: { accept: "application/json" },
+        cache: "no-store",
+        signal: stop.signal,
+      });
+    };
     const answer = when ? when.then(send) : send();
     answer.catch(() => undefined);
-    reads.set(path, { answer, stop, at: performance.now() });
+    reads.set(path, Object.assign(state, { answer, stop, at: performance.now() }));
     return answer;
   };
   ask("/api/session");
