@@ -21,6 +21,8 @@ interface HostProps {
   onClose: () => void;
   /** The row of kinds above the title. */
   kinds?: PostKinds;
+  /** The title typed so far, which outlives a look at another kind of post. */
+  typedTitle?: { read: () => string; keep: (title: string) => void };
   /** For a session that ended while this page was open. */
   signIn?: () => void;
 }
@@ -47,6 +49,7 @@ function UnpaidLiveHost(props: HostProps) {
       onClose={props.onClose}
       ports={browserLivePorts(props.csrf)}
       setupNotice={captureNotice()}
+      typedTitle={props.typedTitle}
     />
   );
 }
@@ -101,7 +104,7 @@ function PaidLiveHost(props: HostProps) {
   };
   const client = liveCheckout(currentToken, lifetime.signal);
   const ports = browserLivePorts(currentToken);
-  const [title, setTitle] = createSignal("");
+  const [title, setTitle] = createSignal(untrack(() => props.typedTitle?.read() ?? ""));
   const [busy, setBusy] = createSignal(true);
   const [problem, setProblem] = createSignal("");
   const [signedOut, setSignedOut] = createSignal(false);
@@ -267,7 +270,7 @@ function PaidLiveHost(props: HostProps) {
   return <Show when={capture()} keyed fallback={<Show when={paying()} keyed fallback={
     <Switch fallback={
       <LiveTitle busy={busy()} error={problem()} next="toPayment" notices={notices()} onClose={props.onClose}
-        onContinue={() => void perform(create)} onTitle={setTitle} phone={phone()} title={title()}
+        onContinue={() => void perform(create)} onTitle={text => { setTitle(text); props.typedTitle?.keep(text); }} phone={phone()} title={title()}
         waiting={!loaded() || !!reservation()} />
     }>
       <Match when={unread()}>
