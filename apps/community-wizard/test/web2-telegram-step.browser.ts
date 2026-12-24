@@ -353,14 +353,10 @@ test.describe("Telegram step", () => {
       await expect(heading("Your community is live")).toBeVisible();
       await openSettings(page);
       await settingsRow(page, "Telegram").click();
-      await button("Resume Telegram setup").click();
       await expectUnknown();
-      await button("Back").click();
-      await expect(heading("Telegram")).toBeVisible();
       await button("Back").click();
       await expect(heading("Settings")).toBeVisible();
       await settingsRow(page, "Telegram").click();
-      await button("Resume Telegram setup").click();
       await expectUnknown();
       await button("Check again").click();
       await w.expectStillConnecting("Not saved. Enter the token again.");
