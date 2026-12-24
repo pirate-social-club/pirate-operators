@@ -279,7 +279,7 @@ test("a new tab checks the pinned receipt, exact allowance and a separate buy cl
   state.allowance = 0n;
   assert.equal((await next.buy()).state, "allowance");
   assert.deepEqual(sends, [token]);
-  state.receipt = receipt;
+  state.allowance = total;
   estimate(await next.check(), "buy");
   assert.deepEqual(await next.buy(), { state: "pending", action: "buy", hash: purchase });
   state.allowance = 0n;
@@ -375,6 +375,7 @@ test("only a definite rejection rolls back this attempt, preserving any prior ap
   estimate(await next.check(), "buy");
   assert.equal((await next.buy()).state, "rejected");
   state.receipt = null;
+  state.allowance = 0n;
   assert.equal((await tab().check()).state, "pending");
   assert.deepEqual([...records.values()], ["approve:" + approval]);
 });

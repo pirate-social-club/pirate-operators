@@ -1075,6 +1075,7 @@ test("while an earlier payment may still arrive everyone who waits reads why and
   expectNothingToPay(ui.button);
   delete script[reviewPath];
   await ui.click("Try again");
+  await ui.click("Pay");
   await appears(() => ui.button("Pay 6.08 xBZZ"), "goes on once it is over");
   // It turns up between the price and the press.
   script[reviewPath] = [held];

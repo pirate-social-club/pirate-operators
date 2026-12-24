@@ -438,7 +438,6 @@ test("an external wallet may hide the page after dispatch without losing its has
   assert.deepEqual(await wallet.approve(), { state: "pending", action: "approve", hash: approvalHash });
   assert.equal((await wallet.check()).state, "hidden");
   state.visible = true;
-  state.allowance = total;
   assert.equal((await wallet.check()).state, "pending");
   assert.equal((await wallet.buy()).state, "check_required");
   assert.equal(sends().length, 1);
