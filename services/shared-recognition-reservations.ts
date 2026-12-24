@@ -2,6 +2,7 @@ import type { PrivateKeyAccount } from "viem/accounts";
 import { canonical, CommunityError, exact, hashJson, hashText, insist, integer, jsonBody, object, text } from "../packages/community/common.ts";
 import { authorizeRecognitionRequest, recognitionAuthority, type RecognitionAuthority, type RecognitionAction } from "../packages/recognition/authorization.ts";
 import { acceptedIntent, recognitionProfile, reservationId, type AcceptedIntent, type PostingBinding, type RecognitionProfile } from "../packages/recognition/intent.ts";
+import { RECOGNITION_QUOTA_MAXIMUM } from "../packages/recognition/effect-budget.ts";
 import { RecognitionStore } from "../packages/recognition/store.ts";
 import { DAILY_SONGS, ReservationStore, type ReservationSnapshot } from "../packages/recognition/reservation-store.ts";
 import {ENOUGH_HEADER,ENOUGH_IDENTIFIED,ORIGINAL_UNRESOLVED, signReservation, type ReservationReceipt} from "../packages/recognition/reservation-receipt.ts";
@@ -81,7 +82,7 @@ export function sharedReservationService(ports:SharedReservationPorts) {
   const profile=recognitionProfile(ports.profile), now=ports.now??Date.now,
     store=()=>new ReservationStore(ports.db,profile.namespace);
   insist(ports.signer.address.toLowerCase()===profile.signer,"recognition_signing_pin_mismatch",503);
-  integer(ports.quotas.service,1,1000000);integer(ports.quotas.community,1,1000000);
+  integer(ports.quotas.service,1,RECOGNITION_QUOTA_MAXIMUM);integer(ports.quotas.community,1,RECOGNITION_QUOTA_MAXIMUM);
   const dailySongs=integer(ports.dailySongs??DAILY_SONGS,1,1000000);
   const validateAuthority=(loaded:RecognitionAuthority|null)=>{
     const a=loaded?recognitionAuthority(loaded):null;

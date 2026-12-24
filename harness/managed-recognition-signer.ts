@@ -4,6 +4,7 @@
 import { canonicalDigest, canonicalPublicKeyIdentity, signRecord, type SignedRecord, type TrustAnchor } from "../deploy/linux/installed-records.ts";
 import { canonical, CommunityError, exact, hashJson, insist, integer, object } from "../packages/community/common.ts";
 import { parsePlan } from "../packages/community/hosted-enrollment.ts";
+import { RECOGNITION_QUOTA_MAXIMUM } from "../packages/recognition/effect-budget.ts";
 import { recognitionProfile } from "../packages/recognition/intent.ts";
 import { authenticatedManagedRegistration, managedDigest, type ManagedPublishingRegistration } from "../packages/release/managed-publishing-admission.ts";
 import { trustedRecognitionConfiguration, type SharedRecognitionConfiguration } from "../services/shared-recognition-configuration.ts";
@@ -65,7 +66,7 @@ export async function signRecognitionConfiguration(
     exact(object(value.quotas), ["service", "community"]);
     managedDigest(value.journal.epoch);
     managedDigest(value.journal.restoreAnchorSha256);
-    integer(value.quotas.service, 1, 1_000_000);
+    integer(value.quotas.service, 1, RECOGNITION_QUOTA_MAXIMUM);
     integer(value.quotas.community, 1, value.quotas.service);
     if (Object.hasOwn(value, "dailySongs")) integer(value.dailySongs, 1, 1_000_000);
     const pinned = recognitionProfile(value.profile);

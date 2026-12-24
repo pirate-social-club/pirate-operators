@@ -1,6 +1,7 @@
 import type { CommunityMedia } from "./community-media.ts";
 import type { MediaRecord } from "../packages/community-media/contracts.ts";
 import {
+  failedLimit,
   isRetryableMediaRenderError,
   MAX_ATTEMPTS,
   requireMedia,
@@ -44,6 +45,7 @@ export async function reconcileMediaArtifact(
         claim: undefined,
         leaseUntil: undefined,
         ...returned,
+        ...(nextState === "failed" ? failedLimit(current, service.ports.now()) : {}),
         ...(kind === "rendition"
           ? { error: retryable ? undefined : code }
           : {}),

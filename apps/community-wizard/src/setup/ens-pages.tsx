@@ -12,6 +12,7 @@ import {
   type EnsBlocked,
   type EnsFix,
 } from "./ens-mirror-model.ts";
+import { EnsLogo } from "./setup-marks.tsx";
 import { RecordRow } from "./setup-pages.tsx";
 import { NameRow, SetupAction, SetupBack, SetupHeading, SetupShell, type SetupLinkLine } from "./setup-shell.tsx";
 import { StateText } from "./setup-states.tsx";
@@ -45,6 +46,7 @@ const rowProblem = (props: EnsNameProps & { blocked?: EnsBlocked }) =>
 export function EnsRow(props: EnsNameProps & { blocked?: EnsBlocked; onOpen?: () => void }) {
   return (
     <NameRow
+      icon={<EnsLogo class="size-5" />}
       label="ENS name"
       name={props.name}
       onOpen={props.onOpen}

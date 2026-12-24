@@ -12,6 +12,8 @@
 //  9. An overview refresh changes the selected song on screen.
 // 10. A low gas warning goes to the payout account, persists after a refill,
 //     blocks recovery, or mistakes a failed estimate for an empty account.
+// 11. The test drawing offers a manual conversion, which the service always
+//     refuses there, or another mode loses it.
 import { render } from "@solidjs/web";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { LiveRewardOperator } from "../src/live/reward-operator.tsx";
@@ -634,4 +636,28 @@ test("a refresh that fails says so above the rows it leaves", async () => {
   expect(card.rows()).toHaveLength(1);
   expect(card.text().indexOf("Couldn’t load the winners.")).toBeLessThan(card.text().indexOf("First song"));
   expect(card.text()).toContain("Couldn’t load the winners.");
+});
+
+test("only a profile without the test drawing offers a manual conversion", async () => {
+  const s = server({ phase: "idle", next: "open" }, { managedDrawings: true, mode: "quicknet-6343" });
+  const sources = (host: HTMLElement) => {
+    const select = [...host.querySelectorAll("label")].find((l) => l.textContent?.trim().startsWith("Source"))!
+      .querySelector("select")!;
+    return { select, names: [...select.options].map((option) => option.text) };
+  };
+  const drawn = await page();
+  expect(sources(drawn.host).names).toEqual(["Prefunded reserve"]);
+  expect(sources(drawn.host).select.value).toBe("prefunding");
+  expect(drawn.host.textContent).not.toContain("Base source transaction");
+  drawn.close();
+
+  s.extra = {};
+  const other = await page();
+  const { select, names } = sources(other.host);
+  expect(names).toEqual(["Prefunded reserve", "Manual conversion"]);
+  select.value = "conversion";
+  select.dispatchEvent(new Event("change", { bubbles: true }));
+  await settle();
+  for (const label of ["Base source transaction", "USDC input, dollars", "USDC conversion fee, dollars"])
+    expect(other.host.textContent).toContain(label);
 });

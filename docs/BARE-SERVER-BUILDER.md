@@ -18,7 +18,7 @@ Text under a heading that ends in “for the earlier release” was written for 
 
 ## What the release commit contains
 
-Build from `0647af563dd4e337c753479025033e070cea4c1a` or a later commit that contains it. The guide relies on these parts. A release from `586a9e81` or from `fcafa935` alone does not have them.
+Build from `e5454a19c41fd0e71038403be0e03e968a166fd1` or a later commit that contains it. The guide relies on these parts. A release from `586a9e81` or from `fcafa935` alone does not have them.
 
 | Commit | What it adds |
 | --- | --- |
@@ -29,6 +29,7 @@ Build from `0647af563dd4e337c753479025033e070cea4c1a` or a later commit that con
 | `2e37d503` | Takeover of a dead lease and dead sockets by the service and the key agent, `RuntimeDirectory=` and start after Docker in the permanent unit, renewal of unused pairing codes, and the faster import |
 | `dadd10f3` | The recognition actions in `managed-machine.ts`, other Infisical sites and environments, `--login-project`, and the token permission page |
 | `bedeea01` | What staging has exercised and what is still unqualified |
+| `e5454a19` | The larger publishing limits that the guide shows. An earlier release refuses them with `invalid_integer` |
 
 The import needs Linux 5.8 or newer. Ubuntu 24.04 has that. If the import reports a failed sync, no receipt is written, so do not treat the release as installed.
 
@@ -292,7 +293,7 @@ The winner claims the prize in their wallet page and passes the Very palm check.
 | No fresh pairing code | Closed. The service adds a new code to its private file until the first pairing |
 | Recovery after a crash or power loss | A guest test covered the permanent units, socket checks and lease takeover with stand-in services. Recovery on the installed server and power loss with unwritten data remain untested. Ask the reviewer to check files left by an interrupted attended session |
 | Publisher gas | Open. The operator sends it by hand |
-| Service key creation | Open. Four keys were created and read back once on staging. Refusal of a duplicate name is unqualified, and the command’s page forbids real use until a recorded test passes |
+| Service key creation | Open. Four keys were created and read back once on staging. The provider refused a duplicate name in a test on 24 December 2026. Two creates of one name at the same moment were not tried |
 | Recognition signer | Open. One staging installation used it, with a key file on an ordinary disk. The command stays labelled rehearsal-only, and the custody command has no live record |
 | Launchers tied to one Infisical setup | Closed. `launch-managed-login.ts` now takes `--login-project`, but it accepts only an installation ID that begins with `pirate-`, and the setup program makes the ID from the hostname |
 | No Cloudflare permission list | Written, not tried live |

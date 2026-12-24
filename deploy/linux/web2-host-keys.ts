@@ -2,7 +2,7 @@
  * replaces an existing file, and no return value or error contains a secret. */
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { createHash, randomBytes, X509Certificate } from "node:crypto";
+import { createHash, createPrivateKey, randomBytes, X509Certificate } from "node:crypto";
 import { constants } from "node:fs";
 import { link, lstat, mkdir, mkdtemp, open, readFile, rename, rm, unlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -82,6 +82,23 @@ async function keyAddress(path: string) {
   }
 }
 
+export function certificateFits(key: Buffer | undefined, certificate: Buffer | undefined) {
+  try { return new X509Certificate(certificate!).checkPrivateKey(createPrivateKey(key!)); } catch { return false; }
+}
+/** The application's certificate, by the private authority that made it. */
+export function requireServerCertificate(certificate: Buffer, authority: Buffer, hostname: string) {
+  const leaf = new X509Certificate(certificate);
+  assert(leaf.checkHost(hostname) !== undefined && leaf.verify(new X509Certificate(authority).publicKey),
+    "host_setup_identities_changed");
+}
+/** The record of a finished set, for this hostname. Its ID follows from its key. */
+export function requireHostIdentities(saved: HostIdentities, hostname: string) {
+  assert(saved.schema === "pirate.web2-host-identities/1" && saved.hostname === hostname, "host_setup_hostname_changed");
+  assert(saved.communityId === directoryInstanceId(6343, bytes32(saved.communityKey)) && /^[0-9a-f]{64}$/.test(saved.durableScope),
+    "host_setup_identities_changed");
+  bytes32(saved.rewardsProgramId);
+}
+
 /** Private connection between Caddy and the application on this host. The CA
  * key exists only in memory and is removed before this returns. */
 async function certificate(inputs: string, hostname: string) {
@@ -123,7 +140,7 @@ export async function createHostIdentities(input: {
   ];
   if (await present(record)) {
     const saved = await readPrivateJSON<HostIdentities>(record);
-    assert(saved.schema === "pirate.web2-host-identities/1" && saved.hostname === hostname, "host_setup_hostname_changed");
+    requireHostIdentities(saved, hostname);
     assert(input.communityKey === undefined || input.communityKey === saved.communityKey, "host_setup_community_key_changed");
     for (const name of ACCOUNTS)
       assert(await keyAddress(join(inputs, name + ".hex")) === saved.addresses[name], "host_setup_identities_changed");
@@ -133,9 +150,10 @@ export async function createHostIdentities(input: {
     const authority = await readFile(join(inputs, "upstream-ca.crt"));
     assert(hash(token) === saved.swarmTokenSha256 && hash(authority) === saved.upstreamCaSha256, "host_setup_identities_changed");
     token.fill(0);
-    const leaf = new X509Certificate(await readFile(join(inputs, "server.crt")));
-    assert(leaf.checkHost(hostname) !== undefined && leaf.verify(new X509Certificate(authority).publicKey),
-      "host_setup_identities_changed");
+    const served = await readFile(join(inputs, "server.crt"));
+    requireServerCertificate(served, authority, hostname);
+    // Without this the site itself would stop at its first start.
+    assert(certificateFits(await readFile(join(inputs, "server.key")), served), "host_setup_identities_changed");
     return saved;
   }
   for (const file of files) assert(!(await present(file)), "host_setup_identities_incomplete");
@@ -244,6 +262,9 @@ export function redirectRecords(leaf: HnsRedirectTls, serverIpv4: string) {
     ...leaf.allowedSpkiSha256.map(spki => `${entranceTlsaOwner(leaf.hnsHostname)} TLSA 3 1 1 ${spki}`)];
 }
 
+export function requireServiceCredential(bytes: Buffer) {
+  assert(/^[A-Za-z0-9_-]{43}$/.test(bytes.toString("latin1")), "host_setup_key_file_invalid");
+}
 /** The publishing credential. Only its digest is shown, for the service issuer. */
 export async function createServiceCredential(file: string) {
   await privateDirectory(dirname(file));
@@ -253,7 +274,7 @@ export async function createServiceCredential(file: string) {
   }
   const bytes = await secret(file, 43);
   try {
-    assert(/^[A-Za-z0-9_-]{43}$/.test(bytes.toString("latin1")), "host_setup_key_file_invalid");
+    requireServiceCredential(bytes);
     return { ref: "service-auth", generation: 1, sha256: "0x" + createHash("sha256").update(bytes).digest("hex") };
   } finally {
     bytes.fill(0);

@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
 import { encodeAbiParameters, keccak256, parseAbiParameters, toFunctionSelector, toHex } from "viem";
 import { LIVE_ROOM, LIVE_START_ROOM } from "../../packages/community/live.ts";
 import type { FirstSongDriverPorts } from "../../services/first-song-driver.ts";
@@ -504,11 +503,8 @@ export async function checkPaidOrders(
   const owner = env.LIVE_PAID_OWNER!;
   const config = publicationConfiguration(env);
   assert.ok(config && "paidOwner" in config);
-  const ddl = await readFile(
-    new URL("../../apps/community-wizard/infra/migrations/0031_live_paid_orders.sql", import.meta.url),
-    "utf8",
-  );
-  await db.prepare(ddl).run();
+  // The caller gives the complete database of an installed site. Its triggers count here.
+  assert.ok(await db.prepare("SELECT 1 FROM sqlite_schema WHERE name='learning_authority_challenge_capture'").first());
   let writer = createSwarmLiveTransport(db, env.MEDIA, config, { recoverOnStart: false });
   const start = Date.now();
   let now = start;
@@ -716,6 +712,14 @@ export async function checkPaidOrders(
     assert.equal((await call(issue, unrelated)).status, 404);
     assert.deepEqual(await rows(), beforeRecovery);
     const handle = sponsorUrl.split("/").at(-1)!;
+    // The wallet that reserved goes on from its invitation, without a new signature.
+    const invited = await onPayerLink(invite, sponsor, (link, sent) => call(link, undefined, "POST", sent));
+    const onward = "/api/live/payer/live-invite/" + invite.split("/").at(-1) + "/continue";
+    const carried = await call(onward, invited, "POST");
+    assert.deepEqual(await privateReply(carried), { sponsorUrl });
+    const opened = await call("/api/live/payer/live-payment/" + handle,
+      { ...invited, cookie: carried.headers.get("set-cookie")!.split(";")[0]! });
+    assert.equal(((await privateReply(opened)) as { payer: string }).payer, payer);
     const review = "/api/live/payment-review/" + handle;
     const confirm = "/api/live/payment-confirmation/" + handle;
     const payment = await call(sponsorUrl);

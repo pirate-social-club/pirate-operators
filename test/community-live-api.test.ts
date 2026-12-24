@@ -3224,7 +3224,7 @@ test("a live-only playlist cannot finalize as replay until the closing playlist 
 
 test("packaged Live requires all five settings, hides Go live and refuses direct requests on partial config, reports privately, and keeps the community up", async (t) => {
   const fixture = await startSwarmFixture();
-  const community = await communityRuntime();
+  const community = await communityRuntime({ installed: true });
   let envToClose: CommunityEnv | undefined;
   try {
   const designatedHost = privateKeyToAccount(`0x${"44".repeat(32)}`);

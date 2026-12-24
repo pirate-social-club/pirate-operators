@@ -62,15 +62,20 @@ export interface OwnerBudgetGrant {
 }
 /**
  * The most a signed grant may allow for its whole period. A number cannot be
- * raised once it is signed, so these are far above what a community uses. The
- * small balance of the publisher wallet protects network fees only. Storage is
- * billed by the pinning provider, and pinAdds and pinBytes are its only total.
+ * raised once it is signed, so none of these may end before ten years at 1000
+ * posts a day, which is 3,650,000 posts. Each count is enough for 10,000,000
+ * songs: 3 pins and 2 recognition requests each. A video uses 2 pins, and 1 more
+ * when it is hidden. pinBytes holds 3,650,000 videos of the largest size, 32 MiB,
+ * more than one and a half times. The small balance of the publisher wallet
+ * protects network fees only. Storage is billed by the pinning provider, and
+ * pinAdds and pinBytes are its only total. These may only grow: a signed grant
+ * must stay valid.
  */
 export const OWNER_GRANT_MAXIMA = {
-  songs: 100_000,
-  pinAdds: 1_000_000,
-  pinBytes: 100n * 1024n ** 4n,
-  recognitionRequests: 1_000_000,
+  songs: 10_000_000,
+  pinAdds: 30_000_000,
+  pinBytes: 200n * 1024n ** 4n,
+  recognitionRequests: 20_000_000,
   postFeeWei: 10n * 10n ** 18n,
 } as const;
 /** The most one post may reserve. What it did not cost is given back. */

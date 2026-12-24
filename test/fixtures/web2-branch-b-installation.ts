@@ -112,6 +112,7 @@ import { songKeyOf } from "../../packages/protocol/records.ts";
 import {
   ownerGrantDigest,
   validateOwnerGrant,
+  type OwnerBudgetGrant,
 } from "../../packages/release/owner-grant.ts";
 import { communityIpfsTransport } from "../../services/community-deployment-profile.ts";
 import { DANCE_PRIVATE_MEDIA_POLICY } from "../../packages/dance/contracts.ts";
@@ -175,6 +176,8 @@ export async function createBranchBInstallation(
     runtimeDirectory?: string;
     /** Lyrics of further finished songs, each older than the next and song 1. */
     earlierSongs?: string[];
+    /** What the owner signs. Small numbers without it. */
+    limits?: OwnerBudgetGrant["limits"];
   } = {},
 ) {
   // The host Dance renderer listens on a Unix socket beside the readback key.
@@ -252,7 +255,7 @@ export async function createBranchBInstallation(
     },
     validFrom: nowSec() - 60,
     expiresAt: nowSec() + 7200,
-    limits: {
+    limits: options.limits ?? {
       songs: 3,
       pinAdds: 15,
       pinBytes: String(64 * 1024 * 1024),

@@ -3,11 +3,10 @@ import { X509Certificate } from "node:crypto";
 import { lstat, mkdir, readdir, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { hash } from "./backend-state.ts";
-import { certificateFits } from "./community-copy.ts";
 import { spkiSha256OfCertificate } from "./hns-redirect-entrance.ts";
-import { readPrivateJSON, verifyRecord, type SignedRecord } from "./installed-records.ts";
+import { readPrivateJSON, verifyRecord, type SignedRecord, type TrustAnchor } from "./installed-records.ts";
 import { readSignedWeb2EnsMirrorAdmission } from "./web2-ens-mirror.ts";
-import { createRedirectLeaf, hostRedirect, redirectRecords } from "./web2-host-keys.ts";
+import { certificateFits, createRedirectLeaf, hostRedirect, redirectRecords } from "./web2-host-keys.ts";
 import { readWeb2HostIssuerPublic } from "./web2-host-issuer.ts";
 import { policySpeechUnits } from "./web2-maintenance-transition.ts";
 import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
@@ -76,22 +75,36 @@ async function leafFolder(keys: string, allowed: readonly string[]) {
   return null;
 }
 
-async function copiedEns(opened: string, policy: Web2RuntimeBindingPolicy, trust: Parameters<typeof verifyRecord>[1],
-  configured?: string): Promise<CopiedNames["ens"]> {
+/** What the site says about the signed file of its .eth name. */
+export interface EnsAdmission {
+  trust: TrustAnchor;
+  policy: Pick<Web2RuntimeBindingPolicy, "installationId" | "origin" | "ensMirrorAdmissionSha256">;
+  /** The file that the service was set to. */
+  configured?: string;
+}
+/** Undefined if the site has no such name, and without `ensConfig` if the copy lacks the whole
+ * file. Then the name does not get its key back. A copy asks this too. */
+export async function copiedEnsAdmission(opened: string, { trust, policy, configured }: EnsAdmission) {
   const expectedSha256 = policy.ensMirrorAdmissionSha256, byDefault = join(opened, "state/wizard/web2-ens-mirror-admission.json");
-  if (!expectedSha256 && !configured && !await exists(byDefault)) return null;
-  const folder = join(opened, "keys/ens"), made = await orMissing(readdir(folder)) ?? [];
-  let config;
+  if (!expectedSha256 && !configured && !await exists(byDefault)) return undefined;
+  const folder = join(opened, "keys/ens"), made = await orMissing(readdir(folder, { withFileTypes: true })) ?? [];
   for (const [end, admissionFile] of [["/wizard/web2-ens-mirror-admission.json", byDefault],
-    ...made.map((name) => [`/ens/${name}/admission.json`, join(folder, name, "admission.json")])] as [string, string][]) {
+    ["/ens/admission.json", join(folder, "admission.json")], // Signed by the operator.
+    ...made.filter((entry) => entry.isDirectory()).map(({ name }) => [`/ens/${name}/admission.json`, join(folder, name, "admission.json")])] as [string, string][]) {
     // An older policy does not name the digest. Then only the file that the site was set to counts.
     if (!expectedSha256 && !(configured ?? byDefault).endsWith(end)) continue;
     const bytes = await orMissing(readFile(admissionFile));
     if (!bytes || expectedSha256 && hash(bytes) !== expectedSha256) continue;
-    config = (await readSignedWeb2EnsMirrorAdmission({ admissionFile, optional: false, trust, installationId: policy.installationId,
-      canonicalOrigin: policy.origin, ...(expectedSha256 ? { expectedSha256 } : {}) }))?.ensConfig;
-    break;
+    return { ensConfig: (await readSignedWeb2EnsMirrorAdmission({ admissionFile, optional: false, trust, installationId: policy.installationId,
+      canonicalOrigin: policy.origin, ...(expectedSha256 ? { expectedSha256 } : {}) }))?.ensConfig };
   }
+  return {};
+}
+
+async function copiedEns(opened: string, policy: Web2RuntimeBindingPolicy, trust: TrustAnchor, configured?: string): Promise<CopiedNames["ens"]> {
+  const admission = await copiedEnsAdmission(opened, { trust, policy, ...(configured ? { configured } : {}) });
+  if (!admission) return null;
+  const config = admission.ensConfig;
   const saved = await orMissing(readPrivateJSON<SavedMirror>(join(opened, "state/wizard/ens-mirror/web2-ens-mirror-original.json")));
   const ipns = config?.expectedIpns ?? saved?.published?.ipns ?? saved?.createdIpns;
   return {

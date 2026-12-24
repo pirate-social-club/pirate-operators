@@ -27,6 +27,8 @@
 // 22. A payer hears for good that the host can go live, or that the storage cannot be checked.
 // 23. Another browser of the payer asks for the same payment again and says nothing.
 // 20. A page names a time from which paying works again, and it does not yet.
+// 24. A site with every activity counts more rows than one for a sign-in, and
+//     refuses it. Two answers to one challenge at the same moment both count.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
@@ -59,10 +61,8 @@ type Auth = { cookie: string; csrf: string };
 type Community = Pick<Awaited<ReturnType<typeof communityRuntime>>, "db" | "media" | "dispose">;
 async function site(runtime?: Miniflare, returned?: { community: Community; owner: string; now: number }) {
   const hold = { on: false, quoting: () => {} }, owner = returned?.owner ?? firstOwner;
-  const community: Community = returned?.community ?? await communityRuntime({ profiles: true, runtime });
+  const community: Community = returned?.community ?? await communityRuntime({ installed: true, runtime });
   const { db } = community;
-  const ddl = await readFile(new URL("../apps/community-wizard/infra/migrations/0031_live_paid_orders.sql", import.meta.url), "utf8");
-  if (!returned) for (const part of ddl.replace(/--.*$/gm, "").split(";")) if (part.trim()) await db.prepare(part).run();
   const env = {
     DB: db, MEDIA: community.media, JOBS: { send: async () => undefined },
     ASSETS: { fetch: async () => new Response("<main></main>", { headers: { "content-type": "text/html" } }) },
@@ -305,8 +305,6 @@ test("a site that returns with a new writer can be upgraded and takes a new paid
     for (const row of (await s.db.prepare(`SELECT * FROM "${name}"`).all<Record<string, string | number | null>>()).results)
       copy.prepare(`INSERT INTO "${name}"(${Object.keys(row).join(",")}) VALUES(${Object.keys(row).map(() => "?").join(",")})`).run(...Object.values(row));
   }
-  // Every installed site has the Rewards tables, and the owner's view reads one.
-  copy.exec(await readFile(new URL("../apps/community-wizard/infra/migrations/0011_manual_rewards.sql", import.meta.url), "utf8"));
   // Paid, and closed by the old server because its storage was too short for a replay.
   const closed = ["0x" + "c".repeat(64)];
   copy.prepare(`INSERT INTO live_paid_orders SELECT community_id,'short',account_id,host_wallet,owner,payer,?,price_per_block,per_chunk,
@@ -394,7 +392,11 @@ test("a payer signs in beside the host and can only reserve, review and confirm 
   await s.read(await s.post("/api/auth/verify", { body: { id: asked.id, signature } }), 401);
   const memberAsked = await s.read(await s.post("/api/auth/challenge", { body: { address: wallet.address } }));
   await s.read(await verify(first.link, memberAsked.id!, await wallet.signMessage({ message: memberAsked.message! })), 401);
-  const opened = await verify(first.link, asked.id!, signature);
+  // The same answer twice at the same moment opens one session.
+  const answers = await Promise.all([verify(first.link, asked.id!, signature), verify(first.link, asked.id!, signature)]);
+  assert.deepEqual(answers.map(({ status }) => status).sort(), [200, 401]);
+  assert.equal(await s.db.prepare("SELECT COUNT(*) AS n FROM login_challenges WHERE community_origin LIKE 'payer-session:%'").first("n"), 1);
+  const opened = answers.find(({ status }) => status === 200)!;
   const cookie = opened.headers.get("set-cookie")!;
   const payer: Auth = { cookie: cookie.split(";")[0]!, csrf: (await s.read(opened)).csrf! };
   assert.match(cookie, /^__Host-live_payer=[a-f0-9]{64}; Path=\/; Secure; HttpOnly; SameSite=Strict; Max-Age=86400$/);

@@ -7,14 +7,15 @@ import { constants } from "node:fs";
 import { lstat, mkdir, open, readdir, readFile, rm, type FileHandle } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
-import { createHash, createPrivateKey, createPublicKey, X509Certificate, type KeyObject } from "node:crypto";
+import { createHash, createPrivateKey, createPublicKey, type Hash, type KeyObject } from "node:crypto";
 import type { Writable } from "node:stream";
 import { backup, DatabaseSync } from "node:sqlite";
 import { AGENT, APPROVED_INPUTS, asksForApproval, databaseBytes, NEEDED_TO_POST, NOT_OURS, notOurs, DATABASES, FILES, leftOutReason, NEEDED_KEYS, NEEDED_RECORDS, RENEWED, type CopyRoot } from "./community-copy-files.ts";
+import { damagedTogether, ENS_ADMISSION, READ_ALONE, reads, TOGETHER, type CopiedSite } from "./community-copy-checks.ts";
 import { copyWriter, databaseWhole, REPORT } from "./community-copy-format.ts";
-import { returnedActivation, returnedJournal, returnedPublishing } from "./community-return-files.ts";
+import { returnedJournal } from "./community-return-files.ts";
 import { privateDirectory } from "./backend-state.ts";
-import { accountAddress, type HostIdentities } from "./web2-host-keys.ts";
+import { accountAddress, certificateFits, type HostIdentities } from "./web2-host-keys.ts";
 import { copyNeeds } from "../../packages/community-media/room.ts";
 import { PUBLIC_RETENTION_MS } from "../../packages/community-media/validation.ts";
 import { readFilesystemSpace, type ReadFilesystemSpace } from "./web2-upgrade-space.ts";
@@ -30,6 +31,8 @@ const FEW = 64;
  * so many rounds, and still named, is lost on the server and not just removed. */
 const LOST = 3;
 const CUT = 64 * 1024 ** 2;
+/** So many rows of each list are in the answer. */
+const ANSWERED = 200;
 
 export class CopyRefused extends Error {
   readonly detail: Record<string, unknown>;
@@ -56,8 +59,8 @@ async function removeSlowly(path: string) {
   await rm(path, { force: true });
 }
 export async function removeCopyWork(folder: string) {
-  const names = await readdir(folder).catch(error => { if (absent(error)) return []; throw error; });
-  for (const name of names) await removeSlowly(join(folder, name));
+  const names = await readdir(folder, { withFileTypes: true }).catch(error => { if (absent(error)) return []; throw error; });
+  for (const entry of names) if (entry.isFile()) await removeSlowly(join(folder, entry.name));
   // SQLite can still be writing here when a signal ends the copy.
   await rm(folder, { recursive: true, force: true, maxRetries: 5 });
 }
@@ -174,24 +177,9 @@ function checkIssuer(key: Buffer | undefined, record: Buffer | undefined) {
   } catch { /* Refused below. */ }
   if (derived !== spki) throw new CopyRefused("copy_key_damaged", { path: ISSUER_KEY });
 }
-export function certificateFits(key: Buffer | undefined, certificate: Buffer | undefined) {
-  try { return new X509Certificate(certificate!).checkPrivateKey(createPrivateKey(key!)); } catch { return false; }
-}
 const REGISTRATION = "state/wizard/web2-wizard-original.json";
-const reads = (use: () => unknown) => { try { use(); return true; } catch { return false; } };
 /** By the reading of the return itself. */
 const registrationReads = (record: Buffer | undefined) => reads(() => returnedJournal(record!.toString("utf8")));
-/** The other records with which a return stops, and how it or setup reads them. */
-const RETURN_READS: [name: RegExp, read: (body: Buffer, identities: HostIdentities) => unknown][] = [
-  [/^state\/wizard\/web2-signing-sidecar\.json$/, body => returnedPublishing(body.toString("utf8"))],
-  [/^state\/wizard\/web2-activation-sidecar\.json$/, body => returnedActivation(body.toString("utf8"))],
-  [/^setup\/public\/host-[a-f0-9]{16}\/provision\.json$/, body => {
-    const { dns, rpcTransportUrl } = JSON.parse(body.toString("utf8")) as { dns: { serverIpv4: unknown }; rpcTransportUrl: unknown };
-    assert(typeof dns.serverIpv4 === "string" && typeof rpcTransportUrl === "string");
-  }],
-  [/^state\/inputs\/upstream-ca\.crt$/, (body, { upstreamCaSha256 }) =>
-    assert(createHash("sha256").update(body).digest("hex") === upstreamCaSha256)],
-];
 /** The objects that the community's database names and the store's index does not. */
 function notIndexed(application: string, index: Set<string>, now: number) {
   const db = new DatabaseSync(application, { readOnly: true }), gone = new Set<string>();
@@ -236,13 +224,14 @@ async function reading<T>(file: FileHandle, use: (size: number, content: AsyncGe
 }
 
 /** The files whose bytes the object store's index names, each with its object's
- * name and its length. Also those of unfinished uploads. */
+ * name, its length and the MD5 that the store made when it wrote the file. Also
+ * those of unfinished uploads. */
 function blobs(db: DatabaseSync) {
   const has = (table: string) => db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(table) !== undefined;
   const rows = [
-    ...has("_mf_objects") ? db.prepare("SELECT blob_id AS id, key, size FROM _mf_objects WHERE blob_id IS NOT NULL").all() : [],
-    ...has("_mf_multipart_parts") ? db.prepare("SELECT blob_id AS id, coalesce(key, upload_id) AS key, size FROM _mf_multipart_parts LEFT JOIN _mf_multipart_uploads USING(upload_id)").all() : [],
-  ].map(row => [String(row.id), { object: String(row.key), size: Number(row.size) }] as const);
+    ...has("_mf_objects") ? db.prepare("SELECT blob_id AS id, key, size, etag AS md5 FROM _mf_objects WHERE blob_id IS NOT NULL").all() : [],
+    ...has("_mf_multipart_parts") ? db.prepare("SELECT blob_id AS id, coalesce(key, upload_id) AS key, size, checksum_md5 AS md5 FROM _mf_multipart_parts LEFT JOIN _mf_multipart_uploads USING(upload_id)").all() : [],
+  ].map(row => [String(row.id), { object: String(row.key), size: Number(row.size), md5: String(row.md5) }] as const);
   assert(rows.every(([id]) => /^[0-9a-f]{1,128}$/.test(id)), "copy_object_index_invalid");
   return rows;
 }
@@ -259,6 +248,8 @@ export async function writeCommunityCopy(input: {
   state: string; keys: string; setup: string;
   /** Files at paths that only the signed policy names, and the wallet of the drawing key. */
   policy: { keys: string[]; tokens: string[]; drawing?: { key: string; wallet: string }; handshake?: { name: string; key: string; certificate: string } };
+  /** Without it the files that must fit the site's configuration are only read by themselves. */
+  about?: CopiedSite;
   /** The setup record that only root can read. */
   steps: Buffer;
   readSpace?: ReadFilesystemSpace;
@@ -317,13 +308,22 @@ export async function writeCommunityCopy(input: {
   let count = 0;
   const { handshake, drawing } = input.policy;
   /** Names and paths of keys that are compared with another file, and their bytes as they went into the copy. */
-  const compared = new Set([ISSUER_KEY, ISSUER_PUBLIC, REGISTRATION, handshake?.key, handshake?.certificate]), bytes = new Map<string | undefined, Buffer>();
+  const compared = new Set([...TOGETHER, ISSUER_KEY, ISSUER_PUBLIC, REGISTRATION, handshake?.key, handshake?.certificate]), bytes = new Map<string | undefined, Buffer>();
   let attended = false;
   const unread = new Set<string>();
-  const add = (name: string, file: FileHandle) => reading(file, async (length, content) => {
-    await writer.file(name, length, content);
+  const add = (name: string, file: FileHandle, hash?: Hash) => reading(file, async (length, content) => {
+    await writer.file(name, length, hash ? (async function* () {
+      for await (const part of content) { hash.update(part); yield part; }
+    })() : content);
     count++;
   });
+  const digests = new Map<string, string>();
+  async function addBlob(id: string, { name, file }: { name: string; file: FileHandle }) {
+    const hash = createHash("md5");
+    await add(name, file, hash);
+    digests.set(id, hash.digest("hex"));
+    copied.add(id);
+  }
   /** A small file that the site writes in place can change while it is read. */
   async function addFile(name: string, path: string) {
     const known = KEYS.get(name);
@@ -345,9 +345,11 @@ export async function writeCommunityCopy(input: {
         if (attempt === 5 || (error as Error).message !== "copy_source_changed") throw error;
         continue;
       }
+      // The Wizard makes some of its records empty and writes them right after.
+      if (!body.length && attempt < 5 && name.startsWith("state/wizard/")) { await pause(250); continue; }
       if (key && !keyWhole(key, body)) throw new CopyRefused("copy_key_damaged", { path: name });
-      for (const id of [name, path]) if (compared.has(id)) bytes.set(id, body);
-      if (RETURN_READS.some(([pattern, read]) => pattern.test(name) && !reads(() => read(body, identities)))) unread.add(name);
+      for (const id of [name, path]) if (compared.has(id) || ENS_ADMISSION.test(id)) bytes.set(id, body);
+      if (READ_ALONE.some(([pattern, read]) => pattern.test(name) && !reads(() => read(body, identities)))) unread.add(name);
       if (AGENT.test(name)) attended ||= asksForApproval(body);
       await writer.file(name, body.length, [body]);
       count++;
@@ -381,7 +383,7 @@ export async function writeCommunityCopy(input: {
       const { databases, files, blobFolders, leftOut } = await scan();
       if (round > 1) await room();
       const { held, release } = holdMoment(databases);
-      let named: Map<string, { object: string; size: number }>, stored: Set<string>;
+      let named: Map<string, { object: string; size: number; md5: string }>, stored: Set<string>;
       try {
         named = new Map(held.filter(row => row.name.startsWith(`state/${OBJECTS}/`)).flatMap(row => blobs(row.db)));
         const wanted = [...named.keys()].filter(id => !copied.has(id) && !lost(id));
@@ -389,7 +391,7 @@ export async function writeCommunityCopy(input: {
           release();
           for (const id of wanted) {
             const blob = await openBlob(blobFolders, id);
-            if (blob) { await add(blob.name, blob.file); copied.add(id); } else missed(id);
+            if (blob) await addBlob(id, blob); else missed(id);
           }
           continue;
         }
@@ -419,23 +421,33 @@ export async function writeCommunityCopy(input: {
         await add(row.name, await openSource(copy));
         await removeSlowly(copy);
       }
-      for (let blob; (blob = late.shift());) { await add(blob.name, blob.file); copied.add(blob.id); }
+      for (let blob; (blob = late.shift());) await addBlob(blob.id, blob);
       await refuseUnfinished(state); // One can have begun without the lock of setup.
-      // A file of another length is copied as it is, because it is all there is.
-      const notComplete = [...new Map([...named].flatMap(([id, { object, size: length }]): [string, string][] =>
+      // A damaged file is copied as it is, because it is all there is.
+      const notComplete = [...new Map([...named].flatMap(([id, { object, size: length, md5 }]): [string, string][] =>
         lost(id) ? [[object, "its file is missing on the server"]]
-          : lengths.get(id) !== length ? [[object, "its file has another length than the index says"]] : []))]
+          : lengths.get(id) !== length ? [[object, "its file has another length than the index says"]]
+          : /^[0-9a-f]{32}$/.test(md5) && digests.get(id) !== md5 ? [[object, "its file has other content than the index says"]] : []))]
         .map(([object, reason]) => ({ object, reason }));
       if (indexGone) notComplete.push({ object: `state/${OBJECTS}`, reason: "the index of all media is missing on the server" });
       for (const object of unnamed) notComplete.push({ object, reason: "the site's index of media does not name it" });
-      if (files.some(row => row.name.startsWith("state/") && RENEWED.test(row.name.slice("state/".length))))
+      const media = notComplete.length;
+      const renewed = files.some(row => row.name.startsWith("state/") && RENEWED.test(row.name.slice("state/".length)));
+      if (renewed)
         notComplete.push({ object: "publishing permission", reason: "it was renewed, and a return cannot bring such a site back yet" });
       const there = (name: string) => files.some(row => row.name === name) && !removed.some(row => row.path === name);
-      if (attended && there(APPROVED_INPUTS)) for (const object of NEEDED_TO_POST) if (!there(object))
+      // Only an approved site that setup made has the proof. A request alone still waits for the owner.
+      if (attended && there(APPROVED_INPUTS) || there(NEEDED_TO_POST[2]!)) for (const object of [APPROVED_INPUTS, ...NEEDED_TO_POST]) if (!there(object))
         notComplete.push({ object, reason: "it is missing on the server, and nobody can post without it" });
       if (!registrationReads(bytes.get(REGISTRATION)))
         notComplete.push({ object: REGISTRATION, reason: "it is damaged or names no finished registration, and a return stops without one" });
       for (const object of unread) notComplete.push({ object, reason: "it is damaged, and a return stops with it" });
+      const { damaged, unchecked, nameless } = await damagedTogether(bytes, work, identities, input.about, renewed);
+      for (const object of damaged)
+        if (!notComplete.some(row => row.object === object))
+          notComplete.push({ object, reason: "it is damaged, and a site that comes back would not start or could not post with it" });
+      for (const object of unchecked) notComplete.push({ object, reason: "it could not be checked, so pull again" });
+      if (nameless) notComplete.push({ object: nameless, reason: "it is missing or damaged, and a return cannot bring the .eth name back with its key" });
       // Setup makes this key once. A new one needs a new record at the name.
       if (handshake) {
         const named = (path: string) => path.startsWith(keys + "/") ? "keys" + path.slice(keys.length) : path;
@@ -449,7 +461,12 @@ export async function writeCommunityCopy(input: {
       // Also in the copy itself, because nobody may have read the answer of this run.
       const report = { notComplete, leftOut: [...leftOut, ...removed] }, text = Buffer.from(JSON.stringify(report));
       await writer.file(REPORT, text.length, [text]); count++;
-      return await writer.finish({ files: count, databases: databases.length, objects: copied.size, ...report });
+      // The machine that pulls reads a short answer, in which no list of media hides a file
+      // that the site needs. The copy has the whole lists.
+      const first = notComplete.length > ANSWERED ? [...notComplete.slice(media), ...notComplete.slice(0, media)] : notComplete;
+      const more = Object.fromEntries(Object.entries(report).filter(([, rows]) => rows.length > ANSWERED).map(([list, rows]) => [list, rows.length]));
+      return await writer.finish({ files: count, databases: databases.length, objects: copied.size,
+        notComplete: first.slice(0, ANSWERED), leftOut: report.leftOut.slice(0, ANSWERED), ...(Object.keys(more).length ? { all: more } : {}) });
     }
   } finally {
     await closeLate();

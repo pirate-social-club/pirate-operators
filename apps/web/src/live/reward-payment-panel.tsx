@@ -102,7 +102,7 @@ export function RewardPaymentPanel(props: {
               </Type>
               <Type as="p">
                 {selected().action === "pay"
-                  ? "The wallet asks to allow this exact amount and to pay it. This payment can pay only once, even if you repeat it."
+                  ? "The wallet asks to allow this exact amount and to pay it."
                   : "This stops the payment for good. Its unpaid credits return to the queue after the cancellation is confirmed."}
               </Type>
               <details>

@@ -45,6 +45,21 @@ test("the posting wallet tells the owner when songs wait for funds, and never gu
     song("other-reason", community, "publication", "media_publication_pending");
     song("posted", community, "published");
     song("ended", community, "failed");
+    // The same wallet pays for videos, which a site may not have at all.
+    assert.deepEqual(await songsWaitingToPost(dirname(fx.d1Path), community), { funds: 2, fees: 1 });
+    change((db) => {
+      db.exec("CREATE TABLE IF NOT EXISTS community_media(id TEXT PRIMARY KEY, community_id TEXT, state TEXT, body TEXT)");
+      const video = db.prepare("INSERT INTO community_media(id,community_id,state,body) VALUES(?,?,?,?)");
+      for (const [id, whose, state, error] of [
+        ["v-funds", community, "publishing", LOW_BALANCE_CODE],
+        ["v-fees", community, "publishing", "publication_fee_exceeds_cap"],
+        ["v-storage", community, "publishing", "media_waiting_for_storage"],
+        ["v-posted", community, "ready", LOW_BALANCE_CODE],
+        ["v-elsewhere", "0x" + "ef".repeat(32), "publishing", LOW_BALANCE_CODE],
+      ] as const) video.run(id, whose, state, JSON.stringify({ error }));
+    });
+    assert.deepEqual(await songsWaitingToPost(dirname(fx.d1Path), community), { funds: 3, fees: 2 });
+    change((db) => db.exec("DELETE FROM community_media"));
 
     let at = 1_000_000, wei = enoughFor(25_000), chainReads = 0, tableReads = 0;
     let answer: () => Promise<bigint> = async () => wei;

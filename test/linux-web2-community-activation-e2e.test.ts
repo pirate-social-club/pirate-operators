@@ -4805,6 +4805,8 @@ test(
           root: sandbox, hostname: hostnameOrigin, trust: releaseTrust, rpcUrl: rpcProxy.url, policy: bindingPolicyBody,
           addresses: { publisher: publisherAccount.address.toLowerCase(), operator: operatorAddress,
             "live-feed": privateKeyToAccount(liveFeedKey).address.toLowerCase() },
+          about: { installationId, origin: bindingPolicyBody.origin, wizardPolicy: policyDocument(wizardPolicy),
+            approval: { managedInputsFile, inputsTrust: releaseTrust } },
           machine: { daemonId: newDaemonId, docker: docker.docker, dockerSha256: docker.dockerSha256,
             resourceDirectory: join(machineRoot, "resources"), outputDirectory: join(machineRoot, "raw") },
         });

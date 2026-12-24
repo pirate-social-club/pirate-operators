@@ -11,7 +11,6 @@ import {
   IconCheck,
   IconCheckCircle,
   IconCopy,
-  IconGlobe,
   IconPlus,
   PirateBrandMark,
   TextField,
@@ -425,6 +424,7 @@ export function SetupRow(props: SetupRowProps) {
 
 /** A Handshake or ENS name on Status. The whole row opens it. */
 export function NameRow(props: {
+  icon: JSX.Element;
   /** Names the row, such as "ENS name". */
   label: string;
   name: string;
@@ -440,7 +440,7 @@ export function NameRow(props: {
       class="relative flex items-center gap-4 rounded-2xl border border-border px-5 py-4 hover:bg-muted/60"
     >
       <span aria-hidden="true" class="flex size-10 shrink-0 items-center justify-center rounded-lg bg-secondary">
-        <IconGlobe class="size-[22px]" />
+        {props.icon}
       </span>
       <p class="min-w-0 flex-1 text-base font-semibold leading-6 [overflow-wrap:anywhere]">{props.name}</p>
       <Show when={props.problem}>{(problem) => <span class="shrink-0 text-sm text-warning">{problem()}</span>}</Show>

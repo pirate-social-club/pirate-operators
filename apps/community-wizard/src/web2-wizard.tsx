@@ -2264,7 +2264,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
             { label: v.communityAddress.kind === "hns" ? "Verified Handshake TLD" : "Verified ENS name", value: v.communityAddress.name },
             { label: "Sign-in and posting", value: v.selection!.origin },
           ]
-        : [{ label: "Home address", value: new URL(v.selection!.origin).host }]),
+        : [{ label: "Address", value: new URL(v.selection!.origin).host }]),
     ];
     const f = failure();
     if (kind === "register") rows.push({ label: "Connected wallet", value: v.selection!.controller });

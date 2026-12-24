@@ -76,6 +76,8 @@ export const FILES: Record<CopyRoot, RegExp[]> = {
     each("drawing/", "drawing\\.hex"),
     /^(redirect|redirects\/[\w.-]+)\/leaf\.(pem|key)$/,
     each(`ens/${HEX}/`, "(admission|receipt)\\.json|page/car/site\\.car"),
+    // Signed by the operator, as host-setup.md describes.
+    each("ens/", "admission\\.json"),
     each("names/", "names\\.json"),
     each("agent/handoff/", `web2-(intent|signed|transaction)-${HEX}\\.json`),
     each("signed/", "(bootstrap|binding-policy)\\.json"),
@@ -122,9 +124,10 @@ const LEFT_OUT: Record<CopyRoot, [pattern: RegExp, reason: string][]> = {
 export const leftOutReason = (root: CopyRoot, path: string) => LEFT_OUT[root].find(([pattern]) => pattern.test(path))?.[1];
 
 /** Folders that the installation makes. One of these that cannot be read is a fault, whoever
- * owns it by now: what it holds would be missed without a word. */
+ * owns it by now: what it holds would be missed without a word. The runtime names the folder
+ * of each store after its key in full-native-config.ts, which ends with the site's scope. */
 const OURS: Record<CopyRoot, RegExp> = {
-  state: /^(data|(admission|inputs|plans|provision|returned|service|wizard)(\/.+)?)$|^data\/(db|objects|jobs|scheduler|operator|telegram|readiness|dance-renderer)$|\/(miniflare-[\w-]+|blobs)$/,
+  state: /^(data|(admission|inputs|plans|provision|returned|service|wizard)(\/.+)?)$|^data\/(db|objects|jobs|scheduler|operator|telegram|readiness|dance-renderer)$|\/(miniflare-[\w-]+|[\w-]+-[0-9a-f]{64}|blobs)$/,
   keys: /^(agent|drawing|ens|gen-[\w-]+|issuer|names|redirects?|roles|signed)(\/.+)?$/,
   setup: /^(public|requests)(\/.+)?$/,
 };
