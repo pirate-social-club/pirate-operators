@@ -43,7 +43,8 @@ export type SetupConfirmation = InstallConfig["confirmation"];
 export interface InstallPorts {
   preflight?(loaded: LoadedManagedWeb2Package, planDigest: Hex, confirmation?: SetupConfirmation): Promise<void>;
   deploy(loaded: LoadedManagedWeb2Package, plan: ManagedWeb2PlanSummary): Promise<void>;
-  inspect(loaded: LoadedManagedWeb2Package, confirmation?: SetupConfirmation): Promise<{
+  /** `finishing` is attach and the first health, after approvals 3 and 4. */
+  inspect(loaded: LoadedManagedWeb2Package, confirmation?: SetupConfirmation, finishing?: boolean): Promise<{
     readback: ManagedWeb2DeploymentReadback; publishingDb: D1Database; recognitionDb: D1Database;
     /** Present only when a verified script-only update serves instead of the original versions. */
     workerUpdate?: VerifiedWorkerUpdate;
@@ -237,7 +238,7 @@ export async function runInstallation(action: string, config: InstallConfig, exp
     // The first health receipt ends setup. Every later inspection needs safe.
     const confirmation = has("publishing-ready") ? undefined : config.confirmation;
     const inspect = async () => {
-      const live = await ports.inspect(loaded, confirmation);
+      const live = await ports.inspect(loaded, confirmation, finishing || action === "attach" || action === "health");
       const rb = originalReadback(live.readback, live.workerUpdate, receipt);
       verifyManagedWeb2DeploymentReadback(loaded, rb);
       insist(rb.queues && rb.publishingDatabase.id !== rb.recognitionDatabase.id, "install_readback_incomplete", 409);

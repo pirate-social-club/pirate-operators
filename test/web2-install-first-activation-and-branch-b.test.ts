@@ -2923,8 +2923,8 @@ test(
           ["another transaction ahead of safe", { transactionHash: danceTxHash.toLowerCase() }],
           ["another community's activation", { communityId: "0x" + "7".repeat(64) }],
           ["another configuration", { configurationSha256: "0x" + "1".repeat(64) }],
-          ["reverted transaction", { transactionHash: revertedTxHash.toLowerCase() }],
-          ["transaction no longer on the chain", { transactionHash: "0x" + "9".repeat(64) }],
+          ["reverted transaction, and no approval is safe", { transactionHash: revertedTxHash.toLowerCase() }],
+          ["transaction no longer on the chain, and no approval is safe", { transactionHash: "0x" + "9".repeat(64) }],
           ["wrong learning contract", { learningRecords: "0x000000000000000000000000000000000000beef" }],
         ] as const) {
           await writeFile(sidecarPath, canonical({ ...validSidecar, ...changed }) + "\n", { mode: 0o600 });
@@ -2947,6 +2947,35 @@ test(
         // passes, and the installation still refuses without it.
         anvil.freezeSafe(false);
         await check();
+        // The recorded transaction failed or never landed, and another one did
+        // exactly what was prepared here. The site must not stay down for it.
+        for (const transactionHash of [revertedTxHash.toLowerCase(), "0x" + "9".repeat(64)]) {
+          await writeFile(sidecarPath, canonical({ ...validSidecar, transactionHash }) + "\n", { mode: 0o600 });
+          await check();
+          for (const changed of [
+            { learningRecords: "0x000000000000000000000000000000000000beef" },
+            { configurationSha256: "0x" + "1".repeat(64) },
+            { expiresAtSeconds: validSidecar.expiresAtSeconds + 1 },
+          ]) {
+            await writeFile(sidecarPath, canonical({ ...validSidecar, transactionHash, ...changed }) + "\n", { mode: 0o600 });
+            await assert.rejects(check, refused, JSON.stringify(changed));
+          }
+        }
+        // One that succeeded and is not the approval stays refused.
+        await writeFile(sidecarPath, canonical({ ...validSidecar, transactionHash: danceTxHash.toLowerCase() }) + "\n", { mode: 0o600 });
+        await assert.rejects(check, refused, "another transaction");
+        // The browser may never have reported it. The chain then names it, and
+        // only for exactly the approval that was prepared here.
+        const unreported = { ...validSidecar, transactionHash: null, confirmedOnChain: false, activationPending: false };
+        for (const [changed, passes] of [
+          [{}, true],
+          [{ configurationSha256: "0x" + "1".repeat(64) }, false],
+          [{ expiresAtSeconds: validSidecar.expiresAtSeconds + 1 }, false],
+        ] as const) {
+          await writeFile(sidecarPath, canonical({ ...unreported, ...changed }) + "\n", { mode: 0o600 });
+          if (passes) await check();
+          else await assert.rejects(check, refused, JSON.stringify(changed));
+        }
         await rm(sidecarPath);
         await assert.rejects(check, refused, "settled without a saved transaction");
       } finally {

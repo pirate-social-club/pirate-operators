@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { readFile } from "node:fs/promises";
 import { hash } from "../deploy/linux/backend-state.ts";
 import { canonical, CommunityError, exact, hashJson, insist, object } from "../packages/community/common.ts";
+import { megaethReadClient } from "../packages/community/chain.ts";
 import { managedDigest, managedPrivatePracticeTarget } from "../packages/release/managed-publishing-admission.ts";
 import { readPinnedManagedCommunity } from "../services/shared-recognition-configuration.ts";
 import { required, stack, preflightStack, type Stack } from "./managed-install-stack.ts";
@@ -204,14 +205,25 @@ async function serving(loaded: LoadedManagedWeb2Package, cf: CloudRead, out: Sta
 }
 
 /** Check the live community against the package. Callers outside first setup
- * omit `confirmation` and read only safe state. */
-export async function checkCommunity(loaded: LoadedManagedWeb2Package, confirmation?: SetupConfirmation) {
+ * omit `confirmation` and read only safe state. `finishing` is the end of first
+ * setup, which changes no budget: approval 4 also counts there once it
+ * is in a block, and only as the exact successor that the package names. */
+export async function checkCommunity(loaded: LoadedManagedWeb2Package, confirmation?: SetupConfirmation, finishing = false) {
   const r = loaded.publishing.registrations[0]!.body;
   const expectedLearningRecords = managedPrivatePracticeTarget(loaded.publishing, r.scope.communityId);
-  const read = (initialSetup: boolean) => readPinnedManagedCommunity(r, { expectedLearningRecords, initialSetup });
+  const read = (initialSetup: boolean) => readPinnedManagedCommunity(r, { expectedLearningRecords, initialSetup })
+    .catch(async (error: unknown) => {
+      // The same refusal also means that this computer's clock is behind the
+      // chain. Waiting does not clear that, so it gets its own name.
+      if (error instanceof CommunityError && error.code === "managed_canonical_unavailable") {
+        const { timestamp } = await megaethReadClient(undefined, r.deployment.rpcUrl).getBlock({ blockTag: "safe" });
+        insist(BigInt(Math.floor(Date.now() / 1000)) >= timestamp, "install_clock_behind_chain", 409);
+      }
+      throw error;
+    });
   let current = await read(confirmation === "included");
-  // Inclusion covers only the original configuration, never a later one.
-  if (confirmation && current.configurationRevision !== 1) current = await read(false);
+  // Before that, inclusion covers only the original configuration, never a later one.
+  if (confirmation && !finishing && current.configurationRevision !== 1) current = await read(false);
   insist(canonical(current.policies.recognition) === canonical(loaded.recognition.profile), "install_profile_changed", 409);
 }
 
@@ -265,8 +277,8 @@ export function cloud(config: InstallConfig, action: string, reviewed?: { reserv
     active();
     return auth;
   }
-  async function check(loaded: LoadedManagedWeb2Package, confirmation?: SetupConfirmation) {
-    await checkCommunity(loaded, confirmation);
+  async function check(loaded: LoadedManagedWeb2Package, confirmation?: SetupConfirmation, finishing?: boolean) {
+    await checkCommunity(loaded, confirmation, finishing);
     await catalog(loaded, ["deploy", "init", "seal", "init-seal"].includes(action));
   }
   let bootstrap: string | undefined;
@@ -284,9 +296,9 @@ export function cloud(config: InstallConfig, action: string, reviewed?: { reserv
         creationBegins(config.stateDir);
       }});
     },
-    async inspect(loaded, confirmation) {
+    async inspect(loaded, confirmation, finishing) {
       const auth = bootstrap ?? await login(loaded);
-      await check(loaded, confirmation);
+      await check(loaded, confirmation, finishing);
       const account = "/accounts/" + config.accountId;
       const send: CloudRead = async (path, body) => {
         active();

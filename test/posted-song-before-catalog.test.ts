@@ -4,9 +4,12 @@
 // Ways this can fail:
 // - the feed waits for the catalogue although the chain has confirmed the post;
 // - the feed lists the song and its audio, cover or proof address refuses it;
+// - its author's page leaves it out, or keeps it after the feed has let it go;
 // - Karaoke, Study or Dance can already build on it;
 // - it stays in the feed after its job was ended, or after the configuration
 //   moved on so that no worker can finish the entry;
+// - the link of an ended song asks to try again for ever, or the link of a song
+//   that can still be finished says that it is gone;
 // - a kept feed answer hides the song, or outlives its removal;
 // - finishing the entry posts it twice or shows it twice.
 //
@@ -14,6 +17,7 @@
 // fixture's chain never grows, so a feed read before the post would move the
 // song index past the block that is to hold it.
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { catalogObligation } from "../packages/community/catalog-outbox.ts";
 import { loadJob } from "../packages/community/publication-store.ts";
@@ -28,7 +32,12 @@ test("a posted song shows and plays while its catalogue entry is open, and nothi
   const { app, jobId, intent } = await submit(f),
     { community: { db }, posts, configuration } = app.f,
     reads = app.ports.publicReads!,
+    authorId = (await db.prepare("SELECT author_id FROM media_submissions WHERE post_id=?")
+      .bind(intent.postId).first<string>("author_id"))!,
     refreshes: Promise<unknown>[] = [];
+  // The author's page reads profiles, whose tables this fixture leaves out.
+  const profiles = await readFile(new URL("../apps/community-wizard/infra/migrations/0019_community_profiles.sql", import.meta.url), "utf8");
+  await db.batch(profiles.replace(/--[^\n]*/g, "").split(";").map((sql) => sql.trim()).filter(Boolean).map((sql) => db.prepare(sql)));
   // The answer a site keeps between readers, beside the route that keeps none.
   const kept = {
     store: createPublicResults(), communityId: configuration.communityId, db, reads,
@@ -41,6 +50,9 @@ test("a posted song shows and plays while its catalogue entry is open, and nothi
     assert.equal(response.status, 200, await response.clone().text());
     const ids = ((await response.json()) as { posts: { manifest: { postId: string } }[] }).posts.map((post) => post.manifest.postId);
     assert.deepEqual((await publicSongFeed(kept)).posts.map((post) => post.manifest.postId), ids);
+    const page = await app.call(`/api/public/authors/${authorId}/activity`);
+    assert.equal(page.status, 200, await page.clone().text());
+    assert.deepEqual(((await page.json()) as { items: { manifest: { postId: string } }[] }).items.map((post) => post.manifest.postId), ids, "the author's page shows what the feed shows");
     return ids;
   };
   const status = async (resource: string) =>
@@ -82,13 +94,15 @@ test("a posted song shows and plays while its catalogue entry is open, and nothi
     later = { ...reads, configurationHistory: async () => [configuration, next] };
   assert.equal((await publicSongs(db, configuration, reads, undefined, undefined, "posted")).length, 1);
   assert.deepEqual(await publicSongs(db, next, later, undefined, undefined, "posted"), []);
+  await assert.rejects(publicSongs(db, next, later, intent.postId, undefined, "posted"), /catalog_pending/);
 
-  // Ended for good: it leaves at once, also from the kept answer.
+  // Ended for good: it leaves at once, also from the kept answer, and its link
+  // says gone, as for a withdrawn song.
   const phase = (value: string) =>
     db.prepare("UPDATE publication_jobs SET phase=? WHERE job_id=?").bind(value, jobId).run();
   await phase("failed");
   assert.deepEqual(await listed(), []);
-  assert.deepEqual([await status(""), await status("audio")], [503, 503]);
+  assert.deepEqual([await status(""), await status("audio"), await status("proof")], [404, 404, 404]);
   await phase("uncertain");
   await shown();
 

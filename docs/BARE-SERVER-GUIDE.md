@@ -1668,7 +1668,7 @@ node harness/managed-machine.ts --action health "${MACHINE_ARGS[@]}" > "$RUN_OUT
 )
 ```
 
-Each took about 35 seconds and is given 15 minutes. `machine_outcome_unknown` from `attach` can mean that the page has not finished. Wait until it shows its last page, then run `attach` again with a new output name. `managed_registration_not_safe` from either means that the chain’s safe block has not reached the registration yet: run the same command again after a minute, with a new output name. Both can be repeated without a new approval. Both must pass before the handover.
+Each took about 35 seconds and is given 15 minutes. `machine_outcome_unknown` from `attach` can mean that the page has not finished. Wait until it shows its last page, then run `attach` again with a new output name. `managed_registration_not_safe` from either means that the registration is not in a block at the moment, because the network replaced its block: run the same command again after a minute, with a new output name. Neither waits for the safe block, unless the config leaves out `confirmation` or `health` has already passed once. Both can be repeated without a new approval. Both must pass before the handover.
 
 ### Hand over to the permanent service
 

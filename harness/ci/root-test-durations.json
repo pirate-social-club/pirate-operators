@@ -274,7 +274,7 @@
     "test/linux-image-recipe.test.ts": 0.002,
     "test/linux-local-installation.test.ts": 0.176,
     "test/linux-local-target-fast-metadata.test.ts": 1.014,
-    "test/linux-managed-key-channel.test.ts": 0.318,
+    "test/linux-managed-key-channel.test.ts": 12.796,
     "test/linux-public-ingress.test.ts": 27.988,
     "test/linux-release-inputs.test.ts": 0.169,
     "test/linux-release-tree-modes.test.ts": 0.053,

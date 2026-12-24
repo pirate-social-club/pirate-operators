@@ -33,7 +33,7 @@ HOME = Path("/srv/pirate-downloads")
 INDEX = "shipment.json"
 FILES = {"release-primary.tar", "image.tar", "release-build-manifest.json", "bootstrap-body.json", "web2-release-shipment-cli.py"}
 MIB = 1024 ** 2
-SPACE_LEFT = 1024 * MIB  # For everything else on this disk.
+SPACE_LEFT = 2048 * MIB  # For the running site, as in base.py. The upgrade refuses below it.
 WAIT = 60  # Seconds without an answer.
 TRIES = 8  # In a row, without one new byte.
 DISK = {errno.ENOSPC, errno.EDQUOT, errno.EROFS, errno.EACCES, errno.EPERM, errno.EFBIG}
@@ -87,6 +87,13 @@ def receive(opener, url, part, size, name):
                 say(status="downloading", file=name, percent=100 * out.tell() // size)
         if reply.length:  # The line broke, and Python does not say so.
             raise ConnectionError("short")
+
+
+def room(folder, size):
+    """Before the first byte. The site keeps its reserve during a download too."""
+    free = shutil.disk_usage(folder).free
+    if free < size + SPACE_LEFT:
+        raise Refused("disk_space_insufficient", path=str(folder), freeBytes=free, requiredBytes=size + SPACE_LEFT, next=AGAIN)
 
 
 def fetch(opener, url, target, pin, size=None):
@@ -151,6 +158,7 @@ def release(commit, digest, folder=None):
                                              urllib.request.HTTPSHandler(context=ssl.create_default_context()))
         base, index = f"{RELEASES}{commit}/", folder / INDEX
         if not index.exists():
+            room(folder, MIB)
             fetch(opener, base + INDEX, index, digest)
         elif sha256(index) != digest:
             raise Refused("folder_has_another_release", path=str(folder), next="Compare the digest with the one that you were given, or use a new folder.")
@@ -160,9 +168,8 @@ def release(commit, digest, folder=None):
         missing = {name: row for name, row in listed["files"].items()
                    if not (length(folder / name) == row["size"] and sha256(folder / name) == row["sha256"])}
         left = sum(max(0, row["size"] - length(folder / (name + ".part"))) for name, row in missing.items())
-        free = shutil.disk_usage(folder).free
-        if missing and free < left + SPACE_LEFT:
-            raise Refused("disk_space_insufficient", path=str(folder), freeBytes=free, requiredBytes=left + SPACE_LEFT, next=AGAIN)
+        if missing:
+            room(folder, left)
         for name, row in sorted(missing.items(), key=lambda item: item[1]["size"]):
             say(status="downloading", file=name, bytes=row["size"])
             fetch(opener, base + name, folder / name, row["sha256"], row["size"])
