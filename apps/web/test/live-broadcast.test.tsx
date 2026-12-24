@@ -1535,6 +1535,20 @@ test("a live whose upload was refused for good offers Resume at once, beside End
   expect(phase()).toBe("interrupted");
 });
 
+test("a live that nobody could see yet offers only End live after its upload stopped", async () => {
+  const ui = await mountMobileLive({
+    active: async () => null, resume: unavailable,
+    startCapture: async () => ({
+      error: Promise.reject(new LiveUploadRejected(400)), uploadedPaths: () => ["init.m4s"], bytesUploaded: () => 0,
+      encoderStoppedAtMs: () => undefined, stop: async () => {}, cancel: async () => {}, replaceVideoTrack: async () => {},
+    }),
+  }, sampleSetup);
+  await advance();
+  expect(ui.host.textContent).toContain("Live stopped");
+  expect(ui.host.textContent).not.toContain("Resume");
+  expect(ui.endButton()).toBeTruthy();
+});
+
 test("a server that fills up during a live says so and ends it, with nothing left to press", async () => {
   // It stops the upload, or End live finds it full.
   for (const found of ["upload", "end"]) {
