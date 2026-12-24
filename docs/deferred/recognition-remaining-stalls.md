@@ -16,5 +16,6 @@ same situation.
 A possible repair is to give `deleting` the same limit and the same `file_left`
 alert.
 
-The alert about a gate that is held for more than ten minutes
-tells the operator.
+The alert about a gate that is held for more than ten minutes tells the
+operator, who can release the song. The next songs then go on after at most ten
+more minutes.
