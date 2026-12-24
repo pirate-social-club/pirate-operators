@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { hostedWizardFixture } from "../../../test/fixtures/web2-hosted-wizard.ts";
 import { createWizardServer } from "../server/http.ts";
 import { handshakeRecords, type Web2HandshakeView } from "../server/web2-handshake-records.ts";
-import { liveView, openSettings } from "./web2-live.ts";
+import { liveView, openSettings, settingsRow } from "./web2-live.ts";
 
 const SPKI = "4d".repeat(32);
 const NAME = handshakeRecords({ hnsHostname: "club.hns-test", allowedSpkiSha256: [SPKI] }, "203.0.113.10");
@@ -75,12 +75,12 @@ test("Status gives both Handshake records to copy and only the server's own redi
     await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin });
     await page.goto(`${origin}/?setup=linux-web2`);
     await openSettings(page);
-    const row = page.getByRole("region", { name: "Handshake name" });
-    await expect(row).toContainText("club.hns-test");
+    const row = settingsRow(page, "club.hns-test");
+    await expect(row).toContainText("Handshake");
     await expect(row).not.toContainText(NOT_RUNNING);
     await expect(row).not.toContainText(CLAIMS);
 
-    await row.getByRole("button", { name: "Records for club.hns-test" }).click();
+    await row.click();
     await expect(heading(page, "Handshake records")).toBeVisible();
     for (const [type, at, value] of [
       ["A", "club.hns-test", "203.0.113.10"],
@@ -102,7 +102,7 @@ test("Status gives both Handshake records to copy and only the server's own redi
     handshake = { ...NAME, redirectRunning: false };
     await page.reload();
     await expect(row).toContainText(NOT_RUNNING);
-    await row.getByRole("button", { name: "Records for club.hns-test" }).click();
+    await row.click();
     await expect(page.getByRole("region", { name: "TLSA record" })).toBeVisible();
 
     // The server gives no report while its entrance is not up: nothing redirects.

@@ -9,13 +9,11 @@ import {
   ENS_BLOCKED_FIX,
   ENS_FAILED,
   ENS_FAILED_FIX,
-  ensRowProblem,
   type EnsBlocked,
   type EnsFix,
 } from "./ens-mirror-model.ts";
-import { EnsLogo } from "./setup-marks.tsx";
 import { RecordRow } from "./setup-pages.tsx";
-import { NameRow, SetupAction, SetupBack, SetupHeading, SetupShell, type SetupLinkLine } from "./setup-shell.tsx";
+import { SetupAction, SetupBack, SetupHeading, SetupShell, type SetupLinkLine } from "./setup-shell.tsx";
 import { StateText } from "./setup-states.tsx";
 
 export type EnsPublishState =
@@ -32,20 +30,6 @@ export interface EnsNameProps {
   check?: EnsCheckOutcome | null;
   /** Renewal keeps failing. The page says what to do. */
   attention?: boolean;
-}
-
-/** One row in Settings that opens the page. */
-export function EnsRow(props: EnsNameProps & { blocked?: EnsBlocked; onOpen?: () => void }) {
-  return (
-    <NameRow
-      icon={<EnsLogo class="size-5" />}
-      label="ENS name"
-      name={props.name}
-      onOpen={props.onOpen}
-      openLabel={`Open ${props.name}`}
-      problem={ensRowProblem(props)}
-    />
-  );
 }
 
 export function EnsPage(

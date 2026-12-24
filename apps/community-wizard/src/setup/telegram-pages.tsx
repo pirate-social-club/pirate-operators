@@ -4,50 +4,11 @@
 // sheet "Proposed · Connect Telegram". Saving the token is the connection:
 // the server checks it with Telegram, keeps it and sets up delivery.
 import { Show, type ParentProps } from "solid-js";
-import { Button, buttonVariants, cn, IconTelegramLogo } from "../design-system.ts";
+import { Button, buttonVariants, cn } from "../design-system.ts";
 import { CommunityIdentityCard } from "./community-images.tsx";
-import { SetupHeading, SetupKeyForm, SetupRow, SetupShell } from "./setup-shell.tsx";
+import { SetupHeading, SetupKeyForm, SetupShell } from "./setup-shell.tsx";
+import { botName } from "./settings-values.ts";
 import type { TelegramError, TelegramRefusal } from "./telegram-step.ts";
-
-export interface TelegramRowProps {
-  /** The bot's @username once connected. */
-  username?: string;
-  pending?: boolean;
-  deliveryOff?: boolean;
-  cleanupPending?: boolean;
-  onAdd?: () => void;
-  onOpen?: () => void;
-}
-
-/** The Telegram row under the live address. */
-export function TelegramRow(props: TelegramRowProps) {
-  const action = () => {
-    if (props.deliveryOff) return { label: "Telegram off", text: "Review", name: "Review Telegram disconnect" };
-    if (props.pending) return { label: "Telegram pending", text: "Resume", name: "Resume Telegram setup" };
-    return { label: "Telegram", name: "Add Telegram" };
-  };
-  return (
-    <div class="flex flex-col gap-3 [&_.truncate]:whitespace-normal [&_.truncate]:wrap-anywhere">
-      <SetupRow
-        addLabel={action().name}
-        addIcon={!action().text}
-        addText={action().text}
-        icon={<IconTelegramLogo class="size-[22px]" />}
-        label={action().label}
-        onAdd={props.deliveryOff ? props.onOpen : props.onAdd}
-        onOpen={props.onOpen}
-        openLabel={`Telegram bot ${props.username}`}
-        value={props.deliveryOff ? undefined : props.username}
-      />
-      <Show when={props.username && !props.deliveryOff && props.pending}>
-        <Button onClick={props.onAdd} size="sm" variant="outline">Resume Telegram setup</Button>
-      </Show>
-      <Show when={props.username && !props.deliveryOff && props.cleanupPending}>
-        <p class="text-sm text-muted-foreground">The previous bot is still connected. Open this one to disconnect it.</p>
-      </Show>
-    </div>
-  );
-}
 
 const TELEGRAM_ERRORS: Record<TelegramError, string> = {
   empty: "Enter a bot token.",
@@ -124,7 +85,7 @@ export function ConnectTelegramPage(props: ConnectTelegramPageProps) {
 }
 
 export interface TelegramBotPageProps {
-  /** The bot's @username. */
+  /** The bot's username, with or without "@". */
   username: string;
   onBack?: () => void;
   onReplace?: () => void;
@@ -145,12 +106,13 @@ const BOTFATHER = { label: "BotFather", href: "https://t.me/BotFather" };
 
 /** The connected bot: open it in Telegram, replace it, or disconnect it. */
 export function TelegramBotPage(props: ParentProps<TelegramBotPageProps>) {
+  const name = () => botName(props.username);
   const cleaning = () => !props.disconnectFailed && Boolean(props.cleanupPending);
   const error = () => {
     if (props.disconnectFailed)
       return props.tokenMissing
-        ? { before: `Couldn’t disconnect ${props.username}. Revoke it in `, link: BOTFATHER, after: "." }
-        : `Couldn’t disconnect ${props.username}.`;
+        ? { before: `Couldn’t disconnect ${name()}. Revoke it in `, link: BOTFATHER, after: "." }
+        : `Couldn’t disconnect ${name()}.`;
     if (!cleaning()) return undefined;
     return props.tokenMissing
       ? { before: "The previous bot is still connected. Revoke it in ", link: BOTFATHER, after: "." }
@@ -160,7 +122,7 @@ export function TelegramBotPage(props: ParentProps<TelegramBotPageProps>) {
     <SetupShell>
       <SetupHeading
         error={error()}
-        line={props.username}
+        line={name()}
         onBack={props.onBack}
         title="Telegram"
       />
@@ -187,7 +149,7 @@ export function TelegramBotPage(props: ParentProps<TelegramBotPageProps>) {
         <Show when={!props.disconnectFailed}>
           <a
             class={cn(buttonVariants({ size: "lg", variant: "outline" }), "px-6")}
-            href={`https://t.me/${props.username.replace(/^@/, "")}`}
+            href={`https://t.me/${name()}`}
             rel="noreferrer"
             target="_blank"
           >

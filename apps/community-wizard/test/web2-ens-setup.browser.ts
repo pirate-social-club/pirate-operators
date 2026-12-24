@@ -14,7 +14,7 @@ import { prepareHostEns } from "../../../deploy/linux/web2-host-ens-setup.ts";
 import { communityId, ensHost, hostname, installationId } from "../../../test/fixtures/web2-host-ens.ts";
 import { createWizardServer } from "../server/http.ts";
 import type { Web2WizardView } from "../server/web2-setup.ts";
-import { openSettings } from "./web2-live.ts";
+import { openSettings, settingsRow } from "./web2-live.ts";
 
 const program = fileURLToPath(new URL("../../../deploy/linux/web2-host-setup-cli.py", import.meta.url));
 const origin = "https://" + hostname, selection = { communityId, origin };
@@ -81,10 +81,10 @@ setup = m.Setup(m.Host(), m.load_choices(sys.argv[2])); print(json.dumps(setup.e
     const address = server.address();
     if (!address || typeof address === "string") throw new Error("server address unavailable");
     await page.goto(`http://127.0.0.1:${address.port}/?setup=linux-web2`);
-    const row = page.getByRole("region", { name: "ENS name" });
-    await expect(row).toContainText("community-test.eth");
+    const row = settingsRow(page, "community-test.eth");
+    await expect(row).toContainText("ENS");
     await expect(row).toContainText("Not published");
-    await row.getByRole("button", { name: "Open community-test.eth" }).click();
+    await row.click();
     await expect(page.getByRole("button", { name: "Publish", exact: true })).toBeEnabled();
     expect(actions).toEqual([]);
 

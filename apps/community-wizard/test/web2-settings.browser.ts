@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { createWizardServer } from "../server/http.ts";
 import type { Web2WizardView } from "../server/web2-setup.ts";
 import { setupLayoutProblems } from "./setup-layout.ts";
-import { liveView, openSettings } from "./web2-live.ts";
+import { liveView, openSettings, settingsRow } from "./web2-live.ts";
 
 const GB = 1024 ** 3;
 const heading = (page: Page, name: string) => page.getByRole("heading", { level: 1, name, exact: true });
@@ -103,23 +103,42 @@ for (const direction of ["ltr", "rtl"] as const) {
           await openSettings(page);
           await layout("settings");
           for (const [open, title] of [
-            ["Replace token", "Connect storage"],
-            ["Replace ElevenLabs key", "Replace ElevenLabs key"],
-            ["Telegram bot @harborlightsbot", "Telegram"],
-            ["Records for club.hns-test", "Handshake records"],
-            ["Open harbor.eth", "harbor.eth"],
+            ["club.hns-test", "Handshake records"],
+            ["harbor.eth", "harbor.eth"],
+            ["Telegram", "Telegram"],
+            ["ElevenLabs", "Replace ElevenLabs key"],
+            ["Filebase", "Filebase"],
+            ["Posting wallet", "Posting wallet"],
+            ["Room for new posts", "Room for new posts"],
           ] as const) {
-            await button(page, open).click();
+            await settingsRow(page, open).click();
             await expect(heading(page, title)).toBeVisible();
-            if (title === "harbor.eth") await expect(button(page, "Check")).toBeEnabled();
+            await layout(open.replace(/\W/g, "-"));
+            if (open === "harbor.eth") await expect(button(page, "Check")).toBeEnabled();
+            if (open === "Telegram") {
+              await expect(page.getByText("harborlightsbot", { exact: true })).toBeVisible();
+              for (const action of ["Disconnect", "Replace"]) await expect(button(page, action)).toBeEnabled();
+            }
+            if (open === "Filebase") {
+              await expect(button(page, "Check storage")).toBeEnabled();
+              await button(page, "Replace token").click();
+              await expect(heading(page, "Connect storage")).toBeVisible();
+              await button(page, "Back").click();
+              await expect(heading(page, "Filebase")).toBeVisible();
+            }
+            if (open === "Posting wallet") {
+              await expect(page.locator("main")).toContainText("About 25,000 posts");
+              await expect(button(page, "Copy address")).toBeEnabled();
+            }
+            if (open === "Room for new posts") await expect(page.getByText("About 24 GB left", { exact: true })).toBeVisible();
             await button(page, "Back").click();
             await settings(page);
           }
-          await expect(button(page, "Check storage")).toBeEnabled();
-          const posting = page.getByRole("region", { name: "Posting wallet", exact: true });
-          await expect(posting).toContainText("Enough for about 25,000 posts");
-          await expect(posting.getByRole("button", { name: "Copy address", exact: true })).toBeEnabled();
-          await expect(page.getByRole("region", { name: "Room for new posts", exact: true })).toContainText("About 24 GB left");
+          await expect(page.getByRole("region").getByRole("button")).toHaveText([
+            "club.hns-testHandshake", "harbor.ethENS",
+            "Telegramharborlightsbot", "ElevenLabsConnected", "FilebaseConnected",
+            "Posting wallet25,000 posts left", "Room for new posts24 GB left",
+          ]);
           await button(page, "Back").click();
           await finished(page);
         }
@@ -139,24 +158,28 @@ for (const direction of ["ltr", "rtl"] as const) {
   });
 }
 
-const waits: [string, () => Partial<Web2WizardView>, string][] = [
-  ["the posting wallet is low", () => ({ postingWallet: { ...wallet, balance: { posts: 0, low: true, waitingSongs: 2 } } }), "Add funds. 2 posts are waiting."],
-  ["there is little room for posts", () => ({ postRoom: { left: 3 * GB, low: true, live: false } }), "About 3 GB left, then new posts stop."],
-  ["Filebase refused the key", () => ({ mediaStorage: { state: "saved", generation: 1, observation: { outcome: "declined", checkedAt: 1 } } }), "Key declined by Filebase."],
-  ["Filebase did not answer the last check", () => ({ mediaStorage: { state: "saved", generation: 1, observation: { outcome: "unavailable", checkedAt: 1 } } }), "Couldn’t reach Filebase. Try again."],
-  ["ElevenLabs refused the key", () => ({ speechCredential: { state: "saved", generation: 1, observation: { outcome: "unavailable", checkedAt: 2 }, definitiveObservation: { outcome: "declined", checkedAt: 1 } } }), "ElevenLabs"],
-  ["the Handshake name does not run", () => ({ handshake: { ...settled().handshake!, redirectRunning: false } }), "Not running"],
-  ["the .eth name is not published", () => ({ ensMirror: { ...ens, state: "idle", ipns: null, published: null } }), "Not published"],
-  ["the .eth name points elsewhere", () => ({ ensMirror: { ...ens, check: { outcome: "elsewhere", checkedAt: 1 } } }), "Needs attention"],
-  ["the .eth name is switched off", () => ({ ensMirror: null, ensMirrorDown: true }), "This server isn’t set up for ENS."],
+/** The state, the row that says so with its value, and the words on the page it opens. */
+const waits: [string, () => Partial<Web2WizardView>, string, string, string][] = [
+  ["the posting wallet is low", () => ({ postingWallet: { ...wallet, balance: { posts: 0, low: true, waitingSongs: 2 } } }), "Posting wallet", "Add funds", "Add funds. 2 posts are waiting."],
+  ["there is little room for posts", () => ({ postRoom: { left: 3 * GB, low: true, live: false } }), "Room for new posts", "Almost full", "About 3 GB left, then new posts stop."],
+  ["Filebase refused the key", () => ({ mediaStorage: { state: "saved", generation: 1, observation: { outcome: "declined", checkedAt: 1 } } }), "Filebase", "Needs attention", "Key declined by Filebase."],
+  ["Filebase did not answer the last check", () => ({ mediaStorage: { state: "saved", generation: 1, observation: { outcome: "unavailable", checkedAt: 1 } } }), "Filebase", "Needs attention", "Couldn’t reach Filebase. Try again."],
+  ["ElevenLabs refused the key", () => ({ speechCredential: { state: "saved", generation: 1, observation: { outcome: "unavailable", checkedAt: 2 }, definitiveObservation: { outcome: "declined", checkedAt: 1 } } }), "ElevenLabs", "Needs attention", "ElevenLabs"],
+  ["the Handshake name does not run", () => ({ handshake: { ...settled().handshake!, redirectRunning: false } }), "club.hns-test", "Not running", "Add these to your name."],
+  ["the .eth name is not published", () => ({ ensMirror: { ...ens, state: "idle", ipns: null, published: null } }), "harbor.eth", "Not published", "harbor.eth"],
+  ["the .eth name points elsewhere", () => ({ ensMirror: { ...ens, check: { outcome: "elsewhere", checkedAt: 1 } } }), "harbor.eth", "Needs attention", "harbor.eth"],
 ];
-for (const [name, part, message] of waits) {
+for (const [name, part, row, value, words] of waits) {
   test(`setup opens Settings while ${name}`, async ({ page }) => {
     const waiting = { ...settled(), ...part() };
     const w = await wizard(page, waiting);
     try {
       await settings(page);
-      await expect(page.getByText(message)).toBeVisible();
+      await expect(settingsRow(page, row)).toContainText(value);
+      await settingsRow(page, row).click();
+      await expect(page.locator("main")).toContainText(words);
+      await button(page, "Back").click();
+      await settings(page);
       // The owner has seen it, so leaving stays possible. Opening setup again shows it again.
       await button(page, "Back").click();
       await finished(page);
@@ -164,7 +187,7 @@ for (const [name, part, message] of waits) {
       await finished(page);
       await page.reload();
       await settings(page);
-      await expect(page.getByText(message)).toBeVisible();
+      await expect(settingsRow(page, row)).toContainText(value);
       w.show(settled());
       await page.reload();
       await finished(page);
@@ -174,6 +197,16 @@ for (const [name, part, message] of waits) {
   });
 }
 
+test("setup opens Settings while the .eth name is switched off", async ({ page }) => {
+  const w = await wizard(page, { ...settled(), ensMirror: null, ensMirrorDown: true });
+  try {
+    await settings(page);
+    await expect(page.getByText("This server isn’t set up for ENS.")).toBeVisible();
+  } finally {
+    await w.close();
+  }
+});
+
 test("what passes by itself keeps the finished page, and its row still says so", async ({ page }) => {
   const w = await wizard(page, {
     ...settled(),
@@ -181,11 +214,11 @@ test("what passes by itself keeps the finished page, and its row still says so",
   });
   try {
     await openSettings(page);
-    await expect(page.getByText("Network fees are too high.")).toBeVisible();
+    await expect(settingsRow(page, "Posting wallet")).toContainText("Fees too high");
     w.show({ ...settled(), postingWallet: { ...wallet, balance: undefined } });
     await page.reload();
     await openSettings(page);
-    await expect(page.getByText("Couldn’t read the balance.")).toBeVisible();
+    await expect(settingsRow(page, "Posting wallet")).toContainText("Couldn’t read");
   } finally {
     await w.close();
   }
@@ -200,10 +233,10 @@ test("a wallet that runs low opens Settings on an open page, which then stays, a
       w.show(low);
       await w.look();
       await settings(page);
-      await expect(page.getByText("Add funds. About 12 posts left.")).toBeVisible();
+      await expect(settingsRow(page, "Posting wallet")).toContainText("Add funds");
       w.show(settled());
       await w.look();
-      await expect(page.getByText("Enough for about 25,000 posts"), time).toBeVisible();
+      await expect(settingsRow(page, "Posting wallet"), time).toContainText("25,000 posts left");
       await settings(page);
       await button(page, "Back").click();
       await finished(page);
@@ -224,7 +257,7 @@ test("setup that finishes here shows the finished page, also with a .eth name st
     await w.look();
     await finished(page);
     await openSettings(page);
-    await expect(page.getByText("Not published")).toBeVisible();
+    await expect(settingsRow(page, "harbor.eth")).toContainText("Not published");
     await button(page, "Back").click();
     await finished(page);
     await page.reload();

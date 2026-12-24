@@ -2,31 +2,8 @@
 // is only shown here. The redirect line is the server's report about itself: it
 // does not prove the records or that visitors reach the name.
 import { For } from "solid-js";
-import { HandshakeLogo } from "./setup-marks.tsx";
 import { RecordRow } from "./setup-pages.tsx";
-import { NameRow, SetupHeading, SetupShell } from "./setup-shell.tsx";
-
-export interface HandshakeRowProps {
-  name: string;
-  /** Whether the running site serves the redirect. The server leaves it out
-   * while its public entrance is not up, so nothing redirects then either. */
-  redirectRunning?: boolean;
-  onOpen?: () => void;
-}
-
-/** One row in Settings that opens the records. */
-export function HandshakeRow(props: HandshakeRowProps) {
-  return (
-    <NameRow
-      icon={<HandshakeLogo class="size-5" />}
-      label="Handshake name"
-      name={props.name}
-      onOpen={props.onOpen}
-      openLabel={`Records for ${props.name}`}
-      problem={props.redirectRunning ? undefined : "Not running"}
-    />
-  );
-}
+import { SetupHeading, SetupShell } from "./setup-shell.tsx";
 
 export interface HandshakeRecord {
   type: "A" | "TLSA";

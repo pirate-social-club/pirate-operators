@@ -1,16 +1,21 @@
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
-import type { JSX } from "@solidjs/web";
 import type { Web2PostingWalletView } from "../../server/web2-posting-wallet.ts";
-import { EnsRow } from "./ens-pages.tsx";
-import { HandshakeRow } from "./handshake-pages.tsx";
-import { PostRoomRow } from "./post-room-row.tsx";
-import { PostingWalletRow } from "./posting-wallet-row.tsx";
-import { SettingsPage } from "./settings-page.tsx";
-import { SpeechRow } from "./speech-pages.tsx";
-import { StorageRow } from "./storage-row.tsx";
-import { TelegramRow } from "./telegram-pages.tsx";
+import type { Web2MediaStorageView } from "../../server/web2-storage-setup.ts";
+import { PostRoomPage } from "./post-room-page.tsx";
+import { PostingWalletPage } from "./posting-wallet-page.tsx";
+import { SettingsGroup, SettingsPage, SettingsRow } from "./settings-page.tsx";
+import {
+  ensValue,
+  handshakeValue,
+  roomValue,
+  speechValue,
+  storageValue,
+  telegramValue,
+  walletValue,
+} from "./settings-values.ts";
+import { StorageStatusPage } from "./storage-status-page.tsx";
 
-// Settings of a live community, in each state of its rows. All values are invented.
+// Settings of a live community, and the pages that only it opens. All values are invented.
 const meta = {
   title: "Wizard/Screens/Settings",
   tags: ["screen"],
@@ -20,106 +25,127 @@ export default meta;
 type Story = StoryObj<typeof meta>;
 const act = () => {};
 const GB = 1024 ** 3;
-const bot = "@harborlightsbot";
-const ens = "example-club-name.eth";
 const content = `ipns://k51${"example".repeat(8)}`;
-const settings = (rows: () => JSX.Element) => () => <SettingsPage onBack={act}>{rows()}</SettingsPage>;
-const wallet = (balance: Web2PostingWalletView["balance"], feesTooHigh?: true) => () => (
-  <PostingWalletRow
-    wallet={{ address: "0x3c44cdddb6a900fa2b585dd299e03d12fa4293bc", network: "MegaETH testnet", balance, feesTooHigh }}
-  />
-);
-const room = (left: number | undefined, low: boolean) => () => <PostRoomRow room={{ left, low, live: true }} />;
+const saved = (outcome: string, pinCount?: number) =>
+  ({ state: "saved", observation: { outcome, checkedAt: 0, pinCount } }) as Web2MediaStorageView;
+const bot = (state: string, more: object = {}) =>
+  ({ state, generation: 1, username: "@harborlightsbot", ...more }) as Parameters<typeof telegramValue>[0];
+const wallet = (balance: Web2PostingWalletView["balance"], feesTooHigh?: true): Web2PostingWalletView => ({
+  address: "0x3c44cdddb6a900fa2b585dd299e03d12fa4293bc",
+  network: "MegaETH testnet",
+  balance,
+  feesTooHigh,
+});
 
-/** Every row at once. It is taller than a phone, so it scrolls. */
-const everyRow = (error?: { message: string; code: string }) => () => (
-  <>
-    <StorageRow error={error} media={{ state: "saved", observation: { outcome: "ok", checkedAt: 0, pinCount: 128 } }} />
-    <SpeechRow connected onReplace={act} />
-    {wallet({ posts: 700, low: false, waitingSongs: 2 }, true)()}
-    <TelegramRow pending onAdd={act} />
-    <HandshakeRow name="club.example-name" onOpen={act} redirectRunning />
-    <EnsRow name={ens} onOpen={act} />
-    {room(24 * GB, false)()}
-  </>
-);
-export const Settings: Story = { name: "settings", render: settings(everyRow()) };
-/** The tallest: the storage check failed as well. */
-export const StorageError: Story = {
-  name: "settings-storage-error",
-  render: settings(everyRow({ message: "Filebase check failed temporarily.", code: "media_storage_unavailable" })),
+interface State {
+  running: boolean;
+  ens: Parameters<typeof ensValue>[0];
+  telegram: Parameters<typeof telegramValue>[0];
+  speech: boolean;
+  storage: Web2MediaStorageView;
+  wallet: Web2PostingWalletView;
+  room: Parameters<typeof roomValue>[0];
+}
+const settled: State = {
+  running: true,
+  ens: { content, check: "found" },
+  telegram: bot("connected"),
+  speech: true,
+  storage: saved("ok", 128),
+  wallet: wallet({ posts: 120, low: false }),
+  room: { left: 41 * GB, low: false, live: true },
 };
-export const StorageRefused: Story = {
-  name: "settings-storage-refused",
-  render: settings(() => <StorageRow media={{ state: "saved", observation: { outcome: "declined", checkedAt: 0 } }} />),
-};
-export const SpeechConnected: Story = {
-  name: "settings-speech",
-  render: settings(() => <SpeechRow connected onReplace={act} />),
-};
-export const SpeechDeclined: Story = {
-  name: "settings-speech-declined",
-  render: settings(() => <SpeechRow onReplace={act} />),
+const settings = (part: Partial<State> = {}) => () => {
+  const state = { ...settled, ...part };
+  return (
+    <SettingsPage onBack={act}>
+      <SettingsGroup label="Addresses">
+        <SettingsRow kind="Handshake" name="club.example-name" onOpen={act} value={handshakeValue({ redirectRunning: state.running })} />
+        <SettingsRow kind="ENS" name="example-club-name.eth" onOpen={act} value={ensValue(state.ens)} />
+      </SettingsGroup>
+      <SettingsGroup label="Connections">
+        <SettingsRow name="Telegram" onOpen={act} value={telegramValue(state.telegram)} />
+        <SettingsRow name="ElevenLabs" onOpen={act} value={speechValue("saved", state.speech)} />
+        <SettingsRow name="Filebase" onOpen={act} value={storageValue(state.storage)} />
+      </SettingsGroup>
+      <SettingsGroup label="Server">
+        <SettingsRow name="Posting wallet" onOpen={act} value={walletValue(state.wallet)} />
+        <SettingsRow name="Room for new posts" onOpen={act} value={roomValue(state.room)} />
+      </SettingsGroup>
+    </SettingsPage>
+  );
 };
 
-export const Wallet: Story = { name: "settings-wallet", render: settings(wallet({ posts: 25_252, low: false })) };
+export const Settings: Story = { name: "settings", render: settings() };
+/** Every row that can wait for the owner does. */
+export const NeedsOwner: Story = {
+  name: "settings-needs-owner",
+  render: settings({
+    running: false,
+    ens: {},
+    telegram: bot("disconnecting"),
+    speech: false,
+    storage: saved("declined"),
+    wallet: wallet({ posts: 0, low: true, waitingSongs: 2 }),
+    room: { left: 3 * GB, low: true, live: true },
+  }),
+};
+/** The server could not read these, or they are not connected. */
+export const Unread: Story = {
+  name: "settings-unread",
+  render: settings({
+    ens: { content, check: "elsewhere" },
+    telegram: { state: "disconnected", generation: 0 } as State["telegram"],
+    storage: saved("unavailable"),
+    wallet: wallet(undefined),
+    room: { left: undefined, low: true, live: true },
+  }),
+};
+export const FeesAndFull: Story = {
+  name: "settings-fees-and-full",
+  render: settings({
+    wallet: wallet({ posts: 700, low: false, waitingSongs: 2 }, true),
+    room: { left: 0, low: true, live: true },
+  }),
+};
+
+const walletPage = (view: Web2PostingWalletView) => () => <PostingWalletPage onBack={act} wallet={view} />;
+export const Wallet: Story = { name: "settings-wallet", render: walletPage(wallet({ posts: 25_252, low: false })) };
 export const WalletLow: Story = {
   name: "settings-wallet-low",
-  render: settings(wallet({ posts: 12, low: true, waitingSongs: 0 })),
+  render: walletPage(wallet({ posts: 12, low: true, waitingSongs: 0 })),
 };
 export const WalletWaiting: Story = {
   name: "settings-wallet-waiting",
-  render: settings(wallet({ posts: 0, low: true, waitingSongs: 3 })),
+  render: walletPage(wallet({ posts: 0, low: true, waitingSongs: 2 })),
 };
 export const WalletFees: Story = {
   name: "settings-wallet-fees",
-  render: settings(wallet({ posts: 700, low: false, waitingSongs: 0 }, true)),
+  render: walletPage(wallet({ posts: 700, low: false, waitingSongs: 2 }, true)),
 };
-export const WalletFeesWaiting: Story = {
-  name: "settings-wallet-fees-waiting",
-  render: settings(wallet({ posts: 700, low: false, waitingSongs: 2 }, true)),
-};
-export const WalletUnread: Story = { name: "settings-wallet-unread", render: settings(wallet(undefined)) };
+export const WalletUnread: Story = { name: "settings-wallet-unread", render: walletPage(wallet(undefined)) };
 
-export const RoomLow: Story = { name: "settings-room-low", render: settings(room(3 * GB, true)) };
-export const RoomFull: Story = { name: "settings-room-full", render: settings(room(0, true)) };
-export const RoomUnread: Story = { name: "settings-room-unread", render: settings(room(undefined, true)) };
+const roomPage = (left: number | undefined, low: boolean) => () => <PostRoomPage onBack={act} room={{ left, low, live: true }} />;
+export const Room: Story = { name: "settings-room", render: roomPage(41 * GB, false) };
+export const RoomLow: Story = { name: "settings-room-low", render: roomPage(3 * GB, true) };
+export const RoomFull: Story = { name: "settings-room-full", render: roomPage(0, true) };
+export const RoomUnread: Story = { name: "settings-room-unread", render: roomPage(undefined, true) };
 
-export const Telegram: Story = { name: "settings-telegram", render: settings(() => <TelegramRow />) };
-export const TelegramPending: Story = {
-  name: "settings-telegram-pending",
-  render: settings(() => <TelegramRow pending onAdd={act} />),
+export const Storage: Story = {
+  name: "settings-storage",
+  render: () => <StorageStatusPage media={saved("ok", 128)} onBack={act} />,
 };
-export const TelegramReplacement: Story = {
-  name: "settings-telegram-replacement",
-  render: settings(() => <TelegramRow pending onAdd={act} onOpen={act} username={bot} />),
+export const StorageRefused: Story = {
+  name: "settings-storage-refused",
+  render: () => <StorageStatusPage media={saved("declined")} onBack={act} />,
 };
-export const TelegramOff: Story = {
-  name: "settings-telegram-off",
-  render: settings(() => <TelegramRow deliveryOff onOpen={act} />),
-};
-export const TelegramConnected: Story = {
-  name: "settings-telegram-connected",
-  render: settings(() => <TelegramRow onOpen={act} username={bot} />),
-};
-
-export const HandshakeRunning: Story = {
-  name: "settings-handshake-running",
-  render: settings(() => <HandshakeRow name="club.example-name" onOpen={act} redirectRunning />),
-};
-export const HandshakeNotRunning: Story = {
-  name: "settings-handshake-not-running",
-  render: settings(() => <HandshakeRow name="club.example-name" onOpen={act} redirectRunning={false} />),
-};
-export const EnsNotPublished: Story = {
-  name: "settings-ens",
-  render: settings(() => <EnsRow name={ens} onOpen={act} />),
-};
-export const EnsConnected: Story = {
-  name: "settings-ens-connected",
-  render: settings(() => <EnsRow check="found" content={content} name={ens} onOpen={act} />),
-};
-export const EnsAttention: Story = {
-  name: "settings-ens-attention",
-  render: settings(() => <EnsRow attention content={content} name={ens} onOpen={act} />),
+export const StorageError: Story = {
+  name: "settings-storage-error",
+  render: () => (
+    <StorageStatusPage
+      error={{ message: "Filebase check failed temporarily.", code: "media_storage_unavailable" }}
+      media={saved("ok", 128)}
+      onBack={act}
+    />
+  ),
 };

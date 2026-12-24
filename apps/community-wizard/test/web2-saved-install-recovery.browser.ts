@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { hostedWizardFixture } from "../../../test/fixtures/web2-hosted-wizard.ts";
 import { skipTelegramStep } from "./telegram-step.ts";
-import { openSettings } from "./web2-live.ts";
+import { openSettings, settingsRow } from "./web2-live.ts";
 
 // Off-host saved-install deadline recovery acceptance:
 // Reproduces the generation-2 saved-install startup deadline (TimeoutError ->
@@ -222,9 +222,7 @@ async function prepareGen2SavedInstallDeadline(
   await expect(
     page.getByText(/did not answer before the startup wait expired/),
   ).toHaveCount(0);
-  await expect(
-    page.getByRole("button", { name: "Add Telegram", exact: true }),
-  ).toHaveCount(0);
+  await expect(settingsRow(page, "Telegram")).toHaveCount(0);
 
   const stoppedState = await f.state();
   expect(stoppedState.installationApproved).toBe(true);
@@ -269,9 +267,7 @@ test("saved-install deadline shows error code, finishes the same approved plan o
       timeout: 15_000,
     });
     await openSettings(page);
-    await expect(
-      page.getByRole("button", { name: "Add Telegram", exact: true }),
-    ).toBeVisible();
+    await expect(settingsRow(page, "Telegram")).toContainText("Not connected");
 
     const liveState = await ctx.f.state();
     expect(liveState.observation?.state).toBe("running");
@@ -320,9 +316,7 @@ test("saved-install stopped screen reconciles external completion to live automa
       timeout: 15_000,
     });
     await openSettings(page);
-    await expect(
-      page.getByRole("button", { name: "Add Telegram", exact: true }),
-    ).toBeVisible();
+    await expect(settingsRow(page, "Telegram")).toContainText("Not connected");
     expect(withTelegram.posts.filter((p) => p.action === "install")).toHaveLength(1);
     expect(withTelegram.f.applies()).toBe(withTelegram.appliesAfterDeadline + 1);
     expect(withTelegram.f.broadcasts()).toBe(withTelegram.broadcastsAfterGen1);
@@ -358,12 +352,7 @@ test("saved-install stopped screen reconciles external completion to live and om
       withoutTelegram.heading("Your community is live"),
     ).toBeVisible({ timeout: 15_000 });
     await openSettings(page);
-    await expect(
-      page.getByRole("button", {
-        name: "Add Telegram",
-        exact: true,
-      }),
-    ).toHaveCount(0);
+    await expect(settingsRow(page, "Telegram")).toHaveCount(0);
     expect(
       withoutTelegram.posts.filter((p) => p.action === "install"),
     ).toHaveLength(1);

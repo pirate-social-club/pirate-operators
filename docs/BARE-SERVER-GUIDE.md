@@ -1758,7 +1758,7 @@ If a post or a removal is on its way during approval 4, the schedule repairs it:
 
 ### When network fees are high
 
-The site pays at most 0.03 gwei per unit of gas for a post. While the network asks for more, songs and videos wait. They are saved, and they go out by themselves once the fee falls, so nobody posts them again. A waiting song says “Waiting for lower fees.” In Settings, the “Posting wallet” row says “Network fees are too high.”, and adds “Posts are waiting.” when there are any. More money in the wallet does not help.
+The site pays at most 0.03 gwei per unit of gas for a post. While the network asks for more, songs and videos wait. They are saved, and they go out by themselves once the fee falls, so nobody posts them again. A waiting song says “Waiting for lower fees.” In Settings, the “Posting wallet” row says “Fees too high”. The page it opens says “Network fees are too high.”, and adds “Posts are waiting.” when there are any. More money in the wallet does not help.
 
 If the log says `publication_nonce_fee_too_low`, the network fee is above what one lost transaction may pay, and nobody can post until it falls. The site then sends that transaction again by itself. This can happen below 0.03 gwei, and then the row in Settings does not mention fees.
 
@@ -1777,7 +1777,7 @@ If somebody else may also have been on the server, they may have the storage key
 - Storage: at Filebase, [rotate the key pair of the account](#a-filebase-account-for-each-site). Here confirm the rotation at once, before the site has the new key, because the old one works until then. A file that is on its way may then stay unconfirmed for good, and no new post can be stored until the new key is entered.
 - Speech: delete the key at ElevenLabs and make a new one. Until the new one is entered, nothing that needs speech recognition works.
 
-Enter the new keys in Settings, in the rows “Filebase” and “ElevenLabs”, only when the reviewer says that the server is safe again, or they are lost in the same way.
+Enter the new keys in Settings, behind the rows “Filebase” (there choose “Replace token”) and “ElevenLabs”, only when the reviewer says that the server is safe again, or they are lost in the same way.
 
 ### Attach and check health
 
@@ -1885,7 +1885,7 @@ It must report `closed`. Until then no other community can be registered with th
 5. Open `/health?firstSong=wait` on the site. `firstSong` should become `ready`. The time for a first song was not measured. Look once a minute. A song check without a usable answer is repeated after 1, 2, 4, 8, 16 and 30 minutes and then hourly, for about a day. After one hour, tell the operator and do not post again.
 6. To test a restart, the administrator runs `sudo systemctl restart "$WEB_UNIT"` while nobody is live, and looks at the same post again. The site should answer in about a minute.
 7. Do the reboot check below once, on the first day.
-8. If a Telegram bot is connected, the community page links to it with “Practice on Telegram”, under Links. In the Wizard, open the bot’s name and choose “Open in Telegram”. The bot shows each line as text. [Voice examples](self-hosting/telegram-reference-clips.md) are optional.
+8. If a Telegram bot is connected, the community page links to it with “Practice on Telegram”, under Links. In the Wizard, open the Telegram row in Settings and choose “Open in Telegram”. The bot shows each line as text. [Voice examples](self-hosting/telegram-reference-clips.md) are optional.
 
 If a song says “Waiting for funds to post.”, the operator sends the publisher another 0.01 test ETH. The saved song is tried again by itself. The time was not measured. If it has not moved 15 minutes after the balance shows at the safe block, call the operator.
 
