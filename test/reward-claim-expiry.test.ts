@@ -555,7 +555,7 @@ test("pre-0024 database fails closed with reward_schema_migration_required, and 
   }
 });
 
-test("subject_conflict on an active credit never resurrects an already-expired credit into held", async () => {
+test("a refused scan changes neither an active credit nor an already-expired one", async () => {
   const f = await manualRewardsFixture();
   try {
     const [a, b] = f.principals;
@@ -573,7 +573,7 @@ test("subject_conflict on an active credit never resurrects an already-expired c
       "verified",
     );
 
-    // Singer B scans the same palm ("777") on the fresh offer: conflict holds ONLY the unexpired credit.
+    // Singer B scans the same palm ("777") on the fresh offer: the scan is refused and both credits stay.
     const intentB = await f.claims.intent(b);
     f.subjects.set("provider_2", "777");
     assert.equal(
@@ -587,7 +587,7 @@ test("subject_conflict on an active credit never resurrects an already-expired c
     const oldCredit = bCredits.find((c) => c.offer_id === "offer_old_01")!;
     const newCredit = bCredits.find((c) => c.offer_id === "offer_new_01")!;
     assert.equal(oldCredit.claim.status, "expired");
-    assert.equal(newCredit.claim.status, "subject_conflict");
+    assert.equal(newCredit.claim.status, "unclaimed");
   } finally {
     await f.dispose();
   }

@@ -40,7 +40,7 @@ Repeated activities collapse into each account's earliest one per offer. At
 most 500 accounts enter an offer; if more qualify, the earliest 500 enter, so
 an offer can always close and settle. Exact split
 arithmetic preserves the remainder in the ticket wallet. No-qualifier winnings
-stay there. Unclaimed and subject-conflict credits remain owed without expiry.
+stay there. Unclaimed credits remain owed until 30 days after the draw.
 Eligibility scans only publication blocks within that offer's advertised time
 window, anchored to a confirmed cutoff block. Its bounded scan does not grow
 with the age of the program. The trusted starting block must precede the offer.
@@ -54,7 +54,9 @@ source-qualified in PR78/79; normal Web2 mounting, retained capture/song produce
 and fresh V5 scored-source integration remain unfinished.
 
 Claim uses the existing status model: unclaimed -> verification_missing ->
-Very -> accepted, or subject_conflict with the amount held. A verification
+Very -> accepted. A scan of a palm linked elsewhere closes only that scan as
+subject_conflict; the credit stays unclaimed and can be scanned for again until
+its last day. A verification
 intent belongs to the authenticated account and captured wallet, has a fresh
 128-bit challenge and finite expiry, and is consumed atomically. The program
 scope is keccak256(abi.encode("pirate-manual-rewards-scope/2", programId, 6343)).
