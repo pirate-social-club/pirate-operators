@@ -192,7 +192,7 @@ export function WalletHub(props: WalletHubProps) {
 
       <Card>
         <CardHeader>
-          <Type variant="caption" class="text-sm">Balance</Type>
+          <span class="sr-only">Balance</span>
           <Type variant="display" as="p" class="break-all">
             {view().totalBalanceLabel ?? "—"}
           </Type>
@@ -200,6 +200,7 @@ export function WalletHub(props: WalletHubProps) {
         <CardContent class="flex gap-3">
           <Button
             class="flex-1"
+            variant="outline"
             leadingIcon={<IconArrowDown class="size-[18px]" />}
             disabled={view().actions.receive.disabled}
             onClick={openReceive}

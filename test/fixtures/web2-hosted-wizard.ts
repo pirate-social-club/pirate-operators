@@ -5,6 +5,7 @@ import { createWeb2Journal, web2Wire } from "../../apps/community-wizard/server/
 import { prepareWeb2WizardRegistration } from "../../apps/community-wizard/server/web2-publishing-setup.ts";
 import { createHostedEnrollmentClient } from "../../packages/community-setup/hosted-enrollment-client.ts";
 import { parseEnrollment, planDocument } from "../../packages/community/hosted-enrollment.ts";
+import { filebasePinLs } from "./filebase-pin-ls.ts";
 import { elevenLabsAccepts, elevenLabsInvalidKey } from "./elevenlabs.ts";
 import { operatorSigningFixture, availablePorts } from "./linux-web2-installation.ts";
 import { CommunityError } from "../../packages/community/common.ts";
@@ -547,10 +548,9 @@ export async function hostedWizardFixture(
       if (filebase.unavailable) return new Response("unavailable", { status: 503 });
       if (!filebase.accepted.has(token))
         return new Response("refused", { status: 401 });
-      const pins: Record<string, { Type: string }> = {};
-      for (let i = 0; i < filebase.accepted.get(token)!; i++)
-        pins["bafybeig" + String(i).padStart(40, "0")] = { Type: "recursive" };
-      return new Response(JSON.stringify({ Keys: pins }), { status: 200 });
+      const pins = Array.from({ length: filebase.accepted.get(token)! }, (_, i) =>
+        "bafybeig" + String(i).padStart(40, "0"));
+      return filebasePinLs(url, pins);
     };
     const elevenlabs = {
       accepted: new Set<string>(["sk_fixture_speech_preverified"]),

@@ -128,7 +128,7 @@ test.describe("ElevenLabs key replacement", () => {
       await expect(page.getByLabel("ElevenLabs key")).toHaveValue("");
 
       const before = f.elevenlabs.calls.length;
-      await button("Check saved key").click();
+      await button("Check again").click();
       await expect(heading("Your community is live")).toBeVisible();
       const used = f.elevenlabs.calls.slice(before).map(({ apiKey }) => apiKey);
       expect(used.length).toBeGreaterThan(0);
@@ -159,7 +159,8 @@ test.describe("ElevenLabs key replacement", () => {
 
       await w.save(badKey);
       await w.expectStillReplacing("That key didn’t work. Copy it again.");
-      await expect(button("Check again")).toHaveCount(0);
+      // The next press saves again. It does not check that save.
+      await expect(button("Save")).toBeEnabled();
 
       f.elevenlabs.accepted.add(newKey);
       refuse((path) => (path === "/v1/forced-alignment" ? elevenLabsMissingPermission("forced_alignment") : undefined));
@@ -202,12 +203,13 @@ test.describe("ElevenLabs key replacement", () => {
       await w.save(newKey);
       await w.expectStillReplacing("The service refused this address.");
       await expect(page.locator('[data-error-code="origin_not_admitted"]')).toBeVisible();
-      await expect(button("Check again")).toHaveCount(0);
+      // The next press saves again. It does not check that save.
+      await expect(button("Save")).toBeEnabled();
 
       // Through all of it the saved key is the one in use.
       expect(await w.generation()).toBe(1);
       await w.expectNoKeyShown();
-      await button("Check saved key").click();
+      await button("Check again").click();
       await expect(heading("Your community is live")).toBeVisible();
 
       // A key saved in another tab is not this save's success.
@@ -246,7 +248,7 @@ test.describe("ElevenLabs key replacement", () => {
           await w.expectStillReplacing(refusal.error);
           await expect(page.locator(`[data-error-code="${refusal.code}"]`)).toBeVisible();
           await expect(button("Save")).toHaveCount(0);
-          await expect(button("Check saved key")).toHaveCount(0);
+          await expect(button("Check again")).toHaveCount(1);
           await expect(page.getByLabel("ElevenLabs key")).toHaveValue("");
           await w.expectNoKeyShown();
         } else await expectUnconfirmed();
@@ -459,7 +461,7 @@ test.describe("ElevenLabs key replacement", () => {
         path === "/v1/user" ? undefined : path === "/v1/forced-alignment" ? undefined : elevenLabsMissingPermission("speech_to_text"),
       );
       await button(replaceHeading).click();
-      await button("Check saved key").click();
+      await button("Check again").click();
       await w.expectStillReplacing(why);
       await button("Back").click();
       await expect(heading("Your community is live")).toBeVisible();
@@ -472,7 +474,7 @@ test.describe("ElevenLabs key replacement", () => {
 
       // Turning the permission on is enough: the same key works again.
       f.elevenlabs.refusals.delete(savedKey);
-      await button("Check saved key").click();
+      await button("Check again").click();
       await expect(heading("Your community is live")).toBeVisible();
       await expect(w.row().getByRole("img", { name: "Connected" })).toBeVisible();
       expect(await w.generation()).toBe(1);

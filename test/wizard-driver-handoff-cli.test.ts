@@ -412,7 +412,7 @@ test("CLI subprocess generates all five STEP-ready.json files accepted by wizard
     ["Register your community", { ...selectedView, enrollmentStep: "approve" }],
     ["Install on this server", planView],
     ["Turn on publishing", runningView],
-    ["Turn on Study, Karaoke, and Dance", publishingView],
+    ["Turn on Study, Karaoke and Dance", publishingView],
     ["Your community is live", { ...publishingView, activation: { ...publishingView.activation, live: true, confirmedOnChain: true, transactionHash: h("activity") } }],
   ] as const;
   let index = 0;

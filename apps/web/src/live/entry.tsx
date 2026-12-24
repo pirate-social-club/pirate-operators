@@ -59,6 +59,7 @@ import { forgetEarlyReads } from "./early-read.ts";
 import { openingFeed } from "./opening-feed.ts";
 import "./style.css";
 import type { CommunityHostContext } from "../media/community-contracts.ts";
+import type { PostKinds } from "../media/post-page.tsx";
 import { DanceCommunityName, DancePublicationAvailable } from "../dance/publication-context.ts";
 import type { DanceProductionRoute } from "../dance/production.tsx";
 import { createLearningActionState } from "./learning-action-owner.ts";
@@ -229,7 +230,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     // Reads that nobody asked for and that failed, one after the other.
     [feedMisses, setFeedMisses] = createSignal(0),
     [composerInitialVideo, setComposerInitialVideo] = createSignal<{
-      readonly song: { readonly postId: string; readonly communityId: string };
+      readonly song?: { readonly postId: string; readonly communityId: string };
       readonly danceIntent?: "new_choreography";
     } | undefined>(),
     [rewardOffers, setRewardOffers] =
@@ -1979,10 +1980,15 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   // chooses it from New post; one who cannot gets it straight away. Once up,
   // only closing it, leaving the page or a changed session takes it down.
   const [liveChosen, setLiveChosen] = createSignal(false);
+  /** What the host typed for a live, while they look at another kind of post.
+   * It belongs to their session: a replaced one starts empty. */
+  const [liveTitle, setLiveTitle] = createSignal<{ csrf: string; text: string }>();
   createEffect(
     () => view() === "publish",
     (publishing) => {
-      if (!publishing) setLiveChosen(false);
+      if (publishing) return;
+      setLiveChosen(false);
+      setLiveTitle(undefined);
     },
   );
   const broadcast = createMemo<{ host: HostSession; chosen: boolean } | null>((prior) => {
@@ -2047,9 +2053,29 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     setLiveChosen(true);
   };
   const closeBroadcast = () => {
+    setLiveTitle(undefined);
     // Back to New post for a host who came from it and can still post there.
     if (broadcast()?.chosen && canOpenComposer()) setLiveChosen(false);
     else navigateInApp("/#/community");
+  };
+  /** The kinds of post above the title of a live, for a host who can post others. */
+  const liveKinds: PostKinds = {
+    available: () =>
+      broadcast()?.chosen && canOpenComposer()
+        ? [
+            ...(canPublishSong() ? (["song"] as const) : []),
+            ...(videoPublishing() ? (["video"] as const) : []),
+            "live",
+          ]
+        : [],
+    choose: (kind) => {
+      setComposerInitialVideo(kind === "video" ? {} : undefined);
+      setLiveChosen(false);
+      // The row is drawn again with the chosen form; the keyboard stays on it.
+      requestAnimationFrame(() =>
+        document.querySelector<HTMLElement>(`[data-post-kind="${kind}"]`)?.focus());
+    },
+    overStatus: () => false,
   };
   let composerScope = "",
     composerGeneration = "";
@@ -2285,9 +2311,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     ownerKey: null, join: null, joining: false, joinUncertain: false, error: null,
   }, { ownedWrite: true });
   let joinIntent = 0;
-  // As with Sign in, only the community's own no takes Join away.
+  // Most sites have no Join, so a read that failed does not offer it. Sign in stays.
   const membershipSupported = () =>
-    Boolean(boot() && capabilitiesReady() && capabilities()?.membership !== false);
+    Boolean(boot() && capabilitiesReady() && capabilities() && capabilities()!.membership !== false);
   const memberIdentity = () => {
     const config = boot(), current = settling() ? null : session();
     return membershipSupported() && !walletPage && config && current ? {
@@ -2723,7 +2749,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   const pageAsksToSignIn = () =>
     gate().kind === "signed-out" || practiceSignIn() !== null ||
     (gate().kind === "failed" && sessionStatus() === "unavailable") ||
-    (sessionStatus() === "ready" && !viewer() && (gateRoute() === "songs" || gateRoute() === "order"));
+    // A page that could not load does not ask, so the shell does.
+    (gate().kind !== "failed" && sessionStatus() === "ready" && !viewer() && (gateRoute() === "songs" || gateRoute() === "order"));
   const notificationsUnread = createUnreadNotifications({
     communityId: () => boot()?.communityId ?? "",
     authorId: () => session()?.authorId,
@@ -2755,7 +2782,10 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       // A failed load is a finished page: its own button must work.
       ready={!!boot() || gate().kind === "failed"}
       busy={busy() || settling()}
-      canSignIn={signInAvailable() && !liveWatchPostId() && !pageAsksToSignIn()}
+      // Also while the community could not load: the sheet then says so.
+      canSignIn={(gate().kind === "failed" ? signInPossible() : signInAvailable()) &&
+        !liveWatchPostId() && !pageAsksToSignIn()}
+      couldNotLoad={gate().kind === "failed"}
       accountHandle={accountHandle()}
       accountAvatarSrc={accountAvatarSrc()}
       composing={view() === "publish" && (gate().kind === "signed-out" || canOpenComposer() || Boolean(boot() && !settling() && session()?.liveHost === true))}
@@ -3050,6 +3080,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
               home={fullScreenHome() ? () => homePage(authors) : undefined}
               hash={fragment()}
               name={name()}
+              address={location.host}
               avatarSrc={communityAvatar()}
               bannerSrc={communityCover()}
               description={description()}
@@ -3105,6 +3136,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
               }}
               context={featureContext}
               onBack={backFromSong}
+              onHome={videoHome() ? () => navigateInApp("/#/") : undefined}
               onNavigate={navigateInApp}
               onLearningLink={navigateLearning}
               onSignIn={() => void startFreshSignIn()}
@@ -3247,6 +3279,11 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                     <LazyLiveBroadcastMount
                       host={host}
                       onClose={closeBroadcast}
+                      kinds={liveKinds}
+                      typedTitle={{
+                        read: () => (liveTitle()?.csrf === host.csrf ? liveTitle()!.text : ""),
+                        keep: (text) => setLiveTitle({ csrf: host.csrf, text }),
+                      }}
                       signIn={() => void startFreshSignIn()}
                       csrf={() => session()?.csrf ?? ""}
                     />

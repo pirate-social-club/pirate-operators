@@ -188,7 +188,7 @@ import type {
   RewardsProfile,
 } from "../packages/rewards/contracts.ts";
 import { REWARD_CLAIM_EXPIRY_MS } from "../packages/rewards/validation.ts";
-import { winningViews } from "../apps/web/src/wallet/established/winnings-model.ts";
+import { activityViews, claimCard } from "../apps/web/src/wallet/established/winnings-model.ts";
 import { rewardSummary } from "../apps/web/src/wallet/reward-status.ts";
 import {
   createSimulatedRewardExternals,
@@ -5024,7 +5024,8 @@ if (cmd[0] === "info") {
     const s2WalletExpired = (await (
       await rt.call("/api/rewards/wallet", { headers: { cookie: singer2.cookie } })
     ).json()) as RewardWalletView & { accountId: string };
-    assert.deepEqual(winningViews(s2CreditsExpired.items), []);
+    assert.equal(claimCard(s2CreditsExpired.items), null);
+    assert.deepEqual(activityViews(s2CreditsExpired.items).map(({ state }) => state), ["expired"]);
     assert.deepEqual(rewardSummary(s2WalletExpired, s2CreditsExpired.items), {
       earned: "0",
       pending: "0",

@@ -11,6 +11,7 @@ export {
 } from "@/components/forms/text-field/text-field";
 export {
   IconArrowLeft,
+  IconCaretRight,
   IconCheck,
   IconCheckCircle,
   IconClock,
@@ -19,6 +20,7 @@ export {
   IconImage,
   IconLink,
   IconMicrophone,
+  IconPlus,
   IconTelegramLogo,
   IconWarningCircle,
   IconX,

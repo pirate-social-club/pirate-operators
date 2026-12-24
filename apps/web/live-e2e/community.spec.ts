@@ -764,7 +764,7 @@ test("desktop uses reference sidebar and community-owned chrome; profile/setting
   await expect(nav).toBeVisible();
   for (const label of [
     "For You",
-    "Your Songs",
+    "Your songs",
     "Wallet",
     "Notifications",
     "Profile",
@@ -794,7 +794,7 @@ test("desktop uses reference sidebar and community-owned chrome; profile/setting
   ).toBeVisible();
   await tabs.getByRole("button", { name: "Songs", exact: true }).click();
   await expect(page.locator("[data-community-post]")).toHaveCount(1);
-  await nav.getByRole("link", { name: "Your Songs", exact: true }).click();
+  await nav.getByRole("link", { name: "Your songs", exact: true }).click();
   await expect(
     page.getByRole("heading", { name: "Your songs", exact: true }),
   ).toBeVisible();
@@ -985,7 +985,7 @@ test("mobile community, library, post and composer use the accepted route chrome
     await expect(footer).toBeVisible();
     for (const label of [
       "For You",
-      "Your Songs",
+      "Your songs",
       "Wallet",
       "Notifications",
       "Profile",
@@ -998,7 +998,7 @@ test("mobile community, library, post and composer use the accepted route chrome
       page.getByRole("navigation", { name: "Main navigation", exact: true }),
     ).toBeHidden();
     await footer
-      .getByRole("button", { name: "Your Songs", exact: true })
+      .getByRole("button", { name: "Your songs", exact: true })
       .click();
     await expect(
       page.getByRole("button", { name: "Open navigation", exact: true }),
@@ -1019,7 +1019,7 @@ test("mobile community, library, post and composer use the accepted route chrome
     await expect(
       page
         .getByRole("navigation", { name: "Community navigation" })
-        .getByRole("link", { name: "Your Songs", exact: true }),
+        .getByRole("link", { name: "Your songs", exact: true }),
     ).toHaveCount(0);
     await page.keyboard.press("Escape");
     await expect(
@@ -1638,7 +1638,7 @@ for (const width of [390, 1280]) {
     // Back and the sidebar ask as End live does, and the live goes on.
     const leave = [() => page.evaluate(() => history.back()),
       ...(width === 1280 ? [
-        () => page.getByRole("link", { name: "Your Songs", exact: true }).click(),
+        () => page.getByRole("link", { name: "Your songs", exact: true }).click(),
         () => page.getByRole("link", { name: "Wallet", exact: true }).click(),
       ] : [])];
     for (const out of [...leave, leave[0]!]) {

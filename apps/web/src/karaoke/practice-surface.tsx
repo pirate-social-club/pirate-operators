@@ -16,7 +16,7 @@ import { ActivityProgressHeader } from "../ui/activity-progress-header.tsx";
 import { ActivityResults } from "./activity-results.tsx";
 import { ActivityFooter } from "../ui/activity-footer.tsx";
 import { LearningActivityFrame } from "../ui/learning-activity-frame.tsx";
-import { ErrorState, type ErrorStateTone } from "../ui/error-state.tsx";
+import { ErrorState, StatusGlyph, type ErrorStateTone } from "../ui/error-state.tsx";
 import { karaokeResultsView, type KaraokeResultsSummary } from "./results-model.ts";
 import { getLyricDurationMs } from "../../../../packages/karaoke/karaoke-timing.ts";
 import { KaraokeLyricStage } from "./lyric-stage.tsx";
@@ -218,7 +218,12 @@ export function KaraokePracticeSurface(props: KaraokePracticeSurfaceProps) {
         error: false,
       };
     if (playbackIssue() && !props.playbackInterrupted && props.singingStatus === "active")
-      return { title: "Couldn’t play audio", tone: "failed", error: true };
+      return {
+        title: "Couldn’t play audio",
+        tone: "failed",
+        error: true,
+        icon: <StatusGlyph kind="failed" size="page" />,
+      };
     if (
       props.startError &&
       (props.singingStatus === undefined || props.singingStatus === "idle" || props.singingStatus === "error")

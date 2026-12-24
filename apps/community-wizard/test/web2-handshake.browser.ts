@@ -9,8 +9,7 @@ import type { Web2WizardView } from "../server/web2-setup.ts";
 const SPKI = "4d".repeat(32);
 const NAME = handshakeRecords({ hnsHostname: "club.hns-test", allowedSpkiSha256: [SPKI] }, "203.0.113.10");
 const ORIGIN = "https://songs.example.com";
-const RUNNING = "Redirect running";
-const NOT_RUNNING = "Redirect not running";
+const NOT_RUNNING = "Not running";
 /** Only a check from outside this server could say any of these. */
 const CLAIMS = /verified|online|connected|live at club/i;
 
@@ -133,7 +132,7 @@ test("Status gives both Handshake records to copy and only the server's own redi
     await page.goto(`${origin}/?setup=linux-web2`);
     const row = page.getByRole("region", { name: "Handshake name" });
     await expect(row).toContainText("club.hns-test");
-    await expect(row).toContainText(RUNNING);
+    await expect(row).not.toContainText(NOT_RUNNING);
     await expect(row).not.toContainText(CLAIMS);
 
     await row.getByRole("button", { name: "Records for club.hns-test" }).click();
@@ -158,15 +157,14 @@ test("Status gives both Handshake records to copy and only the server's own redi
     handshake = { ...NAME, redirectRunning: false };
     await page.reload();
     await expect(row).toContainText(NOT_RUNNING);
-    await expect(page.getByText(RUNNING)).toHaveCount(0);
     await row.getByRole("button", { name: "Records for club.hns-test" }).click();
     await expect(page.getByRole("region", { name: "TLSA record" })).toBeVisible();
 
-    // Without a report, the page says neither.
+    // The server gives no report while its entrance is not up: nothing redirects.
     handshake = NAME;
     await page.reload();
     await expect(row).toContainText("club.hns-test");
-    await expect(page.getByText(/redirect/i)).toHaveCount(0);
+    await expect(row).toContainText(NOT_RUNNING);
     handshake = null;
     await page.reload();
     await expect(page.getByText("songs.example.com")).toBeVisible();
@@ -200,7 +198,6 @@ for (const [title, handshake] of [
       const row = page.getByRole("region", { name: "Handshake name" });
       if (handshake) {
         await expect(row).toContainText("club.hns-test");
-        await expect(row).toContainText("Set on your server.");
         // It is part of the signed policy, so nothing here can change it.
         await expect(row.getByRole("button")).toHaveCount(0);
         await expect(row.getByRole("textbox")).toHaveCount(0);
