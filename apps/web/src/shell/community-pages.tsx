@@ -70,8 +70,8 @@ export interface CommunityPagesProps {
   feed: CommunityFeed | null;
   /** Reads the songs behind the ones in `feed`. Says whether there are more. */
   onSongsEnd?: () => Promise<boolean>;
-  /** The link names no song of `feed`. The Live page shows it instead of the song page. */
-  liveWatch?: boolean;
+  /** The song of this link, while the server has not said whether it exists. */
+  linkedSong?: { state: "reading" | "failed"; retry: () => void };
   session: CommunitySessionView | null;
   /** True until the first session read settles; `session` is not yet known. */
   sessionPending?: boolean;
@@ -615,13 +615,13 @@ export function CommunityPages(props: CommunityPagesProps) {
           </Show>
         </NotificationsPage>
       </Show>
-      <Show when={props.view === "song" && !props.liveWatch}>
+      <Show when={props.view === "song"}>
         <SongDetailScreen
           communityName={props.name}
           post={cardPost()}
           language={post()?.manifest.language}
-          loading={!props.feed && !props.error}
-          error={!props.feed && props.error}
+          loading={(!props.feed && !props.error) || props.linkedSong?.state === "reading"}
+          error={(!props.feed && props.error) || props.linkedSong?.state === "failed"}
           activities={songActivities()}
           earnActivities={songEarn()}
           menuActions={
@@ -652,7 +652,7 @@ export function CommunityPages(props: CommunityPagesProps) {
           }
           onBack={goBack}
           onOpenCommunity={() => props.onNavigate("/#/community")}
-          onRetry={props.onRefresh}
+          onRetry={props.linkedSong?.retry ?? props.onRefresh}
           extraContent={
             <>
               <Show when={props.integrations?.songOperator && songEdit()}>

@@ -95,7 +95,6 @@ import {
   danceUrl,
 } from "../shell/routing.ts";
 import { CommunityPages } from "../shell/community-pages.tsx";
-import { SongDetailScreen } from "../shell/song-detail-screen.tsx";
 import {
   acceptedJoin, createCommunityMembership, type MembershipState,
 } from "../shell/community-membership.ts";
@@ -271,16 +270,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   const openingFailed = () => linkFailed() || error() || sessionStatus() === "unavailable" ||
     (capabilitiesReady() && !capabilities());
   const [studyLesson, setStudyLesson] = createSignal<string | undefined>();
-  /** A link to a broadcast, or to a song older than the feed lists. If it is a
-   * song, it joins the feed and this lets it go. */
-  const liveWatchPostId = createMemo(() => {
-    const postId = fragment().startsWith("#song-") ? fragment().slice(6) : "";
-    const known = feed()?.posts;
-    return /^0x[0-9a-f]{64}$/.test(postId) && known &&
-      !known.some((post) => post.manifest.postId === postId)
-      ? postId
-      : undefined;
-  });
+  const [liveWatchPostId, setLiveWatchPostId] = createSignal<string | undefined>();
   /** The song a link asks for, until the server has said whether it exists. */
   const [songLookup, setSongLookup] = createSignal<
     { postId: string; state: "reading" | "failed" } | undefined
@@ -399,11 +389,23 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   );
   onCleanup(() => { sessionRead++; bootGeneration++; capabilitiesRead++; danceAuthority.dispose(); });
   createEffect(
-    () => ({ postId: liveWatchPostId(), currentFeed: feed() }),
-    ({ postId, currentFeed }) => {
-      if (!postId) setSongLookup(undefined);
-      else if (!currentFeed?.livePosts?.some((post) => post.postId === postId))
-        lookUpSong(postId);
+    () => ({ hash: fragment(), currentFeed: feed() }),
+    ({ hash, currentFeed }) => {
+      const postId = hash.startsWith("#song-") ? hash.slice(6) : "";
+      if (
+        /^0x[0-9a-f]{64}$/.test(postId) &&
+        currentFeed &&
+        !currentFeed.posts.some((post) => post.manifest.postId === postId)
+      ) {
+        // A broadcast, or a song older than the feed lists. If it is a song,
+        // it joins the feed and this runs again.
+        setLiveWatchPostId(postId);
+        if (!currentFeed.livePosts?.some((post) => post.postId === postId))
+          lookUpSong(postId);
+        return;
+      }
+      setLiveWatchPostId(undefined);
+      setSongLookup(undefined);
     },
   );
   const learningRoute = createMemo(() => {
@@ -3097,7 +3099,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
               communityId={boot()?.communityId ?? ""}
               feed={feed()}
               onSongsEnd={loadOlderSongs}
-              liveWatch={liveWatchPostId() !== undefined}
+              linkedSong={linkedSong()}
               session={session()}
               sessionPending={!sessionReady()}
               sessionEnded={sessionEnded()}
@@ -3310,15 +3312,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         {(postId) => (
           <DeferredFeatureBoundary
             feature="Live watch"
-            // The same wait as before the feed was there.
-            loadingFallback={
-              <SongDetailScreen
-                loading
-                communityName={name()}
-                onBack={backFromSong}
-                onOpenCommunity={() => navigateInApp("/#/community")}
-              />
-            }
+            loadingFallback={null}
             exitLabel="Back to community"
             onExit={() => navigateInApp("/#/community")}
           >

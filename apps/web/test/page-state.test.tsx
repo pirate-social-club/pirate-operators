@@ -37,8 +37,9 @@ interface Server {
   olderSong?: "there" | "fails" | "slow" | "removed";
   /** The answers about the community wait for this. */
   held?: Promise<void>;
-  /** A broadcast that the feed lists. */
+  /** A broadcast. The feed lists it, unless that has not caught up. */
   live?: "live" | "ended";
+  unlisted?: boolean;
 }
 
 let server: Server;
@@ -67,7 +68,7 @@ async function answer(input: RequestInfo | URL): Promise<Response> {
     if (server.community === "not-open") return fail(503, "community_registration_confirming");
   }
   const times = { startedAtMs: 1, replayUntilMs: Date.now() + 3_600_000, ...(server.live === "ended" ? { endedAtMs: 2 } : {}) };
-  const livePosts = server.live ? [{ schema: "pirate.community-live-post/1", postId: liveId, slug: "harbor-live",
+  const livePosts = server.live && !server.unlisted ? [{ schema: "pirate.community-live-post/1", postId: liveId, slug: "harbor-live",
     title: "Harbor Live", state: server.live, postUrl: "/posts/harbor-live/", ...times }] : [];
   if (url.pathname === "/api/live/posts")
     return Response.json({ schema: "pirate.community-live-posts/1", communityId: id, livePosts });
@@ -444,8 +445,8 @@ test.each([["removed", "removed"], ["unknown", undefined]] as const)("a song pag
 });
 
 // A link does not say whether it names a song or a broadcast. Ways the wait can
-// fail: it has the shape of a song; a broadcast is called gone while its page's
-// code loads; there is no way back; nothing is said to a screen reader; or the
+// fail: it has the shape of a song; while the Live page's code loads, a
+// broadcast is drawn as a song, or called gone where the feed does not list it; there is no way back; nothing is said to a screen reader; or the
 // wait stays behind the page that follows it.
 const holding = () => {
   let release!: () => void;
@@ -464,9 +465,14 @@ function watchFor(wrong: Record<string, () => boolean>) {
   return () => { look(); observer.disconnect(); return [...seen]; };
 }
 const songShape = () => host.querySelector("main[data-public-post-state] [data-list-skeleton-row]") !== null;
+const songPage = () => host.querySelector('main[data-public-post-state="content"]') !== null;
 const gone = () => text().includes("This post is gone");
 
-test.each(["live", "ended"] as const)("a link to a broadcast that is %s never shows a song page first", async (live) => {
+test.each([
+  ["a Live", { live: "live" }],
+  ["a replay", { live: "ended" }],
+  ["a Live that the feed does not list", { live: "live", unlisted: true }],
+] as const)("a link to %s never shows a song page first", async (_, broadcast) => {
   const feed = holding(), code = holding();
   let asked = false;
   vi.doMock("../src/media/live-watch.tsx", async () => {
@@ -475,8 +481,8 @@ test.each(["live", "ended"] as const)("a link to a broadcast that is %s never sh
     return vi.importActual("../src/media/live-watch.tsx");
   });
   try {
-    await open(`/#song-${liveId}`, { live, held: feed.held });
-    const wrong = watchFor({ "the shape of a song": songShape, "This post is gone": gone });
+    await open(`/#song-${liveId}`, { ...broadcast, held: feed.held });
+    const wrong = watchFor({ "the shape of a song": songShape, "a song page": songPage, "This post is gone": gone });
     await vi.waitFor(() => expect(host.querySelector("main")).not.toBeNull(), { timeout: 30_000, interval: 50 });
     await turn(200);
     const beforeFeed = { waiting: waiting() !== null, canGoBack: canGoBack() };
@@ -486,7 +492,7 @@ test.each(["live", "ended"] as const)("a link to a broadcast that is %s never sh
     const beforeCode = { waiting: waiting() !== null, canGoBack: canGoBack() };
     code.release();
     await vi.waitFor(() =>
-      expect(host.querySelector(`[data-live-watch][data-live-broadcast-state="${live}"]`)).not.toBeNull(),
+      expect(host.querySelector(`[data-live-watch][data-live-broadcast-state="${broadcast.live}"]`)).not.toBeNull(),
     { timeout: 30_000, interval: 50 });
     expect(wrong()).toEqual([]);
     expect(beforeFeed).toEqual({ waiting: true, canGoBack: true });
