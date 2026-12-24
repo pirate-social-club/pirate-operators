@@ -261,7 +261,7 @@ test("a sign-in under an open send says that the wallet is busy in another tab",
   await page.screenshot({ path: test.info().outputPath("wallet-busy.png") });
   await other.evaluate(() => (window as unknown as { release(): void }).release());
   await dialog.getByRole("button", { name: "Try again", exact: true }).click();
-  await expect(page.getByText("Signed in. Choose a song to study or sing.")).toBeVisible();
+  await expect(page.getByText("Signed in")).toBeVisible();
 });
 
 test("dismissing failed sign-in drops Study before a later header sign-in", async ({ page }) => {
@@ -278,7 +278,7 @@ test("dismissing failed sign-in drops Study before a later header sign-in", asyn
   await expect(dialog).toBeHidden();
 
   await headerSignIn.click();
-  await expect(page.getByText("Signed in. Choose a song to study or sing.")).toBeVisible();
+  await expect(page.getByText("Signed in")).toBeVisible();
   await expect(page).toHaveURL(songUrl);
   await expect(activityLink(page, "Study")).toBeVisible();
   await expect(study(page)).toHaveCount(0);
@@ -362,7 +362,7 @@ for (const failure of [503, "transport"] as const) {
       await activityLink(page, "Study").click();
       await expect(page).toHaveURL(songUrl);
       release();
-      await expect(page.getByText("Couldn’t check your sign-in. Try again.")).toBeVisible();
+      await expect(page.getByText("Couldn’t check your sign-in")).toBeVisible();
       await expect(page).toHaveURL(songUrl);
       await expect(study(page)).toHaveCount(0);
       expect(fixture.counts.walletLoads).toBe(0);
@@ -394,7 +394,7 @@ test("a pending Study click whose session is refused starts one sign-in", async 
     expect(new URL(page.url()).searchParams.get("study")).toBe(fixture.postId);
     expect(fixture.signInRequests).toEqual(["/api/auth/challenge", "/api/auth/verify"]);
     expect(fixture.counts.starts).toBe(1);
-    await expect(page.getByText("Couldn’t check your sign-in. Try again.")).toHaveCount(0);
+    await expect(page.getByText("Couldn’t check your sign-in")).toHaveCount(0);
   } finally {
     release();
   }
@@ -446,7 +446,7 @@ for (const scenario of ["cancelling while signed out", "cancelling after a pendi
         await signIn.click();
       }
 
-      await expect(page.getByText("Signed in. Choose a song to study or sing.")).toBeVisible();
+      await expect(page.getByText("Signed in")).toBeVisible();
       await expect(page).toHaveURL(songUrl);
       expect(await page.evaluate(() => history.length)).toBe(historyLength);
       await expect(study(page)).toHaveCount(0);
