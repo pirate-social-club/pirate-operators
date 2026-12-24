@@ -354,7 +354,7 @@
     "test/operator-signing-helper-cli.test.ts": 5.596,
     "test/operator-signing-preflight.test.ts": 0.052,
     "test/operator-store-long-prefix.test.ts": 0.455,
-    "test/operator-tools-smoke.test.ts": 0.348,
+    "test/operator-tools-smoke.test.ts": 15.18,
     "test/operator-tools.test.ts": 15.645,
     "test/operator-tx-withheld.test.ts": 9.764,
     "test/outdated-posts-edges.test.ts": 38.893,

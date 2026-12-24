@@ -175,7 +175,9 @@ test("the smoke table names every packaged command", () => {
 test("every packaged command gives its stated answer from the checkout", { timeout: 300_000 }, async t => {
   const home = await mkdtemp(join(tmpdir(), "operator-home-"));
   t.after(() => rm(home, { recursive: true, force: true }));
-  await compareStops(t, path => run(process.execPath, [path], { cwd: root, timeout: 60_000, env: { PATH: "/usr/bin:/bin", HOME: home } })
+  // The same variables as in the packed run, where bubblewrap adds PWD.
+  const env = { PATH: "/usr/bin:/bin", HOME: home, PWD: root };
+  await compareStops(t, path => run(process.execPath, [path], { cwd: root, timeout: 60_000, env })
     .then(o => ({ ...o, code: 0 }), (e: Ended) => e));
 });
 
