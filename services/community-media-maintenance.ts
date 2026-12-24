@@ -166,9 +166,30 @@ const PINNED_RETRY_MS = 24 * 60 * 60_000;
 const nextTrim = new Map<string, number>();
 const triedAt = (record: MediaRecord) => nextTrim.get(record.id) ?? 0;
 
-async function inStorage(service: CommunityMedia, record: MediaRecord, limit: AbortSignal) {
-  const signal = AbortSignal.any([limit, AbortSignal.timeout(STORAGE_ASK_MS)]);
-  const storage = await storageHolds(service, record.videoPost!, signal);
+/** Ends the wait after this time, also when the work does not heed its signal. A
+ * signal alone is not enough: Node may discard one made of others before it fires. */
+async function within<T>(ms: number, work: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const stop = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const ended = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      const error = new Error("video_trim_time_over");
+      stop.abort(error);
+      reject(error);
+    }, Math.max(0, ms));
+  });
+  try {
+    return await Promise.race([work(stop.signal), ended]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function inStorage(service: CommunityMedia, record: MediaRecord, end: number) {
+  const storage = await within(
+    Math.min(STORAGE_ASK_MS, end - performance.now()),
+    (signal) => storageHolds(service, record.videoPost!, signal),
+  ).catch(() => "unavailable" as const);
   if (storage === "held") return true;
   console.warn(
     JSON.stringify({
@@ -179,16 +200,17 @@ async function inStorage(service: CommunityMedia, record: MediaRecord, limit: Ab
   );
   return false;
 }
-async function pinnedCopyReads(service: CommunityMedia, record: MediaRecord, limit: AbortSignal) {
+async function pinnedCopyReads(service: CommunityMedia, record: MediaRecord, end: number) {
   const { uri, sha256, byteLength } = record.videoPost!.video;
   try {
     const { transport } = service.ports.video!.reads;
-    await fetchPublicIpfs(uri, sha256, byteLength, (request) => {
-      const bounded = new Request(request, {
-        signal: AbortSignal.any([request.signal, limit]),
-      });
-      return transport ? transport(bounded) : fetch(bounded);
-    });
+    await within(end - performance.now(), (limit) =>
+      fetchPublicIpfs(uri, sha256, byteLength, (request) => {
+        const bounded = new Request(request, {
+          signal: AbortSignal.any([request.signal, limit]),
+        });
+        return transport ? transport(bounded) : fetch(bounded);
+      }));
     return true;
   } catch (error) {
     console.warn(
@@ -209,11 +231,11 @@ async function trimOne(service: CommunityMedia, due: MediaRecord[]) {
   const [record] = due.sort((a, b) => triedAt(a) - triedAt(b));
   if (!record) return;
   nextTrim.set(record.id, service.ports.now() + PINNED_RETRY_MS);
-  const limit = AbortSignal.timeout(TRIM_MS);
+  const end = performance.now() + TRIM_MS;
   if (
-    !(await inStorage(service, record, limit)) ||
-    !(await pinnedCopyReads(service, record, limit)) ||
-    !(await inStorage(service, record, limit))
+    !(await inStorage(service, record, end)) ||
+    !(await pinnedCopyReads(service, record, end)) ||
+    !(await inStorage(service, record, end))
   )
     return;
   try {
