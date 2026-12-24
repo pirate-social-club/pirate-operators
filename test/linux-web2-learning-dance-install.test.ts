@@ -335,6 +335,9 @@ async function startLocalAnvil(port: number) {
       String(CHAIN_ID),
       "--timestamp",
       String(initialTimestamp),
+      // A real endpoint answers for old blocks. Anvil forgets them after a few thousand.
+      "--max-persisted-states",
+      "20000",
       "--silent",
     ],
     { stdio: ["ignore", "pipe", "pipe"] },
