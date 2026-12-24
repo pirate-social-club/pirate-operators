@@ -12,6 +12,7 @@ import {
   type CommunityAddress,
   type NameKind,
 } from "./setup/community-address.tsx";
+import { Spinner } from "./design-system.ts";
 import { createWeb2SigningWindow } from "./web2-signing-window.ts";
 import {
   advancePublishingClockAnchor,
@@ -2430,9 +2431,9 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                         onBack={() => go("speech")}
                         title="Connect your wallet"
                       />
-                      <p class="text-base leading-6 text-muted-foreground" role="status">
-                        Waiting for network confirmation…
-                      </p>
+                      <div class="flex justify-center py-8">
+                        <Spinner class="size-14 text-primary" label="Waiting for network confirmation" />
+                      </div>
                     </SetupShell>
                   </Match>
                   <Match when={refusedWallet()}>

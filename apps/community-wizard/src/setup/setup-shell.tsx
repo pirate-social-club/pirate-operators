@@ -53,7 +53,7 @@ export interface SetupShellProps {
 export function SetupShell(props: ParentProps<SetupShellProps>) {
   return (
     <div class="relative flex min-h-dvh flex-col bg-background text-foreground antialiased">
-      <header class="flex h-16 shrink-0 items-center gap-3 border-b border-border-soft px-5 lg:px-8">
+      <header class={cn("flex h-16 shrink-0 items-center gap-3 border-b border-border-soft px-5 lg:px-8", props.step && "max-lg:hidden")}>
         <PirateBrandMark class="size-8 rounded-md" />
         <span class="text-[15px] font-medium leading-5 text-muted-foreground">Community setup</span>
       </header>
@@ -70,9 +70,8 @@ export function SetupShell(props: ParentProps<SetupShellProps>) {
         {(step) => (
           // From lg (1024 px): the step rail beside the page, whose column can
           // shrink (min-w-0) where rail, padding and 560 px content exceed the
-          // width. Narrower: the same steps wrap across two compact rows above
-          // the page, so forms keep full content width and tall recovery
-          // actions stay inside a 390x844 phone view.
+          // width. Narrower: one bar with Back, the step's name and its count,
+          // over a line of segments, one for each step.
           <div class="flex flex-1 flex-col lg:flex-row">
             <SetupRail step={step()} />
             <main class="flex min-w-0 flex-1 px-5 pb-8 pt-5 lg:px-24 lg:py-[72px]">
@@ -98,9 +97,9 @@ export function SetupRail(props: { step: RailStep }) {
   return (
     <nav
       aria-label="Setup steps"
-      class="shrink-0 border-b border-border-soft px-3 py-2.5 lg:w-[280px] lg:border-b-0 lg:border-e lg:px-6 lg:py-12"
+      class="shrink-0 border-border-soft max-lg:relative max-lg:px-5 max-lg:pt-[60px] lg:w-[280px] lg:border-e lg:px-6 lg:py-12"
     >
-      <ol class="flex flex-wrap gap-1 lg:flex-col">
+      <ol class="flex gap-1 lg:flex-col">
         <For each={steps()}>
           {(step, index) => {
             const state = () =>
@@ -109,15 +108,16 @@ export function SetupRail(props: { step: RailStep }) {
               <li
                 aria-current={state() === "current" ? "step" : undefined}
                 class={cn(
-                  "flex min-w-0 items-center gap-2 rounded-lg px-2 py-1.5 text-sm leading-5 lg:gap-3 lg:px-3 lg:py-2.5 lg:text-[15px]",
-                  state() === "current" && "bg-card font-semibold",
-                  state() === "todo" && "text-muted-foreground",
+                  "flex min-w-0 items-center max-lg:h-1 max-lg:flex-1 max-lg:rounded-full lg:gap-3 lg:rounded-lg lg:px-3 lg:py-2.5 lg:text-[15px] lg:leading-5",
+                  state() === "current" ? "font-semibold max-lg:bg-primary lg:bg-card" : "max-lg:relative",
+                  state() === "done" && "max-lg:bg-primary/45",
+                  state() === "todo" && "text-muted-foreground max-lg:bg-secondary",
                 )}
               >
                 <span
                   aria-hidden="true"
                   class={cn(
-                    "flex size-6 shrink-0 items-center justify-center rounded-full text-[13px] leading-4 lg:size-7",
+                    "flex size-7 shrink-0 items-center justify-center rounded-full text-[13px] leading-4 max-lg:hidden",
                     state() === "done" && "bg-primary-subtle text-primary-text",
                     state() === "current" && "bg-primary font-semibold text-primary-foreground",
                     state() === "todo" && "border border-border font-medium",
@@ -129,10 +129,20 @@ export function SetupRail(props: { step: RailStep }) {
                 </span>
                 <Show
                   when={state() === "done" && reopen(step)}
-                  fallback={<span>{nav.labels?.[step] ?? LABELS[step]}</span>}
+                  fallback={
+                    <span
+                      class={
+                        state() === "current"
+                          ? "max-lg:absolute max-lg:inset-x-16 max-lg:top-0 max-lg:flex max-lg:h-14 max-lg:items-center max-lg:justify-center"
+                          : "max-lg:sr-only"
+                      }
+                    >
+                      {nav.labels?.[step] ?? LABELS[step]}
+                    </span>
+                  }
                 >
                   {(open) => (
-                    <button class="cursor-pointer text-start hover:underline underline-offset-4" onClick={open()} type="button">
+                    <button class="cursor-pointer text-start underline-offset-4 hover:underline max-lg:absolute max-lg:inset-x-0 max-lg:-top-3 max-lg:h-7 max-lg:text-[0]" onClick={open()} type="button">
                       {nav.labels?.[step] ?? LABELS[step]}
                     </button>
                   )}
@@ -169,7 +179,7 @@ export function SetupBack(props: { onBack?: () => void }) {
       {(back) => (
         <Button
           aria-label="Back"
-          class="size-10 border border-border-soft"
+          class="size-10 border-border-soft lg:border"
           onClick={back()}
           size="icon"
           variant="ghost"
@@ -206,15 +216,14 @@ function LineText(props: { line: string | SetupLinkLine }) {
 export function SetupHeading(props: SetupHeadingProps) {
   return (
     <div class="flex flex-col gap-5">
-      <Show when={props.count} fallback={<SetupBack onBack={props.onBack} />}>
-        {(count) => (
-          <div class="flex min-h-10 items-center justify-between">
-            <span>
-              <SetupBack onBack={props.onBack} />
-            </span>
-            <span class="text-sm leading-5 text-muted-foreground">{count()}</span>
-          </div>
-        )}
+      <Show when={props.count || props.onBack}>
+        {/* Below lg this row lies on the bar that names the step. */}
+        <div class="flex min-h-10 items-center justify-between max-lg:[nav~main_&]:pointer-events-none max-lg:[nav~main_&]:absolute max-lg:[nav~main_&]:inset-x-5 max-lg:[nav~main_&]:top-0 max-lg:[nav~main_&]:h-14 max-lg:[nav~main_&]:*:pointer-events-auto">
+          <span class="max-lg:-ms-2.5">
+            <SetupBack onBack={props.onBack} />
+          </span>
+          <span class="text-sm leading-5 text-muted-foreground">{props.count}</span>
+        </div>
       </Show>
       <div class="flex flex-col gap-2">
         <Type as="h1" class="text-[32px] leading-10 tracking-[-0.025em]" variant="h1">
