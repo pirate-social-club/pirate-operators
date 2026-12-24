@@ -295,7 +295,8 @@ test("the host's page reads no wallet, and only the service's answer opens the c
     },
   );
   await appears(() => ui.button("Copy payment link"), "the link");
-  await advance(20_000);
+  // A few lost answers. After more of them the page asks only once a minute.
+  await advance(5_000);
   expect(ui.button("Open camera")).toBeUndefined();
   expectNothingToPay(ui.button);
 

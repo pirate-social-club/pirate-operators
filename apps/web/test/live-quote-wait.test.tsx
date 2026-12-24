@@ -173,7 +173,8 @@ test("a late answer of an older check does not put Pay back over the offered amo
     locks: { request: (_: string, __: unknown, work: (lock: object) => unknown) => work({}) },
   }));
   const ui = start(sponsor(payment), {});
-  await appears(() => ui.button("Pay"), "pay offered");
+  // Pay is on screen, but off, while the first look is still going on.
+  await appears(() => ui.button("Pay")?.disabled === false, "pay offered");
   hold = true;
   document.dispatchEvent(new Event("visibilitychange"));
   await appears(() => late, "the older check");
