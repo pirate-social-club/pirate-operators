@@ -929,15 +929,17 @@ function web2PrivateDanceV2Factory(
       503,
     );
     // Only shown, and asked before a post: posting proves its song by itself.
-    const songFacts = createDancePublishedSongFactsByPostId({
-      db: env.DB,
-      config: captured,
-      reads: publicReads,
-      currentConfiguration: freshConfig,
-      ...(proofs ? { provedSong: provedSong(proofs.kept, env.DB, captured, publicReads) } : {}),
-    });
-    const songByPostId: typeof songFacts = (postId) =>
-      proofs?.kept("songfacts", postId, captured, () => songFacts(postId)) ?? songFacts(postId);
+    const songFacts = (standsOn?: (provedAt: number) => void) =>
+      createDancePublishedSongFactsByPostId({
+        db: env.DB,
+        config: captured,
+        reads: publicReads,
+        currentConfiguration: freshConfig,
+        ...(proofs ? { provedSong: provedSong(proofs.kept, env.DB, captured, publicReads, standsOn) } : {}),
+      });
+    const songByPostId: ReturnType<typeof songFacts> = (postId) =>
+      proofs?.kept("songfacts", postId, captured, (standsOn) => songFacts(standsOn)(postId)) ??
+      songFacts()(postId);
     return createPrivatePracticeDance({
       ...(proofs?.showing ? { keptSongs: proofs.kept } : {}),
       db: env.DB,
@@ -967,9 +969,18 @@ function web2PrivateDanceV2Factory(
   };
 }
 const provedSong =
-  (kept: KeptSongProofs, db: D1Database, config: CommunityConfig, reads: PublicReadPorts) =>
+  (
+    kept: KeptSongProofs,
+    db: D1Database,
+    config: CommunityConfig,
+    reads: PublicReadPorts,
+    provedAt?: (at: number) => void,
+  ) =>
   (postId: string) =>
-    kept("song", postId, config, () => publicSongs(db, config, reads, postId), (songs) => songs.length === 1);
+    kept("song", postId, config, () => publicSongs(db, config, reads, postId), {
+      proved: (songs) => songs.length === 1,
+      ...(provedAt ? { provedAt } : {}),
+    });
 const songProofs = (env: CommunityEnv) =>
   env.PUBLIC_RESULTS &&
   keptSongProofs({ store: env.PUBLIC_RESULTS, db: env.DB, background: env.LIVE_WAIT_UNTIL ?? (() => {}) });

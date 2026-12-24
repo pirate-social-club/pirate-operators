@@ -13,7 +13,7 @@
 //    somebody else, or to nobody signed in.
 // Every run writes its request times to <page>-<run>.json. The bodies are
 // fixtures, so this measures the page and not the server.
-import { devices, expect, test, type Page } from "@playwright/test";
+import { devices, expect, test, type Locator, type Page } from "@playwright/test";
 import { readFile, writeFile } from "node:fs/promises";
 import { extname, resolve } from "node:path";
 import { fixtureOwner } from "./account-fixture.ts";
@@ -145,6 +145,11 @@ async function serve(page: Page) {
   return state;
 }
 
+/** `waitFor` looks only every half second in the end, which is no measure. */
+async function shown(what: Locator) {
+  while (!(await what.isVisible())) await new Promise((done) => setTimeout(done, 20));
+}
+
 const PAGES = [
   { name: "study", path: `/?study=${postId}`, usable: (page: Page) => page.getByText("Hold me close").first() },
   { name: "dance", path: `/dance/${communityId}/posts/${postId}`, usable: (page: Page) => page.getByRole("button", { name: /^Open Dance 1/ }) },
@@ -158,11 +163,11 @@ for (const { name, path, usable } of PAGES)
       await page.goto("about:blank");
       Object.assign(state, { cold: run === "cold", rows: [], began: Date.now() });
       await page.goto(origin + path, { waitUntil: "commit" });
-      await usable(page).waitFor();
+      await shown(usable(page));
       const usableMs = Date.now() - state.began, before = state.rows.map((row) => row.path);
       let newDanceMs: number | undefined;
       if (name === "dance") {
-        await page.getByRole("button", { name: "New dance" }).waitFor();
+        await shown(page.getByRole("button", { name: "New dance" }));
         newDanceMs = Date.now() - state.began;
         // Offering to post waits for the server's own check of this member and song.
         expect(state.rows.map((row) => row.path)).toContain(`POST /api/media/songs/${postId}/preflight`);
@@ -172,7 +177,7 @@ for (const { name, path, usable } of PAGES)
       await writeFile(info.outputPath(`${name}-${run}.json`), JSON.stringify(measured, null, 2));
       if (name === "wallet") expect(before).toContain("GET /api/rewards/wallet");
       // Study does not wait for that answer either, but its own reads take longer:
-      // the session is asked for again after the lesson, never beside it.
+      // after a new lesson the session is asked for again.
       if (name !== "study" && before.includes("GET /api/capabilities")) late.push(run);
     }
     expect(late).toEqual([]);

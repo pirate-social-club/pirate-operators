@@ -166,8 +166,9 @@ test(
       base = "/api/study/lessons/" + id;
     // Ways this can fail: the song is proved again although the feed just did; a
     // withdrawn song can still be opened or started from the kept proof; a lesson
-    // starts on a kept proof; a wrong guess at the configuration decides a lesson; a page whose session was replaced
-    // gets the lesson, which Study's page now asks for beside its session check.
+    // starts on a kept proof; a wrong guess at the configuration decides
+    // a lesson; a page whose session was replaced gets the lesson, which Study's
+    // page now asks for beside its session check.
     await t.test("a song proved a moment ago opens Study, and a replaced session does not", async () => {
       const latest = "/api/study/lessons?song=" + encodeURIComponent(JSON.stringify(song)),
         songPath = "/api/study/song?postId=" + postId,
@@ -284,25 +285,28 @@ test(
     }
     assert.equal(lesson.status, "completed");
     assert.equal(speechCalls, lesson.progress.total);
-    // Ways this can fail: reading a finished lesson fetches or stores its result
-    // for a reward on the kept configuration, or on one the chain no longer has.
-    await t.test("a finished lesson's result is stored only after a live read of the configuration", async () => {
-      const count = () => app.db.prepare("SELECT count(*) n FROM karaoke_state WHERE key LIKE 'studyV5RewardResult:%'").first<number>("n"),
-        forget = () => app.db.prepare("DELETE FROM karaoke_state WHERE key LIKE 'studyV5RewardResult:%'").run(),
-        at = Date.now();
-      assert.equal(await count(), 1);
-      await forget();
+    // Ways this can fail: reading a finished lesson asks the operator for its
+    // signed result on the kept configuration, or on one the chain no longer has.
+    await t.test("a finished lesson's result is asked for only after a live read of the configuration", async () => {
+      const at = Date.now(), operator = app.env.KARAOKE_OPERATOR!, asked: number[] = [];
+      app.env.KARAOKE_OPERATOR = {
+        fetch: (input: RequestInfo | URL, init?: RequestInit) => {
+          if (new URL(new Request(input, init).url).pathname.endsWith("/result")) asked.push(f.chain.rpcMethods.length);
+          return operator.fetch(input, init);
+        },
+      } as typeof operator;
       app.env.PUBLIC_RESULTS = createPublicResults(() => at);
       app.env.PUBLIC_RESULTS.put(`authority:${config.communityId}`, { history: [{ ...config, name: "Another" }] }, at);
       assert.equal((await get(base)).status, 200);
-      assert.equal(await count(), 0, "nothing is stored under another configuration");
+      assert.deepEqual(asked, [], "nothing is asked under another configuration");
       app.env.PUBLIC_RESULTS = createPublicResults(() => at);
       await ok(await app.fetch("/api/feed"));
       const chain = f.chain.rpcMethods.length;
       assert.equal((await get(base)).status, 200);
-      assert.ok(f.chain.rpcMethods.length > chain, "the chain is asked before the result is");
-      assert.equal(await count(), 1);
+      assert.equal(asked.length, 1);
+      assert.ok(asked[0]! > chain, "the chain is asked before the result is");
       app.env.PUBLIC_RESULTS = undefined;
+      app.env.KARAOKE_OPERATOR = operator;
     });
     assert.deepEqual(await ok(await post(base + "/publication", {})), {
       state: "private",
