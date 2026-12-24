@@ -122,6 +122,49 @@ test("a running Live keeps up with a slow and with a failing chain", { timeout: 
 
   // A new process: nothing is kept yet.
   env.PUBLIC_RESULTS = createPublicResults(() => Date.now() + later);
+  // Watch the store from outside: what is kept for the running Live, and what ends it.
+  type Kept = { value: unknown; verifiedAt: number };
+  const watched = env.PUBLIC_RESULTS as unknown as {
+      entries: Map<string, Kept>; keep(key: string, entry: Kept): void; refuse(key: string, since: number): void;
+      drop(key: string): void; check(key: string, ...rest: unknown[]): Promise<unknown> },
+    liveKey = `runninglive:${communityId}`, story: string[] = [], failures = new Map<string, number>(), launched = Date.now(),
+    at = () => `${Math.round((Date.now() - launched) / 1000)}s`,
+    newest = async () => {
+      const block = (await chain.rpc("eth_getBlockByNumber", ["latest", false])) as { timestamp: string };
+      return Math.round(Date.now() / 1000 - Number(block.timestamp));
+    };
+  let lastGood = 0, mostEntries = 0, reportedLoss = false;
+  const { keep, refuse, drop, check } = watched;
+  watched.keep = function (key, entry) {
+    const before = this.entries.has(liveKey);
+    keep.call(this, key, entry);
+    mostEntries = Math.max(mostEntries, this.entries.size);
+    if (key === liveKey && this.entries.get(key) === entry) lastGood = entry.verifiedAt;
+    else if (before && !this.entries.has(liveKey)) story.push(`${at()} evicted by ${key.split(":")[0]} at ${this.entries.size} entries`);
+  };
+  watched.refuse = function (key, since) {
+    const before = this.entries.has(liveKey);
+    refuse.call(this, key, since);
+    if (key === liveKey && before && !this.entries.has(liveKey)) story.push(`${at()} refused`);
+  };
+  watched.drop = function (key) { if (key === liveKey) story.push(`${at()} dropped`); drop.call(this, key); };
+  watched.check = async function (key, ...rest) {
+    try { return await check.call(this, key, ...rest); }
+    catch (error) {
+      const cause = (error as { cause?: { code?: string; message?: string } }).cause,
+        why = cause?.code ?? cause?.message?.split("\n")[0] ?? String(error);
+      if (key === liveKey && !failures.has(why)) story.push(`${at()} first renewal that failed with ${why}`);
+      if (key === liveKey) failures.set(why, (failures.get(why) ?? 0) + 1);
+      throw error;
+    }
+  };
+  const explain = async (status: number) => {
+    if (status !== 503 || reportedLoss) return;
+    reportedLoss = true;
+    const held = watched.entries.get(liveKey);
+    story.push(`${at()} first 503: entry ${held ? `still there, ${Math.round((Date.now() - held.verifiedAt) / 1000)}s old` : "gone"}, ` +
+      `last good renewal ${Math.round((Date.now() - lastGood) / 1000)}s ago, newest block ${await newest()}s old, ${watched.entries.size} entries`);
+  };
   env.LIVE_WAIT_UNTIL = (work) => {
     background.add(work);
     void work.catch(() => {}).finally(() => background.delete(work));
@@ -138,6 +181,7 @@ test("a running Live keeps up with a slow and with a failing chain", { timeout: 
       [response.status, ((await response.json()) as { error?: string }).error] as const,
     timed = async (kind: string, ask: () => Promise<Response>) => {
       const start = performance.now(), response = await ask(), text = await response.text();
+      await explain(response.status);
       return { kind, status: response.status, ms: Math.round(performance.now() - start), text };
     };
 
@@ -217,6 +261,7 @@ test("a running Live keeps up with a slow and with a failing chain", { timeout: 
       slowestMs: Object.fromEntries(["piece", "playlist", "pulse", "viewer"].map((kind) => [kind, slowest(kind)])),
     };
   t.diagnostic(JSON.stringify(summary));
+  t.diagnostic(JSON.stringify({ story, failures: [...failures], mostEntries, lastGoodSecondsAgo: Math.round((Date.now() - lastGood) / 1000) }));
   await mkdir(".local", { recursive: true });
   await writeFile(".local/live-slow-chain.json", JSON.stringify({ summary,
     results: results.map(({ text: _text, ...result }) => result) }, null, 1));
