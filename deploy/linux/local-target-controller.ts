@@ -283,9 +283,11 @@ export async function createLocalController(config:InstalledTarget,lease:Operati
     /** Whether somebody asked Docker to stop this container since it last started.
      * A crash, a kill for memory or a restart of Docker leaves no such event. */
     async stoppedByHand(actual:any,signal:AbortSignal):Promise<boolean> {
-      const until=Math.floor(Date.now()/1000),started=String(actual.State.StartedAt);
-      const since=Date.parse(started)<until*1000?started:String(until-60); // The clock may have been set back.
-      return (await command(["events","--since",since,"--until",String(until),"--filter","type=container",
+      // To the millisecond: a whole second would leave out a stop within this one.
+      // It has passed once Docker reads it, so Docker does not wait for more.
+      const now=Date.now(),started=String(actual.State.StartedAt);
+      const since=Date.parse(started)<now?started:((now-60_000)/1000).toFixed(3); // The clock may have been set back.
+      return (await command(["events","--since",since,"--until",(now/1000).toFixed(3),"--filter","type=container",
         "--filter","container="+actual.Id,"--filter","event=stop","--format","{{json .Action}}"],signal)).text.trim()!=="";
     },
     async stopForRestart(signal:AbortSignal,assertCurrent:()=>Promise<unknown>) {

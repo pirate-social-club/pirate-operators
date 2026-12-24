@@ -23,7 +23,10 @@
  * 7. it is started although an operator, an upgrade, a backup or a stopped
  *    service wants it stopped;
  * 8. every start leaves its files behind, or files of something else go too;
- * 9. after a stop by hand and a start by hand nobody watches it any more. */
+ * 9. a stop by hand within the same second is taken for a crash;
+ * 10. a service that is stopped while the chain stalls keeps its lease until
+ *    systemd kills it, and an upgrade then refuses;
+ * 11. after a stop by hand and a start by hand nobody watches it any more. */
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
@@ -37,6 +40,7 @@ import {
   rm,
   writeFile,
 } from "node:fs/promises";
+import { createServer as createHttpServer, type ServerResponse } from "node:http";
 import { createServer } from "node:net";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -51,6 +55,8 @@ import {
   communityPinSocket,
   communitySpeechSocket,
 } from "../deploy/linux/community-release-path.ts";
+import { acquireOperation, processIdentity } from "../deploy/linux/backend-state.ts";
+import { createLocalController } from "../deploy/linux/local-target-controller.ts";
 import {
   readPrivateJSON,
   type SignedRecord,
@@ -242,7 +248,7 @@ test("a service and key agent killed with SIGKILL start again", {
     dirname(f.serviceConfigurationFile),
     "service-secrets/backend.json",
   );
-  const backend = await readPrivateJSON<{ keyAuthenticationFile: string }>(
+  const backend = await readPrivateJSON<{ keyAuthenticationFile: string; rpcTransportUrl: string }>(
     backendFile,
     MAX_RECORD_BYTES,
   );
@@ -261,10 +267,31 @@ test("a service and key agent killed with SIGKILL start again", {
     publisherKeyFile: join(f.dirs.secrets, "publisher.key"),
   });
   const { socket: keySocket, web2SigningDirectory } = agent.configuration;
+  // The chain, which can accept a question and never answer it.
+  let stalled = false;
+  const unanswered: ServerResponse[] = [];
+  const chain = createHttpServer(async (request, response) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of request) chunks.push(chunk);
+    if (stalled) return void unanswered.push(response);
+    try {
+      const answer = await fetch(backend.rpcTransportUrl, {
+        method: "POST", headers: { "content-type": "application/json" }, body: Buffer.concat(chunks),
+      });
+      response.writeHead(answer.status, { "content-type": "application/json" }).end(await answer.text());
+    } catch {
+      response.destroy();
+    }
+  }).listen(0, "127.0.0.1");
+  await once(chain, "listening");
+  t.after(() => { chain.closeAllConnections(); chain.close(); });
+  const chainAddress = chain.address();
+  assert(chainAddress && typeof chainAddress === "object");
   await writeFile(
     backendFile,
     JSON.stringify({
       ...backend,
+      rpcTransportUrl: `http://127.0.0.1:${chainAddress.port}`,
       keyAgent: { socket: keySocket, web2SigningDirectory },
     }) + "\n",
   );
@@ -471,7 +498,9 @@ test("a service and key agent killed with SIGKILL start again", {
         const boot = join(f.dirs.control, name);
         const active = JSON.parse(await readFile(join(boot, "active-operation.json"), "utf8"));
         if (active.operationId !== operationId) continue;
-        const records = await Promise.all((await readdir(boot)).map(async (file) =>
+        // The service may be writing. An unfinished record does not end in .json.
+        const files = (await readdir(boot)).filter((file) => file.endsWith(".json"));
+        const records = await Promise.all(files.map(async (file) =>
           ({ file, ...JSON.parse(await readFile(join(boot, file), "utf8")) as { phase?: string; facts?: any } })));
         return { records, outputs: records.filter(({ phase }) => phase === "controller-evidence-directory")
           .map(({ facts }) => facts.directory as string) };
@@ -520,8 +549,12 @@ test("a service and key agent killed with SIGKILL start again", {
 
     await t.test("only the last three automatic starts keep their files", async () => {
       const after = await evidence();
+      // A refused attempt keeps its files like one that started the application.
+      const refused = after.records.filter(({ phase }) => phase === "web2-app-restart-failed").map(({ facts }) => facts.reason);
       const starts = after.records.filter(({ phase }) => phase === "web2-app-started").map(({ facts }) => facts.restarts);
-      assert.deepEqual(starts.sort(), [2, 3, 4]);
+      if (refused.length) t.diagnostic(`refused attempts: ${refused.join(", ")}`);
+      assert.equal(starts.length + refused.length, 3);
+      assert.equal(Math.max(...starts), 4);
       const kept = new Set(after.records.map(({ file }) => file));
       const gone = [...firstRound].filter((file) => !kept.has(file));
       assert(gone.length > 20, "the first automatic start left its files");
@@ -537,11 +570,50 @@ test("a service and key agent killed with SIGKILL start again", {
       serving.kill("SIGTERM");
       assert(await exited(serving, STOP_BUDGET_MS));
       const { starts } = await container();
+      // Ask for the stop in the second in which it happens.
+      const directory = await mkdtemp(join(f.root, "same-second-"));
+      const holder = await processIdentity(process.pid);
+      assert(holder);
+      const controller = await createLocalController(f.gen4Policy.body.target, await acquireOperation(
+        directory, "same-second", f.installationId, {}, holder.pidNamespace));
+      const signal = AbortSignal.timeout(30_000);
+      const row = (await f.docker.readState()).containers[0]!;
+      assert.equal(await controller.stoppedByHand(row, signal), false);
       await f.stopContainer(f.gen4ContainerId);
+      assert.equal(await controller.stoppedByHand(row, signal), true);
+      await controller.dispose();
       await staysStopped(starts);
       serving = await startService(f, started);
       await assertServing(serving);
       assert.equal((await container()).starts, starts + 1);
+    });
+
+    // A service that has just started, so its pauses are still short.
+    await t.test("a service stopped while the chain stalls gives its lease back at once", async () => {
+      assert(serving);
+      stalled = true;
+      const before = await endApplication("SIGKILL");
+      const deadline = Date.now() + START_BUDGET_MS;
+      // The last record before the authority check, then its first question.
+      for (const stops = (await evidence()).records.filter(({ phase }) => phase === "web2-app-stopped").length;;) {
+        const now = (await evidence()).records.filter(({ phase }) => phase === "web2-app-stopped").length;
+        if (now > stops) break;
+        assert(Date.now() < deadline, "the service did not notice");
+        await delay(100);
+      }
+      while (unanswered.length === 0) {
+        assert(Date.now() < deadline, "the service did not ask the chain");
+        await delay(50);
+      }
+      serving.kill("SIGTERM");
+      assert(await exited(serving, STOP_BUDGET_MS), "the stop waits for the chain");
+      assert.equal(serving.exitCode, 0);
+      await assert.rejects(lstat(lockFile), { code: "ENOENT" });
+      assert.equal((await container()).starts, before.starts);
+      stalled = false;
+      for (const response of unanswered) response.destroy();
+      serving = await startService(f, started);
+      await assertServing(serving);
     });
 
     await t.test("an application stopped with docker stop stays stopped and is watched again once started", async () => {

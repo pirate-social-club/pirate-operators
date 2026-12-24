@@ -521,7 +521,7 @@ export interface UpgradeDockerState {
   /** Docker does not answer, as while it restarts. */
   injectDaemonDown?: boolean;
   /** Containers that a stop command stopped since their last start. */
-  stopEvents?: Record<string, boolean>;
+  stopEvents?: Record<string, number>;
 }
 
 /** Disposable Docker CLI stub that actually spawns and terminates out-of-process
@@ -543,7 +543,12 @@ const crypto = require("node:crypto");
 const { spawn } = require("node:child_process");
 const statePath = ${JSON.stringify(statePath)};
 const read = () => JSON.parse(fs.readFileSync(statePath, "utf8"));
-const write = (s) => fs.writeFileSync(statePath, JSON.stringify(s, null, 2) + "\\n");
+// Two commands can run side by side, so neither may read half a file.
+const write = (s) => {
+  const next = statePath + "." + process.pid;
+  fs.writeFileSync(next, JSON.stringify(s, null, 2) + "\\n", { mode: 0o600 });
+  fs.renameSync(next, statePath);
+};
 const sleepMs = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 const isAlive = (pid) => {
   if (!pid || pid <= 0) return false;
@@ -572,8 +577,14 @@ if (state.injectDaemonDown) {
 refreshLiveness(state);
 if (args[0] === "events") {
   const id = args.find((a) => a.startsWith("container="))?.slice("container=".length);
-  if (!args.includes("--until") || !args.includes("event=stop")) process.exit(1);
-  if (state.stopEvents?.[id]) process.stdout.write('"stop"\\n');
+  const time = (name) => {
+    const value = args[args.indexOf(name) + 1];
+    return /^[0-9.]+$/.test(value) ? Number(value) * 1000 : Date.parse(value);
+  };
+  // The real command waits for an end that has not come yet.
+  if (!args.includes("event=stop") || !(time("--until") <= Date.now())) process.exit(1);
+  const stopped = state.stopEvents?.[id];
+  if (stopped >= time("--since") && stopped <= time("--until")) process.stdout.write('"stop"\\n');
   process.exit(0);
 }
 if (args[0] === "info") {
@@ -738,7 +749,7 @@ if (args[0] === "container" && args[1] === "stop") {
     }
   }
   state.counts.stop++;
-  if (row.State.Running) (state.stopEvents ??= {})[id] = true;
+  if (row.State.Running) (state.stopEvents ??= {})[id] = Date.now();
   row.State.Status = "exited";
   row.State.Running = false;
   row.State.Pid = 0;
@@ -812,7 +823,7 @@ if (args[0] === "container" && args[1] === "start") {
   row.State.Running = true;
   row.State.Pid = child.pid;
   row.State.ExitCode = 0;
-  row.State.StartedAt = new Date(Date.now() + state.counts.start * 1000).toISOString();
+  row.State.StartedAt = new Date().toISOString();
   const lost = state.injectLostReply === "start";
   if (lost) state.injectLostReply = null;
   write(state);

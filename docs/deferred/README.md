@@ -56,6 +56,11 @@ These are testnet research and expanded-release inputs. They establish no live d
 
 These are supporting design inputs, not deployed service commitments.
 
+## Automatic restart of the application
+
+- A `docker stop` leaves no trace if the container is already down, if the restart is already past that check, or if Docker has restarted or dropped the event since. The application is then started. For maintenance stop the web unit first.
+- An upgrade journal or maintenance guard written while a restart is past its own check, or a service stop just after the start command was sent, does not take that start back. The control lease keeps the upgrade tools from this, so only a tool or person that ignores the lease can meet it.
+
 ## Reports
 
 A list of reports inside the community comes after launch. Until then Report opens the community's own page for them, and shows only where that page is set.

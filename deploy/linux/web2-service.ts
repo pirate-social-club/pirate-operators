@@ -1175,4 +1175,7 @@ if (
     "supply_private_web2_service_configuration",
   );
   await runWeb2ServiceCli(process.argv[2]);
+  // The lease is back and every child has ended. A read of a stalled chain that
+  // the stop gave up on may still be open, and must not keep the unit alive.
+  process.exit();
 }

@@ -725,6 +725,22 @@ export async function createWeb2Installation(
       finish();
     }
   };
+  /** Reads of the release files and of the chain cannot be cancelled, and a
+   * stalled chain can take minutes. They change nothing, so a service stop does
+   * not wait for them: systemd would kill it before it gives its lease back. */
+  const untilStopped = async <T>(read: Promise<T>): Promise<T> => {
+    let stop = () => {};
+    const stopped = new Promise<never>((_, reject) => {
+      stop = () => reject(new Error("web2_installer_closed_or_cancelled"));
+    });
+    if (serviceStop.aborted) stop();
+    serviceStop.addEventListener("abort", stop, { once: true });
+    try {
+      return await Promise.race([read, stopped]);
+    } finally {
+      serviceStop.removeEventListener("abort", stop);
+    }
+  };
   let openStop: string | undefined,
     restarts = 0;
   const rounds = createAppRounds(lease);
@@ -823,11 +839,11 @@ export async function createWeb2Installation(
           canonicalDigest(JSON.parse(release.graph.directoryRuntimeBinding)),
       "installed_web2_deployment_changed",
     );
-    await verifyInstalledRelease(
+    await untilStopped(verifyInstalledRelease(
       selected.release,
       selected.trust,
       verificationScope,
-    );
+    ));
     const host = () =>
       readWeb2HostAdmission({
         path: selected.currentAdmissionFile,
@@ -853,7 +869,7 @@ export async function createWeb2Installation(
     const first = !selected.activeUpgrade && selected.minimumGeneration === 1 &&
       retainedGeneration === 1 && (!originalPlan || originalPlan.generation === 1);
     const initialSetup = chain.initialSetup === true && first &&
-      await pendingWeb2Setup(chain.client, originalPlan ?? null);
+      await untilStopped(pendingWeb2Setup(chain.client, originalPlan ?? null));
     if (selected.privatePracticeTemplate) {
       if (originalPlan) {
         const signedPrivatePractice =
@@ -875,14 +891,14 @@ export async function createWeb2Installation(
             ),
           });
         } else if (selected.wizardDirectory) {
-          const pending = await readConfirmedPendingPrivatePracticeActivation({
+          const pending = await untilStopped(readConfirmedPendingPrivatePracticeActivation({
             wizardDirectory: selected.wizardDirectory,
             privatePracticeActivationFile,
             privatePracticeTemplate: selected.privatePracticeTemplate,
             draft,
             chain: { ...chain, initialSetup },
             firstActivation: first,
-          });
+          }));
           if (pending) {
             effectiveChain = ownWeb2ChainAuthority({
               ...chain,
@@ -896,7 +912,7 @@ export async function createWeb2Installation(
     let registrationWitness: Hex | undefined;
     // The registration and the host do not depend on each other. Both have ended
     // before either refusal is reported.
-    const [chainRead, hostRead] = await Promise.allSettled([authenticateWeb2InstallEnrollment(
+    const [chainRead, hostRead] = await Promise.allSettled([untilStopped(authenticateWeb2InstallEnrollment(
       { ...effectiveChain, initialSetup,
         registrationMayMove: registrationRecordedOnInclusion(originalPlan) },
       draft,
@@ -906,7 +922,7 @@ export async function createWeb2Installation(
       originalPlan && canonicalDigest(originalPlan.draft) === canonicalDigest(draft)
         ? approvalAcceptedAt(originalPlan)
         : undefined,
-    ), using.inspectHost(serviceStop)]);
+    )), using.inspectHost(serviceStop)]);
     if (chainRead.status === "rejected") throw chainRead.reason;
     if (hostRead.status === "rejected") throw hostRead.reason;
     const evidence = chainRead.value,
