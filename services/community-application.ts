@@ -193,7 +193,7 @@ import { withInstalledPaidLive } from "./live-paid-runtime.ts";
 import type { LiveStartAdmission } from "./community-live-start.ts";
 import { heldAfterReturn, requireReleased, returnReleaseApi } from "./return-hold.ts";
 import type { UpgradeHold } from "./upgrade-hold.ts";
-import { createSwarmLiveTransport, type LiveConfigEnvironment, livePaidWriterMatches, paidLiveSelected, publicationConfiguration } from "./community-live-swarm.ts";
+import { configuredSwarmLiveTransport, createSwarmLiveTransport, type LiveConfigEnvironment, livePaidWriterMatches, paidLiveSelected, publicationConfiguration } from "./community-live-swarm.ts";
 import { adoptCuratedPublication } from "../packages/community/adopt-curated.ts";
 import {
   firstSongRuntime,
@@ -222,7 +222,7 @@ import { clipRefusal, hasClips, publicClip, publicClipFeed, type ReusedClips } f
 import { keptSongProofs, type KeptSongProofs } from "./kept-song-proof.ts";
 import { songAhead } from "./song-ahead.ts";
 import { openLessonHeader, openLessonReading } from "./open-lesson-first.ts";
-import { asksBeforePost, expectedAuthority, keptAuthority, memberReading, reusedAuthority, showsOnly, type KeptAuthority } from "./member-reading.ts";
+import { asksBeforePost, expectedAuthority, keepForRunningLive, keptAuthority, memberReading, reusedAuthority, runningLiveConfiguration, showsOnly, type KeptAuthority } from "./member-reading.ts";
 import { SameBlockReads } from "./same-block-reads.ts";
 import { ownerAuthorizationRecord } from "../packages/community/owner-authorization-typed-data.ts";
 import { validateOwnerGrant } from "../packages/release/owner-grant.ts";
@@ -443,6 +443,8 @@ export interface CommunityDependencies {
   liveStartAdmission?: LiveStartAdmission;
   liveOrderQuote?: LiveOrderQuote;
   releaseRuntime?(config: CommunityConfig): FirstSongDriverPorts;
+  /** The writer of a paid broadcast by itself, for ending one without the chain. */
+  liveWriter?(): FirstSongDriverPorts["liveTransport"];
   publicReads?: PublicReadPorts;
   /** Optional same-origin `.pirate` handle claim proxy config (unset disables proxy -> 404). */
   pirateNamesProxy?: PirateNamesProxyConfig;
@@ -1530,6 +1532,16 @@ function livePaymentPath(method: string, path: string) {
 }
 function livePaymentSelected(env: CommunityEnv, ports: CommunityDependencies) {
   return paidLiveSelected(env) || "liveStartAdmission" in ports || "liveOrderQuote" in ports;
+}
+
+/** Why the host of a running broadcast was refused, for the operator. The path
+ * names the broadcast and the file, and nothing here names a person. */
+function logLiveRefusal(request: Request, error: unknown) {
+  const { pathname } = new URL(request.url);
+  if (!/^\/api\/live\/broadcast\/[a-f0-9-]{36}\/(?:resume|journal|heartbeat|end|file\/[A-Za-z0-9._-]{1,128})$/.test(pathname)) return;
+  const known = error instanceof CommunityError;
+  console.error(JSON.stringify({ level: "warn", event: "live_request_refused", method: request.method, path: pathname,
+    status: known ? error.status : 503, code: known ? error.code : "unnamed_error" }));
 }
 
 async function communityFetchBusiness(
@@ -2668,14 +2680,34 @@ async function communityFetchBusiness(
         },
       };
     }
+    // A broadcast that runs waits for no chain read. What starts one, or decides
+    // about money, always makes its own.
+    const running = web2 && runningBroadcast(request);
+    const runningOrFresh = async () => {
+      const store = web2 ? env.PUBLIC_RESULTS : undefined;
+      if (!store || (running && !env.LIVE_WAIT_UNTIL)) return configuration(true);
+      if (running) return checkedConfiguration(await runningLiveConfiguration(
+        store, context.communityId, () => configuration(true), env.LIVE_WAIT_UNTIL!));
+      const startedAt = store.now(), config = await configuration(true);
+      keepForRunningLive(store, config, startedAt);
+      return config;
+    };
+    // Ending one only takes away. It needs the writer and nothing of the chain.
+    const endWriter = running && request.method === "POST" && url.pathname.endsWith("/end")
+      ? ports.liveWriter ?? (ports.releaseRuntime ? undefined : () => configuredSwarmLiveTransport(env) ?? undefined)
+      : undefined;
     const live = await communityLiveApi(request, env, context, reply, async () => {
-      const config = await timing.measure("live_configuration", () => configuration(true));
+      if (endWriter) return { ports: { liveTransport: endWriter() } };
+      const config = await timing.measure("live_configuration", runningOrFresh);
       const runtime =
         ports.releaseRuntime?.(config) ??
         firstSongRuntime(env, config, freshAuthority(ports,deployment),deployment, timing.chainCall);
       writer = runtime.liveTransport;
-      return { config, ports: runtime };
-    }, ports.now, paidStart, ports.liveOrderQuote);
+      return { ports: runtime };
+    }, ports.now, paidStart, ports.liveOrderQuote).catch((error: unknown) => {
+      logLiveRefusal(request, error);
+      throw error;
+    });
     if (live) {
       // Include the time to read the playlist or segment. Binary responses
       // bypass reply(), and JSON replies were created before this measurement.

@@ -172,6 +172,64 @@ test("a failed resume names the other page only when the server does", async () 
   }
 });
 
+test("a resume that met a late pulse or unsettled files of the page before is tried again", async () => {
+  for (const code of ["live_capture_changed", "live_resume_unavailable", "live_resume_pending"]) {
+    let current = interrupted;
+    const resume = vi.fn(async (host: ActiveLiveHost): Promise<never> => {
+      if (host.revision !== interrupted.revision + 1) {
+        current = { ...interrupted, revision: interrupted.revision + 1 };
+        throw new Error(code);
+      }
+      return new Promise<never>(() => {});
+    });
+    const ui = await preview(async () => current, resume);
+    ui.button("Resume live")!.click();
+    await advance(1_000);
+    expect(resume.mock.calls.map(([host]) => host.revision)).toEqual([interrupted.revision, interrupted.revision + 1]);
+    expect(ui.host.textContent).not.toContain("Couldn’t resume");
+    unmount();
+  }
+});
+
+test("a late pulse of the page before delays resume, and another page that goes on refuses it", async () => {
+  let current: ActiveLiveHost = interrupted;
+  const resume = vi.fn(async (host: ActiveLiveHost): Promise<never> => {
+    if (host.revision === 9_001) return new Promise<never>(() => {});
+    current = { ...interrupted, revision: 9_001, interrupted: false };
+    throw new Error("live_capture_changed");
+  });
+  const ui = await preview(async () => current, resume);
+  ui.button("Resume live")!.click();
+  await advance(5_000);
+  expect(ui.host.textContent).not.toContain("Couldn’t resume");
+  expect(resume).toHaveBeenCalledTimes(1);
+  current = { ...current, interrupted: true };
+  await advance(1_000);
+  expect(resume).toHaveBeenCalledTimes(2);
+  unmount();
+  current = interrupted;
+  const other = await preview(async () => current, resume);
+  other.button("Resume live")!.click();
+  await advance();
+  current = { ...current, revision: 9_002 };
+  await advance(1_000);
+  expect(other.host.textContent).toContain("Check your other page.");
+});
+
+test("a resume that stays refused says so, and one whose live has ended says that", async () => {
+  const refuse = async () => { throw new Error("live_resume_unavailable"); };
+  const ui = await preview(async () => interrupted, refuse);
+  ui.button("Resume live")!.click();
+  await advance(35_000);
+  expect(ui.host.textContent).toContain("Try again in a moment.");
+  unmount();
+  let over = false;
+  const ended = await preview(async () => over ? null : interrupted, async () => { over = true; return refuse(); });
+  ended.button("Resume live")!.click();
+  await advance(1_000);
+  expect(ended.host.textContent).toContain("The live has ended.");
+});
+
 test("a rejected resume replaces a scheduled poll with one fresh check", async () => {
   const active = vi.fn(async () => interrupted);
   const ui = await preview(active);

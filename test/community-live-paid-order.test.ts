@@ -579,6 +579,68 @@ for (const left of ["playlist without its feed write","segment still uploading",
   });
 }
 
+// Ways a reload in the middle of a queue can fail to lead back into the Live: a
+// piece or a pulse of the page before arrives while Resume checks; its cut-off
+// request still holds the lease; the feed answers with an older playlist, and
+// the first read of the newest one fails.
+for (const late of ["a piece that arrives meanwhile","a pulse that arrives meanwhile","a lease left behind","a feed that lags behind"] as const) {
+  test("paid interruption: Resume leads back into the live despite "+late,async t=>{
+    const held=latch(),reached=latch();
+    const f=await start(t,async key=>{
+      if(late==="a piece that arrives meanwhile" && key.endsWith("/"+segment(4))) { reached.release(); await held.promise; }
+    });
+    t.after(()=>held.release());
+    await f.put("init.m4s");
+    for(let n=1;n<=3;n++) await f.put(segment(n));
+    await f.play(1);
+    await f.drain();
+    await f.play(2);
+    await f.drain();
+    assert.equal(f.bee.feeds.length,2);
+    let queued:Promise<void>|undefined;
+    if(late==="a piece that arrives meanwhile") {
+      queued=f.put(segment(4));
+      await reached.promise;
+      // Between the check of the journal and the last write.
+      f.bee.control.beforeChunk=async()=>{ held.release(); await queued; };
+      f.bee.control.beforeFeed=async()=>{ held.release(); await queued; };
+    } else if(late==="a pulse that arrives meanwhile") {
+      let sent:Promise<unknown>|undefined;
+      f.bee.control.beforeChunk=f.bee.control.beforeFeed=async()=>{
+        await (sent??=f.route("/heartbeat",'{"failed":false}',f.worker(),f.capture));
+      };
+    } else if(late==="a lease left behind") {
+      await f.db.prepare("UPDATE live_swarm_publications SET lease_owner='cut-off request',lease_expires_at_ms=? "+
+        "WHERE community_id=? AND broadcast_id=?").bind(Date.now()+4_000,...f.scope).run();
+    } else {
+      f.bee.control.beforeFeed=async()=>new Response(f.bee.feeds[0]!.slice(),{headers:{
+        "content-type":"application/octet-stream","swarm-feed-index":index(0),"swarm-feed-index-next":index(1)}});
+      let failed=false;
+      f.bee.control.beforeChunk=async()=>{ if(!failed) { failed=true; return new Response(null,{status:503}); } };
+    }
+    const {revision}=await f.interrupt(11_000);
+    const epoch=crypto.randomUUID();
+    await f.route("/resume",JSON.stringify({revision}),f.worker(),epoch);
+    await queued;
+    f.bee.control.beforeFeed=async()=>{};
+    f.bee.control.beforeChunk=async()=>{};
+    const {current}=await f.state(),pieces=queued?4:3;
+    assert.equal(current.hostCapture.id,epoch);
+    assert.equal(current.hostCapture.continuation?.offset,pieces);
+    // The page that went away can add nothing more, and the new one goes on after it.
+    await assert.rejects(f.put(segment(pieces+1)),errorCode("live_capture_changed"));
+    const port=f.worker();
+    await f.put("init.m4s","next-init",port,{id:epoch});
+    await f.put(segment(1),"next-segment",port,{id:epoch});
+    await f.put("live.m3u8",manifest(1,true),port,{id:epoch});
+    await f.drain();
+    const ended=await f.route("/end","{}",f.worker(),epoch);
+    assert.equal(ended.broadcast?.state,"ended");
+    const replayed=new TextDecoder().decode((await f.worker().readPlaylist(f.view))!);
+    assert.equal(replayed.match(/#EXTINF/g)?.length,pieces+1);
+  });
+}
+
 test("paid grace expiry: cold recovery appends both sides of a lagging snapshot once",async t=>{
   const f=await crossing(t);
   await f.interrupt(41_000);
