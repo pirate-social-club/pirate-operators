@@ -19,7 +19,7 @@
 // - a hide signed for the old revision, which the contract refuses, is sent or paid for.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { encodeFunctionData, type Hex } from "viem";
+import { decodeFunctionData, encodeFunctionData, keccak256, parseTransaction, type Hex } from "viem";
 import { postsAbi } from "../packages/community/post-chain.ts";
 import { VIDEO_PIN_PATH } from "../packages/community-media/video-pin.ts";
 import { communityQueue, communityScheduled } from "../services/community-application.ts";
@@ -432,22 +432,40 @@ test("a hide is not touched while the node reports an earlier revision than it w
       return Response.json(message.action === "pin" ? { retained: message.intent } : { removed: true });
     },
   } as unknown as Fetcher;
-  // The hide is signed for the new revision, and its transaction is lost on the way.
-  const old = f.application.configuration().configurationRevision;
-  await f.chain.holdSafe();
-  await f.chain.nextRevision();
+  // The hide is signed and its transaction is lost on the way.
   f.chain.dropNextBroadcast();
   assert.equal((await withdraw(author, id)).status, 200);
   const signed = await recordOf(clips, id);
   assert.equal(signed.erasePending, true);
-  const { hide } = signed.videoPost;
-  assert.equal(JSON.parse(hide.request_json).publication.configurationRevision, old + 1);
+
+  // Its bytes are signed for the next revision, which the node does not report
+  // yet. That proves nothing about the hide, so the run waits.
+  const ahead = f.application.configuration().configurationRevision + 1,
+    request = JSON.parse(signed.videoPost.hide.request_json),
+    prepared = JSON.parse(signed.videoPost.hide.prepared_json),
+    lost = prepared.replay.transactionHash as Hex,
+    { nonce, gas, gasPrice, to, data } = parseTransaction(prepared.replay.signedTransaction as Hex),
+    { args } = decodeFunctionData({ abi: postsAbi, data: data! }) as { args: readonly unknown[] };
+  assert.equal(args[3], BigInt(ahead - 1));
+  const signedTransaction = await web2Publisher.signTransaction({
+      type: "legacy", chainId: 6343, nonce: nonce!, gas: gas!, gasPrice: gasPrice!, to: to!,
+      data: encodeFunctionData({ abi: postsAbi, functionName: "publishRevision", args: args.with(3, BigInt(ahead)) as never }),
+    }),
+    transactionHash = keccak256(signedTransaction),
+    hide = {
+      ...signed.videoPost.hide,
+      request_json: JSON.stringify({ ...request, publication: { ...request.publication, configurationRevision: ahead } }),
+      prepared_json: JSON.stringify({ ...prepared, replay: { ...prepared.replay, signedTransaction, transactionHash } }),
+    };
+  const [, claim] = await db.batch([
+    db.prepare("UPDATE community_media SET body=? WHERE id=?")
+      .bind(JSON.stringify({ ...signed, videoPost: { ...signed.videoPost, hide } }), id),
+    db.prepare("UPDATE transaction_guards SET guard_id=replace(guard_id,?1,?2) WHERE guard_id LIKE 'publisher:%:nonce:%' AND substr(guard_id,-66)=?1")
+      .bind(lost, transactionHash),
+  ]);
+  assert.equal(claim!.meta.changes, 1, "the bytes own their nonce");
   // Its nonce is open in every block that is asked about.
   await f.chain.mine({ method: "anvil_mine", params: ["0x4", "0x0"] });
-
-  // The site now asks a node that has not seen the new revision. That proves
-  // nothing about the hide, so the run waits.
-  f.chain.lagCalls(true);
   const fees = async () =>
       (await db.prepare("SELECT * FROM spending_reservations ORDER BY reservation_id").all()).results,
     sent = f.chain.effects.broadcasts,
@@ -461,12 +479,11 @@ test("a hide is not touched while the node reports an earlier revision than it w
   assert.equal(await env.MEDIA.head(signed.renditionKey), null, "its file is gone all the same");
   assert.deepEqual(await errorOf(await play(clips, id)), removed);
 
-  // Only that held it. A node that has caught up gets the same bytes, once.
-  f.chain.lagCalls(false);
-  f.chain.releaseSafe();
+  // Only that held it. A node that has caught up gets these bytes, once.
+  await f.chain.nextRevision();
+  const before = f.chain.effects.broadcasts;
   await assert.rejects(communityScheduled(env)); // The policy does not match.
-  assert.equal(f.chain.effects.broadcasts, sent + 1);
-  const { transactionHash } = JSON.parse(hide.prepared_json).replay as { transactionHash: Hex };
+  assert.equal(f.chain.effects.broadcasts, before + 1);
   assert.equal((await f.chain.client.waitForTransactionReceipt({ hash: transactionHash })).status, "success");
 });
 
