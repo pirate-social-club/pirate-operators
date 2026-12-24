@@ -34,7 +34,7 @@ export function addressCorrection(code?: string) {
     case "web2_name_verification_invalid":
       return "Couldn’t confirm that this wallet controls the name. Check the wallet, then try again.";
     case "web2_name_clock_skew":
-      return "A server’s clock is wrong. Ask the administrator.";
+      return "The clocks of this server, the name verifier and the observer differ. Ask the administrator to sync them.";
     case "web2_name_verifier_unavailable":
       return "Couldn’t check the name. Try again later.";
     case "web2_origin_already_reserved":
