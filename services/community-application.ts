@@ -58,6 +58,7 @@ import { communityNotificationsApi } from "./community-notifications.ts";
 import { removeEarlyPins } from "./early-pin-removal.ts";
 import { cancelEndedSongs } from "./ended-song-cancel.ts";
 import { ScheduledJobs, urgent, usual } from "./scheduled-jobs.ts";
+import { call } from "./service-call.ts";
 import { communityProfilesApi } from "./community-profiles.ts";
 import { songChangeApi } from "./song-changes.ts";
 import {
@@ -3999,6 +4000,9 @@ async function cleanOwnRecords(
       if (uploads.status === "rejected") throw uploads.reason;
     }),
     run("sign_in_cleanup", () => deleteOldSignIns(env.DB, now)),
+    run("practice_cleanup", async () => {
+      if (env.KARAOKE_OPERATOR) await call(env.KARAOKE_OPERATOR, "/practice-cleanup", {});
+    }, () => ({ quick: 0, longestMs: 60_000 })),
     (async () => [
       ...await run("study_history", () => deleteExpiredStudyHistory(env.DB, communityId, now)),
       ...(await then?.()) ?? [],

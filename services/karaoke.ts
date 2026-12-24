@@ -73,6 +73,7 @@ import {
 } from "./learning-results.ts";
 import type { Enrollment } from "../packages/protocol/learning-results.ts";
 import { sweepLinkedStudyBindings } from "./study-binding-retention.ts";
+import { cleanUpPractice } from "./practice-cleanup.ts";
 import { expireStudySpeech } from "./study-operator.ts";
 import {
   resumeStudyPublications,
@@ -388,6 +389,8 @@ export async function karaokeRoute(
   const url = new URL(request.url);
   if (url.pathname === "/karaoke-publication-proof")
     return karaokePublicationRoute(request, env, store);
+  if (url.pathname === "/practice-cleanup" && env.SERVICE_MODE === "internal")
+    return Response.json(await cleanUpPractice(store, (id) => advance(env, store, id)));
   if (url.pathname === "/history" && env.SERVICE_MODE === "internal") {
     const { ticketId, proof } = await body<{ ticketId: string; proof: Hex }>(
       request,
