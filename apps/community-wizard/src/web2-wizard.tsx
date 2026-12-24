@@ -2431,8 +2431,11 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                         onBack={() => go("speech")}
                         title="Connect your wallet"
                       />
-                      <div class="flex justify-center py-8">
-                        <Spinner class="size-14 text-primary" label="Waiting for network confirmation" />
+                      <div class="flex flex-col items-center gap-4 py-8" role="status">
+                        <Spinner class="size-14 text-primary" decorative />
+                        <p class="text-base leading-6 text-muted-foreground">
+                          Waiting for network confirmation…
+                        </p>
                       </div>
                     </SetupShell>
                   </Match>

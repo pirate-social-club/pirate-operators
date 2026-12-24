@@ -142,8 +142,8 @@ export function SetupRail(props: { step: RailStep }) {
                   }
                 >
                   {(open) => (
-                    <button class="cursor-pointer text-start underline-offset-4 hover:underline max-lg:absolute max-lg:inset-x-0 max-lg:-top-3 max-lg:h-7 max-lg:text-[0]" onClick={open()} type="button">
-                      {nav.labels?.[step] ?? LABELS[step]}
+                    <button class="cursor-pointer text-start underline-offset-4 hover:underline max-lg:absolute max-lg:inset-x-0 max-lg:-top-3 max-lg:h-7" onClick={open()} type="button">
+                      <span class="max-lg:sr-only">{nav.labels?.[step] ?? LABELS[step]}</span>
                     </button>
                   )}
                 </Show>

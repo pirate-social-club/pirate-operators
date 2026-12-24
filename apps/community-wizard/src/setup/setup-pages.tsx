@@ -2,7 +2,7 @@
 // errors by kind; the copy lives here so Storybook and the Wizard agree.
 // Reference: Paper "Proposed · Simple setup", flow and recovery rows.
 import { For, Show, createSignal } from "solid-js";
-import { Button, IconCheckCircle, IconGlobe, cn } from "../design-system.ts";
+import { Button, IconCheckCircle, IconGlobe, Spinner, cn } from "../design-system.ts";
 import {
   CopyButton,
   SetupAction,
@@ -345,21 +345,27 @@ export function ConnectWalletPage(props: {
           <Show
             when={props.preflight === "unavailable"}
             fallback={
-              <>
-                <a
-                  class="self-start text-base font-semibold leading-6 text-primary-text underline-offset-4 hover:underline"
-                  href="https://account.megaeth.com/"
-                  rel="noreferrer"
-                  target="_blank"
-                >
-                  No wallet? Create a MOSS account
-                </a>
-                <SetupAction
-                  label="Connect wallet"
-                  loading={props.connecting || props.preflight === "idle" || props.preflight === "checking"}
-                  onClick={props.onConnect}
-                />
-              </>
+              // No button until the window is known to open.
+              <Show
+                when={props.preflight === "idle" || props.preflight === "checking"}
+                fallback={
+                  <>
+                    <a
+                      class="self-start text-base font-semibold leading-6 text-primary-text underline-offset-4 hover:underline"
+                      href="https://account.megaeth.com/"
+                      rel="noreferrer"
+                      target="_blank"
+                    >
+                      No wallet? Create a MOSS account
+                    </a>
+                    <SetupAction label="Connect wallet" loading={props.connecting} onClick={props.onConnect} />
+                  </>
+                }
+              >
+                <div class="flex justify-center py-8">
+                  <Spinner class="size-14 text-primary" label="Checking signing window" />
+                </div>
+              </Show>
             }
           >
             <SetupAction label="Try again" onClick={props.onRetryPreflight} />
