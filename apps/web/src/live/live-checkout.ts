@@ -15,8 +15,9 @@ type Settling = keyof typeof settling;
 
 export class CheckoutUnavailable extends Error {
   constructor(readonly status = 0,
-    readonly code?: "live_quote_settling" | "live_quote_changed" | "live_disk_full" | "live_disk_unknown" | "community_return_broadcasts_held" | "community_registration_confirming",
-    readonly waitingFor?: Settling) {
+    readonly code?: "live_quote_settling" | "live_quote_changed" | "live_disk_full" | "live_disk_unknown" | "community_return_broadcasts_held" | "community_registration_confirming" |
+      "live_payment_on_its_way" | "live_price_ending",
+    readonly waitingFor?: Settling, readonly untilMs?: number) {
     super("live_checkout_unavailable");
   }
 }
@@ -24,8 +25,11 @@ export class CheckoutUnavailable extends Error {
 // Only these exact replies prove that the server quoted and saved nothing.
 async function refusal(response: Response) {
   const body: unknown = await response.json().catch(() => null);
-  const { error, waitingFor } = (body && typeof body === "object" ? body : {}) as Record<string, unknown>;
+  const { error, waitingFor, untilMs } = (body && typeof body === "object" ? body : {}) as Record<string, unknown>;
   if (response.status === 409 && (error === "live_quote_changed" || error === "community_return_broadcasts_held")) return new CheckoutUnavailable(409, error);
+  if (response.status === 409 && error === "live_price_ending") return new CheckoutUnavailable(409, error);
+  if (response.status === 409 && error === "live_payment_on_its_way")
+    return new CheckoutUnavailable(409, error, undefined, Number.isSafeInteger(untilMs) ? untilMs as number : undefined);
   if (response.status === 503 && error === "live_quote_settling" &&
       typeof waitingFor === "string" && Object.hasOwn(settling, waitingFor))
     return new CheckoutUnavailable(503, error, waitingFor as Settling);
@@ -68,6 +72,13 @@ export const diskFull = (error: unknown) =>
 /** The community came back from a copy and its owner has not started Live again. */
 export const liveHeld = (error: unknown) =>
   error instanceof CheckoutUnavailable && error.code === "community_return_broadcasts_held";
+/** A payment for an earlier price may still arrive, so nobody should pay for another. */
+export const paymentOnItsWay = (error: unknown) =>
+  error instanceof CheckoutUnavailable && error.code === "live_payment_on_its_way" ? error : undefined;
+/** The first full minute after that wait. */
+export const waitOver = (untilMs: number) => new Intl.DateTimeFormat("en-GB", { hour: "2-digit", minute: "2-digit" })
+  .format(Math.ceil(untilMs / 60_000) * 60_000);
+export const tryAfter = (untilMs?: number) => untilMs ? "Try again after " + waitOver(untilMs) + "." : "Try again in a few minutes.";
 /** The server cannot say whether it has room. The next try may tell. */
 export const diskUnknown = (error: unknown) =>
   error instanceof CheckoutUnavailable && error.code === "live_disk_unknown";
@@ -91,6 +102,10 @@ export type Observation = {
   phase: "waiting" | "expired" | "confirming" | "preparing" | "released" | "ready";
   tx?: string;
   validUntilMs?: number;
+  /** Two payments arrived. The time is for the storage that has to wait: this one if `own`. */
+  second?: { own: boolean; untilMs: number };
+  /** Until when a payment for this or an earlier price may still arrive, once a wallet was opened. */
+  heldUntilMs?: number;
 };
 
 // Private reads are scoped to this page and its session. Only the host capture
@@ -141,11 +156,15 @@ export function liveCheckout(csrf: () => string, lifetime: AbortSignal, payer = 
       const reply = await request<{ sponsorUrl: string }>("/api/live/payer/live-invite/" + handle + "/continue", { post: true });
       return parseLink(publicPath, reply.sponsorUrl);
     },
-    /** The order that waits, or else the invitation that nobody has used yet. */
-    async reserved() {
-      const { setupId, invitation } = await request<{
-        setupId: string | null; invitation?: { title: string; reservationPath: string };
+    /**
+     * The order that waits, or else the invitation that nobody has used yet.
+     * `held` learns until when an earlier payment may still arrive, if one may.
+     */
+    async reserved(held?: (untilMs?: number) => void) {
+      const { setupId, invitation, heldUntilMs } = await request<{
+        setupId: string | null; invitation?: { title: string; reservationPath: string }; heldUntilMs?: number;
       }>("/api/live/reserved-setup");
+      held?.(Number.isSafeInteger(heldUntilMs) ? heldUntilMs : undefined);
       if (setupId === null) {
         if (!invitation) return null;
         check(typeof invitation.title === "string" && invitation.title.trim());
@@ -183,24 +202,32 @@ export function liveCheckout(csrf: () => string, lifetime: AbortSignal, payer = 
         funding.phase === "review" && funding.review?.payer === payer && sponsorReview(funding).view.requests);
       return order;
     },
+    /** Before the wallet is asked to pay, and once it has sent the payment. */
+    async progress(handle: string, step: "opened" | "sent", signal?: AbortSignal) {
+      check(key.test(handle));
+      const reply = await request<{ recorded: boolean }>("/api/live/payment-progress/" + handle + "/" + step, { post: true, signal });
+      check(reply.recorded === true);
+    },
     async confirm(handle: string, known?: string, signal?: AbortSignal): Promise<Observation> {
       check(key.test(handle));
       const body = await request<Observation & { handle: string; chainId: number }>(
         "/api/live/payment-confirmation/" + handle, { post: true, signal });
       check(body.handle === handle && body.chainId === 100);
-      const { phase, tx, validUntilMs } = body;
+      const { phase, tx, validUntilMs, second, heldUntilMs } = body;
       if (phase === "waiting" || phase === "expired") {
-        check(!known && Object.keys(body).length === 3);
-        return { phase };
+        check(!known && Object.keys(body).length === (heldUntilMs === undefined ? 3 : 4) &&
+          (heldUntilMs === undefined || Number.isSafeInteger(heldUntilMs)));
+        return { phase, ...(heldUntilMs === undefined ? {} : { heldUntilMs }) };
       }
       const now = Date.now();
       check((phase === "confirming" || phase === "preparing" || phase === "released" || phase === "ready") &&
         typeof tx === "string" && hash.test(tx) && (!known || known === tx) &&
         typeof validUntilMs === "number" && Number.isSafeInteger(validUntilMs) &&
-        validUntilMs > now && Object.keys(body).length === 5);
+        validUntilMs > now && Object.keys(body).length === (second === undefined ? 5 : 6) &&
+        (second === undefined || (typeof second.own === "boolean" && Number.isSafeInteger(second.untilMs))));
       // The browser may lag the server. Limit the local preview to one minute.
       // Starting a broadcast still requires a fresh server-side check.
-      return { phase, tx, validUntilMs: Math.min(validUntilMs, now + 60_000) };
+      return { phase, tx, validUntilMs: Math.min(validUntilMs, now + 60_000), ...(second ? { second } : {}) };
     },
   };
 }

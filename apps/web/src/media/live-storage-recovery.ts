@@ -1,5 +1,5 @@
 import { keccak256 } from "viem";
-import { createLiveStorageWallet, type WalletOptions, type WalletResult } from "./live-storage-wallet.ts";
+import { approvalGone, createLiveStorageWallet, type WalletOptions, type WalletResult } from "./live-storage-wallet.ts";
 
 type Action = "approve" | "buy";
 type Intent = Action | "check" | "connect" | "settle";
@@ -55,6 +55,7 @@ export function createRecoveryWallet(options: WalletOptions, browser?: RecoveryB
   let checked: Checked | undefined;
   let localApproval: string | undefined;
   let reserve: (() => void) | undefined;
+  const gone = approvalGone(payer);
   const lifetime = new AbortController();
   const signal = AbortSignal.any([options.signal, lifetime.signal]);
   const wallet = createLiveStorageWallet({
@@ -137,6 +138,36 @@ export function createRecoveryWallet(options: WalletOptions, browser?: RecoveryB
     });
   }
 
+  /**
+   * A sent purchase without a receipt. True once a final block holds another
+   * transaction with its number and the contract holds no purchase of this order:
+   * then it was cancelled or replaced in the wallet and can never go through. The
+   * number is kept, because the network forgets a replaced transaction. Without
+   * it, or without an answer, the purchase still waits.
+   */
+  async function purchaseReplaced(hash: string, store: RecoveryBrowser["localStorage"], key: string) {
+    try {
+      return await withReader(Date.now() + 15_000, async (read) => {
+        const number = (value: unknown) => {
+          if (typeof value !== "string" || !/^0x[0-9a-f]{1,16}$/i.test(value)) throw Error("number");
+          return BigInt(value);
+        };
+        const tx = await read("eth_getTransactionByHash", [hash]) as Record<string, unknown> | null;
+        if (tx) {
+          if (tx.hash === hash && typeof tx.from === "string" && tx.from.toLowerCase() === payer)
+            store.setItem(key + ".number", hash + ":" + number(tx.nonce));
+          return false;
+        }
+        const [known, own] = (store.getItem(key + ".number") ?? "").split(":");
+        if (known !== hash || !own) return false;
+        if (await read("eth_chainId") !== "0x64" ||
+            number(await read("eth_getTransactionCount", [payer, "finalized"])) <= BigInt(own)) return false;
+        return await read("eth_getTransactionReceipt", [hash]) === null &&
+          await undecided("buy", Date.now() + 15_000) === undefined;
+      });
+    } catch { return false; }
+  }
+
   async function connectForReceipt(deadline: number): Promise<WalletResult> {
     try {
       return await withReader(deadline, async (read) => {
@@ -199,7 +230,9 @@ export function createRecoveryWallet(options: WalletOptions, browser?: RecoveryB
             // The receipt is for display. Only the service may accept payment.
             // Never remove this marker, even for a reverted or missing receipt.
             if (intent !== "check") return { state: "check_required" };
-            const result = await receiptBlock(hash, Date.now() + 15_000, action);
+            let result = await receiptBlock(hash, Date.now() + 15_000, action);
+            if (result?.state === "pending" && await purchaseReplaced(hash, store, key))
+              result = { state: "purchase_failed", hash };
             // Another request for this order may have bought it, which makes this
             // one revert. It failed only once the chain shows no purchase.
             if (result?.state === "purchase_failed") {
@@ -218,7 +251,11 @@ export function createRecoveryWallet(options: WalletOptions, browser?: RecoveryB
           if (result.state !== "estimate") return result;
           if (approval && !localApproval) {
             const block = await receiptBlock(approval, result.validUntilMs);
-            if (block) return block;
+            // The exact amount is allowed, so a faster approval took its place.
+            if (block && !(block.state === "pending" && result.action === "buy")) {
+              return block.state === "pending" && await withReader(result.validUntilMs, read => gone(approval, read))
+                ? { state: "approval_replaced" } : block;
+            }
           }
           if (approval && result.action !== "buy") return { state: "allowance" };
           if (store.getItem(key) !== before) return { state: "unavailable" };
@@ -230,7 +267,8 @@ export function createRecoveryWallet(options: WalletOptions, browser?: RecoveryB
             (approval && intent !== "buy")) return { state: "check_required" };
         if (approval && !localApproval) {
           const block = await receiptBlock(approval, previous.validUntilMs);
-          if (block) return block;
+          // The controller reads the exact allowance again before it sends.
+          if (block && block.state !== "pending") return block;
         }
 
         // Write only at the actual send boundary, after the controller's final
