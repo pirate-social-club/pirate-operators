@@ -9,8 +9,8 @@ import { hashJson } from "../community/common.ts";
 import { check } from "../protocol/index.ts";
 import type { ManifestLine, ManifestWord } from "../protocol/payments.ts";
 
-/** How long a sung word is believed in a line that is too long: a held note
- * fits, and so does a line written without spaces, which is one long "word". */
+/** How long a sung word is believed in a line that is too long. The letters
+ * count for a line written without spaces, which is one long "word". */
 const WORD_MS = 3000;
 const LETTER_MS = 400;
 /** A silence between words long enough to be a pause and not articulation. */

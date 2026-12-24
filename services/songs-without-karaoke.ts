@@ -8,6 +8,7 @@ import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import { publishedKaraokeManifest } from "../packages/karaoke/published-manifest.ts";
 import type { PublicReadPorts } from "./community-public.ts";
 import { KARAOKE_MAX_SEGMENT_MS, publishedLyrics } from "./karaoke-song.ts";
+import { songChangeKey } from "./song-changes.ts";
 
 /** Raise this when publishedKaraokeManifest accepts other songs than before:
  * every song is then judged again. */
@@ -27,7 +28,8 @@ const currentAlignments = `FROM song_alignments a
   LEFT JOIN karaoke_state k ON k.key=${verdictKey}
   WHERE a.community_id=?`;
 
-/** Judges finished alignments that have no verdict yet. */
+/** Judges finished alignments that have no verdict yet, in no fixed order: songs
+ * whose words cannot be read now must not keep the others from their turn. */
 export async function judgeTimedSongs(
   db: D1Database,
   config: CommunityConfig,
@@ -37,7 +39,10 @@ export async function judgeTimedSongs(
     .prepare(
       `SELECT a.post_id,a.result_json,${verdictKey} AS verdict_key ${currentAlignments}
       AND a.state='complete' AND k.key IS NULL
-      ORDER BY a.completed_at DESC LIMIT ${SONGS_PER_TICK}`,
+      AND NOT EXISTS(SELECT 1 FROM karaoke_state c
+        WHERE c.key=${songChangeKey("a.community_id", "a.post_id")}
+        AND json_extract(c.value,'$.withdrawnAt') IS NOT NULL)
+      ORDER BY RANDOM() LIMIT ${SONGS_PER_TICK}`,
     )
     .bind(config.communityId)
     .all<{ post_id: Hex; result_json: string; verdict_key: string }>();
@@ -46,7 +51,7 @@ export async function judgeTimedSongs(
     try {
       lyrics = await publishedLyrics(db, config, reads, row.post_id);
     } catch {
-      continue; // Withdrawn, or its words cannot be read now: no verdict.
+      continue; // Its words cannot be read now: no verdict.
     }
     let verdict = "usable";
     try {
