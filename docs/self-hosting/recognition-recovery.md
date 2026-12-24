@@ -164,7 +164,8 @@ The same alert has three more statuses, which need no resolution:
   refused, check the provider before their creators submit again.
 - `file_left` with `catalog_file_left`: that song has ended, and a file titled
   `pirate-` and its recording identity may still be at the provider. It holds
-  nobody up and its creator is not told. Never remove a file whose recording has
+  nobody up and its creator is not told. Remove the recording named in the note
+  soon, because until then an equal song could be missed. Never remove a file whose recording has
   been posted again since, unless its file number differs from the recording's
   `provider_file_id`.
 
