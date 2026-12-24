@@ -186,8 +186,9 @@ export class SimulatedScribeStream {
 export interface SimulatedAlignment {
   /** "words" binds words to characters; "characters" omits words, as a
    * character-only provider response does; "unbound" returns words that do
-   * not cover their characters, so the parser must fall back. */
-  mode: "words" | "characters" | "unbound";
+   * not cover their characters, so the parser must fall back; "phrases" lists
+   * separators, and a phrase in brackets as one word, as the provider does. */
+  mode: "words" | "characters" | "unbound" | "phrases";
   startMs: number;
   charMs: number;
   spaceMs: number;
@@ -207,6 +208,8 @@ export interface SimulatedAlignmentLog {
   textSha256: string[];
   fileBytes: number[];
 }
+const PHRASES =
+  /\([^()]*\)|\[[^[\]]*\]|\{[^{}]*\}|（[^（）]*）|\s+|[^\s([{（]+|[([{（]/gu;
 /** Character timings in provider seconds, then words as maximal non-space runs. */
 export function simulatedAlignment(text: string, script: SimulatedAlignment) {
   const characters: { text: string; start: number; end: number }[] = [];
@@ -227,6 +230,15 @@ export function simulatedAlignment(text: string, script: SimulatedAlignment) {
     t += duration;
   }
   type Word = { text: string; start: number; end: number; loss: number };
+  if (script.mode === "phrases") {
+    let place = 0;
+    const words = [...text.matchAll(PHRASES)].map(([entry]): Word => {
+      const start = characters[place]!.start;
+      place += Array.from(entry).length;
+      return { text: entry, start, end: characters[place - 1]!.end, loss: 0.1 };
+    });
+    return { characters, words, loss: 0.1 };
+  }
   const words: Word[] = [];
   let current: Word | null = null;
   for (const c of characters) {

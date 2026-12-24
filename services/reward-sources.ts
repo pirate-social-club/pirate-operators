@@ -38,6 +38,7 @@ import type {
 } from "../packages/rewards/contracts.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import type { PublicReadPorts } from "./community-public.ts";
+import { storedLinesWithoutLength } from "./karaoke-stored-timing.ts";
 import { keccak256, parseAbi, type Hex } from "viem";
 import { withRewardRehearsal } from "../packages/rewards/rehearsal.ts";
 import { MAX_OFFER_RESULT_SOURCES } from "../packages/rewards/offers.ts";
@@ -637,7 +638,10 @@ function composeRewardSources(
           toBlock: head.number,
           ...(inputHash ? { expectedToBlockHash: head.hash } : {}),
           ...(scoredInput.sourcePorts ?? {
-            authenticateKaraoke: sourceAuthenticator(context),
+            authenticateKaraoke: sourceAuthenticator({
+              ...context,
+              withoutLength: (lyrics) => storedLinesWithoutLength(context.db, lyrics),
+            }),
             studyManifest: studySourceReader(context),
             authenticateStudy: studySourceAuthenticator(context),
           }),
