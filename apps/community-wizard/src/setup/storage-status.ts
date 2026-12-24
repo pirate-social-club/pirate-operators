@@ -34,7 +34,8 @@ export function storageRowStatus(media: Web2MediaStorageView): StorageRowStatus 
       canCheck: true,
     };
   }
-  const pins = media.observation?.pinCount ?? media.pinCount;
+  // A bucket with very many files is not counted. An older count would be wrong.
+  const pins = media.observation ? media.observation.pinCount : media.pinCount;
   const detail =
     typeof pins === "number"
       ? `Connected · ${pins} ${pins === 1 ? "pin" : "pins"}`

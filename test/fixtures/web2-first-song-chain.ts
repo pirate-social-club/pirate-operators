@@ -605,12 +605,13 @@ export async function web2SongChain(recognition: RecognitionProfile, options: {c
         await rpc("anvil_mine", ["0x40", "0x0"]);
       },
       /** Hands the community to another wallet, as the two of them would. */
-      async transferController(to: typeof web2Other) {
+      async transferController(to: typeof web2Other, learningRecords: Address = config.learningRecords) {
         config = validateWeb2Configuration(
           {
             ...config,
             configurationRevision: config.configurationRevision + 1,
             controller: to.address.toLowerCase(),
+            learningRecords,
           },
           profile,
         );

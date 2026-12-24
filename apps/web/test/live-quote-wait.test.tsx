@@ -149,6 +149,39 @@ test("only a confirmed refusal repeats, never a lost reply, conflict or other ou
   }
 });
 
+test("a late answer of an older check does not put Pay back over the offered amount", async () => {
+  let late: ((accounts: string[]) => void) | undefined, hold = false;
+  vi.stubGlobal("ethereum", { async request({ method, params }: { method: string; params?: { data: string }[] }) {
+    switch (method) {
+      case "eth_accounts":
+        if (!hold) return [payer];
+        hold = false;
+        return new Promise<string[]>(resolve => { late = resolve; });
+      case "eth_requestAccounts": return [payer];
+      case "eth_chainId": return "0x64";
+      case "eth_getCode": return "0x";
+      case "eth_call": return "0x" + word(params![0]!.data.startsWith("0xdd62ed3e") ? 0n : total);
+      case "eth_estimateGas": case "eth_gasPrice": return "0x1";
+      case "eth_getBalance": return "0x100";
+      default: throw new Error("unexpected " + method);
+    }
+  } });
+  vi.stubGlobal("navigator", Object.assign(Object.create(navigator), {
+    locks: { request: (_: string, __: unknown, work: (lock: object) => unknown) => work({}) },
+  }));
+  const ui = start(sponsor(payment), {});
+  await appears(() => ui.button("Pay"), "pay offered");
+  hold = true;
+  document.dispatchEvent(new Event("visibilitychange"));
+  await appears(() => late, "the older check");
+  await ui.click("Pay");
+  await appears(() => ui.button("Approve 6.08 xBZZ"), "the offered amount");
+  late!([payer]);
+  await advance();
+  expect(ui.button("Approve 6.08 xBZZ")).toBeTruthy();
+  expect(ui.button("Pay")).toBeUndefined();
+});
+
 test("leaving the page or changing the link ends the wait", async () => {
   for (const leave of [unmount, () => { location.hash = "#/community"; }]) {
     const ui = start(sponsor(invitation), { [reservePath]: [wait("price_update")] });

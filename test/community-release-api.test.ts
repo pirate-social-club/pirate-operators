@@ -65,8 +65,30 @@ test("authenticated release HTTP retains one upload/job through reload and queue
           wakeups.push(jobId);
         },
       } satisfies import("../services/community-jobs.ts").PublicationWakeQueue,
-      env = { DB: f.community.db, MEDIA: f.community.media, JOBS: jobs },
+      disk: { bytes?: number } = {},
+      env = {
+        DB: f.community.db, MEDIA: f.community.media, JOBS: jobs,
+        COMMUNITY_PIN_SERVICE: { fetch: async () => disk.bytes === undefined
+          ? new Response(null, { status: 503 }) : Response.json(disk) },
+      },
       ready = async () => ({ config: configuration, ports: f.ports });
+    /** Refused with one byte too little and nothing stored, then done with just enough. */
+    const withRoom = async (bytes: number, send: () => Promise<Response | null>) => {
+      const stored = async () => [(await f.community.media.list()).objects.length,
+        (await f.community.db.prepare("SELECT COUNT(*) AS n FROM media_submissions").first<{ n: number }>())!.n];
+      const before = await stored();
+      disk.bytes = bytes - 1;
+      const refused = await send();
+      assert.deepEqual([refused!.status, await refused!.json()], [429, { error: "media_capacity_full" }]);
+      assert.deepEqual(await stored(), before);
+      disk.bytes = bytes;
+      const done = await send();
+      // What is already here is confirmed, however full the disk is by now.
+      disk.bytes = 0;
+      if (done!.status === 200) assert.equal((await send())!.status, 200);
+      disk.bytes = undefined;
+      return done;
+    };
     const call = async (
       path: string,
       method = "GET",
@@ -119,7 +141,7 @@ test("authenticated release HTTP retains one upload/job through reload and queue
       }))!.status,
       403,
     );
-    const first = await call("/api/uploads", "POST", metadata, headers),
+    const first = await withRoom(100 * 1024 * 1024, () => call("/api/uploads", "POST", metadata, headers)),
       row = (await first!.json()) as { submissionId: string; postId: string };
     assert.equal(first!.status, 201);
     assert.deepEqual(
@@ -136,12 +158,12 @@ test("authenticated release HTTP retains one upload/job through reload and queue
       409,
     );
     assert.equal(
-      (await call(
+      (await withRoom(f.managed.audio.length, () => call(
         `/api/uploads/${row.submissionId}/audio`,
         "PUT",
         f.managed.audio,
         { ...auth, "content-type": "audio/mpeg" },
-      ))!.status,
+      )))!.status,
       200,
     );
     assert.equal(
@@ -168,10 +190,10 @@ test("authenticated release HTTP retains one upload/job through reload and queue
         201,
       );
       assert.equal(
-        (await call(path, "PUT", f.managed.audio, {
+        (await withRoom(f.managed.audio.length, () => call(path, "PUT", f.managed.audio, {
           ...auth,
           "content-type": "audio/mpeg",
-        }))!.status,
+        })))!.status,
         200,
       );
     }

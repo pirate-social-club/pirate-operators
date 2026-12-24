@@ -21,6 +21,7 @@ import { proofsAtOnce } from "../packages/community/chain.ts";
 import { together, type PostsProfile } from "../packages/community/post-chain.ts";
 import type { VideoHead } from "../packages/community-media/video-post.ts";
 import { songChanges } from "./song-changes.ts";
+import { songPosts } from "./song-posts.ts";
 import {
   isRegistrationAnchorFallbackAllowed,
   postsIndexProfile,
@@ -118,7 +119,7 @@ export async function publishedSongs(
   db: D1Database,
   config: CommunityConfig,
   ports: PublicReadPorts,
-  postId?: string,
+  postId?: Parameters<typeof publicSongsAt>[3],
   snapshot?: VideoHead,
   scope: SongScope = "published",
 ) {
@@ -200,7 +201,15 @@ async function publicSongsAt(
         AND ((o.state='complete' AND o.promotion_receipt_json IS NOT NULL AND j.phase='published')
           OR (?='posted' AND json_extract(o.intent_json,'$.configurationRevision')=? AND ${awaitingCatalog("j","o")}))`)
         .bind(r!.reservationId,r!.intentSha256,record.post.postId,record.post.communityId,scope,config.configurationRevision).first<{state:string}>();
-      if(!ack) {if(typeof postId==="string") insist(false,"catalog_pending",503);continue;}
+      if(!ack) {
+        // A song by its link: gone once its job was ended, because no later answer
+        // can find it. Anything else may still be finished.
+        if(typeof postId==="string") insist(scope==="posted" && await db.withSession("first-primary").prepare(`SELECT 1 AS found FROM publication_catalog_obligations o
+          JOIN publication_jobs j ON j.job_id=o.job_id JOIN media_submissions s ON s.submission_id=j.submission_id
+          WHERE o.reservation_id=? AND o.intent_sha256=? AND s.post_id=? AND j.phase='failed'`)
+          .bind(r!.reservationId,r!.intentSha256,record.post.postId).first(),"catalog_pending",503);
+        continue;
+      }
     }
     visible.push(record);
   }
@@ -294,6 +303,11 @@ export async function publicSongViewsAt(
   }
   return { views, block };
 }
+/** For the readers above: the songs with these keys, however old. They are
+ * looked up once the index is up to date, so a song just posted is found too. */
+export const songsByKey =
+  (db: D1Database, config: CommunityConfig, songKeys: readonly string[]) =>
+  async () => [...(await songPosts(db, config, songKeys)).values()];
 /** Every song of one author at this height, newest first, not yet proved. */
 async function indexedAuthorPosts(
   db: D1Database,
@@ -323,7 +337,7 @@ export async function publicAuthorSongs(
     songs: Awaited<ReturnType<typeof indexedAuthorPosts>>,
   ) => Promise<readonly string[]>,
 ) {
-  const { views } = await publicSongViewsAt(db, config, ports, false, "published", async (head) => {
+  const { views } = await publicSongViewsAt(db, config, ports, false, "posted", async (head) => {
     const songs = await indexedAuthorPosts(db, config.communityId, authorId, head),
       changes = await songChanges(db, config.communityId);
     return page(songs.filter((song) => !changes.get(song.postId)?.withdrawnAt));
