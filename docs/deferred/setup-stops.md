@@ -5,7 +5,7 @@ The [setup command](../self-hosting/launch-setup.md) goes on after almost every 
 - A power cut or a full disk in the middle of a later line of `break.jsonl` leaves a torn line, and every start refuses it with `break_torn_journal`.
 - A stop after `creation-began.json` and before all nine resources exist leaves a deployment that is only read back, never finished. The [handoff guide](../self-hosting/launch-break.md) says what the person does.
 - A person is needed after a rejected approval, with an unknown file beside a left signing key, after somebody else changed the registration service while it was being closed, and for a new administrator statement when the old one is too old.
-- The operator's login of the Infisical command line cannot renew itself. With less than about 16 minutes left the program stops, and goes on after `infisical login`.
+- The operator's login of the Infisical command line cannot renew itself. With less than about 16 minutes left, or if Infisical withdrew it, the program stops or asks to paste an approval. Run `infisical login`, then start the same command again.
 
 Its protection on the operator's computer also has limits, all of them towards programs of the same user:
 
