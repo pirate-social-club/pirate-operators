@@ -271,6 +271,31 @@ test("a full server says so before anything is reserved or paid, and can be trie
   expect(ui.button("Try again")).toBeTruthy();
 });
 
+test("an open page asks again before it shows Pay, and offers none while the server is full", async () => {
+  const request = vi.fn(async ({ method }: { method: string }) => {
+    if (method === "eth_accounts") return [payer];
+    if (method === "eth_chainId") return "0x64";
+    throw new Error("the wallet was opened");
+  });
+  vi.stubGlobal("ethereum", { request });
+  const script: Record<string, Reply[]> = {};
+  const ui = start(sponsor(payment), script);
+  await appears(() => ui.button("Pay"), "pay offered");
+  const back = async () => { document.dispatchEvent(new Event("visibilitychange")); await advance(); };
+  // A lost answer says nothing about the disk. Pay asks again when it is pressed.
+  script[reviewPath] = ["lost"];
+  await back();
+  expect(ui.button("Pay")).toBeTruthy();
+  script[reviewPath] = [[503, { error: "live_disk_full" }]];
+  await back();
+  await appears(() => /No room for a live/.test(ui.text()), "the refusal");
+  expect(ui.button("Pay")).toBeUndefined();
+  await back();
+  await advance(60_000);
+  expect(ui.button("Pay")).toBeUndefined();
+  expect(ui.text()).toMatch(/Don’t pay yet/);
+});
+
 test("a price that is settling when the page opens is waited for, and Pay is offered after it", async () => {
   const script: Record<string, Reply[]> = { [reviewPath]: [wait("price_update")] };
   const ui = start(sponsor(payment), script);

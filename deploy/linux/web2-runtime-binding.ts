@@ -238,14 +238,21 @@ export async function retainWeb2Record(
     await syncDirectory(directory);
   }
 }
-export async function optionalWeb2Record<T>(path: string): Promise<T | null> {
+export async function optionalWeb2Record<T>(
+  path: string,
+  maxBytes = 16 * 1024 ** 2,
+): Promise<T | null> {
   try {
-    return await readPrivateJSON<T>(path, 16 * 1024 ** 2);
+    return await readPrivateJSON<T>(path, maxBytes);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
     throw error;
   }
 }
+/** The journal and the receipt of a restore list every object stored since the
+ * upgrade, so their size has no limit. */
+export const optionalWeb2RestoreRecord = <T>(path: string) =>
+  optionalWeb2Record<T>(path, Number.POSITIVE_INFINITY);
 /** Paid mode never substitutes an ordinary ledger or a fixed stamp. */
 export async function verifyPaidLiveRelease(
   policy: Parameters<typeof validateLiveTarget>[0],

@@ -93,7 +93,7 @@ export function cutoverFence(digest: string) {
 // Accept only the current upgrade and its linked ancestors. The installed
 // projection separately authenticates the active signed records under lease.
 async function checkRecoveryHistory(p: Web2RuntimeBindingPolicy, names: string[]) {
-  const read = <T>(name: string) => readPrivateJSON<T>(join(p.bindingDirectory, name), limit);
+  const read = <T>(name: string, max = limit) => readPrivateJSON<T>(join(p.bindingDirectory, name), max);
   const current = await read<CompletedWeb2UpgradeReceipt>("web2-upgrade-completed.json");
   const upgrade = await read<Web2NativeUpgrade>("web2-upgrade.json");
   insist(current.installationId === p.installationId &&
@@ -135,7 +135,8 @@ async function checkRecoveryHistory(p: Web2RuntimeBindingPolicy, names: string[]
       linked.durableScope === p.graph.durableScope, unsettled, 409);
   }
   if (names.includes(restored)) {
-    const done = await read<Web2RestoreCompletedReceipt>(restored);
+    // It lists every object stored since the upgrade.
+    const done = await read<Web2RestoreCompletedReceipt>(restored, Number.POSITIVE_INFINITY);
     const prior = done.predecessorDigest && archives.get(done.predecessorDigest);
     insist(done.schema === "pirate.web2-pre-migration-restore-completed/1" &&
       prior && prior.receipt.generation === p.generation &&

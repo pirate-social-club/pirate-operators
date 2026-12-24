@@ -194,6 +194,7 @@ import {
 import {
   checkFirstSongPublic,
   type FirstSongPublicCheck,
+  publicAuthorSongs,
   publicSongViews,
   publicSongResource,
   type PublicReadPorts,
@@ -2215,11 +2216,11 @@ async function communityFetchBusiness(
       context,
       freshController: async () =>
         checkedConfiguration(await freshAuthority(ports, deployment)()).controller,
-      publicPosts: async () => {
+      publicPosts: async (authorId, page) => {
         const current = await configuration();
         return {
           communityId: current.communityId,
-          posts: await publicSongViews(env.DB, current, publicReads),
+          posts: await publicAuthorSongs(env.DB, current, publicReads, authorId, page),
         };
       },
       now: ports.now,

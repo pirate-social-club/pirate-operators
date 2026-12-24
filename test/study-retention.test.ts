@@ -155,7 +155,8 @@ test(
       );
       await f.evm.rpc("anvil_mine", ["0xc"]);
       await communityScheduled(f.env, f.ports);
-      const saved = await f.publication(lesson.lessonId);
+      // The first sign-in ended with the thirty days.
+      const saved = await f.publication(lesson.lessonId, auth);
       assert.equal(saved.state, "published");
       assert.equal(saved.receipt!.confirmed, true);
       assert.equal(saved.receipt!.transactionHash, tx.hash);

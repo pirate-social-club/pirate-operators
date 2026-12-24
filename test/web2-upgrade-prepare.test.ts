@@ -3892,6 +3892,16 @@ describe("Web2 owner upgrade approval", () => {
       assert.equal(textOf(shown, "Study and Karaoke issuer account"), "none → " + operator.issuerAddress);
     });
 
+    it("loads from the two files that a release approver pins", async (t) => {
+      const copy = await mkdtemp(join(tmpdir(), "web2-approver-copy-"));
+      t.after(() => rm(copy, { recursive: true, force: true }));
+      for (const name of ["web2-upgrade-approval-view.ts", "profile-canonical.ts"])
+        await writeFile(join(copy, name), await readFile(new URL("../deploy/linux/" + name, import.meta.url)));
+      const { stdout } = await execFileAsync(process.execPath, ["--input-type=module", "-e",
+        'console.log(typeof (await import("./web2-upgrade-approval-view.ts")).describeUpgrade)'], { cwd: copy });
+      assert.equal(stdout.trim(), "function");
+    });
+
     it("shows the raised day in the main list, and refuses less than was signed", async (t) => {
       const fx = await createSyntheticFixture();
       t.after(() => fx.cleanup());

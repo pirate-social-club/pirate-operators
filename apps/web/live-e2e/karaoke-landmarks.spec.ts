@@ -444,6 +444,8 @@ for (const outcome of ["member", "visitor", "session 503", "session unreachable"
     await expect(study).toBeVisible();
     await expect(rewards).toHaveCount(0);
     const before = (await study.boundingBox())!;
+    // A link that is built again loses its focus, and a tap on it is lost.
+    await study.focus();
     const settled = outcome === "session unreachable"
       ? page.waitForEvent("requestfailed", (request) => request.url() === origin + "/api/session")
       : page.waitForResponse(origin + "/api/session");
@@ -451,6 +453,9 @@ for (const outcome of ["member", "visitor", "session 503", "session unreachable"
     await settled;
     if (member) await expect(rewards).toBeVisible();
     else await expect(rewards).toHaveCount(0);
+    // The authors' profiles are read again for the session and renew the song.
+    if (member) await expect(page.getByRole("link", { name: "Fixture first account" })).toBeVisible();
+    await expect(study).toBeFocused();
     expect(await study.boundingBox()).toEqual(before);
   } finally {
     release();

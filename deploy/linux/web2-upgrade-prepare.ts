@@ -76,6 +76,7 @@ import type {
 import { assertNoInProgressRenewalOrActivationRestart } from "./web2-renewal-upgrade.ts";
 import {
   optionalWeb2Record,
+  optionalWeb2RestoreRecord,
   validateWeb2SuccessorFeatures,
   web2TargetDigest,
   type Web2RuntimeBindingPolicy,
@@ -2039,7 +2040,7 @@ export async function prepareWeb2UpgradeCandidate(
   const activeUpgradeJournal = await optionalWeb2Record(
     join(bindingDir, "web2-upgrade-journal.json"),
   );
-  const activeRestoreJournal = await optionalWeb2Record(
+  const activeRestoreJournal = await optionalWeb2RestoreRecord(
     join(bindingDir, "web2-restore-journal.json"),
   );
   insist(
