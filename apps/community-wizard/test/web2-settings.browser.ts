@@ -200,7 +200,7 @@ test("a wallet that runs low opens Settings on an open page, which then stays, a
       w.show(low);
       await w.look();
       await settings(page);
-      await expect(page.getByText("Add funds. About 12 left.")).toBeVisible();
+      await expect(page.getByText("Add funds. About 12 posts left.")).toBeVisible();
       w.show(settled());
       await w.look();
       await expect(page.getByText("Enough for about 25,000 posts"), time).toBeVisible();
