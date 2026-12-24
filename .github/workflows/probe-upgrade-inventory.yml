@@ -1,0 +1,66 @@
+name: probe-upgrade-inventory
+on:
+  push:
+    branches: [probe/upgrade-inventory-5-20261224]
+permissions:
+  contents: read
+jobs:
+  root:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { before: "", name: "after 48,000 new objects", files: "test/web2-upgrade-stuck.test.ts" }
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - if: matrix.before != ''
+        run: git checkout ${{ matrix.before }} -- deploy
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            apps/web/package-lock.json
+            apps/community-wizard/package-lock.json
+      - uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.9.0
+      - run: |
+          npm ci --ignore-scripts & a=$!
+          npm ci --ignore-scripts --prefix apps/web & b=$!
+          npm ci --ignore-scripts --prefix apps/community-wizard & c=$!
+          wait $a; wait $b; wait $c
+          forge build
+          npm run build --prefix apps/community-wizard
+          harness/ci/install-caddy.sh
+      - env:
+          TEST_SHARD: 1/1
+          NAMES: ${{ matrix.name }}
+        run: |
+          sudo --preserve-env=PATH,HOME,TEST_SHARD,NAMES,PIRATE_CADDY_BINARY,PIRATE_CADDY_SHA256 unshare --net bash -c '
+            set -euo pipefail
+            ip link set lo up
+            TMPDIR="$(mktemp -d)"
+            PIRATE_TEST_RUN_PARENT="$(mktemp -d /run/pirate-root-tests.XXXXXXXX)"
+            export TMPDIR PIRATE_TEST_RUN_PARENT
+            node --require=./harness/ci/miniflare-sync-wait.cjs --test --test-concurrency=2 --test-name-pattern="$NAMES" ${{ matrix.files }}
+          '
+  types:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - run: |
+          npm ci --ignore-scripts & a=$!
+          npm ci --ignore-scripts --prefix apps/web & b=$!
+          npm ci --ignore-scripts --prefix apps/community-wizard & c=$!
+          wait $a; wait $b; wait $c
+          npx tsc --noEmit
