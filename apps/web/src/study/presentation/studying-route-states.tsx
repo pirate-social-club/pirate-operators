@@ -122,12 +122,12 @@ export function StudyAuthRequiredState(props: StudyAuthRequiredStateProps) {
           <Show
             when={props.artworkSrc}
             fallback={
-              <div aria-hidden="true" class="mb-4 flex size-32 items-center justify-center rounded-xl bg-secondary text-muted-foreground">
+              <div aria-hidden="true" class="mb-4 flex size-50 items-center justify-center rounded-xl bg-secondary text-muted-foreground">
                 <IconMusicNote class="size-8" />
               </div>
             }
           >
-            {(src) => <img alt="" src={src()} class="mb-4 size-32 rounded-xl object-cover" />}
+            {(src) => <img alt="" src={src()} class="mb-4 size-50 rounded-xl object-cover" />}
           </Show>
         </Show>
         <Type as="h1" variant="h4">
