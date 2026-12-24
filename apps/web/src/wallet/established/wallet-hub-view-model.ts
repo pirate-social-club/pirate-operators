@@ -7,7 +7,6 @@ import {
 import type {
   WalletHubChainSection,
   WalletHubProps,
-  WalletHubRewardsSummary,
 } from "./wallet-hub.types";
 
 function formatDataAmount(wei: string | null | undefined): string {
@@ -34,14 +33,6 @@ export interface WalletHubActionView {
   onSelect?: () => void;
 }
 
-export interface WalletHubRewardsView {
-  action?: WalletHubActionView;
-  amountLabel: string;
-  assetLabel: string;
-  pending: boolean;
-  supportingLabel?: string;
-}
-
 export interface WalletHubView {
   assetRows: WalletHubAssetRow[];
   claim?: {
@@ -55,7 +46,6 @@ export interface WalletHubView {
   isEmpty: boolean;
   laterSections: WalletHubChainSection[];
   readySections: WalletHubChainSection[];
-  rewards?: WalletHubRewardsView;
   title: string;
   totalBalanceLabel: string | null;
   walletLabel: string;
@@ -91,27 +81,6 @@ function resolveTotalBalanceLabel(
     return null;
   if (!hasAnyToken(readySections)) return null;
   return formatTotalBalanceUsd(readySections);
-}
-
-function resolveRewardsView(
-  summary: WalletHubRewardsSummary | undefined,
-): WalletHubRewardsView | undefined {
-  if (!summary) return undefined;
-  const pending = summary.pending === true;
-  return {
-    amountLabel: summary.amountLabel,
-    assetLabel: summary.assetLabel,
-    pending,
-    supportingLabel: summary.supportingLabel,
-    action: summary.onAction
-      ? {
-          disabled: pending || summary.actionDisabled === true,
-          label: summary.actionLabel,
-          pending,
-          onSelect: summary.onAction,
-        }
-      : undefined,
-  };
 }
 
 export function buildWalletHubView(props: WalletHubProps): WalletHubView {
@@ -160,7 +129,6 @@ export function buildWalletHubView(props: WalletHubProps): WalletHubView {
     walletLabel:
       props.walletLabel ?? formatWalletAddressLabel(props.walletAddress),
     claim,
-    rewards: resolveRewardsView(props.rewardsSummary),
     actions: {
       changeWallet: {
         disabled: props.walletActionsPending === true || !props.onChangeWallet,

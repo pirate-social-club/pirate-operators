@@ -104,7 +104,7 @@ const unclaimedCredit: RewardCredit = {
   token_decimals: 18,
   amount_atomic: "5000000000000000000",
   paid_atomic: "0",
-  claim: { status: "unclaimed", payout_status: "awaiting_payment" },
+  claim: { status: "unclaimed", payout_status: "awaiting_payment", claim_by: Date.UTC(2026, 10, 8, 18, 0, 0) },
   payment_id: null,
 };
 

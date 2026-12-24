@@ -963,7 +963,7 @@ function SponsoredSendSheet(
                     variant="outline"
                     onClick={() => void run(() => dependencies.hosted!.history())}
                   >
-                    Open wallet history
+                    <span {...words}>{t("sendHistory")}</span>
                   </Button>
                 </Show>
               </Show>

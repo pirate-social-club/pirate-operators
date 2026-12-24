@@ -242,38 +242,6 @@ export function WalletHub(props: WalletHubProps) {
         )}
       </Show>
 
-      <Show when={view().rewards}>
-        {(rewards) => (
-          <Card>
-            <CardContent class="flex items-center justify-between gap-3 p-6">
-              <div class="flex min-w-0 flex-col">
-                <Type variant="overline">Rewards</Type>
-                <Type variant="body-strong">
-                  {rewards().amountLabel} {rewards().assetLabel}
-                </Type>
-                <Show when={rewards().supportingLabel}>
-                  {(supporting) => (
-                    <Type variant="caption">{supporting()}</Type>
-                  )}
-                </Show>
-              </div>
-              <Show when={rewards().action}>
-                {(action) => (
-                  <Button
-                    variant="secondary"
-                    disabled={action().disabled}
-                    loading={action().pending}
-                    onClick={() => action().onSelect?.()}
-                  >
-                    {action().label}
-                  </Button>
-                )}
-              </Show>
-            </CardContent>
-          </Card>
-        )}
-      </Show>
-
       <Show when={props.variant !== "pilot"}>
         <Card>
           <CardHeader>

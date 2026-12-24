@@ -73,6 +73,8 @@ export function VeryClaimPrompt(props: {
   busy: boolean;
   /** The last code request ran out of time. */
   timedOut?: boolean;
+  /** This palm belongs to another account, so no other code is offered. */
+  linked?: boolean;
   onScanPalm: () => void;
   onCancel: () => void;
 }) {
@@ -88,7 +90,7 @@ export function VeryClaimPrompt(props: {
         class="flex max-h-[90dvh] w-full flex-col overflow-y-auto px-5 pb-6 pt-4 md:max-w-[480px] md:p-6"
       >
         <section
-          data-claim-sheet-state={deviceRunsVerifierApp() ? "prompt" : "code"}
+          data-claim-sheet-state={props.linked ? "linked" : deviceRunsVerifierApp() ? "prompt" : "code"}
           class="flex w-full flex-col gap-4 md:gap-6"
         >
           <div
@@ -104,29 +106,31 @@ export function VeryClaimPrompt(props: {
             </Show>
           </ModalHeader>
           <div class="flex w-full flex-col gap-2">
-            <Button
-              type="button"
-              class="h-12 w-full"
-              disabled={props.busy}
-              onClick={props.onScanPalm}
-            >
-              {deviceRunsVerifierApp()
-                ? props.busy
-                  ? "Opening Very…"
-                  : props.timedOut
-                    ? "New code"
-                    : "Open Very"
-                : props.busy
-                  ? "Loading QR code…"
-                  : "New code"}
-            </Button>
+            <Show when={!props.linked}>
+              <Button
+                type="button"
+                class="h-12 w-full"
+                disabled={props.busy}
+                onClick={props.onScanPalm}
+              >
+                {deviceRunsVerifierApp()
+                  ? props.busy
+                    ? "Opening Very…"
+                    : props.timedOut
+                      ? "New code"
+                      : "Open Very"
+                  : props.busy
+                    ? "Loading QR code…"
+                    : "New code"}
+              </Button>
+            </Show>
             <Button
               type="button"
               variant="outline"
               class="h-12 w-full"
               onClick={props.onCancel}
             >
-              Cancel
+              {props.linked ? "Close" : "Cancel"}
             </Button>
           </div>
         </section>
