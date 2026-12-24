@@ -739,24 +739,34 @@ test("Approval 4 is offered only while the chain has none, and one that took eff
     // A read that failed says so and is never shown as an empty wallet. The
     // next one, a minute later, comes without a reload.
     let wallet: object = { ...postingWallet, balance: undefined };
+    // The room for new posts comes the same way. This fixture has no disk to ask.
+    const GB = 1024 ** 3, space = page.getByRole("region", { name: "Room for new posts", exact: true });
+    let postRoom: object = { low: true, live: true };
     await page.route("**/api/web2/state", async (route) => {
       const body = await answer();
-      await route.fulfill({ json: { ...body, view: { ...body.view, postingWallet: wallet } } });
+      await route.fulfill({ json: { ...body, view: { ...body.view, postingWallet: wallet, postRoom } } });
     });
     await page.clock.install();
     await page.reload();
     await expect(row).toContainText("Couldn’t read the balance.", { timeout: 15_000 });
+    await expect(space).toContainText("Couldn’t read the server’s disk. Nobody can post or start a new live until it can be read.");
+    postRoom = { left: 3.9 * GB, low: true, live: true };
     wallet = { ...postingWallet, balance: { posts: 0, low: true, waitingSongs: 3 } };
     await page.clock.runFor(63_000);
     await expect(row).toContainText("Add funds. 3 posts are waiting.");
+    await expect(space).toContainText("About 3 GB left, then new posts and new lives stop. Get a larger disk, or wait: most videos are deleted 30 days after they were posted.");
+    postRoom = { left: 0, low: true, live: false };
     // Fees above the site's limit: posts are named only when one waits.
     wallet = { ...postingWallet, feesTooHigh: true, balance: { posts: 700, low: false, waitingSongs: 1 } };
     await page.clock.runFor(63_000);
     await expect(row).toContainText("Network fees are too high. Posts are waiting.");
+    await expect(space).toContainText("No room left, so new posts have stopped. Get a larger disk, or wait");
+    postRoom = { left: 24 * GB, low: false, live: true };
     wallet = { ...postingWallet, feesTooHigh: true, balance: { posts: 700, low: false, waitingSongs: 0 } };
     await page.clock.runFor(63_000);
     await expect(row).toContainText("Network fees are too high.");
     await expect(row).not.toContainText("waiting");
+    await expect(space).toHaveText("Room for new postsAbout 24 GB left");
     wallet = { ...postingWallet, balance: { posts: 25_252, low: false } };
     await page.clock.runFor(63_000);
     await expect(row).toContainText("Enough for about 25,000 posts");

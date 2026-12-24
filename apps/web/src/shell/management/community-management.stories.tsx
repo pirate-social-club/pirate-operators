@@ -562,6 +562,7 @@ export const ManageFromMore: Story = {
       community={{ id: "harbor-collective", name: "Harbor Collective", posts: [] }}
       onManage={fn()}
       manageCount="3"
+      onRewards={fn()}
     />
   ),
   play: async ({ canvasElement }) => {
@@ -569,6 +570,7 @@ export const ManageFromMore: Story = {
     // One trigger is the phone's sheet, one the computer's menu; CSS shows one.
     await userEvent.click(page.getAllByRole("button", { name: "More community options" }).at(-1)!);
     await expect(await page.findByText("Manage")).toBeInTheDocument();
+    await expect(page.getByText("Rewards")).toBeInTheDocument();
   },
 };
 

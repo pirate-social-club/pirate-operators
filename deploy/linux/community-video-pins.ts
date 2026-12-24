@@ -311,7 +311,7 @@ export function videoPins(
                 send,
                 input.now,
               ),
-            row.generation,
+            await input.vault.removalGeneration(row.generation),
           );
         }
       }

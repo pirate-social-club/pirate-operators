@@ -8,12 +8,9 @@ import tempfile
 from web2_host_setup_base import MIB, require
 from web2_host_setup_download import download, https
 from web2_host_setup_record import RECEIVER, Record
+from web2_host_setup_room import GIB, RESERVE
 
 FILES = {"release-primary.tar", "image.tar", "release-build-manifest.json", "bootstrap-body.json", RECEIVER}
-GIB = 1024 ** 3
-# Left free on each filesystem after the install: the 2 GiB that videos never
-# use (packages/community-media/room.ts), and room for the first of them.
-RESERVE = 6 * GIB
 
 
 def shipment_index(raw):

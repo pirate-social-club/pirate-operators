@@ -619,3 +619,22 @@ test("a drawing runs for a song that a hundred newer ones pushed out of the list
     .bind(unreadable.postId).run();
   assert.deepEqual(await operatorPage(), { offers: offersOfBoth, older: [older.post.title], unreadable: [] });
 });
+
+// Ways to fail: the notice depends on Dance, or comes only when not even a video fits.
+test("a site without Dance tells its owner that the disk has no room for a song", { timeout: 120000 }, async (t) => {
+  const f = await installation();
+  t.after(f.dispose);
+  f.ports.privateDance = async () => null as unknown as CommunityPrivateDance;
+  let clock = 0, uploads = 100 * 1024 ** 2 - 1;
+  const jobs = new ScheduledJobs(() => clock, () => {});
+  const host = { COMMUNITY_PIN_SERVICE: { fetch: async () => Response.json({ bytes: 2 ** 40, uploads, below: 0 }) } } as unknown as Partial<CommunityEnv>;
+  const look = async () => {
+    clock += MINUTE;
+    await f.schedule(host, jobs).catch(() => {});
+    return jobs.failing().some(({ job }) => job === "media_space");
+  };
+  await look();
+  assert.equal(await look(), true);
+  uploads++;
+  assert.equal(await look(), false);
+});

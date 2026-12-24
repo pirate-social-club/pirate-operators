@@ -726,6 +726,10 @@ test("issuer signs a shipped release only under the digest that the operator gav
   assert(facts.containers.length > 0 && facts.databaseDirectory && facts.maintenanceDirectory);
   // The room that the command asks for, so that the way back has it too.
   assert.deepEqual(facts.databaseCopies, { maintenance: 3, database: 2 });
+  // Read from this site's own folders, whatever this machine's disk has.
+  const room = await ask("post-room", { service });
+  assert(Number.isSafeInteger(room.left));
+  assert.equal(room.low, room.left < 5 * 1024 ** 3);
   const { root: installedRoot } = JSON.parse(await readFile(join(shipped.directory, "bootstrap-body.json"), "utf8"));
   const unit = { installationId: facts.installationId, unitName: "site.service", serviceUser: userInfo().username, keyAgentUnit: "agent.service" };
   const units = await ask("web-unit", { service, bootstrap: f.paths.bootstrapFile, unit });

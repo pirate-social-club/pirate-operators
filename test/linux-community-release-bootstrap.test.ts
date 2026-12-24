@@ -35,6 +35,7 @@ import { firstSongRuntime } from "../services/first-song-runtime.ts";
 import { sharedRecognitionRuntime, type RecognitionWake } from "../services/shared-recognition-runtime.ts";
 import { communityRuntime } from "./community-runtime.ts";
 import { socketFetch } from "./fixtures/community-pin-socket.ts";
+import { withMediaRoom } from "./fixtures/media-room.ts";
 import {
   web2Controller,
   web2Owner,
@@ -697,7 +698,7 @@ test(
 
     const pinSocket = communityPinSocket(readbackKeyFile);
     env.COMMUNITY_PIN_SERVICE = {
-      fetch: (request: Request) => socketFetch(pinSocket, request),
+      fetch: withMediaRoom((request: Request) => socketFetch(pinSocket, request)),
     } as Fetcher;
 
     // Authenticate owner and seal a real song submission.
