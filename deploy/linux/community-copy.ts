@@ -10,7 +10,7 @@ import { setTimeout as pause } from "node:timers/promises";
 import { createHash, createPrivateKey, createPublicKey, X509Certificate, type KeyObject } from "node:crypto";
 import type { Writable } from "node:stream";
 import { backup, DatabaseSync } from "node:sqlite";
-import { AGENT, APPROVED_INPUTS, asksForApproval, databaseBytes, NEEDED_TO_POST, DATABASES, FILES, leftOutReason, NEEDED_KEYS, NEEDED_RECORDS, RENEWED, type CopyRoot } from "./community-copy-files.ts";
+import { AGENT, APPROVED_INPUTS, asksForApproval, databaseBytes, NEEDED_TO_POST, NOT_OURS, notOurs, DATABASES, FILES, leftOutReason, NEEDED_KEYS, NEEDED_RECORDS, RENEWED, type CopyRoot } from "./community-copy-files.ts";
 import { copyWriter, databaseWhole, REPORT } from "./community-copy-format.ts";
 import { returnedActivation, returnedJournal, returnedPublishing } from "./community-return-files.ts";
 import { privateDirectory } from "./backend-state.ts";
@@ -282,6 +282,7 @@ export async function writeCommunityCopy(input: {
         const reason = tokens.has(path) ? "token" : leftOutReason(root, below);
         if (name === STEPS || path === work) continue; // The caller read the first. The second is this copy's own.
         if (reason) leftOut.push({ path: name, reason });
+        else if (entry.isDirectory() && await notOurs(root, below, path)) leftOut.push({ path: name, reason: NOT_OURS });
         else if (entry.isDirectory()) {
           // The index says which of these belong to an object. See below.
           if (entry.name === "blobs" && name.startsWith(`state/${OBJECTS}/`)) blobFolders.push(path);

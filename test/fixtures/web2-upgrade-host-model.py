@@ -125,12 +125,18 @@ class Server:
     def verify_owner(self): pass
     check_rewards = host.Host.check_rewards
     check_live = host.Host.check_live
+    post_room = {"left": 100 * 1024 ** 3, "low": False}
     def helper(self, action, **_):
+        if action == "post-room":  # This one copies nothing.
+            if isinstance(self.post_room, Exception):
+                raise self.post_room
+            return self.post_room
         self.copies += 1  # Each of these questions copies the database to /tmp.
         return {"code": {"reward-payments": self.payment, "live-work": self.live}[action], **({"why": self.why} if self.why else {})}
     def check_docker(self): pass
     def check_space(self): pass
     real_check_space = host.Host.check_space
+    tell_post_room = host.Host.tell_post_room
     warned = host.Host.warned
     def reachable(self): return False  # As behind some routers.
     def site_answers(self): return WEB in self.running and self.lock == "service"
@@ -541,6 +547,30 @@ class Upgrade(unittest.TestCase):
                     self.assertEqual(command(s), 0)
                 said = [json.loads(line) for line in s.said.splitlines()]
                 self.assertEqual([line["mounts"] for line in said if line.get("warning") == "disk_mounted_with_discard"], [mounts] if mounts else [])
+                self.ends(s, 2)
+
+    def test_the_room_for_new_posts_is_told_before_the_stop_and_refuses_nothing(self):
+        gib = 1024 ** 3
+        for answer, warning, told in (
+            ({"left": 100 * gib, "low": False}, None, None),
+            ({"left": 3 * gib, "low": True}, "little_room_for_new_posts", "about 3.0 GiB are left"),
+            ({"left": -2 * gib, "low": True}, "no_room_for_new_posts", "2.0 GiB more must be free"),
+            (base.Stop("tool_failed"), "post_room_unknown", "takes no new posts"), ({}, "post_room_unknown", "takes no new posts"),
+        ):
+            with self.subTest(warning=warning, answer=answer):
+                s = Server()
+                s.facts.update(stateRoot="/state", databaseDirectory="/state", maintenanceDirectory="/state", bindingDirectory="/state",
+                               databaseCopies={"maintenance": 3, "database": 2})
+                s.done["place"], s.post_room = {"root": "/srv/release"}, answer
+                s.as_service, s.docker_folders = lambda args: b"1", lambda: ["/docker"]
+                s.check_space = s.real_check_space
+                with mock.patch.object(base, "disk", lambda path: (1, 100 * gib)):
+                    self.assertEqual(command(s), 0)
+                rows = [json.loads(line) for line in s.said.splitlines()]
+                found = [row for row in rows if "post" in row.get("warning", "")]
+                self.assertEqual([row["warning"] for row in found], [warning] if warning else [])
+                if told:
+                    self.assertIn(told, found[0]["next"])
                 self.ends(s, 2)
 
     def test_boot_mounts_that_can_keep_the_server_down_are_named(self):

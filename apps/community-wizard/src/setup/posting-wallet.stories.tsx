@@ -1,6 +1,7 @@
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
 import type { Web2PostingWalletView } from "../../server/web2-posting-wallet.ts";
 import { PostingWalletRow } from "./posting-wallet-row.tsx";
+import { PostRoomRow } from "./post-room-row.tsx";
 import { EnsRow } from "./ens-pages.tsx";
 import { HandshakeRow } from "./handshake-pages.tsx";
 import { StatusPage } from "./setup-states.tsx";
@@ -32,6 +33,15 @@ export const Waiting: Story = { name: "posting-wallet-waiting", render: live({ p
 export const Fees: Story = { name: "posting-wallet-fees", render: live({ posts: 700, low: false, waitingSongs: 0 }, true) };
 export const FeesWaiting: Story = { name: "posting-wallet-fees-waiting", render: live({ posts: 700, low: false, waitingSongs: 2 }, true) };
 export const Unread: Story = { name: "posting-wallet-unread", render: live(undefined) };
+const room = (left: number | undefined, low: boolean) => () => (
+  <StatusPage domain={domain} kind="live">
+    <SpeechRow connected onReplace={() => {}} />
+    <PostRoomRow room={{ left, low, live: true }} />
+  </StatusPage>
+);
+export const RoomLow: Story = { name: "post-room-low", render: room(3 * 1024 ** 3, true) };
+export const RoomFull: Story = { name: "post-room-full", render: room(0, true) };
+export const RoomUnread: Story = { name: "post-room-unread", render: room(undefined, true) };
 /** Every row at once: the layout check holds each action on a phone's first screen. */
 const everyRow = (error?: { message: string; code: string }) => () => (
   <StatusPage domain={domain} kind="live">
@@ -45,6 +55,7 @@ const everyRow = (error?: { message: string; code: string }) => () => (
         feesTooHigh: true,
       }}
     />
+    <PostRoomRow room={{ left: 24 * 1024 ** 3, low: false, live: true }} />
     <TelegramRow pending onAdd={() => {}} />
     <HandshakeRow name="club.example-name" onOpen={() => {}} redirectRunning />
     <EnsRow name="example-club-name.eth" onOpen={() => {}} />

@@ -95,6 +95,8 @@ The command checks the release, the site and the free space, copies the release 
 
 Every disk that the upgrade writes to must have room. If one is too full, the command ends with 1 and `disk_space_insufficient`, names the folder and stops nothing.
 
+New posts need more room than the upgrade itself: the last 9 GiB plus five times the size of the databases always stay free. The command says before anyone signs if the site will be near that limit or below it afterwards. `little_room_for_new_posts` names what is left once it is less than 5 GiB, and `no_room_for_new_posts` names what is missing. `post_room_unknown` means that the disk could not be read. None of them refuses the upgrade. Below the limit the site runs, but takes no new songs, videos and dance recordings and sells no new Live, until the disk is larger or older videos have expired. `--check` shows this too.
+
 The warning `disk_mounted_with_discard` names disks that are mounted with `discard`. The upgrade deletes large files, and on a slow virtual disk that can stall the site or the server. The upgrade is not refused. `--check` shows the warning too, so you can [remove `discard`](../BARE-SERVER-GUIDE.md#check-for-discard-before-setup) before you upgrade.
 
 The warning `server_start_needs_boot_mounts` names `/boot` or `/boot/efi` if the server cannot start without them. After a power cut that can leave it without login. The upgrade goes on. [Add `nofail`](../BARE-SERVER-GUIDE.md#let-the-server-start-without-its-boot-partition) when it suits you.

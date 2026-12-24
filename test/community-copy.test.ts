@@ -837,6 +837,17 @@ test("the server's script finds the installation, takes its lock and works as th
   execFileSync("chown", ["-R", `${owner.uid}:${owner.gid}`, join(folder, "setup", SITE, "public")]);
   for (const part of ["setup", `setup/${SITE}`]) await chmod(join(folder, part), 0o755);
   await chown(join(folder, "keys"), 0, 0); await chmod(join(folder, "keys"), 0o755);
+  // A disk of its own for the media, and somebody else's folder. Only root can look into them.
+  for (const name of ["data/objects/lost+found", "data/objects/other"]) {
+    await mkdir(join(state, name), { recursive: true });
+    await chown(join(state, "data/objects"), owner.uid, owner.gid);
+    await chmod(join(state, name), 0o700);
+  }
+  const passed = () => JSON.parse(execFileSync(process.execPath, ["--input-type=module", "-e", `
+    const { databaseBytes } = await import(${JSON.stringify(new URL("../deploy/linux/community-copy-files.ts", import.meta.url).href)});
+    const passed = [];
+    const bytes = await databaseBytes(${JSON.stringify(state)}, folder => passed.push(folder)).catch(error => error.code);
+    console.log(JSON.stringify([bytes, passed.sort()]));`], { uid: owner.uid, gid: owner.gid, encoding: "utf8", stdio: ["ignore", "pipe", "inherit"] }));
   await mkdir(join(release, "toolchain/node_modules/tsx"), { recursive: true });
   await symlink(process.execPath, join(release, "toolchain/node"));
   await symlink(join(root, "apps/community-wizard/node_modules/tsx/dist"), join(release, "toolchain/node_modules/tsx/dist"));
@@ -871,10 +882,19 @@ exec unshare --mount bash -ec '
   assert.equal(await readFile(join(opened, "setup/steps.json"), "utf8"), "{\"choices\":1}");
   assert.equal(await readFile(join(opened, "setup/public/identities.json"), "utf8"), IDENTITIES);
   assert.deepEqual(Object.fromEntries(done.leftOut.map(row => [row.path, row.reason])), {
+    "state/data/objects/lost+found": "not a folder of the site", "state/data/objects/other": "not a folder of the site",
     "state/inputs/writer.txt": "token", "setup/attended": "work of setup, with the owner's link", "setup/lock": "made again",
     "setup/tools-k3_x9ab2": "downloaded release", "setup/tmpk3_x9ab2": "work of a setup that was stopped" });
   const unreadable = await stat(join(folder, "setup", SITE, "tmpk3_x9ab2"));
   assert.deepEqual([unreadable.uid, unreadable.mode & 0o777], [0, 0o700]);
+
+  // Uploads go on beside them as well. A folder of the site that nobody can read stops both.
+  const bytes = (await stat(join(state, "data/db/community.sqlite"))).size;
+  assert.deepEqual(passed(), [bytes, ["lost+found", "other"].map(name => join(state, "data/objects", name))]);
+  await mkdir(join(state, "data/jobs"), { mode: 0o700 });
+  assert.equal(passed()[0], "EACCES");
+  await assert.rejects(run(), /copy_failed/);
+  await rm(join(state, "data/jobs"), { recursive: true });
 
   await assert.rejects(run("another-example"), /site_not_found/);
   // Its boot unit ends for good if it meets the lock, so the copy keeps away, and

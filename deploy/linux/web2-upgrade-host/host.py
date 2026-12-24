@@ -17,6 +17,7 @@ from base import (
 )
 from machine import Machine
 
+GIB = 1024 ** 3
 UPDATE_WAIT = {False: 1800, True: 300}  # Seconds for an update of the server, less if the site is down.
 SITE_WAIT = 300  # Seconds until a started site must answer.
 PAGE = "web2-upgrade-approval-cli.ts"  # The release's own page, and the only way in for the owner.
@@ -143,6 +144,26 @@ class Host(Machine):
         if mounts := self.updates.boot_mounts():
             say(warning="server_start_needs_boot_mounts", mounts=mounts, next="After a power cut this server may not start far enough for a login, "
                 "because it insists on these mounts. The upgrade goes on. The server guide says how to add nofail.")
+        self.tell_post_room()
+
+    def tell_post_room(self):
+        """New posts stop earlier than an upgrade does. The operator hears it here,
+        before anyone signs, and not from members afterwards."""
+        try:
+            row = self.helper("post-room", service=self.facts["service"])
+            left, low = row["left"], row["low"]
+            require(type(left) is int and type(low) is bool, "post_room_unexpected")
+        except (Stop, OSError, ValueError, KeyError, TypeError):
+            return say(warning="post_room_unknown", next="The room for new posts cannot be read. The upgrade goes on. While that lasts, the site takes no new posts.")
+        def words(size):
+            return f"{size / GIB:.1f} GiB"
+        out = "Use a larger disk, or wait: ordinary videos are deleted 30 days after they were posted."
+        if left <= 0:
+            say(warning="no_room_for_new_posts", missingBytes=-left, next=f"After the upgrade the disk has no room for new posts and new Lives. "
+                f"{words(-left)} more must be free. The rest of the site works, and the upgrade goes on. {out}")
+        elif low:
+            say(warning="little_room_for_new_posts", leftBytes=left, next=f"After the upgrade about {words(left)} are left for new posts. "
+                f"Then new posts and new Lives stop. The upgrade goes on. {out}")
 
     def check_live(self):
         """While the site runs, so that it can finish the work and nobody has to
