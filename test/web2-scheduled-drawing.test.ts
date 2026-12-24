@@ -484,6 +484,10 @@ test("a drawing runs for a song that a hundred newer ones pushed out of the list
   await assert.rejects(f.open(withdrawn.key), /reward_song_not_published/);
   await assert.rejects(f.open(hashText("no such song")), /reward_song_not_published/);
   assert.equal(f.anchors.sent.length, 0);
+  // The operator finds it behind the newest hundred. The withdrawn one is not there.
+  const { songsEnd } = await f.read("/api/operator/rewards") as { songsEnd: string };
+  const behind = await f.read(`/api/operator/rewards/songs?after=${songsEnd}`) as { songs: { songKey: string }[]; next: null };
+  assert.deepEqual([behind.songs.map((song) => song.songKey), behind.next], [[unreadable.key, older.key], null]);
   await f.open(older.key);
   f.at(f.opensAt - 30 * MINUTE);
   await f.schedule();
@@ -513,6 +517,17 @@ test("a drawing runs for a song that a hundred newer ones pushed out of the list
   const offersOfBoth = [older.key, unreadable.key].sort();
   assert.deepEqual(await operatorPage(),
     { offers: offersOfBoth, older: [older.post.title], unreadable: [unreadable.post.title] });
+
+  // The chain does not answer for one of them. The page itself waits 15 s at most.
+  const reads = f.ports.publicReads!, client = reads.client,
+    silent = await f.one(`SELECT transaction_hash AS v FROM public_post_revisions WHERE post_id='${unreadable.postId}'`);
+  f.ports.publicReads = { ...reads, client: new Proxy(client, { get: (target, name) =>
+    name !== "getTransactionReceipt" ? Reflect.get(target, name) : (input: { hash: Hex }) =>
+      input.hash === silent ? new Promise(() => {}) : target.getTransactionReceipt(input) }) };
+  const asked = performance.now();
+  assert.deepEqual(await operatorPage(), { offers: offersOfBoth, older: [older.post.title], unreadable: [] });
+  assert.ok(performance.now() - asked < 8_000);
+  f.ports.publicReads = reads;
 
   // A song that can no longer be proved loses its own title and nothing else.
   await db.prepare("UPDATE public_post_revisions SET log_index=log_index+1000 WHERE post_id=?")

@@ -10,6 +10,7 @@ import {
 import { Button, Card, CardContent, CardHeader, Type } from "../design-system.ts";
 import {
   drawingsData,
+  olderRewardSongs,
   rewardsData,
   type RewardOperatorView,
   type RewardsData,
@@ -71,6 +72,31 @@ export function LiveRewardOperator(props: {
     stopped = true;
     clearInterval(timer);
   });
+  // Every song read so far, newest first. A new one pushes the last out of the
+  // overview, and it must not leave the choice with that.
+  let songs: RewardOperatorView["songs"] = [],
+    behind: string | null | undefined,
+    readingSongs = false;
+  const joined = (...lists: RewardOperatorView["songs"][]) => [
+    ...new Map(lists.flat().reverse().map((song) => [song.songKey, song])).values(),
+  ].reverse();
+  /** The older ones follow once the page is there, one read after the other. */
+  async function readOlderSongs() {
+    if (readingSongs) return;
+    readingSongs = true;
+    try {
+      while (behind && !stopped) {
+        const page = await olderRewardSongs(behind);
+        behind = page.next;
+        songs = joined(songs, page.songs);
+        if (!stopped) setView((current) => (current ? { ...current, songs } : null));
+      }
+    } catch {
+      // The next refresh goes on from here.
+    } finally {
+      readingSongs = false;
+    }
+  }
   async function refresh() {
     const serial = ++refreshSerial;
     let deadline: ReturnType<typeof setTimeout> | undefined;
@@ -84,7 +110,12 @@ export function LiveRewardOperator(props: {
           );
         }),
       ]);
-      if (!stopped && serial === refreshSerial) setView(next);
+      if (!stopped && serial === refreshSerial) {
+        songs = joined(next.songs, songs);
+        if (behind === undefined) behind = next.songsEnd;
+        setView({ ...next, songs });
+        void readOlderSongs();
+      }
     } finally {
       clearTimeout(deadline);
     }

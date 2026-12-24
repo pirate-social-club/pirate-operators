@@ -2,6 +2,8 @@ import { digest } from "../packages/protocol/index.ts";
 import { studySong, type StudySong } from "../packages/study/lesson.ts";
 import { studySourceLines } from "../packages/study/public-source.ts";
 import {
+  newestSongsEnd,
+  olderSongPage,
   publicSongs,
   publicLyricManifest,
   readableLyrics,
@@ -77,6 +79,8 @@ export function telegramPublicOffers(
     offers,
   };
 }
+/** Eight pages of the bot's twelve. */
+const OLDER_SONGS = 96;
 export function telegramPublishedCatalog(options: {
   db: D1Database;
   config: CommunityConfig;
@@ -203,16 +207,20 @@ export function telegramPublishedCatalog(options: {
     } satisfies TelegramSong;
   }
   const catalog: TelegramCatalogPort = {
-    async list(actor, grant) {
+    async list(actor, grant, after) {
       telegramCheck(
         actor.communityId === options.config.communityId,
         "telegram_wrong_community",
         403,
       );
-      const records = await publicSongs(
+      const older = after
+        ? await olderSongPage(options.db, options.config.communityId, after, OLDER_SONGS)
+        : undefined;
+      const records = older && !older.page.length ? [] : await publicSongs(
           options.db,
           options.config,
           options.reads,
+          older && (async () => older.page),
         ),
         lyrics = await readableLyrics(records.map(({ post }) => post), options.reads),
         songs: TelegramSong[] = [];
@@ -223,6 +231,9 @@ export function telegramPublishedCatalog(options: {
       const drawAt = await options.nextDrawAt().catch(() => null);
       return {
         songs,
+        next: older
+          ? older.next
+          : await newestSongsEnd(options.db, options.config.communityId),
         drawAt:
           drawAt !== null && Number.isSafeInteger(drawAt) && drawAt > now()
             ? drawAt

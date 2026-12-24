@@ -794,7 +794,7 @@ The next example is a complete `bindingPolicyBody` for a site with paid Live, St
       "contract": "<Learning address>",
       "releaseHash": "<artifactDigest>",
       "speechAdmission": {
-        "keyGeneration": "<name>", "dailyUnits": 400, "websiteStudyReservedUnits": 130, "telegramTrialUnits": 30, "perAccountDailyUnits": 40
+        "keyGeneration": "<name>", "dailyUnits": 400, "websiteStudyReservedUnits": 130, "telegramTrialUnits": 150, "perAccountDailyUnits": 40
       },
       "speechBudget": { "service": "operator", "className": "SpeechBudget" },
       "karaokeOperator": {

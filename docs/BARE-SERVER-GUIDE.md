@@ -880,7 +880,7 @@ One unit is one recording in Study or on Telegram, one connection of a Karaoke t
 
 Setup refuses a misspelt field or an impossible value in `speechAdmission` with `host_setup_speech_admission_invalid`, before anything is signed.
 
-`telegramTrialUnits` is the most units that all Telegram guests together may use in a UTC day. Guests have no community account, so `perAccountDailyUnits` does not cover them. One guest can use up to 30 units a day, or `telegramTrialUnits` if that is lower. A member who also practises as a guest can use that much on top of the member limit. Set `0` to close trials. The example allows 30.
+`telegramTrialUnits` is the most units that all Telegram guests together may use in a UTC day. Guests have no community account, so `perAccountDailyUnits` does not cover them. One guest can use up to 30 units a day, or `telegramTrialUnits` if that is lower. A member who also practises as a guest can use that much on top of the member limit. Set `0` to close trials. The example allows 150, so several guests can practise on the same day.
 
 ```json
 {
@@ -911,7 +911,7 @@ Setup refuses a misspelt field or an impossible value in `speechAdmission` with 
     "contract": "<Learning address from launch-contracts-result.json>",
     "paymentToken": "<Karaoke test token>",
     "speechAdmission": {
-      "keyGeneration": "gen-1", "dailyUnits": 400, "websiteStudyReservedUnits": 130, "telegramTrialUnits": 30,
+      "keyGeneration": "gen-1", "dailyUnits": 400, "websiteStudyReservedUnits": 130, "telegramTrialUnits": 150,
       "perAccountDailyUnits": 40
     }
   },

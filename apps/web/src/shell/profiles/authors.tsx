@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createSignal, onCleanup, untrack } from "solid-js";
+import { createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import { isServer, type JSX } from "@solidjs/web";
 import type { PublicProfile } from "../../../../../packages/community-profile/contracts.ts";
 import type { ProfileClient } from "./client.ts";
@@ -27,8 +27,7 @@ export function ProfileAuthorProvider(props: {
   // Names already read stay while more authors are asked for.
   const key = () => `${props.communityId}:${props.authorityKey}`;
   const [loadedKey, setLoadedKey] = createSignal("");
-  let request: AbortController | undefined,
-    generation = 0;
+  let reading: { key: string; abort: AbortController; asked: Set<string>; found: PublicProfile[] } | undefined;
   createEffect(
     () =>
       [
@@ -38,37 +37,37 @@ export function ProfileAuthorProvider(props: {
         [...new Set(props.authorIds)].join(","),
       ] as const,
     ([client, , , ids]) => {
-      const revision = ++generation;
       const capturedKey = key();
-      request?.abort();
-      if (!ids || untrack(loadedKey) !== capturedKey) setProfiles(undefined);
+      if (reading?.key !== capturedKey) {
+        reading?.abort.abort();
+        reading = { key: capturedKey, abort: new AbortController(), asked: new Set(), found: [] };
+        setProfiles(undefined);
+      }
       if (isServer || !client || !ids) return;
-      const abort = new AbortController();
-      request = abort;
+      // Each author is asked for once, however many songs follow.
+      const mine = reading,
+        fresh = ids.split(",").filter((id) => !mine.asked.has(id));
+      if (!fresh.length) return;
+      for (const id of fresh) mine.asked.add(id);
       void (async () => {
-        const result: PublicProfile[] = [],
-          values = ids.split(",");
-        if (values.length > 100)
-          throw new Error("profile_author_list_unavailable");
-        for (let start = 0; start < values.length; start += 32)
-          result.push(
-            ...(await client.authors(
-              values.slice(start, start + 32),
-              abort.signal,
-            )),
-          );
-        if (!abort.signal.aborted && revision === generation) {
-          setLoadedKey(capturedKey);
-          setProfiles(result);
+        for (let start = 0; start < fresh.length; start += 32) {
+          const group = fresh.slice(start, start + 32);
+          try {
+            mine.found.push(...(await client.authors(group, mine.abort.signal)));
+          } catch {
+            // The others keep their names. These are asked for with the next ones.
+            for (const id of group) mine.asked.delete(id);
+          }
+          if (mine !== reading) return;
         }
-      })().catch(() => {
-        if (revision === generation) setProfiles(undefined);
-      });
+        setLoadedKey(capturedKey);
+        setProfiles([...mine.found]);
+      })();
     },
   );
   onCleanup(() => {
-    generation++;
-    request?.abort();
+    reading?.abort.abort();
+    reading = undefined;
   });
   // The render prop is invoked once with a stable accessor. Resolving
   // authors must never replace the mounted shell; consumers read the

@@ -1538,7 +1538,11 @@ for (const [screen, viewport] of Object.entries(screens)) {
       const posts = page.locator("[data-profile-activity]").getByRole("article");
       // Videos that cannot be read leave the songs, and can be asked for again.
       await expect(posts.locator("time")).toHaveText(["2h", "5h"]);
+      // The end of the list has asked again by itself by then, and says nothing.
+      await expect.poll(() => asked.length).toBeGreaterThan(1);
+      await expect(page.getByRole("button", { name: "Load more", exact: true })).toBeEnabled();
       await expect(page.getByRole("heading", { name: "Couldn’t load posts" })).toHaveCount(0);
+      await expect(posts.locator("time")).toHaveText(["2h", "5h"]);
       down = false;
       await page.getByRole("button", { name: "Load more", exact: true }).click();
       await expect(posts.locator("time")).toHaveText(["1h", "2h", "3h", "5h"]);
