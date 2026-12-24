@@ -213,7 +213,8 @@ test(
       app.env.PUBLIC_RESULTS = undefined;
       app.env.LIVE_WAIT_UNTIL = undefined;
     });
-    // Ways this can fail: Study closes while the chain is only slow; it goes on
+    // Ways this can fail: Study closes while the chain is only slow, or opens
+    // and then refuses the answer that somebody speaks; it goes on
     // with a configuration that has just been replaced; the scheduler's look at
     // the lessons waits for a job that needs a young safe block.
     await t.test("Study goes on while the chain is only slow", async () => {
@@ -231,6 +232,20 @@ test(
         await f.chain.rpc("anvil_mine", ["0x2", "0x0"]);
         assert.equal((await app.fetch("/.well-known/pirate-community.json")).status, 503, "the safe block is too old");
         assert.deepEqual(await statuses(), [200, 200, 200, 200]);
+        const own = await ok<StudyLesson>(await begin()),
+          attempts = `/api/study/lessons/${own.lessonId}/attempts`,
+          { attempt } = await ok<{ attempt: StudyAttempt }>(await post(attempts, {
+            presentationNumber: own.current!.presentationNumber, takeNumber: own.current!.takeNumber,
+          })),
+          speak = async () => {
+            const response = await owner.write(`${attempts}/${attempt.attemptId}/audio`, "PUT", new Uint8Array(8), {
+              "x-study-account": owner.session.mossAddress, "content-type": "audio/webm", "x-study-duration-ms": "10",
+            });
+            return { status: response.status, ...((await response.json()) as { error?: string }) };
+          };
+        // Too short to be judged, and refused for that alone.
+        const spoken = await speak();
+        assert.ok(spoken.status >= 400 && spoken.status < 500, JSON.stringify(spoken));
         const warned: string[] = [], warn = console.warn;
         console.warn = (line: string) => { warned.push(String(line)); };
         try {

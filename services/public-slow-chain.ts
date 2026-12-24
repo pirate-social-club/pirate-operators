@@ -13,10 +13,11 @@ type DirectoryRead = Pick<
 >;
 
 /** For public reading, for removals, for a broadcast that already runs, for
- * signing in and for private practice. The whole Directory read has passed and only its safe block is older than the
- * limit. That is a chain that is slow to confirm, and no refusal, if its newest
- * block is young and still names the very same configuration. A stopped chain,
- * another configuration and every other reason stay the refusal they are. */
+ * signing in and for private practice. The whole Directory read has passed and
+ * only its safe block is older than the limit. That is a chain that is slow to
+ * confirm, and no refusal, if its newest block is young and still names the
+ * very same configuration. A stopped chain, another configuration and every
+ * other reason stay the refusal they are. */
 export async function requireOnlySlow(
   client: PublicClient,
   profile: Web2DirectoryProfile,
@@ -106,6 +107,8 @@ const PRACTICE = [
   ["GET", /^\/api\/capabilities$/],
   ["GET", /^\/api\/study\/(?:song|lessons(?:\/.+)?)$/],
   ["POST", /^\/api\/study\/lessons(?:\/.+)?$/],
+  // A spoken answer.
+  ["PUT", /^\/api\/study\/lessons\/[^/]+\/attempts\/[^/]+\/audio$/],
   ["GET", new RegExp(`^/api/public/posts/${SONG}/karaoke$`)],
   ["GET", new RegExp(`^/api/karaoke/posts/${SONG}/instrumental$`)],
   ["GET", /^\/(?:api\/karaoke\/)?attempt$/],
