@@ -218,6 +218,26 @@ test("a payer review waits for the reserved price and refuses a new one", async 
   expect(ui.count(reviewPath)).toBe(before + 3);
 });
 
+test("a full server says so before anything is reserved or paid, and can be tried again", async () => {
+  const full: Reply = [503, { error: "live_disk_full" }];
+  const script: Record<string, Reply[]> = { [reservePath]: [full, [200, { reserved: true }]] };
+  let ui = start(sponsor(invitation), script);
+  await ui.click("Reserve");
+  expect(ui.text()).toMatch(/No room for a live/);
+  expect(ui.text()).toMatch(/Nothing is reserved/);
+  await advance(300_000);
+  expect(ui.count(reservePath)).toBe(1);
+  await ui.click("Try again");
+  expect(ui.text()).toMatch(/Ask the host for the payment link/);
+  unmount();
+  vi.useRealTimers();
+  ui = start(sponsor(payment), { [reviewPath]: [full] });
+  await appears(() => /No room for a live/.test(ui.text()), "the refusal");
+  expect(ui.text()).toMatch(/Don’t pay yet/);
+  expect(ui.button("Pay")).toBeUndefined();
+  expect(ui.button("Try again")).toBeTruthy();
+});
+
 test("a price that is settling when the page opens is waited for, and Pay is offered after it", async () => {
   const script: Record<string, Reply[]> = { [reviewPath]: [wait("price_update")] };
   const ui = start(sponsor(payment), script);
