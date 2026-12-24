@@ -13,7 +13,7 @@ import {
   publicationEvent,
   type PostsProfile,
 } from "../community/post-chain.ts";
-import { songLogRanges } from "../community/post-index.ts";
+import { songLogRanges } from "../community/song-log-ranges.ts";
 import { validatePostForEvent } from "../community/post-manifest.ts";
 import { STUDY_SOURCE_MAX_BYTES } from "../study/public-source.ts";
 

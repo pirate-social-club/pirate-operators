@@ -5,7 +5,7 @@ import type { CommunityConfig } from "../community/config-manifest.ts";
 import { fetchPublicIpfs, type IpfsTransport } from "../community/ipfs.ts";
 import { validateLyrics } from "../community/lyric-manifest.ts";
 import { postsAbi, publicationEvent, type PostsProfile } from "../community/post-chain.ts";
-import { songLogRanges } from "../community/post-index.ts";
+import { songLogRanges } from "../community/song-log-ranges.ts";
 import { validatePostForEvent } from "../community/post-manifest.ts";
 import { isSectionCue } from "../alignment/elevenlabs-response.ts";
 import type { KaraokeManifest } from "../protocol/payments.ts";
