@@ -24,12 +24,13 @@ export function TelegramRow(props: TelegramRowProps) {
   const action = () => {
     if (props.deliveryOff) return { label: "Telegram off", text: "Review", name: "Review Telegram disconnect" };
     if (props.pending) return { label: "Telegram pending", text: "Resume", name: "Resume Telegram setup" };
-    return { label: "Telegram", text: "Add", name: "Add Telegram" };
+    return { label: "Telegram", name: "Add Telegram" };
   };
   return (
     <div class="flex flex-col gap-3 [&_.truncate]:whitespace-normal [&_.truncate]:wrap-anywhere">
       <SetupRow
         addLabel={action().name}
+        addIcon={!action().text}
         addText={action().text}
         icon={<IconTelegramLogo class="size-[22px]" />}
         label={action().label}

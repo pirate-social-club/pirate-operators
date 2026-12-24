@@ -2335,6 +2335,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                 <SpeechPage
                   busy={speechBusy()}
                   confirming={recoveringSpeechSave() || speechKey.confirming()}
+                  checkFirst={speechKey.checkFirst()}
                   error={recoveringSpeechSave() ? "unconfirmed" : speechKey.error()}
                   onBack={
                     speechNeedsRepair()
@@ -2627,7 +2628,14 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                     </Show>
                     <Show when={ensPage()}>
                       {(ens) => (
-                        <EnsRow attention={ens().attention} check={ens().check} content={ens().content} name={ens().name} onOpen={openEns} />
+                        <EnsRow
+                          attention={ens().attention}
+                          blocked={ens().blocked}
+                          check={ens().check}
+                          content={ens().content}
+                          name={ens().name}
+                          onOpen={openEns}
+                        />
                       )}
                     </Show>
                   </StatusPage>
@@ -2636,7 +2644,6 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                 <Match when={handshakeOpen() && handshake()}>
                   {(name) => (
                     <HandshakePage
-                      name={name().hostname}
                       onBack={() => setHandshakeOpen(false)}
                       records={name().records}
                     />
@@ -2670,6 +2677,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                   <SpeechPage
                     busy={speechBusy()}
                     confirming={recoveringSpeechSave() || speechKey.confirming()}
+                    checkFirst={speechKey.checkFirst()}
                     error={recoveringSpeechSave() ? "unconfirmed" : speechKey.error()}
                     onBack={speechKey.leave}
                     onCheckSaved={

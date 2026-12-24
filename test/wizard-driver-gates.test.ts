@@ -104,7 +104,7 @@ const stages = [
   ["Register your community", { ...selected, enrollmentStep: "approve" }],
   ["Install on this server", plan],
   ["Turn on publishing", running],
-  ["Turn on Study, Karaoke, and Dance", publishing],
+  ["Turn on Study, Karaoke and Dance", publishing],
   ["Your community is live", { ...publishing, activation: { ...publishing.activation, live: true, confirmedOnChain: true, transactionHash: h("activity") } }],
 ] as const;
 
