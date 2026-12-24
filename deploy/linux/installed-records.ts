@@ -11,7 +11,8 @@ export async function readPrivateText(path: string,maxBytes=2**20): Promise<stri
   return (await readPrivateBytes(path,maxBytes)).toString("utf8");
 }
 export async function readPrivateBytes(path: string,maxBytes=2**20): Promise<Buffer> {
-  assert(Number.isSafeInteger(maxBytes) && maxBytes>0 && maxBytes<=16*1024**2,"private_record_bound_invalid");
+  // A record that grows with the stored files has no limit, and its reader says so.
+  assert(maxBytes===Number.POSITIVE_INFINITY || (Number.isSafeInteger(maxBytes) && maxBytes>0 && maxBytes<=16*1024**2),"private_record_bound_invalid");
   const file = await privateFile(path,maxBytes);
   try {
     const a = await file.stat({bigint:true}), bytes = await file.readFile(), b = await file.stat({bigint:true});
