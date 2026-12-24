@@ -99,7 +99,7 @@ import {
   web2PrivatePracticeRevisionBinding,
   type Web2PrivatePracticePolicySelection,
 } from "./web2-private-practice-release.ts";
-import { createWeb2AppWatch, logAppEvent } from "./web2-app-watch.ts";
+import { appFailureReason, createAppRounds, createWeb2AppWatch, logAppEvent } from "./web2-app-watch.ts";
 import { readConfirmedPendingPrivatePracticeActivation } from "./web2-pending-private-practice.ts";
 import { waitForPrivatePracticeCapabilities } from "./public-ingress.ts";
 import {
@@ -725,13 +725,16 @@ export async function createWeb2Installation(
       finish();
     }
   };
-  let openStop: { startedAt: string; byHand: boolean } | undefined;
+  let openStop: string | undefined,
+    restarts = 0;
+  const rounds = createAppRounds(lease);
   /** The stop is over, by a start of this service or by somebody else's. */
-  const appRuns = async (byService: boolean) => {
-    if (!openStop) return;
+  const appRuns = async (byService: boolean, evidence = lease) => {
+    if (openStop === undefined) return;
     openStop = undefined;
-    logAppEvent("web2-app-started", { byService });
-    await lease.record("web2-app-started", { byService });
+    if (byService) restarts++;
+    logAppEvent("web2-app-started", { byService, restarts });
+    await evidence.record("web2-app-started", { byService, restarts });
   };
   const appWatch = createWeb2AppWatch({
     busy: () => busy || closed || signal?.aborted === true,
@@ -742,10 +745,9 @@ export async function createWeb2Installation(
       const end = (answer: boolean) => { socket.destroy(); resolve(answer); };
       socket.once("connect", () => end(true)).once("timeout", () => end(false)).once("error", () => end(false));
     }),
-    failed: (reason) => lease.record("web2-app-restart-failed", { reason }),
   });
-  /** Every start of this service goes through here, so what it started or found
-   * running is what it watches from then on. */
+  /** Every start of this service is watched from then on, whether it started
+   * the application or found it running. */
   async function startApp(...input: Parameters<typeof controller.start>) {
     const state = await controller.start(...input);
     appWatch.watch(state.resources);
@@ -761,37 +763,37 @@ export async function createWeb2Installation(
     await assertNoInProgressWeb2Upgrade(selected.planDirectory);
     for (const intent of [restartIntentPath, privatePracticeRestartIntentPath])
       if ((await optionalRecord(intent)) !== null) return "activation_unfinished" as const;
-    let state: Before;
+    const round = await rounds.begin();
     try {
-      state = await controller.inspect(serviceStop);
+      return await startStoppedApp(round);
     } catch (error) {
-      // Docker came back with a new socket. Accept it as a service start would,
-      // and continue at the next attempt.
-      if (error instanceof Error && error.message === "daemon_socket_changed") {
-        const replacement = await createLocalController(selected.target, lease);
-        await controller.dispose();
-        controller = replacement;
-      }
+      await round.record("web2-app-restart-failed", { reason: appFailureReason(error), restarts }).catch(() => {});
       throw error;
     }
+  }
+  async function startStoppedApp(round: OperationLease) {
+    // Docker can come back with a new socket. Accept it as a service start would.
+    if (!(await controller.socketUnchanged()))
+      controller = await createLocalController(selected.target, lease);
+    const own = await createLocalController(selected.target, round);
+    const state = await own.inspect(serviceStop);
     const stopped = state.resources.filter((row) => row.actual && !row.actual.State.Running);
     if (!stopped.length && state.resources.every((row) => row.actual)) {
       appWatch.watch(state.resources);
-      await appRuns(false);
+      await appRuns(false, round);
       return "running" as const;
     }
     for (const { spec, actual } of stopped) {
-      const byHand = await controller.stoppedByHand(actual, serviceStop);
+      const byHand = await own.stoppedByHand(actual, serviceStop);
       const startedAt = String(actual.State.StartedAt ?? "");
-      if (openStop?.startedAt !== startedAt || openStop.byHand !== byHand) {
-        openStop = { startedAt, byHand };
-        const facts = {
-          key: spec.key, byHand, exitCode: Number(actual.State.ExitCode),
-          outOfMemory: actual.State.OOMKilled === true,
-        };
-        logAppEvent("web2-app-stopped", facts);
-        await lease.record("web2-app-stopped", { ...facts, id: String(actual.Id), startedAt });
-      }
+      const facts = {
+        key: spec.key, byHand, exitCode: Number(actual.State.ExitCode),
+        outOfMemory: actual.State.OOMKilled === true,
+      };
+      if (openStop !== startedAt + byHand) logAppEvent("web2-app-stopped", facts);
+      openStop = startedAt + byHand;
+      // Every round says it, because the records of earlier rounds are removed.
+      await round.record("web2-app-stopped", { ...facts, id: String(actual.Id), startedAt, restarts });
       if (byHand) return "stopped_by_hand" as const;
     }
     const scope = createInstalledArtifactVerificationScope();
@@ -800,8 +802,10 @@ export async function createWeb2Installation(
       : await load(selectionFor(verifyRecord(
           await readPrivateJSON<SignedRecord<Web2InstallPlan>>(originalPath), selected.trust)));
     const current = async () =>
-      (await authorize(body.draft, body.planId, body.generation, false, scope)).host;
-    await startApp(serviceStop, current);
+      (await authorize(body.draft, body.planId, body.generation, false, scope, own)).host;
+    const after = await own.start(serviceStop, current);
+    appWatch.watch(after.resources);
+    await appRuns(true, round);
     return "started" as const;
   }
   async function authorize(
@@ -810,6 +814,7 @@ export async function createWeb2Installation(
     retainedGeneration = selected.minimumGeneration,
     expectTemplateRevision = false,
     verificationScope?: InstalledArtifactVerificationScope,
+    using = controller,
   ) {
     await open();
     assert(
@@ -901,7 +906,7 @@ export async function createWeb2Installation(
       originalPlan && canonicalDigest(originalPlan.draft) === canonicalDigest(draft)
         ? approvalAcceptedAt(originalPlan)
         : undefined,
-    ), controller.inspectHost(serviceStop)]);
+    ), using.inspectHost(serviceStop)]);
     if (chainRead.status === "rejected") throw chainRead.reason;
     if (hostRead.status === "rejected") throw hostRead.reason;
     const evidence = chainRead.value,

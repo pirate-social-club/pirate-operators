@@ -212,6 +212,10 @@ export async function createLocalController(config:InstalledTarget,lease:Operati
     return (await inspectWithEngine(signal)).result;
   }
   return {
+    /** False once Docker listens on another socket file than at the beginning. */
+    async socketUnchanged() {
+      const now=await lstat(config.socket);return now.dev===socket.dev && now.ino===socket.ino;
+    },
     config,command,inspect,inspectStateRootWriters,inspectStateWriterConflicts,
     async inspectHost(signal:AbortSignal) {
       const {engine,result}=await inspectWithEngine(signal),operatingSystem=await readFile("/etc/os-release","utf8");

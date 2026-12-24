@@ -3,14 +3,21 @@
  * Whether a start is allowed is decided by `repair`, behind the same checks as
  * every other start. Docker is asked nothing while the application runs. */
 import { readFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
+import { join } from "node:path";
+import type { OperationLease } from "./backend-state.ts";
 import type { BootNameRecords } from "./web2-host-inspect-names.ts";
 import type { ExplanationItem } from "./web2-host-inspect.ts";
 
 const LOOK_MS = 2_000;
 const FIRST_PAUSE_MS = 2_000;
-const LONGEST_PAUSE_MS = 60_000;
-/** After this long without a new start the next pause is the short one again. */
-const SETTLED_MS = 300_000;
+/** After this many attempts in a row without a healthy hour the pause is long. */
+const SHORT_PAUSES = 5;
+const LONG_PAUSE_MS = 600_000;
+const HEALTHY_MS = 3_600_000;
+const IDLE_PAUSE_MS = 60_000;
+/** So many automatic starts keep their files. A loop must not fill the disk. */
+const KEPT_ROUNDS = 3;
 
 export type AppRepair =
   | "started"
@@ -44,59 +51,95 @@ export function logAppEvent(event: string, facts: object) {
   process.stderr.write(JSON.stringify({ event, ...facts }) + "\n");
 }
 
+/** The evidence of each automatic start: its own records and its own folder of
+ * command output. Only what a round wrote itself is ever removed, and nothing
+ * else names those files. */
+export function createAppRounds(lease: OperationLease) {
+  type Round = { files: string[]; directories: string[] };
+  const rounds: Round[] = [];
+  return {
+    async begin() {
+      while (rounds.length >= KEPT_ROUNDS) {
+        const { files, directories } = rounds[0]!;
+        for (const file of files) await rm(file, { force: true });
+        for (const directory of directories) await rm(directory, { recursive: true, force: true });
+        rounds.shift();
+      }
+      const round: Round = { files: [], directories: [] };
+      rounds.push(round);
+      const own: OperationLease = {
+        ...lease,
+        async record(phase, facts) {
+          const reference = await lease.record(phase, facts);
+          round.files.push(join(lease.directory, reference.relativePath));
+          // A controller says where its output goes before it asks Docker anything.
+          if (phase === "controller-evidence-directory") round.directories.push((facts as { directory: string }).directory);
+          return reference;
+        },
+      };
+      return own;
+    },
+  };
+}
+
 export function createWeb2AppWatch(options: {
   /** Another operation runs, or the service is closing. */
   busy(): boolean;
   repair(): Promise<AppRepair>;
   /** Whether the application's own port accepts a connection. */
   answers(): Promise<boolean>;
-  failed(reason: string): Promise<unknown>;
+  now?: () => number;
 }) {
+  const clock = options.now ?? (() => performance.now());
   let watched: Array<{ pid: number; ticks: string | null }> | undefined,
     looking = false,
     nextAt: number | undefined,
-    pause = FIRST_PAUSE_MS,
-    lastRepair = -Infinity,
+    attempts = 0,
+    runsSince = clock(),
     byHand = false,
     lastFailure: string | undefined;
+  const pause = () => attempts < SHORT_PAUSES ? FIRST_PAUSE_MS * 2 ** attempts : LONG_PAUSE_MS;
   async function look() {
     if (looking || !watched || options.busy()) return;
-    const now = performance.now();
     if (!byHand && watched.every(({ pid, ticks }) => ticks !== null && startTicks(pid) === ticks)) return;
     if (nextAt === undefined) {
-      if (now - lastRepair > SETTLED_MS) pause = FIRST_PAUSE_MS;
-      nextAt = now + pause;
+      if (clock() - runsSince >= HEALTHY_MS) attempts = 0;
+      nextAt = clock() + pause();
     }
-    if (now < nextAt) return;
+    if (clock() < nextAt) return;
     looking = true;
     const before = watched;
     try {
       if (byHand && !(await options.answers())) return;
       if (options.busy()) return;
       const outcome = await options.repair();
-      lastFailure = undefined;
       const again = byHand;
       byHand = outcome === "stopped_by_hand";
-      if (again && byHand || outcome === "activation_unfinished") nextAt = performance.now() + LONGEST_PAUSE_MS;
+      if (outcome === "activation_unfinished") {
+        if (lastFailure !== outcome) logAppEvent("web2-app-not-watched", { reason: outcome });
+        lastFailure = outcome;
+        nextAt = clock() + IDLE_PAUSE_MS;
+        return;
+      }
+      lastFailure = undefined;
+      if (byHand) {
+        if (again) nextAt = clock() + IDLE_PAUSE_MS;
+        return;
+      }
+      attempts++;
       // Docker says that it runs, but this host hides its process.
-      else if (outcome === "running" && watched?.some(({ pid, ticks }) => ticks === null && before.some((old) => old.pid === pid))) {
+      if (outcome === "running" && watched?.some(({ pid, ticks }) => ticks === null && before.some((old) => old.pid === pid))) {
         watched = undefined;
         logAppEvent("web2-app-not-watched", { reason: "application_process_not_visible" });
       }
     } catch (error) {
-      nextAt = performance.now() + Math.min(pause * 2, LONGEST_PAUSE_MS);
+      attempts++;
+      nextAt = clock() + pause();
       const reason = appFailureReason(error);
       // The same failure can repeat for hours. Say it once.
-      if (reason !== lastFailure && !options.busy()) {
-        logAppEvent("web2-app-restart-failed", { level: "error", reason });
-        await options.failed(reason).catch(() => {});
-      }
+      if (reason !== lastFailure && !options.busy()) logAppEvent("web2-app-restart-failed", { level: "error", reason });
       lastFailure = reason;
     } finally {
-      if (!byHand) {
-        lastRepair = performance.now();
-        pause = Math.min(pause * 2, LONGEST_PAUSE_MS);
-      }
       looking = false;
     }
   }
@@ -109,6 +152,7 @@ export function createWeb2AppWatch(options: {
         const pid = Number(actual.State.Pid);
         return { pid, ticks: startTicks(pid) };
       });
+      runsSince = clock();
       nextAt = undefined;
       byHand = false;
     },
@@ -125,7 +169,7 @@ export const isAppRecordPhase = (phase: unknown): phase is AppRecordPhase =>
   APP_RECORD_PHASES.some((known) => known === phase);
 
 /** What the host inspection says about stops since the running service started. */
-export function inspectAppRestarts(boots: readonly BootNameRecords[], explanations: ExplanationItem[]) {
+export function inspectAppRestarts(boots: readonly BootNameRecords[], activationUnfinished: boolean, explanations: ExplanationItem[]) {
   const boot = boots.find((row) => row.service !== "stopped");
   const rows = [...(boot?.app ?? [])].sort((a, b) => Number(a.sequence) - Number(b.sequence));
   const facts = (row: { facts: unknown } | undefined) => (row?.facts ?? {}) as Record<string, unknown>;
@@ -134,8 +178,13 @@ export function inspectAppRestarts(boots: readonly BootNameRecords[], explanatio
   const failure = rows.at(-1)?.phase === "web2-app-restart-failed" ? appFailureReason({ code: facts(rows.at(-1)).reason }) : null;
   const status = !boot ? "not_running" as const
     : boot.service === "unverified" ? "unknown" as const
+    : activationUnfinished ? "activation_unfinished" as const
     : last?.phase !== "web2-app-stopped" ? "no_open_stop" as const
     : facts(last).byHand === true ? "stopped_by_hand" as const : "restarting" as const;
+  if (status === "activation_unfinished") explanations.push({
+    stage: "application", field: "application.status", code: "application_not_watched",
+    explanation: "An activation has not finished. Until it does, the service does not start the application again if it stops. If no activation is under way, repeat it in the Wizard or restart the service, which goes on with it.",
+  });
   if (status === "stopped_by_hand" || status === "restarting") explanations.push({
     stage: "application", field: "application.status", code: `application_${status}`,
     explanation: status === "stopped_by_hand"
@@ -145,7 +194,8 @@ export function inspectAppRestarts(boots: readonly BootNameRecords[], explanatio
   const { exitCode, outOfMemory } = facts(lastStop);
   return {
     status,
-    restarts: rows.filter((row) => row.phase === "web2-app-started" && facts(row).byService === true).length,
+    // Older records are removed, so each start carries the count so far.
+    restarts: rows.reduce((most, row) => Math.max(most, Number(facts(row).restarts) || 0), 0),
     lastStop: lastStop ? {
       at: typeof lastStop.at === "number" ? lastStop.at : null,
       exitCode: typeof exitCode === "number" ? exitCode : null,

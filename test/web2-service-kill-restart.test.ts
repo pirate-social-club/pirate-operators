@@ -22,7 +22,8 @@
  * 6. another container is created, or one start becomes two;
  * 7. it is started although an operator, an upgrade, a backup or a stopped
  *    service wants it stopped;
- * 8. after a stop by hand and a start by hand nobody watches it any more. */
+ * 8. every start leaves its files behind, or files of something else go too;
+ * 9. after a stop by hand and a start by hand nobody watches it any more. */
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
@@ -462,11 +463,37 @@ test("a service and key agent killed with SIGKILL start again", {
       }
     };
 
+    /** The folder of the running service, and the folders of command output. */
+    const evidence = async () => {
+      const { operationId } = JSON.parse(await readFile(lockFile, "utf8"));
+      for (const name of await readdir(f.dirs.control)) {
+        if (!name.startsWith("service-boot-")) continue;
+        const boot = join(f.dirs.control, name);
+        const active = JSON.parse(await readFile(join(boot, "active-operation.json"), "utf8"));
+        if (active.operationId !== operationId) continue;
+        const records = await Promise.all((await readdir(boot)).map(async (file) =>
+          ({ file, ...JSON.parse(await readFile(join(boot, file), "utf8")) as { phase?: string; facts?: any } })));
+        return { records, outputs: records.filter(({ phase }) => phase === "controller-evidence-directory")
+          .map(({ facts }) => facts.directory as string) };
+      }
+      return assert.fail("the running service has no evidence folder");
+    };
+    let beforeLoop: string[] = [], firstRound: string[] = [], outputsBefore: string[] = [];
+    let firstOutput: string | undefined, outputRoot = "";
     await t.test("the application killed three times in a row comes back each time", async () => {
       assert(serving);
+      const begun = await evidence();
+      beforeLoop = begun.records.map(({ file }) => file);
+      outputsBefore = begun.outputs;
+      outputRoot = dirname(outputsBefore[0]!);
       for (let round = 0; round < 3; round++) {
         await startedAgain(await endApplication("SIGKILL"));
         await assertServing(serving);
+        if (round > 0) continue;
+        const now = await evidence();
+        firstRound = now.records.map(({ file }) => file).filter((file) => !beforeLoop.includes(file));
+        firstOutput = now.outputs.find((path) => !outputsBefore.includes(path));
+        assert(firstOutput);
       }
     });
 
@@ -489,6 +516,20 @@ test("a service and key agent killed with SIGKILL start again", {
       await dockerDown(false);
       await startedAgain(before);
       await assertServing(serving);
+    });
+
+    await t.test("only the last three automatic starts keep their files", async () => {
+      const after = await evidence();
+      const starts = after.records.filter(({ phase }) => phase === "web2-app-started").map(({ facts }) => facts.restarts);
+      assert.deepEqual(starts.sort(), [2, 3, 4]);
+      const kept = new Set(after.records.map(({ file }) => file));
+      const gone = [...firstRound].filter((file) => !kept.has(file));
+      assert(gone.length > 20, "the first automatic start left its files");
+      assert(beforeLoop.every((file) => kept.has(file)), "a file from before the first stop is gone");
+      const folders = (await readdir(outputRoot)).map((name) => join(outputRoot, name));
+      assert(outputsBefore.every((path) => folders.includes(path)));
+      assert(after.outputs.every((path) => folders.includes(path)));
+      assert(!folders.includes(firstOutput!), "the first automatic start left its command output");
     });
 
     await t.test("a stopped service starts nothing, and its next start does", async () => {

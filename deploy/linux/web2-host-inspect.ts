@@ -1480,7 +1480,11 @@ export async function inspectWeb2Host(options: InspectWeb2HostOptions) {
   );
   const { nameRecords, ...leases } = await inspectLeasesAndProcesses(backend.controlDirectory!, runtime.installationId, policy, explanations);
   const names = inspectOptionalNames(policy, backend.ensMirrorAdmissionFile, nameRecords, explanations);
-  const application = inspectAppRestarts(nameRecords, explanations);
+  // The service looks at the same two files before it starts a stopped application.
+  let activationUnfinished = false;
+  for (const name of ["web2-publishing-activation-restart.json", "web2-private-practice-activation-restart.json"])
+    if (await readOptionalPrivateJson(join(policy.bindingDirectory, name), "application", name)) activationUnfinished = true;
+  const application = inspectAppRestarts(nameRecords, activationUnfinished, explanations);
   const hostJournals = await inspectHostJournals(policy, runtime.wizardDirectory, explanations);
   const { pinJournal, pinWindows, fundedPinStates } = await inspectPinJournal(
     runtime.wizardDirectory, runtime.installationId, nowSec, explanations, options.afterSnapshotCopyHook,

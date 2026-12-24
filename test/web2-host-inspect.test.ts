@@ -1655,7 +1655,8 @@ test("inspection reports a block recorded on inclusion separately, never as safe
 // Ways the report could mislead about an application that stopped:
 // 1. It stays silent while the application is down, or after it came back.
 // 2. It says that the service tries again although somebody stopped it by hand.
-// 3. It counts an earlier boot, or prints a path from a damaged record.
+// 3. It says nothing when an unfinished activation keeps the service from acting.
+// 4. It counts an earlier boot, or prints a path from a damaged record.
 test("the report says how often the application was started again and whether it is down", async () => {
   const fx = await createInstalledHostFixture();
   try {
@@ -1677,13 +1678,20 @@ test("the report says how often the application was started again and whether it
     assert.deepEqual([seen.application, seen.codes],
       [{ status: "restarting", restarts: 0, lastStop, failure: "unrecognized_error" }, ["application_restarting"]]);
     assert(!seen.text.includes("never-emit"));
-    await put("web2-app-started", { byService: true });
+    await put("web2-app-started", { byService: true, restarts: 7 });
     seen = await read();
-    assert.deepEqual([seen.application, seen.codes], [{ status: "no_open_stop", restarts: 1, lastStop, failure: null }, []]);
+    assert.deepEqual([seen.application, seen.codes], [{ status: "no_open_stop", restarts: 7, lastStop, failure: null }, []]);
     await put("web2-app-stopped", { byHand: true, exitCode: 0, outOfMemory: false });
     seen = await read();
     assert.deepEqual([seen.application.status, seen.application.restarts, seen.codes],
-      ["stopped_by_hand", 1, ["application_stopped_by_hand"]]);
+      ["stopped_by_hand", 7, ["application_stopped_by_hand"]]);
+    for (const name of ["publishing", "private-practice"]) {
+      const intent = join(fx.root, "binding", `web2-${name}-activation-restart.json`);
+      await writePrivateJson(intent, { schema: "fixture" });
+      seen = await read();
+      assert.deepEqual([seen.application.status, seen.codes], ["activation_unfinished", ["application_not_watched"]]);
+      await rm(intent);
+    }
   } finally { await rm(fx.root, { recursive: true, force: true }); }
 });
 
