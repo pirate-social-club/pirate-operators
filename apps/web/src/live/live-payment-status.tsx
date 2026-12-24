@@ -13,7 +13,7 @@ import {
   approvalUnknown, createStoragePayer, roundedUp, storagePrice, transactionHref, type StoragePayer,
 } from "../media/live-storage-payment.tsx";
 import {
-  CheckoutUnavailable, diskFull, liveCheckout, liveHeld, networkUnconfirmed, stillSettling, whileSettling, type LiveCheckout,
+  CheckoutUnavailable, diskFull, diskUnknown, liveCheckout, liveHeld, networkUnconfirmed, stillSettling, whileSettling, type LiveCheckout,
 } from "./live-checkout.ts";
 import { initialPayment, paymentTransition, paymentView, type PaymentState, type Refusal, youCanLeave } from "./live-payment-state.ts";
 
@@ -479,7 +479,7 @@ export function LivePaymentPage(props: {
   onCleanup(() => lifetime.abort());
   const client = liveCheckout(current, lifetime.signal);
   const handle = route.split("/").at(-1)!;
-  type Reserving = "ready" | "waiting" | "reserved" | "settling" | "unconfirmed" | "full" | "held" | "failed";
+  type Reserving = "ready" | "waiting" | "reserved" | "settling" | "unconfirmed" | "full" | "unknown" | "held" | "failed";
   const [reserving, setReserving] = createSignal<Reserving>("ready");
   const [settling, setSettling] = createSignal(false);
   async function reserve() {
@@ -490,7 +490,7 @@ export function LivePaymentPage(props: {
       current();
       setReserving("reserved");
     } catch (error) {
-      if (!lifetime.signal.aborted) setReserving(networkUnconfirmed(error) ? "unconfirmed" : stillSettling(error) ? "settling" : diskFull(error) ? "full" : liveHeld(error) ? "held" : "failed");
+      if (!lifetime.signal.aborted) setReserving(networkUnconfirmed(error) ? "unconfirmed" : stillSettling(error) ? "settling" : diskFull(error) ? "full" : diskUnknown(error) ? "unknown" : liveHeld(error) ? "held" : "failed");
     }
   }
   const screen = (): Screen => {
@@ -509,6 +509,8 @@ export function LivePaymentPage(props: {
       case "full": return { mark: "recoverable", title: "No room for a live", detail: "Nothing is reserved. Ask the host to make room.",
         button: { label: "Try again", press } };
       case "held": return { mark: "recoverable", title: "Live is on hold", detail: "Nothing is reserved. The owner has to start it again.",
+        button: { label: "Try again", press } };
+      case "unknown": return { mark: "recoverable", title: "Couldn’t check for room", detail: "Nothing is reserved. Try again in a moment.",
         button: { label: "Try again", press } };
       case "failed": return { mark: "uncertain", title: "Couldn’t reserve", detail: "Ask the host before trying again.",
         button: { label: "Try again", press } };

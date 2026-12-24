@@ -1,6 +1,6 @@
 import { createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import { checkUntilAnswered, type Checking } from "../../../../packages/page/check-until-answered.ts";
-import { CheckoutUnavailable, diskFull, liveHeld, stillSettling, whileSettling, type LiveCheckout } from "../live/live-checkout.ts";
+import { CheckoutUnavailable, diskFull, diskUnknown, liveHeld, stillSettling, whileSettling, type LiveCheckout } from "../live/live-checkout.ts";
 import { sponsorReview, type MountedFunding } from "./live-storage-review.ts";
 import { askedBefore, createRecoveryWallet, pendingStoragePurchase } from "./live-storage-recovery.ts";
 import type { EIP1193Provider, WalletOrder, WalletResult } from "./live-storage-wallet.ts";
@@ -62,6 +62,7 @@ const problems = {
   price_changed: fix("This price changed", "Ask the host for a new link.", "Done"),
   disk_full: fix("No room for a live", "Don’t pay yet. Ask the host to make room.", "Try again"),
   live_held: fix("Live is on hold", "Don’t pay yet. The owner has to start it again.", "Try again"),
+  disk_unknown: fix("Couldn’t check for room", "Don’t pay yet. Try again in a moment.", "Try again"),
   no_wallet: fix("Connect a wallet", "You pay from a Gnosis wallet.", "Connect wallet"),
   /** A request went out and its answer was lost. */
   unknown: { ...unsure("Couldn’t find your payment", "Don’t pay again."), sent: true },
@@ -228,6 +229,7 @@ export function createStoragePayer(props: PayProps) {
     if (error.code === "live_quote_changed") problem(problems.price_changed);
     else if (diskFull(error)) problem(problems.disk_full);
     else if (liveHeld(error)) problem(problems.live_held);
+    else if (diskUnknown(error)) problem(problems.disk_unknown);
     else if (error.status === 404) settled({ kind: "elsewhere" });
     else return false;
     return true;

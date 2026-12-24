@@ -287,6 +287,23 @@ test("a community whose owner holds Live after a return reserves nothing and off
   expect(ui.button("Pay")).toBeUndefined();
 });
 
+test("a server that cannot say whether it has room says so, and takes nothing until it can", async () => {
+  const silent: Reply = [503, { error: "live_disk_unknown" }];
+  let ui = start(sponsor(invitation), { [reservePath]: [silent, [200, { reserved: true }]] });
+  await ui.click("Reserve");
+  expect(ui.text()).toMatch(/Couldn’t check for room.*Nothing is reserved\. Try again in a moment/);
+  await ui.click("Try again");
+  expect(ui.text()).toMatch(/Ask the host for the payment link/);
+  unmount();
+  vi.useRealTimers();
+  const script: Record<string, Reply[]> = { [reviewPath]: [silent] };
+  ui = start(sponsor(payment), script);
+  await appears(() => /Couldn’t check for room/.test(ui.text()), "the refusal");
+  expect(ui.text()).toMatch(/Don’t pay yet/);
+  expect(ui.button("Pay")).toBeUndefined();
+  expect(ui.button("Try again")).toBeTruthy();
+});
+
 test("an open page asks again before it shows Pay, and offers none while the server is full", async () => {
   const request = vi.fn(async ({ method }: { method: string }) => {
     if (method === "eth_accounts") return [payer];

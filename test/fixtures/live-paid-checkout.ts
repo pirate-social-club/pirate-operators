@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { encodeAbiParameters, keccak256, parseAbiParameters, toFunctionSelector, toHex } from "viem";
-import { LIVE_ROOM } from "../../packages/community/live.ts";
+import { LIVE_ROOM, LIVE_START_ROOM } from "../../packages/community/live.ts";
 import type { FirstSongDriverPorts } from "../../services/first-song-driver.ts";
 import { withInstalledPaidLive } from "../../services/live-paid-runtime.ts";
 import {
@@ -330,7 +330,7 @@ function remoteCheckout(
         globalThis.fetch = original;
       }
     },
-    async review(host: Login, sponsor: Login, room: (bytes?: number) => void, returned: (held: boolean) => void) {
+    async review(host: Login, sponsor: Login, room: (bytes?: number) => void, silent: () => void, returned: (held: boolean) => void) {
       const session = async (input: CommunityEnv) => (await (await call("/api/session", host, "GET", input))
         .json() as { livePaid?: boolean; liveHost?: boolean });
       for (const changed of [{ LIVE_PAID_RPC_B: a }, { LIVE_PAID_RPC_A: site },
@@ -396,15 +396,21 @@ function remoteCheckout(
       assert.equal((await call(review, sponsor)).status, 200, "the unchanged order is offered again");
       room(LIVE_ROOM - 1);
       assert.deepEqual(await reply(), [503, { error: "live_disk_full" }]);
+      // Nobody is asked for money while the host does not say.
+      silent();
+      assert.deepEqual(await reply(), [503, { error: "live_disk_unknown" }]);
       room();
+      assert.equal((await call(review, sponsor)).status, 200, "offered again with the answer");
       returned(true);
       assert.deepEqual(await reply(), [409, { error: "community_return_broadcasts_held" }]);
-      // The payment is found on a full disk too, and never offered again.
-      mined = true;
-      assert.equal((await call(review, sponsor)).status, 404);
       returned(false);
-      room(LIVE_ROOM - 1);
-      assert.equal((await call(review, sponsor)).status, 404);
+      // The payment is found all the same, and never offered again.
+      mined = true;
+      for (const disk of [silent, () => room(0), () => { room(); returned(true); }]) {
+        disk();
+        assert.equal((await call(review, sponsor)).status, 404);
+      }
+      returned(false);
       room();
       assert.equal((await call(review, sponsor)).status, 404);
       // A mined payment outranks a wait or a new price. Never suggest that the
@@ -454,16 +460,18 @@ export async function checkPaidOrders(
   community: string,
   waitFor: (condition: () => Promise<boolean>, message: string) => Promise<void>,
 ) {
-  // What the host says about its disk. Without a number it does not say.
-  let bytes: number | undefined, returned = false;
-  const room = (value?: number) => { bytes = value; };
+  // What the host says about its disk: enough for an hour, unless a step says otherwise.
+  let bytes: number | undefined = LIVE_ROOM, below = 0, returned = false;
+  const room = (value = LIVE_ROOM, missing = 0) => { bytes = value; below = missing; };
+  const silent = () => { bytes = undefined; };
   const env = { ...installed, COMMUNITY_PIN_SERVICE: { fetch: async (request: Request) => {
     assert.equal(new URL(request.url).pathname, "/v1/media-room");
-    return bytes === undefined ? new Response(null, { status: 503 }) : Response.json({ bytes });
+    return bytes === undefined ? new Response(null, { status: 503 }) : Response.json({ bytes, below });
   } }, UPGRADE_HOLD: { fetch: async () => returned ? Response.json({ schema: "pirate.community-return-hold/1",
     copySha256: "a".repeat(64), returnId: "b".repeat(64) }) : new Response(null, { status: 404 }) } } as unknown as CommunityEnv;
   const full = async (response: Response) =>
     assert.deepEqual([response.status, await response.json()], [503, { error: "live_disk_full" }]);
+  const unknown = [503, { error: "live_disk_unknown" }];
   const db = env.DB;
   const owner = env.LIVE_PAID_OWNER!;
   const config = publicationConfiguration(env);
@@ -582,6 +590,9 @@ export async function checkPaidOrders(
     const asked = quotes;
     room(LIVE_ROOM - 1);
     await full(await post(invite, sponsor));
+    silent();
+    const unsaid = await post(invite, sponsor);
+    assert.deepEqual([unsaid.status, await unsaid.json()], unknown);
     assert.equal(quotes, asked);
     room();
     // After a return from a copy, nobody reserves until the owner releases Live.
@@ -694,7 +705,7 @@ export async function checkPaidOrders(
     assert.equal((await post(confirm, sponsor, JSON.stringify({ tx }))).status, 400);
     assert.deepEqual(observed, []);
     const checkout = remoteCheckout(env, ports, () => now, id, payer, community, review, confirm);
-    await checkout.review(host, sponsor, room, (held) => { returned = held; });
+    await checkout.review(host, sponsor, room, silent, (held) => { returned = held; });
     assert.equal((await rows())[0]!.tx, null);
     const go = setup + "/" + id + "/go-live";
     const check = async (who: Login, phase: string) => {
@@ -745,32 +756,43 @@ export async function checkPaidOrders(
       (await db.prepare("SELECT COUNT(*) AS n FROM live_broadcasts WHERE setup_id=?").bind(id).first())?.n;
     assert.equal(await count(), 0);
     finalized = 20;
-    // One byte less than an hour needs. The payment waits, and starts with that byte.
-    room(LIVE_ROOM - 1);
+    // A song may have taken room since the payment, so a start needs a quarter of
+    // the hour. One byte less waits, and the host learns how much is missing.
+    room(LIVE_START_ROOM - 1);
     // Three days more than a start needs. The host learns when they are over.
     ttl = minimum + 3 * 86_400;
     const waits = await post(go, host);
     assert.deepEqual([waits.status, await waits.json()],
-      [503, { error: "live_disk_full", startByMs: now + 3 * 86_400_000 - 5_000 }]);
+      [503, { error: "live_disk_full", startByMs: now + 3 * 86_400_000 - 5_000, missingBytes: 1 }]);
+    // Below the reserve, what is missing there has to be freed as well.
+    room(0, 5_000);
+    assert.equal(((await (await post(go, host)).json()) as { missingBytes: number }).missingBytes, LIVE_START_ROOM + 5_000);
     ttl = minimum;
     assert.equal(await count(), 0);
     await check(host, "ready");
-    room(LIVE_ROOM);
+    room(LIVE_START_ROOM);
     // A start that fails before viewers see it does not use up the storage.
     const failed = await post(go, host);
     assert.equal(failed.status, 201);
     const failedId = ((await failed.json()) as { broadcast: { id: string } }).broadcast.id;
     assert.deepEqual(await privateReply(await call(reservedPath, host)), { setupId: null });
-    const beside = await post(alternate.reservationPath, sponsor, undefined, async (scope) => ({
+    const reserveBeside = () => post(alternate.reservationPath, sponsor, undefined, async (scope) => ({
       ...(await quote(scope)), order: hash("d"), expiresAtMs: now + 300_000,
     }));
+    // The room that is enough for this start is not enough to pay for another.
+    await full(await reserveBeside());
+    room(LIVE_ROOM);
+    const beside = await reserveBeside();
     assert.equal(beside.status, 409);
     assert.equal((await post("/api/live/broadcast/" + failedId + "/end", host, "{}")).status, 200);
     await checkExclusive();
     const previous = observed.length;
     assert.equal((await post(go, sponsor)).status, 404);
     assert.equal(observed.length, previous);
+    // This one is paid, so it starts although the host does not say.
+    silent();
     const started = await post(go, host);
+    room();
     assert.equal(started.status, 201);
     assert.equal((await call(issue, host)).status, 404);
     assert.deepEqual(await privateReply(await call(reservedPath, host)), { setupId: null });

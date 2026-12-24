@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { chmod } from "node:fs/promises";
 import { createServer } from "node:http";
 import { dirname } from "node:path";
-import { DISK_RESERVE, MEDIA_ROOM_PATH } from "../../packages/community-media/room.ts";
+import { MEDIA_ROOM_PATH, mediaDisk } from "../../packages/community-media/room.ts";
 import { readFilesystemSpace } from "./web2-upgrade-space.ts";
 import { privateDirectory } from "./backend-state.ts";
 import { reclaimDeadSocket } from "./community-dead-socket.ts";
@@ -43,7 +43,7 @@ export async function listenCommunityRelease(
           const { free } = await readFilesystemSpace(mediaFolder);
           res
             .writeHead(200, { "content-type": "application/json", "cache-control": "no-store" })
-            .end(JSON.stringify({ bytes: Math.max(0, free - DISK_RESERVE) }));
+            .end(JSON.stringify(mediaDisk(free)));
           return;
         }
         if (

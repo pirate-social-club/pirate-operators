@@ -15,6 +15,7 @@
  * 11. The application or the installed runtime does not hand that question on.
  * The application's handler, sessions, D1 and R2 are real. The two chain providers are a stand-in. */
 import assert from "node:assert/strict";
+import { LIVE_ROOM } from "../packages/community/live.ts";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { test, type TestContext } from "node:test";
@@ -97,6 +98,7 @@ async function community(t: TestContext, count = EXPIRED, providersOnline?: { ur
     configuration, freshConfiguration: configuration,
   } as unknown as CommunityDependencies;
   const application = { ...env, COMMUNITY_NAME: "Expired orders",
+    COMMUNITY_PIN_SERVICE: { fetch: async () => Response.json({ bytes: LIVE_ROOM }) },
     ...(providersOnline ? { LIVE_PAID_RPC_A: providersOnline.urls[0], LIVE_PAID_RPC_B: providersOnline.urls[1] } : {}),
   } as unknown as CommunityEnv;
   const releaseRuntime = () => ({ liveTransport }) as unknown as ReturnType<NonNullable<CommunityDependencies["releaseRuntime"]>>;

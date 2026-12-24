@@ -15,7 +15,7 @@ type Settling = keyof typeof settling;
 
 export class CheckoutUnavailable extends Error {
   constructor(readonly status = 0,
-    readonly code?: "live_quote_settling" | "live_quote_changed" | "live_disk_full" | "community_return_broadcasts_held" | "community_registration_confirming",
+    readonly code?: "live_quote_settling" | "live_quote_changed" | "live_disk_full" | "live_disk_unknown" | "community_return_broadcasts_held" | "community_registration_confirming",
     readonly waitingFor?: Settling) {
     super("live_checkout_unavailable");
   }
@@ -29,7 +29,7 @@ async function refusal(response: Response) {
   if (response.status === 503 && error === "live_quote_settling" &&
       typeof waitingFor === "string" && Object.hasOwn(settling, waitingFor))
     return new CheckoutUnavailable(503, error, waitingFor as Settling);
-  if (response.status === 503 && (error === "community_registration_confirming" || error === "live_disk_full")) return new CheckoutUnavailable(503, error);
+  if (response.status === 503 && (error === "community_registration_confirming" || error === "live_disk_full" || error === "live_disk_unknown")) return new CheckoutUnavailable(503, error);
   return new CheckoutUnavailable(response.status);
 }
 
@@ -68,6 +68,9 @@ export const diskFull = (error: unknown) =>
 /** The community came back from a copy and its owner has not started Live again. */
 export const liveHeld = (error: unknown) =>
   error instanceof CheckoutUnavailable && error.code === "community_return_broadcasts_held";
+/** The server cannot say whether it has room. The next try may tell. */
+export const diskUnknown = (error: unknown) =>
+  error instanceof CheckoutUnavailable && error.code === "live_disk_unknown";
 /** A new community takes no payment before its registration is final. */
 export const networkUnconfirmed = (error: unknown) =>
   error instanceof CheckoutUnavailable && error.code === "community_registration_confirming";
