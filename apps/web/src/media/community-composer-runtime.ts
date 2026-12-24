@@ -358,8 +358,8 @@ export function createCommunityComposerRuntime(
         return "Posting is unavailable right now. Your song is saved. Try again.";
       if (code === "media_capacity_full")
         return liveStatusLocale() === "ar"
-          ? "لا توجد مساحة لأغانٍ جديدة الآن. لم تفقد شيئًا مما أضفته. حاول لاحقًا."
-          : "There’s no room for new songs right now. Nothing you added is lost. Try again later.";
+          ? "النشر غير ممكن الآن. لم تفقد شيئًا مما أضفته. حاول لاحقًا."
+          : "Posting isn’t possible right now. Nothing you added is lost. Try again later.";
       if (code === "unfinished_upload_limit")
         return "Too many unfinished songs. Try again tomorrow.";
       if (!latest) return SONG_NOT_UPLOADED;
