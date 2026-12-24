@@ -148,6 +148,23 @@ interface PersistedTelegramState {
   updatedAt: number;
 }
 
+/** Also for a copy of the site, which names a damaged one. */
+export function savedTelegramState(raw: string): PersistedTelegramState {
+  const parsed = JSON.parse(raw) as PersistedTelegramState;
+  insist(
+    parsed &&
+      parsed.schema === "pirate.web2-telegram-setup/1" &&
+      (parsed.state === "disconnected" ||
+        parsed.state === "connected" ||
+        parsed.state === "disconnecting") &&
+      Number.isSafeInteger(parsed.generation) &&
+      parsed.generation >= 0,
+    "web2_telegram_state_corrupt",
+    503,
+  );
+  return parsed;
+}
+
 export interface Web2TelegramSetupInputs {
   directory: string;
   apiOrigin?: string;
@@ -363,18 +380,7 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
     } finally {
       await file.close();
     }
-    const parsed = JSON.parse(raw) as PersistedTelegramState;
-    insist(
-      parsed &&
-        parsed.schema === "pirate.web2-telegram-setup/1" &&
-        (parsed.state === "disconnected" ||
-          parsed.state === "connected" ||
-          parsed.state === "disconnecting") &&
-        Number.isSafeInteger(parsed.generation) &&
-        parsed.generation >= 0,
-      "web2_telegram_state_corrupt",
-      503,
-    );
+    const parsed = savedTelegramState(raw);
     const merged = dedupeCleanups([
       ...(parsed.pendingCleanups ?? []),
       ...(parsed.pendingCleanup ? [parsed.pendingCleanup] : []),

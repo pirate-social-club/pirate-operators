@@ -130,23 +130,33 @@ export async function verifyAttendedRole(gate: AttendedGate, installationId: str
   bytes: Uint8Array, probe?: Hex) {
   const proposed = await pendingImport(gate, installationId);
   insist(proposed, "install_handover_required", 409);
-  const { request, receipt, r } = proposed;
-  const credential = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-  insist(/^[A-Za-z0-9_-]{43}$/.test(credential) && hashText(credential) === r.credential.sha256, "install_role_changed", 409);
-  // The socket authentication key is shared with the client. It cannot
-  // authorize an import by itself or invalidate one during channel rotation.
-  const mac = createHmac("sha256", bytes).update("pirate.attended-proof/1\0").update(canonical(receipt)).digest();
+  const { request, r } = proposed;
+  requireCredential(proposed, bytes);
   if (probe !== undefined) {
     insist(request.approval === probe, "install_receiver_changed", 409);
     requireOwnerGrantTime(r.grant);
-    return mac.toString("hex");
+    return proofMac(proposed, bytes).toString("hex");
   }
   insist(await exists(proofFile(gate.managedInputsFile)) && await exists(gate.managedInputsFile), "install_handover_required", 409);
-  const saved = await readPrivateJSON<{ receipt: typeof receipt; mac: string }>(proofFile(gate.managedInputsFile));
-  insist(canonical(saved.receipt) === canonical(receipt) && /^[a-f0-9]{64}$/.test(saved.mac) &&
-    timingSafeEqual(mac, Buffer.from(saved.mac, "hex")), "install_delivery_changed", 409);
-  const current = await readPrivateJSON<Request["packet"]["record"]>(gate.managedInputsFile, bound);
-  const active = authenticateInstalledWeb2ManagedServiceInputs(current, gate.inputsTrust, installationId);
+  requireProof(proposed, bytes, await readPrivateJSON<Proof>(proofFile(gate.managedInputsFile)));
+  requireRecord(proposed, await readPrivateJSON<Request["packet"]["record"]>(gate.managedInputsFile, bound), gate, installationId);
+}
+
+interface Proof { receipt: Import["receipt"]; mac: string }
+function requireCredential({ r }: Import, bytes: Uint8Array) {
+  const credential = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  insist(/^[A-Za-z0-9_-]{43}$/.test(credential) && hashText(credential) === r.credential.sha256, "install_role_changed", 409);
+}
+// The socket authentication key is shared with the client. It cannot
+// authorize an import by itself or invalidate one during channel rotation.
+const proofMac = ({ receipt }: Import, bytes: Uint8Array) =>
+  createHmac("sha256", bytes).update("pirate.attended-proof/1\0").update(canonical(receipt)).digest();
+function requireProof(proposed: Import, bytes: Uint8Array, saved: Proof) {
+  insist(canonical(saved.receipt) === canonical(proposed.receipt) && /^[a-f0-9]{64}$/.test(saved.mac) &&
+    timingSafeEqual(proofMac(proposed, bytes), Buffer.from(saved.mac, "hex")), "install_delivery_changed", 409);
+}
+function requireRecord(proposed: Import, current: Request["packet"]["record"], gate: AttendedGate, installationId: string) {
+  const { r } = proposed, active = authenticateInstalledWeb2ManagedServiceInputs(current, gate.inputsTrust, installationId);
   // A later signed profile may retain the same credential. The service
   // continues to enforce renewal and activation generation independently.
   insist(active.body.managedProfileGeneration && active.body.managedProfileHash &&
@@ -157,6 +167,21 @@ export async function verifyAttendedRole(gate: AttendedGate, installationId: str
     active.r.configurationSha256 === r.configurationSha256 &&
     canonical(active.r.registrationOriginal) === canonical(r.registrationOriginal) &&
     canonical(active.r.custody) === canonical(r.custody), "install_role_changed", 409);
+}
+
+/** Which of the four files `verifyAttendedRole` would refuse, for a copy of the
+ * site. Without a whole request nothing can be said about the others. */
+export function refusedApproval(gate: AttendedGate, installationId: string,
+  files: Record<"request" | "credential" | "proof" | "record", Buffer>): (keyof typeof files)[] {
+  const refuses = (check: () => unknown) => { try { check(); return false; } catch { return true; } };
+  const json = <T>(name: keyof typeof files) => JSON.parse(files[name].toString("utf8")) as T;
+  let proposed: Import;
+  try { proposed = inspect(json<Request>("request"), gate, installationId); } catch { return ["request"]; }
+  const credential = refuses(() => requireCredential(proposed, files.credential));
+  return [...credential ? ["credential" as const] : [],
+    // The proof is made with the credential.
+    ...!credential && refuses(() => requireProof(proposed, files.credential, json<Proof>("proof"))) ? ["proof" as const] : [],
+    ...refuses(() => requireRecord(proposed, json("record"), gate, installationId)) ? ["record" as const] : []];
 }
 
 // Only the lease holder may promote a staged packet after checking the

@@ -194,12 +194,8 @@ export async function initWeb2HostIssuer(input: InitWeb2HostIssuerInput): Promis
   return pubDoc;
 }
 
-/** Read verified public trust anchor and DER SPKI issuerDigest without touching
- * private key material. */
-export async function readWeb2HostIssuerPublic(issuerDirInput: string): Promise<Web2HostIssuerPublic> {
-  const issuerDir = absPath(issuerDirInput);
-  await assertExactIssuerDir(issuerDir);
-  const raw = await readPrivateJSON<unknown>(join(issuerDir, PUBLIC_FILE), 65536);
+/** The issuer's public record, checked without its key. */
+export function web2HostIssuerPublic(raw: unknown): Web2HostIssuerPublic {
   const doc = exactKeys(raw, ["schema", "trust", "issuerDigest"], "web2_issuer_public_invalid");
   const trustObj = exactKeys(doc.trust, ["keyId", "spki"], "web2_issuer_public_invalid");
   assert(
@@ -218,6 +214,14 @@ export async function readWeb2HostIssuerPublic(issuerDirInput: string): Promise<
   assert.equal(trust.spki, canonicalSpki, "web2_issuer_public_invalid");
   assert.equal(canonicalPublicKeyIdentity(trust), doc.issuerDigest, "web2_issuer_public_invalid");
   return { schema: "pirate.web2-host-issuer-public/1", trust, issuerDigest: doc.issuerDigest };
+}
+
+/** Read verified public trust anchor and DER SPKI issuerDigest without touching
+ * private key material. */
+export async function readWeb2HostIssuerPublic(issuerDirInput: string): Promise<Web2HostIssuerPublic> {
+  const issuerDir = absPath(issuerDirInput);
+  await assertExactIssuerDir(issuerDir);
+  return web2HostIssuerPublic(await readPrivateJSON<unknown>(join(issuerDir, PUBLIC_FILE), 65536));
 }
 
 function collectProvisionRoots(cfg: Web2HostProvisionConfig): string[] {
