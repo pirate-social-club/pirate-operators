@@ -44,6 +44,7 @@ async function runner(
     reconcile: unused,
     recheckActive: unused,
     useToken: unused,
+    goneThrough: async () => 0,
     dispose() {},
   };
   f.inputs.signingOrigin = signingOrigin;

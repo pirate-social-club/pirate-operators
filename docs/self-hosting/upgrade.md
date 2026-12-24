@@ -125,6 +125,46 @@ It deletes nothing if anything is unclear, for example while an upgrade or a res
 
 `old_versions_not_removed` is only a warning. The upgrade itself has succeeded. `reason` says why, and `path` names the folder if there is one. With `download_folder_unsafe`, that folder must belong to root and nobody else may be able to write to it. Correct that, and the next run removes the rest.
 
+## Bring the Workers at Cloudflare up to date
+
+`community-upgrade` renews the site on your server. The two Workers in the community's Cloudflare account, for publishing with moderation and for recognition, keep their earlier code. When that code differs from the new release, the last answer of the upgrade has a part `workers` with the command to run. Without that part this upgrade adds nothing to do. A command that was named once stays due until you have run it, also when a later upgrade says nothing, because each upgrade compares only its own two releases. The first upgrade to a release that can compare them always shows it.
+
+It is not urgent: the site goes on with the earlier Workers. Run the command on the computer of the first installation, not on the server, in the [operator tools](operator-tools.md) of the `sourceHead` in that answer. If you put it off and have upgraded again since, take the tools of the release that the site runs now, and the SHA-256 of their file `harness/managed-configuration-delivery.ts` as `DIGEST`. Unpack the tools in a new, empty folder, never over those of the first installation, because its later commands need them unchanged:
+
+```sh
+node harness/workers-update.ts --install FOLDER --workers DIGEST
+```
+
+`DIGEST` comes from the answer of the upgrade. `FOLDER` is the folder of the first installation, `directory` in the settings of [the setup](launch-setup.md), or the private config file of a manual setup. The command finds everything else.
+
+It asks for a Cloudflare token of its own. Make it in the community's account under Manage Account, Account API Tokens, as a custom token with exactly these account permissions, and let it end tomorrow:
+
+| Permission | Level |
+| --- | --- |
+| Workers Scripts | Edit |
+| D1 | Read |
+| Queues | Read |
+| Workers R2 Storage | Read |
+
+Paste it when the command asks. It is not shown, not saved and not written to a log. The command refuses the tokens of the first installation and a token that lasts longer than a week. It names every missing right before it changes anything. Delete the token at Cloudflare afterwards.
+
+The command replaces only the code, and only of a Worker that is not current. Settings, databases, secrets and addresses stay. If one Worker cannot be updated, or the publishing Worker no longer answers the site, the earlier code comes back by itself. After a power cut, repeat the same command, also with a new token: it first finishes or takes back what the last run began, also a way back that was cut.
+
+| Answer | Meaning |
+| --- | --- |
+| `"status":"updated"` | The Workers named in `changed` have the new code |
+| `"status":"current"` | Both have the new code already, and publishing answers the site |
+| `new_workers_do_not_answer` | Publishing no longer answered the site with the new code, so the earlier code is back |
+| `publishing_does_not_answer` | Both have the new code, but publishing does not answer the site. The code is not the known reason, so it stays. Look at Status in the Wizard |
+| `tools_of_another_release` | These operator tools are not those of the release that the site runs. Repeating `community-upgrade` with the same values shows its answer again |
+| `token_lacks_rights` | `missing` names the rights. Nothing was changed |
+| `update_failed` | With `"rolledBack":true` the earlier code serves again. `next` says what to do |
+| `release_changes_migrations`, `release_changes_the_resource_program`, `release_changes_configuration` | This release changes more than code, which this command never does. Nothing was changed. Ask for help |
+
+Keep the folder `workers-update-NAME` that the command makes beside the files of the first installation. The next update needs it, and so do the later commands of the first installation, such as `managed-machine.ts`: they need `state` and `receipt` from the answer, see [the reference](../BARE-SERVER-REFERENCE.md). Run those from the tools of the first installation, as before.
+
+The registration service needs no update for an installed site. The site asks it at most for the status of its own registration, when its server starts, and that answer has not changed. A failure there changes nothing on the site. For another community, make a new service with the tools of that release.
+
 ## If it is interrupted
 
 Before the site stops, repeat the same command. It goes on where it was. After the site has stopped, a restart of the server goes on by itself, and you can also repeat the command. It never begins an upgrade that the owner has not approved.
@@ -170,4 +210,4 @@ If every repeat ends with `upgrade_cleanup_unfinished`, the new version may have
 
 ## What it does not do
 
-It changes only the version, and adds the names that the owner chose with `--names`, and raises the speech units that the command names. A new Docker program, a new bot or turning on paid Live need their own steps. A site that already has paid Live keeps its Live settings. An approval is good for seven days.
+It does not touch the Workers at Cloudflare, see [above](#bring-the-workers-at-cloudflare-up-to-date). It changes only the version, and adds the names that the owner chose with `--names`, and raises the speech units that the command names. A new Docker program, a new bot or turning on paid Live need their own steps. A site that already has paid Live keeps its Live settings. An approval is good for seven days.

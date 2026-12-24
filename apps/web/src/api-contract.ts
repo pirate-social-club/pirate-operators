@@ -105,6 +105,8 @@ export interface CommunityCapabilities {
     /** The song's audio cannot be used for Dance. */
     unsupported: string[];
   };
+  /** Songs that Karaoke can never be made for. One not timed yet is not here. */
+  songsWithoutKaraoke?: string[];
   rewards?: boolean;
   /** The community has chosen Rewards, so the wallet opens its rewards page, also
    * while they do not work and `rewards` is missing. Every reward action is still
@@ -127,6 +129,8 @@ export interface CommunityCapabilities {
   upload: boolean;
   publication: boolean;
   policyVersion: string;
+  /** Posting and prizes are off only until the chain confirms again. */
+  waiting?: true;
 }
 export interface PublicSongView {
   /** Public fields used by this client. The server validates the complete

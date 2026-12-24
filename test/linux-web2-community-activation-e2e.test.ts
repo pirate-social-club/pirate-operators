@@ -131,6 +131,9 @@ import { credentialedGrants, deliverPublishing } from "./fixtures/attended-publi
 import { nobodyAnswers, returnToNewServer } from "./fixtures/returned-community.ts";
 import { pairedTelegram } from "./fixtures/paired-telegram.ts";
 import { openInstalledCommunityTelegram } from "../deploy/linux/community-telegram-bootstrap.ts";
+import { openCommunityMediaVault } from "../deploy/linux/community-media-bootstrap.ts";
+import { openWeb2ConfigurationPins } from "../deploy/linux/web2-configuration-pins.ts";
+import { filebaseBuckets } from "./fixtures/filebase-buckets.ts";
 import { openInstalledCommunityStorage } from "../deploy/linux/community-release-bootstrap.ts";
 import { mineAfterInclusion } from "./fixtures/anvil-confirmation.ts";
 import { createWeb2WizardRuntime } from "../apps/community-wizard/server/web2-runtime.ts";
@@ -2674,6 +2677,8 @@ test(
         }
       };
 
+      // A host signs and checks with its own policy. After the return that is the new one.
+      let hostPractice = privatePracticeTemplate;
       const resolvePrivatePracticeRevision = async () => {
         let raw = "";
         try {
@@ -2692,7 +2697,7 @@ test(
             releaseTrust,
           ),
           plan,
-          privatePracticeTemplate,
+          hostPractice,
         );
         return {
           learningContract: verified.learningRecords,
@@ -2781,7 +2786,7 @@ test(
           activationTransactionHash: input.activationTransactionHash,
           danceOwnerContextExpiresAtSeconds:
             input.danceOwnerContextExpiresAtSeconds,
-          privatePractice: privatePracticeTemplate,
+          privatePractice: hostPractice,
         });
         const signed = await signDynamic(
           "private-practice-activation",
@@ -4801,6 +4806,7 @@ test(
           machine: { daemonId: newDaemonId, docker: docker.docker, dockerSha256: docker.dockerSha256,
             resourceDirectory: join(machineRoot, "resources"), outputDirectory: join(machineRoot, "raw") },
         });
+        hostPractice = returnedPolicy.privatePracticeTemplate!;
         const signedReturnedPolicy = signRecord(returnedPolicy, releaseTrust, releasePkcs8);
         await mkdir(signedDir, { recursive: true, mode: 0o700 });
         await writeFile(bootstrapFile, canonical(signedBootstrap) + "\n", { mode: 0o600 });
@@ -4816,7 +4822,8 @@ test(
         const newAgent = await startManagedKeyAgent({
           socket, directory: newAgentDir, installationId, authenticationKey: newAuth, lease: newLease,
           keys: [{ ref: "speech-master-key", generation: 1, path: speechMasterKeyFile, bytes: 32 }, serviceKey,
-            { ref: "publisher", generation: 1, path: join(rolesDir, "publisher.bin"), bytes: 32 }],
+            { ref: "publisher", generation: 1, path: join(rolesDir, "publisher.bin"), bytes: 32 },
+            { ref: "community-media", generation: 1, path: join(rolesDir, "media.bin"), bytes: 32 }],
           signingKeyFile: releaseIssuerKeyFile, trust: releaseTrust, permittedProfileDigests: new Set(), capturedRoots: [cohortDir],
           web2Signing: { directory: newSigningDir, admissions: deriveHostAdmissions({
             bootstrapFile, bindingPolicyFile, bootstrap: bootstrapBody, policy: returnedPolicy, registrationAuthority }) },
@@ -4849,17 +4856,51 @@ test(
         await mkdir(dnsDirectory, { recursive: true, mode: 0o700 });
         // The host reads an activation that is only on the chain, as the installed service does.
         const readRevision = async () => await resolvePrivatePracticeRevision() ?? (await readConfirmedPendingPrivatePracticeActivation({
-          wizardDirectory: wizardStateDir, privatePracticeActivationFile, privatePracticeTemplate,
+          wizardDirectory: wizardStateDir, privatePracticeActivationFile, privatePracticeTemplate: hostPractice,
           draft: linuxWeb2DraftFrom((await readOriginalPlan())?.draft ?? originalPlan.draft), chain: chainAuthority }))?.revisionBinding;
+        // The old bucket is gone, and with it both configurations of the community.
+        const configurations = [originalPlan.draft.enrollment.configurationUri,
+          (JSON.parse(await readFile(join(wizardStateDir, "web2-activation-sidecar.json"), "utf8")) as { configurationUri: string }).configurationUri]
+          .map((uri) => uri.slice("ipfs://".length));
+        assert.equal(new Set(configurations).size, 2);
+        for (const cid of configurations) assert.ok(ipfsDocs.delete(cid));
+        const mediaTokens = join(wizardStateDir, "community-media-vault");
+        await mkdir(mediaTokens, { recursive: true, mode: 0o700 });
+        await writeFile(join(mediaTokens, "returned-tokens.json"), JSON.stringify({ schema: "pirate.community-media-returned-tokens/1",
+          last: 0, roots: configurations.slice(0, 1) }), { mode: 0o600 });
+        const filebase = filebaseBuckets(ipfsDocs);
+        const newStorage = await openCommunityMediaVault({ stateRoot: wizardStateDir, lease: newLease, channel: newClient,
+          keyRef: "community-media", keyGeneration: 1, installationId, send: filebase.send });
+        cleanups.push(async () => newStorage.dispose());
+        const newPins = await openWeb2ConfigurationPins({ stateRoot: wizardStateDir, vault: newStorage, lease: newLease, installationId, send: filebase.send });
+        cleanups.push(() => newPins.close());
         const [newFront, newInner] = await allocateDistinctLoopbackPorts(2) as [number, number];
         const { operator: owner } = await pair(async (pairingSecret) => startPairedOperator({
           installationId, setup: "linux-web2", frontPort: newFront, innerPort: newInner, pairingSecret, pairingNonceDirectory: nonceDir,
           assertHeld: () => newLease.assertHeld(),
           createRuntime: async (authorization) => createWeb2WizardRuntime({ ...inputs, authorization, custody: newLease,
-            telegram: newTelegram.setup, speechCredential: newVault, installation: newInstall.port,
+            mediaStorage: newStorage, pinConfiguration: (pin) => newPins.pin(pin), telegram: newTelegram.setup, speechCredential: newVault, installation: newInstall.port,
             publishing: { ...inputs.publishing!, grants: newGrants, resolvePrivatePracticeRevision: readRevision },
+            activation: { ...inputs.activation!, template: hostPractice },
             dns: await createWeb2DnsSetup({ directory: dnsDirectory, serverIpv4: "203.0.113.11", hostname: hostnameOrigin }) }),
         }));
+        const replaceKey = async (letter: string, token: string, old: string, baseGeneration: number) => {
+          filebase.key(token, old);
+          // The new key is saved while the old one is already revoked, as the guide allows.
+          filebase.revoke(old);
+          const { outcome } = await owner.send("storage-save", { token, requestId: letter.repeat(32), baseGeneration });
+          assert.deepEqual(outcome, { action: "storage-save", state: "saved", generation: baseGeneration + 1, recovered: false });
+        };
+        filebase.key("token-of-another-bucket");
+        const storageKey = { token: "token-of-another-bucket", requestId: "c".repeat(32), baseGeneration: null };
+        await owner.send("storage-save", storageKey);
+        assert.ok(configurations.every((cid) => !ipfsDocs.has(cid)), "nothing is saved or stored before the owner chooses");
+        // One error of Filebase must not end the return.
+        filebase.failNextAdd("refused");
+        await assert.rejects(owner.send("storage-save", { ...storageKey, oldStorageGone: true }), /pin_provider_unavailable/);
+        await owner.send("storage-save", { ...storageKey, oldStorageGone: true });
+        assert.ok(configurations.every((cid) => ipfsDocs.has(cid)), "nobody can post without the community's configuration");
+        await replaceKey("d", "token-before-the-plan", "token-of-another-bucket", 2);
         await owner.send("speech-save", { apiKey: SIM_API_KEY, requestId: "b".repeat(32), baseGeneration: null });
         // Without the approval of the publishing inputs there is no plan. The page and the log name the reason.
         const approvals = ["request", "proof"].map((name) => managedInputsFile + ".attended-" + name);
@@ -4910,16 +4951,31 @@ test(
         assert.deepEqual([study, studyRuntime, learningServiceMode, dance?.version, upload, publication],
           [true, "private-v5", "internal", "pirate.dance-capability/2", true, true]);
 
+        // The owner replaces the key of the running site.
+        await replaceKey("e", "token-of-the-running-site", "token-before-the-plan", 3);
+        assert.equal(filebase.adds, 3, "one error, and each configuration once");
+
         // The member and the results are the same ones. Nobody is still signed in.
         assert.equal((await callIngress("/api/session", { headers: { cookie: learner.cookie } })).status, 401);
         const returnedLearner = await signIn(learnerAccount);
         assert.equal(returnedLearner.accountId, learner.accountId);
         const page = async (path: string) => JSON.stringify(await (await callIngress(`/api/public/${path}?wallet=${learner.wallet}`)).json());
         // The unfinished lesson came back with its answer, for its learner alone.
-        const lesson = await callIngress(`/api/study/lessons/${startedLesson.lessonId}`, { headers: {
-          origin: communityOrigin, cookie: returnedLearner.cookie, "x-csrf-token": returnedLearner.csrf, "x-study-account": learner.wallet } });
-        assert.equal(lesson.status, 200, await lesson.clone().text());
-        assert.equal((await lesson.json() as StudyLesson).progress.firstPassCorrect, 1);
+        const lessonCall = async <T>(path: string, init: RequestInit & { type?: string } = {}) => {
+          const answer = await callIngress(`/api/study/lessons/${startedLesson.lessonId}${path}`, { method: init.method, body: init.body, headers: {
+            origin: communityOrigin, cookie: returnedLearner.cookie, "x-csrf-token": returnedLearner.csrf, "x-study-account": learner.wallet,
+            ...(init.type ? { "content-type": init.type, "x-study-duration-ms": "1000" } : {}) } });
+          assert.equal(answer.status, 200, await answer.clone().text());
+          return await answer.json() as T;
+        };
+        const { current, progress } = await lessonCall<StudyLesson>("");
+        assert.equal(progress.firstPassCorrect, 1);
+        // The learner goes on with it. The operator, too, knows the lesson by the settings it was begun with.
+        const { attempt } = await lessonCall<{ attempt: StudyAttempt }>("/attempts", { method: "POST", type: "application/json",
+          body: JSON.stringify({ presentationNumber: current!.presentationNumber, takeNumber: current!.takeNumber }) });
+        studyTranscript = current!.line.text;
+        const next = await lessonCall<StudyLessonSubmission>(`/attempts/${attempt.attemptId}/audio`, { method: "PUT", type: "audio/webm", body: studyAudio });
+        assert.deepEqual([next.attempt.state, next.lesson.progress.firstPassCorrect], ["assessed", 2]);
         assert.ok(!(await page("study/results")).includes(startedLesson.lessonId));
         assert.ok((await page("karaoke/results")).includes(ticketId));
         assert.ok((await page("dance/verdicts")).includes(danceCapture.captureId));

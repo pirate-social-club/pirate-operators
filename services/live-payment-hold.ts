@@ -50,6 +50,12 @@ async function stepAt(env: Env, link: Link, step: PaymentStep) {
   return atMs;
 }
 
+/** Until when an order may still be paid, or 0 if no wallet was opened for it. */
+async function payableUntil(env: Env, link: Link, expires: number) {
+  const [opened, sent] = await Promise.all([stepAt(env, link, "opened"), stepAt(env, link, "sent")]);
+  return Math.max(opened === null ? 0 : expires + OPENED_MS, sent === null ? 0 : sent + SENT_MS);
+}
+
 /**
  * The expired orders of this host for which a wallet was opened, and until when
  * each may still be paid. Orders whose price holds block the next one anyway.
@@ -58,13 +64,19 @@ export async function openedPayments(env: Env, host: HostOrders, now: number) {
   const { results } = await env.DB.prepare(`SELECT nonce, expires_ms FROM live_paid_orders
     WHERE ${scope} AND tx IS NULL AND expires_ms<=? AND expires_ms>?`)
     .bind(...values(host), now, now - LOOK_BACK_MS).all<{ nonce: string; expires_ms: number }>();
-  const found = await Promise.all(results.map(async ({ nonce: order, expires_ms: expires }) => {
-    const link = { communityId: host.communityId, order };
-    const [opened, sent] = await Promise.all([stepAt(env, link, "opened"), stepAt(env, link, "sent")]);
-    return Math.max(opened === null ? 0 : expires + OPENED_MS, sent === null ? 0 : sent + SENT_MS);
-  }));
+  const found = await Promise.all(results.map(row =>
+    payableUntil(env, { communityId: host.communityId, order: row.nonce }, row.expires_ms)));
   const until = Math.max(0, ...found);
   return { any: until > 0, heldUntilMs: until > now ? until : undefined };
+}
+
+/** Until when the price after this order has to wait, also while this one still holds. */
+export async function heldAfter(env: Env, link: HostOrders & Link, now: number) {
+  const row = await env.DB.prepare(`SELECT expires_ms FROM live_paid_orders WHERE ${scope} AND nonce=?`)
+    .bind(...values(link), link.order).first<{ expires_ms: number }>();
+  const until = Math.max((await openedPayments(env, link, now)).heldUntilMs ?? 0,
+    row ? await payableUntil(env, link, row.expires_ms) : 0);
+  return until > now ? until : undefined;
 }
 
 /** Nobody is asked to pay while an earlier payment may still arrive. */

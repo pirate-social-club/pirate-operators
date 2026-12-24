@@ -166,3 +166,40 @@ test("operator saves the media token, loses the reply, and recovers the same gen
     await f.close();
   }
 });
+
+for (const gone of [false, true]) test(`after a return a key of another bucket is refused in plain words, and ${gone ? "used if the old storage is gone" : "the right one is saved"}`, async ({ page, context }) => {
+  test.setTimeout(120000);
+  const previous = process.cwd();
+  process.chdir(fileURLToPath(new URL("../../../", import.meta.url)));
+  const f = await hostedWizardFixture({ preVerifyDns: false, returnedRoots: ["bafybeig" + "0".repeat(40)] });
+  try {
+    await context.addCookies([{ name: "wizard_fixture", value: "paired", url: f.origin }]);
+    await page.goto(f.origin + "/?setup=linux-web2");
+    await page.getByLabel("Community name").fill(f.communityName);
+    await page.getByRole("button", { name: "Continue", exact: true }).click();
+    const field = page.getByLabel("Filebase key");
+    f.filebase.accepted.set("token-other", 0).set("token-same", 3);
+    await field.fill("token-other");
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    await expect(page.getByText("That key can’t see your community’s files. Use a key of the same bucket as before. If the old storage is gone, use this one: songs that aren’t posted yet then have to start again.", { exact: true })).toBeVisible();
+    await expect(field).toHaveValue("token-other");
+    expect((await f.state()).mediaStorage?.state).toBe("empty");
+    if (gone) {
+      await page.getByRole("button", { name: "Old storage is gone, use this one", exact: true }).click();
+      await expect(page.getByRole("heading", { level: 1, name: "Key saved", exact: true })).toBeVisible();
+      await expect(page.getByText("ipfs://bafybeig" + "0".repeat(40), { exact: true })).toBeVisible();
+      await page.getByRole("button", { name: "Continue", exact: true }).click();
+    } else {
+      await field.fill("token-same");
+      await page.getByRole("button", { name: "Save", exact: true }).click();
+    }
+    await expect(page.getByRole("heading", { level: 1, name: "Domains", exact: true })).toBeVisible();
+    expect((await f.state()).mediaStorage?.state).toBe("saved");
+    // Shown once.
+    await page.reload();
+    await expect(page.getByRole("heading", { level: 1, name: "Domains", exact: true })).toBeVisible();
+  } finally {
+    process.chdir(previous);
+    await f.close();
+  }
+});

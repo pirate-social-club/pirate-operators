@@ -211,6 +211,20 @@ to issue a ticket under a quote if any segment is longer. Grouping lines into
 longer segments changes what each purchase covers, not the scored lines,
 their weights or the reward denominator.
 
+The limit is a price: it bounds how much speech one `segmentPrice` buys.
+Neither the speech service nor the scoring needs it. It is part of the signed
+quote, so another value gives another `quoteId`.
+
+A published line that takes longer is fitted to the limit before the manifest
+is made (`packages/karaoke/long-lines.ts`). Forced alignment stretches words
+over silence, so each word of such a line first ends after 3 seconds, or 0.4
+seconds per letter if that is longer. If the line is still too long, it is
+divided at its longest pause, or else at the word boundary nearest its middle,
+until every part fits. Each part is a scored line with its own ID, derived from
+the published line's ID and version and the words it holds, so a verifier can
+check the parts against the published lyrics. A line within the limit is never
+changed, so earlier manifests and results keep their hashes.
+
 ### 5.2 Ticket
 
 The section 8.2 ticket loses `chainId`, `asset`, `channelId` and `maxCost`.

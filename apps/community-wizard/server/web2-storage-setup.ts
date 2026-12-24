@@ -23,10 +23,11 @@ export interface Web2MediaStorageView {
 /** The typed result of a storage action, part of the public view contract.
  * The browser reads it without casts; no secret material is ever present. */
 export type Web2StorageOutcome =
-  | { action: "storage-save"; state: "saved"; generation: number; recovered: boolean }
+  | { action: "storage-save"; state: "saved"; generation: number; recovered: boolean; notRemoved?: string[] }
   | { action: "storage-save"; state: "declined" }
   | { action: "storage-save"; state: "unavailable" }
-  | { action: "storage-reconcile"; state: "saved"; generation: number }
+  | { action: "storage-save"; state: "other-bucket" }
+  | { action: "storage-reconcile"; state: "saved"; generation: number; notRemoved?: string[] }
   | { action: "storage-reconcile"; state: "not-saved" }
   | { action: "storage-check"; state: "ok"; pinCount?: number }
   | { action: "storage-check"; state: "declined" }
@@ -58,8 +59,10 @@ export function createWeb2StorageSetup(input: {
     ): Promise<Web2StorageOutcome> {
       insist(input.storage, "media_storage_unavailable", 503);
       if (action === "storage-save") {
-        exact(body, ["token", "requestId", "baseGeneration"]);
+        // Only the second choice after a refusal carries the last field.
+        exact(body, ["token", "requestId", "baseGeneration", ...("oldStorageGone" in body ? ["oldStorageGone"] : [])]);
         insist(
+          (!("oldStorageGone" in body) || body.oldStorageGone === true) &&
           typeof body.token === "string" &&
             typeof body.requestId === "string" &&
             (body.baseGeneration === null ||
@@ -71,6 +74,7 @@ export function createWeb2StorageSetup(input: {
           requestId: body.requestId,
           token: body.token,
           baseGeneration: body.baseGeneration as number | null,
+          ...(body.oldStorageGone ? { oldStorageGone: true } : {}),
         });
         return { action, ...outcome } as Web2StorageOutcome;
       }

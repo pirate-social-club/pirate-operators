@@ -2,10 +2,11 @@ import { createMemo, Show } from "solid-js";
 import { Button, Modal, ModalContent, ModalDescription, ModalTitle } from "../design-system.ts";
 import { StatusGlyph } from "../ui/error-state.tsx";
 import { liveStatusLocale, liveStatusLocaleAttrs } from "../live-status-locale.ts";
+import { chainWaitWords } from "./chain-wait.ts";
 
-export type SignInSheetState = "account" | "working" | "failed" | "unavailable" | "busy" | "held";
+export type SignInSheetState = "account" | "working" | "failed" | "unavailable" | "busy" | "held" | "waiting";
 
-const headings: Record<Exclude<SignInSheetState, "account">, string> = {
+const headings: Record<Exclude<SignInSheetState, "account" | "waiting">, string> = {
   working: "Signing in…",
   failed: "Couldn’t sign in",
   unavailable: "Can’t sign in right now",
@@ -50,8 +51,11 @@ export function SignInSheet(props: SignInSheetProps) {
   const words = choice[locale];
   const heading = () => {
     const now = state();
-    return now === "account" ? words.title : headings[now];
+    return now === "account" ? words.title : now === "waiting" ? chainWaitWords(locale).title : headings[now];
   };
+  /** It goes on by itself, and can be left. */
+  const waiting = () => state() === "waiting";
+  const reason = () => (waiting() ? chainWaitWords(locale).signIn : reasons[state()]);
   const retries = () => state() === "failed" || state() === "busy";
 
   return (
@@ -69,14 +73,15 @@ export function SignInSheet(props: SignInSheetProps) {
       >
         <div
           class="flex flex-col items-center"
-          role={state() === "account" ? undefined : working() ? "status" : "alert"}
+          role={state() === "account" ? undefined : working() || waiting() ? "status" : "alert"}
           aria-busy={working() ? "true" : undefined}
           data-sign-in-state={state()}
+          {...(waiting() ? liveStatusLocaleAttrs(locale) : {})}
         >
           <Show when={state() !== "account"}>
             <StatusGlyph
-              kind={working() ? "waiting" : "failed"}
-              class={working() ? "text-primary" : undefined}
+              kind={working() || waiting() ? "waiting" : "failed"}
+              class={working() || waiting() ? "text-primary" : undefined}
             />
           </Show>
           <ModalTitle
@@ -90,8 +95,8 @@ export function SignInSheet(props: SignInSheetProps) {
               <span dir="ltr">{`${props.account?.slice(0, 6)}…${props.account?.slice(-4)}`}</span>
             </ModalDescription>
           </Show>
-          <Show when={reasons[state()]}>
-            {(reason) => <ModalDescription class="text-center">{reason()}</ModalDescription>}
+          <Show when={reason()}>
+            {(line) => <ModalDescription class="text-center">{line()}</ModalDescription>}
           </Show>
         </div>
         <Show when={state() === "account"}>
@@ -100,7 +105,7 @@ export function SignInSheet(props: SignInSheetProps) {
             <Button size="lg" variant="outline" onClick={() => props.onAccount?.(false)}>{words.another}</Button>
           </div>
         </Show>
-        <Show when={!working() && state() !== "account"}>
+        <Show when={!working() && !waiting() && state() !== "account"}>
           <Button
             class="mt-6 w-full shrink-0"
             size="lg"

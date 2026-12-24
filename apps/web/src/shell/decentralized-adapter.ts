@@ -247,7 +247,7 @@ export function songLibrary(input: {
   progress?: ShellIntegrations["songProgress"];
   currentUrl: URL;
   study: boolean;
-  karaoke?: boolean;
+  karaoke?: (postId: string) => boolean;
   danceHref?: (postId: string) => string | undefined;
   /** What Karaoke on this song can win now. */
   karaokeRewards?: (postId: string) => readonly SongActivityReward[] | undefined;
@@ -271,9 +271,9 @@ export function songLibrary(input: {
         Number.isSafeInteger(row.currentStreak) && row.currentStreak >= 0,
     ) &&
     input.feed.posts.every((song) => rows.has(song.manifest.postId));
-  const karaokeEnabled = input.karaoke !== false;
   const songs: LibrarySong[] = input.feed.posts.map((song) => {
-    const rewards = input.karaokeRewards?.(song.manifest.postId);
+    const karaokeEnabled = input.karaoke?.(song.manifest.postId) !== false;
+    const rewards = karaokeEnabled ? input.karaokeRewards?.(song.manifest.postId) : undefined;
     return {
     id: song.manifest.postId,
     title: song.manifest.title,

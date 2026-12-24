@@ -109,6 +109,32 @@ working on the new Worker, also with a registration in progress. It offers
 approval 2 without checking that registration is open. For a Wizard from before
 `a2307612`, see [the exception](../../docs/self-hosting/enrollment-origin-cli.md).
 
+### The site and the hosted publishing and recognition Workers
+
+An upgrade of the site leaves these two Workers as they are, and
+[`workers-update.ts`](../../docs/self-hosting/upgrade.md#bring-the-workers-at-cloudflare-up-to-date)
+updates them later. So a new site must work with the earlier Workers, and, after
+a way back, an earlier site with the new Workers. There is no version
+negotiation. These rules keep both orders working:
+
+- A request, an answer and a signed receipt keep their schema name and exact
+  keys. A new signed form needs a new schema name that the other side is not
+  sent before it is known to accept it.
+- New information goes in an optional header or a new path. A site takes a
+  refusal of a new path as “not yet”, repeats it with growing pauses and changes
+  nothing.
+- The Worker update keeps every binding, so `/health` still reports the profile
+  digest of the first installation, which the site compares. The command asks
+  `/health` as the site does and takes the new code back if the answer is wrong.
+
+From commit `58659d9e` to `e67d8898` the wire changed in two places: the
+header `x-pirate-enough`, and `/v1/reservations/cancel` for a song that its site
+has ended. The signed receipt kept its
+schema and keys. This was read in the source. `test/ended-song-cancel.test.ts`
+runs a new site against a service that refuses the cancel request. No test runs
+a whole earlier release against a later one, so a change to these paths needs
+this comparison again.
+
 ### Scheduler recovery
 
 An [approved change from 300 to 60 seconds](README-web2-upgrade-prepare.md#shortening-the-installed-scheduler-interval)

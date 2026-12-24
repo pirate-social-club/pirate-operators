@@ -38,10 +38,10 @@ export async function payerSession(
   insist(value && /^[a-f0-9]{64}$/.test(value), "session_required", 401);
   const id = hashText(value);
   const row = await db.prepare(
-    "SELECT subject,message FROM login_challenges WHERE challenge_id=? AND community_id=? AND community_origin=? AND consumed=0 AND expires_at>?",
-  ).bind(id, context.communityId, sessionScope(context, link), now).first<{ subject: string; message: string }>();
+    "SELECT subject,message,expires_at FROM login_challenges WHERE challenge_id=? AND community_id=? AND community_origin=? AND consumed=0 AND expires_at>?",
+  ).bind(id, context.communityId, sessionScope(context, link), now).first<{ subject: string; message: string; expires_at: number }>();
   insist(row, "session_required", 401);
-  return { id, wallet: row.subject, csrf: row.message };
+  return { id, wallet: row.subject, csrf: row.message, expiresAtMs: row.expires_at };
 }
 
 export async function payerWrite(
@@ -53,17 +53,20 @@ export async function payerWrite(
   return session;
 }
 
-/** Sign-in, the session read and sign-out of a payer, all under its own link. */
+/** Sign-in, the session read and sign-out of a payer, all under its own link. The
+ * wallet that reserved with an invitation can go on from it to its own payment. */
 export async function livePayerApi(
   request: Request, db: D1Database, context: AuthContext,
   reply: (body: unknown, status?: number) => Response,
   now: () => number,
   /** The title of the stream behind a link, or null where there is none. */
   titleOf: (link: PayerLink) => Promise<string | null>,
+  /** The payment of the order this wallet reserved with an invitation, or null. */
+  paymentOf: (invitation: string, wallet: string) => Promise<string | null>,
 ) {
   const url = new URL(request.url);
   if (!url.pathname.startsWith("/api/live/payer/")) return null;
-  const path = /^\/api\/live\/payer\/(live-invite|live-payment)\/([a-f0-9]{64})(?:\/(challenge|verify|sign-out))?$/.exec(url.pathname);
+  const path = /^\/api\/live\/payer\/(live-invite|live-payment)\/([a-f0-9]{64})(?:\/(challenge|verify|sign-out|continue))?$/.exec(url.pathname);
   insist(path && !url.search, "not_found", 404);
   const link = { kind: path[1], handle: path[2] } as PayerLink, action = path[3];
   insist(request.method === (action ? "POST" : "GET"), "method_not_allowed", 405);
@@ -87,6 +90,24 @@ export async function livePayerApi(
     await db.prepare("DELETE FROM login_challenges WHERE challenge_id=? AND community_origin=?")
       .bind(session.id, sessionScope(context, link)).run();
     return answer({ signedOut: true }, payerCookie("", 0));
+  }
+  if (action === "continue") {
+    insist(link.kind === "live-invite", "not_found", 404);
+    const session = await payerWrite(request, db, context, link, now());
+    const handle = await paymentOf(link.handle, session.wallet);
+    insist(handle, "live_payment_not_found", 404);
+    // The same wallet already signed for this order, so it does not sign again.
+    // Its new session opens that one payment and lasts no longer than this one.
+    const value = token(), csrf = token(), at = now();
+    const opened = await db.prepare(
+      `INSERT INTO login_challenges(challenge_id,community_id,community_origin,subject,message,expires_at)
+       SELECT ?,community_id,?,subject,?,expires_at FROM login_challenges
+       WHERE challenge_id=? AND community_origin=? AND consumed=0 AND expires_at>?`,
+    ).bind(hashText(value), sessionScope(context, { kind: "live-payment", handle }), csrf,
+      session.id, sessionScope(context, link), at).run();
+    insist(opened.meta.changes === 1, "session_required", 401);
+    return answer({ sponsorUrl: "/api/public/live-payment/" + handle },
+      payerCookie(value, Math.floor((session.expiresAtMs - at) / 1000)));
   }
   requestOrigin(request, context.origin);
   const body = await jsonBody(request);

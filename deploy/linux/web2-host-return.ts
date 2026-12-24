@@ -7,7 +7,7 @@ import { createPublicClient, http, type Address } from "viem";
 import { createJSON, privateDirectory } from "./backend-state.ts";
 import { copiedRelease, placeCommunityReturn } from "./community-return-files.ts";
 import { returnedDatabase, type ReturnedSite } from "./community-return-finish.ts";
-import { copiedNames, copiedSpeechUnits, returnedRedirect } from "./community-return-names.ts";
+import { copiedLearning, copiedNames, copiedSpeechUnits, returnedRedirect } from "./community-return-names.ts";
 import { otherSites, type OtherSite } from "./community-return-other-site.ts";
 import { madeByRelease, readReturnedPlan, type CommunityReturn, type ReturnMigrationPlan } from "./community-return-plan.ts";
 import { openSqliteD1 } from "./d1-sqlite.ts";
@@ -40,7 +40,8 @@ export async function placeHostReturn(input: PlaceReturn, look: Pick<OtherSite, 
     if (!await madeByRelease(db as unknown as D1Database, JSON.parse(await readFile(input.migrationPlan, "utf8")) as ReturnMigrationPlan))
       return { otherRelease: { copy: await copiedRelease(input.opened) } };
   } finally { db.close(); }
-  const names = await copiedNames(input.opened), speechUnits = await copiedSpeechUnits(input.opened);
+  const names = await copiedNames(input.opened), speechUnits = await copiedSpeechUnits(input.opened),
+    learning = await copiedLearning(input.opened);
   if (names.hns && input.hnsHostname !== undefined && input.hnsHostname !== names.hns.name) return { otherName: names.hns.name };
   const publicFiles = join(input.opened, "setup/public");
   const hosts = await Promise.all((await readdir(publicFiles)).filter((name) => /^host-[a-f0-9]{16}$/.test(name))
@@ -78,7 +79,7 @@ export async function placeHostReturn(input: PlaceReturn, look: Pick<OtherSite, 
   if (!saved) await createJSON(returned, "site", site);
   const hns = names.hns && await returnedRedirect(input.keys, names.hns, input.serverIpv4);
   return { placed: placed.placed, kept: placed.kept.length, accounts: site.accounts, names: { hns, ens: names.ens },
-    ...(Object.keys(speechUnits).length ? { speechUnits } : {}) };
+    ...(Object.keys(speechUnits).length ? { speechUnits } : {}), ...(learning ? { learning } : {}) };
 }
 async function drawingAddress(keys: string) {
   const raw = await readFile(join(keys, "drawing/drawing.hex"), "utf8").catch((error: NodeJS.ErrnoException) => {

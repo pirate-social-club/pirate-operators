@@ -672,6 +672,33 @@ test("a copy of a site whose publishing permission was renewed says that it cann
   }
 });
 
+// Ways to fail: the copy of a site that cannot post is called whole; it is refused, so the
+// owner has no new copy at all; a site that was not approved yet, or was installed by
+// hand, is told that something is missing.
+test("a copy of an approved site names what is missing for posting", async t => {
+  const { folder, notComplete } = await smallSite(t);
+  const inputs = "state/service/service-secrets/managed-inputs.json", credential = "keys/roles/service-auth.txt";
+  const request = inputs + ".attended-request", proof = inputs + ".attended-proof", agent = "setup/public/host-0123456789abcdef/agent.json";
+  const agentWith = (attended: object) => JSON.stringify({ keys: [{ ref: "channel" }, { ref: "service-auth", ...attended }] });
+  const take = (path: string) => rm(join(folder, path));
+  await put(folder, { [agent]: agentWith({ attended: { managedInputsFile: "/inputs" } }), [credential]: "c".repeat(43) });
+  assert.deepEqual(await notComplete(), [], "nothing was delivered yet");
+  await put(folder, { [request]: "{}" });
+  assert.deepEqual(await notComplete(), [], "delivered, and not approved yet");
+  await put(folder, { [proof]: "{}", [inputs]: "{}" });
+  assert.deepEqual(await notComplete(), [], "approved and whole");
+  const told = (...paths: string[]) => paths.map(object => ({ object, reason: "it is missing on the server, and nobody can post without it" }));
+  for (const path of [credential, request, proof]) {
+    await take(path);
+    assert.deepEqual(await notComplete(), told(path));
+    await put(folder, { [path]: "{}" });
+  }
+  for (const path of [credential, request, proof]) await take(path);
+  assert.deepEqual(await notComplete(), told(credential, request, proof));
+  await put(folder, { [agent]: agentWith({}) });
+  assert.deepEqual(await notComplete(), [], "installed by hand");
+});
+
 test("no copy without a key that the site is configured with, also when it goes after the last look at the folders", async t => {
   const folder = await realpath(await mkdtemp(join(tmpdir(), "community-copy-")));
   t.after(() => rm(folder, { recursive: true, force: true }));

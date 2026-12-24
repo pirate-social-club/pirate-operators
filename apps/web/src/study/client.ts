@@ -1,4 +1,6 @@
 import { practiceReadSignal } from "../live/practice-read.ts";
+import { chainWaitCode, chainWaitWords } from "../live/chain-wait.ts";
+import { lessonIsClosed } from "./closed-lesson.ts";
 import type { StudyAttempt } from "../../../../packages/study/contracts.ts";
 import {
   STUDY_LESSON_SCHEMA,
@@ -171,7 +173,9 @@ export function createStudyClient(
                 ? "Speech is busy. Not counted. Try again in a minute."
                 : body.error === "study_recording_too_short"
                   ? "Record at least one second."
-                  : "Couldn’t save. Try again.",
+                  : chainWaitCode(body.error)
+                    ? chainWaitWords().action
+                    : "Couldn’t save. Try again.",
         ),
         { status: response.status, code: body.error },
       );
@@ -329,6 +333,7 @@ export function createStudyClient(
       // Opening Study resumes the lesson in progress and otherwise starts a
       // new one. Refreshing the page (its link names the lesson) still shows a
       // just-finished result; a lesson that closed unfinished never reappears.
+      let closed: unknown;
       if (lessonId)
         try {
           const linked: StudyLesson = await call(
@@ -340,7 +345,8 @@ export function createStudyClient(
         } catch (error) {
           // A link to a lesson this account does not own opens this account's
           // own Study for the song instead of another account's lesson.
-          if (!(error instanceof StudyLessonNotFoundError)) throw error;
+          if (lessonIsClosed(error)) closed = error;
+          else if (!(error instanceof StudyLessonNotFoundError)) throw error;
           lessonId = undefined;
         }
       // Pending starts take precedence over an eventually-consistent latest
@@ -351,6 +357,8 @@ export function createStudyClient(
       ));
       if (latest?.status === "active") return remember(latest);
       asked = undefined;
+      // The learner is told before a new lesson takes the place of a linked one.
+      if (closed) throw closed;
       return start();
     },
     async refresh() {
@@ -366,8 +374,8 @@ export function createStudyClient(
         await call("/" + encodeURIComponent(lessonId) + "/abandon", {
           method: "POST",
         }).catch((error) => {
-          // A lesson whose history is already gone has nothing to close.
-          if (!(error instanceof StudyLessonNotFoundError)) throw error;
+          // A lesson that is gone, or that cannot be opened, has nothing to close.
+          if (!(error instanceof StudyLessonNotFoundError) && !lessonIsClosed(error)) throw error;
           lessonId = undefined;
         });
       startRequestId = undefined;

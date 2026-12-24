@@ -64,6 +64,8 @@ import type { DanceProductionRoute } from "../dance/production.tsx";
 import { createLearningActionState } from "./learning-action-owner.ts";
 import { PracticeOpening } from "./practice-opening.tsx";
 import { practiceReadSignal, readBudgetMs } from "./practice-read.ts";
+import { CHAIN_WAIT_MS, chainWaitWords, waitsForChain } from "./chain-wait.ts";
+import { wordsAttrs } from "../live-status-locale.ts";
 import { ShownError } from "../ui/readable-error.ts";
 import { holdWallet, WalletBusyError } from "../wallet/wallet-lock.ts";
 import { StudyAuthRequiredState, StudyRouteLoadingState } from "../study/presentation/studying-route-states.tsx";
@@ -171,8 +173,9 @@ const mossWallet: KaraokeWallet = {
   }),
 };
 
-function karaokeAvailable(caps: CommunityCapabilities | null) {
-  return Boolean(caps && (caps.membership !== false || caps.learningServiceMode === "internal"));
+function karaokeAvailable(caps: CommunityCapabilities | null, postId?: string) {
+  return Boolean(caps && (caps.membership !== false || caps.learningServiceMode === "internal") &&
+    !(postId && caps.songsWithoutKaraoke?.includes(postId)));
 }
 
 export function App(props: { integrations?: ShellIntegrations } = {}) {
@@ -923,7 +926,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       else setRouteNotice("This isn’t here");
       return;
     }
-    if ((requested.kind === "study" && !caps?.study) || (requested.kind === "sing" && !karaokeAvailable(caps))) {
+    if ((requested.kind === "study" && !caps?.study) || (requested.kind === "sing" && !karaokeAvailable(caps, requested.postId))) {
       setRouteNotice("Not available here");
       return;
     }
@@ -1007,7 +1010,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     const caps = shownCapabilities();
     if (
       !song ||
-      !(requested.kind === "study" ? caps?.study : karaokeAvailable(caps)) ||
+      !(requested.kind === "study" ? caps?.study : karaokeAvailable(caps, requested.postId)) ||
       settling()
     )
       return;
@@ -1358,6 +1361,21 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       setRewardOffers(null);
     }
   }
+  /** The chain confirms slowly, or has not confirmed a change yet. */
+  const [chainWaiting, setChainWaiting] = createSignal(false);
+  // What waits goes on without anybody asking: the page that could not load,
+  // else what the page offers, and with it who may post.
+  const chainTimer = setInterval(() => {
+    if (!chainWaiting() || bootPending() || document.visibilityState === "hidden") return;
+    if (error()) {
+      void refresh();
+      return;
+    }
+    void refreshCapabilities(bootGeneration).then(() => {
+      if (!chainWaiting() && !settling()) return refreshSession();
+    });
+  }, CHAIN_WAIT_MS);
+  onCleanup(() => clearInterval(chainTimer));
   async function refreshCapabilities(gen: number) {
     const request = ++capabilitiesRead;
     let resolved: CommunityCapabilities | null = null;
@@ -1370,12 +1388,21 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         caps.schema === "pirate.community-capabilities/1"
           ? caps
           : null;
-    } catch {
+      setChainWaiting(resolved?.waiting === true);
+    } catch (failure) {
       if (request !== capabilitiesRead || gen !== bootGeneration) return;
+      if (waitsForChain(failure)) {
+        setChainWaiting(true);
+        // The page stays as it is, or goes on loading, until the next answer.
+        if (!error()) return;
+      }
       // Unknown or failed capabilities fail closed without blocking public reads.
       resolved = null;
     }
     if (request !== capabilitiesRead || gen !== bootGeneration) return;
+    // The same answer again, while it waits, touches nothing that is open.
+    if (resolved?.waiting && committedGen === gen && capabilitiesReady() &&
+      JSON.stringify(resolved) === JSON.stringify(capabilities())) return;
     stagedCapabilities = { gen, caps: resolved, ready: true };
     if (committedGen === gen) {
       commitCapabilities(gen, resolved);
@@ -1525,7 +1552,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         firstRead = undefined;
         setNotOpen(true);
       } else if (gen === bootGeneration) {
-        const capabilitiesAnswered = stagedCapabilities?.gen === gen && stagedCapabilities.ready;
+        const waits = waitsForChain(failure);
+        if (waits) setChainWaiting(true);
+        const capabilitiesAnswered = waits || (stagedCapabilities?.gen === gen && stagedCapabilities.ready);
         setNotOpen(false);
         setOffline(failure instanceof TypeError || (failure instanceof DOMException && failure.name === "TimeoutError"));
         setIdentityProblem(failure instanceof IdentityValidationError ? failure.message : undefined);
@@ -1538,7 +1567,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         // that comes after the failure is, or the wallet page loads for ever.
         if (capabilitiesAnswered) setCapabilitiesReady(true);
         setLoadError(
-          failure instanceof IdentityValidationError || failure instanceof CommunityRequestError
+          waits
+            ? `${chainWaitWords().title}. ${chainWaitWords().page}`
+            : failure instanceof IdentityValidationError || failure instanceof CommunityRequestError
             ? failure.message
             : failure instanceof SyntaxError
               ? "Couldn’t read the community’s response. Try again."
@@ -1604,6 +1635,24 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     if (ended.status !== "disconnected") throw new SignInCancelledByUser();
     return undefined;
   }
+  /** Asks again by itself while the chain has not confirmed; the member may
+   * leave meanwhile. `sheet` is what shows while a question is on its way. */
+  async function onceChainAnswers<T>(
+    attempt: number,
+    sheet: SignInSheetState | null,
+    ask: () => Promise<T>,
+  ): Promise<T> {
+    for (;;) {
+      try {
+        return await signInGuard.awaitActive(attempt, ask());
+      } catch (failure) {
+        if (!signInGuard.isActive(attempt) || !waitsForChain(failure)) throw failure;
+      }
+      setSignInSheet("waiting");
+      await signInGuard.awaitActive(attempt, new Promise<void>((resolve) => setTimeout(resolve, CHAIN_WAIT_MS)));
+      setSignInSheet(sheet);
+    }
+  }
   async function signInOnce(
     mega: Awaited<ReturnType<typeof moss>>,
     attempt: number,
@@ -1619,8 +1668,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     if (!account?.address) throw new Error("Couldn’t sign in. Try again.");
     // Plain SIWE, or the V4 sign-in: one SIWE text that is both the sign-in
     // and the standing publication permission. Either is signed as text.
-    const challenge = await signInGuard.awaitActive(
-      attempt,
+    const challenge = await onceChainAnswers(attempt, null, () =>
       post<{
         id: string;
         message: string;
@@ -1638,10 +1686,11 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       throw new Error("Couldn’t sign in. Try again.");
     if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
     setSignInSheet("working");
-    await post("/api/auth/verify", {
-      id: challenge.id,
-      signature: signed.signature,
-    });
+    await onceChainAnswers(attempt, "working", () =>
+      post("/api/auth/verify", {
+        id: challenge.id,
+        signature: signed.signature,
+      }));
     if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
     // Only the session here: the page (and any Study link) opens once, after
     // the permission below is settled.
@@ -2064,6 +2113,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         },
       };
     }
+    if (chainWaiting() && boot() && session() && !canOpenComposer())
+      return { tone: "calm", title: chainWaitWords().title, description: chainWaitWords().posting };
     if (
       !bootPending() &&
       sessionReady() &&
@@ -2569,7 +2620,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       ...(shownCapabilities()?.study === true
         ? [{ id: "study" as const, label: "Study", open: () => navigateLearning(`/?study=${postId}`) }]
         : []),
-      ...(karaokeAvailable(shownCapabilities())
+      ...(karaokeAvailable(shownCapabilities(), postId)
         ? [{ id: "karaoke" as const, label: "Karaoke", open: () => navigateLearning(`/?sing=${postId}`), rewards: openDraws(postId) && [LOTTERY] }]
         : []),
       ...(dance && dance.available(postId)
@@ -2735,7 +2786,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           gate={gate()}
           settings={gateRoute() === "settings"}
           offline={offline()}
-          detail={identityProblem()}
+          detail={identityProblem() ?? (chainWaiting() ? loadError() ?? undefined : undefined)}
           busy={publicRefreshing() || busy() || settling()}
           ended={sessionEnded()}
           titleInHeader={!walletPage || location.pathname === "/wallet"}
@@ -2763,9 +2814,15 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           accountInDoubt={accountInDoubt()}
         />
       </Show>
+      <Show when={practiceOpen() && chainWaiting() && !error() && !canShow()}>
+        <p role="status" class="fixed inset-x-4 bottom-8 z-50 text-center text-sm text-muted-foreground"
+          {...wordsAttrs(chainWaitWords().title)}>
+          {`${chainWaitWords().title}. ${chainWaitWords().page}`}
+        </p>
+      </Show>
       <Show when={dancing().kind !== "none" && !boot() && error()}>
         <div class="live-study-overlay">
-          <CouldNotLoad thing="this dance" offline={offline()} busy={publicRefreshing()} onRetry={() => void refresh()} />
+          <CouldNotLoad thing="this dance" detail={chainWaiting() ? loadError() ?? undefined : undefined} offline={offline()} busy={publicRefreshing()} onRetry={() => void refresh()} />
         </div>
       </Show>
       <Show when={dancing().kind !== "none" && !practiceSignIn() && (boot() || !error())}>
@@ -3013,6 +3070,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
               feedErrorMessage={loadError()}
               study={Boolean(boot() && shownCapabilities()?.study === true)}
               karaoke={Boolean(boot() && karaokeAvailable(shownCapabilities()))}
+              songsWithoutKaraoke={shownCapabilities()?.songsWithoutKaraoke}
               publisher={canPublishSong()}
               liveHost={Boolean(boot() && !settling() && session()?.liveHost === true)}
               canSignIn={signInAvailable()}

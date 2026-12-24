@@ -47,6 +47,7 @@ const stops: Record<string, [code: number, reason: string]> = {
   "enrollment-origin-cli": [2, '{"error":"origin_arguments_invalid"}'],
   "community-copy": [1, '{"error":"copy_arguments_invalid"}'],
   "community-return": [1, '{"error":"return_arguments_invalid","needed":["--copy","--private-key","--work","--server","--site"]}'],
+  "workers-update": [1, '{"error":"workers_arguments_invalid","needed":["--install","--workers"]}'],
 };
 
 type Ended = { stdout: string; stderr: string; code: number };
