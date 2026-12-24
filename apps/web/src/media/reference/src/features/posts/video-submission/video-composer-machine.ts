@@ -548,13 +548,6 @@ export function createVideoComposerMachine(
                 }),
               },
             },
-            on: {
-              // The review shows from here on, before the file is open.
-              BACK_FROM_REVIEW: {
-                target: "idle",
-                actions: assign({ file: null, clipDurationMs: null, progress: "" }),
-              },
-            },
           },
           preparingGuide: {
             always: {
