@@ -122,8 +122,8 @@ test("an account withdrawn earlier is restored by signing in", async ({
   await expect(
     page
       .getByRole("status")
-      .filter({ hasText: "Signed in. Choose a song to study or sing." }),
-  ).toHaveText("Signed in. Choose a song to study or sing.");
+      .filter({ hasText: "Signed in" }),
+  ).toHaveText("Signed in");
   // The old withdrawal is cleared, then the same sign-in text is signed once
   // more; nothing else is asked.
   expect(state.counts.turnedOn).toBe(1);
@@ -160,8 +160,8 @@ test("an account already on signs in once", async ({ page }) => {
   await expect(
     page
       .getByRole("status")
-      .filter({ hasText: "Signed in. Choose a song to study or sing." }),
-  ).toHaveText("Signed in. Choose a song to study or sing.");
+      .filter({ hasText: "Signed in" }),
+  ).toHaveText("Signed in");
   expect(state.counts.turnedOn).toBe(0);
   expect(state.signatures).toEqual(["SignIn"]);
 });

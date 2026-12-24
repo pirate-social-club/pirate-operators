@@ -2,9 +2,11 @@ import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
 import { copyFile, lstat, mkdir, open, readdir, readFile, rename, rm } from "node:fs/promises";
 import { dirname, join, relative } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import type { Journal } from "../../apps/community-wizard/server/web2-journal.ts";
 import { hash, privateDirectory, syncDirectory } from "./backend-state.ts";
 import { DATABASES, RENEWED, type CopyRoot } from "./community-copy-files.ts";
+import { RETURNED_TOKENS, type ReturnedTokens } from "./community-media-storage.ts";
 import { RETURN_GUARD } from "./maintenance-guard.ts";
 import type { HostIdentities } from "./web2-host-keys.ts";
 
@@ -15,7 +17,8 @@ const BACK: Record<CopyRoot, RegExp[]> = {
     ...DATABASES,
     /^data\/objects\/([\w.-]+\/)*[\w.-]+$/,
     /^inputs\/((publisher|operator|live-feed|drawing)\.hex|readback\.key|server\.(key|crt)|upstream-ca\.crt)$/,
-    /^service\/service-secrets\/managed-inputs\.json$/,
+    // The key agent gives out the publishing credential only with the approval of these inputs beside them.
+    /^service\/service-secrets\/managed-inputs\.json(\.attended-(request|proof))?$/,
     /^wizard\/web2-(wizard-(original|initialized)|signing-(selection|initialized|accepted|sidecar)|activation-sidecar)\.json$/,
     /^wizard\/ens-mirror\/web2-ens-mirror-original\.json$/,
     /^wizard\/telegram-bot\/state\.json$/,
@@ -32,6 +35,7 @@ const BACK: Record<CopyRoot, RegExp[]> = {
 const IDENTITIES = "public/identities.json", JOURNAL = "wizard/web2-wizard-original.json",
   SIGNING = "wizard/web2-signing-sidecar.json", ACTIVATION = "wizard/web2-activation-sidecar.json", READY = /^data\/readiness\//;
 const TOKEN = "inputs/swarm-auth.txt";
+const MANAGED = "service/service-secrets/managed-inputs.json";
 
 export const comesBack = (root: CopyRoot, path: string) =>
   !(root === "state" && READY.test(path)) && BACK[root].some((pattern) => pattern.test(path));
@@ -62,6 +66,23 @@ export function returnedActivation(raw: string) {
   const saved = JSON.parse(raw) as { schema: string; transactionHash: string | null };
   assert(saved.schema === "pirate.web2-activation-sidecar/1", "community_return_activation_invalid");
   return { ...saved, live: false, ...(saved.transactionHash === null ? {} : { confirmedOnChain: false, activationPending: true }) };
+}
+
+/** Each names the Filebase token of a file by its number. */
+const PINS = { "wizard/community-pin-journal/pin-journal.sqlite": "pin_credentials",
+  "wizard/web2-configuration-pins/configuration-pins.sqlite": "setup_pins" };
+/** The highest token number in the copy. The tokens are not in it, and a new
+ * server counts from 1 again, so an old number would name nothing or another token. */
+function lastToken(state: string, names: string[]) {
+  let last = 0;
+  for (const [path, table] of Object.entries(PINS)) if (names.includes(path)) {
+    const db = new DatabaseSync(join(state, path), { readOnly: true });
+    try {
+      if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(table))
+        last = Math.max(last, Number(db.prepare(`SELECT max(generation) AS last FROM ${table}`).get()!.last ?? 0));
+    } finally { db.close(); }
+  }
+  return last;
 }
 
 /** These come back changed. */
@@ -157,12 +178,14 @@ export async function placeCommunityReturn(input: {
     await syncDirectory(maintenance);
   } else assert(begun === mark, "community_return_server_in_use");
 
+  // A packet that nobody had approved yet names the lost machine's plan. Its request alone would refuse every later one.
+  const unapproved = (path: string) => path.startsWith(MANAGED + ".attended-") && !names.state.includes(MANAGED);
   const kept: string[] = [], written: Record<CopyRoot, string[]> = { state: [], keys: [], setup: [] };
   let count = 0;
   for (const root of ["state", "keys", "setup"] as const) for (const path of names[root]) {
     if (root === "setup" && path === IDENTITIES) continue; // Last, below.
     const from = join(opened, root, path);
-    if (!comesBack(root, path)) {
+    if (!comesBack(root, path) || root === "state" && unapproved(path)) {
       kept.push(`${root}/${path}`);
       const target = join(input.state, "returned", root, path);
       await write(target, { file: from });
@@ -174,6 +197,13 @@ export async function placeCommunityReturn(input: {
     await write(target, text === undefined ? { file: from } : { text });
     written[root].push(target);
     count++;
+  }
+  // With only one token ever, the first one of this server has its number already.
+  const last = lastToken(join(opened, "state"), names.state);
+  if (last > 1) {
+    const target = join(input.state, "wizard/community-media-vault", RETURNED_TOKENS);
+    await write(target, { text: JSON.stringify({ schema: "pirate.community-media-returned-tokens/1", last } satisfies ReturnedTokens) });
+    written.state.push(target);
   }
   // The old token is revoked and is not in the copy. The storage node gets a new one.
   const token = await readOr(join(input.state, TOKEN)) ?? randomBytes(32).toString("hex");

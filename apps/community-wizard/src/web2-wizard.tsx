@@ -12,6 +12,7 @@ import {
   type CommunityAddress,
   type NameKind,
 } from "./setup/community-address.tsx";
+import { Spinner } from "./design-system.ts";
 import { createWeb2SigningWindow } from "./web2-signing-window.ts";
 import {
   advancePublishingClockAnchor,
@@ -68,6 +69,7 @@ import {
   ACTIVATION_OBSERVE_MS,
   ACTIVATION_SAFE_BLOCK_BUDGET_MS,
   POSTING_WALLET_POLL_MS,
+  OPERATOR_STEP_POLL_MS,
   PUBLISHING_DELIVERY_POLL_MS,
   classifyObserveFailure,
   isActivationPendingError,
@@ -2034,7 +2036,8 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     };
     const timer = window.setInterval(() => {
       if (!reading) void read();
-    }, waiting === "posting-wallet" ? POSTING_WALLET_POLL_MS : PUBLISHING_DELIVERY_POLL_MS);
+    }, waiting === "posting-wallet" ? POSTING_WALLET_POLL_MS :
+      waiting === "approval" ? PUBLISHING_DELIVERY_POLL_MS : OPERATOR_STEP_POLL_MS);
     // A read from before the computer slept may never answer, so do not wait for it.
     const onVisible = () => {
       if (document.visibilityState === "visible") void read();
@@ -2430,9 +2433,12 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                         onBack={() => go("speech")}
                         title="Connect your wallet"
                       />
-                      <p class="text-base leading-6 text-muted-foreground" role="status">
-                        Waiting for network confirmation…
-                      </p>
+                      <div class="flex flex-col items-center gap-4 py-8" role="status">
+                        <Spinner class="size-14 text-primary" decorative />
+                        <p class="text-base leading-6 text-muted-foreground">
+                          Waiting for network confirmation…
+                        </p>
+                      </div>
                     </SetupShell>
                   </Match>
                   <Match when={refusedWallet()}>

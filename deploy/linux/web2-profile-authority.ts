@@ -18,7 +18,7 @@ import {
   insist,
   object,
 } from "../../packages/community/common.ts";
-import { canonicalReceiptTransaction } from "../../packages/community/canonical-transaction.ts";
+import { canonicalReceiptTransaction, isBlockHash } from "../../packages/community/canonical-transaction.ts";
 import { address } from "../../packages/community/manifest-core.ts";
 import {
   directoryV3Abi,
@@ -375,7 +375,7 @@ export async function registrationBlockReplaced(client: PublicClient, witness: R
   if (typeof witness.blockNumber !== "string" || !/^(0|[1-9][0-9]{0,77})$/.test(witness.blockNumber) ||
       typeof witness.blockHash !== "string" || !/^0x[0-9a-f]{64}$/i.test(witness.blockHash)) return false;
   const block = await client.getBlock({ blockNumber: BigInt(witness.blockNumber) }).catch(() => null);
-  return typeof block?.hash === "string" && block.hash !== witness.blockHash.toLowerCase();
+  return isBlockHash(block?.hash) && block?.hash !== witness.blockHash.toLowerCase();
 }
 
 /** A first plan signed after inclusion keeps that receipt unchanged for good.

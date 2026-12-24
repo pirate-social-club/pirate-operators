@@ -13,6 +13,7 @@ import {
   storyTestnet,
 } from "../../packages/community/registration-chain.ts";
 import { registrationLogs } from "./registration-receipt.ts";
+const UNCLOSED = `0x${"f".repeat(64)}` as Hex;
 export function releaseStoryFixture(signer: PrivateKeyAccount) {
   const code = "0x6000",
     blockHash = `0x${"3".repeat(64)}` as Hex,
@@ -20,12 +21,14 @@ export function releaseStoryFixture(signer: PrivateKeyAccount) {
   let beforeEstimate: (() => void) | undefined;
   const transactions = new Map<Hex, Hex>();
   let broadcasts = 0,
-    orphaned = false;
+    orphaned = false,
+    early = false;
   const transaction = (hash: Hex) => {
     const raw = transactions.get(hash);
     if (!raw) throw new TransactionReceiptNotFoundError({ hash });
     return parseTransaction(raw);
   };
+  const indexOf = (hash: Hex) => [...transactions.keys()].indexOf(hash);
   const client = {
     getChainId: async () => 1315,
     getBlockNumber: async () => 101n,
@@ -60,6 +63,7 @@ export function releaseStoryFixture(signer: PrivateKeyAccount) {
         transactionHash: hash,
         blockNumber: 100n,
         blockHash,
+        transactionIndex: indexOf(hash),
         gasUsed: 500000n,
         effectiveGasPrice: 1000000000n,
         logs: registrationLogs(
@@ -77,10 +81,11 @@ export function releaseStoryFixture(signer: PrivateKeyAccount) {
       to: storyTestnet.workflow,
       value: 0n,
       input: transaction(hash).data,
-      blockHash,
+      blockHash: early ? UNCLOSED : blockHash,
       blockNumber: 100n,
+      transactionIndex: indexOf(hash),
     }),
-    getBlock: async () => ({ hash: blockHash }),
+    getBlock: async () => ({ hash: blockHash, transactions: [...transactions.keys()] }),
     readContract: async ({ functionName }: { functionName: string }) => {
       if (functionName === "ipId") return asset;
       const hash = [...transactions.keys()][0]!;
@@ -104,6 +109,10 @@ export function releaseStoryFixture(signer: PrivateKeyAccount) {
     broadcasts: () => broadcasts,
     orphan: (value: boolean) => {
       orphaned = value;
+    },
+    /** The node keeps answering with the placeholder from before the block closed. */
+    keepEarlyAnswer: () => {
+      early = true;
     },
     mints: () => transactions.size,
   };

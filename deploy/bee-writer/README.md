@@ -74,7 +74,7 @@ The installer refuses a server with less than 8 GB of memory, or without 20 GB f
 
 The node needs no xDAI and no xBZZ of its own. The payer buys the storage for it.
 
-`--status` says whether the site can sell a Live now: `ready`, or `starting`, `synchronizing`, `no_peers`, `disk_low` or `disk_missing` with a sentence. A timer looks every five minutes. With less than 1 GB left on the writer's disk, the site tells the host and the payer that there is no room for a Live, before anyone pays, and `systemctl --failed` shows `pirate-writer-watch`.
+`--status` says whether the site can sell a Live now: `ready`, or `starting`, `synchronizing`, `no_peers`, `disk_low`, `disk_missing` or `records_damaged` with a sentence. A timer looks every five minutes. With less than 1 GB left on the writer's disk, the site tells the host and the payer that there is no room for a Live, before anyone pays, and `systemctl --failed` shows `pirate-writer-watch`. The site also offers no Live while the [binding file](#lost-or-damaged-binding-file) is missing or damaged, or while the timer has not reported for 20 minutes. After a restart of the server that lasts about two minutes. A Live that is already paid can start all the same.
 
 The site's container calls the writer by its public name but arrives from its Docker address. The site's Caddy gives only that one network, and only on the writer's name, the address that the proxy knows for the site. The token is still required. Caddy replaces any address that a caller claims in a header.
 

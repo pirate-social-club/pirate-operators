@@ -1102,7 +1102,7 @@ async function createFakeDocker(
   );
   const scriptPath = join(root, "fake-docker.mjs");
   const script = `#!${process.execPath}
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { randomBytes } from "node:crypto";
 
@@ -1113,7 +1113,12 @@ let i = 0;
 while (i < args.length && (args[i] === "--host" || args[i] === "--config")) i += 2;
 const cmd = args.slice(i);
 const load = () => JSON.parse(readFileSync(STATE, "utf8"));
-const save = (s) => writeFileSync(STATE, JSON.stringify(s, null, 2) + "\\n");
+// Written beside it and renamed, so nobody reads half a file.
+const save = (s) => {
+  const next = STATE + "." + process.pid;
+  writeFileSync(next, JSON.stringify(s, null, 2) + "\\n", { mode: 0o600 });
+  renameSync(next, STATE);
+};
 
 const rowFor = (s) => ({
   Id: s.containerId,

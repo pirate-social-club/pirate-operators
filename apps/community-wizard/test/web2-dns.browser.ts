@@ -123,9 +123,9 @@ test("operator saves storage with lost-reply recovery, then proves DNS control b
     f.dnsAnswers.txt.set(first.txtName, [first.value]);
     f.dnsAnswers.a.set("songs.example.com", ["203.0.113.99"]);
     await page.getByRole("button", { name: "Check", exact: true }).click();
-    await expect(txtCard).toContainText("Found");
+    await expect(txtCard.getByRole("img", { name: "Found", exact: true })).toBeVisible();
     await expect(aCard).toContainText("Points elsewhere");
-    await expect(page.getByText("Your domain doesn’t lead to this server yet.", { exact: true })).toBeVisible();
+    await expect(page.getByText("The marked record points elsewhere. Copy the value again.", { exact: true })).toBeVisible();
     f.dnsAnswers.a.set("songs.example.com", ["203.0.113.10"]);
     await page.getByRole("button", { name: "Check", exact: true }).click();
     await expect(heading("Domains")).toBeVisible();

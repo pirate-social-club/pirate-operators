@@ -21,6 +21,7 @@ import {
   hashJson,
   hashText,
 } from "../../../packages/community/common.ts";
+import { KeyServiceRefused } from "../../../deploy/linux/key-service-refusal.ts";
 import { preparePin } from "../../../packages/community/ipfs.ts";
 import {
   UNREGISTERED_OWNER_POLICY_HASH,
@@ -70,7 +71,7 @@ test("activation waits through pending reads and only retries a missing transact
     async getTransaction() {
       if (state === "missing") throw new TransactionNotFoundError({ hash });
       if (state === "unavailable") throw new Error("reader unavailable");
-      return { blockHash: state === "pending" ? null : hash };
+      return { blockHash: state === "pending" ? null : state === "early" ? "0x" + "f".repeat(64) : hash };
     },
     async sendRawTransaction({ serializedTransaction }: { serializedTransaction: string }) {
       attempts.push(serializedTransaction);
@@ -81,6 +82,8 @@ test("activation waits through pending reads and only retries a missing transact
   assert.equal(await retry(), false);
   await writeFile(file, JSON.stringify({ schema: "pirate.web2-activation-transaction/1", raw }), { mode: 0o600 });
   for (let i = 0; i < 7; i++) assert.equal(await retry(), "waiting");
+  state = "early";
+  assert.equal(await retry(), "waiting");
   state = "unavailable";
   assert.equal(await retry(), "waiting");
   state = "missing";
@@ -406,7 +409,9 @@ test("HTTP server maps coded AssertionError to 409/503 JSON, withholds raw asser
     | "unavailable-assertion"
     | "raw-assertion"
     | "generated-assertion"
-    | "community-409" = "known-assertion";
+    | "community-409"
+    | "key-service-lasting"
+    | "key-service-other" = "known-assertion";
 
   const fakeWeb2 = {
     snapshot: () => ({
@@ -464,6 +469,8 @@ test("HTTP server maps coded AssertionError to 409/503 JSON, withholds raw asser
       if (mode === "generated-assertion") {
         assert.equal(1, 2);
       }
+      if (mode === "key-service-lasting") throw new KeyServiceRefused("install_handover_required", 409);
+      if (mode === "key-service-other") throw new KeyServiceRefused("web2_custom_refusal", 409);
       throw new CommunityError("web2_private_practice_activation_plan_missing", 409);
     },
     async settled() {},
@@ -532,6 +539,16 @@ test("HTTP server maps coded AssertionError to 409/503 JSON, withholds raw asser
     (err3 as { code?: string }).code,
     "directory_binding_event_unavailable",
   );
+
+  // A refusal of the key service names its code to the owner, and says whether trying again can help.
+  for (const [next, code, text] of [["key-service-lasting", "install_handover_required", /Trying again won’t help\./],
+    ["key-service-other", "web2_custom_refusal", /Try again\. If this message returns/]] as const) {
+    mode = next;
+    const refusal = stoppedFailureFromError(await client.send("activation-reconcile", {}, snap).then(() => null, (e: unknown) => e));
+    assert.equal(refusal.code, code);
+    assert.match(refusal.detail ?? "", text);
+    assert.ok(refusal.detail?.endsWith(code), refusal.detail);
+  }
 
   // 4. Raw/arbitrary AssertionError -> uncoded 502 with message withheld.
   mode = "raw-assertion";

@@ -14,9 +14,10 @@ import { copyWriter, readPublicKey } from "../deploy/linux/community-copy-format
 import { clearCopyWork, writeCommunityCopy } from "../deploy/linux/community-copy.ts";
 import { policyFiles } from "../deploy/linux/community-copy-files.ts";
 import { signRecord } from "../deploy/linux/installed-records.ts";
+import { createRedirectLeaf } from "../deploy/linux/web2-host-keys.ts";
 import type { Web2RuntimeBindingPolicy } from "../deploy/linux/web2-runtime-binding.ts";
 import { createKey, openCopy, pull, runCopyCommand } from "../harness/community-copy.ts";
-import { siteAddresses, siteKeys } from "./fixtures/site-keys.ts";
+import { siteAddresses, siteIssuer, siteKeys } from "./fixtures/site-keys.ts";
 
 const SITE = "community-example";
 const root = join(import.meta.dirname, "..");
@@ -49,14 +50,13 @@ const NEVER_FOLDERS = {
   "setup/tools-k3_x9ab2": "downloaded release",
 };
 const IDENTITIES = JSON.stringify({ addresses: siteAddresses });
-const KEPT: Record<string, string> = {
+const KEPT: Record<string, string | Buffer> = {
   ...siteKeys,
+  ...siteIssuer(),
   "state/installation-owner.json": "{}",
   "state/inputs/upstream-ca.crt": "certificate",
-  "keys/issuer/issuer-public.json": "{}",
   "state/wizard/telegram-bot/state.json": "{}",
   "state/plans/web2-original.json": "{\"original\":true}",
-  "keys/issuer/issuer-ed25519.pkcs8.der": "issuer-key",
   "keys/gen-2-0123456789abcdef-1798067670/owner-approval.json": "{}",
   "keys/custom/signing.key": "a key at a path that only the policy names",
   "setup/public/identities.json": IDENTITIES,
@@ -65,7 +65,7 @@ const KEPT: Record<string, string> = {
 };
 const MARKER = "must-not-be-in-a-copy";
 
-async function put(folder: string, files: Record<string, string>) {
+async function put(folder: string, files: Record<string, string | Buffer>) {
   for (const [path, text] of Object.entries(files)) {
     await mkdir(join(folder, path, ".."), { recursive: true, mode: 0o700 });
     await writeFile(join(folder, path), text, { mode: 0o600 });
@@ -183,7 +183,7 @@ ${line}
   const about = await openCopy({ copy: done.copy, privateKeyFile: privateKey, folder: opened });
   assert.equal(about.site, SITE);
   assert.equal(`${SITE}-${about.createdAt.slice(0, 19).replaceAll(":", "-")}Z.copy`, basename(done.copy));
-  for (const [path, text] of Object.entries(KEPT)) assert.equal(await readFile(join(opened, path), "utf8"), text);
+  for (const [path, text] of Object.entries(KEPT)) assert.deepEqual(await readFile(join(opened, path)), typeof text === "string" ? Buffer.from(text) : text);
   assert.equal(await readFile(join(opened, "setup/steps.json"), "utf8"), "{\"choices\":1}");
   // Neither a token, nor an unknown file, nor a session is in it, under any name,
   // and the result lists each file with its reason.
@@ -438,7 +438,8 @@ for (const upload of [0, 1, 2]) test(`a community without media can be copied${[
 });
 
 // Ways to fail: a lost key is not told, also when it goes while the copy runs; it
-// refuses the whole copy; a site that has everything, or no such name, is accused.
+// refuses the whole copy; a site that has everything, or no such name, is accused;
+// a damaged key, or the key of another certificate, passes because it is there.
 test("a copy without the key or certificate of a Handshake name says so and keeps the rest", { timeout: 120_000 }, async t => {
   const folder = await realpath(await mkdtemp(join(tmpdir(), "community-copy-")));
   t.after(() => rm(folder, { recursive: true, force: true }));
@@ -456,8 +457,18 @@ test("a copy without the key or certificate of a Handshake name says so and keep
     return done.notComplete;
   };
   const gone = (what: string, file: string) => ({ object: `keys/redirects/example/${file}`, reason: `the ${what} of the Handshake name example is missing on the server` });
-  await put(folder, { "keys/redirects/example/leaf.key": "key", "keys/redirects/example/leaf.pem": "certificate" });
+  for (const place of [redirect, join(folder, "other")]) {
+    await mkdir(place, { recursive: true, mode: 0o700 });
+    await createRedirectLeaf(place, "club.77c");
+  }
   assert.deepEqual(await missing(named), []);
+  const key = await readFile(join(redirect, "leaf.key"));
+  for (const wrong of [await readFile(join(folder, "other/leaf.key")), key.subarray(0, 90), ""]) {
+    await writeFile(join(redirect, "leaf.key"), wrong);
+    assert.deepEqual(await missing(named),
+      [{ object: "keys/redirects/example/leaf.key", reason: "the key of the Handshake name example does not fit its certificate" }]);
+  }
+  await writeFile(join(redirect, "leaf.key"), key);
   // The room is asked for again after the last look at the folders, so this one was seen there.
   let looks = 0;
   assert.deepEqual(await missing(named, async () => { if (++looks === 2) await rm(join(redirect, "leaf.key")); return roomy(); }), [gone("key", "leaf.key")]);
@@ -600,19 +611,24 @@ test("an index that the site has made anew and filled does not hide the songs th
 
 // Ways to fail: a key that setup will refuse goes into a copy that is called good, and
 // the older copies are deleted; the right key of another account passes; damaged
-// identities blame a good key; the answer shows the key.
+// identities blame a good key; the answer shows the key; an issuer's key that is damaged,
+// or of another issuer, passes because it is there.
 test("no copy with a key that a return would refuse", async t => {
   const { folder, notComplete } = await smallSite(t);
   await put(folder, { "state/inputs/readback.key": "a".repeat(64) });
   assert.deepEqual(await notComplete(), []);
   const operator = siteKeys["state/inputs/operator.hex"]!, record = "setup/public/identities.json";
+  const issuerKey = "keys/issuer/issuer-ed25519.pkcs8.der", issuerRecord = "keys/issuer/issuer-public.json", bent = Buffer.from(KEPT[issuerKey]!);
+  bent[bent.length - 1]! ^= 1;
   for (const [path, text, code] of [
     ["keys/roles/channel.bin", ""], ["keys/roles/media.bin", "short"], ["keys/roles/speech.bin", "x".repeat(33)],
     ["keys/roles/publisher.bin", "x".repeat(32)], ["state/inputs/readback.key", "a".repeat(63)],
     ["state/inputs/publisher.hex", operator], ["state/inputs/operator.hex", operator + "\n"],
     ["state/inputs/operator.hex", operator.toUpperCase()], ["state/inputs/live-feed.hex", "0x" + "0".repeat(64)],
     [record, "{}", "copy_record_damaged"], [record, IDENTITIES.slice(0, -5), "copy_record_damaged"],
-  ] as [string, string, string?][]) {
+    [issuerKey, ""], [issuerKey, "issuer-key"], [issuerKey, bent], [issuerKey, siteIssuer()[issuerKey]],
+    [issuerRecord, "{}", "copy_record_damaged"], [issuerRecord, "{", "copy_record_damaged"],
+  ] as [string, string | Buffer, string?][]) {
     await put(folder, { [path]: text });
     await assert.rejects(notComplete(), (error: Error & { detail?: unknown }) => {
       assert.deepEqual([error.message, error.detail], [code ?? "copy_key_damaged", { path }]);
@@ -709,7 +725,7 @@ test("the server's script finds the installation, takes its lock and works as th
   const { privateKey: signer, publicKey: anchor } = generateKeyPairSync("ed25519");
   const spki = anchor.export({ format: "der", type: "spki" }), pkcs8 = signer.export({ format: "der", type: "pkcs8" });
   const trust = { keyId: "sha256:" + createHash("sha256").update(spki).digest("hex"), spki: spki.toString("base64") };
-  const signed = (body: unknown) => signRecord(body, trust, pkcs8);
+  const signed = (body: unknown) => signRecord(body, trust, pkcs8), issuer = siteIssuer();
   await put(folder, {
     "state/service/web2-local-installation.json": JSON.stringify({ trust, release: signed({ root: release }) }),
     "state/service/service-secrets/backend.json": JSON.stringify({ bindingPolicy: signed({
@@ -719,8 +735,7 @@ test("the server's script finds the installation, takes its lock and works as th
     "state/inputs/feed.key": "feed-key", "state/inputs/writer.txt": MARKER,
     ...Object.fromEntries(Object.entries(siteKeys).map(([name, key]) => [name.replace(/^keys/, `keys/${SITE}`), key])),
     "state/inputs/upstream-ca.crt": "certificate",
-    [`keys/${SITE}/issuer/issuer-public.json`]: "{}",
-    [`keys/${SITE}/issuer/issuer-ed25519.pkcs8.der`]: "issuer-key-marker",
+    ...Object.fromEntries(Object.entries(issuer).map(([name, value]) => [name.replace(/^keys/, `keys/${SITE}`), value])),
     [`setup/${SITE}/public/identities.json`]: IDENTITIES,
     [`setup/${SITE}/public/host-0123456789abcdef/provision.json`]: "{}", "state/wizard/web2-wizard-original.json": "{}",
     [`setup/${SITE}/steps.json`]: "{\"choices\":1}", [`setup/${SITE}/lock`]: "",
@@ -766,7 +781,7 @@ exec unshare --mount bash -ec '
   const done = await run() as { copy: string; leftOut: { path: string; reason: string }[] };
   const opened = join(folder, "opened");
   await openCopy({ copy: done.copy, privateKeyFile: privateKey, folder: opened });
-  assert.equal(await readFile(join(opened, "keys/issuer/issuer-ed25519.pkcs8.der"), "utf8"), "issuer-key-marker");
+  assert.deepEqual(await readFile(join(opened, "keys/issuer/issuer-ed25519.pkcs8.der")), issuer["keys/issuer/issuer-ed25519.pkcs8.der"]);
   assert.equal(await readFile(join(opened, "state/inputs/publisher.hex"), "utf8"), siteKeys["state/inputs/publisher.hex"]);
   assert.equal(await readFile(join(opened, "state/inputs/feed.key"), "utf8"), "feed-key");
   assert.equal(await readFile(join(opened, "setup/steps.json"), "utf8"), "{\"choices\":1}");

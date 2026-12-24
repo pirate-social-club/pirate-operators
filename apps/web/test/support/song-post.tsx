@@ -78,8 +78,10 @@ export function tab(
   };
   /** The composer's close, whichever screen it is showing. */
   const leave = async () => {
-    self.press(button("Close composer") ? "Close composer" : "Close song status");
-    await until(() => !button("Close composer") && !button("Close song status"), "the composer to close");
+    // The form says Cancel on a computer, where a phone has a cross.
+    const ways = ["Close composer", "Close song status", "Cancel"];
+    self.press(ways.find((name) => button(name)) ?? ways[0]!);
+    await until(() => !ways.some((name) => button(name)), "the composer to close");
   };
   const self = {
     host,

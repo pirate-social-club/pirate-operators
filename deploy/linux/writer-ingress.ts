@@ -71,20 +71,24 @@ ${proxy("{remote_host}", "    ")}  }
 export const WRITER_ROOM_FILE = "/run/pirate-writer/room.json";
 const FRESH_MS = 20 * 60_000;
 
-/** Whether the writer beside this site says that its own disk is nearly full.
- * No file, an old one or one for another site says nothing. */
-export async function writerDiskFull(hostname: string, file = WRITER_ROOM_FILE, now = Date.now()): Promise<boolean> {
+/** What the writer beside this site last said of itself: room for a Live, a disk
+ * that is nearly full, or "unknown" without a sound and fresh report about this
+ * site, or when the proxy's record of paid storage fails the installer's check.
+ * A watch from before that check does not name the records, and still counts. */
+export async function writerRoom(hostname: string, file = WRITER_ROOM_FILE, now = Date.now()): Promise<"room" | "full" | "unknown"> {
   try {
     const handle = await open(file, "r");
     try {
       const { buffer, bytesRead } = await handle.read(Buffer.alloc(1024), 0, 1024, 0);
       const row = JSON.parse(buffer.subarray(0, bytesRead).toString("utf8")) as Record<string, unknown>;
-      return row.schema === "pirate.writer-room/1" && row.site === hostname && row.full === true &&
-        typeof row.at === "number" && Math.abs(now - row.at) < FRESH_MS;
+      if (row.schema !== "pirate.writer-room/1" || row.site !== hostname || typeof row.full !== "boolean" ||
+        typeof row.at !== "number" || !(Math.abs(now - row.at) < FRESH_MS)) return "unknown";
+      if (row.full) return "full";
+      return row.records === undefined || row.records === true ? "room" : "unknown";
     } finally {
       await handle.close();
     }
   } catch {
-    return false;
+    return "unknown";
   }
 }

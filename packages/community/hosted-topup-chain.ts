@@ -7,6 +7,7 @@ import {
   type PublicClient,
   type TransactionSerializedEIP1559,
 } from "viem";
+import { isBlockHash } from "./canonical-transaction.ts";
 import { canonical, exact, hashText, insist, object } from "./common.ts";
 import { address } from "./manifest-core.ts";
 import { directoryV3Abi } from "./web2-directory.ts";
@@ -222,7 +223,9 @@ function extraFee(raw: unknown, p: HostedPolicy): bigint {
  * A height the endpoint cannot answer proves nothing and stops here. */
 async function inclusionReplaced(client: HostedRuntime["client"], saved: string) {
   const { blockNumber, blockHash } = JSON.parse(saved) as { blockNumber: string; blockHash: Hex };
-  return (await client.getBlock({ blockNumber: BigInt(blockNumber) })).hash !== blockHash;
+  const { hash } = await client.getBlock({ blockNumber: BigInt(blockNumber) });
+  // A block that does not name itself yet has replaced nothing.
+  return isBlockHash(hash) && hash !== blockHash;
 }
 export async function reconcileHostedOperation(
   r: HostedRuntime,
@@ -257,7 +260,7 @@ export async function reconcileHostedOperation(
     503,
   );
   const block = await r.client.getBlock({ blockNumber: receipt.blockNumber });
-  insist(block.hash === receipt.blockHash, "hosted_chain_reorganized", 503);
+  insist(isBlockHash(block.hash) && block.hash === receipt.blockHash, "hosted_chain_reorganized", 503);
   // Endpoints can answer from different heads. A registration already seen in
   // a block that this head has not reached is waiting, not replaced. The saved
   // inclusion stays unless its own block is gone.

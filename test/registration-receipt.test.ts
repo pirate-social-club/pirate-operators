@@ -27,6 +27,7 @@ function fixture() {
     transactionHash: hash,
     blockNumber: 100n,
     blockHash,
+    transactionIndex: 0,
     logs: registrationLogs(hash, blockHash, recipient, uri),
   };
   let calls = 0;
@@ -44,10 +45,11 @@ function fixture() {
       to: storyTestnet.workflow,
       value: 0n,
       input: rootRegistrationData(input),
-      blockNumber: 100n,
-      blockHash,
+      blockNumber: 100n as bigint | null,
+      blockHash: blockHash as Hex | null,
+      transactionIndex: 0 as number | null,
     }),
-    getBlock: async () => ({ hash: blockHash }),
+    getBlock: async () => ({ hash: blockHash, transactions: [hash] }),
     readContract: async () => {
       throw Error("historical state is unavailable");
     },
@@ -157,7 +159,7 @@ for (const [name, mutate] of Object.entries({
 
 test("canonical block and a second receipt must still agree after confirmation", async () => {
   const f = fixture();
-  f.client.getBlock = async () => ({ hash: otherHash });
+  f.client.getBlock = async () => ({ hash: otherHash, transactions: [hash] });
   await assert.rejects(
     observe(f.client),
     /registration_receipt_binding_mismatch/,
@@ -185,4 +187,30 @@ test("canonical block and a second receipt must still agree after confirmation",
     observe(h.client),
     /registration_receipt_binding_mismatch/,
   );
+});
+
+// The node keeps its answer from before the block was closed for ever.
+test("an early answer for the transaction leaves the place to the receipt and the block", async () => {
+  const early = `0x${"f".repeat(64)}` as Hex;
+  const normal = await observe(fixture().client);
+  const answer = (stale: object) => {
+    const f = fixture(), { getTransaction } = f.client;
+    f.client.getTransaction = async () => ({ ...await getTransaction(), ...stale });
+    return f;
+  };
+  for (const stale of [
+    { blockHash: early },
+    { blockHash: null, blockNumber: null, transactionIndex: null },
+  ]) {
+    assert.deepEqual(await observe(answer(stale).client), normal);
+    const absent = answer(stale);
+    absent.client.getBlock = async () => ({ hash: blockHash, transactions: [otherHash] });
+    await assert.rejects(observe(absent.client), /registration_receipt_binding_mismatch/);
+  }
+  for (const wrong of [
+    { blockHash: otherHash },
+    { blockHash: early, blockNumber: 99n },
+    { blockHash: early, transactionIndex: 1 },
+  ])
+    await assert.rejects(observe(answer(wrong).client), /registration_transaction_mismatch/);
 });

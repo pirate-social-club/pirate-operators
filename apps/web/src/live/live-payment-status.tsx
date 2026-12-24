@@ -15,7 +15,7 @@ import {
   approvalUnknown, createStoragePayer, roundedUp, storagePrice, transactionHref, type StoragePayer,
 } from "../media/live-storage-payment.tsx";
 import {
-  CheckoutUnavailable, diskFull, diskUnknown, liveCheckout, liveHeld, networkUnconfirmed, stillSettling, whileSettling, type LiveCheckout,
+  CheckoutUnavailable, diskFull, diskUnknown, liveCheckout, liveHeld, networkUnconfirmed, paymentOnItsWay, stillSettling, tryAfter, whileSettling, type LiveCheckout, type Observation,
 } from "./live-checkout.ts";
 import { initialPayment, paymentTransition, paymentView, type PaymentState, type Refusal, youCanLeave } from "./live-payment-state.ts";
 
@@ -276,6 +276,7 @@ export function LiveOrder(props: {
     void read();
   }
   /** One look by the service. It reads the chain and never starts a payment. */
+  const [second, setSecond] = createSignal<Observation["second"]>();
   async function confirm(automatic: boolean, known: string | undefined) {
     const controller = new AbortController();
     const { signal } = controller;
@@ -291,6 +292,7 @@ export function LiveOrder(props: {
       props.current();
       done();
       send({ type: "verified", result });
+      if (result.phase === "ready") setSecond(result.second);
       if (result.phase === "released") props.released?.();
       else if (result.phase === "ready") {
         expires = setTimeout(() => send({ type: "stale", result }),
@@ -465,6 +467,16 @@ export function LiveOrder(props: {
     return { mark: "uncertain", detail: dontPayAgain, button: again,
       title: now.unseen ? "Couldn’t find your payment" : "Couldn’t check your payment" };
   };
+  /** Both were charged: which storage has to wait, until when, and how it is used. */
+  const shown = (value: Public): Screen => {
+    const now = screen(value), other = second();
+    if (!other || now.mark !== "done") return now;
+    const until = "about " + time(other.untilMs, true) + ".";
+    return { ...now, detail: props.share
+      ? "A second storage is paid too. After this live, open Live again and start by " + until
+      : other.own ? "Another payment came first. The host can start a later live with yours until " + until
+        : "A second storage is paid too. The host can start a later live with it until " + until };
+  };
   const tx = () => {
     const step = payer()?.step();
     return view()?.tx ?? (view()?.open && step?.kind === "approval" ? step.hash : undefined);
@@ -486,7 +498,7 @@ export function LiveOrder(props: {
       ? { mark: "recoverable", title: "Couldn’t load this payment", detail: "Check the link.", button: { label: "Try again", press: retry } }
       : { mark: "waiting", title: "Opening this payment" }} />
   }>
-    {value => <PayFrame onClose={props.leave} held={held()} screen={screen(value)} tx={tx()} extra={<>
+    {value => <PayFrame onClose={props.leave} held={held()} screen={shown(value)} tx={tx()} extra={<>
       <Show when={shares()}>
         <Show when={props.share?.warning && !screen(value).amount}><p class="text-center text-muted-foreground">{props.share?.warning}</p></Show>
         <CopyLink route="live-payment" handle={props.handle} variant="secondary" />
@@ -516,9 +528,10 @@ export function LivePaymentPage(props: {
   onCleanup(() => lifetime.abort());
   const client = liveCheckout(current, lifetime.signal, true);
   const handle = route.split("/").at(-1)!;
-  type Reserving = "ready" | "waiting" | "reserved" | "settling" | "unconfirmed" | "full" | "unknown" | "held" | "failed";
+  type Reserving = "ready" | "waiting" | "reserved" | "settling" | "unconfirmed" | "full" | "unknown" | "held" | "earlier" | "failed";
   const [reserving, setReserving] = createSignal<Reserving>("ready");
   const [settling, setSettling] = createSignal(false);
+  const [earlierUntil, setEarlierUntil] = createSignal<number>();
   async function reserve() {
     if (reserving() === "waiting") return;
     setReserving("waiting");
@@ -527,7 +540,8 @@ export function LivePaymentPage(props: {
       current();
       setReserving("reserved");
     } catch (error) {
-      if (!lifetime.signal.aborted) setReserving(networkUnconfirmed(error) ? "unconfirmed" : stillSettling(error) ? "settling" : diskFull(error) ? "full" : diskUnknown(error) ? "unknown" : liveHeld(error) ? "held" : "failed");
+      if (!lifetime.signal.aborted) setEarlierUntil(paymentOnItsWay(error)?.untilMs);
+      if (!lifetime.signal.aborted) setReserving(paymentOnItsWay(error) ? "earlier" : networkUnconfirmed(error) ? "unconfirmed" : stillSettling(error) ? "settling" : diskFull(error) ? "full" : diskUnknown(error) ? "unknown" : liveHeld(error) ? "held" : "failed");
     }
   }
   const screen = (): Screen => {
@@ -548,6 +562,8 @@ export function LivePaymentPage(props: {
         button: { label: "Try again", press } };
       case "held": return { mark: "recoverable", title: "Live is on hold", detail: "Nothing is reserved. The owner has to start it again.",
         button: { label: "Try again", press } };
+      case "earlier": return { mark: "recoverable", title: "An earlier payment may still arrive",
+        detail: "Nothing is reserved. " + tryAfter(earlierUntil()), button: { label: "Try again", press } };
       case "unknown": return { mark: "recoverable", title: "Couldn’t check for room", detail: "Nothing is reserved. Try again in a moment.",
         button: { label: "Try again", press } };
       case "failed": return { mark: "uncertain", title: "Couldn’t reserve", detail: "Ask the host before trying again.",

@@ -1783,7 +1783,7 @@ if (cmd[0] === "info") {
           },
           generation: 1,
         }),
-      /key_channel_incomplete|web2_record_signing_denied/,
+      /web2_private_practice_activation_changed/,
     );
     keyClient.dispose();
 
