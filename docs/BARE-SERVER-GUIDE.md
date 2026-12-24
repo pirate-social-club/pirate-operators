@@ -35,11 +35,11 @@ The six release files are `shipment.json`, `release-primary.tar`, `image.tar`, `
 Ask the `release_builder` to confirm these points in writing.
 
 1. Both archives come from the same commit. `sourceHead` and `sourceTree` are equal in `operator-tools.json` and `release-build-manifest.json`.
-2. The release was built from `0647af563dd4e337c753479025033e070cea4c1a` or a later commit that contains it. Earlier commits lack parts that this guide uses. The [builder document](BARE-SERVER-BUILDER.md#what-the-release-commit-contains) lists them.
+2. The release was built from `e5454a19c41fd0e71038403be0e03e968a166fd1` or a later commit that contains it. Earlier commits lack parts that this guide uses. They also refuse the [publishing terms](#publishing-terms) shown here with `invalid_integer`, because their largest numbers were smaller. The [builder document](BARE-SERVER-BUILDER.md#what-the-release-commit-contains) lists them.
 3. The release was built for exactly the activities you want, with Live and Rewards only if you selected them. They cannot be added later. If the release does not exist yet, ask for a date. The recorded build and packing took 12:39 on the builder’s machine, and making the Worker file was not timed.
 4. The operator tools hold the [26 commands](#the-26-operator-commands) listed below, and the start test of that exact archive passed. Ask for its table, `COMMAND-SMOKE.md`.
 
-The `reviewer` accepts these open risks in writing. The command that creates the service keys has created and read back four keys on at least two staging installations. Refusal of a duplicate name has never been tested against the provider, and the command’s own page forbids use for a real installation until a recorded test of that passes. The registration commands completed one staging installation with an earlier release. The committed-lock registration and `observe-inclusion` have completed on a test server. The only command that signs the recognition settings is still labelled rehearsal-only. The three small Cloudflare tokens in step 4 have not been tried live. Setup has completed several sites on a test server that was emptied first, but no run on a newly rented server is recorded. If any of these is not acceptable, stop here.
+The `reviewer` accepts these open risks in writing. The command that creates the service keys has created and read back four keys on at least two staging installations. The provider’s refusal of a duplicate name was proven once, on 24 December 2026, on `https://app.infisical.com`. Two creates of one name at the same moment were not tried, and another Infisical site needs [its own test](create-install-roles.md#before-creating-keys) first. The registration commands completed one staging installation with an earlier release. The committed-lock registration and `observe-inclusion` have completed on a test server. The only command that signs the recognition settings is still labelled rehearsal-only. The three small Cloudflare tokens in step 4 have not been tried live. Setup has completed several sites on a test server that was emptied first, but no run on a newly rented server is recorded. If any of these is not acceptable, stop here.
 
 ## Who does what
 
@@ -85,7 +85,7 @@ Decide these before step 2. They are signed or stored once, and no upgrade, page
 | Activities | Only Telegram can be added later | All that the community may ever want |
 | Paid Live: the host account (`hostWallet`), the two names of the storage writer and the two Gnosis addresses | Only the host account may broadcast. If it is lost, or one of the Gnosis addresses disappears, Live ends for good | A host account with a passkey that will not be lost, never a spare or test account, names under the community’s own domain, and two established providers |
 | Rewards: program wallet, payout account, drawing account, token, chance, prize, times and Very app ID | Every drawing has the same prize and chance. The upgrade’s approval page has labels for these fields, but the program refuses a changed value. With a wrong Very app ID no prize can be claimed | Accounts, a prize and an app ID that were tried on another site first. Once this site is funded, no other site may pay from its payout account, because a transfer that this site does not know stops all payouts and new drawings |
-| Publishing limits | 100,000 songs are 27 a day for ten years. A song also uses 3 of the 1,000,000 `pinAdds`, and a video uses 2, or 3 once it is hidden. That is enough for 333,333 songs or 500,000 videos. At the daily most of 200 videos it ends after less than 7 years, and then songs stop too | The largest numbers, as in [the example](#publishing-terms) |
+| Publishing limits | By count, the largest numbers are enough for ten years at 1000 posts a day, which is 3,650,000 posts. How fast the recognition database is at that size was not measured. A song uses 1 of the 10,000,000 `songs` and 3 of the 30,000,000 `pinAdds`. A video uses 2 `pinAdds`, or 3 once it is hidden. When a smaller number is used up, songs and videos stop | The largest numbers, as in [the example](#publishing-terms) |
 | Publishing period | Publishing ends after ten years. New terms can begin then, but a site with renewed terms [cannot come back from a copy](self-hosting/community-copy.md) yet. The permission for Study, Karaoke and Dance also lasts ten years | Ten years, the only length that is accepted |
 | Speech units kept for Study, and whether one member has a limit | The other speech numbers can be raised, never lowered below the signed ones | A limit for one member, because it cannot be added later |
 | Dance rules, judging text and consent | An upgrade refuses other texts | Texts that the owner has read and accepts for ten years |
@@ -394,7 +394,7 @@ printf '%s  %s\n' "$SETUP_SHA256" web2-host-setup-cli.py | sha256sum --check -
 
 ### For Live only: install the storage writer
 
-Do this before the setup program, because the writer first reads the Gnosis chain. That usually takes 3 to 10 minutes, and setup refuses paid Live until it is done. Paid Live can only be chosen in this first setup, never later.
+Do this before the setup program, because the writer first reads the Gnosis chain. That took 20 minutes in the run of 24 December 2026, and setup refuses paid Live until it is done. Paid Live can only be chosen in this first setup, never later.
 
 1. The owner adds two more A records at the registrar that point to this server, one name for uploads and one for viewers. The first signed policy names both, and [they can never be changed](#what-can-never-be-changed). If `ufw` is active, run `sudo ufw allow 1634/tcp`. If the provider has a firewall of its own, open TCP `1634` there too.
 2. Unpack the writer from the release that you just checked, and download Bee. The installer checks every program.
@@ -1069,19 +1069,19 @@ Where the example shows a text for `policy`, `recognition` or `source`, put the 
 
 ### Publishing terms
 
-Every site needs these, for step 9. Write them now, as `TERMS`, and have the owner and reviewer accept them. The limits and quotas shown are the largest that are accepted. Signed terms cannot be changed later, so a small number stops the site one day. The small balance of the publisher wallet protects network fees. Storage is billed by the pinning provider: every signed-in account can post up to 20 videos of 32 MiB a day. A video is stored only while the wallet can pay for its post, so the balance also limits how many are stored before the next refill. Over the whole life of the site `pinAdds` and `pinBytes` are the only totals. Decide on `pinBytes` with that in mind. [The table above](#what-can-never-be-changed) says what the numbers mean in songs, videos and years. The dates are examples. The command warns when a limit is enough for fewer than 1000 songs. [Publishing limits](self-hosting/publishing-limits.md) says what each one counts and what happens at its end.
+Every site needs these, for step 9. Write them now, as `TERMS`, and have the owner and reviewer accept them. The limits and quotas shown are the largest that are accepted. Signed terms cannot be changed later, so a small number stops the site one day. The small balance of the publisher wallet protects network fees. Storage is billed by the pinning provider: every signed-in account can post up to 20 videos of 32 MiB a day. A video is stored only while the wallet can pay for its post, so the balance also limits how many are stored before the next refill. Over the whole life of the site `pinAdds` and `pinBytes` are the only totals. Decide on `pinBytes` with that in mind. [The table above](#what-can-never-be-changed) says what the numbers mean in songs, videos and years. The dates are examples. The command warns when a count is enough for fewer than 1000 songs a day until the period ends, and when `postFeeWei` is enough for fewer than 1000 songs. [Publishing limits](self-hosting/publishing-limits.md) says what each one counts and what happens at its end.
 
 ```json
 {
   "schema": "pirate.managed-launch-terms/1",
   "limits": {
-    "songs": 100000, "pinAdds": 1000000, "pinBytes": "109951162777600",
-    "recognitionRequests": 1000000, "postFeeWei": "10000000000000000000"
+    "songs": 10000000, "pinAdds": 30000000, "pinBytes": "219902325555200",
+    "recognitionRequests": 20000000, "postFeeWei": "10000000000000000000"
   },
   "validFrom": 1797900000,
   "expiresAt": 2113260000,
   "requestCap": 25,
-  "quotas": { "service": 1000000, "community": 1000000 }
+  "quotas": { "service": 20000000, "community": 20000000 }
 }
 ```
 
@@ -1090,7 +1090,7 @@ Every site needs these, for step 9. Write them now, as `TERMS`, and have the own
 | `songs`, `pinAdds`, `pinBytes`, `recognitionRequests` | The most songs, storage additions, stored bytes and song checks for the whole period. At any of these limits publishing stops. `pinAdds` normally ends first, because videos use it too |
 | `postFeeWei` | The most that network fees may cost for the whole period, in wei. Hiding a video also uses it. When it is used up, publishing stops with `funding_cap_exhausted`. A post reserves at most 0.00003 ETH and gets back what it did not cost |
 | `requestCap` | Moderation requests, from `1` to `100` |
-| `quotas.service`, `quotas.community` | Recognition limits for the whole service and for this community, up to `1000000`. The second cannot be above the first |
+| `quotas.service`, `quotas.community` | Recognition limits for the whole service and for this community, up to `20000000`. The second cannot be above the first |
 
 ```sh
 node harness/launch-terms.ts record --terms "$TERMS" --terms-sha256 "$TERMS_SHA256"

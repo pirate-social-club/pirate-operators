@@ -182,10 +182,10 @@ function makeBaseInput(overrides?: {
       ...(overrides?.expiresAt !== undefined ? { expiresAt: overrides.expiresAt } : {}),
       limits: {
         // The largest limits that may be signed, as the guide shows them.
-        songs: overrides?.songs ?? 100_000,
-        pinAdds: 1_000_000,
-        pinBytes: overrides?.pinBytes ?? "109951162777600",
-        recognitionRequests: 1_000_000,
+        songs: overrides?.songs ?? 10_000_000,
+        pinAdds: 30_000_000,
+        pinBytes: overrides?.pinBytes ?? "219902325555200",
+        recognitionRequests: 20_000_000,
         postFeeWei: overrides?.postFeeWei ?? "10000000000000000000",
       },
     },
@@ -327,12 +327,12 @@ test("generate rejects public_fixture_key_forbidden on non-local RPC and cap exc
       },
       {
         name: "songs-cap-exceeded",
-        input: makeBaseInput({ songs: 100_001 }),
+        input: makeBaseInput({ songs: 10_000_001 }),
         expected: "invalid_integer",
       },
       {
         name: "pin-bytes-exceeded",
-        input: makeBaseInput({ pinBytes: String(100n * 1024n ** 4n + 1n) }),
+        input: makeBaseInput({ pinBytes: String(200n * 1024n ** 4n + 1n) }),
         expected: "owner_grant_exceeds_test_bounds",
       },
       {

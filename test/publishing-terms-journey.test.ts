@@ -12,7 +12,7 @@ import { web2FirstSongFixture } from "./fixtures/web2-first-song.ts";
 const guide = await readFile("docs/BARE-SERVER-GUIDE.md", "utf8");
 const terms = JSON.parse(guide.split("### Publishing terms\n")[1]!.split("```json\n")[1]!.split("```")[0]!) as Parameters<typeof lowLimits>[0];
 const { limits } = terms;
-const ceilings = { songs: "100000", pin_adds: "1000000", pin_bytes: "109951162777600", recognition_requests: "1000000", post_fee_wei: "10000000000000000000" };
+const ceilings = { songs: "10000000", pin_adds: "30000000", pin_bytes: "219902325555200", recognition_requests: "20000000", post_fee_wei: "10000000000000000000" };
 
 test("the managed Workers accept a registration with the limits of the guide", { timeout: 120_000 }, async t => {
   const f = await managedServicesFixture({ limits });

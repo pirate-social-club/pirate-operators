@@ -1,6 +1,6 @@
 # When a recognition quota is used up
 
-New sites are signed with a recognition quota of 1000000, enough for about 500000 songs, so none is expected to reach it soon. If one does, it does not stop cleanly today.
+New sites are signed with a recognition quota of 20000000, enough for 10000000 songs, so none is expected to reach it. A site signed with a smaller quota can. If one does, it does not stop cleanly today.
 
 The database of the recognition service refuses the charge with `recognition_quota_exhausted`. No program gives that error a name of its own, so it is logged as `unexpected`.
 
