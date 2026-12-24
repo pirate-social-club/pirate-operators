@@ -122,6 +122,7 @@ function activityDependencies(
               kind: "song",
               title: song.manifest.title,
               mediaTitle: song.manifest.title,
+              mediaArtist: song.artist,
               mediaSrc: songArtworkSrc(song),
               body: "",
               publishedAt: at ? new Date(at).toISOString() : undefined,

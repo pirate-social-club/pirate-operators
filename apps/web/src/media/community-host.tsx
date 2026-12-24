@@ -195,6 +195,7 @@ function CommunityHostView(
   /** What the form holds, as the controller takes it. */
   const input = () => ({
     title: r.song().title ?? "",
+    artist: r.song().artist,
     lyrics: r.lyrics(),
     // A saved song keeps the language it was saved with.
     language: r.record()?.body.language ?? owner.current.language,
@@ -215,7 +216,8 @@ function CommunityHostView(
         !!r.record()?.master &&
         !!r.record()?.stems.instrumental &&
         !!r.record()?.stems.vocals &&
-        r.record()?.cover?.stored !== false
+        r.record()?.cover?.stored !== false &&
+        r.record()?.artist?.stored !== false
       );
     },
     get retained() {
@@ -411,6 +413,7 @@ function CommunityHostView(
           r.setSong({
             ...song,
             title: !kept && song.title === title ? tags.title : song.title,
+            artist: song.artist?.trim() || tags.artist,
             ...(song.coverSource === "upload"
               ? {}
               : {

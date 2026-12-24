@@ -54,6 +54,7 @@ export interface CheckedState {
     readonly record: string;
     readonly song: string;
     readonly title: string;
+    readonly artist?: string;
     readonly published: Published;
     readonly block: SavedBlock;
     /** When this server last had a proof of it, so that no restart makes a
@@ -173,9 +174,9 @@ async function save(input: SaveInput, current: () => boolean) {
       before = earlier?.get(record.id);
     if (proof && !proof.opened) {
       if (!proof.published || !proof.block || canonical(proof.config) !== config) continue;
-      const { title, published, block } = proof;
+      const { title, artist, published, block } = proof;
       known.set(record.id, {
-        clip: { id: record.id, ...facts, title, published, block: saved(block), provedAt: at },
+        clip: { id: record.id, ...facts, title, ...(artist ? { artist } : {}), published, block: saved(block), provedAt: at },
         config,
       });
     } else if (
@@ -261,6 +262,7 @@ export async function loadCheckedState(
         (clip) =>
           text(clip.id) &&
           text(clip.title) &&
+          (clip.artist === undefined || text(clip.artist)) &&
           isHash(clip.record) &&
           isHash(clip.song) &&
           isHash(clip.published.sha256) &&

@@ -164,6 +164,7 @@ export function createCommunityComposerRuntime(
       if (next && !removing && !(copied && drafting())) {
         setSong({
           title: next.body.title,
+          artist: next.artist?.name,
           primaryAudioUpload: next.files.audio,
           primaryAudioLabel: next.files.audio.name,
           instrumentalAudioUpload: next.files.instrumental,

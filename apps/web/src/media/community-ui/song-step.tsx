@@ -12,6 +12,7 @@ import {
   IconMusicNote,
   IconUploadSimple,
   IconX,
+  Input,
   Textarea,
   Type,
 } from "../../design-system.ts";
@@ -92,6 +93,7 @@ export function SongStep(props: {
         primaryAudioUpload: file,
         primaryAudioLabel: file.name,
         title: current.title?.trim() || tags.title,
+        artist: current.artist?.trim() || tags.artist,
         // The author's own cover outlives a change of recording.
         ...(current.coverSource === "upload" && current.coverUpload
           ? {}
@@ -217,6 +219,20 @@ export function SongStep(props: {
           />
         </section>
       </div>
+
+      <section>
+        <FieldLabel htmlFor="song-artist" label="Artist" />
+        <Input
+          id="song-artist"
+          disabled={audioLocked()}
+          maxlength={200}
+          onInput={(event) => {
+            const artist = event.currentTarget.value;
+            controller.song.update((current) => ({ ...current, artist }));
+          }}
+          value={song().artist ?? ""}
+        />
+      </section>
 
       <section>
         <div class="flex items-baseline justify-between gap-3">

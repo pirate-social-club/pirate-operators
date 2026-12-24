@@ -272,6 +272,7 @@ export async function communityProfilesApi(
           ...(manifest.publishedAt ? { publishedAt: manifest.publishedAt } : {}),
         },
         audioUrl: post.audioUrl,
+        ...(post.artist ? { artist: post.artist } : {}),
         postUrl: post.postUrl,
         transactionHash: post.transactionHash,
         ...(post.lyricsText !== undefined

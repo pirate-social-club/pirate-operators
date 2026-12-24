@@ -229,16 +229,16 @@ function decodeTextFrame(frame: Uint8Array): string | null {
   return decodeLatin1(body);
 }
 
-export function extractEmbeddedAudioTitleBytes(
-  bytes: Uint8Array,
-): string | null {
+function textFrame(bytes: Uint8Array, ...ids: string[]): string | null {
   for (const { frame, id } of iterateId3Frames(bytes)) {
-    if (id === "TT2" || id === "TIT2")
-      return decodeTextFrame(frame)?.trim() || null;
+    if (ids.includes(id)) return decodeTextFrame(frame)?.trim() || null;
   }
 
   return null;
 }
+
+export const extractEmbeddedAudioTitleBytes = (bytes: Uint8Array) =>
+  textFrame(bytes, "TT2", "TIT2");
 
 /** Only the file's tag. The recording after it is not read. */
 async function readTag(file: Blob): Promise<Uint8Array> {
@@ -272,4 +272,10 @@ export async function extractEmbeddedAudioTitle(
   file: File,
 ): Promise<string | null> {
   return extractEmbeddedAudioTitleBytes(await readTag(file));
+}
+
+export async function extractEmbeddedAudioArtist(
+  file: File,
+): Promise<string | null> {
+  return textFrame(await readTag(file), "TP1", "TPE1");
 }

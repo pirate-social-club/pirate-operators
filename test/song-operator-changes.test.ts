@@ -7,13 +7,28 @@ import test from "node:test";
 import { createPublicResults } from "../services/public-song-feed.ts";
 import { web2FirstSongFixture } from "./fixtures/web2-first-song.ts";
 
-async function published(t: import("node:test").TestContext) {
+/** The poster names an artist until the song is sent. */
+const name = (account: Account, submissionId: string, body: object, headers = {}) =>
+  account.write(`/api/uploads/${submissionId}/artist`, "PUT", JSON.stringify(body), {
+    "content-type": "application/json", ...headers,
+  });
+
+async function published(
+  t: import("node:test").TestContext,
+  beforeSeal?: (fixture: Fixture, owner: Login, submissionId: string) => Promise<void>,
+) {
   const f = await web2FirstSongFixture({ http: true, authorizationVersion: 2 });
   t.after(f.close);
   const { env, db } = f.application,
     owner = await f.login(),
     member = await f.login("other");
-  await f.publish(owner);
+  let submissionId = "";
+  await f.publish(owner, {
+    beforeSeal: async (id) => {
+      submissionId = id;
+      await beforeSeal?.(f, owner, id);
+    },
+  });
   const controller = f.application.configuration().controller.toLowerCase(),
     operator =
       owner.session.mossAddress.toLowerCase() === controller
@@ -36,9 +51,11 @@ async function published(t: import("node:test").TestContext) {
       return ((await response.json()) as { posts: { manifest: { title: string } }[] }).posts
         .map((post) => post.manifest.title);
     };
-  return { db, operator, member, get, titles, postId: row.post_id,
+  return { db, owner, submissionId, operator, member, get, titles, postId: row.post_id,
     path: `/api/operator/songs/${row.post_id}` };
 }
+type Fixture = Awaited<ReturnType<typeof web2FirstSongFixture>>;
+type Login = Awaited<ReturnType<Fixture["login"]>>;
 type Account = Awaited<ReturnType<typeof published>>["member"];
 const send = (account: Account, path: string, body: object) =>
   account.write(path, "POST", JSON.stringify(body), { "content-type": "application/json" });
@@ -99,4 +116,45 @@ test("only the operator withdraws a song, and it leaves the site at once", { tim
   );
   assert.deepEqual(await titles(), []);
   assert.equal((await db.prepare("SELECT COUNT(*) AS n FROM public_post_revisions").first("n")), 1);
+});
+
+// Ways an artist can go wrong: someone else names one, it changes after the
+// song is sent, the feed leaves it out or keeps an old one, a title edit drops
+// it, or it reaches the signed post.
+test("an artist named at posting is shown beside the signed post, and only the operator changes it later", { timeout: 180_000 }, async (t) => {
+  const { owner, submissionId, operator, member, get, path, postId } = await published(t, async (f, poster, id) => {
+    const other = await f.login("other");
+    assert.deepEqual(await refusal(await name(other, id, { artist: "Taken over" })), [404, "submission_not_found"]);
+    assert.equal((await name(poster, id, { artist: "x" }, { "x-csrf-token": "wrong" })).status, 403);
+    for (const body of [{}, { artist: 1 }, { artist: "x".repeat(201) }, { artist: "x", title: "y" }])
+      assert.equal((await name(poster, id, body)).status, 400, JSON.stringify(body));
+    for (const artist of ["First", "", "  The Tidewater "]) {
+      const saved = await name(poster, id, { artist });
+      assert.equal(saved.status, 200, await saved.clone().text());
+      assert.deepEqual(await saved.json(), { artist: artist.trim() });
+    }
+  });
+  type Shown = { artist?: string; manifest: { title: string } };
+  const shown = async () => {
+      const [post] = ((await (await get("/api/feed")).json()) as { posts: Shown[] }).posts;
+      assert.ok(post);
+      // The link to this one song says the same.
+      assert.deepEqual(await (await get(`/api/public/posts/${postId}`)).json(), post);
+      return [post.manifest.title, post.artist];
+    },
+    [title, artist] = await shown();
+  assert.equal(artist, "The Tidewater");
+  assert.deepEqual(await refusal(await name(owner, submissionId, { artist: "Too late" })), [409, "artist_already_final"]);
+  assert.equal((await (await get(`/api/public/posts/${postId}/proof`)).text()).includes("The Tidewater"), false);
+
+  assert.deepEqual(
+    await refusal(await send(member, `${path}/title`, { title, artist: "Taken over" })),
+    [403, "song_operator_required"],
+  );
+  assert.equal((await send(operator, `${path}/title`, { title: "Corrected title" })).status, 200);
+  assert.deepEqual(await shown(), ["Corrected title", "The Tidewater"]);
+  assert.equal((await send(operator, `${path}/title`, { title: "Corrected title", artist: " Low Tide " })).status, 200);
+  assert.deepEqual(await shown(), ["Corrected title", "Low Tide"]);
+  assert.equal((await send(operator, `${path}/title`, { title: "Corrected title", artist: "" })).status, 200);
+  assert.deepEqual(await shown(), ["Corrected title", undefined]);
 });

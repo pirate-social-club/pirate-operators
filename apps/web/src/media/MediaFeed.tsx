@@ -38,6 +38,7 @@ import { MEDIA_VERSION } from "../../../../packages/community-media/contracts.ts
 import type { KeptFeed, KeptPicture } from "./kept-feed.ts";
 import { FeedSkeleton, frameClass } from "./feed-skeleton.tsx";
 import { FeedVideoPlayer } from "./feed-video-player.tsx";
+import { songLine } from "./posted-video.tsx";
 
 export interface FeedActivity {
   readonly id: "study" | "karaoke" | "dance";
@@ -94,8 +95,8 @@ function RailButton(props: {
 }
 
 /** One video: full screen on a phone, a 9:16 card with its actions beside it
- * on a desktop (Paper Screens/Posts/Feed, 8YJ-0). A published song names no
- * artist, so none is shown beside its title. */
+ * on a desktop (Paper Screens/Posts/Feed, 8YJ-0). The artist
+ * stands beside the title when the community names one. */
 function FeedVideo(props: {
   item: MediaFeedItem;
   context: VerticalFeedPlaceholderContext;
@@ -291,7 +292,7 @@ function FeedVideo(props: {
               data-feed-song={props.item.songKey}
               onClick={() => props.onSong()}
             >
-              {props.item.title}
+              {songLine(props.item)}
             </button>
             <Show when={rewards().length > 0}>
               <button
