@@ -691,7 +691,10 @@ test("a returned copy that knows only a refused removal is done once the files a
   });
   assert.equal(s.effects.broadcasts, sent, "nothing is signed or sent again");
   assert.equal(await s.revision(id), 2n);
-  await ended(s);
+  // The copy does not know the last nonce that the chain has used. After the
+  // next song it does, and then nothing is left behind.
+  assert.equal(await s.phase((await s.song("published")).id), "published", "and the next song is posted");
+  await s.quiet();
 });
 
 test("a refused post of earlier settings ends only once its refusal is safe", { timeout: 600_000 }, async (t) => {
