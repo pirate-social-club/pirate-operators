@@ -18,6 +18,8 @@ import { verifyRecord } from "../deploy/linux/installed-records.ts";
 import { placeHostReturn } from "../deploy/linux/web2-host-return.ts";
 import { otherSites } from "../deploy/linux/community-return-other-site.ts";
 import { placeCommunityReturn } from "../deploy/linux/community-return-files.ts";
+import { recordRelease } from "./fixtures/returned-community.ts";
+import { loadMigrationAndSchemaPlan } from "./fixtures/web2-upgrade-installation.ts";
 import { assertStartAllowed } from "../deploy/linux/maintenance-guard.ts";
 import { settleCommunity, settleOperator, settleTelegram } from "../deploy/linux/community-return-settle.ts";
 
@@ -287,7 +289,8 @@ test("only another machine with the community's certificate counts as the old si
 });
 
 // Ways to fail: a wrong address counts as a confirmation; the first reading of the
-// accounts is replaced by a later one; the permit names another machine or copy.
+// accounts is replaced by a later one; the permit names another machine or copy; a
+// copy of another release is found out only after the owner signed.
 test("setup reads the accounts once, needs the old server's address, and permits one copy on one machine", async (t) => {
   const top = await folder(t), at = (...path: string[]) => join(top, ...path);
   const put = async (path: string, value: unknown) => {
@@ -318,22 +321,29 @@ test("setup reads the accounts once, needs the old server's address, and permits
   db.exec("CREATE TABLE application_identity(id INTEGER); CREATE TABLE native_application_original(singleton INTEGER,original_digest TEXT,original_json TEXT)");
   db.prepare("INSERT INTO native_application_original VALUES(1,?,?)").run("d".repeat(64),
     JSON.stringify({ record: { body: { draft: { enrollment: { communityId } } } } }));
+  const plan = await loadMigrationAndSchemaPlan("f".repeat(64), { privateDance: true });
+  await recordRelease(db, plan);
   db.close();
+  await put("opened/state/service/web2-local-installation.json", { release: { body: { sourceHead: "4".repeat(40) } } });
+  await put("plan.json", plan);
+  await put("older.json", { ...plan, migrations: plan.migrations.slice(0, -1) });
   for (const path of ["state/maintenance", "state/data", "state/plans", "state/wizard", "state/service", "keys", "setup/public"])
     await mkdir(at(path), { recursive: true, mode: 0o700 });
   await chmod(at("setup"), 0o755); // As setup makes it.
   const input = { opened: at("opened"), copySha256: "a".repeat(64), state: at("state"), keys: at("keys"), setup: at("setup"),
-    hostname, serverIpv4: "127.0.0.9", oldServer: "127.0.0.4" };
+    hostname, serverIpv4: "127.0.0.9", oldServer: "127.0.0.4", migrationPlan: at("plan.json") };
   const place = (changed: Partial<typeof input> = {}) =>
     placeHostReturn({ ...input, ...changed }, { addresses: async () => [], port: 1, timeoutMs: 1000 });
   for (const oldServer of ["", "yes", "127.0.0.9"]) await assert.rejects(place({ oldServer }), /community_return_old_server_not_confirmed/);
   await assert.rejects(place({ copySha256: "b".repeat(64) }), /community_return_other_copy/, "a choices file of an earlier return");
   await assert.rejects(place({ hostname: "other.example" }), /community_return_other_hostname/);
+  assert.deepEqual(await place({ migrationPlan: at("older.json") }), { otherRelease: { copy: "4".repeat(40) } });
   chain = 1;
   await assert.rejects(place(), /community_return_chain_unreadable/);
   await assert.rejects(stat(at("state/maintenance/maintenance-guard.json")), { code: "ENOENT" }, "nothing is placed yet");
   chain = 6343;
   const first = await place();
+  assert("accounts" in first);
   assert.deepEqual(first.accounts, Object.fromEntries(Object.entries(addresses).map(([name, address]) => [name, { address, transactions: 5 }])));
   count = 6;
   assert.deepEqual(await place(), first, "a later run keeps the first reading");

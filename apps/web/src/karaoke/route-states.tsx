@@ -1,6 +1,6 @@
 // Adopted from pirate-web-solid c7cb87835a1858a1955c820b03d566365e6d42db; imports only.
 import { Show } from "solid-js";
-import { Button, IconButton, IconCaretLeft, Spinner, Type } from "../design-system.ts";
+import { Button, IconArrowLeft, IconButton, Spinner, Type } from "../design-system.ts";
 import { ActivityProgressHeader } from "../ui/activity-progress-header.tsx";
 import { ActivityFooter } from "../ui/activity-footer.tsx";
 import { LearningActivityFrame } from "../ui/learning-activity-frame.tsx";
@@ -91,7 +91,7 @@ export function KaraokeAuthRequiredState(props: KaraokeAuthRequiredStateProps) {
       <header class="border-b border-border-soft">
         <div class="flex h-14 items-center gap-3 px-4">
           <IconButton aria-label="Back" class="size-10 bg-secondary" onClick={props.onExit} variant="secondary">
-            <IconCaretLeft class="size-5" />
+            <IconArrowLeft class="size-5 rtl:-scale-x-100" />
           </IconButton>
           <Type as="h1" variant="h3">{props.leaderboard ? "Leaderboard" : props.title}</Type>
         </div>

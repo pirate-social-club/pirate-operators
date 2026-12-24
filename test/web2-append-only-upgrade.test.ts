@@ -1327,7 +1327,7 @@ test("atomic D1 upgradeWeb2Schema applies 0022+0023 over populated b427d02b stat
       // The old server sent something. The next try waits again, and compares with the new counts.
       await assert.rejects(finish(changed), /community_return_too_early/);
       const later = { ...changed, now: () => readAt + 1_200_000 };
-      await assert.rejects(finish({ ...later, transactions: async () => 8 }), /community_return_keys_in_use/, "it still sends");
+      await assert.rejects(finish({ ...later, transactions: async () => 8 }), { name: "AssertionError", message: "community_return_keys_in_use" }, "it still sends");
       await assert.rejects(finish({ transactions: async () => 8, now: () => readAt + 1_800_000,
         assertApproved: async () => { throw Error("past the counts"); } }), /past the counts/);
       await keep("returned/site.json", site);

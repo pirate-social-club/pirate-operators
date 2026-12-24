@@ -28,7 +28,7 @@ function labelsFor(language: string): ContentLabels {
   };
 }
 
-const author = { handle: "tidewater-choir", displayName: "The Tidewater Choir" };
+const author = { handle: "tidewater.pirate", displayName: "The Tidewater Choir" };
 
 const community = (language: string): PublicCommunity => ({
   communityId: "catalog-community",

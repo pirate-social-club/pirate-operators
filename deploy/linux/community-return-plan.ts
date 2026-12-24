@@ -83,6 +83,18 @@ export async function readReturnedPlan(db: D1Database) {
   return { digest: original.original_digest, original: original.original_json, upgrade: upgrade?.upgrade_json ?? null };
 }
 
+/** Whether the database has exactly the tables of this release. The first start
+ * refuses any other, and a community that comes back is not upgraded on the way. */
+export async function madeByRelease(db: D1Database, plan: ReturnMigrationPlan) {
+  const ledger = (await db.prepare("SELECT ordinal,name,sha256 FROM _pirate_linux_migrations ORDER BY ordinal")
+    .all<{ ordinal: number; name: string; sha256: string }>()).results;
+  const { manifestSha256 } = await validateWeb2SchemaPlan(plan.web2Schema, { privateDance: selectWeb2PrivateDance(plan.migrations) });
+  const schema = await db.prepare("SELECT manifest_sha256 FROM _pirate_web2_schema WHERE singleton=1")
+    .first<{ manifest_sha256: string }>();
+  return ledger.length === plan.migrations.length && ledger.every((row, i) => row.ordinal === i + 1 &&
+    row.name === plan.migrations[i]!.name && row.sha256 === plan.migrations[i]!.sha256) && schema?.manifest_sha256 === manifestSha256;
+}
+
 /** Put the plan that the owner just signed in the place of the old machine's.
  * Everything that names the old plan changes in one transaction, which itself
  * requires the old plan. A second run finds the new one and changes nothing. */
@@ -124,16 +136,8 @@ export async function replaceReturnedPlan(input: {
   assert(stored.digest === permit.body.originalDigest && stored.original === nativeCanonical(old),
     "community_return_plan_changed");
 
-  // The first start compares these too, but by then the old plan would be gone.
-  const ledger = (await db.prepare("SELECT ordinal,name,sha256 FROM _pirate_linux_migrations ORDER BY ordinal")
-    .all<{ ordinal: number; name: string; sha256: string }>()).results;
-  const { manifestSha256 } = await validateWeb2SchemaPlan(migrationPlan.web2Schema,
-    { privateDance: selectWeb2PrivateDance(migrationPlan.migrations) });
-  const schema = await db.prepare("SELECT manifest_sha256 FROM _pirate_web2_schema WHERE singleton=1")
-    .first<{ manifest_sha256: string }>();
-  assert(ledger.length === migrationPlan.migrations.length && ledger.every((row, i) => row.ordinal === i + 1 &&
-    row.name === migrationPlan.migrations[i]!.name && row.sha256 === migrationPlan.migrations[i]!.sha256) &&
-    schema?.manifest_sha256 === manifestSha256, "community_return_other_release");
+  // Setup compared this before it placed the copy. The first start does too, but by then the old plan would be gone.
+  assert(await madeByRelease(db, migrationPlan), "community_return_other_release");
 
   const triggers = (await db.prepare(`SELECT name,sql FROM sqlite_schema WHERE type='trigger' AND name IN (?,?) ORDER BY name`)
     .bind(...TRIGGERS).all<{ name: string; sql: string }>()).results;

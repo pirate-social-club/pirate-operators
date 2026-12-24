@@ -85,8 +85,9 @@ test("an upgraded community comes back from its copy on a new machine", { timeou
   await rm(join(root, "service"), { recursive: true });
   await mkdir(join(root, "service"), { mode: 0o700 });
   await writeFile(join(opened, "copy-sha256"), sha("a") + "\n", { mode: 0o600 }); // The receiving script does it.
-  await placeHostReturn({ opened, copySha256: sha("a"), state: root, keys: join(root, "keys"), setup: join(root, "setup"),
-    hostname: f.originHost, serverIpv4: "127.0.0.9", oldServer: "127.0.0.4" });
+  assert("placed" in await placeHostReturn({ opened, copySha256: sha("a"), state: root, keys: join(root, "keys"), setup: join(root, "setup"),
+    hostname: f.originHost, serverIpv4: "127.0.0.9", oldServer: "127.0.0.4",
+    migrationPlan: f.gen5PolicyBody.graph.migrationPlanFile }));
   const gen5 = f.gen5PolicyBody, body: Web2RuntimeBindingPolicy = { ...gen5, generation: 1,
     target: { ...gen5.target, daemonId: docker.daemonId },
     hostFingerprint: canonicalDigest({ machineId: (await readFile("/etc/machine-id", "utf8")).trim(), daemonId: docker.daemonId,
@@ -159,6 +160,8 @@ test("an upgraded community comes back from its copy on a new machine", { timeou
   await mkdir(join(next, "state/data"), { recursive: true, mode: 0o700 });
   await cp(dirs.database, join(next, "state/data/db"), { recursive: true });
   for (const name of ["keys", "setup"]) await cp(join(root, name), join(next, name), { recursive: true });
+  await put(join(next, "state/wizard/web2-wizard-original.json"), await readFile(join(f.wizardDir, "web2-wizard-original.json")));
+  await put(join(next, "setup/public/host-0123456789abcdef/provision.json"), {});
   await run("chmod", ["-R", "go-rwx", next]);
   await writeCommunityCopy({ site: f.installationId, publicKey: readPublicKey(await readFile(publicKey)), out: createWriteStream(again),
     state: join(next, "state"), keys: join(next, "keys"), setup: join(next, "setup"), steps: Buffer.from("{}"),

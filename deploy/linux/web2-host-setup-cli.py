@@ -37,7 +37,7 @@ PARTS = {
     "release": "c87fce6d7e1e9eb04866d89c721530af11678289dd4a67ba80c2cc323d3c2653",
     "names": "2686f5097ffe2cbb8a9c5a81ca7dbc7e282249cd106937aff5222449d53cecf6",
     "writer": "d7367c7e318d14f3064b47677e973b83a44b8d1bf8e4da8484f29bedff31d091",
-    "compose": "597949cd5fc8acff126c3ce3213e37dadb7caf277b3b786f1fa205aa68824a70",
+    "compose": "119adece2c031575e0191de0ab3ab8627486ca10a3cea859be1ba8a6f304dee3",
     "approval": "c8fd7bb028dbbe3ecfc0ad4e3f3bf5ad99f3c734c6478cdaf7091fa2dd2862cd",
     "units": "1d760f0ec118ad8e19e3abeac26f9209d25a2dfeb40c7d4e152581e1e834a830",
     "attended": "dcab3536a50c975b67b2ae02a26076a975c1cf1a33bcbf8b2453426c97bc2e73",

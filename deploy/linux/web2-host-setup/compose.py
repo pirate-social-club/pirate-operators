@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import stat
 
@@ -32,9 +33,18 @@ class ComposeSteps(WriterSteps):
         for folder, names, files in os.walk(opened):
             for name in [*names, *files]:
                 self.h.own(Path(folder) / name)
-        return self.node("web2-host-compose-cli.ts", "--action", "return-place", "--request", self.request("return-place", {
+        done = self.node("web2-host-compose-cli.ts", "--action", "return-place", "--request", self.request("return-place", {
             "opened": str(opened), "copySha256": self.c["returning"]["copySha256"], "state": str(self.state), "keys": str(self.keys),
-            "setup": str(self.root), "hostname": self.c["hostname"], "serverIpv4": self.c["serverIpv4"], "oldServer": typed}))
+            "setup": str(self.root), "hostname": self.c["hostname"], "serverIpv4": self.c["serverIpv4"], "oldServer": typed,
+            "migrationPlan": str(Path(self.done["tools"]) / "migration-plan.json")}))
+        if "otherRelease" in done:
+            raise Stop("return_other_release", copyRelease=done["otherRelease"]["copy"] or "unknown",
+                       thisRelease=json.loads((self.inbox / "release-build-manifest.json").read_bytes())["sourceHead"],
+                       remedy="Nothing is in place yet. The opened copy, with every key of the community in the clear, is still on this server. "
+                              "Delete it with the command in deleteCopy. Then send the copy to an empty server and run setup there with the "
+                              "release that it came from. Upgrade when the community is back.",
+                       deleteCopy=f"sudo rm -rf -- {shlex.quote(str(opened))}")
+        return done
 
     def remove_opened(self):
         """It holds every key in the clear. What is needed of it is in place now."""
