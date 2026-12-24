@@ -19,8 +19,9 @@ import { ReservationStore, type OriginalCall } from "../packages/recognition/res
 import { database } from "../harness/managed-install-cloud.ts";
 import { recognitionRecovery } from "../harness/recognition-recovery-cli.ts";
 import { drive } from "./recognition-reservation-helpers.ts";
-import { html, minutes, stallFixture, type StallFixture } from "./recognition-stall-fixture.ts";
+import { html, minutes, stallFixture, unknownMatch, type StallFixture } from "./recognition-stall-fixture.ts";
 
+const UNKNOWN = { status: { code: 0 }, metadata: { custom_files: [{ acrid: "missing" }] } };
 const wrong = `0x${"1".repeat(64)}`;
 /** The operator command over the remote D1 adapter, backed by the local database. */
 async function operator(s: StallFixture) {
@@ -232,9 +233,9 @@ for (const [name, answer, alter] of [
 
 for (const [name, status, answer, alter, reason] of [
   ["an ambiguous match", 200, { status: { code: 0 }, metadata: { music: [{}] } }, null, "match_unresolved"],
-  // Changed: a 503 or code 2004 no longer keeps a song at the gate; HTTP 400 still does.
-  ["an altered answer", 400, { status: { code: 2004 } }, "UPDATE shared_recognition_original_calls SET receipt_json=json_set(receipt_json,'$.body','changed')", "evidence_invalid"],
-  ["an answer from another request", 400, { status: { code: 2004 } }, `UPDATE shared_recognition_original_calls SET request_sha256='${wrong}'`, "evidence_invalid"],
+  // Changed: HTTP 400 no longer keeps a song at the gate either; a match nobody knows does.
+  ["an altered answer", 200, UNKNOWN, "UPDATE shared_recognition_original_calls SET receipt_json=json_set(receipt_json,'$.body','changed')", "evidence_invalid"],
+  ["an answer from another request", 200, UNKNOWN, `UPDATE shared_recognition_original_calls SET request_sha256='${wrong}'`, "evidence_invalid"],
 ] as const) test(`${name} stays closed`, { timeout: 60_000 }, async () => {
   const s = await stallFixture();
   try {
@@ -252,6 +253,7 @@ for (const [name, status, answer, alter, reason] of [
 const elsewhere = `UPDATE shared_recognition_original_calls SET request_sha256='${wrong}'`;
 for (const [name, upload, answer, alter] of [
   ["whose upload always gets a server error", true, null, null],
+  ["whose upload always gets a server error and whose lookup was altered", true, null, elsewhere],
   ["with a match nobody can read", false, { status: { code: 0 }, metadata: { music: [{}] } }, null],
   ["whose saved answer was altered", false, { status: { code: 1001 } }, "UPDATE shared_recognition_original_calls SET receipt_json=json_set(receipt_json,'$.body','changed')"],
   ["whose saved lookup belongs to another request", false, { status: { code: 1001 } }, elsewhere],
@@ -291,11 +293,32 @@ for (const [name, upload, answer, alter] of [
   } finally { await s.f.dispose(); }
 });
 
+test("an operator can release a cancelled song whose file cannot be removed", { timeout: 180_000 }, async () => {
+  const s = await stallFixture({ second: true, windowSeconds: 86_400 });
+  try {
+    const song = await s.enrolled(), other = await s.song(1, "distinct"), op = await operator(s), id = String((await s.read("recordings"))[0]!.recording_id);
+    await s.f.db.prepare("UPDATE shared_recognition_reservations SET state='cancelled',disposition_sha256=? WHERE reservation_id=?").bind(wrong, song.id).run();
+    s.removal.fails = true;
+    for (let n = 0; n < 3; n++) { s.clock.offset += minutes(11); await s.f.runRecording(id); }
+    assert.equal((await s.read("recordings"))[0]!.state, "deleting");
+    const reviewed = { reservation: song.id, evidence: String((await op.inspect()).releaseSha256) };
+    assert.equal((await op.run("recognition-resolve", reviewed)).alreadyResolved, false);
+    assert.equal((await op.run("recognition-resolve", reviewed)).alreadyResolved, true);
+    assert.equal(await s.gate(), null);
+    s.clock.offset += minutes(11);
+    await s.f.runRecording(id);
+    assert.equal((await s.read("recordings"))[0]!.state, "deleted");
+    assert.deepEqual(s.alerts.filter(a => a.status === "file_left").map(a => a.reservationId), [song.id]);
+    s.f.files.clear();
+    assert.equal((await drive(s.f, other.jobId, 1)).phase, "published");
+  } finally { await s.f.dispose(); }
+});
+
 test("a database without the audit table refuses every resolution", { timeout: 60_000 }, async () => {
   const s = await stallFixture();
   try {
-    // Changed: a 503 or code 2004 no longer keeps a song at the gate; HTTP 400 still does.
-    s.identify.push(Response.json({ status: { code: 2004 } }, { status: 400 }));
+    // Changed: HTTP 400 no longer keeps a song at the gate either; a match nobody knows does.
+    s.identify.push(unknownMatch());
     const song = await s.song();
     await s.f.runShared(song.id);
     const seen = await inspect(s);

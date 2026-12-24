@@ -13,7 +13,7 @@ import { acrCatalog } from "../packages/recognition/catalog-provider.ts";
 import { adoptCatalogFile, readbackCatalog } from "../packages/recognition/catalog-adoption.ts";
 import { inspectRecognition } from "../packages/recognition/operator-recovery.ts";
 import { drive } from "./recognition-reservation-helpers.ts";
-import { html, minutes, stallFixture, type StallFixture } from "./recognition-stall-fixture.ts";
+import { html, minutes, stallFixture, unknownMatch, type StallFixture } from "./recognition-stall-fixture.ts";
 
 type Row = Record<string, unknown>;
 /** Stores the uploaded file as the provider would, then answers as told. */
@@ -204,8 +204,8 @@ test("a readback is refused unless an uncertain catalog effect holds the gate", 
   try {
     const op = operator(s);
     await unchanged(s, op.read, "recognition_adoption_not_applicable");
-    // Changed: a 503 or code 2004 no longer keeps a song at the gate; HTTP 400 still does.
-    s.identify.push(Response.json({ status: { code: 2004 } }, { status: 400 }));
+    // Changed: HTTP 400 no longer keeps a song at the gate either; a match nobody knows does.
+    s.identify.push(unknownMatch());
     const song = await s.song();
     await s.f.runShared(song.id);
     s.clock.offset += minutes(120);

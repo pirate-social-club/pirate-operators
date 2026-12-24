@@ -16,18 +16,21 @@ export const REMOVAL_GIVEN_UP_AFTER_MS = 10 * 60_000;
 export const FILE_LEFT = "catalog_file_left";
 
 function failure(o: Observation, now: number): EndedEnrollment | null {
-  const { reservation: s, recording: r } = o, last = o.events.at(-1), original = s && originalCall(s, o.call);
-  if (!original || !r || s.state !== "enrollment_pending" || s.recording_id !== r.recording_id || r.state !== "failed" ||
-    r.lease_until > now || o.others !== 0 || last?.kind !== "failed" ||
-    r.creator_key !== original.intent.creatorKey || r.audio_sha256 !== original.intent.audioSha256) return null;
+  const { reservation: s, recording: r } = o, last = o.events.at(-1);
+  if (!s || !o.call || !r || s.state !== "enrollment_pending" || s.recording_id !== r.recording_id || r.state !== "failed" ||
+    r.lease_until > now || o.others !== 0 || last?.kind !== "failed") return null;
   const about = { reservationId: s.reservation_id, recordingId: r.recording_id, failedEventId: last.event_id, failureSha256: hashText(last.evidence_json) };
-  if (rejectedUpload(o, now)) return { ...about, reason: "upload_rejected" };
   let reason: unknown, file: unknown;
   try { ({ reason, file } = object(JSON.parse(last.evidence_json))); } catch { return null; }
+  // An operator ends it also where the saved lookup was altered.
+  if (reason === OPERATOR_RELEASED) return { ...about, reason };
+  const original = originalCall(s, o.call);
+  if (!original || r.creator_key !== original.intent.creatorKey || r.audio_sha256 !== original.intent.audioSha256) return null;
+  if (rejectedUpload(o, now)) return { ...about, reason: "upload_rejected" };
   if (reason === "catalog_verification_rejected") return { ...about, reason: "verification_rejected" };
   // The provider's own word about its file, on a look or in its upload answer.
   if (reason === "catalog_processing_failed" || (reason === undefined && file !== undefined)) return { ...about, reason: "processing_failed" };
-  if (reason === "catalog_unanswered" || reason === OPERATOR_RELEASED) return { ...about, reason };
+  if (reason === "catalog_unanswered") return { ...about, reason };
   if (now - last.created_at < UNCLEAR_FAILURE_ENDS_AFTER_MS) return null;
   return { ...about, reason: reason === "ambiguous_catalog_record" ? "catalog_ambiguous" : "catalog_unclear" };
 }
@@ -75,6 +78,20 @@ export async function endFailedEnrollment(db: D1Database, namespace: string, id:
  * the service. Nothing changes while a worker has the recording. */
 export async function releaseEnrollment(db: D1Database, namespace: string, o: Observation, now: number): Promise<boolean> {
   const s = o.reservation!, r = o.recording!;
+  if (s.state === "cancelled") {
+    // The song is over already. Its removal gets its ten minutes, and then the
+    // file is left and noted, as for any other ended song.
+    const id = s.reservation_id, over = `EXISTS(SELECT 1 FROM shared_recognition_reservations WHERE reservation_id=? AND state='cancelled' AND recording_id=?)
+      AND EXISTS(SELECT 1 FROM shared_recognition_original_gate WHERE namespace=? AND reservation_id=?)`, facts = [id, r.recording_id, namespace, id];
+    const ended = { reservationId: id, recordingId: r.recording_id, reason: OPERATOR_RELEASED };
+    const [saved] = await db.batch([
+      db.prepare(`INSERT INTO shared_recognition_events(recording_id,kind,evidence_json,created_at) SELECT recording_id,?,?,? FROM shared_recognition_recordings
+        WHERE recording_id=? AND state NOT IN ('ready','deleted') AND ${over}`).bind(ENDED_EVENT, canonical(ended), now, r.recording_id, ...facts),
+      gateEvent(db, { namespace, holder: id, kind: "resolved", reason: OPERATOR_RELEASED, actorRole: "operator", evidenceSha256: hashJson(ended), at: now }, over, facts),
+      db.prepare(`UPDATE shared_recognition_original_gate SET reservation_id=NULL WHERE namespace=? AND reservation_id=? AND ${over}`).bind(namespace, id, ...facts),
+    ]);
+    return saved!.meta.changes === 1;
+  }
   const held = `recording_id=? AND namespace=? AND state=? AND attempt=? AND lease_until<=?
       AND EXISTS(SELECT 1 FROM shared_recognition_original_gate WHERE namespace=? AND reservation_id=?)
       AND EXISTS(SELECT 1 FROM shared_recognition_reservations WHERE reservation_id=? AND recording_id=? AND state='enrollment_pending' AND posting_json IS NULL AND publication_json IS NULL)
@@ -98,6 +115,15 @@ export async function endedRecording(db: D1Database, recordingId: string): Promi
   if (!row) return null;
   const { reservationId, reason } = JSON.parse(row.evidence_json) as EndedEnrollment;
   return { reservationId, reason, at: row.created_at };
+}
+
+/** A song that was cancelled after its recording had failed, and before it was
+ * ended. Its recording has no known file and would wait for ever. */
+export async function cancelledRecording(db: D1Database, r: { recording_id: string; state: string; provider_file_id: string | null }, now: number): Promise<EndedRecording | null> {
+  if (r.state !== "failed" || r.provider_file_id !== null) return null;
+  const row = await db.withSession("first-primary").prepare(`SELECT reservation_id FROM shared_recognition_reservations
+    WHERE recording_id=? AND state='cancelled' ORDER BY rowid DESC LIMIT 1`).bind(r.recording_id).first<{ reservation_id: string }>();
+  return row && { reservationId: row.reservation_id, reason: "catalog_unanswered", at: now };
 }
 
 /** Tells the operator, once, that a file may still be at the provider. */

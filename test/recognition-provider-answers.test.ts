@@ -47,6 +47,7 @@ async function gate(t: TestContext, options: {
   keeps?: number;
   /** The provider returns the marker's numbers as text. */
   asText?: boolean;
+  quotas?: { service: number; community: number };
 } = {}) {
   const db = openSqliteD1(":memory:");
   t.after(() => db.close());
@@ -95,7 +96,7 @@ async function gate(t: TestContext, options: {
     assert.equal(request.method, "GET", "nothing is removed here");
     return options.listing?.(minute())?.(files) ?? Response.json({ data: files });
   } };
-  const quota = recognitionEffectBudget(d1, NAMESPACE, { service: 2, community: 2 });
+  const quota = recognitionEffectBudget(d1, NAMESPACE, options.quotas ?? { service: 2, community: 2 });
   const community = () => ofCommunity(() => {
     const error = options.community?.(minute());
     if (error) throw error;
@@ -200,6 +201,8 @@ for (const [name, answer] of [...[401, 403, 429, 503].map((n) => [String(n), sta
     paced(s.sent.checks);
   });
 for (const [name, answer] of [["code 1001", code(1001)], ["code 2004", code(2004)],
+  ["code 0 that names nothing", () => Response.json({ status: { code: 0 }, metadata: {} })],
+  ["code 0 that names only video sound", () => Response.json({ status: { code: 0 }, metadata: { custom_files: [{ acrid: "video", user_defined: { content_type: "video_audio" } }] } })],
   ["only an older file heard", () => Response.json({ status: { code: 0 }, metadata: { custom_files: [{ acrid: "older", user_defined: { recording_id: RECORDING } }] } })]] as const)
   test(`check with ${name}: this file is not heard, and the song ends after its hour`, async (t) => ends(await gate(t, { check: () => answer })));
 test("check that hears another song: the song ends at once", async (t) => {
@@ -254,6 +257,17 @@ for (const [name, check] of [["its upload", false], ["its first check", true], [
     assert.equal(await s.state(), "ready");
   });
 }
+
+test("the community's own allowance is used up: its song ends after its hour", async (t) => {
+  const s = await gate(t, { quotas: { service: 2, community: 1 } });
+  await ends(s, 1);
+  assert.deepEqual([s.sent.uploads.length, s.sent.checks.length], [1, 0]);
+});
+test("the allowance of the whole service is used up: no song ends", async (t) => {
+  const s = await gate(t, { quotas: { service: 1, community: 1 } });
+  await s.until(5 * HOUR);
+  assert.equal(await s.state(), "processing");
+});
 
 test("a file is recognized by its enrollment number when the provider gives it back as text", async (t) => {
   const s = await gate(t, { upload: () => lost, keeps: 1, asText: true });

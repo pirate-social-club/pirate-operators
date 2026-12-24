@@ -35,9 +35,9 @@ Read these before doing anything.
 
 An identification is a lookup. It does not change the provider catalog, so an
 answer that says nothing about the song can be asked for again. The service
-repeats the lookup when the saved answer is HTTP 401, 403 or 429, any HTTP 5xx,
-code 3003, or a successful response whose body is not JSON. So the songs go on
-by themselves once the key or the account is repaired. It also repeats the lookup when the
+repeats the lookup after every answer except codes 0, 1001 and 2004, and when no
+answer came within ten minutes. So the songs go on by themselves once the key,
+the account or the provider is repaired. It also repeats the lookup when the
 saved answer was a match or no match but the catalog has changed since, because
 no decision may rest on an outdated answer. Both count towards the same limit.
 
@@ -49,9 +49,8 @@ journaled before it is sent, and keeps the hash of every earlier answer, and the
 text of the first five, beside the new one.
 The provider may still count each repeat as a request.
 
-The service does not repeat a lookup that was sent and never answered, a
-readable answer such as code 2004, any other HTTP status, or an answer whose
-saved bytes no longer match their hash. It never repeats this lookup for a song
+The service does not repeat code 2004, or an answer whose saved bytes no longer
+match their hash. Code 0 that names nothing, or only video sound, is no match. It never repeats this lookup for a song
 that already has a recording. What happens to a song that has one is below.
 
 ## When the service ends a song by itself
@@ -61,8 +60,6 @@ leaves nothing uncertain. The service ends such a song when:
 
 - The answer is code 2004. It means the provider could not make a fingerprint
   from the audio, and the same audio gives the same answer again.
-- A lookup was sent at least ten minutes ago and no answer was saved. The lookup
-  is not sent again.
 - The 29 repeats are used up, or seven days have passed since the first lookup,
   for example because the community could not be reached.
 
@@ -84,7 +81,8 @@ failed. A request without an answer is not a failure by itself.
   file is not right. It is never heard, only an older file of the recording is
   heard, it stays in processing, or it is gone from the listing.
 - After twelve looks and an hour: the song's own community is in the way. Its
-  publishing window is over, or its server cannot be reached.
+  publishing window is over, its own allowance is used up, or its server cannot be
+  reached.
 
 The hour counts from the first such look. It starts again after a gap of more
 than ten minutes between two of them, such as an outage. Only looks at which the
@@ -138,8 +136,8 @@ go on. Nothing was stored for that song, so it stays, and is looked up again whe
 its community is back. It ends after a week. A song whose recording is ready
 gives up the gate at once in that case.
 
-Any other readable answer to the first lookup, and any other HTTP status, keeps
-the gate for an operator.
+A match with a file the service does not know, and a saved answer that was
+altered, keep the gate for an operator.
 
 While an upload has no answer, the service looks for the file each minute. If
 exactly one file carries the recording's title and marker, it carries on with
@@ -179,9 +177,9 @@ An alert is not permission to act. Inspect first. An inspection reads only.
 | --- | --- | --- |
 | `clear` | No song holds the gate. | None. Look elsewhere. |
 | `automatic` | The service can still finish or repeat this step. | Wait, then inspect again. If it lasts, the song can be released, below. |
-| `resolvable`, `identification_inconclusive` | The provider answered but could not identify the song, or refused the lookup, for example with status 400. | Check the account first. May be resolved. |
+| `resolvable`, `identification_inconclusive` | The provider could not make a fingerprint from the audio. The service normally ends such a song by itself. | May be resolved. |
 | `resolvable`, `identification_unavailable` | The repeats are used up, or an hour passed since the last one. The service normally ends or continues such a song by itself. | May be resolved. |
-| `resolvable`, `identification_unanswered` | A lookup was sent at least ten minutes ago and no answer was saved. The service normally ends such a song by itself. | May be resolved. |
+| `resolvable`, `identification_unanswered` | A lookup was sent at least ten minutes ago and no answer was saved. The service normally asks again by itself. | May be resolved. |
 | `resolvable`, `identification_superseded` | The catalog changed after the saved match or no match, and the repeats are used up or an hour passed. The song has no recording, so nothing was stored for it. | May be resolved. |
 | `resolvable`, `upload_rejected` | The provider refused the upload with status 400, 411, 413, 415 or 422, and no upload in the journal can have been stored. | May be resolved. |
 | `blocked`, `catalog_effect_uncertain` | An upload or its verification has no usable answer. | Do not resolve. Run a readback, below. |

@@ -173,11 +173,13 @@ function releaseOf(o: Observation, now: number): string | null {
   const { reservation: r, call } = o;
   if (!r || o.gate !== r.reservation_id || !call || now - call.started_at < UNANSWERED_AFTER_MS || r.posting_json !== null || r.publication_json !== null ||
     !(r.state === "identification_unknown" ? r.recording_id === null
-      : r.state === "enrollment_pending" && o.recording && ENROLLING.includes(o.recording.state) && originalCall(r, call))) return null;
+      : o.recording && (r.state === "enrollment_pending" ? ENROLLING : r.state === "cancelled" ? REMOVING : []).includes(o.recording.state))) return null;
   return hashJson({ purpose: "recognition-release/1", reservationId: r.reservation_id, recordingId: r.recording_id, lookup: releasedDisposition(r, call) });
 }
 /** Every state of a recording that is not in the catalog and not being removed. */
 const ENROLLING = ["pending", "upload_unknown", "processing", "verification_unknown", "failed"];
+/** A cancelled song whose file the service does not get rid of. */
+const REMOVING = ["processing", "failed", "deleting"];
 
 export async function inspectRecognition(db: D1Database, namespace: string, now: number): Promise<RecoveryInspection> {
   const o = await observe(db, namespace);
@@ -209,8 +211,7 @@ export const endedDisposition = (call: OriginalCall, ended: EndedEnrollment) =>
  * identification changes nothing at the provider, so nothing stays uncertain.
  * Answers about our own access, altered answers and usable ones are not here. */
 export function serviceRefusal(call: OriginalCall, revision: number, now: number): ResolvableReason | null {
-  if (call.state === "unknown") return now - call.started_at >= UNANSWERED_AFTER_MS ? "identification_unanswered" : null;
-  if (!call.receipt_json) return null;
+  if (call.state === "unknown" || !call.receipt_json) return null;
   const receipt = JSON.parse(call.receipt_json) as ProviderResponse, answer = identificationAnswer(receipt);
   if (answer === "inconclusive") return withoutFingerprint(receipt) ? "identification_inconclusive" : null;
   const repeat = lookupRepeat(call, now, revision);
@@ -251,8 +252,8 @@ export async function operatorResolved(db: D1Database, r: Reservation, call: Ori
   if (r.state !== "held" || !r.disposition_sha256) return false;
   if (r.recording_id === null && call && releasedDisposition(r, call) === r.disposition_sha256) return true;
   const original = originalCall(r, call);
-  if (!original) return false;
   if (r.recording_id === null) {
+    if (!original) return false;
     const answer = call!.state === "received" ? identificationAnswer(saved(call!) as ProviderResponse) : null;
     if (answer === "invalid") return false;
     if (answer === "conclusive") return supersededDisposition(call!) === r.disposition_sha256;
@@ -263,6 +264,7 @@ export async function operatorResolved(db: D1Database, r: Reservation, call: Ori
     .bind(r.recording_id, r.reservation_id).first<{ kind: string; evidence_json: string }>();
   if (event === null) return false;
   const evidence = JSON.parse(event.evidence_json) as unknown;
+  if (!call || (!original && (evidence as EndedEnrollment).reason !== OPERATOR_RELEASED)) return false;
   return (event.kind === ENDED_EVENT ? endedDisposition(call!, evidence as EndedEnrollment) : uploadDisposition(call!, evidence as UploadEvidence)) === r.disposition_sha256;
 }
 
@@ -276,8 +278,9 @@ export async function resolveRecognition(db: D1Database, namespace: string,
   const outcome = async (alreadyResolved: boolean): Promise<RecoveryResult | null> => {
     const row = await primary().prepare("SELECT * FROM shared_recognition_reservations WHERE reservation_id=? AND namespace=?").bind(id, namespace).first<Reservation>(),
       call = await primary().prepare("SELECT * FROM shared_recognition_original_calls WHERE reservation_id=?").bind(id).first<OriginalCall>();
-    return row && await operatorResolved(db, row, call) ? { reservationId: id, dispositionSha256: row.disposition_sha256!, alreadyResolved,
-      recordedAt: (await recordedEvent(db, namespace, id, "resolved"))?.created_at ?? null } : null;
+    const recorded = await recordedEvent(db, namespace, id, "resolved");
+    return row && (await operatorResolved(db, row, call) || (row.state === "cancelled" && recorded)) ? { reservationId: id,
+      dispositionSha256: row.disposition_sha256!, alreadyResolved, recordedAt: recorded?.created_at ?? null } : null;
   };
   await requireGateHistory(db);
   const o = await observe(db, namespace);
@@ -289,7 +292,7 @@ export async function resolveRecognition(db: D1Database, namespace: string,
   }
   const released = releaseOf(o, now) === reviewed.evidenceSha256;
   insist(released || evidenceOf(o) === reviewed.evidenceSha256, "recognition_recovery_evidence_changed", 409);
-  if (released && o.reservation!.state === "enrollment_pending") {
+  if (released && o.reservation!.state !== "identification_unknown") {
     const done = await releaseEnrollment(db, namespace, o, now) && await outcome(false);
     // A worker is at it, or it moved on. Nothing or everything was written.
     insist(done, "recognition_recovery_evidence_changed", 409);

@@ -13,7 +13,7 @@ import { providerJson, type ProviderResponse } from "../moderation/provider-http
 
 export type AnswerCause = "service" | "song" | "clear";
 interface Row {
-  request: "upload" | "check" | "any";
+  request: "lookup" | "upload" | "check" | "any";
   statuses?: readonly number[];
   /** Codes in the body of a successful answer. */
   codes?: readonly number[];
@@ -23,9 +23,12 @@ interface Row {
 }
 export const PROVIDER_ANSWERS: readonly Row[] = [
   { request: "any", statuses: [401, 402, 403, 404, 405, 429], cause: "service", stored: false },
+  // The first lookup of a song: a match, no match, or no fingerprint.
+  { request: "lookup", codes: [0, 1001, 2004], cause: "clear", stored: false },
   { request: "upload", statuses: [400, 411, 413, 415, 422], cause: "clear", stored: false },
   // A conflict is about this file, and it may be there already.
   { request: "upload", statuses: [409], cause: "song", stored: true },
+  // Unless it names nothing that counts: then it is the same as 1001.
   { request: "check", codes: [0], cause: "clear", stored: true },
   // No match, or no fingerprint: this file is not heard yet.
   { request: "check", codes: [1001, 2004], cause: "song", stored: true },
@@ -52,11 +55,7 @@ export const LONGEST_PAUSE_MS = 10 * 60_000;
 export const servicePause = (failures: number) =>
   Math.min(LONGEST_PAUSE_MS, Math.max(150_000, 2 * 60_000 * 2 ** Math.min(10, Math.max(0, failures - 1))));
 
-/** Answers to the lookup before a song has a recording that are repeated by
- * themselves, besides 5xx and a success that is not JSON. */
-export const REPEATED_LOOKUP = { statuses: [401, 403, 429], codes: [3003] } as const;
-
-export function providerAnswer(request: "upload" | "check", receipt: ProviderResponse): { cause: AnswerCause; stored: boolean } {
+export function providerAnswer(request: "lookup" | "upload" | "check", receipt: ProviderResponse): { cause: AnswerCause; stored: boolean } {
   const rows = PROVIDER_ANSWERS.filter((row) => row.request === request || row.request === "any"),
     known = rows.find((row) => row.statuses?.includes(receipt.status));
   if (known) return known;

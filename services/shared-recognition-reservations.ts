@@ -5,7 +5,7 @@ import { acceptedIntent, recognitionProfile, reservationId, type AcceptedIntent,
 import { RecognitionStore } from "../packages/recognition/store.ts";
 import { DAILY_SONGS, ReservationStore, type ReservationSnapshot } from "../packages/recognition/reservation-store.ts";
 import {ENOUGH_HEADER,ENOUGH_IDENTIFIED,ORIGINAL_UNRESOLVED, signReservation, type ReservationReceipt} from "../packages/recognition/reservation-receipt.ts";
-import { LOOKUP_REPEAT_DELAYS_MS, lookupRepeat, originalDisposition, type OriginalIdentification } from "../packages/recognition/original-identification.ts";
+import { LOOKUP_REPEAT_DELAYS_MS, lookupRepeat, NO_ANSWER, originalDisposition, type OriginalIdentification } from "../packages/recognition/original-identification.ts";
 import { ABANDONED_AFTER_MS, refuseUnresolved, UNANSWERED_AFTER_MS } from "../packages/recognition/operator-recovery.ts";
 import { isOfCommunity, ofCommunity } from "../packages/recognition/provider-answers.ts";
 import { endFailedEnrollment } from "../packages/recognition/failed-enrollment.ts";
@@ -122,8 +122,13 @@ export function sharedReservationService(ports:SharedReservationPorts) {
       if(!await s.roomToday(id,dailySongs,now())) return "catalog_pending";
     }
     else if(r.state==='identification_unknown') {
+      let saved=await s.call(id);
+      if(saved?.state==='unknown'&&now()-saved.started_at>=UNANSWERED_AFTER_MS) {
+        await s.received(id,saved.operation_id,NO_ANSWER,now());
+        saved=await s.call(id);
+      }
       if(await refused(s,r)) return 'held';
-      const saved=await s.call(id),again=saved?lookupRepeat(saved,now(),r.catalog_revision):null;
+      const again=saved?lookupRepeat(saved,now(),r.catalog_revision):null;
       if(saved&&again&&again.kind!=='none') await s.yieldWaiting(id,saved);
       if(again?.kind==='waiting') return "catalog_pending";
       if(again?.kind==='due') await s.requireOpen(id);
