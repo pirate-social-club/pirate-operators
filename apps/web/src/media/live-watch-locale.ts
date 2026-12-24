@@ -20,6 +20,10 @@ const liveWatchEn = {
   postLoadFailed: "This post could not be loaded here.",
   preparingVideo: "Preparing live video",
   preparingRecording: "Preparing recording",
+  micOff: "Mic off",
+  backToLive: "Back to live",
+  replay: "Replay",
+  availableUntil: "Available until {time}",
 } as const;
 
 export type LiveWatchStatusKey = keyof typeof liveWatchEn;
@@ -38,6 +42,10 @@ const liveWatchAr: MessageCatalog<LiveWatchStatusKey> = {
   postLoadFailed: "تعذّر تحميل هذا المنشور هنا.",
   preparingVideo: "جارٍ تجهيز البث المباشر",
   preparingRecording: "جارٍ تجهيز التسجيل",
+  micOff: "الميكروفون مغلق",
+  backToLive: "العودة إلى البث المباشر",
+  replay: "إعادة البث",
+  availableUntil: "متاحة حتى {time}",
 };
 
 export function liveWatchStatusCatalog(
