@@ -10,7 +10,7 @@ import { setTimeout as pause } from "node:timers/promises";
 import type { KeyObject } from "node:crypto";
 import type { Writable } from "node:stream";
 import { backup, DatabaseSync } from "node:sqlite";
-import { DATABASES, FILES, leftOutReason, NEEDED_KEYS, NEEDED_RECORDS, type CopyRoot } from "./community-copy-files.ts";
+import { DATABASES, FILES, leftOutReason, NEEDED_KEYS, NEEDED_RECORDS, RENEWED, type CopyRoot } from "./community-copy-files.ts";
 import { copyWriter, databaseWhole, REPORT } from "./community-copy-format.ts";
 import { privateDirectory } from "./backend-state.ts";
 import { PUBLIC_RETENTION_MS } from "../../packages/community-media/validation.ts";
@@ -351,6 +351,8 @@ export async function writeCommunityCopy(input: {
         .map(([object, reason]) => ({ object, reason }));
       if (indexGone) notComplete.push({ object: `state/${OBJECTS}`, reason: "the index of all media is missing on the server" });
       for (const object of unnamed) notComplete.push({ object, reason: "the site's index of media does not name it" });
+      if (files.some(row => row.name.startsWith("state/") && RENEWED.test(row.name.slice("state/".length))))
+        notComplete.push({ object: "publishing permission", reason: "it was renewed, and a return cannot bring such a site back yet" });
       // Setup makes this key once. A new one needs a new record at the name.
       const { handshake } = input.policy;
       for (const what of ["key", "certificate"] as const) {

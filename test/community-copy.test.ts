@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { Writable } from "node:stream";
 import { DatabaseSync } from "node:sqlite";
 import { basename, join } from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { Miniflare } from "miniflare";
 import { copyWriter, readPublicKey } from "../deploy/linux/community-copy-format.ts";
 import { clearCopyWork, writeCommunityCopy } from "../deploy/linux/community-copy.ts";
@@ -50,6 +50,10 @@ const NEVER_FOLDERS = {
 const KEPT = {
   "state/installation-owner.json": "{}",
   "state/inputs/publisher.hex": "publisher-key",
+  "state/inputs/operator.hex": "operator-key",
+  "state/inputs/live-feed.hex": "live-feed-key",
+  "state/inputs/upstream-ca.crt": "certificate",
+  "keys/issuer/issuer-public.json": "{}",
   "state/wizard/telegram-bot/state.json": "{}",
   "state/plans/web2-original.json": "{\"original\":true}",
   "keys/issuer/issuer-ed25519.pkcs8.der": "issuer-key",
@@ -505,12 +509,13 @@ test("no copy without the community's own database, a key that setup made or a r
   });
   await rm(join(folder, "state/data/db/other"), { recursive: true });
   for (const path of ["keys/roles/channel.bin", "keys/roles/media.bin", "keys/roles/speech.bin", "keys/roles/publisher.bin",
-    "keys/issuer/issuer-ed25519.pkcs8.der"]) {
+    "keys/issuer/issuer-ed25519.pkcs8.der", "state/inputs/operator.hex", "state/inputs/live-feed.hex"]) {
     await rm(join(folder, path));
     await refused("copy_key_missing", { path });
     await put(folder, { [path]: "key" });
   }
   for (const [path, named] of [["setup/public/identities.json"], ["state/wizard/web2-wizard-original.json"],
+    ["keys/issuer/issuer-public.json"], ["state/inputs/upstream-ca.crt"],
     ["setup/public/host-0123456789abcdef/provision.json", "setup/public/host-*/provision.json"]] as [string, string?][]) {
     await rm(join(folder, path));
     await refused("copy_record_missing", { path: named ?? path });
@@ -568,6 +573,45 @@ test("no copy without the community's own database, a key that setup made or a r
   await database(index, lives.map(folder => store(`${folder}/swarm-version/00000002/live.m3u8`)).join(""));
   assert.deepEqual(await missing(), [], "all of it is there");
   assert.deepEqual((await readdir(join(folder, "state"))).filter(name => name.startsWith("copy-work")), []);
+});
+
+/** A small site and its copies, made without the runtime. */
+async function smallSite(t: TestContext) {
+  const folder = await realpath(await mkdtemp(join(tmpdir(), "community-copy-")));
+  t.after(() => rm(folder, { recursive: true, force: true }));
+  await put(folder, KEPT);
+  const database = async (name: string, sql: string) => {
+    await mkdir(join(folder, name, ".."), { recursive: true, mode: 0o700 });
+    const db = new DatabaseSync(join(folder, name));
+    db.exec(sql);
+    db.close();
+  };
+  await database("state/data/db/one.sqlite", "CREATE TABLE native_application_original(n INTEGER); CREATE TABLE application_identity(n INTEGER)");
+  return { folder, database, notComplete: async () => (await copyAndOpen(folder, roomy, { keys: [], tokens: [] }, await mkdtemp(join(folder, "a-")))).done.notComplete };
+}
+
+// Way to fail: the site wrote into its new index by itself, so the index is not empty
+// and the copy says that nothing is missing. This is its own test, because an older
+// program already fails the one above at another place.
+test("an index that the site has made anew and filled does not hide the songs that are gone", async t => {
+  const { database, notComplete } = await smallSite(t);
+  await database("state/data/db/one.sqlite", "CREATE TABLE media_submissions(object_key TEXT,upload_state TEXT); INSERT INTO media_submissions VALUES('song/a','sealed')");
+  await database("state/data/objects/miniflare-R2BucketObject/index.sqlite",
+    "CREATE TABLE _mf_objects(blob_id TEXT,key TEXT,size INTEGER); INSERT INTO _mf_objects VALUES(NULL,'public-checked-state/v1/c.json',0)");
+  assert.deepEqual(await notComplete(), [{ object: "song/a", reason: "the site's index of media does not name it" }]);
+});
+
+// Ways to fail: the owner learns only at the return that no copy since the renewal can
+// come back; a site that was never renewed is told so.
+test("a copy of a site whose publishing permission was renewed says that it cannot come back", async t => {
+  const { folder, notComplete } = await smallSite(t);
+  assert.deepEqual(await notComplete(), []);
+  const told = [{ object: "publishing permission", reason: "it was renewed, and a return cannot bring such a site back yet" }];
+  for (const path of ["state/service/service-secrets/managed-inputs.json.renewal", "state/plans/web2-renewal-promotion.json"]) {
+    await put(folder, { [path]: "{}" });
+    assert.deepEqual(await notComplete(), told, path);
+    await rm(join(folder, path));
+  }
 });
 
 test("no copy without a key that the site is configured with, also when it goes after the last look at the folders", async t => {
@@ -632,6 +676,8 @@ test("the server's script finds the installation, takes its lock and works as th
       live: { enabled: true, feedKeyFile: join(state, "inputs/feed.key"), nodeAuthTokenFile: join(state, "inputs/writer.txt") } }) }),
     "state/inputs/feed.key": "feed-key", "state/inputs/writer.txt": MARKER,
     "state/inputs/publisher.hex": "publisher-key-marker",
+    "state/inputs/operator.hex": "operator-key", "state/inputs/live-feed.hex": "live-feed-key", "state/inputs/upstream-ca.crt": "certificate",
+    [`keys/${SITE}/issuer/issuer-public.json`]: "{}",
     [`keys/${SITE}/issuer/issuer-ed25519.pkcs8.der`]: "issuer-key-marker",
     ...Object.fromEntries(["channel", "media", "speech", "publisher"].map(name => [`keys/${SITE}/roles/${name}.bin`, "role-key"])),
     [`setup/${SITE}/public/identities.json`]: "{\"hostname\":1}",
