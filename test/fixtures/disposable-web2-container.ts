@@ -525,6 +525,8 @@ readyHandler = (req, res) => {
         ...(hasBody ? { body: Buffer.concat(chunks) } : {}),
       });
       synchronizeOperatorClock();
+      if (req.url === "/api/capabilities")
+        console.log(`capabilities asked with setup nonce: ${headers.get("x-pirate-setup-nonce") ?? "none"}`);
       if (method === "POST" && req.url === MAINTENANCE_TICK_PATH) {
         await linuxApplication.scheduled(
           { scheduledTime: Date.now(), cron: "", noRetry() {} },

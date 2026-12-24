@@ -1197,7 +1197,9 @@ export interface CommunityHealthObservation {
 }
 
 /** Read-only probe of /api/capabilities through the configured local HTTPS
- * ingress (loopback, Host/SNI/TLS validated for ingress.origin). Only a
+ * ingress (loopback, Host/SNI/TLS validated for ingress.origin). It always
+ * names itself as the setup's question, so that nothing the site keeps for its
+ * pages answers it: what it says decides about an activation. Only a
  * matching first-setup challenge may return a confirming 503. A ready
  * response requires HTTP 200 and boolean upload and publication flags. TLS/socket errors propagate natively;
  * invalid JSON or schema mismatches throw web2_publishing_capabilities_invalid. */
@@ -1207,8 +1209,7 @@ export async function inspectCommunityCapabilities(
   requestTimeoutMs = CAPABILITY_REQUEST_TIMEOUT_MS,
   activation?: ActivationReadback,
 ): Promise<CommunityCapabilitiesObservation> {
-  const nonce = activation
-    ? randomBytes(32).toString("hex") : undefined;
+  const nonce = randomBytes(32).toString("hex");
   const bytes =
     ingress.tls.kind === "local-fixture-ca"
       ? await readFile(
@@ -1233,10 +1234,8 @@ export async function inspectCommunityCapabilities(
         path: "/api/capabilities",
         headers: {
           Host: origin.host,
-          ...(nonce && activation ? {
-            "X-Pirate-Setup-Attachment": activation.attachment,
-            "X-Pirate-Setup-Nonce": nonce,
-          } : {}),
+          "X-Pirate-Setup-Nonce": nonce,
+          ...(activation ? { "X-Pirate-Setup-Attachment": activation.attachment } : {}),
         },
         timeout: requestTimeoutMs,
         signal,
@@ -1252,7 +1251,7 @@ export async function inspectCommunityCapabilities(
         res.once("error", reject);
         res.once("end", () => {
           void (async () => {
-            if (res.statusCode === 503 && nonce && activation) {
+            if (res.statusCode === 503 && activation) {
               const proof = hashJson({ ...activation, nonce });
               try {
                 if (canonical(JSON.parse(body)) === canonical({ error: "community_registration_confirming", proof }))

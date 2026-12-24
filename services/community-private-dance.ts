@@ -53,6 +53,7 @@ import {
 import type { MediaIntent } from "../packages/community-media/contracts.ts";
 import { MAX_MEDIA_BYTES, readMediaBody } from "../packages/community-media/validation.ts";
 import type { CommunityDanceCapability } from "../packages/community/application-api.ts";
+import type { RequestTiming } from "./request-timing.ts";
 
 /** Account authority is separate from the song and consent checks. This port uses
  * a signed-in community account (an account row with a MOSS 6343 binding, made
@@ -249,10 +250,11 @@ export class CommunityPrivateDance {
     context: AuthContext,
     headers: Headers,
     reuse?: PublicClipReuse,
+    measure: RequestTiming["measure"] = (_name, work) => work(),
   ) {
     this.media.reuse = reuse;
     try {
-      return await this.answer(request, context, headers, reuse);
+      return await this.answer(request, context, headers, reuse, measure);
     } finally {
       this.media.reuse = undefined;
     }
@@ -261,9 +263,12 @@ export class CommunityPrivateDance {
     request: Request,
     context: AuthContext,
     headers: Headers,
-    reuse?: PublicClipReuse,
+    reuse: PublicClipReuse | undefined,
+    measure: RequestTiming["measure"],
   ) {
-    await this.current?.();
+    /** Whether the community is still the one this answer began with. */
+    const check = async (name: string) => { await measure(name, async () => this.current?.()); };
+    await check("dance_opening");
     insist(
       context.communityId === this.communityId,
       "media_wrong_community",
@@ -281,11 +286,12 @@ export class CommunityPrivateDance {
         source3: this.source3,
         now: this.now,
         verdictPublisher: this.verdictPublisher,
+        measure,
       },
       context,
       headers,
     );
-    if (dance) { await this.current?.(); return dance; }
+    if (dance) { await check("dance_closing"); return dance; }
     let guardAccountId: string | null = null;
     let guardCaptureId: string | null = null;
     let guardPrivateMedia: PrivateMediaRetentionLookup | null = null;
@@ -358,7 +364,7 @@ export class CommunityPrivateDance {
     // A removal is saved by now. A chain that fails or moves on after that must
     // not make the answer late or say that it did not happen.
     const removal = request.method === "DELETE" || new URL(request.url).pathname.endsWith("/revoke");
-    if (!reuse && !(removal && response?.ok)) await this.current?.();
+    if (!reuse && !(removal && response?.ok)) await check("dance_closing");
     return response;
   }
 
