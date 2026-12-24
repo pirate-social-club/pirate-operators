@@ -52,9 +52,8 @@ export async function passLostPosts(
     const event = publicationEvent(log.args, reads.profile);
     if (marked.has(event.postId) || await lookedJustNow(db, communityId, event.postId, clock())) continue;
     const { timestamp } = await reads.client.getBlock({ blockNumber: log.blockNumber }),
-      { transactionHash } = log;
-    if (await manifestLost(event.manifestURI, Number(timestamp)))
-      lost.push({ event, transactionHash, job: await jobOf(primary, event.postId) });
+      { transactionHash } = log, stillLost = () => manifestLost(event.manifestURI, Number(timestamp));
+    if (await stillLost()) lost.push({ event, transactionHash, stillLost, job: await jobOf(primary, event.postId) });
   }
   for (let at = 0; at < lost.length; at += READS) {
     // Another gateway may still have it. Then it is shown like any other.
@@ -62,9 +61,13 @@ export async function passLostPosts(
       post,
       readable: await fetchPublicIpfs(post.event.manifestURI, post.event.manifestSha256, 1024 * 1024, reads.transport).then(() => true, () => false),
     })));
-    for (const { post, readable } of looks)
-      if (await filesGone(db, { communityId, postId: post.event.postId, jobId: post.job?.job_id }, readable, clock()))
-        await pass(post, ports, clock);
+    for (const { post, readable } of looks) {
+      const song = { communityId, postId: post.event.postId, jobId: post.job?.job_id };
+      if (!(await filesGone(db, song, readable, clock()))) continue;
+      // Its own run may have stored the same file in the present bucket meanwhile.
+      if (await post.stillLost()) await pass(post, ports, clock);
+      else await filesGone(db, song, true, clock());
+    }
     if (looks.some(({ readable }) => !readable)) return; // The next run goes on.
   }
 }
@@ -72,6 +75,7 @@ export async function passLostPosts(
 interface Post {
   event: ReturnType<typeof publicationEvent>;
   transactionHash: string;
+  stillLost: () => Promise<boolean>;
   job: Awaited<ReturnType<typeof jobOf>>;
 }
 

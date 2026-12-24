@@ -40,7 +40,7 @@
 // was lost as well. Only the recognition service can end that one.
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
-import { keccak256, type Address, type Hex } from "viem";
+import { keccak256, parseTransaction, type Address, type Hex } from "viem";
 import { canonical, hashJson, hashText } from "../packages/community/common.ts";
 import { postsAbi } from "../packages/community/post-chain.ts";
 import { VIDEO_PIN_PATH } from "../packages/community-media/video-pin.ts";
@@ -292,7 +292,7 @@ async function site(t: TestContext, { nativeOriginal = true, ownerWindowSeconds 
     await restoreReplacedPosts(posting(), { danceVerifier: verifier });
     assert.equal(chain.rpcMethods.length, before, "a settled site asks the chain nothing");
   };
-  return { f, chain, effects, client, db, settle, settleDance, restart, receipt, deliver, mark, undo, include, mine, song, phase, view, published,
+  return { f, chain, effects, client, db, minutesPass, settle, settleDance, restart, receipt, deliver, mark, undo, include, mine, song, phase, view, published,
     operation, unposted, installPolicy, unclaim, fees, unreadable, unremovable, feeOf, seen, author, communityId, video, show, withdraw, revision, dance, danceState, quiet };
 }
 
@@ -798,6 +798,58 @@ for (const state of ["lost", "lost, with the site stopped before its last send",
     assert.equal(shown.includes(postId), false);
     await s.quiet();
     assert.deepEqual([(await s.operation(id)).status, (await s.operation(id)).actual], ["failed", actual], "it stays ended and is paid for once");
+  });
+
+// Ways to fail: the site stops between the fee and the end of the song, or the song's
+// own run takes it back while the chain is asked. Then a song goes out with its fee
+// booked as 0, or one that goes out is called lost.
+for (const happens of ["the site stops after the first write", "its own run has it again"] as const)
+  test(`an unsent song of a gone bucket keeps its fee true when ${happens}`, { timeout: 600_000 }, async (t) => {
+    const s = await site(t), { db, chain, f: { application: { env } } } = s,
+      { id, hash, raw } = await s.song("sent and not confirmed"), kept = [...chain.contents];
+    await feedOf(s); // The index has the earlier songs, so the tick ends only this one.
+    await s.unclaim(hash);
+    await s.f.replaceStorage();
+    await communityScheduled(env).catch(() => {}); // The first look.
+    assert.notEqual(await s.phase(id), "failed");
+    await s.minutesPass();
+
+    // The write that ends the song or settles its fee, whichever is first.
+    let asked: string[] = [], met: string | null | undefined, stopped = false;
+    const alive = () => { if (stopped) throw new Error("the site has stopped"); },
+      DB = {
+        prepare(query: string) { alive(); asked.push(query); return db.prepare(query); },
+        withSession(constraint?: string) { alive(); return db.withSession(constraint); },
+        async batch(statements: D1PreparedStatement[]) {
+          alive();
+          const first = met === undefined && asked.some((query) => /SET status='(settled|failed)'/.test(query));
+          asked = [];
+          if (first) met = await db.prepare("SELECT lease_token FROM publication_jobs WHERE job_id=? AND lease_until<=?")
+            .bind(id, Date.now() + 60_000).first<string>("lease_token");
+          if (first && happens === "its own run has it again") {
+            await db.prepare("UPDATE publication_jobs SET lease_token='own-run',lease_until=? WHERE job_id=?").bind(Date.now() + 180_000, id).run();
+            await publisherNonce(db.withSession("first-primary"), chain.current().publisher, parseTransaction(raw).nonce!).claim(hash, "observe").run();
+          }
+          const results = await db.batch(statements);
+          if (first && happens === "the site stops after the first write") stopped = true;
+          return results;
+        },
+      } as unknown as D1Database;
+    await communityScheduled({ ...env, DB }).catch(() => {});
+    assert.equal(met, "files-lost:" + id, "the tick had taken this song to end it");
+    const ends = happens === "the site stops after the first write";
+    if (ends) for (const [cid, bytes] of kept) chain.contents.set(cid, bytes);
+    else {
+      assert.notEqual(await s.phase(id), "failed", "a song that its own run has is not called lost");
+      assert.equal((await s.operation(id)).fee, "reserved");
+    }
+    s.restart();
+    await s.settle("the song", async () => await s.phase(id) === "failed" && (await s.operation(id)).fee === "settled" && (ends || await back(s, hash)));
+    const included = await s.receipt(hash);
+    assert.equal(!!included, !ends, "it goes out only if its own run claimed the nonce");
+    assert.equal((await s.operation(id)).actual, included ? (included.gasUsed * included.effectiveGasPrice).toString() : "0");
+    assert.equal((await s.view(id)).errorCode, "publication_storage_replaced");
+    await s.published((await s.song("published")).id);
   });
 
 test("a song whose sound alone cannot be read goes out all the same", { timeout: 600_000 }, async (t) => {
