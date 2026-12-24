@@ -108,7 +108,7 @@ function checkout(publicPhase: "review" | "expired" | "preparing" = "review") {
         const body = () => req.postDataJSON() as Record<string, string>;
         if (!action) {
           const signedIn = role === "payer" || role === "other" ? payer : payers.get(link!);
-          return signedIn ? json({ payer: signedIn, csrf: "fixture-csrf" }) : json({ error: "session_required" }, 401);
+          return signedIn ? json({ payer: signedIn, csrf: "fixture-csrf", title: "Evening session" }) : json({ error: "session_required" }, 401);
         }
         if (action === "challenge") {
           challenges.set(link!, body().address!.toLowerCase());
@@ -117,7 +117,7 @@ function checkout(publicPhase: "review" | "expired" | "preparing" = "review") {
         if (action === "verify") {
           expect(body()).toEqual({ id: "a".repeat(64), signature: walletSignature });
           payers.set(link!, challenges.get(link!)!);
-          return json({ payer: payers.get(link!), csrf: "fixture-csrf" });
+          return json({ payer: payers.get(link!), csrf: "fixture-csrf", title: "Evening session" });
         }
         payers.delete(link!);
         return json({ signedOut: true });
@@ -760,8 +760,11 @@ test("a MOSS host invites, and an ordinary wallet in the same browser signs in, 
   await expect(button(tab, "Reserve")).toHaveCount(0);
   await button(card(tab), "Sign in").click();
   await expect(card(tab).getByText("0x2222…2222")).toBeVisible();
+  // What is paid for is named before anything is reserved.
+  await expect(card(tab).getByText("Evening session", { exact: true })).toBeVisible();
   expect(calls.filter(call => call.method === "personal_sign")).toHaveLength(1);
   await button(tab, "Use another wallet").click();
+  await expect(card(tab).getByText("Switch to it in your wallet, then sign in.")).toBeVisible();
   await button(card(tab), "Sign in").click();
   await button(tab, "Reserve").click();
   await expect(tab.getByText(/Ask the host for the payment link/)).toBeVisible();
@@ -775,9 +778,16 @@ test("a MOSS host invites, and an ordinary wallet in the same browser signs in, 
   await tab.goto("about:blank");
   await tab.goto(payment);
   // An invitation's session does not open a payment.
+  await expect(card(tab).getByText("Evening session", { exact: true })).toHaveCount(0);
   await button(card(tab), "Sign in to pay").click();
+  const named = card(tab).getByText("Evening session", { exact: true });
+  await expect(named).toBeVisible();
   await button(tab, "Pay").click();
+  await expect(card(tab).getByText("1 of 2")).toBeVisible();
+  await expect(named).toBeVisible();
   await button(tab, "Approve " + price).click();
+  await expect(card(tab).getByText("2 of 2")).toBeVisible({ timeout: 15_000 });
+  await expect(named).toBeVisible();
   await button(tab, "Pay " + price).click({ timeout: 15_000 });
   await expect(details(tab)).toHaveAttribute("href", purchaseUrl);
   expect(sends().map(tx => (tx as unknown as { from: string }).from)).toEqual([payer, payer]);
