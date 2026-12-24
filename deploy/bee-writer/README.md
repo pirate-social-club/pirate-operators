@@ -12,6 +12,7 @@ Start it with Node 24 and the path of one JSON settings file, at most 16 KiB. `p
 | `deniedBatches` | Batches no site may upload with. May be empty. |
 | `retainedBatches` | Optional. Batches the host already holds for another purpose. A new writer omits it. |
 | `sites` | One to 8 admitted sites. |
+| `viewerMbit` | Optional. What all viewers together may take of the line, in Mbit/s. Without it nothing holds them. |
 
 The proxy refuses uploads that name a retained or denied batch. It also refuses all uploads if the bindings file names a retained batch, because that batch should never have been bound. A host that holds batches worth keeping must list them: the proxy has no built-in list and cannot notice that one is missing.
 
@@ -21,7 +22,7 @@ The bindings file must exist before the first upload. The proxy never creates it
 
 Use a separate x86-64 Linux server with systemd and Python 3.11 or later. Ports 80 and 443 must be free, and both hostnames must already point to it. Port 1634 carries Bee's own traffic.
 
-Put four files in one payload directory: `bee` (2.8.5), `caddy` (2.11.9), `node` (24.18.1) and `bee-proxy.mjs`. The installer pins the SHA-256 of each one and downloads nothing. Then write a choices file:
+Put five files in one payload directory: `bee` (2.8.5), `caddy` (2.11.9), `node` (24.18.1), `bee-proxy.mjs` and `viewer-pieces.mjs`. The installer pins the SHA-256 of each one and downloads nothing. Then write a choices file:
 
 ```json
 {
@@ -66,7 +67,7 @@ The site always comes first:
 | Memory | 3 GB for Bee and the proxy together, without swap. When the server runs short, the kernel ends the writer first |
 | Processor | At most one and a half cores, and a small share when the site needs them |
 | Disk | One file of 8 GB, `/var/lib/pirate-writer-disk/bee.img`, reserved at installation. Bee and its temporary files can write nowhere else |
-| Network | 5 MB a second in each direction for Bee's own traffic. Viewers of a Live come through the site's Caddy and are not counted |
+| Network | 5 MB a second in each direction for Bee's own traffic with Swarm. Viewers of a Live together get three quarters of the line (`lineMbit`), without those 5 MB |
 | Order | The writer starts after the site and never holds it up. If it is away, its two names answer 502 and only Live is away |
 
 The installer refuses a server with less than 8 GB of memory, or without 20 GB free before the site is installed. With the site that comes to 4 cores, 8 GB of memory and 40 GB of disk. These numbers are calculated from the limits. How much Bee really uses has not been measured.
@@ -89,6 +90,12 @@ What happens to the writer:
 | The site comes back from its copy on a new server | It needs a new writer with the same two names. [What that means for paid Lives](../../docs/self-hosting/community-return.md#what-is-lost) |
 | The site is removed and installed again | It stays, with its key and its storage. Setup gives it the new site's values |
 | The server is lost | There is no command yet that brings a writer back. Keep the copy: it holds the key and the record of paid batches. Never start two nodes with one key, and do not go on uploading to a batch from before, because Bee's own count of it is lost |
+
+## Viewers
+
+The proxy reads each piece of a Live from Bee once, gives it to everybody who asks, and keeps it for a minute. All pieces together take at most 64 MiB of memory.
+
+There are only as many places as can each get 1.2 Mbit/s, the rate of the picture, and never more than 512. A viewer without a place gets 503. The player then asks for the same piece again and keeps playing from what it already has. [The guide](../../docs/BARE-SERVER-GUIDE.md#how-many-people-can-watch) says how many people a line can take.
 
 ## Lost or damaged binding file
 

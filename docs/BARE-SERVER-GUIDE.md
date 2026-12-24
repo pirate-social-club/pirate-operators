@@ -384,14 +384,15 @@ Do this before the setup program, because the writer first reads the Gnosis chai
    curl --fail --location --output bee https://github.com/ethersphere/bee/releases/download/v2.8.5/bee-linux-amd64
    ```
 
-3. Write `writer.json` there. `site` is the hostname of the community.
+3. Write `writer.json` there. `site` is the hostname of the community. `lineMbit` is how fast this server can send, in Mbit/s, at least 100. Take it from the provider’s offer, and the smaller number if there are two. It decides [how many people can watch](#how-many-people-can-watch).
 
    ```json
    {
      "site": "community.example",
      "writerHost": "swarm-writer.community.example",
      "gatewayHost": "swarm-gateway.community.example",
-     "gnosisRpcUrl": "https://gnosis-rpc.example"
+     "gnosisRpcUrl": "https://gnosis-rpc.example",
+     "lineMbit": 500
    }
    ```
 
@@ -425,6 +426,21 @@ Do this before the setup program, because the writer first reads the Gnosis chai
    ```
 
    If `sudo` on the server asks for a password, this cannot work from outside. Then log in to the server, run `sudo -v`, run the same block there without `ssh ADMIN@SERVER`, fetch the file with `scp` and delete it on the server.
+
+#### How many people can watch
+
+A viewer needs 1.2 Mbit/s. All viewers together get three quarters of the line, less 40 Mbit/s that the storage writer may use itself, so the site always keeps a quarter.
+
+| `lineMbit` | People at the same time, about |
+| --- | --- |
+| 100 | 20 |
+| 250 | 90 |
+| 500 | 200 |
+| 1000 | 400 |
+
+All Lives and replays on this server count together. The table keeps a fifth in reserve for people who open the page at the same moment. When all places are taken, a player waits and asks again, so the picture can stop for some. The proxy was tested with 200 viewers and a stand-in for the storage. The rest is calculated, and nothing was measured on a real server yet.
+
+To change `lineMbit` later, correct `writer.json` and run the command of step 4 again, but not during a Live.
 
 The writer never stops the site. [Its limits, and what a restart, an upgrade or a lost server does to it](../deploy/bee-writer/README.md#beside-the-site-on-one-server), are on its own page.
 
@@ -1889,9 +1905,9 @@ Skip this without Live. It covers storage paid for each stream. With storage you
 
 An order buys eight days of storage, and the site needs at least 96 hours left at the start, so pay less than four days before the event. The payer needs a direct browser wallet on Gnosis, chain `100`, with real xBZZ for the storage and a little xDAI for fees. Both are bought on public exchanges, and the amount is shown in the order. The payer signs in on the invitation and on the payment link with that same wallet, not with the site’s signing window. Never send xBZZ or xDAI to the address a member or the host signs in with: it cannot be spent on Gnosis. Browser tests with a simulated wallet cover this, and nobody has paid this way with real funds yet, so try it before you agree on a date.
 
-1. The host signs in with the `hostWallet` account and opens the site’s live page. Under “Set up a live stream”, enter a title and choose “Create invitation”.
-2. The payer opens the invitation link in the browser that has the wallet, signs in with it and chooses “Reserve”, and the host chooses “Check reservation”. A host who pays opens the link too, in the same browser or on another device, and stays signed in as host.
-3. The host chooses “Show payment link”, then “Copy payment link”, and sends it to the payer, or opens it where the paying wallet is. The quote lasts 10 minutes, so everyone should be present.
+1. The host signs in with the `hostWallet` account and opens the site’s live page. Enter a title, choose “Continue to payment”, then “Copy link”.
+2. The payer opens the invitation link in the browser that has the wallet, signs in with it and chooses “Reserve”, and the host’s page then shows the price by itself. A host who pays opens the link too, in the same browser or on another device, and stays signed in as host.
+3. The host chooses “Copy payment link” and sends it to the payer, or opens it where the paying wallet is. The quote lasts 10 minutes, so everyone should be present.
 4. The payer opens the link and signs in with the wallet once more, because each link has its own sign-in. If the page says “Connect a wallet”, “Wrong account” or “Switch to Gnosis”, the payer puts that right first. The payer then chooses “Pay”. The price is shown rounded up; the wallet shows the exact amount. Keep the page open and visible.
 5. The payer chooses “Approve … xBZZ”. The page waits for the approval by itself and then offers “Pay … xBZZ”. Never send tokens to the contract by hand.
 6. After the purchase is sent, the page checks it by itself, because both Gnosis endpoints must agree that it is final. Wait for “Paid”. If the page shows “Check again” after 5 minutes, it still checks once a minute, and the button checks at once. Never pay again.

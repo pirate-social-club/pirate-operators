@@ -120,3 +120,29 @@ test("the raised speech units of the copy go into what setup composes", async (t
   assert.deepEqual((await facts({ names, speechUnits })).speechUnits, speechUnits);
   assert(!("speechUnits" in await facts({ names })));
 });
+
+// Ways to fail: a return stops although the money arrives; it goes on without it; the owner is not
+// told where, on which chain and how much; one failed read ends the wait; a first setup waits too.
+test("a return that is short of money says what is missing and goes on once it is there", async (t) => {
+  const address = "0x" + "a".repeat(40), minimumWei = "100000000000000";
+  const row = (balanceWei: string) => [{ name: "publisher", address, minimumWei, chainId: 6343, balanceWei, funded: BigInt(balanceWei) >= BigInt(minimumWei) }];
+  // An answer of null is a failed read. The last answer stays. The clock is invented, the waiting is the program's.
+  const funded = (choices: object, ...answers: unknown[]) => step(t, `import time
+    clock = [0]
+    time.monotonic, time.sleep = lambda: clock[0], lambda seconds: clock.__setitem__(0, clock[0] + seconds)
+    def node(script, *args, **options):
+        answer = given["answers"].pop(0) if len(given["answers"]) > 1 else given["answers"][0]
+        if answer is None: raise m.Stop("command_failed")
+        return answer
+    s.node = node
+    print(json.dumps({"rows": s.funded(), "waited": clock[0]}))`, { choices, answers });
+  const [said, done, ...more] = await funded(returning, row("40000000000000"), null, row("40000000000000"), row(minimumWei));
+  assert.deepEqual([said.status, said.address, said.chainId, said.missingWei], ["awaiting_funding", address, 6343, "60000000000000"]);
+  assert(said.next.includes(`Send at least 0.00006 test ETH on chain 6343 to ${address}.`) && said.next.includes("goes on by itself"));
+  assert.deepEqual([done, more], [{ rows: row(minimumWei), waited: 90 }, []]);
+  assert.deepEqual(await funded(returning, row(minimumWei)), [{ rows: row(minimumWei), waited: 0 }]);
+  const last = (await funded(returning, row("0"))).at(-1);
+  assert.deepEqual([last.status, last.missingWei], ["awaiting_funding", minimumWei]);
+  assert(last.next.endsWith("Then run the same command again."));
+  assert.deepEqual(await funded({}, row("0")), [{ status: "awaiting_funding", accounts: row("0") }]);
+});

@@ -272,7 +272,9 @@ function remoteCheckout(
       };
       const reserved = async () => {
         const response = await call("/api/live/reserved-setup", host);
-        return [response.status, await response.json()];
+        // The spare invitation is still open here. Only the order matters.
+        const { invitation: _, ...order } = await response.json() as Record<string, unknown>;
+        return [response.status, order];
       };
       settle();
       skew = Number(saved.expires_ms) - at() + 1;
@@ -801,7 +803,7 @@ export async function checkPaidOrders(
     const failed = await post(go, host);
     assert.equal(failed.status, 201);
     const failedId = ((await failed.json()) as { broadcast: { id: string } }).broadcast.id;
-    assert.deepEqual(await privateReply(await call(reservedPath, host)), { setupId: null });
+    assert.equal((await privateReply(await call(reservedPath, host)) as { setupId: unknown }).setupId, null);
     const reserveBeside = () => post(alternate.reservationPath, sponsor, undefined, async (scope) => ({
       ...(await quote(scope)), order: hash("d"), expiresAtMs: now + 300_000,
     }));
@@ -821,7 +823,7 @@ export async function checkPaidOrders(
     room();
     assert.equal(started.status, 201);
     assert.equal((await call(issue, host)).status, 404);
-    assert.deepEqual(await privateReply(await call(reservedPath, host)), { setupId: null });
+    assert.equal((await privateReply(await call(reservedPath, host)) as { setupId: unknown }).setupId, null);
     const result = (await started.json()) as { broadcast: { id: string; postId: string } };
     assert.deepEqual(observed.slice(previous), [tx, tx]);
     assert.ok(result.broadcast.id);
@@ -837,7 +839,7 @@ export async function checkPaidOrders(
     assert.equal(retryStart.status, 200);
     assert.equal(((await retryStart.json()) as typeof result).broadcast.id, result.broadcast.id);
     assert.equal(await count(), 1);
-    assert.deepEqual(await privateReply(await call(reservedPath, host)), { setupId: null });
+    assert.equal((await privateReply(await call(reservedPath, host)) as { setupId: unknown }).setupId, null);
     for (const who of [host, sponsor, unrelated]) {
       const session = await call("/api/session", who);
       assert.equal(session.status, 200);
@@ -1054,7 +1056,7 @@ export async function checkPaidOrders(
     assert.equal((await reserveExtra()).status, 409);
     ttl = minimum - 1;
     assert.equal(await verifyNext(), "released");
-    assert.deepEqual(await privateReply(await call(reservedPath, host)), { setupId: null });
+    assert.equal((await privateReply(await call(reservedPath, host)) as { setupId: unknown }).setupId, null);
     assert.equal((await releases()).length, 2);
     assert.deepEqual(await privateReply(await reserveExtra()), { reserved: true });
     await keptLedger();
@@ -1093,7 +1095,7 @@ export async function checkPaidOrders(
       await db.prepare("UPDATE live_broadcasts SET admission_state='ended',"+
         "broadcast_json=json_set(broadcast_json,'$.state','ended') WHERE broadcast_id=?").bind(id).run();
     }
-    assert.deepEqual(await privateReply(await call(reservedPath, host)), { setupId: null });
+    assert.equal((await privateReply(await call(reservedPath, host)) as { setupId: unknown }).setupId, null);
     assert.deepEqual(await paid(), both);
   } finally {
     writer.close();

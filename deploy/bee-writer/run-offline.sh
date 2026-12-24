@@ -17,6 +17,6 @@ exec 9< <(printf '%s\n' "$store")
 exec bwrap --unshare-net --unshare-pid --die-with-parent --ro-bind / / --dev /dev --proc /proc \
   --tmpfs /tmp --size 1048576 --tmpfs /tmp/full --perms 0700 --tmpfs /tmp/ro \
   --perms 0600 --file 9 /tmp/ro/batch-bindings.json --remount-ro /tmp/ro \
-  --ro-bind "$node" /tmp/node --ro-bind "$here" /tmp/package --ro-bind "$proxy" /tmp/proxy.mjs \
+  --ro-bind "$node" /tmp/node --ro-bind "$here" /tmp/package --ro-bind "$proxy" /tmp/proxy.mjs --ro-bind "$here/viewer-pieces.mjs" /tmp/viewer-pieces.mjs \
   --chdir /tmp --clearenv --setenv PATH /usr/bin:/bin --setenv PROXY_UNDER_TEST /tmp/proxy.mjs \
   /tmp/node --test-reporter=spec /tmp/package/test-bee-proxy-offline.mjs
