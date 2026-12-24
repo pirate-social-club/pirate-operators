@@ -5,7 +5,8 @@ import { Type } from "../design-system.ts";
 import { DeferredFeatureBoundary } from "../ui/deferred-feature-boundary.tsx";
 import { SignedOut } from "../ui/page-states.tsx";
 
-const LazyRewardWallet = lazy(() => import("./rewards.tsx"), {
+export const loadRewardWallet = () => import("./rewards.tsx");
+const LazyRewardWallet = lazy(loadRewardWallet, {
   export: "LiveRewardWallet",
 });
 const LazyRewardOperator = lazy(() => import("./reward-operator.tsx"), {

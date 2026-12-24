@@ -157,7 +157,7 @@ export function DanceSongPage(props: DanceSongPageProps) {
   /** The last question counts, whichever answer comes first. */
   async function askToCreate(signal: AbortSignal) {
     const asked = ++question;
-    const allowed = props.canCreateDance && props.onCreateDance
+    const allowed = props.canCreateDance
       ? await props.canCreateDance(props.songKey, signal).catch(() => false)
       : false;
     if (alive && asked === question && !signal.aborted) setCanCreate(allowed);
@@ -419,9 +419,9 @@ export function DanceSongPage(props: DanceSongPageProps) {
     },
   );
   // The right to post can come or go while the page is open. Before the first
-  // load there is nothing to ask again.
+  // load there is nothing to ask again. New dance also waits for onCreateDance.
   createEffect(
-    () => Boolean(props.canCreateDance && props.onCreateDance),
+    () => Boolean(props.canCreateDance),
     () => {
       if (request && !request.signal.aborted) void askToCreate(request.signal);
     },

@@ -2828,6 +2828,12 @@ async function communityFetchBusiness(
             checkRelease(),
             checkRewards(),
           ]);
+      // Which wallet page to open, never whether a prize may be claimed or paid.
+      let rewardsPage = !web2 && !!env.REWARDS_PROFILE_JSON;
+      if (forOpening && web2 && privatePractice?.activities.rewards) {
+        try { requirePrivateRewards(env, privatePractice); rewardsPage = true; }
+        catch { /* The full answer decides. */ }
+      }
       let privateStudy=false;
       if(web2 && privatePractice?.activities.study) {
         try { requirePrivateStudy(env,config,privatePractice); privateStudy=true; }
@@ -2844,6 +2850,7 @@ async function communityFetchBusiness(
         ...(danceCapability ? { dance: danceCapability } : {}),
         ...(danceSongs ? { danceSongs } : {}),
         ...((!web2 && !forOpening && env.REWARDS_PROFILE_JSON) || privateRewards ? { rewards: true } : {}),
+        ...(forOpening && rewardsPage ? { rewardsPage: true as const } : {}),
         study: web2 ? privateStudy : studyAvailable(env, config),
         ...(privateStudy ? {studyRuntime:"private-v5" as const} : {}),
         schema: "pirate.community-capabilities/1",

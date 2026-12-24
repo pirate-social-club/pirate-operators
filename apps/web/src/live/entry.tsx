@@ -28,9 +28,10 @@ import { sameValues } from "./same-values.ts";
 import { GateState } from "./gate-state.tsx";
 import { pageGate, type PageRoute } from "./page-state.ts";
 import { forgetNotOpen, watchForOpening } from "./open-watch.ts";
-import { asksWhichAccount, forgetSignIn, rememberSignIn } from "./last-sign-in.ts";
+import { dropEarly, readEarly } from "./early-read.ts";
+import { asksWhichAccount, forgetSignIn, maySignedIn, rememberSignIn } from "./last-sign-in.ts";
 import { SignInSheet, type SignInSheetState } from "./sign-in-sheet.tsx";
-import { isWalletPage, WalletPage } from "./wallet-page.tsx";
+import { isWalletPage, loadRewardWallet, WalletPage } from "./wallet-page.tsx";
 import {
   createSignInAttemptGuard,
   SignInCancelledByUser,
@@ -108,10 +109,12 @@ import { DancePageLoading, danceLoadingKind } from "../dance/dance-page.tsx";
 /** The server's code while a new community waits to open. */
 const NOT_OPEN = "community_registration_confirming";
 
-const LazyLearningPageMount = lazy(() => import("./learning-pages.tsx"), {
+const learningPages = () => import("./learning-pages.tsx");
+const dancePages = () => import("./dance-pages.tsx");
+const LazyLearningPageMount = lazy(learningPages, {
   export: "LearningPageMount",
 });
-const LazyDancePageMount = lazy(() => import("./dance-pages.tsx"), {
+const LazyDancePageMount = lazy(dancePages, {
   export: "DancePageMount",
 });
 const LazyChooseHandle = lazy(() => import("../shell/choose-handle.tsx"), {
@@ -1129,6 +1132,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       before?.authorId !== next?.authorId ||
       before?.csrf !== next?.csrf
     ) {
+      if (before) dropEarly();
       invalidateDance();
       composerRuntime.invalidate();
       actionOwner.clear();
@@ -1487,7 +1491,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     if (!capabilities()) setCapabilitiesReady(false);
     const sessionTask = refreshSession();
     void refreshCapabilities(gen);
-    if (!walletPage && !capabilities()) void readOpeningCapabilities(gen);
+    if (!capabilities()) void readOpeningCapabilities(gen);
     try {
       await loadPublicCommunity(gen);
       if (gen === bootGeneration) {
@@ -1662,6 +1666,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       }
     }
     sessionRead++;
+    dropEarly();
     invalidateDance();
     composerRuntime.invalidate();
     toast.clear();
@@ -1754,6 +1759,18 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   if (!walletPage) {
     earlyPublic = readPublic();
     for (const answer of earlyPublic) answer.catch(() => undefined);
+  }
+  // An address that names a practice, a dance or the wallet needs that page's
+  // code, and a member's own first read. Neither waits for the other answers.
+  const early = (load: () => Promise<unknown>) => void load().catch(() => undefined);
+  if (location.pathname === "/wallet") early(loadRewardWallet);
+  else if (initialDance.kind === "dance") {
+    early(dancePages);
+    if (maySignedIn()) readEarly("/api/profile/owner");
+  } else if (opening()) {
+    early(learningPages);
+    if (initialPractice.kind === "study" && maySignedIn())
+      readEarly(`/api/study/song?postId=${encodeURIComponent(initialPractice.postId)}`);
   }
   // Initial boot does not hold the user-action busy flag so startup never spins Post.
   // It starts once the page is built: a read writes state as it begins.
@@ -2722,7 +2739,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           pathname={location.pathname}
           session={settling() ? null : session()}
           ready={sessionReady()}
-          rewards={capabilities()?.rewards ?? (capabilities() ? false : null)}
+          rewards={capabilities()?.rewards ?? (capabilities() ? false : shownCapabilities()?.rewardsPage ?? null)}
           rewardsReady={capabilitiesReady()}
           canSignIn={signInAvailable()}
           busy={busy() || settling()}
@@ -2762,6 +2779,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                 boot()?.communityId ?? "",
               )}
               loading={!boot() || (!canShow() && !activityCapabilities()) || sessionStatus() === "pending"}
+              postsVideos={shownCapabilities()?.publicVideo === true}
               onCreateDance={
                 videoPublishing() ? openNewDanceComposer : undefined
               }

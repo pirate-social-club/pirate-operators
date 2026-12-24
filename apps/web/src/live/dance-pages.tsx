@@ -17,6 +17,8 @@ export function DancePageMount(props: {
   capability: CommunityDanceCapability | null;
   loading: boolean;
   resolveSongPostId?(songKey: string): string | null;
+  /** Known before onCreateDance, which waits for the full answer. */
+  postsVideos?: boolean;
   onCreateDance?(postId: string): void;
   onOpenQueue?(): void;
   onBack(): void;
@@ -85,6 +87,7 @@ export function DancePageMount(props: {
           maximumBytes={owner.maximumBytes}
           profile={owner.profile}
           resolveSongPostId={props.resolveSongPostId}
+          postsVideos={props.postsVideos}
           onCreateDance={props.onCreateDance ? postId => { if (owns()) props.onCreateDance!(postId); } : undefined}
           onOpenQueue={props.onOpenQueue ? () => { if (owns()) props.onOpenQueue!(); } : undefined}
           onBack={() => { if (owns()) props.onBack(); }}
