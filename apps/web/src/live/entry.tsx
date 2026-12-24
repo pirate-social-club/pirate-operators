@@ -794,6 +794,10 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         last?.postId === postId ? state && { postId, state } : last);
     readLinkedSong(postId).then(() => settle(), () => settle("failed"));
   }
+  const linkedSong = () => {
+    const lookup = songLookup();
+    return lookup && { state: lookup.state, retry: () => lookUpSong(lookup.postId, true) };
+  };
   function withLinkedSongs(shown: CommunityFeed): CommunityFeed {
     const older = [...linkedSongs.values()].filter(({ manifest }) =>
       !shown.posts.some((post) => post.manifest.postId === manifest.postId));
@@ -2818,6 +2822,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
               telegramBot={telegramBot()}
               communityId={boot()?.communityId ?? ""}
               feed={feed()}
+              linkedSong={linkedSong()}
               session={session()}
               sessionPending={!sessionReady()}
               accountHandle={accountHandle()}
@@ -3032,8 +3037,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
             <LazyLiveWatchPage
               besideSidebar
               postId={postId()}
-              song={songLookup()?.state}
-              onRetry={() => songLookup() && lookUpSong(postId(), true)}
+              song={linkedSong()?.state}
+              onRetry={() => linkedSong()?.retry()}
               onBack={() => navigateInApp("/#/community")}
             />
           </DeferredFeatureBoundary>

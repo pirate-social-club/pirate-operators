@@ -367,8 +367,8 @@ test("an older song that cannot be read now is not called missing", async () => 
   expect(text()).not.toContain("This isn’t here");
 });
 
-// The page also asks whether the link is a broadcast. That answer alone must not
-// call a song gone: not while the song is still read, nor after its read failed.
+// The page also asks whether the link is a broadcast, and shows that on top of
+// the song page. Neither of the two may call a song gone too early: not while the song is still read, nor after its read failed.
 const askedForBroadcast = () => vi.waitFor(() =>
   expect(server.reads.some((path) => path.startsWith("/api/public/live/"))).toBe(true), { timeout: 30_000, interval: 100 });
 
@@ -388,7 +388,7 @@ test("a song page link to an older song that cannot be read now can be tried aga
   await turn(200);
   expect(text()).not.toContain("This post is gone");
   server.olderSong = "there";
-  buttons("Try again")[0]!.click();
+  buttons("Try again").find((button) => button.closest("[data-live-watch]"))!.click();
   await shows("First Tide");
 });
 
