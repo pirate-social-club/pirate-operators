@@ -36,14 +36,24 @@ export class LiveUploadRejected extends Error {
   }
 }
 
+/** The server has no room, and by when the paid storage can still start a live. */
+export class LiveDiskFull extends Error {
+  readonly startByMs?: number;
+  constructor(startByMs: unknown) {
+    super("live_disk_full");
+    if (Number.isSafeInteger(startByMs)) this.startByMs = startByMs as number;
+  }
+}
+
 async function parse<T>(response: Response): Promise<T> {
-  let body: { error?: unknown } | null = null;
+  let body: { error?: unknown; startByMs?: unknown } | null = null;
   try {
     body = await response.json();
   } catch {
     throw new Error("live_service_unavailable");
   }
   if (!response.ok) {
+    if (body?.error === "live_disk_full") throw new LiveDiskFull(body.startByMs);
     throw new Error(typeof body?.error === "string" ? body.error : "live_service_unavailable");
   }
   return body as T;

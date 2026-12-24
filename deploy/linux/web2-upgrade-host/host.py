@@ -29,7 +29,9 @@ UNFINISHED = {
     "web2_live_paid_replay_unsettled": "The replay of an ended live is not finished. The running site finishes it by itself, or gives it up when "
                                        "the replay expires. Repeat the command some minutes later.",
     "web2_live_paid_quote_open": "Someone may be paying for a live. Repeat the command some minutes later.",
-    "web2_live_paid_purchase_outstanding": "A live is paid but has not been broadcast. Repeat the command when it has ended.",
+    "web2_live_paid_purchase_outstanding": "A live is paid but was never started. The host can go live with it now; repeat the command "
+                                            "when that live has ended. Or the host opens Live again from about 4 days after the payment: the "
+                                            "site then releases it, and it can no longer be used. Then repeat the command. Waiting alone does not help.",
     "web2_upgrade_old_reward_payment_in_flight": "A prize payment that was opened in the wallet is not settled, and the new version cannot settle it. "
                                                  "Settle it on the running site until it is confirmed or cancelled, then repeat the command. "
                                                  "If the wallet refuses, stop and ask for help. Do not pay the prize by hand.",
