@@ -274,6 +274,14 @@ for (const next of ["ended", "live"] as const) test(`a phone that refuses sound 
   else await viewer.playButton.tap();
   await viewer.moves();
   await expect(viewer.playButton).toBeHidden();
+  if (next === "ended") {
+    // What ends in this player is the replay. The live ended before it.
+    await viewer.page.locator("video").evaluate((node: HTMLVideoElement) => { node.currentTime = 10; });
+    await expect(viewer.page.getByText("This replay has ended")).toBeVisible();
+    await expect(viewer.page.getByText("Live ended")).toHaveCount(0);
+    await viewer.page.getByRole("button", { name: "Watch replay" }).tap();
+    await viewer.moves();
+  }
   await viewer.context.close();
 });
 

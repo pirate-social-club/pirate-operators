@@ -83,7 +83,9 @@ export function LiveWatchPage(props: {
     return current !== null && (failedReads() >= 2 ||
       (playerLost() && !current.interrupted && measurements().firstPictureMs !== undefined));
   };
-  const [behindLive, setBehindLive] = createSignal(false);
+  const [farBack, setFarBack] = createSignal(false);
+  // Only a live can be behind live: a replay stands wherever its viewer left it.
+  const behindLive = () => farBack() && broadcast()?.state === "live";
   // What the page draws in place of the browser's own controls.
   const [soundChosen, setSoundChosen] = createSignal(false);
   const [paused, setPaused] = createSignal(false, { ownedWrite: true });
@@ -91,6 +93,8 @@ export function LiveWatchPage(props: {
   const [finished, setFinished] = createSignal(false, { ownedWrite: true });
   const [buffering, setBuffering] = createSignal(false, { ownedWrite: true });
   const [sawLive, setSawLive] = createSignal(false);
+  // This player opened on the replay, so what ends in it is the replay.
+  const [openedReplay, setOpenedReplay] = createSignal(false, { ownedWrite: true });
   const [position, setPosition] = createSignal(0);
   const [duration, setDuration] = createSignal(0, { ownedWrite: true });
   const [held, setHeld] = createSignal(false, { ownedWrite: true });
@@ -304,7 +308,7 @@ export function LiveWatchPage(props: {
   };
   // hls.js returns to the live edge by itself. The phone's own player stays
   // where the viewer paused or went back to, so there the page offers the way.
-  const noteBehindLive = () => setBehindLive(
+  const noteBehindLive = () => setFarBack(
     !hls && !!video && video.seekable?.length > 0 && !video.ended &&
     measurements().firstPictureMs !== undefined && farBehind(video));
   const backToLive = () => {
@@ -364,6 +368,7 @@ export function LiveWatchPage(props: {
     // for playback itself: a browser that refuses the attribute alone says nothing.
     for (const reset of [setRefused, setFinished, setBuffering]) reset(false);
     setPaused(viewerPaused);
+    setOpenedReplay(current.state === "ended");
     startupPlayback = !viewerPaused;
     playbackAccepted = false;
     video.autoplay = !viewerPaused;
@@ -660,7 +665,7 @@ export function LiveWatchPage(props: {
       <Match when={liveEnded()}>
         <div role="status" {...words} class="pointer-events-auto grid justify-items-center gap-4">
           {endedMark()}
-          {heading("ended")}
+          {heading(openedReplay() ? "replayEnded" : "ended")}
           <Button class="h-12 w-[180px]" onClick={watchReplay} type="button">{t("watchReplay")}</Button>
         </div>
       </Match>
@@ -676,7 +681,7 @@ export function LiveWatchPage(props: {
         </Button>
       </Match>
       <Match when={!picture()}>{waitingMark(current().state === "live" ? "preparingVideo" : "preparingRecording")}</Match>
-      <Match when={behindLive() && current().state === "live"}>
+      <Match when={behindLive()}>
         <Button class={cn(pill, "hover:bg-black/80")} {...words} onClick={backToLive} type="button" variant="ghost">
           <Drawn
             d="M200,32a8,8,0,0,0-8,8v69.23L72.43,34.45A15.95,15.95,0,0,0,48,47.88V208.12a16,16,0,0,0,24.43,13.43L192,146.77V216a8,8,0,0,0,16,0V40A8,8,0,0,0,200,32ZM64,207.93V48.05l127.84,80Z"

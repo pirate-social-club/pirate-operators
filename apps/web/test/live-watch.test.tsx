@@ -826,6 +826,32 @@ test("a phone viewer who paused is offered the way back to live, and one press t
   expect(button()).toBeUndefined();
 });
 
+test("a replay paused far from its end in the phone's own player offers Play, not a way to live", async () => {
+  const ui = await watchNativeHls();
+  ui.serve({ state: "ended", replayUntilMs: Number.MAX_SAFE_INTEGER });
+  await advance(2_000);
+  const video = ui.video()!;
+  let paused = false;
+  Object.defineProperties(video, {
+    currentTime: { configurable: true, get: () => 5, set: () => undefined },
+    seekable: { configurable: true, get: () => ({ length: 1, start: () => 0, end: () => 60 }) },
+    readyState: { configurable: true, get: () => 4 },
+    paused: { configurable: true, get: () => paused },
+  });
+  const button = (name: string) => [...ui.host.querySelectorAll("button")]
+    .find((node) => (node.getAttribute("aria-label") ?? node.textContent?.trim()) === name);
+  video.dispatchEvent(new Event("loadeddata"));
+  video.dispatchEvent(new Event("playing"));
+  paused = true;
+  video.dispatchEvent(new Event("pause"));
+  await advance(2_000);
+  expect(button("Back to live")).toBeUndefined();
+  expect(button("Play")).toBeDefined();
+  ui.play.mockClear();
+  button("Play")!.click();
+  expect(ui.play).toHaveBeenCalledTimes(1);
+});
+
 // A phone stops or stalls a live picture while the page is hidden. Returning must
 // rejoin it, but must not move a viewer who is already close to live, restart one
 // who paused it, or move a replay. Some phones send "pause" just before the page
