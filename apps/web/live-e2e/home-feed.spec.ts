@@ -43,9 +43,11 @@ const VIDEOS = [1, 2, 3, 4, 5, 6].map((n) => ({
 interface Home {
   publicVideo?: boolean;
   /** The feed, a page at a time. */
-  pages?: ((typeof VIDEOS)[number] & { authorId?: string })[][];
+  pages?: ((typeof VIDEOS)[number] & { authorId?: string; artist?: string })[][];
   /** When each song was published, in seconds. */
   songTimes?: number[];
+  /** Who the first song is by. */
+  artist?: string;
   signedIn?: boolean;
   sessionWallet?: string;
   controller?: string;
@@ -138,6 +140,7 @@ async function home(options: Home = {}) {
             rating: "general",
           },
           audioUrl: `/api/public/posts/${song.postId}/audio`,
+          ...(options.artist && index === 0 ? { artist: options.artist } : {}),
           postUrl: `/#song-${song.postId}`,
           transactionHash: `0x${"e".repeat(64)}`,
         })),
@@ -1479,6 +1482,26 @@ for (const [screen, viewport] of Object.entries(screens)) {
       await page.getByRole("button", { name: new RegExp(SONGS[0]!.title) }).click();
       await expect(page.getByRole("dialog").getByText("Lottery", { exact: true })).toBeVisible();
       await page.screenshot({ path: test.info().outputPath(`your-songs-rewards-${screen}.png`) });
+    });
+
+    test("the artist stands on the video, the song card and Your songs, where one is named", async ({ page }) => {
+      const artist = "The Tidewater";
+      await using site = await home({
+        artist, signedIn: true, capabilities: { publicVideo: true },
+        pages: [[{ ...VIDEOS[0]!, artist }, VIDEOS[1]!]],
+      });
+      await page.goto(site.origin);
+      await plays(page, 1).toBe(true);
+      await expect(post(page, 1).locator("[data-feed-song]")).toHaveText(`Harbor Signal - ${artist}`);
+      await expect(post(page, 2).locator("[data-feed-song]")).toHaveText("Low Tide");
+      await page.screenshot({ path: test.info().outputPath(`feed-artist-${screen}.png`) });
+      await go(page, "#/community");
+      const card = page.locator(`[data-community-post="${SONGS[0]!.postId}"]`);
+      await expect(card.getByText(artist, { exact: true })).toBeVisible();
+      await expect(page.locator(`[data-community-video="${VIDEOS[0]!.id}"]`).getByText(`Harbor Signal - ${artist}`)).toBeVisible();
+      await page.screenshot({ path: test.info().outputPath(`community-artist-${screen}.png`) });
+      await go(page, "#/songs");
+      await expect(page.getByText(artist, { exact: true }).first()).toBeVisible();
     });
 
     test("the controller's own community says Owner", async ({ page }) => {

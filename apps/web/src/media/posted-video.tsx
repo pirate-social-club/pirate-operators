@@ -2,9 +2,13 @@ import { createSignal, onCleanup, Show } from "solid-js";
 import type { MediaFeedItem } from "../../../../packages/community-media/contracts.ts";
 import { IconPlay } from "../design-system.ts";
 
+/** "Harbor Lights - The Tidewater", as Paper names the song on a video. */
+export const songLine = (song: { readonly title: string; readonly artist?: string }) =>
+  song.artist ? `${song.title} - ${song.artist}` : song.title;
+
 /** Paper draws the first picture with a play mark and the song's name on it.
  * The browser's own controls take over once it has been played. */
-export function PostedVideo(props: { readonly item: Pick<MediaFeedItem, "id" | "title" | "playbackUrl"> }) {
+export function PostedVideo(props: { readonly item: Pick<MediaFeedItem, "id" | "title" | "artist" | "playbackUrl"> }) {
   let video: HTMLVideoElement | undefined;
   const [played, setPlayed] = createSignal(false);
   // Out of the page alone, it would go on downloading.
@@ -40,7 +44,7 @@ export function PostedVideo(props: { readonly item: Pick<MediaFeedItem, "id" | "
             <IconPlay class="size-6" />
           </span>
           <span aria-hidden="true" class="absolute inset-x-0 bottom-0 truncate bg-gradient-to-t from-black/70 to-transparent px-3 pb-3 pt-8 text-start text-sm text-white">
-            {props.item.title}
+            {songLine(props.item)}
           </span>
         </button>
       </Show>

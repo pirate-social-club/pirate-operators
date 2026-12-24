@@ -38,17 +38,18 @@ test("a member who is not the operator is offered neither action", async ({ page
   await serveOperator(page, false);
   await menu(page).click();
   await expect(page.getByRole("menuitem").first()).toBeVisible();
-  await expect(page.getByRole("menuitem", { name: /edit title|withdraw/i })).toHaveCount(0);
+  await expect(page.getByRole("menuitem", { name: /edit song|withdraw/i })).toHaveCount(0);
 });
 
 test("the operator corrects the title, and a refusal keeps the dialog open", async ({ page }) => {
   const { saved, calls } = await serveOperator(page, true);
   await menu(page).click();
-  await page.getByRole("menuitem", { name: "Edit title" }).click();
-  const dialog = page.getByRole("dialog", { name: "Edit title" }),
+  await page.getByRole("menuitem", { name: "Edit song" }).click();
+  const dialog = page.getByRole("dialog", { name: "Edit song" }),
     save = dialog.getByRole("button", { name: "Save" });
   await expect(save).toBeDisabled();
   await dialog.getByLabel("Title").fill("Corrected title");
+  await dialog.getByLabel("Artist").fill("The Tidewater");
   saved.refuse = true;
   await save.click();
   await expect(dialog.getByRole("alert")).toHaveText(
@@ -61,7 +62,7 @@ test("the operator corrects the title, and a refusal keeps the dialog open", asy
   expect(calls.at(-1)).toEqual({
     path: "title",
     csrf: "fixture-csrf",
-    body: { title: "Corrected title" },
+    body: { title: "Corrected title", artist: "The Tidewater" },
   });
 });
 
