@@ -8,7 +8,7 @@ export const records: DnsRecordView[] = [
 ];
 export const registerRows = [
   { label: "Community", value: "Harbor Lights" },
-  { label: "Home address", value: domain },
+  { label: "Address", value: domain },
 ];
 export const installRows = [...registerRows, { label: "Server", value: "This server" }];
 export const publishRows = [{ label: "Publisher", value: "This server" }];

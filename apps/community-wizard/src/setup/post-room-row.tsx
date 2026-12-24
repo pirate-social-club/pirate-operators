@@ -1,7 +1,8 @@
 // Live-page row of the disk that new posts fill. The owner reads it before posts stop.
 import { Show } from "solid-js";
 import type { PostRoom } from "../../../../packages/community-media/room.ts";
-import { cn, IconPlus, IconWarningCircle } from "../design-system.ts";
+import { cn, IconWarningCircle } from "../design-system.ts";
+import { IconHardDrive } from "./setup-marks.tsx";
 
 const GB = 1024 ** 3;
 export function postRoomDetail({ left, low, live }: PostRoom): string {
@@ -21,7 +22,7 @@ export function PostRoomRow(props: { room: PostRoom }) {
       class="flex items-center gap-4 rounded-2xl border border-border px-5 py-4"
     >
       <span aria-hidden="true" class="flex size-10 shrink-0 items-center justify-center rounded-lg bg-secondary">
-        <IconPlus class="size-[22px]" />
+        <IconHardDrive class="size-[22px]" />
       </span>
       <div class="min-w-0 flex-1">
         <div class="text-base font-semibold leading-6">Room for new posts</div>
