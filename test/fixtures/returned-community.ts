@@ -1,0 +1,89 @@
+/** A site in the folders that setup gives it is lost, and its encrypted copy is
+ * placed and permitted on a new server, with the real tools. */
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { createSocket } from "node:dgram";
+import dns from "node:dns/promises";
+import { once } from "node:events";
+import { createWriteStream } from "node:fs";
+import { access, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { promisify } from "node:util";
+import { writeCommunityCopy } from "../../deploy/linux/community-copy.ts";
+import { readPublicKey } from "../../deploy/linux/community-copy-format.ts";
+import { canonicalDigest, canonicalPublicKeyIdentity, type TrustAnchor } from "../../deploy/linux/installed-records.ts";
+import { permitHostReturn, placeHostReturn } from "../../deploy/linux/web2-host-return.ts";
+import type { Web2RuntimeBindingPolicy } from "../../deploy/linux/web2-runtime-binding.ts";
+import { createKey, openCopy } from "../../harness/community-copy.ts";
+
+/** Nobody has the site's hostname now. The service asks the system's resolver. */
+export async function nobodyAnswers() {
+  const server = createSocket("udp4", (query, from) => {
+    const answer = Buffer.from(query);
+    answer.writeUInt16BE(0x8183, 2); // No such name.
+    server.send(answer, from.port, from.address);
+  });
+  server.bind(0, "127.0.0.1");
+  await once(server, "listening");
+  const resolvers = dns.getServers();
+  dns.setServers([`127.0.0.1:${server.address().port}`]);
+  return () => { dns.setServers(resolvers); server.close(); };
+}
+
+const FOLDERS = ["data", "plans", "admission", "wizard", "inputs"];
+
+/** Returns the policy that setup makes on the new server. It names the new
+ * machine; what the community chose stays. */
+export async function returnToNewServer(site: {
+  root: string; hostname: string; trust: TrustAnchor; rpcUrl: string;
+  addresses: Record<"publisher" | "operator" | "live-feed", string>;
+  policy: Web2RuntimeBindingPolicy;
+  machine: Pick<Web2RuntimeBindingPolicy["target"], "daemonId" | "docker" | "dockerSha256" | "resourceDirectory" | "outputDirectory">;
+}) {
+  const { root, policy } = site, lost = (...path: string[]) => join(root, "lost", ...path);
+  const put = async (path: string, value: unknown) => {
+    await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+    await writeFile(path, typeof value === "string" ? value : JSON.stringify(value), { mode: 0o600 });
+  };
+  const probes = await readFile(policy.graph.probePlanFile, "utf8");
+  await mkdir(lost("state"), { recursive: true, mode: 0o700 });
+  for (const name of FOLDERS) await rename(join(root, name), lost("state", name));
+  await rename(join(root, "keys"), lost("keys"));
+  await promisify(execFile)("chmod", ["-R", "go-rwx", lost()]);
+  for (const name of ["channel", "media", "speech", "publisher"])
+    await access(lost(`keys/roles/${name}.bin`)).catch(() => put(lost(`keys/roles/${name}.bin`), name));
+  await put(lost("keys/issuer/issuer-public.json"), { schema: "pirate.web2-host-issuer-public/1", trust: site.trust,
+    issuerDigest: canonicalPublicKeyIdentity(site.trust) });
+  await put(lost("setup/public/identities.json"), { hostname: site.hostname, addresses: site.addresses });
+  await put(lost("setup/public/host-0123456789abcdef/provision.json"), { dns: { serverIpv4: "127.0.0.4" }, rpcTransportUrl: site.rpcUrl });
+
+  const { privateKey, publicKey } = await createKey(join(root, "copy-key")), copy = join(root, "a.copy"), opened = join(root, "opened");
+  const written = await writeCommunityCopy({ site: policy.installationId, publicKey: readPublicKey(await readFile(publicKey)),
+    out: createWriteStream(copy), state: lost("state"), keys: lost("keys"), setup: lost("setup"), steps: Buffer.from("{}"),
+    policy: { keys: [], tokens: [] }, readSpace: async () => ({ device: 1, free: 2 ** 50 }) });
+  assert.deepEqual(written.notComplete, []);
+  await rm(lost(), { recursive: true });
+  await openCopy({ copy, privateKeyFile: privateKey, folder: opened });
+
+  // Setup on the new server.
+  const target = { ...policy.target, ...site.machine }, { maintenanceDirectory, resourceDirectory, outputDirectory } = target;
+  await rm(maintenanceDirectory, { recursive: true });
+  for (const path of [...FOLDERS.map((name) => join(root, name)), join(root, "service"), join(root, "keys"), join(root, "setup/public"),
+    maintenanceDirectory, resourceDirectory, outputDirectory, ...Object.values(policy.graph.stateRoots),
+    ...["operator", "dance-renderer", "telegram"].map((name) => join(root, "data", name))])
+    await mkdir(path, { recursive: true, mode: 0o700 });
+  await put(policy.graph.probePlanFile, probes);
+  const copySha256 = "a".repeat(64);
+  await put(join(opened, "copy-sha256"), copySha256 + "\n"); // The receiving script does it.
+  await placeHostReturn({ opened, copySha256, state: root, keys: join(root, "keys"), setup: join(root, "setup"),
+    hostname: site.hostname, serverIpv4: "127.0.0.9", oldServer: "127.0.0.4" });
+  const now = Date.now(), body: Web2RuntimeBindingPolicy = { ...policy, target, issuedAt: now - 60_000, expiresAt: now + 86_400_000,
+    hostFingerprint: canonicalDigest({ machineId: (await readFile("/etc/machine-id", "utf8")).trim(), daemonId: target.daemonId,
+      installationId: policy.installationId, stateRoot: target.stateRoot }) };
+  await put(join(root, "provision.json"), { bindingPolicyBody: body });
+  await permitHostReturn({ state: root, plans: policy.bindingDirectory, issuerDir: join(root, "keys/issuer"), provision: join(root, "provision.json") });
+  // Setup read the accounts some minutes before the owner is ready.
+  const file = join(root, "returned/site.json"), read = JSON.parse(await readFile(file, "utf8"));
+  await put(file, { ...read, readAt: read.readAt - 600_000 });
+  return body;
+}

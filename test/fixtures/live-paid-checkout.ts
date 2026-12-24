@@ -13,7 +13,23 @@ import { liveOrders, type LiveOrderQuote } from "../../services/community-live-e
 import { batchCall, batchCreatedTopic, request, type Order } from "../../services/community-live-receipt.ts";
 import { publicationConfiguration, createSwarmLiveTransport } from "../../services/community-live-swarm.ts";
 
-type Login = { cookie: string; origin: string; "x-csrf-token": string; accountId: string };
+type Login = { cookie: string; origin: string; "x-csrf-token": string; accountId: string;
+  account: { address: string; signMessage(input: { message: string }): Promise<string> } };
+/** Reserving and the review take only a payer's session. So whoever goes there signs
+ * in on that link first, with the same wallet. What a caller blanked stays blank. */
+export async function onPayerLink(path: string, who: Login, send: (path: string, body: string) => Promise<Response>): Promise<Login> {
+  const [, reserve, review] = /^\/api\/live\/(?:setup\/reserve\/([a-f0-9]{64})|payment-review\/([a-f0-9]{64}))/.exec(path) ?? [];
+  if (!reserve && !review) return who;
+  const link = "/api/live/payer/" + (reserve ? "live-invite/" + reserve : "live-payment/" + review);
+  const asked = await send(link + "/challenge", JSON.stringify({ address: who.account.address }));
+  assert.equal(asked.status, 200);
+  const { id, message } = await asked.json() as { id: string; message: string };
+  const signed = await send(link + "/verify", JSON.stringify({ id, signature: await who.account.signMessage({ message }) }));
+  assert.equal(signed.status, 200);
+  const { csrf } = await signed.json() as { csrf: string };
+  return { ...who, cookie: who.cookie && signed.headers.get("set-cookie")!.split(";")[0]!,
+    "x-csrf-token": who["x-csrf-token"] && csrf };
+}
 const hash = (c: string) => ("0x" + c.repeat(64)) as `0x${string}`;
 const pricePerBlock = "209528";
 const perChunk = String(BigInt(pricePerBlock) * 138240n);
@@ -180,8 +196,11 @@ function remoteCheckout(
   }
   async function call(path: string, who: Login, method = "GET", input: CommunityEnv = remote) {
     const service = withInstalledPaidLive(path, input, { ...ports, now: clock }, () => ({} as FirstSongDriverPorts), wire);
+    const auth = await onPayerLink(path, who, (link, body) => communityFetch(new Request(who.origin + link, {
+      method: "POST", headers: { origin: who.origin, "content-type": "application/json" }, body,
+    }), input, service));
     const request = new Request(who.origin + path, { method,
-      headers: { origin: who.origin, cookie: who.cookie, "x-csrf-token": who["x-csrf-token"] } });
+      headers: { origin: who.origin, cookie: auth.cookie, "x-csrf-token": auth["x-csrf-token"] } });
     return communityFetch(request, input, service);
   }
   return {
@@ -330,7 +349,7 @@ function remoteCheckout(
         globalThis.fetch = original;
       }
     },
-    async review(host: Login, sponsor: Login, room: (bytes?: number) => void, silent: () => void) {
+    async review(host: Login, sponsor: Login, room: (bytes?: number) => void, silent: () => void, returned: (held: boolean) => void) {
       const session = async (input: CommunityEnv) => (await (await call("/api/session", host, "GET", input))
         .json() as { livePaid?: boolean; liveHost?: boolean });
       for (const changed of [{ LIVE_PAID_RPC_B: a }, { LIVE_PAID_RPC_A: site },
@@ -401,12 +420,16 @@ function remoteCheckout(
       assert.deepEqual(await reply(), [503, { error: "live_disk_unknown" }]);
       room();
       assert.equal((await call(review, sponsor)).status, 200, "offered again with the answer");
+      returned(true);
+      assert.deepEqual(await reply(), [409, { error: "community_return_broadcasts_held" }]);
+      returned(false);
       // The payment is found all the same, and never offered again.
       mined = true;
-      for (const disk of [silent, () => room(0)]) {
+      for (const disk of [silent, () => room(0), () => { room(); returned(true); }]) {
         disk();
         assert.equal((await call(review, sponsor)).status, 404);
       }
+      returned(false);
       room();
       assert.equal((await call(review, sponsor)).status, 404);
       // A mined payment outranks a wait or a new price. Never suggest that the
@@ -457,13 +480,14 @@ export async function checkPaidOrders(
   waitFor: (condition: () => Promise<boolean>, message: string) => Promise<void>,
 ) {
   // What the host says about its disk: enough for an hour, unless a step says otherwise.
-  let bytes: number | undefined = LIVE_ROOM, below = 0;
+  let bytes: number | undefined = LIVE_ROOM, below = 0, returned = false;
   const room = (value = LIVE_ROOM, missing = 0) => { bytes = value; below = missing; };
   const silent = () => { bytes = undefined; };
   const env = { ...installed, COMMUNITY_PIN_SERVICE: { fetch: async (request: Request) => {
     assert.equal(new URL(request.url).pathname, "/v1/media-room");
     return bytes === undefined ? new Response(null, { status: 503 }) : Response.json({ bytes, below });
-  } } } as unknown as CommunityEnv;
+  } }, UPGRADE_HOLD: { fetch: async () => returned ? Response.json({ schema: "pirate.community-return-hold/1",
+    copySha256: "a".repeat(64), returnId: "b".repeat(64) }) : new Response(null, { status: 404 }) } } as unknown as CommunityEnv;
   const full = async (response: Response) =>
     assert.deepEqual([response.status, await response.json()], [503, { error: "live_disk_full" }]);
   const unknown = [503, { error: "live_disk_unknown" }];
@@ -526,9 +550,11 @@ export async function checkPaidOrders(
       expiresAtMs: expires,
     };
   };
-  function call(path: string, session?: Login, method = "GET", body?: BodyInit, terms = quote) {
+  async function call(path: string, member?: Login, method = "GET", body?: BodyInit, terms = quote): Promise<Response> {
+    const session = member && await onPayerLink(path, member, (link, sent) => call(link, undefined, "POST", sent));
     const headers = new Headers();
     if (path.endsWith("/go-live") || path.startsWith("/api/live/broadcast/")) headers.set("x-live-capture", capture);
+    if (path.startsWith("/api/live/payer/")) headers.set("origin", host.origin);
     if (session) {
       headers.set("cookie", session.cookie);
       headers.set("origin", session.origin);
@@ -590,6 +616,12 @@ export async function checkPaidOrders(
     assert.deepEqual([unsaid.status, await unsaid.json()], unknown);
     assert.equal(quotes, asked);
     room();
+    // After a return from a copy, nobody reserves until the owner releases Live.
+    returned = true;
+    const heldLive = await post(invite, sponsor);
+    assert.deepEqual([heldLive.status, await heldLive.json()], [409, { error: "community_return_broadcasts_held" }]);
+    assert.equal(quotes, asked);
+    returned = false;
     assert.deepEqual(await rows(), []);
     const opening = remoteCheckout(env, ports, () => now, id, payer, community, "", "");
     await opening.reserve(invite, sponsor, rows);
@@ -694,7 +726,7 @@ export async function checkPaidOrders(
     assert.equal((await post(confirm, sponsor, JSON.stringify({ tx }))).status, 400);
     assert.deepEqual(observed, []);
     const checkout = remoteCheckout(env, ports, () => now, id, payer, community, review, confirm);
-    await checkout.review(host, sponsor, room, silent);
+    await checkout.review(host, sponsor, room, silent, (held) => { returned = held; });
     assert.equal((await rows())[0]!.tx, null);
     const go = setup + "/" + id + "/go-live";
     const check = async (who: Login, phase: string) => {

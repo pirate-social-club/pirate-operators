@@ -17,6 +17,8 @@ export interface LearningPageMountProps {
   communityId: string;
   route: LearningPageRoute | null;
   account: string | null;
+  /** The visitor was signed in a moment ago. */
+  sessionEnded?: boolean;
   csrf: string;
   wallet: KaraokeWallet;
   serviceMode?: "internal";
@@ -111,6 +113,7 @@ export function LearningPageMount(props: LearningPageMountProps) {
                     props.onKaraokeHistory?.(ticket, owner.historyGeneration);
                   }}
                   account={owner.account}
+                  sessionEnded={props.sessionEnded}
                   postId={owner.route.postId}
                   title={owner.route.title}
                   artworkSrc={props.artworkSrc}
@@ -127,6 +130,7 @@ export function LearningPageMount(props: LearningPageMountProps) {
             >
               <StudyPage
                 account={owner.account}
+                sessionEnded={props.sessionEnded}
                 postId={owner.route.postId}
                 title={owner.route.title}
                 csrf={owner.csrf}

@@ -10,7 +10,7 @@ import type {
 import {
   MEDIA_VERSION,
 } from "../../../../packages/community-media/contracts.ts";
-import { MediaHttpError, type MediaClient } from "./client.ts";
+import { MediaHttpError, postingRefusal, type MediaClient } from "./client.ts";
 
 export const MEDIA_ATTEMPT_VERSION = "pirate.media-attempt/1" as const;
 export type MediaCommand = "reserve" | "upload" | "retry" | "withdraw";
@@ -708,12 +708,7 @@ export class MediaAttemptController {
         input.song.songRevision,
       );
       if (!capability.publicPosting.allowed)
-        throw new MediaHttpError(
-          403,
-          capability.publicPosting.reason === "derivative_video_blocked"
-            ? "derivative_video_blocked"
-            : "media_public_posting_not_permitted",
-        );
+        throw new MediaHttpError(403, postingRefusal(capability.publicPosting.reason));
       const minSamples =
         input.danceIntent === "new_choreography" ? 6 * 48000 : 3 * 48000;
       if (

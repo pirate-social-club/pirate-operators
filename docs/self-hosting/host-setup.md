@@ -94,6 +94,7 @@ Stop if any of the three digests differs.
 | `ensMirrorAdmissionFile` | Path of an ENS mirror admission that you sign yourself. Not together with `ensName`. See [ENS mirror](#ens-mirror-from-the-first-day) |
 | `ports` | `front`, `inner` and `upstream`. Defaults 8789, 8790 and 29443 |
 | `hnsHostname` | One Handshake name of two labels, such as `club.example-name`, that redirects to `hostname`. See below |
+| `returning` | Only to bring a community back from a copy: `directory` and `copySha256`, as the sending command prints them. See [Bring a community back](community-return.md) |
 
 `installDocker` installs the Ubuntu `docker.io` package if Docker is missing. The shipment does not contain Docker, Caddy, OpenSSL or Python.
 

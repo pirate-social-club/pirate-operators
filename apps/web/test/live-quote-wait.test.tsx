@@ -69,6 +69,9 @@ function start(view: () => JSX.Element, script: Record<string, Reply[]>) {
   vi.stubGlobal("fetch", async (path: string, init: RequestInit = {}) => {
     const key = (init.method ?? "GET") + " " + path;
     calls.push(key);
+    // Both take only the payer's session, which the payer's page names. A member gets 401.
+    if (/\/(?:reserve|payment-review)\//.test(path) && new Headers(init.headers).get("x-live-payer") !== "1")
+      return Response.json({ error: "session_required" }, { status: 401 });
     const queue = script[key];
     const reply = queue ? queue.length > 1 ? queue.shift()! : queue[0]! : standard[key];
     if (!reply) throw new Error("unexpected request " + key);
@@ -170,7 +173,8 @@ test("a late answer of an older check does not put Pay back over the offered amo
     locks: { request: (_: string, __: unknown, work: (lock: object) => unknown) => work({}) },
   }));
   const ui = start(sponsor(payment), {});
-  await appears(() => ui.button("Pay"), "pay offered");
+  // Pay is on screen, but off, while the first look is still going on.
+  await appears(() => ui.button("Pay")?.disabled === false, "pay offered");
   hold = true;
   document.dispatchEvent(new Event("visibilitychange"));
   await appears(() => late, "the older check");
@@ -209,7 +213,6 @@ test("a broadcaster finds the sponsor's reservation and sees the price without a
     ["GET /api/live/setup/" + setupId]: [[200, { setup }]],
     ["GET " + link]: [[404, {}]],
     ["POST " + link]: [[200, { sponsorUrl: "/api/public/live-payment/" + handle }]],
-    [reviewPath]: [[404, {}]],
   });
   await advance();
   const title = ui.root.querySelector<HTMLInputElement>("input")!;
@@ -225,7 +228,9 @@ test("a broadcaster finds the sponsor's reservation and sees the price without a
   await advance(60_000);
   expect(ui.text()).toContain("6.08 xBZZ");
   expect(ui.button("Pay")).toBeUndefined();
+  expect(ui.text()).toContain("Price held until");
   expect(ui.count(reservePath)).toBe(0);
+  expect(ui.count(reviewPath)).toBe(0);
   expect(ui.count("POST /api/live/setup")).toBe(1);
   // The browser wallet beside the host's account is not even read.
   expect(provider.request).not.toHaveBeenCalled();
@@ -266,6 +271,22 @@ test("a full server says so before anything is reserved or paid, and can be trie
   expect(ui.text()).toMatch(/Don’t pay yet/);
   expect(ui.button("Pay")).toBeUndefined();
   expect(ui.button("Try again")).toBeTruthy();
+});
+
+test("a community whose owner holds Live after a return reserves nothing and offers no Pay", async () => {
+  const held: Reply = [409, { error: "community_return_broadcasts_held" }];
+  let ui = start(sponsor(invitation), { [reservePath]: [held, [200, { reserved: true }]] });
+  await ui.click("Reserve");
+  expect(ui.text()).toMatch(/Live is on hold/);
+  expect(ui.text()).toMatch(/Nothing is reserved/);
+  await ui.click("Try again");
+  expect(ui.text()).toMatch(/Ask the host for the payment link/);
+  unmount();
+  vi.useRealTimers();
+  ui = start(sponsor(payment), { [reviewPath]: [held] });
+  await appears(() => /Live is on hold/.test(ui.text()), "the refusal");
+  expect(ui.text()).toMatch(/Don’t pay yet/);
+  expect(ui.button("Pay")).toBeUndefined();
 });
 
 test("a server that cannot say whether it has room says so, and takes nothing until it can", async () => {

@@ -1,7 +1,9 @@
-import { bytes32, insist } from "../community/common.ts";
+import { bytes32, CommunityError, insist } from "../community/common.ts";
 import type { ConfirmedTransfer, RewardChain } from "./contracts.ts";
 import { RewardStore } from "./store.ts";
 import { rewardAmount, rewardId } from "./validation.ts";
+
+const tooManyPayouts = new Set(["reward_audit_transaction_limit", "reward_audit_event_limit"]);
 
 /** Read-only on chain. Classifications record operator decisions; they never submit transfers. */
 export class RewardTreasury {
@@ -86,13 +88,25 @@ export class RewardTreasury {
         insist(from === head + 1n && inventory.audit_high === String(head), "reward_audit_head_regressed", 409);
       return { complete: true, range: range(head), unmatched: await this.unmatched() };
     }
-    const to = from + 9999n < head ? from + 9999n : head,
-      events = await this.chain.outgoing(
-        this.store.profile,
-        from.toString(),
-        to.toString(),
-      );
-    insist(events.length <= 100, "reward_audit_event_limit", 409);
+    let to = from + 9999n < head ? from + 9999n : head,
+      events: ConfirmedTransfer[];
+    // A range with too many payouts for one reading is halved. The place is
+    // saved after each part, so the next audit goes on behind it.
+    for (;;) {
+      try {
+        events = await this.chain.outgoing(
+          this.store.profile,
+          from.toString(),
+          to.toString(),
+        );
+        insist(events.length <= 100, "reward_audit_event_limit", 409);
+        break;
+      } catch (error) {
+        if (to === from || !(error instanceof CommunityError && tooManyPayouts.has(error.code)))
+          throw error;
+        to = from + (to - from) / 2n;
+      }
+    }
     for (const e of events)
       insist(
         e.chainId === 6343 &&
@@ -201,6 +215,30 @@ export class RewardTreasury {
         )
         .first();
       insist(!payment, "reward_cost_matches_payment", 409);
+      // A database that came back from a copy may have lost this payment and still
+      // owe the prize. As an expense, it would leave that prize to be paid again.
+      const owed = verified.payOnce && await this.store
+        .statement(
+          "SELECT credit_id FROM reward_credits WHERE program_id=? AND wallet=? AND paid_atomic='0' LIMIT 1",
+          this.store.program,
+          event.recipient,
+        )
+        .first();
+      insist(!owed, "reward_cost_is_payment", 409);
+      // The copy can also be from before the drawing of that prize ended. A
+      // reserved pair without an offer is a drawing whose opening had just begun.
+      const unfinished = verified.payOnce && (await this.store
+        .statement(
+          "SELECT 1 AS yes FROM reward_offers WHERE program_id=? AND state NOT IN ('settled','no_prize') LIMIT 1",
+          this.store.program,
+        )
+        .first() ?? (this.store.profile.mode === "quicknet-6343" && await this.store
+        .statement(
+          "SELECT 1 AS yes FROM reward_anchor_slots s WHERE program_id=? AND NOT EXISTS(SELECT 1 FROM reward_offers o WHERE o.program_id=s.program_id AND o.offer_id=s.offer_id)",
+          this.store.program,
+        )
+        .first()));
+      insist(!unfinished, "reward_cost_drawing_unfinished", 409);
       const inventory = await this.store
         .statement(
           "SELECT received_atomic,reserved_atomic,paid_atomic,cost_atomic FROM reward_inventory WHERE program_id=?",

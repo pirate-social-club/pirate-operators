@@ -82,6 +82,8 @@ export interface KaraokePageProps {
   communityId?: string;
   onHistoryTicket?: (ticket: KaraokeHistoryTicket | null) => void;
   account: string | null;
+  /** The visitor was signed in a moment ago. */
+  sessionEnded?: boolean;
   onConnect?: () => void;
   rewardSlot?: JSX.Element;
   port?: OperatorKaraokePort;
@@ -110,8 +112,7 @@ export function KaraokePage(props: KaraokePageProps) {
       keyed
       fallback={
         <ActivityStatusShell
-          title="Sign in to sing"
-          description="This song is available to everyone, but recording a scored take requires an account."
+          title={props.sessionEnded ? "You were signed out" : "Sign in to sing"}
           exitIcon="close"
           exitLabel="Back"
           onExit={props.onExit}

@@ -240,6 +240,7 @@ export function createPostProjector(): (
 export function songLibrary(input: {
   feed: CommunityFeed;
   communityId: string;
+  communityName?: string;
   account?: string;
   progress?: ShellIntegrations["songProgress"];
   currentUrl: URL;
@@ -270,6 +271,7 @@ export function songLibrary(input: {
   const songs: LibrarySong[] = input.feed.posts.map((song) => ({
     id: song.manifest.postId,
     title: song.manifest.title,
+    community: input.communityName,
     artwork: songArtworkSrc(song),
     songPath: `/#song-${song.manifest.postId}`,
     studyPath: input.study

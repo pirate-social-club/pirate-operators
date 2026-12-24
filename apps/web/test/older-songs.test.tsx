@@ -10,8 +10,12 @@
 //  7. The names of the authors go away when there are many of them, are asked
 //     for again with every page, or are lost for good after one failure.
 //  8. The video picker or the author's page stops at the first page.
+//  9. The community page stops at the first page of videos, puts one of a later
+//     page below older songs, moves it when those songs come, or the Songs tab
+//     reads videos that it does not show.
 import { render } from "@solidjs/web";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { MEDIA_VERSION } from "../../../packages/community-media/contracts.ts";
 import type { CommunityFeed } from "../src/api-contract.ts";
 import { captureCommunityOwner, type CommunityHostContext } from "../src/media/community-contracts.ts";
 import { createCommunityVideoPorts } from "../src/media/community-video-ports.ts";
@@ -24,7 +28,8 @@ const id = "0x" + "1".repeat(64), author = "0x" + "3".repeat(64);
 const postId = (n: number) => "0x" + n.toString(16).padStart(64, "0");
 const singer = (n: number) => "0x" + (0xa000 + n).toString(16).padStart(64, "0");
 const song = (n: number) => ({
-  manifest: { schema: "pirate.community-post/3", postId: postId(n), authorId: manyAuthors ? singer(n) : author, title: `Song number ${n}.`, language: "en", rating: "general" },
+  manifest: { schema: "pirate.community-post/3", postId: postId(n), authorId: manyAuthors ? singer(n) : author, title: `Song number ${n}.`, language: "en", rating: "general",
+    ...(clips.length ? { publishedAt: n * 1000 } : {}) },
   audioUrl: `/api/public/posts/${postId(n)}/audio`, postUrl: `/#song-${postId(n)}`, transactionHash: id,
 });
 const profile = (authorId: string) => ({ schema: "pirate.community-profile/1", communityId: id, authorId, revision: 1,
@@ -32,6 +37,9 @@ const profile = (authorId: string) => ({ schema: "pirate.community-profile/1", c
 /** All songs, newest first. The feed lists the first four, a page has three. */
 let first: number, size: number, manyAuthors: boolean, asked: string[][], refuseAuthor: string | undefined;
 let all: number[], pages: string[], failing: boolean, signedIn: boolean, operator: boolean;
+/** Videos by the time of the songs around them, newest first, two on a page. */
+let clips: number[], clipPages: string[], refuseClips: string | undefined;
+const clipId = (at: number) => `00000000-0000-4000-8000-${String(at * 10).padStart(12, "0")}`;
 let dispose: (() => void) | undefined, host: HTMLElement;
 const ends = new Set<{ node: Element; tell: (near: boolean) => void }>();
 
@@ -80,7 +88,19 @@ async function answer(input: RequestInfo | URL): Promise<Response> {
     case "/api/public/community": return Response.json(feed);
     case "/api/feed": return Response.json({ schema: "pirate.community-feed/1", ...feed });
     case "/api/capabilities":
-      return Response.json({ schema: "pirate.community-capabilities/1", signIn: true, learningServiceMode: "internal", policyVersion: "x" });
+      return Response.json({ schema: "pirate.community-capabilities/1", signIn: true, ...(clips.length ? { publicVideo: true } : {}), learningServiceMode: "internal", policyVersion: "x" });
+    case "/api/media/feed": {
+      const cursor = url.searchParams.get("cursor") ?? "0", from = Number(cursor);
+      clipPages.push(cursor);
+      if (cursor === refuseClips) {
+        refuseClips = undefined;
+        return Response.json({ error: "media_service_unavailable" }, { status: 503 });
+      }
+      return Response.json({ version: MEDIA_VERSION, items: clips.slice(from, from + 2).map((at) => ({
+        id: clipId(at), authorId: author, songKey: id, songRevision: 1, title: `Clip at ${at}`, durationMs: 4000,
+        readyAt: at * 1_000_000, playbackUrl: `/api/media/${clipId(at)}/playback` })),
+        cursor: from + 2 < clips.length ? String(from + 2) : null });
+    }
     case "/api/public/songs": {
       const after = url.searchParams.get("after")!;
       pages.push(after);
@@ -112,6 +132,9 @@ beforeEach(() => {
   asked = [];
   refuseAuthor = undefined;
   pages = [];
+  clips = [];
+  clipPages = [];
+  refuseClips = undefined;
   failing = signedIn = operator = false;
   vi.stubGlobal("fetch", answer);
   vi.stubGlobal("IntersectionObserver", Watcher);
@@ -139,6 +162,47 @@ test("the community page goes on when somebody scrolls to its end", async () => 
   expect(listed()).toHaveLength(10);
   await soon(() => expect(ends.size).toBe(0));
   expect(buttons()).toEqual(before);
+});
+
+/** Songs and videos by their time, as the page lists them. */
+const posts = () => [...host.querySelectorAll("[data-community-post]")].map((post) => {
+  const key = post.getAttribute("data-community-post")!;
+  return key.startsWith("0x") ? Number(BigInt(key)) : Number(key.slice(-12)) / 10;
+});
+const tab = (name: string) =>
+  [...host.querySelectorAll("button")].find((button) => button.textContent!.trim() === name)!;
+
+test("the community page goes on with its videos, each between the songs of its time", async () => {
+  clips = [10.5, 9.5, 8.5, 7.5, 6.5, 5.5, 4.5, 3.5, 2.5, 1.5, 0.5, 0.4, 0.3, 0.2, 0.1];
+  await open("/#/community");
+  await soon(() => expect(posts()).toEqual([10.5, 10, 9.5, 9, 8.5, 8, 7.5, 7]));
+  await soon(() => expect(ends.size).toBeGreaterThan(0));
+  await quiet();
+  expect(clipPages).toEqual(["0", "2", "4"]);
+  const standing = host.querySelector(`[data-community-post="${clipId(7.5)}"]`);
+  // One page of videos fails on the way. It is asked for again.
+  refuseClips = "8";
+  scroll(true);
+  await soon(() => expect(posts()).toEqual([...clips, ...all].sort((a, b) => b - a)));
+  await soon(() => expect(ends.size).toBe(0));
+  expect(clipPages.filter((cursor) => cursor === "8")).toHaveLength(2);
+  expect(host.querySelector(`[data-community-post="${clipId(7.5)}"]`)).toBe(standing);
+});
+
+test("the Songs tab reads no videos", async () => {
+  all = [2, 1];
+  clips = [1.5, 0.9, 0.8, 0.7, 0.6, 0.5];
+  await open("/#/community");
+  await soon(() => expect(posts()).toEqual([2, 1.5, 1, 0.9]));
+  tab("Songs").click();
+  await soon(() => expect(posts()).toEqual([2, 1]));
+  scroll(true);
+  await quiet();
+  expect(clipPages).toEqual(["0"]);
+  tab("Feed").click();
+  await soon(() => expect(ends.size).toBeGreaterThan(0));
+  scroll(true);
+  await soon(() => expect(posts()).toEqual([2, 1.5, 1, 0.9, 0.8, 0.7, 0.6, 0.5]));
 });
 
 test("Your Songs goes on in the same way", async () => {
