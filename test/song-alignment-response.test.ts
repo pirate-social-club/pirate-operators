@@ -299,8 +299,7 @@ test("a phrase takes its times from its characters and relaxes nothing else", ()
   }
 });
 
-// Lines without a length are left out of singing, and the proof of a result
-// allows exactly that much.
+// Lines without a length are left out of singing.
 const LONG_LINE =
   "Slowly the lantern boat goes over the wide and quiet water tonight";
 const ROWED = [
@@ -349,43 +348,11 @@ test("a song is sung without its lines that have no length, if three quarters ha
     lines.map((_, index) => index + 1),
   );
   assert(lines.every((line) => line.endMs > line.startMs));
-  assert.equal(linesOfPublished(published, lines), true);
+  assert.equal(
+    linesOfPublished(published, lines),
+    false,
+    "whoever has only the public record misses them",
+  );
   assert.deepEqual(manifest().lines, lines, "the same for everybody");
   assert.throws(() => rowed([0, 4, 7]).manifest(), /invalid_timed_lyrics/);
-});
-test("the proof of a result allows whole lines left out, up to a quarter, and nothing else", () => {
-  const { published, manifest } = rowed([]),
-    { lines } = manifest(),
-    at = 2,
-    parts = lines.length - ROWED.length + 1,
-    proved = (change: (l: typeof lines) => unknown) => {
-      const copy = structuredClone(lines);
-      change(copy);
-      return linesOfPublished(published, copy);
-    };
-  assert(parts >= 3, "the long line has a middle part");
-  assert.equal(proved(() => {}), true);
-  assert.equal(proved((l) => l.splice(0, 2)), true, "exactly three quarters");
-  assert.equal(proved((l) => l.splice(-2)), true, "at the end");
-  assert.equal(proved((l) => l.splice(at, parts)), true, "all of a divided line");
-  assert.equal(proved((l) => l.splice(-3)), false, "one line fewer");
-  assert.equal(
-    proved((l) => l.splice(0, 2 + parts)),
-    false,
-    "a divided line counts as one line, not as its parts",
-  );
-  assert.equal(proved((l) => l.splice(0)), false, "none");
-  for (let part = 0; part < parts; part++)
-    assert.equal(proved((l) => l.splice(at + part, 1)), false, `part ${part}`);
-  assert.equal(proved((l) => l.reverse()), false, "order");
-  assert.equal(proved((l) => l.splice(0, 2, l[1]!, l[0]!)), false, "two swapped");
-  assert.equal(proved((l) => l.splice(1, 1, l[0]!)), false, "one twice");
-  assert.equal(proved((l) => (l[0]!.text = "Row alone")), false, "other text");
-  assert.equal(proved((l) => l[0]!.lineVersion++), false, "other version");
-  assert.equal(proved((l) => l[at]!.lineVersion++), false, "a part's version");
-  assert.equal(
-    proved((l) => (l[0]!.lineId = `0x${"77".repeat(32)}`)),
-    false,
-    "a line that was never published",
-  );
 });

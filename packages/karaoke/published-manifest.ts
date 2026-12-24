@@ -6,8 +6,8 @@
 // at its first word and ends at its last, and section cues are not scored.
 // Nothing is interpolated: a line that the alignment gives no length is left
 // out, as a section cue is, and a song with too few others is unavailable for
-// Karaoke. Any other unusable timing makes it unavailable too. A line longer than one
-// segment may be is cut or divided by long-lines.ts.
+// Karaoke. Any other unusable timing makes it unavailable too. A line longer
+// than one segment may be is cut or divided by long-lines.ts.
 import { hashJson } from "../community/common.ts";
 import { check } from "../protocol/index.ts";
 import { resultManifestBytes } from "../records/result-manifest.ts";
@@ -39,6 +39,16 @@ export const publishedSongOf = (lyrics: LyricManifest): ManifestSong => ({
 
 const compact = (value: string) => value.replace(/\s+/gu, "");
 
+/** The lines that an alignment gives no length: they end where they begin. */
+export function linesWithoutLength(words: readonly AlignedWord[]) {
+  const spans = new Map<string, { startMs: number; endMs: number }>();
+  for (const { lineId, startMs, endMs } of words)
+    spans.set(lineId, { startMs: spans.get(lineId)?.startMs ?? startMs, endMs });
+  return new Set(
+    [...spans].flatMap(([id, { startMs, endMs }]) => (startMs === endMs ? [id] : [])),
+  );
+}
+
 export function publishedKaraokeManifest(
   input: LyricManifest,
   alignment: Pick<AlignmentResult, "words">,
@@ -51,7 +61,8 @@ export function publishedKaraokeManifest(
     words.push(word);
     byLine.set(word.lineId, words);
   }
-  const lines: ManifestLine[] = [];
+  const lines: ManifestLine[] = [],
+    untimed = linesWithoutLength(alignment.words);
   let sung = 0,
     kept = 0;
   for (const line of lyrics.lines) {
@@ -76,7 +87,8 @@ export function publishedKaraokeManifest(
     const startMs = words[0]!.startMs,
       endMs = words.at(-1)!.endMs;
     sung++;
-    if (endMs === startMs) continue;
+    if (untimed.has(line.lineId)) continue;
+    check(endMs > startMs, "invalid_timed_lyrics");
     kept++;
     const timed = {
       lineId: line.lineId,

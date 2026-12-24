@@ -3,16 +3,20 @@ import { keccak256, type PublicClient } from "viem";
 import { canonical } from "../community/common.ts";
 import type { CommunityConfig } from "../community/config-manifest.ts";
 import { fetchPublicIpfs, type IpfsTransport } from "../community/ipfs.ts";
-import { validateLyrics } from "../community/lyric-manifest.ts";
+import { validateLyrics, type LyricManifest } from "../community/lyric-manifest.ts";
 import { postsAbi, publicationEvent, type PostsProfile } from "../community/post-chain.ts";
 import { songLogRanges } from "../community/song-log-ranges.ts";
 import { validatePostForEvent } from "../community/post-manifest.ts";
 import { isSectionCue } from "../alignment/elevenlabs-response.ts";
-import { linesOfPublished } from "../karaoke/long-lines.ts";
+import { enoughLines, linesOfPublished } from "../karaoke/long-lines.ts";
 import type { KaraokeManifest } from "../protocol/payments.ts";
 
 export function sourceAuthenticator(input: { client: PublicClient; posts: PostsProfile; head: bigint;
-  history: readonly CommunityConfig[]; transport?: IpfsTransport; db?: D1Database }) {
+  history: readonly CommunityConfig[]; transport?: IpfsTransport; db?: D1Database;
+  /** The lines that this community's own stored timing gives no length. Exactly
+   * these must be missing. Without it none may be: a public reader, such as
+   * harness/reference-results, calls an honest result of such a song unverified. */
+  withoutLength?: (lyrics: LyricManifest) => Promise<ReadonlySet<string>> }) {
   return async (manifest: KaraokeManifest): Promise<boolean> => {
     if (!manifest.song || !manifest.source || manifest.song.chainId !== 6343 ||
       manifest.song.posts.toLowerCase() !== input.posts.address.toLowerCase() || await input.client.getChainId() !== 6343) return false;
@@ -36,8 +40,10 @@ export function sourceAuthenticator(input: { client: PublicClient; posts: PostsP
         if (text !== canonical(lyrics) || lyrics.revision !== manifest.source.lyricsRevision ||
           lyrics.chainId !== manifest.song.chainId || lyrics.postsContract !== manifest.song.posts ||
           lyrics.communityId !== manifest.song.communityId || lyrics.postId !== manifest.song.postId) continue;
-        const expected = lyrics.lines.filter((line) => !isSectionCue(line.text));
-        return linesOfPublished(expected, manifest.lines);
+        const sung = lyrics.lines.filter((line) => !isSectionCue(line.text)),
+          untimed = await input.withoutLength?.(lyrics),
+          expected = untimed ? sung.filter((line) => !untimed.has(line.lineId)) : sung;
+        return enoughLines(expected.length, sung.length) && linesOfPublished(expected, manifest.lines);
       }
     }
     return false;
