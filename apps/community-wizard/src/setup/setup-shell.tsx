@@ -515,7 +515,7 @@ export function SetupField(props: SetupFieldProps) {
       <div class={props.suffix ? "relative" : "contents"}>
         <TextFieldInput
           autocomplete={props.autocomplete ?? "off"}
-          class={cn("px-3 data-[invalid]:border-destructive", props.note && "border-destructive", props.suffix && "pe-32")}
+          class={cn("px-3 data-[invalid]:border-destructive", props.suffix && "pe-32")}
           disabled={props.disabled}
           inputmode={props.inputmode}
           placeholder={props.placeholder}
