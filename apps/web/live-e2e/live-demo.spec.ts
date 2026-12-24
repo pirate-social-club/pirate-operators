@@ -1251,7 +1251,8 @@ test("a browser that makes AAC broadcasts AAC, and the live and its replay play 
       };
     });
     const played = { moved: true, pictures: true, sound: true, error: undefined };
-    await viewer.goto(origin + broadcast.postPath);
+    // The post opens to others once its first part can be watched.
+    await expect.poll(async () => (await viewer.goto(origin + broadcast.postPath))?.status(), { timeout: 20_000 }).toBe(200);
     await expect.poll(playback, { timeout: 20_000 }).toEqual(played);
     await endLive(page);
     await expect(page.locator("[data-live-ended]")).toBeVisible({ timeout: 20_000 });
