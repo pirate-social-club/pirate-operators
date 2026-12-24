@@ -10,7 +10,7 @@ import {
 } from "../../design-system.ts";
 import type { CommunityAccountProps } from "./pages.tsx";
 import { CommunityProfileEditor } from "./editor.tsx";
-import { SignedOut } from "../../ui/page-states.tsx";
+import { CouldNotLoad, SignedOut } from "../../ui/page-states.tsx";
 import { ListSkeleton } from "../../ui/list-skeleton.tsx";
 const publicHref = (id: string) => "/#profile-" + id;
 
@@ -95,7 +95,7 @@ export function CommunityAccountSettings(
           </header>
         }
       >
-        <header class="flex h-14 items-center justify-between px-4">
+        <header class="flex h-14 items-center justify-between px-4 max-md:mt-[env(safe-area-inset-top)]">
           <IconButton
             aria-label="Back"
             variant="ghost"
@@ -132,23 +132,22 @@ export function CommunityAccountSettings(
                 <ListSkeleton label="Checking your account" rows={4} />
               </Show>
               <Show when={props.integration.state().view.kind === "unavailable"}>
-                <Type class="text-muted-foreground">Couldn’t load your account.</Type>
+                <CouldNotLoad
+                  thing="your account"
+                  busy={pending()}
+                  onRetry={() => void props.integration.controller()?.load()}
+                  onSignOut={
+                    props.canSignOut
+                      ? () => void run(props.logout, "That didn’t work. Try again.", "sign-out")
+                      : undefined
+                  }
+                />
               </Show>
               <div class="flex flex-wrap items-center gap-3">
                 <Show
-                  when={props.integration.state().view.kind === "unavailable"}
-                >
-                  <Button
-                    variant="outline"
-                    onClick={() => void props.integration.controller()?.load()}
-                  >
-                    Check again
-                  </Button>
-                </Show>
-                <Show
                   when={
                     props.canSignOut &&
-                    props.integration.state().view.kind !== "anonymous"
+                    props.integration.state().view.kind === "loading"
                   }
                 >
                   <Button
