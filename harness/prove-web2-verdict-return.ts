@@ -1607,8 +1607,6 @@ test(
       );
       await videoSwitch.waitFor({ state: "visible" });
       assert.equal(await videoSwitch.getAttribute("aria-label"), "Post if it passes");
-      assert.equal(await videoSwitch.getAttribute("aria-checked"), "false");
-      await videoSwitch.click();
       assert.equal(await videoSwitch.getAttribute("aria-checked"), "true");
 
       if (toggleOff) {

@@ -208,6 +208,7 @@ export function DanceRecorderPanel(props: {
     const value = view();
     return value?.kind === "camera" &&
       (matches("camera") ||
+        matches("flipping") ||
         (matches("capturing") &&
           ["preparing_audio", "recording"].includes(state()!.context.stage)))
       ? value
@@ -581,6 +582,11 @@ export function DanceRecorderPanel(props: {
                           : "Recording in progress"
                     }
                     onRecordToggle={() => { if (dancePostingAllowed()) journey?.send({ type: "RECORD" }); }}
+                    onFlipCamera={
+                      matches("camera") || matches("flipping")
+                        ? () => journey?.send({ type: "FLIP" })
+                        : undefined
+                    }
                     preview={
                       <video
                         ref={(element) => {

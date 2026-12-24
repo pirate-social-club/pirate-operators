@@ -1444,7 +1444,7 @@ test(
     });
 
     await page
-      .locator('section[aria-label="Reference dance videos"]')
+      .locator('[data-community-video]')
       .waitFor({ state: "visible" });
     await authorContext.close();
 
@@ -1507,7 +1507,7 @@ test(
       .waitFor({ state: "visible" });
 
     const videoSection = signedOutPage.locator(
-      'section[aria-label="Reference dance videos"]',
+      '[data-community-video]',
     );
     await videoSection.waitFor({ state: "visible" });
 
@@ -1516,7 +1516,7 @@ test(
       async () => {
         const state = await signedOutPage.evaluate(async () => {
           const video = document.querySelector(
-            'section[aria-label="Reference dance videos"] video',
+            '[data-community-video] video',
           ) as HTMLVideoElement | null;
           if (!video) return null;
           video.muted = true;

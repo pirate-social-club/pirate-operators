@@ -45,18 +45,21 @@ export async function communityMediaApi(
         await service.feed(
           Number(url.searchParams.get("limit") ?? 20),
           url.searchParams.get("cursor") ?? undefined,
+          url.searchParams.get("author") ?? undefined,
         ),
         { headers },
       );
     const actor = await auth.actor(request, write);
+    // A page may still be open for the account that signed in before. Told so, it
+    // does not take another member's "not found" for its own.
+    const expected = request.headers.get("x-media-account");
+    requireMedia(
+      expected === null || !actor || expected === actor.accountId,
+      "media_account_changed",
+      409,
+    );
     if (url.pathname === "/api/media" && request.method === "GET") {
       requireMedia(actor, "media_authentication_required", 401);
-      const expected = request.headers.get("x-media-account");
-      requireMedia(
-        expected === null || expected === actor.accountId,
-        "media_account_changed",
-        409,
-      );
       const query = url.searchParams;
       requireMedia(
         [...query.keys()].every((key) => key === "limit" || key === "cursor") &&
@@ -164,7 +167,10 @@ export async function communityMediaApi(
     if (!action && request.method === "GET")
       return Response.json(await service.status(id!, actor), { headers });
     if (!action && request.method === "DELETE")
-      return Response.json(await service.withdraw(id!, actor, "unsent"), { headers });
+      return Response.json(
+        await service.withdraw(id!, actor, "unsent", url.searchParams.get("unless") === "held"),
+        { headers },
+      );
     if (action === "upload" && request.method === "PUT") {
       // Authorize ownership before reading the bounded request body.
       const record = await service.owned(id!, actor);

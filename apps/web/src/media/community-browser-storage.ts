@@ -27,6 +27,9 @@ export function browserStoragePlatform(): BrowserStoragePlatform {
 }
 export class ReleaseChanged extends Error {}
 export class UnsupportedFileWrite extends Error {}
+/** There is a copy, but it is damaged or of another version of this page. Not
+ * thrown when the storage itself could not be read. */
+export class UnreadableCopy extends Error {}
 export type StoredFileBytes = {
   encoding: "bytes/1";
   bytes: ArrayBuffer;
@@ -154,10 +157,14 @@ export function createScopedBrowserStorage<T extends ScopedRecord>(options: {
             revision = cell?.revision ?? 0;
             if (!Number.isSafeInteger(revision) || revision < 0)
               throw new Error("Invalid browser storage revision.");
+          } catch (error) {
+            return reject(error);
+          }
+          try {
             if (cell?.value) validate(cell.value);
             resolve(cell?.value ?? null);
-          } catch (error) {
-            reject(error);
+          } catch (cause) {
+            reject(new UnreadableCopy(cause instanceof Error ? cause.message : "", { cause }));
           }
         };
       });

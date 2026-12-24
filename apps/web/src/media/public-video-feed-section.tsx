@@ -1,49 +1,41 @@
-import { createEffect, createSignal, For, onCleanup, Show } from "solid-js";
-import { MEDIA_VERSION, type MediaFeedItem, type MediaFeedPage } from "../../../../packages/community-media/contracts.ts";
-import { Button, Card, CardContent, Type } from "../design-system.ts";
+import { createEffect, onCleanup, untrack } from "solid-js";
+import { MEDIA_VERSION, type MediaFeedPage } from "../../../../packages/community-media/contracts.ts";
+import type { ShellPublicVideo } from "../shell/interfaces.ts";
+import { publicReport } from "../../../../packages/community/public-report.ts";
+import { reportContent } from "../shell/reference/community-more-menu.tsx";
+import { PostedVideo } from "./posted-video.tsx";
 import {
   createVideoModeration,
   VideoRevokeDialog,
   type VideoModerationSession,
 } from "./video-moderation.tsx";
 
-function ReferenceVideo(props: { readonly item: MediaFeedItem }) {
-  let video: HTMLVideoElement | undefined;
-  // Out of the page alone, it would go on downloading.
-  onCleanup(() => {
-    video?.removeAttribute("src");
-    video?.load();
-  });
-  return (
-    <video
-      ref={(element) => { video = element; }}
-      aria-label={`Reference dance for ${props.item.title}`}
-      class="w-full rounded-md bg-muted"
-      controls
-      playsinline
-      preload="metadata"
-      src={props.item.playbackUrl}
-    />
-  );
-}
-
-/** Signed-out public reference-video feed section inside CommunityPageShell.
+/** Reads the public videos for the community feed and asks before one is
+ * removed. The feed lists them among its songs.
  * Uses credentials: "omit" so public visibility never depends on an author session. */
 export function PublicVideoFeedSection(props: {
   readonly refreshKey: number;
   readonly moderation?: VideoModerationSession | null;
   readonly onRevoked?: (id: string) => void;
+  /** The videos, once read; none if they could not be, and undefined again when
+   * this leaves the page. */
+  readonly onVideos: (videos: readonly ShellPublicVideo[] | undefined) => void;
+  /** Where the community takes reports. */
+  readonly reportUrl?: string;
   readonly transport?: typeof fetch;
 }) {
-  const [items, setItems] = createSignal<MediaFeedItem[]>([]);
+  const reportUrl = () => publicReport(props.reportUrl).reportUrl;
   const transport: typeof fetch = (input, init) =>
     (props.transport ?? fetch)(input, init);
+  const onVideos = untrack(() => props.onVideos);
   let alive = true;
   let loadGeneration = 0;
+  let known = false;
   let reading: AbortController | undefined;
   onCleanup(() => {
     alive = false;
     reading?.abort();
+    onVideos(undefined);
   });
   async function load() {
     const gen = ++loadGeneration;
@@ -64,9 +56,38 @@ export function PublicVideoFeedSection(props: {
         !Array.isArray(page.items)
       )
         return;
-      setItems(page.items);
+      known = true;
+      onVideos(page.items.map((item) => ({
+        id: item.id,
+        title: item.title,
+        authorId: item.authorId,
+        readyAt: item.readyAt,
+        picture: () => <PostedVideo item={item} />,
+        menuActions: () => {
+          const url = reportUrl();
+          return [
+            ...(moderation.allowed()
+              ? [{
+                  label: "Remove video",
+                  disabled: moderation.pending(),
+                  run: () => moderation.requestRevoke(item),
+                }]
+              : []),
+            ...(url
+              ? [{
+                  label: "Report",
+                  run: () =>
+                    void reportContent(url, new URL(item.playbackUrl, location.origin).href),
+                }]
+              : []),
+          ];
+        },
+      })));
     } catch {
       /* Fail closed when public media feed is unavailable. */
+    } finally {
+      // Videos that cannot be read are left out; what was on show stays.
+      if (alive && gen === loadGeneration && !known) onVideos([]);
     }
   }
   const moderation = createVideoModeration({
@@ -82,49 +103,12 @@ export function PublicVideoFeedSection(props: {
     },
   );
   return (
-    <>
-      <Show when={items().length > 0}>
-        <section
-          aria-label="Reference dance videos"
-          class="flex flex-col gap-3 px-4 py-2"
-          data-public-video-feed="ready"
-        >
-          <Type as="h2" variant="h4">
-            Reference dances
-          </Type>
-          <For each={items()}>
-            {(item) => (
-              <Card data-media-post={item.id}>
-                <CardContent class="flex flex-col gap-2 p-3">
-                  <div class="flex items-center justify-between gap-2">
-                    <Type as="h3" variant="body-strong">
-                      {item.title}
-                    </Type>
-                    <Show when={moderation.allowed()}>
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        disabled={moderation.pending()}
-                        onClick={() => moderation.requestRevoke(item)}
-                      >
-                        Remove video
-                      </Button>
-                    </Show>
-                  </div>
-                  <ReferenceVideo item={item} />
-                </CardContent>
-              </Card>
-            )}
-          </For>
-        </section>
-      </Show>
-      <VideoRevokeDialog
-        target={moderation.target()}
-        pending={moderation.pending()}
-        error={moderation.error()}
-        onCancel={moderation.cancel}
-        onConfirm={() => void moderation.confirm()}
-      />
-    </>
+    <VideoRevokeDialog
+      target={moderation.target()}
+      pending={moderation.pending()}
+      error={moderation.error()}
+      onCancel={moderation.cancel}
+      onConfirm={() => void moderation.confirm()}
+    />
   );
 }

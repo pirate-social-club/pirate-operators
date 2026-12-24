@@ -46,6 +46,25 @@ function isAbortError(error: unknown): boolean {
     Boolean(e.killed && (e.signal === "SIGKILL" || e.signal === "SIGTERM"))
   );
 }
+/** What a tool says when the machine, not the file, stopped it. It then ends
+ * with an exit code of its own, as for a file that it cannot read. */
+const MACHINE_FAULT =
+  /No space left on device|Disk quota exceeded|Cannot allocate memory|malloc of size \d+ failed|Too many open files|Input\/output error|Resource temporarily unavailable|Permission denied|Read-only file system/i;
+/** Why ffmpeg or ffprobe failed. The recording is blamed only when the tool ran
+ * to its own end and the machine was not the reason: its author is then told to
+ * choose another, and loses this one. */
+function toolFailure(error: unknown): MediaError {
+  if (error instanceof MediaError) return error;
+  if (isAbortError(error)) return new MediaError("media_render_timeout", 504);
+  const { code, signal, stderr } = error as { code?: unknown; signal?: unknown; stderr?: unknown };
+  // 255 is how ffmpeg ends after SIGTERM, 137 how a shell reports SIGKILL.
+  if (signal || code === 255 || code === 137)
+    return new MediaError("media_renderer_interrupted", 503);
+  // 126 and 127: it could not start, or did not find its libraries.
+  return typeof code === "number" && code !== 126 && code !== 127 && !MACHINE_FAULT.test(String(stderr ?? ""))
+    ? new MediaError("media_video_invalid", 422)
+    : new MediaError("media_processing_failed", 503);
+}
 export class FFmpegMediaProcessor implements MediaProcessor {
   readonly options: FFmpegMediaOptions;
   constructor(options: FFmpegMediaOptions) {
@@ -82,12 +101,13 @@ export class FFmpegMediaProcessor implements MediaProcessor {
     song: PublishedMediaSong,
     options?: { signal?: AbortSignal },
   ) {
+    // The stored copy was right a moment ago, so this was damaged on the way.
     requireMedia(
       source.byteLength > 0 &&
         source.byteLength <= MAX_MEDIA_BYTES &&
         (await sha256(source)) === media.recordingSha256,
-      "media_recording_mismatch",
-      422,
+      "media_processing_failed",
+      503,
     );
     const timeoutMs = this.options.renderTimeoutMs ?? DEFAULT_RENDER_TIMEOUT_MS;
     const timeoutController = new AbortController();
@@ -128,14 +148,19 @@ export class FFmpegMediaProcessor implements MediaProcessor {
         let audioProbe: Probe;
         try {
           videoProbe = await this.probe(original, signal);
+        } catch (error) {
+          throwIfAborted();
+          throw toolFailure(error);
+        }
+        try {
           audioProbe = await this.probe(canonical, signal);
         } catch (error) {
           throwIfAborted();
-          if (error instanceof MediaError) throw error;
-          if (isAbortError(error)) {
-            throw new MediaError("media_render_timeout", 504);
-          }
-          throw new MediaError("media_video_invalid", 422);
+          // These are the song's bytes, never the recording's.
+          const failure = toolFailure(error);
+          throw failure.code === "media_video_invalid"
+            ? new MediaError("media_song_audio_unavailable", 503)
+            : failure;
         }
         const video = videoProbe.streams.find((s) => s.codec_type === "video"),
           duration = media.durationSamples / 48_000;
@@ -165,11 +190,7 @@ export class FFmpegMediaProcessor implements MediaProcessor {
           );
         } catch (error) {
           throwIfAborted();
-          if (error instanceof MediaError) throw error;
-          if (isAbortError(error)) {
-            throw new MediaError("media_render_timeout", 504);
-          }
-          throw new MediaError("media_video_invalid", 422);
+          throw toolFailure(error);
         }
         // Finite duration, protocols and formats, single thread and timeout bound
         // untrusted input. Source audio and all metadata are deliberately omitted.
@@ -245,11 +266,7 @@ export class FFmpegMediaProcessor implements MediaProcessor {
           );
         } catch (error) {
           throwIfAborted();
-          if (error instanceof MediaError) throw error;
-          if (isAbortError(error)) {
-            throw new MediaError("media_render_timeout", 504);
-          }
-          throw new MediaError("media_video_invalid", 422);
+          throw toolFailure(error);
         }
         throwIfAborted();
         const bytes = new Uint8Array(await readFile(output)),

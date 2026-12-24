@@ -1994,7 +1994,7 @@ test(
         assert.deepEqual(await songOffers(opensAt - 1), empty);
         assert.deepEqual(await songOffers(opensAt), { practiceOnly: true, offers: [{
           mode: "quicknet-6343", offerId: reserve.offerId, postId, drawingId: reserve.round,
-          opensAt, cutoffAt, ticketCount: 0,
+          opensAt, cutoffAt, ticketCount: 0, chance: { numerator: "1", denominator: "2" },
         }] });
         assert.deepEqual(await songOffers(cutoffAt), empty);
         // The fixed historical draw needs fixture bindings predating its tickets.

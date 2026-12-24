@@ -126,9 +126,12 @@ test("pending or unknown eligibility never reads as guaranteed winnings", () => 
     qualified: null,
     state: "closed",
   } as const;
-  assert.match(drawingStatus(drawing), /Still checking if you qualify/);
+  assert.match(drawingStatus(drawing) ?? "", /Still checking if you qualify/);
+  assert.match(drawingStatus({ ...drawing, sung: true }) ?? "", /Still checking if you qualify/);
+  // Someone who never sang is told nothing.
+  assert.equal(drawingStatus({ ...drawing, sung: false }), null);
   assert.match(
-    drawingStatus({ ...drawing, qualified: true }),
+    drawingStatus({ ...drawing, qualified: true }) ?? "",
     /isn’t guaranteed/,
   );
   assert.equal(

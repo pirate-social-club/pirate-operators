@@ -211,10 +211,10 @@ def upgrade(folder, digest, flags, site):
 
     try:
         h.open()
-        h.clear_copies()
         stage, h.facts = h.stage(), h.done.get("facts")
         if h.facts:
             h.home = h.facts["stateRoot"]
+        h.clear_copies()
         if stage == "done" or (stage == "rolled_back" and "--continue" in flags):
             h.disarm()
             return finish(stage)

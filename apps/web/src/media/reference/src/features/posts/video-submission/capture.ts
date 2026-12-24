@@ -92,6 +92,9 @@ export async function measureVideoDuration(
 
 const DEFAULT_MAX_DURATION_SECONDS = 180;
 
+/** What the host and this browser's own store take. */
+const MAX_SOURCE_BYTES = 32 * 1024 * 1024;
+
 /** Browser admission is an early UX check; the sealed server probe stays authoritative. */
 export async function inspectVideoFile(
   file: File,
@@ -112,11 +115,11 @@ export async function inspectVideoFile(
   if (
     (type !== "video/mp4" && type !== "video/quicktime") ||
     file.size < 1 ||
-    file.size > 500 * 1024 * 1024
+    file.size > MAX_SOURCE_BYTES
   ) {
     throw new VideoCaptureError(
       "invalid_media",
-      "Choose an MP4 or MOV no larger than 500 MiB",
+      "Choose an MP4 or MOV no larger than 32 MiB",
     );
   }
   const maxDuration =

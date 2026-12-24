@@ -157,4 +157,30 @@ test("an aborted File write can recover bytes, but never override a newer releas
     conflict: "Saved release changed in another context.",
     after: null,
   });
+  // A damaged record is told apart from storage that fails, and can be removed.
+  const damaged = await page.evaluate(async () => {
+    const url = "/storage.js";
+    const { createBrowserMediaStorage, UnreadableCopy } = await import(url);
+    const scope = { accountId: "member", communityId: "community" };
+    const db = await new Promise<IDBDatabase>((done) => {
+      const request = indexedDB.open("pirate-community-composer-v1", 1);
+      request.onsuccess = () => done(request.result);
+    });
+    await new Promise<void>((done) => {
+      const tx = db.transaction("records", "readwrite");
+      tx.objectStore("records").put(
+        { revision: 40, value: { ...scope, version: "pirate.media-attempt/2" } },
+        JSON.stringify(["community", "member", "media"]),
+      );
+      tx.oncomplete = () => done();
+    });
+    db.close();
+    const store = createBrowserMediaStorage(scope);
+    return store.exclusive(async () => {
+      const unreadable = await store.load().then(() => false, (error: unknown) => error instanceof UnreadableCopy);
+      await store.remove();
+      return { unreadable, after: await store.load() };
+    });
+  });
+  expect(damaged).toEqual({ unreadable: true, after: null });
 });

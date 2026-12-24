@@ -400,6 +400,16 @@ async function expectZeroBalance(page: Page) {
   await expect(page.getByText("Your wallets", { exact: true })).toHaveCount(0);
 }
 
+async function claimWin(page: Page) {
+  await page.getByRole("button", { name: "Claim", exact: true }).click();
+  const sheet = page.getByRole("dialog");
+  await expect(sheet.getByText(/^Pays to .+’s wallet\.$/)).toBeVisible();
+  await sheet.getByRole("button", { name: "Claim", exact: true }).click();
+}
+/** The human check once a code exists. A phone shows no code of its own. */
+const phoneCheck = (page: Page) =>
+  page.locator('[data-claim-sheet-state="ready"], [data-claim-sheet-state="waiting"]');
+
 iphoneTest("Wallet puts an earned credit before prior claims and drawing history", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   const f = await fixture(page);
@@ -417,10 +427,10 @@ iphoneTest("Wallet puts an earned credit before prior claims and drawing history
     expect(top).toBeLessThan(await row.evaluate((el) => el.getBoundingClientRect().top));
   expect(f.claims()).toBe(0);
   expect(f.intents()).toBe(0);
-  await claim.click();
+  await claimWin(page);
   const prompt = page.locator('[data-claim-sheet-state="prompt"]');
   await expect(prompt).toBeVisible();
-  await expect(prompt).toContainText("Claim 0.18 test USDm");
+  await expect(prompt).toContainText("Use the Very app.");
   expect(f.claims()).toBe(1);
   expect(f.intents()).toBe(0);
 });
@@ -441,26 +451,17 @@ iphoneTest("claim survives reload, credits stay separate from balance, and the l
   await expect(page.getByText(/Claimable royalties|Base Sepolia/)).toHaveCount(
     0,
   );
-  await page
-    .getByRole("button", { name: "Claim", exact: true })
-    .click();
+  await claimWin(page);
   await expect(
     page.locator('[data-claim-sheet-state="prompt"]'),
   ).toBeVisible();
-  await expect(
-    page.getByAltText("Scan with Very to verify this claim"),
-  ).toHaveCount(0);
   await page
-    .getByRole("button", { name: "Scan palm", exact: true })
+    .getByRole("button", { name: "Open Very", exact: true })
     .click();
-  await expect(
-    page.getByAltText("Scan with Very to verify this claim"),
-  ).toBeVisible();
+  await expect(phoneCheck(page)).toBeVisible();
   expect(f.intents()).toBe(1);
   await page.reload();
-  await expect(
-    page.getByAltText("Scan with Very to verify this claim"),
-  ).toBeVisible();
+  await expect(phoneCheck(page)).toBeVisible();
   expect(f.intents()).toBe(1);
   f.verify();
   await expect(
@@ -475,7 +476,7 @@ iphoneTest("claim survives reload, credits stay separate from balance, and the l
     .getByRole("button", { name: "Refresh balances", exact: true })
     .click();
   await expect(
-    page.getByText("Sent to your wallet", { exact: true }),
+    page.getByText("Paid", { exact: true }),
   ).toBeVisible();
   await expect(page.getByText("$0.18", { exact: true })).toHaveCount(1);
   await expect(
@@ -615,7 +616,7 @@ test("operator attaches one explicit rehearsal with frozen evidence and settles 
   ).toBeVisible();
 });
 
-iphoneTest("phone Scan palm hands off to the verifier on the first click and never auto-launches on reload", async ({
+iphoneTest("phone Open Very hands off to the verifier on the first click and never auto-launches on reload", async ({
   context,
   page,
 }) => {
@@ -632,14 +633,14 @@ iphoneTest("phone Scan palm hands off to the verifier on the first click and nev
   });
   const f = await fixture(page, false, false, false, verifierUrl);
   await page.goto(origin + "/wallet");
-  await page.getByRole("button", { name: "Claim", exact: true }).click();
+  await claimWin(page);
   await expect(
     page.locator('[data-claim-sheet-state="prompt"]'),
   ).toBeVisible();
   expect(verifierRequests).toBe(0);
 
   const popupPromise = page.waitForEvent("popup");
-  await page.getByRole("button", { name: "Scan palm", exact: true }).click();
+  await page.getByRole("button", { name: "Open Very", exact: true }).click();
   const popup = await popupPromise;
   await expect(popup).toHaveURL(verifierUrl);
   await expect(popup.getByRole("heading", { name: "Very Verifier Fixture" })).toBeVisible();
@@ -650,9 +651,7 @@ iphoneTest("phone Scan palm hands off to the verifier on the first click and nev
   await expect(
     page.getByText("Waiting for Very. Come back here when you’re done."),
   ).toBeVisible();
-  await expect(
-    page.getByAltText("Scan with Very to verify this claim"),
-  ).toBeVisible();
+  await expect(phoneCheck(page)).toBeVisible();
   expect(f.intents()).toBe(1);
   await popup.close();
 
@@ -667,11 +666,9 @@ iphoneTest("phone Scan palm hands off to the verifier on the first click and nev
     page.locator('[data-claim-sheet-state="ready"]'),
   ).toBeVisible();
   await expect(
-    page.getByText("Open Very to scan your palm, or scan the QR code below."),
+    page.getByText("Use the Very app.", { exact: true }),
   ).toBeVisible();
-  await expect(
-    page.getByAltText("Scan with Very to verify this claim"),
-  ).toBeVisible();
+  await expect(phoneCheck(page)).toBeVisible();
   expect(reloadPopupOpened).toBe(false);
   expect(verifierRequests).toBe(1);
   expect(f.intents()).toBe(1);
@@ -729,27 +726,18 @@ for (const [label, width, qrWidth] of [
     await expect(claim).toBeEnabled();
     expect(f.intents()).toBe(0);
 
-    await claim.click();
+    await claimWin(page);
     const qr = page.getByAltText("Scan with Very to verify this claim");
     await expect(qr).toBeVisible();
     expect(f.intents()).toBe(1);
     const sheet = page.getByRole("dialog");
     await expect(
-      sheet.getByRole("heading", { name: "Claim 0.18 test USDm", exact: true }),
+      sheet.getByRole("heading", { name: "Prove you’re human", exact: true }),
     ).toBeVisible();
-    await expect(
-      sheet.getByText(
-        "You need a palm scan before you can claim. It takes about a minute.",
-        { exact: true },
-      ),
-    ).toBeVisible();
-    await expect(
-      sheet.getByText("Scan with the Very app on your phone", { exact: true }),
-    ).toBeVisible();
+    await expect(sheet.getByText("Use the Very app.", { exact: true })).toBeVisible();
     await expect(
       sheet.getByRole("button", { name: "Cancel", exact: true }),
     ).toBeEnabled();
-    await expect(sheet.getByRole("button", { name: "Scan palm" })).toHaveCount(0);
     await expect(sheet.getByRole("link")).toHaveCount(0);
     await expect(sheet.getByText("Open Very")).toHaveCount(0);
     const box = await qr.boundingBox();
@@ -793,7 +781,7 @@ for (const [label, deviceTest, touchPoints] of [
   ["Android phone", androidTest, null],
   ["iPad reporting as a Mac", ipadTest, 5],
 ] as const) {
-  deviceTest(`${label} Scan palm opens Very once with the QR code as a fallback`, async ({
+  deviceTest(`${label} Open Very asks for the app once and stays when it did not open`, async ({
     page,
   }) => {
     // Playwright's touch emulation reports one touch point; an iPad reports five.
@@ -807,15 +795,13 @@ for (const [label, deviceTest, touchPoints] of [
     const handoffs = await recordHandoffs(page);
     const f = await fixture(page);
     await page.goto(origin + "/wallet");
-    await page.getByRole("button", { name: "Claim", exact: true }).click();
-    const scan = page.getByRole("button", { name: "Scan palm", exact: true });
+    await claimWin(page);
+    const scan = page.getByRole("button", { name: "Open Very", exact: true });
     await expect(scan).toBeEnabled();
     expect(f.intents()).toBe(0);
     expect(await handoffs()).toEqual([]);
     await scan.click();
-    await expect(
-      page.getByAltText("Scan with Very to verify this claim"),
-    ).toBeVisible();
+    await expect(phoneCheck(page)).toBeVisible();
     const appLinks = async () =>
       (await handoffs()).filter((url) => !url.startsWith("window:"));
     expect(await appLinks()).toEqual(["veros://verify?sessionId=fixture"]);
@@ -837,9 +823,9 @@ for (const [label, deviceTest, loading] of [
     await page.goto(origin + "/wallet");
     const sheet = page.getByRole("dialog");
     const start = async () => {
-      await page.getByRole("button", { name: "Claim", exact: true }).click();
+      await claimWin(page);
       if (deviceTest === iphoneTest)
-        await sheet.getByRole("button", { name: "Scan palm", exact: true }).click();
+        await sheet.getByRole("button", { name: "Open Very", exact: true }).click();
       await expect(
         sheet.getByRole("button", { name: loading, exact: true }),
       ).toBeDisabled();
@@ -868,13 +854,13 @@ for (const [label, deviceTest, loading] of [
 
     await renew.click();
     await expect(
-      page.getByAltText("Scan with Very to verify this claim"),
+      page.locator('[data-claim-sheet-state="ready"]'),
     ).toBeVisible();
     expect(f.intents()).toBe(3);
   });
 }
 
-iphoneTest("ordinary browser without a veros:// handler leaves no about:blank tab and keeps QR/link fallback in wallet", async ({
+iphoneTest("ordinary browser without a veros:// handler leaves no about:blank tab and keeps the link in the wallet", async ({
   context,
   page,
 }) => {
@@ -884,12 +870,12 @@ iphoneTest("ordinary browser without a veros:// handler leaves no about:blank ta
   const verosUrl = "veros://verify?sessionId=fixture-no-handler&action=verify";
   const f = await fixture(page, false, false, false, verosUrl);
   await page.goto(origin + "/wallet");
-  await page.getByRole("button", { name: "Claim", exact: true }).click();
+  await claimWin(page);
   await expect(
     page.locator('[data-claim-sheet-state="prompt"]'),
   ).toBeVisible();
 
-  await page.getByRole("button", { name: "Scan palm", exact: true }).click();
+  await page.getByRole("button", { name: "Open Very", exact: true }).click();
   await expect(
     page.locator('[data-claim-sheet-state="ready"]'),
   ).toBeVisible();
@@ -900,11 +886,9 @@ iphoneTest("ordinary browser without a veros:// handler leaves no about:blank ta
   expect(f.intents()).toBe(1);
 
   await expect(
-    page.getByText("Open Very to scan your palm, or scan the QR code below."),
+    page.getByText("Use the Very app.", { exact: true }),
   ).toBeVisible();
-  await expect(
-    page.getByAltText("Scan with Very to verify this claim"),
-  ).toBeVisible();
+  await expect(phoneCheck(page)).toBeVisible();
   const openLink = page.getByRole("link", { name: "Open Very", exact: true });
   await expect(openLink).toHaveAttribute("href", verosUrl);
   expect(await openLink.getAttribute("target")).toBeNull();
@@ -927,9 +911,7 @@ iphoneTest("ordinary browser without a veros:// handler leaves no about:blank ta
   await expect(
     page.locator('[data-claim-sheet-state="ready"]'),
   ).toBeVisible();
-  await expect(
-    page.getByAltText("Scan with Very to verify this claim"),
-  ).toBeVisible();
+  await expect(phoneCheck(page)).toBeVisible();
   expect(reloadPopupOpened).toBe(false);
   expect(f.intents()).toBe(1);
 
@@ -951,17 +933,21 @@ iphoneTest("delayed post-verify credits read aborted by claim refresh keeps /wal
   page.on("pageerror", (err) => pageErrors.push(String(err)));
   const f = await fixture(page);
   await page.goto(origin + "/wallet");
-  await page.getByRole("button", { name: "Claim", exact: true }).click();
-  await page.getByRole("button", { name: "Scan palm", exact: true }).click();
-  await expect(
-    page.getByAltText("Scan with Very to verify this claim"),
-  ).toBeVisible();
+  await claimWin(page);
+  // The page asks again three seconds after each answer. Wait for the answers.
+  const asked = () => page.waitForResponse((response) => response.url().endsWith("/complete"));
+  const first = asked();
+  await page.getByRole("button", { name: "Open Very", exact: true }).click();
+  await expect(phoneCheck(page)).toBeVisible();
+  await first;
   expect(f.polls()).toBe(1);
 
   // Hold the first post-verify credits read long enough for WalletWinnings's
   // resumed claim refresh to abort and supersede it.
   f.delayFirstVerifiedCredits(1200);
+  const verified = asked();
   f.verify();
+  await verified;
 
   await expect(
     page.getByText("Waiting to be paid. Payments go out daily.", {
@@ -1009,11 +995,9 @@ iphoneTest("410 reward_credit_expired during verification stops polling, drops e
   await page.goto(origin + "/wallet");
   await expect(page.getByText("0.18 test USDm", { exact: true })).toBeVisible();
 
-  await page.getByRole("button", { name: "Claim", exact: true }).click();
-  await page.getByRole("button", { name: "Scan palm", exact: true }).click();
-  await expect(
-    page.getByAltText("Scan with Very to verify this claim"),
-  ).toBeVisible();
+  await claimWin(page);
+  await page.getByRole("button", { name: "Open Very", exact: true }).click();
+  await expect(phoneCheck(page)).toBeVisible();
   expect(f.polls()).toBe(1);
 
   f.expire();
@@ -1044,8 +1028,8 @@ iphoneTest("opening intent with null launch_url stops polling, clears modal, and
   await page.goto(origin + "/wallet");
   await expect(page.getByText("0.18 test USDm", { exact: true })).toBeVisible();
 
-  await page.getByRole("button", { name: "Claim", exact: true }).click();
-  await page.getByRole("button", { name: "Scan palm", exact: true }).click();
+  await claimWin(page);
+  await page.getByRole("button", { name: "Open Very", exact: true }).click();
   await expect(
     page.getByText(
       "Didn’t open. Press Claim again.",

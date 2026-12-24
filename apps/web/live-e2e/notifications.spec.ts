@@ -4,7 +4,10 @@
 //  2. The prize opens somewhere other than the wallet, or claims by itself.
 //  3. The dance opens another page, or Back does not return to the list.
 //  4. A new row is not marked, or stays marked once it has been seen.
-//  5. A failed read says there is nothing, or cannot be tried again.
+//  5. A video that failed does not say what to do, or its row leads nowhere.
+//  6. A failed read says there is nothing, or cannot be tried again.
+//  7. The bell has no dot while something is new, keeps it once the page was
+//     opened, or shows one to a visitor or when nothing is new.
 import { expect, test } from "@playwright/test";
 import { communityId, origin, serveCommunity as serve } from "./community-fixture.ts";
 
@@ -15,6 +18,8 @@ const items = () => [
   { kind: "dance_reviewed", id: passed, at: Date.now() - 2 * hour, verdict: "pass" },
   { kind: "dance_reviewed", id: "0x" + "b".repeat(64), at: Date.now() - 26 * hour, verdict: "not_passed" },
   { kind: "site_job_failing", id: "drawing:1", at: Date.now() - 50 * hour, job: "drawing" },
+  { kind: "video_failed", id: "video-1", at: Date.now() - 74 * hour, reason: "media_video_too_short" },
+  { kind: "video_failed", id: "video-2", at: Date.now() - 98 * hour, reason: "media_processing_failed" },
 ] as const;
 const danceCapability = {
   version: "pirate.dance-capability/2",
@@ -50,6 +55,8 @@ for (const [name, width, height] of [["phone", 390, 844], ["computer", 1440, 900
       "Your dance passed2hNew",
       "Your dance didn't pass1dNew",
       "The prize drawing isn’t working. The site keeps trying.2dNew",
+      "Your video couldn’t be posted. It was shorter than your part of the song. Post a longer one.3dNew",
+      "Your video couldn’t be posted. Post it again.4dNew",
     ]);
     await page.screenshot({ path: test.info().outputPath(`notifications-${name}.png`) });
 
@@ -67,7 +74,12 @@ for (const [name, width, height] of [["phone", 390, 844], ["computer", 1440, 900
       "Your dance passed2h",
       "Your dance didn't pass1d",
       "The prize drawing isn’t working. The site keeps trying.2d",
+      "Your video couldn’t be posted. It was shorter than your part of the song. Post a longer one.3d",
+      "Your video couldn’t be posted. Post it again.4d",
     ]);
+    await rows.last().click();
+    await expect(page).toHaveURL(`${origin}/#/publish`);
+    await page.goBack();
     await rows.first().click();
     await expect(page).toHaveURL(`${origin}/wallet`);
     await expect(page.getByRole("heading", { name: "Wallet", exact: true })).toBeVisible();
@@ -85,4 +97,31 @@ test("a failed read says so and can be tried again", async ({ page }) => {
   down = false;
   await page.getByRole("button", { name: "Try again" }).click();
   await expect(page.getByText("Nothing yet", { exact: true })).toBeVisible();
+});
+
+for (const [name, width, height] of [["phone", 390, 844], ["computer", 1440, 900]] as const)
+  test(`${name}: the bell has a dot until the page has been opened`, async ({ page }) => {
+    await page.setViewportSize({ width, height });
+    await serve(page, true, false, true, "strict-origin", options());
+    await page.goto(origin + "/#/songs");
+    const bell = page.getByRole(name === "phone" ? "button" : "link", { name: "Notifications" }),
+      dot = bell.locator(".bg-primary");
+    await expect(dot).toBeVisible();
+    await bell.click();
+    await expect(page.getByRole("list", { name: "Activity" })).toBeVisible();
+    await expect(dot).toHaveCount(0);
+    const read = page.waitForResponse(`${origin}/api/notifications`);
+    await page.goto(origin + "/#/songs");
+    await page.reload();
+    await read;
+    await expect(bell).toBeVisible();
+    await expect(dot).toHaveCount(0);
+  });
+
+test("a visitor's bell has no dot and asks for nothing", async ({ page }) => {
+  const state = await serve(page, false, false, true, "strict-origin", options());
+  await page.goto(origin + "/#/songs");
+  await expect(page.getByRole("link", { name: "Notifications" })).toBeVisible();
+  await expect(page.getByRole("link", { name: "Notifications" }).locator(".bg-primary")).toHaveCount(0);
+  expect(state.events.filter((event) => event.path === "/api/notifications")).toEqual([]);
 });

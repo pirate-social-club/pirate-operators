@@ -66,6 +66,7 @@ import { SetupHeading, SetupNav, SetupShell, type SetupStep } from "./setup/setu
 import {
   ACTIVATION_OBSERVE_MS,
   ACTIVATION_SAFE_BLOCK_BUDGET_MS,
+  POSTING_WALLET_POLL_MS,
   PUBLISHING_DELIVERY_POLL_MS,
   classifyObserveFailure,
   isActivationPendingError,
@@ -89,6 +90,7 @@ import {
 import { PublishingWaitPage, StatusPage, WaitPage } from "./setup/setup-states.tsx";
 import { HandshakePage, HandshakeRow } from "./setup/handshake-pages.tsx";
 import { afterStorage, openingScreen } from "./setup/setup-order.ts";
+import { PostingWalletRow } from "./setup/posting-wallet-row.tsx";
 import { StorageRow } from "./setup/storage-row.tsx";
 import {
   ConnectTelegramPage,
@@ -393,6 +395,13 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
       !current.installationUnconfirmed && installRunning();
   }
 
+  /** A timer can fire before the page has noticed that the session ended, such
+   * as after a computer's sleep. Then nothing more is asked. */
+  const sessionOver = () => {
+    const anchor = sessionAnchor();
+    return anchor !== null && remainingSessionSeconds(anchor) <= 0;
+  };
+
   /** Runs one server step. Unknown failures stop setup; a lost transport
    * shows the connection page; an ended pairing shows the session page. */
   async function perform(
@@ -406,6 +415,11 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   ) {
     const { readOnly, transient, recovery } = options;
     if (busy() || (!readOnly && view()?.busy)) return false;
+    if (sessionOver()) {
+      setToken("");
+      setFailure({ kind: "session-ended" });
+      return false;
+    }
     setBusy(true);
     try {
       setSnapshot(await work());
@@ -520,7 +534,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
       if (!poll) return;
       let cancelled = false;
       const timer = window.setInterval(() => {
-        if (!cancelled && !busy()) {
+        if (!cancelled && !busy() && !sessionOver()) {
           const previousFailure = failure();
           void api
             .state()
@@ -1492,6 +1506,8 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   const conflicted = new Map<string, number>();
   /** Most extra wait after a refusal, so two tabs on one step fall out of step. */
   const CONFLICT_SPREAD_MS = 1000;
+  /** How often a step without its own follow-up was asked for again. */
+  const repeated = new Map<string, number>();
   /** Refused steps whose state was read again after that wait. */
   const reread = new Set<string>();
   /** Every expected recipient has a sent top-up. */
@@ -1830,7 +1846,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
         return {
           page: "wait",
           kind: "activating-activities",
-          auto: ["activation-confirm", () => recordActivation(returned)],
+          auto: [`activation-confirm:${returned.transactionHash}`, () => recordActivation(returned)],
         };
       if (!activationLooked()) {
         return {
@@ -1929,6 +1945,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     const f = failure();
     const page = f && f.kind !== "approval" ? undefined : shownPage();
     if (page?.page === "publishing-gap") return "publishing";
+    if (page?.page === "live" && view()?.postingWallet) return "posting-wallet";
     // Another tab can give these approvals. Approval 3 is prepared anew by its press.
     if (page?.page === "approve" && page.kind !== "publish") return "approval";
     if (page?.page === "wait" && page.kind === "approval-renewal" && !page.auto) return "approval";
@@ -1944,7 +1961,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     let latest = 0;
     let reading = false;
     const read = async () => {
-      if (busy()) return;
+      if (busy() || sessionOver()) return;
       const turn = ++latest;
       reading = true;
       try {
@@ -1962,7 +1979,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     };
     const timer = window.setInterval(() => {
       if (!reading) void read();
-    }, PUBLISHING_DELIVERY_POLL_MS);
+    }, waiting === "posting-wallet" ? POSTING_WALLET_POLL_MS : PUBLISHING_DELIVERY_POLL_MS);
     // A read from before the computer slept may never answer, so do not wait for it.
     const onVisible = () => {
       if (document.visibilityState === "visible") void read();
@@ -2083,8 +2100,21 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
           return later(OBSERVE_MS);
         }
         if (rereadSince.has(key)) return later(OBSERVE_MS);
-        if (then) setFailure({ kind: "stopped", message: then.unsettled, detail: then.unsettled, retry: then.retry, recovery });
-        return;
+        if (then) {
+          setFailure({ kind: "stopped", message: then.unsettled, detail: then.unsettled, retry: then.retry, recovery });
+          return;
+        }
+        // The page still needs this step: ask again a few times, then offer
+        // Try again. While the server works, state is polled instead.
+        if (view()?.busy) return;
+        const times = repeated.get(key) ?? 0;
+        if (times >= OBSERVE_TEMPORARY_LIMIT) {
+          const message = "This step didn’t finish.";
+          setFailure({ kind: "stopped", message, detail: message });
+          return;
+        }
+        repeated.set(key, times + 1);
+        return later(OBSERVE_MS);
       }
       // A bounded observation stops setup once its budget has passed.
       if (then.budget !== undefined) {
@@ -2131,6 +2161,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     rereadSince.clear();
     observedSince.clear();
     conflicted.clear();
+    repeated.clear();
     reread.clear();
   }
   function tryAgain() {
@@ -2484,6 +2515,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                     <Show when={speech()}>
                       <SpeechRow connected={speechKey.accepted()} onReplace={speechKey.replace} />
                     </Show>
+                    <Show when={view()?.postingWallet}>{(wallet) => <PostingWalletRow wallet={wallet()} />}</Show>
                     <Show when={telegram()}>
                       {(tg) => (
                         <TelegramRow

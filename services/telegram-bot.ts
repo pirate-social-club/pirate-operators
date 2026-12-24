@@ -609,6 +609,8 @@ export class TelegramBot {
       grants.store.delete(`job-ready:${id}`);
       return;
     }
+    // The bot has a new token since this tick began. Its successor grades it.
+    if (storedJob && laterToken(storedJob.actor, this.scope)) return;
     const job = await this.views.study.work(id);
     if (job.state === "cancelled") {
       grants.store.delete(`job-ready:${id}`);
@@ -715,6 +717,9 @@ export class TelegramBot {
     } catch {
       scopeCurrent = false;
     }
+    if (scopeCurrent)
+      for (const actor of this.outbox.tellLostReplies(this.scope))
+        actors.set(actorKey(actor), actor);
     const drainNow = grants.now();
     for (const item of telegramScanDue<ChatActor>(
       grants.store,

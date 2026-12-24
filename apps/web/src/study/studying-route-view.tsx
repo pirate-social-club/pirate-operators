@@ -40,9 +40,13 @@ import {
 } from "./presentation/studying-route-states.tsx";
 import { createStudyFeedbackAudio } from "./feedback-audio.ts";
 
+/** How long a spoken card says Correct before the next one. */
+const STUDY_CORRECT_SHOWN_MS = 1_000;
+
 // Route-level view for the studying activity. All effectful work (payload
 // load, attempt submission and mic capture) is injected; the view sequences
-// the surface state machine. Choice feedback advances only on explicit Next.
+// the surface state machine. Choice feedback advances only on explicit Next;
+// a correct spoken card goes on by itself.
 // Mirrors the legacy `study-route.tsx` controller minus Telegram handoff.
 
 export interface StudyingRouteViewProps {
@@ -117,6 +121,7 @@ function LoadedStudyingLesson(
   // and retain the claim through feedback until Next or an error permits retry.
   let multipleChoiceSubmissionLocked = false;
   let divergenceRecoveries = 0;
+  let correctTimer: ReturnType<typeof setTimeout> | undefined;
   const idempotencyKeys = new Map<string, string>();
 
   const attemptIdempotencyKey = (
@@ -263,7 +268,17 @@ function LoadedStudyingLesson(
         }
         updateSayItBack(exerciseId, (surface, current) => {
           if (result.outcome === "correct") {
-            return applyServerLesson(current, result);
+            clearTimeout(correctTimer);
+            correctTimer = setTimeout(() => {
+              if (!active) return;
+              updateSayItBack(exerciseId, (latest, shown) =>
+                latest.phase === "correct" ? applyServerLesson(shown, result) : shown);
+            }, STUDY_CORRECT_SHOWN_MS);
+            return {
+              ...current,
+              lastAttemptResult: result,
+              surface: { ...surface, phase: "correct" as const, submitError: undefined },
+            };
           }
           // Every graded spoken presentation is spent server-side: the miss is
           // final for this appearance, the diff explains it, and an unresolved
@@ -577,6 +592,7 @@ function LoadedStudyingLesson(
   // and invalidates permission still being granted.
   onCleanup(() => {
     active = false;
+    clearTimeout(correctTimer);
     void props.recorder?.cancel?.();
     if (!props.feedback) sounds.dispose();
   });
@@ -786,7 +802,9 @@ export function StudyingRouteView(props: StudyingRouteViewProps) {
             <StudyRouteLoadFailureState
               description={errorMessage(
                 loadError(),
-                "Try again.",
+                (loadError() as unknown) instanceof TypeError
+                  ? "Check your connection."
+                  : "",
               )}
               onGoHome={props.onExit}
               onRetry={() => load()}

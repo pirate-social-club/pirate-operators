@@ -237,11 +237,16 @@ export interface MediaStatus {
   error?: string;
   canRetry: boolean;
   expiresAt: number;
+  /** Set on an expired video that certainly was not posted and never will be: its
+   * recording did not arrive, or the community's settings changed first. */
+  posted?: false;
   playbackUrl?: string;
   ready?: ReadyMedia;
 }
 export interface MediaFeedItem {
   postId?: string;
+  /** The public author id, as a song's manifest carries it. */
+  authorId?: string;
   id: string;
   songKey: string;
   songRevision: number;
