@@ -9,7 +9,7 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "build": "vite build && node scripts/build-worker.mjs",
-    "test": "node --require ../../harness/ci/miniflare-sync-wait.cjs --import tsx --test test/*.test.ts",
+    "test": "node --require=\"$(cd ../.. && pwd)/harness/ci/miniflare-sync-wait.cjs\" --import tsx --test test/*.test.ts",
     "check": "npm run typecheck && npm run build && npm test"
   },
   "dependencies": {

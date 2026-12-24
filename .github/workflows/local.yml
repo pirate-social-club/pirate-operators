@@ -229,7 +229,7 @@ jobs:
             sudo systemctl restart docker
             docker pull --quiet "$image"
             # The test fails if Docker has another store than this.
-            PIRATE_TEST_DOCKER_STORE="$store" node --require ./harness/ci/miniflare-sync-wait.cjs --test test/web2-upgrade-real-docker.test.ts
+            PIRATE_TEST_DOCKER_STORE="$store" node --require="$PWD/harness/ci/miniflare-sync-wait.cjs" --test test/web2-upgrade-real-docker.test.ts
           done
 
   local:

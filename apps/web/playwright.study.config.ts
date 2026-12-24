@@ -1,4 +1,9 @@
+import { fileURLToPath } from "node:url";
 import { defineConfig } from "@playwright/test";
+
+// The guard drops only this exact flag. Otherwise Miniflare's helper thread
+// inherits it, and with a relative path never starts once a host has changed directory.
+const guard = `--require=${fileURLToPath(new URL("../../harness/ci/miniflare-sync-wait.cjs", import.meta.url))}`;
 export default defineConfig({
   testDir: "study-e2e",
   testMatch: "*.spec.ts",
@@ -24,7 +29,7 @@ export default defineConfig({
     },
   },
   webServer: {
-    command: "node --require ../../harness/ci/miniflare-sync-wait.cjs study-e2e/host.ts",
+    command: `node ${guard} study-e2e/host.ts`,
     url: "http://127.0.0.1:4177",
     reuseExistingServer: false,
     timeout: 20000,
