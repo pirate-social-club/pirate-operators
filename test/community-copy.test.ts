@@ -10,7 +10,9 @@ import { test } from "node:test";
 import { Miniflare } from "miniflare";
 import { copyWriter, readPublicKey } from "../deploy/linux/community-copy-format.ts";
 import { clearCopyWork, writeCommunityCopy } from "../deploy/linux/community-copy.ts";
+import { policyFiles } from "../deploy/linux/community-copy-files.ts";
 import { signRecord } from "../deploy/linux/installed-records.ts";
+import type { Web2RuntimeBindingPolicy } from "../deploy/linux/web2-runtime-binding.ts";
 import { createKey, openCopy, pull } from "../harness/community-copy.ts";
 
 const SITE = "community-example";
@@ -270,11 +272,11 @@ ${line}
 });
 
 /** Copies the folders in this process, and opens the copy. */
-async function copyAndOpen(folder: string, readSpace: () => Promise<{ device: number; free: number }>) {
-  const { privateKey, publicKey } = await createKey(join(folder, "copy-key")), copy = join(folder, "a.copy"), opened = join(folder, "opened");
+async function copyAndOpen(folder: string, readSpace: () => Promise<{ device: number; free: number }>, policy: ReturnType<typeof policyFiles> = { keys: [], tokens: [] }, place = folder) {
+  const { privateKey, publicKey } = await createKey(join(place, "copy-key")), copy = join(place, "a.copy"), opened = join(place, "opened");
   const done = await writeCommunityCopy({ site: SITE, publicKey: readPublicKey(await readFile(publicKey)), out: createWriteStream(copy),
     state: join(folder, "state"), keys: join(folder, "keys"), setup: join(folder, "setup"), steps: Buffer.from("{}"),
-    policy: { keys: [], tokens: [] }, readSpace });
+    policy, readSpace });
   const { notComplete, leftOut } = await openCopy({ copy, privateKeyFile: privateKey, folder: opened });
   assert.deepEqual({ notComplete, leftOut }, { notComplete: done.notComplete, leftOut: done.leftOut });
   return { opened, done };
@@ -373,6 +375,36 @@ for (const upload of [false, true]) test(`a community without media can be copie
   assert.equal(found.credits, 8000);
   assert.deepEqual(done.notComplete, []);
   assert.deepEqual(found.objects.map(row => [row.key, row.right]), upload ? [["song-1", true]] : []);
+});
+
+// Ways to fail: a lost key is not told, also when it goes while the copy runs; it
+// refuses the whole copy; a site that has everything, or no such name, is accused.
+test("a copy without the key or certificate of a Handshake name says so and keeps the rest", { timeout: 120_000 }, async t => {
+  const folder = await realpath(await mkdtemp(join(tmpdir(), "community-copy-")));
+  t.after(() => rm(folder, { recursive: true, force: true }));
+  await put(folder, KEPT);
+  const live = site(join(folder, "state"));
+  t.after(() => live.dispose());
+  await call(live, "/begin?empty");
+  const redirect = join(folder, "keys/redirects/example");
+  const policy = (hnsRedirect?: object) => policyFiles({ graph: {}, ingress: { hnsRedirect } } as unknown as Web2RuntimeBindingPolicy);
+  const named = policy({ hnsHostname: "example", tlsKeyFile: join(redirect, "leaf.key"), tlsCertFile: join(redirect, "leaf.pem") });
+  const missing = async (chosen: ReturnType<typeof policy>, readSpace = roomy) => {
+    await rm(join(folder, "a"), { recursive: true, force: true });
+    await mkdir(join(folder, "a"));
+    const { done } = await copyAndOpen(folder, readSpace, chosen, join(folder, "a"));
+    return done.notComplete;
+  };
+  const gone = (what: string, file: string) => ({ object: `keys/redirects/example/${file}`, reason: `the ${what} of the Handshake name example is missing on the server` });
+  await put(folder, { "keys/redirects/example/leaf.key": "key", "keys/redirects/example/leaf.pem": "certificate" });
+  assert.deepEqual(await missing(named), []);
+  // The room is asked for again after the last look at the folders, so this one was seen there.
+  let looks = 0;
+  assert.deepEqual(await missing(named, async () => { if (++looks === 2) await rm(join(redirect, "leaf.key")); return roomy(); }), [gone("key", "leaf.key")]);
+  assert.equal(looks, 2);
+  await rm(redirect, { recursive: true });
+  assert.deepEqual(await missing(named), [gone("key", "leaf.key"), gone("certificate", "leaf.pem")]);
+  assert.deepEqual(await missing(policy()), []);
 });
 
 // Ways to fail: the copy looks whole and cannot bring the community back, or a

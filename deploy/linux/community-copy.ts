@@ -159,7 +159,7 @@ export async function writeCommunityCopy(input: {
   /** The installation's folders. community-copy-files.ts names what is taken. */
   state: string; keys: string; setup: string;
   /** Files at paths that only the signed policy names. */
-  policy: { keys: string[]; tokens: string[] };
+  policy: { keys: string[]; tokens: string[]; handshake?: { name: string; key: string; certificate: string } };
   /** The setup record that only root can read. */
   steps: Buffer;
   readSpace?: ReadFilesystemSpace;
@@ -303,6 +303,14 @@ export async function writeCommunityCopy(input: {
         lost(id) ? [[object, "its file is missing on the server"]]
           : lengths.get(id) !== length ? [[object, "its file has another length than the index says"]] : []))]
         .map(([object, reason]) => ({ object, reason }));
+      // Setup makes this key once. A new one needs a new record at the name.
+      const { handshake } = input.policy;
+      for (const what of ["key", "certificate"] as const) {
+        const path = handshake?.[what];
+        if (!handshake || !path || files.some(row => row.path === path && !removed.some(gone => gone.path === row.name))) continue;
+        notComplete.push({ object: path.startsWith(keys + "/") ? "keys" + path.slice(keys.length) : path,
+          reason: `the ${what} of the Handshake name ${handshake.name} is missing on the server` });
+      }
       // Also in the copy itself, because nobody may have read the answer of this run.
       const report = { notComplete, leftOut: [...leftOut, ...removed] }, text = Buffer.from(JSON.stringify(report));
       await writer.file(REPORT, text.length, [text]); count++;
