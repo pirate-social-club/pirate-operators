@@ -41,6 +41,8 @@ export function NotOpenYet(props: { slow: boolean; checking?: boolean; onCheck()
 export function CouldNotLoad(props: {
   /** Completes "Couldn’t load …". */
   thing: string;
+  /** The page's own title stands above. */
+  underTitle?: boolean;
   offline?: boolean;
   /** One line that says what to do, when there is something else to do. */
   detail?: string;
@@ -53,7 +55,7 @@ export function CouldNotLoad(props: {
     <ErrorState
       page
       error
-      headingLevel="h1"
+      headingLevel={props.underTitle ? "h2" : "h1"}
       tone="failed"
       title={props.offline ? "Can’t connect" : `Couldn’t load ${props.thing}`}
       description={props.offline ? "Check your connection." : props.detail}

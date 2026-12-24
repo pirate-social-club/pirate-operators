@@ -19,6 +19,11 @@ export function liveStatusLocale(search?: string): LocaleCode {
   return explicit === "ar" ? "ar" : "en";
 }
 
+/** For an element whose words can be in either language, one sentence at a time. */
+export function wordsAttrs(words: string) {
+  return /[\u0600-\u06ff]/.test(words) ? liveStatusLocaleAttrs("ar") : {};
+}
+
 export function liveStatusLocaleAttrs(locale: LocaleCode): {
   readonly lang: LocaleCode;
   readonly dir: "ltr" | "rtl";

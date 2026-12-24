@@ -134,6 +134,7 @@ export function CommunityAccountSettings(
               <Show when={props.integration.state().view.kind === "unavailable"}>
                 <CouldNotLoad
                   thing="your account"
+                  underTitle
                   busy={pending()}
                   onRetry={() => void props.integration.controller()?.load()}
                   onSignOut={

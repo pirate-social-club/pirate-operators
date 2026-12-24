@@ -2717,6 +2717,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       <Show when={!practiceOpen() && !showsPage()}>
         <GateState
           gate={gate()}
+          settings={gateRoute() === "settings"}
           offline={offline()}
           detail={identityProblem()}
           busy={publicRefreshing() || busy() || settling()}
