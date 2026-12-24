@@ -55,6 +55,9 @@ export async function dispatch(ctx: Context, records: Records) {
   const { profileHash } = await read(path("profile")), { draftDigest } = await read(path("draft"));
   const binding = await source("binding"), inputsTrust = await source("inputsTrust");
   const packageDir = join(dir, "package", "deployment"), writer = prefix + "-recognition";
+  const registration = object((await source("request")).target);
+  check(typeof registration.prefix === "string" && registration.prefix && typeof registration.accountId === "string");
+  const registrationWorker = registration.accountId === accountId ? registration.prefix : null;
   const base = { packageDir, stateDir, profileHash, accountId, cloudTokenId, bootstrapTokenId, installationId,
     registrationDigest: proof.registration, serviceTrust: await source("serviceTrust"), hostTrust, inputsTrust,
     publisherPolicy: await source("policy"), planId: install.planId, planDigest: install.planDigest, draftDigest,
@@ -146,7 +149,7 @@ export async function dispatch(ctx: Context, records: Records) {
           if (existing.includes(name + ".json")) await rename(path(name), join(attempt, "previous-" + name + ".json"));
         const saved = await records.early, recent = saved && Date.now() - saved.stamp < EARLY_MS;
         const early = recent && sameAccount(await read(join(saved.folder, "inventory.json")),
-          await capture(ctx, ["names", "--account", accountId])) ? saved : null;
+          await capture(ctx, ["names", "--account", accountId]), registrationWorker) ? saved : null;
         if (recent && !early) io.notice("The Workers of the account changed while the program signed. They are read again.");
         await createJSON(dir, "capture-time", { at: early?.stamp ?? Date.now() });
         await createJSON(dir, "initial", config("0x" + "0".repeat(64)));
@@ -183,7 +186,7 @@ export async function dispatch(ctx: Context, records: Records) {
         check(await verifyCustody(catalog, cfg) === (await read(catalog)).evidenceDigest);
         const names = await capture(ctx, ["names", "--account", accountId]);
         assertVacant(cloud, object(names.names));
-        if (!sameAccount(await read(inventory), names)) {
+        if (!sameAccount(await read(inventory), names, registrationWorker)) {
           io.notice("The Workers of the account changed again. Nothing was deployed. Start the same command again: it reads them anew.");
           check(false);
         }

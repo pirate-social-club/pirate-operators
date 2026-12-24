@@ -124,6 +124,8 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
           io.notice("Registration may be open. " + closeRegistration);
         }
         const current = await io.host(plan, "registration");
+        // From here every way out closes the service first.
+        if (current.sent === true || current.state === "consumed") open = true;
         if (current.state === "consumed") {
           check(current.enrollmentId === binding.enrollmentId);
           await remember(dir, "transaction", { hash: bytes32(current.transactionHash) });
@@ -145,8 +147,7 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
         await io.wait(answered ? 3000 : 1000);
       }
     }, evidence(path("transaction")));
-    // From here every way out closes the service first.
-    open = true;
+    open = true; // also when this start did not have to look
     io.notice('Checking inclusion with node harness/enrollment-origin-cli.ts observe-inclusion "$REQUEST" "$REVIEW"');
     const tx = (await read(path("transaction"))).hash;
     const observe = async () => {
