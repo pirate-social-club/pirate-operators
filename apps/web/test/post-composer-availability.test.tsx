@@ -74,6 +74,12 @@ describe.each([
     const chooseFile = vi.fn();
     const view = mount({ song: song(true, chooseFile) }, phone);
     expect(view.host.textContent).not.toContain(noPosting);
+    if (!phone) {
+      // A computer opens on the form itself.
+      expect(view.host.textContent).toContain("Song form");
+      expect(view.title()).toBeNull();
+      return;
+    }
     expect(view.button("Post a song")).toBeDefined();
     // No form that can never be sent.
     expect(view.title()).toBeNull();
@@ -87,7 +93,8 @@ describe.each([
   });
 
   test("a community that takes video shows the video entry and no warning", () => {
-    for (const ports of [{ video }, { video, song: song(false) }, { video, song: song(true) }]) {
+    // On a computer the song form is up when songs are taken, under the kinds.
+    for (const ports of [{ video }, { video, song: song(false) }, ...(phone ? [{ video, song: song(true) }] : [])]) {
       const view = mount(ports, phone);
       expect(view.host.textContent).not.toContain(noPosting);
       expect(view.button("Post a video")).toBeDefined();

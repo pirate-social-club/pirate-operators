@@ -57,10 +57,20 @@ test("a community that posts songs and videos but no text offers those without c
     await expect(composer.getByRole("button", { name: "Post a song", exact: true })).toBeVisible();
     await expect(composer.getByRole("button", { name: "Post a video", exact: true })).toBeVisible();
     await expect(page.getByText("Not available here.")).toHaveCount(0);
-    await composer.getByLabel("Choose a song file").setInputFiles({
+    // A computer is on the song form already, with the kinds above it.
+    const phone = viewport.width < 768;
+    await composer.getByLabel(phone ? "Choose a song file" : "Upload audio").setInputFiles({
       name: "harbor.mp3", mimeType: "audio/mpeg", buffer: Buffer.from([0xff, 0xfb, 0x90, 0x64]),
     });
-    await expect(composer.getByRole("button", { name: "Post a song", exact: true })).toHaveCount(0);
+    await expect(composer.locator("#song-track-title")).toHaveValue("harbor");
+    await expect(composer.getByRole("button", { name: "Post a song", exact: true })).toHaveCount(phone ? 0 : 1);
+    if (!phone) {
+      const kinds = composer.getByRole("group", { name: "Kind of post", exact: true });
+      await expect(kinds.getByRole("button", { name: "Post a song", exact: true })).toHaveAttribute("aria-pressed", "true");
+      await expect(composer.getByRole("button", { name: "Cancel", exact: true })).toBeVisible();
+      await noHorizontalOverflow(page);
+    }
+    await page.screenshot({ path: test.info().outputPath(`new-post-${viewport.width}.png`), fullPage: true });
     await page.goto("about:blank");
   }
 });

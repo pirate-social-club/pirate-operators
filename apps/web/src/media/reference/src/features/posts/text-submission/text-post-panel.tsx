@@ -4,7 +4,6 @@ import { Show, onSettled } from "solid-js";
 
 import {
   Button,
-  Card,
   FormNote,
   IconBroadcast,
   IconButton,
@@ -16,6 +15,7 @@ import {
   Type,
 } from "../../../../../../design-system.ts";
 import { PostComposerField } from "../post-composer/fields.tsx";
+import { PostPage } from "../../../../../post-page.tsx";
 import { createPhoneLayout } from "../../shell/composing-surface.tsx";
 
 export interface TextPostDraft {
@@ -54,10 +54,10 @@ export interface TextPostPanelProps {
  * delivery and recovery stay with that owner.
  *
  * Paper rulings 10-12 (2026-10-09): the title is required and marked with an
- * asterisk; the way out is a close at the top left beside "New post", with no
- * Cancel; on a phone the form is a flat surface whose labelled Post button
- * sits full width in a footer kept on screen while the page scrolls. Song and
- * Video sit in a plain row under the text field.
+ * asterisk; on a phone the way out is a close at the top left beside "New
+ * post", and the labelled Post button sits full width in a footer kept on
+ * screen while the page scrolls. Song and Video sit in a plain row under the
+ * text field. A computer has the shared New post page (2026-12-24).
  */
 export function TextPostPanel(props: TextPostPanelProps): JSX.Element {
   let bodyInput: HTMLTextAreaElement | undefined;
@@ -148,7 +148,7 @@ export function TextPostPanel(props: TextPostPanelProps): JSX.Element {
                 title: event.currentTarget.value,
               })
             }
-            placeholder="Give your post a title"
+            placeholder={mobile ? "Give your post a title" : undefined}
             value={props.draft.title}
           />
         </PostComposerField>
@@ -167,7 +167,7 @@ export function TextPostPanel(props: TextPostPanelProps): JSX.Element {
                 body: event.currentTarget.value,
               })
             }
-            placeholder="Write your post"
+            placeholder={mobile ? "Write your post" : undefined}
             ref={bodyInput}
             value={props.draft.body}
           />
@@ -194,7 +194,7 @@ export function TextPostPanel(props: TextPostPanelProps): JSX.Element {
     <div
       class="w-full min-w-0"
       data-text-post-panel
-      data-presentation={isMobile() ? "flat" : "card"}
+      data-presentation={isMobile() ? "flat" : "page"}
       onKeyDown={(event) => {
         if (event.key === "Escape") props.onClose();
         if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) post();
@@ -203,38 +203,31 @@ export function TextPostPanel(props: TextPostPanelProps): JSX.Element {
       <Show
         when={isMobile()}
         fallback={
-          <Card class="w-full">
-            <form
-              aria-label="Create a post"
-              class="flex flex-col gap-5 p-5 md:p-6"
-              onSubmit={(event) => {
-                event.preventDefault();
-                post();
-              }}
-            >
-              <div class="-ms-2 flex items-center gap-2">
-                {close("size-5")}
-                <Type as="h2" variant="h2">
-                  New post
-                </Type>
-              </div>
-              {fields(false)}
-              <div class="flex flex-wrap items-center gap-2 border-t border-border-soft pt-4">
-                {songEntry()}
-                {videoEntry()}
-                {liveEntry()}
-                <Show when={!props.textUnavailable}>
-                  <Button
-                    class="ms-auto min-w-24"
-                    disabled={!canPost()}
-                    type="submit"
-                  >
-                    Post
+          <form
+            aria-label="Create a post"
+            onSubmit={(event) => {
+              event.preventDefault();
+              post();
+            }}
+          >
+            <PostPage
+              kind={props.textUnavailable ? undefined : "text"}
+              footer={
+                <div class="flex gap-3">
+                  <Button onClick={() => props.onClose()} size="lg" type="button" variant="outline">
+                    Cancel
                   </Button>
-                </Show>
-              </div>
-            </form>
-          </Card>
+                  <Show when={!props.textUnavailable}>
+                    <Button class="min-w-[120px]" disabled={!canPost()} size="lg" type="submit">
+                      Post
+                    </Button>
+                  </Show>
+                </div>
+              }
+            >
+              <div class="flex flex-col gap-6">{fields(false)}</div>
+            </PostPage>
+          </form>
         }
       >
         <form

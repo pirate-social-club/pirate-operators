@@ -7,14 +7,13 @@ import { createSignal, Show } from "solid-js";
 
 import {
   Button,
-  Card,
-  CardFooter,
   FormNote,
   IconButton,
   IconWarningCircle,
   IconX,
   Type,
 } from "../../design-system.ts";
+import { PostPage } from "../post-page.tsx";
 import { SongStep, type CommunityReleaseUI } from "./song-step.tsx";
 import {
   SONG_FAILED_HEADING,
@@ -103,13 +102,7 @@ export function CommunitySongComposer(props: CommunitySongComposerProps) {
   });
 
   const header = () => (
-    <header
-      class={
-        phone()
-          ? "grid min-h-14 grid-cols-[2.75rem_1fr_2.75rem] items-center px-1"
-          : "-ms-2 flex items-center gap-2 px-8 pt-6"
-      }
-    >
+    <header class="grid min-h-14 grid-cols-[2.75rem_1fr_2.75rem] items-center px-1">
       <IconButton
         aria-label="Close composer"
         onClick={() => props.onClose?.()}
@@ -117,11 +110,7 @@ export function CommunitySongComposer(props: CommunitySongComposerProps) {
       >
         <IconX class="size-5" />
       </IconButton>
-      <Type
-        as="h1"
-        class={phone() ? "text-center" : undefined}
-        variant={phone() ? "h3" : "h2"}
-      >
+      <Type as="h1" class="text-center" variant="h3">
         {controller.copy.steps.song}
       </Type>
     </header>
@@ -189,6 +178,7 @@ export function CommunitySongComposer(props: CommunitySongComposerProps) {
   /** From Post until the server has the song. */
   const sending = () => (
     <SongStateFrame
+      uploading
       closeLabel="Close composer"
       onClose={() => props.onClose?.()}
       action={
@@ -216,6 +206,7 @@ export function CommunitySongComposer(props: CommunitySongComposerProps) {
   const action = (): JSX.Element => (
     <SongActions
       phone={phone()}
+      onCancel={() => props.onClose?.()}
       onEdit={props.saved?.kind === "unposted" ? props.saved.startAgain : undefined}
       issue={props.release.issue()}
       error={props.submit?.error ?? undefined}
@@ -231,14 +222,10 @@ export function CommunitySongComposer(props: CommunitySongComposerProps) {
     <Show
       when={phone()}
       fallback={
-        <Card class="w-full overflow-hidden">
-          {header()}
+        <PostPage kind="song" footer={action()}>
           <Show when={props.mediaStatus}>{props.mediaStatus!()}</Show>
           {content()}
-          <CardFooter class="justify-end gap-3 border-t border-border-soft px-8 py-5">
-            {action()}
-          </CardFooter>
-        </Card>
+        </PostPage>
       }
     >
       {/* A phone gets a flat surface: the way out beside the name at the top,
@@ -276,6 +263,8 @@ export function CommunitySongComposer(props: CommunitySongComposerProps) {
 /** The footer: what happened to the last attempt, then what can be done. */
 function SongActions(props: {
   phone: boolean;
+  /** The way out on a computer; a phone has it at the top. */
+  onCancel: () => void;
   /** A song saved here and never sent: its files and words are fixed until this. */
   onEdit?: () => void;
   issue: string;
@@ -314,7 +303,7 @@ function SongActions(props: {
       </Show>
       <div class="flex w-full flex-col gap-2 md:w-auto md:flex-row-reverse md:gap-3">
         <Button
-          class={props.phone ? "h-12 w-full" : "min-w-40"}
+          class={props.phone ? "h-12 w-full" : "min-w-[120px]"}
           disabled={props.disabled}
           loading={props.loading}
           onClick={() => props.onPost()}
@@ -331,6 +320,11 @@ function SongActions(props: {
             variant="outline"
           >
             Edit song
+          </Button>
+        </Show>
+        <Show when={!props.phone}>
+          <Button disabled={props.loading} onClick={() => props.onCancel()} size="lg" variant="outline">
+            Cancel
           </Button>
         </Show>
       </div>
