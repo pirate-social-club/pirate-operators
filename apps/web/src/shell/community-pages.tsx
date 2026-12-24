@@ -43,6 +43,8 @@ import type { ShellFeatureContext, ShellIntegrations } from "./interfaces.ts";
 import type { AppView } from "./routing.ts";
 import { LoadAtEnd } from "./load-at-end.tsx";
 import { createOpenDraws, LOTTERY } from "./open-draws.ts";
+import { wordsAttrs } from "../live-status-locale.ts";
+import { songPageText } from "./song-page-locale.ts";
 import { RewardGift, rewardGiftClass, rewardGiftLabel } from "./reward-gift.tsx";
 
 const LazyTelegramGuestTrialRoute = lazy(
@@ -79,6 +81,8 @@ export interface CommunityPagesProps {
   feedErrorMessage?: string | null;
   study: boolean;
   karaoke?: boolean;
+  /** Songs that Karaoke can never be made for. */
+  songsWithoutKaraoke?: readonly string[];
   publisher: boolean;
   /** Designated live host: may open the post form for Live only. */
   liveHost?: boolean;
@@ -260,6 +264,16 @@ export function CommunityPages(props: CommunityPagesProps) {
       </Show>
     );
   };
+  const offersKaraoke = (songId: string) =>
+    props.karaoke !== false && !props.songsWithoutKaraoke?.includes(songId);
+  /** Told only to whoever posted the song. */
+  const karaokeNotice = () => {
+    const song = post()?.manifest;
+    return song && props.karaoke !== false && !props.settling &&
+      props.session?.authorId === song.authorId && !offersKaraoke(song.postId)
+      ? songPageText("noKaraoke")
+      : undefined;
+  };
   const library = () =>
     props.feed
       ? songLibrary({
@@ -270,7 +284,7 @@ export function CommunityPages(props: CommunityPagesProps) {
           progress: props.integrations?.songProgress,
           currentUrl: new URL(location.href),
           study: props.study,
-          karaoke: props.karaoke !== false,
+          karaoke: offersKaraoke,
           danceHref: (postId) => {
             const dance = props.integrations?.danceNavigation;
             return dance?.available(postId) ? dance.postHref(postId) : undefined;
@@ -300,7 +314,7 @@ export function CommunityPages(props: CommunityPagesProps) {
           },
         ]
       : []),
-    ...(props.karaoke !== false
+    ...(offersKaraoke(songId)
       ? [
           {
             id: "karaoke" as const,
@@ -333,7 +347,7 @@ export function CommunityPages(props: CommunityPagesProps) {
   const openDraws = createOpenDraws(() => (props.session && props.rewards ? props.offers : null));
   // Offers need a session, and only Karaoke can earn, in an open draw.
   const songGift = (songId: string) =>
-    props.karaoke !== false && openDraws(songId) ? (
+    offersKaraoke(songId) && openDraws(songId) ? (
       <a
         class={rewardGiftClass}
         href={`/#song-${songId}`}
@@ -629,6 +643,13 @@ export function CommunityPages(props: CommunityPagesProps) {
                     onClose={() => setSongEdit(null)}
                     onWithdrawn={() => props.onNavigate("/#/")}
                   />
+                )}
+              </Show>
+              <Show when={karaokeNotice()}>
+                {(words) => (
+                  <p class="text-sm text-muted-foreground" {...wordsAttrs(words())}>
+                    {words()}
+                  </p>
                 )}
               </Show>
               <Show when={cardPost() && props.integrations?.danceSongSwitch}>

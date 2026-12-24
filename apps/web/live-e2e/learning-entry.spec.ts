@@ -127,6 +127,18 @@ for (const profile of ["web2-private", "v3"] as const) {
   });
 }
 
+test("a song that Karaoke cannot be made for has no Karaoke, not even by link", async ({ page }) => {
+  const fixture = await serveLearningEntry(page, "web2-private");
+  await serveCapabilities(page, origin, { ...fixture.capabilities, songsWithoutKaraoke: [fixture.postId] });
+  await openSong(page);
+  await expect(activityLink(page, "Study")).toBeVisible();
+  await expect(activityLink(page, "Karaoke")).toHaveCount(0);
+  await page.goto(`${origin}/?sing=${fixture.postId}`);
+  await expect(page.getByRole("heading", { name: "Not available here" })).toBeVisible();
+  await expect(karaoke(page)).toHaveCount(0);
+  expect(fixture.attemptReads()).toBe(0);
+});
+
 test("Web2 without private Karaoke hides the song action and refuses a direct link", async ({ page }) => {
   const fixture = await serveLearningEntry(page, "web2-disabled");
   await openSong(page);

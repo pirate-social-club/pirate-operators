@@ -8,6 +8,7 @@ import { postsAbi, publicationEvent, type PostsProfile } from "../community/post
 import { songLogRanges } from "../community/song-log-ranges.ts";
 import { validatePostForEvent } from "../community/post-manifest.ts";
 import { isSectionCue } from "../alignment/elevenlabs-response.ts";
+import { linesOfPublished } from "../karaoke/long-lines.ts";
 import type { KaraokeManifest } from "../protocol/payments.ts";
 
 export function sourceAuthenticator(input: { client: PublicClient; posts: PostsProfile; head: bigint;
@@ -36,8 +37,7 @@ export function sourceAuthenticator(input: { client: PublicClient; posts: PostsP
           lyrics.chainId !== manifest.song.chainId || lyrics.postsContract !== manifest.song.posts ||
           lyrics.communityId !== manifest.song.communityId || lyrics.postId !== manifest.song.postId) continue;
         const expected = lyrics.lines.filter((line) => !isSectionCue(line.text));
-        return expected.length === manifest.lines.length && expected.every((line, i) =>
-          line.lineId === manifest.lines[i].lineId && line.lineVersion === manifest.lines[i].lineVersion && line.text === manifest.lines[i].text);
+        return linesOfPublished(expected, manifest.lines);
       }
     }
     return false;
