@@ -1,0 +1,97 @@
+name: probe-stray-request
+on:
+  push:
+    branches: [probe/stray-request-20261224]
+permissions:
+  contents: read
+jobs:
+  root:
+    strategy:
+      fail-fast: false
+      matrix:
+        tests:
+          - before-proxy
+          - before-mock
+          - repaired
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            apps/web/package-lock.json
+            apps/community-wizard/package-lock.json
+      - uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.9.0
+      - run: |
+          npm ci --ignore-scripts & a=$!
+          npm ci --ignore-scripts --prefix apps/web & b=$!
+          npm ci --ignore-scripts --prefix apps/community-wizard & c=$!
+          wait $a; wait $b; wait $c
+          forge build
+          npm run build --prefix apps/community-wizard
+          harness/ci/install-caddy.sh
+          harness/ci/install-ci-deps.sh resolve-keys --profile ffmpeg
+      - run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy ffmpeg
+      - if: matrix.tests != 'repaired'
+        run: git checkout 91846313dd7db22667f8c646ea8479be04847524 -- test/hosted-fixture-anvil-bind-race.test.ts test/fixtures/hosted-community-enrollment.ts
+      - env:
+          TEST_SHARD: 1/1
+        run: |
+          mkdir -p .local
+          sudo --preserve-env=PATH,HOME,TEST_SHARD,PIRATE_CADDY_BINARY,PIRATE_CADDY_SHA256 unshare --net bash -c '
+            set -euo pipefail
+            ip link set lo up
+            TMPDIR="$(mktemp -d)"
+            PIRATE_TEST_RUN_PARENT="$(mktemp -d /run/pirate-root-tests.XXXXXXXX)"
+            export TMPDIR PIRATE_TEST_RUN_PARENT
+            run() { node --require=./harness/ci/miniflare-sync-wait.cjs --test --test-concurrency=2 "$@"; }
+            file=test/hosted-fixture-anvil-bind-race.test.ts
+            if [ "${{ matrix.tests }}" = repaired ]; then
+              run "$file" test/hosted-community-funding.test.ts
+              for n in 1 2 3; do echo "repeat $n"; run "$file"; done
+            else
+              echo "== as it was, no stray request"; run "$file"
+              if [ "${{ matrix.tests }}" = before-proxy ]; then
+                sed -i "s|^    const expectedChainId = configs|    if (i === 0) await fetch(f.proxyUrl, { signal: AbortSignal.timeout(1000) }).catch(() => {});\n&|" "$file"
+              else
+                sed -i "s|^  assert.equal(await anvil.local.getChainId(), 31337);|  await fetch(\"http://127.0.0.1:\" + goodRpc.port, { signal: AbortSignal.timeout(1000) }).catch(() => {});\n&|" "$file"
+              fi
+              git -c safe.directory="$PWD" diff --stat -- "$file"
+              grep -c "AbortSignal.timeout(1000) }).catch" "$file"
+              echo "== with one bodyless GET"
+              if run "$file" > out.txt; then cat out.txt; echo "NOT REPRODUCED"; exit 1; fi
+              cat out.txt
+              grep -q "Unexpected end of JSON input. which triggered an uncaughtException" out.txt
+              [ "$(grep -c "^✔" out.txt)" = 5 ]
+              echo REPRODUCED
+            fi
+          '
+  types:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - run: |
+          npm ci --ignore-scripts & a=$!
+          npm ci --ignore-scripts --prefix apps/web & b=$!
+          npm ci --ignore-scripts --prefix apps/community-wizard & c=$!
+          wait $a; wait $b; wait $c
+          npx tsc --noEmit
+          cd apps/community-wizard
+          node_modules/.bin/tsc --noEmit
+          cd ../web
+          npm run typecheck
+          node --test test/readable-error.test.ts
