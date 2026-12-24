@@ -517,14 +517,8 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
       return;
     }
     if (next.state === "subject_conflict") {
-      history.replaceState(null, "", "/wallet");
-      setIntent(null);
-      setVerifyingCreditId(null);
-      setVerifierOpened(false);
-      setQr("");
-      // The sheet stays and says so; another scan of this palm changes nothing.
-      setScanProblem("linked");
-      setPromptCreditId(creditId);
+      // Only this scan was refused. The prize can still be claimed with another palm.
+      endScan(creditId, "linked");
       try {
         await refreshWallet(() => currentVerification(serial), true);
       } catch (error) {
