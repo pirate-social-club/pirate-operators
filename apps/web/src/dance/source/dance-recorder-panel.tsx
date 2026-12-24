@@ -10,7 +10,7 @@ import {
   untrack,
 } from "solid-js";
 import type { SnapshotFrom } from "xstate";
-import { Button, MobilePageHeader, Modal, ModalContent, ModalTitle, Spinner } from "../../design-system.ts";
+import { Button, Modal, ModalContent, ModalTitle, Spinner } from "../../design-system.ts";
 import {
   assertCurrent,
   danceScopeKey,
@@ -28,6 +28,7 @@ import {
 } from "./dance-recorder-machine.ts";
 import { OriginalVideoCaptureSurface } from "./video-original-audio-surface.tsx";
 import { VideoCaptureError } from "./platform/capture-failure.ts";
+import { DanceStatusHeader } from "./dance-media-header.tsx";
 import { DanceReviewPage } from "./dance-review-page.tsx";
 import { ErrorState } from "../../ui/error-state.tsx";
 
@@ -404,17 +405,9 @@ export function DanceRecorderPanel(props: {
             <>
               <Show when={!camera()}>
                 <h1 class="sr-only">Dance</h1>
-                <MobilePageHeader
-                  title={options.songLabel || "Dance"}
-                  density="compact"
-                  onBackClick={back}
-                  backAriaLabel="Back to dance"
-                  trailingAction={
-                    <span class="max-w-24 truncate text-xs text-muted-foreground">
-                      {options.profileLabel}
-                    </span>
-                  }
-                />
+                <div class="absolute inset-x-0 top-0 pt-[env(safe-area-inset-top)]">
+                  <DanceStatusHeader title={options.songLabel} onBack={back} />
+                </div>
               </Show>
               <Show
                 when={camera()}
