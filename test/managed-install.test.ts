@@ -171,8 +171,11 @@ test("fresh install reconciles a lost deployment and Wizard attachment without r
   const registered = await f.chain.client.getTransactionReceipt({ hash: f.chain.original.transactionHash });
   await f.chain.holdSafe(registered.blockNumber - 1n);
   const host = await f.linuxInputs(), r = f.registration, prefix = "pirate-install-test";
+  const learningRecords = await f.chain.deployLearningResultsV5(), practice = { [r.scope.communityId]: learningRecords };
+  await f.setPrivatePracticeTargets(practice);
+  const inputs = f.packageInputs();
   const pkg = await managedWeb2ServicesPackage({
-    ...f.packageInputs(), prefix, planId: hashText("create stack"),
+    ...inputs, publishing: { ...inputs.publishing, privatePracticeTargets: practice }, prefix, planId: hashText("create stack"),
     admissionMigrationName: "0005_managed_publishing_admission.sql",
     admissionWindowRotationMigrationName: "0006_managed_publishing_admission_window_rotation.sql",
     recognitionMigrationName: "0001_shared_recognition.sql",
@@ -220,11 +223,11 @@ test("fresh install reconciles a lost deployment and Wizard attachment without r
   const ports: InstallPorts = {
     async deploy() { dispatched++; throw Error("lost reply"); },
     // The real community check, with a simulated readback of the resources.
-    async inspect(loaded, confirmation) {
+    async inspect(loaded, confirmation, finishing) {
       // Nothing else mines here. Keep the head fresh on a slow machine.
       const head = await f.chain.client.getBlock({ blockTag: "latest" });
       if (Date.now() / 1000 - Number(head.timestamp) > 400) await f.chain.rpc("evm_mine");
-      await checkCommunity(loaded, confirmation);
+      await checkCommunity(loaded, confirmation, finishing);
       return { readback: rb, publishingDb: f.db, recognitionDb };
     },
     async transport(request) {
@@ -570,6 +573,11 @@ test("fresh install reconciles a lost deployment and Wizard attachment without r
   await assert.rejects(run("attach"));
   f.loseReply("attach");
   assert.equal((await managedGrant.attach(selection.selectionDigest)).state, "unknown");
+  // Approval 4 is in a block, and safe is still behind the registration. That is
+  // enough to end setup, but not for a step that sets up budgets or a seal.
+  await f.chain.publishPrivatePracticeRevision(learningRecords);
+  for (const action of ["recover", "init", "seal"])
+    await assert.rejects(run(action), { code: "managed_registration_not_safe" });
   await existing("attach");
   await assert.rejects(run("health"));
   // Both in one process. If health fails, the same command goes on.

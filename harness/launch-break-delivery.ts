@@ -30,8 +30,8 @@ export async function deliver(ctx: Context, records: Records) {
       "--login-project", projectId, "--config", cfg, "--commitment", commitment, "--project", automationProject,
       ...(operation === "init-seal" ? records.custody : [])]);
     let result = await send();
-    // After approval 4 the newest configuration is a later one, and that is read
-    // only at the safe block, which can be behind the registration or too old.
+    // A block is enough for the registration and approval 4. This waits only if
+    // the chain replaced the block, or has confirmed nothing for ten minutes.
     for (let n = 0; ready && ["managed_registration_not_safe", "managed_canonical_unavailable"].includes(String(result.error)); n++) {
       if (n % 20 === 0) io.notice("The network has not yet confirmed its newest blocks. The program waits and goes on by itself. Nobody has to do anything.");
       await io.wait(15_000);
