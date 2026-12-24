@@ -2590,7 +2590,8 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                       <SpeechRow connected={speechKey.accepted()} onReplace={speechKey.replace} />
                     </Show>
                     <Show when={view()?.postingWallet}>{(wallet) => <PostingWalletRow wallet={wallet()} />}</Show>
-                    <Show when={view()?.postRoom}>{(room) => <PostRoomRow room={room()} />}</Show>
+                    {/* Up here only while it needs the owner. Otherwise it is last, below everything that can be pressed. */}
+                    <Show when={view()?.postRoom?.low && view()?.postRoom}>{(room) => <PostRoomRow room={room()} />}</Show>
                     <Show when={telegram()}>
                       {(tg) => (
                         <TelegramRow
@@ -2640,6 +2641,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                         />
                       )}
                     </Show>
+                    <Show when={!view()?.postRoom?.low && view()?.postRoom}>{(room) => <PostRoomRow room={room()} />}</Show>
                   </StatusPage>
                 }
               >

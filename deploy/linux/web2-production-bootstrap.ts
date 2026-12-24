@@ -1049,7 +1049,7 @@ export async function createProductionWeb2BootstrapInputs(
           serviceHomeMatched: input.serviceHomeMatched === true,
           ensMirror: ensMirror ?? undefined,
           waitingSongs: (communityId) => songsWaitingToPost(bindingPolicy.graph.stateRoots.database!, communityId),
-          postRoom: () => readPostRoom(bindingPolicy.graph.stateRoots.objects!, bindingPolicy.target.stateRoot, bindingPolicy.live?.enabled === true),
+          postRoom: () => readPostRoom(bindingPolicy),
           // The site runs without it, but Status must not hide that.
           ensMirrorDown: !named && !ensMirror && bindingPolicy.ensMirrorAdmissionSha256 !== undefined,
           ...(named ? {} : { handshake: redirect ? handshakeRecords(redirect, cfg.dns.serverIpv4) : null }),

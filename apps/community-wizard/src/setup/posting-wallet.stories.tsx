@@ -55,10 +55,10 @@ const everyRow = (error?: { message: string; code: string }) => () => (
         feesTooHigh: true,
       }}
     />
-    <PostRoomRow room={{ left: 24 * 1024 ** 3, low: false, live: true }} />
     <TelegramRow pending onAdd={() => {}} />
     <HandshakeRow name="club.example-name" onOpen={() => {}} redirectRunning />
     <EnsRow name="example-club-name.eth" onOpen={() => {}} />
+    <PostRoomRow room={{ left: 24 * 1024 ** 3, low: false, live: true }} />
   </StatusPage>
 );
 export const EveryRow: Story = { name: "posting-wallet-every-row", render: everyRow() };

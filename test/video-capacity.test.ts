@@ -304,11 +304,12 @@ test("the owner is told of the room for new posts while there still is some", as
   await mkdir(join(state, "data/db"), { recursive: true });
   await writeFile(join(state, "data/db/one.sqlite"), "");
   await truncate(join(state, "data/db/one.sqlite"), MIB);
+  const site = (stateRoot: string) => ({ graph: { stateRoots: { objects: folder } }, target: { stateRoot } }) as unknown as Parameters<typeof readPostRoom>[0];
   const { free } = await readFilesystemSpace(folder);
-  assert.ok(Math.abs((await readPostRoom(folder, state, false)).left! - mediaDisk(free, MIB).uploads) < GIB);
+  assert.ok(Math.abs((await readPostRoom(site(state))).left! - mediaDisk(free, MIB).uploads) < GIB);
   // A file where the folder should be.
   await writeFile(join(folder, "broken"), "");
-  assert.deepEqual(await readPostRoom(folder, join(folder, "broken"), false), { low: true, live: false });
+  assert.deepEqual(await readPostRoom(site(join(folder, "broken"))), { low: true, live: false });
 
   const after = (free: number, backups: number) => postRoomAfterUpgrade({ media: "/media", state, maintenance: "/backups" },
     async (path) => ({ device: path === "/media" ? 1 : backups, free }));

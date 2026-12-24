@@ -3,6 +3,7 @@
 import { mediaDisk, postRoom, uploadsLeave, type MediaDisk, type PostRoom } from "../../packages/community-media/room.ts";
 import { databaseBytes } from "./community-copy-files.ts";
 import { readFilesystemSpace, type ReadFilesystemSpace } from "./web2-upgrade-space.ts";
+import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
 
 /** Named once for each start of the host, not at every upload. */
 const named = new Set<string>();
@@ -18,8 +19,10 @@ export async function readPostDisk(media: string, state: string | undefined): Pr
 }
 
 /** Never throws: Status opens also when the disk cannot be read. */
-export async function readPostRoom(media: string, state: string, live: boolean): Promise<PostRoom> {
-  return postRoom(await readPostDisk(media, state).then(disk => disk.uploads, () => undefined), live);
+export async function readPostRoom({ graph, target, live }: Pick<Web2RuntimeBindingPolicy, "graph" | "target" | "live">): Promise<PostRoom> {
+  let left: number | undefined;
+  try { left = (await readPostDisk(graph.stateRoots.objects!, target.stateRoot)).uploads; } catch { /* Said as unknown. */ }
+  return postRoom(left, live?.enabled === true);
 }
 
 /** The same once an upgrade is done, asked when its release is already on the disk. The
