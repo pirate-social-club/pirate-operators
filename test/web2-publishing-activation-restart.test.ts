@@ -83,6 +83,7 @@ import {
   waitForPublishingCapabilities,
   type PublicIngress,
 } from "../deploy/linux/public-ingress.ts";
+import { waitForFreshWeb2ServiceResume } from "../deploy/linux/web2-service.ts";
 import {
   createWeb2Installation,
   type Web2InstallationHostInputs,
@@ -1792,14 +1793,16 @@ test(
   },
 );
 
-for (const scenario of [3, 4, "recovery", "launch"] as const) test(
+for (const scenario of [3, 4, "recovery", "launch", "unreported"] as const) test(
+  scenario === "unreported"
+    ? "a start finds an Approval 4 on the chain that the browser never reported, and acts on no other" :
   scenario === "launch"
     ? "a launch plan without a registration passes Approvals 3 and 4 while safe stays behind the registration" :
   "Approval " + (scenario === "recovery" ? "3 restart recovers a dispatched registration" :
     scenario + " restart verifies actual application without publishing the included configuration"),
   { timeout: 110_000 },
   async (t) => {
-    const launch = scenario === "launch";
+    const launch = scenario === "launch" || scenario === "unreported";
     const step = scenario === "recovery" || launch ? 3 : scenario;
     const app = await installationAuthorityFixture();
     t.after(app.close);
@@ -1912,11 +1915,13 @@ for (const scenario of [3, 4, "recovery", "launch"] as const) test(
       const wallet = createWalletClient({
         chain: app.chain.client.chain, account: web2Controller, transport: http(app.chain.deployment.rpcUrl),
       });
+      const beforeApproval = await app.chain.rpc("evm_snapshot"), sent: Hex[] = [];
       for (const call of sidecar.batch.calls) {
         const hash = await wallet.sendTransaction({ to: call.address, data: call.data, value: 0n,
           // The lowered base fee is below the tip that the client would add.
           ...(launch ? { maxFeePerGas: 2_000_000_000n, maxPriorityFeePerGas: 1_000_000_000n } : {}) });
         assert.equal((await rpc.waitForTransactionReceipt({ hash })).status, "success");
+        sent.push(await app.chain.rpc("eth_getRawTransactionByHash", [hash]) as Hex);
       }
       const read = await readWeb2InstallationDirectory(
         { ...application.authority, initialSetup: true }, app.chain.profile);
@@ -1927,6 +1932,31 @@ for (const scenario of [3, 4, "recovery", "launch"] as const) test(
       await h.firstService.shutdownService();
       const wizard = join(h.planDir, "wizard");
       await mkdir(wizard, { recursive: true, mode: 0o700 });
+      if (scenario === "unreported") {
+        // The chain has the approval and safe covers it, but the sidecar is
+        // still the one that was prepared. Waiting would change nothing.
+        app.chain.releaseSafe();
+        await app.chain.rpc("anvil_mine", ["0x40", "0x0"]);
+        assert.equal(sidecar.transactionHash, null);
+        const save = (value: object) => writeFile(join(wizard, "web2-activation-sidecar.json"),
+          canonical(value) + "\n", { mode: 0o600 });
+        // Another prepared approval is not the one on the chain.
+        for (const other of [{ configurationSha256: hashText("other") }, { expiresAtSeconds: sidecar.expiresAtSeconds + 1 }]) {
+          await save({ ...sidecar, ...other });
+          const { service } = await h.openService(wizard);
+          await assert.rejects(service.resumeOriginal(), { code: "install_current_authority_changed" });
+          await service.shutdownService();
+        }
+        await save(sidecar);
+        const { service: found } = await h.openService(wizard);
+        t.after(() => found.shutdownService().catch(() => {}));
+        assert.equal((await found.resumeOriginal())?.state, "running");
+        // The start signs nothing. The page then finishes the approval.
+        assert.equal(existsSync(join(h.planDir, "web2-private-practice-activation-applied.json")), false);
+        const activation = await h.activatePractice({ uri: args.uri, sha256: args.sha256Digest, transactionHash, sidecar });
+        assert.equal((await found.activatePrivatePractice!(h.selection, activation)).state, "running");
+        return;
+      }
       await writeFile(join(wizard, "web2-activation-sidecar.json"), canonical({ ...sidecar, transactionHash,
         confirmedOnChain: true, activationPending: true, live: false }) + "\n", { mode: 0o600 });
       const starts = (await h.docker.readState()).startCount;
@@ -1943,7 +1973,27 @@ for (const scenario of [3, 4, "recovery", "launch"] as const) test(
       }
       const activation = await h.activatePractice({ uri: args.uri, sha256: args.sha256Digest, transactionHash, sidecar });
       await checkProbe();
-      const result = await unsigned.activatePrivatePractice!(h.selection, activation);
+      if (launch) {
+        // Its block is replaced after the signature. A start waits, as the
+        // launcher does, until the same transactions are included again.
+        await unsigned.shutdownService();
+        assert.equal(await app.chain.rpc("evm_revert", [beforeApproval]), true);
+        const { service: waiting } = await h.openService(wizard);
+        const codes: unknown[] = [];
+        await waitForFreshWeb2ServiceResume(() => waiting.resumeOriginal(), {
+          pollIntervalMs: 10, maxWaitMs: 60_000,
+          onWait: ({ error }) => { codes.push((error as CommunityError).code); },
+          sleep: async () => { if (codes.length === 1) for (const raw of sent) {
+            await app.chain.rpc("eth_sendRawTransaction", [raw]);
+            await app.chain.rpc("evm_mine");
+          } },
+        });
+        assert.deepEqual(codes, ["web2_activation_transaction_pending"]);
+        await waiting.shutdownService();
+      }
+      const { service: approved } = launch ? await h.openService(wizard) : { service: unsigned };
+      t.after(() => approved.shutdownService().catch(() => {}));
+      const result = await approved.activatePrivatePractice!(h.selection, activation);
       assert.equal(result.state, "running");
       await assert.rejects(inspectCommunityCapabilities(h.ingress, undefined, 5_000, {
         attachment: record.attachment.digest, draftDigest: hashJson(h.draft),
@@ -1952,7 +2002,7 @@ for (const scenario of [3, 4, "recovery", "launch"] as const) test(
       }), /application_boot_pending/);
       // The setup service stops and the permanent one starts from the same
       // files. Safe has not moved, so neither start may ask it.
-      await unsigned.shutdownService();
+      await approved.shutdownService();
       const stopped = await h.docker.readState();
       await h.docker.writeState({ ...stopped, running: false, pid: 0 });
       const { service: permanent } = await h.openService();

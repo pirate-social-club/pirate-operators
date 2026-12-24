@@ -51,7 +51,8 @@ export interface VerifiedPendingPrivatePracticeActivation {
 
 /** Narrow restart-recovery verifier for the window after Approval 4 confirmed
  * revision 2 on chain and persisted web2-activation-sidecar.json, but before
- * web2-private-practice-activation.json was written. Fails closed (returns
+ * web2-private-practice-activation.json was written. The browser may never have
+ * reported the transaction; then the chain names it. Fails closed (returns
  * null) on any mismatch, missing proof, or present signed activation file. */
 export async function readConfirmedPendingPrivatePracticeActivation(input: {
   wizardDirectory: string;
@@ -114,9 +115,8 @@ export async function readConfirmedPendingPrivatePracticeActivation(input: {
       parsed.schema !== "pirate.web2-activation-sidecar/1" ||
       parsed.configurationRevision !== 2 ||
       typeof parsed.confirmedOnChain !== "boolean" ||
-      parsed.activationPending !== true ||
+      (parsed.activationPending !== true && parsed.transactionHash !== null) ||
       parsed.live !== false ||
-      parsed.transactionHash === null ||
       typeof parsed.validFromSeconds !== "number" ||
       !Number.isSafeInteger(parsed.validFromSeconds) ||
       parsed.validFromSeconds <= 0 ||
@@ -135,7 +135,6 @@ export async function readConfirmedPendingPrivatePracticeActivation(input: {
     bytes32(parsed.commandId);
     bytes32(parsed.commandHash);
     const requestDigest = bytes32(parsed.requestDigest);
-    const txHash = bytes32(parsed.transactionHash);
     if (hashJson(parsed.batch) !== requestDigest) return null;
 
     const revisionBinding = web2PrivatePracticeRevisionBinding(
@@ -173,6 +172,16 @@ export async function readConfirmedPendingPrivatePracticeActivation(input: {
     );
     if (hashJson(expectedRev2) !== configurationSha256) return null;
 
+    // An unreported approval counts only as the current revision of this
+    // directory. Every check below then holds for it as for a reported one.
+    const unreported = parsed.transactionHash === null
+      ? await readWeb2InstallationDirectory(
+          { ...chain, initialSetup: chain.initialSetup || input.firstActivation === true }, profile)
+      : null;
+    if (unreported && unreported.config.configurationRevision !== 2) return null;
+    const txHash = bytes32(unreported
+      ? unreported.configurationEvidence.log.transactionHash.toLowerCase()
+      : parsed.transactionHash);
     const receipt = await chain.client.getTransactionReceipt({ hash: txHash });
     if (receipt.status !== "success") return null;
 

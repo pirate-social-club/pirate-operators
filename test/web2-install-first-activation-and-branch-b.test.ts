@@ -2947,6 +2947,18 @@ test(
         // passes, and the installation still refuses without it.
         anvil.freezeSafe(false);
         await check();
+        // The browser may never have reported it. The chain then names it, and
+        // only for exactly the approval that was prepared here.
+        const unreported = { ...validSidecar, transactionHash: null, confirmedOnChain: false, activationPending: false };
+        for (const [changed, passes] of [
+          [{}, true],
+          [{ configurationSha256: "0x" + "1".repeat(64) }, false],
+          [{ expiresAtSeconds: validSidecar.expiresAtSeconds + 1 }, false],
+        ] as const) {
+          await writeFile(sidecarPath, canonical({ ...unreported, ...changed }) + "\n", { mode: 0o600 });
+          if (passes) await check();
+          else await assert.rejects(check, refused, JSON.stringify(changed));
+        }
         await rm(sidecarPath);
         await assert.rejects(check, refused, "settled without a saved transaction");
       } finally {

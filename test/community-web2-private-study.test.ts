@@ -8,6 +8,7 @@ import test from "node:test";
 import { mkdir, writeFile } from "node:fs/promises";
 import assert from "node:assert/strict";
 import { web2FirstSongFixture } from "./fixtures/web2-first-song.ts";
+import { admittedKaraokeAdapter } from "../services/karaoke-speech-adapter.ts";
 import { speechRepairFixture } from "./karaoke-admission-repair1-fixture.ts";
 import { accounts, keys } from "../harness/runtime.ts";
 import { hashJson, hashText } from "../packages/community/common.ts";
@@ -448,6 +449,7 @@ test(
 //    that does not have them.
 // 2. They stay off after the approval is back.
 // 3. The rest of the site stops with them.
+// 4. A Karaoke take whose socket was already open starts the speech service again.
 test("an installed site offers Study and Karaoke only while the chain has the approval for them", { timeout: 120_000 }, async (t) => {
   const f = await web2FirstSongFixture({ authorizationVersion: 2, nativeOriginal: true });
   t.after(f.close);
@@ -480,15 +482,27 @@ test("an installed site offers Study and Karaoke only while the chain has the ap
     assert.equal((await app.fetch("/.well-known/pirate-client.json")).status, 200);
     return [caps.study, caps.learningServiceMode, (await app.fetch("/api/study/song")).status === 503];
   };
+  let ordinal = 0;
+  const sing = () => admittedKaraokeAdapter({
+    env: { ...budget.env, STUDY_PRIVATE_V5_PROFILE: JSON.stringify(profile), RPC_URL: app.deployment.rpcUrl },
+    store: budget.store, ticketId: "open-take", learnerGeneration: 1, apiKey: "fixture-key", admissionRequired: true,
+    connect: async () => { ordinal++; return { accept() {}, send() {}, close() {}, addEventListener() {} }; },
+  }).start({ sessionId: "open-take", attemptId: "open-take", initialSequence: 0, onMessage: async () => {} });
   const on = [true, "internal", false], off = [false, undefined, true];
   await f.chain.holdSafe();
   const before = await f.chain.rpc("evm_snapshot", []);
   await f.chain.publishPrivatePracticeRevision(contract);
   assert.deepEqual(await look(), on, "included, and not safe yet");
+  await sing();
   assert.equal(await f.chain.rpc("evm_revert", [before]), true);
   assert.deepEqual(await look(), off, "its block was replaced");
+  await assert.rejects(sing(), /private_practice_approval_missing/);
+  assert.equal(ordinal, 1);
+  assert.equal(budget.store.entries("karaokeSpeechDispatch:").length, 1, "nothing was reserved");
   await f.chain.publishRevision(current => current);
   assert.deepEqual(await look(), on, "included again");
+  await sing();
+  assert.equal(ordinal, 2);
   f.chain.releaseSafe();
   assert.deepEqual(await look(), on, "safe");
 });
