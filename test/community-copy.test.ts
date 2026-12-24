@@ -2,9 +2,10 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash, generateKeyPairSync } from "node:crypto";
 import { once } from "node:events";
-import { createWriteStream } from "node:fs";
+import { createWriteStream, rmSync } from "node:fs";
 import { chmod, chown, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { Writable } from "node:stream";
 import { DatabaseSync } from "node:sqlite";
 import { basename, join } from "node:path";
 import { test } from "node:test";
@@ -413,6 +414,30 @@ test("no copy without the community's own database, or without a key that setup 
     await put(folder, { [path]: "key" });
   }
   assert.deepEqual((await readdir(join(folder, "state"))).filter(name => name.startsWith("copy-work")), []);
+});
+
+test("no copy without a key that the site is configured with, also when it goes after the last look at the folders", async t => {
+  const folder = await realpath(await mkdtemp(join(tmpdir(), "community-copy-")));
+  t.after(() => rm(folder, { recursive: true, force: true }));
+  await put(folder, { ...KEPT, "state/data/db/.keep": "" });
+  const db = new DatabaseSync(join(folder, "state/data/db/one.sqlite"));
+  db.exec("CREATE TABLE native_application_original(n INTEGER); CREATE TABLE application_identity(n INTEGER)");
+  db.close();
+  const { publicKey } = await createKey(join(folder, "copy-key"));
+  const configured = ["keys/drawing/drawing.hex", "state/inputs/live-feed.hex", "keys/custom/signing.key"];
+  for (const path of configured) {
+    await put(folder, Object.fromEntries(configured.map(name => [name, "key"])));
+    // The setup record goes out first, after the last look, and fills more than one frame.
+    let asked = 0;
+    const out = new Writable({ write(_part, _encoding, done) { if (asked === 2) rmSync(join(folder, path), { force: true }); done(); } });
+    await assert.rejects(writeCommunityCopy({ site: SITE, publicKey: readPublicKey(await readFile(publicKey)), out,
+      state: join(folder, "state"), keys: join(folder, "keys"), setup: join(folder, "setup"), steps: Buffer.alloc(3 * 1024 ** 2, " "),
+      policy: { keys: configured.map(name => join(folder, name)), tokens: [] }, readSpace: () => { asked++; return roomy(); } }),
+    (error: Error & { detail?: unknown }) => {
+      assert.deepEqual([error.message, error.detail], ["copy_key_missing", { path }]);
+      return true;
+    });
+  }
 });
 
 test("a copy of any length arrives, also one that ends exactly with a frame", async t => {

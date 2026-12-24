@@ -229,7 +229,7 @@ export async function writeCommunityCopy(input: {
           return Buffer.concat(parts);
         });
       } catch (error) {
-        if (absent(error) && NEEDED_KEYS.includes(name)) throw new CopyRefused("copy_key_missing", { path: name });
+        if (absent(error) && (NEEDED_KEYS.includes(name) || input.policy.keys.includes(path))) throw new CopyRefused("copy_key_missing", { path: name });
         if (absent(error)) { removed.push({ path: name, reason: REMOVED }); return; }
         if (attempt === 5 || (error as Error).message !== "copy_source_changed") throw error;
         continue;
