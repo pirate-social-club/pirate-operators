@@ -389,7 +389,7 @@ function ListeningSession(props: { startInCommunity?: boolean; failFirst?: boole
                   }],
                 }) }}
                 onSong={() => open("waves")} onBrowse={() => navigate("songs")}
-                share={() => ({ label: "Copy song title", open: () => void navigator.clipboard.writeText("Midnight Waves") })}
+                onShare={() => void navigator.clipboard.writeText("Midnight Waves")}
               />
             </Match>
             <Match when={tab() === "wallet" || tab() === "profile"}>

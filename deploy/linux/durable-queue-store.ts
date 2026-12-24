@@ -32,6 +32,9 @@ export interface StoredQueueMessage {
   attempts: number; nextAt: number; lease: string | null;
 }
 export interface QueueSettlement { id: string; ack: boolean; delaySeconds: number }
+interface DeadQueueMessage extends StoredQueueMessage { reason: string; deadAt: number }
+// Failed jobs are never delivered again. The operator can read the newest few.
+const KEPT_DEAD = 10;
 interface QueueStats { pending: number; dead: number; bytes: number; pendingBytes: number }
 const idValid = (id: string) => id.length > 0 && id.length <= 128 && !/[^A-Za-z0-9_-]/.test(id);
 const timeKey = (at: number, id: string) => "t:" + String(at).padStart(16, "0") + ":" + id;
@@ -85,6 +88,10 @@ export class DurableQueueStore {
         await tx.put("identity", expected); await tx.put("stats", { pending: 0, dead: 0, bytes: 0, pendingBytes: 0 });
       } else requireQueue(identity === expected, "queue_identity_or_config_changed");
       const stats = await this.stats(tx);
+      // An earlier version kept every failed job, until the store was full.
+      if (stats.dead > KEPT_DEAD) {
+        await this.dropDead(tx, stats, () => stats.dead <= KEPT_DEAD); await tx.put("stats", stats);
+      }
       if (await tx.getAlarm() === null) await this.schedule(tx, stats, Date.now());
     });
     await this.storage.sync();
@@ -110,8 +117,12 @@ export class DurableQueueStore {
           "queue_message_identity_conflict", 409);
           continue;
         }
-        requireQueue(stats.pending + stats.dead < this.config.maxEntries && stats.bytes + m.body.byteLength <= this.config.maxBytes,
-          "queue_capacity_exhausted", 429);
+        // Failed jobs give way to new work. The limits still count those that
+        // stay, because an earlier version checks that sum after a way back.
+        const fits = () => stats.pending + stats.dead < this.config.maxEntries &&
+          stats.bytes + m.body.byteLength <= this.config.maxBytes;
+        await this.dropDead(tx, stats, fits);
+        requireQueue(fits(), "queue_capacity_exhausted", 429);
         const row: StoredQueueMessage = { id: m.id, timestamp: m.timestamp, format: m.format, body: m.body,
           attempts: 0, nextAt: Date.now() + m.delaySeconds * 1000, lease: null };
         await tx.put("m:" + row.id, row); await tx.put(timeKey(row.nextAt, row.id), row.id);
@@ -125,6 +136,16 @@ export class DurableQueueStore {
     await tx.put("d:" + row.id, { ...row, lease: null, deadAt: Date.now(), reason });
     await tx.delete("m:" + row.id); await tx.delete(timeKey(row.nextAt, row.id));
     stats.pending--; stats.dead++; stats.pendingBytes -= row.body.byteLength;
+    await this.dropDead(tx, stats, () => stats.dead <= KEPT_DEAD);
+  }
+  /** Deletes the oldest failed jobs until there is enough room. */
+  async dropDead(tx: DurableObjectTransaction, stats: QueueStats, enough: () => boolean) {
+    if (enough() || stats.dead === 0) return;
+    const rows = [...await tx.list<DeadQueueMessage>({ prefix: "d:" })].sort(([, a], [, b]) => a.deadAt - b.deadAt);
+    for (const [key, row] of rows) {
+      if (enough()) return;
+      await tx.delete(key); stats.dead--; stats.bytes -= row.body.byteLength;
+    }
   }
   async claim(): Promise<StoredQueueMessage[]> {
     const claimed = await this.storage.transaction(async (tx) => {
@@ -171,7 +192,7 @@ export class DurableQueueStore {
     return { backlogCount: stats.pending, backlogBytes: stats.pendingBytes, deadCount: stats.dead, retainedBytes: stats.bytes };
   }
   async deadMetadata() {
-    const rows = await this.storage.list<StoredQueueMessage & { reason: string; deadAt: number }>({ prefix: "d:", limit: 10 });
+    const rows = await this.storage.list<DeadQueueMessage>({ prefix: "d:", limit: KEPT_DEAD });
     return [...rows.values()].map((row) => ({ id: row.id, timestamp: row.timestamp, attempts: row.attempts,
       reason: row.reason, deadAt: row.deadAt }));
   }
