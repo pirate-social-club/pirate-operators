@@ -245,6 +245,10 @@ export async function verifyManagedWeb2PublishingReady(input: {
     }),
     input.transport,
   );
+  // The Worker reads the community itself. These two of its refusals clear by waiting.
+  const refusal = status === 503 ? parsed?.error : undefined;
+  if (refusal === "managed_registration_not_safe" || refusal === "managed_canonical_unavailable")
+    throw new CommunityError(refusal, 503);
   insist(status === 200 && parsed !== null, "managed_web2_scoped_health_failed", 503);
   const body = object(parsed);
   const ownerRelease = object(body.ownerRelease);

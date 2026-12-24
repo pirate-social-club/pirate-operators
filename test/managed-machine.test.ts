@@ -169,9 +169,10 @@ test("a reviewed existing deployment binds one bounded machine handoff to its ac
   const unknown = sanitized("machine_outcome_unknown");
   await assert.rejects(launchManagedMachine(args, { ...ports, dispatch: async () =>
     JSON.stringify({ action: "health", commitment, sealDigest }) }), unknown);
-  // Only the refusal that waiting clears passes under its own name, and only where nothing was changed yet.
+  // Only the refusals that waiting clears pass under their own names.
   const unsettled = { error: "managed_registration_not_safe" };
-  await assert.rejects(launchManagedMachine(args, { ...ports, dispatch: async () => JSON.stringify(unsettled) }), sanitized(unsettled.error));
+  for (const wait of [unsettled, { error: "managed_canonical_unavailable" }])
+    await assert.rejects(launchManagedMachine(args, { ...ports, dispatch: async () => JSON.stringify(wait) }), sanitized(wait.error));
   for (const other of [{ ...unsettled, detail: "fixture-sensitive" }, { error: "managed_canonical_scope_changed" }])
     await assert.rejects(launchManagedMachine(args, { ...ports, dispatch: async () => JSON.stringify(other) }), unknown);
   reviewKey = "MANAGED_ACCESS_APPROVAL_SEAL";

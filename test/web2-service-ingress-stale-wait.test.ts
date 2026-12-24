@@ -1252,3 +1252,45 @@ test("runWeb2ServiceCli prints terse waiting line and calls exit(1) on stderr co
     assert.deepEqual(codes, []);
   }
 });
+
+// The checks before each question no longer read the chain. Ways this can fail:
+// 1. The application stays silent because the safe block is too old, and the
+//    wait ends as a plain timeout that nobody waits for again.
+// 2. The block was too old, became new just before the end, and the
+//    application had no time left to start: again a plain timeout.
+// 3. An application that is broken is reported as a network that is slow.
+// 4. A refusal of the full check during the silence hides the timeout.
+// 5. Lost ownership is reported as a slow network.
+test("waitForCommunityIngress names a safe block that is too old when the application stays silent", { timeout: 30_000 }, async (t) => {
+  const f = await createUpstreamFixture(t);
+  const communityId = "0x" + "85".repeat(32);
+  const wait = async (check: (full: boolean) => Promise<unknown>, silentChainLookMs?: number) => {
+    let observed: CommunityIngressWaitObservation | undefined;
+    const error = await waitForCommunityIngress(f.ingress, communityId, check, undefined, {
+      waitBudget: { startupWaitMs: 900, silentChainLookMs }, observe: (value) => { observed = value; },
+    }).then(() => undefined, (reason: unknown) => reason as Error & { code?: unknown });
+    return { error, outcome: observed?.outcome };
+  };
+  const stale = () => new CommunityError("web2_safe_block_stale", 503);
+
+  const old = await wait(async (full) => { if (full) throw stale(); });
+  assert.equal(old.error?.code, WEB2_STALE_SAFE_WAITING_CODE);
+  assert(isStaleSafeError(old.error));
+  assert.equal(old.outcome, "waiting_network_confirmation");
+
+  let looks = 0;
+  const late = await wait(async (full) => { if (full && ++looks === 1) throw stale(); }, 200);
+  assert.equal(late.error?.code, WEB2_STALE_SAFE_WAITING_CODE);
+
+  for (const refusal of [undefined, new CommunityError("install_authority_revoked", 409)]) {
+    const broken = await wait(async (full) => { if (full && refusal) throw refusal; }, 200);
+    assert.equal(broken.error?.name, "TimeoutError");
+    assert.equal(broken.outcome, "deadline_exceeded");
+  }
+  const lost = await wait(async (full) => { throw full ? stale() : new Error("operation_lease_lost"); });
+  assert.match(String(lost.error), /operation_lease_lost/);
+
+  // The next attempt goes on with the same application.
+  f.setResponder(() => ({ status: 200, body: { communityId } }));
+  assert.equal((await wait(async () => {})).outcome, "ready");
+});
