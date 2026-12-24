@@ -171,7 +171,11 @@ const sha256Hex = (bytes: Uint8Array) =>
 
 export async function createBranchBInstallation(
   t: TestContext,
-  options: { runtimeDirectory?: string } = {},
+  options: {
+    runtimeDirectory?: string;
+    /** Lyrics of further finished songs, each older than the next and song 1. */
+    earlierSongs?: string[];
+  } = {},
 ) {
   // The host Dance renderer listens on a Unix socket beside the readback key.
   // A short root keeps that path inside the kernel's 108-byte limit.
@@ -1018,6 +1022,31 @@ export async function createBranchBInstallation(
 
   // --- Song 1, its stems, a member's Dance reference and practice results.
   const audioBytes = realMp3(500);
+  const earlier: { song: DisposableSong; transactionHash: Hex }[] = [];
+  if (options.earlierSongs) {
+    // Many share a block, because each block moves the chain's clock on by a second.
+    const anvil = (method: string, ...params: unknown[]) =>
+      hosted.client.request({ method: method as never, params: params as never });
+    await anvil("evm_setAutomine", false);
+    for (let at = 0; at < options.earlierSongs.length; at += 50) {
+      const sent: Hex[] = [];
+      for (const [index, lyrics] of options.earlierSongs.slice(at, at + 50).entries()) {
+        const song = await prepareDisposableSong(hosted, input.config, {
+          authorId: owner.authorId,
+          audioBytes,
+          configurationRevision: 2,
+          lyrics,
+          postId: hashText(`earlier-song-${at + index}`) as Hex,
+        });
+        const transactionHash = await sendDisposableSong(publisherWallet, song);
+        earlier.push({ song, transactionHash });
+        sent.push(transactionHash);
+      }
+      await anvil("anvil_mine", "0x2");
+      await hosted.mine(sent);
+    }
+    await anvil("evm_setAutomine", true);
+  }
   const song = await prepareDisposableSong(hosted, input.config, {
     authorId: owner.authorId,
     audioBytes,
@@ -1097,6 +1126,16 @@ export async function createBranchBInstallation(
   await stopContainer(gen4ContainerId);
   await withStoppedState(async (db, media) => {
     const now = Date.now();
+    for (const row of earlier)
+      await seedDisposableSong({
+        db,
+        media,
+        ...row,
+        accountId: owner.accountId,
+        ownerWallet,
+        now: hosted.state.clock,
+        further: true,
+      });
     const { submissionId } = await seedDisposableSong({
       db,
       media,
@@ -1312,17 +1351,28 @@ export async function createBranchBInstallation(
       policyHash: hashJson(policy),
       current() {},
     });
-    await projectReadyMediaRoutineSelection({
-      db,
-      config,
-      reads: {
-        client: hosted.client,
-        profile: publicPostsProfile(deployment),
-        transport: communityIpfsTransport(deployment),
-      },
-      currentConfiguration: async () => structuredClone(config),
-      mediaId,
-    });
+    const project = () =>
+      projectReadyMediaRoutineSelection({
+        db,
+        config,
+        reads: {
+          client: hosted.client,
+          profile: publicPostsProfile(deployment),
+          transport: communityIpfsTransport(deployment),
+        },
+        currentConfiguration: async () => structuredClone(config),
+        mediaId,
+      });
+    // The index reads a part of many songs at a time.
+    while (
+      await project().then(
+        () => false,
+        (error: { code?: string }) => {
+          if (error.code === "public_index_catching_up") return true;
+          throw error;
+        },
+      )
+    );
   });
   // Actor processes own these roots; the upgrade must never touch their bytes.
   await writeFile(join(operatorRoot, "actor-state.bin"), randomBytes(512), {
@@ -1692,48 +1742,6 @@ export async function createBranchBInstallation(
   state.counts = { create: 0, start: 0, stop: 0, rm: 0 };
   await docker.writeState(state);
 
-  /** Further finished songs with these lyrics, while generation 4 serves. Many
-   * share a block, because each block moves the chain's clock on by a second. */
-  const publishSongs = async (lyrics: string[]) => {
-    const anvil = (method: string, ...params: unknown[]) =>
-      hosted.client.request({ method: method as never, params: params as never });
-    await anvil("evm_setAutomine", false);
-    const songs: { song: DisposableSong; transactionHash: Hex }[] = [];
-    let sent: Hex[] = [];
-    for (const [index, words] of lyrics.entries()) {
-      const song = await prepareDisposableSong(hosted, input.config, {
-        authorId: owner.authorId,
-        audioBytes,
-        configurationRevision: 2,
-        lyrics: words,
-        postId: hashText(`further-song-${index}`) as Hex,
-      });
-      const transactionHash = await sendDisposableSong(publisherWallet, song);
-      songs.push({ song, transactionHash });
-      sent.push(transactionHash);
-      if (sent.length === 50 || index === lyrics.length - 1) {
-        await anvil("anvil_mine", "0x2");
-        await hosted.mine(sent);
-        sent = [];
-      }
-    }
-    await anvil("evm_setAutomine", true);
-    await stopContainer(gen4ContainerId);
-    await withStoppedState(async (db, media) => {
-      for (const row of songs)
-        await seedDisposableSong({
-          db,
-          media,
-          ...row,
-          accountId: owner.accountId,
-          ownerWallet,
-          now: hosted.state.clock,
-          further: true,
-        });
-    });
-    await startContainer(gen4ContainerId);
-  };
-
   return {
     root,
     dirs,
@@ -1775,7 +1783,6 @@ export async function createBranchBInstallation(
     durableScope,
     studyProfileHash,
     freshSafeBlock,
-    publishSongs,
     writeOperation,
     restartControlService,
     reopenJournal,

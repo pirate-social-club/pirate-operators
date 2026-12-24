@@ -14,7 +14,10 @@ const lyrics = (length: number) => LINE.repeat(Math.ceil(length / LINE.length)).
 test("an upgraded community with 1,000 songs with lyrics opens its public address at every start", {
   timeout: 900_000,
 }, async (t) => {
-  const f = await createBranchBInstallation(t);
+  // Song 1 is the newest. The newest hundred pass 2 MiB together.
+  const f = await createBranchBInstallation(t, {
+    earlierSongs: Array.from({ length: 999 }, (_, i) => lyrics(i < 900 ? 2_500 : 30_000)),
+  });
   /** The whole answer, once it has 100 songs with lyrics and passes 2 MiB. */
   const listed = async (port: number, ca: Buffer, serverName: string) => {
     const deadline = Date.now() + 120_000;
@@ -27,8 +30,6 @@ test("an upgraded community with 1,000 songs with lyrics opens its public addres
       await delay(500);
     }
   };
-  // Song 1 is already there. The newest hundred pass 2 MiB together.
-  await f.publishSongs(Array.from({ length: 999 }, (_, i) => lyrics(i < 899 ? 2_500 : 30_000)));
   await f.freshSafeBlock();
   await listed(f.upstreamPort, f.upstreamCa, f.upstreamServerName);
 
