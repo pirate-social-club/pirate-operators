@@ -1,0 +1,91 @@
+name: probe-live-room-guard
+on:
+  push:
+    branches: ["probe/live-room-guard-*"]
+permissions:
+  contents: read
+jobs:
+  run:
+    name: ${{ matrix.part }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [types, server, beside]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            apps/web/package-lock.json
+            apps/community-wizard/package-lock.json
+      - run: |
+          npm ci --ignore-scripts & a=$!
+          npm ci --ignore-scripts --prefix apps/web & b=$!
+          npm ci --ignore-scripts --prefix apps/community-wizard & c=$!
+          wait $a; wait $b; wait $c
+      - if: matrix.part == 'types'
+        run: npm run typecheck
+      - if: matrix.part == 'types'
+        run: |
+          cat > digests.ts <<'EOF'
+          import { buildManagedWeb2WorkerBundle, MANAGED_WEB2_WORKER_ENTRIES } from "./harness/managed-package.ts";
+          import { hashText } from "./packages/community/common.ts";
+          for (const { kind, entry } of MANAGED_WEB2_WORKER_ENTRIES) {
+            const text = (await buildManagedWeb2WorkerBundle(entry)).outputFiles![0]!.text;
+            console.log("DIGEST", kind, hashText(text), text.slice(-120));
+          }
+          EOF
+          node digests.ts
+      - if: matrix.part != 'types'
+        uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.9.0
+      - if: matrix.part != 'types'
+        run: |
+          forge build & a=$!
+          npm run build --prefix apps/community-wizard & b=$!
+          wait $a; wait $b
+      - if: matrix.part == 'server'
+        run: |
+          sudo apt-get update -q && sudo apt-get install -qy ffmpeg
+          node --require=./harness/ci/miniflare-sync-wait.cjs --test --test-concurrency=3 test/managed-worker-bundle-pins.test.ts test/community-live-api.test.ts test/community-live-expired-orders.test.ts test/video-capacity.test.ts
+      - if: matrix.part == 'beside'
+        run: harness/ci/install-caddy.sh
+      - if: matrix.part == 'beside'
+        env:
+          TEST_SHARD: 1/1
+        run: |
+          sudo --preserve-env=PATH,HOME,TEST_SHARD,PIRATE_CADDY_BINARY,PIRATE_CADDY_SHA256 unshare --net bash -c '
+            set -euo pipefail
+            ip link set lo up
+            TMPDIR="$(mktemp -d)"
+            PIRATE_TEST_RUN_PARENT="$(mktemp -d /run/pirate-root-tests.XXXXXXXX)"
+            export TMPDIR PIRATE_TEST_RUN_PARENT
+            node --require=./harness/ci/miniflare-sync-wait.cjs --test --test-concurrency=2 test/web2-live-writer-beside-site.test.ts test/linux-community-release-bootstrap.test.ts test/community-socket-restart.test.ts test/community-release-drain.test.ts
+          '
+  writer:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get update -q
+          sudo NEEDRESTART_SUSPEND=1 apt-get install -qy bubblewrap nftables
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          harness/ci/install-caddy.sh
+          mkdir "$RUNNER_TEMP/tools"
+          curl -fsSL https://nodejs.org/dist/v24.18.1/node-v24.18.1-linux-x64.tar.xz | tar -xJ -C "$RUNNER_TEMP/tools" --strip-components=2 node-v24.18.1-linux-x64/bin/node
+          curl -fsSL -o "$RUNNER_TEMP/tools/bee" https://github.com/ethersphere/bee/releases/download/v2.8.5/bee-linux-amd64
+          chmod +x "$RUNNER_TEMP/tools/bee"
+          sha256sum "$RUNNER_TEMP"/tools/*
+      - name: Installer suite
+        if: always()
+        run: deploy/bee-writer/run-installer-offline.sh "$RUNNER_TEMP/tools/node" "$PIRATE_CADDY_BINARY" "$RUNNER_TEMP/tools/bee"
+      - name: Proxy suite
+        if: always()
+        run: deploy/bee-writer/run-offline.sh "$RUNNER_TEMP/tools/node"
