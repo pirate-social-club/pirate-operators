@@ -53,6 +53,8 @@ export interface OriginalVideoCaptureSurfaceProps {
   readonly onBack?: () => void;
   readonly onRecordToggle?: () => void;
   readonly onUpload?: () => void;
+  /** The song is being checked again; a file chosen now would be ignored. */
+  readonly uploadDisabled?: boolean;
   readonly onRetake?: () => void;
   readonly onFlipCamera?: () => void;
   /** The song this take is recorded to, shown in place of the title. */
@@ -295,7 +297,7 @@ export function OriginalVideoCaptureSurface(
           frame={
             <div class="grid justify-items-center gap-4 px-4 text-center">
               <IconUploadSimple aria-hidden="true" class="size-8 text-muted-foreground" />
-              <Button onClick={() => props.onUpload?.()} type="button">
+              <Button disabled={props.uploadDisabled} onClick={() => props.onUpload?.()} type="button">
                 Choose a video
               </Button>
               <Type as="p" variant="caption" class="text-muted-foreground">

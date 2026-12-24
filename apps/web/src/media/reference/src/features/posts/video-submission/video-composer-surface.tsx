@@ -163,6 +163,8 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
       );
     return undefined;
   };
+  // The page starts on the song: while a saved video is looked for there is none yet.
+  const choosing = () => songSheetOpen() || (page && !selection());
   const songReady = () =>
     Boolean(selection()) && ["ready", "checking", "measuring"].includes(songPlan().kind);
   const nextButton = (width: string, size?: "lg") => (
@@ -242,7 +244,7 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
 
       <Show when={editing()}>
         {/* Capture carries the chosen song and a way to change it. */}
-        <Show when={!file() && !songSheetOpen()}>
+        <Show when={!file() && !choosing()}>
           <div inert={interactionBusy()}>
             <Show when={captureStatus() === "recording"}>
               <p role="status" class="sr-only">
@@ -261,6 +263,7 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
               onClose={props.onExit}
               onBack={openSongSheet}
               onUpload={() => picker?.click()}
+              uploadDisabled={!profileReady() || approvedSelection() === undefined}
               onRecordToggle={() => {
                 void toggleCapture();
               }}
@@ -301,13 +304,13 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
         {/* Full-screen song choice stays mounted while hidden so a draft and its
           current eligibility verdict remain available at review. */}
         <div
-          aria-hidden={songSheetOpen() ? undefined : "true"}
+          aria-hidden={choosing() ? undefined : "true"}
           aria-label={songSheetTitle()}
           aria-modal={page ? undefined : "true"}
           inert={!songSheetOpen()}
           class={cn(
             page ? "min-w-0" : "fixed inset-0 z-50 overflow-hidden bg-background",
-            songSheetOpen()
+            choosing()
               ? ""
               : cn("pointer-events-none invisible", page && "absolute inset-x-0 top-0 h-0 overflow-hidden"),
           )}
