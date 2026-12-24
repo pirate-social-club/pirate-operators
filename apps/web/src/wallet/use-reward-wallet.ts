@@ -48,7 +48,7 @@ const CODE_REQUEST_LIMIT_MS = 20_000;
 const CODE_TIMEOUT_NOTICE = "The code took too long to load.";
 /** An app that opens covers the page well before this. */
 const APP_OPEN_LIMIT_MS = 2_500;
-/** A claim, a check of the scan or the read after a claim that has no answer by now is given up. */
+/** A claim, a check of the scan or a read that Claim waits for that has no answer by now is given up. */
 const ANSWER_LIMIT_MS = 20_000;
 /** Checks without an answer, three seconds apart, before the sheet says so. */
 const MISSED_CHECKS = 5;
@@ -309,7 +309,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     if (!currentVerification(serial)) return;
     clearClaimVerificationUi();
     try {
-      await refreshWallet(() => currentVerification(serial));
+      await readInTime(serial);
     } catch (error) {
       if (currentVerification(serial) && rewardAuthorityLost(error)) {
         loseAuthority();
@@ -421,12 +421,17 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     else refreshFailed();
     return rows;
   }
-  /** The read after a claim. One that hangs is stopped, and then counts as failed. */
-  async function readAfterClaim(serial: number) {
+  /** A read that Claim or Refresh waits for. One that hangs is stopped and counts as failed. */
+  async function readInTime(serial: number, keepNotice = false) {
     try {
-      return await answered(refreshWallet(() => currentVerification(serial)));
+      return await answered(refreshWallet(() => currentVerification(serial), keepNotice));
     } catch (error) {
-      if (noAnswer(error) && currentVerification(serial)) readRequest?.abort();
+      if (noAnswer(error) && currentVerification(serial)) {
+        // Its late answer is dropped, so that the failure is said once, here.
+        ++refreshSerial;
+        readRequest?.abort();
+        refreshFailed();
+      }
       throw error;
     }
   }
@@ -436,7 +441,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
   }
   async function readBalance() {
     const serial = verificationSerial;
-    await refreshWallet(() => currentVerification(serial), true);
+    await readInTime(serial, true);
   }
   async function perform(action: () => Promise<void>, current = active) {
     if (!current()) return;
@@ -838,7 +843,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
       // is read again before anything is said about it.
       let rows: RewardCredit[] | undefined;
       try {
-        rows = await readAfterClaim(serial);
+        rows = await readInTime(serial);
       } catch {
         throw error;
       }
@@ -867,7 +872,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     if (currentVerification(serial)) {
       const failures = refreshFailures;
       try {
-        await readAfterClaim(serial);
+        await readInTime(serial);
       } catch (error) {
         if (!currentVerification(serial) || rewardAuthorityLost(error)) {
           throw error;
