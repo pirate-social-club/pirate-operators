@@ -1,0 +1,87 @@
+name: probe-lasting-limits
+on:
+  push:
+    branches: ['probe/lasting-limits-*']
+permissions:
+  contents: read
+jobs:
+  root:
+    strategy:
+      fail-fast: false
+      matrix:
+        before: ['']
+        tests:
+          - test/linux-community-publication-pins.test.ts test/linux-community-media-storage.test.ts test/video-pin-recovery.test.ts test/web2-release-download.test.ts
+          - test/ipfs.test.ts test/ipfs-worker.test.ts test/funded-pin.test.ts test/publication-parallel-pins.test.ts test/configuration-pin-recovery.test.ts test/web2-provisioning-preflight.test.ts test/web2-wizard-media-storage.test.ts test/linux-community-pin-timing.test.ts test/public-ipfs-cache.test.ts test/ipfs-installed-gateways.test.ts
+          - test/community-video-publication.test.ts test/linux-community-release-bootstrap.test.ts test/web2-production-r9-proof.test.ts test/first-song-driver.test.ts
+        include:
+          - before: 371b691b9d61f07d88f1556c4bec3e5e853a66d9
+            tests: test/linux-community-publication-pins.test.ts test/video-pin-recovery.test.ts test/web2-release-download.test.ts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - if: matrix.before != ''
+        run: git checkout ${{ matrix.before }} -- packages deploy
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.9.0
+      - run: |
+          npm ci --ignore-scripts & a=$!
+          npm ci --ignore-scripts --prefix apps/web & b=$!
+          npm ci --ignore-scripts --prefix apps/community-wizard & c=$!
+          wait $a; wait $b; wait $c
+          forge build
+          npm run build --prefix apps/community-wizard
+          harness/ci/install-caddy.sh
+      - env:
+          TEST_SHARD: 1/1
+        run: |
+          sudo --preserve-env=PATH,HOME,TEST_SHARD,PIRATE_CADDY_BINARY,PIRATE_CADDY_SHA256 unshare --net bash -c '
+            set -euo pipefail
+            ip link set lo up
+            TMPDIR="$(mktemp -d)"
+            PIRATE_TEST_RUN_PARENT="$(mktemp -d /run/pirate-root-tests.XXXXXXXX)"
+            export TMPDIR PIRATE_TEST_RUN_PARENT
+            node --require=./harness/ci/miniflare-sync-wait.cjs --test --test-reporter=spec --test-concurrency=2 ${{ matrix.tests }}
+          '
+  types-and-pins:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - run: |
+          npm ci --ignore-scripts & a=$!
+          npm ci --ignore-scripts --prefix apps/web & b=$!
+          npm ci --ignore-scripts --prefix apps/community-wizard & c=$!
+          wait $a; wait $b; wait $c
+      - run: |
+          cat > digests.mts <<'X'
+          import { buildManagedWeb2WorkerBundle, MANAGED_WEB2_WORKER_ENTRIES } from "./harness/managed-package.ts";
+          import { hashText } from "./packages/community/common.ts";
+          for (const { kind, entry } of MANAGED_WEB2_WORKER_ENTRIES) {
+            const text = (await buildManagedWeb2WorkerBundle(entry)).outputFiles![0]!.text;
+            console.log("BUNDLE", kind, hashText(text), /([\w$]+) as default/.exec(text)?.[1]);
+          }
+          X
+          node digests.mts
+      - if: always()
+        run: npm run typecheck
+      - if: always()
+        run: node_modules/.bin/tsc --noEmit
+        working-directory: apps/community-wizard
+      - if: always()
+        run: npm run typecheck --prefix apps/web
+      - if: always()
+        run: node --test test/managed-worker-bundle-pins.test.ts
+      - if: always()
+        working-directory: apps/community-wizard
+        run: grep '"test' package.json; npm test
