@@ -26,6 +26,7 @@ interface EvidenceSource {
   // observations supplied by the browser or a persisted readiness flag.
   observe(order: Readonly<Order>, pinnedTx: string | null): Promise<Snapshot | null>;
   checkLocal(claim: Readonly<Claim>, observation: Readonly<Snapshot>): Promise<boolean>;
+  unpaid?: LiveStartAdmission["unpaid"];
 }
 function requireEvidence(ok: unknown): asserts ok {
   if (!ok) throw new Error("live_order_unavailable");
@@ -425,6 +426,7 @@ export function liveOrders(db: D1Database, owner: string, source: EvidenceSource
 
   const admission: LiveStartAdmission = {
     owner,
+    ...(source.unpaid ? { unpaid: source.unpaid } : {}),
     async confirm(b, order, actor, accountId) {
       const stored = await load(b);
       if (
