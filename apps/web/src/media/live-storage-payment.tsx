@@ -178,6 +178,8 @@ export function createStoragePayer(props: PayProps) {
   async function alone(work: () => Promise<void>) {
     if (running || lifetime.signal.aborted) return;
     running = true;
+    // An older look must not put its answer over what this press shows.
+    turn++;
     props.onActive(true);
     clearTimeout(renewal);
     try { await work(); }

@@ -957,6 +957,20 @@ process.on("SIGINT", shutdown);
       `second independent launch must perform 1 fresh scan, got ${secondScans}`,
     );
 
+    if (registered) {
+      // The server restarts after approval 4 is safe and before it is signed.
+      // The site starts as it was. Any other change is still refused.
+      await registered.chain.publishPrivatePracticeRevision(await registered.chain.deployLearningResultsV5());
+      for (const d of await readdir(privateRunDir))
+        await rm(join(privateRunDir, d), { recursive: true, force: true });
+      await runOneLaunch();
+      const boot = (await readdir(privateRunDir))[0]!;
+      assert.doesNotMatch(await readFile(join(privateRunDir, boot, "serve.capnp"), "utf8"),
+        /COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON/);
+      await registered.chain.nextRevision();
+      await assert.rejects(runWeb2Native(launchConfigPath), { code: "install_current_authority_changed" });
+    }
+
     // Tamper on disk must be detected by the next launch.
     capture.reset();
     await f.tamperFile("wizard/index.html", "TAMPERED_LAUNCH\n");
