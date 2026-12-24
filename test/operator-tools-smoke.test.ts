@@ -4,7 +4,7 @@ import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { promisify } from "node:util";
 import { hash } from "../deploy/linux/backend-state.ts";
 import { importedInputs } from "../harness/linux-full-target/build-local-installation.ts";
@@ -48,6 +48,19 @@ const stops: Record<string, [code: number, reason: string]> = {
   "community-copy": [1, '{"error":"copy_arguments_invalid"}'],
   "community-return": [1, '{"error":"return_arguments_invalid","needed":["--copy","--private-key","--work","--server","--site"]}'],
 };
+
+type Ended = { stdout: string; stderr: string; code: number };
+async function compareStops(t: TestContext, start: (path: string) => Promise<Ended>) {
+  const failed: string[] = [];
+  for (const path of operatorCommands) {
+    const { code, stdout, stderr } = await start(path), name = path.slice(8, -3);
+    const first = (stderr + stdout).trim().split("\n")[0]!;
+    const ok = code === stops[name]![0] && (stderr + stdout).trim() === stops[name]![1];
+    t.diagnostic(JSON.stringify({ command: "node " + path, code, first, ok }));
+    if (!ok) failed.push(`${path}: ${code} ${(stderr + stdout).slice(0, 2000)}`);
+  }
+  assert.deepEqual(failed, []);
+}
 
 /** Modules that a deployment command loads only after its checks, so starting it does not reach them.
  * Each has the exports that the command takes. `load`, `root` and `wizard` show how the command finds a package. */
@@ -158,6 +171,16 @@ test("the smoke table names every packaged command", () => {
   assert.deepEqual(Object.keys(stops).map(name => `harness/${name}.ts`).sort(), [...operatorCommands].sort());
 });
 
+// The archive is packed only for a release. This finds a changed answer before that, from the checkout.
+test("every packaged command gives its stated answer from the checkout", { timeout: 300_000 }, async t => {
+  const home = await mkdtemp(join(tmpdir(), "operator-home-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  // The same variables as in the packed run, where bubblewrap adds PWD.
+  const env = { PATH: "/usr/bin:/bin", HOME: home, PWD: root };
+  await compareStops(t, path => run(process.execPath, [path], { cwd: root, timeout: 60_000, env })
+    .then(o => ({ ...o, code: 0 }), (e: Ended) => e));
+});
+
 test("the deep check names every module that a deployment command loads late", async () => {
   const found = async (path: string, pattern: RegExp) =>
     [...new Set([...(await readFile(join(root, path), "utf8")).matchAll(pattern)].map(row => row[1]!))].sort();
@@ -212,15 +235,7 @@ test("every packaged command starts from the unpacked archive with no checkout, 
   const seen = await inside("/bin/sh", "-c", "command -v node; node -v; ls -A /home/operator; ls -d /opt/operator-tools/.git /media /root 2>/dev/null; cat /proc/net/dev | grep -c :");
   assert.deepEqual(seen.stdout.trim().split("\n"), ["/opt/operator-tools/bin/node", pinnedNode.version, "1"], "only loopback, and no checkout");
 
-  const failed: string[] = [];
-  for (const path of operatorCommands) {
-    const { code, stdout, stderr } = await inside("node", path), name = path.slice(8, -3);
-    const first = (stderr + stdout).trim().split("\n")[0]!;
-    const ok = code === stops[name]![0] && (stderr + stdout).trim() === stops[name]![1];
-    t.diagnostic(JSON.stringify({ command: "node " + path, code, first, ok }));
-    if (!ok) failed.push(`${path}: ${code} ${(stderr + stdout).slice(0, 2000)}`);
-  }
-  assert.deepEqual(failed, []);
+  await compareStops(t, path => inside("node", path));
 
   // Starting is not enough for the parts that load or read files later.
   const succeed = async (label: string, ...args: string[]) => {
