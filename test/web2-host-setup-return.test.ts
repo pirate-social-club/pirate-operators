@@ -109,16 +109,19 @@ test("only a return goes on without the registration service, and says so", asyn
   assert.deepEqual(await preflight(returning, storage), [true]);
 });
 
-// Ways to fail: what the copy says of raised speech units does not reach the policy; a
-// site without them gets other files than before.
-test("the raised speech units of the copy go into what setup composes", async (t) => {
+// Ways to fail: what the copy says of raised speech units, or of the values that lessons
+// and takes name, does not reach the policy; a site without them gets other files than before.
+test("the raised speech units and the learning values of the copy go into what setup composes", async (t) => {
   const facts = async (returned: object) => (await step(t, `s.state = s.release = s.run_dir = Path("/x"); s.units, s.name = {}, "n"
     s.done = {"verify": {"plans": "/p"}, "caddy": "/c", "tools": "/t", "engine": {"daemonId": "d"}, "measure": {"network": "n", "config": {}},
         "identities": {}, "returned": given["returned"]}
     print(json.dumps(s.facts()))`, { choices: returning, returned }))[0];
   const names = { hns: null, ens: null }, speechUnits = { speechDailyUnits: 90, speechMemberDailyUnits: 9 };
   assert.deepEqual((await facts({ names, speechUnits })).speechUnits, speechUnits);
-  assert(!("speechUnits" in await facts({ names })));
+  const learning = { releaseHash: "0x" + "7".repeat(64), window: { quoteValidFrom: 1, quoteValidUntil: 2, cutoff: 2 } };
+  assert.deepEqual((await facts({ names, learning })).learning, learning);
+  const plain = await facts({ names });
+  assert(!("speechUnits" in plain) && !("learning" in plain));
 });
 
 // Ways to fail: a return stops although the money arrives; it goes on without it; the owner is not

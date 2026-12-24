@@ -2675,6 +2675,8 @@ test(
         }
       };
 
+      // A host signs and checks with its own policy. After the return that is the new one.
+      let hostPractice = privatePracticeTemplate;
       const resolvePrivatePracticeRevision = async () => {
         let raw = "";
         try {
@@ -2693,7 +2695,7 @@ test(
             releaseTrust,
           ),
           plan,
-          privatePracticeTemplate,
+          hostPractice,
         );
         return {
           learningContract: verified.learningRecords,
@@ -2782,7 +2784,7 @@ test(
           activationTransactionHash: input.activationTransactionHash,
           danceOwnerContextExpiresAtSeconds:
             input.danceOwnerContextExpiresAtSeconds,
-          privatePractice: privatePracticeTemplate,
+          privatePractice: hostPractice,
         });
         const signed = await signDynamic(
           "private-practice-activation",
@@ -4802,6 +4804,7 @@ test(
           machine: { daemonId: newDaemonId, docker: docker.docker, dockerSha256: docker.dockerSha256,
             resourceDirectory: join(machineRoot, "resources"), outputDirectory: join(machineRoot, "raw") },
         });
+        hostPractice = returnedPolicy.privatePracticeTemplate!;
         const signedReturnedPolicy = signRecord(returnedPolicy, releaseTrust, releasePkcs8);
         await mkdir(signedDir, { recursive: true, mode: 0o700 });
         await writeFile(bootstrapFile, canonical(signedBootstrap) + "\n", { mode: 0o600 });
@@ -4851,7 +4854,7 @@ test(
         await mkdir(dnsDirectory, { recursive: true, mode: 0o700 });
         // The host reads an activation that is only on the chain, as the installed service does.
         const readRevision = async () => await resolvePrivatePracticeRevision() ?? (await readConfirmedPendingPrivatePracticeActivation({
-          wizardDirectory: wizardStateDir, privatePracticeActivationFile, privatePracticeTemplate,
+          wizardDirectory: wizardStateDir, privatePracticeActivationFile, privatePracticeTemplate: hostPractice,
           draft: linuxWeb2DraftFrom((await readOriginalPlan())?.draft ?? originalPlan.draft), chain: chainAuthority }))?.revisionBinding;
         // The old bucket is gone, and with it both configurations of the community.
         const configurations = [originalPlan.draft.enrollment.configurationUri,
@@ -4873,6 +4876,7 @@ test(
           createRuntime: async (authorization) => createWeb2WizardRuntime({ ...inputs, authorization, custody: newLease,
             mediaStorage: newStorage, telegram: newTelegram.setup, speechCredential: newVault, installation: newInstall.port,
             publishing: { ...inputs.publishing!, grants: newGrants, resolvePrivatePracticeRevision: readRevision },
+            activation: { ...inputs.activation!, template: hostPractice },
             dns: await createWeb2DnsSetup({ directory: dnsDirectory, serverIpv4: "203.0.113.11", hostname: hostnameOrigin }) }),
         }));
         const storageKey = { token: "token-of-another-bucket", requestId: "c".repeat(32), baseGeneration: null };
@@ -4936,10 +4940,21 @@ test(
         assert.equal(returnedLearner.accountId, learner.accountId);
         const page = async (path: string) => JSON.stringify(await (await callIngress(`/api/public/${path}?wallet=${learner.wallet}`)).json());
         // The unfinished lesson came back with its answer, for its learner alone.
-        const lesson = await callIngress(`/api/study/lessons/${startedLesson.lessonId}`, { headers: {
-          origin: communityOrigin, cookie: returnedLearner.cookie, "x-csrf-token": returnedLearner.csrf, "x-study-account": learner.wallet } });
-        assert.equal(lesson.status, 200, await lesson.clone().text());
-        assert.equal((await lesson.json() as StudyLesson).progress.firstPassCorrect, 1);
+        const lessonCall = async <T>(path: string, init: RequestInit & { type?: string } = {}) => {
+          const answer = await callIngress(`/api/study/lessons/${startedLesson.lessonId}${path}`, { method: init.method, body: init.body, headers: {
+            origin: communityOrigin, cookie: returnedLearner.cookie, "x-csrf-token": returnedLearner.csrf, "x-study-account": learner.wallet,
+            ...(init.type ? { "content-type": init.type, "x-study-duration-ms": "1000" } : {}) } });
+          assert.equal(answer.status, 200, await answer.clone().text());
+          return await answer.json() as T;
+        };
+        const { current, progress } = await lessonCall<StudyLesson>("");
+        assert.equal(progress.firstPassCorrect, 1);
+        // The learner goes on with it. The operator, too, knows the lesson by the settings it was begun with.
+        const { attempt } = await lessonCall<{ attempt: StudyAttempt }>("/attempts", { method: "POST", type: "application/json",
+          body: JSON.stringify({ presentationNumber: current!.presentationNumber, takeNumber: current!.takeNumber }) });
+        studyTranscript = current!.line.text;
+        const next = await lessonCall<StudyLessonSubmission>(`/attempts/${attempt.attemptId}/audio`, { method: "PUT", type: "audio/webm", body: studyAudio });
+        assert.deepEqual([next.attempt.state, next.lesson.progress.firstPassCorrect], ["assessed", 2]);
         assert.ok(!(await page("study/results")).includes(startedLesson.lessonId));
         assert.ok((await page("karaoke/results")).includes(ticketId));
         assert.ok((await page("dance/verdicts")).includes(danceCapture.captureId));

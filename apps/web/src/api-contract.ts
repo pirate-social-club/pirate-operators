@@ -105,6 +105,8 @@ export interface CommunityCapabilities {
     /** The song's audio cannot be used for Dance. */
     unsupported: string[];
   };
+  /** Songs that Karaoke can never be made for. One not timed yet is not here. */
+  songsWithoutKaraoke?: string[];
   rewards?: boolean;
   /** The community has chosen Rewards, so the wallet opens its rewards page, also
    * while they do not work and `rewards` is missing. Every reward action is still
