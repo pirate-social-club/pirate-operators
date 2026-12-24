@@ -62,6 +62,7 @@ test("an upgraded community comes back from its copy on a new machine", { timeou
   await put(lost("setup/public/identities.json"), { hostname: f.originHost, addresses: {
     publisher: "0x" + "01".repeat(20), operator: "0x" + "02".repeat(20), "live-feed": "0x" + "03".repeat(20) } });
   await put(lost("setup/public/host-0123456789abcdef/provision.json"), { dns: { serverIpv4: "127.0.0.4" }, rpcTransportUrl: f.proxyUrl });
+  await put(lost("state/service/service-secrets/backend.json"), { bindingPolicy: signRecord(f.gen5PolicyBody, f.trust, f.signingKey) });
 
   const { privateKey, publicKey } = await createKey(join(root, "copy-key")), copy = join(root, "a.copy"), opened = join(root, "opened");
   const written = await writeCommunityCopy({ site: f.installationId, publicKey: readPublicKey(await readFile(publicKey)),

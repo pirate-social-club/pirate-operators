@@ -32,11 +32,11 @@ PARTS = {
     "updates": "85ee3be9c5c8a7609c5b1c75874b515b9d51082ed22165135f9ff62ace2e5040",
     "choices": "5bb2f1ccae4beb65f8f343a93b54a1db940d88ed5ea02048b6d81d0779ba3dba",
     "host": "a83e140aafc711ab02d92444e5fc96db2c59fb972685fdb4afa6da9bb4d5fc3d",
-    "record": "2b59bbf77ff84138577f067a57f6d28ab8a242eba949c14478871e3be18f5d58",
+    "record": "eda5215dc9c5124b40315c0552953eb3dab4d2416f87d8d36f677f6e2e98c8be",
     "space": "4b57a9f2fa3045b666151fd2b5809ae91bd5049d5fc52488e37e27fe133b9799",
     "release": "c87fce6d7e1e9eb04866d89c721530af11678289dd4a67ba80c2cc323d3c2653",
-    "names": "2686f5097ffe2cbb8a9c5a81ca7dbc7e282249cd106937aff5222449d53cecf6",
-    "compose": "402af97f3e6fe96b2b826bb2bb16a43d3e089de3b926b787138c07757e01677f",
+    "names": "6b0eba9052731ad529517a3feb9123b32bd6ba68a64c14981faec0701d91a1b0",
+    "compose": "b9a1c9450a372227a0ce7f95a0d4a77abbf9fb26bf398afe93549ecc28214d0e",
     "approval": "c8fd7bb028dbbe3ecfc0ad4e3f3bf5ad99f3c734c6478cdaf7091fa2dd2862cd",
     "units": "1d760f0ec118ad8e19e3abeac26f9209d25a2dfeb40c7d4e152581e1e834a830",
     "attended": "dcab3536a50c975b67b2ae02a26076a975c1cf1a33bcbf8b2453426c97bc2e73",
@@ -114,12 +114,14 @@ class Setup(ReleaseSteps, ComposeSteps, NamesSteps, ApprovalSteps, AttendedSteps
         # These decide every path and key, so a second value needs a new host.
         fixed = {k: self.c[k] for k in ("hostname", "serverIpv4", "features", "drawingSender", "serviceUser", "ports")}
         fixed.update(shipment=self.c["shipment"]["sha256"], communityKey=self.c.get("communityKey"))
-        if "hnsHostname" in self.c:
+        if "hnsHostname" in self.c and "returning" not in self.c:
             fixed["hnsHostname"] = self.c["hnsHostname"]
         if "returning" in self.c:
             fixed["returning"] = self.c["returning"]["copySha256"]
         self.fixed = fixed
         require(self.done.get("choices", fixed) == fixed, "choices_changed")
+        # The copy must have a say first, so this name is fixed when the copy is in place.
+        require("returned" not in self.done or self.done["returned"].get("chosen") == self.c.get("hnsHostname"), "choices_changed")
         if "verify" in self.done:
             self.place(self.done["verify"], adopt)
 
@@ -164,6 +166,8 @@ class Setup(ReleaseSteps, ComposeSteps, NamesSteps, ApprovalSteps, AttendedSteps
                 shown["hnsRecords"] = self.redirect()["records"]
             raise Stop("awaiting_services", 3, public=shown)
         self.saved = self.compose()  # Rechecked on every run.
+        if "returning" in self.c and "prepare" not in self.done:
+            self.names_back()
         if "signed" not in self.done:
             self.recognition()
         if "prepare" not in self.done:

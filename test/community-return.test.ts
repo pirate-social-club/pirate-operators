@@ -13,8 +13,8 @@ import { copyWriter, readPublicKey, REPORT } from "../deploy/linux/community-cop
 import { createKey } from "../harness/community-copy.ts";
 import { sendReturn } from "../harness/community-return.ts";
 import { runHostCompose } from "../deploy/linux/web2-host-compose-cli.ts";
-import { initWeb2HostIssuer } from "../deploy/linux/web2-host-issuer.ts";
-import { verifyRecord } from "../deploy/linux/installed-records.ts";
+import { initWeb2HostIssuer, withIssuerKey } from "../deploy/linux/web2-host-issuer.ts";
+import { signRecord, verifyRecord } from "../deploy/linux/installed-records.ts";
 import { placeHostReturn } from "../deploy/linux/web2-host-return.ts";
 import { otherSites } from "../deploy/linux/community-return-other-site.ts";
 import { placeCommunityReturn } from "../deploy/linux/community-return-files.ts";
@@ -330,6 +330,8 @@ test("setup reads the accounts once, needs the old server's address, and permits
   for (const path of ["state/maintenance", "state/data", "state/plans", "state/wizard", "state/service", "keys", "setup/public"])
     await mkdir(at(path), { recursive: true, mode: 0o700 });
   await chmod(at("setup"), 0o755); // As setup makes it.
+  const issuerDir = at("opened/keys/issuer"), issuer = await initWeb2HostIssuer({ issuerDir, keyId: "community-example", excludeRoots: [at("state")] });
+  await withIssuerKey(issuerDir, issuer, (key) => put("opened/state/service/service-secrets/backend.json", { bindingPolicy: signRecord({}, issuer.trust, key) }));
   const input = { opened: at("opened"), copySha256: "a".repeat(64), state: at("state"), keys: at("keys"), setup: at("setup"),
     hostname, serverIpv4: "127.0.0.9", oldServer: "127.0.0.4", migrationPlan: at("plan.json") };
   const place = (changed: Partial<typeof input> = {}) =>
@@ -348,7 +350,7 @@ test("setup reads the accounts once, needs the old server's address, and permits
   count = 6;
   assert.deepEqual(await place(), first, "a later run keeps the first reading");
 
-  const issuerDir = at("issuer"), issuer = await initWeb2HostIssuer({ issuerDir, keyId: "community-example", excludeRoots: [at("state")] });
+  assert.deepEqual(first.names, { hns: null, ens: null });
   const provision = (hostFingerprint: string) => put("provision.json",
     { bindingPolicyBody: { installationId: "community-example", hostFingerprint, graph: { durableScope: "e".repeat(64) } } });
   await put("request.json", { state: at("state"), plans: at("state/plans"), issuerDir, provision: at("provision.json") });
