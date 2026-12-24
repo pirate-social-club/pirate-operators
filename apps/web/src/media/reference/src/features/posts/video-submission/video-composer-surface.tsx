@@ -79,7 +79,7 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
     stopUpload,
     statusText,
     posted,
-    clearPreviewUrls,
+    dropFile,
     openSongSheet,
     confirmSound,
     chooseFile,
@@ -380,17 +380,15 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
           )}
         </div>
       </Show>
-      <Show when={reviewVisible()}>
+      {/* On a phone the song step covers the review; on a computer it takes its place. */}
+      <Show when={reviewVisible() && !(page && songSheetOpen())}>
         <OriginalVideoReviewSurface
           page={page}
           onClose={props.onExit}
           onAnother={
             record()
               ? undefined
-              : () => {
-                  clearPreviewUrls();
-                  send({ type: "BACK_FROM_REVIEW" });
-                }
+              : dropFile
           }
           submitting={busy()}
           submitLabel={
@@ -429,10 +427,7 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
           }}
           onBack={() => {
             if (record()) props.onExit();
-            else if (!busy()) {
-              clearPreviewUrls();
-              send({ type: "BACK_FROM_REVIEW" });
-            }
+            else if (!busy()) dropFile();
           }}
           preview={
             songActive() &&
