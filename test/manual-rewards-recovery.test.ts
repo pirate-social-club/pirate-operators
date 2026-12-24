@@ -460,12 +460,19 @@ test("a payment winning the cancellation race is paid once; ambiguous or malform
 test("an invariant that fails on a torn read is retried after another batch commits, and stands otherwise", async () => {
   const f = await manualRewardsFixture();
   try {
+    // A build without statements commits nothing, so the other writer writes.
+    const another = async () => ({
+      value: null,
+      statements: [
+        f.store.statement("UPDATE reward_inventory SET cost_atomic=cost_atomic"),
+      ],
+    });
     let calls = 0;
     const value = await f.store.atomic(async () => {
       calls++;
       if (calls === 1) {
         // Another writer commits between this build's reads.
-        await f.store.atomic(async () => ({ value: null, statements: [] }));
+        await f.store.atomic(another);
         throw new Error("reward_reservation_corrupt");
       }
       return { value: "retried", statements: [] };
@@ -486,12 +493,12 @@ test("an invariant that fails on a torn read is retried after another batch comm
     await assert.rejects(
       f.store.atomic(async () => {
         contended++;
-        await f.store.atomic(async () => ({ value: null, statements: [] }));
+        await f.store.atomic(another);
         throw new Error("reward_reservation_corrupt");
       }),
       /reward_reservation_corrupt/,
     );
-    assert.equal(contended, 8);
+    assert.equal(contended, 12);
   } finally {
     await f.dispose();
   }
