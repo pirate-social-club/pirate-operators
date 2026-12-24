@@ -188,7 +188,8 @@ export interface Web2EnsMirrorInputs {
 
 const MAX_JOURNAL_BYTES = 65_536;
 
-function validateJournal(raw: unknown): PersistedEnsMirrorJournal {
+/** Also for a copy of the site, which names a damaged one. */
+export function savedEnsMirror(raw: unknown): PersistedEnsMirrorJournal {
   const row = object(raw);
   const allowedKeys = [
     "schema",
@@ -379,7 +380,7 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
     );
     const text = await readFile(journalPath, "utf8");
     try {
-      state = validateJournal(JSON.parse(text));
+      state = savedEnsMirror(JSON.parse(text));
     } catch {
       throw new CommunityError("web2_ens_mirror_original_changed", 503);
     }

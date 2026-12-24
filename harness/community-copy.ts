@@ -188,7 +188,7 @@ export async function runCopyCommand([name = "", ...args]: string[], ssh?: strin
     const result = await run(values as Record<string, string>, ssh);
     console.log(JSON.stringify(result));
     if (name === "key" || Array.isArray(result.notComplete) && !result.notComplete.length) return 0;
-    console.error(JSON.stringify({ error: "copy_not_complete", notComplete: result.notComplete }));
+    console.error(JSON.stringify({ error: "copy_not_complete", notComplete: result.notComplete, ...(result.all ? { all: result.all } : {}) }));
     return NOT_COMPLETE;
   } catch (error) {
     const { message, code } = error as NodeJS.ErrnoException;

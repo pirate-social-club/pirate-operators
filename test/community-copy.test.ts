@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash, generateKeyPairSync } from "node:crypto";
 import { once } from "node:events";
-import { createWriteStream, rmSync } from "node:fs";
+import { createWriteStream, existsSync, rmSync } from "node:fs";
 import { chmod, chown, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, truncate, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { Writable } from "node:stream";
@@ -12,11 +12,15 @@ import { test, type TestContext } from "node:test";
 import { Miniflare } from "miniflare";
 import { copyWriter, readPublicKey } from "../deploy/linux/community-copy-format.ts";
 import { clearCopyWork, writeCommunityCopy } from "../deploy/linux/community-copy.ts";
-import { policyFiles } from "../deploy/linux/community-copy-files.ts";
+import type { CopiedSite } from "../deploy/linux/community-copy-checks.ts";
+import { notOurs, policyFiles } from "../deploy/linux/community-copy-files.ts";
+import { renderFullNativeConfig } from "../deploy/linux/full-native-config.ts";
 import { signRecord } from "../deploy/linux/installed-records.ts";
-import { createRedirectLeaf } from "../deploy/linux/web2-host-keys.ts";
+import { createHostIdentities, createRedirectLeaf } from "../deploy/linux/web2-host-keys.ts";
 import type { Web2RuntimeBindingPolicy } from "../deploy/linux/web2-runtime-binding.ts";
 import { createKey, openCopy, pull, runCopyCommand } from "../harness/community-copy.ts";
+import { hashJson } from "../packages/community/common.ts";
+import { directoryInstanceId } from "../packages/community/shared-identity.ts";
 import { privateKeyToAccount } from "viem/accounts";
 import { siteAddresses, siteIssuer, siteKeys } from "./fixtures/site-keys.ts";
 
@@ -50,7 +54,9 @@ const NEVER_FOLDERS = {
   "setup/attended": "work of setup, with the owner's link",
   "setup/tools-k3_x9ab2": "downloaded release",
 };
-const IDENTITIES = JSON.stringify({ addresses: siteAddresses, upstreamCaSha256: createHash("sha256").update("certificate").digest("hex") });
+const HOSTNAME = "community.example.test", COMMUNITY_KEY = `0x${"c".repeat(64)}` as const;
+const IDENTITIES = JSON.stringify({ schema: "pirate.web2-host-identities/1", hostname: HOSTNAME, communityKey: COMMUNITY_KEY,
+  communityId: directoryInstanceId(6343, COMMUNITY_KEY), durableScope: "d".repeat(64), rewardsProgramId: "0x" + "e".repeat(64), addresses: siteAddresses, upstreamCaSha256: createHash("sha256").update("certificate").digest("hex") });
 const PROVISION = JSON.stringify({ dns: { serverIpv4: "192.0.2.1" }, rpcTransportUrl: "https://rpc.example.test" });
 const REGISTERED = JSON.stringify({ schema: "pirate.web2-wizard-original/1", revision: 1,
   enrollment: { operations: [{ kind: "registration", state: "consumed" }] } });
@@ -59,7 +65,7 @@ const KEPT: Record<string, string | Buffer> = {
   ...siteIssuer(),
   "state/installation-owner.json": "{}",
   "state/inputs/upstream-ca.crt": "certificate",
-  "state/wizard/telegram-bot/state.json": "{}",
+  "state/wizard/telegram-bot/state.json": JSON.stringify({ schema: "pirate.web2-telegram-setup/1", state: "disconnected", generation: 1, updatedAt: 1 }),
   "state/plans/web2-original.json": "{\"original\":true}",
   "keys/gen-2-0123456789abcdef-1798067670/owner-approval.json": "{}",
   "keys/custom/signing.key": "a key at a path that only the policy names",
@@ -287,11 +293,11 @@ ${line}
 });
 
 /** Copies the folders in this process, and opens the copy. */
-async function copyAndOpen(folder: string, readSpace: () => Promise<{ device: number; free: number }>, policy: ReturnType<typeof policyFiles> = { keys: [], tokens: [] }, place = folder) {
+async function copyAndOpen(folder: string, readSpace: () => Promise<{ device: number; free: number }>, policy: ReturnType<typeof policyFiles> = { keys: [], tokens: [] }, place = folder, about?: CopiedSite) {
   const { privateKey, publicKey } = await createKey(join(place, "copy-key")), copy = join(place, "a.copy"), opened = join(place, "opened");
   const done = await writeCommunityCopy({ site: SITE, publicKey: readPublicKey(await readFile(publicKey)), out: createWriteStream(copy),
     state: join(folder, "state"), keys: join(folder, "keys"), setup: join(folder, "setup"), steps: Buffer.from("{}"),
-    policy, readSpace });
+    policy, readSpace, ...(about ? { about } : {}) });
   const { notComplete, leftOut } = await openCopy({ copy, privateKeyFile: privateKey, folder: opened });
   assert.deepEqual({ notComplete, leftOut }, { notComplete: done.notComplete, leftOut: done.leftOut });
   return { opened, done };
@@ -339,7 +345,7 @@ test("a damaged database is named, on the server and when a copy is opened, and 
   assert.equal(await readFile(join(opened, "keys/after"), "utf8"), "key");
 });
 
-test("an object whose file is missing or too short on the server is named, and the rest is copied", { timeout: 120_000 }, async t => {
+test("an object whose file is missing, too short or changed on the server is named, and the rest is copied", { timeout: 120_000 }, async t => {
   const folder = await realpath(await mkdtemp(join(tmpdir(), "community-copy-")));
   t.after(() => rm(folder, { recursive: true, force: true }));
   await put(folder, KEPT);
@@ -355,19 +361,25 @@ test("an object whose file is missing or too short on the server is named, and t
   const cut = (await media(state)).at(-1)!;
   await call(live, "/media?n=3");
   await call(live, "/media?n=4");
-  const empty = (await media(state)).filter(path => path !== cut);
+  const before = await media(state);
+  await call(live, "/media?n=5");
+  const [changed] = (await media(state)).filter(path => !before.includes(path)), bent = await readFile(join(state, "data/objects", changed!));
+  bent[9000]! ^= 1;
+  await writeFile(join(state, "data/objects", changed!), bent);
+  const empty = before.filter(path => path !== cut);
   await truncate(join(state, "data/objects", cut), 100);
   await truncate(join(state, "data/objects", empty[0]!), 0);
   const { opened, done } = await copyAndOpen(folder, roomy);
   const reasons = new Map(done.notComplete.map(row => [row.object, row.reason]));
   assert.equal(reasons.get("song-1"), "its file is missing on the server");
   assert.equal(reasons.get("song-2"), "its file has another length than the index says");
+  assert.equal(reasons.get("song-5"), "its file has other content than the index says");
   // One of these two is empty and the other is whole.
   assert.equal(["song-3", "song-4"].filter(name => reasons.get(name) === "its file has another length than the index says").length, 1);
-  assert.equal(reasons.size, 3);
-  assert.equal(done.objects, 3);
+  assert.equal(reasons.size, 4);
+  assert.equal(done.objects, 4);
   const kept = (await media(state)).sort();
-  assert.equal(kept.length, 3);
+  assert.equal(kept.length, 4);
   assert.deepEqual((await media(join(opened, "state"))).sort(), kept);
 
   // The commands themselves, as a daily timer runs them: the alarm goes off, and the copy is there.
@@ -574,8 +586,8 @@ test("no copy without the community's own database, a key that setup made or a r
   assert.deepEqual(await missing(), [...all, noIndex.object].sort(), "no index");
   // What the site writes into a new index by itself, soon after a start.
   const index = "state/data/objects/miniflare-R2BucketObject/index.sqlite";
-  const store = (key: string) => `INSERT INTO _mf_objects VALUES(NULL,'${key}',0);`;
-  await database(index, `CREATE TABLE _mf_objects(blob_id TEXT,key TEXT,size INTEGER); ${store("public-checked-state/v1/c.json")} ${store("public-ipfs/one")}`);
+  const store = (key: string) => `INSERT INTO _mf_objects(blob_id,key,size) VALUES(NULL,'${key}',0);`;
+  await database(index, `CREATE TABLE _mf_objects(blob_id TEXT,key TEXT,size INTEGER,etag TEXT); ${store("public-checked-state/v1/c.json")} ${store("public-ipfs/one")}`);
   assert.deepEqual(await missing(), all, "a new index that the site has filled");
   await database(index, store("song/b"));
   assert.deepEqual(await missing(), all.filter(key => key !== "song/b"), "a song that was uploaded since");
@@ -598,7 +610,8 @@ async function smallSite(t: TestContext) {
     db.close();
   };
   await database("state/data/db/one.sqlite", "CREATE TABLE native_application_original(n INTEGER); CREATE TABLE application_identity(n INTEGER)");
-  return { folder, database, notComplete: async () => (await copyAndOpen(folder, roomy, { keys: [], tokens: [] }, await mkdtemp(join(folder, "a-")))).done.notComplete };
+  return { folder, database, notComplete: async (about?: CopiedSite) =>
+    (await copyAndOpen(folder, roomy, { keys: [], tokens: [] }, await mkdtemp(join(folder, "a-")), about)).done.notComplete };
 }
 
 // Way to fail: the site wrote into its new index by itself, so the index is not empty
@@ -608,7 +621,7 @@ test("an index that the site has made anew and filled does not hide the songs th
   const { folder, database, notComplete } = await smallSite(t);
   await database("state/data/db/one.sqlite", "CREATE TABLE media_submissions(object_key TEXT,upload_state TEXT); INSERT INTO media_submissions VALUES('song/a','sealed')");
   await database("state/data/objects/miniflare-R2BucketObject/index.sqlite",
-    "CREATE TABLE _mf_objects(blob_id TEXT,key TEXT,size INTEGER); INSERT INTO _mf_objects VALUES('0b','public-checked-state/v1/c.json',2)");
+    "CREATE TABLE _mf_objects(blob_id TEXT,key TEXT,size INTEGER,etag TEXT); INSERT INTO _mf_objects(blob_id,key,size) VALUES('0b','public-checked-state/v1/c.json',2)");
   await put(folder, { "state/data/objects/media/blobs/0b": "{}" });
   assert.deepEqual(await notComplete(), [{ object: "song/a", reason: "the site's index of media does not name it" }]);
 });
@@ -661,16 +674,101 @@ test("a copy names every other record with which a return stops", async t => {
   const { folder, notComplete } = await smallSite(t);
   const provision = "setup/public/host-0123456789abcdef/provision.json", authority = "state/inputs/upstream-ca.crt";
   const publishing = "state/wizard/web2-signing-sidecar.json", activation = "state/wizard/web2-activation-sidecar.json";
+  const hex = (digit: string, length = 64) => "0x" + digit.repeat(length), batch = { calls: [] };
+  const chosen = { schema: "pirate.web2-signing-sidecar/1", selection: { selectionDigest: hex("1") }, custodyBindingDigest: hex("2"),
+    authorization: {}, accepted: null, attachmentPending: false, attachment: null };
+  await put(folder, { "state/wizard/web2-signing-selection.json": JSON.stringify(chosen) });
   const whole = { [provision]: PROVISION, [authority]: "certificate",
-    [publishing]: JSON.stringify({ schema: "pirate.web2-signing-sidecar/1", attachment: null }),
-    [activation]: JSON.stringify({ schema: "pirate.web2-activation-sidecar/1", transactionHash: null }) };
+    [publishing]: JSON.stringify(chosen),
+    [activation]: JSON.stringify({ schema: "pirate.web2-activation-sidecar/1", communityId: hex("1"), configurationRevision: 2,
+      configurationUri: "ipfs://bafkreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy", configurationSha256: hex("2"),
+      learningRecords: hex("3", 40), danceVerdicts: hex("4", 40), validFromSeconds: 1, expiresAtSeconds: 2, commandId: hex("5"),
+      commandHash: hex("6"), batch, requestDigest: hashJson(batch), transactionHash: null, confirmedOnChain: false,
+      activationPending: false, live: false, restartElapsedMs: null }),
+    "keys/roles/service-auth.txt": "c".repeat(43),
+    "keys/issuer/issuer-public.json": String(KEPT["keys/issuer/issuer-public.json"]),
+    "state/wizard/telegram-bot/state.json": String(KEPT["state/wizard/telegram-bot/state.json"]),
+    "state/wizard/ens-mirror/web2-ens-mirror-original.json": JSON.stringify({ schema: "pirate.web2-ens-mirror-original/1", revision: 0,
+      communityId: null, canonicalOrigin: null, ens: null, published: null, check: null }) };
   await put(folder, whole);
   assert.deepEqual(await notComplete(), []);
-  for (const [object, text] of Object.entries(whole)) for (const damaged of ["", "{}", text.slice(0, -5)]) {
+  // An issuer's record without its public key is refused, as the test above says.
+  const bad = (object: string, text: string) => object.includes("issuer-public") ? [text.replace("test-issuer", "test issuer")] : ["", "{}", text.slice(0, -5)];
+  for (const [object, text] of Object.entries(whole)) for (const damaged of bad(object, text)) {
     await put(folder, { [object]: damaged });
     assert.deepEqual(await notComplete(), [{ object, reason: "it is damaged, and a return stops with it" }], object);
     await put(folder, { [object]: text });
   }
+  // Whole by itself, and not what the owner chose.
+  const initialized = "state/wizard/web2-signing-initialized.json";
+  await put(folder, { [initialized]: JSON.stringify({ schema: "pirate.web2-signing-initialized/1", selectionDigest: hex("1") }) });
+  assert.deepEqual(await notComplete(), []);
+  await put(folder, { [initialized]: JSON.stringify({ schema: "pirate.web2-signing-initialized/1", selectionDigest: hex("7") }) });
+  assert.deepEqual((await notComplete()).map(row => row.object), [initialized]);
+});
+
+// Ways to fail: the site of a copy that is called good cannot serve its certificate, so it never
+// starts; a certificate of another authority or hostname passes because it reads; a good pair is named.
+test("a copy names a server certificate, key or identities that do not belong together", async t => {
+  const { folder, notComplete } = await smallSite(t), at = (...path: string[]) => join(folder, ...path);
+  const record = "setup/public/identities.json", certificate = "state/inputs/server.crt", key = "state/inputs/server.key";
+  for (const path of Object.keys(KEPT)) if (/^(keys\/roles|state\/inputs)\//.test(path) || path === record) await rm(at(path));
+  await createHostIdentities({ record: at("setup/public"), inputs: at("state/inputs"), roles: at("keys/roles"), hostname: HOSTNAME });
+  for (const path of ["other", "other/public", "other/inputs", "other/roles"]) await mkdir(at(path), { mode: 0o700 });
+  await createHostIdentities({ record: at("other/public"), inputs: at("other/inputs"), roles: at("other/roles"), hostname: HOSTNAME });
+  const about = { installationId: SITE, origin: "https://" + HOSTNAME };
+  assert.deepEqual(await notComplete(about), []);
+  const identities = JSON.parse(await readFile(at(record), "utf8"));
+  const other = (name: string) => readFile(at("other/inputs", name));
+  for (const [object, damaged] of [[certificate, ""], [certificate, await other("server.crt")], [key, ""], [key, await other("server.key")],
+    [record, JSON.stringify({ ...identities, communityId: "0x" + "1".repeat(64) })]] as [string, string | Buffer][]) {
+    const good = await readFile(at(object));
+    await put(folder, { [object]: damaged });
+    assert.deepEqual((await notComplete(about)).map(row => row.object), [object]);
+    await put(folder, { [object]: good });
+  }
+  assert.deepEqual((await notComplete({ ...about, origin: "https://other.example.test" })).map(row => row.object), [record]);
+});
+
+// Ways to fail: the answer is longer than what the pulling machine keeps, so it cannot be read and the
+// new copy is deleted, just when media is lost; the short answer hides a file that the site needs.
+test("a copy of a site that lost thousands of files arrives, with all of them named inside", { timeout: 120_000 }, async t => {
+  const { folder, database } = await smallSite(t), lost = 17_000, files = join(folder, "copies"), ssh = join(folder, "ssh");
+  await database("state/data/objects/miniflare-R2BucketObject/index.sqlite", `CREATE TABLE _mf_objects(blob_id TEXT,key TEXT,size INTEGER,etag TEXT);
+    WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<${lost})
+    INSERT INTO _mf_objects SELECT printf('%08x',i),printf('%01000d',i),1,'' FROM n`);
+  await put(folder, { "state/plans/web2-renewal-promotion.json": "{}", "keys/custom/signing.key": "key" });
+  await writeFile(ssh, `#!/bin/bash
+cat >/dev/null
+set -- \${@: -1}
+exec "${process.execPath}" "${root}/test/fixtures/community-copy-server.ts" "${folder}" "$6" "$7"
+`, { mode: 0o700 });
+  const { privateKey, publicKey } = await createKey(join(folder, "copy-key"));
+  const pulled = await pull({ server: "server.example", site: SITE, publicKeyFile: publicKey, folder: files, ssh });
+  assert(existsSync(String(pulled.copy)));
+  const rows = pulled.notComplete as { object: string }[];
+  assert.deepEqual([rows.length, rows[0]!.object, pulled.all], [200, "publishing permission", { notComplete: lost + 1 }]);
+  const { notComplete } = await openCopy({ copy: String(pulled.copy), privateKeyFile: privateKey, folder: join(folder, "opened") });
+  assert.equal((notComplete as unknown[]).length, lost + 1);
+});
+
+// Way to fail: a store that nobody can read any more is taken for somebody else's folder, and
+// the copy without it is called whole. The names are the ones that the runtime is given.
+test("the folder of each of the site's stores is the site's own, whoever owns it by now", {
+  skip: process.getuid!() === 0 && "root can read everything",
+}, async () => {
+  const scope = "a".repeat(64), state = (role: string) => "/fixture/" + role, unreadable = "/root";
+  const config = renderFullNativeConfig({ installationId: "opaque-installation", durableScope: scope, releaseRoot: "/fixture/release",
+    schemaPath: "/fixture/release/workerd.capnp", stateRoots: Object.fromEntries(["database", "objects", "jobs", "scheduler", "readiness", "telegram", "operator"]
+      .map(role => [role, state(role)])), socket: "/fixture/control.sock", applicationBindings: [], secretBindings: [],
+    actors: [{ service: "operator", module: "operator.mjs", role: "operator", bindings: [], namespaces: [{ className: "ServiceState", key: "operator-state-v1-" + scope }] }],
+    requiredRoles: [], queueConfiguration: { scope }, maintenanceConfiguration: { scope }, directoryRuntimeBinding: "binding", allowedOrigins: [],
+    listenAddress: "127.0.0.1:8443", tls: { keyFile: "/fixture/key", certificateFile: "/fixture/certificate" }, migrationPlanFile: "/fixture/plan.json",
+    probePlanFile: "/fixture/probes.json", readbackKeyFile: "/fixture/readback" }, "serve", "1".repeat(64));
+  const names = [...config.matchAll(/uniqueKey="([^"]+)"|name="MINIFLARE_NAMESPACE",text="([^"]+)"/g)].map(row => row[1] ?? row[2]!);
+  for (const start of ["database", "objects", "queue", "maintenance", "telegram", "operator"]) assert(names.some(name => name.startsWith(start)), start);
+  for (const name of names) assert.equal(await notOurs("state", "data/objects/" + name, unreadable), false, name);
+  assert.equal(await notOurs("state", "data/objects/other", unreadable), true);
 });
 
 // Ways to fail: a drawing key that a return refuses, or one of another wallet, goes into a
@@ -710,9 +808,9 @@ test("a paid Live that has not begun needs its setup in the copy", async t => {
     "0031_live_paid_orders.sql"].map(migration)), "PRAGMA foreign_keys=OFF;", order("waiting", true), order("failed", true), order("done", true),
     order("unpaid", false), broadcast("failed", "unpublished"), broadcast("done", "ended")].join("\n"));
   const index = "state/data/objects/miniflare-R2BucketObject/index.sqlite", keys = ["failed", "waiting"].map(id => `live/c/setup/${id}.json`);
-  await database(index, "CREATE TABLE _mf_objects(blob_id TEXT,key TEXT,size INTEGER)");
+  await database(index, "CREATE TABLE _mf_objects(blob_id TEXT,key TEXT,size INTEGER,etag TEXT)");
   assert.deepEqual((await notComplete()).map(row => row.object).sort(), keys);
-  await database(index, keys.map(key => `INSERT INTO _mf_objects VALUES(NULL,'${key}',0);`).join(""));
+  await database(index, keys.map(key => `INSERT INTO _mf_objects(blob_id,key,size) VALUES(NULL,'${key}',0);`).join(""));
   assert.deepEqual(await notComplete(), []);
 });
 
@@ -748,7 +846,7 @@ test("a copy of an approved site names what is missing for posting", async t => 
   for (const path of [credential, request, proof]) {
     await take(path);
     assert.deepEqual(await notComplete(), told(path));
-    await put(folder, { [path]: "{}" });
+    await put(folder, { [path]: path === credential ? "c".repeat(43) : "{}" });
   }
   for (const path of [credential, request, proof]) await take(path);
   assert.deepEqual(await notComplete(), told(credential, request, proof));
@@ -812,7 +910,7 @@ test("the server's script finds the installation, takes its lock and works as th
   const signed = (body: unknown) => signRecord(body, trust, pkcs8), issuer = siteIssuer();
   await put(folder, {
     "state/service/web2-local-installation.json": JSON.stringify({ trust, release: signed({ root: release }) }),
-    "state/service/service-secrets/backend.json": JSON.stringify({ bindingPolicy: signed({
+    "state/service/service-secrets/backend.json": JSON.stringify({ bindingPolicy: signed({ installationId: SITE, origin: "https://" + HOSTNAME,
       target: { stateRoot: state }, graph: { stateRoots: { database: join(state, "data/db") }, secretBindings: [
         { name: "COMMUNITY_PUBLISHER_PRIVATE_KEY", path: join(state, "inputs/publisher.hex") }] },
       live: { enabled: true, feedKeyFile: join(state, "inputs/feed.key"), nodeAuthTokenFile: join(state, "inputs/writer.txt") } }) }),
@@ -873,7 +971,8 @@ exec unshare --mount bash -ec '
   const { privateKey, publicKey } = await createKey(join(folder, "copy-key"));
   const run = (name = SITE) => pull({ server: "server.example", site: name, publicKeyFile: publicKey, folder: join(folder, "copies"), ssh });
 
-  const done = await run() as { copy: string; leftOut: { path: string; reason: string }[] };
+  const done = await run() as { copy: string; notComplete: unknown; leftOut: { path: string; reason: string }[] };
+  assert.deepEqual(done.notComplete, []);
   const opened = join(folder, "opened");
   await openCopy({ copy: done.copy, privateKeyFile: privateKey, folder: opened });
   assert.deepEqual(await readFile(join(opened, "keys/issuer/issuer-ed25519.pkcs8.der")), issuer["keys/issuer/issuer-ed25519.pkcs8.der"]);
@@ -891,7 +990,8 @@ exec unshare --mount bash -ec '
   // Uploads go on beside them as well. A folder of the site that nobody can read stops both.
   const bytes = (await stat(join(state, "data/db/community.sqlite"))).size;
   assert.deepEqual(passed(), [bytes, ["lost+found", "other"].map(name => join(state, "data/objects", name))]);
-  await mkdir(join(state, "data/jobs"), { mode: 0o700 });
+  await mkdir(join(state, "data/jobs/queue-v1-" + "a".repeat(64)), { recursive: true, mode: 0o700 });
+  await chown(join(state, "data/jobs"), owner.uid, owner.gid);
   assert.equal(passed()[0], "EACCES");
   await assert.rejects(run(), /copy_failed/);
   await rm(join(state, "data/jobs"), { recursive: true });

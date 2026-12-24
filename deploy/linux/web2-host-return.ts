@@ -5,13 +5,13 @@ import { join } from "node:path";
 import type { D1Database } from "@cloudflare/workers-types";
 import { createPublicClient, http, type Address } from "viem";
 import { createJSON, privateDirectory } from "./backend-state.ts";
-import { copiedRelease, placeCommunityReturn } from "./community-return-files.ts";
+import { copiedRelease, placeCommunityReturn, returnedHost } from "./community-return-files.ts";
 import { returnedDatabase, type ReturnedSite } from "./community-return-finish.ts";
 import { copiedLearning, copiedNames, copiedSpeechUnits, returnedRedirect } from "./community-return-names.ts";
 import { otherSites, type OtherSite } from "./community-return-other-site.ts";
 import { madeByRelease, readReturnedPlan, type CommunityReturn, type ReturnMigrationPlan } from "./community-return-plan.ts";
 import { openSqliteD1 } from "./d1-sqlite.ts";
-import { canonicalDigest, readPrivateJSON, signRecord, verifyRecord, type SignedRecord } from "./installed-records.ts";
+import { canonicalDigest, readPrivateJSON, readPrivateText, signRecord, verifyRecord, type SignedRecord } from "./installed-records.ts";
 import type { HostIdentities } from "./web2-host-keys.ts";
 import { readWeb2HostIssuerPublic, withIssuerKey } from "./web2-host-issuer.ts";
 
@@ -26,7 +26,6 @@ export interface PlaceReturn {
   /** The Handshake name in the choices file. */
   hnsHostname?: string;
 }
-interface OldHost { dns: { serverIpv4: string }; rpcTransportUrl: string }
 /** The digest of the copy, beside what was in it. */
 const SENT = "copy-sha256";
 const LIMIT = 16 * 1024 ** 2;
@@ -45,7 +44,7 @@ export async function placeHostReturn(input: PlaceReturn, look: Pick<OtherSite, 
   if (names.hns && input.hnsHostname !== undefined && input.hnsHostname !== names.hns.name) return { otherName: names.hns.name };
   const publicFiles = join(input.opened, "setup/public");
   const hosts = await Promise.all((await readdir(publicFiles)).filter((name) => /^host-[a-f0-9]{16}$/.test(name))
-    .map((name) => readPrivateJSON<OldHost>(join(publicFiles, name, "provision.json"), LIMIT)));
+    .map(async (name) => returnedHost(await readPrivateText(join(publicFiles, name, "provision.json"), LIMIT))));
   const host = hosts.find((row) => row.dns.serverIpv4 === input.oldServer);
   assert(host, "community_return_old_server_not_confirmed");
   const identities = await readPrivateJSON<HostIdentities>(join(publicFiles, "identities.json"));

@@ -308,7 +308,7 @@ function verifyDanceReceiptEvent(
   return { committedAtSeconds };
 }
 
-async function createWeb2ActivationJournal(directory: string) {
+export async function createWeb2ActivationJournal(directory: string) {
   const path = join(directory, "web2-activation-sidecar.json");
   let current: Web2ActivationSidecar | null = null;
   try {

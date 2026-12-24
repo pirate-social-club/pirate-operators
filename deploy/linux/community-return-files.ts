@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
 import { copyFile, lstat, mkdir, open, readdir, readFile, rename, rm } from "node:fs/promises";
+import { isIPv4 } from "node:net";
 import { dirname, join, relative } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { Journal } from "../../apps/community-wizard/server/web2-journal.ts";
@@ -68,6 +69,14 @@ export function returnedActivation(raw: string) {
   return { ...saved, live: false, ...(saved.transactionHash === null ? {} : { confirmedOnChain: false, activationPending: true }) };
 }
 
+/** Where the lost site was, and the chain node that setup asks about its accounts. */
+export interface OldHost { dns: { serverIpv4: string }; rpcTransportUrl: string }
+export function returnedHost(raw: string): OldHost {
+  const { dns, rpcTransportUrl } = JSON.parse(raw) as OldHost;
+  assert(isIPv4(dns.serverIpv4) && /^https?:$/.test(new URL(rpcTransportUrl).protocol), "community_return_old_server_invalid");
+  return { dns, rpcTransportUrl };
+}
+
 /** Each names the Filebase token of a file by its number. */
 const PINS = { "wizard/community-pin-journal/pin-journal.sqlite": "pin_credentials",
   "wizard/web2-configuration-pins/configuration-pins.sqlite": "setup_pins" };
@@ -103,7 +112,7 @@ function lastToken(state: string, names: string[]) {
 }
 
 /** These come back changed. */
-const CHANGED: Record<string, (raw: string) => object> = {
+export const CHANGED: Record<string, (raw: string) => object> = {
   [JOURNAL]: returnedJournal, [SIGNING]: returnedPublishing, [ACTIVATION]: returnedActivation,
 };
 

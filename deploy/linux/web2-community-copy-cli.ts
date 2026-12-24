@@ -18,7 +18,8 @@ const MAX = 16 * 1024 ** 2;
 async function main([site = "", service = "", keys = "", setup = "", publicKey = ""]: string[]) {
   if (!SITE.test(site) || ![service, keys, setup].every(path => path.startsWith("/")) || !publicKey) throw new CopyRefused("copy_arguments_invalid");
   const { trust } = await readPrivateJSON<{ trust: TrustAnchor }>(service, MAX);
-  const { bindingPolicy } = await readPrivateJSON<{ bindingPolicy: SignedRecord<Web2RuntimeBindingPolicy> }>(
+  const { bindingPolicy, wizard, managedInputsFile, managedInputsTrust } = await readPrivateJSON<{ bindingPolicy: SignedRecord<Web2RuntimeBindingPolicy>;
+    wizard?: { policy?: unknown }; managedInputsFile?: string; managedInputsTrust?: TrustAnchor }>(
     join(dirname(service), "service-secrets/backend.json"), MAX);
   const policy = verifyRecord(bindingPolicy, trust), { target: { stateRoot: state }, graph } = policy;
   // A store elsewhere would be missing from the copy without a word.
@@ -32,7 +33,8 @@ async function main([site = "", service = "", keys = "", setup = "", publicKey =
     void removeCopyWork(join(state, copyWork())).finally(() => process.exit(1));
   });
   return writeCommunityCopy({ site, publicKey: readPublicKey(publicKey), out: process.stdout, state, keys, setup, steps,
-    policy: policyFiles(policy) });
+    policy: policyFiles(policy), about: { installationId: policy.installationId, origin: policy.origin, wizardPolicy: wizard?.policy,
+      ...(managedInputsFile && managedInputsTrust ? { approval: { managedInputsFile, inputsTrust: managedInputsTrust } } : {}) } });
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
