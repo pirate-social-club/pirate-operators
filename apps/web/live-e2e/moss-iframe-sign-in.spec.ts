@@ -433,7 +433,7 @@ for (const [query, title] of [["", "Waiting for the network"], ["?lang=ar", "ÙÙ
       await signIn.click();
       await clickMossButton(page, "#moss-connect");
       await expect(sheet).toContainText(title);
-      if (query) await expect(sheet.locator('[dir="rtl"]').first()).toBeVisible();
+      if (query) await expect(sheet).toHaveAttribute("dir", "rtl");
       // No press on this page: the wallet's own question comes by itself.
       await expect(sheet).toHaveCount(0, { timeout: 20_000 });
       await clickMossButton(page, "#moss-sign");
@@ -447,6 +447,8 @@ for (const [query, title] of [["", "Waiting for the network"], ["?lang=ar", "ÙÙ
         await signIn.click();
         await clickMossButton(page, "#moss-connect");
         await expect(sheet).toContainText(title);
+        // The last press was inside the wallet's frame, which keeps the keys.
+        await expect.poll(() => page.evaluate(() => !!document.activeElement?.closest('[role="dialog"]'))).toBe(true);
         await page.keyboard.press("Escape");
         await expect(sheet).toHaveCount(0);
         await expect(signIn).toBeEnabled();

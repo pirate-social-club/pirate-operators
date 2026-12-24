@@ -1,7 +1,7 @@
 import { createMemo, Show } from "solid-js";
 import { Button, Modal, ModalContent, ModalDescription, ModalTitle } from "../design-system.ts";
 import { StatusGlyph } from "../ui/error-state.tsx";
-import { liveStatusLocale, liveStatusLocaleAttrs, wordsAttrs } from "../live-status-locale.ts";
+import { liveStatusLocale, liveStatusLocaleAttrs } from "../live-status-locale.ts";
 import { chainWaitWords } from "./chain-wait.ts";
 
 export type SignInSheetState = "account" | "working" | "failed" | "unavailable" | "busy" | "held" | "waiting";
@@ -76,6 +76,7 @@ export function SignInSheet(props: SignInSheetProps) {
           role={state() === "account" ? undefined : working() || waiting() ? "status" : "alert"}
           aria-busy={working() ? "true" : undefined}
           data-sign-in-state={state()}
+          {...(waiting() ? liveStatusLocaleAttrs(locale) : {})}
         >
           <Show when={state() !== "account"}>
             <StatusGlyph
@@ -85,7 +86,7 @@ export function SignInSheet(props: SignInSheetProps) {
           </Show>
           <ModalTitle
             class={`text-center text-xl font-semibold leading-7 ${state() === "account" ? "" : "mt-4"}`}
-            {...(state() === "account" ? liveStatusLocaleAttrs(locale) : wordsAttrs(heading()))}
+            {...(state() === "account" ? liveStatusLocaleAttrs(locale) : {})}
           >
             {heading()}
           </ModalTitle>
@@ -95,7 +96,7 @@ export function SignInSheet(props: SignInSheetProps) {
             </ModalDescription>
           </Show>
           <Show when={reason()}>
-            {(line) => <ModalDescription class="text-center" {...wordsAttrs(line())}>{line()}</ModalDescription>}
+            {(line) => <ModalDescription class="text-center">{line()}</ModalDescription>}
           </Show>
         </div>
         <Show when={state() === "account"}>
