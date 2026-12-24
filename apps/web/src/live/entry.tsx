@@ -27,7 +27,7 @@ import { sameValues } from "./same-values.ts";
 import { GateState } from "./gate-state.tsx";
 import { pageGate, type PageRoute } from "./page-state.ts";
 import { forgetNotOpen, watchForOpening } from "./open-watch.ts";
-import { forgetSignIn, rememberSignIn, signedInLast } from "./last-sign-in.ts";
+import { asksWhichAccount, forgetSignIn, rememberSignIn } from "./last-sign-in.ts";
 import { SignInSheet, type SignInSheetState } from "./sign-in-sheet.tsx";
 import { isWalletPage, WalletPage } from "./wallet-page.tsx";
 import {
@@ -1134,8 +1134,10 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     }
     if (before && (before.mossAddress !== next?.mossAddress || before.csrf !== next?.csrf)) joinIntent++;
     setSession(next);
-    if (next) setSessionEnded(false);
-    else if (before && confirmedAnonymous) sessionLost();
+    if (next) {
+      rememberSignIn(next.mossAddress);
+      setSessionEnded(false);
+    } else if (before && confirmedAnonymous) sessionLost();
     setSessionStatus(ready ? "ready" : "unavailable");
     membership.sync();
     if (next && capabilities()?.rewards && !walletPage) void loadRewardOffers();
@@ -1553,12 +1555,13 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   /**
    * The wallet remembers one account per site, also the one that paid a prize,
    * and can sign with it unasked. So when it is not the account that signed in
-   * here last, name it first and offer another. Otherwise nothing is asked.
+   * here last, or someone signed out, name it first and offer another.
+   * Otherwise, and for anyone new here, nothing is asked.
    */
   async function accountForSignIn(mega: Awaited<ReturnType<typeof moss>>, attempt: number) {
     const known = await signInGuard.awaitActive(attempt, Promise.resolve(mega.status()));
     if (known.status !== "connected" || !known.address) return undefined;
-    if (signedInLast(known.address)) return known.address;
+    if (!asksWhichAccount(known.address)) return known.address;
     setKnownAccount(known.address);
     setSignInSheet("account");
     const keep = await signInGuard.awaitActive(
@@ -1618,7 +1621,6 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     await refreshSession({ keep: false });
     if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
     if (!session()) throw new Error("Couldn’t sign in. Try again.");
-    rememberSignIn(account.address);
   }
   function openPendingSignInLearning() {
     const target = pendingSignInLearning;
