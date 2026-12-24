@@ -4,11 +4,19 @@ import type { CommunityConfig } from "../community/config-manifest.ts";
 import type { PinIntent } from "../community/ipfs.ts";
 
 export const VIDEO_PIN_PATH = "/v1/owner-releases/video";
+/** Where the site asks whether the storage in use has a video. It changes nothing. */
+export const VIDEO_HELD_PATH = "/v1/owner-releases/video/held";
 export const VIDEO_PIN_LIMIT = 32 * 1024 * 1024 + 8196;
 export type VideoRole = "video" | "manifest" | "hidden";
 
+/** What a question or request about a video is bound to. None of it changes
+ * while a site is installed, so checking it needs no read from the chain. */
+export type VideoPinSite = Pick<CommunityConfig, "communityId" | "postsContract" | "publisher"> & {
+  readonly app: Pick<CommunityConfig["app"], "origin">;
+};
+
 export function videoPinScope(
-  config: CommunityConfig,
+  config: VideoPinSite,
   postId: string,
   role: VideoRole,
 ) {
@@ -29,12 +37,13 @@ export async function videoPinRequest(
   role: VideoRole,
   intent: PinIntent,
   bytes?: Uint8Array,
+  action: "pin" | "remove" | "held" = bytes ? "pin" : "remove",
 ) {
   const scope = videoPinScope(config, postId, role);
   const message = {
     scope,
     intent,
-    action: bytes ? "pin" : "remove",
+    action,
     expiresAt: Date.now() + 120000,
   };
   const signature = await signer.signMessage({ message: hashJson(message) });
@@ -43,7 +52,7 @@ export async function videoPinRequest(
   new DataView(body.buffer).setUint32(0, header.length);
   body.set(header, 4);
   if (bytes) body.set(bytes, header.length + 4);
-  return new Request(config.app.origin + VIDEO_PIN_PATH, {
+  return new Request(config.app.origin + (action === "held" ? VIDEO_HELD_PATH : VIDEO_PIN_PATH), {
     method: "POST",
     body,
     redirect: "manual",

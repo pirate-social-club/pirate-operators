@@ -3,6 +3,7 @@ import {
   readyForMediaSubmission,
 } from "./community-media-access.ts";
 import {
+  dropFailedFiles,
   eraseCommunityMedia,
   recoverCommunityMedia,
 } from "./community-media-maintenance.ts";
@@ -95,13 +96,17 @@ export class CommunityMedia {
     );
     return song;
   }
+  /** The numbers alone, without asking the host for its disk. */
+  async places() {
+    return { ...this.ports.quota, owner: await this.ports.owner?.() };
+  }
   async quota() {
-    return { ...this.ports.quota, room: await this.ports.room?.() };
+    return { ...(await this.places()), room: await this.ports.room?.() };
   }
   /** Fails while the largest video would be refused for want of space. */
   async requireSpace() {
     requireMedia(
-      await this.ports.repository.hasSpace(MAX_MEDIA_BYTES, this.ports.now(), await this.quota()),
+      await this.ports.repository.hasSpace(MAX_MEDIA_BYTES, await this.quota()),
       "media_capacity_full",
       503,
     );
@@ -373,11 +378,12 @@ export class CommunityMedia {
     requireMedia(before.state === "uploading", "media_upload_busy", 409);
     const claim = crypto.randomUUID(),
       sourceKey = `${this.prefix(id)}source/${claim}`;
-    const receiving = await this.ports.repository.save(before, {
+    const quota = await this.quota(), now = this.ports.now();
+    const receiving = await this.ports.repository.takePlace(before, {
       state: "receiving",
       claim,
-      leaseUntil: this.ports.now() + MEDIA_LEASE_MS,
-    });
+      leaseUntil: now + MEDIA_LEASE_MS,
+    }, now, quota);
     try {
       await this.ports.bucket.put(sourceKey, bytes, {
         sha256: before.recordingSha256,
@@ -431,13 +437,14 @@ export class CommunityMedia {
       "media_retry_unavailable",
       409,
     );
-    const queued = await this.ports.repository.save(record, {
+    const quota = await this.quota();
+    const queued = await this.ports.repository.takePlace(record, {
       state: "queued",
       // A previously failed upload can acquire its first verified binding on retry.
       ...(!record.publicSong ? publicSongBinding(record, song) : {}),
       ...(startsAfresh(record) ? { attempts: 0 } : {}),
       error: undefined,
-    });
+    }, this.ports.now(), quota);
     await this.ports.enqueue(id).catch(() => {});
     return this.statusOf(queued);
   }
@@ -499,6 +506,9 @@ export class CommunityMedia {
   }
   erase(record: MediaRecord) {
     return eraseCommunityMedia(this, record);
+  }
+  dropFailedFiles() {
+    return dropFailedFiles(this);
   }
   recover(after = "") {
     return recoverCommunityMedia(this, after);

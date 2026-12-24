@@ -88,6 +88,10 @@ export interface Env extends UpgradeHold {
 }
 import { Store } from "./operator-store.ts";
 export { Store } from "./operator-store.ts";
+/** An installed site: it practises privately, on the real clock. Only local
+ * fixtures of this mode set a clock of their own. */
+const installedPractice = (env: Env) =>
+  env.SERVICE_MODE === "internal" && env.INITIAL_NOW === undefined;
 export class ServiceState extends DurableObject<Env> {
   readonly store: Store;
   constructor(ctx: DurableObjectState, env: Env) {
@@ -95,8 +99,7 @@ export class ServiceState extends DurableObject<Env> {
     this.store = new Store(
       ctx.storage,
       Number(env.INITIAL_NOW ?? 1800000000),
-      isLearningProfile(env) ||
-        (env.SERVICE_MODE === "internal" && env.INITIAL_NOW === undefined),
+      isLearningProfile(env) || installedPractice(env),
       parseWithdrawalSources(env.STUDY_WITHDRAWAL_SOURCES_JSON),
     );
     ctx.blockConcurrencyWhile(async () => {
@@ -113,7 +116,11 @@ export class ServiceState extends DurableObject<Env> {
   async fetch(request: Request): Promise<Response> {
     try {
       const path = new URL(request.url).pathname;
-      if (path.startsWith("/__") && isLearningProfile(this.env))
+      // The local controls below exist only for fixtures.
+      if (
+        path.startsWith("/__") &&
+        (isLearningProfile(this.env) || installedPractice(this.env))
+      )
         return new Response("not_found", { status: 404 });
       if (isLearningProfile(this.env)) await this.schedule();
       if (path === "/__clock") {

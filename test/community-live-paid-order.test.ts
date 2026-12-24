@@ -45,7 +45,7 @@ function beeFixture() {
   // Everything a feed POST puts on the wire: signer, slot, signature and body.
   const history: string[] = [], wire: string[] = [];
   const control = {
-    beforeFile: async (_digest: string) => {},
+    beforeFile: async (_digest: string, _signal: AbortSignal) => {},
     beforeFeedAck: async (_index: number) => {},
     soc: async (_signal: AbortSignal, commit:()=>Promise<Response>) => commit(),
     beforeChunk: async (): Promise<Response|void> => {},
@@ -71,7 +71,7 @@ function beeFixture() {
         control.active++;
         control.peak = Math.max(control.peak, control.active);
         try {
-          await control.beforeFile(reference);
+          await control.beforeFile(reference, init?.signal ?? request.signal);
           files.set(reference, body);
           ack.push(reference);
         } finally { control.active--; }
@@ -820,6 +820,99 @@ test("paid grace expiry: cold recovery appends both sides of a lagging snapshot 
   assert.equal(f.bee.started.length,4);
 });
 
+// The second Live on f4: the host's computer stood still, and piece 269 became 5.8 s long under a
+// target of 2 s. After a Resume the server refused the playlist with it, and every later one.
+const stalled=[1.979200124741,5.820800065994,1.174499988556];
+const lines=(durations:number[],name:(n:number)=>string)=>durations.map((duration,i)=>
+  "#EXTINF:"+duration+",\n#EXT-X-PROGRAM-DATE-TIME:"+time(i+1)+"\n"+name(i+1)+"\n").join("");
+const pageHeader='#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI="init.m4s"\n';
+async function withStalledPiece(t:TestContext,resumed:boolean) {
+  const f=await start(t);
+  let epoch=f.capture;
+  if(resumed) {
+    await f.put("init.m4s");
+    for(let n=1;n<=2;n++) await f.put(segment(n));
+    await f.play(2);
+    await f.drain();
+    const {revision}=await f.interrupt(11_000);
+    epoch=crypto.randomUUID();
+    await f.route("/resume",JSON.stringify({revision}),f.worker(),epoch);
+  }
+  const port=f.worker(),name=(n:number)=>"page-"+segment(n);
+  await f.put("init.m4s","page-init",port,{id:epoch});
+  const piece=(n:number,duration:number)=>f.route("/file/"+segment(n),name(n),port,epoch,{
+    "x-live-capture-completed-at-ms":String(Date.now()),"x-live-segment-timing":duration+","+time(n)});
+  const play=(durations:number[],end=false)=>f.put("live.m3u8",
+    pageHeader+lines(durations,segment)+(end?"#EXT-X-ENDLIST\n":""),port,{id:epoch});
+  const recorded=(durations:number[],target:number)=>(resumed
+    ? render(manifest(2))+'#EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI="'+uri("page-init")+'"\n'
+    : pageHeader.replace("init.m4s",uri("page-init"))).replace("TARGETDURATION:2","TARGETDURATION:"+target)+
+    lines(durations,n=>uri(name(n)));
+  return {f,epoch,piece,play,recorded};
+}
+for (const resumed of [true,false]) {
+  const when=resumed?"after a Resume":"without a Resume";
+  test("paid long piece: the live goes on "+when+", and its replay has everything",async t=>{
+    const {f,epoch,piece,play,recorded}=await withStalledPiece(t,resumed);
+    const all=[...stalled,...Array<number>(10).fill(2)];
+    for(let n=1;n<=all.length;n++) {
+      await piece(n,all[n-1]!);
+      await play(all.slice(0,n));
+    }
+    await f.drain();
+    // Viewers get a target that covers the longest piece.
+    assert.equal(f.bee.history.at(-1),recorded(all,6));
+    await play(all,true);
+    await f.drain();
+    await replay(f,recorded(all,6)+"#EXT-X-ENDLIST\n",epoch);
+  });
+
+  test("paid long piece: a length that no piece can have is refused "+when+", and the live goes on",async t=>{
+    const {f,epoch,piece,play,recorded}=await withStalledPiece(t,resumed);
+    await piece(1,60);
+    for(const length of ["9".repeat(22),"9".repeat(310),"60.1","0","1.2.3","1e1",""])
+      await assert.rejects(f.put("live.m3u8",pageHeader+lines([2],segment).replace("#EXTINF:2,","#EXTINF:"+length+","),
+        f.worker(),{id:epoch}),errorCode("invalid_live_media"),length.slice(0,30));
+    await play([60]);
+    await f.drain();
+    assert.equal(f.bee.history.at(-1),recorded([60],60));
+  });
+
+  test("paid long piece: a host who vanished "+when+" leaves a replay with everything that was stored",async t=>{
+    const {f,piece,play,recorded}=await withStalledPiece(t,resumed);
+    // As on f4: the last playlist that was taken ends before the pieces that follow it.
+    await piece(1,2);
+    await play([2]);
+    await f.drain();
+    for(const [i,duration] of stalled.entries()) await piece(i+2,duration);
+    await f.drain();
+    await f.interrupt(41_000);
+    await f.worker().recover();
+    assert.equal((await f.state()).current.replayPending,undefined,"the replay was never closed");
+    const closed=recorded([2,...stalled],6)+"#EXT-X-ENDLIST\n";
+    assert.equal(f.bee.history.at(-1),closed);
+    assert.deepEqual(await f.worker().readPlaylist(f.view),bytes(closed));
+    assert.deepEqual(f.bee.history.slice(0,-1).at(-1),recorded([2],2),"a target that fits stays");
+  });
+
+  test("paid long piece: a page that reloads right behind it "+when+" can resume",async t=>{
+    const {f,piece,play,recorded}=await withStalledPiece(t,resumed);
+    await piece(1,2);
+    await play([2]);
+    await f.drain();
+    for(const [i,duration] of stalled.entries()) await piece(i+2,duration);
+    const {revision}=await f.interrupt(11_000);
+    const next=crypto.randomUUID(),port=f.worker();
+    await f.route("/resume",JSON.stringify({revision}),port,next);
+    await f.put("init.m4s","next-init",port,{id:next});
+    await f.put(segment(1),"next-segment",port,{id:next});
+    await f.put("live.m3u8",manifest(1,true),port,{id:next});
+    await f.drain();
+    await replay(f,recorded([2,...stalled],6)+'#EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI="'+uri("next-init")+
+      '"\n#EXTINF:2,\n#EXT-X-PROGRAM-DATE-TIME:'+time(1)+"\n"+uri("next-segment")+"\n#EXT-X-ENDLIST\n",next);
+  });
+}
+
 test("paid interruption: a missing timing on a crossed segment never fabricates replay",async t=>{
   const f=await start(t);
   await f.put("init.m4s");
@@ -1502,6 +1595,7 @@ test("paid grace expiry keeps a verified prefix when the final upload never reac
   // Simulate a worker that went away before recording the third receipt.
   await f.db.prepare("UPDATE live_swarm_publication_events SET status='uploading',reference=NULL "+
     "WHERE community_id=? AND broadcast_id=? AND path=?").bind(...f.scope,segment(3)).run();
+  f.bee.control.beforeFile=async()=>{throw new Error("fixture_file_lost");};
   await f.interrupt(41_000);
   await f.worker().recover();
   assert.equal((await f.state()).current.replayPending,undefined);
@@ -2132,17 +2226,37 @@ test("paid grace expiry: a newer playlist whose feed write may have landed still
   assert.equal(f.bee.wire.length,2);
 });
 
-test("paid grace expiry: a segment that never arrived ends the replay there instead of losing it",async t=>{
-  const f=await crossing(t);
-  // Segment 3 reached Bee while segment 2 was still uploading.
-  await f.db.prepare("UPDATE live_swarm_publication_events SET status='uploading',reference=NULL "+
-    "WHERE community_id=? AND broadcast_id=? AND path=?").bind(...f.scope,segment(2)).run();
-  await f.interrupt(41_000);
-  await f.worker().recover();
-  assert.equal((await f.state()).current.replayPending,undefined,"the confirmed recording was not recovered");
-  assert.deepEqual(f.bee.history,[render(manifest(1)),render(manifest(1,true))]);
-  assert.deepEqual(await f.worker().readPlaylist(f.view),bytes(render(manifest(1,true))));
-});
+// The host's page is lost while segment 2, which the site had accepted, is not stored yet.
+for (const storage of ["answers again","still refuses","never answers"] as const) {
+  test("paid grace expiry: an accepted segment gets one last try when storage "+storage,async t=>{
+    const f=await crossing(t);
+    // Segment 3 reached Bee while segment 2 was still uploading.
+    await f.db.prepare("UPDATE live_swarm_publication_events SET status='uploading',reference=NULL "+
+      "WHERE community_id=? AND broadcast_id=? AND path=?").bind(...f.scope,segment(2)).run();
+    const logged:string[]=[];
+    t.mock.method(console,"error",(line:unknown)=>{logged.push(String(line));});
+    if(storage==="still refuses") f.bee.control.beforeFile=async()=>{throw new Error("fixture_file_lost");};
+    // Only the service's own limit ends this one.
+    if(storage==="never answers") f.bee.control.beforeFile=(_digest,signal)=>new Promise((_,reject)=>{
+      signal.addEventListener("abort",()=>reject(signal.reason),{once:true});
+    });
+    const before=f.bee.started.length;
+    await f.interrupt(41_000);
+    await finishesWithin(f.worker().recover(),35_000,"the last try has no limit");
+    const {current,admission}=await f.state();
+    assert.equal(admission,"ended");
+    assert.equal(current.replayPending,undefined,"the confirmed recording was not recovered");
+    const kept=storage==="answers again" ? 3 : 1;
+    assert.deepEqual(f.bee.history,[render(manifest(1)),render(manifest(kept,true))]);
+    assert.deepEqual(await f.worker().readPlaylist(f.view),bytes(render(manifest(kept,true))));
+    const tries=f.bee.started.length-before;
+    assert.equal(tries,storage==="still refuses" ? 3 : 1);
+    await f.worker().recover();
+    assert.equal(f.bee.started.length-before,tries,"tried again after the close");
+    assert.deepEqual(logged.filter(line=>line.includes("live_replay_ends_at_gap")).map(line=>JSON.parse(line)),
+      kept===3 ? [] : [{level:"error",event:"live_replay_ends_at_gap",broadcastId:f.view.id,segments:1,lost:2}]);
+  });
+}
 
 for (const saved of ["never sent","sent and dropped","sent with a lost reply"] as const) {
   test("paid grace expiry: a feed write "+saved+" is settled, then the replay closes",async t=>{

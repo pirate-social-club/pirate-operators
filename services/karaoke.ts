@@ -73,6 +73,7 @@ import {
 } from "./learning-results.ts";
 import type { Enrollment } from "../packages/protocol/learning-results.ts";
 import { sweepLinkedStudyBindings } from "./study-binding-retention.ts";
+import { cleanUpPractice } from "./practice-cleanup.ts";
 import { expireStudySpeech } from "./study-operator.ts";
 import {
   resumeStudyPublications,
@@ -388,6 +389,8 @@ export async function karaokeRoute(
   const url = new URL(request.url);
   if (url.pathname === "/karaoke-publication-proof")
     return karaokePublicationRoute(request, env, store);
+  if (url.pathname === "/practice-cleanup" && env.SERVICE_MODE === "internal")
+    return Response.json(await cleanUpPractice(store, (id) => advance(env, store, id)));
   if (url.pathname === "/history" && env.SERVICE_MODE === "internal") {
     const { ticketId, proof } = await body<{ ticketId: string; proof: Hex }>(
       request,
@@ -402,9 +405,10 @@ export async function karaokeRoute(
         })),
       "history_not_found",
     );
-    expireLearnerHistory(store);
-    const history = store.get<Record<string, unknown>>(`history:${ticketId}`);
-    check(history, "history_not_found");
+    // Only refused here. The site's minute job deletes, once it has held the
+    // server's clock against the chain.
+    const history = store.get<Record<string, unknown> & { expiresAt: number }>(`history:${ticketId}`);
+    check(history && history.expiresAt > store.now(), "history_not_found");
     return Response.json({
       ...history,
       diagnostics: learnerHistoryDiagnostics(store, ticketId),

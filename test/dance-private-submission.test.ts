@@ -804,9 +804,12 @@ function assertBlindOperatorPayload(
 test("delayed private-v2 submit within valid pre-Submit window anchors 7-day deadline to upload seal, survives past short capture expiry, uses blind operator projection, and denies 401/403", async (t) => {
   const f = await setupFixture(t);
 
-  const operator = await f.signIn(f.controller);
+  // The upload places kept for the owner go to the controller's account, whoever signed in first.
   const unrelated = await f.signIn(f.member1);
+  assert.equal((await f.dance.media.places()).owner, undefined);
+  const operator = await f.signIn(f.controller);
   const participant = await f.signIn(f.member2);
+  assert.equal((await f.dance.media.places()).owner, operator.accountId);
 
   // Catalogue reports owner=true only for current authorized controller.
   const opCat = await f.apiCall(`/api/dance/catalogue?songKey=${f.songKey}`, { user: operator });

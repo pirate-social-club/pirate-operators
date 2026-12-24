@@ -6,6 +6,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
+import { MediaRepository } from "../packages/community-media/repository.ts";
 import {
   fittingState,
   loadCheckedState,
@@ -88,6 +89,16 @@ test("the last checked state outlives the process and fits only what is unchange
         assert.ok(!text.includes(secret), secret);
     assert.ok(!text.includes(unconsented));
     assert.deepEqual(await fitting(), { songs: 1, clips: proved });
+  });
+
+  await t.test("a state saved before a clip's local copy was deleted still fits after it", async () => {
+    const before = await loaded(),
+      repository = new MediaRepository(db, communityId);
+    await repository.noteTrimmed(await repository.get(staying));
+    assert.equal((await repository.get(staying)).renditionTrimmed, true);
+    assert.deepEqual(await fitting(), { songs: 1, clips: proved });
+    assert.equal(await save(), "unchanged");
+    assert.deepEqual(await loaded(), before);
   });
 
   await t.test("unchanged content is written again only after 10 minutes, for its newer blocks", async () => {

@@ -342,6 +342,85 @@ test("a fourth attempt succeeds and the live upload continues", async () => {
   assert.equal(vi.getTimerCount(), 0);
 });
 
+const later = (n: number) => playlist + Array.from({ length: n - 1 }, (_, i) =>
+  `#EXTINF:2,\n#EXT-X-PROGRAM-DATE-TIME:2026-12-13T04:00:${String(4 + 2 * i).padStart(2, "0")}.000Z\nsegment-${i + 2}.m4s\n`).join("");
+
+test("a refused playlist costs only itself, and the next one carries the live on", async () => {
+  const f = await httpCapture((path, n) => path === "live.m3u8" && n === 1
+    ? Response.json({ error: "invalid_live_media" }, { status: 400 }) : Response.json({ received: true }));
+  await f.publish();
+  // Nothing waits for an answer after the refusal, so a slow encoder is no failed upload.
+  await vi.advanceTimersByTimeAsync(25_000);
+  expect(f.failed).not.toHaveBeenCalled();
+  await f.emit("segment-2.m4s", "second");
+  await f.emit("live.m3u8", later(2));
+  await vi.advanceTimersByTimeAsync(30_000);
+  expect(f.failed).not.toHaveBeenCalled();
+  assert.deepEqual(f.sent.map(x => x.path), ["init.m4s", segment, "live.m3u8", "segment-2.m4s", "live.m3u8"]);
+  assert.deepEqual(f.session.uploadedPaths(), ["init.m4s", segment, "segment-2.m4s", "live.m3u8"]);
+  await f.session.stop();
+});
+
+test("a server that refuses every playlist stops the live after 20 seconds", async () => {
+  const f = await httpCapture(path => path === "live.m3u8"
+    ? Response.json({ error: "invalid_live_media" }, { status: 400 }) : Response.json({ received: true }));
+  await f.publish();
+  for (let n = 2; n <= 10; n++) {
+    await vi.advanceTimersByTimeAsync(2_000);
+    await f.emit(`segment-${n}.m4s`, "more");
+    await f.emit("live.m3u8", later(n));
+  }
+  await vi.advanceTimersByTimeAsync(1_000);
+  expect(f.failed).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(1_000);
+  await f.emit("segment-11.m4s", "more");
+  await f.emit("live.m3u8", later(11));
+  await vi.advanceTimersByTimeAsync(0);
+  expect(f.failed).toHaveBeenCalledTimes(1);
+  assert.equal((f.failed.mock.calls[0]![0] as LiveUploadRejected).status, 400);
+});
+
+test("a changed clock neither shortens nor lengthens the 20 seconds of refusals", async () => {
+  for (const jump of [60_000, -300_000]) {
+    const f = await httpCapture(path => path === "live.m3u8"
+      ? Response.json({ error: "invalid_live_media" }, { status: 400 }) : Response.json({ received: true }));
+    await f.publish();
+    await vi.advanceTimersByTimeAsync(2_000);
+    vi.setSystemTime(Date.now() + jump);
+    for (let n = 2; n <= 9; n++) {
+      await f.emit(`segment-${n}.m4s`, "more");
+      await f.emit("live.m3u8", later(n));
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(f.failed, `${jump} ms, playlist ${n}`).not.toHaveBeenCalled();
+    }
+    await vi.advanceTimersByTimeAsync(3_000);
+    await f.emit("segment-10.m4s", "more");
+    await f.emit("live.m3u8", later(10));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.failed, `${jump} ms`).toHaveBeenCalledTimes(1);
+    await f.session.cancel();
+  }
+});
+
+test("a page that stood still for 20 s sends its file again and the live goes on", { timeout: 60_000 }, async () => {
+  let tries = 0;
+  const client = liveClient(() => "fixture", async (url, init) => String(url).endsWith(segment) && ++tries === 1
+    ? hang(init?.signal) : Response.json({ received: true }));
+  const f = await camera(vi.fn<LiveCaptureOptions["upload"]>(
+    (path, body, meta) => client.uploadFile("fixture", path, body, meta)), true);
+  await f.emit("init.m4s", "init");
+  await vi.waitFor(() => assert.deepEqual(f.session.uploadedPaths(), ["init.m4s"]));
+  await f.emit(segment, "media");
+  await f.emit("live.m3u8", playlist);
+  // Really block this thread: every timer is due at once when it wakes.
+  const until = performance.now() + 21_000;
+  while (performance.now() < until);
+  await vi.waitFor(() => assert.deepEqual(f.session.uploadedPaths(), ["init.m4s", segment, "live.m3u8"]), { timeout: 5_000 });
+  assert.equal(tries, 2);
+  expect(f.failed).not.toHaveBeenCalled();
+  await f.session.stop();
+});
+
 test("the 20 s budget ends the retries and fails the capture once", async () => {
   const f = await httpCapture(path => path === segment
     ? new Response("pending", { status: 503 }) : Response.json({ received: true }));

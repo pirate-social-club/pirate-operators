@@ -58,6 +58,7 @@ import { communityNotificationsApi } from "./community-notifications.ts";
 import { removeEarlyPins } from "./early-pin-removal.ts";
 import { cancelEndedSongs } from "./ended-song-cancel.ts";
 import { ScheduledJobs, urgent, usual } from "./scheduled-jobs.ts";
+import { call } from "./service-call.ts";
 import { communityProfilesApi } from "./community-profiles.ts";
 import { songChangeApi } from "./song-changes.ts";
 import {
@@ -3979,30 +3980,39 @@ async function maintainWeb2Rewards(
  * identity is enough and no chain is needed. The rest of the work, stored
  * broadcasts and lessons included, signs or publishes, and waits for fresh
  * authority. With it, `posting` is the part of the clean-up that uses the
- * owner's permission, and `then` is what follows the old lessons. */
+ * owner's permission, and `then` is what follows the old lessons.
+ *
+ * What members practised is theirs for thirty days and cannot be brought back,
+ * so it goes only with fresh authority too: that has just held the server's
+ * clock against the chain's newest safe block. A clock that runs ahead, or a
+ * chain that is out, deletes none of it. */
 async function cleanOwnRecords(
   env: CommunityEnv,
   { directoryProfile: { communityId } }: CommunityDeploymentProfile,
   { now }: Pick<CommunityDependencies, "now">,
   run: ScheduledJobs["run"],
-  posting?: () => Promise<unknown>,
-  then?: () => Promise<unknown[]>,
+  proven?: { posting: () => Promise<unknown>; then: () => Promise<unknown[]> },
 ) {
   return (await Promise.all([
     run("replay_cleanup", () => cleanupExpiredLiveReplayMedia(env.DB, env.MEDIA, communityId, now)),
     run("upload_cleanup", async () => {
       const [sent, uploads] = await Promise.allSettled([
-        posting?.(),
+        proven?.posting(),
         cleanupUnfinishedUploads(env.DB, env.MEDIA, communityId, now),
       ]);
       if (sent.status === "rejected") throw sent.reason;
       if (uploads.status === "rejected") throw uploads.reason;
     }),
     run("sign_in_cleanup", () => deleteOldSignIns(env.DB, now)),
-    (async () => [
-      ...await run("study_history", () => deleteExpiredStudyHistory(env.DB, communityId, now)),
-      ...(await then?.()) ?? [],
-    ])(),
+    ...(proven ? [
+      run("practice_cleanup", async () => {
+        if (env.KARAOKE_OPERATOR) await call(env.KARAOKE_OPERATOR, "/practice-cleanup", {});
+      }, () => ({ quick: 0, longestMs: 60_000 })),
+      (async () => [
+        ...await run("study_history", () => deleteExpiredStudyHistory(env.DB, communityId, now)),
+        ...await proven.then(),
+      ])(),
+    ] : []),
   ])).flat();
 }
 /** Each part stands alone: what fails or waits in one holds up no other. */
@@ -4067,7 +4077,7 @@ async function maintainWeb2Community(
       ...await run("posts", async () => recoverCommunityJobs(env.DB, env.JOBS, ports.now?.(), installedPermissionValid(
         env.OWNER_GRANT_JSON, env.OWNER_AUTHORIZATION_JSON, ports.now?.() ?? Date.now()))),
       ...await run("live_posts", () => recoverLivePublications(env)),
-      ...await cleanOwnRecords(env, deployment, ports, run, async () => {
+      ...await cleanOwnRecords(env, deployment, ports, run, { posting: async () => {
         const runtime = () => ports.releaseRuntime?.(config) ??
           firstSongRuntime(env, config, freshAuthority(ports, deployment), deployment);
         const [files, cancels] = await Promise.allSettled([
@@ -4076,10 +4086,10 @@ async function maintainWeb2Community(
         ]);
         if (cancels.status === "rejected") throw cancels.reason;
         if (files.status === "rejected") throw files.reason;
-      }, async () => (await Promise.all([
+      }, then: async () => (await Promise.all([
         run("study", () => maintainWeb2Study(env, deployment, ports, config)),
         run("karaoke", () => alignWeb2Karaoke(env, deployment, ports, config)),
-      ])).flat()),
+      ])).flat() }),
     ])(),
   ]);
   report([
