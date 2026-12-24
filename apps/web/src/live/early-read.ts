@@ -5,8 +5,9 @@ export type EarlyReads = Map<
 >;
 const page = globalThis as { pirateEarlyReads?: EarlyReads };
 const OWNER = "/api/profile/owner";
+type Named = { csrf?: unknown; authorId?: unknown } | null;
 /** The session that the early answer about it names, once the page has taken it. */
-let named: Promise<{ csrf?: unknown; authorId?: unknown } | null> | undefined;
+let named: Promise<Named> | undefined;
 
 /** Ends every early answer that nobody has taken: somebody is about to sign in,
  * or nobody is signed in any more, and the answers were given to who was. */
@@ -29,7 +30,9 @@ export function earlyRead(path: string, signal?: AbortSignal | null): Promise<Re
   }
   signal?.addEventListener("abort", () => early.stop.abort(signal.reason), { once: true });
   if (path === "/api/session")
-    named = early.answer.then((response) => (response.ok ? response.clone().json() : null)).catch(() => null);
+    named = early.answer
+      .then(async (response) => (response.ok ? ((await response.clone().json()) as Named) : null))
+      .catch(() => null);
   return early.answer;
 }
 
