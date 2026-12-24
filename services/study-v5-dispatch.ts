@@ -1,6 +1,7 @@
 import { StudyLessonStore } from "../packages/study/lesson-store.ts";
 import { studySong } from "../packages/study/lesson.ts";
 import {
+  StudyError,
   studyCheck,
   type StudyPrincipal,
 } from "../packages/study/contracts.ts";
@@ -16,12 +17,15 @@ export function dispatchPrivateStudyV5(
   fresh: ReturnType<typeof livePrivateStudyV5>,
   legacy: (version: 3 | 4, contract: string) => LiveStudy,
 ): LiveStudy {
-  const store = new StudyLessonStore(ports.db);
+  const store = new StudyLessonStore(ports.privateV5?.near ?? ports.db);
   async function selected(id: string) {
     const state = store.state(await store.row(owner, id));
     if (state.privateV5) return fresh;
     // An earlier public lesson may send its result when it is read.
-    await ports.confirmAuthority?.();
+    if (ports.confirmAuthority) {
+      await ports.confirmAuthority();
+      await ports.privateV5?.check();
+    }
     const row = await ports.db
       .prepare(
         `SELECT binding_json FROM study_publications WHERE lesson_id=? AND account_id=? AND community_id=?`,
@@ -54,13 +58,30 @@ export function dispatchPrivateStudyV5(
     );
     return legacy(target.version, configured);
   }
+  /** The lesson that Study goes on with, if the latest is still open. */
+  async function open(input: unknown) {
+    const row = await store.latest(owner, studySong(input), {
+      fenceHash: null,
+    });
+    if (!row || store.state(row).status !== "active") return null;
+    // Reading it may close it: its time can be over.
+    const lesson = await (await selected(row.lesson_id)).get(row.lesson_id);
+    return lesson.status === "active" ? lesson : null;
+  }
   return {
     ...fresh,
-    async start(requestId: string, input: unknown) {
+    async start(requestId: string, input: unknown, resume = false) {
       const row = await store.byRequest(owner, requestId);
       if (row && !store.state(row).privateV5)
         return (await selected(row.lesson_id)).start(requestId, input);
-      return fresh.start(requestId, input);
+      if (row || !resume) return fresh.start(requestId, input);
+      for (let turn = 0; turn < 3; turn++) {
+        const lesson =
+          (await open(input)) ??
+          (await fresh.startUnlessOpen(requestId, input));
+        if (lesson) return lesson;
+      }
+      throw new StudyError("study_lesson_busy", 409);
     },
     async latest(input: unknown) {
       const row = await store.latest(owner, studySong(input), {

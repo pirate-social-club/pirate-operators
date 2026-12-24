@@ -5,6 +5,7 @@ import { chmod, mkdir, mkdtemp, readdir, rename, rm, writeFile } from "node:fs/p
 import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import { dirname, join } from "node:path";
+import { filebasePinLs } from "./fixtures/filebase-pin-ls.ts";
 import { canonical, hashText } from "../packages/community/common.ts";
 import { preparePin } from "../packages/community/ipfs.ts";
 import { acquireOperation, processIdentity, privateDirectory } from "../deploy/linux/backend-state.ts";
@@ -190,10 +191,7 @@ test("setup pin lost reply reconciles original generation and never adds twice",
       const token = request.headers.get("authorization")?.slice(7) ?? "";
       const pins = accepted.get(token);
       if (!pins) return new Response("refused", { status: 401 });
-      if (url.pathname === "/api/v0/pin/ls") {
-        const keys = Object.fromEntries([...pins.keys()].map((cid) => [cid, { Type: "recursive" }]));
-        return new Response(JSON.stringify({ Keys: keys }), { status: 200 });
-      }
+      if (url.pathname === "/api/v0/pin/ls") return filebasePinLs(url, pins.keys());
       if (url.pathname === "/api/v0/add") {
         addCount++;
         const form = await request.formData(), file = form.get("file");
@@ -265,7 +263,7 @@ test("a setup file that never left is sent by the repeat, and by the same call a
   const send = async (request: Request) => {
     const url = new URL(request.url);
     if (url.pathname === "/api/v0/pin/ls")
-      return Response.json({ Keys: Object.fromEntries([...stored.keys()].map((cid) => [cid, { Type: "recursive" }])) });
+      return filebasePinLs(url, stored.keys());
     if (url.pathname === "/api/v0/add") {
       adds++;
       const bytes = new Uint8Array(await ((await request.formData()).get("file") as File).arrayBuffer());

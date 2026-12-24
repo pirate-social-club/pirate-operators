@@ -133,7 +133,7 @@ function PaidLiveHost(props: HostProps) {
       if (!lifetime.signal.aborted) setProblem(networkUnconfirmed(error) ? networkWait
         : diskFull(error) ? "The server has no room for a live. Nothing was reserved. Make room, then try again."
         : liveHeld(error) ? "Live is on hold. Nothing was reserved. The owner can start it again in Settings."
-        : diskUnknown(error) ? "Couldn’t check the server for room right now. Nothing was reserved. Try again in a moment."
+        : diskUnknown(error) ? "Storage isn’t ready. Nothing was reserved. Try again in a few minutes."
         : "Couldn’t check live storage. Try again before starting.");
     } finally {
       if (!lifetime.signal.aborted) setBusy(false);

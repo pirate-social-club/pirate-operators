@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
+import { filebasePinLs } from "./filebase-pin-ls.ts";
 import { runRetainedBatch } from "../community-runtime.ts";
 import { managedRequest } from "../../packages/community/managed-client.ts";
 import { preparePin } from "../../packages/community/ipfs.ts";
@@ -155,12 +156,7 @@ export async function releaseFixture(
           retained.set(intent.uri.slice(7), bytes);
           return new Response(JSON.stringify({ Hash: intent.uri.slice(7) }));
         }
-        if (url.pathname === "/api/v0/pin/ls") {
-          const cid = url.searchParams.get("arg")!;
-          return Response.json({
-            Keys: retained.has(cid) ? { [cid]: { Type: "recursive" } } : {},
-          });
-        }
+        if (url.pathname === "/api/v0/pin/ls") return filebasePinLs(url, retained.keys());
         const bytes = retained.get(url.pathname.slice("/ipfs/".length));
         return bytes
           ? new Response(new Uint8Array(bytes))

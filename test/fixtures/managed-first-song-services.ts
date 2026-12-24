@@ -1,3 +1,4 @@
+import { filebasePinLs } from "./filebase-pin-ls.ts";
 import { ownedManagedPackageDependencies } from "./managed-package-dependencies.ts";
 import {
   LAUNCH1_ADMISSION_MIGRATION_NAME,
@@ -479,11 +480,7 @@ export async function managedServicesFixture(options: { grantSeconds?: number; t
       pinnedObjects.set(cid, bytes);
       return Response.json({ Name: "content", Hash: cid, Size: String(bytes.byteLength) });
     }
-    if (options.confirmPins && url.pathname === "/api/v0/pin/ls") {
-      const arg = url.searchParams.get("arg");
-      if (arg && pinnedObjects.has(arg)) return Response.json({ Keys: { [arg]: { Type: "recursive" } } });
-      return Response.json({ Keys: {} });
-    }
+    if (options.confirmPins && url.pathname === "/api/v0/pin/ls") return filebasePinLs(url, pinnedObjects.keys());
     if (options.confirmPins && url.pathname.startsWith("/ipfs/")) {
       const cid = url.pathname.slice("/ipfs/".length), bytes = pinnedObjects.get(cid);
       if (bytes) return new Response(new Uint8Array(bytes), { status: 200 });

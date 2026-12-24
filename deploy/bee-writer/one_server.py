@@ -17,6 +17,7 @@ from writer_binding import BindingFile, Stop, compact, require, strict_json
 GIB = 1024 ** 3
 DISK = 8 * GIB  # Bee's own disk. Its cache is limited to about 2 GB of this.
 DISK_LOW = 1 * GIB  # Below this the site sells no Live.
+PROOF = 64 * 1024  # Room for the records of some 300 paid batches.
 SITE_ROOM = {True: 4 * GIB, False: 12 * GIB}  # Left free for the site: installed, or still to be installed.
 MEMORY = 7_300_000 * 1024  # What Linux shows on a server sold with 8 GB.
 RATE = 5  # MB a second, in and out separately. A Live needs far less.
@@ -124,6 +125,25 @@ class OneServerHost:
             kept.proxy = self.account("pirate-writer-proxy")
             kept.binding_kept(self.bindings)
             return True
+        except (Stop, OSError):
+            return False
+
+    def records_take(self):
+        """Whether the proxy could write a new record now. Tried as its account, because root may still fill
+        a disk that is full for others. The file has no name, so closing it removes it, also after a crash."""
+        us = os.geteuid()
+        try:
+            os.seteuid(self.account("pirate-writer-proxy")[0])
+            try:
+                fd = os.open(self.bindings, os.O_TMPFILE | os.O_WRONLY, 0o600)
+                try:
+                    written = os.write(fd, bytes(PROOF))
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+            finally:
+                os.seteuid(us)
+            return written == PROOF
         except (Stop, OSError):
             return False
 
@@ -275,6 +295,9 @@ def status(host):
     if not host.records():
         return {**row, "status": "records_damaged", "say": "The writer's record of paid storage is missing or damaged, so it takes no upload "
                 "and nobody can pay for a new Live. See README.md of the writer, section 'Lost or damaged binding file'."}
+    if not host.records_take():
+        return {**row, "status": "records_not_writable", "say": f"The writer cannot write its record of paid storage in {host.bindings}, so "
+                "nobody can pay for a new Live. Check that the server's disk has room and is not read-only."}
     ready, chain, peers = host.ask("/readiness"), host.ask("/chainstate"), host.ask("/peers")
     chain = chain if type(chain) is dict else {}
     block, tip = chain.get("block"), chain.get("chainTip")
@@ -307,7 +330,7 @@ def watch(host, run=Path("/run/pirate-writer"), now=time.time):
     full = seen["status"] == "disk_missing" or seen.get("freeMiB", 0) * 1024 ** 2 < DISK_LOW
     new = run / "room.json.new"
     new.write_text(compact({"schema": "pirate.writer-room/1", "site": seen["site"], "full": full,
-                            "records": seen["status"] != "records_damaged", "at": int(now() * 1000)}))
+                            "records": seen["status"] not in ("records_damaged", "records_not_writable"), "at": int(now() * 1000)}))
     new.chmod(0o644)
     os.replace(new, run / "room.json")
     if not host.limited():  # Another program emptied the firewall.
