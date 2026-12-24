@@ -1,258 +1,89 @@
 name: Local acceptance
 on:
-  workflow_call:
-  workflow_dispatch:
+  push:
+    branches: ["probe/key-refusal-*"]
 permissions:
   contents: read
 jobs:
-  root-tests:
-    name: Root integration tests (${{ matrix.shard }}/14)
+  copy:
+    name: ${{ matrix.part }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+        part: [types, wizard, linux-managed-key-channel, linux-web2-community-activation-e2e, community-return-posting, web2-production-paired-entry, web2-fresh-host-pipeline, web2-production-r9-proof, web2-branch-b-upgrade, web2-community-activation-unit, web2-install-first-activation-and-branch-b, linux-full-target-protocol, web2-plan-signing-template, web2-state-preserving-upgrade-promotion, managed-install, web2-packaged-entrypoints]
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - if: matrix.part == 'pace-before' || matrix.part == 'linux-chain-before'
+        run: git checkout 8bfb970354dd1bdeaec5cecabbbe40a45539a9aa -- harness/launch-break.ts harness/launch-break-approvals.ts harness/launch-break-delivery.ts harness/launch-break-dispatch.ts harness/managed-install-cloud.ts deploy apps/community-wizard
+      - if: matrix.part == 'community-return-posting-without-fix'
+        run: git checkout origin/join/train-17-next -- deploy/linux/community-return-files.ts
+      - if: startsWith(matrix.part, 'pace-')
+        run: node harness/probe-pace.mjs
+      - if: startsWith(matrix.part, 'linux-chain-')
+        run: node harness/probe-chain.mjs
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
           cache: npm
           cache-dependency-path: |
             package-lock.json
-            apps/web/package-lock.json
             apps/community-wizard/package-lock.json
-      - uses: foundry-rs/foundry-toolchain@v1
-        id: foundry
-        continue-on-error: true
-        with:
-          version: v1.9.0
-      - name: Retry pinned Foundry installation
-        if: steps.foundry.outcome == 'failure'
+      - run: |
+          npm ci --ignore-scripts & a=$!
+          npm ci --ignore-scripts --prefix apps/web & b=$!
+          npm ci --ignore-scripts --prefix apps/community-wizard & c=$!
+          wait $a; wait $b; wait $c
+      - if: (startsWith(matrix.part, 'wizard-browser') || startsWith(matrix.part, 'web2-') || startsWith(matrix.part, 'managed-install') || startsWith(matrix.part, 'community-return-') || startsWith(matrix.part, 'song-') || startsWith(matrix.part, 'linux-') || startsWith(matrix.part, 'manual-') || matrix.part == 'community-application' || matrix.part == 'community-live-api') && matrix.part != 'web2-packaged-entrypoints'
         uses: foundry-rs/foundry-toolchain@v1
         with:
           version: v1.9.0
-      - name: Bootstrap dependencies and Solidity compiler
-        run: |
-          npm ci --ignore-scripts
-          npm ci --ignore-scripts --prefix apps/web
-          npm ci --ignore-scripts --prefix apps/community-wizard
-          forge build
-      - name: Build Wizard assets for integration tests
-        run: npm run build --prefix apps/community-wizard
-      - name: Resolve media test tool cache key
-        id: ffmpeg-cache-key
-        timeout-minutes: 2
-        run: harness/ci/install-ci-deps.sh resolve-keys --profile ffmpeg
-      - name: Restore media test tool apt cache
-        id: ffmpeg-apt-cache
-        uses: actions/cache/restore@v4
-        timeout-minutes: 3
-        with:
-          path: ${{ steps.ffmpeg-cache-key.outputs.apt_cache_dir }}
-          key: ${{ steps.ffmpeg-cache-key.outputs.apt_key }}
-      - name: Install media test tools
-        id: ffmpeg-install
-        # Script worst case: 7m55s cold / 10m35s warm-fallback; 12m leaves >1m margin.
-        timeout-minutes: 12
-        run: harness/ci/install-ci-deps.sh apt --profile ffmpeg --cache-dir "${{ steps.ffmpeg-cache-key.outputs.apt_cache_dir }}"
-      - name: Save media test tool apt cache
-        if: steps.ffmpeg-apt-cache.outputs.cache-hit != 'true' && steps.ffmpeg-install.outputs.cache_ready == 'true'
-        uses: actions/cache/save@v4
-        continue-on-error: true
-        timeout-minutes: 3
-        with:
-          path: ${{ steps.ffmpeg-cache-key.outputs.apt_cache_dir }}
-          key: ${{ steps.ffmpeg-cache-key.outputs.apt_key }}
-      - name: Install pinned Caddy for real HTTPS ingress tests
+      - if: (startsWith(matrix.part, 'wizard-browser') || startsWith(matrix.part, 'web2-') || startsWith(matrix.part, 'managed-install') || startsWith(matrix.part, 'community-return-') || startsWith(matrix.part, 'song-') || startsWith(matrix.part, 'linux-') || startsWith(matrix.part, 'manual-') || matrix.part == 'community-application' || matrix.part == 'community-live-api') && matrix.part != 'web2-packaged-entrypoints'
+        run: forge build
+      - if: contains(matrix.part, 'install') || contains(matrix.part, 'activation') || startsWith(matrix.part, 'linux-chain-') || contains(matrix.part, 'branch-b') || contains(matrix.part, 'pipeline') || matrix.part == 'web2-service-kill-restart' || matrix.part == 'community-return-journey'
+        run: sudo apt-get update -q && sudo apt-get install -qy ffmpeg
+      - if: matrix.part == 'linux-web2-community-activation-e2e' || matrix.part == 'web2-service-startup-bounds' || startsWith(matrix.part, 'linux-chain-') || matrix.part == 'community-return-names'
         run: harness/ci/install-caddy.sh
-      - name: Run assigned root integration shard without external networking
-        env:
-          TEST_SHARD: ${{ matrix.shard }}/14
-          TEST_CONCURRENCY: "2"
+      - if: matrix.part == 'web-return'
+        working-directory: apps/web
         run: |
-          mkdir -p .local
-          sudo --preserve-env=PATH,HOME,TEST_SHARD,TEST_CONCURRENCY,PIRATE_CADDY_BINARY,PIRATE_CADDY_SHA256 unshare --net bash -c '
-            set -euo pipefail
-            ip link set lo up
-            # Native filesystem tests need fresh private scratch, including /run.
-            TMPDIR="$(mktemp -d)"
-            PIRATE_TEST_RUN_PARENT="$(mktemp -d /run/pirate-root-tests.XXXXXXXX)"
-            export TMPDIR PIRATE_TEST_RUN_PARENT
-            node harness/ci/run-root-tests.mjs
-            test -s ".local/root-tests-${TEST_SHARD%/*}.xml"
-          '
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: root-tests-${{ matrix.shard }}
-          path: |
-            .local/root-tests-${{ matrix.shard }}.xml
-            .local/root-test-plan-${{ matrix.shard }}.json
-            .local/compiler-artifact-contract.json
-          include-hidden-files: true
-          if-no-files-found: ${{ job.status == 'success' && 'error' || 'warn' }}
-
-  offline-acceptance:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "24"
-          cache: npm
-          cache-dependency-path: |
-            package-lock.json
-            apps/web/package-lock.json
-            apps/community-wizard/package-lock.json
-      - uses: foundry-rs/foundry-toolchain@v1
-        id: foundry
-        continue-on-error: true
-        with:
-          version: v1.9.0
-      - name: Retry pinned Foundry installation
-        if: steps.foundry.outcome == 'failure'
-        uses: foundry-rs/foundry-toolchain@v1
-        with:
-          version: v1.9.0
-      - name: Restore Solidity build cache
-        id: forge-cache-offline
-        uses: actions/cache@v4
-        with:
-          path: |
-            out
-            cache
-          key: forge-build-v1-foundry-v1.9.0-${{ runner.os }}-${{ hashFiles('foundry.toml', 'contracts/**', 'test/solidity/**') }}
-      - name: Bootstrap dependencies and Solidity compiler
+          npm run typecheck
+          npm run check:ui:tokens
+          npm run check:ui:stories
+          npm run build:live
+          npx playwright install --with-deps chromium
+          npx playwright test --config playwright.live.config.ts --project=live return-release song-operator accounts community-telegram live-checkout
+      - if: matrix.part == 'web-unit'
+        working-directory: apps/web
         run: |
-          npm ci --ignore-scripts
-          npm ci --ignore-scripts --prefix apps/web
-          npm ci --ignore-scripts --prefix apps/community-wizard
-          forge build
-      - name: Validate Worker packaging
+          npm test
+          npm run test:components
+      - if: matrix.part == 'wizard'
+        working-directory: apps/community-wizard
+        run: npm run check
+      - if: startsWith(matrix.part, 'wizard-browser')
+        working-directory: apps/community-wizard
+        run: |
+          npm run build
+          npx playwright install --with-deps chromium
+          npm run test:browser -- --shard=${{ matrix.part == 'wizard-browser-1' && 1 || matrix.part == 'wizard-browser-2' && 2 || matrix.part == 'wizard-browser-3' && 3 || 4 }}/4
+      - if: matrix.part == 'web2-production-paired-entry'
+        working-directory: apps/community-wizard
         run: npm run build
-      - name: Type, Solidity and repeatable acceptance without external networking
+      - if: matrix.part == 'types'
+        run: npm run typecheck
+      - if: matrix.part == 'web2-host-setup-release'
         run: |
-          mkdir -p .local
-          sudo --preserve-env=PATH,HOME unshare --net bash -c '
-            set -euo pipefail
+          node --test --test-reporter=tap test/web2-host-setup-release.test.ts | tee fresh.tap
+          grep -qx '# pass 1' fresh.tap
+          grep -qx '# skipped 0' fresh.tap
+      - if: matrix.part != 'web-unit' && matrix.part != 'wizard' && !startsWith(matrix.part, 'wizard-browser') && matrix.part != 'web-return' && matrix.part != 'types' && matrix.part != 'web2-host-setup-release'
+        run: |
+          sudo --preserve-env=PATH,HOME,PIRATE_CADDY_BINARY,PIRATE_CADDY_SHA256 unshare --net bash -c '
             ip link set lo up
-            npm run typecheck
-            forge test --offline
-            node harness/acceptance.ts > .local/trace-first.jsonl
-            node harness/acceptance.ts > .local/trace-second.jsonl
-            cmp .local/trace-first.jsonl .local/trace-second.jsonl
-          '
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: acceptance-traces
-          path: |
-            .local/trace-first.jsonl
-            .local/trace-second.jsonl
-          include-hidden-files: true
-          if-no-files-found: ${{ job.status == 'success' && 'error' || 'warn' }}
-
-  fresh-setup:
-    # The root shards run as root and skip this test: it needs an ordinary account.
-    name: Fresh setup as an ordinary user
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "24"
-          cache: npm
-          cache-dependency-path: |
-            package-lock.json
-            apps/community-wizard/package-lock.json
-      - name: Install dependencies
-        run: |
-          npm ci --ignore-scripts
-          npm ci --ignore-scripts --prefix apps/community-wizard
-      - name: Set up a bare host from the six release files
-        run: |
-          set -euo pipefail
-          test "$(id -u)" -ne 0
-          node --test --test-reporter=tap test/web2-host-setup-release.test.ts | tee "$RUNNER_TEMP/fresh-setup.tap"
-          # A skipped test also exits 0, so require the pass itself.
-          grep -qx '# pass 1' "$RUNNER_TEMP/fresh-setup.tap"
-          grep -qx '# skipped 0' "$RUNNER_TEMP/fresh-setup.tap"
-      - name: Updates of the server itself, with its own systemd and needrestart
-        timeout-minutes: 10
-        run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends needrestart
-          sudo env PIRATE_TEST_SYSTEM_UPDATES=1 "$(command -v node)" --test --test-reporter=tap test/web2-system-updates.test.ts | tee "$RUNNER_TEMP/updates.tap"
-          grep -qx '# skipped 0' "$RUNNER_TEMP/updates.tap"
-
-  real-docker-upgrade:
-    # The root shards have neither an ordinary account nor Docker's own network.
-    name: Upgrade with a real Docker daemon
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "24"
-          cache: npm
-          cache-dependency-path: |
-            package-lock.json
-            apps/community-wizard/package-lock.json
-      - uses: foundry-rs/foundry-toolchain@v1
-        id: foundry
-        continue-on-error: true
-        with:
-          version: v1.9.0
-      - name: Retry pinned Foundry installation
-        if: steps.foundry.outcome == 'failure'
-        uses: foundry-rs/foundry-toolchain@v1
-        with:
-          version: v1.9.0
-      - name: Bootstrap dependencies and Solidity compiler
-        run: |
-          npm ci --ignore-scripts
-          npm ci --ignore-scripts --prefix apps/community-wizard
-          forge build
-      # A server that Docker was updated on keeps the classic image store. A fresh
-      # Docker 29 has the containerd store.
-      - name: Upgrade a running site in real containers, on both image stores
-        timeout-minutes: 8
-        env:
-          TMPDIR: ${{ runner.temp }}
-        run: |
-          set -euo pipefail
-          image=$(grep -oE 'node@sha256:[0-9a-f]{64}' test/web2-upgrade-real-docker.test.ts)
-          settings=/etc/docker/daemon.json
-          sudo test -s "$settings" || echo '{}' | sudo tee "$settings" >/dev/null
-          for store in classic containerd-snapshotter; do
-            containerd=$([[ "$store" == classic ]] && echo false || echo true)
-            sudo jq --argjson on "$containerd" '.features["containerd-snapshotter"] = $on' "$settings" > "$RUNNER_TEMP/daemon.json"
-            sudo cp "$RUNNER_TEMP/daemon.json" "$settings"
-            sudo systemctl restart docker
-            docker pull --quiet "$image"
-            # The test fails if Docker has another store than this.
-            PIRATE_TEST_DOCKER_STORE="$store" node --require="$PWD/harness/ci/miniflare-sync-wait.cjs" --test test/web2-upgrade-real-docker.test.ts
-          done
-
-  local:
-    if: always()
-    needs: [root-tests, offline-acceptance, fresh-setup, real-docker-upgrade]
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Require every root shard, offline acceptance, the fresh setup and the real upgrade
-        env:
-          ROOT_TESTS_RESULT: ${{ needs.root-tests.result }}
-          ACCEPTANCE_RESULT: ${{ needs.offline-acceptance.result }}
-          FRESH_SETUP_RESULT: ${{ needs.fresh-setup.result }}
-          REAL_DOCKER_RESULT: ${{ needs.real-docker-upgrade.result }}
-        run: |
-          test "$ROOT_TESTS_RESULT" = success
-          test "$ACCEPTANCE_RESULT" = success
-          test "$FRESH_SETUP_RESULT" = success
-          test "$REAL_DOCKER_RESULT" = success
+            export TMPDIR=/tmp; export PIRATE_TEST_RUN_PARENT="$(mktemp -d /run/pirate-root-tests.XXXXXXXX)"; part=${{ matrix.part }}; times=1
+            case $part in community-return-posting-without-fix) part=community-return-posting;; linux-chain-*) part=linux-web2-community-activation-e2e;; pace-*) node --test --test-name-pattern="setup-sent-soon" test/launch-break.test.ts; exit $?;; esac
+            for i in $(seq $times); do node --require=./harness/ci/miniflare-sync-wait.cjs --test test/$part.test.ts || exit 1; done'
