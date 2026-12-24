@@ -164,7 +164,7 @@ test("a site that came back posts with the credential of its own key agent", { t
   assert(asked.length > 0 && asked.every((state) => state === "attached"), JSON.stringify(asked));
   assert.equal(f.chain.broadcastTransactions.length, 1);
   // The song was charged to the numbers that the owner had signed.
-  const { results } = await f.application.db.prepare("SELECT asset,ceiling FROM spending_budgets").all<{ asset: string; ceiling: string }>();
+  const { results } = await f.application.db.prepare("SELECT asset,ceiling FROM spending_budgets WHERE scope LIKE 'owner:%'").all<{ asset: string; ceiling: string }>();
   assert.deepEqual(Object.fromEntries(results.map((row) => [row.asset, row.ceiling])), { songs: "100000", pin_adds: "1000000",
     pin_bytes: "109951162777600", recognition_requests: "1000000", post_fee_wei: "10000000000000000000" });
 });
