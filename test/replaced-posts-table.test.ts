@@ -16,6 +16,10 @@
 // - a post whose nonce another one took between its signature and its claim
 //   stays in processing, is posted twice, or keeps its fee held;
 // - after a return from a copy, a removal that the chain already has never ends;
+// - a removal that was paid for and not recorded, and that the contract then
+//   refuses in another block, keeps the first cost and can never be settled;
+// - a returned copy that knows a refused removal, and not the one after it, is
+//   done although a file of the video is still stored;
 // - a post is lost after its fee was settled and before its record says that it
 //   is there, because a file could not be read or removed meanwhile;
 // - a video that its author withdrew before it was seen on the chain keeps its
@@ -23,10 +27,6 @@
 // - a song that was sent before the owner renewed the permission does the same;
 // - a song that never reached the chain goes out although its public files are
 //   gone, and makes the feed unreadable, or never goes out once they are back;
-// - a removal that was paid for and not recorded, and that the contract then
-//   refuses in another block, keeps the first cost and can never be settled;
-// - a returned copy that knows a refused removal, and not the one after it, is
-//   done although a file of the video is still stored;
 // - a refused post of an earlier configuration ends while its refusal can still
 //   be replaced, and nobody looks after its nonce any more.
 //
