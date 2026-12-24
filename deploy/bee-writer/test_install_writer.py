@@ -911,7 +911,7 @@ class BesideSite(Case):
             unit = (host.system / f"{name}.service").read_text()
             self.assertIn("After=network-online.target pirate-web2-club-example-test.service\n", unit)
             self.assertNotRegex(unit, "(Requires|BindsTo|Wants)=[^\n]*pirate-web2")
-            self.assertIn("Slice=pirate-writer.slice\n", unit)
+            self.assertIn("Slice=piratewriter.slice\n", unit)
         # A site that was wiped and made again has another feed and token.
         with contextlib.redirect_stdout(io.StringIO()):
             osv.command(["--site", str(self.entry(host, feedOwner="b" * 40))], host, iw.Setup, iw.load_choices)

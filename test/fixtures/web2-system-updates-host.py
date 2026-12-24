@@ -25,11 +25,12 @@ sys.path.insert(0, str(LINUX.parent / "bee-writer"))
 import one_server  # noqa: E402
 
 ROOT, SYSTEM = Path("/opt/pirate-updates-test"), Path("/etc/systemd/system")
-AGENT, WEB = "pirate-web2-agent-site-1.service", "pirate-web2-site-1.service"
-ATTENDED, UPGRADE = "pirate-web2-attended.service", "community-upgrade-site-1.service"
-WRITER = ("pirate-writer-bee.service", "pirate-writer-proxy.service")
+SITE = "agent-site-1"  # As for agent.site.1: its own unit looks like the key agent of another site.
+AGENT, WEB = f"pirate-web2-agent-{SITE}.service", f"pirate-web2-{SITE}.service"
+ATTENDED, UPGRADE = "pirate-web2-attended.service", f"community-upgrade-{SITE}.service"
 DAILY = "apt-daily-upgrade.service"
-RULES = updates.Updates().rules
+RULES = updates.Updates().rules / f"50-pirate-web2-{SITE}.conf"
+WRITER = ("pirate-writer-bee.service", "pirate-writer-proxy.service")
 WRITER_RULES = RULES.with_name(one_server.RULES_FILE)
 # needrestart takes the first rule that fits, in no fixed order. This one fits nothing
 # of ours, and keeps the test away from the other services of this machine.
@@ -46,8 +47,10 @@ setInterval(() => {}, 1000);
 SETUP = """
 import importlib.util, sys, time
 s = importlib.util.spec_from_file_location("setup", sys.argv[1]); m = importlib.util.module_from_spec(s); s.loader.exec_module(m)
-m.Host().hold_updates()
+h = m.Host()
+h.hold_updates()
 print("held", flush=True)
+if sys.argv[2:] == ["ask"]: print(h.ask(""), flush=True)
 time.sleep(600)
 """
 
@@ -76,8 +79,10 @@ class Updates(unittest.TestCase):
         APT.write_text('APT::Periodic::Enable "0";\n')  # The service takes its lock and then has nothing to do.
         self.addCleanup(APT.unlink)
 
-    def start_setup(self):
-        child = subprocess.Popen(["/usr/bin/python3", "-I", "-B", "-c", SETUP, str(LINUX / "web2-host-setup-cli.py")], stdout=subprocess.PIPE, text=True)
+    def start_setup(self, *way):
+        child = subprocess.Popen(["/usr/bin/python3", "-I", "-B", "-c", SETUP, str(LINUX / "web2-host-setup-cli.py"), *way],
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(child.stdin.close)
         self.addCleanup(child.stdout.close)
         self.addCleanup(child.wait)
         self.addCleanup(child.kill)
@@ -93,6 +98,20 @@ class Updates(unittest.TestCase):
         setup.send_signal(signal.SIGKILL)
         wait(lambda: show(DAILY, "ActiveState") == "inactive")
         self.assertEqual(show(DAILY, "Result"), "success")
+
+    def test_updates_go_on_while_setup_waits_for_a_typed_answer(self):
+        setup = self.start_setup("ask")
+        self.assertEqual(setup.stdout.readline(), "held\n")
+        run("systemctl", "start", DAILY, timeout=30)  # Returns only when the update is done.
+        self.assertEqual(show(DAILY, "Result"), "success")
+        setup.stdin.write("the commitment\n")
+        setup.stdin.flush()
+        self.assertEqual(setup.stdout.readline(), "the commitment\n")
+        run("systemctl", "start", "--no-block", DAILY)
+        time.sleep(3)
+        self.assertEqual(show(DAILY, "ActiveState"), "activating")
+        setup.kill()
+        wait(lambda: show(DAILY, "ActiveState") == "inactive")
 
     def test_setup_waits_for_a_running_update(self):
         # The lock as apt.systemd.daily takes it, then the one that every other use of APT has.
@@ -125,7 +144,7 @@ class Updates(unittest.TestCase):
             (ROOT / "source/deploy/linux" / name).write_text(PROGRAM)
         (ROOT / "started").touch()
         (ROOT / "started").chmod(0o666)
-        texts = {AGENT: agent_unit("site-1", user, str(ROOT), "/none.json"), WEB: web_unit("site-1", user, str(ROOT), "/none.json")}
+        texts = {AGENT: agent_unit(SITE, user, str(ROOT), "/none.json"), WEB: web_unit(SITE, user, str(ROOT), "/none.json")}
         for unit, text in texts.items():
             (SYSTEM / unit).write_text(text)
             self.addCleanup(run, "systemctl", "daemon-reload")
@@ -159,7 +178,7 @@ class Updates(unittest.TestCase):
         self.assertEqual(restarted, set(units))
         self.assertEqual(order[-1], "web")
         self.assertIn("agent", order)
-        updates.Updates().write_rules()
+        updates.Updates().write_rules(SITE)
         WRITER_RULES.write_text(one_server.RULES)
         self.assertEqual(update(), ({AGENT}, ["agent"]))
         # An administrator, or an update without the rules, restarts both at once.
@@ -167,6 +186,23 @@ class Updates(unittest.TestCase):
         run("systemctl", "restart", WEB, AGENT)
         wait(lambda: len((ROOT / "started").read_text().split()) == 2)
         self.assertEqual((ROOT / "started").read_text().split(), ["agent", "web"])
+
+    def test_the_writer_gets_the_small_share_where_it_competes_with_the_site(self):
+        """Weights count only between neighbours. The site and Docker run in system.slice."""
+        file, site = SYSTEM / one_server.SLICE, "pirate-web2-share-test.service"
+        file.write_text(one_server.SLICE_UNIT)
+        self.addCleanup(run, "systemctl", "daemon-reload")
+        self.addCleanup(file.unlink)
+        self.addCleanup(run, "systemctl", "stop", one_server.SLICE)
+        run("systemctl", "daemon-reload")
+        for unit, limits in ((site, ""), (WRITER[0], one_server.LIMITS)):
+            run("systemd-run", "--unit=" + unit, *("--property=" + row for row in limits.splitlines()), "/usr/bin/sleep", "600")
+            self.addCleanup(run, "systemctl", "stop", unit)
+        ours, theirs = (Path(show(unit, "ControlGroup")).parts for unit in (site, WRITER[0]))
+        level = next(i for i, (a, b) in enumerate(zip(ours, theirs)) if a != b)
+        share = lambda parts, name: int(Path("/sys/fs/cgroup", *parts[1:level + 1], name).read_text().split()[-1])
+        for name in ("cpu.weight", "io.weight"):
+            self.assertEqual((share(ours, name), share(theirs, name)), (100, 20), name)
 
     def test_the_server_starts_without_the_boot_mounts_as_the_guide_writes_them(self):
         """What systemd makes of /etc/fstab at each start."""

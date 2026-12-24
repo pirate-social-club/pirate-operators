@@ -7,6 +7,7 @@
 // 5. The rules for it are no valid Perl, and needrestart then fails for the whole server.
 // 6. The key agent and the site start in the wrong order when both are restarted.
 // 7. The options that the guide gives for /boot do not let the server start without it.
+// 8. The writer competes with the site as an equal, because its slice is not beside the one of the site.
 // The upgrade's side of 1 is in fixtures/web2-upgrade-host-model.py.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
@@ -29,5 +30,5 @@ test("updates of a real server wait for setup, and restart only what may be rest
   const { stderr } = await run("/usr/bin/python3", ["-I", "-B", join(import.meta.dirname, "fixtures/web2-system-updates-host.py"), process.execPath],
     { maxBuffer: 16 * 1024 ** 2 });
   console.log(stderr);
-  assert.match(stderr, /^Ran 4 tests[^]*\nOK\n$/m);
+  assert.match(stderr, /^Ran 6 tests[^]*\nOK\n$/m);
 });

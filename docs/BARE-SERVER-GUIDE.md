@@ -408,11 +408,23 @@ Do this before the setup program, because the writer first reads the Gnosis chai
    ```
 
 6. In step 5, the `live` section of `services.json` then holds only `hostWallet` and `gnosisRpcUrls`. Setup fills in the two addresses and the owner of the storage, and gives the writer the site’s values.
-7. Once setup is done, and again after each Live, keep a copy of the writer’s key away from the server. Whoever has it owns the storage that people paid for. Run this on the operator’s machine. It asks for a password, and nothing readable is written to a disk.
+7. Once setup is done, and again after each Live, keep a copy of the writer’s key away from the server. Whoever has it owns the storage that people paid for. Run this on the operator’s machine. It asks for a new password for the copy, and nothing readable is written to a disk. Then it opens the copy once and names the key that is inside, which must be the `paidOwner` that the installer printed. If anything fails, it says so and leaves no file.
 
    ```sh
-   ssh ADMIN@SERVER sudo tar -C / -cz var/lib/pirate-writer-bee/keys var/lib/pirate-writer-bindings var/lib/pirate-writer-setup etc/pirate-writer | gpg --symmetric --cipher-algo AES256 --output "writer-$(date -u +%FT%H-%M-%SZ).tar.gz.gpg"
+   (
+     set -euo pipefail
+     umask 077
+     COPY="writer-$(date -u +%FT%H-%M-%SZ).tar.gz.gpg"
+     trap 'rm -f "$COPY.part"; test -e "$COPY" || echo "NO COPY WAS MADE" >&2' EXIT
+     ssh ADMIN@SERVER sudo -n tar -C / -czf - var/lib/pirate-writer-bee/keys var/lib/pirate-writer-bindings var/lib/pirate-writer-setup etc/pirate-writer |
+       gpg --symmetric --cipher-algo AES256 --output "$COPY.part"
+     gpg --decrypt "$COPY.part" | tar -xzOf - var/lib/pirate-writer-bee/keys/swarm.key etc/pirate-writer/bee.password |
+       sed -n 's/.*"address": *"\([0-9a-fA-F]\{40\}\)".*/The copy holds the key of 0x\1/p' | grep .
+     mv "$COPY.part" "$COPY"
+   )
    ```
+
+   If `sudo` on the server asks for a password, this cannot work from outside. Then log in to the server, run `sudo -v`, run the same block there without `ssh ADMIN@SERVER`, fetch the file with `scp` and delete it on the server.
 
 The writer never stops the site. [Its limits, and what a restart, an upgrade or a lost server does to it](../deploy/bee-writer/README.md#beside-the-site-on-one-server), are on its own page.
 
@@ -563,9 +575,9 @@ After a power cut, run `findmnt /boot`. If it prints nothing although the file h
 
 ### System updates during setup
 
-Leave Ubuntu's automatic updates on. They are security updates. A new server often updates itself in its first hour, and the update restarts services. So setup waits while an update runs and says `waiting_for_system_update`. No automatic update begins while setup works. As soon as the program ends, for whatever reason, or while it waits on the names page, updates can run again. After half an hour of waiting it ends with `system_update_running`. Run the same command again later. Do not install packages by hand while setup works.
+Leave Ubuntu's automatic updates on. They are security updates. A new server often updates itself in its first hour, and the update restarts services. So setup waits while an update runs and says `waiting_for_system_update`. No automatic update begins while setup works. As soon as the program ends, for whatever reason, or while it waits on the names page or for a typed answer, updates can run again. After half an hour of waiting it ends with `system_update_running`. Run the same command again later. Do not install packages by hand while setup works.
 
-Setup also writes `/etc/needrestart/conf.d/50-pirate-web2.conf`. With it an update does not restart the setup page, the site or an unfinished upgrade. [What that means for the site](#system-updates-on-the-permanent-site) is below.
+Setup also writes `/etc/needrestart/conf.d/50-pirate-web2-<site>.conf`. With it an update does not restart the setup page, the site or an unfinished upgrade. [What that means for the site](#system-updates-on-the-permanent-site) is below.
 
 ### Run setup for the first time
 
@@ -908,7 +920,7 @@ One registration reserves `registrationGas` times `maxFeePerGas`, plus `extraFee
 
 ### Registration service
 
-`BOOTSTRAP_REQUEST` is a private file outside `directory`. Add `registrarRevision` beside the policy only when the revision is not `9`.
+`BOOTSTRAP_REQUEST` is a private file outside `directory`. Make `directory` first, with `mkdir -m 0700`. If it is missing or open to others, `plan` answers `bootstrap_directory_missing_or_not_private` and nothing has begun. Add `registrarRevision` beside the policy only when the revision is not `9`.
 
 ```json
 {
@@ -1058,7 +1070,7 @@ sudo sha256sum /var/lib/pirate-web2-operator/*.json
 
 Those are two more fields of the same object in `choices.json`. Change nothing else there except the ENS fields, because setup refuses other changed choices.
 
-Setup compares the recognition key with the profile before anything is signed. A mistake there could not be corrected after registration. The operator sends the key to the server’s memory, straight from Infisical. `IDENTIFY_HOST` is the host in the binding.
+Setup compares the recognition key with the profile before anything is signed. A mistake there could not be corrected after registration. The operator sends the key to the server’s memory, straight from Infisical. Before that, the administrator logs in to the server with the account in `ADMIN_DESTINATION` and stays logged in until setup has started. Without an open login of that account, Ubuntu removes the file as soon as it has been sent. `IDENTIFY_HOST` is the host in the binding.
 
 ```sh
 (
@@ -1079,7 +1091,7 @@ Redirecting stdin from `/dev/null` makes setup stop cleanly at `awaiting_review`
 
 | It stops with | What to do |
 | --- | --- |
-| `awaiting_recognition_check` | There was no key file. Every run removes it, also one that stops. Send the key again and rerun |
+| `awaiting_recognition_check` | There was no key file. Every run removes it, also one that stops, and the server removes it when the last login of the account that sent it ends. Keep one open, send the key again and rerun |
 | `host_setup_recognition_access_key_raw_sha256`, `host_setup_recognition_access_key_mismatch` | The binding has the wrong key digest. Make the binding, the evidence, the profile and `services.json` again |
 | `preflight_refused` | Correct the listed check and rerun. The missing storage and speech keys are expected and are not listed |
 | `waiting_for_current_block` | The newest block is too old. Rerun after a minute |

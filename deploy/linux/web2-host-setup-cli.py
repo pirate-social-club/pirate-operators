@@ -29,9 +29,9 @@ FOLDER = "web2-host-setup"
 PARTS = {
     "base": "acb14b3a131d5a824a61c727ad0237039ab8ce89aff431a26cbd415bc211a302",
     "download": "81b9e3a8c546c00c100797a4308d127c5c5017317e5b78160c57dacb312be6d8",
-    "updates": "61a5a0890a980163412badd8035338cc29d4cb8318fc455694b5c1b3894963c9",
-    "choices": "103aabdbd5a1fe4fdfd260f073c2ea43280e08294385d000f72ce199b114dc51",
-    "host": "4c74169e07d8b148b35f1803714c3441071039b0255eb73cae025992734a2f7c",
+    "updates": "85ee3be9c5c8a7609c5b1c75874b515b9d51082ed22165135f9ff62ace2e5040",
+    "choices": "5bb2f1ccae4beb65f8f343a93b54a1db940d88ed5ea02048b6d81d0779ba3dba",
+    "host": "471cb451594fc6b682664c4d8030e0cddbf885c87d3e4dfe1cf5019751e3bda9",
     "record": "2b59bbf77ff84138577f067a57f6d28ab8a242eba949c14478871e3be18f5d58",
     "space": "4b57a9f2fa3045b666151fd2b5809ae91bd5049d5fc52488e37e27fe133b9799",
     "release": "c87fce6d7e1e9eb04866d89c721530af11678289dd4a67ba80c2cc323d3c2653",
@@ -100,6 +100,7 @@ class Setup(ReleaseSteps, ComposeSteps, NamesSteps, ApprovalSteps, AttendedSteps
             if stop_attended:
                 self.stop_attended()
             else:
+                self.h.updates.write_rules(self.id)
                 self.h.hold_updates()
                 self.steps()
         finally:

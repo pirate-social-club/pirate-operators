@@ -122,7 +122,7 @@ jq --arg s "$(digest services.json)" '. + {
     credentials: "/dev/shm/recognition-key.json"}}' choices.json > choices-new.json && mv choices-new.json choices.json
 ```
 
-The operator sends the recognition key into the server’s memory, and the administrator runs setup at once.
+The administrator stays logged in with the account that the operator uses, or the server removes the key at once. The operator sends the recognition key into the server’s memory, and the administrator runs setup at once.
 
 ```sh
 ( set -euo pipefail   # in the operator shell

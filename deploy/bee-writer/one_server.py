@@ -22,7 +22,9 @@ MEMORY = 7_300_000 * 1024  # What Linux shows on a server sold with 8 GB.
 RATE = 5  # MB a second, in and out separately. A Live needs far less.
 SYNCED = 12  # Blocks. The site itself refuses a writer that is further behind.
 SITE_FILE, SITES, CHOICES, DISK_FOLDER = "site.json", "sites.json", "choices.json", "pirate-writer-disk"
-SLICE, WATCH, MARK = "pirate-writer.slice", "pirate-writer-watch", 0x40000000
+# Without a dash. systemd puts `a-b.slice` inside `a.slice`, where a weight does not count against the site.
+SLICE = "piratewriter.slice"
+WATCH, MARK = "pirate-writer-watch", 0x40000000
 OWN_FILES = ("install-writer.py", "writer_binding.py", "one_server.py")
 SITE_KEYS = ("site", "serviceIP", "serviceHash", "feedOwner", "origin")
 LONG = "The first synchronization usually takes 3 to 10 minutes."
