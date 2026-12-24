@@ -6,13 +6,13 @@ permissions:
   contents: read
 jobs:
   root-tests:
-    name: Root integration tests (${{ matrix.shard }}/1)
+    name: Root integration tests (${{ matrix.shard }}/8)
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        shard: [1]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -69,7 +69,7 @@ jobs:
         run: harness/ci/install-caddy.sh
       - name: Run assigned root integration shard without external networking
         env:
-          TEST_SHARD: ${{ matrix.shard }}/1
+          TEST_SHARD: ${{ matrix.shard }}/8
           TEST_CONCURRENCY: "2"
         run: |
           mkdir -p .local

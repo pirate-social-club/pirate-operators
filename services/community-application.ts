@@ -108,7 +108,7 @@ import {
   text,
 } from "../packages/community/common.ts";
 import { readConfigurationHistory } from "../packages/community/directory-reader.ts";
-import { readWeb2Community } from "../packages/community/web2-directory-reader.ts";
+import type { readWeb2Community } from "../packages/community/web2-directory-reader.ts";
 import { memoryWeb2HistoryCheckpoints } from "../packages/community/web2-directory-checkpoint.ts";
 import { readAndCacheWeb2Configuration } from "./community-web2-configuration-cache.ts";
 import {
@@ -982,19 +982,19 @@ function dependencies(
           now: () => BigInt(Math.floor(Date.now() / 1000)),
           maxSafeBlockAgeSeconds: BigInt(deployment.freshness.maxSafeBlockAgeSeconds),
         };
-      const read = privatePractice
-        ? await readAndCacheWeb2Configuration({
-            db: env.DB,
-            client,
-            profile,
-            policy,
-            transport,
-            cache: configurationBytes,
-            checkpoints: directoryCheckpoints,
-            origin: deployment.origin,
-            slowAllowed,
-          })
-        : await readWeb2Community(client, profile, policy, transport, configurationBytes, directoryCheckpoints);
+      // With or without activities: the stored revision is what refuses an
+      // earlier one, and with it the songs of a publisher revoked since.
+      const read = await readAndCacheWeb2Configuration({
+        db: env.DB,
+        client,
+        profile,
+        policy,
+        transport,
+        cache: configurationBytes,
+        checkpoints: directoryCheckpoints,
+        origin: deployment.origin,
+        slowAllowed,
+      });
       if (read.eligibility.status !== "available") {
         insist(await slowAllowed(), "community_authority_unavailable", 503);
         await requireOnlySlow(client, profile, read, policy);
