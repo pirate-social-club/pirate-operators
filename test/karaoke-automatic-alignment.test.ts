@@ -169,6 +169,19 @@ async function karaokeCommunity(
       };
       return feed.posts[0]!.manifest.postId;
     },
+    /** The songs this community says it can never offer Karaoke for. */
+    async withoutKaraoke() {
+      const told = await Promise.all(
+        ["/api/capabilities", "/api/capabilities/opening"].map(
+          async (path) =>
+            ((await (await fetch(path)).json()) as {
+              songsWithoutKaraoke?: Hex[];
+            }).songsWithoutKaraoke,
+        ),
+      );
+      assert.deepEqual(told[0], told[1]);
+      return told[0];
+    },
     async karaoke(postId: Hex) {
       const response = await fetch(`/api/public/posts/${postId}/karaoke`);
       return {
@@ -295,6 +308,7 @@ test(
       ["succeeded"],
     );
 
+    assert.equal(await f.withoutKaraoke(), undefined);
     const timed = await f.alignments();
     await Promise.all([f.tick(), f.tick()]);
     assert.equal(f.host.sent.length, 1);
@@ -316,6 +330,7 @@ test(
     assert.deepEqual(await f.alignments(), []);
     assert.deepEqual(f.host.sent, []);
     assert.equal((await f.karaoke(postId)).status, 404);
+    assert.equal(await f.withoutKaraoke(), undefined, "it only waits");
 
     // Nothing ElevenLabs plainly refused, or never got, is held against it.
     f.host.key = "fixture-elevenlabs-key";
@@ -432,7 +447,41 @@ test(
         [state],
         label,
       );
+      assert.deepEqual(await f.withoutKaraoke(), [postId], label);
     }
+  },
+);
+
+test(
+  "a song whose timing makes no Karaoke is named, until its words are corrected",
+  { timeout: 300_000 },
+  async (t) => {
+    const f = await karaokeCommunity();
+    t.after(f.close);
+    f.host.key = "fixture-elevenlabs-key";
+    // The first line lasts no time at all, so it cannot be sung.
+    f.host.answer = async (text) =>
+      Response.json(
+        simulatedAlignment(text, {
+          ...DEFAULT_ALIGNMENT,
+          lasting: Object.fromEntries(
+            [...LYRICS[0]!].map((_, place) => [place, 0]),
+          ),
+        }),
+      );
+    await f.publish(await f.login());
+    const postId = await f.posted();
+    assert.equal((await f.alignments())[0]!.state, "complete");
+    assert.notEqual((await f.karaoke(postId)).status, 200);
+    assert.deepEqual(await f.withoutKaraoke(), [postId]);
+
+    f.host.answer = async (text) =>
+      Response.json(simulatedAlignment(text, DEFAULT_ALIGNMENT));
+    await f.correct(postId, [...LYRICS.slice(0, 3), "And so are we"].join("\n"));
+    f.budget.advance(86_400);
+    await f.tick();
+    assert.equal((await f.karaoke(postId)).status, 200);
+    assert.equal(await f.withoutKaraoke(), undefined);
   },
 );
 

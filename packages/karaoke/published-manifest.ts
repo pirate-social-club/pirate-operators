@@ -5,7 +5,8 @@
 // buildKaraokePayloadLines: a line's words must reproduce its text, it starts
 // at its first word and ends at its last, and section cues are not scored.
 // Nothing is interpolated: a line without usable timing makes the song
-// unavailable for Karaoke rather than fabricated.
+// unavailable for Karaoke rather than fabricated. A line longer than one
+// segment may be is cut or divided by long-lines.ts.
 import { hashJson } from "../community/common.ts";
 import { check } from "../protocol/index.ts";
 import { resultManifestBytes } from "../records/result-manifest.ts";
@@ -16,6 +17,7 @@ import {
   type ManifestSong,
 } from "../protocol/payments.ts";
 import { songKeyOf } from "../protocol/records.ts";
+import { singableLines } from "./long-lines.ts";
 import {
   validateLyrics,
   type LyricManifest,
@@ -71,10 +73,9 @@ export function publishedKaraokeManifest(
     const startMs = words[0]!.startMs,
       endMs = words.at(-1)!.endMs;
     check(endMs > startMs, "invalid_timed_lyrics");
-    lines.push({
+    const timed = {
       lineId: line.lineId,
       lineVersion: line.lineVersion,
-      ordinal: lines.length + 1,
       text: line.text,
       startMs,
       endMs,
@@ -83,7 +84,9 @@ export function publishedKaraokeManifest(
         startMs,
         endMs,
       })),
-    });
+    };
+    for (const scored of singableLines(timed, maxSegmentMs))
+      lines.push({ ...scored, ordinal: lines.length + 1 });
   }
   // Every timed word belongs to one retained occurrence of this revision.
   check(byLine.size === 0, "invalid_timed_lyrics");

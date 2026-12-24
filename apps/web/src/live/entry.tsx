@@ -171,8 +171,9 @@ const mossWallet: KaraokeWallet = {
   }),
 };
 
-function karaokeAvailable(caps: CommunityCapabilities | null) {
-  return Boolean(caps && (caps.membership !== false || caps.learningServiceMode === "internal"));
+function karaokeAvailable(caps: CommunityCapabilities | null, postId?: string) {
+  return Boolean(caps && (caps.membership !== false || caps.learningServiceMode === "internal") &&
+    !(postId && caps.songsWithoutKaraoke?.includes(postId)));
 }
 
 export function App(props: { integrations?: ShellIntegrations } = {}) {
@@ -923,7 +924,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       else setRouteNotice("This isn’t here");
       return;
     }
-    if ((requested.kind === "study" && !caps?.study) || (requested.kind === "sing" && !karaokeAvailable(caps))) {
+    if ((requested.kind === "study" && !caps?.study) || (requested.kind === "sing" && !karaokeAvailable(caps, requested.postId))) {
       setRouteNotice("Not available here");
       return;
     }
@@ -1007,7 +1008,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     const caps = shownCapabilities();
     if (
       !song ||
-      !(requested.kind === "study" ? caps?.study : karaokeAvailable(caps)) ||
+      !(requested.kind === "study" ? caps?.study : karaokeAvailable(caps, requested.postId)) ||
       settling()
     )
       return;
@@ -2569,7 +2570,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       ...(shownCapabilities()?.study === true
         ? [{ id: "study" as const, label: "Study", open: () => navigateLearning(`/?study=${postId}`) }]
         : []),
-      ...(karaokeAvailable(shownCapabilities())
+      ...(karaokeAvailable(shownCapabilities(), postId)
         ? [{ id: "karaoke" as const, label: "Karaoke", open: () => navigateLearning(`/?sing=${postId}`), rewards: openDraws(postId) && [LOTTERY] }]
         : []),
       ...(dance && dance.available(postId)
@@ -3013,6 +3014,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
               feedErrorMessage={loadError()}
               study={Boolean(boot() && shownCapabilities()?.study === true)}
               karaoke={Boolean(boot() && karaokeAvailable(shownCapabilities()))}
+              songsWithoutKaraoke={shownCapabilities()?.songsWithoutKaraoke}
               publisher={canPublishSong()}
               liveHost={Boolean(boot() && !settling() && session()?.liveHost === true)}
               canSignIn={signInAvailable()}

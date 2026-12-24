@@ -137,6 +137,7 @@ import {
 import { privateStudyV5Profile } from "./study-v5-profile.ts";
 import { digest } from "../packages/protocol/index.ts";
 import { alignmentSpeech, alignUntimedSongs } from "./karaoke-auto-alignment.ts";
+import { judgeTimedSongs, songsWithoutKaraoke } from "./songs-without-karaoke.ts";
 import { privatePracticeAllows } from "./community-private-practice-profile.ts";
 import { studyV5PrivateHttp } from "./study-v5-http.ts";
 import { directoryV3Abi, parseWeb2ProfileDocument } from "../packages/community/web2-directory.ts";
@@ -2888,11 +2889,15 @@ async function communityFetchBusiness(
         try { requirePrivateKaraoke(env,config,privatePractice); privateKaraoke=true; }
         catch { /* Fail closed when private Karaoke runtime inputs do not verify. */ }
       }
+      const withoutKaraoke = privateKaraoke
+        ? await songsWithoutKaraoke(env.DB, config.communityId).catch(() => [])
+        : [];
       const capabilities: CommunityCapabilities = {
         ...(web2 ? {membership: false} : {}),
         ...(publicVideo ? { publicVideo: true, publicVideoPublishing } : {}),
         ...(danceCapability ? { dance: danceCapability } : {}),
         ...(danceSongs ? { danceSongs } : {}),
+        ...(withoutKaraoke.length ? { songsWithoutKaraoke: withoutKaraoke } : {}),
         ...((!web2 && !forOpening && env.REWARDS_PROFILE_JSON) || privateRewards ? { rewards: true } : {}),
         ...(rewardsPage ? { rewardsPage: true as const } : {}),
         study: web2 ? privateStudy : studyAvailable(env, config),
@@ -3599,6 +3604,7 @@ async function alignWeb2Karaoke(
       reads: ports.publicReads,
       now: ports.now,
     });
+    await judgeTimedSongs(env.DB, config, ports.publicReads);
   } catch (error) {
     console.warn(
       JSON.stringify({
