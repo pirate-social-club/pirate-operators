@@ -486,6 +486,86 @@ test(
 );
 
 test(
+  "a song whose alignment a stop cut off is named once no send can be running, and never sent again",
+  { timeout: 300_000 },
+  async (t) => {
+    const f = await karaokeCommunity();
+    t.after(f.close);
+    f.host.key = "fixture-elevenlabs-key";
+    await f.publish(await f.login());
+    const postId = await f.posted();
+    // What a stop during the send leaves behind.
+    await f.application.db
+      .prepare(
+        "UPDATE song_alignments SET state='running',response_json=NULL,result_json=NULL,completed_at=NULL,started_at=?",
+      )
+      .bind(Date.now())
+      .run();
+    f.budget.advance(86_400);
+    await f.tick();
+    assert.equal(await f.withoutKaraoke(), undefined, "it may still answer");
+    await f.wait();
+    await f.tick();
+    assert.deepEqual(await f.withoutKaraoke(), [postId]);
+    assert.equal(f.host.sent.length, 1, "it may have been paid for");
+  },
+);
+
+test(
+  "a correction read while an older alignment is judged leaves that one without a verdict",
+  { timeout: 300_000 },
+  async (t) => {
+    const f = await karaokeCommunity();
+    t.after(f.close);
+    f.host.key = "fixture-elevenlabs-key";
+    await f.publish(await f.login());
+    const postId = await f.posted(),
+      { db, env, fetch } = f.application,
+      verdicts = async () =>
+        (
+          await db
+            .prepare(
+              "SELECT value FROM karaoke_state WHERE key LIKE 'karaokeVerdict:%'",
+            )
+            .all<{ value: string }>()
+        ).results.map((row) => row.value);
+    assert.deepEqual(await verdicts(), ['"usable"']);
+    await db.exec("DELETE FROM karaoke_state WHERE key LIKE 'karaokeVerdict:%'");
+    // The correction arrives after the judge chose its song.
+    let corrected = 0;
+    const real = env.DB;
+    env.DB = new Proxy(real, {
+      get(target, name) {
+        if (name === "prepare")
+          return (sql: string) => {
+            const statement = target.prepare(sql);
+            if (!sql.includes("a.result_json")) return statement;
+            return {
+              bind: (...values: unknown[]) => ({
+                async all() {
+                  const chosen = await statement.bind(...values).all();
+                  assert.equal(chosen.results.length, 1);
+                  corrected++;
+                  env.DB = real;
+                  await f.correct(postId, "Other words\nIn fewer lines");
+                  await fetch("/api/feed");
+                  return chosen;
+                },
+              }),
+            };
+          };
+        const value = Reflect.get(target, name, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    await f.tick();
+    assert.equal(corrected, 1);
+    assert.equal((await f.karaoke(postId)).status, 404, "the new words wait");
+    assert.deepEqual(await verdicts(), []);
+  },
+);
+
+test(
   "words corrected after publication are timed too, and the first words keep their timing",
   { timeout: 300_000 },
   async (t) => {

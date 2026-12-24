@@ -4,9 +4,11 @@
 // once, by the maintenance tick, and kept beside the other song rows in
 // karaoke_state, so an installed community needs no migration.
 import type { Hex } from "viem";
+import { hashJson } from "../packages/community/common.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import { publishedKaraokeManifest } from "../packages/karaoke/published-manifest.ts";
 import type { PublicReadPorts } from "./community-public.ts";
+import { ALIGNMENT_RETRY_MS } from "./karaoke-auto-alignment.ts";
 import { KARAOKE_MAX_SEGMENT_MS, publishedLyrics } from "./karaoke-song.ts";
 import { songChangeKey } from "./song-changes.ts";
 
@@ -37,7 +39,8 @@ export async function judgeTimedSongs(
 ) {
   const { results } = await db
     .prepare(
-      `SELECT a.post_id,a.result_json,${verdictKey} AS verdict_key ${currentAlignments}
+      `SELECT a.post_id,a.result_json,${verdictKey} AS verdict_key,
+      json_extract(l.value,'$.sha256') AS lyrics_sha256 ${currentAlignments}
       AND a.state='complete' AND k.key IS NULL
       AND NOT EXISTS(SELECT 1 FROM karaoke_state c
         WHERE c.key=${songChangeKey("a.community_id", "a.post_id")}
@@ -45,7 +48,7 @@ export async function judgeTimedSongs(
       ORDER BY RANDOM() LIMIT ${SONGS_PER_TICK}`,
     )
     .bind(config.communityId)
-    .all<{ post_id: Hex; result_json: string; verdict_key: string }>();
+    .all<{ post_id: Hex; result_json: string; verdict_key: string; lyrics_sha256: Hex }>();
   for (const row of results) {
     let lyrics;
     try {
@@ -53,6 +56,8 @@ export async function judgeTimedSongs(
     } catch {
       continue; // Its words cannot be read now: no verdict.
     }
+    // Corrected since: these words say nothing about the older alignment.
+    if (hashJson(lyrics) !== row.lyrics_sha256) continue;
     let verdict = "usable";
     try {
       publishedKaraokeManifest(
@@ -78,15 +83,21 @@ export async function judgeTimedSongs(
 }
 
 /** An alignment that was lost or cannot be read is never bought again, so its
- * song has no Karaoke either. */
-export async function songsWithoutKaraoke(db: D1Database, communityId: string) {
+ * song has no Karaoke either. One still running long after any send ended was
+ * cut off by a stop of the site: it may have been paid for, so it is lost too. */
+export async function songsWithoutKaraoke(
+  db: D1Database,
+  communityId: string,
+  nowMs: number,
+) {
   const { results } = await db
     .prepare(
       `SELECT DISTINCT a.post_id ${currentAlignments}
-      AND (a.state IN ('uncertain','unavailable') OR (a.state='complete' AND k.value='"unusable"'))
+      AND (a.state IN ('uncertain','unavailable')
+        OR (a.state='running' AND COALESCE(a.started_at,0)<=?) OR (a.state='complete' AND k.value='"unusable"'))
       ORDER BY a.post_id`,
     )
-    .bind(communityId)
+    .bind(communityId, nowMs - ALIGNMENT_RETRY_MS)
     .all<{ post_id: Hex }>();
   return results.map((row) => row.post_id);
 }

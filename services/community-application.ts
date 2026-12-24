@@ -2890,7 +2890,7 @@ async function communityFetchBusiness(
         catch { /* Fail closed when private Karaoke runtime inputs do not verify. */ }
       }
       const withoutKaraoke = privateKaraoke
-        ? await songsWithoutKaraoke(env.DB, config.communityId).catch(() => [])
+        ? await songsWithoutKaraoke(env.DB, config.communityId, (ports.now ?? Date.now)()).catch(() => [])
         : [];
       const capabilities: CommunityCapabilities = {
         ...(web2 ? {membership: false} : {}),
