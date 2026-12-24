@@ -12,28 +12,33 @@
  *    its answer counts, or Live stops although single questions would do.
  * 9. One order that never gets an answer hides a payment that was found.
  * 10. An order leaves the ledger, so its later payment is lost.
- * The routes, sessions, D1 and R2 are real. The two chain providers are a stand-in. */
+ * 11. The application or the installed runtime does not hand that question on.
+ * The application's handler, sessions, D1 and R2 are real. The two chain providers are a stand-in. */
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { test, type TestContext } from "node:test";
 import { decodeFunctionData, encodeAbiParameters, encodeFunctionResult, parseAbi, parseAbiParameters, type Hex } from "viem";
-import { CommunityError, hashText } from "../packages/community/common.ts";
-import { liveOrders, type LiveOrderQuote } from "../services/community-live-evidence.ts";
+import { hashText } from "../packages/community/common.ts";
+import { validateConfig } from "../packages/community/config-manifest.ts";
+import type { LiveOrderQuote } from "../services/community-live-evidence.ts";
 import { batchCall, batchCreatedTopic, request, type Order } from "../services/community-live-receipt.ts";
 import type { LiveStartAdmission } from "../services/community-live-start.ts";
-import { communityLiveApi } from "../services/community-live.ts";
+import { communityFetch, type CommunityDependencies, type CommunityEnv } from "../services/community-application.ts";
+import { firstSong } from "../services/first-song-profile.ts";
+import { withInstalledPaidLive } from "../services/live-paid-runtime.ts";
 import { createSwarmLiveTransport, publicationConfiguration } from "../services/community-live-swarm.ts";
-import { livePaidReaders } from "../services/live-paid-readers.ts";
+import { configuration as baseline } from "./fixtures/release-admission.ts";
 import { communityRuntime } from "./community-runtime.ts";
 
 const word = (s: string) => ("0x" + createHash("sha256").update(s).digest("hex")) as Hex;
 const wallet = (n: string) => "0x" + n.repeat(20);
 const host = wallet("11"), owner = wallet("22"), sponsor = wallet("33");
-const context = { communityId: word("community"), origin: "https://community.invalid" };
+const settings = validateConfig(baseline);
+const context = { communityId: settings.communityId, origin: settings.app.origin };
 const EXPIRED = 11, ACCEPTED_AT_ONCE = 4;
 
-async function community(t: TestContext, count = EXPIRED, reader?: (db: D1Database) => LiveStartAdmission) {
+async function community(t: TestContext, count = EXPIRED, providersOnline?: { urls: readonly [string, string]; wire: (url: string, init: RequestInit) => Promise<Response> }) {
   const runtime = await communityRuntime({ profiles: true });
   t.after(() => runtime.dispose());
   const { db, media } = runtime, now = Date.now();
@@ -65,7 +70,7 @@ async function community(t: TestContext, count = EXPIRED, reader?: (db: D1Databa
   // What the providers do with one question. Beyond their limit they refuse it.
   let asking = 0;
   const providers = { asked: [] as string[], paid: "", answer: (_order: string, _time: number): boolean => true };
-  const admission: LiveStartAdmission = reader?.(db) ?? {
+  const admission: LiveStartAdmission = {
     owner,
     async confirm(_binding, order) {
       const time = providers.asked.push(order) && providers.asked.filter((one) => one === order).length;
@@ -82,22 +87,30 @@ async function community(t: TestContext, count = EXPIRED, reader?: (db: D1Databa
   };
   const quote: LiveOrderQuote = async () => ({ chainId: 100, order: word("next order"), pricePerBlock: "209528",
     perChunk: String(209528n * 138240n), first: 10, last: 30, observedAtMs: Date.now(), expiresAtMs: Date.now() + 30_000 });
+  // The application's own handler. With providers, the runtime of an installed
+  // site builds the reader from their addresses.
+  const configuration = async () => settings;
+  const ports = {
+    deployment: { ...firstSong, origin: context.origin, posts: { ...firstSong.posts, address: settings.postsContract },
+      directoryProfile: { ...firstSong.directoryProfile, communityId: context.communityId,
+        directory: settings.directory, registry: settings.registry } },
+    configuration, freshConfiguration: configuration,
+  } as unknown as CommunityDependencies;
+  const application = { ...env, COMMUNITY_NAME: "Expired orders",
+    ...(providersOnline ? { LIVE_PAID_RPC_A: providersOnline.urls[0], LIVE_PAID_RPC_B: providersOnline.urls[1] } : {}),
+  } as unknown as CommunityEnv;
+  const releaseRuntime = () => ({ liveTransport }) as unknown as ReturnType<NonNullable<CommunityDependencies["releaseRuntime"]>>;
   const call = async (path: string, who: typeof payer, method = "GET", body?: string) => {
-    try {
-      const response = await communityLiveApi(new Request(context.origin + path, { method, body,
-        headers: { ...who.headers, ...(body ? { "content-type": "application/json" } : {}) } }), env, context,
-        (value, status = 200) => Response.json(value, { status }),
-        async () => ({ get config(): never { throw new Error("unexpected config access"); }, ports: { liveTransport } }),
-        Date.now, admission, quote);
-      return [response!.status, await response!.json()] as [number, Record<string, unknown>];
-    } catch (error) {
-      if (error instanceof CommunityError) return [error.status, { error: error.code }] as [number, Record<string, unknown>];
-      throw error;
-    }
+    const response = await communityFetch(new Request(context.origin + path, { method, body,
+      headers: { ...who.headers, ...(body ? { "content-type": "application/json" } : {}) } }), application,
+      // The stand-in for the providers has no prices, so the quote is given.
+      providersOnline ? { ...withInstalledPaidLive(path, application, ports, releaseRuntime, providersOnline.wire), liveOrderQuote: quote }
+        : { ...ports, releaseRuntime, liveStartAdmission: admission, liveOrderQuote: quote });
+    return [response.status, await response.json()] as [number, Record<string, unknown>];
   };
   const [status, created] = await call("/api/live/setup", musician, "POST",
     JSON.stringify({ requestId: "expired-orders-setup-1", title: "Evening broadcast" }));
-  assert.equal(status, 201);
+  assert.equal(status, 201, JSON.stringify(created));
   const fresh = (change: Partial<typeof providers>) =>
     Object.assign(providers, { asked: [], paid: "", answer: () => true }, change);
   return {
@@ -195,16 +208,16 @@ function chain() {
     return encodeFunctionResult({ abi, functionName: "aggregate3",
       result: answers.slice(0, fault === "short" ? -1 : undefined).map((returnData) => ({ success: true, returnData })) });
   }
-  const { source } = livePaidReaders({ endpoints: [...urls], now: Date.now, getIssuer: async () => null,
-    async fetchImpl(url, init) {
+  return {
+    urls, LATEST, FINAL, state,
+    async wire(url: string, init: RequestInit) {
+      // The node of the site knows no batch.
+      if (!urls.includes(new URL(url).origin as typeof urls[0])) return new Response(null, { status: 404 });
       state.requests++;
       const { id, method, params } = JSON.parse(String(init.body));
       await new Promise((resolve) => setTimeout(resolve, 5));
       return Response.json({ jsonrpc: "2.0", id, result: result(new URL(url).origin, method, params) });
-    } });
-  return {
-    urls, LATEST, FINAL, state,
-    reader: (db: D1Database) => liveOrders(db, owner, source).admission,
+    },
     pay: ({ setup, order }: { setup: string; order: string }, at: number, more: Partial<Paid> = {}) => {
       state.paid.push({ order: terms(setup, order), at, tx: word("tx" + order), ...more });
     },
@@ -213,7 +226,7 @@ function chain() {
 const nothing = [200, { setupId: null }];
 
 test("a thousand expired orders cost a few questions, and a late payment is still found", { timeout: 60_000 }, async (t) => {
-  const c = chain(), { expired, goLive, pay, orders } = await community(t, 1_000, c.reader);
+  const c = chain(), { expired, goLive, pay, orders } = await community(t, 1_000, c);
   assert.deepEqual(await goLive(), nothing);
   assert.ok(c.state.requests <= 30, `${c.state.requests} requests`);
   // Mined a moment ago: the newest block has it, the safe one does not.
@@ -224,7 +237,7 @@ test("a thousand expired orders cost a few questions, and a late payment is stil
 });
 
 test("what only one provider says is unknown, never unpaid", { timeout: 60_000 }, async (t) => {
-  const c = chain(), { expired, goLive, pay, orders } = await community(t, 20, c.reader);
+  const c = chain(), { expired, goLive, pay, orders } = await community(t, 20, c);
   c.pay(expired[3]!, 100, { only: c.urls[1] });
   assert.deepEqual(await goLive(), unavailable);
   assert.deepEqual(await pay(), unavailable);
@@ -234,7 +247,7 @@ test("what only one provider says is unknown, never unpaid", { timeout: 60_000 }
 });
 
 test("without a good bundle every order is asked about on its own", { timeout: 60_000 }, async (t) => {
-  const c = chain(), { expired, goLive, pay } = await community(t, 7, c.reader);
+  const c = chain(), { expired, goLive, pay } = await community(t, 7, c);
   for (const fault of ["silent", "other chain", "other block", "short"] as const) {
     c.state.bundle = fault;
     c.state.requests = 0;
@@ -247,7 +260,7 @@ test("without a good bundle every order is asked about on its own", { timeout: 6
 });
 
 test("an order without an answer holds back a new payment and nothing else", { timeout: 60_000 }, async (t) => {
-  const c = chain(), { expired, goLive, pay } = await community(t, 20, c.reader);
+  const c = chain(), { expired, goLive, pay } = await community(t, 20, c);
   c.pay(expired[0]!, 100, { silent: true });
   assert.deepEqual(await goLive(), unavailable);
   assert.deepEqual(await pay(), unavailable);
