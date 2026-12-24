@@ -127,7 +127,7 @@ test("actual hosted Web2 enrollment installs before registration and resumes in 
     // Setup cannot continue until domain control is proven.
     await expect(heading("Domains")).toBeVisible();
     await layout("addresses");
-    await expect(page.getByText("Domain", { exact: true })).toBeVisible();
+    await expect(page.getByText("Web2 domain", { exact: true })).toBeVisible();
     await expect(page.getByText(/\.eth|Handshake/)).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Continue", exact: true })).toBeDisabled();
 
