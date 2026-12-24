@@ -43,6 +43,8 @@ export interface FeedActivity {
   readonly id: "study" | "karaoke" | "dance";
   readonly label: string;
   readonly open: () => void;
+  /** What it can win now. */
+  readonly rewards?: readonly { readonly label: string }[];
 }
 
 export interface FeedAuthor {
@@ -127,6 +129,7 @@ function FeedVideo(props: {
       setRefused(false);
     },
   );
+  const rewards = () => props.activities.flatMap((activity) => activity.rewards ?? []);
   const muted = () => refused() || (props.context.muted() ?? true);
   // The menu runs an action only after it has closed. Safari blocks a page that
   // opens that late, so Report acts on the event that the menu itself acts on:
@@ -290,6 +293,23 @@ function FeedVideo(props: {
             >
               {props.item.title}
             </button>
+            <Show when={rewards().length > 0}>
+              <button
+                type="button"
+                aria-label={`Rewards for ${props.item.title}`}
+                class="pointer-events-auto flex cursor-pointer gap-1 rounded-full pt-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                data-feed-rewards
+                onClick={() => props.onSong()}
+              >
+                <For each={rewards()}>
+                  {(reward) => (
+                    <span class="inline-flex h-7 items-center rounded-full bg-black/60 px-2 text-sm font-semibold leading-5 text-warning">
+                      {reward.label}
+                    </span>
+                  )}
+                </For>
+              </button>
+            </Show>
           </div>
           <Show when={!desktop()}>
             <div class="absolute bottom-[calc(5rem+env(safe-area-inset-bottom,0px))] right-4 z-40">
