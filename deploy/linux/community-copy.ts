@@ -293,8 +293,10 @@ export async function writeCommunityCopy(input: {
       for (let blob; (blob = late.shift());) { await add(blob.name, blob.file); copied.add(blob.id); }
       await refuseUnfinished(state); // One can have begun without the lock of setup.
       // A file of another length is copied as it is, because it is all there is.
-      const notComplete = [...new Map([...named].flatMap(([id, { object, size: length }]) => lost(id) ? [[object, "its file is missing on the server"] as const]
-        : lengths.get(id) !== length ? [[object, "its file has another length than the index says"] as const] : []))].map(([object, reason]) => ({ object, reason }));
+      const notComplete = [...new Map([...named].flatMap(([id, { object, size: length }]): [string, string][] =>
+        lost(id) ? [[object, "its file is missing on the server"]]
+          : lengths.get(id) !== length ? [[object, "its file has another length than the index says"]] : []))]
+        .map(([object, reason]) => ({ object, reason }));
       return await writer.finish({ files: count, databases: databases.length, objects: copied.size, notComplete, leftOut: [...leftOut, ...removed] });
     }
   } finally {

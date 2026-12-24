@@ -26,8 +26,9 @@ function rows(file: string, sql: string) {
 test("old broadcasts end, their paid orders stay used, and open payouts wait for a person", async (t) => {
   const file = join(await folder(t), "community.sqlite");
   const db = new DatabaseSync(file);
-  db.exec("PRAGMA foreign_keys=OFF");
+  db.exec("CREATE TABLE setup_schema(version INTEGER)");
   for (const name of ["0011_manual_rewards.sql", "0029_live.sql", "0031_live_paid_orders.sql"]) db.exec(await migration(name));
+  db.exec("PRAGMA foreign_keys=OFF"); // The migrations turn it on, and members are not part of this test.
   const broadcast = db.prepare(`INSERT INTO live_broadcasts(community_id,broadcast_id,setup_id,account_id,post_id,slug,
     admission_state,broadcast_json,created_at_ms,updated_at_ms) VALUES('c',?1,?1,'a',?1,?1,?2,?3,1,1)`);
   broadcast.run("live", "live", JSON.stringify({ id: "live", state: "live" }));
