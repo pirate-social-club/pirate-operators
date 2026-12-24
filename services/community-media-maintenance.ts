@@ -11,6 +11,7 @@ import {
 } from "../packages/community-media/contracts.ts";
 import {
   awaitsPosting,
+  droppedReason,
   failedLimit,
   MAX_ATTEMPTS,
   MediaError,
@@ -133,6 +134,26 @@ async function saveRecovery(
     )
       return null;
     throw error;
+  }
+}
+
+/** Deletes the files of failed ones that are not kept for another try. Saved
+ * first, so that a retry is refused before anything is gone, and what could not be
+ * deleted is tried again by the next sweep. */
+export async function dropFailedFiles(service: CommunityMedia) {
+  for (const failed of await service.ports.repository.spareFailedFiles()) {
+    const dropped = failed.filesDropped
+      ? failed
+      : await saveRecovery(service, failed, { filesDropped: true, error: droppedReason(failed) });
+    if (!dropped) continue;
+    try {
+      await service.ports.bucket.delete(
+        [dropped.sourceKey, dropped.renditionKey].filter((key) => key !== undefined),
+      );
+    } catch {
+      continue;
+    }
+    await saveRecovery(service, dropped, { sourceKey: undefined, renditionKey: undefined });
   }
 }
 
@@ -352,7 +373,8 @@ export async function recoverCommunityMedia(
   // Asked for by their turn and not by this page of rows, so a free place is
   // used at once, however many videos there are.
   wakes.push(...await service.ports.repository.storageTurns(
-    service.ports.now(), TURNS_AT_ONCE, service.ports.quota));
+    service.ports.now(), TURNS_AT_ONCE, await service.places()));
+  await dropFailedFiles(service);
   // One key per row. A failed deletion remains eligible next sweep.
   if (disposable.size)
     await service.ports.bucket.delete([...disposable]).catch(() => {});

@@ -112,6 +112,7 @@ export class CommunityPrivateDance {
      * no per-member grant. Other runtimes stay undecided without an override. */
     video?: CommunityMediaPorts["video"];
     room?: CommunityMediaPorts["room"];
+    owner?: CommunityMediaPorts["owner"];
     publicPosting?: CommunityMediaPorts["publicPosting"];
     onRoutineReady?: CommunityMediaPorts["onRoutineReady"];
     enqueue(job: PrivateMediaJob, options?: { delaySeconds: number }): Promise<void>;
@@ -170,6 +171,7 @@ export class CommunityPrivateDance {
       },
       video: input.video,
       room: input.room,
+      owner: input.owner,
       publicPosting:
         input.publicPosting ??
         (input.privateV2
@@ -566,7 +568,10 @@ export function createPrivatePracticeDance(input:{db:D1Database;bucket:R2Bucket;
     privateV2:catalogue,source3,current:input.current,active:actor=>catalogue.active(actor),
     song:input.song ?? ((key,revision)=>catalogue.publishedSong(key,revision)),songByPostId:input.songByPostId,
     reservation:(actor,intent,song)=>source3.reservation(actor,intent,song),preview:(actor,media)=>source3.preview(actor,media),
-    video:input.video,room:input.room,publicPosting:input.publicPosting,verdictPublisher:input.verdictPublisher,
+    video:input.video,room:input.room,
+    owner:async()=>(await input.db.prepare("SELECT account_id FROM credential_bindings WHERE namespace='moss' AND network=6343 AND subject=?")
+      .bind(capturedConfig.controller.toLowerCase()).first<{account_id:string}>())?.account_id,
+    publicPosting:input.publicPosting,verdictPublisher:input.verdictPublisher,
     allowLocalSimulatedVerdictPublisher:input.allowLocalSimulatedVerdictPublisher,
     onRoutineReady:async media=>{
       await input.current?.();
