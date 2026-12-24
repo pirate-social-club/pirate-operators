@@ -114,7 +114,7 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
   let storage: Awaited<ReturnType<typeof communityStorageHost>> | undefined;
   let listener: Awaited<ReturnType<typeof listenCommunityRelease>> | undefined;
   let startLocal: (() => Promise<void>) | undefined;
-  let replaceStorage: (() => Promise<void>) | undefined;
+  let replaceStorage: ((again?: { last: number }) => Promise<void>) | undefined;
   const close = async () => {
     await listener?.close();
     await local?.close();
@@ -712,17 +712,20 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
       assert.equal((await vault.checkAndSave({requestId:crypto.randomUUID().replaceAll("-",""), token, baseGeneration:null})).state, "saved");
       // The site came back without its token, and the bucket is gone with the songs' files.
       // Setup stores the community's own configuration again, so that one stays.
-      replaceStorage = async () => {
-        for (const { uri } of sentPins) c.contents.delete(uri.slice(7));
+      // `again`: it came back once more, from a copy with that many tokens, and
+      // its bucket of then still exists.
+      replaceStorage = async (again) => {
+        if (!again) for (const { uri } of sentPins) c.contents.delete(uri.slice(7));
         const directory = host.root + "/community-media-vault";
-        await rename(directory, directory + "-lost");
+        await rename(directory, directory + "-lost" + (again?.last ?? ""));
         await mkdir(directory, { mode: 0o700 });
-        await writeFile(directory + "/returned-tokens.json", JSON.stringify({ schema: "pirate.community-media-returned-tokens/1", last: 0, roots: ["bafyold"] }), { mode: 0o600 });
+        await writeFile(directory + "/returned-tokens.json", JSON.stringify({ schema: "pirate.community-media-returned-tokens/1", last: again?.last ?? 0, roots: [again ? [...c.contents.keys()][0] : "bafyold"] }), { mode: 0o600 });
         vault = await openVault();
         token = crypto.randomUUID();
         const asked = { requestId: crypto.randomUUID().replaceAll("-", ""), token, baseGeneration: null };
-        assert.deepEqual(await vault.checkAndSave(asked), { state: "other-bucket" });
-        assert.equal((await vault.checkAndSave({ ...asked, oldStorageGone: true })).state, "saved");
+        if (!again) assert.deepEqual(await vault.checkAndSave(asked), { state: "other-bucket" });
+        assert.equal((await vault.checkAndSave({ ...asked, ...(again ? {} : { oldStorageGone: true }) })).state, "saved");
+        assert.equal(await vault.goneThrough(), again ? 0 : 1);
         await startLocal!();
       };
       const readbackKeyFile = host.root + "/fixture-readback.key";
@@ -1055,7 +1058,7 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
       publish,
       reserve,
       restartLocalPinner: startLocal,
-      replaceStorage: async () => { assert(replaceStorage); await replaceStorage(); },
+      replaceStorage: async (again?: { last: number }) => { assert(replaceStorage); await replaceStorage(again); },
       /** Installs a permission for another window everywhere the first one was,
        * as a renewal does. The owner signs it for the present configuration. */
       async installOwnerWindow(window: { validFrom: number; expiresAt: number }) {
@@ -1085,6 +1088,16 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
       async localPin(jobId: string, role: "audio" | "lyrics" | "post_manifest") {
         assert(local);
         return local.journal(pinOperationId(ownerReleaseKey(installed.grant, jobId), role));
+      },
+      /** That service's own journal, to put it back to what an older copy had. */
+      pinJournal<T>(use: (journal: DatabaseSync) => T): T {
+        assert(storage);
+        const journal = new DatabaseSync(storage.root + "/community-pin-journal/pin-journal.sqlite");
+        try {
+          return use(journal);
+        } finally {
+          journal.close();
+        }
       },
       /** The budget that service holds for one file of a song, read only. */
       async localPinHolds(jobId: string, role: "audio" | "lyrics" | "post_manifest") {

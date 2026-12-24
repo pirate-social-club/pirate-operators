@@ -91,6 +91,7 @@ import {
 } from "../packages/community/web2-installation-readback.ts";
 import { includedWeb2Configuration, notYetSafe } from "./community-included-configuration.ts";
 import { postGone, restoreReplacedPosts } from "./replaced-posts.ts";
+import { passLostPosts } from "./feed-past-lost-posts.ts";
 import { endUnsentPosts } from "./unsent-posts.ts";
 import { recoverableWeb2Registration } from "../packages/community-setup/linux-web2-profile.ts";
 import type { Web2CommunityConfig } from "../packages/community/web2-config-manifest.ts";
@@ -3961,6 +3962,11 @@ async function maintainWeb2Community(
             // Without an answer nothing is decided, and the next tick asks again.
             filesLost = async (jobId: string) => !!release.communityStorage && !!release.ownerGrant &&
               (await managedRequest(release.client, FILES_LOST_PATH, "release_files_lost", { jobId })).body.lost === true,
+            manifestLost = async (manifestUri: string, postedAt: number) => {
+              if (!release.communityStorage || !release.ownerGrant) return { lost: false, known: false };
+              const { body } = await managedRequest(release.client, FILES_LOST_PATH, "release_files_lost", { manifestUri, postedAt });
+              return { lost: body.lost === true, known: body.known === true };
+            },
             clock = env.CLOCK_NOW ?? ports.now,
             history = ports.publicReads?.configurationHistory,
             danceVerifier = env.DANCE_PRIVATE_V2_SOURCE_JSON
@@ -3971,6 +3977,7 @@ async function maintainWeb2Community(
             () => restoreReplacedPosts(posting, { clock, history, danceVerifier, filesLost, transport: ports.publicReads?.transport }),
             () => endUnsentPosts(posting, clock, filesLost, ports.publicReads?.transport),
             () => freeOutdatedNonce(posting, { clock, history, danceVerifier }),
+            async () => ports.publicReads && passLostPosts(posting, ports.publicReads, manifestLost, clock),
           ])
             await work().catch((error: unknown) => errors.push(error));
           if (errors.length > 1) throw new AggregateError(errors, "lost_posts_failed");

@@ -243,9 +243,9 @@ async function comeBack(t: TestContext, f: Awaited<ReturnType<typeof setup>>, re
   f.provider.elsewhere = gone!.uri.slice(7);
   const copied = new DatabaseSync(journal);
   copied.exec("PRAGMA journal_mode=DELETE"); // As the copy does.
-  const stored = (id: string, pin: typeof kept) => copied.prepare("INSERT INTO funded_pins VALUES(?,'r','g',?,'confirmed',NULL,NULL,1)").run(id, JSON.stringify(pin));
+  const stored = (id: string, pin: typeof kept) => copied.prepare("INSERT OR IGNORE INTO funded_pins VALUES(?,'r','g',?,'confirmed',NULL,NULL,1)").run(id, JSON.stringify(pin));
   stored("gone", gone);
-  copied.exec("INSERT INTO video_pin_removals VALUES('gone',1)");
+  copied.exec("INSERT OR IGNORE INTO video_pin_removals VALUES('gone',1)");
   if (!replaced) stored("kept", kept);
   copied.close();
   if (replaced) {
@@ -299,7 +299,8 @@ for (const replaced of [true, false])
 // Ways to fail: the word of the owner is taken although the token sees the files; the
 // new token gets the number of an old one, so the new bucket is asked to remove an old
 // file; the removal waits for ever, or is noted as if the file were gone; the owner
-// never reads which file stays; a restart forgets the choice.
+// never reads which file stays; a restart forgets the choice; after a second return
+// a token gets the number that was given up.
 test("an owner without the old bucket goes on with another one, and a removal there ends as impossible", async (t) => {
   const f = await setup(t);
   assert.equal((await f.run()).status, 200);
@@ -325,6 +326,11 @@ test("an owner without the old bucket goes on with another one, and a removal th
   const again = await openCommunityMediaVault({ stateRoot, lease: f.lease, channel: f.channel, keyRef: "community-media", keyGeneration: 1, installationId, send: f.send });
   assert.equal(await again.goneThrough(), 1);
   await assert.rejects(again.useToken(async () => {}, 1), /media_storage_bucket_gone/);
+
+  // Lost once more, before the new bucket had a file. Number 1 stays given up.
+  await (await openCommunityPinExecutor({ stateRoot, lease: f.lease, vault: again, installationId, send: f.send })).close();
+  const second = await comeBack(t, { ...f, journalPath: join(stateRoot, "community-pin-journal/pin-journal.sqlite") }, false);
+  assert.deepEqual(await save(second.vault, "offline-fixture", null), { state: "saved", generation: 3, recovered: false });
 });
 
 test("the word of the owner does not count if the token sees the files of the lost site", async (t) => {

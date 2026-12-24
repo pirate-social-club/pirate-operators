@@ -33,6 +33,45 @@ export const openRemoval = async (db: D1Database, uri: string, now: number) => a
    WHERE json_extract(f.intent_json,'$.uri')=? AND (r.completed=0 OR u.sent_at>?)`,
 ).bind(uri, now - LATE_ADD_MS).first() !== null;
 
+/** The highest token number whose bucket the owner has given up, or 0. The vault
+ * is in no copy, so this journal keeps it for a later return. `here`: it was given
+ * up on this server, so the site has been in no later bucket than the present one. */
+export async function bucketsGone(db: D1Database, input: Pick<CommunityPinExecutorInputs, "vault" | "now">) {
+  const here = await input.vault.goneThrough(), kept = () => db
+    .prepare("SELECT through,noted_at FROM pin_buckets_gone ORDER BY through DESC LIMIT 1").first<{ through: number; noted_at: number }>();
+  let noted = await kept();
+  if (here > (noted?.through ?? 0)) {
+    // Before the first file, so before every post, of the new bucket.
+    await db.prepare("INSERT INTO pin_buckets_gone(through,noted_at) VALUES(?,?) ON CONFLICT DO NOTHING")
+      .bind(here, (input.now ?? Date.now)()).run();
+    noted = await kept();
+  }
+  return { through: noted?.through ?? 0, notedAt: noted?.noted_at ?? 0, here: here > 0 && here === noted?.through };
+}
+
+/** The clocks of the server and of the chain may differ by this much. */
+const CLOCKS_MS = 10 * 60_000;
+
+/** Whether the manifest of a post on the chain was in a bucket that is gone. This
+ * service stores every manifest before its post is sent, so one that it never sent
+ * was stored by a lost site after the copy was made: `known` is false. If the site
+ * was lost once more since then, only the time of the post tells which bucket that
+ * was. One that was sent to a later bucket is not lost, however long it cannot be
+ * read. */
+async function manifestLost(db: D1Database, input: CommunityPinExecutorInputs, uri: string, postedAt: number) {
+  const { through, notedAt, here } = await bucketsGone(db, input);
+  if (!through) return { lost: false, known: false };
+  // Only a record of the first lost site can lack its token number.
+  const row = await db.prepare(
+    `SELECT count(*) AS sent,max(COALESCE(c.generation,0)) AS latest
+     FROM funded_pins f LEFT JOIN pin_credentials c ON c.operation_id=f.operation_id
+     WHERE f.state<>'prepared' AND json_extract(f.intent_json,'$.uri')=?`,
+  ).bind(uri).first<{ sent: number; latest: number | null }>();
+  return row!.sent
+    ? { lost: row!.latest! <= through, known: true }
+    : { lost: here || postedAt * 1000 < notedAt - CLOCKS_MS, known: false };
+}
+
 /** Whether a file of this song was in a bucket that is gone. Such a song can
  * never be posted whole. Reads only this service's own records. */
 export async function songFilesLost(
@@ -43,8 +82,15 @@ export async function songFilesLost(
 ) {
   const { body } = await authorizeServiceRequest(db, await jsonBody(request), "release_files_lost",
     authority.origin, authority.pairings, authority.currentConfiguration);
+  if ("manifestUri" in body) {
+    exact(body, ["manifestUri", "postedAt"]);
+    const { postedAt } = body;
+    insist(typeof postedAt === "number" && Number.isSafeInteger(postedAt) && postedAt > 0, "invalid_request");
+    return Response.json(await manifestLost(db, input, ipfsUri(body.manifestUri), postedAt), { headers: { "cache-control": "no-store" } });
+  }
   exact(body, ["jobId"]);
-  const jobId = text(body.jobId, 128), gone = await input.vault.goneThrough();
+  const { through: gone } = await bucketsGone(db, input);
+  const jobId = text(body.jobId, 128);
   const lost = gone > 0 && await db.prepare(
     `SELECT 1 FROM funded_pins f JOIN pin_credentials c ON c.operation_id=f.operation_id
      WHERE f.grant_hash=? AND f.state<>'prepared' AND c.generation<=?`,
