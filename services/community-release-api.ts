@@ -70,8 +70,8 @@ export async function communityReleaseApi(
   ready: () => Promise<ReleaseRuntime>,
   reply: (body: unknown, status?: number) => Response,
   recoverOriginal:()=>Promise<ReleaseRuntime> = ready,
-  /** Whether jobs wait until this new community is in a safe block. */
-  awaitsSafe: () => Promise<boolean> = async () => false,
+  /** Whether posts wait until this new community is in a safe block. */
+  postingWaits: () => Promise<boolean> = async () => false,
 ) {
   const room = () => mediaRoom(env.COMMUNITY_PIN_SERVICE, context.origin);
   const url = new URL(request.url),
@@ -217,7 +217,7 @@ export async function communityReleaseApi(
     // open: saved, not shown yet, and never to be posted again.
     const posted = (!obligation || obligation.state!=="complete") && await isOutdatedPosted(env.DB,id);
     // Asked only while nothing has started the song: usually that is seconds.
-    const waitsForBlock = !owned.attempts && !owned.error_code && await awaitsSafe().catch(() => false);
+    const waitsForBlock = !owned.attempts && !owned.error_code && await postingWaits().catch(() => false);
     const view: CommunityJobView = {
       schema: "pirate.publication-job-view/1",
       jobId: owned.job_id,

@@ -89,6 +89,7 @@ import {
   installationReadbackTypedData,
 } from "../packages/community/web2-installation-readback.ts";
 import { includedWeb2Configuration, notYetSafe } from "./community-included-configuration.ts";
+import { knownReplaced, postingOnInclusion, registrationSettled, relyOn, reliedBlockReplaced, sayRegistrationReplaced } from "./posting-reliance.ts";
 import { recoverableWeb2Registration } from "../packages/community-setup/linux-web2-profile.ts";
 import type { Web2CommunityConfig } from "../packages/community/web2-config-manifest.ts";
 import {
@@ -412,8 +413,12 @@ export interface CommunityDependencies {
     ports: AuthorityRecoveryPorts;
   };
   configuration(): Promise<CommunityConfig>;
-  /** Whether this community is in a block that is not safe yet, so that no job may start. */
+  /** Whether this community is in a block that is not safe yet. */
   awaitsSafe?(): Promise<boolean>;
+  /** Whether posts wait for the safe block, because the block they could stand on was replaced. */
+  postingWaits?(): Promise<boolean>;
+  /** Whether the last configuration read stands on a block that is not safe yet. */
+  onInclusion?(): boolean;
   /** The configuration at a safe block alone, for signed evidence. */
   settledConfiguration?(): Promise<CommunityConfig>;
   verifyLogin: VerifyLogin;
@@ -833,6 +838,7 @@ function web2PrivateDanceV2Factory(
   publicReads: PublicReadPorts,
   freshConfig: () => Promise<CommunityConfig>,
   now?: () => number,
+  onInclusion?: () => boolean,
 ) {
   return async (config: CommunityConfig, opened = false, justRead = false) => {
     const currentProfile = communityPrivatePractice(env, deployment);
@@ -879,7 +885,7 @@ function web2PrivateDanceV2Factory(
     const video: NonNullable<CommunityMediaPorts["video"]> = {
       reads:publicReads,
       currentConfiguration:checkedConfig,
-      posting:()=>firstSongRuntime(env,captured,freshConfig,deployment).posting,
+      posting:()=>firstSongRuntime(env,captured,freshConfig,deployment,onInclusion).posting,
       publishingAvailable() {
         if (!env.COMMUNITY_PIN_SERVICE || !env.OWNER_GRANT_JSON || !env.OWNER_AUTHORIZATION_JSON)
           return false;
@@ -955,12 +961,13 @@ function web2PrivateDanceV2Factory(
 }
 /** `opening` says what a first installation may do before safe has reached its
  * registration or first activation. `included` serves it from the block it is
- * in. `settled` refuses until it is safe, so that a job is tried again instead
- * of acting on the configuration before it. */
+ * in. `posting` does so for a song or video too, unless that block was replaced.
+ * `settled` refuses until it is safe, so that a job is tried again instead of
+ * acting on the configuration before it. */
 function dependencies(
   env: CommunityEnv,
   timing = new RequestTiming(),
-  opening: "included" | "settled" = "settled",
+  opening: "included" | "posting" | "settled" = "settled",
   /** Asked only when the safe block is too old: whether this request may go on
    * while the chain is only slow to confirm. */
   slowAllowed: () => Promise<boolean> = async () => false,
@@ -980,6 +987,8 @@ function dependencies(
     history: CommunityConfig[];
     /** Read above the safe block. Nothing durable may keep its block. */
     provisional?: true;
+    /** The registration has left the block that the signed plan names. */
+    moved?: true;
     /** For its own request only: read while the chain was slow, or before a
      * first installation has its activities. */
     once?: true;
@@ -1053,6 +1062,9 @@ function dependencies(
         retireCommunity(env.PUBLIC_RESULTS, deployment.directoryProfile.communityId, startedAt!);
     }
     const web2 = isWeb2Deployment(deployment) && !!env.NATIVE_APPLICATION_ORIGINAL_JSON;
+    const communityId = deployment.directoryProfile.communityId;
+    // Asked before the read is used, by posts and by every tick.
+    const replaced = web2 && opening !== "included" && await reliedBlockReplaced(client, communityId);
     // The activities are bound once the owner has approved them. Until safe has
     // that revision, it still answers with the one before.
     const behind = settled ? !!privatePractice && settled.history.length === 1 : notYetSafe(refusal);
@@ -1061,15 +1073,19 @@ function dependencies(
         env, deployment, client, transport, cache: setupConfigurationBytes, privatePractice,
         dancePolicy: config => resolveWeb2PrivateDanceV2Inputs(env, config, ordinaryPublicReads)?.policy,
       }).catch((error: unknown) => {
-        if (settled && opening === "settled") throw error;
+        if (settled && opening !== "included") throw error;
         return undefined;
       });
       if (included) {
-        insist(opening === "included", "community_registration_confirming", 503);
-        const { observed } = included;
+        const { observed, moved, log } = included;
+        if (moved) sayRegistrationReplaced();
+        insist(opening === "included" || (opening === "posting" && !moved && !replaced),
+          "community_registration_confirming", 503);
+        if (opening === "posting") relyOn(communityId, log);
         return {
           history: [...observed.history],
           provisional: true,
+          ...(moved ? { moved: true as const } : {}),
           web2Registration: {
             profile: parseWeb2ProfileDocument(deployment.directoryProfile),
             through: observed.blockNumber,
@@ -1080,12 +1096,19 @@ function dependencies(
       }
     }
     if (!settled) throw refusal;
+    insist(!replaced || !behind, "community_registration_confirming", 503);
+    if (web2 && !behind) registrationSettled(communityId);
     return web2 && behind ? { ...settled, once: true } : settled;
   };
-  const readOrReuse = () =>
-    isWeb2Deployment(deployment) && env.PUBLIC_RESULTS
+  let inclusion = false;
+  const readOrReuse = async () => {
+    const read = await (isWeb2Deployment(deployment) && env.PUBLIC_RESULTS
       ? reusedAuthority(env.PUBLIC_RESULTS, deployment.directoryProfile.communityId, kept, readHistorySnapshot)
-      : readHistorySnapshot();
+      : readHistorySnapshot());
+    inclusion = !!read.provisional;
+    return read;
+  };
+  const onInclusion = () => inclusion;
   const readHistory = async (): Promise<CommunityConfig[]> =>
     (await readOrReuse()).history;
   let historySnapshot: Promise<HistoryRead> | undefined;
@@ -1153,6 +1176,8 @@ function dependencies(
               privatePractice,
               ordinaryPublicReads,
               async () => (await readHistory()).at(-1)!,
+              undefined,
+              onInclusion,
             )
           : undefined
       : communityPrivateDanceDefaults(env, {
@@ -1164,6 +1189,11 @@ function dependencies(
       return (await configurationHistory()).at(-1)!;
     },
     awaitsSafe: async () => !!(await loadHistorySnapshot()).provisional,
+    postingWaits: async () => {
+      const read = await loadHistorySnapshot();
+      return !!read.provisional && (!!read.moved || knownReplaced(deployment.directoryProfile.communityId));
+    },
+    onInclusion,
     onlySlow: () => slow,
     settledConfiguration: async () => (await readSettledSnapshot()).history.at(-1)!,
     publicReads: ordinaryPublicReads,
@@ -1538,7 +1568,9 @@ async function communityFetchBusiness(
       const held = await runningDeliveryConfiguration(request, env.DB, context.communityId);
       const config = held ? checkedConfiguration(held) : await configuration(true);
       const runtime = ports.releaseRuntime?.(config) ??
-        firstSongRuntime(env, config, () => configuration(true), deployment);
+        firstSongRuntime(env, config, () => configuration(true), deployment,
+          // What a running delivery has read is not read here again.
+          () => !!ports.onInclusion?.() || (!!held && postingOnInclusion(context.communityId)));
       insist(runtime.catalog, "canonical_community_unconfigured", 503);
       return communityCanonicalFetch(request, runtime.catalog, local ? "community-pinner" : "managed", config);
     }
@@ -1669,7 +1701,7 @@ async function communityFetchBusiness(
         : () => Promise.resolve(config);
       const runtime =
         ports.releaseRuntime?.(config) ??
-        firstSongRuntime(env, config, currentConfig, deployment);
+        firstSongRuntime(env, config, currentConfig, deployment, ports.onInclusion);
       const checks: Promise<unknown>[] = [];
       if (ownerOnly(config.policies.admission)) {
         insist(runtime.release.ownerGrant, "owner_grant_unavailable", 503);
@@ -1741,7 +1773,7 @@ async function communityFetchBusiness(
         if (ownerOnly(config.policies.admission)) {
           const runtime =
             ports.releaseRuntime?.(config) ??
-            firstSongRuntime(env, config, freshAuthority(ports,deployment),deployment);
+            firstSongRuntime(env, config, freshAuthority(ports,deployment),deployment,ports.onInclusion);
           await requireAuthorizedOwner(
             runtime.ownerAuthorization,
             config,
@@ -2507,7 +2539,7 @@ async function communityFetchBusiness(
       const config = await timing.measure("live_configuration", () => configuration(true));
       const runtime =
         ports.releaseRuntime?.(config) ??
-        firstSongRuntime(env, config, freshAuthority(ports,deployment),deployment);
+        firstSongRuntime(env, config, freshAuthority(ports,deployment),deployment,ports.onInclusion);
       writer = runtime.liveTransport;
       return { config, ports: runtime };
     }, ports.now, paidStart, ports.liveOrderQuote);
@@ -2527,11 +2559,11 @@ async function communityFetchBusiness(
       async()=>{
         // Authenticated owned uncertain jobs may wake original reconciliation.
         // Their driver enforces live eligibility only at NEW-effect boundaries.
-        const config=await configuration(true),runtime=ports.releaseRuntime?.(config) ?? firstSongRuntime(env,config,freshAuthority(ports,deployment),deployment);
+        const config=await configuration(true),runtime=ports.releaseRuntime?.(config) ?? firstSongRuntime(env,config,freshAuthority(ports,deployment),deployment,ports.onInclusion);
         if(web2) insist(canonical(await configuration(true))===canonical(config),"community_authority_changed",409);
         return {config,ports:runtime};
       },
-      async () => !!(await ports.awaitsSafe?.()),
+      async () => !!(await ports.postingWaits?.()),
     );
     if (release) return release;
     // A loopback challenge can prove that a just restarted process loaded
@@ -4015,6 +4047,7 @@ function withWeb2Dance(
         resolvedReads,
         freshAuthority(ports, deployment),
         ports.now,
+        ports.onInclusion,
       ),
     };
   }
@@ -4028,7 +4061,9 @@ export async function communityQueue(
   provided?: CommunityDependencies,
 ) {
   const deployment=provided?.deployment??deploymentProfile(env);
-  let ports = provided ?? dependencies(env);
+  // Only a song or a public video goes on while a new community is not in a
+  // safe block. Everything else of this queue, and every tick, waits for it.
+  let ports = provided ?? dependencies(env, undefined, "posting");
   const web2 = isWeb2Deployment(deployment);
   const queuePractice = communityPrivatePractice(env, deployment);
   ports = withWeb2Dance(env, deployment, queuePractice, ports);
@@ -4056,6 +4091,9 @@ export async function communityQueue(
       }
       const activeConfig = config!;
       if (job.kind === "community-media/1") {
+        insist(!ports.onInclusion?.() || await env.DB.prepare(
+          "SELECT 1 FROM community_media WHERE id=? AND community_id=? AND purpose='public-feed'",
+        ).bind(job.mediaId, activeConfig.communityId).first(), "community_registration_confirming", 503);
         const web2PrivateDance =
           web2 &&
           !!communityPrivatePractice(env, deployment)?.activities.dance &&
@@ -4089,7 +4127,7 @@ export async function communityQueue(
       } else {
         publication ??=
           ports.releaseRuntime?.(activeConfig) ??
-          firstSongRuntime(env, activeConfig, freshAuthority(ports,deployment),deployment);
+          firstSongRuntime(env, activeConfig, freshAuthority(ports,deployment),deployment,ports.onInclusion);
         const phase = await runCommunityJob(publication, env.JOBS, job.jobId, job.revision,
           web2 ? { configuration: activeConfig } : undefined);
         if (phase === "published") invalidateFirstSongReadiness(env.DB);
@@ -4105,7 +4143,8 @@ export async function communityQueue(
       message.retry({ delaySeconds });
     }
   }
-  if (publishedJobs.length && config)
+  // Dance and Karaoke of the new song are set up by a tick, once it is safe.
+  if (publishedJobs.length && config && !ports.onInclusion?.())
     await Promise.all([
       enableWeb2Dance(env, deployment, ports, config, provided, publishedJobs),
       alignWeb2Karaoke(env, deployment, ports, config),

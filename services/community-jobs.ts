@@ -32,9 +32,11 @@ import { permissionGate, waitForPermission, watchPermission } from "./publicatio
 import { reportPostTiming, StageTimes, timingCode } from "./post-timing.ts";
 
 // Each catalog poll also rechecks Directory authority, but is never a paid
-// lookup. The faster cadence covers about the first minute, counted in parks
-// across the whole job so that it stays bounded after a restart.
-const EARLY_CATALOG_SECONDS = 5;
+// lookup. The recognition service itself holds an undecided answer for some
+// seconds, so the pause between two looks is only the time in which nobody
+// looks. The faster cadence is counted in parks across the whole job so that it
+// stays bounded after a restart, and while the service refuses at once.
+const EARLY_CATALOG_SECONDS = 1;
 const EARLY_CATALOG_PARKS = 12;
 const CATALOG_POLL_SECONDS = 15;
 // One entry per status-only check of the same original operation. Once these

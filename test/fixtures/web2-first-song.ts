@@ -343,7 +343,10 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
     };
     let clockOffsetMs = 0;
     const clockNow = () => Date.now() + clockOffsetMs;
-    const read = () =>
+    /** Which of the parties outside the site stand on the newest block. The
+     * recognition service of today does not: it waits for the safe one. */
+    const newest = { service: false, pinner: false };
+    const read = (atNewest = false) =>
       readWeb2Community(
         megaethReadClient(undefined, deployment.rpcUrl),
         c.profile,
@@ -354,9 +357,12 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
           ),
         },
         communityIpfsTransport(deployment),
+        undefined,
+        undefined,
+        atNewest ? "latest" : "safe",
       );
-    const current = async () => {
-      const value = await read();
+    const current = async (atNewest: unknown = false) => {
+      const value = await read(atNewest === true);
       insist(
         value.eligibility.status === "available",
         "community_authority_unavailable",
@@ -367,7 +373,7 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
     const canonicalChain: import("../../packages/recognition/canonical-chain.ts").CanonicalChainInputs =
       {
         client: c.client,
-        ownerVerification:{client:megaethReadClient(undefined,deployment.rpcUrl),currentConfiguration:current,
+        ownerVerification:{client:megaethReadClient(undefined,deployment.rpcUrl),currentConfiguration:()=>current(newest.service),
           now:()=>Math.floor(clockNow()/1000),maxSafeBlockAgeSeconds:BigInt(deployment.freshness.maxSafeBlockAgeSeconds)},
         posts: {
           ...deployment.posts,
@@ -397,7 +403,7 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
       view?: (live: Awaited<ReturnType<typeof current>>) => Awaited<ReturnType<typeof current>>;
     } = {};
     const pinnerConfiguration = async () => {
-      const live = await current();
+      const live = await current(newest.pinner);
       return pinner.view ? pinner.view(live) : live;
     };
     const scope = {schema:"pirate.web2-owner-grant-scope/1" as const,enrollmentId:hashText("actual-local-fixture-enrollment"),
@@ -512,8 +518,8 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
       enrollment: {
         schema: "pirate.linux-web2-enrollment-evidence/1" as const,
         transactionHash: c.original.transactionHash,
-        registrationBlock: "1",
-        registrationBlockHash: ("0x" + "1".repeat(64)) as Hex,
+        registrationBlock: String(c.enrolled.receipt.blockNumber),
+        registrationBlockHash: c.enrolled.receipt.blockHash,
         safeBlock: "1",
         safeBlockHash: ("0x" + "1".repeat(64)) as Hex,
         observedAt: String(Math.floor(Date.now() / 1000)),
@@ -590,7 +596,7 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
           ? canonicalCommunityClient({
               chain: canonicalChain,
               signer,
-              currentConfiguration: current,
+              currentConfiguration: () => current(newest.service),
               transport: (request) => http!.transport(request),
             })
           : canonicalPorts(),
@@ -1034,6 +1040,7 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
         liveConfiguration: current },
       /** Hooks for what the installed community pinner is told. */
       pinner,
+      newest,
       operations,
       /** The local chain and gateway behind the application. */
       chain: c,
