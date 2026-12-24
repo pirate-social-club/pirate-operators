@@ -280,7 +280,7 @@ test("a completed hosted visit allows another explicit visit without claiming ca
     const lock = locking();
     assert.equal(
       (await sendHostedReward(view, lock, async () => moss)).outcome,
-      status === "approved" ? "unknown" : status,
+      status === "error" ? "error" : "unknown",
     );
     assert.equal(visits, 1);
     await sendHostedReward(view, lock, async () => moss);
@@ -517,7 +517,7 @@ test("without browser locks, a second send in the same tab is told to reload", a
       (error) => error instanceof WalletBusyError && error.here && /Reload this page/.test(error.message),
     );
     answer({ status: "cancelled" });
-    assert.equal((await first).outcome, "cancelled");
+    assert.equal((await first).outcome, "unknown");
   } finally {
     Object.defineProperty(Navigator.prototype, "locks", locks);
   }

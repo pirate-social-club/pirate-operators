@@ -320,8 +320,8 @@ export function mossSponsoredSendDependencies(options: {
               const result = await beforeSending(() =>
                 sendHostedReward(view, browserSendLock(), load, signal, ask),
               );
-              // Only a clear yes or no is a result. An earlier send stays open.
-              if (result.outcome === "approved" || result.outcome === "cancelled")
+              // Only a clear yes is a result. An earlier send stays open.
+              if (result.outcome === "approved")
                 rememberAskedSend(identity, earlier);
               return result;
             },

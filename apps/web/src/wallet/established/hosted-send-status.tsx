@@ -7,22 +7,20 @@ import { ErrorState, type ErrorStateTone } from "../../ui/error-state.tsx";
 import type { HostedSendOutcome } from "../hosted-send.ts";
 import { walletStatusMessage, type WalletStatusKey } from "../wallet-status-locale.ts";
 
-type Screen = "opening" | "asked" | "sent" | "declined" | "failed" | "changed" | "unknown";
+type Screen = "opening" | "asked" | "sent" | "failed" | "changed" | "unknown";
 
 const SCREENS: Record<Screen, { tone: ErrorStateTone; title: WalletStatusKey; line?: WalletStatusKey }> = {
   opening: { tone: "waiting", title: "sendOpening" },
   asked: { tone: "waiting", title: "sendAsked", line: "sendAskedLine" },
   sent: { tone: "done", title: "sendSent" },
-  declined: { tone: "recoverable", title: "sendDeclined", line: "sendDeclinedLine" },
   failed: { tone: "failed", title: "sendFailed", line: "sendFailedLine" },
   changed: { tone: "uncertain", title: "sendUnknown", line: "sendChangedLine" },
   unknown: { tone: "uncertain", title: "sendUnknown", line: "sendUnknownLine" },
 };
 
-/** Only what the wallet said for certain is called sent, declined or failed. */
+/** Only what the wallet said for certain is called sent or failed. */
 function screenOf(outcome: HostedSendOutcome | undefined): Screen {
   if (outcome?.accountChanged) return "changed";
-  if (outcome?.outcome === "cancelled") return "declined";
   if (outcome?.outcome === "approved" && outcome.receipt)
     return outcome.receipt === "success" ? "sent" : "failed";
   return "unknown";
@@ -72,7 +70,7 @@ export function HostedSendStatus(props: {
         <Match when={screen() === "sent"}>
           <Button size="lg" onClick={() => props.onClose()}>{t("sendDone")}</Button>
         </Match>
-        <Match when={screen() === "declined" || screen() === "failed"}>
+        <Match when={screen() === "failed"}>
           <Button size="lg" onClick={() => props.onAgain()}>{t("tryAgain")}</Button>
           <Button size="lg" variant="outline" onClick={() => props.onClose()}>{t("sendCancel")}</Button>
         </Match>

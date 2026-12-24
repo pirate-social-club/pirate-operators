@@ -133,7 +133,7 @@ test("hosted MOSS is disjoint token-only navigation, with no guarded quote/prepa
   );
   assert.equal(
     (await dependencies.hosted!.open(new AbortController().signal)).outcome,
-    "cancelled",
+    "unknown",
   );
   assert.deepEqual(requests, [{ token: sourceToken }]);
   await assert.rejects(
