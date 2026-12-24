@@ -6,7 +6,7 @@ import { cn, IconBroadcast, Spinner } from "../design-system.ts";
 export const livePosterClass = "bg-linear-to-b from-(--live-poster-from) to-(--live-poster-to)";
 
 /** How long an ended broadcast was, in whole minutes. */
-export function liveMinutes(live: PublicLivePostView): number | undefined {
+export function liveMinutes(live: Pick<PublicLivePostView, "startedAtMs" | "endedAtMs">): number | undefined {
   const { startedAtMs, endedAtMs } = live;
   return endedAtMs && endedAtMs > startedAtMs
     ? Math.max(1, Math.round((endedAtMs - startedAtMs) / 60_000))

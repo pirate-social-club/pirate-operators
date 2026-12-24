@@ -616,7 +616,9 @@ function publicBroadcast(row: StoredLiveBroadcast, reportUrl?: string): PublicLi
   const { schema, communityId, postId, slug, postPath, title, state, startedAtMs, endedAtMs, replayUntilMs, playlistPath } = row;
   return { schema, communityId, postId, slug, postPath, title, state, startedAtMs, endedAtMs, replayUntilMs, playlistPath,
     ...publicReport(reportUrl),
-    interrupted: hostView(row).interrupted, endReason: row.endReason, replayPending: row.replayPending };
+    interrupted: hostView(row).interrupted, endReason: row.endReason, replayPending: row.replayPending,
+    // An interrupted live has no sound for another reason.
+    ...(state === "live" && row.hostCapture?.micOff && !hostView(row).interrupted ? { micOff: true as const } : {}) };
 }
 export function publicExpiryReply(broadcast: Pick<StoredLiveBroadcast, "state" | "replayUntilMs" | "replayLostAtMs">, nowMs: number) {
   return broadcast.state === "ended" && (broadcast.replayLostAtMs !== undefined || nowMs >= broadcast.replayUntilMs);
@@ -1336,8 +1338,9 @@ export async function communityLiveApi(
     insist(request.method === "POST", "method_not_allowed", 405);
     if (!paidRow) requireLiveHost(env, session, livePorts);
     const body = object(await jsonBody(request));
-    exact(body, ["failed"]);
-    insist(typeof body.failed === "boolean", "invalid_request", 400);
+    // A page from before this field never sends it. Absent means on.
+    exact(body, "micOff" in body ? ["failed", "micOff"] : ["failed"]);
+    insist(typeof body.failed === "boolean" && (body.micOff === undefined || typeof body.micOff === "boolean"), "invalid_request", 400);
     insist(stored.endReason !== "grace_expired", "live_capture_expired", 409);
     insist(stored.state === "live", "live_broadcast_ended", 409);
     insist(capture && broadcastOwnerAuthority, "live_capture_changed", 409);
@@ -1347,7 +1350,7 @@ export async function communityLiveApi(
     const lastAt = "json_extract(broadcast_json,'$.hostCapture.lastAtMs')";
     const heartbeat = body.failed
       ? `'$.hostCapture.failedAtMs', MIN(?, ${lastAt} + ${LIVE_SILENCE_MS})`
-      : "'$.hostCapture.lastAtMs', ?";
+      : `'$.hostCapture.lastAtMs', ?, '$.hostCapture.micOff', json('${body.micOff === true}')`;
     const result = await env.DB.prepare(
       `UPDATE live_broadcasts SET broadcast_json=json_set(broadcast_json, ${heartbeat}),
          updated_at_ms=MAX(updated_at_ms, ?), revision=revision+1
