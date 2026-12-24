@@ -1,8 +1,9 @@
 // Times a Web2 community's published songs for Karaoke without asking the host
 // to sign for each one. The host opted in by selecting Karaoke and saving an
-// ElevenLabs key, so every published song with a vocal gets its one forced
+// ElevenLabs key, so every published song with a vocal gets its forced
 // alignment: right after publication, and again on each maintenance tick until
-// it has one. Songs published before this existed are found the same way.
+// it has one or its tries are used up. Songs published before this existed are
+// found the same way.
 import type { Hex } from "viem";
 import { hashJson, insist } from "../packages/community/common.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
@@ -18,6 +19,11 @@ import {
   reserveCommunitySpeech,
   type SpeechAdmissionEnv,
 } from "./study-speech-reservation.ts";
+import {
+  LOST_ALIGNMENT_PAUSES_MS,
+  reopenLostAlignment,
+  usedTries,
+} from "./karaoke-tries.ts";
 import { songChangeKey } from "./song-changes.ts";
 
 /** How long a song waits after a send the provider refused or never got. */
@@ -92,10 +98,17 @@ export function alignmentSpeech(
 interface Candidate {
   post_id: Hex;
   state: string | null;
+  lyrics_revision: number | null;
+  started_at: number | null;
+  tries: number | null;
 }
+const lost = (state: string | null) =>
+  state === "uncertain" || state === "running";
 /** Published songs with a sealed vocal whose current words have no settled
- * alignment. A running one belongs to whoever claimed it; uncertain and
- * unavailable ones have had their call and are never sent again.
+ * alignment. A running one belongs to whoever claimed it until no send can
+ * still be under way; then its answer is lost, as an uncertain one's is, and it
+ * is due again after its pause while tries are left. An unavailable one was
+ * answered, and is never sent again.
  *
  * Each revision of a song's words has its own alignment. A published post pins
  * its current words by hash, and their revision number is part of what is
@@ -108,7 +121,8 @@ async function unalignedSongs(
   return (
     await db
       .prepare(
-        `SELECT s.post_id,a.state FROM media_submissions s
+        `SELECT s.post_id,a.state,a.lyrics_revision,a.started_at,${usedTries} AS tries
+      FROM media_submissions s
       JOIN publication_jobs j ON j.submission_id=s.submission_id
       JOIN media_stems m ON m.submission_id=s.submission_id
       JOIN public_post_revisions p ON p.community_id=?1 AND p.post_id=s.post_id
@@ -126,10 +140,17 @@ async function unalignedSongs(
         WHERE c.key=${songChangeKey("?1", "s.post_id")}
         AND json_extract(c.value,'$.withdrawnAt') IS NOT NULL)
       AND (a.state IS NULL OR a.state='received'
-        OR (a.state='planned' AND COALESCE(a.started_at,0)<=?2))
+        OR (a.state='planned' AND COALESCE(a.started_at,0)<=?2)
+        OR (a.state IN ('uncertain','running') AND COALESCE(a.started_at,0)
+          <=?3-json_extract(?4,'$['||COALESCE(${usedTries},0)||']')))
       ORDER BY s.created_at,s.submission_id`,
       )
-      .bind(communityId, nowMs - ALIGNMENT_RETRY_MS)
+      .bind(
+        communityId,
+        nowMs - ALIGNMENT_RETRY_MS,
+        nowMs,
+        JSON.stringify(LOST_ALIGNMENT_PAUSES_MS),
+      )
       .all<Candidate>()
   ).results;
 }
@@ -189,6 +210,19 @@ export async function alignUntimedSongs(input: {
       // A saved answer needs no provider, so it finishes even without one.
       if (!ready && song.state !== "received") continue;
       try {
+        if (
+          lost(song.state) &&
+          !(await reopenLostAlignment(
+            db,
+            {
+              communityId: config.communityId,
+              postId: song.post_id,
+              lyricsRevision: song.lyrics_revision!,
+            },
+            { startedAt: song.started_at, tries: song.tries },
+          ))
+        )
+          continue;
         const { state } = await alignOne(input, service, song.post_id, now());
         outcomes.push({ postId: song.post_id, state });
         if (state !== "complete")

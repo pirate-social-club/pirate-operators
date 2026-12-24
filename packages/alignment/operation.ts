@@ -98,7 +98,8 @@ async function load(db: D1Database, id: string) {
 }
 
 /** This identity never includes a replaceable grant or transport capability.
- * Neither new authority nor a lease expiry replenishes the one-call allowance. */
+ * Neither new authority nor a lease expiry replenishes the one-call allowance.
+ * The caller may set a lost operation back to planned, and must count that. */
 export async function alignmentOperation(
   db: D1Database,
   identity: AlignmentIdentity,
