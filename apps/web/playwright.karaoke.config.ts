@@ -64,14 +64,14 @@ export default defineConfig({
       timeout: 20000,
     },
     {
-      command: "node karaoke-e2e/capture-host.ts",
+      command: "node --require ../../harness/ci/miniflare-sync-wait.cjs karaoke-e2e/capture-host.ts",
       url: "http://127.0.0.1:4179/__fixture/instrumental.wav",
       reuseExistingServer: false,
       timeout: 60000,
     },
     {
       // Serves dist/live, so `vite build --config vite.live.config.ts` runs first.
-      command: "KARAOKE_RESULTS_V2=1 node karaoke-e2e/live-host.ts",
+      command: "KARAOKE_RESULTS_V2=1 node --require ../../harness/ci/miniflare-sync-wait.cjs karaoke-e2e/live-host.ts",
       url: "http://localhost:4180/__fixture/manifest",
       reuseExistingServer: false,
       timeout: 90000,

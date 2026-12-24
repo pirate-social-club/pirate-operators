@@ -24,7 +24,7 @@ export default defineConfig({
     },
   },
   webServer: {
-    command: "node study-e2e/host.ts",
+    command: "node --require ../../harness/ci/miniflare-sync-wait.cjs study-e2e/host.ts",
     url: "http://127.0.0.1:4177",
     reuseExistingServer: false,
     timeout: 20000,
