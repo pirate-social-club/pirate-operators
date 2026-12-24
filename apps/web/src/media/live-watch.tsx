@@ -447,8 +447,8 @@ export function LiveWatchPage(props: {
     notePlaybackFailure();
   };
   createEffect(
-    () => [broadcast(), state()] as const,
-    ([current, currentState]) => {
+    () => [broadcast(), state(), shown()] as const,
+    ([current, currentState, shownState]) => {
       if (currentState !== "ready") {
         clearTimeout(retryTimer);
         clearPlayer();
@@ -457,7 +457,7 @@ export function LiveWatchPage(props: {
         attachedPostId = current.postId;
         attach(current);
       }
-      if (currentState === "unavailable" && focusRetryOnUnavailable && retryButton) {
+      if (shownState === "unavailable" && focusRetryOnUnavailable && retryButton) {
         focusRetryOnUnavailable = false;
         const button = retryButton;
         queueMicrotask(() => {

@@ -387,8 +387,19 @@ test("a song page link to an older song that cannot be read now can be tried aga
   await shows("This post could not be loaded here.");
   await turn(200);
   expect(text()).not.toContain("This post is gone");
+  // The button goes away while the song is read. If that fails again, the new
+  // one has the focus, so the keyboard does not start from the top of the page.
+  const tryAgain = () => buttons("Try again").find((button) => button.closest("[data-live-watch]"));
+  const first = tryAgain()!;
+  first.focus();
+  first.click();
+  await vi.waitFor(() => {
+    expect(first.isConnected).toBe(false);
+    expect(tryAgain()).toBeDefined();
+    expect(document.activeElement === tryAgain()).toBe(true);
+  }, { timeout: 5_000, interval: 50 });
   server.olderSong = "there";
-  buttons("Try again").find((button) => button.closest("[data-live-watch]"))!.click();
+  tryAgain()!.click();
   await shows("First Tide");
 });
 
