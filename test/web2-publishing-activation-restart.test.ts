@@ -213,7 +213,7 @@ async function createDockerStub(
 
   const scriptPath = join(root, "fake-docker.mjs");
   const script = `#!${process.execPath}
-import { existsSync, readFileSync, writeFileSync, appendFileSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, writeFileSync, appendFileSync } from "node:fs";
 import { hostname } from "node:os";
 
 const STATE_PATH = ${JSON.stringify(statePath)};
@@ -252,7 +252,10 @@ if (cmd[0] === "info") {
   const s = load();
   process.stdout.write(s.containerId + "\\n");
 } else if (cmd[0] === "inspect") {
-  while (existsSync(${JSON.stringify(holdPath)})) await new Promise((r) => setTimeout(r, 20));
+  const held = ${JSON.stringify(holdPath + "ing")};
+  let mine = false;
+  try { renameSync(${JSON.stringify(holdPath)}, held); mine = true; } catch {}
+  while (mine && existsSync(held)) await new Promise((r) => setTimeout(r, 20));
   const s = load();
   const row = {
     Id: s.containerId,
@@ -331,10 +334,14 @@ if (cmd[0] === "info") {
     readState,
     writeState,
     readLogs,
-    /** Questions about the container get no answer until this is released. */
-    async holdAnswers() {
+    /** The next question about the container gets no answer until it is released.
+     * Later ones are answered. */
+    async holdNextAnswer() {
       await writeFile(holdPath, "", { mode: 0o600 });
-      return () => rm(holdPath, { force: true });
+      return {
+        held: () => existsSync(holdPath + "ing"),
+        release: () => rm(holdPath + "ing", { force: true }),
+      };
     },
   };
 }
@@ -3442,17 +3449,20 @@ test(
   },
 );
 
-// The service's watcher and approval 4 want the same lock. Ways it can go wrong:
+// The service's watcher and an approval want the same lock. Ways it can go wrong:
 // 1. The approval is refused because the watcher is looking at that moment.
 // 2. A second operation is let in as well, or waits behind the first.
 // 3. A watcher that hangs holds the approval for minutes.
 // 4. A refused approval has changed something, or cannot be repeated.
-async function approvalWhileWatcherLooks(t: TestContext) {
-  const offline = await renewalInstallation();
-  const h = await createInstallationHarness(t, { offline, practice: renewalPractice(offline.draft, tmpdir()) });
-  offline.register();
-  await offline.retainFirst(join(h.planDir, "wizard"));
-  const publishing = await h.writeSignedActivation(1, offline.first);
+async function approvalWhileWatcherLooks(t: TestContext, approval: 3 | 4) {
+  const offline = approval === 4 ? await renewalInstallation() : undefined;
+  const h = await createInstallationHarness(t, offline
+    ? { offline, practice: renewalPractice(offline.draft, tmpdir()) } : {});
+  if (offline) {
+    offline.register();
+    await offline.retainFirst(join(h.planDir, "wizard"));
+    await h.writeSignedActivation(1, offline.first);
+  }
   const application = spawn("sleep", ["600"], { stdio: "ignore" });
   t.after(() => { application.kill("SIGKILL"); });
   await once(application, "spawn");
@@ -3461,47 +3471,65 @@ async function approvalWhileWatcherLooks(t: TestContext) {
   const { service } = await h.openService();
   t.after(() => service.shutdownService().catch(() => {}));
   await service.resumeOriginal();
-  const study = await h.activatePractice();
+  const digest = offline ? await h.activatePractice() : await h.writeSignedActivation(1);
 
   // Somebody restarts the container. The watcher sees another process and asks Docker.
-  const release = await h.docker.holdAnswers();
-  t.after(release);
   const before = await h.docker.readState();
+  const { held, release } = await h.docker.holdNextAnswer();
+  t.after(release);
   await h.docker.writeState({ ...before, pid: process.pid });
-  const asked = (await h.docker.readLogs()).length;
   application.kill("SIGKILL");
   const deadline = Date.now() + 30_000;
-  while (!(await h.docker.readLogs()).slice(asked).some(({ cmd }) => cmd[0] === "inspect")) {
+  while (!held()) {
     assert(Date.now() < deadline, "the watcher did not look");
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
-  const record = (name: string) => join(h.planDir, `web2-${name}.json`);
+  const kind = offline ? "private-practice" : "publishing";
+  const record = (name: string) => join(h.planDir, `web2-${kind}-activation-${name}.json`);
   const restarts = async () => {
     const { stopCount, startCount } = await h.docker.readState();
     return [stopCount - before.stopCount, startCount - before.startCount];
   };
-  const applied = async () => {
-    for (const [name, digest] of [["publishing", publishing], ["private-practice", study]])
-      assert.equal(JSON.parse(await readFile(record(`${name}-activation-applied`), "utf8")).activationDigest, digest);
-    assert.deepEqual(await restarts(), [1, 1]);
+  return {
+    service, selection: h.selection, release, record, restarts,
+    activate: () => offline ? service.activatePrivatePractice!(h.selection, digest)
+      : service.activatePublishing!(h.selection, digest),
+    async appliedOnce() {
+      assert.equal(JSON.parse(await readFile(record("applied"), "utf8")).activationDigest, digest);
+      assert.deepEqual(await restarts(), [1, 1]);
+    },
   };
-  return { h, service, study, release, record, restarts, applied };
 }
+const inProgress = /web2_installation_operation_in_progress/;
 
 test(
-  "approval 4 waits for the service's own watcher, and a second operation is still refused",
+  "approval 4 waits for the service's own watcher",
   { timeout: 365_000 },
   async (t) => {
-    const { h, service, study, release, applied } = await approvalWhileWatcherLooks(t);
-    const approval = service.activatePrivatePractice!(h.selection, study);
-    const second = assert.rejects(service.checkPublishingActivation!(h.selection), /web2_installation_operation_in_progress/);
-    approval.catch(() => {});
-    second.catch(() => {});
+    const { activate, release, appliedOnce } = await approvalWhileWatcherLooks(t, 4);
+    const activation = activate();
+    activation.catch(() => {});
+    await new Promise((resolve) => setTimeout(resolve, 3_000));
+    await release();
+    assert.equal((await activation).state, "running");
+    await appliedOnce();
+  },
+);
+
+test(
+  "of two operations that wait for the service's own watcher only the first goes on",
+  { timeout: 365_000 },
+  async (t) => {
+    const { service, selection, activate, release, appliedOnce } = await approvalWhileWatcherLooks(t, 3);
+    const both = Promise.allSettled([activate(), service.checkPublishingActivation!(selection)]);
     await new Promise((resolve) => setTimeout(resolve, 500));
     await release();
-    assert.equal((await approval).state, "running");
-    await second;
-    await applied();
+    const [first, second] = await both;
+    assert(first.status === "fulfilled", String((first as PromiseRejectedResult).reason));
+    assert.equal(first.value.state, "running");
+    assert(second.status === "rejected", "the second operation ran as well");
+    assert.match(String(second.reason), inProgress);
+    await appliedOnce();
   },
 );
 
@@ -3509,16 +3537,15 @@ test(
   "approval 4 is refused after a short wait for a watcher that hangs, and the same approval then finishes",
   { timeout: 365_000 },
   async (t) => {
-    const { h, service, study, release, record, restarts, applied } = await approvalWhileWatcherLooks(t);
+    const { activate, release, record, restarts, appliedOnce } = await approvalWhileWatcherLooks(t, 4);
     const asked = performance.now();
-    await assert.rejects(service.activatePrivatePractice!(h.selection, study), /web2_installation_operation_in_progress/);
+    await assert.rejects(activate(), inProgress);
     const waited = performance.now() - asked;
-    assert(waited > 2_000 && waited < 30_000, `it waited ${Math.round(waited)} ms`);
+    assert(waited > 9_000 && waited < 60_000, `it waited ${Math.round(waited)} ms`);
     assert.deepEqual(await restarts(), [0, 0]);
-    for (const name of ["private-practice-activation-restart", "private-practice-activation-applied"])
-      await assert.rejects(lstat(record(name)), { code: "ENOENT" });
+    for (const name of ["restart", "applied"]) await assert.rejects(lstat(record(name)), { code: "ENOENT" });
     await release();
-    assert.equal((await service.activatePrivatePractice!(h.selection, study)).state, "running");
-    await applied();
+    assert.equal((await activate()).state, "running");
+    await appliedOnce();
   },
 );
