@@ -258,6 +258,15 @@ test("a name that would be missing, or needs a new record, is said before anybod
     assert.deepEqual((await copiedNames(opened)).ens, ens, ensMirrorAdmissionFile);
   }
 
+  // The operator signed the file and put it where the setup guide says.
+  await cp(join(opened, "keys", page.admissionFile.slice(f.at("keys/").length)), join(opened, "keys/ens/admission.json"));
+  await rm(join(opened, "keys", page.admissionFile.slice(f.at("keys/").length)));
+  for (const [body, more] of [[policy, {}], [older, { ensMirrorAdmissionFile: "/srv/keys/ens/admission.json" }]] as const) {
+    await sign(body, more);
+    await cp(f.at(file), join(opened, file));
+    assert.deepEqual((await copiedNames(opened)).ens, names.ens);
+  }
+
   // A site without names stays without, and only what its own host signed counts.
   const backend = "state/service/service-secrets/backend.json";
   await sign({ installationId, origin, ingress: {} });

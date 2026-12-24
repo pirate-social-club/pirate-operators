@@ -14,6 +14,7 @@ import type {
   RewardCredit,
   RewardCreditList,
   RewardWalletView,
+  RewardWinnerView,
   ClaimOutcome,
   VerificationIntent,
   RewardOffer,
@@ -67,6 +68,8 @@ export interface RewardOperatorView {
   closeReadiness?: RewardCloseReadinessV1;
   /** Present only when the service holds and sends the shared drawing. */
   managedDrawings?: true;
+  /** Present only while the profile runs the test drawing, which takes no conversions. */
+  mode?: "quicknet-6343";
 }
 import {
   assertRewardCreditOwner,
@@ -259,6 +262,23 @@ export const olderRewardSongs = (after: string) =>
 export const moreReadyRewards = (after: string) =>
   get<{ ready: RewardOperatorView["ready"]; next: string | null }>(
     `/api/operator/rewards/ready?after=${encodeURIComponent(after)}`,
+    { timeoutMs: 15000 },
+  );
+/** Who won, newest drawing first. A long drawing goes on in the next page. */
+export interface RewardWinnersPage {
+  token: string;
+  decimals: number;
+  drawings: {
+    offerId: string;
+    songTitle: string | null;
+    drawnAt: number;
+    winners: RewardWinnerView[];
+  }[];
+  next: string | null;
+}
+export const rewardWinners = (after?: string) =>
+  get<RewardWinnersPage>(
+    `/api/operator/rewards/winners${after ? `?after=${encodeURIComponent(after)}` : ""}`,
     { timeoutMs: 15000 },
   );
 export function drawingsData(csrf: string) {

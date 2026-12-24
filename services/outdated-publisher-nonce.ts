@@ -417,7 +417,7 @@ export async function closeSong(
   end: Outcome,
   now: number,
   history: readonly CommunityConfig[],
-) {
+): Promise<boolean> {
   const { cost } = end;
   if (!end.refused) {
     // It was posted after all, so it must never be offered for a second post.
@@ -437,7 +437,7 @@ export async function closeSong(
       config.publisher,
       publication,
     );
-    if (!value) return;
+    if (!value) return false;
     await settle(post, tx, ports, cost);
     await ports.db
       .prepare("INSERT INTO transaction_guards(guard_id,valid) VALUES(?,1) ON CONFLICT DO NOTHING")
@@ -445,7 +445,7 @@ export async function closeSong(
       .run();
     await confirmOperation(ports.db, row, value, tx.hash, now);
     report("publication_outdated_posted", post, tx);
-    return;
+    return true;
   }
   await settle(post, tx, ports, cost);
   const result = canonical({
@@ -469,6 +469,7 @@ export async function closeSong(
       )
       .bind(OUTDATED_SONG, now, post.id, post.operation_id, OUTDATED_SONG),
   ]);
+  return true;
 }
 
 /** The only place that sends the stored bytes of a post outside its ordinary

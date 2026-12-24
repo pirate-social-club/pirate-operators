@@ -95,6 +95,7 @@ import { PublishingWaitPage, StatusPage, WaitPage } from "./setup/setup-states.t
 import { HandshakePage, HandshakeRow } from "./setup/handshake-pages.tsx";
 import { afterStorage, openingScreen } from "./setup/setup-order.ts";
 import { PostingWalletRow } from "./setup/posting-wallet-row.tsx";
+import { PostRoomRow } from "./setup/post-room-row.tsx";
 import { StorageRow } from "./setup/storage-row.tsx";
 import {
   ConnectTelegramPage,
@@ -2007,7 +2008,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     const f = failure();
     const page = f && f.kind !== "approval" ? undefined : shownPage();
     if (page?.page === "publishing-gap") return "publishing";
-    if (page?.page === "live" && view()?.postingWallet) return "posting-wallet";
+    if (page?.page === "live" && (view()?.postingWallet || view()?.postRoom)) return "posting-wallet";
     // Another tab can give these approvals. Approval 3 is prepared anew by its press.
     if (page?.page === "approve" && page.kind !== "publish") return "approval";
     if (page?.page === "wait" && page.kind === "approval-renewal" && !page.auto) return "approval";
@@ -2263,7 +2264,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
             { label: v.communityAddress.kind === "hns" ? "Verified Handshake TLD" : "Verified ENS name", value: v.communityAddress.name },
             { label: "Sign-in and posting", value: v.selection!.origin },
           ]
-        : [{ label: "Home address", value: new URL(v.selection!.origin).host }]),
+        : [{ label: "Address", value: new URL(v.selection!.origin).host }]),
     ];
     const f = failure();
     if (kind === "register") rows.push({ label: "Connected wallet", value: v.selection!.controller });
@@ -2589,6 +2590,8 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                       <SpeechRow connected={speechKey.accepted()} onReplace={speechKey.replace} />
                     </Show>
                     <Show when={view()?.postingWallet}>{(wallet) => <PostingWalletRow wallet={wallet()} />}</Show>
+                    {/* Up here only while it needs the owner. Otherwise it is last, below everything that can be pressed. */}
+                    <Show when={view()?.postRoom?.low && view()?.postRoom}>{(room) => <PostRoomRow room={room()} />}</Show>
                     <Show when={telegram()}>
                       {(tg) => (
                         <TelegramRow
@@ -2638,6 +2641,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                         />
                       )}
                     </Show>
+                    <Show when={!view()?.postRoom?.low && view()?.postRoom}>{(room) => <PostRoomRow room={room()} />}</Show>
                   </StatusPage>
                 }
               >

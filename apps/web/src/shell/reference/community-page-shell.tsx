@@ -57,6 +57,8 @@ export interface CommunityPageShellProps {
   onManage?: () => void;
   /** What waits for the manager, beside Manage. */
   manageCount?: string;
+  /** For the wallet that pays the prizes. */
+  onRewards?: () => void;
   /**
    * The viewer's profile for this community, drawn as a round button in the
    * banner beside More. The host owns what it opens.
@@ -369,6 +371,9 @@ export function CommunityPageShell(props: CommunityPageShellProps) {
           },
         ]
       : []),
+    ...(props.onRewards !== undefined
+      ? [{ id: "rewards" as const, label: "Rewards", run: () => props.onRewards?.() }]
+      : []),
   ];
   const feed = (): CommunityFeed =>
     props.feed?.() ?? { kind: "ready", posts: community().posts };
@@ -460,10 +465,10 @@ export function CommunityPageShell(props: CommunityPageShellProps) {
         fallback={
           <main
             aria-label="Community feed"
-            class="mx-auto flex w-full max-w-xl flex-1 flex-col justify-center px-5 py-12 md:px-8"
+            class="mx-auto flex w-full max-w-xl flex-1 flex-col justify-center px-5 py-12 md:px-8 [--state-above:calc(var(--shell-above,0rem)_+_3rem)] [--state-below:calc(var(--shell-below,0rem)_+_3rem)] md:[--state-above:3rem]"
           >
             <ErrorState
-              page
+              page="whole"
               error
               headingLevel="h1"
               title="Couldn’t load the community"

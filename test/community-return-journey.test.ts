@@ -3,9 +3,11 @@
  * real application. Ways to fail: the site starts before the owner approved; it
  * starts on the old plan or not at all; it needs a new registration; a member
  * loses an account, a song or a private result; a lesson that was begun before the
- * upgrade cannot be opened any more; the old machine's records work. */
+ * upgrade cannot be opened any more; the old machine's records work; a grant that
+ * was signed with the largest limits of an older release is refused or rewritten. */
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { createWriteStream } from "node:fs";
 import { chmod, cp, lstat, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -24,6 +26,7 @@ import { createWeb2Journal } from "../apps/community-wizard/server/web2-journal.
 import { openSqliteD1 } from "../deploy/linux/d1-sqlite.ts";
 import { returnedDatabase } from "../deploy/linux/community-return-finish.ts";
 import { createKey, openCopy } from "../harness/community-copy.ts";
+import { OLD_LARGEST_LIMITS } from "./fixtures/old-publishing-limits.ts";
 import { createBranchBInstallation } from "./fixtures/web2-branch-b-installation.ts";
 import { newLesson } from "../packages/study/lesson.ts";
 import { composedPractice, nobodyAnswers } from "./fixtures/returned-community.ts";
@@ -34,9 +37,27 @@ const run = promisify(execFile);
 const sha = (character: string) => character.repeat(64);
 
 test("an upgraded community comes back from its copy on a new machine", { timeout: 600_000 }, async (t) => {
-  const f = await createBranchBInstallation(t), { root, dirs } = f;
+  const f = await createBranchBInstallation(t, { limits: OLD_LARGEST_LIMITS }), { root, dirs } = f;
+  /** The grant that the running site is started with. Its text is written out here
+   * as it was signed, so a changed field, number or digest shows. */
+  const runningGrant = async () => {
+    const launch = JSON.parse(await readFile(join(dirs.plan, "web2-launch.json"), "utf8"));
+    const bindings = launch.release.body.graph.applicationBindings as { name: string; text?: string }[];
+    const g = JSON.parse(bindings.find(({ name }) => name === "OWNER_GRANT_JSON")!.text!), d = g.destination;
+    const signed = `{"communityId":"${g.communityId}","communityOrigin":"${g.communityOrigin}",` +
+      `"destination":{"chainId":6343,"postsContract":"${d.postsContract}","publisher":"${d.publisher}"},"expiresAt":${g.expiresAt},` +
+      `"limits":{"pinAdds":1000000,"pinBytes":"109951162777600","postFeeWei":"10000000000000000000","recognitionRequests":1000000,"songs":100000},` +
+      `"ownerWallet":"${g.ownerWallet}","policy":{"sha256":"${g.policy.sha256}","version":"${g.policy.version}"},` +
+      `"schema":"pirate.owner-publishing-grant/1","validFrom":${g.validFrom}}`;
+    const { sha256, ...rest } = g;
+    assert.deepEqual(rest, JSON.parse(signed));
+    assert.equal(sha256, "0x" + createHash("sha256").update(signed).digest("hex"));
+    return signed;
+  };
+  const signedGrant = await runningGrant();
   const upgraded = await runOperatorCli(await f.writeOperation(), "upgrade");
   assert.equal(upgraded.exitCode, 0, upgraded.stderr);
+  assert.equal(await runningGrant(), signedGrant);
   const before = await f.observe();
 
   // The server is lost. What it held, in the folders that setup gives a site.
@@ -80,7 +101,8 @@ test("an upgraded community comes back from its copy on a new machine", { timeou
     issuerDigest: canonicalPublicKeyIdentity(f.trust) });
   const inputs = ["upstream-ca.crt"];
   for (const name of inputs) await put(lost("state/inputs", name), name);
-  await put(lost("setup/public/identities.json"), { hostname: f.originHost, addresses: siteAddresses });
+  await put(lost("setup/public/identities.json"), { hostname: f.originHost, addresses: siteAddresses,
+    upstreamCaSha256: createHash("sha256").update("upstream-ca.crt").digest("hex") });
   await put(lost("setup/public/host-0123456789abcdef/provision.json"), { dns: { serverIpv4: "127.0.0.4" }, rpcTransportUrl: f.proxyUrl });
   await put(lost("state/service/service-secrets/backend.json"), { bindingPolicy: signRecord(f.gen5PolicyBody, f.trust, f.signingKey) });
 
@@ -146,6 +168,7 @@ test("an upgraded community comes back from its copy on a new machine", { timeou
   await port.checkRegisteredApproval!(selection, await f.approve(plan.binding));
   const observation = await port.apply(selection);
   assert.equal(observation.state, "running");
+  assert.equal(await runningGrant(), signedGrant);
 
   // Everyone who was signed in signs in again; what they had is there.
   await assert.rejects(lstat(join(dirs.maintenance, "maintenance-guard.json")), { code: "ENOENT" });

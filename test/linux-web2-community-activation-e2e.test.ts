@@ -134,6 +134,7 @@ import { openInstalledCommunityTelegram } from "../deploy/linux/community-telegr
 import { openCommunityMediaVault } from "../deploy/linux/community-media-bootstrap.ts";
 import { openWeb2ConfigurationPins } from "../deploy/linux/web2-configuration-pins.ts";
 import { filebaseBuckets } from "./fixtures/filebase-buckets.ts";
+import { listenMediaRoom } from "./fixtures/media-room.ts";
 import { openInstalledCommunityStorage } from "../deploy/linux/community-release-bootstrap.ts";
 import { mineAfterInclusion } from "./fixtures/anvil-confirmation.ts";
 import { createWeb2WizardRuntime } from "../apps/community-wizard/server/web2-runtime.ts";
@@ -2824,6 +2825,7 @@ test(
       }
 
       const storage = browserLab ? await provisionDanceStorage(null, lease, keyClient, ipfsDocs) : undefined;
+      if (!storage) cleanups.push(await listenMediaRoom(readbackKeyFile));
       const openPublishingReader = () => createWeb2PublishingSetup(wizardStateDir, {
         hostInstallationId: installationId,
         publisher: publisherProof,
@@ -4803,6 +4805,8 @@ test(
           root: sandbox, hostname: hostnameOrigin, trust: releaseTrust, rpcUrl: rpcProxy.url, policy: bindingPolicyBody,
           addresses: { publisher: publisherAccount.address.toLowerCase(), operator: operatorAddress,
             "live-feed": privateKeyToAccount(liveFeedKey).address.toLowerCase() },
+          about: { installationId, origin: bindingPolicyBody.origin, wizardPolicy: policyDocument(wizardPolicy),
+            approval: { managedInputsFile, inputsTrust: releaseTrust } },
           machine: { daemonId: newDaemonId, docker: docker.docker, dockerSha256: docker.dockerSha256,
             resourceDirectory: join(machineRoot, "resources"), outputDirectory: join(machineRoot, "raw") },
         });

@@ -1,6 +1,7 @@
 /** Crash-safe pre-stop verification and post-readback re-attestation of
  * applied publishing and private-practice activation receipts across a
  * state-preserving Web2 upgrade (generation N -> N+1). */
+import { randomBytes } from "node:crypto";
 import { open, readdir, rename, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { canonical, CommunityError, insist, object } from "../../packages/community/common.ts";
@@ -688,7 +689,7 @@ export async function verifyCompletedActivationReattestation(input: {
  * installed publishing grant has expired, requires upload and publication to
  * both be boolean false while preserving all active capability checks. */
 export async function verifyInternalActivationCapabilities(input: {
-  fetchUpstream: (path: string) => Promise<{ status: number; body: Buffer }>;
+  fetchUpstream: (path: string, headers: Record<string, string>) => Promise<{ status: number; body: Buffer }>;
   activePrivatePractice?: {
     digest: string;
     body: Web2PrivatePracticeActivation;
@@ -716,7 +717,10 @@ export async function verifyInternalActivationCapabilities(input: {
   while (Date.now() <= deadline) {
     await input.checkLive();
     try {
-      const capsRes = await input.fetchUpstream("/api/capabilities");
+      // The setup's question: nothing the site keeps for its pages answers it.
+      const capsRes = await input.fetchUpstream("/api/capabilities", {
+        "X-Pirate-Setup-Nonce": randomBytes(32).toString("hex"),
+      });
       insist(
         capsRes.status === 200,
         "web2_publishing_capabilities_inactive",
@@ -755,7 +759,7 @@ export async function verifyInternalActivationCapabilities(input: {
         503,
       );
       if (expectedDance && expectedDanceExpiresAt !== undefined) {
-        const healthRes = await input.fetchUpstream("/health");
+        const healthRes = await input.fetchUpstream("/health", {});
         insist(
           healthRes.status === 200,
           "web2_private_practice_capabilities_inactive",

@@ -8,15 +8,35 @@ export const DISK_RESERVE = 2 * 1024 ** 3;
 
 /** Free bytes that a community copy needs: it lays one copy of each database on the disk. */
 export const copyNeeds = (databases: number) => DISK_RESERVE + databases;
-/** What uploads leave free, so that the daily copy still fits after they filled the disk.
- * A database that grows takes the room twice, on the disk and in the copy. So this lets the
- * databases double, and new ones, which are small, grow by a quarter of a GiB. */
-export const uploadsLeave = (databases: number) => copyNeeds(3 * databases) + 512 * 1024 ** 2;
+
+/** Free room for whole copies of the database that an upgrade asks for, also for the way back.
+ * web2-upgrade-space.ts and the command `community-upgrade` take the numbers from here.
+ * - maintenance: the backup, what the new version wrote (kept by a restore), and
+ *   a trial copy, which a repeated restore makes while both are there.
+ * - database: what the migration adds, because it can rewrite the largest table,
+ *   and the old database, which a restore lays beside the new one. */
+export const UPGRADE_DATABASE_COPIES = { maintenance: 3, database: 2 } as const;
+/** What an upgrade lays on the disk before it copies a database: the download, its copy, the
+ * image as prepare.py counts it, and the opened release. That was 5.9 GiB on 2026-12-24. */
+const UPGRADE_RELEASE = 6.5 * 1024 ** 3;
+/** What uploads leave free, so that an upgrade still fits after they filled the disk, with the
+ * half GiB that `community-upgrade` wants beside the reserve. The databases grow on after that,
+ * and each byte then counts six times: as used room, and in five copies. Three more copies let
+ * them grow by half. The daily copy needs less, also once they have doubled. */
+export const uploadsLeave = (databases: number) => DISK_RESERVE + 512 * 1024 ** 2 + UPGRADE_RELEASE +
+  (UPGRADE_DATABASE_COPIES.maintenance + UPGRADE_DATABASE_COPIES.database + 3) * databases;
+
+/** The owner is told from here on, before new posts and Lives stop. */
+const POST_ROOM_LOW = 5 * 1024 ** 3;
+/** What Status in the Wizard says about it. Without `left`, the disk could not be read and new posts wait. */
+export interface PostRoom { left?: number; low: boolean; live: boolean }
+export const postRoom = (left: number | undefined, live: boolean): PostRoom =>
+  ({ ...(left === undefined ? {} : { left }), low: left === undefined || left < POST_ROOM_LOW, live });
 
 /** Asks for the room of this server. */
 export type MediaRoom = () => Promise<number | undefined>;
 
-/** Whether this many bytes fit. A host that does not say refuses nothing. */
+/** Whether this many bytes fit. Without a host that knows the disk, nothing is refused. */
 export async function hasMediaRoom(room: MediaRoom | undefined, bytes: number) {
   const free = await room?.();
   return free === undefined || free >= bytes;
@@ -34,11 +54,12 @@ type MediaHost = { fetch(request: Request): Promise<Response> } | undefined;
 const size = (value: unknown): value is number =>
   typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 
-/** What the host says of its disk, or nothing if it does not say. */
-export async function readMediaDisk(host: MediaHost, origin: string): Promise<MediaDisk | undefined> {
+/** What the host says of its disk, or nothing if it does not say in time. A segment of a
+ * Live cannot wait long. */
+export async function readMediaDisk(host: MediaHost, origin: string, waitMs = 2_000): Promise<MediaDisk | undefined> {
   try {
     const response = await host?.fetch(
-      new Request(origin + MEDIA_ROOM_PATH, { signal: AbortSignal.timeout(2_000) }),
+      new Request(origin + MEDIA_ROOM_PATH, { signal: AbortSignal.timeout(waitMs) }),
     );
     if (response?.status !== 200) return undefined;
     const { bytes, uploads, below, writerFull, writerUnknown } = (await response.json()) as Record<string, unknown>;
@@ -49,7 +70,8 @@ export async function readMediaDisk(host: MediaHost, origin: string): Promise<Me
   }
 }
 
-/** Bytes of room for uploads, or nothing if the host does not say. */
+/** Bytes of room for uploads. None while the host does not say, so they wait. Nothing without a
+ * host. A disk that stalls for some seconds refuses no post. */
 export async function mediaRoom(host: MediaHost, origin: string): Promise<number | undefined> {
-  return (await readMediaDisk(host, origin))?.uploads;
+  return host && ((await readMediaDisk(host, origin, 10_000))?.uploads ?? 0);
 }

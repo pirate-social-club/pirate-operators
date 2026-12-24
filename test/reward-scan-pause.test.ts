@@ -5,6 +5,7 @@ import { hashJson } from "../packages/community/common.ts";
 import { RewardClaims } from "../packages/rewards/claims.ts";
 import type { RewardPrincipal, RewardSources } from "../packages/rewards/contracts.ts";
 import { RewardOffers } from "../packages/rewards/offers.ts";
+import { REWARD_CLAIM_EXPIRY_MS } from "../packages/rewards/validation.ts";
 import { manualRewardsFixture, rewardHash } from "./manual-rewards-fixture.ts";
 
 type Fixture = Awaited<ReturnType<typeof manualRewardsFixture>>;
@@ -42,9 +43,10 @@ test("a second scan is free; from the third the account waits longer each time, 
     await openAndEnd(f, a);
     for (const seconds of [10, 20, 40, 60, 60]) {
       const last = f.now();
+      await assert.rejects(member(f).intent(a), { ...TOO_SOON, details: { retryAfterSeconds: seconds } });
       f.setNow(last + seconds * 1000 - 1);
       for (const who of [a, otherWallet])
-        await assert.rejects(member(f).intent(who), TOO_SOON);
+        await assert.rejects(member(f).intent(who), { ...TOO_SOON, details: { retryAfterSeconds: 1 } });
       f.setNow(last + seconds * 1000);
       await openAndEnd(f, a);
     }
@@ -58,6 +60,36 @@ test("a second scan is free; from the third the account waits longer each time, 
     await assert.rejects(member(f).intent(a), TOO_SOON);
     // The pause never touches the prize.
     assert.ok((await f.store.credits(a.accountId)).every((c) => c.claim_state === "unclaimed"));
+  } finally {
+    await f.dispose();
+  }
+});
+
+test("no pause in the last ten minutes of a prize, and the pause is back when that prize is over", async () => {
+  const f = await manualRewardsFixture();
+  try {
+    const first = f.now();
+    await f.settle("offer_0001", "1");
+    // A later prize keeps the account able to scan after the first is over.
+    f.setNow(first + 3_600_000);
+    await f.settle("offer_0002", "2");
+    const a = f.principals[0]!;
+    const { claim_expires_at: ends } = (await f.store
+      .statement(
+        `SELECT MIN(${f.store.claimStartColumn}) + ? AS claim_expires_at FROM reward_offers`,
+        REWARD_CLAIM_EXPIRY_MS,
+      )
+      .first<{ claim_expires_at: number }>())!;
+    f.setNow(ends - 600_001);
+    await openAndEnd(f, a);
+    await openAndEnd(f, a);
+    await assert.rejects(member(f).intent(a), TOO_SOON);
+    f.setNow(ends - 600_000);
+    for (let i = 0; i < 4; i++) await openAndEnd(f, a);
+    f.setNow(ends - 1);
+    for (let i = 0; i < 2; i++) await openAndEnd(f, a);
+    f.setNow(ends);
+    await assert.rejects(member(f).intent(a), TOO_SOON);
   } finally {
     await f.dispose();
   }

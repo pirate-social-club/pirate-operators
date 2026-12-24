@@ -208,7 +208,7 @@ test("a community that cannot say whether it has rewards does not hide them", as
   await page.route(origin + "/api/capabilities", (route) => route.fulfill({ status: 503, json: { error: "peer_unavailable" } }));
   await page.route(origin + "/api/rewards/**", (route) => route.fulfill({ status: 503, json: { error: "peer_unavailable" } }));
   await page.goto(origin + "/wallet");
-  await expect(page.getByRole("heading", { name: "Wallet unavailable" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Couldn’t load your wallet" })).toBeVisible();
   await expect(page.locator("[data-member-wallet]")).toHaveCount(0);
 });
 

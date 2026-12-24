@@ -1,0 +1,153 @@
+/** Finds the small files of a copy that are damaged, so that a return, the first
+ * start after it or posting would stop at them. Each is read by the function that
+ * reads it there. Nothing here refuses a copy. */
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { setTimeout as pause } from "node:timers/promises";
+import { createWeb2ActivationJournal } from "../../apps/community-wizard/server/web2-activation-setup.ts";
+import { savedEnsMirror } from "../../apps/community-wizard/server/web2-ens-mirror.ts";
+import { createWeb2Journal } from "../../apps/community-wizard/server/web2-journal.ts";
+import { createWeb2SigningJournal } from "../../apps/community-wizard/server/web2-signing-journal.ts";
+import { savedTelegramState } from "../../apps/community-wizard/server/web2-telegram-setup.ts";
+import { parsePolicyDocument } from "../../packages/community/hosted-enrollment.ts";
+import { APPROVED_INPUTS, NEEDED_TO_POST } from "./community-copy-files.ts";
+import { CHANGED, returnedActivation, returnedHost, returnedPublishing } from "./community-return-files.ts";
+import { copiedEnsAdmission, type EnsAdmission } from "./community-return-names.ts";
+import { refusedApproval, type AttendedGate } from "./web2-attended-import.ts";
+import { certificateFits, requireHostIdentities, requireServerCertificate, requireServiceCredential, type HostIdentities } from "./web2-host-keys.ts";
+import { web2HostIssuerPublic } from "./web2-host-issuer.ts";
+
+/** What the site's signed policy and its configuration say, which its files must fit. */
+export interface CopiedSite {
+  installationId: string; origin: string;
+  /** The enrollment policy that the Wizard starts with. */
+  wizardPolicy?: unknown;
+  /** Where the key service looks for the owner's approval, and whose signature it asks for. */
+  approval?: AttendedGate;
+  /** How the signed file of the .eth name is found. */
+  ens?: EnsAdmission;
+}
+
+const WIZARD = "state/wizard/", ORIGINAL = "web2-wizard-original.json", INITIALIZED = "web2-wizard-initialized.json",
+  ACTIVATION = "web2-activation-sidecar.json", SELECTION = "web2-signing-selection.json";
+const SIGNING = ["web2-signing-initialized.json", "web2-signing-accepted.json", "web2-signing-sidecar.json"];
+const AUTHORITY = "state/inputs/upstream-ca.crt", CERTIFICATE = "state/inputs/server.crt", KEY = "state/inputs/server.key";
+const CREDENTIAL = NEEDED_TO_POST[0]!, IDENTITIES = "setup/public/identities.json";
+/** The files that are read together. */
+export const TOGETHER = new Set([...[ORIGINAL, INITIALIZED, ACTIVATION, SELECTION, ...SIGNING].map(name => WIZARD + name),
+  AUTHORITY, CERTIFICATE, KEY, IDENTITIES, APPROVED_INPUTS, ...NEEDED_TO_POST]);
+
+/** The signed file of the .eth name. It holds no key. */
+export const ENS_ADMISSION = /^(state\/wizard\/web2-ens-mirror-admission|keys\/ens\/([^/]+\/)?admission)\.json$/;
+
+const json = (body: Buffer) => JSON.parse(body.toString("utf8")) as unknown;
+export const reads = (use: () => unknown) => { try { use(); return true; } catch { return false; } };
+
+const authorityWhole = (body: Buffer, { upstreamCaSha256 }: HostIdentities) => createHash("sha256").update(body).digest("hex") === upstreamCaSha256;
+
+/** Each by itself, and how a return, setup or the first start reads it. */
+export const READ_ALONE: [name: RegExp, read: (body: Buffer, identities: HostIdentities) => unknown][] = [
+  [/^state\/wizard\/web2-signing-sidecar\.json$/, body => returnedPublishing(body.toString("utf8"))],
+  [/^state\/wizard\/web2-activation-sidecar\.json$/, body => returnedActivation(body.toString("utf8"))],
+  [/^state\/wizard\/ens-mirror\/web2-ens-mirror-original\.json$/, body => savedEnsMirror(json(body))],
+  [/^state\/wizard\/telegram-bot\/state\.json$/, body => savedTelegramState(body.toString("utf8"))],
+  [/^setup\/public\/host-[a-f0-9]{16}\/provision\.json$/, body => returnedHost(body.toString("utf8"))],
+  [/^keys\/issuer\/issuer-public\.json$/, body => web2HostIssuerPublic(json(body))],
+  [/^keys\/roles\/service-auth\.txt$/, body => requireServiceCredential(body)],
+  [/^state\/inputs\/upstream-ca\.crt$/, (body, identities) => assert(authorityWhole(body, identities))],
+];
+
+/** Lays files in a private folder and lets the site's own reader open it there. A full disk or a
+ * passing error looks like a refusal to some readers, so a refusal counts only twice, and only
+ * while the folder can be written and read. Undefined if nothing can be said. */
+async function opens<T>(work: string, files: [name: string, body: string | Buffer][], open: (directory: string) => Promise<T>) {
+  for (let refused = 0, attempt = 1; attempt <= 4; attempt++) {
+    if (attempt > 1) await pause(250);
+    let directory: string | undefined;
+    try {
+      directory = await mkdtemp(join(work, "read-"));
+      for (const [name, body] of files) {
+        await mkdir(dirname(join(directory, name)), { recursive: true, mode: 0o700 });
+        await writeFile(join(directory, name), body, { mode: 0o600, flag: "wx" });
+      }
+      const answer = await open(directory).then(value => ({ value }), () => undefined);
+      if (answer) return answer;
+      await writeFile(join(directory, "probe"), "probe", { mode: 0o600 });
+      for (const [name] of files) await readFile(join(directory, name));
+      if (++refused === 2) return { refused: true as const };
+    } catch { /* Tried again. */ } finally {
+      // The copy removes its whole work folder in the end.
+      if (directory) await rm(directory, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+  return undefined;
+}
+
+/** The damaged ones among the files that are read together, and those that could not be
+ * checked. `files` holds their bytes as they went into the copy. `work` is a private folder of this copy: the
+ * Wizard's own readers take a folder, so its records are laid there. No key is. */
+export async function damagedTogether(files: ReadonlyMap<string | undefined, Buffer>, work: string,
+  identities: HostIdentities, site: CopiedSite | undefined, renewed: boolean) {
+  const damaged = new Set<string>(), unchecked = new Set<string>();
+  /** The signed file of the .eth name, if a return would not find it whole. */
+  let nameless: string | undefined;
+  const certificate = files.get(CERTIFICATE), key = files.get(KEY), authority = files.get(AUTHORITY);
+  // A damaged authority is named above, and says nothing about the certificate.
+  if (certificate && authority && authorityWhole(authority, identities) && !reads(() => requireServerCertificate(certificate, authority, identities.hostname))) damaged.add(CERTIFICATE);
+  else if (certificate && key && !certificateFits(key, certificate)) damaged.add(KEY);
+  if (site && !reads(() => requireHostIdentities(identities, new URL(site.origin).hostname))) damaged.add(IDENTITIES);
+
+  /** As the first start finds them: the return has changed some. */
+  async function starts(names: string[], open: (directory: string) => Promise<unknown>) {
+    const laid: [string, string | Buffer][] = [];
+    for (const name of names) {
+      const body = files.get(WIZARD + name), change = CHANGED["wizard/" + name];
+      try { if (body) laid.push([name, change ? JSON.stringify(change(body.toString("utf8"))) : body]); } catch { return false; }
+    }
+    const answer = await opens(work, laid, open);
+    if (!answer) unchecked.add(WIZARD + names.at(-1)!);
+    return !answer || !("refused" in answer);
+  }
+  const there = (name: string) => files.has(WIZARD + name);
+  // An address that Pirate's own service gave out needs that service's keys here. Such a site is not made by setup.
+  const original = files.get(WIZARD + ORIGINAL);
+  if (site?.wizardPolicy !== undefined && original && reads(() => assert(!(json(original) as { hostedOrigin?: unknown }).hostedOrigin))) {
+    const open = async (directory: string) => createWeb2Journal(directory, parsePolicyDocument(site.wizardPolicy),
+      site.installationId, () => Math.floor(Date.now() / 1000));
+    if (!await starts([ORIGINAL], open)) damaged.add(WIZARD + ORIGINAL);
+    else if (there(INITIALIZED) && !await starts([ORIGINAL, INITIALIZED], open)) damaged.add(WIZARD + INITIALIZED);
+  }
+  if (there(ACTIVATION) && !await starts([ACTIVATION], createWeb2ActivationJournal)) damaged.add(WIZARD + ACTIVATION);
+  // Each of the others must fit the owner's choice, and none is read without it.
+  const signing = SIGNING.filter(there);
+  if (there(SELECTION) || signing.length) {
+    if (!there(SELECTION) || !await starts([SELECTION], createWeb2SigningJournal)) damaged.add(WIZARD + SELECTION);
+    else {
+      const unfit: string[] = [];
+      for (const name of signing) if (!await starts([SELECTION, name], createWeb2SigningJournal)) unfit.push(name);
+      // Two that repeat the whole choice do not both differ from it by chance.
+      for (const name of unfit.length > 1 ? [SELECTION] : unfit) damaged.add(WIZARD + name);
+    }
+  }
+
+  // A renewal gives these another form, and such a site cannot come back yet.
+  const [credential, request, proof] = NEEDED_TO_POST.map(name => files.get(name)), record = files.get(APPROVED_INPUTS);
+  if (site?.approval && !renewed && credential && request && proof && record) {
+    const names = { credential: CREDENTIAL, request: NEEDED_TO_POST[1]!, proof: NEEDED_TO_POST[2]!, record: APPROVED_INPUTS };
+    for (const part of refusedApproval(site.approval, site.installationId, { credential, request, proof, record })) damaged.add(names[part]);
+  }
+
+  // The .eth name itself is in another file, but the label of its key is only in the signed one.
+  if (site?.ens) {
+    const { ens } = site, own = [...files].filter((row): row is [string, Buffer] => ENS_ADMISSION.test(row[0] ?? ""));
+    const answer = await opens(work, own, directory => copiedEnsAdmission(directory, ens));
+    const page = ens.configured?.match(/\/ens\/([^/]+\/)?admission\.json$/)?.[0];
+    const file = page ? "keys" + page : ens.configured?.endsWith("/wizard/web2-ens-mirror-admission.json") === false ? ens.configured
+      : WIZARD + "web2-ens-mirror-admission.json";
+    if (!answer) unchecked.add(file);
+    else if ("refused" in answer || answer.value && !answer.value.ensConfig) nameless = file;
+  }
+  return { damaged, unchecked, nameless };
+}

@@ -78,7 +78,7 @@ const messages = {
   media_retry_unavailable:
     "That video didn’t work. Choose another.",
   media_capacity_full:
-    "There’s no room for another video. Remove one in Settings, or try later.",
+    "Posting isn’t possible right now. Try again later.",
   // Videos and dances fill the same places, and the answer does not say which.
   // Settings lists only the videos; a dance goes after UNSUBMITTED_TTL_MS.
   media_capacity_full_unfinished:

@@ -1064,7 +1064,7 @@ async function verifyStage5ActivationCapabilities(input: {
     "web2_upgrade_upstream_ca_changed",
   );
   await verifyInternalActivationCapabilities({
-    fetchUpstream: (path) => fetchUpstreamHttps(input.ingress, ca, path, {}),
+    fetchUpstream: (path, headers) => fetchUpstreamHttps(input.ingress, ca, path, headers),
     activePrivatePractice: input.activePrivatePractice,
     publishingGrantExpiresAt: input.publishingGrantExpiresAt,
     now: input.now,

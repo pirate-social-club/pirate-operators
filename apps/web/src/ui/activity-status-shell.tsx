@@ -75,13 +75,13 @@ export function ActivityStatusShell(props: ActivityStatusShellProps) {
               title={props.title}
               tone={props.tone}
               error={props.error}
-              centered
+              page
               headingLevel={props.asMain ? "h1" : "h2"}
             />
           }
         >
           <div class="self-center" role="status">
-            <Spinner class="size-6" decorative />
+            <Spinner class="size-14" decorative />
             <Type as={props.asMain ? "h1" : "h2"} class="sr-only">{props.title}</Type>
           </div>
         </Show>

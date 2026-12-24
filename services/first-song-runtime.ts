@@ -141,6 +141,8 @@ export function ownerSongRuntime(
   managedReady: (grant: OwnerBudgetGrant) => Promise<boolean> = (grant) =>
     managedOwnerReleaseConfigured(env, grant, deployment),
   deployment: CommunityDeploymentProfile = firstSong,
+  /** Hears each chain call, for the request's own timing. */
+  observe?: (method: string, ms: number) => void,
 ): FirstSongDriverPorts {
   insist(
     /^0x[0-9a-fA-F]{64}$/.test(env.COMMUNITY_PUBLISHER_PRIVATE_KEY) &&
@@ -182,7 +184,7 @@ export function ownerSongRuntime(
     ),
     managed = { origin: deployment.managedOrigin, publisher, configuration, transport: managedTransport(env) };
   insist(publisher.address.toLowerCase() === configuration.publisher,"publisher_custody_binding_changed",503);
-  const managedChainClient = megaethReadClient(undefined, deployment.rpcUrl);
+  const managedChainClient = megaethReadClient(observe, deployment.rpcUrl);
   // Checking this kind of authorization ends with a live Directory read. The
   // older kind is checked offline, so its callers read the Directory separately.
   const proofReadsDirectory =
@@ -274,9 +276,10 @@ export function firstSongRuntime(
   configuration: CommunityConfig,
   currentConfiguration: () => Promise<CommunityConfig>,
   deployment: CommunityDeploymentProfile = firstSong,
+  observe?: (method: string, ms: number) => void,
 ): FirstSongDriverPorts {
   if (ownerOnly(configuration.policies.admission))
-    return ownerSongRuntime(env, configuration, currentConfiguration, undefined, deployment);
+    return ownerSongRuntime(env, configuration, currentConfiguration, undefined, deployment, observe);
   insist(!isWeb2Deployment(deployment) && configuration.schema!=="pirate.community-config/4",
     "historical_registered_release_profile_required", 503);
   insist(

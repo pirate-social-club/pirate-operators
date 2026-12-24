@@ -32,7 +32,7 @@ function ActionLabel(props: { action: CommunityMoreAction }) {
 export type CommunityManageAuthority = "available" | "pending" | "unavailable";
 
 export interface CommunityMoreAction {
-  readonly id: "share" | "unfollow" | "manage";
+  readonly id: "share" | "unfollow" | "manage" | "rewards";
   readonly label: string;
   /** What waits behind it. */
   readonly count?: string;

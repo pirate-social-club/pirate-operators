@@ -42,7 +42,7 @@ export interface WalletPageProps {
 /** Holds the page still while its answer, or its code, is on the way. */
 function Notice(props: { children: JSX.Element }) {
   return (
-    <main class="px-4 py-6 md:py-8">
+    <main class="px-4 py-6 md:py-8 [--state-above:calc(var(--shell-above,0rem)_+_4.5rem)] [--state-below:calc(var(--shell-below,0rem)_+_1.5rem)] md:[--state-above:5rem]">
       <div class="mx-auto flex w-full max-w-[640px] flex-col gap-4">
         <Type variant="h2" as="h1">
           Wallet

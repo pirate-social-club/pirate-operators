@@ -36,6 +36,8 @@ import {
   type VideoRole,
 } from "../packages/community-media/video-pin.ts";
 import {
+  failedLimit,
+  NO_LIMIT,
   requireMedia,
   terminal,
 } from "../packages/community-media/validation.ts";
@@ -53,14 +55,24 @@ import { executePostingAndLook } from "./posting-receipt.ts";
 
 const encode = (value: unknown) => new TextEncoder().encode(canonical(value));
 
+/** Its post may be on its way or public. Missing means an older journal. */
+function maybeSent({ videoPost }: MediaRecord) {
+  const create: DispatchOperation | undefined = videoPost?.operation;
+  return !!videoPost?.transactionHash || (!!create && create.retryAt !== null);
+}
+
 async function current(service: CommunityMedia, record: MediaRecord) {
   const song = await service.usable(record);
+  // A post that may be out is finished. Then the video is as any other that was
+  // public when its song was withdrawn: kept, and shown to nobody here.
+  requireMedia(!song.withdrawn || maybeSent(record), "song_withdrawn", 410);
   requireMedia(
     record.purpose === "public-feed" &&
       record.publicConsent &&
       record.publicationConsent === VIDEO_CONSENT &&
       song.allowsDerivatives !== false &&
-      (await service.capability({ accountId: record.accountId }, song)).allowed,
+      (song.withdrawn ||
+        (await service.capability({ accountId: record.accountId }, song)).allowed),
     "media_public_posting_not_permitted",
     403,
   );
@@ -70,6 +82,7 @@ async function current(service: CommunityMedia, record: MediaRecord) {
     "media_state_changed",
     409,
   );
+  return song;
 }
 
 async function changePin(
@@ -352,7 +365,7 @@ async function publishInTurn(
       });
     return;
   }
-  await current(service, record);
+  const { withdrawn } = await current(service, record);
   if (!journal?.operation) {
     const object = await bucket.get(record.renditionKey);
     requireMedia(
@@ -435,6 +448,12 @@ async function publishInTurn(
     const sent = await send(record).catch(async (error: unknown) => {
       // Once a send was noted, only a later run may judge it.
       if (!mayReplace) throw error;
+      // Nothing new is signed for a withdrawn song. What was sent may have failed
+      // or lost its nonce, and endUnpostable finds out which.
+      if (withdrawn) {
+        if (error instanceof CommunityError && error.code === "publication_reverted") throw error;
+        throw new CommunityError("song_withdrawn", 410);
+      }
       record = await replaceUnsentCreate(service, record, posting, error);
       await finishCreateReplacement(record, posting);
       return send(record);
@@ -456,10 +475,51 @@ async function publishInTurn(
     sourceKey: undefined,
     videoPost: journal,
     readyAt: service.ports.now(),
-    expiresAt: Number.MAX_SAFE_INTEGER,
+    expiresAt: NO_LIMIT,
     error: undefined,
   });
   if (journal.routinePending) await projectVideoRoutine(service, ready);
+}
+
+/** Ends a video that can never be posted, with its reason: its song was withdrawn
+ * before anything was sent, or the chain refused its post. The fee is settled
+ * before the state is saved, so after a stop the next run does both again.
+ * False while its post may still be public. */
+export async function endUnpostable(
+  service: CommunityMedia,
+  record: MediaRecord,
+  reason: string,
+): Promise<boolean> {
+  const reverted = reason === "publication_reverted";
+  if (!reverted && reason !== "song_withdrawn") return false;
+  const { repository } = service.ports;
+  let journal = record.videoPost;
+  if (journal?.transactionHash) return false;
+  if (journal?.operation) {
+    const posting = videoPosting(service, () => record, 1),
+      create: DispatchOperation = journal.operation;
+    // A delivery that is about to send this must lose its last write first.
+    record = await repository.save(record, {});
+    await finishCreateReplacement(record, posting);
+    const ended: DispatchOperation = { ...create };
+    if (await closeUnsentVideoCreate(operation(create), posting, create.retryAt))
+      ended.retryAt = null;
+    else {
+      if (!reverted) return false;
+      const { revertedHash } = await reconcileWithdrawnVideoCreate(record, operation(create), posting);
+      if (!revertedHash) return false;
+      ended.revertedHash = revertedHash;
+    }
+    journal = { ...journal, operation: ended };
+  } else if (reverted) return false;
+  await repository.save(record, {
+    ...failedLimit(record, service.ports.now()),
+    state: "failed",
+    waitingSince: undefined,
+    error: reason,
+    ...(journal ? { videoPost: journal } : {}),
+  });
+  return true;
 }
 
 // A failed selection or reference registration must not publish a second post.
@@ -483,8 +543,9 @@ export async function projectVideoRoutine(
     video.reads,
     song,
   );
-  await current(service, ready);
-  await onRoutineReady(ready);
+  // Registering costs a fee, and nobody can dance to a withdrawn song.
+  const { withdrawn } = await current(service, ready);
+  if (!withdrawn) await onRoutineReady(ready);
   await repository.save(ready, {
     videoPost: { ...ready.videoPost, routinePending: false },
   });
@@ -504,13 +565,15 @@ export async function removeVideo(
   service: CommunityMedia,
   record: MediaRecord,
 ) {
+  const files = { removed: false };
   try {
-    return await hideVideo(service, record);
+    return await hideVideo(service, record, files);
   } catch (error) {
     if (!(error instanceof CommunityError && error.code === "video_already_hidden")) throw error;
+    insist(files.removed, "video_unpin_pending", 503);
   }
   // The removal went out from another copy of this site. Once a safe block has
-  // it, nothing more is signed. The files' removal was asked for above.
+  // it, nothing more is signed.
   const { client, config, profile } = service.ports.video!.posting(),
     current = await service.ports.repository.get(record.id),
     journal = current.videoPost!,
@@ -524,7 +587,7 @@ export async function removeVideo(
   });
 }
 
-async function hideVideo(service: CommunityMedia, record: MediaRecord) {
+async function hideVideo(service: CommunityMedia, record: MediaRecord, files: { removed: boolean }) {
   const { repository, video } = service.ports;
   let journal = record.videoPost;
   if (!journal) return record;
@@ -542,6 +605,7 @@ async function hideVideo(service: CommunityMedia, record: MediaRecord) {
     changePin(service, posting, journal, "video", journal.video),
     changePin(service, posting, journal, "manifest", journal.manifest),
   ]);
+  files.removed = removals.every((result) => result.status === "fulfilled");
   await finishCreateReplacement(record, posting);
   if (!journal.transactionHash && create) {
     const op = operation(create);
@@ -580,15 +644,7 @@ async function hideVideo(service: CommunityMedia, record: MediaRecord) {
       );
       const hidden = await preparePin(bytes, "application/json");
       await changePin(service, posting, journal, "hidden", hidden, bytes);
-      const hide = await prepare(record, journal, hidden, posting).catch((error: unknown) => {
-        if (error instanceof CommunityError && error.code === "video_already_hidden")
-          insist(
-            removals.every((result) => result.status === "fulfilled"),
-            "video_unpin_pending",
-            503,
-          );
-        throw error;
-      });
+      const hide = await prepare(record, journal, hidden, posting);
       journal = { ...journal, hide };
       record = await repository.save(record, { videoPost: journal });
     }
@@ -607,11 +663,7 @@ async function hideVideo(service: CommunityMedia, record: MediaRecord) {
       );
       record = replaced.record;
       if (replaced.transactionHash) {
-        insist(
-          removals.every((result) => result.status === "fulfilled"),
-          "video_unpin_pending",
-          503,
-        );
+        insist(files.removed, "video_unpin_pending", 503);
         const { hideOutdated: _, ...finished } = record.videoPost!;
         return repository.save(record, { videoPost: { ...finished, removed: true } });
       }
@@ -639,11 +691,7 @@ async function hideVideo(service: CommunityMedia, record: MediaRecord) {
     }
     journal = record.videoPost!;
   }
-  insist(
-    removals.every((result) => result.status === "fulfilled"),
-    "video_unpin_pending",
-    503,
-  );
+  insist(files.removed, "video_unpin_pending", 503);
   return repository.save(record, { videoPost: { ...journal, removed: true } });
 }
 

@@ -293,12 +293,12 @@ export function DanceProductionPage(props: {
         <Show
           when={denied()}
           fallback={
-            <ErrorState page error tone="failed" title={problem()}
+            <ErrorState page="whole" error tone="failed" title={problem()}
               description={chainWaits() ? chainWaitWords().page : undefined}
               primaryAction={{ label: "Try again", onClick: load }} />
           }
         >
-          <ErrorState page tone="calm" title={problem()}
+          <ErrorState page="whole" tone="calm" title={problem()}
             primaryAction={{ label: "Sign in", onClick: props.onSignIn }} />
         </Show>
       </DancePage>

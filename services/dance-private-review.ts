@@ -60,6 +60,7 @@ import {
 } from "../packages/community-media/contracts.ts";
 import {
   MediaError,
+  NO_LIMIT,
   PUBLIC_RETENTION_MS,
   SONG_CLIP_POLICY,
   sha256 as mediaSha256,
@@ -1265,7 +1266,7 @@ class DanceDecisionReconciler {
       createdAt: commitNow,
       uploadExpiresAt: commitNow,
       readyAt: commitNow,
-      expiresAt: commitNow + PUBLIC_RETENTION_MS,
+      expiresAt: this.media.ports.video ? NO_LIMIT : commitNow + PUBLIC_RETENTION_MS,
       attempts: 1,
     };
 

@@ -10,9 +10,14 @@
 // - the removal takes a file that another song of the same recording needs;
 // - a removal without an answer lands after another song has stored the file;
 // - a file without an answer arrives after its removal was taken as done,
-//   because its record was made long before it was sent.
+//   because its record was made long before it was sent;
+// - a file of a bucket that the owner has given up is asked of a later one.
 import assert from "node:assert/strict";
+import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import test from "node:test";
+import { privateKeyToAccount } from "viem/accounts";
+import { CATALOG_OWNER_POLICY_HASH, CATALOG_OWNER_POLICY_VERSION } from "../packages/community/owner-policy.ts";
+import { removeEarlyPins } from "../services/early-pin-removal.ts";
 import { communityQueue, communityScheduled } from "../services/community-application.ts";
 import { loadJob } from "../packages/community/publication-store.ts";
 import { web2FirstSongFixture } from "./fixtures/web2-first-song.ts";
@@ -138,6 +143,29 @@ test("a song that ends before its catalog entry takes its files back, and leaves
   assert.ok(f.chain.contents.has(audio.slice(7)));
 });
 
+// Ways to fail: the second bucket is asked for files of the first, and its "not
+// there" is noted as removed; or the ended song asks for ever.
+test("after a second return the files of a song from the first bucket are asked of no other", { timeout: 240_000 }, async (t) => {
+  const f = await web2FirstSongFixture({ http: true, authorizationVersion: 2, localStorage: true });
+  t.after(f.close);
+  t.mock.method(console, "warn", () => {});
+  const owner = await f.login(), { jobId, recordingId } = await identifiedSong(f, owner);
+  await deliver(f, jobId);
+  assert.deepEqual(await pins(f, jobId), steps.map((step) => [step, "confirmed"]));
+  await f.replaceStorage();
+  for (let n = 0; n < 12 && (await loadJob(f.application.db, jobId)).phase !== "failed"; n++) {
+    if ((await f.recognitionSnapshot(jobId)).recording.state !== "ready") await f.deliverPendingRecording(recordingId);
+    await deliver(f, jobId);
+  }
+  assert.equal((await loadJob(f.application.db, jobId)).phase, "failed");
+  await f.replaceStorage({ last: 2 });
+  for (let n = 0; n < 4; n++) await communityScheduled(f.application.env).catch(() => {});
+  assert.deepEqual(await pins(f, jobId), steps.map((step) => [step, "failed"]));
+  assert.deepEqual(f.pinJournal((journal) => ({ ...journal.prepare(
+    `SELECT count(*) AS removed,count(i.operation_id) AS impossible FROM video_pin_removals r
+     LEFT JOIN pin_removals_impossible i ON i.operation_id=r.operation_id WHERE r.completed=1`).get() })), { removed: 3, impossible: 3 });
+});
+
 test("a song the recognition service gives up ends on the site and takes its early files back", { timeout: 240_000 }, async (t) => {
   const f = await web2FirstSongFixture({ http: true, authorizationVersion: 2, localStorage: true });
   t.after(f.close);
@@ -252,4 +280,36 @@ for (const arrives of [true, false]) test(`a file without an answer is looked fo
   assert.equal(await audio(), "failed");
   assert.ok(!f.chain.contents.has(cid));
   assert.equal(f.sentPins().filter((pin) => pin.uri === "ipfs://" + cid).length, 1);
+});
+
+// Ways to fail: the oldest removals are asked for each time, so as many stuck ones as fit
+// into one look hold up every later one for ever.
+test("removals that keep failing do not hold up the others", async () => {
+  const sqlite = new DatabaseSync(":memory:");
+  sqlite.exec(`CREATE TABLE publication_jobs(job_id TEXT, phase TEXT, lease_until INTEGER, authority_json TEXT, updated_at INTEGER);
+    CREATE TABLE external_operations(operation_id TEXT, job_id TEXT, step TEXT, status TEXT, prepared_json TEXT, started_at INTEGER,
+      completed_at INTEGER, error_code TEXT)`);
+  const authority = JSON.stringify({ policy: { version: CATALOG_OWNER_POLICY_VERSION, sha256: CATALOG_OWNER_POLICY_HASH } });
+  for (let n = 0; n < 9; n++) {
+    sqlite.prepare("INSERT INTO publication_jobs VALUES(?,'failed',0,?,?)").run(`job_${n}`, authority, n);
+    sqlite.prepare("INSERT INTO external_operations VALUES(?,?,'pin_audio','confirmed',NULL,1,2,NULL)").run(`operation_${n}`, `job_${n}`);
+  }
+  const statement = (sql: string, values: SQLInputValue[] = []) => ({
+    bind: (...bound: SQLInputValue[]) => statement(sql, bound),
+    all: async () => ({ results: sqlite.prepare(sql).all(...values) }),
+    run: async () => sqlite.prepare(sql).run(...values),
+  });
+  const db = { prepare: statement, withSession: () => db } as unknown as D1Database;
+  const publisher = privateKeyToAccount(`0x${"11".repeat(32)}`);
+  const release = () => ({ communityStorage: true, client: { origin: "https://site.example", publisher,
+    configuration: { publisher: publisher.address.toLowerCase(), communityId: `0x${"22".repeat(32)}`, configurationRevision: "1",
+      app: { origin: "https://site.example" } },
+    // The eight oldest can never be removed.
+    transport: async (request: Request) => (await request.text()).includes("job_8")
+      ? Response.json({ removed: true }) : Response.json({ error: "early_pin_removal_pending" }, { status: 503 }) } }) as unknown as ReturnType<Parameters<typeof removeEarlyPins>[1]>;
+  const state = () => sqlite.prepare("SELECT status FROM external_operations WHERE job_id='job_8'").get()!.status;
+  // Each look takes six of nine, so a hundred misses in a row do not happen.
+  for (let looks = 0; looks < 100 && state() === "confirmed"; looks++) await removeEarlyPins(db, release).catch(() => {});
+  assert.equal(state(), "failed");
+  assert.equal(sqlite.prepare("SELECT count(*) AS n FROM external_operations WHERE status='confirmed'").get()!.n, 8);
 });

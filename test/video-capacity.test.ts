@@ -5,10 +5,12 @@ import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { communityPinSocket } from "../deploy/linux/community-release-path.ts";
 import { listenCommunityRelease } from "../deploy/linux/community-release-socket.ts";
+import { postRoomAfterUpgrade, readPostRoom } from "../deploy/linux/community-post-room.ts";
 import { readFilesystemSpace } from "../deploy/linux/web2-upgrade-space.ts";
-import { copyNeeds, DISK_RESERVE, mediaDisk, mediaRoom, readMediaDisk } from "../packages/community-media/room.ts";
+import { copyNeeds, DISK_RESERVE, mediaDisk, mediaRoom, postRoom, readMediaDisk, uploadsLeave } from "../packages/community-media/room.ts";
 import { CommunityError } from "../packages/community/common.ts";
 import { VIDEO_CONSENT } from "../packages/community-media/contracts.ts";
+import { BoundMediaProcessor, communityMediaRender } from "../packages/community-media/processor-transport.ts";
 import { MAX_MEDIA_BYTES, MediaError, PUBLIC_RETENTION_MS } from "../packages/community-media/validation.ts";
 import { songKeyOf } from "../packages/protocol/records.ts";
 import { ScheduledJobs } from "../services/scheduled-jobs.ts";
@@ -229,15 +231,25 @@ test("the host answers with the free disk less a reserve for the site", async (t
   const refuse = async () => new Response(null, { status: 503 });
   const host = { fetch: (request: Request) => socketFetch(communityPinSocket(key), request) } as Fetcher;
   assert.equal(await mediaRoom(undefined, origin), undefined);
-  assert.equal(await mediaRoom(host, origin), undefined);
+  assert.equal(await mediaRoom(host, origin), 0, "uploads wait for a host that does not answer");
   const listener = await listenCommunityRelease(key, origin, refuse, undefined, folder);
   t.after(() => listener.close());
   const room = await mediaRoom(host, origin);
   const { free } = await readFilesystemSpace(folder);
   assert.ok(room !== undefined);
   // Other programs write to this disk at the same time.
-  assert.ok(Math.abs(room - Math.max(0, free - DISK_RESERVE)) < 1024 ** 3);
-  assert.equal(await mediaRoom(host, "https://other.test"), undefined);
+  assert.ok(Math.abs(room - mediaDisk(free, 0).uploads) < 1024 ** 3);
+  assert.equal(await mediaRoom(host, "https://other.test"), 0);
+  // A disk that stalls for three seconds refuses no post, and holds up no segment of a Live.
+  const slow = { fetch: async (request: Request) => {
+    await new Promise((resolve, reject) => {
+      setTimeout(resolve, 3_000);
+      request.signal.addEventListener("abort", () => reject(request.signal.reason));
+    });
+    return host.fetch(request);
+  } } as Fetcher;
+  assert.ok((await mediaRoom(slow, origin))! + 1024 ** 3 > room);
+  assert.equal(await readMediaDisk(slow, origin), undefined);
   const below = (await readMediaDisk(host, origin))!.below;
   assert.ok(Math.abs(below - Math.max(0, DISK_RESERVE - free)) < 1024 ** 3);
   assert.deepEqual(mediaDisk(DISK_RESERVE - 7, 0), { bytes: 0, uploads: 0, below: 7 });
@@ -257,8 +269,8 @@ test("uploads leave the room that the daily copy needs", async (t) => {
       assert.ok(free - (grown - databases) >= copyNeeds(grown), `${databases} grown to ${grown}`);
     assert.ok(mediaDisk(free, databases).bytes > 0, "a paid Live goes on");
   }
-  // Setup leaves at least 6 GiB free.
-  assert.ok(mediaDisk(6 * GIB, 50 * MIB).uploads > 3 * GIB);
+  // Setup leaves at least 13 GiB free.
+  assert.ok(mediaDisk(13 * GIB, 50 * MIB).uploads > 3 * GIB);
 
   const folder = await mkdtemp(join(tmpdir(), "room-"));
   t.after(() => rm(folder, { recursive: true }));
@@ -286,6 +298,36 @@ test("uploads leave the room that the daily copy needs", async (t) => {
   assert.ok(Math.abs(after.uploads - mediaDisk(free, 2 * each).uploads) < GIB);
   assert.ok(before.uploads > after.uploads);
   assert.equal(await mediaRoom(host, origin).then((room) => Math.abs(room! - after.uploads) < GIB), true);
+});
+
+// Ways to fail: the owner hears of it only when posts have stopped, a disk that cannot be
+// read closes Status or looks empty, or an upgrade does not count the backup that it keeps.
+test("the owner is told of the room for new posts while there still is some", async (t) => {
+  const GIB = 1024 ** 3, MIB = 1024 ** 2;
+  const at = (above: number) => postRoom(mediaDisk(uploadsLeave(MIB) + above, MIB).uploads, true);
+  assert.deepEqual(at(5 * GIB), { left: 5 * GIB, low: false, live: true });
+  assert.deepEqual(at(5 * GIB - 1), { left: 5 * GIB - 1, low: true, live: true });
+  assert.deepEqual(at(-1), { left: 0, low: true, live: true });
+
+  const folder = await mkdtemp(join(tmpdir(), "room-"));
+  t.after(() => rm(folder, { recursive: true }));
+  const state = join(folder, "state");
+  await mkdir(join(state, "data/db"), { recursive: true });
+  await writeFile(join(state, "data/db/one.sqlite"), "");
+  await truncate(join(state, "data/db/one.sqlite"), MIB);
+  const site = (stateRoot: string) => ({ graph: { stateRoots: { objects: folder } }, target: { stateRoot } }) as unknown as Parameters<typeof readPostRoom>[0];
+  const { free } = await readFilesystemSpace(folder);
+  assert.ok(Math.abs((await readPostRoom(site(state))).left! - mediaDisk(free, MIB).uploads) < GIB);
+  // A file where the folder should be.
+  await writeFile(join(folder, "broken"), "");
+  assert.deepEqual(await readPostRoom(site(join(folder, "broken"))), { low: true, live: false });
+
+  const after = (free: number, backups: number) => postRoomAfterUpgrade({ media: "/media", state, maintenance: "/backups" },
+    async (path) => ({ device: path === "/media" ? 1 : backups, free }));
+  assert.deepEqual(await after(uploadsLeave(MIB) + 5 * GIB + MIB, 1), { left: 5 * GIB, low: false });
+  assert.deepEqual(await after(uploadsLeave(MIB) + 5 * GIB, 1), { left: 5 * GIB - MIB, low: true });
+  assert.deepEqual(await after(uploadsLeave(MIB) + 5 * GIB, 2), { left: 5 * GIB, low: false });
+  assert.deepEqual(await after(uploadsLeave(MIB) - GIB, 2), { left: -GIB, low: true });
 });
 
 test("twenty videos a day for one member, removed ones included and failed ones not", async (t) => {
@@ -697,4 +739,115 @@ test("recovery propagates unrelated save failures", async (t) => {
     };
     await assert.rejects(f.service.recover(), (error) => error === failure);
   }
+});
+
+// How a video that waits to be posted can be lost or left over:
+// 1. Its limit from the upload passes while the wallet is empty or the row is
+//    long, and it is erased without a word. An earlier release stored that limit.
+// 2. The process stops while it is made ready, and the sweep or the renderer,
+//    which reads the row itself, takes it for old.
+// 3. It fails after that limit, and the notice goes in the same minute.
+// 4. Nothing ends any more: uploads that never came, private takes, failed ones.
+// 5. Its song is withdrawn for good, and it waits for ever.
+const LONG = PUBLIC_RETENTION_MS + 86_400_000;
+
+test("a video waits for an empty wallet or a long row as long as it takes, and is posted", async (t) => {
+  const f = await videos(t);
+  const { client } = f.service.ports.video!.posting(), { getBalance } = client;
+  // The installed renderer's own request and checks. Only FFmpeg is a stand-in.
+  const encoder = f.ports.processor!;
+  f.ports.processor = new BoundMediaProcessor({
+    fetch: async (input, init) =>
+      communityMediaRender(
+        new Request(input, { ...init, body: await new Response(init?.body).arrayBuffer() }),
+        encoder,
+        {
+          authorize: async () => true,
+          current: (_community, id) => f.repository.get(id),
+          song: async () => f.song,
+          now: f.now,
+        },
+      ),
+  });
+  client.getBalance = async () => 0n;
+  const unpaid = await f.ready({ ...upload, requestId: "empty_wallet" });
+  assert.deepEqual([unpaid.state, unpaid.videoPost], ["publishing", undefined]);
+  // The owner's page counts what waits for the wallet by this code.
+  assert.equal(unpaid.error, "publication_publisher_balance_low");
+  Object.assign(f.ports.quota, { perCommunityDaily: 1 });
+  await f.repository.save(unpaid, { storedAt: f.now() });
+  const inRow = await f.ready({ ...upload, requestId: "long_row" });
+  assert.equal(inRow.waitingSince, f.now());
+  await f.repository.save(await f.repository.get(unpaid.id), { storedAt: undefined });
+  // An earlier release stored this limit for both.
+  const old = f.now() + PUBLIC_RETENTION_MS;
+  for (const { id } of [unpaid, inRow])
+    await f.repository.save(await f.repository.get(id), { expiresAt: old });
+  // The process stopped in the middle of this one, and this one never arrived.
+  const stopped = await f.reserve({ ...upload, requestId: "stopped_midway" });
+  await f.service.upload(stopped.id, actor, f.source);
+  await f.repository.save(await f.repository.get(stopped.id), {
+    state: "processing", claim: "gone", leaseUntil: f.now() + 1, attempts: 1,
+  });
+  const unsent = await f.reserve({ ...upload, requestId: "never_arrived" });
+  const take = await f.ready({ requestId: "private_take" });
+
+  f.setNow(f.now() + LONG);
+  const woken: string[] = [];
+  f.ports.enqueue = async (id: string) => void woken.push(id);
+  await f.service.recover();
+  for (const { id } of [unsent, take])
+    assert.equal((await f.repository.get(id)).state, "expired");
+  for (const { id } of [unpaid, inRow])
+    assert.equal((await f.repository.get(id)).expiresAt, Number.MAX_SAFE_INTEGER);
+  const kept = [unpaid.id, inRow.id, stopped.id].sort();
+  assert.deepEqual([...woken].sort(), kept);
+  const { items } = await f.service.ownerVideos(actor);
+  assert.deepEqual(items.map(({ id }) => id).sort(), kept);
+  for (const id of kept)
+    assert.ok(["processing", "queued"].includes((await f.service.status(id, actor)).state));
+
+  client.getBalance = getBalance;
+  f.ports.quota = { ...f.ports.quota, perCommunityDaily: 10 } as typeof f.ports.quota;
+  for (const id of kept) {
+    await f.service.process(id);
+    f.posts.mine();
+    await f.service.process(id);
+    const posted = await f.repository.get(id);
+    assert.equal(posted.state, "ready");
+    assert.ok(posted.videoPost?.transactionHash);
+  }
+});
+
+test("a video that fails late is told to its author for thirty days, and then goes", async (t) => {
+  const f = await videos(t);
+  const { id } = await f.reserve({ ...upload, requestId: "fails_late" });
+  await f.service.upload(id, actor, f.source);
+  f.setNow(f.now() + LONG);
+  f.ports.processor = { render: async () => { throw new MediaError("media_video_invalid", 422); } };
+  await f.service.process(id);
+  const told = async () => (await f.repository.failedVideos(actor.accountId, 5)).map((video) => video.id);
+  await f.service.recover();
+  assert.deepEqual(await told(), [id]);
+  const status = await f.service.status(id, actor);
+  assert.deepEqual([status.state, status.canRetry], ["failed", true]);
+  f.setNow(f.now() + PUBLIC_RETENTION_MS);
+  await f.service.recover();
+  assert.deepEqual(await told(), []);
+  assert.equal((await f.media.list({ prefix: f.service.prefix(id) })).objects.length, 0);
+});
+
+test("a waiting video whose song was withdrawn fails with that reason", async (t) => {
+  const f = await videos(t);
+  const { client } = f.service.ports.video!.posting();
+  client.getBalance = async () => 0n;
+  const { id } = await f.ready({ ...upload, requestId: "song_goes" });
+  f.setNow(f.now() + LONG);
+  const { song } = f.service.ports;
+  f.service.ports.song = async (...asked) => ({ ...(await song(...asked)), withdrawn: true });
+  await f.service.process(id);
+  const [failed] = await f.repository.failedVideos(actor.accountId, 5);
+  assert.deepEqual([failed?.id, failed?.error], [id, "song_withdrawn"]);
+  await f.service.recover();
+  assert.equal((await f.service.status(id, actor)).state, "failed");
 });

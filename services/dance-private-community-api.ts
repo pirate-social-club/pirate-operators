@@ -26,12 +26,14 @@ import { DancePrivateReviewService } from "./dance-private-review.ts";
 import type { DancePrivateVerdictPublisher } from "./dance-private-verdict-publisher.ts";
 import { requireProductionTarget } from "./dance-production.ts";
 import type { DanceSource3Bindings } from "./dance-source3-bindings.ts";
+import type { RequestTiming } from "./request-timing.ts";
 
 export interface DancePrivateApiOptions {
   media?: CommunityMedia;
   source3?: DanceSource3Bindings;
   now?: () => number;
   verdictPublisher?: DancePrivateVerdictPublisher;
+  measure?: RequestTiming["measure"];
 }
 
 /** The published verdicts. Needs the current configuration, not the policy. */
@@ -67,7 +69,8 @@ export async function dancePrivateCommunityApi(
   const url = new URL(request.url);
   if (url.pathname === "/api/public/dance/verdicts")
     return dancePublicVerdictsApi(request, db, catalogue.configurationFence, context, headers);
-  const session = await DancePrivateRequestSession.open(request, db, context),
+  const measure: RequestTiming["measure"] = options.measure ?? ((_name, work) => work());
+  const session = await measure("dance_session", () => DancePrivateRequestSession.open(request, db, context)),
     store = new DanceStore(db);
   const now = options.now ?? catalogue.now;
   const service = new DancePrivateCaptureService({
@@ -224,12 +227,9 @@ export async function dancePrivateCommunityApi(
     insist(request.method === "GET", "method_not_allowed", 405);
     const cursor = url.searchParams.get("cursor");
     insist(cursor === null || cursor.length <= 2048, "dance_invalid_cursor");
-    const selected = await catalogue.list(
-      session.actor,
-      text(url.searchParams.get("songKey"), 128),
-      cursor,
-    );
-    return reply(selected.page, selected.fences);
+    const songKey = text(url.searchParams.get("songKey"), 128),
+      selected = await measure("dance_list", () => catalogue.list(session.actor, songKey, cursor));
+    return measure("dance_confirm", () => reply(selected.page, selected.fences));
   }
   if (
     url.pathname === "/api/dance/reference" ||

@@ -97,9 +97,9 @@ export function CommunityComposerHost(props: CommunityComposerHostProps) {
               <Show
                 when={props.unavailable?.()}
                 fallback={
-                  <div class="mx-auto max-w-xl px-5 py-8">
+                  <div class="mx-auto max-w-xl px-5 py-8 [--state-above:2rem] [--state-below:3.5rem] md:[--state-above:4rem]">
                     <ErrorState
-                      page
+                      page="whole"
                       error
                       headingLevel="h1"
                       tone="blocked"
@@ -110,9 +110,9 @@ export function CommunityComposerHost(props: CommunityComposerHostProps) {
                 }
               >
                 {(failure) => (
-                  <div class="mx-auto max-w-xl px-5 py-8">
+                  <div class="mx-auto max-w-xl px-5 py-8 [--state-above:2rem] [--state-below:3.5rem] md:[--state-above:4rem]">
                     <ErrorState
-                      page
+                      page="whole"
                       error={failure().tone !== "calm"}
                       headingLevel="h1"
                       tone={failure().tone}
@@ -143,9 +143,9 @@ export function CommunityComposerHost(props: CommunityComposerHostProps) {
           <Show
             when={!runtime.fault()}
             fallback={
-              <div class="mx-auto max-w-xl px-5 py-8">
+              <div class="mx-auto max-w-xl px-5 py-8 [--state-above:2rem] [--state-below:3.5rem] md:[--state-above:4rem]">
                 <ErrorState
-                  page
+                  page="whole"
                   error
                   headingLevel="h1"
                   tone="blocked"

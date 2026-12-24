@@ -39,6 +39,7 @@ import {
 import { equalTokens } from "../packages/community/token-comparison.ts";
 import { RewardTreasury } from "../packages/rewards/treasury.ts";
 import { rehearsalTerms } from "../packages/rewards/rehearsal.ts";
+import { rewardWinners } from "../packages/rewards/winners.ts";
 import { rewardCloseReadiness } from "../packages/rewards/close-readiness.ts";
 
 interface RewardSong {
@@ -368,6 +369,23 @@ export async function rewardsCommunityApi(
       insist(after, "invalid_reward_page");
       return reply(await readyCredits(store, after[1], after[2]));
     }
+    if (path === "/api/operator/rewards/winners") {
+      get();
+      const after = /^\?after=([0-9]{1,15})\.([a-zA-Z0-9_-]{8,128})\.([a-zA-Z0-9_-]{8,128})$/.exec(url.search);
+      insist(after || !url.search, "invalid_reward_page");
+      const page = await rewardWinners(store, context.communityId, (ports.now ?? Date.now)(),
+        after ? { cutoffAt: Number(after[1]), offerId: after[2]!, creditId: after[3]! } : undefined);
+      const songs = await songsInTime([...new Set(page.drawings.map((row) => row.songKey))], songsOf);
+      return reply({
+        token: ports.profile.token,
+        decimals: ports.profile.decimals,
+        drawings: page.drawings.map(({ songKey, ...drawing }) => ({
+          ...drawing,
+          songTitle: songs.find((song) => song.songKey === songKey)?.title ?? null,
+        })),
+        next: page.next,
+      });
+    }
     if (path === "/api/operator/rewards") {
       get();
       const [offers, paymentRows, ready, inventory, funding] =
@@ -509,6 +527,7 @@ export async function rewardsCommunityApi(
       return reply({
         closeReadiness,
         ...(managed ? { managedDrawings: true } : {}),
+        ...(ports.profile.mode === "quicknet-6343" ? { mode: ports.profile.mode } : {}),
         offers: viewedOffers,
         // What a new offer accepts when the operator names no sources.
         resultSources: ports.sources?.resultSources ?? null,

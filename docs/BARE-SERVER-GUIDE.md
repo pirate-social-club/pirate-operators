@@ -35,11 +35,11 @@ The six release files are `shipment.json`, `release-primary.tar`, `image.tar`, `
 Ask the `release_builder` to confirm these points in writing.
 
 1. Both archives come from the same commit. `sourceHead` and `sourceTree` are equal in `operator-tools.json` and `release-build-manifest.json`.
-2. The release was built from `0647af563dd4e337c753479025033e070cea4c1a` or a later commit that contains it. Earlier commits lack parts that this guide uses. The [builder document](BARE-SERVER-BUILDER.md#what-the-release-commit-contains) lists them.
+2. The release was built from `e5454a19c41fd0e71038403be0e03e968a166fd1` or a later commit that contains it. Earlier commits lack parts that this guide uses. They also refuse the [publishing terms](#publishing-terms) shown here with `invalid_integer`, because their largest numbers were smaller. The [builder document](BARE-SERVER-BUILDER.md#what-the-release-commit-contains) lists them.
 3. The release was built for exactly the activities you want, with Live and Rewards only if you selected them. They cannot be added later. If the release does not exist yet, ask for a date. The recorded build and packing took 12:39 on the builder’s machine, and making the Worker file was not timed.
 4. The operator tools hold the [26 commands](#the-26-operator-commands) listed below, and the start test of that exact archive passed. Ask for its table, `COMMAND-SMOKE.md`.
 
-The `reviewer` accepts these open risks in writing. The command that creates the service keys has created and read back four keys on at least two staging installations. Refusal of a duplicate name has never been tested against the provider, and the command’s own page forbids use for a real installation until a recorded test of that passes. The registration commands completed one staging installation with an earlier release. The committed-lock registration and `observe-inclusion` have completed on a test server. The only command that signs the recognition settings is still labelled rehearsal-only. The three small Cloudflare tokens in step 4 have not been tried live. Setup has completed several sites on a test server that was emptied first, but no run on a newly rented server is recorded. If any of these is not acceptable, stop here.
+The `reviewer` accepts these open risks in writing. The command that creates the service keys has created and read back four keys on at least two staging installations. The provider’s refusal of a duplicate name was proven once, on 24 December 2026, on `https://app.infisical.com`. Two creates of one name at the same moment were not tried, and another Infisical site needs [its own test](create-install-roles.md#before-creating-keys) first. The registration commands completed one staging installation with an earlier release. The committed-lock registration and `observe-inclusion` have completed on a test server. The only command that signs the recognition settings is still labelled rehearsal-only. The three small Cloudflare tokens in step 4 have not been tried live. Setup has completed several sites on a test server that was emptied first, but no run on a newly rented server is recorded. If any of these is not acceptable, stop here.
 
 ## Who does what
 
@@ -85,7 +85,7 @@ Decide these before step 2. They are signed or stored once, and no upgrade, page
 | Activities | Only Telegram can be added later | All that the community may ever want |
 | Paid Live: the host account (`hostWallet`), the two names of the storage writer and the two Gnosis addresses | Only the host account may broadcast. If it is lost, or one of the Gnosis addresses disappears, Live ends for good | A host account with a passkey that will not be lost, never a spare or test account, names under the community’s own domain, and two established providers |
 | Rewards: program wallet, payout account, drawing account, token, chance, prize, times and Very app ID | Every drawing has the same prize and chance. The upgrade’s approval page has labels for these fields, but the program refuses a changed value. With a wrong Very app ID no prize can be claimed | Accounts, a prize and an app ID that were tried on another site first. Once this site is funded, no other site may pay from its payout account, because a transfer that this site does not know stops all payouts and new drawings |
-| Publishing limits | 100,000 songs are 27 a day for ten years. A song also uses 3 of the 1,000,000 `pinAdds`, and a video uses 2, or 3 once it is hidden. That is enough for 333,333 songs or 500,000 videos. At the daily most of 200 videos it ends after less than 7 years, and then songs stop too | The largest numbers, as in [the example](#publishing-terms) |
+| Publishing limits | By count, the largest numbers are enough for ten years at 1000 posts a day, which is 3,650,000 posts. How fast the recognition database is at that size was not measured. A song uses 1 of the 10,000,000 `songs` and 3 of the 30,000,000 `pinAdds`. A video uses 2 `pinAdds`, or 3 once it is hidden. When a smaller number is used up, songs and videos stop | The largest numbers, as in [the example](#publishing-terms) |
 | Publishing period | Publishing ends after ten years. New terms can begin then, but a site with renewed terms [cannot come back from a copy](self-hosting/community-copy.md) yet. The permission for Study, Karaoke and Dance also lasts ten years | Ten years, the only length that is accepted |
 | Speech units kept for Study, and whether one member has a limit | The other speech numbers can be raised, never lowered below the signed ones | A limit for one member, because it cannot be added later |
 | Dance rules, judging text and consent | An upgrade refuses other texts | Texts that the owner has read and accepts for ten years |
@@ -95,7 +95,7 @@ The server’s address is signed too. Another server means [bringing the communi
 
 ### The server
 
-The server needs Ubuntu 24.04 on x86-64, systemd, a public IPv4 address, administrator rights through SSH and nothing on ports 80 and 443. Before it changes anything, the setup program prints the free and required space of each filesystem that it will use, and stops if one is short. If they are all one filesystem, it asks for about three times the size of the shipment plus 6 GB, which is about 10 GB free for a 1.3 GB shipment. That is counted after the shipment has been copied to the server, so with the copy plan about 12 GB. Give a community a disk of 20 GB or more. Members’ videos may use all of it except the last 2.5 GiB plus three times the size of the databases, which stay free for the site, its upgrades and the daily copy. The server keeps an ordinary video for 30 days after it was posted, and a dance that others can learn for good. When the disk is that full, the site goes on and only refuses new videos and dance recordings: the member reads that there is no room, and the owner sees it under Notifications until there is room again. A larger disk ends it. If space is short, setup stops with `disk_space_insufficient`, names each filesystem and has started no step. Processor count and memory have not been measured, so there is no tested minimum. For paid Live on the same server take at least 4 processor cores, 8 GB of memory and 40 GB of disk. That is calculated from the writer’s fixed limits and has not been measured. The operator machine is a second Linux x86-64 computer.
+The server needs Ubuntu 24.04 on x86-64, systemd, a public IPv4 address, administrator rights through SSH and nothing on ports 80 and 443. Before it changes anything, the setup program prints the free and required space of each filesystem that it will use, and stops if one is short. If they are all one filesystem, it asks for about three times the size of the shipment plus 14 GB, which is about 18 GB free for a 1.3 GB shipment. That is counted after the shipment has been copied to the server, so with the copy plan about 20 GB. Give a community a disk of 40 GB or more. Members’ videos may use all of it except the last 9 GiB plus eight times the size of the databases, which stay free for the site, its next upgrade and the daily copy. The server keeps an ordinary video for 30 days after it was posted, and a dance that others can learn for good. When the disk is that full, or its free space cannot be read, the site goes on and only refuses new songs, videos and dance recordings, and sells no new Live. A Live that is paid or on air goes on. The member reads only that posting is not possible right now, and the owner reads under Notifications that the disk is nearly full and what to do, until there is room again. The owner need not wait for that: Status in the Wizard always says how much room is left for new posts, and warns once it is less than 5 GiB. A larger disk ends it. If space is short, setup stops with `disk_space_insufficient`, names each filesystem and has started no step. Processor count and memory have not been measured, so there is no tested minimum. For paid Live on the same server take at least 4 processor cores, 8 GB of memory and 40 GB of disk. The writer takes 8 GB of that disk for itself, and its installer refuses unless it leaves the site what setup then asks for, so 26 GiB must be free before it. On 40 GB about 12 GiB remain for posts after a second version is installed, and with the writer beside the site only about 4. That is enough for a quiet community. Songs and dances that others can learn stay for good, so take 80 GB or more if you expect many, or paid Lives with replays. All this is calculated and has not been measured. The operator machine is a second Linux x86-64 computer.
 
 You need no external name reader and no mirror file. Those belong to sites with a name outside public DNS.
 
@@ -394,14 +394,14 @@ printf '%s  %s\n' "$SETUP_SHA256" web2-host-setup-cli.py | sha256sum --check -
 
 ### For Live only: install the storage writer
 
-Do this before the setup program, because the writer first reads the Gnosis chain. That usually takes 3 to 10 minutes, and setup refuses paid Live until it is done. Paid Live can only be chosen in this first setup, never later.
+Do this before the setup program, because the writer first reads the Gnosis chain. That took 20 minutes in the run of 24 December 2026, and setup refuses paid Live until it is done. Paid Live can only be chosen in this first setup, never later.
 
 1. The owner adds two more A records at the registrar that point to this server, one name for uploads and one for viewers. The first signed policy names both, and [they can never be changed](#what-can-never-be-changed). If `ufw` is active, run `sudo ufw allow 1634/tcp`. If the provider has a firewall of its own, open TCP `1634` there too.
 2. Unpack the writer from the release that you just checked, and download Bee. The installer checks every program.
 
    ```sh
    mkdir "$HOME/writer" && cd "$HOME/writer"
-   tar -xf "$SHIPMENT/release-primary.tar" --strip-components=4 release/source/deploy/bee-writer
+   tar -xf "$SHIPMENT/release-primary.tar" --strip-components=4 release/source/deploy/bee-writer release/source/deploy/linux/web2-host-setup/room.py
    tar -xf "$SHIPMENT/release-primary.tar" --strip-components=2 release/toolchain/node
    curl --fail --location --output bee https://github.com/ethersphere/bee/releases/download/v2.8.5/bee-linux-amd64
    ```
@@ -527,7 +527,7 @@ The site makes its IPNS key once, in the Filebase account of the first Publish. 
 
 A site that stays gets a Filebase account of its own. Never give a test server a token of an account that holds a live name or a live site’s files, not even for another bucket. On 24 December 2026 [Filebase’s pages](https://filebase.com/docs/get-started/access-keys) said that it “currently issues one access key pair per account”, that scoped permissions are “on the roadmap”, and to consider “separate Filebase accounts for each isolated workload”. They call the RPC tokens [“bucket-specific”](https://filebase.com/docs/ipfs/rpc-api) and do not say what a token contains. The token we looked at has the shape of the account’s key pair with the name of the bucket, so treat every token as a key to the whole account. A new bucket in the same account separates nothing.
 
-The pair is changed by hand in the Filebase console, under Access Keys, with Rotate. The old one works “until you confirm rotation”. Expect that this then ends every token of the account at once, which the pages do not say. So first list everything that uses the account, give each its new token, and see that it works before you confirm.
+The pair is changed by hand in the Filebase console, under Access Keys, with Rotate. The old one works “until you confirm rotation”. Expect that this then ends every token of the account at once, which the pages do not say. So first list everything that uses the account, give each its new token, and see that it works before you confirm. Confirm only when no post is still being published: a file that was sent with the old key and is not confirmed yet stays unconfirmed for good once that key has ended.
 
 If a test server already had a token of the account with the live name, keep the name there with `ensKey`, and connect a new account under Connect storage. Before Publish, put a token of the old account in [a separate file](self-hosting/listener-publication.md#optional-ens-mirror-host-setup) on the live server, which then serves the name alone. Rotate the old account’s pair once no test server needs it.
 
@@ -1069,19 +1069,19 @@ Where the example shows a text for `policy`, `recognition` or `source`, put the 
 
 ### Publishing terms
 
-Every site needs these, for step 9. Write them now, as `TERMS`, and have the owner and reviewer accept them. The limits and quotas shown are the largest that are accepted. Signed terms cannot be changed later, so a small number stops the site one day. The small balance of the publisher wallet protects network fees. Storage is billed by the pinning provider: every signed-in account can post up to 20 videos of 32 MiB a day. A video is stored only while the wallet can pay for its post, so the balance also limits how many are stored before the next refill. Over the whole life of the site `pinAdds` and `pinBytes` are the only totals. Decide on `pinBytes` with that in mind. [The table above](#what-can-never-be-changed) says what the numbers mean in songs, videos and years. The dates are examples. The command warns when a limit is enough for fewer than 1000 songs. [Publishing limits](self-hosting/publishing-limits.md) says what each one counts and what happens at its end.
+Every site needs these, for step 9. Write them now, as `TERMS`, and have the owner and reviewer accept them. The limits and quotas shown are the largest that are accepted. Signed terms cannot be changed later, so a small number stops the site one day. The small balance of the publisher wallet protects network fees. Storage is billed by the pinning provider: every signed-in account can post up to 20 videos of 32 MiB a day. A video is stored only while the wallet can pay for its post, so the balance also limits how many are stored before the next refill. Over the whole life of the site `pinAdds` and `pinBytes` are the only totals. Decide on `pinBytes` with that in mind. [The table above](#what-can-never-be-changed) says what the numbers mean in songs, videos and years. The dates are examples. The command warns when a count is enough for fewer than 1000 songs a day until the period ends, and when `postFeeWei` is enough for fewer than 1000 songs. [Publishing limits](self-hosting/publishing-limits.md) says what each one counts and what happens at its end.
 
 ```json
 {
   "schema": "pirate.managed-launch-terms/1",
   "limits": {
-    "songs": 100000, "pinAdds": 1000000, "pinBytes": "109951162777600",
-    "recognitionRequests": 1000000, "postFeeWei": "10000000000000000000"
+    "songs": 10000000, "pinAdds": 30000000, "pinBytes": "219902325555200",
+    "recognitionRequests": 20000000, "postFeeWei": "10000000000000000000"
   },
   "validFrom": 1797900000,
   "expiresAt": 2113260000,
   "requestCap": 25,
-  "quotas": { "service": 1000000, "community": 1000000 }
+  "quotas": { "service": 20000000, "community": 20000000 }
 }
 ```
 
@@ -1090,7 +1090,7 @@ Every site needs these, for step 9. Write them now, as `TERMS`, and have the own
 | `songs`, `pinAdds`, `pinBytes`, `recognitionRequests` | The most songs, storage additions, stored bytes and song checks for the whole period. At any of these limits publishing stops. `pinAdds` normally ends first, because videos use it too |
 | `postFeeWei` | The most that network fees may cost for the whole period, in wei. Hiding a video also uses it. When it is used up, publishing stops with `funding_cap_exhausted`. A post reserves at most 0.00003 ETH and gets back what it did not cost |
 | `requestCap` | Moderation requests, from `1` to `100` |
-| `quotas.service`, `quotas.community` | Recognition limits for the whole service and for this community, up to `1000000`. The second cannot be above the first |
+| `quotas.service`, `quotas.community` | Recognition limits for the whole service and for this community, up to `20000000`. The second cannot be above the first |
 
 ```sh
 node harness/launch-terms.ts record --terms "$TERMS" --terms-sha256 "$TERMS_SHA256"

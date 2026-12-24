@@ -15,6 +15,7 @@ import {
   rewardsData,
   type RewardOperatorView,
   type RewardsData,
+  type rewardWinners,
 } from "./rewards-data.ts";
 import { dollars, dollarInput, signRewardPayment } from "./reward-wallet.ts";
 import {
@@ -22,6 +23,7 @@ import {
   type RewardSelection,
 } from "./reward-payment-panel.tsx";
 import { RewardOfferPanel } from "./reward-offer-panel.tsx";
+import { RewardWinnersCard } from "./reward-winners.tsx";
 import { RewardGroupPanel } from "./reward-group-panel.tsx";
 import { checkUntilAnswered, type Checking } from "../../../../packages/page/check-until-answered.ts";
 import { isOldPaymentId } from "../../../../packages/rewards/pay-once.ts";
@@ -34,6 +36,7 @@ export function LiveRewardOperator(props: {
   onExit: () => void;
   data?: RewardsData;
   sign?: typeof signRewardPayment;
+  winners?: typeof rewardWinners;
 }) {
   const data = props.data ?? rewardsData(props.csrf),
     drawings = drawingsData(props.csrf);
@@ -47,6 +50,9 @@ export function LiveRewardOperator(props: {
     [sourceHash, setSourceHash] = createSignal(""),
     [sourceAmount, setSourceAmount] = createSignal("0"),
     [fee, setFee] = createSignal("0");
+  // Counts the readings of the page: the winners are read again with each.
+  const [round, setRound] = createSignal(0);
+  let readyClaims: HTMLElement | undefined, recordedPayments: HTMLElement | undefined;
   let stopped = false,
     refreshing = false,
     refreshSerial = 0;
@@ -132,6 +138,7 @@ export function LiveRewardOperator(props: {
         songs = joined(next.songs, songs);
         if (behind === undefined) behind = next.songsEnd;
         setView({ ...next, songs });
+        setRound((before) => before + 1);
         void readOlderSongs();
       }
     } finally {
@@ -240,6 +247,10 @@ export function LiveRewardOperator(props: {
     }
     return [...rows.values()];
   });
+  const leadTo = (element: HTMLElement | undefined) => {
+    element?.focus({ preventScroll: true });
+    element?.scrollIntoView?.({ block: "center" });
+  };
   return (
     <main
       class="mx-auto flex w-full max-w-[900px] flex-col gap-4 p-6"
@@ -329,11 +340,21 @@ export function LiveRewardOperator(props: {
                 </Button>
               </CardContent>
             </Card>
+            <RewardWinnersCard
+              round={round()}
+              read={props.winners}
+              onPay={
+                ready().length ? () => leadTo(readyClaims) : undefined
+              }
+              onFinish={() => leadTo(recordedPayments)}
+            />
             <Card>
               <CardHeader>
-                <Type as="h2" variant="h3">
-                  Ready claims
-                </Type>
+                <h2 ref={(element) => (readyClaims = element)} tabindex={-1} class="outline-none">
+                  <Type as="span" variant="h3">
+                    Ready claims
+                  </Type>
+                </h2>
               </CardHeader>
               <CardContent class="flex flex-col gap-3">
                 <Show
@@ -439,6 +460,7 @@ export function LiveRewardOperator(props: {
               </Card>
             </Show>
             <RewardPaymentPanel
+              heading={(element) => (recordedPayments = element)}
               selected={selected()}
               onSelect={setSelected}
               payments={current().payments}
@@ -509,7 +531,9 @@ export function LiveRewardOperator(props: {
                       onChange={(e) => setFundKind(e.currentTarget.value)}
                     >
                       <option value="prefunding">Prefunded reserve</option>
-                      <option value="conversion">Manual conversion</option>
+                      <Show when={current().mode !== "quicknet-6343"}>
+                        <option value="conversion">Manual conversion</option>
+                      </Show>
                     </select>
                   </label>
                   <label class="flex flex-col gap-2">

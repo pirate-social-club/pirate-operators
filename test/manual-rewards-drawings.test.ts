@@ -209,7 +209,9 @@ suite("a managed drawing opens once from two tabs, seals, settles and frees the 
   assert.equal(current.next, "open");
   assert.deepEqual(current.gas, { address: wallet, remaining: 74074 });
   assert.equal(f.signer.prepared.length, 0);
-  assert.equal((await call("GET", "")).managedDrawings, true);
+  const overview = await call("GET", "");
+  assert.equal(overview.managedDrawings, true);
+  assert.equal(overview.mode, "quicknet-6343");
   await open({ round: "1" }, 400);
   await open({ songKey: rewardHash(999) }, 409);
   await open({ opensAt: f.now() + 30 * MINUTE - 1 }, 409);
@@ -624,7 +626,9 @@ test("a profile without a drawing wallet keeps its sender, commitment and routes
       opensAt: 1, cutoffAt: 2, resultSources: [profile.resultSourceHash] }), "0xfa209ab600a06f02add3b1543312b39d7c46a8458fa7050ded5395f77b4bda3c");
     await f.call("GET", "/drawings", undefined, 404);
     await f.call("POST", "/drawings", { action: "open", ...f.terms }, 404);
-    assert.equal(Object.hasOwn(await f.call("GET", ""), "managedDrawings"), false);
+    const overview = await f.call("GET", "");
+    assert.equal(Object.hasOwn(overview, "managedDrawings"), false);
+    assert.equal(overview.mode, "quicknet-6343"); // The page offers no conversion here either.
     const { offerId, songKey, opensAt, cutoffAt } = f.terms;
     const round = String(1n + (BigInt(cutoffAt + quicknet.delayMs) - 1692803367000n + 2999n) / 3000n);
     const reserved = await f.call("POST", "/offers/reserve", { offerId, songKey, opensAt, cutoffAt, round });

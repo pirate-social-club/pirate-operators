@@ -1,12 +1,12 @@
+import { FILES_LOST_PATH } from "../../packages/community/lost-files.ts";
 import { OWNER_PIN_REMOVE_PATH } from "../../packages/release/artifacts.ts";
 import { VIDEO_PIN_PATH, VIDEO_PIN_LIMIT } from "../../packages/community-media/video-pin.ts";
 import assert from "node:assert/strict";
 import { chmod } from "node:fs/promises";
 import { createServer } from "node:http";
 import { dirname } from "node:path";
-import { MEDIA_ROOM_PATH, mediaDisk } from "../../packages/community-media/room.ts";
-import { databaseBytes } from "./community-copy-files.ts";
-import { readFilesystemSpace } from "./web2-upgrade-space.ts";
+import { MEDIA_ROOM_PATH } from "../../packages/community-media/room.ts";
+import { readPostDisk } from "./community-post-room.ts";
 import { privateDirectory } from "./backend-state.ts";
 import { reclaimDeadSocket } from "./community-dead-socket.ts";
 import { communityPinSocket } from "./community-release-path.ts";
@@ -47,18 +47,18 @@ export async function listenCommunityRelease(
           req.headers.host === origin.host &&
           req.url === MEDIA_ROOM_PATH
         ) {
-          const { free } = await readFilesystemSpace(mediaFolder);
+          const disk = await readPostDisk(mediaFolder, state);
           const writer = await writerRoom(origin.hostname, writerRoomFile);
           res
             .writeHead(200, { "content-type": "application/json", "cache-control": "no-store" })
-            .end(JSON.stringify({ ...mediaDisk(free, state ? await databaseBytes(state) : 0), ...(writer === "full" ? { writerFull: true } : {}),
+            .end(JSON.stringify({ ...disk, ...(writer === "full" ? { writerFull: true } : {}),
               ...(writerBeside && writer === "unknown" ? { writerUnknown: true } : {}) }));
           return;
         }
         if (
           req.method !== "POST" ||
           req.headers.host !== origin.host ||
-          ![VIDEO_PIN_PATH, "/v1/owner-releases/pin", "/v1/owner-releases/pin/status", OWNER_PIN_REMOVE_PATH].includes(
+          ![VIDEO_PIN_PATH, "/v1/owner-releases/pin", "/v1/owner-releases/pin/status", OWNER_PIN_REMOVE_PATH, FILES_LOST_PATH].includes(
             req.url ?? "",
           )
         ) {

@@ -31,6 +31,7 @@ import {
   requestSignInRelay,
 } from "../services/learning-sign-in.ts";
 import { verifyLoginOffline } from "../harness/login-verifier.ts";
+import { communityRuntime } from "./community-runtime.ts";
 import { turnOnPublicResults, publicationSignInAtLogin } from "../services/learning-public-results.ts";
 
 const origin = "https://community.example";
@@ -55,13 +56,16 @@ async function database(
     "0002_first_song.sql",
     "0013_learning_authorization.sql",
   ],
+  installed = false,
 ) {
   const runtime = new Miniflare({
     modules: true,
     script: "export default {fetch(){return new Response('fixture')}}",
     compatibilityDate: "2026-08-06",
     d1Databases: ["DB"],
+    r2Buckets: ["MEDIA"],
   });
+  if (installed) await communityRuntime({ installed, runtime });
   const db = await runtime.getD1Database("DB");
   const migrate = async (names: string[]) => {
     for (const name of names) {
@@ -327,8 +331,9 @@ test("a V4 challenge is the SIWE sign-in text for this learner, community and po
   }
 });
 
-test("V4 verify creates the SIWE account, binding and session plus one pending authorization", async () => {
-  const f = await database();
+// The triggers of an installed site write more rows than the sign-in does.
+for (const installed of [false, true]) test(`V4 verify creates the SIWE account, binding and session plus one pending authorization${installed ? " on a complete site" : ""}`, async () => {
+  const f = await database(installed ? [] : undefined, installed);
   try {
     const c = await v4Challenge(f.db);
     const signature = await signChallenge(c);

@@ -260,7 +260,7 @@ export function RewardPayment(props: RewardPaymentProps) {
       <Modal open onOpenChange={(open) => { if (!open) props.onClose(); }}>
         <ModalContent class="flex max-w-[440px] flex-col gap-4" aria-label={title()}>
           <ModalTitle variant="h4">
-            <span ref={(element) => (header = element)} tabindex={-1}>{title()}</span>
+            <span ref={(element) => (header = element)} tabindex={-1} class="outline-none">{title()}</span>
           </ModalTitle>
           {body()}
           <Show when={!clearsItself()}>{footer()}</Show>

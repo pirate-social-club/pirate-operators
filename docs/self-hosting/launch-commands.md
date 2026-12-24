@@ -171,16 +171,16 @@ Write one private terms record when the owner and reviewer have accepted the val
 {
   "schema": "pirate.managed-launch-terms/1",
   "limits": {
-    "songs": 100000,
-    "pinAdds": 1000000,
-    "pinBytes": "109951162777600",
-    "recognitionRequests": 1000000,
+    "songs": 10000000,
+    "pinAdds": 30000000,
+    "pinBytes": "219902325555200",
+    "recognitionRequests": 20000000,
     "postFeeWei": "10000000000000000000"
   },
   "validFrom": 1797900000,
   "expiresAt": 2113260000,
   "requestCap": 25,
-  "quotas": { "service": 1000000, "community": 1000000 }
+  "quotas": { "service": 20000000, "community": 20000000 }
 }
 ```
 
@@ -188,7 +188,7 @@ Write one private terms record when the owner and reviewer have accepted the val
 node harness/launch-terms.ts record --terms "$TERMS" --terms-sha256 "$TERMS_SHA256"
 ```
 
-The limits and quotas above are the largest that are accepted. The report has a `warnings` list, with a line for each limit that is enough for fewer than 1000 songs. [Publishing limits](publishing-limits.md) explains them.
+The limits and quotas above are the largest that are accepted. A release from before `e5454a19` refuses them with `invalid_integer`. The report has a `warnings` list, with a line for each count that is enough for fewer than 1000 songs a day until the period ends, and for a `postFeeWei` that is enough for fewer than 1000 songs. [Publishing limits](publishing-limits.md) explains them.
 
 Read the printed terms back to the reviewer and record `termsDigest`. The command checks the form of the record. It does not apply the product's maximums, which the registration command enforces when it signs.
 

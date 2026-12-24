@@ -39,6 +39,8 @@ const videoAdvice = (reason?: string) => {
       return "It was shorter than your part of the song. Post a longer one.";
     case "media_video_invalid":
       return "Post an MP4, MOV or WebM video.";
+    case "song_withdrawn":
+      return "This song is no longer available.";
     default:
       return "Post it again.";
   }
@@ -68,7 +70,7 @@ export function LiveNotifications(props: {
         href: "/wallet",
       };
     if (item.kind === "site_job_failing" && item.job === "media_space")
-      return { ...shared, tone: "problem", text: "The server has no room for new videos. Free some disk space or use a larger disk." };
+      return { ...shared, tone: "problem", text: "The server’s disk is nearly full or can’t be read, so new videos and songs have to wait. The space that is left is kept for the next upgrade. Free some disk space or use a larger disk." };
     if (item.kind === "site_job_failing" && item.job === "live_storage")
       return { ...shared, tone: "problem", text: "Storage for a live isn’t ready, so nobody can pay for one. Check the storage writer on the server." };
     if (item.kind === "site_job_failing")

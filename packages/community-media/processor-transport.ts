@@ -7,6 +7,7 @@ import type {
 import {
   MAX_MEDIA_BYTES,
   MediaError,
+  outOfTime,
   readMediaBody,
   requireMedia,
   sameBinding,
@@ -126,7 +127,7 @@ export async function communityMediaRender(
         record.claim === input.media.claim &&
         record.revision === input.media.revision &&
         (record.leaseUntil ?? 0) > authority.now() &&
-        record.expiresAt > authority.now() &&
+        !outOfTime(record, authority.now()) &&
         sameBinding(record, input.media),
       "media_state_changed",
       409,

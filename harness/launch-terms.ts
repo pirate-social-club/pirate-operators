@@ -34,22 +34,26 @@ export async function termsFrom(path: string, sha256: string) {
 }
 type Terms = Awaited<ReturnType<typeof termsFrom>>["terms"];
 
-/** Below this the site would stop too early, and nothing raises signed terms. */
-const FEW_SONGS = 1000n;
+/** A count that is enough for fewer posts a day than this, until the end of the
+ * period, can stop the site early, and nothing raises signed terms. */
+const POSTS_A_DAY = 1000n;
+/** The fee total is judged alone: a post gets back nearly all that it reserves. */
+const FEW_FEES = 1000n;
 /** How many songs each limit is enough for, if songs were all that used it. A
  * song is charged for three files: its audio of at most 25 MiB, its lyrics of at most
  * 1 MiB and its post record, for which 1 MiB is ample. It uses two song checks
  * (its identification and the check of its own catalog entry), and two
  * recognition effects, its upload and its check. The sum below divides by four,
  * so its warning about the quotas comes early and never late. */
-export function lowLimits({ limits, quotas }: Terms) {
+export function lowLimits({ limits, quotas, validFrom, expiresAt }: Terms) {
+  const wanted = BigInt(expiresAt - validFrom) * POSTS_A_DAY / 86_400n;
   const enough: [string, bigint][] = [
     ["songs", BigInt(limits.songs)], ["pinAdds", BigInt(limits.pinAdds) / 3n], ["pinBytes", BigInt(limits.pinBytes) / (27n * 1024n ** 2n)],
     ["recognitionRequests", BigInt(limits.recognitionRequests) / 2n], ["postFeeWei", BigInt(limits.postFeeWei) / OWNER_POST_FEE_WEI],
     ["quotas.service", BigInt(quotas.service) / 4n], ["quotas.community", BigInt(quotas.community) / 4n],
   ];
-  return enough.filter(([, songs]) => songs < FEW_SONGS).map(([name, songs]) =>
-    `${name} is enough for about ${songs} songs. After that the site publishes nothing more, and signed terms cannot be raised.`);
+  return enough.filter(([name, songs]) => songs < (name === "postFeeWei" ? FEW_FEES : wanted)).map(([name, songs]) =>
+    `${name} is enough for about ${songs} songs${name === "postFeeWei" ? "" : `, fewer than ${POSTS_A_DAY} a day until the period ends`}. After that the site publishes nothing more, and signed terms cannot be raised.`);
 }
 
 async function acceptedTerms(args: { terms: string; "terms-sha256": string; "terms-digest": string }) {

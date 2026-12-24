@@ -2,10 +2,14 @@ import { insist, integer } from "../community/common.ts";
 import type { Recording } from "./model.ts";
 import { markCommunity } from "./provider-answers.ts";
 import type { RecognitionEffect } from "./worker.ts";
+/** The most a signed recognition quota may be, for 10,000,000 songs: each is
+ * charged for its upload and its check. It cannot be raised once it is used, and
+ * it may only grow here, because a signed quota must stay valid. */
+export const RECOGNITION_QUOTA_MAXIMUM = 20_000_000;
 /** Pin one finite allowance per namespace/community/effect. No rolling clock,
  * grant hash, restart counter or expiry can replace its original ceiling. */
 export function recognitionEffectBudget(db:D1Database,namespace:string,limits:{service:number;community:number}) {
-  integer(limits.service,1,1000000);integer(limits.community,1,1000000);
+  integer(limits.service,1,RECOGNITION_QUOTA_MAXIMUM);integer(limits.community,1,RECOGNITION_QUOTA_MAXIMUM);
   return async(effect:RecognitionEffect,r:Recording,operation?:string,sourceCommunity?:string)=>{
     insist(r.namespace===namespace,"recognition_namespace_mismatch",403);
     const paid=effect==="upload"||effect==="verify";

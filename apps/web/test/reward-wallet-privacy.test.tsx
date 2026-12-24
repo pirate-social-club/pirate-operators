@@ -216,16 +216,16 @@ const waitReady = async (x: ReturnType<typeof mount>) => {
   );
 };
 for (const status of [401, 503]) {
-  test(`initial Wallet unavailable at ${status} announces the failure`, async () => {
+  test(`a wallet that could not load at ${status} announces the failure`, async () => {
     const f = http();
     f.deny(status);
     const x = mount(true);
     f.releaseErrorBody();
     await vi.waitFor(() =>
-      expect(x.host.textContent).toContain("Wallet unavailable"),
+      expect(x.host.textContent).toContain("Couldn’t load your wallet"),
     );
     expect(x.host.querySelector('[role="alert"]')?.textContent).toContain(
-      "Wallet unavailable",
+      "Couldn’t load your wallet",
     );
   });
 }
@@ -376,7 +376,7 @@ test("a failed refresh keeps the numbers and says that they are from before, unt
   );
   const refresh = () =>
     x.host.querySelector<HTMLButtonElement>('button[aria-label="Refresh balances"]')!;
-  const said = () => x.host.textContent!.includes("Couldn’t refreshThese are the numbers from before.");
+  const said = () => x.host.textContent!.includes("Couldn’t refresh");
 
   for (mode of ["network", "network", "no-balance"] as const) {
     await vi.waitFor(() => expect(refresh().disabled).toBe(false));
@@ -607,13 +607,12 @@ test("explicit ?lang=ar localizes wallet ErrorState and fixed failure notices in
   f1.releaseErrorBody();
   await vi.waitFor(() =>
     expect(x1.host.querySelector('[role="alert"]')?.textContent).toContain(
-      "المحفظة غير متاحة",
+      "تعذّر تحميل محفظتك",
     ),
   );
   const initialAlert = x1.host.querySelector('[role="alert"]')!;
   expect(initialAlert.getAttribute("lang")).toBe("ar");
   expect(initialAlert.getAttribute("dir")).toBe("rtl");
-  expect(initialAlert.textContent).toContain("تعذّرت قراءة محفظتك الآن.");
   // The button is beside the announced words, not inside them.
   expect(initialAlert.textContent).not.toContain("حاول مرة أخرى");
   expect(x1.host.textContent).toContain("حاول مرة أخرى");
@@ -633,7 +632,7 @@ test("explicit ?lang=ar localizes wallet ErrorState and fixed failure notices in
   );
   x2.host.querySelector<HTMLButtonElement>('button[aria-label="Refresh balances"]')!.click();
   await vi.waitFor(() =>
-    expect(x2.host.textContent).toContain("تعذّر التحديثهذه هي الأرقام السابقة."),
+    expect(x2.host.textContent).toContain("تعذّر التحديث"),
   );
   expect(x2.host.textContent).not.toContain("reward_backend_503");
   expect(x2.host.textContent).toContain("0.03");
@@ -651,7 +650,7 @@ test("without ?lang=ar, wallet error copy ignores navigator.languages and saved 
     f.releaseErrorBody();
     await vi.waitFor(() =>
       expect(x.host.querySelector('[role="alert"]')?.textContent).toContain(
-        "Wallet unavailable",
+        "Couldn’t load your wallet",
       ),
     );
     const alert = x.host.querySelector('[role="alert"]')!;

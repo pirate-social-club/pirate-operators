@@ -58,6 +58,22 @@ CREATE TABLE IF NOT EXISTS video_pin_removals_unconfirmed(
   operation_id TEXT PRIMARY KEY, since INTEGER NOT NULL
 );`;
 
+/** The highest token number whose bucket the owner has given up, or 0. The vault
+ * is in no copy, so this journal keeps it for a later return. `here`: it was given
+ * up on this server, so the site has been in no later bucket than the present one. */
+export async function bucketsGone(db: D1Database, input: Pick<CommunityPinExecutorInputs, "vault" | "now">) {
+  const here = await input.vault.goneThrough(), kept = () => db
+    .prepare("SELECT through,noted_at FROM pin_buckets_gone ORDER BY through DESC LIMIT 1").first<{ through: number; noted_at: number }>();
+  let noted = await kept();
+  if (here > (noted?.through ?? 0)) {
+    // Before the first file, so before every post, of the new bucket.
+    await db.prepare("INSERT INTO pin_buckets_gone(through,noted_at) VALUES(?,?) ON CONFLICT DO NOTHING")
+      .bind(here, (input.now ?? Date.now)()).run();
+    noted = await kept();
+  }
+  return { through: noted?.through ?? 0, notedAt: noted?.noted_at ?? 0, here: here > 0 && here === noted?.through };
+}
+
 /** Ends the removal of a file whose bucket is gone. Nobody can remove it there. */
 export const removalImpossible = (db: D1Database, id: string) =>
   db.prepare("INSERT INTO pin_removals_impossible VALUES(?) ON CONFLICT DO NOTHING").bind(id).run();
@@ -299,7 +315,7 @@ export function videoPins(
               .bind(id).first<number>("since");
             settled = since !== null && since < now - LATE_ADD_MS;
           }
-          if (row.generation <= (await input.vault.goneThrough())) await removalImpossible(db, id);
+          if (row.generation <= (await bucketsGone(db, input)).through) await removalImpossible(db, id);
           else await input.vault.useToken(
             (token) =>
               removeRoot(
@@ -311,7 +327,7 @@ export function videoPins(
                 send,
                 input.now,
               ),
-            row.generation,
+            await input.vault.removalGeneration(row.generation),
           );
         }
       }

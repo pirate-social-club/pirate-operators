@@ -1,16 +1,19 @@
 /** A site in the folders that setup gives it is lost, and its encrypted copy is
  * placed and permitted on a new server, with the real tools. */
+import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createSocket } from "node:dgram";
 import dns from "node:dns/promises";
 import { once } from "node:events";
+import { Writable } from "node:stream";
 import { createWriteStream } from "node:fs";
 import { access, chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
 import { writeCommunityCopy } from "../../deploy/linux/community-copy.ts";
+import type { CopiedSite } from "../../deploy/linux/community-copy-checks.ts";
 import { readPublicKey } from "../../deploy/linux/community-copy-format.ts";
 import type { CopiedLearning } from "../../deploy/linux/community-return-names.ts";
 import type { ReturnMigrationPlan } from "../../deploy/linux/community-return-plan.ts";
@@ -19,6 +22,7 @@ import { canonicalDigest, canonicalPublicKeyIdentity, signRecord, type TrustAnch
 import { permitHostReturn, placeHostReturn } from "../../deploy/linux/web2-host-return.ts";
 import type { Web2RuntimeBindingPolicy } from "../../deploy/linux/web2-runtime-binding.ts";
 import { createKey, openCopy } from "../../harness/community-copy.ts";
+import { directoryInstanceId } from "../../packages/community/shared-identity.ts";
 
 /** Nobody has the site's hostname now. The service asks the system's resolver. */
 export async function nobodyAnswers() {
@@ -63,6 +67,7 @@ export async function returnToNewServer(site: {
   root: string; hostname: string; trust: TrustAnchor; rpcUrl: string;
   addresses: Record<"publisher" | "operator" | "live-feed", string>;
   policy: Web2RuntimeBindingPolicy;
+  about: CopiedSite;
   machine: Pick<Web2RuntimeBindingPolicy["target"], "daemonId" | "docker" | "dockerSha256" | "resourceDirectory" | "outputDirectory">;
 }) {
   const { root, policy } = site, lost = (...path: string[]) => join(root, "lost", ...path);
@@ -81,16 +86,34 @@ export async function returnToNewServer(site: {
     await access(lost(name)).catch(() => put(lost(name), value));
   await put(lost("keys/issuer/issuer-public.json"), { schema: "pirate.web2-host-issuer-public/1", trust: site.trust,
     issuerDigest: canonicalPublicKeyIdentity(site.trust) });
-  await put(lost("setup/public/identities.json"), { hostname: site.hostname, addresses: site.addresses });
+  const communityKey = `0x${"c".repeat(64)}` as const;
+  await put(lost("setup/public/identities.json"), { schema: "pirate.web2-host-identities/1", hostname: site.hostname,
+    communityKey, communityId: directoryInstanceId(6343, communityKey), durableScope: "d".repeat(64), rewardsProgramId: "0x" + "e".repeat(64), addresses: site.addresses,
+    upstreamCaSha256: createHash("sha256").update(await readFile(lost("state/inputs/upstream-ca.crt"))).digest("hex") });
   await put(lost("setup/public/host-0123456789abcdef/provision.json"), { dns: { serverIpv4: "127.0.0.4" }, rpcTransportUrl: site.rpcUrl });
   await put(lost("state/service/service-secrets/backend.json"), { bindingPolicy: signRecord(policy, site.trust,
     await readFile(lost("keys/issuer/issuer-ed25519.pkcs8.der"))) });
 
   const { privateKey, publicKey } = await createKey(join(root, "copy-key")), copy = join(root, "a.copy"), opened = join(root, "opened");
-  const written = await writeCommunityCopy({ site: policy.installationId, publicKey: readPublicKey(await readFile(publicKey)),
-    out: createWriteStream(copy), state: lost("state"), keys: lost("keys"), setup: lost("setup"), steps: Buffer.from("{}"),
-    policy: { keys: [], tokens: [] }, readSpace: async () => ({ device: 1, free: 2 ** 50 }) });
-  assert.deepEqual(written.notComplete, []);
+  const recipient = readPublicKey(await readFile(publicKey));
+  const written = async (out: Writable) => (await writeCommunityCopy({ site: policy.installationId, publicKey: recipient,
+    out, state: lost("state"), keys: lost("keys"), setup: lost("setup"), steps: Buffer.from("{}"), about: site.about,
+    policy: { keys: [], tokens: [] }, readSpace: async () => ({ device: 1, free: 2 ** 50 }) })).notComplete;
+  // Ways to fail: one digit of a record changed on the disk, the site would not start or could not post after
+  // a return, and the copy is called whole; another file is blamed; the whole files of this real site are.
+  const wizard = "state/wizard/web2-", inputs = "state/service/service-secrets/managed-inputs.json";
+  for (const [path, place] of [[wizard + "wizard-original.json", '"policyHash":"0x'], [wizard + "wizard-initialized.json", '"policyHash":"0x'],
+    [wizard + "signing-selection.json", '"custodyBindingDigest":"0x'], [wizard + "signing-accepted.json", '"custodyBindingDigest":"0x'],
+    [wizard + "signing-sidecar.json", '"custodyBindingDigest":"0x'], [wizard + "activation-sidecar.json", '"requestDigest":"0x'],
+    [inputs + ".attended-request", '"approval":"0x'], [inputs + ".attended-proof", '"mac":"'], [inputs, '"signature":"'],
+    ["keys/roles/service-auth.txt", ""]] as const) {
+    const whole = await readFile(lost(path), "utf8"), at = whole.indexOf(place) + place.length;
+    assert(whole.includes(place), path);
+    await writeFile(lost(path), whole.slice(0, at) + (whole[at] === "a" ? "b" : "a") + whole.slice(at + 1));
+    assert.deepEqual((await written(new Writable({ write: (_part, _encoding, done) => done() }))).map((row) => row.object), [path]);
+    await writeFile(lost(path), whole);
+  }
+  assert.deepEqual(await written(createWriteStream(copy)), []);
   await rm(lost(), { recursive: true });
   await openCopy({ copy, privateKeyFile: privateKey, folder: opened });
 

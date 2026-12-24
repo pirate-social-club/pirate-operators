@@ -892,6 +892,65 @@ describe("Wallet claim expiry and opening-state recovery", () => {
     expect(intentCalls).toBe(1);
   });
 
+  test.each([["goes on by itself", false], ["ends with Cancel", true]])("a wait before the next scan says how long, and %s", async (_label, cancels) => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    let intentCalls = 0;
+    const unused = async () => {
+      throw Error("unused");
+    };
+    const pending = (): VerificationIntent => ({
+      intent_id: "intent_after_wait",
+      state: "pending",
+      expires_at: Date.now() + 300_000,
+      launch_url: "https://verify.example/palm?intent=intent_after_wait",
+    });
+    const data: RewardsData = {
+      wallet: async () => makeView(),
+      credits: async () => [makeCredit(false)],
+      claim: async () => ({ outcome: "verification_missing", credit: makeCredit(false) }),
+      intent: async () => {
+        intentCalls += 1;
+        if (intentCalls > 1) return pending();
+        throw Object.assign(Error("That didn’t work. Try again."), {
+          status: 429,
+          code: "reward_scan_too_soon",
+          retryAfterSeconds: 14,
+        });
+      },
+      poll: async () => pending(),
+      operator: unused,
+      operation: unused,
+    };
+    const host = mount(() => (
+      <LiveRewardWallet csrf="csrf-wait" onExit={() => {}} data={data} />
+    ));
+    const sheet = () => document.body.querySelector('[role="dialog"]');
+    const press = (name: string) =>
+      Array.from(sheet()!.querySelectorAll("button"))
+        .find((b) => b.textContent?.trim() === name)!
+        .click();
+    await vi.advanceTimersByTimeAsync(0);
+    Array.from(host.querySelectorAll("button"))
+      .find((b) => b.textContent?.trim() === "Claim")!
+      .click();
+    await confirmClaim();
+    await vi.advanceTimersByTimeAsync(0);
+    press("Open Very");
+    await vi.waitFor(() =>
+      expect(sheet()?.textContent).toBe("Prove you’re humanNext scan in 14 seconds.Cancel"));
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(sheet()?.textContent).toContain("Next scan in 10 seconds.");
+    expect(intentCalls).toBe(1);
+    if (cancels) press("Cancel");
+    await vi.advanceTimersByTimeAsync(11_000);
+    expect(intentCalls).toBe(cancels ? 1 : 2);
+    if (cancels) expect(sheet()).toBeNull();
+    else {
+      expect(location.pathname).toBe("/verify/very");
+      expect(sheet()?.querySelector("a")?.textContent).toBe("Open Very");
+    }
+  });
+
   test("state === 'opening' with null launch_url from intent() or poll() says that Very didn’t open, stops polling and leaves a clean /wallet", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     let intentCalls = 0;
@@ -1080,7 +1139,7 @@ describe("Wallet claimFromRow post-claim refresh failure vs actual claim failure
     expect(host.textContent).not.toContain("Failed to fetch");
     await vi.waitFor(() =>
       expect(document.body.textContent).toContain(
-        "Couldn’t refreshThese are the numbers from before.",
+        "Couldn’t refresh",
       ),
     );
 

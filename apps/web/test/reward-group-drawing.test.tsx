@@ -12,6 +12,8 @@
 //  9. An overview refresh changes the selected song on screen.
 // 10. A low gas warning goes to the payout account, persists after a refill,
 //     blocks recovery, or mistakes a failed estimate for an empty account.
+// 11. The test drawing offers a manual conversion, which the service always
+//     refuses there, or another mode loses it.
 import { render } from "@solidjs/web";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { LiveRewardOperator } from "../src/live/reward-operator.tsx";
@@ -47,6 +49,7 @@ function server(state: Record<string, unknown>, extra: Record<string, unknown> =
     read: null as null | (() => Reply | Promise<Reply>),
     older: (_after: string): Reply => { throw Error("Unexpected older songs"); },
     ready: (_after: string): Reply => { throw Error("Unexpected ready claims"); },
+    winners: (_after?: string): Reply => ({ body: { token: overview.token, decimals: 6, drawings: [], next: null } }),
     write: (_body: any): Reply | Promise<Reply> => ({ body: s.state }),
   };
   vi.stubGlobal("fetch", async (path: string, init: RequestInit = {}) => {
@@ -55,6 +58,7 @@ function server(state: Record<string, unknown>, extra: Record<string, unknown> =
     if (path === "/api/operator/rewards") reply = { body: { ...overview, ...s.extra } };
     else if (path.startsWith("/api/operator/rewards/songs?after=")) reply = s.older(path.split("=")[1]!);
     else if (path.startsWith("/api/operator/rewards/ready?after=")) reply = s.ready(path.split("=")[1]!);
+    else if (path.startsWith("/api/operator/rewards/winners")) reply = s.winners(path.split("=")[1]);
     else if (path !== "/api/operator/rewards/drawings") throw Error(`Unexpected ${path}`);
     else if (init.method === "POST") {
       expect(new Headers(init.headers).get("x-csrf-token")).toBe("csrf_1");
@@ -546,4 +550,114 @@ test("the operator sees 500 ready claims at once, opens the ones behind them, an
   expect(wallets()).toEqual(["wallet_1", "wallet_2"]);
   expect(more()).toBeTruthy();
   expect(new Set(asked)).toEqual(new Set(["singer_2.credit_2"]));
+});
+
+// Ways the list of winners could fail on this page:
+//  1. It cannot be read, and takes the payments with it or passes for "no winners".
+//  2. A drawing over two pages is shown twice, or loses its first page.
+//  3. A payment changes a prize and the list keeps the old state.
+const won = (id: string, state: string) =>
+  ({ id, name: null, wallet: `0x00…${id}`, amountAtomic: "1000000", state, claimBy: null });
+const winnersPage = (winners: unknown[], next: string | null = null): Reply => ({ body: {
+  token: overview.token, decimals: 6, next,
+  drawings: [{ offerId: "drawing_1", songTitle: "First song", drawnAt: start, winners }],
+} });
+const winnersCard = (host: HTMLElement) => {
+  const card = host.querySelector<HTMLElement>("[data-reward-winners]")!;
+  return {
+    text: () => card.textContent ?? "",
+    rows: () => [...card.querySelectorAll("li")].map((row) => row.textContent),
+    drawings: () => card.querySelectorAll("section").length,
+    click: (name: string) =>
+      [...card.querySelectorAll("button")].find((button) => button.textContent?.trim() === name)!.click(),
+  };
+};
+
+test("winners that cannot be read leave the payments, and are read again", async () => {
+  const s = server({}, {});
+  s.winners = () => ({ status: 503, body: { error: "community_unavailable" } });
+  const { host } = await page();
+  const card = winnersCard(host);
+  expect(card.text()).toContain("Couldn’t load the winners.");
+  expect(card.text()).not.toContain("No winners yet.");
+  expect(host.textContent).toContain("Ready claims");
+  s.winners = () => winnersPage([won("a1", "ready")]);
+  card.click("Try again");
+  await settle();
+  expect(card.rows()).toEqual(["0x00…a1$1.00Ready"].map((row) => expect.stringContaining(row)));
+  expect(card.text()).not.toContain("Couldn’t load");
+});
+
+test("a drawing over two pages is one list, and a refresh brings the new states", async () => {
+  const s = server({}, {});
+  let paid = false;
+  s.winners = (after) => after
+    ? winnersPage([won("b2", "ready")])
+    : winnersPage([won("a1", paid ? "paid" : "ready")], "1.drawing_1.credit_a1");
+  const { host } = await page();
+  const card = winnersCard(host);
+  expect(card.rows()).toHaveLength(1);
+  card.click("Show more");
+  await settle();
+  expect(card.drawings()).toBe(1);
+  expect(card.rows()).toHaveLength(2);
+  paid = true;
+  [...host.querySelectorAll("button")].find((button) => button.textContent?.trim() === "Refresh records")!.click();
+  await settle();
+  // What can be paid stands first.
+  expect(card.rows()).toEqual([expect.stringContaining("b2$1.00Ready"), expect.stringContaining("a1$1.00Paid")]);
+});
+
+test.each([["", "Finish payment"], ["?lang=ar", "أكمل الدفع"]])(
+  "an open payment stands first and leads to the recorded payments (%s)", async (search, words) => {
+    const before = location.href;
+    history.replaceState(null, "", location.pathname + search);
+    try {
+      const s = server({}, {});
+      s.winners = () => winnersPage([won("a1", "ready"), won("b2", "finish")]);
+      const { host } = await page();
+      const card = winnersCard(host);
+      expect(card.rows()).toEqual([expect.stringContaining("b2$1.00" + words), expect.stringContaining("a1$1.00Ready")]);
+      card.click(words);
+      expect(document.activeElement?.textContent?.trim()).toBe("Recorded payments");
+    } finally {
+      history.replaceState(null, "", before);
+    }
+  });
+
+test("a refresh that fails says so above the rows it leaves", async () => {
+  const s = server({}, {});
+  s.winners = () => winnersPage([won("a1", "ready")]);
+  const { host } = await page();
+  const card = winnersCard(host);
+  s.winners = () => ({ status: 503, body: { error: "community_unavailable" } });
+  [...host.querySelectorAll("button")].find((button) => button.textContent?.trim() === "Refresh records")!.click();
+  await settle();
+  expect(card.rows()).toHaveLength(1);
+  expect(card.text().indexOf("Couldn’t load the winners.")).toBeLessThan(card.text().indexOf("First song"));
+  expect(card.text()).toContain("Couldn’t load the winners.");
+});
+
+test("only a profile without the test drawing offers a manual conversion", async () => {
+  const s = server({ phase: "idle", next: "open" }, { managedDrawings: true, mode: "quicknet-6343" });
+  const sources = (host: HTMLElement) => {
+    const select = [...host.querySelectorAll("label")].find((l) => l.textContent?.trim().startsWith("Source"))!
+      .querySelector("select")!;
+    return { select, names: [...select.options].map((option) => option.text) };
+  };
+  const drawn = await page();
+  expect(sources(drawn.host).names).toEqual(["Prefunded reserve"]);
+  expect(sources(drawn.host).select.value).toBe("prefunding");
+  expect(drawn.host.textContent).not.toContain("Base source transaction");
+  drawn.close();
+
+  s.extra = {};
+  const other = await page();
+  const { select, names } = sources(other.host);
+  expect(names).toEqual(["Prefunded reserve", "Manual conversion"]);
+  select.value = "conversion";
+  select.dispatchEvent(new Event("change", { bubbles: true }));
+  await settle();
+  for (const label of ["Base source transaction", "USDC input, dollars", "USDC conversion fee, dollars"])
+    expect(other.host.textContent).toContain(label);
 });

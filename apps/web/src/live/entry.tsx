@@ -2861,7 +2861,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         </p>
       </Show>
       <Show when={dancing().kind !== "none" && !boot() && error()}>
-        <div class="live-study-overlay">
+        <div class="live-study-overlay [--state-above:0rem] [--state-below:0rem]">
           <CouldNotLoad thing="this dance" detail={chainWaiting() ? loadError() ?? undefined : undefined} offline={offline()} busy={publicRefreshing()} onRetry={() => void refresh()} />
         </div>
       </Show>
@@ -3039,7 +3039,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         <Show when={!routeNotice()} fallback={
           <main class="mx-auto w-full max-w-[560px] px-4">
             <ErrorState
-              page
+              page="whole"
               tone="calm"
               headingLevel="h1"
               title={routeNotice()}
@@ -3119,6 +3119,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
               offers={rewardOffers()}
               onManage={reviewsDances() ? () => openDance({ kind: "queue" }) : undefined}
               manageCount={dancesToReview()}
+              onRewards={boot() && !settling() && session()?.rewardsOperator === true
+                ? () => location.assign("/operator/rewards")
+                : undefined}
               integrations={{
                 ...props.integrations,
                 version: 1,

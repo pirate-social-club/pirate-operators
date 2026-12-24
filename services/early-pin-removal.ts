@@ -8,7 +8,7 @@ export const EARLY_PIN_REMOVED = "early_pin_removed";
 const roles: Readonly<Record<string, ReleaseRole>> = {
   pin_audio: "audio", pin_lyrics: "lyrics", pin_manifest: "post_manifest",
 };
-/** A few each time. The rest follow with the next look. */
+/** A few each time, in any order: some that keep failing must not hold up the rest. */
 const REMOVED_AT_ONCE = 6;
 
 /** Files that were sent before their song's catalog entry was ready, of songs
@@ -25,7 +25,7 @@ export async function removeEarlyPins(db: D1Database, release: () => FirstSongDr
        AND EXISTS(SELECT 1 FROM external_operations e LEFT JOIN external_operations c ON c.job_id=e.job_id AND c.step='catalog_reserve'
          WHERE e.job_id=o.job_id AND e.step IN ('pin_audio','pin_lyrics','pin_manifest') AND e.started_at IS NOT NULL
            AND (c.completed_at IS NULL OR e.started_at<=c.completed_at))
-     ORDER BY j.updated_at LIMIT ${REMOVED_AT_ONCE}`,
+     ORDER BY random() LIMIT ${REMOVED_AT_ONCE}`,
   ).bind(now, CATALOG_OWNER_POLICY_VERSION, CATALOG_OWNER_POLICY_HASH)
     .all<{ operation_id: string; job_id: string; step: string }>();
   if (!results.length) return;
