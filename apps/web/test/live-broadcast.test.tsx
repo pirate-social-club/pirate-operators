@@ -383,12 +383,15 @@ test("a full server says until when the payment is kept, and the same setup star
   const startByMs = Date.now() + 3 * 86_400_000;
   const time = (locale: string | []) => new Date(startByMs).toLocaleString(locale, {
     day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
-  // The server may not name a time, or it may have passed.
-  for (const [lang, named, title, line, again] of [
-    ["", startByMs, "No room for a live", `Your payment is kept until about ${time([])}.`, "Try again"],
-    ["", undefined, "No room for a live", "Your payment is kept. Make room", "Try again"],
-    ["", Date.now() - 1, "No room for a live", "Your payment is kept. Make room", "Try again"],
-    ["?lang=ar", startByMs, "لا توجد مساحة للبث المباشر", `دفعتك محفوظة حتى ${time("ar")} تقريبًا.`, "حاول مرة أخرى"],
+  // The server may name neither time nor amount, or the time may have passed. The amount is never too small.
+  for (const [lang, named, missing, title, line, again] of [
+    ["", startByMs, 160_000_001, "No room for a live",
+      `Your payment is kept until about ${time([])}. Free at least 170 MB on the server, then try again.`, "Try again"],
+    ["", undefined, undefined, "No room for a live", "Your payment is kept. Make room on the server, then try again.", "Try again"],
+    ["", Date.now() - 1, 2_010_000_000, "No room for a live",
+      "Your payment is kept. Free at least 2.1 GB on the server, then try again.", "Try again"],
+    ["?lang=ar", startByMs, 160_000_001, "لا توجد مساحة للبث المباشر",
+      `دفعتك محفوظة حتى ${time("ar")} تقريبًا. وفّر 170 ميغابايت على الأقل على الخادم`, "حاول مرة أخرى"],
   ] as const) {
     history.replaceState(null, "", "/" + lang);
     try {
@@ -396,7 +399,7 @@ test("a full server says until when the payment is kept, and the same setup star
       const starts: string[] = [];
       const client = liveClient(() => "csrf", async (path) => {
         starts.push(String(path));
-        return full ? Response.json({ error: "live_disk_full", startByMs: named }, { status: 503 })
+        return full ? Response.json({ error: "live_disk_full", startByMs: named, missingBytes: missing }, { status: 503 })
           : Response.json({ setup: sampleSetup, broadcast: sampleBroadcast }, { status: 201 });
       });
       const ui = await mountMobileLive({ goLive: client.goLive }, sampleSetup);
