@@ -16,6 +16,7 @@ import {
   assertRewardCreditOwner,
 } from "./private-reward-scope.ts";
 import { rewardSummary } from "./reward-status.ts";
+import { ClaimStillOpenError, isOtherWallet } from "./established/winnings-model.ts";
 import { rewardWalletIdentity } from "./hosted-send.ts";
 import {
   isNativeVerifierScheme,
@@ -47,8 +48,31 @@ const CODE_REQUEST_LIMIT_MS = 20_000;
 const CODE_TIMEOUT_NOTICE = "The code took too long to load.";
 /** An app that opens covers the page well before this. */
 const APP_OPEN_LIMIT_MS = 2_500;
+/** A claim, a check of the scan or the read after a claim that has no answer by now is given up. */
+const ANSWER_LIMIT_MS = 20_000;
 /** Checks without an answer, three seconds apart, before the sheet says so. */
 const MISSED_CHECKS = 5;
+
+const noAnswer = (error: unknown) =>
+  error instanceof DOMException && error.name === "TimeoutError";
+
+/** Gives up waiting, not the request: it may still arrive at the server. */
+async function answered<T>(request: Promise<T>): Promise<T> {
+  let limit: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      request,
+      new Promise<never>((_, reject) => {
+        limit = setTimeout(
+          () => reject(new DOMException("No answer in time.", "TimeoutError")),
+          ANSWER_LIMIT_MS,
+        );
+      }),
+    ]);
+  } finally {
+    clearTimeout(limit);
+  }
+}
 
 function isBrowserNetworkError(error: unknown): boolean {
   if (error instanceof TypeError) return true;
@@ -137,6 +161,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
   const [view, setView] = createSignal<RewardWalletView | null>(null),
     [credits, setCredits] = createSignal<RewardCredit[]>([]),
     [busy, setBusy] = createSignal(false),
+    [claiming, setClaiming] = createSignal(false),
     [loadState, setLoadState] = createSignal<
       "loading" | "ready" | "reloading" | "failed"
     >("loading"),
@@ -315,7 +340,11 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     const image = await QRCode.toDataURL(url, { width: 672, margin: 2 });
     if (currentVerification(serial)) setQr(image);
   }
-  async function refreshWallet(current = active, keepNotice = false) {
+  /** The prizes as just read, or nothing when another read took over. */
+  async function refreshWallet(
+    current = active,
+    keepNotice = false,
+  ): Promise<RewardCredit[] | undefined> {
     if (!current()) return;
     const serial = ++refreshSerial;
     const belongs = () => active() && current() && serial === refreshSerial;
@@ -393,6 +422,16 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     if (!keepNotice) clearNotice();
     if (kept === null) refreshed();
     else refreshFailed();
+    return rows;
+  }
+  /** The read after a claim. One that hangs is stopped, and then counts as failed. */
+  async function readAfterClaim(serial: number) {
+    try {
+      return await answered(refreshWallet(() => currentVerification(serial)));
+    } catch (error) {
+      if (noAnswer(error) && currentVerification(serial)) readRequest?.abort();
+      throw error;
+    }
   }
   async function refresh() {
     const serial = verificationSerial;
@@ -422,12 +461,14 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     } finally {
       if (ownsBusy()) {
         setBusy(false);
-        if (readAgain) {
-          readAgain = false;
-          void Promise.resolve().then(() => run(readBalance));
-        }
+        readWhatWaited();
       }
     }
+  }
+  function readWhatWaited() {
+    if (!readAgain) return;
+    readAgain = false;
+    void Promise.resolve().then(() => run(readBalance));
   }
   async function run(action: () => Promise<void>) {
     if (busy() || !active()) return;
@@ -435,7 +476,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
   }
   /** A read that is under way may have begun before what this one is for. */
   function refreshAfterSend() {
-    if (busy()) readAgain = true;
+    if (busy() || claiming()) readAgain = true;
     else void run(readBalance);
   }
   function creditFromUrl() {
@@ -457,7 +498,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     timer = undefined;
     let next: VerificationIntent;
     try {
-      next = await data.poll(id);
+      next = await answered(data.poll(id));
     } catch (error) {
       if (currentVerification(serial) && rewardAuthorityLost(error)) {
         loseAuthority();
@@ -617,7 +658,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
           }
           let next: VerificationIntent;
           try {
-            next = existing ? await data.poll(existing) : await requestCode();
+            next = existing ? await answered(data.poll(existing)) : await requestCode();
           } catch (error) {
             if (
               currentVerification(serial) &&
@@ -768,9 +809,87 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     await refreshWallet(() => currentVerification(serial));
     if (!currentVerification(serial)) return;
     if (outcome.outcome === "subject_conflict")
-      setLocalizedNotice("amountHeldSupport");
+      setLocalizedNotice("cannotClaimLine");
     else if (outcome.outcome === "expired")
       setLocalizedNotice("rewardUnavailable");
+  }
+  /** Claims one prize. Its state is read again before anything is said about it. */
+  async function claimAndRead(id: string) {
+    const serial = verificationSerial;
+    let result: { outcome: ClaimOutcome; credit: RewardCredit };
+    try {
+      result = await privateRequest(
+        () => answered(data.claim(id)),
+        () => currentVerification(serial),
+      );
+    } catch (error) {
+      if (
+        currentVerification(serial) &&
+        isTerminalClaimUnavailableError(error)
+      ) {
+        await handleTerminalClaimUnavailable(serial, { showNotice: false });
+        throw error;
+      }
+      if (!currentVerification(serial) || rewardAuthorityLost(error) || isOtherWallet(error)) throw error;
+      // The claim may have arrived although its answer did not, so the prize
+      // is read again before anything is said about it.
+      let rows: RewardCredit[] | undefined;
+      try {
+        rows = await readAfterClaim(serial);
+      } catch {
+        throw error;
+      }
+      const now = rows?.find((credit) => credit.credit_id === id);
+      if (!now || !currentVerification(serial)) throw error;
+      if (now.claim.status === "unclaimed") {
+        // One without an answer may still arrive, so this says nothing final.
+        if (noAnswer(error)) throw error;
+        throw new ClaimStillOpenError();
+      }
+      return { outcome: now.claim.status, credit: now };
+    }
+    if (currentVerification(serial)) {
+      const owner = view() ? rewardWalletOwner(view()!) : null;
+      if (!owner) {
+        loseAuthority();
+        throw Error("Reopen your wallet to continue.");
+      }
+      try {
+        assertRewardCreditOwner([result.credit], owner);
+      } catch (error) {
+        loseAuthority();
+        throw error;
+      }
+    }
+    if (currentVerification(serial)) {
+      const failures = refreshFailures;
+      try {
+        await readAfterClaim(serial);
+      } catch (error) {
+        if (!currentVerification(serial) || rewardAuthorityLost(error)) {
+          throw error;
+        }
+        // The claim itself succeeded and passed owner checks; only the
+        // post-claim refresh failed. Retain the returned credit locally and
+        // say that the numbers are old instead of claiming failure.
+        const current = credits();
+        const nextCredits = current.some(
+          (item) => item.credit_id === result.credit.credit_id,
+        )
+          ? current.map((item) =>
+              item.credit_id === result.credit.credit_id
+                ? result.credit
+                : item,
+            )
+          : [...current, result.credit];
+        if (view()) rewardSummary(view()!, nextCredits);
+        setCredits(nextCredits);
+        if (refreshFailures === failures) refreshFailed();
+      }
+    }
+    if (!currentVerification(serial))
+      throw Error("This changed. Reopen your wallet.");
+    return result;
   }
   // Solid 2 tracks only the compute phase. Scope loss permanently closes this
   // controller even if a later prop returns to the captured session value.
@@ -854,6 +973,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
       clearNotice();
     },
     qr: () => (active() ? qr() : ""),
+    claiming,
     failedPolls,
     checksMissed: () => active() && failedPolls() >= MISSED_CHECKS,
     failedRefreshes: () => (active() ? failedRefreshes() : 0),
@@ -871,64 +991,16 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     async claimFromRow(id: string) {
       if (!active())
         throw Error("This changed. Reopen your wallet.");
-      const serial = verificationSerial;
-      let result: { outcome: ClaimOutcome; credit: RewardCredit };
+      // No refresh may take over the read that settles this claim.
+      setClaiming(true);
       try {
-        result = await privateRequest(
-          () => data.claim(id),
-          () => currentVerification(serial),
-        );
-      } catch (error) {
-        if (
-          currentVerification(serial) &&
-          isTerminalClaimUnavailableError(error)
-        ) {
-          await handleTerminalClaimUnavailable(serial, { showNotice: false });
-        }
-        throw error;
-      }
-      if (currentVerification(serial)) {
-        const owner = view() ? rewardWalletOwner(view()!) : null;
-        if (!owner) {
-          loseAuthority();
-          throw Error("Reopen your wallet to continue.");
-        }
-        try {
-          assertRewardCreditOwner([result.credit], owner);
-        } catch (error) {
-          loseAuthority();
-          throw error;
+        return await claimAndRead(id);
+      } finally {
+        if (!stopped) {
+          setClaiming(false);
+          if (active() && !busy()) readWhatWaited();
         }
       }
-      if (currentVerification(serial)) {
-        const failures = refreshFailures;
-        try {
-          await refreshWallet(() => currentVerification(serial));
-        } catch (error) {
-          if (!currentVerification(serial) || rewardAuthorityLost(error)) {
-            throw error;
-          }
-          // The claim itself succeeded and passed owner checks; only the
-          // post-claim refresh failed. Retain the returned credit locally and
-          // say that the numbers are old instead of claiming failure.
-          const current = credits();
-          const nextCredits = current.some(
-            (item) => item.credit_id === result.credit.credit_id,
-          )
-            ? current.map((item) =>
-                item.credit_id === result.credit.credit_id
-                  ? result.credit
-                  : item,
-              )
-            : [...current, result.credit];
-          if (view()) rewardSummary(view()!, nextCredits);
-          setCredits(nextCredits);
-          if (refreshFailures === failures) refreshFailed();
-        }
-      }
-      if (!currentVerification(serial))
-        throw Error("This changed. Reopen your wallet.");
-      return result;
     },
     async resumeVerification() {
       const id = creditFromUrl(),

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { winningViews } from "../apps/web/src/wallet/established/winnings-model.ts";
+import { activityViews, claimCard } from "../apps/web/src/wallet/established/winnings-model.ts";
 import { hashText } from "../packages/community/common.ts";
 import type {
   RewardChain, RewardCreditList, RewardPayment, RewardsProfile, RewardWalletView, VerificationIntent,
@@ -193,11 +193,9 @@ export async function walletJourney(input: {
   state.now = deadline - 1;
   const held = await credit(peer);
   assert.deepEqual(held, omitted);
-  const [view] = winningViews([held]);
-  assert.equal(view?.canClaim, true);
-  assert.equal(view?.status, "");
+  assert.deepEqual(claimCard([held])?.creditIds, [held.credit_id]);
   assert.equal(held.claim.claim_by, deadline);
-  assert.match(view?.detail ?? "", /^Claim by /);
+  assert.equal(claimCard([held], "en", deadline - 1)?.line, "Less than an hour left");
   assert.equal(await reserved(), "250");
   const pending = await call<VerificationIntent>(peer, open, {});
   assert.equal(pending.state, "pending");
@@ -211,7 +209,8 @@ export async function walletJourney(input: {
   assert.equal(retry.launch_url, null);
   const expired = await credit(peer);
   assert.equal(expired.claim.status, "expired");
-  assert.deepEqual(winningViews([expired]), []);
+  assert.equal(claimCard([expired]), null);
+  assert.deepEqual(activityViews([expired]).map(({ state }) => state), ["expired"]);
   for (const route of [claim(omitted.credit_id), open]) {
     const late = await call<{ error: string }>(peer, route, {}, 410);
     assert.equal(late.error, "reward_credit_expired");

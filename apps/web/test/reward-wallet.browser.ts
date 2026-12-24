@@ -111,7 +111,7 @@ test("palm return resumes the same intent and source WalletWinnings claims the c
   expect(await count(page, "fixture_intents")).toBe(1);
   await page.evaluate(() => localStorage.setItem("fixture_verified", "true"));
   await expect(
-    page.getByText("Waiting to be paid. The community pays each prize by hand.", {
+    page.getByText("Not paid yet", {
       exact: true,
     }),
   ).toBeVisible();
@@ -119,7 +119,7 @@ test("palm return resumes the same intent and source WalletWinnings claims the c
   expect(await count(page, "fixture_intents")).toBe(1);
   await page.reload();
   await expect(
-    page.getByText("Waiting to be paid. The community pays each prize by hand.", {
+    page.getByText("Not paid yet", {
       exact: true,
     }),
   ).toBeVisible();
@@ -136,11 +136,11 @@ test("confirmed payout is separate from balance, pending zero and no extra claim
   await page.setViewportSize({ width: 390, height: 844 });
   const errors = await fixture(page);
   await expect(
-    page.getByText("Paid", { exact: true }),
+    page.getByText("+$0.03", { exact: true }),
   ).toBeVisible();
   await expect(
-    page.getByText("Rewards", { exact: true }).locator("..").getByText("0", { exact: true }),
-  ).toBeVisible();
+    page.getByText(/^You won/),
+  ).toHaveCount(0);
   await expect(
     page.getByRole("button", { name: "Claim", exact: true }),
   ).toHaveCount(0);
@@ -192,7 +192,7 @@ test("hosted Send is explicit navigation; reload/history never replays a transfe
 // 2. A send leaves the old balance on the page, or its lost answer is shown as
 //    failed and offers a second send.
 // 3. A payment nobody can confirm reads as not sent yet, or as failed.
-// 4. A prize lapses and nothing said when.
+// 4. A prize lapses and nothing said that its time was running out.
 test("Send names the wrong account or network, and sends once it is right", async ({ page }) => {
   const errors = await fixture(page);
   const dialog = page.getByRole("dialog", { name: "Send test USDm" });
@@ -261,19 +261,22 @@ test("a send whose answer is lost reads the balance again and offers no second s
   expect(await count(page, "fixture_sends")).toBe(1);
   expect(errors).toEqual([]);
 });
-test("a prize says by when to claim it, and an unconfirmed payment says it is unconfirmed", async ({ page }) => {
-  const at = Date.UTC(2027, 0, 12, 14, 5);
+test("a prize says how long it can still be claimed, and an unconfirmed payment says it is unconfirmed", async ({ page }) => {
+  const at = Date.now() + 3.5 * 86_400_000;
   await page.addInitScript((value) => localStorage.setItem("fixture_claim_by", String(value)), at);
   const errors = await fixture(page);
-  await expect(page.getByText(/^Claim by .*2027/)).toBeVisible();
+  await expect(page.getByText("3 days left", { exact: true })).toBeVisible();
   await expect(page.getByText(/palm scan/)).toHaveCount(0);
   await page.evaluate(() => {
     localStorage.setItem("fixture_claimed", "true");
     localStorage.setItem("fixture_unconfirmed", "true");
   });
   await page.getByRole("button", { name: "Refresh balances" }).click();
-  await expect(page.getByText("The payment isn’t confirmed yet.", { exact: true })).toBeVisible();
-  await expect(page.getByText(/Waiting to be paid|Claim (by|within)/)).toHaveCount(0);
+  await expect(page.getByText(/Not paid yet|days left|\+\$/)).toHaveCount(0);
+  await page.getByRole("button", { name: /Not confirmed yet/ }).click();
+  await expect(
+    page.getByRole("dialog", { name: "Not confirmed yet" }).getByText("The payment may already be on its way."),
+  ).toBeVisible();
   expect(errors).toEqual([]);
 });
 test("changed account closes old Receive and reloads before showing the next identity", async ({
