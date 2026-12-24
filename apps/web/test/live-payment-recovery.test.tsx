@@ -103,6 +103,8 @@ function mountView(view: () => JSX.Element, script: Record<string, Reply[]> = {}
     ["GET /api/public/live-payment/" + handle]: [200, { funding }],
     [reviewPath]: [200, { handle, chainId: 100, funding: { ...funding, review } }],
     [confirmPath]: [200, { handle, chainId: 100, phase: "waiting" }],
+    // Nothing was reserved with the invitation yet.
+    ["POST /api/live/payer/live-invite/" + handle + "/continue"]: [404, { error: "live_payment_not_found" }],
     [openedPath]: [200, { recorded: true }],
     [sentPath]: [200, { recorded: true }],
     "GET /api/live/active": [200, { active: null }],

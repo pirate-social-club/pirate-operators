@@ -548,20 +548,26 @@ export function LivePaymentPage(props: {
   const client = liveCheckout(current, lifetime.signal, true);
   const handle = route.split("/").at(-1)!;
   const invited = route.startsWith("#/live-invite/");
-  type Reserving = "opening" | "ready" | "waiting" | "reserved" | "settling" | "unconfirmed" | "full" | "unknown" | "held" | "earlier" | "failed" | "stuck";
+  type Reserving = "opening" | "ready" | "waiting" | "reserved" | "settling" | "unconfirmed" | "full" | "unknown" | "held" | "earlier" | "failed" | "stuck" | "unopened" | "signed-out";
   const [reserving, setReserving] = createSignal<Reserving>(invited && session ? "opening" : "ready");
   const [settling, setSettling] = createSignal(false);
   const [earlierUntil, setEarlierUntil] = createSignal<number>();
   /** From the invitation to the price of the order this wallet reserved. */
-  async function goOn(otherwise: Reserving) {
+  async function goOn(otherwise: "unopened" | "stuck") {
     try {
       const payment = await client.carryOn(handle);
       current();
       location.replace("#/live-payment/" + payment);
-    } catch { if (!lifetime.signal.aborted) setReserving(otherwise); }
+    } catch (error) {
+      if (lifetime.signal.aborted) return;
+      const status = error instanceof CheckoutUnavailable ? error.status : 0;
+      // Only the service's own no means that nothing is reserved. Anything else
+      // may hide a payment, so it never leads to another reservation.
+      setReserving(status === 401 ? "signed-out" : status === 404 && otherwise === "unopened" ? "ready" : otherwise);
+    }
   }
   // Whoever opens the one link again finds the order they reserved with it.
-  onSettled(() => { if (untrack(reserving) === "opening") void goOn("ready"); });
+  onSettled(() => { if (untrack(reserving) === "opening") void goOn("unopened"); });
   async function reserve() {
     if (reserving() === "waiting") return;
     setReserving("waiting");
@@ -572,7 +578,7 @@ export function LivePaymentPage(props: {
       void goOn("stuck");
     } catch (error) {
       if (!lifetime.signal.aborted) setEarlierUntil(paymentOnItsWay(error)?.untilMs);
-      if (!lifetime.signal.aborted) setReserving(paymentOnItsWay(error) ? "earlier" : networkUnconfirmed(error) ? "unconfirmed" : stillSettling(error) ? "settling" : diskFull(error) ? "full" : diskUnknown(error) ? "unknown" : liveHeld(error) ? "held" : "failed");
+      if (!lifetime.signal.aborted) setReserving(error instanceof CheckoutUnavailable && error.status === 401 ? "signed-out" : paymentOnItsWay(error) ? "earlier" : networkUnconfirmed(error) ? "unconfirmed" : stillSettling(error) ? "settling" : diskFull(error) ? "full" : diskUnknown(error) ? "unknown" : liveHeld(error) ? "held" : "failed");
     }
   }
   const screen = (): Screen => {
@@ -586,6 +592,10 @@ export function LivePaymentPage(props: {
       case "waiting": return { title: "Reserve storage", detail: line, rows, button: { label: "Reserve" } };
       case "opening": return { mark: "waiting", title: "Opening this link" };
       case "reserved": return { mark: "waiting", title: "Opening this payment" };
+      case "unopened": return { mark: "recoverable", title: "Couldn’t open this link",
+        button: { label: "Try again", press: () => { setReserving("opening"); void goOn("unopened"); } } };
+      case "signed-out": return { mark: "recoverable", title: "Sign in again", detail: "Then this link opens.",
+        button: { label: "Sign in", press: props.signIn } };
       case "stuck": return { mark: "recoverable", title: "Couldn’t open this payment", detail: "It’s reserved. Nothing was paid.",
         button: { label: "Try again", press: () => { setReserving("reserved"); void goOn("stuck"); } } };
       case "settling": return { mark: "recoverable", title: "Couldn’t get the price", detail: "Try again in a few minutes.",

@@ -147,9 +147,31 @@ test("the one link opened again goes to the price it reserved, and reserves noth
   expect(ui.count(reservePath)).toBe(0);
   unmount();
   vi.useRealTimers();
-  // When that cannot be read, reserving stays possible: for the same wallet it changes nothing.
-  const unread = start(sponsor(invitation), { [carryPath]: [[503, {}]] });
-  await appears(() => unread.button("Reserve"), "the reservation");
+  // An unread order may be a paid one, so nothing asks for another reservation.
+  const unread = start(sponsor(invitation), { [carryPath]: [[503, {}], "lost", [404, {}]] });
+  for (let failure = 0; failure < 2; failure++) {
+    await appears(() => /Couldn’t open this link/.test(unread.text()), "the failure");
+    expect(unread.button("Reserve")).toBeUndefined();
+    await unread.click("Try again");
+  }
+  await appears(() => unread.button("Reserve"), "nothing was reserved");
+});
+
+test("a session that ended offers the sign-in, before and after reserving", async () => {
+  const ended: Reply = [401, { error: "session_required" }];
+  for (const script of [{ [carryPath]: [ended] }, { [carryPath]: [[404, {}], ended] },
+    { [reservePath]: [ended] }] as Record<string, Reply[]>[]) {
+    const signIn = vi.fn();
+    location.hash = invitation;
+    const ui = start(() => <LivePaymentPage route={invitation} community={community} session={session} signIn={signIn} leave={() => {}} />, script);
+    if (script[reservePath] || script[carryPath]!.length > 1) await ui.click("Reserve");
+    await appears(() => /Sign in again/.test(ui.text()), "the ended session");
+    expect(ui.button("Try again")).toBeUndefined();
+    await ui.click("Sign in");
+    expect(signIn).toHaveBeenCalledTimes(1);
+    unmount();
+    vi.useRealTimers();
+  }
 });
 
 test("a persistent price discrepancy ends the wait and leaves the next attempt to the sponsor", async () => {

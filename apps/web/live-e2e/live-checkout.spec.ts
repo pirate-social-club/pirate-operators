@@ -829,6 +829,13 @@ test("a MOSS host invites, and an ordinary wallet in the same browser signs in, 
   await button(tab, "Pay " + price).click({ timeout: 15_000 });
   await expect(details(tab)).toHaveAttribute("href", purchaseUrl);
   expect(sends().map(tx => (tx as unknown as { from: string }).from)).toEqual([payer, payer]);
+  // The payer leaves and opens the one link again: the payment, and nothing more to reserve or pay.
+  await tab.goto("about:blank");
+  await tab.goto(invitation);
+  await expect(details(tab)).toHaveAttribute("href", purchaseUrl);
+  await expect(button(tab, "Reserve")).toHaveCount(0);
+  await expectNothingToPay(tab);
+  expect(sends()).toHaveLength(2);
   await expect(tab.locator('iframe[src^="https://account.megaeth.com"]')).toHaveCount(0);
   expect(member).toEqual([]);
 

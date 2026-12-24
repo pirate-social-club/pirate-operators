@@ -23,6 +23,7 @@
 // 18. An order whose price ends during the next reservation is never looked at.
 // 19. Going on from the invitation gives the payment to a wallet that did not
 //     reserve it, to a member, before a reservation, or for longer than a day.
+// 21. Whoever has paid is asked to reserve again when they open the link later.
 // 20. A page names a time from which paying works again, and it does not yet.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
@@ -536,9 +537,25 @@ test("the wallet that reserved goes on to its own payment, and nobody else does"
   assert.equal(await s.db.prepare("SELECT COUNT(*) AS n FROM live_paid_orders").first("n"), 1);
   assert.deepEqual(await s.tally(), before);
 
-  // Once the price has run out there is nothing to go on to.
+  // The payer paid and left, and the price ended before any page had recorded it.
+  // The one link leads to that payment, and no way leads to a second reservation.
   s.clock.now += 600_001;
-  await s.read(await carry(first.link, beside), 404);
+  const status = async () => {
+    const again = await carry(first.link, await s.payer(first.link)), who = again.headers.get("set-cookie")!.split(";")[0]!;
+    assert.equal((await s.read(again)).sponsorUrl, sponsorUrl);
+    await s.read(await s.call("/api/live/payer/" + link, { cookie: who }));
+    return (await s.read(await s.call(sponsorUrl!)) as unknown as { funding: { phase: string } }).funding.phase;
+  };
+  assert.equal(await status(), "expired");
+  await s.db.prepare("UPDATE live_paid_orders SET tx=?,height=11,block_hash=?,log_index=0 WHERE setup_id=?")
+    .bind("0x" + "1".repeat(64), "0x" + "b".repeat(64), first.id).run();
+  assert.equal(await status(), "preparing");
+  // Used by a live that is over.
+  await s.db.prepare(`INSERT INTO live_broadcasts(community_id,broadcast_id,setup_id,account_id,post_id,slug,admission_state,broadcast_json,created_at_ms,updated_at_ms)
+    SELECT community_id,'over',setup_id,account_id,'over','over','ended','{"id":"over","state":"ended"}',1,1 FROM live_paid_orders WHERE setup_id=?`).bind(first.id).run();
+  assert.equal(await status(), "preparing");
+  // Another wallet still learns nothing.
+  await s.read(await carry(first.link, await s.payer(first.link, stranger)), 404);
   s.clock.now += 86_400_000;
   await s.read(await s.call("/api/live/payer/" + link, opened), 401);
 });

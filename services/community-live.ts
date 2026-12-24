@@ -877,8 +877,8 @@ export async function communityLiveApi(
         { communityId, setupId: setup.id, accountId: setup.accountId, hostWallet });
       // Anyone may hold the invitation. Only the wallet that reserved learns of its order.
       if (!issued || issued.payer !== wallet) return null;
-      const current = await currentReservedSetup(env, communityId, setup.accountId, hostWallet, owner, now);
-      if (current?.setupId !== setup.id || current.order !== issued.link.order) return null;
+      // Whatever became of the order: it may be paid without a page having recorded
+      // it, over, or used. The payment's own page says which, and offers no second one.
       const { ports } = await authority();
       insist(livePaidWriterMatches(ports.liveTransport, env, owner), "live_payment_unavailable", 503);
       await issuePaymentLink(env, communityId, setup.id, issued.handle);
