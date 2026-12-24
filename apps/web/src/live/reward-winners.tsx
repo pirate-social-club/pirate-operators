@@ -1,5 +1,5 @@
 // Who has won and how each prize stands, for the wallet that pays. It only
-// reads: a prize is paid under Ready claims.
+// reads: paying starts under Ready claims.
 import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js";
 import { Button, Card, CardContent, CardHeader, Type } from "../design-system.ts";
 import type { RewardWinner, WinnerStatus } from "../shell/management/reward-tasks.ts";
@@ -45,7 +45,7 @@ export function RewardWinnersCard(props: {
   /** Another number reads the list again. */
   round: number;
   read?: typeof rewardWinners;
-  /** Leads to the ready claims, when there are any. */
+  /** Leads to what waits for the owner, when anything does. */
   onPay?: () => void;
 }) {
   const [pages, setPages] = createSignal<readonly RewardWinnersPage[] | null>(null),

@@ -41,6 +41,14 @@ async function operatorPage() {
   };
   return {
     ...f, get, context, token,
+    /** Prize money in the payout account, so that a payment can be prepared. */
+    async fund() {
+      const funding = rewardHash(400);
+      f.transfers.set(funding, { ...f.receipt(funding, rewardTestProfile.payoutWallet, "2000000"),
+        blockNumber: "90", sender: `0x${"77".repeat(20)}` });
+      await f.payments.fund("funding_pages_01", funding, 2, { kind: "prefunding",
+        sourceUsdcAtomic: "0", sourceTransactionHash: null, feeUsdcAtomic: "0" });
+    },
     /** One credit each for the singers from..to, worth 100000 units. */
     async add(from: number, to: number, state: "accepted" | "unclaimed") {
       const range = "WITH RECURSIVE seq(n) AS (SELECT ?1 UNION ALL SELECT n+1 FROM seq WHERE n<?2)";
@@ -83,11 +91,7 @@ test("the operator's page lists 500 ready credits at once, and the ones behind t
       Array.from({ length: 1001 }, (_, i) => singer(i + 1)));
 
     // The last winner can be paid, and then leaves the list.
-    const funding = rewardHash(400);
-    f.transfers.set(funding, { ...f.receipt(funding, rewardTestProfile.payoutWallet, "2000000"),
-      blockNumber: "90", sender: `0x${"77".repeat(20)}` });
-    await f.payments.fund("funding_pages_01", funding, 2, { kind: "prefunding",
-      sourceUsdcAtomic: "0", sourceTransactionHash: null, feeUsdcAtomic: "0" });
+    await f.fund();
     const payment = await f.payments.prepare("payment_pages_01", singer(1001));
     assert.equal(payment.recipient, wallet(1001));
     assert.equal(payment.amountAtomic, "100000");
@@ -193,22 +197,12 @@ test("each winner has one state, from the win to the payment or the end of the c
     await f.db.prepare("UPDATE reward_credits SET claim_state='subject_conflict' WHERE credit_id='credit_00004'").run();
     assert.deepEqual(await states(), ["ready", "ready", "unclaimed", "unclaimed"]);
 
-    const funding = rewardHash(400);
-    f.transfers.set(funding, { ...f.receipt(funding, rewardTestProfile.payoutWallet, "2000000"),
-      blockNumber: "90", sender: `0x${"77".repeat(20)}` });
-    await f.payments.fund("funding_pages_01", funding, 2, { kind: "prefunding",
-      sourceUsdcAtomic: "0", sourceTransactionHash: null, feeUsdcAtomic: "0" });
-    const cancelled = await f.payments.prepare("payment_pages_01", singer(1));
-    assert.deepEqual(await states(), ["paying", "ready", "unclaimed", "unclaimed"]);
-    await f.payments.cancelPrepared(cancelled.paymentId);
-    assert.deepEqual(await states(), ["ready", "ready", "unclaimed", "unclaimed"]);
-
-    const payment = await f.payments.prepare("payment_pages_02", singer(1));
+    await f.fund();
+    const payment = await f.payments.prepare("payment_pages_02", singer(1)), sent = rewardHash(401);
     await f.payments.dispatch(payment.paymentId, "pay", "attempt_pages_02");
+    await f.payments.outcome(payment.paymentId, "attempt_pages_02", "approved", sent);
     assert.deepEqual(await states(), ["paying", "ready", "unclaimed", "unclaimed"]);
-    const sent = rewardHash(401);
     f.guard(payment, sent, [f.receipt(sent, payment.recipient, payment.amountAtomic)]);
-    await f.payments.attach(payment.paymentId, sent, "attempt_pages_02");
     await f.payments.reconcile(payment.paymentId);
     assert.deepEqual(await states(), ["paid", "ready", "unclaimed", "unclaimed"]);
 
@@ -221,6 +215,44 @@ test("each winner has one state, from the win to the payment or the end of the c
     await f.dispose();
   }
 });
+
+type Page = Awaited<ReturnType<typeof operatorPage>>;
+const send = async (f: Page, id: string) => {
+  await f.payments.dispatch(id, "pay", "attempt_wait_01");
+  await f.payments.outcome(id, "attempt_wait_01", "approved", rewardHash(401));
+};
+for (const [what, act] of [
+  ["prepared and never sent", async () => {}],
+  ["refused by the wallet", async (f, id) => {
+    await f.payments.dispatch(id, "pay", "attempt_wait_01");
+    await f.payments.outcome(id, "attempt_wait_01", "error");
+    assert.equal((await f.store.payment(id)).state, "review_required");
+  }],
+  ["being cancelled", async (f, id) => {
+    await send(f, id);
+    await f.payments.dispatch(id, "cancel", "attempt_wait_02");
+    await f.payments.outcome(id, "attempt_wait_02", "approved", rewardHash(402));
+    assert.equal((await f.store.payment(id)).state, "submitted");
+  }],
+  ["blocked since the wallet changed", async (f, id) => {
+    await send(f, id);
+    await f.db.prepare("UPDATE reward_payments SET guard_nonce=? WHERE payment_id=?")
+      .bind(String((0x5052n << 240n) | 1n), id).run();
+  }],
+] as [string, (f: Page, id: string) => Promise<void>][])
+  test(`a prize whose payment is ${what} still waits for the owner`, async () => {
+    const f = await operatorPage();
+    try {
+      await f.add(1, 1, "accepted");
+      await f.fund();
+      const { paymentId } = await f.payments.prepare("payment_wait_01", singer(1));
+      await act(f, paymentId);
+      const [drawing] = (await f.get<Winners>(winnersPath)).drawings;
+      assert.deepEqual(drawing!.winners.map((winner) => winner.state), ["ready"]);
+    } finally {
+      await f.dispose();
+    }
+  });
 
 test("the winners go on page by page, inside a drawing and into older ones", async () => {
   const f = await operatorPage();

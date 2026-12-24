@@ -2098,6 +2098,7 @@ test(
           ...(store === "CHANGED" ? { publisherChange } : {}),
           origin, signer, learner, peer, db, profile: group, offerId: reserve.offerId, cutoffAt, state,
           pool: evidence.pool, veryUrls: palmCalls, checkPending,
+          probes: () => actor.probes(),
           send: (request, chain, away) => communityFetch(request, away ? { ...installed, ...stale } : installed, {
             ...ports, now: () => state.now, publicReads,
             rewards: { quicknetFetch: evidence.request, songs: ports.rewards.songs, chain, veryFetch: groupPalm },

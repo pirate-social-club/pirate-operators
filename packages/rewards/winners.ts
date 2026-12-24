@@ -1,5 +1,6 @@
 import type { RewardWinnerView } from "./contracts.ts";
-import type { PaymentRow, RewardStore } from "./store.ts";
+import { isOldPaymentId } from "./pay-once.ts";
+import { PAYMENT_ACTION, payoutStatus, type CreditRow, type RewardStore } from "./store.ts";
 import { isRewardCreditExpired, REWARD_CLAIM_EXPIRY_MS } from "./validation.ts";
 
 export const WINNERS_PAGE = 100;
@@ -10,25 +11,22 @@ export interface DrawingWinners {
   drawnAt: number;
   winners: RewardWinnerView[];
 }
-interface WinnerRow {
-  credit_id: string;
-  offer_id: string;
-  song_key: string;
+type WinnerRow = Pick<CreditRow,
+  | "credit_id" | "offer_id" | "song_key" | "wallet" | "amount_atomic" | "paid_atomic"
+  | "claim_state" | "payment_state" | "payment_action"
+> & {
   cutoff_at: number;
   claim_start_at: number | null;
-  wallet: string;
-  amount_atomic: string;
-  paid_atomic: string;
-  claim_state: "unclaimed" | "accepted" | "subject_conflict";
-  payment_id: string | null;
-  payment_state: PaymentRow["state"] | null;
+  guard_nonce: string | null;
   name: string | null;
-}
+};
 
 function winnerState(row: WinnerRow, now: number): RewardWinnerView["state"] {
-  if (row.paid_atomic !== "0" || row.payment_state === "confirmed") return "paid";
-  // A cancelled payment lets go of its claims, so any other one is still open.
-  if (row.payment_id !== null) return "paying";
+  const payout = payoutStatus(row);
+  if (row.paid_atomic !== "0" || payout === "confirmed") return "paid";
+  // Only a payment that went out is on its way. One that was never sent, was
+  // refused, is being cancelled or is blocked still waits for the owner.
+  if (payout === "sending" && !(row.guard_nonce && isOldPaymentId(row.guard_nonce))) return "paying";
   if (row.claim_state === "accepted") return "ready";
   return isRewardCreditExpired(row.claim_state, row.claim_start_at, now) ? "expired" : "unclaimed";
 }
@@ -48,7 +46,7 @@ export async function rewardWinners(
   const { results } = await store
     .statement(
       `SELECT c.credit_id,o.offer_id,o.song_key,o.cutoff_at,o.${store.claimStartColumn} AS claim_start_at,
-         c.wallet,c.amount_atomic,c.paid_atomic,c.claim_state,c.payment_id,p.state AS payment_state,
+         c.wallet,c.amount_atomic,c.paid_atomic,c.claim_state,p.state AS payment_state,p.guard_nonce,${PAYMENT_ACTION},
          f.display_name AS name
        FROM reward_offers o
        CROSS JOIN reward_credits c ON c.program_id=o.program_id AND c.offer_id=o.offer_id

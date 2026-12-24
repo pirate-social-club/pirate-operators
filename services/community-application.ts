@@ -2111,12 +2111,11 @@ async function communityFetchBusiness(
       // cancels. Everything else still needs the operator.
       const group = profile.mode === "quicknet-6343";
       const withoutSources = group && (
-        (request.method === "GET" && /^\/api\/rewards\/(?:wallet|credits)$/.test(url.pathname)) ||
+        (request.method === "GET" && /^\/api\/(?:rewards\/(?:wallet|credits)|operator\/rewards\/winners)$/.test(url.pathname)) ||
         /^\/api\/operator\/rewards\/payments\/[^/]+\/(?:outcome|transaction|recover|reconcile|cancel)$/.test(url.pathname));
       const sourcesOptional = url.pathname === "/api/operator/rewards" ||
         url.pathname === "/api/operator/rewards/songs" ||
         url.pathname === "/api/operator/rewards/ready" ||
-        url.pathname === "/api/operator/rewards/winners" ||
         /^\/api\/operator\/rewards\/payments\/[^/]+\/dispatch$/.test(url.pathname);
       // What paying an accepted claim needs. Only these go on after the
       // community changed its publisher.

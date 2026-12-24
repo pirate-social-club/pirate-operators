@@ -605,3 +605,18 @@ test("a drawing over two pages is one list, and a refresh brings the new states"
   // What can be paid stands first.
   expect(card.rows()).toEqual([expect.stringContaining("b2$1.00Ready"), expect.stringContaining("a1$1.00Paid")]);
 });
+
+test.each([
+  ["set up and not sent", { state: "prepared", latestAttemptId: null, attempts: [] }, "Payments"],
+  ["on its way", { state: "submitted", latestAttemptId: "a1", attempts: [{ attemptId: "a1", action: "pay" }] }, "Ready claims"],
+])("with a payment that is %s, Pay winners leads to where the owner acts", async (_what, payment, heading) => {
+  const s = server({}, {
+    ready: [{ account_id: "singer_1", wallet: `0x${"55".repeat(20)}`, credit_id: "credit_1", amount_atomic: "1000000" }],
+    payments: [{ paymentId: "payment_1", amountAtomic: "1000000", decimals: 6, recipient: `0x${"66".repeat(20)}`,
+      guardNonce: "1", everDispatched: false, transactionHash: null, ...payment }],
+  });
+  s.winners = () => winnersPage([won("a1", "ready")]);
+  const { host } = await page();
+  winnersCard(host).click("Pay winners");
+  expect(document.activeElement?.textContent?.trim()).toBe(heading);
+});

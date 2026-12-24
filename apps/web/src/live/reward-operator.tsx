@@ -52,7 +52,7 @@ export function LiveRewardOperator(props: {
     [fee, setFee] = createSignal("0");
   // Counts the readings of the page: the winners are read again with each.
   const [round, setRound] = createSignal(0);
-  let readyClaims: HTMLElement | undefined;
+  let readyClaims: HTMLElement | undefined, openPayments: HTMLElement | undefined;
   let stopped = false,
     refreshing = false,
     refreshSerial = 0;
@@ -247,6 +247,20 @@ export function LiveRewardOperator(props: {
     }
     return [...rows.values()];
   });
+  /** A payment that was set up and is not on its way: nothing else can be paid
+   * before the owner finishes or cancels it. */
+  const waiting = createMemo(() =>
+    view()?.payments.some((payment) =>
+      !["confirmed", "cancelled"].includes(payment.state) &&
+      (payment.state !== "submitted" ||
+        isOldPaymentId(payment.guardNonce) ||
+        payment.attempts.some((attempt) =>
+          attempt.attemptId === payment.latestAttemptId && attempt.action === "cancel"))),
+  );
+  const leadTo = (element: HTMLElement | undefined) => {
+    element?.focus({ preventScroll: true });
+    element?.scrollIntoView?.({ block: "center" });
+  };
   return (
     <main
       class="mx-auto flex w-full max-w-[900px] flex-col gap-4 p-6"
@@ -340,11 +354,8 @@ export function LiveRewardOperator(props: {
               round={round()}
               read={props.winners}
               onPay={
-                ready().length
-                  ? () => {
-                      readyClaims?.focus({ preventScroll: true });
-                      readyClaims?.scrollIntoView({ block: "center" });
-                    }
+                waiting() || ready().length
+                  ? () => leadTo(waiting() ? openPayments : readyClaims)
                   : undefined
               }
             />
@@ -459,6 +470,9 @@ export function LiveRewardOperator(props: {
                 </CardContent>
               </Card>
             </Show>
+            <h2 ref={(element) => (openPayments = element)} tabindex={-1} class="sr-only">
+              Payments
+            </h2>
             <RewardPaymentPanel
               selected={selected()}
               onSelect={setSelected}
