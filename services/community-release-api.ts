@@ -8,7 +8,7 @@ import {
   type AuthContext,
 } from "../packages/community/accounts.ts";
 import { CommunityError, exact, insist, jsonBody, MAX_AUDIO_BYTES, text } from "../packages/community/common.ts";
-import { hasMediaRoom, mediaRoom } from "../packages/community-media/room.ts";
+import { hasMediaRoom, mediaRoom, type MediaRoom } from "../packages/community-media/room.ts";
 import {
   type Submission,
   reserveSubmission,
@@ -60,6 +60,8 @@ interface ReleaseApiEnv {
 }
 /** The recording, its two stems and the copy that is played later. */
 const SONG_ROOM = 4 * MAX_AUDIO_BYTES;
+export const requireSongRoom = async (room: MediaRoom) =>
+  insist(await hasMediaRoom(room, SONG_ROOM), "media_capacity_full", 429);
 export interface ReleaseRuntime {
   config: CommunityConfig;
   ports: FirstSongDriverPorts;
@@ -337,7 +339,7 @@ export async function communityReleaseApi(
     const body = await jsonBody(request),
       key = request.headers.get("idempotency-key") ?? "";
     // Before anything is stored, so that a song does not stop half way.
-    insist(await hasMediaRoom(room, SONG_ROOM), "media_capacity_full", 429);
+    await requireSongRoom(room);
     if (ownerAuthorization) await requireAuthorizedOwner(ports.ownerAuthorization,config,session.wallet,undefined,ports.ownerVerification);
     const row = ownerAuthorization
       ? await reserveOwnerSubmission(
