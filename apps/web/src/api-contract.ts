@@ -17,7 +17,7 @@ export interface CommunityClientConfig {
 /** The parts of the site's work in the background. */
 export type MaintenanceJob =
   | "authority" | "drawing" | "lost_posts" | "media" | "media_space" | "posts" | "live_posts" | "live_storage" | "replay_cleanup"
-  | "upload_cleanup" | "sign_in_cleanup" | "study_history" | "study" | "karaoke" | "rewards";
+  | "upload_cleanup" | "sign_in_cleanup" | "practice_cleanup" | "study_history" | "study" | "karaoke" | "rewards";
 export type CommunityNotification = Readonly<{ id: string; at: number }> &
   (
     | Readonly<{ kind: "claim_ready"; amountAtomic: string; tokenDecimals: number }>

@@ -2114,6 +2114,9 @@ test(
       const scheduledOperatorBinding: Fetcher = {
         fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
           const req = new Request(input, init);
+          // This store is a plain map. The clean-up has its own test.
+          if (new URL(req.url).pathname === "/practice-cleanup")
+            return Response.json({});
           if (
             failResultCall &&
             new URL(req.url).pathname === "/study/v5/private/result"

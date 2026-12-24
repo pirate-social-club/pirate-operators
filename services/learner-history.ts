@@ -80,14 +80,17 @@ export function saveLearnerHistory(
     ],
   });
 }
+/** What was heard and shown during a take. Its signed result stays. */
+export function eraseLearnerHistory(store: Store, ticketId: string) {
+  store.delete(`history:${ticketId}`);
+  store.delete(`words:${ticketId}`);
+  store.delete(`audioRelay:${ticketId}`);
+  store.delete(`feedback:${ticketId}`);
+  store.delete(`feedbackWatermark:${ticketId}`);
+}
 export function expireLearnerHistory(store: Store) {
   for (const { key, value } of store.entries("history:")) {
     if ((value as { expiresAt: number }).expiresAt > store.now()) continue;
-    const ticketId = key.slice("history:".length);
-    store.delete(key);
-    store.delete(`words:${ticketId}`);
-    store.delete(`audioRelay:${ticketId}`);
-    store.delete(`feedback:${ticketId}`);
-    store.delete(`feedbackWatermark:${ticketId}`);
+    eraseLearnerHistory(store, key.slice("history:".length));
   }
 }
