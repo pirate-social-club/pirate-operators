@@ -1699,8 +1699,8 @@ test("after an end whose answer was lost, the page says only what the server kno
   });
   const live: LiveBroadcastView = { ...sampleBroadcast, mediaTransport: "swarm" };
   const ended: LiveBroadcastView = { ...live, state: "ended", endedAtMs: 2_000 };
-  const lost = async (answer: string, read: LiveBroadcastPorts["readBroadcast"]) => {
-    const ui = await mountMobileLive({ readBroadcast: read });
+  const lost = async (answer: string, read: LiveBroadcastPorts["readBroadcast"], prepared?: LiveSetupView) => {
+    const ui = await mountMobileLive({ readBroadcast: read }, prepared);
     ui.failUpload(new Error("live_upload_timeout"));
     await advance();
     ui.endBroadcast.mockRejectedValue(new TypeError("Failed to fetch"));
@@ -1718,8 +1718,8 @@ test("after an end whose answer was lost, the page says only what the server kno
   expect(saved.host.textContent).not.toContain("by itself");
   unmount();
 
-  // Nothing was published, so the storage can carry a new stream.
-  const unused = await lost("live_broadcast_ended", async () => ({ ...ended, publication: publication() }));
+  // Nothing was published, so prepared storage can carry a new stream.
+  const unused = await lost("live_broadcast_ended", async () => ({ ...ended, publication: publication() }), sampleSetup);
   expect(unused.host.textContent).toContain("No replay was saved.");
   expect(unused.host.textContent).toContain("Start again");
   unmount();
