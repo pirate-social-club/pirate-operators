@@ -5,7 +5,8 @@
  * 3. The longest allowed offer opens but cannot be read after all.
  * 4. A refused offer leaves something behind, so the shorter one cannot open.
  * 5. An offer opened before this rule is refused or no longer closes.
- * 6. Offers whose results are not read from blocks are limited too.
+ * 6. A results contract that was just deployed stops every offer for some minutes.
+ * 7. Offers whose results are not read from blocks are limited too.
  * Attachment, closing and their database are the real ones. The chain is a stand-in. */
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
@@ -23,7 +24,7 @@ const DAY = 86_400_000, NOW = 1_794_070_800_000, START = 40_000_000n;
 const dance = rewardHash(700), karaoke = rewardHash(701);
 
 /** A chain with one block every `blockSeconds`, its newest block at the clock. */
-async function site(t: TestContext, route: "megapot" | "web2", blockSeconds = 1n) {
+async function site(t: TestContext, route: "megapot" | "web2", blockSeconds = 1n, contractAge = 10_000_000n) {
   const offerId = "offer_window_01";
   const f = await manualRewardsFixture(route === "megapot"
     ? { mode: "live-testnet", resultSourceHash: dance,
@@ -40,7 +41,7 @@ async function site(t: TestContext, route: "megapot" | "web2", blockSeconds = 1n
     getBlock: async (at: { blockTag?: string; blockNumber?: bigint }) =>
       block(at.blockNumber ?? START + (BigInt(Math.floor(now / 1000)) - birth) / blockSeconds),
   } as unknown as PublicClient;
-  const reader: CategoricalRewardReader = { fromBlock: START, verifyAt: async () => rewardHash(702) as Hex, read: async () => [] };
+  const reader: CategoricalRewardReader = { fromBlock: START + 10_000_000n / blockSeconds - contractAge, verifyAt: async () => rewardHash(702) as Hex, read: async () => [] };
   const sources: RewardSources = route === "megapot"
     ? categoricalRewardSources({ profile: f.store.profile, reads: { client }, categorical: new Map([[dance, reader]]),
         current: dance, defaults: [dance] })
@@ -87,6 +88,11 @@ test("the longest time follows the speed of the chain", async (t) => {
   const s = await site(t, "megapot", 2n);
   const longest = await refused(s.offers().attach(s.offer(120 * DAY)));
   assert.ok(longest > 100 * DAY && longest < 116 * DAY, String(longest / DAY));
+});
+
+test("a results contract from the newest block does not stop an offer", async (t) => {
+  const s = await site(t, "megapot", 1n, 0n);
+  assert.equal((await s.offers().attach(s.offer(DAY))).state, "open");
 });
 
 test("an offer that was already open stays readable", async (t) => {

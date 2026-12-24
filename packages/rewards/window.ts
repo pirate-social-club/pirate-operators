@@ -16,10 +16,11 @@ export async function longestResultWindow(
   client: Pick<PublicClient, "getBlock">,
   from: bigint,
 ): Promise<number> {
-  const head = await client.getBlock({ blockTag: "safe" });
-  const low = head.number - from > MEASURED_BLOCKS ? head.number - MEASURED_BLOCKS : from;
-  // A contract as new as the newest block: true for a moment, then not.
-  insist(low < head.number, "reward_window_unmeasured", 503);
+  // The speed is the chain's and not the contract's, which may be minutes old.
+  const head = await client.getBlock({ blockTag: "latest" });
+  insist(head.number > 0n, "reward_window_unmeasured", 503);
+  const low = head.number > MEASURED_BLOCKS ? head.number - MEASURED_BLOCKS
+    : from < head.number ? from : head.number - 1n;
   const first = await client.getBlock({ blockNumber: low });
   const elapsedMs = (head.timestamp - first.timestamp) * 1000n;
   insist(first.number === low && elapsedMs > 0n, "reward_window_unmeasured", 503);

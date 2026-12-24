@@ -319,8 +319,7 @@ test("actual D1 offer attachment freezes defaults; later defaults cannot redirec
     f.state.entries.set(f.a, [entry]);
     const source = categoricalRewardSources({ ...f.input, profile });
     db.setNow(input.opensAt - 1000);
-    // One block after the contract's own, so that the chain has a speed.
-    f.chain.state.safeNumber = 11n;
+    f.chain.state.safeNumber = 10n;
     const attached = await new RewardOffers(db.store, source, db.now).attach(
       input,
     );
