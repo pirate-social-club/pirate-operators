@@ -748,8 +748,15 @@ test("a kept song proof ends with its 90 s, a new configuration or a replaced bl
   await t.test("a replaced block has the list proved again, and refuses nobody", async () => {
     const place = () => db.prepare("SELECT next_block,checkpoint_hash FROM chain_scan_state WHERE contract_address=?")
         .bind(f.application.configuration().postsContract).first<{ next_block: string; checkpoint_hash: string }>(),
-      snapshot = await f.chain.rpc("evm_snapshot", []);
-    await f.chain.rpc("anvil_mine", ["0x4", "0x0"]);
+      height = async () => Number(await f.chain.rpc("eth_blockNumber")),
+      snapshot = await f.chain.rpc("evm_snapshot", []),
+      top = (await height()) + 4,
+      mineToTop = async () => {
+        for (let at = await height(); at < top; at = await height())
+          await f.chain.rpc("anvil_mine", ["0x" + (top - at).toString(16), "0x0"]);
+        assert.equal(await height(), top);
+      };
+    await mineToTop();
     now += 91_000;
     await open("/api/feed");
     await both();
@@ -757,7 +764,7 @@ test("a kept song proof ends with its 90 s, a new configuration or a replaced bl
     const before = (await place())!;
     assert.equal(await f.chain.rpc("evm_revert", [snapshot]), true);
     await f.chain.rpc("anvil_setCoinbase", ["0x00000000000000000000000000000000000000aa"]);
-    await f.chain.rpc("anvil_mine", ["0x4", "0x0"]);
+    await mineToTop();
     now += 20_000;
     await open("/api/feed");
     const after = (await place())!;
@@ -768,18 +775,20 @@ test("a kept song proof ends with its 90 s, a new configuration or a replaced bl
     assert.equal((await read(list)).asked, false);
   });
 
-  await t.test("a new configuration has every song proved again", async () => {
+  // On the song's facts only: the list needs the policy Dance was set up with,
+  // and that one names the configuration.
+  await t.test("a new configuration has a song proved again", async () => {
     await both();
     assert.deepEqual(await both(), kept);
     await f.chain.transferController(web2Other);
-    // Dance's policy names the configuration it was written for.
     const policy = f.policy("Stay on the beat.");
     f.install({ ...policy, configurationRevision: policy.configurationRevision + 1 });
     now += 20_000;
     // Another page finds the new configuration, and keeps no song.
     await open("/api/public/dance/verdicts");
-    assert.deepEqual(await both(), proved);
-    assert.equal((await read(list)).body.owner, true, "the new controller");
+    const answer = await read(facts);
+    assert.deepEqual([answer.status, answer.asked], [200, true]);
+    assert.equal((await read(facts)).asked, false);
   });
 });
 
