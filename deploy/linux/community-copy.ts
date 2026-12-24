@@ -229,7 +229,7 @@ export async function writeCommunityCopy(input: {
           return Buffer.concat(parts);
         });
       } catch (error) {
-        if (absent(error) && NEEDED_KEYS.includes(name)) throw new CopyRefused("copy_key_missing", { path: name });
+        if (absent(error) && (NEEDED_KEYS.includes(name) || input.policy.keys.includes(path))) throw new CopyRefused("copy_key_missing", { path: name });
         if (absent(error)) { removed.push({ path: name, reason: REMOVED }); return; }
         if (attempt === 5 || (error as Error).message !== "copy_source_changed") throw error;
         continue;
@@ -274,6 +274,8 @@ export async function writeCommunityCopy(input: {
           }
           continue;
         }
+        // A store that the site made since the scan is not held, and nothing here would name its objects.
+        if ((await scan()).databases.some(row => !databases.some(one => one.path === row.path))) continue;
         // The one moment. What the site removes from here on stays readable.
         for (const id of wanted) {
           const blob = await openBlob(blobFolders, id);
