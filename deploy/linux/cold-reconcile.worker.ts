@@ -11,6 +11,9 @@ export class RestoreAudit extends DurableObject<Env> {
     return JSON.parse(this.ctx.storage.sql.exec<{body:string}>("SELECT body FROM observations WHERE request_id=?",id).toArray()[0]!.body);
   }
 }
+// A payer's rows stand under one Live link of the origin (services/live-payer.ts).
+const CHALLENGES=`FROM login_challenges WHERE community_id=?1 AND (community_origin=?2
+  OR instr(community_origin,?2||'/#/live-')=1 OR instr(community_origin,'payer-session:'||?2||'/#/live-')=1)`;
 export default {
   async fetch(request:Request,env:Env){
     if(request.method!=="POST" || new URL(request.url).pathname!=="/reconcile")return new Response(null,{status:404});
@@ -21,10 +24,10 @@ export default {
     // No speculative migrations or ordinal fallback are introduced.
     await env.DB.batch([
       env.DB.prepare("DELETE FROM community_sessions WHERE community_id=? AND community_origin=?").bind(p.communityId,p.origin),
-      env.DB.prepare("DELETE FROM login_challenges WHERE community_id=? AND community_origin=?").bind(p.communityId,p.origin)
+      env.DB.prepare("DELETE "+CHALLENGES).bind(p.communityId,p.origin)
     ]);
     const session=await env.DB.prepare("SELECT COUNT(*) AS n FROM community_sessions WHERE community_id=? AND community_origin=?").bind(p.communityId,p.origin).first<{n:number}>();
-    const challenge=await env.DB.prepare("SELECT COUNT(*) AS n FROM login_challenges WHERE community_id=? AND community_origin=?").bind(p.communityId,p.origin).first<{n:number}>();
+    const challenge=await env.DB.prepare("SELECT COUNT(*) AS n "+CHALLENGES).bind(p.communityId,p.origin).first<{n:number}>();
     if(session?.n!==0 || challenge?.n!==0)throw new Error("restored_session_or_challenge_still_live");
     const pending=[];
     for(const q of p.queries){

@@ -10,9 +10,13 @@
 // 6. A write passes without the payer's own CSRF token or from another origin.
 // 7. The payer passes for the host, or a wallet that did not sign passes for the payer.
 // 8. A payer reserves or is asked to pay while the owner holds broadcasts after a return.
+// 9. A payer's session comes back to life with a restored database.
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { readdir, readFile } from "node:fs/promises";
 import test from "node:test";
+import { build } from "esbuild";
+import { Miniflare } from "miniflare";
 import { privateKeyToAccount } from "viem/accounts";
 import { verifyLoginOffline } from "../harness/login-verifier.ts";
 import { LIVE_ROOM } from "../packages/community/live.ts";
@@ -29,9 +33,9 @@ const stranger = privateKeyToAccount(`0x${"55".repeat(32)}`);
 const owner = "0x" + "2".repeat(40), origin = configuration.app.origin;
 type Auth = { cookie: string; csrf: string };
 
-async function site() {
+async function site(runtime?: Miniflare) {
   const hold = { on: false };
-  const community = await communityRuntime({ profiles: true });
+  const community = await communityRuntime({ profiles: true, runtime });
   const { db } = community;
   const ddl = await readFile(new URL("../apps/community-wizard/infra/migrations/0031_live_paid_orders.sql", import.meta.url), "utf8");
   for (const part of ddl.replace(/--.*$/gm, "").split(";")) if (part.trim()) await db.prepare(part).run();
@@ -166,7 +170,7 @@ test("a payer signs in beside the host and can only reserve, review and confirm 
   t.mock.method(console, "warn", () => {});
   const hostAuth = await s.member();
   const first = await s.invitation(hostAuth, "payer-setup-000001"), second = await s.invitation(hostAuth, "payer-setup-000002");
-  const before = await s.tally();
+  let before = await s.tally();
 
   // Unknown links write nothing, and only the signing wallet gets in.
   await s.read(await s.post("/api/live/payer/live-invite/" + "0".repeat(64) + "/challenge", { body: { address: wallet.address } }), 404);
@@ -192,7 +196,7 @@ test("a payer signs in beside the host and can only reserve, review and confirm 
   const both = hostAuth.cookie + "; " + payer.cookie;
   assert.equal((await s.read(await s.call("/api/session", { cookie: both }))).mossAddress, host.address.toLowerCase());
   assert.deepEqual(await s.read(await s.call("/api/live/payer/" + first.link, { cookie: both })),
-    { payer: wallet.address.toLowerCase(), csrf: payer.csrf });
+    { payer: wallet.address.toLowerCase(), csrf: payer.csrf, title: "Evening" });
   await s.read(await s.call("/api/live/payer/" + second.link, { cookie: both }), 401);
 
   // Reserving: the own token, origin and invitation, never the host's in their place.
@@ -201,7 +205,10 @@ test("a payer signs in beside the host and can only reserve, review and confirm 
   await s.read(await s.post(first.path, { ...asPayer, csrf: undefined }), 403);
   await s.read(await s.post(first.path, { ...asPayer, from: "https://elsewhere.invalid" }), 403);
   await s.read(await s.post(first.path, { ...asPayer, cookie: hostAuth.cookie, csrf: hostAuth.csrf }), 401);
-  await s.read(await s.post(first.path, { cookie: payer.cookie, csrf: payer.csrf }), 401);
+  // A member's session reserves nothing, as from a tab opened before the upgrade.
+  await s.read(await s.post(first.path, hostAuth), 401);
+  await s.read(await s.post(first.path, { cookie: both, csrf: hostAuth.csrf }), 403);
+  assert.equal(await s.db.prepare("SELECT COUNT(*) AS n FROM live_paid_orders").first("n"), 0);
   await s.read(await s.post(second.path, asPayer), 401);
   assert.deepEqual(await s.read(await s.post(first.path, asPayer)), { reserved: true });
   const order = await s.db.prepare("SELECT payer FROM live_paid_orders").first<{ payer: string }>();
@@ -214,6 +221,14 @@ test("a payer signs in beside the host and can only reserve, review and confirm 
   await s.read(await s.call(review, asPayer), 401);
   await s.read(await s.post(confirm, asPayer), 401);
   const paying = await s.payer("live-payment/" + handle);
+  // The payer's own wallet as a member sees no terms either, with or without the header.
+  assert.deepEqual(await s.tally(), before);
+  const memberPayer = await s.member(wallet);
+  before = await s.tally();
+  for (const payer of [false, true]) await s.read(await s.call(review, { ...memberPayer, payer }), 401);
+  assert.deepEqual(await s.read(await s.call("/api/live/payer/live-payment/" + handle, paying)),
+    { payer: wallet.address.toLowerCase(), csrf: paying.csrf, title: "Evening" });
+  assert.equal("title" in (await s.read(await s.call("/api/public/live-payment/" + handle)) as unknown as { funding: object }).funding, false);
   const pay = { payer: true, cookie: hostAuth.cookie + "; " + paying.cookie, csrf: paying.csrf };
   const offered = await s.read(await s.call(review, pay)) as unknown as { funding: { review: { payer: string } } };
   assert.equal(offered.funding.review.payer, wallet.address.toLowerCase());
@@ -234,18 +249,22 @@ test("a payer signs in beside the host and can only reserve, review and confirm 
     assert.ok(all.length > 100, String(all.length));
     const mustRefuse = new Set(["/api/session", "/api/live/active", "/api/live/reserved-setup", "/api/profile/owner"]);
     const smuggled = paying.cookie.replace("__Host-live_payer=", "__Host-community_session=");
-    const answers = await Promise.all(all.flatMap(path => ["GET", "POST"].map(async method => {
+    const answers: unknown[] = [], asks = all.flatMap(path => ["GET", "POST"].map(method => ({ path, method })));
+    // A few at a time. All at once overloads the local database, and a failed read is a 503.
+    await Promise.all(Array.from({ length: 4 }, async () => { for (let ask; (ask = asks.pop());) {
+      const { path, method } = ask;
       const body = method === "POST" ? { requestId: "payer-setup-000009", title: "Mine" } : undefined;
       const answer = async (who: object) => {
         const response = await s.call(path, { method, body, ...who });
         return [response.status, response.status < 400 ? "" : await response.text()];
       };
-      const visitor = await answer({});
-      assert.deepEqual(await answer({ payer: true, ...paying }), visitor, method + " " + path);
-      assert.deepEqual(await answer({ cookie: smuggled, csrf: paying.csrf }), visitor, "as member " + method + " " + path);
+      const [visitor, asPayer, asMember] = await Promise.all([answer({}), answer({ payer: true, ...paying }),
+        answer({ cookie: smuggled, csrf: paying.csrf })]);
+      assert.deepEqual(asPayer, visitor, method + " " + path);
+      assert.deepEqual(asMember, visitor, "as member " + method + " " + path);
       if (method === "GET" && mustRefuse.delete(path)) assert.equal(visitor[0], 401, path);
-      return visitor[0];
-    })));
+      answers.push(visitor[0]);
+    } }));
     assert.deepEqual([...mustRefuse], []);
     // Many of these ask for a session. Otherwise the comparison proves little.
     assert.ok(answers.filter(status => status === 401).length > 30, String(answers.filter(status => status === 401).length));
@@ -265,4 +284,42 @@ test("a payer signs in beside the host and can only reserve, review and confirm 
   assert.deepEqual(await s.tally(), { ...before, sessions: Number(before.sessions) - 1 });
   s.clock.now += 86_400_001;
   await s.read(await s.call("/api/live/payer/live-payment/" + handle, again), 401);
+});
+
+test("a restored database keeps no session or challenge of a payer", { timeout: 120_000 }, async t => {
+  const bundle = await build({
+    entryPoints: [new URL("../deploy/linux/cold-reconcile.worker.ts", import.meta.url).pathname],
+    bundle: true, format: "esm", write: false, external: ["cloudflare:workers"],
+  });
+  const sql = "SELECT challenge_id FROM login_challenges WHERE community_id=? AND community_origin=?";
+  const source = "a".repeat(64);
+  const runtime = new Miniflare({
+    modules: true, script: bundle.outputFiles[0]!.text, compatibilityDate: "2026-08-06",
+    d1Databases: ["DB"], r2Buckets: ["MEDIA"],
+    durableObjects: { AUDIT: { className: "RestoreAudit", useSQLite: true } },
+    bindings: { COLD_PLAN_JSON: JSON.stringify({
+      installationId: "restored", requestId: "restore-1", generation: 1, profileDigest: source, resourceId: "restored",
+      communityId: configuration.communityId, origin, owningSourceSHA256: source,
+      queries: [{ id: "challenges", sql, sha256: createHash("sha256").update(sql).digest("hex"), owningSourceSHA256: source }],
+    }) },
+  });
+  const s = await site(runtime);
+  t.after(() => s.community.dispose());
+  const hostAuth = await s.member(), invited = await s.invitation(hostAuth, "payer-setup-000001");
+  const reserving = await s.payer(invited.link);
+  await s.read(await s.post(invited.path, reserving));
+  const issued = await s.read(await s.post(`/api/live/setup/${invited.id}/payment-link`, hostAuth));
+  const paying = "live-payment/" + issued.sponsorUrl!.split("/").at(-1)!, session = await s.payer(paying);
+  // One text that nobody signed yet, and a row of another site that only begins alike.
+  await s.read(await s.post(`/api/live/payer/${paying}/challenge`, { body: { address: wallet.address } }));
+  await s.db.prepare(`INSERT INTO login_challenges(challenge_id,community_id,community_origin,subject,message,expires_at)
+    VALUES('other',?,?,'subject','message',1)`).bind(configuration.communityId, origin + ".other/#/" + paying).run();
+  await s.read(await s.call("/api/live/payer/" + paying, session));
+
+  const reply = await runtime.dispatchFetch(origin + "/reconcile", { method: "POST" });
+  const outcome = await reply.json() as { outcome: string; sessionCount: number; challengeCount: number };
+  assert.deepEqual([outcome.outcome, outcome.sessionCount, outcome.challengeCount], ["offline-reconciled", 0, 0]);
+  const { results } = await s.db.prepare("SELECT challenge_id FROM login_challenges").all();
+  assert.deepEqual(results, [{ challenge_id: "other" }]);
+  await s.read(await s.call("/api/live/payer/" + paying, session), 401);
 });

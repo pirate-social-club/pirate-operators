@@ -172,14 +172,26 @@ function RecordedPurchase(props: { failFirstRead?: boolean; failVerification?: b
 }
 
 /** An order nothing is recorded for yet. The service finds no payment. */
-function OpenOrder() {
+function openOrder(): LiveCheckout {
   const funding = quote("review");
-  return <HostOrder client={{
-    create: unexpected, reserve: unexpected, reserved: unexpected, paymentLink: unexpected,
+  return {
+    create: unexpected, reserve: unexpected, reserved: unexpected, paymentLink: unexpected, review: unexpected,
     status: async () => ({ funding, view: sponsorReview(funding).view }),
-    review: async () => ({ handle, chainId: 100, funding: { ...funding, review: reviewTerms } }),
     confirm: async () => ({ phase: "waiting" }),
-  }} />;
+  };
+}
+
+/** The payer's page. Only that wallet's session gets the order to sign. */
+function OpenOrder() {
+  const client = openOrder();
+  return (
+    <main class="min-h-screen">
+      <LiveOrder handle={handle} community={community} payer={payer} title="Saturday studio session"
+        client={{ ...client, review: async () => ({ handle, chainId: 100,
+          funding: { ...(await client.status(handle, community)).funding, review: reviewTerms } }) }}
+        current={() => "fixture"} leave={fn()} />
+    </main>
+  );
 }
 
 const meta = {
@@ -249,7 +261,20 @@ export const ReadyToPay: StoryObj<typeof meta> = {
     await waitFor(() => expect(canvas.getByRole("button", { name: "Pay" })).toBeEnabled());
     await expect(canvas.getByText("Paid in xDAI")).toBeVisible();
     await expect(canvas.getByText("Saturday studio session")).toBeVisible();
+    await expect(canvas.queryByRole("button", { name: "Copy payment link" })).toBeNull();
+  },
+};
+
+/** The host sees the price and sends the link. Only the payer can pay. */
+export const HostSharesLink: StoryObj<typeof meta> = {
+  render: () => <HostOrder client={openOrder()} />,
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement.ownerDocument.body);
+    await expect(await canvas.findByText("6.08 xBZZ")).toBeVisible();
+    await expect(canvas.getByText("Price held until")).toBeVisible();
+    await expect(canvas.getByText("Saturday studio session")).toBeVisible();
     await expect(canvas.getByRole("button", { name: "Copy payment link" })).toBeEnabled();
+    await expect(canvas.queryByRole("button", { name: /^(Pay|Approve)/ })).toBeNull();
   },
 };
 
@@ -384,7 +409,7 @@ export const RevertedReceipt: StoryObj<typeof meta> = {
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement.ownerDocument.body);
     await expect(await canvas.findByText(
-      /^Set up a new stream after \d\d:\d\d\.$/, {}, { timeout: 5000 },
+      /^Ask the host for a new link after \d\d:\d\d\.$/, {}, { timeout: 5000 },
     )).toBeVisible();
     await expectDetails(canvas);
     await expect(canvas.getByRole("button", { name: "Done" })).toBeEnabled();

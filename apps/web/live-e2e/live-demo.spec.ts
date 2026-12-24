@@ -1,4 +1,4 @@
-import { expect, test, type Browser, type Page } from "@playwright/test";
+import { expect, test, type Browser, type Page, type PlaywrightWorkerArgs } from "@playwright/test";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { writeFile } from "node:fs/promises";
@@ -1143,7 +1143,7 @@ test("a second End click after an outage re-uploads the closing playlist and fin
 /** Chromium on Linux cannot make AAC. This stands in for the encoder that Chrome
  * has on Windows, macOS and Android, and Safari has: real AAC-LC packets, but silent.
  * It runs inside the page, so it uses no class fields: they compile to outside helpers. */
-const silentAacEncoder = () => {
+const silentAacEncoder = ({ fails }: { fails: boolean }) => {
   const Native = globalThis.AudioEncoder;
   const nativeSupport = Native.isConfigSupported.bind(Native);
   const isAac = (config: AudioEncoderConfig) => config.codec === "mp4a.40.2";
@@ -1166,6 +1166,7 @@ const silentAacEncoder = () => {
     const encoder = {
       state: "configured", encodeQueueSize: 0, addEventListener() {}, removeEventListener() {},
       encode(sound: AudioData) {
+        if (fails) return init.error(new DOMException("The encoder failed", "EncodingError"));
         start ??= sound.timestamp;
         samples += sound.numberOfFrames;
         emit(Math.floor(samples / 1024));
@@ -1196,8 +1197,9 @@ const silentAacEncoder = () => {
   });
 };
 
-test("a browser that makes AAC broadcasts AAC, and the live and its replay play it", async ({ playwright }) => {
-  test.setTimeout(60_000);
+/** A signed-in host in a browser that says it makes AAC, on its own local service. */
+async function withAacHost(playwright: PlaywrightWorkerArgs["playwright"], fails: boolean,
+  run: (at: { origin: string; page: Page; browser: Browser }) => Promise<void>) {
   const publisher = privateKeyToAccount(generatePrivateKey());
   const server = spawn(process.execPath, ["harness/live-demo.ts"], {
     cwd: repositoryRoot,
@@ -1220,24 +1222,41 @@ test("a browser that makes AAC broadcasts AAC, and the live and its replay play 
     ] });
     const host = await browser.newContext({ ignoreHTTPSErrors: true });
     await host.grantPermissions(["camera", "microphone"], { origin });
-    await host.addInitScript(silentAacEncoder);
+    await host.addInitScript(silentAacEncoder, { fails });
     const challenge = await host.request.post(origin + "/api/auth/challenge", { headers: { origin }, data: { address: publisher.address } });
     const { id, message } = await challenge.json();
     const login = await host.request.post(origin + "/api/auth/verify", {
       headers: { origin }, data: { id, signature: await publisher.signMessage({ message }) },
     });
     expect(login.ok()).toBe(true);
-    const page = await host.newPage();
-    const init = page.waitForRequest(request => request.url().endsWith("/file/init.m4s"), { timeout: 40_000 });
-    await page.goto(origin);
-    await page.getByRole("button", { name: "Post", exact: true }).click();
-    await page.getByRole("button", { name: "Live", exact: true }).click();
-    await page.getByLabel("Live title").fill("Heard everywhere");
-    const started = page.waitForResponse(response => response.url().includes("/go-live") && response.request().method() === "POST");
-    await page.getByRole("button", { name: "Go live", exact: true }).click({ timeout: 20_000 });
-    const { broadcast } = await (await started).json() as { broadcast: { postPath: string } };
+    await run({ origin, browser, page: await host.newPage() });
+  } finally {
+    await browser?.close();
+    server.kill("SIGTERM");
+  }
+}
+const goLive = async (page: Page, title: string) => {
+  const init = page.waitForRequest(request => request.url().endsWith("/file/init.m4s"), { timeout: 30_000 });
+  // A failed start sends none, and the test then says so itself.
+  init.catch(() => undefined);
+  await page.getByRole("button", { name: "Post", exact: true }).click();
+  await page.getByRole("button", { name: "Live", exact: true }).click();
+  await page.getByLabel("Live title").fill(title);
+  const started = page.waitForResponse(response => response.url().includes("/go-live") && response.request().method() === "POST");
+  await page.getByRole("button", { name: "Go live", exact: true }).click({ timeout: 20_000 });
+  const { broadcast } = await (await started).json() as { broadcast: { postPath: string } };
+  return { broadcast, sound: async () => {
     const header = (await init).postDataBuffer()!.toString("latin1");
-    expect({ aac: header.includes("mp4a"), opus: header.includes("Opus") }).toEqual({ aac: true, opus: false });
+    return ["mp4a", "Opus"].filter(codec => header.includes(codec));
+  } };
+};
+
+test("a browser that makes AAC broadcasts AAC, and the live and its replay play it", async ({ playwright }) => {
+  test.setTimeout(60_000);
+  await withAacHost(playwright, false, async ({ origin, browser, page }) => {
+    await page.goto(origin);
+    const { broadcast, sound } = await goLive(page, "Heard everywhere");
+    expect(await sound()).toEqual(["mp4a"]);
 
     const viewer = await (await browser.newContext({ ignoreHTTPSErrors: true })).newPage();
     // What the player has done so far, so that a failure says which part is missing.
@@ -1260,8 +1279,21 @@ test("a browser that makes AAC broadcasts AAC, and the live and its replay play 
     await expect(viewer.getByLabel("Watch replay")).toBeVisible({ timeout: 15_000 });
     await expect.poll(playback, { timeout: 15_000 }).toEqual(played);
     await writeFile(test.info().outputPath("live-aac.json"), JSON.stringify({ productCommit: gitText(["rev-parse", "HEAD"]), init: "mp4a", live: "played", replay: "played" }));
-  } finally {
-    await browser?.close();
-    server.kill("SIGTERM");
-  }
+  });
+});
+
+test("after the browser's AAC encoder fails, the next live in the same page uses Opus", async ({ playwright }) => {
+  test.setTimeout(60_000);
+  await withAacHost(playwright, true, async ({ origin, page }) => {
+    await page.goto(origin);
+    await goLive(page, "No sound comes out");
+    await expect(page.getByRole("heading", { name: "Live stopped" })).toBeVisible({ timeout: 15_000 });
+    await page.getByRole("button", { name: "End live", exact: true }).click();
+    await expect(page.getByRole("heading", { name: "Live ended" })).toBeVisible({ timeout: 25_000 });
+    await page.getByRole("button", { name: "Close", exact: true }).click();
+    await page.goto(origin + "/#/community");
+    const { sound } = await goLive(page, "Second try");
+    expect(await sound()).toEqual(["Opus"]);
+    await writeFile(test.info().outputPath("live-aac-retry.json"), JSON.stringify({ productCommit: gitText(["rev-parse", "HEAD"]), first: "encoder failed", second: "Opus" }));
+  });
 });
