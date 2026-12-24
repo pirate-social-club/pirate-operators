@@ -619,7 +619,7 @@ test("a released order on the paid host preserves the browser streaming warning 
   expect(ui.text()).toContain(releaseCopy);
   expect(ui.text()).toContain(captureWarning);
   await ui.click("Create invitation");
-  await appears(() => ui.button("Reserve for myself"), "new invitation created");
+  await appears(() => ui.button("Check reservation"), "new invitation created");
   expect(ui.text()).not.toContain(releaseCopy);
   expect(ui.text()).toContain(captureWarning);
 });

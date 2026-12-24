@@ -164,6 +164,7 @@ import type {
   CommunityCapabilities,
   CommunityClientConfig,
   CommunityFeed,
+  CommunitySongPage,
   CommunitySessionView,
 } from "../packages/community/application-api.ts";
 import { ipfsUri, RELEASE_POLICY } from "../packages/community/manifest-core.ts";
@@ -198,7 +199,10 @@ import {
   publicSongTitles,
   publicAuthorSongs,
   publicSongViews,
+  publicSongViewsAt,
   publicSongResource,
+  newestSongsEnd,
+  olderSongPage,
   songsByKey,
   type PublicReadPorts,
 } from "./community-public.ts";
@@ -1378,6 +1382,7 @@ function privateKaraokePath(path: string) {
 }
 /** Everything from the invitation to the proof of payment. */
 function livePaymentPath(method: string, path: string) {
+  if (path.startsWith("/api/live/payer/")) return true;
   if (method === "POST") return path.startsWith("/api/live/setup") || path.startsWith("/api/live/payment-confirmation/");
   return method === "GET" && (
     /^\/api\/live\/setup\/[a-f0-9-]{36}(?:\/payment-link)?$/.test(path) ||
@@ -1983,6 +1988,7 @@ async function communityFetchBusiness(
         (request.method === "GET" && /^\/api\/rewards\/(?:wallet|credits)$/.test(url.pathname)) ||
         /^\/api\/operator\/rewards\/payments\/[^/]+\/(?:outcome|transaction|recover|reconcile|cancel)$/.test(url.pathname));
       const sourcesOptional = url.pathname === "/api/operator/rewards" ||
+        url.pathname === "/api/operator/rewards/songs" ||
         /^\/api\/operator\/rewards\/payments\/[^/]+\/dispatch$/.test(url.pathname);
       // What paying an accepted claim needs. Only these go on after the
       // community changed its publisher.
@@ -2091,6 +2097,16 @@ async function communityFetchBusiness(
         profile.mode === "simulated" &&
         ports.rewards?.confirmedCutoffTimestamp === undefined &&
         Boolean(web2DanceRewardReader || sources?.closure);
+      const rewardSongs = async (which?: () => Promise<readonly string[]>) =>
+        (await publicSongTitles(env.DB, config, publicReads, which)).map((song) => ({
+          ...song,
+          songKey: songKeyOf({
+            chainId: config.chainId,
+            posts: config.postsContract,
+            communityId: config.communityId,
+            postId: bytes32(song.postId),
+          }),
+        }));
       const result = await rewardsCommunityApi(
         request,
         {
@@ -2122,19 +2138,12 @@ async function communityFetchBusiness(
               : {}),
           songs:
             ports.rewards?.songs ??
-            (async (songKeys) =>
-              (await publicSongTitles(env.DB, config, publicReads,
-                songKeys && songsByKey(env.DB, config, songKeys))).map(
-                (song) => ({
-                  ...song,
-                  songKey: songKeyOf({
-                    chainId: config.chainId,
-                    posts: config.postsContract,
-                    communityId: config.communityId,
-                    postId: bytes32(song.postId),
-                  }),
-                }),
-              )),
+            ((songKeys) => rewardSongs(songKeys && songsByKey(env.DB, config, songKeys))),
+          olderSongs: async (after) => {
+            const { page, next } = await olderSongPage(env.DB, config.communityId, after, 100);
+            return { songs: page.length ? await rewardSongs(async () => page) : [], next };
+          },
+          songsEnd: () => newestSongsEnd(env.DB, config.communityId),
         },
         context,
         security,
@@ -2922,6 +2931,21 @@ async function communityFetchBusiness(
       const body = request.method === "HEAD" ? null : Uint8Array.from(atob(encoded), c => c.charCodeAt(0));
       return new Response(body, { headers: security });
     }
+    if (url.pathname === "/api/public/songs") {
+      insist(request.method === "GET", "method_not_allowed", 405);
+      const after = url.searchParams.get("after");
+      insist(after && url.search === `?after=${after}`, "invalid_request", 400);
+      const { page, next } = await olderSongPage(env.DB, config.communityId, bytes32(after), 20);
+      const older: CommunitySongPage = {
+        schema: "pirate.community-songs/1",
+        communityId: config.communityId,
+        posts: page.length
+          ? (await publicSongViewsAt(env.DB, config, publicReads, false, "posted", async () => page)).views
+          : [],
+        next,
+      };
+      return reply(older);
+    }
     if (request.method === "GET" && url.pathname === "/api/public/community") {
       const [posts, livePosts, telegram] = await Promise.all([
         songs?.posts ?? publicSongViews(env.DB, config, publicReads, "posted"),
@@ -2929,6 +2953,7 @@ async function communityFetchBusiness(
         liveFeedPosts(env.DB, env.MEDIA, config.communityId, ports.now?.()).catch(() => undefined),
         connectedTelegramBot(env),
       ]);
+      const older = songs ? songs.older : await newestSongsEnd(env.DB, config.communityId);
       return reply({
         communityId: config.communityId,
         name: env.COMMUNITY_NAME,
@@ -2941,6 +2966,7 @@ async function communityFetchBusiness(
         dir: "ltr",
         revision: 1,
         posts,
+        ...(older ? { older } : {}),
         livePosts,
       });
     }
@@ -2949,10 +2975,13 @@ async function communityFetchBusiness(
         liveFeedPosts(env.DB, env.MEDIA, config.communityId, ports.now?.()),
         connectedTelegramBot(env),
       ]);
+      const posts = songs?.posts ?? (await publicSongViews(env.DB, config, publicReads, "posted"));
+      const older = songs ? songs.older : await newestSongsEnd(env.DB, config.communityId);
       const feed: CommunityFeed = {
         schema: "pirate.community-feed/1",
         communityId: config.communityId,
-        posts: songs?.posts ?? (await publicSongViews(env.DB, config, publicReads, "posted")),
+        posts,
+        ...(older ? { older } : {}),
         livePosts,
         ...telegram,
       };

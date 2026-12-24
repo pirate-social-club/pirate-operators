@@ -45,12 +45,14 @@ function server(state: Record<string, unknown>, extra: Record<string, unknown> =
     paths: [] as string[],
     writes: [] as any[],
     read: null as null | (() => Reply | Promise<Reply>),
+    older: (_after: string): Reply => { throw Error("Unexpected older songs"); },
     write: (_body: any): Reply | Promise<Reply> => ({ body: s.state }),
   };
   vi.stubGlobal("fetch", async (path: string, init: RequestInit = {}) => {
     s.paths.push(path);
     let reply: Reply;
     if (path === "/api/operator/rewards") reply = { body: { ...overview, ...s.extra } };
+    else if (path.startsWith("/api/operator/rewards/songs?after=")) reply = s.older(path.split("=")[1]!);
     else if (path !== "/api/operator/rewards/drawings") throw Error(`Unexpected ${path}`);
     else if (init.method === "POST") {
       expect(new Headers(init.headers).get("x-csrf-token")).toBe("csrf_1");
@@ -492,4 +494,21 @@ test("the gas refusal identifies the drawing account and preserves the next step
   expect(p.panel().querySelector("[role=alert]")!.textContent).toContain("Add money for fees");
   expect(p.buttons()).toEqual(["Open drawing"]);
   expect(s.writes).toHaveLength(1);
+});
+
+test("the operator can choose a song behind the newest ones, and a new song does not take it away", async () => {
+  const s = server({ phase: "idle", next: "open" }, { managedDrawings: true, songsEnd: "post_b" });
+  s.older = (after) => ({ body: after === "post_b"
+    ? { songs: [{ songKey: "song_c", title: "Third song" }], next: "post_c" }
+    : { songs: [{ songKey: "song_d", title: "Fourth song" }], next: null } });
+  const p = await page();
+  const titles = () => [...p.field("Song").querySelectorAll("option")].map((option) => option.textContent!.trim());
+  await vi.waitFor(() => expect(titles()).toEqual(["First song", "Second song", "Third song", "Fourth song"]));
+  await p.type("Song", "song_d");
+  await p.type("Entries open", local(start + 60 * minute));
+  await p.type("Entries close", local(start + 120 * minute));
+  p.click("Open drawing");
+  await settle();
+  expect(s.writes.map((body) => body.songKey)).toEqual(["song_d"]);
+  expect(s.paths.filter((path) => path.includes("/songs?"))).toHaveLength(2);
 });

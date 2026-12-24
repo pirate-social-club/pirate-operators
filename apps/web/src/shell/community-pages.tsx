@@ -41,6 +41,7 @@ import {
 import { createPostProjector, songLibrary } from "./decentralized-adapter.ts";
 import type { ShellFeatureContext, ShellIntegrations } from "./interfaces.ts";
 import type { AppView } from "./routing.ts";
+import { LoadAtEnd } from "./load-at-end.tsx";
 
 const LazyTelegramGuestTrialRoute = lazy(
   () => import("../telegram/guest-trial-route.tsx"),
@@ -59,6 +60,8 @@ export interface CommunityPagesProps {
   bannerSrc?: string;
   communityId: string;
   feed: CommunityFeed | null;
+  /** Reads the songs behind the ones in `feed`. Says whether there are more. */
+  onSongsEnd?: () => Promise<boolean>;
   /** The song of this link, while the server has not said whether it exists. */
   linkedSong?: { state: "reading" | "failed"; retry: () => void };
   session: CommunitySessionView | null;
@@ -229,6 +232,11 @@ export function CommunityPages(props: CommunityPagesProps) {
     // The videos are in the feed itself: until they are known, it is not called empty.
     return props.integrations.publicVideos?.() ? 0 : undefined;
   };
+  const songsEnd = () => (
+    <Show when={props.feed?.older && props.onSongsEnd}>
+      <LoadAtEnd load={() => props.onSongsEnd!()} />
+    </Show>
+  );
   const library = () =>
     props.feed
       ? songLibrary({
@@ -402,6 +410,7 @@ export function CommunityPages(props: CommunityPagesProps) {
               ? { kind: "ready", posts: posts() }
               : { kind: props.error ? "error" : "loading" }
           }
+          feedEnd={songsEnd}
           feedErrorDescription={props.feedErrorMessage ?? undefined}
           onRetry={props.onRefresh}
           onCreatePost={
@@ -518,6 +527,7 @@ export function CommunityPages(props: CommunityPagesProps) {
           )}
         </Show>
       </Show>
+      <Show when={props.view === "songs" && props.session}>{songsEnd()}</Show>
       <Show when={props.view === "notifications"}>
         <NotificationsPage>
           <Show when={props.session?.authorId} keyed>

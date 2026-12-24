@@ -47,6 +47,7 @@ import {
   type CommunityCapabilities,
   type CommunityClientConfig,
   type CommunityFeed,
+  type CommunitySongPage,
   type CommunityLivePosts,
   type CommunitySessionView,
 } from "./api.ts";
@@ -69,6 +70,7 @@ import { CommunityAppShell } from "./app-shell.tsx";
 import { safeAccountHandle } from "../shell/reference/profile-avatar.tsx";
 import { songArtworkSrc } from "../shell/song-artwork.ts";
 import { renewFeed } from "../shell/renew-feed.ts";
+import { createOlderSongs } from "../shell/older-songs.ts";
 import { authorJoinResolver, feedAuthorIds } from "../shell/decentralized-adapter.ts";
 import { createKeptFeed } from "../media/kept-feed.ts";
 import { OwnerVideos } from "../media/owner-videos.tsx";
@@ -122,8 +124,8 @@ const LazyPublicVideoFeedSection = lazy(
 const LazyLiveWatchPage = lazy(() => import("../media/live-watch.tsx"), {
   export: "LiveWatchPage",
 });
-const LazyLivePaymentPage = lazy(() => import("./live-payment-status.tsx"), {
-  export: "LivePaymentPage",
+const LazyLivePayerPage = lazy(() => import("./live-payer.tsx"), {
+  export: "LivePayerPage",
 });
 const LazyComposerHost = lazy(() => import("../media/community-host.tsx"), {
   export: "CommunityComposerHost",
@@ -431,11 +433,12 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     pendingSignInLearning = undefined;
   }
   const sessionReady = () => sessionStatus() !== "pending";
-  // A changed route or sign-in disposes the old order and wallet listeners.
+  // A changed route disposes the old order and wallet listeners. Who is signed
+  // in to the site does not matter here: the payer has a session of their own.
   const paymentPage = createMemo(() => {
     const route = fragment(), community = boot()?.communityId;
     return location.pathname === "/" && /^#\/live-(?:invite|payment)\/[a-f0-9]{64}$/.test(route) &&
-      community && sessionReady() && !settling() ? {route, community, session: session()} : null;
+      community && sessionReady() ? {route, community} : null;
   });
   const sessionRetryMessage = "Couldn’t check your sign-in. Try again.";
   const featureContext = (): ShellFeatureContext => ({
@@ -560,7 +563,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       read = ++feedReads;
     try {
       // The feed does not list this one, so it is read again by itself.
-      if (linkedSongs.delete(postId)) await readLinkedSong(postId);
+      if (olderSongs.drop(postId)) await readLinkedSong(postId);
       const next = await readFeed();
       if (gen === bootGeneration && next.communityId === boot()?.communityId && isValidFeedPosts(next.posts))
         showFeed(read, next);
@@ -745,9 +748,29 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       document.getElementById("app-content")?.focus(),
     );
   }
-  /** The feed lists the newest songs. These came from a link to an older one,
-   * and stand behind them in every feed shown after it. */
-  const linkedSongs = new Map<string, CommunityFeed["posts"][number]>();
+  /** The feed lists the newest songs. These stand behind them in every feed
+   * shown after: from a link to an older one, or because somebody scrolled. */
+  const olderSongs = createOlderSongs(async (after) => {
+    const communityId = boot()?.communityId,
+      page = await get<CommunitySongPage>(`/api/public/songs?after=${after}`, { timeoutMs: 20_000 });
+    if (
+      page.schema !== "pirate.community-songs/1" ||
+      page.communityId !== communityId ||
+      !isValidFeedPosts(page.posts) ||
+      !(page.next === null || (typeof page.next === "string" && page.next !== after))
+    )
+      throw new Error("older_songs_invalid");
+    return page;
+  });
+  /** Shows what was read. Says whether there is still more. */
+  function showOlderSongs() {
+    const before = feed();
+    if (before) setFeed(renewFeed(before, withOlderSongs(before)));
+    return olderSongs.next() !== null;
+  }
+  /** A failure is tried again by the end of the list that asks. */
+  const loadOlderSongs = () =>
+    olderSongs.load().then((read) => read && showOlderSongs(), () => false);
   const notSongs = new Set<string>();
   const mayBeOlderSong = (postId: string) =>
     /^0x[0-9a-f]{64}$/.test(postId) && !notSongs.has(postId);
@@ -777,8 +800,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       throw new Error("linked_song_invalid");
     const before = feed();
     if (!before || before.communityId !== communityId) return;
-    linkedSongs.set(postId, found[0]!);
-    const shown = withLinkedSongs(before);
+    olderSongs.link(found[0]!);
+    const shown = withOlderSongs(before);
     setFeed(shown);
     return shown;
   }
@@ -798,10 +821,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     const lookup = songLookup();
     return lookup && { state: lookup.state, retry: () => lookUpSong(lookup.postId, true) };
   };
-  function withLinkedSongs(shown: CommunityFeed): CommunityFeed {
-    const older = [...linkedSongs.values()].filter(({ manifest }) =>
-      !shown.posts.some((post) => post.manifest.postId === manifest.postId));
-    return older.length ? { ...shown, posts: [...shown.posts, ...older] } : shown;
+  function withOlderSongs({ older: _, ...shown }: CommunityFeed): CommunityFeed {
+    const next = olderSongs.next();
+    return { ...shown, posts: olderSongs.songs(), ...(next ? { older: next } : {}) };
   }
   let linkReading: string | undefined;
   /** Holds the opening state of Study or Karaoke while the song is looked up. */
@@ -1119,6 +1141,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     readonly coverUrl?: string;
     readonly posts?: unknown;
     readonly livePosts?: unknown;
+    readonly older?: unknown;
   }
   function isValidFeedPosts(value: unknown): value is CommunityFeed["posts"] {
     return (
@@ -1168,7 +1191,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       committedGen = 0;
       setBoot(null);
       setFeed(null);
-      linkedSongs.clear();
+      olderSongs.clear();
       setName("");
       setCommunityAvatar(undefined);
       setCommunityCover(undefined);
@@ -1220,13 +1243,16 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     if (live) liveShown = read;
     const { livePosts, ...rest } = next;
     const broadcasts = live ? livePosts : before?.livePosts;
-    const shown = renewFeed(found, withLinkedSongs({
+    if (songs) olderSongs.list(next);
+    const shown = renewFeed(found, withOlderSongs({
       ...rest,
-      posts: songs || !before ? next.posts : before.posts,
       ...(broadcasts ? { livePosts: broadcasts } : {}),
     }));
     setFeed(shown);
     setFeedMisses(0);
+    if (olderSongs.parted())
+      // Until it is read, the next feed tries again.
+      void olderSongs.join().then((read) => read && showOlderSongs(), () => false);
     return shown;
   }
   /** Broadcasts alone: a small read that waits for no chain. */
@@ -1387,7 +1413,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       stagedCapabilities.gen === gen &&
       stagedCapabilities.ready;
     if (switched) {
-      linkedSongs.clear();
+      olderSongs.clear();
       notSongs.clear();
       clearScopedState({
         clearPublic: false,
@@ -1926,6 +1952,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       },
       capabilities: caps,
       feed: songs,
+      olderSongs: loadOlderSongs,
     };
   };
   const composerBootstrapFailed = () =>
@@ -2753,8 +2780,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       <Show when={!walletPage && !practiceOpen() && showsPage() && paymentPage()} keyed>
         {page => <DeferredFeatureBoundary feature="Live storage" loadingFallback={null}
             exitLabel="Back to community" onExit={() => navigateInApp("/#/community")}>
-          <LazyLivePaymentPage route={page.route} community={page.community} session={session()}
-            signIn={() => void startFreshSignIn()} leave={() => navigateInApp("/#/community")} />
+          <LazyLivePayerPage route={page.route} community={page.community} leave={() => navigateInApp("/#/community")} />
         </DeferredFeatureBoundary>}
       </Show>
       {/* One missed read is made good by the next. A second one is said. */}
@@ -2822,6 +2848,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
               telegramBot={telegramBot()}
               communityId={boot()?.communityId ?? ""}
               feed={feed()}
+              onSongsEnd={loadOlderSongs}
               linkedSong={linkedSong()}
               session={session()}
               sessionPending={!sessionReady()}
