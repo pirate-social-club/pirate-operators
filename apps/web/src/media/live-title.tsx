@@ -100,7 +100,7 @@ export function LiveTitle(props: {
           <Button aria-label={words.close} class="size-11 rounded-full p-0" onClick={() => props.onClose()} type="button" variant="ghost">
             <IconX class="size-5" />
           </Button>
-          <h2 class="text-center text-lg font-semibold leading-7">{words.heading}</h2>
+          <h1 class="text-center text-lg font-semibold leading-7">{words.heading}</h1>
         </header>
         {fields()}
         <Show when={!props.waiting}>

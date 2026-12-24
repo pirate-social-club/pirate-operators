@@ -36,6 +36,10 @@ async function shoot([story, [width, height], name]) {
   }
   await page.waitForTimeout(1200);
   await page.screenshot({ path: `${out}/${story}-${name}.png` });
+  if (!story.includes("--visitor")) return page.close();
+  await page.getByRole("button", { name: "Post options" }).first().click();
+  await page.waitForTimeout(500);
+  await page.screenshot({ path: `${out}/${story}-menu-${name}.png` });
   await page.close();
 }
 await Promise.all([0, 1, 2, 3].map(async () => { for (let job; (job = shots.shift());) await shoot(job); }));

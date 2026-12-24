@@ -77,6 +77,7 @@ export const Visitor: Story = {
     await userEvent.click(within(song!).getByRole("button", { name: "Post options" }));
     const menu = within(await within(canvasElement.ownerDocument.body).findByRole("menu"));
     await expect(menu.getAllByRole("menuitem").map((item) => item.textContent)).toEqual(["Share", "Report"]);
+    await userEvent.keyboard("{Escape}");
   },
 };
 export const VisitorArabic: Story = {
@@ -87,6 +88,7 @@ export const VisitorArabic: Story = {
     await userEvent.click(within(song!).getByRole("button", { name: "Post options" }));
     const menu = within(await within(canvasElement.ownerDocument.body).findByRole("menu"));
     await expect(menu.getAllByRole("menuitem").map((item) => item.textContent)).toEqual(["مشاركة", "إبلاغ"]);
+    await userEvent.keyboard("{Escape}");
   },
 };
 /** The link is there only while a bot is connected. Phones keep it under About. */

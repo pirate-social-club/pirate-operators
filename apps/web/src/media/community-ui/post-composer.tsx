@@ -3,7 +3,7 @@
 // and offers Stop. There is no review step.
 
 import type { JSX } from "@solidjs/web";
-import { createSignal, Show } from "solid-js";
+import { createMemo, createSignal, Show } from "solid-js";
 
 import {
   Button,
@@ -129,31 +129,48 @@ export function CommunitySongComposer(props: CommunitySongComposerProps) {
       {label}
     </Button>
   );
-  /** A song that was sent has a screen of its own in place of the form. */
-  const settled = () => {
-    const saved = props.saved;
-    if (!saved) return undefined;
-    if (saved.kind === "unposted") {
-      const error = props.submit?.error;
-      // A saved song that nobody has tried to post again is still the form.
-      if (!saved.failed || !error || props.submit?.loading === true || props.release.issue()) return undefined;
-      const words = uploadFailedCatalog(), attrs = liveStatusLocaleAttrs(liveStatusLocale());
-      return {
-        mark: "failed" as const,
-        title: words.title,
-        detail: error === SONG_NOT_UPLOADED || error === SONG_NOT_POSTED ? words.kept : error,
-        action: (
+  /** What a failed upload says under its heading. A saved song that nobody has
+   * tried to post again is still the form. */
+  const uploadFailed = createMemo(() => {
+    const error = props.submit?.error;
+    if (props.saved?.kind !== "unposted" || !props.saved.failed || !error || props.submit?.loading === true || props.release.issue())
+      return undefined;
+    return error === SONG_NOT_UPLOADED || error === SONG_NOT_POSTED ? uploadFailedCatalog().kept : error;
+  });
+  /** The page of a failed upload. Its buttons stay the same ones while it is up. */
+  const notUploaded = (reason: () => string) => {
+    const words = uploadFailedCatalog(), attrs = liveStatusLocaleAttrs(liveStatusLocale());
+    return (
+      <SongStateFrame
+        closeLabel="Close composer"
+        onClose={() => props.onClose?.()}
+        action={
           <div class="flex flex-col gap-2 md:flex-row-reverse md:gap-3">
             <Button {...attrs} class="w-full md:w-40" disabled={!props.release.authorized() || props.submit?.disabled === true} onClick={() => props.submit?.onSubmit?.()} size="lg">
               {words.retry}
             </Button>
-            <Button {...attrs} class="w-full md:w-40" onClick={saved.startAgain} size="lg" variant="outline">
+            <Button
+              {...attrs}
+              class="w-full md:w-40"
+              onClick={() => {
+                if (props.saved?.kind === "unposted") props.saved.startAgain();
+              }}
+              size="lg"
+              variant="outline"
+            >
               {words.edit}
             </Button>
           </div>
-        ),
-      };
-    }
+        }
+      >
+        <SongState mark="failed" title={words.title} detail={reason()} />
+      </SongStateFrame>
+    );
+  };
+  /** A song that was sent has a screen of its own in place of the form. */
+  const settled = () => {
+    const saved = props.saved;
+    if (!saved || saved.kind === "unposted") return undefined;
     if (saved.kind === "unconfirmed") {
       if (props.submit?.loading === true)
         return { mark: "waiting" as const, title: SONG_PUBLISHING_TEXT, detail: UPLOAD_CHECK_PROCESSING_TEXT };
@@ -272,7 +289,14 @@ export function CommunitySongComposer(props: CommunitySongComposerProps) {
     </Show>
   );
   return (
-    <Show when={!uploading() && settled()} fallback={<Show when={uploading()} fallback={form()}>{sending()}</Show>}>
+    <Show
+      when={!uploading() && settled()}
+      fallback={
+        <Show when={uploading()} fallback={<Show when={uploadFailed()} fallback={form()}>{notUploaded}</Show>}>
+          {sending()}
+        </Show>
+      }
+    >
       {(state) => (
         <SongStateFrame closeLabel="Close composer" onClose={() => props.onClose?.()} action={state().action}>
           <SongState mark={state().mark} title={state().title} detail={state().detail} />
@@ -296,6 +320,7 @@ function SongActions(props: {
   disabled: boolean;
   onPost: () => void;
 }) {
+  const failed = () => Boolean(props.error) && !props.loading;
   return (
     <div class="flex w-full flex-col gap-3 md:items-end">
       <Show when={props.issue}>
@@ -317,7 +342,7 @@ function SongActions(props: {
           onClick={() => props.onPost()}
           size="lg"
         >
-          {props.label}
+          {props.onEdit && failed() ? "Try again" : props.label}
         </Button>
         <Show when={props.onEdit}>
           <Button

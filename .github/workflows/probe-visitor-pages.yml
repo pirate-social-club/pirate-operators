@@ -27,6 +27,9 @@ jobs:
           npm ci --ignore-scripts & a=$!
           npm ci --ignore-scripts --prefix apps/web & b=$!
           wait $a; wait $b
+      - if: matrix.part == 'types' || matrix.part == 'setup'
+        working-directory: .
+        run: npm ci --ignore-scripts --prefix apps/community-wizard && npm run build --prefix apps/community-wizard
       - if: matrix.part == 'types'
         run: |
           bad=0
