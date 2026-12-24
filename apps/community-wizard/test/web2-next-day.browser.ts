@@ -67,7 +67,7 @@ test("the original paired browser can check yesterday's TXT record once after re
     await page.clock.install();
     await page.goto(paired.origin);
     advance(29 * 60_000);
-    await page.getByLabel("Private operator pairing code").fill(pairingSecret.toString("base64url"));
+    await page.getByLabel("Code").fill(pairingSecret.toString("base64url"));
     await button("Connect").click();
     await expect(page.getByLabel("Community name")).toBeVisible();
     await page.getByLabel("Community name").fill("Sound club");
