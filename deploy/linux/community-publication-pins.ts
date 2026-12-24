@@ -204,6 +204,12 @@ export async function openCommunityPinExecutor(
       await input.lease.assertHeld();
       assert(!closed, "community_pin_executor_closed");
       assert(bytes.length > 0, "community_pin_bytes_required");
+      // A song with a file in a bucket that is gone can never be posted whole.
+      // The grant names the song, so this also finds its other files.
+      const gone = role === undefined ? await input.vault.goneThrough() : 0;
+      if (gone && await db.prepare(`SELECT 1 FROM funded_pins f JOIN pin_credentials c ON c.operation_id=f.operation_id
+        WHERE f.grant_hash=? AND f.state<>'prepared' AND c.generation<=?`).bind(grant.sha256, gone).first())
+        return { state: "lost" };
       const generationForOperation = () =>
         db
           .prepare(

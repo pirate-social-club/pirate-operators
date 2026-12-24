@@ -4,10 +4,11 @@
 //   update   --state DIR --approve DIGEST   uploads without traffic, compares, then deploys; restores the old versions on failure
 //   verify   --state DIR --approve DIGEST   reads only
 //   rollback --state DIR --approve DIGEST   deploys the exact previous versions again
+// An owner starts workers-update.ts instead, which finds every value and calls run() of this file.
 // An applied update leaves a receipt; acceptReceipt lets managed-install-cloud.ts recognise exactly that update and nothing else.
 // The token comes from the launcher, through managed-worker-update.sh on stdin or as CLOUDFLARE_API_TOKEN. Cloudflare returns names of secrets, never values, and no provider text is printed.
 import { createHash } from "node:crypto"
-import { closeSync, constants, existsSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, writeFileSync } from "node:fs"
+import { closeSync, constants, existsSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 
 const API = "https://api.cloudflare.com/client/v4"
@@ -85,7 +86,7 @@ const pinnedMigrations = p => ({
     // Absent only in a package built before the held-gate history existed.
     ...(p.recognitionOperationsMigrationName === undefined ? [] : [[p.recognitionOperationsMigrationName, "packages/recognition/operations-schema.sql"]])] })
 
-function readPackage(dir, prefix) {
+export function readPackage(dir, prefix) {
   privateFolder(dir, "package_folder_not_private")
   const file = (name, allowed) => readPrivate(join(dir, name), "package_file_not_private", allowed)
   // Older packages hold copies with the mode of their source. Every file must be named by the package and have its pinned digest.
@@ -129,22 +130,35 @@ export function readPackages(t) {
 
 // ---- Cloudflare
 
-const DOMAINS = "/workers/domains?service=", VERSIONS = "/versions?page=1&per_page=100"
+/** Asks whether the token may write, and can change nothing: neither this Worker nor this version exists. */
+export const rightsCheck = t => ({ path: `/accounts/${t.accountId}/workers/scripts/${t.prefix}-rights-check/deployments`,
+  body: deploymentBody("00000000-0000-4000-8000-000000000000", "rights check", "0".repeat(64)) })
+const DOMAINS = "/workers/domains?service=", VERSIONS = "/versions", PAGE = /^\?page=[1-9][0-9]?&per_page=100$/
+/** Every row of a list. An account of some age has more than one page. A list that ignores the page number ends too, because it repeats itself. */
+export async function everyPage(get, path, key) {
+  const rows = new Map()
+  for (let page = 1; ; page++) {
+    const next = await get(`${path}?page=${page}&per_page=100`), before = rows.size
+    need(Array.isArray(next) && page < 100, "list_incomplete"); for (const row of next) rows.set(row[key], row)
+    if (next.length < 100 || rows.size === before) return [...rows.values()]
+  }
+}
 /** The only requests that can leave this program. The two writes need `armed`. */
 export function guard(t, method, path, body, armed) {
   const names = ORDER.map(r => t.prefix + ROLES[r].suffix), ids = Object.values(t.workerIds), a = "/accounts/" + t.accountId
   const m = path.startsWith(a + "/") ? path.slice(a.length) : null
   if (method === "GET") {
-    need(m === "/tokens/verify" || m === "/queues?page=1&per_page=100" || /^\/queues\/[0-9a-f]{32}(\/consumers)?$/.test(m) || /^\/d1\/database\/[0-9a-f-]{36}$/.test(m) ||
+    need(m === "/tokens/verify" || ["/workers/workers", "/queues"].some(x => m?.startsWith(x) && PAGE.test(m.slice(x.length))) || /^\/queues\/[0-9a-f]{32}(\/consumers)?$/.test(m) || /^\/d1\/database\/[0-9a-f-]{36}$/.test(m) ||
       names.some(n => ["deployments", "schedules", "subdomain", "secrets"].some(x => m === `/workers/scripts/${n}/${x}`) || m === DOMAINS + n) ||
       ["", "/domains/managed", "/domains/custom"].some(x => m === `/r2/buckets/${t.prefix}-media${x}`) ||
-      ids.some(i => m === "/workers/workers/" + i || m === "/workers/workers/" + i + VERSIONS || m?.startsWith(`/workers/workers/${i}/versions/`) && /^[0-9a-f-]{36}\?include=modules$/.test(m.split("/").at(-1)) && m.split("/").length === 6) ||
+      ids.some(i => m === "/workers/workers/" + i || m?.startsWith("/workers/workers/" + i + VERSIONS) && PAGE.test(m.slice(("/workers/workers/" + i + VERSIONS).length)) || m?.startsWith(`/workers/workers/${i}/versions/`) && /^[0-9a-f-]{36}\?include=modules$/.test(m.split("/").at(-1)) && m.split("/").length === 6) ||
       t.zoneIds.some(z => path === `/zones/${z}/workers/routes`), "request_not_allowed")
     return
   }
   need(method === "POST" && m, "request_not_allowed")
   if (/^\/d1\/database\/[0-9a-f-]{36}\/query$/.test(m)) return need(same(body, { sql: LEDGER }), "request_not_allowed")
   need(armed, "write_not_armed")
+  const check = rightsCheck(t); if (path === check.path) return need(same(body, check.body), "request_not_allowed")
   if (ids.some(i => m === `/workers/workers/${i}/versions`)) return need(Object.keys(body).every(k => [...COPIED, "annotations", "bindings", "modules"].includes(k)) &&
     body.modules.length === 1 && body.bindings.length && body.bindings.every(b => same(Object.keys(b).sort(), ["name", "type", "version_id"]) && b.type === "inherit" && UUID.test(b.version_id)), "request_not_allowed")
   need(names.some(n => m === `/workers/scripts/${n}/deployments`) && same(Object.keys(body).sort(), ["annotations", "strategy", "versions"]) && body.strategy === "percentage" &&
@@ -171,7 +185,7 @@ export function cloudflare(t, token, fetcher = fetch) {
   }
 }
 
-function reader(t, api) {
+export function reader(t, api) {
   const a = "/accounts/" + t.accountId, get = path => api("GET", a + path), nameOf = role => t.prefix + ROLES[role].suffix
   async function head(role) {
     const list = (await get(`/workers/scripts/${nameOf(role)}/deployments`))?.deployments
@@ -194,8 +208,8 @@ function reader(t, api) {
   }
   /** Versions uploaded after the given one. Only our own rolled-back uploads may be among them. */
   async function newer(role, number) {
-    const list = await get("/workers/workers/" + t.workerIds[role] + VERSIONS)
-    need(Array.isArray(list) && list.length && list.length < 100 && list.every(v => UUID.test(v.id) && Number.isSafeInteger(v.number)) && list.some(v => v.number === number), "version_list_incomplete", { role })
+    const list = await everyPage(get, "/workers/workers/" + t.workerIds[role] + VERSIONS, "id")
+    need(list.every(v => UUID.test(v.id) && Number.isSafeInteger(v.number)) && list.some(v => v.number === number), "version_list_incomplete", { role })
     return list.filter(v => v.number > number).map(v => v.id)
   }
   /** Everything about one Worker that this command must leave alone, plus the version that serves. */
@@ -211,7 +225,7 @@ function reader(t, api) {
       const list = await api("GET", `/zones/${zone}/workers/routes`); need(Array.isArray(list), "routes_unreadable")
       routes[zone] = list.filter(x => x.script === name).map(x => ({ id: x.id, pattern: x.pattern })).sort((x, y) => text(x) < text(y) ? -1 : 1)
     }
-    const queues = await get("/queues?page=1&per_page=100"); need(Array.isArray(queues) && queues.length < 100, "queue_list_incomplete")
+    const queues = await everyPage(get, "/queues", "queue_id")
     const uses = q => [...(q.producers ?? []), ...(q.consumers ?? [])].some(x => [x.script, x.script_name].includes(name))
     const q = one(queues.filter(x => x.queue_name === name + "-jobs"), "queue_not_found"), jobs = bound("JOBS")
     need(ID.test(q.queue_id) && jobs.type === "queue" && jobs.queue_name === q.queue_name && [undefined, q.queue_id].includes(jobs.queue_id), "queue_binding_unexpected", { role })
@@ -256,11 +270,12 @@ function reader(t, api) {
 
 // ---- requests that change something
 
+const message = digest => "managed-worker-update " + digest.slice(0, 16)
 export const versionBody = (raw, id, code, digest) => ({ ...Object.fromEntries(COPIED.filter(k => raw[k] != null).map(k => [k, raw[k]])),
   // "inherit" from the exact serving version. The default is the newest one, which can be an upload that never served.
   bindings: raw.bindings.map(b => ({ name: b.name, type: "inherit", version_id: id })),
   modules: [{ name: raw.modules[0].name, content_type: raw.modules[0].content_type, content_base64: Buffer.from(code).toString("base64") }],
-  annotations: { "workers/message": "managed-worker-update " + digest.slice(0, 16) } })
+  annotations: { "workers/message": message(digest) } })
 export const deploymentBody = (id, why, digest) => ({ strategy: "percentage", versions: [{ version_id: id, percentage: 100 }], annotations: { "workers/message": `${why} ${digest.slice(0, 16)}` } })
 
 // ---- comparisons with a plan
@@ -290,12 +305,13 @@ function checksFor(plan) {
 const RECEIPT = "pirate.managed-worker-update-receipt/3", PLAN = "pirate.managed-worker-update-plan/2"
 /** Which zones were read for routes. The Publishing automation token has no zone permission, so usually none. */
 const zonesChecked = t => t.zoneIds.length ? [...t.zoneIds] : "no zone checked"
-function store(state) {
+export function store(state) {
   const file = n => join(state, n + ".json"), has = n => existsSync(file(n)), bytes = n => readPrivate(file(n), "state_file_not_private"), load = n => JSON.parse(bytes(n))
   const plan = digest => { const p = load("plan-" + digest); need(p.schema === PLAN && digestOf(p) === digest, "plan_is_not_the_approved_one"); return p }
   // A record with drift, also one of an earlier release of this command, never counts as rolled back.
   const rolledBack = i => has("rolled-back-" + i) && load("rolled-back-" + i).drift?.length === 0
-  const applied = i => has("applied-" + i) && !["rolled-back-", "rollback-drift-"].some(x => has(x + i))
+  // `returning` is there from before the first step back, so a way back that was cut is open and not applied.
+  const applied = i => has("applied-" + i) && !["returning-", "rolled-back-", "rollback-drift-"].some(x => has(x + i))
   /** Versions of one Worker that a clean rollback record names as our own upload. */
   const retired = (role, until) => Array.from({ length: until }, (_, i) => i + 1).filter(rolledBack).map(i => load("rolled-back-" + i))
     .filter(r => r.schema === RECEIPT && UUID.test(r.uploaded?.[role] ?? "")).map(r => r.uploaded[role])
@@ -348,17 +364,36 @@ export async function acceptReceipt({ state, receipt, accountId, prefix, profile
 
 // ---- commands
 
-export async function run({ mode, state, target, approve }, connect, sleep = async () => {}, seen = () => {}) {
+/** `tokenId` names the token for `verify` and `rollback` when the one of the plan has ended since. */
+export async function run({ mode, state, target, approve, tokenId }, connect, sleep = async () => {}, seen = () => {}) {
   const { file, has, bytes, load, plan: loadPlan, rolledBack, applied, retired, attempts } = store(state)
   const save = (n, v) => {
-    const content = JSON.stringify(v, null, 1) + "\n"; writeFileSync(file(n), content, { flag: "wx", mode: 0o600, flush: true })
+    const content = JSON.stringify(v, null, 1) + "\n", part = join(state, ".unfinished-" + n)
+    // A power cut leaves the whole file or none. The link fails if the name is taken.
+    rmSync(part, { force: true }); writeFileSync(part, content, { flag: "wx", mode: 0o600, flush: true })
+    try { linkSync(part, file(n)) } finally { rmSync(part, { force: true }) }
     const fd = openSync(state, constants.O_DIRECTORY | constants.O_RDONLY); try { fsyncSync(fd) } finally { closeSync(fd) }
     return sha(content)
   }
   // Only reads are repeated: a new version or deployment can show up late.
   const settle = async f => { for (let i = 1; ; i++) { try { return await f() } catch (e) { if (i === 5) throw e; await sleep(3000) } } }
   // Newer versions than the serving one are refused, except those that this command uploaded and rolled back.
-  const foreign = async (cf, role, number, own = []) => { const mine = [...retired(role, attempts), ...own]; return (await cf.newer(role, number)).filter(id => !mine.includes(id)) }
+  const foreign = async (cf, role, number, own = []) => {
+    const mine = [...retired(role, attempts), ...own], unknown = []
+    for (const id of (await cf.newer(role, number)).filter(id => !mine.includes(id))) if (!await unnamed(cf, role, id)) unknown.push(id)
+    return unknown
+  }
+  // An upload whose answer never came, for example after a power cut, has no record with its id. The version itself names the
+  // attempt, which must be rolled back, and it must hold exactly the code of that plan.
+  async function unnamed(cf, role, id) {
+    for (let i = 1; i <= attempts; i++) {
+      if (!rolledBack(i) || has(`staged-${i}-${role}`)) continue
+      const { digest } = load("intent-" + i), p = loadPlan(digest); if (!p.steps.includes(role)) continue
+      const { raw, view } = await cf.version(role, id)
+      if (raw.annotations?.["workers/message"] === message(digest) && view.sha256 === p.next[role]) return true
+    }
+    return false
+  }
   // An update needs time for its own rollback as well. A rollback itself must not be refused for a short remaining life.
   const life = mode === "update" ? 600 : 60
 
@@ -392,8 +427,8 @@ export async function run({ mode, state, target, approve }, connect, sleep = asy
       versions: Object.fromEntries(ORDER.map(r => [r, plan.before[r].version.id])) }
   }
 
-  seen("plan"); need(DIGEST.test(approve ?? "") && has("plan-" + approve), "plan_is_not_the_approved_one")
-  const plan = loadPlan(approve), n = plan.attempt, t = plan.target, { old, checkBefore, checkVersion, checkAfter } = checksFor(plan)
+  seen("plan"); need(tokenId === undefined || ID.test(tokenId) && mode !== "update", "arguments_invalid"); need(DIGEST.test(approve ?? "") && has("plan-" + approve), "plan_is_not_the_approved_one")
+  const plan = loadPlan(approve), n = plan.attempt, t = tokenId ? { ...plan.target, tokenId } : plan.target, { old, checkBefore, checkVersion, checkAfter } = checksFor(plan)
   const done = (more = {}) => ({ schema: RECEIPT, digest: approve, attempt: n, ...more })
   const receipt = (versions, more) => save("applied-" + n, done({ versions, accountId: t.accountId, prefix: t.prefix, profileHash: plan.installed.profileHash, zonesChecked: zonesChecked(t),
     workers: Object.fromEntries(ORDER.map(r => [r, { workerId: t.workerIds[r], installed: plan.origin[r], live: { version: versions[r] ?? old(r).id, sha256: plan.next[r] } }])), ...more }))
@@ -432,6 +467,7 @@ export async function run({ mode, state, target, approve }, connect, sleep = asy
   if (mode === "verify") {
     const cf = await connected(); seen("read-after"); const now = await cf.all()
     need(has("rolled-back-" + n) || !has("rollback-drift-" + n), "rollback_left_drift_run_rollback_again")
+    need(has("rolled-back-" + n) || !has("returning-" + n), "rollback_unfinished_run_rollback_again")
     if (has("rolled-back-" + n)) { checkBefore(now); return { ok: true, mode, writes: 0, digest: approve, serving: "old" } }
     need(has("uploaded-" + n), "update_never_reached_deployment"); const { versions } = load("uploaded-" + n); checkAfter(now, versions)
     const id = has("applied-" + n) ? sha(bytes("applied-" + n)) : receipt(versions, { by: "verify" })
@@ -439,7 +475,8 @@ export async function run({ mode, state, target, approve }, connect, sleep = asy
   }
   if (mode === "rollback") {
     need(!has("rolled-back-" + n), "already_rolled_back")
-    const cf = await connected(); seen("rollback"); return { ok: true, mode, digest: approve, ...await restore(cf) }
+    const cf = await connected(); if (!has("returning-" + n)) save("returning-" + n, done())
+    seen("rollback"); return { ok: true, mode, digest: approve, ...await restore(cf) }
   }
 
   need(mode === "update", "arguments_invalid"); need(n === attempts + 1, "already_attempted")

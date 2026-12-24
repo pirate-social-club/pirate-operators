@@ -1285,15 +1285,9 @@ export async function createWeb2Setup(
           journal.pending = "prepare";
           journal.phase = "pending";
           await save();
-          const plan = parsePlan(journal.plan),
-            bytes = new TextEncoder().encode(canonical(plan.config));
+          const plan = parsePlan(journal.plan);
           await hosted.requireCurrent();
-          await input.pinConfiguration({
-            operationId: plan.commitment,
-            uri: plan.uri,
-            bytes,
-            sha256: hashJson(plan.config),
-          });
+          await pinRegistered(plan);
           await hosted.requireCurrent();
           journal.prepared = await client.prepare(plan);
         }
@@ -1629,6 +1623,7 @@ export async function createWeb2Setup(
           journal.revision++;
           journal.pending = "installation-prepare";
           await save();
+          await pinConfigurationsAgain();
           const proposed = await input.installation.prepare(
             structuredClone(journal.installDraft),
             structuredClone(journal.installationReselection) ?? undefined,
@@ -1813,6 +1808,19 @@ export async function createWeb2Setup(
     }
     return view;
   }
+  const pinRegistered = (plan: ReturnType<typeof parsePlan>) => input.pinConfiguration({
+    operationId: plan.commitment,
+    uri: plan.uri,
+    bytes: new TextEncoder().encode(canonical(plan.config)),
+    sha256: hashJson(plan.config),
+  });
+  /** The old bucket also held the community's own configuration, and nobody can post
+   * while that cannot be read. Repeating this stores nothing twice. */
+  async function pinConfigurationsAgain() {
+    if (!journal.prepared || !journal.enrollment || !(await input.mediaStorage?.goneThrough())) return;
+    await pinRegistered(parsePlan(journal.plan));
+    await activation.pinAgain(enrollmentDraft());
+  }
   // Storage actions never touch the enrollment journal: the vault carries
   // its own immutable generations, so no revision fencing or journal mutation
   // applies. They share the busy serialization so a storage effect cannot
@@ -1825,6 +1833,7 @@ export async function createWeb2Setup(
     try {
       outcome = await storage.act(action, body);
       storageCache = await storage.read();
+      if (outcome.state === "saved") await pinConfigurationsAgain();
       await refreshEnsMirror();
       if (needsRegistrar()) await registrarOpen();
     } finally {

@@ -45,7 +45,14 @@ CREATE TABLE IF NOT EXISTS video_pin_removal_attempts(
 );
 CREATE TABLE IF NOT EXISTS pin_removals_unanswered(
   operation_id TEXT PRIMARY KEY, sent_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS pin_removals_impossible(
+  operation_id TEXT PRIMARY KEY
 );`;
+
+/** Ends the removal of a file whose bucket is gone. Nobody can remove it there. */
+export const removalImpossible = (db: D1Database, id: string) =>
+  db.prepare("INSERT INTO pin_removals_impossible VALUES(?) ON CONFLICT DO NOTHING").bind(id).run();
 
 /** Also removes the files of songs, under the same records. */
 export async function removeRoot(
@@ -267,7 +274,8 @@ export function videoPins(
           .first();
         if (!shared) {
           insist(row.generation, "community_pin_generation_unknown", 409);
-          await input.vault.useToken(
+          if (row.generation <= (await input.vault.goneThrough())) await removalImpossible(db, id);
+          else await input.vault.useToken(
             (token) =>
               removeRoot(
                 db,

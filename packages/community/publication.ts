@@ -16,6 +16,8 @@ import {
   type PublicationStep,
 } from "./publication-store.ts";
 
+import { STORAGE_REPLACED } from "./publication-release.ts";
+
 export type OperationResult =
   | { kind: "confirmed"; providerId: string; value: Record<string, unknown> }
   | {
@@ -334,6 +336,9 @@ async function performStep(
     try {
       prepared = await driver.prepare(operation, job);
     } catch (error) {
+      // Nothing was signed or sent for this step.
+      if (step === job.phase && error instanceof CommunityError && error.code === STORAGE_REPLACED)
+        return { kind: "parked", phase: "failed", code: error.code };
       if (
         step === job.phase &&
         error instanceof CommunityError &&

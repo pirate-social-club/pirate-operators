@@ -7,7 +7,7 @@ import { pinOperationId, type ReleaseRole } from "../../packages/release/artifac
 import type { OwnerBudgetGrant } from "../../packages/release/owner-grant.ts";
 import { ownerReleaseKey, ownerReleaseRoles } from "../../packages/release/owner-release.ts";
 import type { CommunityPinExecutorInputs } from "./community-publication-pins.ts";
-import { removeRoot } from "./community-video-pins.ts";
+import { removalImpossible, removeRoot } from "./community-video-pins.ts";
 
 /** An add or a removal whose answer was lost can still arrive. After this it
  * cannot. */
@@ -65,7 +65,8 @@ export async function removeSongPin(
     if (!shared) {
       insist(row.generation, "community_pin_generation_unknown", 409);
       const settled = row.state === "confirmed" || row.created_at < (input.now ?? Date.now)() - LATE_ADD_MS;
-      await input.vault.useToken((token) => removeRoot(db, id, uri.slice(7), settled, token, send, input.now), row.generation);
+      if (row.generation <= await input.vault.goneThrough()) await removalImpossible(db, id);
+      else await input.vault.useToken((token) => removeRoot(db, id, uri.slice(7), settled, token, send, input.now), row.generation);
     }
   }
   await db.prepare("UPDATE video_pin_removals SET completed=1 WHERE operation_id=?").bind(id).run();
