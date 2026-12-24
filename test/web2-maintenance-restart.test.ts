@@ -51,15 +51,28 @@ before(async () => {
         export class PersistentMaintenance extends Scheduler {
           constructor(ctx, env) {
             const deliveries = [];
+            // The server's clock runs ahead for as long as this process lives.
+            const real = Date.now;
+            if (env.AHEAD) Date.now = () => real() + Number(env.AHEAD);
             super(ctx, { ...env, CONSUMER: {
               async scheduled({ scheduledTime }) {
                 deliveries.push(scheduledTime.getTime());
+                if (env.TICK === "corrected") Date.now = real;
+                if (["failed", "corrected"].includes(env.TICK)) throw new Error("fixture_outage");
+                if (env.TICK === "interrupted") return new Promise(() => {});
                 return { outcome: "ok", noRetry: false };
               }
             }});
             this.deliveries = deliveries;
           }
           async fetch(request) {
+            if (this.env.AHEAD) {
+              // workerd's own clock is right, so it would not ring for that time.
+              const tick = this.alarm();
+              if (this.env.TICK === "interrupted")
+                while (!this.deliveries.length) await new Promise(done => setTimeout(done, 5));
+              else await tick;
+            }
             const response = await super.fetch(request);
             if (!response.ok) return response;
             const status = await response.json();
@@ -148,7 +161,8 @@ async function lab(t: TestContext) {
     return bootBindings(schedulerBindings(config, predecessor), waitForDelivery, budget);
   }
 
-  function bootBindings(bindings: Record<string, string>, waitForDelivery = false, budget = 5000) {
+  /** `before` is what had already been delivered when this start began. */
+  function bootBindings(bindings: Record<string, string>, waitForDelivery = false, budget = 5000, before?: string) {
     return run(script, bindings, async runtime => {
       const deadline = Date.now() + budget;
       for (;;) {
@@ -157,7 +171,7 @@ async function lab(t: TestContext) {
         assert.equal(response.status, 200, body);
         const status = JSON.parse(body) as Status;
         if (!waitForDelivery) return status;
-        if (status.last) {
+        if (status.last && status.last.id !== before) {
           assert.deepEqual(status.deliveries, [status.last.scheduledAt]);
           return status;
         }
@@ -346,6 +360,49 @@ test("an overdue tick reaches the consumer with its original time and settles at
   assert.equal(settled.last?.scheduledAt, state.tick.scheduledAt);
   assert.equal(settled.nextAt, state.tick.scheduledAt + 60_000);
   assert.equal(settled.alarm, settled.nextAt);
+});
+
+// Without this no minute job runs until the wrong date: no post, no payout and
+// no drawing step either.
+for (const kind of ["finished", "failed", "interrupted"])
+  test("a restart after the clock was put right goes on at once after a " + kind + " tick", { timeout }, async t => {
+    const { bootBindings } = await lab(t);
+    const ahead = 31 * 86_400_000;
+    const wrong = await bootBindings({ MAINTENANCE_CONFIGURATION: authorized, AHEAD: String(ahead), TICK: kind });
+    assert.equal(wrong.deliveries.length, 1);
+    assert.ok(wrong.nextAt > Date.now() + ahead - 60_000, "it waits for the wrong date");
+
+    const start = Date.now();
+    const right = await bootBindings({ MAINTENANCE_CONFIGURATION: authorized }, true, 5000, wrong.last?.id);
+    assert.equal(right.deliveries.length, 1);
+    assert.equal(right.last?.id, wrong.tick, "the same tick goes on");
+    assert.equal(right.last?.attempts, wrong.attempts + 1);
+    assert.ok(right.nextAt > start && right.nextAt <= Date.now() + 300_000, "and the one after it comes in time");
+    assert.equal(right.alarm, right.nextAt);
+  });
+
+test("a tick begun under the wrong clock that fails after the correction does not move the next one", { timeout }, async t => {
+  const { bootBindings } = await lab(t);
+  const ahead = 31 * 86_400_000;
+  const config = { MAINTENANCE_CONFIGURATION: JSON.stringify({ ...prior, retryDelaySeconds: 2 }) };
+  const failed = await bootBindings({ ...config, AHEAD: String(ahead), TICK: "corrected" });
+  assert.ok(failed.scheduledAt > Date.now() + ahead - 60_000 && failed.nextAt <= Date.now() + 2_000,
+    "only its own date is wrong, the retry is near");
+  const retried = await bootBindings(config, true, 10_000);
+  assert.equal(retried.last?.id, failed.tick);
+  assert.equal(retried.last?.outcome, "ok");
+  assert.ok(retried.nextAt <= Date.now() + 300_000, "the one after it comes in time");
+  assert.equal(retried.alarm, retried.nextAt);
+});
+
+test("a far tick of the version before is brought back by the start that takes it over", { timeout }, async t => {
+  const { boot, disk } = await lab(t);
+  const state = idle(Date.now() + 31 * 86_400_000);
+  await disk(state);
+  const settled = await boot(current, authorized, true);
+  assert.equal(settled.identity, JSON.stringify(current));
+  assert.equal(settled.last?.id, state.tick.id);
+  assert.ok(settled.nextAt <= Date.now() + 60_000);
 });
 
 test("unexpected persisted state aborts migration without changing identity", { timeout }, async t => {
