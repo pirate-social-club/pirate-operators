@@ -41,7 +41,8 @@ LIBRARY, COMMAND = Path("/usr/local/lib/community-upgrade"), Path("/usr/local/sb
 OPEN = COMMAND.with_name("community-open")  # web2-upgrade-host/open.py
 SOURCE = "source/deploy/linux/"
 NAME = "web2-upgrade-host-cli.py"
-ROUNDS, PAUSE = 6, 540  # After so many failures since one start of the server, the boot unit waits longer between two rounds.
+RUN = Path("/run")  # Empty after each start of the server, and never full with the disk.
+ROUNDS, PAUSE = 6, 540  # After so many failures since that start, the boot unit waits longer.
 USAGE = "community-upgrade COMMIT_OR_FOLDER RELEASE_DIGEST [--names] [--check] [--site NAME]"
 FILES = {"release-primary.tar", "image.tar", "release-build-manifest.json", "bootstrap-body.json", "web2-release-shipment-cli.py"}
 UNSAFE = re.compile(r"""[\s"'`$%;&|<>\\*?\[\]{}()\x00-\x1f\x7f]""")  # The boot unit names the folder.
@@ -67,7 +68,7 @@ def interrupted():
 def goes_on(*_):
     """Ctrl-C during the switch. Not `print`, which may be at work right now."""
     try:
-        os.write(2, b'\n{"status": "upgrade_goes_on", "next": "Ctrl-C no longer stops the command. It goes on by itself until its result. Wait for that here."}\n')
+        os.write(2, b'\n{"status": "upgrade_goes_on", "next": "The switch has begun, so it goes on by itself. Wait here for its result."}\n')
     except OSError:
         pass  # The terminal is gone.
 
@@ -210,8 +211,20 @@ def only_site(system):
     return names[0]
 
 
-def boot_id():
-    return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+def wait_after_failure(site):
+    """For every failure of the boot unit, whatever failed. A person can repeat the
+    command meanwhile, because no lock is held here."""
+    file = RUN / f"community-upgrade-{site}.failures"
+    try:
+        count = int(file.read_text()) + 1 if file.exists() else 1
+        file.write_text(str(count))
+    except (OSError, ValueError):
+        count = ROUNDS
+    # In the journal, because a unit that tries again never counts as failed.
+    print(json.dumps({"status": "recovery_waits", "next": f"The site may be down. The next try comes in about {10 if count >= ROUNDS else 1} min. "
+                      "The line above has the reason. If it stays the same, a person is needed: repeat the command and read its answer."}), file=sys.stderr, flush=True)
+    if count >= ROUNDS:
+        time.sleep(PAUSE)
 
 
 def upgrade(folder, digest, flags, site):
@@ -226,7 +239,16 @@ def upgrade(folder, digest, flags, site):
     h, switching = Host(site, digest, command), False
 
     def finish(stage):
-        ok = h.site_answers()
+        # The switch is over, so from here on Ctrl-C ends the command again.
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+        try:
+            ok = h.site_answers()
+        except KeyboardInterrupt:
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+            print(json.dumps({"error": "interrupted", "stage": stage, "next": f"The {'new' if stage == 'done' else 'old'} version is started, "
+                              "but it has not answered yet. Repeat the command to look again."}), file=sys.stderr, flush=True)
+            return 5
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
         if ok and not h.reachable():
             say(warning="public_address_not_reached", next="The site answers on this server, but not at its public address from here. "
                 "Some routers never allow that. Open the site from another network.")
@@ -245,6 +267,9 @@ def upgrade(folder, digest, flags, site):
 
     try:
         h.open()
+        if "--continue" not in flags:
+            # Here and not in `install`, which can be the one of an older release.
+            point(OPEN, LIBRARY / digest / "web2-upgrade-host/open.py")
         stage, h.facts = h.stage(), h.done.get("facts")
         if h.facts:
             h.home = h.facts["stateRoot"]
@@ -270,36 +295,19 @@ def upgrade(folder, digest, flags, site):
                 say(status="checked", next="Nothing was stopped. Repeat without --check to ask the owner and upgrade.")
                 return 0
             prepare.rest()
-        if "--continue" in flags:
-            # Counted here, because a reload of systemd can forget its own count.
-            boot, round = h.done.get("rounds", [None, 0])
-            round = round + 1 if boot == boot_id() else 1
-            h.save("rounds", [boot_id(), round])
-        # From here on, only the end stops this. A closed terminal does not.
-        signal.signal(signal.SIGINT, goes_on)
         for unit in (web, h.done["plan"]["agent"]):
             h.drop_stop_rule(unit)
         switching = True
-        return finish(Switch(h, h.done["plan"]).run())
+        return finish(Switch(h, h.done["plan"], lambda: signal.signal(signal.SIGINT, goes_on)).run())
     except Stop as stop:
         if stop.reason == "upgrade_already_running":
             stop.facts.setdefault("next", f"It goes on by itself. After a reboot, watch it with: journalctl -fu {h.boot_unit()}")
         print(json.dumps({"status" if stop.status == 3 else "error": stop.reason, **stop.facts, "repeat": h.repeat()}), file=sys.stderr, flush=True)
-        if "--continue" not in flags:
-            return stop.status
         # A 1 ends the boot unit for good. Only the switch knows that the old site
         # runs. Anything before it, such as a lock that is taken, can pass.
-        status = 5 if stop.status == 1 and not switching else stop.status
-        boot, round = h.done.get("rounds", [None, 0])
-        long = boot == boot_id() and round >= ROUNDS
-        if status == 5:
-            # In the journal, because a unit that tries again never counts as failed.
-            print(json.dumps({"status": "recovery_waits", "reason": stop.reason, "next": f"The site may be down. The next try comes in about {10 if long else 1} "
-                              "min. If the reason stays the same, a person is needed: repeat the command above and read its answer."}), file=sys.stderr, flush=True)
-        if status == 5 and long:
-            h.unlock()  # A person can repeat the command meanwhile.
-            time.sleep(PAUSE)
-        return status
+        return 5 if stop.status == 1 and not switching and "--continue" in flags else stop.status
+    finally:
+        h.unlock()
 
 
 def main(argv):
@@ -322,13 +330,14 @@ def main(argv):
                    next="The site keeps running. Look at the free space of that disk, then repeat the command.")
         os.execv("/usr/bin/python3", ["/usr/bin/python3", "-I", "-B", str(program), *argv])
     try:
-        # Here and not in `install`, which can be the one of an older release.
-        point(OPEN, LIBRARY / digest / "web2-upgrade-host/open.py")
-        return upgrade(folder, digest, flags, site)
+        status = upgrade(folder, digest, flags, site)
     except Exception as error:
         # The type is enough to report. The boot unit tries again after a 5.
         print(json.dumps({"error": "upgrade_failed", "type": type(error).__name__, "next": "Repeat the command."}), file=sys.stderr, flush=True)
-        return 5
+        status = 5
+    if status == 5 and "--continue" in flags:
+        wait_after_failure(site)
+    return status
 
 
 if __name__ == "__main__":
