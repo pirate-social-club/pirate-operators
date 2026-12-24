@@ -1,0 +1,85 @@
+name: probe-page-order
+on:
+  push:
+    branches: ["probe/page-order-*-20261224"]
+permissions:
+  contents: read
+jobs:
+  run:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [types, unit, budget, components-1, components-2, live-1, live-2, live-3, live-4, live-5, live-6, owner-ui, wallet, pins, repeat, before]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            apps/web/package-lock.json
+            apps/community-wizard/package-lock.json
+      - run: |
+          npm ci --ignore-scripts & a=$!
+          npm ci --ignore-scripts --prefix apps/web & b=$!
+          npm ci --ignore-scripts --prefix apps/community-wizard & c=$!
+          wait $a; wait $b; wait $c
+      - if: startsWith(matrix.part, 'live-') || matrix.part == 'owner-ui' || matrix.part == 'wallet' || matrix.part == 'repeat' || matrix.part == 'before'
+        run: |
+          harness/ci/install-ci-deps.sh apt --profile playwright-chromium --app-dir apps/web --cache-dir "$RUNNER_TEMP/pw-apt"
+          harness/ci/install-ci-deps.sh playwright-browser --app-dir apps/web
+      - if: matrix.part == 'types'
+        run: |
+          npx tsc --noEmit & a=$!
+          npm run typecheck --prefix apps/web & b=$!
+          bad=0; wait $a || bad=1; wait $b || bad=1; exit $bad
+      - if: matrix.part == 'unit'
+        working-directory: apps/web
+        run: npm test
+      - if: matrix.part == 'budget'
+        working-directory: apps/web
+        run: npm run build && cat dist/budget.json
+      - if: startsWith(matrix.part, 'components-')
+        working-directory: apps/web
+        run: |
+          part=${{ matrix.part }}
+          npm run test:components -- --shard=${part#components-}/2
+      - if: startsWith(matrix.part, 'live-')
+        working-directory: apps/web
+        run: |
+          npm run build:live > /dev/null
+          grep -o '<script[^>]*data-code[^>]*>' dist/live/index.html
+          part=${{ matrix.part }}
+          npx playwright test --config playwright.live.config.ts --project=live --shard=${part#live-}/6
+      - if: matrix.part == 'owner-ui'
+        working-directory: apps/web
+        run: npm run test:e2e:owner-ui
+      - if: matrix.part == 'wallet'
+        working-directory: apps/web
+        run: npm run test:e2e:wallet
+      # The new test must fail on the page as it was.
+      - if: matrix.part == 'before'
+        working-directory: apps/web
+        run: |
+          git checkout 4738bdada029514dbf35a2d4764384623ac6e464 -- src vite.live.config.ts
+          npm run build:live > /dev/null
+          npx playwright test --config playwright.live.config.ts --project=live live-e2e/practice-speed.spec.ts -g "asks for the session once" || true
+      # The new tests, three times each.
+      - if: matrix.part == 'repeat'
+        working-directory: apps/web
+        run: |
+          npm run build:live > /dev/null
+          npx playwright test --config playwright.live.config.ts --project=live live-e2e/practice-speed.spec.ts --repeat-each=3
+      - if: matrix.part == 'pins'
+        uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.9.0
+      - if: matrix.part == 'pins'
+        run: |
+          forge build
+          TEST_SHARD=1/1 node --test test/managed-worker-bundle-pins.test.ts
