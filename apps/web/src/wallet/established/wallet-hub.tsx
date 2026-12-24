@@ -122,7 +122,7 @@ export function WalletHub(props: WalletHubProps) {
         clearTimeout(limit);
         asking = false;
         if (gone) return;
-        if (props.accountInDoubt) toast.error("Couldn’t check your account. Try again.");
+        if (props.accountInDoubt) toast.error("Couldn’t check your account");
         else open();
       });
   };
