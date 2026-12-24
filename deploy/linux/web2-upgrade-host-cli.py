@@ -322,6 +322,7 @@ def upgrade(folder, digest, flags, site, units=None):
             return 0
         if (flags & {"--check", "--names"} or units) and begun:
             raise Stop("upgrade_has_begun", 5, stage=stage, next=f"Repeat it plainly: {shlex.join(command)}")
+        h.hold_updates(begun)
         if not begun and "--continue" not in flags:
             if stage == "rolled_back":
                 say(status="last_attempt_went_back", next="This run prepares a new attempt and asks the owner again.")
