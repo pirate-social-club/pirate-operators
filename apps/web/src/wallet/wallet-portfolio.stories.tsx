@@ -1,6 +1,6 @@
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
 import { onCleanup } from "solid-js";
-import { expect, fn, userEvent, within } from "storybook/test";
+import { expect, fn, userEvent, waitFor, within } from "storybook/test";
 import { deviceRunsVerifierApp } from "../lib/verifier-device.ts";
 import { toast, Toaster } from "../design-system.ts";
 import { LiveRewardWallet } from "../live/rewards.tsx";

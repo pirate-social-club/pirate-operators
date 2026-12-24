@@ -116,11 +116,10 @@ export function HumanCheckBody(props: {
         <Show when={props.mark}>{(kind) => <Mark kind={kind()} />}</Show>
         <ModalHeader class="items-center gap-1.5 space-y-0 pe-0 text-center">
           <ModalTitle>
-            {/* A failure interrupts. The quieter region stays, so later words are still announced. */}
-            <span role="status">{failed() ? "" : props.title}</span>
-            <Show when={failed()}>
-              <span role="alert">{props.title}</span>
-            </Show>
+            {/* A failure interrupts, other words wait. Both regions stay, so later words are
+                still announced. They have no role: with one, the heading would lose its name. */}
+            <span aria-live="polite">{failed() ? "" : props.title}</span>
+            <span aria-live="assertive">{failed() ? props.title : ""}</span>
           </ModalTitle>
           <Show when={props.line}>
             <ModalDescription>

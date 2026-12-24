@@ -28,9 +28,12 @@ async function settle() {
 
 const sheet = () => document.querySelector<HTMLElement>('[role="dialog"]')!;
 const title = () => document.getElementById(sheet().getAttribute("aria-labelledby")!)!.textContent;
-const status = () => sheet().querySelector<HTMLElement>('[role="status"]')!;
-/** The line a person hears: an alert when the check failed. */
-const announced = () => sheet().querySelector<HTMLElement>('[role="alert"]') ?? status();
+const status = () => sheet().querySelector<HTMLElement>('[aria-live="polite"]')!;
+/** The line a person hears: it interrupts when the check failed. */
+const announced = () => {
+  const failure = sheet().querySelector<HTMLElement>('[aria-live="assertive"]')!;
+  return failure.textContent ? failure : status();
+};
 const buttons = () => [...sheet().querySelectorAll<HTMLButtonElement>("button")];
 const names = () => buttons().map((button) => button.getAttribute("aria-label") ?? button.textContent!.trim());
 const button = (name: string) => buttons()[names().indexOf(name)]!;
@@ -133,7 +136,7 @@ test.each<VerifyDevice>(["desktop", "iphone"])("focus stays in the sheet as step
   await ui.show({ step: "unchecked" });
   expect(document.activeElement).toBe(button("Try again"));
   // A failure is an alert, heard once: the status region goes quiet.
-  expect(announced().getAttribute("role")).toBe("alert");
+  expect(announced().getAttribute("aria-live")).toBe("assertive");
   expect(announced().textContent).toBe("Couldn’t check");
   expect(status().textContent).toBe("");
   // The same status region carries every other line, so each change is announced.
