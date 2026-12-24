@@ -350,7 +350,7 @@ export function KaraokePracticeSurface(props: KaraokePracticeSurfaceProps) {
             );
           }}
         </Show>
-        <Show when={!ended() && (!isLoading() || Boolean(centeredStatus()))} fallback={<Show when={!ended()}><div class="grid flex-1 place-items-center"><Spinner class="size-8" /></div></Show>}>
+        <Show when={!ended() && (!isLoading() || Boolean(centeredStatus()))} fallback={<Show when={!ended()}><div class="grid flex-1 place-items-center"><Spinner class="size-14" /></div></Show>}>
           <Show
             when={centeredStatus()}
             fallback={

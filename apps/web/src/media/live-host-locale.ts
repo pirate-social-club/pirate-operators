@@ -30,8 +30,8 @@ const en = {
   stopped: "Live stopped",
   ended: "Live ended",
   endedItself: "It ended by itself.",
-  // The server keeps every replay for 72 hours from the end (`replayHours`).
-  replayStays: "The replay stays for 3 days.",
+  // The server keeps every replay for 72 hours from the start of the live (`replayHours`).
+  replayStays: "The replay stays for 3 days from the start.",
   replayIncomplete: "The end of the recording may be incomplete.",
   viewPost: "View post",
   noReplay: "No replay was saved.",
@@ -80,7 +80,7 @@ const ar: MessageCatalog<Key> = {
   stopped: "توقف البث",
   ended: "انتهى البث",
   endedItself: "انتهى تلقائيًا.",
-  replayStays: "تبقى إعادة البث متاحة لمدة 3 أيام.",
+  replayStays: "تبقى إعادة البث متاحة لمدة 3 أيام من بداية البث.",
   replayIncomplete: "قد تكون نهاية التسجيل غير مكتملة.",
   viewPost: "عرض المنشور",
   noReplay: "لم تُحفظ إعادة البث.",

@@ -260,7 +260,7 @@ export const MobileEnded: Story = {
     const canvas = await goLive(canvasElement);
     await endLive(canvas);
     await canvas.findByText("Live ended");
-    await expect(canvas.getByText("The replay stays for 3 days.")).toBeVisible();
+    await expect(canvas.getByText("The replay stays for 3 days from the start.")).toBeVisible();
   },
 };
 export const DesktopEnded: Story = {
@@ -270,7 +270,7 @@ export const DesktopEnded: Story = {
     const canvas = await goLive(canvasElement);
     await endLive(canvas);
     await canvas.findByText("Live ended");
-    await expect(canvas.getByText("The replay stays for 3 days.")).toBeVisible();
+    await expect(canvas.getByText("The replay stays for 3 days from the start.")).toBeVisible();
   },
 };
 
@@ -286,9 +286,10 @@ export const EndedArabic: Story = {
     await userEvent.click(start);
     await userEvent.click(await canvas.findByRole("button", { name: "إنهاء البث" }));
     const dialog = within(await within(document.body).findByRole("dialog", { name: "هل تريد إنهاء البث؟" }));
+    await waitFor(() => expect(dialog.getByRole("button", { name: "إلغاء" })).toHaveFocus());
     await userEvent.click(dialog.getByRole("button", { name: "إنهاء البث" }));
     await canvas.findByRole("heading", { name: "انتهى البث" });
-    await expect(canvas.getByText("تبقى إعادة البث متاحة لمدة 3 أيام.")).toBeVisible();
+    await expect(canvas.getByText("تبقى إعادة البث متاحة لمدة 3 أيام من بداية البث.")).toBeVisible();
     await expect(canvas.getByRole("link", { name: "عرض المنشور" })).toBeVisible();
   },
 };
