@@ -13,7 +13,7 @@ import { Miniflare } from "miniflare";
 import { copyWriter, readPublicKey } from "../deploy/linux/community-copy-format.ts";
 import { clearCopyWork, writeCommunityCopy } from "../deploy/linux/community-copy.ts";
 import type { CopiedSite } from "../deploy/linux/community-copy-checks.ts";
-import { notOurs, policyFiles } from "../deploy/linux/community-copy-files.ts";
+import { policyFiles } from "../deploy/linux/community-copy-files.ts";
 import { renderFullNativeConfig } from "../deploy/linux/full-native-config.ts";
 import { signRecord } from "../deploy/linux/installed-records.ts";
 import { createHostIdentities, createRedirectLeaf } from "../deploy/linux/web2-host-keys.ts";
@@ -754,9 +754,7 @@ exec "${process.execPath}" "${root}/test/fixtures/community-copy-server.ts" "${f
 
 // Way to fail: a store that nobody can read any more is taken for somebody else's folder, and
 // the copy without it is called whole. The names are the ones that the runtime is given.
-test("the folder of each of the site's stores is the site's own, whoever owns it by now", {
-  skip: process.getuid!() === 0 && "root can read everything",
-}, async () => {
+test("the folder of each of the site's stores is the site's own, whoever owns it by now", () => {
   const scope = "a".repeat(64), state = (role: string) => "/fixture/" + role, unreadable = "/root";
   const config = renderFullNativeConfig({ installationId: "opaque-installation", durableScope: scope, releaseRoot: "/fixture/release",
     schemaPath: "/fixture/release/workerd.capnp", stateRoots: Object.fromEntries(["database", "objects", "jobs", "scheduler", "readiness", "telegram", "operator"]
@@ -767,8 +765,14 @@ test("the folder of each of the site's stores is the site's own, whoever owns it
     probePlanFile: "/fixture/probes.json", readbackKeyFile: "/fixture/readback" }, "serve", "1".repeat(64));
   const names = [...config.matchAll(/uniqueKey="([^"]+)"|name="MINIFLARE_NAMESPACE",text="([^"]+)"/g)].map(row => row[1] ?? row[2]!);
   for (const start of ["database", "objects", "queue", "maintenance", "telegram", "operator"]) assert(names.some(name => name.startsWith(start)), start);
-  for (const name of names) assert.equal(await notOurs("state", "data/objects/" + name, unreadable), false, name);
-  assert.equal(await notOurs("state", "data/objects/other", unreadable), true);
+  // Root can read everything, so a process of its own asks, and gives up root once the code is loaded.
+  const answers = execFileSync(process.execPath, ["--input-type=module", "-e", `
+const { notOurs } = await import(process.argv[1]);
+if (process.getuid() === 0) { process.setgroups([]); process.setgid(65534); process.setuid(65534); }
+const answers = [];
+for (const name of JSON.parse(process.argv[2])) answers.push([name, await notOurs("state", "data/objects/" + name, process.argv[3])]);
+console.log(JSON.stringify(answers));`, new URL("../deploy/linux/community-copy-files.ts", import.meta.url).href, JSON.stringify([...names, "other"]), unreadable], { encoding: "utf8" });
+  assert.deepEqual(JSON.parse(answers), [...names.map(name => [name, false]), ["other", true]]);
 });
 
 // Ways to fail: a drawing key that a return refuses, or one of another wallet, goes into a
