@@ -1980,8 +1980,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   // chooses it from New post; one who cannot gets it straight away. Once up,
   // only closing it, leaving the page or a changed session takes it down.
   const [liveChosen, setLiveChosen] = createSignal(false);
-  /** What the host typed for a live, while they look at another kind of post. */
-  const [liveTitle, setLiveTitle] = createSignal<{ authorId: string; text: string }>();
+  /** What the host typed for a live, while they look at another kind of post.
+   * It belongs to their session: a replaced one starts empty. */
+  const [liveTitle, setLiveTitle] = createSignal<{ csrf: string; text: string }>();
   createEffect(
     () => view() === "publish",
     (publishing) => {
@@ -3280,8 +3281,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                       onClose={closeBroadcast}
                       kinds={liveKinds}
                       typedTitle={{
-                        read: () => (liveTitle()?.authorId === host.authorId ? liveTitle()!.text : ""),
-                        keep: (text) => setLiveTitle({ authorId: host.authorId, text }),
+                        read: () => (liveTitle()?.csrf === host.csrf ? liveTitle()!.text : ""),
+                        keep: (text) => setLiveTitle({ csrf: host.csrf, text }),
                       }}
                       signIn={() => void startFreshSignIn()}
                       csrf={() => session()?.csrf ?? ""}

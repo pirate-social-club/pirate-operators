@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [types, tests-1, tests-2, tests-3, home, community-1, community-2, live-rest, owner-ui]
+        part: [types, web, community-1, community-2, live-rest]
     defaults: { run: { working-directory: apps/web } }
     steps:
       - uses: actions/checkout@v4
