@@ -26,7 +26,7 @@ test("a community's song over the daily number waits, stops nobody else and goes
     assert.equal((await drive(s.f, other.jobId, 1)).phase, "published");
     // At its community it waits at the same step, like any song the service has
     // not answered yet: it has not ended, and nothing of it is pinned or posted.
-    const waiting = await drive(s.f, over.jobId, 0, 3);
+    const waiting = await drive(s.f, over.jobId, 0, 3) as Awaited<ReturnType<typeof drive>> & { error_code: string | null };
     assert.deepEqual([waiting.phase, waiting.error_code, JSON.parse(waiting.progress_json).resumePhase], ["uncertain", "catalog_pending", "catalog_reserve"]);
     assert.deepEqual(await waits(s, over.id), ["queued", undefined, false]);
     // It takes no place among the songs that are woken each minute.
