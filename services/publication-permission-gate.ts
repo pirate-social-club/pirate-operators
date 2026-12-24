@@ -97,11 +97,12 @@ export async function permissionGate(
     if (!waiting && step.startsWith("pin_")) return null;
   }
   // An upload prepared or sent before the renewal has money of its own to settle.
-  const unsettled = operations.some((row) =>
+  // Under an earlier configuration no step can settle anything: each refuses the
+  // song before it asks. So whatever is open is ended with it, and the sweep then
+  // cancels its catalog request and removes its early files.
+  const unsettled = !outdated && operations.some((row) =>
     (permission === "revised" || (row.step.startsWith("pin_") && step !== "catalog_reserve")) &&
     row.status !== "planned" && row.status !== "confirmed");
-  // Its owner's window says nothing about a request that is still open.
-  if (outdated && unsettled) return goOn();
   if (permission !== "ended" && !unsettled) {
     const code = permission === "revised" ? CONFIGURATION_OUTDATED : PERMISSION_RENEWED;
     // Ending a song is final, so the renewal must be the owner's own.
@@ -111,7 +112,7 @@ export async function permissionGate(
       ports.db
         .prepare(
           `UPDATE publication_jobs SET phase='failed',error_code=?,lease_token=NULL,lease_until=0,updated_at=?,revision=revision+1
-           WHERE job_id=? AND revision=? AND phase=? AND lease_until<=? AND NOT ${permission === "revised" ? BEGUN : step === "catalog_reserve" ? SIGNED : UNSETTLED}`,
+           WHERE job_id=? AND revision=? AND phase=? AND lease_until<=? AND NOT ${outdated ? SIGNED : permission === "revised" ? BEGUN : step === "catalog_reserve" ? SIGNED : UNSETTLED}`,
         )
         .bind(code, now, job.job_id, job.revision, job.phase, now),
       // What was never begun is closed. Anything begun keeps its own record.

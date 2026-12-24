@@ -17,6 +17,7 @@ import { publishingAttachment } from "../deploy/linux/web2-publishing-attachment
 import type { Web2RuntimeBindingInputs, Web2RuntimeBindingPolicy } from "../deploy/linux/web2-runtime-binding.ts";
 import { linuxWeb2DraftFrom } from "../packages/community-setup/linux-web2-profile.ts";
 import { catalogPhaseTransitionStatements } from "../packages/community/catalog-phase-transition.ts";
+import { megaethReadClient } from "../packages/community/chain.ts";
 import { hashJson, hashText, publicId } from "../packages/community/common.ts";
 import { preparePin } from "../packages/community/ipfs.ts";
 import type { OwnerAuthorization } from "../packages/community/owner-authorization.ts";
@@ -75,8 +76,11 @@ async function applySql(db: D1Database, filePath: string) {
   );
 }
 
-test(
-  "openInstalledCommunityStorage resolves >1 MiB (4.2 MB) Branch B web2-binding-intent.json when activation file is empty and preserves attachment digest guards",
+// The first generation stores a file while no safe block has the registration.
+for (const generation of [2, 1] as const) test(
+  generation === 2
+    ? "openInstalledCommunityStorage resolves >1 MiB (4.2 MB) Branch B web2-binding-intent.json when activation file is empty and preserves attachment digest guards"
+    : "a new installation stores a song's file before its registration is safe, and none once its authority has changed",
   { timeout: 120_000 },
   async (t) => {
     const root = await mkdtemp(join(tmpdir(), "p-pin-"));
@@ -355,7 +359,7 @@ test(
       planId,
       installationId,
       durableScope,
-      generation: 2,
+      generation,
       draft: installedDraft,
       releaseArtifactDigest,
       releaseSourceDigest,
@@ -367,8 +371,9 @@ test(
         transactionHash: c.original.transactionHash,
         registrationBlock: "1",
         registrationBlockHash: ("0x" + "1".repeat(64)) as Hex,
-        safeBlock: "1",
-        safeBlockHash: ("0x" + "1".repeat(64)) as Hex,
+        ...(generation === 1
+          ? { includedBlock: String(c.enrolled.receipt.blockNumber), includedBlockHash: c.enrolled.receipt.blockHash }
+          : { safeBlock: "1", safeBlockHash: ("0x" + "1".repeat(64)) as Hex }),
         observedAt: String(nowSec),
         configurationRevision: config.configurationRevision,
         configurationSha256: canonicalDigest(config),
@@ -385,7 +390,7 @@ test(
       installationId,
       directoryInstallationId: c.profile.installationId,
       communityId: c.profile.communityId,
-      generation: 2,
+      generation,
       issuedAt: Date.now() - 60_000,
       expiresAt: Date.now() + 3_600_000,
       hostFingerprint,
@@ -443,7 +448,7 @@ test(
       bootstrapArtifactDigest: releaseArtifactDigest,
       bootstrapSourceDigest: releaseSourceDigest,
       installationId,
-      generation: 2,
+      generation,
       issuedAt: Date.now() - 60_000,
       expiresAt: Date.now() + 3_600_000,
       origin: deployment.origin,
@@ -655,7 +660,8 @@ test(
         lease,
         now: () => Date.now(),
         chain: {
-          client: c.client,
+          // Through the gateway, which can hold the safe block back.
+          client: megaethReadClient(undefined, deployment.rpcUrl),
           send: chainIpfsTransport,
           now: () => BigInt(Math.floor(Date.now() / 1000)),
           maxSafeBlockAgeSeconds: BigInt(deployment.freshness.maxSafeBlockAgeSeconds),
@@ -886,6 +892,7 @@ test(
 
     // 1. Positive path: empty activation file + ~4.2 MB web2-binding-intent.json resolves
     //    the publishing attachment and completes the real audio pin over the Unix socket.
+    if (generation === 1) await c.holdSafe(BigInt(c.enrolled.receipt.blockNumber) - 1n);
     const pinReply = await sendSignedPin("/v1/owner-releases/pin", "release_pin", "audio");
     assert.equal(
       pinReply.status,
@@ -918,6 +925,14 @@ test(
     assert.equal(statusReply.status, 200, JSON.stringify(statusReply.body));
     assert.equal((statusReply.body.result as { state: string }).state, "confirmed");
     assert.equal(filebaseAdds, 1, "status check must not trigger a second Filebase add");
+
+    if (generation === 1) {
+      await c.nextRevision();
+      const refused = await sendSignedPin("/v1/owner-releases/pin", "release_pin", "lyrics");
+      assert.equal(refused.status, 503, JSON.stringify(refused.body));
+      assert.equal(filebaseAdds, 1, "nothing is stored under a configuration the owner did not sign for this plan");
+      return;
+    }
 
     // 2. Existing guard: mismatched publishingAttachment.digest on >4.1 MB intent file is refused.
     const mismatchedIntent = buildIntentBody({

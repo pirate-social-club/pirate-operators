@@ -11,8 +11,8 @@ import { preparedOperation } from "../packages/community/publication.ts";
 import {
   preparePosting,
   reconcilePosting,
-  retireUnsentHideFee,
-  unsentHideNonce,
+  retireUnsentVideoFee,
+  unsentVideoNonce,
   type PostingPorts,
 } from "../packages/community/publication-posting.ts";
 import type { ExternalOperation } from "../packages/community/publication-store.ts";
@@ -113,7 +113,7 @@ export async function finishHideRetirement(
     "video_hide_history_changed",
     409,
   );
-  await retireUnsentHideFee(
+  await retireUnsentVideoFee(
     {
       ...last.operation,
       step: "publication",
@@ -252,7 +252,7 @@ export async function replaceFailedHide(
     )
       await restBeforeNextHide(service, record, "video_hide_revert_limit");
   } else {
-    await unsentHideNonce(operation, ports, current.retryAt);
+    await unsentVideoNonce(operation, ports, current.retryAt);
   }
   if (history.length >= MAX_PRIOR_HIDES)
     await restBeforeNextHide(service, record, "video_hide_attempt_limit");
@@ -375,7 +375,7 @@ export async function replaceOutdatedHide(
     else {
       // Either another transaction owns its nonce, or it is still open. Then
       // freeOutdatedNonce brings it to a receipt first.
-      await unsentHideNonce(operation, earlier, current.retryAt);
+      await unsentVideoNonce(operation, earlier, current.retryAt);
       reason = "unsent";
     }
   }

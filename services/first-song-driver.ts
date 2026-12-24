@@ -7,6 +7,7 @@ import type { OwnerVerification } from "../packages/community/owner-authorizatio
 import { catalogOwner } from "../packages/community/owner-policy.ts";
 import { catalogPublication, type CatalogPublicationPorts } from "../packages/community/catalog-publication.ts";
 import { catalogObligation } from "../packages/community/catalog-outbox.ts";
+import { reservationReceipt } from "../packages/recognition/reservation-receipt.ts";
 import {
   canonicalPosting,
   canonicalPublication,
@@ -193,6 +194,29 @@ export async function verifyMinedCatalogConfirmWithinOwnerWindow(input: {
     "owner_authorization_outside_window",
     403,
   );
+}
+/** Whether the catalogue has already committed this song to this very post, and
+ * the network has moved the post to another block since. The service compares the
+ * block too and would refuse it, so its signed answer, which the site verified
+ * and kept, stands. The new receipt was read from the chain before (replaced-posts.ts). */
+async function keptCatalogCommit(db: D1Database, jobId: string, result: OperationResult) {
+  const post = await db
+    .withSession("first-primary")
+    .prepare("SELECT operation_id,prepared_json,result_json FROM external_operations WHERE job_id=? AND step='publication' AND status='confirmed'")
+    .bind(jobId)
+    .first<{ operation_id: string; prepared_json: string; result_json: string }>();
+  if (!post) return false;
+  const kept = await catalogObligation(db, jobId);
+  if (kept.state !== "complete" || !kept.posting_json || !kept.promotion_receipt_json ||
+    kept.chain_receipt_json === post.result_json) return false;
+  const posting = object(JSON.parse(kept.posting_json)),
+    { replay } = JSON.parse(post.prepared_json) as { replay: { transactionHash?: string } },
+    receipt = reservationReceipt(object(JSON.parse(kept.promotion_receipt_json)).payload);
+  return posting.operationId === post.operation_id && posting.transactionHash === replay.transactionHash &&
+    receipt.state === "committed" && receipt.postingSha256 === hashJson(posting) &&
+    receipt.reservationId === kept.reservation_id && receipt.intentSha256 === kept.intent_sha256 &&
+    result.value.reservationId === receipt.reservationId && result.value.intentSha256 === receipt.intentSha256 &&
+    result.value.recordingId === receipt.recordingId && result.value.publicationSha256 === receipt.publicationSha256;
 }
 /** Limits a new owner reservation to the window both owner records allow. */
 export function ownerSpendingCondition(
@@ -553,6 +577,7 @@ export function firstSongDriver(
     },
     async validate(operation, result,job) {
       const input = await load(operation);
+      if (operation.step === "catalog_confirm" && await keptCatalogCommit(ports.db, operation.job_id, result)) return;
       if (operation.step === "catalog_confirm")
         await authorizeExpiredCatalogConfirm(operation);
       if (operation.step === "catalog_reserve" || operation.step === "catalog_confirm") {

@@ -71,7 +71,7 @@ export interface StoredPost {
 async function outdatedPosts(ports: PostingPorts) {
   const { communityId, configurationRevision } = ports.config;
   const db = ports.db.withSession("first-primary");
-  const present = await tables(ports);
+  const present = await postTables(ports);
   const songs = await db
     .prepare(
       `SELECT 'song' AS kind,e.job_id AS id,e.operation_id,e.request_hash,e.prepared_json
@@ -132,7 +132,7 @@ async function outdatedPosts(ports: PostingPorts) {
 /** A song can be posted and confirmed in the ordinary way and still have an open
  * catalogue entry when the configuration changes. Its author is told the same. */
 async function markPostedSongs(ports: PostingPorts) {
-  if (!(await tables(ports)).has("publication_catalog_obligations")) return;
+  if (!(await postTables(ports)).has("publication_catalog_obligations")) return;
   const { communityId, configurationRevision } = ports.config;
   await ports.db
     .prepare(
@@ -148,7 +148,7 @@ async function markPostedSongs(ports: PostingPorts) {
     .run();
 }
 
-async function tables(ports: PostingPorts) {
+export async function postTables(ports: Pick<PostingPorts, "db">) {
   const { results } = await ports.db
     .withSession("first-primary")
     .prepare(
@@ -242,7 +242,7 @@ export async function stored(post: StoredPost, ports: PostingPorts, danceVerifie
   };
 }
 
-async function receiptOf(ports: PostingPorts, hash: Hex) {
+export async function receiptOf(ports: Pick<PostingPorts, "client">, hash: Hex) {
   try {
     return await ports.client.getTransactionReceipt({ hash });
   } catch (error) {
@@ -252,7 +252,7 @@ async function receiptOf(ports: PostingPorts, hash: Hex) {
 }
 
 /** The hold stays in the window in which it was made, also after a renewal. */
-async function heldFee(post: StoredPost, ports: PostingPorts, maximumFee: string) {
+export async function heldFee(post: StoredPost, ports: PostingPorts, maximumFee: string) {
   insist(ports.ownerGrant, "video_publisher_unavailable", 503);
   const current = ownerBudgetKey(ports.ownerGrant, "post_fee_wei");
   const { results } = await ports.db
@@ -293,7 +293,7 @@ async function heldFee(post: StoredPost, ports: PostingPorts, maximumFee: string
 
 /** Every signed post is kept in exactly one place. Anything else is refused. */
 async function recordsOf(ports: PostingPorts, hash: Hex) {
-  const present = await tables(ports);
+  const present = await postTables(ports);
   const inMedia = (key: string) =>
     `(SELECT count(*) FROM community_media WHERE json_extract(
        json_extract(body,'$.videoPost.${key}.prepared_json'),'$.replay.transactionHash')=?1)`;
@@ -313,11 +313,11 @@ async function recordsOf(ports: PostingPorts, hash: Hex) {
     .first<number>("n");
 }
 
-type StoredTransaction = Awaited<ReturnType<typeof stored>>;
+export type StoredTransaction = Awaited<ReturnType<typeof stored>>;
 
 /** How the transaction ended and what it cost. Absence proves nothing, so this
  * is null until a receipt at a confirmed block says so. */
-async function outcome(tx: StoredTransaction, ports: PostingPorts, head: bigint) {
+export async function outcome(tx: StoredTransaction, ports: PostingPorts, head: bigint) {
   const receipt = await receiptOf(ports, tx.hash);
   if (!receipt || receipt.blockNumber > head) return null;
   const { transaction } = await canonicalReceiptTransaction(ports.client, {
@@ -350,7 +350,7 @@ const report = (event: string, post: StoredPost, tx: StoredTransaction, more: ob
     }),
   );
 
-async function settle(post: StoredPost, tx: StoredTransaction, ports: PostingPorts, cost: bigint) {
+export async function settle(post: StoredPost, tx: StoredTransaction, ports: PostingPorts, cost: bigint) {
   const held = await heldFee(post, ports, tx.maximumFee);
   if (held) await settleBudget(ports.db, post.operation_id + ":fee", [held.key], cost.toString());
 }
@@ -475,6 +475,8 @@ export async function resendStored(
   reason: string,
   /** Reads the facts anew, as the very last thing before the send. */
   decideAgain: () => Promise<ResendDecision>,
+  /** It was confirmed before, so its fee may be settled. It is not held twice. */
+  replaced = false,
 ) {
   const { client, db } = ports;
   const address = ports.config.publisher;
@@ -499,11 +501,10 @@ export async function resendStored(
   // claims this one below, once nothing else can still stop the send.
   if (owner !== tx.hash && (owner || !tx.guarded)) return;
   insist((await recordsOf(ports, tx.hash)) === 1, "publication_nonce_record_ambiguous", 503);
-  if (
-    post.kind !== "dance" &&
-    (await heldFee(post, ports, tx.maximumFee))?.status !== "reserved"
-  )
-    return;
+  if (post.kind !== "dance") {
+    const fee = await heldFee(post, ports, tx.maximumFee);
+    if (fee?.status !== "reserved" && !(replaced && fee?.status === "settled")) return;
+  }
   if (await receiptOf(ports, tx.hash)) return;
   try {
     await client.getTransaction({ hash: tx.hash });
@@ -565,6 +566,45 @@ export async function resendStored(
   }
 }
 
+/** The confirmed head, and the configuration the Directory has there. */
+export async function presentRevision({ client, profile, config }: PostingPorts) {
+  const head = await verifiedPostsHead(client, profile, config);
+  const community = await client.readContract({
+    address: config.directory,
+    abi: directoryAbi,
+    functionName: "getCommunity",
+    args: [config.communityId],
+    blockNumber: head,
+  });
+  return { head, present: BigInt(community.configurationRevision) };
+}
+
+export async function decideResend(
+  tx: StoredTransaction,
+  present: bigint,
+  ports: PostingPorts,
+  now: number,
+  replaced = false,
+) {
+  let permission: PostingPorts["ownerGrant"];
+  try {
+    // Checks the owner's signature and its window on the chain's state.
+    insist(ports.beforeBroadcast, "owner_authorization_outside_window", 403);
+    await ports.beforeBroadcast({} as ExternalOperation);
+    permission = ports.ownerGrant;
+  } catch (error) {
+    if (!(error instanceof CommunityError && error.code === "owner_authorization_outside_window"))
+      throw error;
+  }
+  return resendDecision({
+    signedRevision: tx.revision,
+    presentRevision: present,
+    permission,
+    now: Math.floor(now / 1000),
+    replaced,
+  });
+}
+
 /** A nonce belongs to one signed transaction for ever. If that one was lost and
  * the configuration then changed, nobody can post any more: it cannot succeed,
  * and nothing else may use its nonce. Sending the same bytes again lets the
@@ -595,35 +635,9 @@ export async function freeOutdatedNonce(
     }
   }
   if (posts.length) {
-    const read = async () => {
-      const head = await verifiedPostsHead(client, ports.profile, config);
-      const community = await client.readContract({
-        address: config.directory,
-        abi: directoryAbi,
-        functionName: "getCommunity",
-        args: [config.communityId],
-        blockNumber: head,
-      });
-      return { head, present: BigInt(community.configurationRevision) };
-    };
-    const decide = async (tx: StoredTransaction, present: bigint) => {
-      let permission: PostingPorts["ownerGrant"];
-      try {
-        // Checks the owner's signature and its window on the chain's state.
-        insist(ports.beforeBroadcast, "owner_authorization_outside_window", 403);
-        await ports.beforeBroadcast({} as ExternalOperation);
-        permission = ports.ownerGrant;
-      } catch (error) {
-        if (!(error instanceof CommunityError && error.code === "owner_authorization_outside_window"))
-          throw error;
-      }
-      return resendDecision({
-        signedRevision: tx.revision,
-        presentRevision: present,
-        permission,
-        now: Math.floor(clock() / 1000),
-      });
-    };
+    const read = () => presentRevision(ports);
+    const decide = (tx: StoredTransaction, present: bigint) =>
+      decideResend(tx, present, ports, clock());
     const { head, present } = await read();
     // The one that holds the open nonce comes first. The others take turns.
     const next = await client.getTransactionCount({ address: config.publisher, blockTag: "latest" });

@@ -174,6 +174,8 @@ export async function web2SongChain(recognition: RecognitionProfile, options: {c
         if (heldSafe) for (const call of Array.isArray(calls) ? calls : [calls]) {
           if (call.method === "eth_getBlockByNumber" && String(call.params?.[0]) === "safe")
             call.params![0] = heldSafe;
+          if (call.method === "eth_getTransactionCount" && String(call.params?.[1]) === "safe")
+            call.params![1] = heldSafe;
           const at = call.params?.[1] as unknown;
           if (!lagging || call.method !== "eth_call") continue;
           if (typeof at === "string" && at.startsWith("0x") && BigInt(at) > BigInt(heldSafe))
