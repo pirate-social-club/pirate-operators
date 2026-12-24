@@ -1,11 +1,14 @@
 // A paid Live of 75 one-second pieces through the real installed routes, in real
-// time: first every chain reply takes 3 s, then the chain fails for a minute.
+// time: first every chain reply takes 3 s, then the chain fails for a minute, a
+// third of it each with HTTP 503 and with the two errors that workerd throws for
+// a connection that is refused, and for one that is dropped or has no address.
 // Real: sign-in, the configuration on a local chain, the paid writer, D1 and R2.
 // Simulated: the storage node, and the purchase, whose stored row is written here.
 //
 // Ways this can fail:
 // - a piece, a playlist, a pulse or a viewer waits for the chain, so the Live
 //   falls behind and the page gives pulses up after its 4 s;
+// - a failure in words that no list knows counts as a refusal and ends it;
 // - every request reads the chain, or each one tries again while it fails;
 // - a host whose right was taken away, or a site nobody could check for longer
 //   than five minutes, goes on;
@@ -66,7 +69,7 @@ test("a running Live keeps up with a slow and with a failing chain", { timeout: 
     { env, db } = f.application, { chain } = f,
     background = new Set<Promise<unknown>>(),
     originalFetch = globalThis.fetch, node = storageNode();
-  let readings = 0, later = 0;
+  let readings = 0, later = 0, connection = "";
   t.after(async () => {
     await Promise.allSettled([...background]);
     globalThis.fetch = originalFetch;
@@ -77,6 +80,7 @@ test("a running Live keeps up with a slow and with a failing chain", { timeout: 
     if (url.startsWith(NODE)) return node(new Request(input, init));
     // Every reading of the configuration begins with the safe block.
     if (typeof init?.body === "string" && init.body.includes('"safe"')) readings++;
+    if (connection && typeof init?.body === "string" && init.body.includes('"jsonrpc"')) throw new Error(connection);
     return originalFetch(input, init);
   };
   t.mock.method(console, "warn", () => {});
@@ -144,7 +148,12 @@ test("a running Live keeps up with a slow and with a failing chain", { timeout: 
   for (let second = 1; second <= PIECES; second++) {
     await pause(Math.max(0, began + second * 1_000 - performance.now()));
     if (second === 11) chain.unavailable(true);
-    if (second === 71) chain.unavailable(false);
+    if (second === 31) connection = "Network connection lost.";
+    if (second === 51) connection = "internal error; reference = 0123456789abcdef";
+    if (second === 71) {
+      connection = "";
+      chain.unavailable(false);
+    }
     // As the page does it: a playlist goes once its piece has been taken.
     ask(second, "piece", async () => {
       const piece = await put(`segment-${second}.m4s`, `piece ${second}`);
