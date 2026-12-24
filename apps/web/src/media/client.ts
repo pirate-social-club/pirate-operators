@@ -79,7 +79,7 @@ const messages: Record<string, string> = {
   media_capacity_full:
     "There’s no room for another video. Remove one in Settings, or try later.",
   media_capacity_full_unfinished:
-    "You have too many unfinished videos. Finish one, or try later.",
+    "You have too many unfinished videos. Withdraw one in Settings, Your videos.",
   media_capacity_full_community:
     "Too many videos are being posted here. Try later.",
   media_capacity_full_today:

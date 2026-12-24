@@ -316,6 +316,10 @@ export function DanceRecorderPanel(props: {
       };
     if (missingOriginal()) return;
     if (offline(error)) return CONNECTION_LOST;
+    // Settings lists no dance clips. Each frees its place two days after it was
+    // started (UNSUBMITTED_TTL_MS).
+    if (error instanceof MediaHttpError && error.code === "media_capacity_full_unfinished")
+      return { tone: "recoverable", title: "Couldn’t save your dance", line: "You have too many unfinished dances. Try again in 2 days.", action: "Try again" };
     if (error instanceof MediaHttpError && error.code.startsWith("media_capacity_full"))
       return { tone: "recoverable", title: "Couldn’t save your dance", line: mediaErrorText(error.code), action: "Try again" };
     if (finished()) return;
