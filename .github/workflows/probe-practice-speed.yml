@@ -1,0 +1,40 @@
+name: probe-practice-speed
+on:
+  push:
+    branches: ['probe/practice-speed-*-20261224']
+permissions:
+  contents: read
+jobs:
+  types:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - &node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            apps/web/package-lock.json
+            apps/community-wizard/package-lock.json
+      - &deps
+        run: |
+          npm ci --ignore-scripts & a=$!
+          npm ci --ignore-scripts --prefix apps/web & b=$!
+          npm ci --ignore-scripts --prefix apps/community-wizard & c=$!
+          wait $a; wait $b; wait $c
+      - run: npx tsc --noEmit
+      - run: npm run typecheck
+        if: always()
+        working-directory: apps/web
+      - run: npm test
+        if: always()
+        working-directory: apps/web
+      - run: npm run test:components
+        if: always()
+        working-directory: apps/web
+      - run: npm run build && cat dist/budget.json
+        if: always()
+        working-directory: apps/web
