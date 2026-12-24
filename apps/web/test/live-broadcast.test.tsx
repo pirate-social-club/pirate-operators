@@ -27,6 +27,21 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+/** The camera opens only after this. */
+async function giveTitle(host: HTMLElement) {
+  const title = await vi.waitFor(() => {
+    flush();
+    const input = host.querySelector<HTMLInputElement>('input[aria-label="Live title"]');
+    expect(input).toBeTruthy();
+    return input!;
+  });
+  title.value = "Studio";
+  title.dispatchEvent(new Event("input", { bubbles: true }));
+  flush();
+  [...host.querySelectorAll("button")].find(row => row.textContent?.trim() === "Continue")!.click();
+  flush();
+}
+
 async function advance(ms = 0) {
   await vi.advanceTimersByTimeAsync(ms);
   flush();
@@ -922,6 +937,9 @@ test("flip camera is disabled until the initial preview resolves, preventing con
   const host = document.body.appendChild(document.createElement("div"));
   dispose = render(() => <LiveBroadcastFlow ports={ports} onClose={() => {}} />, host);
   await advance();
+  expect(openPreview).not.toHaveBeenCalled();
+  await giveTitle(host);
+  await advance();
 
   const flipButton = host.querySelector<HTMLButtonElement>('button[aria-label="Flip camera"]')!;
   expect(flipButton.disabled).toBe(true);
@@ -969,6 +987,8 @@ test("when neither camera can be opened in the preview, the kept microphone is s
 
   const host = document.body.appendChild(document.createElement("div"));
   dispose = render(() => <LiveBroadcastFlow ports={ports} onClose={() => {}} />, host);
+  await advance();
+  await giveTitle(host);
   await advance();
   host.querySelector<HTMLButtonElement>('button[aria-label="Flip camera"]')!.click();
   await advance();
@@ -1532,6 +1552,7 @@ test("a camera that is missing or in use is not taken for a refusal", async () =
       endBroadcast: unavailable, uploadFile: unavailable, startCapture: unavailable,
     };
     dispose = render(() => <LiveBroadcastFlow ports={failing} onClose={() => {}} />, host);
+    await giveTitle(host);
     await vi.waitFor(() => {
       flush();
       expect(host.textContent).toContain(heading);
@@ -1549,6 +1570,7 @@ test("a browser with no camera access says so instead of failing while setup is 
     endBroadcast: unavailable, uploadFile: unavailable, startCapture: unavailable,
   };
   dispose = render(() => <LiveBroadcastFlow ports={ports} onClose={() => {}} />, host);
+  await giveTitle(host);
   await vi.waitFor(() => {
     flush();
     expect(host.textContent).toContain("Camera is off");

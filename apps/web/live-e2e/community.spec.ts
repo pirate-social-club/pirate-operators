@@ -86,14 +86,15 @@ test("phone Live uses the full composer viewport", async ({ page }) => {
   await expect(composer).toBeVisible();
   expect(await composer.boundingBox()).toMatchObject({ x: 16, width: 358 });
   await page.getByRole("button", { name: "Live", exact: true }).click();
+  const full = { x: 0, y: 0, width: 390, height: 844 };
+  const naming = page.locator("[data-live-title]");
+  await expect(naming).toBeVisible();
+  expect(await naming.boundingBox()).toMatchObject(full);
+  await page.getByLabel("Live title").fill("Phone live");
+  await page.getByRole("button", { name: "Continue", exact: true }).click();
   const live = page.locator("[data-live-broadcast]");
   await expect(live).toBeVisible();
-  expect(await live.boundingBox()).toMatchObject({
-    x: 0,
-    y: 0,
-    width: 390,
-    height: 844,
-  });
+  expect(await live.boundingBox()).toMatchObject(full);
   expect(await page.evaluate(() => document.documentElement.scrollHeight)).toBe(844);
   await page.screenshot({
     path: test.info().outputPath("live-mobile-full-viewport.png"),

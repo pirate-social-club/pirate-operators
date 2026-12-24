@@ -90,14 +90,16 @@ export function LiveTitle(props: {
           </Show>
         </div>
       </Show>
-      <footer class={props.phone
-        ? "border-t border-border-soft pb-[calc(env(safe-area-inset-bottom)+1rem)] pt-3"
-        : "flex justify-end gap-3 border-t border-border-soft pt-5"}>
-        <Show when={!props.phone}>
-          <Button onClick={() => props.onClose()} type="button" variant="outline">{words.cancel}</Button>
-        </Show>
-        {next()}
-      </footer>
+      <Show when={!props.waiting || !props.phone}>
+        <footer class={props.phone
+          ? "border-t border-border-soft pb-[calc(env(safe-area-inset-bottom)+1rem)] pt-3"
+          : "flex justify-end gap-3 border-t border-border-soft pt-5"}>
+          <Show when={!props.phone}>
+            <Button onClick={() => props.onClose()} type="button" variant="outline">{words.cancel}</Button>
+          </Show>
+          <Show when={!props.waiting}>{next()}</Show>
+        </footer>
+      </Show>
     </form>
   );
 }
