@@ -1,0 +1,57 @@
+name: probe-practice-speed
+on:
+  push:
+    branches: ['probe/practice-speed-*-20261224']
+permissions:
+  contents: read
+jobs:
+  web:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            apps/web/package-lock.json
+      - run: |
+          npm ci --ignore-scripts
+          npm ci --ignore-scripts --prefix apps/web
+          npm ci --ignore-scripts --prefix apps/community-wizard
+      - run: npx tsc --noEmit
+      - run: npm run typecheck
+        if: always()
+        working-directory: apps/web
+      - run: npm test
+        if: always()
+        working-directory: apps/web
+      - run: npm run test:components
+        if: always()
+        working-directory: apps/web
+      - run: harness/ci/install-ci-deps.sh apt --profile playwright-chromium --app-dir apps/web --cache-dir "$RUNNER_TEMP/pw-apt"
+        if: always()
+      - run: harness/ci/install-ci-deps.sh playwright-browser --app-dir apps/web
+        if: always()
+      - name: Measure after
+        if: always()
+        working-directory: apps/web
+        run: |
+          npm run build:live | tail -40
+          npx playwright test --config playwright.live.config.ts --project live --workers 1 practice-speed
+      - run: npx playwright test --config playwright.live.config.ts --project live
+        if: always()
+        working-directory: apps/web
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: web-results
+          path: |
+            apps/web/test-results
+            .local/owner-ui-browser-20261111/results
+          include-hidden-files: true
+          if-no-files-found: warn
