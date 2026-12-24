@@ -183,6 +183,9 @@ export interface MediaRecord extends MediaBinding {
   pinWakes?: number;
   error?: string;
   erasePending?: boolean;
+  /** Set once the removal of its public post has used up its quick attempts.
+   * `until` is when the next one may be signed, absent while one is out. */
+  removalRest?: { times: number; until?: number };
   submissionId?: string;
   submissionBindingCommitment?: string;
   trustedSubmittedAtMs?: number;
