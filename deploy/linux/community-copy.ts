@@ -7,12 +7,12 @@ import { constants } from "node:fs";
 import { lstat, mkdir, open, readdir, readFile, rm, type FileHandle } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
-import { createPrivateKey, createPublicKey, X509Certificate, type KeyObject } from "node:crypto";
+import { createHash, createPrivateKey, createPublicKey, X509Certificate, type KeyObject } from "node:crypto";
 import type { Writable } from "node:stream";
 import { backup, DatabaseSync } from "node:sqlite";
 import { AGENT, APPROVED_INPUTS, asksForApproval, databaseBytes, NEEDED_TO_POST, DATABASES, FILES, leftOutReason, NEEDED_KEYS, NEEDED_RECORDS, RENEWED, type CopyRoot } from "./community-copy-files.ts";
 import { copyWriter, databaseWhole, REPORT } from "./community-copy-format.ts";
-import { returnedJournal } from "./community-return-files.ts";
+import { returnedActivation, returnedJournal, returnedPublishing } from "./community-return-files.ts";
 import { privateDirectory } from "./backend-state.ts";
 import { accountAddress, type HostIdentities } from "./web2-host-keys.ts";
 import { copyNeeds } from "../../packages/community-media/room.ts";
@@ -152,15 +152,15 @@ function keyWhole({ length, address }: { length: number; address?: string }, bod
   if (body.length !== length || !address) return body.length === length;
   try { return accountAddress(length === 32 ? Buffer.from("0x" + body.toString("hex")) : body) === address; } catch { return false; }
 }
-async function accountAddresses(setup: string) {
+async function hostIdentities(setup: string) {
   const text = await readFile(join(setup, "public/identities.json"), "utf8").catch(error => {
     if (absent(error)) throw new CopyRefused("copy_record_missing", { path: IDENTITIES });
     throw error;
   });
   try {
-    const { addresses } = JSON.parse(text) as HostIdentities;
+    const identities = JSON.parse(text) as HostIdentities, { addresses } = identities;
     assert((["publisher", "operator", "live-feed"] as const).every(name => /^0x[0-9a-f]{40}$/.test(addresses[name])));
-    return addresses;
+    return identities;
   } catch { throw new CopyRefused("copy_record_damaged", { path: IDENTITIES }); }
 }
 const ISSUER_KEY = "keys/issuer/issuer-ed25519.pkcs8.der", ISSUER_PUBLIC = "keys/issuer/issuer-public.json";
@@ -178,10 +178,20 @@ export function certificateFits(key: Buffer | undefined, certificate: Buffer | u
   try { return new X509Certificate(certificate!).checkPrivateKey(createPrivateKey(key!)); } catch { return false; }
 }
 const REGISTRATION = "state/wizard/web2-wizard-original.json";
+const reads = (use: () => unknown) => { try { use(); return true; } catch { return false; } };
 /** By the reading of the return itself. */
-function registrationReads(record: Buffer | undefined) {
-  try { returnedJournal(record!.toString("utf8")); return true; } catch { return false; }
-}
+const registrationReads = (record: Buffer | undefined) => reads(() => returnedJournal(record!.toString("utf8")));
+/** The other records with which a return stops, and how it or setup reads them. */
+const RETURN_READS: [name: RegExp, read: (body: Buffer, identities: HostIdentities) => unknown][] = [
+  [/^state\/wizard\/web2-signing-sidecar\.json$/, body => returnedPublishing(body.toString("utf8"))],
+  [/^state\/wizard\/web2-activation-sidecar\.json$/, body => returnedActivation(body.toString("utf8"))],
+  [/^setup\/public\/host-[a-f0-9]{16}\/provision\.json$/, body => {
+    const { dns, rpcTransportUrl } = JSON.parse(body.toString("utf8")) as { dns: { serverIpv4: unknown }; rpcTransportUrl: unknown };
+    assert(typeof dns.serverIpv4 === "string" && typeof rpcTransportUrl === "string");
+  }],
+  [/^state\/inputs\/upstream-ca\.crt$/, (body, { upstreamCaSha256 }) =>
+    assert(createHash("sha256").update(body).digest("hex") === upstreamCaSha256)],
+];
 /** The objects that the community's database names and the store's index does not. */
 function notIndexed(application: string, index: Set<string>, now: number) {
   const db = new DatabaseSync(application, { readOnly: true }), gone = new Set<string>();
@@ -300,7 +310,7 @@ export async function writeCommunityCopy(input: {
   }
   await scan();
   await room();
-  const addresses = await accountAddresses(setup);
+  const identities = await hostIdentities(setup), { addresses } = identities;
 
   const writer = copyWriter(input.out, input.site, input.publicKey);
   let count = 0;
@@ -308,6 +318,7 @@ export async function writeCommunityCopy(input: {
   /** Names and paths of keys that are compared with another file, and their bytes as they went into the copy. */
   const compared = new Set([ISSUER_KEY, ISSUER_PUBLIC, REGISTRATION, handshake?.key, handshake?.certificate]), bytes = new Map<string | undefined, Buffer>();
   let attended = false;
+  const unread = new Set<string>();
   const add = (name: string, file: FileHandle) => reading(file, async (length, content) => {
     await writer.file(name, length, content);
     count++;
@@ -335,6 +346,7 @@ export async function writeCommunityCopy(input: {
       }
       if (key && !keyWhole(key, body)) throw new CopyRefused("copy_key_damaged", { path: name });
       for (const id of [name, path]) if (compared.has(id)) bytes.set(id, body);
+      if (RETURN_READS.some(([pattern, read]) => pattern.test(name) && !reads(() => read(body, identities)))) unread.add(name);
       if (AGENT.test(name)) attended ||= asksForApproval(body);
       await writer.file(name, body.length, [body]);
       count++;
@@ -422,6 +434,7 @@ export async function writeCommunityCopy(input: {
         notComplete.push({ object, reason: "it is missing on the server, and nobody can post without it" });
       if (!registrationReads(bytes.get(REGISTRATION)))
         notComplete.push({ object: REGISTRATION, reason: "it is damaged or names no finished registration, and a return stops without one" });
+      for (const object of unread) notComplete.push({ object, reason: "it is damaged, and a return stops with it" });
       // Setup makes this key once. A new one needs a new record at the name.
       if (handshake) {
         const named = (path: string) => path.startsWith(keys + "/") ? "keys" + path.slice(keys.length) : path;
