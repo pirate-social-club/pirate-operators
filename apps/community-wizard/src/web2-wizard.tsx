@@ -422,6 +422,8 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
       return false;
     }
     setBusy(true);
+    // The work can show another page before it fails.
+    const asked = shownPage();
     try {
       setSnapshot(await work());
       return true;
@@ -444,7 +446,6 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
       const speechBlocked = stopped.code === "web2_speech_credential_required" || stopped.code === "web2_speech_check_required";
       const storageBlocked = stopped.code === "web2_storage_check_required";
       if (stopped.code === "web2_signed_home_required") stopped.detail = stopped.message;
-      const asked = shownPage();
       // Do not offer a retry while the state read can still resolve the failure.
       const nextFailure: Failure | null = e instanceof WalletError
         ? { kind: "approval", error: e.kind, step: asked?.page === "approve" ? asked.kind : undefined }
@@ -735,6 +736,31 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     } catch (error) {
       if ((error as { code?: string } | null)?.code === "web2_activation_transaction_required") return null;
       throw error;
+    }
+  }
+
+  const [checkingSent, setCheckingSent] = createSignal(false);
+  /** MOSS says "cancelled" whenever its window closes, also when the transaction
+   * is on its way. So the chain is read for a while before it is asked again. */
+  async function awaitSentActivation(): Promise<Web2Snapshot | null> {
+    const until = Date.now() + SENT_ACTIVATION_LOOK_MS;
+    setCheckingSent(true);
+    try {
+      for (;;) {
+        try {
+          const finished = await finishSentActivation();
+          if (finished || Date.now() >= until) return finished;
+        } catch (error) {
+          // Found and confirming: the page waits for it. Another fault says nothing yet.
+          if (isActivationPendingError(error) || Date.now() >= until) throw error;
+          const fresh = await api.state();
+          if (fresh.view.activation?.transactionHash || fresh.view.activation?.live) return fresh;
+          setSnapshot(fresh);
+        }
+        await new Promise((resolve) => setTimeout(resolve, OBSERVE_MS));
+      }
+    } finally {
+      setCheckingSent(false);
     }
   }
 
@@ -1506,6 +1532,8 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   /** How long the one status read after a lost registration reply is asked
    * again while the service answers with a temporary failure. */
   const STATUS_REREAD_BUDGET_MS = 60_000;
+  /** Sending takes seconds. Once included, the server's read finds it at once. */
+  const SENT_ACTIVATION_LOOK_MS = 30_000;
   const rereadSince = new Map<string, number>();
   /** When this page entered each bounded step. */
   const observedSince = new Map<string, number>();
@@ -1584,6 +1612,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     const v = view()!;
     const next = nextStage();
     if (installing()) return { page: "wait", kind: "installing" };
+    if (checkingSent()) return { page: "wait", kind: "activating-activities", line: "Checking whether it was sent." };
     // While the server works on a step, show its wait and start nothing new.
     if (v.busy && next.page !== "live")
       return {
@@ -1889,7 +1918,9 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
           } catch (unfinished) {
             let finished: Web2Snapshot | null;
             try {
-              finished = await finishSentActivation();
+              finished = unfinished instanceof WalletError && unfinished.kind === "not-finished"
+                ? await awaitSentActivation()
+                : await finishSentActivation();
             } catch {
               // Not known yet. The page waits and looks again before it offers this.
               setActivationLooked(false);
