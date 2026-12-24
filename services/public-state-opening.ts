@@ -87,6 +87,13 @@ async function open(input: OpeningInput, at: number, expired: () => boolean) {
     },
     state = await loadCheckedState(bucket, directory.communityId, installed);
   if (!state || expired()) return "nothing" as const;
+  // A node that lags could agree with a file from before the last revision.
+  const { communityId, configurationRevision } = state.configuration.value,
+    newer = await db
+      .prepare("SELECT 1 FROM public_configurations WHERE community_id=? AND revision>? LIMIT 1")
+      .bind(communityId, configurationRevision)
+      .first();
+  if (newer) return "nothing" as const;
   const forget = carryOver(store, state),
     { rows, local, songs, clips } = await fittingState(db, state),
     expected = new Map<string, Expected>();

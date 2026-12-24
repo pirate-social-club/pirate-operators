@@ -170,6 +170,9 @@ async function home(options: Home = {}) {
             publicResults: "unavailable",
             publisher: false,
             ...(options.liveHost ? { liveHost: true } : {}),
+            ...(options.controller && options.controller === options.sessionWallet
+              ? { operator: true }
+              : {}),
           })
         : json(res, { error: "session_required" }, 401);
     if (path === "/api/media/feed") {
