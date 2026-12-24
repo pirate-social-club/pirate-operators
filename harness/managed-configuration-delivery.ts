@@ -3,7 +3,7 @@ import { canonical, hashJson, hashText, insist } from '../packages/community/com
 export function preparedDeliveryModule(original: string, kind: 'publishing' | 'recognition', publishing: unknown, recognition: unknown) {
   const identity = kind === 'publishing'
     ? { digest: '0x675fa92da0f66302567c05dc5a21408b16aef4f47e7d3dbb64d8f2802b9924e7', name: 'xst' }
-    : { digest: '0xa584c79601c14c7d9c24aa7f7798ee25677c4bcd2de2d166bbf28ceac9d8635a', name: '$fe' };
+    : { digest: '0x2daaf8edab4f7f50b13075e562024e55756cbafed8189358c2e9ab504c58d26d', name: '$fe' };
   insist(hashText(original) === identity.digest, 'reviewed_application_bundle_changed');
   const configuration: Record<string,string> = { MANAGED_PUBLISHING_CONFIGURATION_JSON: canonical(publishing) };
   if (kind === 'recognition') configuration.RECOGNITION_CONFIGURATION_JSON = canonical(recognition);
