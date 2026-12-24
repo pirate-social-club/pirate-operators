@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import subprocess
 import time
 
@@ -18,7 +19,6 @@ GIB = 1024 ** 3
 DISK = 8 * GIB  # Bee's own disk. Its cache is limited to about 2 GB of this.
 DISK_LOW = 1 * GIB  # Below this the site sells no Live.
 PROOF = 64 * 1024  # Room for the records of some 300 paid batches.
-SITE_ROOM = {True: 4 * GIB, False: 12 * GIB}  # Left free for the site: installed, or still to be installed.
 MEMORY = 7_300_000 * 1024  # What Linux shows on a server sold with 8 GB.
 RATE = 5  # MB a second, in and out separately. A Live needs far less.
 SYNCED = 12  # Blocks. The site itself refuses a writer that is further behind.
@@ -66,6 +66,17 @@ OnUnitActiveSec=5min
 [Install]
 WantedBy=timers.target
 """
+
+
+def site_room(installed):
+    """Left free for the site: what its setup asks for, from setup's own number."""
+    here = Path(__file__).resolve().parent
+    for folder in (here, here.parent / "linux"):  # As the guide unpacks it, and as the repository has it.
+        file = folder / "web2-host-setup/room.py"
+        if file.is_file():
+            room = runpy.run_path(str(file))
+            return room["RESERVE"] + (0 if installed else room["INSTALL"])
+    raise Stop("setup_room_missing", next="Unpack the writer again with the command in the guide. It brings web2-host-setup/room.py along.")
 
 
 def mount_unit_name(path):
@@ -183,7 +194,7 @@ class OneServer:
                 staged = folder / "bee.img.new"
                 if staged.exists():
                     os.unlink(staged)
-                left = SITE_ROOM[(self.h.system / self.site_units()[0]).exists()]
+                left = site_room((self.h.system / self.site_units()[0]).exists())
                 require(self.h.room(folder) >= DISK + left, "disk_space_insufficient",
                         needs=f"{(DISK + left) // GIB} GiB free: {DISK // GIB} for the writer, the rest for the site")
                 self.h.make_disk(staged)

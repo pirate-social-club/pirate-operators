@@ -105,6 +105,8 @@ export interface CommunityPagesProps {
   /** For the controller: the dances that wait for a review, and how many. */
   onManage?: () => void;
   manageCount?: string;
+  /** For the wallet that pays the prizes: who won, and the payments. */
+  onRewards?: () => void;
   onBack?: () => void;
   /** Set where the community's page is not Home itself. */
   onHome?: () => void;
@@ -490,6 +492,7 @@ export function CommunityPages(props: CommunityPagesProps) {
           canJoin={membership() !== undefined}
           onManage={props.onManage}
           manageCount={props.manageCount}
+          onRewards={props.onRewards}
           createPostBusy={props.busy}
           createPostLabel="Post"
           profileControl={

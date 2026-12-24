@@ -310,6 +310,25 @@ async function fixture(
           : [],
         funding: [],
       });
+    if (path === "/api/operator/rewards/winners")
+      return json({
+        token,
+        decimals: 6,
+        next: null,
+        drawings: [
+          {
+            offerId: "offer_0001",
+            songTitle: "Fixture song",
+            drawnAt: Date.now() - 86400000,
+            winners: [
+              { id: "credit_0003", name: null, wallet: "0x6666…6666", amountAtomic: "90000",
+                state: "unclaimed", claimBy: Date.now() + 86400000 },
+              { id: "credit_0001", name: "nightowl.pirate", wallet: "0x5555…5555", amountAtomic: "90000",
+                state: prepared && !cancelled ? "finish" : "ready", claimBy: null },
+            ],
+          },
+        ],
+      });
     if (path === "/api/operator/rewards/offers") {
       const body = req.postDataJSON();
       expect(body.offerId).toBe(rehearsal.offerId);
@@ -503,6 +522,13 @@ test("operator sees one combined payment and can cancel it before requesting a s
   const f = await fixture(page, true);
   await page.goto(origin + "/operator/rewards");
   await expect(page.getByText(/Unpaid learner winnings: \$0.18/)).toBeVisible();
+  const winners = page.locator("[data-reward-winners]").getByRole("listitem");
+  await expect(winners).toHaveText([
+    /nightowl\.pirate0x5555…5555\$0\.09Ready$/,
+    /0x6666…6666\$0\.09Not claimed yetuntil /,
+  ]);
+  await page.getByRole("button", { name: "Pay winners", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Ready claims", exact: true })).toBeInViewport();
   await expect(
     page.getByText("$0.18 across 2 credits", { exact: true }),
   ).toBeVisible();
@@ -513,6 +539,11 @@ test("operator sees one combined payment and can cancel it before requesting a s
   await expect(
     page.getByRole("heading", { name: "Review payment", exact: true }),
   ).toBeVisible();
+  // Not sent yet: it waits for the owner, and its row leads to the payment.
+  await expect(winners.first()).toHaveText(/Finish payment$/);
+  await winners.first().getByRole("button", { name: "Finish payment", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Recorded payments", exact: true })).toBeFocused();
+  await expect(page.getByRole("heading", { name: "Recorded payments", exact: true })).toBeInViewport();
   await expect(page.getByText(`To: ${address}`, { exact: true })).toBeVisible();
   await expect(
     page.getByRole("button", { name: "Approve in wallet", exact: true }),

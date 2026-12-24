@@ -26,6 +26,8 @@ export function RewardPaymentPanel(props: {
   /** The wallet step reached the service, and its end is not known here. */
   onReplyLost: () => void;
   data: RewardsData;
+  /** The heading of the recorded payments, for what leads there. */
+  heading?: (element: HTMLElement) => void;
   run: (work: () => Promise<void>) => Promise<void>;
   sign?: typeof signRewardPayment;
 }) {
@@ -150,9 +152,11 @@ export function RewardPaymentPanel(props: {
       </Show>
       <Card>
         <CardHeader>
-          <Type as="h2" variant="h3">
-            Recorded payments
-          </Type>
+          <h2 ref={(element) => props.heading?.(element)} tabindex={-1} class="outline-none">
+            <Type as="span" variant="h3">
+              Recorded payments
+            </Type>
+          </h2>
         </CardHeader>
         <CardContent class="flex flex-col gap-5">
           <For each={props.payments}>

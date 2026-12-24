@@ -62,6 +62,9 @@ export interface CommunitySessionView {
   /** Whether this account is the community controller. Display only: every
    * operator route reads the controller again. */
   operator?: true;
+  /** Whether this account pays the prizes, which need not be the controller.
+   * Display only: every /api/operator/rewards route checks the wallet again. */
+  rewardsOperator?: true;
   /** Whether this account is the community controller on a community with
    * private-v2 Dance configured. Display only: POST /api/dance/songs/:postId/switch
    * enforces controller authority and runtime policy on every write. */

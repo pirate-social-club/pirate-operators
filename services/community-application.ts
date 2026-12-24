@@ -182,7 +182,7 @@ import { learningV4Disclosure } from "./learning-policy-v4.ts";
 import { configurationHealth } from "./configuration-health.ts";
 import { publicTelegram } from "../packages/community/public-telegram.ts";
 import { serveInputCapability } from "../packages/community/input-capabilities.ts";
-import { communityReleaseApi } from "./community-release-api.ts";
+import { communityReleaseApi, requireSongRoom } from "./community-release-api.ts";
 import { communityLiveApi, findLiveBroadcastBySlug, isLiveHost, liveHostWallet, liveFeedPosts, requireLiveWriter } from "./community-live.ts";
 import { cleanupExpiredLiveReplayMedia } from "./community-live-retention.ts";
 import { cleanupUnfinishedUploads } from "./unfinished-upload-cleanup.ts";
@@ -1340,6 +1340,27 @@ export function applyStaticAssetHeaders(
   });
 }
 
+/** A file whose name carries its own digest is public and the same for everybody,
+ * so nothing about the installation, the visitor or the chain is asked for it.
+ * It comes only from this release's own list: a name from another release is a
+ * plain 404, never the page and never another file. Undefined: not such a file. */
+export async function releaseFile(
+  request: Request,
+  env: Pick<CommunityEnv, "ASSETS"> & Parameters<typeof headers>[0],
+  origin: string,
+): Promise<Response | undefined> {
+  const url = new URL(request.url);
+  if ((request.method !== "GET" && request.method !== "HEAD") || url.origin !== origin ||
+    !HASHED_STATIC_ASSET_PATH.test(url.pathname)) return undefined;
+  try {
+    const file = await env.ASSETS.fetch(new Request(url.origin + url.pathname, { method: request.method }));
+    return applyStaticAssetHeaders(file, url.pathname, headers(env));
+  } catch (error) {
+    logUnnamedError(request, error);
+    return Response.json({ error: "community_service_unavailable" }, { status: 503, headers: headers(env) });
+  }
+}
+
 type Web2InstalledOriginal = Awaited<ReturnType<typeof web2ApplicationOriginal>>;
 /** The last activation proved for an installation. Its text and the signed
  * original, which nothing can change, decide it alone. */
@@ -2121,7 +2142,7 @@ async function communityFetchBusiness(
       // cancels. Everything else still needs the operator.
       const group = profile.mode === "quicknet-6343";
       const withoutSources = group && (
-        (request.method === "GET" && /^\/api\/rewards\/(?:wallet|credits)$/.test(url.pathname)) ||
+        (request.method === "GET" && /^\/api\/(?:rewards\/(?:wallet|credits)|operator\/rewards\/winners)$/.test(url.pathname)) ||
         /^\/api\/operator\/rewards\/payments\/[^/]+\/(?:outcome|transaction|recover|reconcile|cancel)$/.test(url.pathname));
       const sourcesOptional = url.pathname === "/api/operator/rewards" ||
         url.pathname === "/api/operator/rewards/songs" ||
@@ -2386,15 +2407,15 @@ async function communityFetchBusiness(
       profileResponse.headers.set("server-timing", timing.header());
       return profileResponse;
     }
+    const rewards = () => {
+      try {
+        if (web2) return requirePrivateRewards(env, privatePractice);
+        return env.REWARDS_PROFILE_JSON ? rewardProfile(env.REWARDS_PROFILE_JSON) : null;
+      } catch {
+        return null; // The wallet offers no claims here either.
+      }
+    };
     if (url.pathname === "/api/notifications") {
-      const rewards = () => {
-        try {
-          if (web2) return requirePrivateRewards(env, privatePractice);
-          return env.REWARDS_PROFILE_JSON ? rewardProfile(env.REWARDS_PROFILE_JSON) : null;
-        } catch {
-          return null; // The wallet offers no claims here either.
-        }
-      };
       const listed = await communityNotificationsApi(request, {
         db: env.DB,
         context,
@@ -2500,6 +2521,9 @@ async function communityFetchBusiness(
         ...(liveHost && paidLiveSelected(env) ? { livePaid: true } : {}),
         ...(sessionConfig?.controller.toLowerCase() === session.wallet.toLowerCase()
           ? { operator: true }
+          : {}),
+        ...(rewards()?.operatorWallet === session.wallet.toLowerCase()
+          ? { rewardsOperator: true }
           : {}),
         danceBootstrap,
       };
@@ -3991,6 +4015,8 @@ async function maintainWeb2Community(
     // Not work of its own: it fails while uploads are refused for want of space,
     // so the operator hears of it as of any other fault.
     run("media_space", async () => {
+      // Songs need room on every site, also on one without Dance.
+      await requireSongRoom(() => mediaRoom(env.COMMUNITY_PIN_SERVICE, deployment.origin));
       // Why there is no runtime is told by the job above, not as a full disk.
       const runtime = await web2DanceRuntime(env, deployment, ports, config, provided).catch(() => null);
       await runtime?.requireSpace();

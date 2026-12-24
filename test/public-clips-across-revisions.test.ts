@@ -23,6 +23,7 @@ import { decodeFunctionData, encodeFunctionData, keccak256, parseTransaction, ty
 import { postsAbi } from "../packages/community/post-chain.ts";
 import { VIDEO_PIN_PATH } from "../packages/community-media/video-pin.ts";
 import { communityQueue, communityScheduled } from "../services/community-application.ts";
+import { withMediaRoom } from "./fixtures/media-room.ts";
 import { publishedClips } from "./fixtures/published-clips.ts";
 import { web2Other, web2Publisher } from "./fixtures/web2-first-song-chain.ts";
 
@@ -425,12 +426,12 @@ test("a hide is not touched while the node reports an earlier revision than it w
     { env, db } = f.application;
   t.after(f.close);
   env.COMMUNITY_PIN_SERVICE = {
-    async fetch(request: Request) {
+    fetch: withMediaRoom(async (request) => {
       const body = new Uint8Array(await request.arrayBuffer()),
         length = new DataView(body.buffer).getUint32(0),
         { message } = JSON.parse(new TextDecoder().decode(body.subarray(4, 4 + length)));
       return Response.json(message.action === "pin" ? { retained: message.intent } : { removed: true });
-    },
+    }),
   } as unknown as Fetcher;
   // The hide is signed and its transaction is lost on the way.
   f.chain.dropNextBroadcast();
