@@ -441,7 +441,7 @@ export function KaraokePracticeSurface(props: KaraokePracticeSurfaceProps) {
       <Modal open={askingToStop() && singing()} onOpenChange={setAskingToStop}>
         <ModalContent class="flex flex-col gap-4 md:max-w-sm" hideCloseButton mobileSide="bottom">
           <ModalHeader class="text-center">
-            <ModalTitle>Stop singing?</ModalTitle>
+            <ModalTitle class="pe-0">Stop singing?</ModalTitle>
           </ModalHeader>
           <Button class="w-full" size="lg" onClick={() => setAskingToStop(false)}>
             Keep singing
