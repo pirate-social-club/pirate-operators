@@ -1,7 +1,7 @@
 import { dirname, join } from "node:path";
 import { bytesToHex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
-import { canonical, CommunityError, hashJson, insist } from "../../packages/community/common.ts";
+import { CommunityError, hashJson, insist } from "../../packages/community/common.ts";
 import { parseWeb2ProfileDocument } from "../../packages/community/web2-directory.ts";
 import { communityIpfsTransport } from "../../services/community-deployment-profile.ts";
 import {
@@ -11,8 +11,6 @@ import {
   type SignedRecord,
 } from "./installed-records.ts";
 import {
-  pendingWeb2Activation,
-  pendingWeb2Setup,
   readWeb2HostAdmission,
   readWeb2InstallationDirectory,
   type Web2InstallPlan,
@@ -21,8 +19,6 @@ import type { InstalledArtifactVerificationScope } from "./installed-release.ts"
 import type { Web2RuntimeBindingInputs } from "./web2-runtime-binding.ts";
 import { readVerifiedCompletedWeb2Upgrade } from "./web2-state-preserving-upgrade.ts";
 import type { Web2PublishingAttachment } from "./web2-operator-inputs.ts";
-import { web2PrivatePracticeActivationBody } from "../../packages/community/web2-private-practice-activation.ts";
-import { installedRegistration } from "../../services/installed-registration.ts";
 import { web2PublishingActivationBody } from "../../packages/community/web2-publishing-activation.ts";
 import { openCommunityMediaVault } from "./community-media-bootstrap.ts";
 import { openCommunityPinExecutor } from "./community-publication-pins.ts";
@@ -67,14 +63,11 @@ export async function openInstalledCommunityStorage(
     keyGeneration: storage.keyGeneration,
   });
   const pins = await openCommunityPinExecutor({ ...common, vault });
-  /** What a safe block is known to hold. It never needs to be asked again. */
-  let settled: string | undefined;
   try {
     const listener = await listenCommunityRelease(
       policy.graph.readbackKeyFile,
       policy.origin,
       async (request) => {
-        let first = false;
         const original = async () => {
           await binding.lease.assertHeld();
           const plan = verifyRecord(
@@ -99,7 +92,6 @@ export async function openInstalledCommunityStorage(
             verificationScope,
           });
           const activePlan = upgraded ? upgraded.upgradePlan : plan;
-          first = !upgraded && plan.generation === 1;
           await readWeb2HostAdmission({
             path: policy.currentAdmissionFile,
             trust: binding.trust,
@@ -154,40 +146,11 @@ export async function openInstalledCommunityStorage(
         };
         const { chain, publishing } = binding;
         insist(publishing, "community_pin_grant_unavailable", 503);
-        const profile = parseWeb2ProfileDocument(d.directoryProfile);
-        const firstActivation = async () => {
-          const raw = await readPrivateText(
-            join(dirname(policy.currentAdmissionFile), "web2-private-practice-activation.json"),
-          ).catch((error: NodeJS.ErrnoException) => {
-            if (error.code === "ENOENT") return "";
-            throw error;
-          });
-          return raw ? web2PrivatePracticeActivationBody(
-            verifyRecord(JSON.parse(raw) as SignedRecord<unknown>, binding.trust),
-            selected, policy.privatePracticeTemplate) : undefined;
-        };
-        // While safe is behind the first registration or activation, a file is
-        // stored on the newest block, as the site posts. It must be exactly
-        // what the owner signed for this installation.
-        let inclusion = false;
         const currentConfiguration = async () => {
-          const activation = first ? await firstActivation() : undefined,
-            awaited = activation?.activationTransactionHash ?? "registration";
-          inclusion = first && settled !== awaited &&
-            (await pendingWeb2Setup(chain.client, selected) ||
-              (!!activation && await pendingWeb2Activation(chain.client, activation.activationTransactionHash)));
-          if (!inclusion) settled = awaited;
           const view = await readWeb2InstallationDirectory(
-            { ...chain, initialSetup: inclusion },
-            profile,
-            inclusion ? await installedRegistration(chain.client, profile, selected) : undefined,
+            { ...chain, initialSetup: false },
+            parseWeb2ProfileDocument(d.directoryProfile),
           );
-          if (inclusion) {
-            const signed = selected.draft.configuration;
-            insist(canonical(view.config) === canonical(activation
-              ? { ...signed, configurationRevision: 2, learningRecords: activation.learningRecords }
-              : signed), "community_authority_unavailable", 503);
-          }
           if (view.eligibility.status !== "available") {
             const error = new CommunityError(
               view.eligibility.reason === "safe_block_stale"
@@ -239,8 +202,6 @@ export async function openInstalledCommunityStorage(
                 currentConfiguration,
                 now: () => Number(chain.now()),
                 maxSafeBlockAgeSeconds: chain.maxSafeBlockAgeSeconds,
-                // Asked for each file, after its configuration was read.
-                get setup() { return inclusion; },
               },
             },
           },

@@ -71,8 +71,8 @@ export async function communityReleaseApi(
   ready: () => Promise<ReleaseRuntime>,
   reply: (body: unknown, status?: number) => Response,
   recoverOriginal:()=>Promise<ReleaseRuntime> = ready,
-  /** Whether posts wait until this new community is in a safe block. */
-  postingWaits: () => Promise<boolean> = async () => false,
+  /** Whether jobs wait until this new community is in a safe block. */
+  awaitsSafe: () => Promise<boolean> = async () => false,
   /** Whether the chain has lost a post that was confirmed. */
   postLost: (preparedPost: string) => Promise<boolean> = async () => false,
 ) {
@@ -222,7 +222,7 @@ export async function communityReleaseApi(
     // open: saved, not shown yet, and never to be posted again.
     const posted = (!obligation || obligation.state!=="complete") && await isOutdatedPosted(env.DB,id);
     // Asked only while nothing has started the song: usually that is seconds.
-    const waitsForBlock = !owned.attempts && !owned.error_code && await postingWaits().catch(() => false);
+    const waitsForBlock = !owned.attempts && !owned.error_code && await awaitsSafe().catch(() => false);
     // The network replaced the block of its post. The site sends it again, so
     // for its author the song is being posted, and nothing is asked of them.
     if (owned.post_json && !["failed", "held"].includes(owned.phase) &&

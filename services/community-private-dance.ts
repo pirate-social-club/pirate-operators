@@ -548,9 +548,7 @@ export function createPrivatePracticeDance(input:{db:D1Database;bucket:R2Bucket;
   verdictPublisher?:DancePrivateVerdictPublisher;
   /** Local-verification-only opt-in for simulated verdict publication; never set in production wiring. */
   allowLocalSimulatedVerdictPublisher?:boolean;
-  current?:()=>Promise<void>;enqueue(job:PrivateMediaJob,options?:{delaySeconds:number}):Promise<void>;now?:()=>number;
-  /** Whether the last configuration read stands on a block that is not safe yet. */
-  onInclusion?:()=>boolean}) {
+  current?:()=>Promise<void>;enqueue(job:PrivateMediaJob,options?:{delaySeconds:number}):Promise<void>;now?:()=>number}) {
   const capturedConfig=structuredClone(input.config);
   const ensureReference = input.verdictPublisher?.ensureReference
     ? (ref: Parameters<NonNullable<DancePrivateVerdictPublisher["ensureReference"]>>[0]) =>
@@ -566,8 +564,6 @@ export function createPrivatePracticeDance(input:{db:D1Database;bucket:R2Bucket;
     allowLocalSimulatedVerdictPublisher:input.allowLocalSimulatedVerdictPublisher,
     onRoutineReady:async media=>{
       await input.current?.();
-      // The video is posted. Its Dance reference stays pending for the sweep.
-      insist(!media.videoPost || !input.onInclusion?.(),"community_registration_confirming",503);
       const projected=await projectReadyMediaRoutineSelection({
         db:input.db,config:capturedConfig,reads:input.reads,
         currentConfiguration:input.currentConfiguration ?? (async ()=>structuredClone(capturedConfig)),

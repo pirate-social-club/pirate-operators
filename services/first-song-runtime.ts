@@ -141,7 +141,6 @@ export function ownerSongRuntime(
   managedReady: (grant: OwnerBudgetGrant) => Promise<boolean> = (grant) =>
     managedOwnerReleaseConfigured(env, grant, deployment),
   deployment: CommunityDeploymentProfile = firstSong,
-  onInclusion?: () => boolean,
 ): FirstSongDriverPorts {
   insist(
     /^0x[0-9a-fA-F]{64}$/.test(env.COMMUNITY_PUBLISHER_PRIVATE_KEY) &&
@@ -220,8 +219,6 @@ export function ownerSongRuntime(
       client: managedChainClient, currentConfiguration,
       now: () => Math.floor((env.CLOCK_NOW ?? Date.now)() / 1000),
       maxSafeBlockAgeSeconds: BigInt(deployment.freshness.maxSafeBlockAgeSeconds),
-      // Asked at each check: the signature is read where the configuration was.
-      get setup() { return onInclusion?.() ?? false; },
     } : undefined,
     liveTransport: configuredSwarmLiveTransport(env) ?? undefined,
     async checkServices() {
@@ -277,11 +274,9 @@ export function firstSongRuntime(
   configuration: CommunityConfig,
   currentConfiguration: () => Promise<CommunityConfig>,
   deployment: CommunityDeploymentProfile = firstSong,
-  /** Whether the last configuration read stands on a block that is not safe yet. */
-  onInclusion?: () => boolean,
 ): FirstSongDriverPorts {
   if (ownerOnly(configuration.policies.admission))
-    return ownerSongRuntime(env, configuration, currentConfiguration, undefined, deployment, onInclusion);
+    return ownerSongRuntime(env, configuration, currentConfiguration, undefined, deployment);
   insist(!isWeb2Deployment(deployment) && configuration.schema!=="pirate.community-config/4",
     "historical_registered_release_profile_required", 503);
   insist(

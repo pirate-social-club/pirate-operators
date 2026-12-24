@@ -192,12 +192,12 @@ test("runCommunityJob schedules immediate handoff on phase advance and faster in
   assert.equal(nextJobWakeDelay("pin_audio", "pin_audio", null, false), null);
   assert.equal(nextJobWakeDelay("catalog_reserve", "uncertain", "catalog_pending", false), null);
   // Initial catalog checks follow the recognition service's quick checks.
-  assert.equal(nextJobWakeDelay("catalog_reserve", "uncertain", "catalog_pending", true), 1);
-  assert.equal(nextJobWakeDelay("catalog_confirm", "uncertain", "catalog_pending", true), 1);
+  assert.equal(nextJobWakeDelay("catalog_reserve", "uncertain", "catalog_pending", true), 5);
+  assert.equal(nextJobWakeDelay("catalog_confirm", "uncertain", "catalog_pending", true), 5);
   // The early cadence is bounded by parks across the whole job.
-  assert.equal(nextJobWakeDelay("catalog_reserve", "uncertain", "catalog_pending", true, 11), 1);
+  assert.equal(nextJobWakeDelay("catalog_reserve", "uncertain", "catalog_pending", true, 11), 5);
   assert.equal(nextJobWakeDelay("catalog_reserve", "uncertain", "catalog_pending", true, 12), 15);
-  assert.equal(nextJobWakeDelay("catalog_confirm", "uncertain", "catalog_pending", true, 11), 1);
+  assert.equal(nextJobWakeDelay("catalog_confirm", "uncertain", "catalog_pending", true, 11), 5);
   assert.equal(nextJobWakeDelay("catalog_confirm", "uncertain", "catalog_pending", true, 12), 15);
   // A generic failure code alone never qualifies for a receipt check.
   assert.equal(nextJobWakeDelay("publication", "uncertain", "external_result_uncertain", true), null);
@@ -370,7 +370,7 @@ test("catalog_pending wake chains do not multiply across scheduled ticks, duplic
     for (let tick = 1; tick <= 4; tick++) {
       const pollsAtStart: number = providerPolls;
       const delays: number[] =
-        tick === 1 ? Array(12).fill(1) : [15, 15, 15, 15];
+        tick === 1 ? Array(12).fill(5) : [15, 15, 15, 15];
       for (const [step, delay] of delays.entries()) {
         now += delay * 1000;
         assert.equal(pending[0]!.deliverAt, now);
