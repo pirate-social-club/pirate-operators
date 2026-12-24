@@ -1,6 +1,7 @@
 import { askBeforeLeaving, liveHolds } from "./live-hold.ts";
 import { createUnreadNotifications } from "./notifications-seen.ts";
 import { createDancesToReview } from "./dances-to-review.ts";
+import { createOpenDraws, LOTTERY } from "../shell/open-draws.ts";
 import { FeedWithLivestream } from "../shell/your-livestream.tsx";
 import { createSavedStudyHistory } from "../study/saved-history.ts";
 import { createSavedKaraokeHistory } from "../karaoke/saved-history.ts";
@@ -2472,6 +2473,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       return showOwnerVideos() ? ownerVideos : undefined;
     },
   };
+  const openDraws = createOpenDraws(() => (session() && capabilities()?.rewards ? rewardOffers() : null));
   const feedActivities = (postId: string): readonly FeedActivity[] => {
     const dance = danceNavigation();
     return [
@@ -2479,7 +2481,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         ? [{ id: "study" as const, label: "Study", open: () => navigateLearning(`/?study=${postId}`) }]
         : []),
       ...(karaokeAvailable(shownCapabilities())
-        ? [{ id: "karaoke" as const, label: "Karaoke", open: () => navigateLearning(`/?sing=${postId}`) }]
+        ? [{ id: "karaoke" as const, label: "Karaoke", open: () => navigateLearning(`/?sing=${postId}`), rewards: openDraws(postId) && [LOTTERY] }]
         : []),
       ...(dance && dance.available(postId)
         ? [{ id: "dance" as const, label: "Dance", open: () => dance.open(dance.postHref(postId)) }]

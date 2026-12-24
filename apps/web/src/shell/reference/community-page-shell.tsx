@@ -109,6 +109,8 @@ export interface CommunityPageShellProps {
   /** Server-backed activity summary supplied by the owning activity lane. */
   aboutLeaderboard?: () => JSX.Element;
   initialTab?: "feed" | "songs" | "about";
+  /** What stands under a post, for one that has it. */
+  postActions?: (post: CommunityPost) => JSX.Element;
   /** Feed posts kept first whatever the sort, newest pin first. */
   pinnedPostIds?: readonly string[];
   renderPost?: (
@@ -425,7 +427,7 @@ export function CommunityPageShell(props: CommunityPageShellProps) {
       menuActions?: readonly ContentAction[],
     ) => (
       <CommunityPostCard
-        actions={actions}
+        actions={actions ?? props.postActions?.(post)}
         menuActions={menuActions ?? post.menuActions}
         communityId={props.community.id}
         post={post}
