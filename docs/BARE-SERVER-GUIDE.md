@@ -1764,6 +1764,16 @@ If the log says `publication_nonce_fee_too_low`, the network fee is above what o
 
 In both cases, wait. Do not change the publisher or the controller. If the fee stays high for days, tell the reviewer: a new release is needed, and no setting on the server replaces it.
 
+### If somebody else may have the publisher’s key
+
+Whoever has this key can publish as the community and replace its posts on the chain, and can spend what is in the publisher’s wallet. Stopping the site or emptying the wallet does not end that, because they can pay the fees themselves. Tell the reviewer at once.
+
+Do not change the publisher here either. Only a new publisher ends this for good, and a release that accepts one must come first. Until then the change would stop your own posts and the site. The owner keeps the passkey of the controller wallet safe, because only that wallet can make the change later.
+
+Send the publisher’s wallet no more money. Your own posts then wait once it is empty.
+
+If somebody else may also have been on the server, they may have the storage key too. The owner sets or lowers the limit at the storage provider, if the plan has one, and makes a new storage key there. At Filebase that means [rotating the key pair of the account](#a-filebase-account-for-each-site). Enter the new key under Storage on Status only when the reviewer says that the server is safe again, or it is lost in the same way.
+
 ### Attach and check health
 
 Do this when the page shows “Your community is live”. The second record exists only after the restart of the last approval. The administrator sends the two activation records.
