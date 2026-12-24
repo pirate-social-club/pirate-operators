@@ -58,7 +58,7 @@ function configs(folder: string, depth = 5): string[] {
   return readdirSync(folder, { withFileTypes: true }).flatMap(row => {
     const path = join(folder, row.name);
     if (row.isFile() && row.name === "config.json") return [path];
-    return row.isDirectory() && depth && !["node_modules", "deployment", "workers-update"].includes(row.name) ? configs(path, depth - 1) : [];
+    return row.isDirectory() && depth && !["node_modules", "deployment"].includes(row.name) && !row.name.startsWith("workers-update-") ? configs(path, depth - 1) : [];
   });
 }
 /** The one installation below this folder whose Workers were created. A folder can also hold attempts that ended before that. */
@@ -74,7 +74,7 @@ export function findInstall(given: string): Install {
   need(existsSync(profileFile), "installed_package_missing", { file: profileFile });
   const profile = json(profileFile), verified = json(join(row.stateDir, "deployment-verified.json"));
   need(readPackage(row.packageDir, profile.prefix).profileHash === row.profileHash && verified.profileHash === row.profileHash, "installed_package_changed", { file: profileFile });
-  return { ...row, home: join(dirname(file), "workers-update"), prefix: profile.prefix, databaseId: verified.publishingDatabase?.id, profile };
+  return { ...row, home: join(dirname(file), "workers-update-" + profile.prefix), prefix: profile.prefix, databaseId: verified.publishingDatabase?.id, profile };
 }
 
 /** What `--action package` was given when it made this package. */
@@ -179,6 +179,12 @@ export async function updateWorkers(o: { install: string; workers: string }, por
   need(o.workers === codeDigest(), "tools_of_another_release");
   const install = findInstall(o.install), { home, prefix, accountId } = install, state = join(home, "state");
   for (const folder of [home, state]) if (!existsSync(folder)) mkdirSync(folder, { mode: 0o700 });
+  // Two config files can lie in one folder. The name of `home` keeps their sites apart, and this refuses a folder that was copied or renamed.
+  const saved = store(state);
+  for (let i = 1; i <= saved.attempts; i++) {
+    const of = saved.load("plan-" + saved.load("intent-" + i).digest).target;
+    need(of.prefix === prefix && of.accountId === accountId, "state_of_another_site", { folder: home });
+  }
   const next = await buildPackage(install, o.workers, ports);
 
   for (const line of TOKEN_STEPS(accountId)) ports.say(line);
@@ -257,7 +263,7 @@ export async function updateWorkers(o: { install: string; workers: string }, por
   writeFileSync(file, JSON.stringify({ schema: "pirate.managed-worker-update-target/1", ...target, installed: install.packageDir, running, target: next }), { mode: 0o600 });
   ports.say("Comparing the Workers with this release.");
   const plan = await act("plan", { target: file }), attempt = store(state).attempts + 1;
-  note(state, "health-" + attempt, { healthy: await answers(install, ports) });
+  note(state, "health-" + attempt, { healthy: await healthy() });
   ports.say(`Updating ${plan.steps.length === 2 ? "both Workers" : "one Worker"}. Do not stop the command. If it is cut, repeat it.`);
   await act("update", { approve: plan.digest });
   await settle(attempt);
@@ -273,6 +279,7 @@ const NEXT: Record<string, string> = {
   first_install_not_found: "Name the folder of the first installation: `directory` in the settings of launch-setup.ts, or the private config file of a manual setup.",
   several_installs_found: "Name one of these files with --install.",
   installed_package_missing: "The package of the first installation is needed. Bring this file back from your copy of that folder.",
+  state_of_another_site: "Nothing was changed. This folder holds the updates of another site. Move it back to that site’s files, and repeat.",
   token_not_accepted: "Make it under Manage Account, Account API Tokens, in the account named above, and copy it whole. A token under My Profile does not work.",
   token_unreadable: "Copy the token again, without spaces.",
   token_of_the_first_installation: "Nothing was changed. Make a token of its own for this command.",

@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
@@ -25,7 +25,7 @@ function site(next = NEW) {
   put("state/deployment-verified.json", { profileHash: OLD.hash, publishingDatabase: { id: uuid(11) } });
   // An attempt that ended before it created anything.
   mkdirSync(join(folder, "attempt-2/journal/publishing-break/state"), { recursive: true });
-  w.state = join(dir, "workers-update/state"); // The stand-in checks there that a plan is saved before each write.
+  w.state = join(dir, "workers-update-" + P, "state"); // The stand-in checks there that a plan is saved before each write.
   const s = { w, folder, said: [] as string[], built: 0, hang: false, healthy: () => true };
   const fetcher = async (url: string, options: any) => {
     if (!String(url).startsWith(ORIGIN)) return w.fetch(url, options);
@@ -205,6 +205,39 @@ test("after a cut before the site was answered, the next run asks again and deci
       assert.deepEqual(f.serving(), code(OLD));
     }
   }
+});
+
+test("one lost answer before the update does not switch the way back off", async () => {
+  const f = site();
+  let asked = 0;
+  f.s.healthy = () => ++asked > 1 && f.w.serving(P) === uuid(1);
+  assert.equal((await stops(f.start(), "new_workers_do_not_answer")).rolledBack, true);
+  assert.deepEqual(f.serving(), code(OLD));
+});
+
+test("two sites with their config files in one folder do not touch each other's updates", async () => {
+  const f = site(), dir = join(f.w.state, "../.."), other = pack("other", { extra: profile, prefix: "pirate-v1-other" }), file = join(dir, "other.json");
+  const cut = new Promise<void>(done => { f.w.hooks.deployed = (name: string) => { if (name === P) { done(); throw new Error("power cut"); } }; });
+  await Promise.race([cut, f.start().then(() => assert.fail("not cut"))]);
+  f.w.hooks = {};
+  mkdirSync(join(dir, "other-state"));
+  const put = (path: string, value: unknown) => writeFileSync(path, JSON.stringify(value), { mode: 0o600 });
+  put(file, { ...JSON.parse(readFileSync(join(dir, "config.json"), "utf8")), packageDir: other.dir, stateDir: join(dir, "other-state"), profileHash: other.hash });
+  put(join(dir, "other-state/deployment-verified.json"), { profileHash: other.hash, publishingDatabase: { id: uuid(11) } });
+  const home = join(f.w.state, ".."), files = () => readdirSync(home, { recursive: true, encoding: "utf8" }).sort().map(name => [name, statSync(join(home, name)).mtimeMs]);
+  const before = files(), writes = [...f.w.writes];
+  let tokens = 0;
+  const start = () => updateWorkers({ install: file, workers: codeDigest() }, { fetch: f.w.fetch, wait: async () => {}, say: () => {}, token: async () => { tokens++; return TOKEN; },
+    build: async input => { const { directory } = JSON.parse(readFileSync(input, "utf8")); mkdirSync(directory); cpSync(other.dir, join(directory, "deployment"), { recursive: true }); } });
+  // The stand-in's account has only the first site, so this run ends when it looks for its own Workers.
+  await stops(start(), "worker_not_found");
+  assert.deepEqual([files(), f.w.writes, tokens], [before, writes, 1]);
+  // The first site's records under the name of the other one are refused before anything is asked.
+  rmSync(join(dir, "workers-update-pirate-v1-other/state"), { recursive: true });
+  cpSync(f.w.state, join(dir, "workers-update-pirate-v1-other/state"), { recursive: true });
+  await stops(start(), "state_of_another_site");
+  assert.deepEqual([files(), f.w.writes, tokens], [before, writes, 1]);
+  assert.deepEqual([(await f.start()).status, f.s.built], ["current", 1]);
 });
 
 test("an older account with more than one page of Workers, versions and queues is updated", async () => {

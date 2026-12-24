@@ -55,7 +55,7 @@ export function world({ next = NEW, old = OLD, target = {} } = {}) {
     if (path.startsWith("/zones/")) return w.routes
     const paged = rows => { const page = Number(/[?&]page=([0-9]+)/.exec(p)[1]); return rows.slice(page * 100 - 100, page * 100) }
     if (p.startsWith("/workers/workers?")) return paged([...(w.others ?? []), ...Object.entries(w.workers).map(([name, k]) => ({ id: k.record.id, name }))])
-    if (x === P + "-rights-check") throw Object.assign(Error("absent"), { status: w.writer === false ? 403 : 404 })
+    if (x?.endsWith("-rights-check")) throw Object.assign(Error("absent"), { status: w.writer === false ? 403 : 404 })
     if (p === "/tokens/verify") return { id: TID, status: "active", expires_on: new Date(Date.now() + 1200000).toISOString(), ...w.token }
     if (p.startsWith("/r2/")) return p.endsWith("/managed") ? w.managed : p.endsWith("/custom") ? w.custom : w.bucket
     if (p.startsWith("/queues?")) return paged(w.queues.map(({ full, ...q }) => q))

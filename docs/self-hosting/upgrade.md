@@ -127,9 +127,9 @@ It deletes nothing if anything is unclear, for example while an upgrade or a res
 
 ## Bring the Workers at Cloudflare up to date
 
-`community-upgrade` renews the site on your server. The two Workers in the community's Cloudflare account, for publishing with moderation and for recognition, keep their earlier code. When that code differs from the new release, the last answer of the upgrade has a part `workers` with the command to run. Without that part there is nothing to do. The first upgrade to a release that can compare them always shows it.
+`community-upgrade` renews the site on your server. The two Workers in the community's Cloudflare account, for publishing with moderation and for recognition, keep their earlier code. When that code differs from the new release, the last answer of the upgrade has a part `workers` with the command to run. Without that part this upgrade adds nothing to do. A command that was named once stays due until you have run it, also when a later upgrade says nothing, because each upgrade compares only its own two releases. The first upgrade to a release that can compare them always shows it.
 
-It is not urgent: the site goes on with the earlier Workers. Run the command on the computer of the first installation, not on the server, in the unpacked [operator tools](operator-tools.md) of the `sourceHead` in that answer:
+It is not urgent: the site goes on with the earlier Workers. Run the command on the computer of the first installation, not on the server, in the [operator tools](operator-tools.md) of the `sourceHead` in that answer. If you put it off and have upgraded again since, take the tools of the release that the site runs now, and the SHA-256 of their file `harness/managed-configuration-delivery.ts` as `DIGEST`. Unpack the tools in a new, empty folder, never over those of the first installation, because its later commands need them unchanged:
 
 ```sh
 node harness/workers-update.ts --install FOLDER --workers DIGEST
@@ -161,7 +161,7 @@ The command replaces only the code, and only of a Worker that is not current. Se
 | `update_failed` | With `"rolledBack":true` the earlier code serves again. `next` says what to do |
 | `release_changes_migrations`, `release_changes_the_resource_program`, `release_changes_configuration` | This release changes more than code, which this command never does. Nothing was changed. Ask for help |
 
-Keep the folder `workers-update` that the command makes beside the files of the first installation. The next update needs it, and so do the later commands of the first installation, such as `managed-machine.ts`: they need `state` and `receipt` from the answer, see [the reference](../BARE-SERVER-REFERENCE.md). Run those from the tools of the first installation, as before.
+Keep the folder `workers-update-NAME` that the command makes beside the files of the first installation. The next update needs it, and so do the later commands of the first installation, such as `managed-machine.ts`: they need `state` and `receipt` from the answer, see [the reference](../BARE-SERVER-REFERENCE.md). Run those from the tools of the first installation, as before.
 
 The registration service needs no update for an installed site. The site asks it at most for the status of its own registration, when its server starts, and that answer has not changed. A failure there changes nothing on the site. For another community, make a new service with the tools of that release.
 
