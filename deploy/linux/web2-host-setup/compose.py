@@ -15,10 +15,11 @@ SLOWEST_DISK = 4 * 1024 ** 2  # Bytes in a second that a server must manage whil
 
 
 CONFIRM = """This community comes back from a copy. Go on only if all of this is true:
-- The old server is destroyed. If it only was switched off or cut off, it can come back and pay, post and stream beside this one.
+- The old server is destroyed. That means it was deleted at its provider together with its disk, or the disk of your own machine was wiped. If it only was switched off or cut off, it can come back and pay, post and stream beside this one.
 - No other server is bringing this community back.
 - The old Telegram, Swarm, Filebase and speech tokens are revoked at their providers.
 Nothing on this server can check the first two for you.
+The old address is serverIpv4 in the choices file of the first setup, as it was before you entered the new one. The provider of the old server may still show it too.
 Type the IPv4 address of the old server: """
 
 
