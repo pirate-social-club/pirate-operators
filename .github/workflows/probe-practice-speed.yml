@@ -1,0 +1,54 @@
+name: probe-practice-speed
+on:
+  push:
+    branches:
+    - probe/practice-speed-*-20261224
+permissions:
+  contents: read
+jobs:
+  root:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - name: row
+          tests: test/community-web2-private-study.test.ts
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '24'
+        cache: npm
+        cache-dependency-path: 'package-lock.json
+
+          apps/web/package-lock.json
+
+          apps/community-wizard/package-lock.json
+
+          '
+    - uses: foundry-rs/foundry-toolchain@v1
+      with:
+        version: v1.9.0
+    - run: 'npm ci --ignore-scripts & a=$!
+
+        npm ci --ignore-scripts --prefix apps/web & b=$!
+
+        npm ci --ignore-scripts --prefix apps/community-wizard & c=$!
+
+        wait $a; wait $b; wait $c
+
+        '
+    - run: forge build
+    - run: 'sudo apt-get update -q
+
+        sudo apt-get install -qy ffmpeg
+
+        '
+    - env:
+        TEST_SHARD: 1/1
+        TESTS: ${{ matrix.tests }}
+      run: "sudo --preserve-env=PATH,HOME,TEST_SHARD,TESTS unshare --net bash -c '\n  set -euo pipefail\n  ip link set lo up\n  TMPDIR=\"$(mktemp -d)\"\n  PIRATE_TEST_RUN_PARENT=\"$(mktemp -d /run/pirate-root-tests.XXXXXXXX)\"\n  export TMPDIR PIRATE_TEST_RUN_PARENT\n  node --require=./harness/ci/miniflare-sync-wait.cjs --test --test-concurrency=2 $TESTS\n'\n"
