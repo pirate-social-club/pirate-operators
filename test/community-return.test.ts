@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { createServer } from "node:tls";
+import { otherSites } from "../deploy/linux/community-return-other-site.ts";
 import { placeCommunityReturn } from "../deploy/linux/community-return-files.ts";
 import { assertStartAllowed } from "../deploy/linux/maintenance-guard.ts";
 import { settleCommunity, settleOperator, settleTelegram } from "../deploy/linux/community-return-settle.ts";
@@ -195,4 +198,28 @@ test("a copy is put on a fresh server, blocked until it is finished, with a new 
 
   await put(at("opened/state/plans/web2-renewal-promotion.json"), "{}");
   await assert.rejects(placeCommunityReturn(await fresh("renewed")), /community_return_after_renewal_unsupported/);
+});
+
+// Ways to fail: the forgotten old server is not seen; the new server takes itself
+// for the old one; a stranger who now has the old address blocks the return.
+test("only another machine with the community's certificate counts as the old site", async (t) => {
+  const top = await folder(t);
+  const listen = async (name: string, address: string, port = 0) => {
+    execFileSync("openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-days", "1", "-subj", "/CN=x",
+      "-addext", `subjectAltName=DNS:${name}`, "-keyout", join(top, name + ".key"), "-out", join(top, name + ".crt")], { stdio: "ignore" });
+    const server = createServer({ key: await readFile(join(top, name + ".key")), cert: await readFile(join(top, name + ".crt")) });
+    await new Promise<void>((done) => server.listen(port, address, done));
+    t.after(() => new Promise<void>((done) => server.close(() => done())));
+    return (server.address() as { port: number }).port;
+  };
+  const hostname = "community.example", port = await listen(hostname, "127.0.0.2");
+  await listen("stranger.example", "127.0.0.3", port);
+  const ask = (own: string[], old: string[], named: string[] = []) =>
+    otherSites({ hostname, own, old, port, timeoutMs: 2000, addresses: async () => named });
+  assert.deepEqual(await ask(["127.0.0.9"], ["127.0.0.2"]), ["127.0.0.2"], "the old address");
+  assert.deepEqual(await ask(["127.0.0.9"], [], ["127.0.0.9", "127.0.0.2"]), ["127.0.0.2"], "the name still points there");
+  assert.deepEqual(await ask(["127.0.0.2"], ["127.0.0.2"], ["127.0.0.2"]), [], "this server itself");
+  assert.deepEqual(await ask(["127.0.0.9"], ["127.0.0.3", "127.0.0.4"]), [], "a stranger, and nobody");
+  await assert.rejects(otherSites({ hostname, own: [], old: [], addresses: async () => { throw Error("community_return_address_unread"); } }),
+    /community_return_address_unread/);
 });
