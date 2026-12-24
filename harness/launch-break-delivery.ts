@@ -24,8 +24,8 @@ export async function deliver(ctx: Context, records: Records) {
     store: () => io.approvals(p), wait: ms => io.wait(ms),
     paste: (values, digest) => io.paste(p, values, digest),
   });
-  /** `ready` checks the approval again before each repeat. */
-  const machine = async (operation: string, ready?: (operation: string) => Promise<void>) => {
+  /** `ready` checks the approvals again before each repeat. */
+  const machine = async (operation: string, ready?: () => Promise<void>) => {
     const send = () => io.command("launch-managed-login", ["--installation", installationId, operation,
       "--login-project", projectId, "--config", cfg, "--commitment", commitment, "--project", automationProject,
       ...(operation === "init-seal" ? records.custody : [])]);
@@ -35,7 +35,7 @@ export async function deliver(ctx: Context, records: Records) {
     for (let n = 0; ready && result.error === "managed_registration_not_safe"; n++) {
       if (n % 20 === 0) io.notice("The network has not yet settled the registration. The program waits and goes on by itself. Nobody has to do anything.");
       await io.wait(15_000);
-      await ready(operation);
+      await ready();
       result = await send();
     }
     if (operation === "init-seal") {
@@ -147,7 +147,7 @@ export async function deliver(ctx: Context, records: Records) {
   }, evidence(state(active), state(active + "-applied")));
 
   const finish = await approvals("finish");
-  await step("attach", "repeat", async () => machine("attach", finish), evidence(path("attach-1")), () => finish("attach"));
-  await step("health", "repeat", async () => machine("health", finish), evidence(path("health-1")), () => finish("health"));
+  const ready = async () => { await finish("attach"); await finish("health"); };
+  await step("attach-health", "repeat", async () => machine("attach-health", ready), evidence(path("attach-health-1")), ready);
   io.notice("Publishing health confirmed. Revoke the creation token. Continue at Hand over to the permanent service.");
 }

@@ -31,6 +31,7 @@ const routes = {
   init: [direct, ["--action", "init"], config],
   attach: [direct, ["--action", "attach"], config],
   health: [direct, ["--action", "health"], config],
+  "attach-health": [direct, ["--action", "attach-health"], config],
   recover: [direct, ["--action", "recover"], config],
   "rehearsal-seal": [direct, ["--action", "seal"], [...config, "signer"]],
   seal: [custody, ["seal"], custodyConfig],
