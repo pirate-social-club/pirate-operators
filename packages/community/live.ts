@@ -9,6 +9,8 @@ export const LIVE_ROOM = (LIVE_VIDEO_BITRATE + LIVE_AUDIO_BITRATE) / 8 * 3600 * 
 /** A Live that is already paid starts with room for a quarter of an hour, so
  * that a song uploaded since the payment does not hold it up. */
 export const LIVE_START_ROOM = LIVE_ROOM / 4;
+/** The payer's wallet is not opened any more when a price ends this soon. */
+export const LIVE_LAST_MOMENT_MS = 30_000;
 /** A host's setup identifies a stream. Payment and start authorization
  * are checked separately on installations with paid storage. */
 export interface LiveSetupView {

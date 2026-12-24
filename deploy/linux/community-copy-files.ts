@@ -29,6 +29,20 @@ export const NEEDED_RECORDS: [record: string, pattern: RegExp][] = [
   ["state/inputs/upstream-ca.crt", /^state\/inputs\/upstream-ca\.crt$/],
 ];
 
+/** Once the owner approved the publishing permission, the key service of a site that setup
+ * made gives out its credential only with all three. Without one nobody can post on the
+ * site, and none can after a return. The proof is written before the approved inputs. */
+export const APPROVED_INPUTS = "state/service/service-secrets/managed-inputs.json";
+export const NEEDED_TO_POST = ["keys/roles/service-auth.txt", APPROVED_INPUTS + ".attended-request", APPROVED_INPUTS + ".attended-proof"];
+export const AGENT = /^setup\/public\/host-[a-f0-9]{16}\/agent\.json$/;
+/** Not on a site that was installed by hand, which has no such approval. */
+export function asksForApproval(agent: Buffer) {
+  try {
+    const { keys } = JSON.parse(agent.toString()) as { keys?: { ref?: string; attended?: unknown }[] };
+    return Array.isArray(keys) && keys.some(key => key.ref === "service-auth" && !!key.attended);
+  } catch { return false; }
+}
+
 /** A publishing renewal changed the keys and records of these sites in ways that
  * a return does not follow yet. */
 export const RENEWED = /^(wizard\/web2-renewal-[a-z0-9-]+\.json|plans\/web2-renewal-(promotion|cutover)\.json|plans\/renewal-archives\/.+|service\/service-secrets\/managed-inputs\.json\.renewal)$/;

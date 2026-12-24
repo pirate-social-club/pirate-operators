@@ -491,7 +491,7 @@ test("production paired wizard drives consumed registration through managed atta
   const initialSocket = await lstat(installed.keyAgentSocket);
   const checkRole = () => installed.key.withSecret("service-auth", 1, async bytes => hashText(Buffer.from(bytes).toString()));
   // Even a syntactically valid signed record planted before admission must not release the dormant credential.
-  await assert.rejects(checkRole(), /key_channel_incomplete/);
+  await assert.rejects(checkRole(), /install_handover_required/);
   const policy = parsePolicyDocument(installed.record.body.publisherPolicy);
   const hostname = "wizard-positive.example", ipv4 = "203.0.113.10";
   const origin = "https://" + hostname;
@@ -773,7 +773,7 @@ test("production paired wizard drives consumed registration through managed atta
   assert.equal(staged.admitted, false);
   assert.equal(await deliveryShown(), "ready");
   await assert.rejects(deliver("read-attended"), /install_receipt_unavailable/);
-  await assert.rejects(checkRole(), /key_channel_incomplete/);
+  await assert.rejects(checkRole(), /install_handover_required/);
   await assert.rejects(lstat(installed.installedInputsFile), { code: "ENOENT" });
   const changed = { ...receiver, planDigest: "0".repeat(64) };
   await writeFile(pending, canonical(changed));
@@ -782,11 +782,11 @@ test("production paired wizard drives consumed registration through managed atta
   await assert.rejects(grants.prepare({ ...derived.scope, ownerWallet: "0x" + "8".repeat(40) } as typeof derived.scope),
     /managed_scope_changed/);
   assert.equal(grantRequests, requestsBeforeRefusal);
-  await assert.rejects(checkRole(), /key_channel_incomplete/);
+  await assert.rejects(checkRole(), /install_handover_required/);
   await assert.rejects(f.send("publishing-prepare", {
     ownerWallet: services.registration.scope.ownerWallet, rolesReviewed: false,
   }), /web2_roles_review_required/);
-  await assert.rejects(checkRole(), /key_channel_incomplete/);
+  await assert.rejects(checkRole(), /install_handover_required/);
   const reviewed = await f.send("publishing-prepare", {
     ownerWallet: services.registration.scope.ownerWallet, rolesReviewed: true,
   });

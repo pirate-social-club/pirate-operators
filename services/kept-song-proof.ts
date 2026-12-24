@@ -2,24 +2,34 @@ import { canonical } from "../packages/community/common.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import { reported, watched } from "./public-chain-watch.ts";
 import { localSongs, settledSongs } from "./public-result-local.ts";
-import type { PublicResultStore } from "./public-result-store.ts";
+import { PUBLIC_RESULT_MAX_MS, type PublicResultStore } from "./public-result-store.ts";
 
 interface Kept<T> {
   readonly config: CommunityConfig;
   /** The song rows of the community's own database it was proved with. */
   readonly songs: string;
+  /** When the oldest proof it stands on began. */
+  readonly provedAt: number;
   readonly value: T;
 }
 /** What of a song was proved: that it is published, what its sound file holds,
  * or that a dance's chosen song is the one on the chain. */
 type Kind = "song" | "songfacts" | "songdance";
+export interface KeptOptions<T> {
+  /** Whether this answer is a proof. One that is not is given and not kept. */
+  readonly proved?: (value: T) => boolean;
+  /** Whether the database still agrees with it, beyond the song rows. */
+  readonly holds?: (value: T) => Promise<boolean>;
+  /** Hears when the answer given was proved. */
+  readonly provedAt?: (at: number) => void;
+}
 export type KeptSongProofs = <T>(
   kind: Kind,
   id: string,
   config: CommunityConfig,
-  prove: () => Promise<T>,
-  /** Whether this answer is a proof. One that is not is given and not kept. */
-  proved?: (value: T) => boolean,
+  /** Tells `standsOn` when a kept proof it builds on was made. */
+  prove: (standsOn: (provedAt: number) => void) => Promise<T>,
+  options?: KeptOptions<T>,
 ) => Promise<T>;
 
 const keyOf = (kind: Kind, communityId: string, id: string) => `${kind}:${communityId}:${id}`;
@@ -40,14 +50,17 @@ export function keptSongProofs(input: {
     kind: Kind,
     id: string,
     config: CommunityConfig,
-    prove: () => Promise<T>,
-    proved: (value: T) => boolean = () => true,
+    prove: (standsOn: (provedAt: number) => void) => Promise<T>,
+    { proved = () => true, holds = async () => true, provedAt }: KeptOptions<T> = {},
   ) => {
     const { communityId } = config,
       key = keyOf(kind, communityId, id),
       under = canonical(config),
       fits = async (kept: Kept<T>) =>
-        canonical(kept.config) === under && kept.songs === (await localSongs(db, communityId));
+        store.now() - kept.provedAt <= PUBLIC_RESULT_MAX_MS &&
+        canonical(kept.config) === under &&
+        kept.songs === (await localSongs(db, communityId)) &&
+        (await holds(kept.value));
     const held = store.peek<Kept<T>>(key);
     if (held && !(await fits(held))) store.drop(key);
     const ask = () =>
@@ -55,23 +68,32 @@ export function keptSongProofs(input: {
         .read<Kept<T>>(
           key,
           async (check) => {
-            const { value, songs, settled } = await settledSongs(db, communityId, () => watched(prove));
+            let since = check.startedAt;
+            const { value, songs, settled } = await settledSongs(db, communityId, () =>
+              watched(() => prove((at) => { since = Math.min(since, at); })));
             if (!settled || !proved(value)) check.incomplete();
-            return { config, songs, value };
+            return { config, songs, provedAt: since, value };
           },
           input.background,
         )
         .catch((error: unknown) => {
           throw reported(error);
         });
-    let kept = await ask();
-    // It may come from a check another request began before the last change.
-    if (!(await fits(kept))) {
+    for (let pass = 1; pass <= 2; pass++) {
+      const found = await ask();
+      if (await fits(found)) {
+        provedAt?.(found.provedAt);
+        // Several requests share it, and none may change it for another.
+        return structuredClone(found.value);
+      }
+      // It may come from a check another request began before the last change.
       store.drop(key);
-      kept = await ask();
     }
-    // Several requests share it, and none may change it for another.
-    return structuredClone(kept.value);
+    // Changed twice meanwhile: this request's own proof, which nobody shares.
+    let since = store.now();
+    const own = await prove((at) => { since = Math.min(since, at); });
+    provedAt?.(since);
+    return own;
   };
 }
 
@@ -84,7 +106,7 @@ export function keepSongs<T extends { readonly post: { readonly postId: string }
   verifiedAt: number,
 ) {
   for (const record of records) {
-    const kept: Kept<T[]> = { config, songs, value: [record] };
+    const kept: Kept<T[]> = { config, songs, provedAt: verifiedAt, value: [record] };
     store.put(keyOf("song", config.communityId, record.post.postId), kept, verifiedAt);
   }
 }

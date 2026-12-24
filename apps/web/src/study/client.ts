@@ -1,4 +1,5 @@
 import { practiceReadSignal } from "../live/practice-read.ts";
+import { lessonIsClosed } from "./closed-lesson.ts";
 import type { StudyAttempt } from "../../../../packages/study/contracts.ts";
 import {
   STUDY_LESSON_SCHEMA,
@@ -196,14 +197,40 @@ export function createStudyClient(
     signal: practiceReadSignal(),
     headers: { accept: "application/json" },
   });
-  /** The account is asked for beside the lesson, never before it. The server
-   * itself refuses the lesson, before and after its own work, when the cookie
-   * has another session than the one this page sends. */
-  let asked: Promise<Response> | undefined;
-  function beside<T>(lesson: Promise<T>) {
-    asked = firstPrivateOpen ? askSession() : undefined;
-    asked?.catch(() => undefined);
-    return lesson;
+  /** The account is asked for beside a lesson that is only read. The server
+   * compares the session with the cookie this request came with, so a sign-in in
+   * another tab meanwhile shows only here: a good answer older than the lesson
+   * does not count, and `remember` asks again. A new lesson takes much longer
+   * than this question, which is therefore asked after it. */
+  let asked: { readonly answer: Promise<Response>; readonly older: boolean } | undefined;
+  async function beside<T>(lesson: Promise<T>) {
+    asked = undefined;
+    if (!firstPrivateOpen) return lesson;
+    const early = askSession();
+    let answered = false;
+    const done = () => { answered = true; };
+    early.then(done, done);
+    const value = await lesson;
+    asked = { answer: early, older: answered };
+    return value;
+  }
+  async function confirmSession(answer: Promise<Response>) {
+    const response = await answer;
+    if (response.status === 401 || response.status === 403)
+      throw new StudyAuthorityLostError(response, "/api/session", "GET");
+    if (!response.ok) throw new Error("Couldn’t check your account. Try again.");
+    const session = await response.json().catch(() => {
+      throw new Error("Couldn’t check your account. Try again.");
+    });
+    if (active?.() === false) throw new Error("Study was closed.");
+    assertOwner();
+    if (
+      session?.authenticated !== true ||
+      typeof session.mossAddress !== "string" ||
+      session.mossAddress.toLowerCase() !== account!.toLowerCase() ||
+      typeof session.csrf !== "string" || !session.csrf ||
+      session.csrf !== csrf()
+    ) throw new StudyAccountChangedError();
   }
   async function remember(lesson: StudyLesson) {
     if (active?.() === false) throw new Error("Study was closed.");
@@ -214,22 +241,17 @@ export function createStudyClient(
       // Used once: a retry asks again instead of getting the same failure.
       const early = asked;
       asked = undefined;
-      const response = await (early ?? askSession());
-      if (response.status === 401 || response.status === 403)
-        throw new StudyAuthorityLostError(response, "/api/session", "GET");
-      if (!response.ok) throw new Error("Couldn’t check your account. Try again.");
-      const session = await response.json().catch(() => {
-        throw new Error("Couldn’t check your account. Try again.");
-      });
-      if (active?.() === false) throw new Error("Study was closed.");
-      assertOwner();
-      if (
-        session?.authenticated !== true ||
-        typeof session.mossAddress !== "string" ||
-        session.mossAddress.toLowerCase() !== account.toLowerCase() ||
-        typeof session.csrf !== "string" || !session.csrf ||
-        session.csrf !== csrf()
-      ) throw new StudyAccountChangedError();
+      let sure = false;
+      if (early)
+        try {
+          await confirmSession(early.answer);
+          sure = !early.older;
+        } catch (error) {
+          // Another account is an answer at any age; a failed question is none.
+          if (!early.older || error instanceof StudyAuthorityLostError || error instanceof StudyAccountChangedError)
+            throw error;
+        }
+      if (!sure) await confirmSession(askSession());
     }
     firstPrivateOpen = false;
     lessonId = lesson.lessonId;
@@ -273,9 +295,9 @@ export function createStudyClient(
               if (active?.() === false) throw new Error("Study was closed.");
               assertOwner();
               pending.attempted = true;
-              const accepted = validate(await beside(call("", { method: "POST",
+              const accepted = validate(await call("", { method: "POST",
                 headers: { "content-type": "application/json" }, body: pending.requestJson,
-              })));
+              }));
               // Record only the exact original server acknowledgement. This
               // does not publish through the disposed original page's callbacks.
               pending.accepted = accepted;
@@ -308,6 +330,7 @@ export function createStudyClient(
       // Opening Study resumes the lesson in progress and otherwise starts a
       // new one. Refreshing the page (its link names the lesson) still shows a
       // just-finished result; a lesson that closed unfinished never reappears.
+      let closed: unknown;
       if (lessonId)
         try {
           const linked: StudyLesson = await call(
@@ -319,7 +342,8 @@ export function createStudyClient(
         } catch (error) {
           // A link to a lesson this account does not own opens this account's
           // own Study for the song instead of another account's lesson.
-          if (!(error instanceof StudyLessonNotFoundError)) throw error;
+          if (lessonIsClosed(error)) closed = error;
+          else if (!(error instanceof StudyLessonNotFoundError)) throw error;
           lessonId = undefined;
         }
       // Pending starts take precedence over an eventually-consistent latest
@@ -328,7 +352,11 @@ export function createStudyClient(
       const latest: StudyLesson | null = await beside(call(
         "?song=" + encodeURIComponent(JSON.stringify(selectedSong)),
       ));
-      return latest?.status === "active" ? remember(latest) : start();
+      if (latest?.status === "active") return remember(latest);
+      asked = undefined;
+      // The learner is told before a new lesson takes the place of a linked one.
+      if (closed) throw closed;
+      return start();
     },
     async refresh() {
       // After a lost response, read back the same lesson whatever its state,
@@ -343,8 +371,8 @@ export function createStudyClient(
         await call("/" + encodeURIComponent(lessonId) + "/abandon", {
           method: "POST",
         }).catch((error) => {
-          // A lesson whose history is already gone has nothing to close.
-          if (!(error instanceof StudyLessonNotFoundError)) throw error;
+          // A lesson that is gone, or that cannot be opened, has nothing to close.
+          if (!(error instanceof StudyLessonNotFoundError) && !lessonIsClosed(error)) throw error;
           lessonId = undefined;
         });
       startRequestId = undefined;

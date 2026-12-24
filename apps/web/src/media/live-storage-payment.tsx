@@ -1,6 +1,8 @@
 import { createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import { checkUntilAnswered, type Checking } from "../../../../packages/page/check-until-answered.ts";
-import { CheckoutUnavailable, diskFull, diskUnknown, liveHeld, stillSettling, whileSettling, type LiveCheckout } from "../live/live-checkout.ts";
+import {
+  CheckoutUnavailable, diskFull, diskUnknown, liveHeld, paymentOnItsWay, stillSettling, tryAfter, whileSettling, type LiveCheckout,
+} from "../live/live-checkout.ts";
 import { sponsorReview, type MountedFunding } from "./live-storage-review.ts";
 import { askedBefore, createRecoveryWallet, pendingStoragePurchase } from "./live-storage-recovery.ts";
 import type { EIP1193Provider, WalletOrder, WalletResult } from "./live-storage-wallet.ts";
@@ -39,6 +41,7 @@ const unsure = (title: string, detail: string): PayProblem => ({ title, detail, 
 const fix = (title: string, detail: string, button: Press = "Check again"): PayProblem => ({ title, detail, button });
 const wallet = unsure("Couldn’t check your wallet", "Check it before you pay.");
 const changed = fix("This order changed", "Check it before you pay.");
+const onItsWay = (untilMs?: number) => fix("An earlier payment may still arrive", "Don’t pay yet. " + tryAfter(untilMs), "Try again");
 const notApproved = fix("Couldn’t approve", "Check your wallet.");
 
 const problems = {
@@ -51,6 +54,9 @@ const problems = {
   gas_balance: fix("Not enough xDAI", "The fee is paid in xDAI."),
   allowance: notApproved,
   approval_failed: notApproved,
+  approval_replaced: fix("Approval cancelled", "Nothing was paid. Ask the host for a new link."),
+  ending: fix("This price is about to end", "Nothing was paid. Ask the host for a new link.", "Done"),
+  on_its_way: onItsWay(),
   busy: fix("Finish in your wallet", "A request is already open."),
   check_required: wallet,
   cancelled: wallet,
@@ -115,7 +121,20 @@ export function createStoragePayer(props: PayProps) {
   let renewal: ReturnType<typeof setTimeout> | undefined;
   let attempt: { wallet: ReturnType<typeof createRecoveryWallet>; end(): void } | undefined;
 
-  const load = (signal: AbortSignal) => props.client.review(props.handle, props.terms, props.payer, signal);
+  /** Until when an earlier payment may still arrive, from the last reading of the order. */
+  let heldUntilMs: number | undefined;
+  const load = (signal: AbortSignal) => props.client.review(props.handle, props.terms, props.payer, signal)
+    .catch((error: unknown) => { heldUntilMs = paymentOnItsWay(error)?.untilMs; throw error; });
+  /** While a sent payment is not mined, the service offers nobody another price. */
+  let reported = false;
+  async function report() {
+    if (reported) return;
+    reported = true;
+    for (let tries = 0; tries < 6 && !lifetime.signal.aborted; tries++) {
+      try { return await props.client.progress(props.handle, "sent", lifetime.signal); }
+      catch { await new Promise(resolve => setTimeout(resolve, 5_000)); }
+    }
+  }
   const settled = (next: PayStep) => { clearTimeout(renewal); setStep(next); };
   const looking = () => settled({ kind: "looking" });
   const problem = (about: PayProblem) => {
@@ -138,6 +157,8 @@ export function createStoragePayer(props: PayProps) {
         catch { return false; }
       },
       canSubmit: () => props.canPay(), signal: own.signal,
+      opening: signal => props.client.progress(props.handle, "opened", signal),
+      sent: () => void report(),
     });
     // Nothing went out while a price is only on offer: look again who is connected.
     const stop = (about: PayProblem) => {
@@ -229,6 +250,7 @@ export function createStoragePayer(props: PayProps) {
     if (error.code === "live_quote_changed") problem(problems.price_changed);
     else if (diskFull(error)) problem(problems.disk_full);
     else if (liveHeld(error)) problem(problems.live_held);
+    else if (paymentOnItsWay(error)) problem(onItsWay(error.untilMs));
     else if (diskUnknown(error)) problem(problems.disk_unknown);
     else if (error.status === 404) settled({ kind: "elsewhere" });
     else return false;
@@ -308,7 +330,10 @@ export function createStoragePayer(props: PayProps) {
     if (lifetime.signal.aborted || !pending) return false;
     // The wallet reads the chain again before it shows a price.
     if (cleared && pending.action === "buy" && !pending.hash) return false;
-    if (pending.action === "buy") props.submitted(pending.hash);
+    if (pending.action === "buy") {
+      if (pending.hash) void report();
+      props.submitted(pending.hash);
+    }
     else problem(problems.unknown);
     return true;
   }
@@ -351,7 +376,7 @@ export function createStoragePayer(props: PayProps) {
       // The reason for a stop, such as another account, is already on screen.
       case "cancelled": case "stale": if (step().kind === "problem") return;
     }
-    problem(problems[result.state]);
+    problem(result.state === "on_its_way" ? onItsWay(heldUntilMs) : problems[result.state]);
   }
   const renew = () => alone(async () => {
     if (attempt && step().kind === "offer" && props.canPay()) show(await attempt.wallet.check());

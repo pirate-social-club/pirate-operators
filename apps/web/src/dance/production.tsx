@@ -6,6 +6,8 @@ import type {
 import { sameDanceTarget } from "../../../../packages/dance/production.ts";
 import type { AnyDanceReview } from "./capture.ts";
 import { DanceClientError, privateAccessLost } from "./client.ts";
+import { songKeyOf } from "../../../../packages/protocol/records.ts";
+import { ownerTransport } from "../live/early-read.ts";
 import { DancePage, DancePageLoading } from "./dance-page.tsx";
 import { DanceOperatorQueueView } from "./operator-queue.tsx";
 import { DanceSongPage } from "./source/dance-song-page.tsx";
@@ -20,6 +22,10 @@ import { createBrowserDanceRecordingStorage } from "./source/dance-recording-sto
 import { assertCapture, captureTarget, danceScopeKey, type DanceScope, type DanceSourcePorts } from "./source/ports.ts";
 import { ErrorState } from "../ui/error-state.tsx";
 
+/** What the community's public answer calls a song, if it has the song. */
+export type DanceSongNames = (postId: string) =>
+  { readonly chainId: number; readonly postsContract: string; readonly communityId: string } | undefined;
+
 /** Construct per Root owner generation; dispose on route-owner teardown. This
  * composes the existing machine/controllers/IDB original and command stores.
  * maximumBytes is the selected source3 policy, not inferred readiness. */
@@ -28,8 +34,9 @@ export function createProductionDanceProducer(input: {
   maximumBytes: number;
   fetcher?: typeof fetch;
   profile?: "private-v2";
+  songNames?: DanceSongNames;
 }) {
-  const owner = createProductionDanceAccount({ session: input.session, fetcher: input.fetcher });
+  const owner = createProductionDanceAccount({ session: input.session, fetcher: input.fetcher ?? ownerTransport(input.session.current) });
   const api = createProductionDanceApi({ owner, fetcher: input.fetcher });
   const active = new Set<DanceSourcePorts>();
   let disposed = false;
@@ -90,6 +97,12 @@ export function createProductionDanceProducer(input: {
   return { account: owner.account, catalogue: api.catalogue, playback, source,
     async songKeyForPost(postId: string, signal: AbortSignal) {
       if (!await owner.account.load(signal)) throw new DanceClientError("dance_request_denied", false, 401);
+      // The key is a digest of these public names, so nobody has to be asked.
+      const names = input.songNames?.(postId);
+      if (names && /^0x[0-9a-f]{64}$/.test(postId) && /^0x[0-9a-f]{64}$/.test(names.communityId) &&
+        /^0x[0-9a-fA-F]{40}$/.test(names.postsContract) && Number.isSafeInteger(names.chainId) && names.chainId > 0)
+        return songKeyOf({ chainId: names.chainId, posts: names.postsContract.toLowerCase() as `0x${string}`,
+          communityId: names.communityId as `0x${string}`, postId: postId as `0x${string}` });
       return api.songKeyForPost(postId, signal);
     },
     async queue(cursor: string | null, signal: AbortSignal) {
@@ -333,6 +346,7 @@ export function DanceProductionMount(props: {
   maximumBytes: number;
   profile?: "private-v2";
   resolveSongPostId?(songKey: string): string | null;
+  songNames?: DanceSongNames;
   postingConfirmed?: boolean;
   onCreateDance?(postId: string): void;
   onOpenQueue?(): void;
@@ -352,7 +366,8 @@ export function DanceProductionMount(props: {
       maximumBytes: props.maximumBytes, profile:props.profile };
   });
   return <Show when={snapshot()} keyed>{owner => {
-    const producer = createProductionDanceProducer({ session: props.session, maximumBytes: owner.maximumBytes, profile: owner.profile });
+    const producer = createProductionDanceProducer({ session: props.session, maximumBytes: owner.maximumBytes, profile: owner.profile,
+      songNames: postId => props.songNames?.(postId) });
     onCleanup(producer.dispose);
     return <DanceProductionPage producer={producer} communityId={owner.communityId} route={owner.route}
       resolveSongPostId={props.resolveSongPostId} postingConfirmed={props.postingConfirmed} onCreateDance={props.onCreateDance}

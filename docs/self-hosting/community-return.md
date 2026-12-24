@@ -17,7 +17,7 @@ You need:
 - a copy, and the private key that opens it;
 - the same release as on the lost server. The sending command below prints its commit as `release`, or `null` if the copy does not name it. Bring the community back first and upgrade it afterwards;
 - the choices file of the first setup, with the new server's address;
-- the same `services.json` as on the lost server, unchanged. Setup does not compare it with the copy. With another file the community could come back with other rules or limits, and nothing would say so. Do not write speech units into it that an upgrade raised: setup takes those from the copy and shows them as `speechUnits` under `names_returned`;
+- the same `services.json` as on the lost server, unchanged. Setup does not compare it with the copy. With another file the community could come back with other rules or limits, and nothing would say so. Do not write speech units into it that an upgrade raised: setup takes those from the copy and shows them as `speechUnits` under `names_returned`. The speech limits in it must stay exactly as they were, because every Study lesson names them. With others, no lesson that was begun before can go on, and earlier Study results are not shown;
 - the services of the site as they were, at the same addresses. The signing site is asked by setup, and the owner signs the new plan there. The publishing Worker, with its database, queue and secrets, puts the permission to publish in force again. The recognition Worker, with its database, bucket, queue and the queue's subscription, checks new songs. Never remove any of them while the community exists, also not after the server is lost;
 - the registration Worker and its database. Keep them too. If the Worker is gone, setup says `registration_service_silent` and goes on, because the community is registered already;
 - the recognition binding file and the provider's access key, for the same project as before. Setup asks for the key again;
@@ -45,7 +45,7 @@ node harness/community-return.ts --copy FILE --private-key community-copy-key \
 
 It opens the copy into `NEW_FOLDER`, sends it and removes that folder. Meanwhile the community's keys lie there in the open, so use a machine that may hold them. The private key itself is not sent.
 
-Read `notComplete` in the answer. It names media and Handshake files that were already missing when the copy was made. They stay missing. If an older copy is whole, decide now which of the two you want.
+Read `notComplete` in the answer. It names media, Handshake files and files needed for posting that were already missing when the copy was made. They stay missing. If an older copy is whole, decide now which of the two you want.
 
 ## 3. Run setup
 
@@ -82,9 +82,11 @@ Nobody can post when the site starts, and Study, Karaoke and Dance are off. Keep
 
 Study, Karaoke and Dance come back only if the chain still names the contract, the owner and the settings that are in the copy. If one of them is different, the Wizard cannot make the new plan and answers `install_current_authority_changed`. The site then does not start at all. Practice that was switched on after the copy was made is such a case, so use the newest copy.
 
+Members go on with the Study lessons that were half finished in the copy. Karaoke takes that were being sung are settled. For this, setup takes from the copy the release that the site was first installed with and the time window of its Karaoke tickets, as every upgrade does. The owner does not sign these values: the community's own issuer signed them, before the loss and again now. A site that was upgraded and then returned with an earlier version of setup has the wrong values for good. There a half-finished lesson says that it cannot be opened again and offers a new one.
+
 ## 5. The owner starts what is on hold
 
-Everybody has to sign in again, the owner too. Telegram and Filebase are connected again in the Wizard.
+Everybody has to sign in again, the owner too. Telegram and Filebase are connected again in the Wizard. The first Filebase token must be a new one of the same account and bucket as before. With it the site finishes the songs that were half posted when the copy was made, and removes files that it still had to remove.
 
 The page of the `.eth` name lives for seven days after its last renewal, and the site cannot renew it without Filebase. So connect Filebase within that time, with a new token of the same account and bucket, because the key of the name is in that account. If the page was last published with the release that runs now, the renewal then goes on by itself, at the latest an hour later. If the lost site was upgraded after it last published the page, the new site has a newer page. The owner then chooses “Publish update” once in the Wizard, and the renewal goes on from there. `names_returned` says which of the two it is.
 

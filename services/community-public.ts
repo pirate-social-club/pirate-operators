@@ -20,6 +20,7 @@ import {
 import { proofsAtOnce } from "../packages/community/chain.ts";
 import { together, type PostsProfile } from "../packages/community/post-chain.ts";
 import type { VideoHead } from "../packages/community-media/video-post.ts";
+import { studySourceLines } from "../packages/study/public-source.ts";
 import { songChangeKey, songChanges } from "./song-changes.ts";
 import { songPosts } from "./song-posts.ts";
 import {
@@ -420,6 +421,13 @@ export async function publicSongViewsAt(
       postUrl: `/#song-${post.postId}`,
       transactionHash,
       ...(lyricsText !== undefined ? { lyricsText } : {}),
+      practice: {
+        chainId: post.chainId,
+        postsContract: post.postsContract,
+        ...(!waiting.has(post.postId) && lyrics[index] && studySourceLines(lyrics[index]).lines.length >= 4
+          ? { lyricRevision: lyrics[index].revision }
+          : {}),
+      },
     });
   }
   return { views, block, published: records.filter(({ post }) => !waiting.has(post.postId)) };

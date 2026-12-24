@@ -141,6 +141,7 @@ export async function verifyAttendedRole(gate: AttendedGate, installationId: str
     requireOwnerGrantTime(r.grant);
     return mac.toString("hex");
   }
+  insist(await exists(proofFile(gate.managedInputsFile)) && await exists(gate.managedInputsFile), "install_handover_required", 409);
   const saved = await readPrivateJSON<{ receipt: typeof receipt; mac: string }>(proofFile(gate.managedInputsFile));
   insist(canonical(saved.receipt) === canonical(receipt) && /^[a-f0-9]{64}$/.test(saved.mac) &&
     timingSafeEqual(mac, Buffer.from(saved.mac, "hex")), "install_delivery_changed", 409);

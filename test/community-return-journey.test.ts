@@ -2,13 +2,15 @@
  * copy, through the real tools, the installation that the owner approves, and the
  * real application. Ways to fail: the site starts before the owner approved; it
  * starts on the old plan or not at all; it needs a new registration; a member
- * loses an account, a song or a private result; the old machine's records work. */
+ * loses an account, a song or a private result; a lesson that was begun before the
+ * upgrade cannot be opened any more; the old machine's records work. */
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createWriteStream } from "node:fs";
 import { chmod, cp, lstat, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import test from "node:test";
+import { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
 import { heldAfterReturn } from "../services/return-hold.ts";
 import { RETURN_HOLD } from "../services/return-hold-file.ts";
@@ -23,7 +25,8 @@ import { openSqliteD1 } from "../deploy/linux/d1-sqlite.ts";
 import { returnedDatabase } from "../deploy/linux/community-return-finish.ts";
 import { createKey, openCopy } from "../harness/community-copy.ts";
 import { createBranchBInstallation } from "./fixtures/web2-branch-b-installation.ts";
-import { nobodyAnswers } from "./fixtures/returned-community.ts";
+import { newLesson } from "../packages/study/lesson.ts";
+import { composedPractice, nobodyAnswers } from "./fixtures/returned-community.ts";
 import { siteAddresses, siteKeys } from "./fixtures/site-keys.ts";
 import { runOperatorCli } from "./fixtures/web2-upgrade-installation.ts";
 
@@ -39,6 +42,21 @@ test("an upgraded community comes back from its copy on a new machine", { timeou
   // The server is lost. What it held, in the folders that setup gives a site.
   const [container] = (await f.docker.readState()).containers.filter((row) => row.State.Running);
   await run(f.docker.docker, ["container", "stop", "--time", "30", container!.Id]);
+  // The member is at 3 of 10 in a lesson that names the settings of the first release.
+  const lessonId = "lesson-half-finished";
+  {
+    const db = new DatabaseSync(await returnedDatabase(dirs.database));
+    const { community_id: communityId } = db.prepare("SELECT community_id FROM study_lessons").get() as { community_id: string };
+    const song = { chainId: 6343, postsContract: "0x" + "1".repeat(40), communityId, postId: f.song.postId, lyricRevision: 1 };
+    const state = newLesson(song, Array.from({ length: 10 }, (_, i) => ({ ...song, lineId: "0x" + String(i + 1).padStart(64, "0"),
+      lineVersion: 1, text: `Line ${i + 1}`, language: "en", manifestDigest: "0x" + sha("5") })), Date.now() - 60_000, "script_aware_token_phonetic_v5");
+    for (const item of state.items.slice(0, 3)) Object.assign(item, { presentations: 1, mastered: true, resolved: true, firstPassOutcome: "correct" });
+    db.prepare(`INSERT INTO study_lessons(lesson_id,account_id,community_id,request_id,song_json,state_json,started_at) VALUES(?,?,?,?,?,?,?)`)
+      .run(lessonId, f.member.accountId, communityId, "lesson-request-half", JSON.stringify(song), JSON.stringify({ ...state,
+        presentationCount: 3, currentIndex: 3, privateV5: { schema: "pirate.study-private-entry/5", version: 5,
+          publication: { kind: "private" }, profileHash: f.studyProfileHash, learner: f.member.wallet } }), state.startedAt);
+    db.close();
+  }
   const rows = await f.storedRows();
   const docker = await f.docker.readState();
   docker.containers = [];
@@ -88,10 +106,11 @@ test("an upgraded community comes back from its copy on a new machine", { timeou
   await rm(join(root, "service"), { recursive: true });
   await mkdir(join(root, "service"), { mode: 0o700 });
   await writeFile(join(opened, "copy-sha256"), sha("a") + "\n", { mode: 0o600 }); // The receiving script does it.
-  assert("placed" in await placeHostReturn({ opened, copySha256: sha("a"), state: root, keys: join(root, "keys"), setup: join(root, "setup"),
+  const placed = await placeHostReturn({ opened, copySha256: sha("a"), state: root, keys: join(root, "keys"), setup: join(root, "setup"),
     hostname: f.originHost, serverIpv4: "127.0.0.9", oldServer: "127.0.0.4",
-    migrationPlan: f.gen5PolicyBody.graph.migrationPlanFile }));
-  const gen5 = f.gen5PolicyBody, body: Web2RuntimeBindingPolicy = { ...gen5, generation: 1,
+    migrationPlan: f.gen5PolicyBody.graph.migrationPlanFile });
+  assert("placed" in placed);
+  const gen5 = composedPractice(f.gen5PolicyBody, placed), body: Web2RuntimeBindingPolicy = { ...gen5, generation: 1,
     target: { ...gen5.target, daemonId: docker.daemonId },
     hostFingerprint: canonicalDigest({ machineId: (await readFile("/etc/machine-id", "utf8")).trim(), daemonId: docker.daemonId,
       installationId: f.installationId, stateRoot: root }) };
@@ -138,6 +157,12 @@ test("an upgraded community comes back from its copy on a new machine", { timeou
     assert.equal((await f.call("/api/session", { headers: { cookie } })).status, 401);
   Object.assign(f.owner, await f.signIn(f.hosted.accounts.controller));
   Object.assign(f.member, await f.signIn(f.hosted.accounts.stranger));
+  // The member goes on with the lesson, and the finished ones are still listed.
+  const lesson = await f.call(`/api/study/lessons/${lessonId}`, { headers: { cookie: f.member.cookie, origin: f.origin,
+    "x-csrf-token": f.member.csrf, "x-study-account": f.member.wallet } });
+  assert.equal(lesson.status, 200, lesson.body.toString("utf8"));
+  const { status, progress, current } = JSON.parse(lesson.body.toString("utf8"));
+  assert.deepEqual([status, progress.resolved, progress.total, current.line.text], ["active", 3, 10, "Line 4"]);
   const after = await f.observe(), kept = await f.storedRows();
   for (const [label, read] of Object.entries(before)) if (!/session/.test(label))
     assert.deepEqual(after[label], read, label);

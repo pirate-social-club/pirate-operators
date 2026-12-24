@@ -49,7 +49,7 @@ function fixture(reviewed = order(), sessionPayer = payer) {
   const lifetime = new AbortController();
   const state = {
     current: true, visible: true, reads: 0, allowance: 0n, balance: total,
-    receipt: null as unknown, fresh: structuredClone(reviewed),
+    receipt: null as unknown, known: {} as unknown, fresh: structuredClone(reviewed),
     onRead: () => {}, onCall: (_call: Call) => {},
     override: new Map<string, unknown>(),
   };
@@ -72,6 +72,8 @@ function fixture(reviewed = order(), sessionPayer = payer) {
         case "eth_gasPrice": return quantity(price);
         case "eth_getBalance": return quantity(gas * price);
         case "eth_getTransactionReceipt": return state.receipt;
+        case "eth_getTransactionByHash": return state.known;
+        case "eth_getTransactionCount": return "0x1";
         case "eth_sendTransaction":
           return (params![0] as { to: string }).to === token ? approvalHash : purchaseHash;
         default: throw Error("unexpected_method");
@@ -121,11 +123,11 @@ test("explicit connection, approval, receipt check and purchase have separate bo
   assert.deepEqual(sends(), []);
   assert.deepEqual(await wallet.approve(), { state: "pending", action: "approve", hash: approvalHash });
   assert.deepEqual(sends(), [[tx(false)]]);
-  state.allowance = total;
   assert.equal((await wallet.buy()).state, "check_required");
   assert.equal((await wallet.check()).state, "pending");
   assert.deepEqual(params("eth_getTransactionReceipt"), [[approvalHash]]);
   assert.equal(sends().length, 1);
+  state.allowance = total;
   state.receipt = { transactionHash: approvalHash, from: payer, to: token, status: "0x1" };
   const next = await wallet.check();
   assert.ok(next.state === "estimate" && next.action === "buy");
@@ -138,6 +140,7 @@ test("explicit connection, approval, receipt check and purchase have separate bo
   assert.equal(params("eth_requestAccounts").length, 1);
   assert.ok(calls.every(c => ["eth_accounts", "eth_requestAccounts", "eth_chainId", "eth_getCode",
     "eth_call", "eth_gasPrice", "eth_estimateGas", "eth_getBalance", "eth_getTransactionReceipt",
+    "eth_getTransactionByHash", "eth_getTransactionCount",
     "eth_sendTransaction"].includes(c.method)));
 });
 
@@ -349,6 +352,24 @@ test("expiry applies both to the local estimate and the underlying quote", async
   assert.deepEqual(sends(), []);
 });
 
+test("the last seconds of a price open no wallet, and one already open is still heard", async t => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const { wallet, state, sends } = fixture();
+  state.allowance = total;
+  const ends = state.fresh.funding.expiresAtMs;
+  now = ends - 31_000;
+  assert.equal((await wallet.check()).state, "estimate");
+  now = ends - 30_000;
+  assert.equal((await wallet.buy()).state, "ending");
+  assert.equal((await wallet.check()).state, "ending");
+  assert.deepEqual(sends(), []);
+  now = ends - 31_000;
+  await wallet.check();
+  state.onCall = c => { if (c.method === "eth_sendTransaction") now = ends - 1_000; };
+  assert.deepEqual(await wallet.buy(), { state: "pending", action: "buy", hash: purchaseHash });
+});
+
 test("late wallet drift prevents dispatch", async () => {
   for (const method of ["eth_chainId", "eth_accounts"]) {
     const { wallet, state, sends } = fixture();
@@ -417,7 +438,6 @@ test("an external wallet may hide the page after dispatch without losing its has
   assert.deepEqual(await wallet.approve(), { state: "pending", action: "approve", hash: approvalHash });
   assert.equal((await wallet.check()).state, "hidden");
   state.visible = true;
-  state.allowance = total;
   assert.equal((await wallet.check()).state, "pending");
   assert.equal((await wallet.buy()).state, "check_required");
   assert.equal(sends().length, 1);

@@ -3,7 +3,8 @@
  * contract on a local chain are the real ones. The managed service is a stand-in
  * that knows the credential; Filebase and the recognition provider are too.
  * Ways to fail: the return leaves out what the key agent asks for, so the site
- * starts and nobody can post; the credential is given out without the approval. */
+ * starts and nobody can post; the credential is given out without the approval;
+ * a packet that nobody had approved comes back alone and shuts out every later one. */
 import assert from "node:assert/strict";
 import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { createWriteStream } from "node:fs";
@@ -32,8 +33,9 @@ import { web2FirstSongFixture } from "./fixtures/web2-first-song.ts";
 const PUBLISHER = "11".repeat(32); // The public test key of the song fixture.
 const APPROVAL = ["request", "proof"].map((name) => `service/service-secrets/managed-inputs.json.attended-${name}`);
 
-/** The site that posts songs is lost after its first installation and comes back. */
-async function returnedSite(t: TestContext) {
+/** The site that posts songs is lost after its first installation and comes back.
+ * Without `approved` the copy is made before the owner approved the staged packet. */
+async function returnedSite(t: TestContext, { approved = true } = {}) {
   const f = await web2FirstSongFixture({ http: true, authorizationVersion: 2, localStorage: true });
   t.after(f.close);
   const root = await realpath(await mkdtemp(join(tmpdir(), "back-")));
@@ -111,7 +113,9 @@ async function returnedSite(t: TestContext) {
   await mkdir(dirname(managedInputsFile), { recursive: true, mode: 0o700 });
   const first = await openAgent("one");
   await attendedCommand("stage-attended", receiver, hashJson(receiver), sealed, sealDigest);
-  await acceptImport((await firstImport(gate, installationId))!, first.lease, first.channel.attestImport);
+  const accept = async (agent: typeof first) =>
+    acceptImport((await firstImport(gate, installationId))!, agent.lease, agent.channel.attestImport);
+  if (approved) await accept(first);
   await first.close();
 
   // The server is lost. Its copy goes to a new one, in the same folders.
@@ -121,7 +125,7 @@ async function returnedSite(t: TestContext) {
     readSpace: async () => ({ device: 1, free: 2 ** 50 }) });
   for (const name of ["state", "keys", "setup"]) await rm(at(name), { recursive: true });
   await openCopy({ copy, privateKeyFile: privateKey, folder: opened });
-  for (const path of ["state/maintenance", "state/data", "state/plans", "state/wizard", "state/service", "state/inputs", "keys", "setup/public"])
+  for (const path of ["state/maintenance", "state/data", "state/plans", "state/wizard", "state/service/service-secrets", "state/inputs", "keys", "setup/public"])
     await mkdir(at(path), { recursive: true, mode: 0o700 });
   await chmod(at("setup"), 0o755); // As setup makes it.
   await placeCommunityReturn({ opened, copySha256: "a".repeat(64), state: at("state"), keys: at("keys"), setup: at("setup") });
@@ -129,6 +133,12 @@ async function returnedSite(t: TestContext) {
   // Before each file of a post the site asks the managed service, with the credential, if it may still publish.
   const second = await openAgent("two");
   t.after(second.close);
+  if (!approved) {
+    // The new server has another plan, so the operator delivers a packet for that one.
+    const next = { ...receiver, planDigest: "b".repeat(64) };
+    await attendedCommand("stage-attended", next, hashJson(next), sealed, sealDigest);
+    await accept(second);
+  }
   const installed = () => readPrivateJSON<SignedRecord<InstalledWeb2ManagedServiceInputs>>(managedInputsFile);
   const { managedGrant } = await createWeb2ManagedServiceInputs({ record: await installed(), trust, key: second.channel, lease: second.lease,
     now: () => Math.floor(Date.now() / 1000), currentInstalled: installed, transport: async (request) => {
@@ -153,6 +163,14 @@ test("a site that came back posts with the credential of its own key agent", { t
   assert.equal(f.chain.broadcastTransactions.length, 1);
 });
 
+test("a site whose copy has a packet without an approval takes the next packet and posts", { timeout: 240_000 }, async (t) => {
+  const { f, asked, at } = await returnedSite(t, { approved: false });
+  const request = JSON.parse(await readFile(at("state/returned/state", APPROVAL[0]!), "utf8")) as { receiver: AttendedReceiver };
+  assert.equal(request.receiver.planDigest, "a".repeat(64), "the old packet is only kept");
+  assert.equal((await f.publish(await f.login())).job.phase, "published");
+  assert(asked.length > 0 && asked.every((state) => state === "attached"), JSON.stringify(asked));
+});
+
 test("without the approval beside the inputs the key agent keeps the credential, and nothing is posted", { timeout: 240_000 }, async (t) => {
   const { f, asked, at } = await returnedSite(t);
   // Where a return left them before.
@@ -166,6 +184,6 @@ test("without the approval beside the inputs the key agent keeps the credential,
     if (asked.length >= 3) throw new Error("refused three times");
   };
   await assert.rejects(f.publish(await f.login(), { deliver }), /refused three times/);
-  assert(asked.length > 0 && asked.every((state) => /key_channel_incomplete/.test(state)), JSON.stringify(asked));
+  assert(asked.length > 0 && asked.every((state) => /install_handover_required/.test(state)), JSON.stringify(asked));
   assert.deepEqual([f.effects.pinAdds, f.chain.broadcastTransactions.length], [0, 0]);
 });

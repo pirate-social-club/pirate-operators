@@ -55,6 +55,7 @@ import {
   type CommunityLivePosts,
   type CommunitySessionView,
 } from "./api.ts";
+import { forgetEarlyReads } from "./early-read.ts";
 import { openingFeed } from "./opening-feed.ts";
 import "./style.css";
 import type { CommunityHostContext } from "../media/community-contracts.ts";
@@ -170,8 +171,9 @@ const mossWallet: KaraokeWallet = {
   }),
 };
 
-function karaokeAvailable(caps: CommunityCapabilities | null) {
-  return Boolean(caps && (caps.membership !== false || caps.learningServiceMode === "internal"));
+function karaokeAvailable(caps: CommunityCapabilities | null, postId?: string) {
+  return Boolean(caps && (caps.membership !== false || caps.learningServiceMode === "internal") &&
+    !(postId && caps.songsWithoutKaraoke?.includes(postId)));
 }
 
 export function App(props: { integrations?: ShellIntegrations } = {}) {
@@ -684,6 +686,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   }
   /** A personal page or an activity says so itself; elsewhere it is a toast. */
   function sessionLost() {
+    forgetEarlyReads();
     setSessionEnded(true);
     queueMicrotask(() => {
       if (gate().kind !== "signed-out" && gateRoute() !== "songs" && !practiceOpen()) toast.info("You were signed out");
@@ -847,6 +850,14 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         last?.postId === postId ? state && { postId, state } : last);
     readLinkedSong(postId).then(() => settle(), () => settle("failed"));
   }
+  /** What the community's public answer calls this song in Study and Dance. */
+  const songNames = (postId: string) => {
+    const community = boot()?.communityId,
+      known = feed()?.posts.find((song) => song.manifest.postId === postId)?.practice;
+    return community && known
+      ? { chainId: known.chainId, postsContract: known.postsContract, communityId: community, postId, lyricRevision: known.lyricRevision }
+      : undefined;
+  };
   const linkedSong = () => {
     const lookup = songLookup();
     return lookup && { state: lookup.state, retry: () => lookUpSong(lookup.postId, true) };
@@ -913,7 +924,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       else setRouteNotice("This isn’t here");
       return;
     }
-    if ((requested.kind === "study" && !caps?.study) || (requested.kind === "sing" && !karaokeAvailable(caps))) {
+    if ((requested.kind === "study" && !caps?.study) || (requested.kind === "sing" && !karaokeAvailable(caps, requested.postId))) {
       setRouteNotice("Not available here");
       return;
     }
@@ -997,7 +1008,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     const caps = shownCapabilities();
     if (
       !song ||
-      !(requested.kind === "study" ? caps?.study : karaokeAvailable(caps)) ||
+      !(requested.kind === "study" ? caps?.study : karaokeAvailable(caps, requested.postId)) ||
       settling()
     )
       return;
@@ -1146,6 +1157,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     }
     if (before && (before.mossAddress !== next?.mossAddress || before.csrf !== next?.csrf)) joinIntent++;
     setSession(next);
+    if (!next) forgetEarlyReads();
     if (next) {
       rememberSession(next.mossAddress);
       setSessionEnded(false);
@@ -1245,7 +1257,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     liveDueAt = 0,
     liveMissingUntil = 0,
     feedReadsOpen = 0,
-    feedDueAt = 0;
+    feedDueAt = 0,
+    /** When the songs on show arrived; a failed read leaves it. */
+    songsShownAt = -Infinity;
   // Set while the songs are out of sight, so whoever comes back to them does
   // not wait for them to be due.
   let feedLeft = false;
@@ -1272,7 +1286,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     if (before && !songs && !live) return before;
     if (songs) {
       feedShown = read;
-      feedDueAt = performance.now() + FEED_FRESH_MS;
+      songsShownAt = performance.now();
+      feedDueAt = songsShownAt + FEED_FRESH_MS;
     }
     if (live) liveShown = read;
     const { livePosts, ...rest } = next;
@@ -1671,6 +1686,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       }
     }
     sessionRead++;
+    forgetEarlyReads();
     invalidateDance();
     composerRuntime.invalidate();
     toast.clear();
@@ -2376,6 +2392,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       toast.clear();
       // Before the answer: it can be lost although the server signed out.
       forgetSignIn();
+      forgetEarlyReads();
       await post("/api/logout", {}, current.csrf);
       setSession(null);
       setSessionEnded(false);
@@ -2553,7 +2570,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       ...(shownCapabilities()?.study === true
         ? [{ id: "study" as const, label: "Study", open: () => navigateLearning(`/?study=${postId}`) }]
         : []),
-      ...(karaokeAvailable(shownCapabilities())
+      ...(karaokeAvailable(shownCapabilities(), postId)
         ? [{ id: "karaoke" as const, label: "Karaoke", open: () => navigateLearning(`/?sing=${postId}`), rewards: openDraws(postId) && [LOTTERY] }]
         : []),
       ...(dance && dance.available(postId)
@@ -2778,6 +2795,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                 boot()?.communityId ?? "",
               )}
               loading={!boot() || (!canShow() && !activityCapabilities()) || sessionStatus() === "pending"}
+              songNames={songNames}
               postingConfirmed={videoPublishing()}
               onCreateDance={newDanceOffered() ? openNewDanceComposer : undefined}
               onOpenQueue={() => openDance({ kind: "queue" })}
@@ -2867,6 +2885,12 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
             }}
             onExit={closeStudy}
             onConnect={() => void startFreshSignIn()}
+            studySongAtMount={(postId) => {
+              const known = songNames(postId);
+              // Its lyrics may be revised, so only a list of the last minute counts.
+              return known?.lyricRevision !== undefined && performance.now() - songsShownAt < 60_000
+                ? { ...known, lyricRevision: known.lyricRevision } : undefined;
+            }}
             studyLessonAtMount={(postId) => {
               const route = activityRoute(new URL(location.href));
               return route.kind === "study" && route.postId === postId ? route.lessonId : undefined;
@@ -2990,6 +3014,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
               feedErrorMessage={loadError()}
               study={Boolean(boot() && shownCapabilities()?.study === true)}
               karaoke={Boolean(boot() && karaokeAvailable(shownCapabilities()))}
+              songsWithoutKaraoke={shownCapabilities()?.songsWithoutKaraoke}
               publisher={canPublishSong()}
               liveHost={Boolean(boot() && !settling() && session()?.liveHost === true)}
               canSignIn={signInAvailable()}
@@ -3041,6 +3066,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                   savedKaraokeHistory.clear();
                   toast.clear();
                   forgetSignIn();
+                  forgetEarlyReads();
                   await post("/api/logout", {}, current.csrf);
                   setSession(null);
                   actionOwner.clear();

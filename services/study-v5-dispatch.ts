@@ -20,6 +20,8 @@ export function dispatchPrivateStudyV5(
   async function selected(id: string) {
     const state = store.state(await store.row(owner, id));
     if (state.privateV5) return fresh;
+    // An earlier public lesson may send its result when it is read.
+    await ports.confirmAuthority?.();
     const row = await ports.db
       .prepare(
         `SELECT binding_json FROM study_publications WHERE lesson_id=? AND account_id=? AND community_id=?`,
