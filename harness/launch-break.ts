@@ -59,6 +59,9 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
   check(typeof root === "string" && selection.hostInstallationId === site);
   const preview = await read(join(root, "preview.json")), binding = object(preview.binding);
   check(hashJson(preview) === review && binding.hostInstallationId === site);
+  // The registration service's own Worker. The request does not name it, the preview does.
+  const { prefix: worker, accountId: workerAccount } = object(binding.target);
+  check(typeof worker === "string" && worker && typeof workerAccount === "string" && workerAccount);
   const community = bytes32(binding.communityId);
   const dir = join(root, "publishing-break");
   if (checkOnly) {
@@ -330,7 +333,8 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
       await mkdir(join(dir, "state"), { mode: 0o700, recursive: true });
     }, evidence(path("profile"), path("draft")));
     await privateDirectory(join(dir, "state"));
-    await deliver(ctx, { proof, custody, reference, install, tx: bytes32(tx), hostTrust: object(selection.trust), early });
+    await deliver(ctx, { proof, custody, reference, install, tx: bytes32(tx), hostTrust: object(selection.trust),
+      registration: { worker, accountId: workerAccount }, early });
     await leftKey();
     } catch (error) {
       await leftKey().catch(() => {});

@@ -17,6 +17,7 @@ import { runBreak } from "../harness/launch-break.ts";
 import { runSetup } from "../harness/launch-setup.ts";
 import { deployedBindings } from "./fixtures/deployed-worker-bindings.ts";
 import { projects, saved, setupInputs } from "./fixtures/setup-inputs.ts";
+import { accountId, accountInventory, communityConfig, completeFile, preparationOf, registrationWorker, reviewedPreview, reviewedRequest } from "./fixtures/launch-install-shape.ts";
 
 // A host may lag the chain, a command may return an ambiguous receipt,
 // or the operator may restart during either review or after dispatch.
@@ -77,12 +78,14 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
   const now = Date.now(), inputs = setupInputs(prefix, now, { songs: scenario === "tracks" ? 1 : 0 }), trust = inputs.serviceTrust;
   const delayed = scenario.endsWith("next-day"), tomorrow = scenario.endsWith("-tomorrow");
   if (delayed || tomorrow || scenario === "evidence-old") t.mock.timers.enable({ apis: ["Date"], now });
-  const config = { app: { origin: "https://community.example" }, controller: "0x" + "3".repeat(40), publisher: "0x" + "4".repeat(40), policies: { admission: "owner" } };
-  const input = { plan: { config, uri: "ipfs://fixture" }, enrollment: { enrollmentId: id, communityId: id,
+  const config = communityConfig(id, "0x" + "8".repeat(64)), preparation = preparationOf(config);
+  const input = { plan: preparation, enrollment: { enrollmentId: id, communityId: id,
     operations: [{ kind: "registration", state: "consumed", transactionHash: id }] }, deployment: { rpcUrl: "https://rpc.example/chain" } };
-  const preview = { binding: { hostInstallationId: site, communityId: id, enrollmentId: id, configUri: input.plan.uri, controller: scenario === "owner" ? "other" : config.controller,
-    communityKey: scenario === "setup-community" ? "0x" + "9".repeat(64) : "0x" + "8".repeat(64),
-    publisher: scenario === "publisher" ? "other" : config.publisher, origin: scenario === "origin" ? "https://other.example" : config.app.origin } };
+  const preview = reviewedPreview(site, id, preparation);
+  if (scenario === "owner") preview.binding.controller = "other";
+  if (scenario === "publisher") preview.binding.publisher = "other";
+  if (scenario === "origin") preview.binding.origin = "https://other.example";
+  if (scenario === "setup-community") preview.binding.communityKey = "0x" + "9".repeat(64);
   const resealed = ["lost-preparation", "absent-seal", "seal-tomorrow", "paste-tomorrow"].includes(scenario);
   const setup = scenario.startsWith("setup"), work = join(dir, "work");
   const attempt = join(work, scenario === "setup-interrupted" ? "attempt-3" :
@@ -98,11 +101,10 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
   const host = { schema: "pirate.linux-web2-install-plan/1", installationId: site, generation: 1,
     planId: "web2-" + id.slice(2), releaseArtifactDigest: release.artifactDigest, releaseSourceDigest: release.sourceDigest,
     draft: { name: site, origin: config.app.origin, configuration: config, enrollment: input.enrollment, deployment: input.deployment } };
-  const registrationTarget = { prefix: "registration-service", accountId: "a".repeat(32) };
   const files = {
     tools: scenario === "tested" || scenario === "setup-manifest" ? { ...tools, sourceHead: "a".repeat(40) } : tools,
     release: { schema: "pirate.linux-web2-release-build-manifest/1", profile: "web2-first-song/1", ...release },
-    request: { target: registrationTarget, journal: dir, selection: { hostInstallationId: site, trust, preparation: input.plan } },
+    request: reviewedRequest(site, dir, trust, preparation),
     ...inputs,
     credential: { ref: "service-auth", generation: scenario === "setup-credential" ? 2 : 1, sha256: id },
     services: { recognition: {}, ...(scenario === "songs-only" ? {} : { learning: scenario === "learning" ? {} : { contract: "learning" } }) },
@@ -116,7 +118,7 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
     admin: "fixture", state: "/state", admission: "registration", period: "first",
     publishingOrigin: "https://" + prefix + ".example", rpcOrigin: "https://rpc.example",
     ...projects,
-    accountId: "a".repeat(32), cloudTokenId: "b".repeat(32), bootstrapTokenId: "c".repeat(32) };
+    accountId, cloudTokenId: "b".repeat(32), bootstrapTokenId: "c".repeat(32) };
   const root = join(origin, "publishing-break");
   const fixed = { packageDir: join(root, "package", "deployment"), stateDir: join(root, "state") };
   const credential = { keyReference: "service-auth", generation: 1, sha256: id };
@@ -124,7 +126,7 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
   const wrong = "0x" + "2".repeat(64);
   if (scenario === "name") host.draft.name = "different";
   if (scenario === "release") host.releaseSourceDigest = "0x" + "f".repeat(64);
-  if (scenario === "configuration") host.draft.configuration = { ...config, policies: { admission: "other" } };
+  if (scenario === "configuration") host.draft.configuration = { ...config, policies: { ...config.policies, admission: { version: "other/1", sha256: wrong } } };
   const path = join(dir, "plan.json"), pin = await save(path, plan);
   const { request: _request, credential: _credential, ...known } = pins;
   const { review: _review, name: _name, ...common } = base;
@@ -132,7 +134,7 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
   const settings = { ...common, schema: "pirate.launch-setup/1", directory: work,
     approved: { origin: config.app.origin, controller: scenario === "setup-wallet" ? "0x" + "9".repeat(40) : config.controller,
       publisher: config.publisher, communityKey: "0x" + "8".repeat(64) },
-    pins: { ...known, complete: { path: complete, sha256: await save(complete, { deployment: "/service", target: registrationTarget }) } } };
+    pins: { ...known, complete: { path: complete, sha256: await save(complete, completeFile) } } };
   const settingsFile = join(dir, "settings.json"), settingsPin = await save(settingsFile, settings);
   let look = join(dir, "look.json");
   const first = { schema: "pirate.launch-rights/1", pin: setup ? settingsPin : pin, number: 1,
@@ -438,7 +440,9 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
         const added = scenario === "evidence-added" && (action === "names" || captures > 0);
         const again = scenario === "evidence-redeployed" && (action === "names" || captures > 0) || scenario === "account-changed" && looks > 0;
         if (scenario === "close-redeploys" && action === "names" && looks === 1) await redeploy;
-        const workers = [{ name: registrationTarget.prefix, deployed_on: redeployed ? "closed" : "opened" }, { name: "other", deployed_on: again ? "later" : "before" }, ...(added ? [{ name: "added", deployed_on: "later" }] : []),
+        const early = "2026-01-01T00:00:00.000001Z", later = "2026-01-01T00:00:30.000001Z";
+        const workers = [{ name: registrationWorker(site), deployed_on: redeployed ? later : early }, { name: "other", deployed_on: again ? later : early },
+          { name: "never-deployed", deployed_on: null }, ...(added ? [{ name: "added", deployed_on: later }] : []),
           ...(scenario === "occupied" ? [{ name: prefix, deployed_on: null }] : [])];
         if (action === "names") {
           looks++;
@@ -451,8 +455,8 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
           if (scenario === "evidence-beside") await signatures;
           if (scenario === "evidence-refused") throw Error("refused");
         }
-        await save(get("output"), { reads: ["/workers/workers?page=1", "/queues?page=1"].map((path, i) => ({ url: "https://api.example/accounts/a" + path,
-          capturedAtMs: Date.now() - (scenario === "stale" ? 901000 : 0), response: { result: i ? [{ queue_name: "jobs" }] : workers } })), writer: prefix + "-recognition", otherCatalogs: [] });
+        await save(get("output"), accountInventory(site, prefix + "-recognition", files.binding, workers, ["jobs"],
+          Date.now() - (scenario === "stale" ? 901000 : 0)));
         return { ok: true, phase: "before_deploy" };
       }
       if (name === "launch-journal-values")
