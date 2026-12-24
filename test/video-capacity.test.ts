@@ -643,7 +643,8 @@ test("the local copy of a video stays until its pinned copy was read back", asyn
 // 3. The bucket has it, but nobody can read it from outside, and it goes all the same.
 // 4. The question is repeated every minute, or never again.
 // 5. The file stays, but its bytes no longer count, so uploads are promised its room.
-// 6. A pin that is not finished, or not of the whole file, counts as the file.
+// 6. A pin that is not finished, or not of the whole file, counts as the file, or
+//    an answer that is cut off, says more or names the file twice.
 // 7. The bucket is changed while the file is read back, and the old answer deletes it.
 // 8. Noting the deletion makes the record another one, so a play under way fails.
 test("the local copy of a video stays until the bucket in use has the file", async (t) => {
@@ -714,7 +715,10 @@ test("the local copy of a video stays until the bucket in use has the file", asy
   await kept("nobody can read it from outside");
   f.objects.set(cid, file);
   const pin = (Type: string, status = 200) => () => Response.json({ Keys: { [cid]: { Type } } }, { status });
-  for (const [when, found] of [["accepted", pin("recursive", 202)], ["first block only", pin("direct")], ["part of another", pin("indirect")]] as const) {
+  const entry = `"${cid}":{"Type":"recursive"}`, text = (body: string) => () => new Response(body);
+  for (const [when, found] of [["accepted", pin("recursive", 202)], ["first block only", pin("direct")], ["part of another", pin("indirect")],
+    ["cut off after the entry", text(`{"Keys":{${entry},`)], ["more than the list", text(`{"Keys":{${entry}},"Status":"pinning"}`)],
+    ["named twice", text(`{"Keys":{${entry},${entry}}}`)]] as const) {
     answer = found;
     assert.equal(await nextDay(), "video_storage_unconfirmed");
     await kept(when);
@@ -729,11 +733,11 @@ test("the local copy of a video stays until the bucket in use has the file", asy
   await kept("the bucket changed during the reading");
   video.reads.transport = transport;
   buckets["bucket-in-use"] = [cid];
-  assert.equal(notices.length, 8, "one try a day");
+  assert.equal(notices.length, 11, "one try a day");
 
   const { revision } = await f.repository.get(post.id);
   await nextDay();
-  assert.equal(notices.length, 8);
+  assert.equal(notices.length, 11);
   assert.equal((await f.repository.get(post.id)).revision, revision);
   assert.equal(await f.media.head(post.renditionKey!), null);
   assert.equal((await reserveNext()).state, "uploading");

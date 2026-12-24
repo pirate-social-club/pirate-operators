@@ -16,7 +16,8 @@ export function pinMissing(status: number, answer: unknown, root: string) {
 }
 
 /** Whether the bucket of this token holds a file, whole and finished. Like
- * reconcilePin, only a recursive pin says so. Any other answer leaves it open. */
+ * reconcilePin, only a recursive pin says so, and only in a whole answer that
+ * names the file once. Any other answer leaves it open. */
 export async function holdsPin(
   root: string,
   token: string,
@@ -35,9 +36,10 @@ export async function holdsPin(
       return pinMissing(response.status, answer, root) ? "missing" : "unavailable";
     }
     insist(response.body, "ipfs_unavailable", 503);
-    for await (const [found, pin] of pinEntries(response.body))
-      if (found === root) return object(pin).Type === "recursive" ? "held" : "unavailable";
-    return "unavailable";
+    const types: unknown[] = [];
+    for await (const [found, pin] of pinEntries(response.body, true))
+      if (found === root) types.push(object(pin).Type);
+    return types.length === 1 && types[0] === "recursive" ? "held" : "unavailable";
   } catch {
     return "unavailable";
   }
