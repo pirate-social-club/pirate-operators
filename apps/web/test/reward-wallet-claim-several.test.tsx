@@ -18,7 +18,9 @@
 //     is shown as still to claim;
 // 12. an account whose wallet changed is told to try again, once for every prize;
 // 13. the sheet names an amount that can no longer be claimed;
-// 14. the read after a refusal or a lapse hangs, and Claim and Refresh stay off.
+// 14. a read hangs, and Claim and Refresh stay off; or a slow first load is called failed;
+// 15. a prize that lapsed on the page can be claimed again, because the read after
+//     the claim of another one failed.
 import { render } from "@solidjs/web";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import type { RewardCredit, RewardWalletView } from "../../../packages/rewards/contracts.ts";
@@ -99,6 +101,7 @@ function community(answers: Answer[], claimBy: number | null = null) {
   } as unknown as RewardsData;
   return { data, asked, scan: () => { scanned = true; }, reads: () => reads,
     hang: (value: boolean) => { hanging = value; },
+    disconnect: () => { offline = true; },
     settle: (to: RewardCredit["claim"]["status"]) => { status.fill(to); } };
 }
 
@@ -271,7 +274,7 @@ test("the sheet goes when the prize it names lapses", async () => {
   expect(server.asked).toEqual([]);
 });
 
-test("a read that hangs after a lapse or a refusal gives Claim and Refresh back", async () => {
+test("a read that hangs after a lapse, a refusal or Refresh gives both buttons back", async () => {
   vi.useFakeTimers({ now: start });
   const off = (name: string) => button(host, name)!.hasAttribute("disabled");
   const server = community(["lapsed", "lapsed"], start + hour);
@@ -294,10 +297,51 @@ test("a read that hangs after a lapse or a refusal gives Claim and Refresh back"
   expect(page(host).says).toBe(gone);
   expect(server.asked).toEqual([1]);
 
+  // And so does one that somebody asked for.
+  button(host, "Refresh balances")!.click();
+  await vi.advanceTimersByTimeAsync(5_000);
+  expect([off("Claim"), off("Refresh balances")]).toEqual([true, true]);
+  await vi.advanceTimersByTimeAsync(16_000);
+  expect([off("Claim"), off("Refresh balances")]).toEqual([false, false]);
+
   server.hang(false);
   server.settle("expired");
   button(host, "Refresh balances")!.click();
   await vi.waitFor(() => expect(page(host)).toMatchObject({
     card: null, rows: ["Harbor LightsExpired$1.00", "Night FerryExpired$2.00"],
   }));
+});
+
+test("the first load may be slow without being called failed", async () => {
+  vi.useFakeTimers();
+  const server = community(["accepted"]);
+  let answer!: () => void;
+  const slow = new Promise<void>((resolve) => (answer = resolve));
+  const { wallet } = server.data;
+  server.data.wallet = async (...args) => (await slow, wallet(...args));
+  const host = document.body.appendChild(document.createElement("div"));
+  dispose = render(() => <LiveRewardWallet csrf="csrf-several" onExit={() => {}} data={server.data} />, host);
+  await vi.advanceTimersByTimeAsync(40_000);
+  expect(button(host, "Try again")).toBeUndefined();
+  answer();
+  await vi.waitFor(() => expect(page(host).card).toBe("$1.00"));
+});
+
+test("a prize that lapsed on the page stays lapsed when the read after another claim fails", async () => {
+  vi.useFakeTimers({ now: start });
+  // The second one is accepted, and then the connection is gone.
+  const server = community(["lapsed", "accepted"], start + hour);
+  const { claim } = server.data;
+  server.data.claim = async (id) => {
+    const answer = await claim(id);
+    server.disconnect();
+    return answer;
+  };
+  const host = await open(server.data);
+  server.disconnect();
+  await comeBack(start + 2 * hour);
+  await vi.waitFor(() => expect(button(host, "Claim")!.hasAttribute("disabled")).toBe(false));
+  await claimAll(host);
+  await vi.waitFor(() => expect(page(host)).toEqual({ card: null, rows: ["Harbor LightsExpired$1.00", paid(1)], says: null }));
+  expect(server.asked).toEqual([1]);
 });
