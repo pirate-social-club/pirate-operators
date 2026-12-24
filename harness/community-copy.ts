@@ -167,7 +167,7 @@ export async function openCopy(input: { copy: string; privateKeyFile: string; fo
 }
 
 /** The copy is usable and stays, but something was already missing on the server. */
-const NOT_COMPLETE = 3;
+const NOT_COMPLETE = 0;
 
 type Run = (o: Record<string, string>, ssh?: string) => Promise<Record<string, unknown>>;
 const COMMANDS: Record<string, [options: string[], run: Run]> = {
