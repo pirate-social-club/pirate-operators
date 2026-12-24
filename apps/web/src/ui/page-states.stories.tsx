@@ -164,6 +164,20 @@ export const SignedOutSongs: Story = {
   )),
 };
 
+export const SessionEndedSongs: Story = {
+  name: "Session ended, your songs",
+  render: () => inShell("songs", (
+    <YourSongsPage
+      songs={[]}
+      state="signed-out"
+      sessionEnded
+      trending={[{ id: "harbor-lights", title: "Harbor Lights", community: "Harbor Collective", studyPath: "/?study=harbor-lights" }]}
+      navigate={fn()}
+      onSignIn={fn()}
+    />
+  )),
+};
+
 export const SessionEnded: Story = {
   render: () => screen(<GateState gate={{ kind: "signed-out", page: "wallet" }} ended onRetry={fn()} onSignIn={fn()} />),
 };

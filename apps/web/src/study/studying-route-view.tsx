@@ -224,7 +224,7 @@ function LoadedStudyingLesson(
               ...surface,
               phase: "idle" as const,
               submitError:
-                "That recording could not be graded. Record it again.",
+                "Couldn’t check that. Record it again.",
             },
           }));
           return;
@@ -359,7 +359,7 @@ function LoadedStudyingLesson(
             phase: "idle" as const,
             submitError: errorMessage(
               rejection,
-              "Could not check this attempt. Try again.",
+              "Couldn’t check that. Record it again.",
             ),
           },
         }));
@@ -556,7 +556,7 @@ function LoadedStudyingLesson(
               phase: "idle" as const,
               submitError: errorMessage(
                 rejection,
-                "Could not check this attempt. Try again.",
+                "Couldn’t check that. Record it again.",
               ),
             },
           }));
