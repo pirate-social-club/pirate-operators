@@ -22,6 +22,7 @@ import {
   Type,
   buttonVariants,
 } from "../design-system.ts";
+import { LoadAtEnd } from "../shell/load-at-end.tsx";
 import { SongContentFrame } from "../shell/player/song-content-frame.tsx";
 import {
   activeSongPostId,
@@ -30,10 +31,13 @@ import {
   canonicalSongHref,
   canonicalSongProofHref,
   fetchCommunityPicture,
+  fetchLinkedSong,
   fetchListenerCommunity,
+  fetchOlderSongs,
   parseListenerConfig,
   type ListenerEntranceConfig,
   type ListenerSnapshot,
+  type ListenerSongs,
 } from "./model.ts";
 import "./style.css";
 
@@ -63,10 +67,26 @@ function ListenerApp(props: { readonly config: ListenerEntranceConfig }) {
     | { readonly kind: "error" }
     | { readonly kind: "ready"; readonly snapshot: ListenerSnapshot }
   >({ kind: "loading" });
+  /** What was read behind the first list, and the authors that came with it. */
+  const [older, setOlder] = createSignal<{
+    readonly songs: readonly PublicSongView[];
+    readonly next: string | null;
+  }>();
+  const [moreAuthors, setMoreAuthors] = createSignal<
+    NonNullable<ListenerSongs["authors"]>["rows"]
+  >([]);
+  /** A song asked for by its link: the list may be older than its withdrawal,
+   * or not reach back to it. */
+  const [link, setLink] = createSignal<{
+    readonly postId: string;
+    readonly state: "reading" | "failed" | "gone" | "found";
+    readonly song?: PublicSongView;
+  }>();
   const [avatarSrc, setAvatarSrc] = createSignal<string>();
   const [coverFailed, setCoverFailed] = createSignal(false);
 
   let inflight: AbortController | undefined;
+  let linkRead: AbortController | undefined;
   let requestGeneration = 0;
 
   const load = () => {
@@ -83,6 +103,9 @@ function ListenerApp(props: { readonly config: ListenerEntranceConfig }) {
         document.documentElement.lang = snapshot.community.lang;
         document.documentElement.dir = snapshot.community.dir;
         setState({ kind: "ready", snapshot });
+        const postId = activeSongPostId(location.hash);
+        if (!snapshot.feed.posts.some((song) => song.manifest.postId === postId))
+          openLink(postId, snapshot);
         const { avatarUrl } = snapshot.community;
         if (avatarUrl)
           void fetchCommunityPicture(
@@ -99,21 +122,69 @@ function ListenerApp(props: { readonly config: ListenerEntranceConfig }) {
       });
   };
 
-  const syncLocation = () => setHash(location.hash);
+  const known = (authorId: string) => authors().has(authorId);
+  const keepAuthors = (songs: ListenerSongs) => {
+    const { authors } = songs;
+    if (authors) setMoreAuthors((rows) => [...rows, ...authors.rows]);
+  };
+
+  const openLink = (postId: string | null, snapshot: ListenerSnapshot) => {
+    linkRead?.abort();
+    if (!postId || postId === "invalid") return;
+    const { signal } = (linkRead = new AbortController());
+    setLink({ postId, state: "reading" });
+    void fetchLinkedSong(snapshot, postId, known, signal).then(
+      (found) => {
+        if (signal.aborted) return;
+        if (found) keepAuthors(found);
+        setLink(
+          found
+            ? { postId, state: "found", song: found.posts[0] }
+            : { postId, state: "gone" },
+        );
+      },
+      () => {
+        if (!signal.aborted) setLink({ postId, state: "failed" });
+      },
+    );
+  };
+
+  /** The next page. Says whether there is still more to ask for. */
+  const loadOlder = async () => {
+    const current = snapshot(),
+      after = nextPage(),
+      signal = inflight?.signal;
+    if (!current || !after) return false;
+    try {
+      const page = await fetchOlderSongs(current, after, known, signal);
+      if (signal?.aborted) return false;
+      keepAuthors(page);
+      setOlder((last) => ({
+        songs: [...(last?.songs ?? []), ...page.posts],
+        next: page.next,
+      }));
+      return page.next !== null;
+    } catch {
+      return false;
+    }
+  };
+
+  // One step fires both events.
+  const syncLocation = () => {
+    if (location.hash === hash()) return;
+    setHash(location.hash);
+    const current = snapshot();
+    if (current) openLink(activeSongPostId(location.hash), current);
+  };
   window.addEventListener("hashchange", syncLocation);
   window.addEventListener("popstate", syncLocation);
   onCleanup(() => {
     requestGeneration++;
     inflight?.abort();
+    linkRead?.abort();
     window.removeEventListener("hashchange", syncLocation);
     window.removeEventListener("popstate", syncLocation);
   });
-
-  if (!notFoundPage) {
-    load();
-    // Fetched beside the posts. A failure is shown where the player belongs.
-    void playerFile().catch(() => {});
-  }
 
   const songPostId = createMemo(() => activeSongPostId(hash()));
   const signInHref = createMemo(() =>
@@ -125,7 +196,13 @@ function ListenerApp(props: { readonly config: ListenerEntranceConfig }) {
     return current.kind === "ready" ? current.snapshot : undefined;
   });
   const authors = createMemo(
-    () => new Map(snapshot()?.authors?.rows.map((row) => [row.authorId, row])),
+    () =>
+      new Map(
+        [...(snapshot()?.authors?.rows ?? []), ...moreAuthors()].map((row) => [
+          row.authorId,
+          row,
+        ]),
+      ),
   );
   const communityData = createMemo(
     () =>
@@ -136,11 +213,52 @@ function ListenerApp(props: { readonly config: ListenerEntranceConfig }) {
       },
   );
 
-  const selectedSongView = createMemo(() =>
-    snapshot()?.feed.posts.find(
-      (song) => song.manifest.postId === songPostId(),
-    ),
-  );
+  const songs = createMemo(() => {
+    // A song posted during the first read can stand on both sides of its end.
+    const seen = new Set<string>();
+    return [...(snapshot()?.feed.posts ?? []), ...(older()?.songs ?? [])].filter(
+      ({ manifest: { postId } }) => !seen.has(postId) && seen.add(postId),
+    );
+  });
+  const nextPage = createMemo(() => {
+    const read = older();
+    return read ? read.next : (snapshot()?.feed.older ?? null);
+  });
+
+  const opened = createMemo(() => {
+    const current = link();
+    return current?.postId === songPostId() ? current : undefined;
+  });
+  const selectedSongView = createMemo(() => {
+    const current = opened();
+    if (current?.state === "gone") return undefined;
+    return (
+      current?.song ??
+      songs().find((song) => song.manifest.postId === songPostId())
+    );
+  });
+  const songState = createMemo(() => {
+    const { kind } = state();
+    if (kind !== "ready") return kind;
+    if (selectedSongView()) return "content";
+    const read = opened()?.state;
+    return read === "reading"
+      ? "loading"
+      : read === "failed"
+        ? "error"
+        : "unavailable";
+  });
+  const readAgain = () => {
+    const current = snapshot();
+    if (current) openLink(songPostId(), current);
+    else load();
+  };
+
+  if (!notFoundPage) {
+    load();
+    // Fetched beside the posts. A failure is shown where the player belongs.
+    void playerFile().catch(() => {});
+  }
 
   // Reuse the community song frame and controls without the interactive shell's menus.
   const ListenerSong = (props: { song: PublicSongView; detail?: boolean }) => {
@@ -245,9 +363,13 @@ function ListenerApp(props: { readonly config: ListenerEntranceConfig }) {
     );
   };
 
-  const Results = (props: { children: JSX.Element }) => (
+  const Results = (props: {
+    state: string;
+    retry: () => void;
+    children: JSX.Element;
+  }) => (
     <Show
-      when={state().kind !== "loading"}
+      when={props.state !== "loading"}
       fallback={
         <Card>
           <CardContent class="p-6">
@@ -259,14 +381,14 @@ function ListenerApp(props: { readonly config: ListenerEntranceConfig }) {
       }
     >
       <Show
-        when={state().kind !== "error"}
+        when={props.state !== "error"}
         fallback={
           <Card>
             <CardContent class="flex flex-col gap-3 p-6">
               <Type role="alert" variant="body">
                 Couldn’t load posts.
               </Type>
-              <Button variant="outline" onClick={load}>
+              <Button variant="outline" onClick={() => props.retry()}>
                 Try again
               </Button>
             </CardContent>
@@ -385,19 +507,24 @@ function ListenerApp(props: { readonly config: ListenerEntranceConfig }) {
                 </div>
               </div>
               <div class="min-w-0 p-5 md:p-8">
-                <Results>
+                <Results state={state().kind} retry={load}>
                   <For
-                    each={snapshot()?.feed.posts ?? []}
+                    each={songs()}
                     fallback={
-                      <Type variant="body">
-                        {snapshot()?.skippedPostCount
-                          ? "Not available here."
-                          : "No posts in this community yet."}
-                      </Type>
+                      <Show when={!nextPage()}>
+                        <Type variant="body">
+                          {snapshot()?.skippedPostCount
+                            ? "Not available here."
+                            : "No posts in this community yet."}
+                        </Type>
+                      </Show>
                     }
                   >
                     {(song) => <ListenerSong song={song} />}
                   </For>
+                  <Show when={nextPage()}>
+                    <LoadAtEnd load={loadOlder} />
+                  </Show>
                 </Results>
               </div>
             </main>
@@ -405,15 +532,7 @@ function ListenerApp(props: { readonly config: ListenerEntranceConfig }) {
         >
           <main
             class="mx-auto w-full min-w-0 max-w-[704px] px-5 pt-4 pb-12 md:px-8 md:pt-6"
-            data-public-post-state={
-              state().kind === "loading"
-                ? "loading"
-                : selectedSongView()
-                  ? "content"
-                  : state().kind === "error"
-                    ? "error"
-                    : "unavailable"
-            }
+            data-public-post-state={songState()}
           >
             <MobilePageHeader
               class="md:hidden"
@@ -453,7 +572,7 @@ function ListenerApp(props: { readonly config: ListenerEntranceConfig }) {
               </a>
             </div>
 
-            <Results>
+            <Results state={songState()} retry={readAgain}>
               <Show
                 when={selectedSongView()}
                 fallback={

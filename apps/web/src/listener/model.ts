@@ -34,6 +34,8 @@ export interface ListenerSnapshot {
 }
 
 const BYTES32 = /^0x[0-9a-f]{64}$/;
+const isMark = (value: unknown): value is string =>
+  typeof value === "string" && BYTES32.test(value);
 export const LISTENER_READ_TIMEOUT_MS = 10_000;
 const COMMUNITY_AVATAR_PATH = "/api/public/community/avatar.jpg";
 const COMMUNITY_COVER_PATH = "/api/public/community/cover.jpg";
@@ -244,6 +246,7 @@ const fetchPublicJson = <T>(
   fetcher: typeof fetch,
   url: string,
   signal?: AbortSignal,
+  timeoutMs?: number,
 ) =>
   fetchPublic(
     fetcher,
@@ -251,6 +254,7 @@ const fetchPublicJson = <T>(
     "application/json",
     async (response) => (await response.json()) as T,
     signal,
+    timeoutMs,
   );
 
 /**
@@ -352,6 +356,26 @@ function parseSongView(
   };
 }
 
+/** The songs of a list that this page can show. */
+function parseSongs(origin: string, communityId: string, rows: readonly unknown[]) {
+  const posts: PublicSongView[] = [];
+  for (const row of rows) {
+    // Optional identity fields are authoritative even on an unusable post.
+    for (const part of [row, isRecord(row) ? row.manifest : undefined]) {
+      if (
+        isRecord(part) &&
+        ((part.communityId !== undefined && part.communityId !== communityId) ||
+          (part.canonicalOrigin !== undefined &&
+            part.canonicalOrigin !== origin))
+      )
+        throw new Error("invalid_public_feed");
+    }
+    const song = parseSongView(origin, row);
+    if (song) posts.push(song);
+  }
+  return posts;
+}
+
 async function fetchPublicAuthors(
   canonicalOrigin: string,
   communityId: string,
@@ -446,22 +470,7 @@ export async function fetchListenerCommunity(
     throw new Error("invalid_public_feed");
   }
 
-  const posts: PublicSongView[] = [];
-  for (const row of rawFeed.posts) {
-    // Optional identity fields are authoritative even on an unusable post.
-    for (const part of [row, isRecord(row) ? row.manifest : undefined]) {
-      if (
-        isRecord(part) &&
-        ((part.communityId !== undefined &&
-          part.communityId !== boot.communityId) ||
-          (part.canonicalOrigin !== undefined &&
-            part.canonicalOrigin !== origin))
-      )
-        throw new Error("invalid_public_feed");
-    }
-    const song = parseSongView(origin, row);
-    if (song) posts.push(song);
-  }
+  const posts = parseSongs(origin, boot.communityId, rawFeed.posts);
   const authors =
     posts.length > 0
       ? await fetchPublicAuthors(
@@ -493,7 +502,95 @@ export async function fetchListenerCommunity(
       schema: "pirate.community-feed/1",
       communityId: boot.communityId,
       posts,
+      ...(isMark(rawFeed.older) ? { older: rawFeed.older } : {}),
     },
     authors,
   };
+}
+
+export interface ListenerSongs {
+  readonly posts: readonly PublicSongView[];
+  /** Only the authors that were not known yet. */
+  readonly authors?: ShellPostAuthors;
+}
+type Known = (authorId: string) => boolean;
+
+async function readSongs<T>(
+  { boot }: ListenerSnapshot,
+  path: string,
+  rowsOf: (answer: unknown) => { rows: readonly unknown[] } & T,
+  known: Known,
+  fetcher: typeof fetch,
+  signal?: AbortSignal,
+) {
+  const { canonicalOrigin, communityId } = boot,
+    { rows, ...rest } = rowsOf(
+      await fetchPublicJson<unknown>(fetcher, canonicalOrigin + path, signal, 20_000),
+    ),
+    posts = parseSongs(canonicalOrigin, communityId, rows);
+  return {
+    ...rest,
+    posts,
+    authors: await fetchPublicAuthors(
+      canonicalOrigin,
+      communityId,
+      posts.map((song) => song.manifest.authorId).filter((id) => !known(id)),
+      fetcher,
+      signal,
+    ),
+  };
+}
+
+/** The songs behind this one in the list, newest first. */
+export const fetchOlderSongs = (
+  snapshot: ListenerSnapshot,
+  after: string,
+  known: Known,
+  signal?: AbortSignal,
+  fetcher: typeof fetch = globalThis.fetch.bind(globalThis),
+): Promise<ListenerSongs & { readonly next: string | null }> =>
+  readSongs(
+    snapshot,
+    `/api/public/songs?after=${after}`,
+    (page) => {
+      if (
+        !isRecord(page) ||
+        page.schema !== "pirate.community-songs/1" ||
+        page.communityId !== snapshot.boot.communityId ||
+        !Array.isArray(page.posts) ||
+        !(page.next === null || (isMark(page.next) && page.next !== after))
+      )
+        throw new Error("invalid_public_songs");
+      return { rows: page.posts, next: page.next };
+    },
+    known,
+    fetcher,
+    signal,
+  );
+
+/** One song, however old. Null when the community does not have it (any more). */
+export async function fetchLinkedSong(
+  snapshot: ListenerSnapshot,
+  postId: string,
+  known: Known,
+  signal?: AbortSignal,
+  fetcher: typeof fetch = globalThis.fetch.bind(globalThis),
+): Promise<ListenerSongs | null> {
+  try {
+    const found = await readSongs(
+      snapshot,
+      `/api/public/posts/${postId}`,
+      (song) => ({ rows: [song] }),
+      known,
+      fetcher,
+      signal,
+    );
+    if (found.posts[0]?.manifest.postId !== postId)
+      throw new Error("invalid_public_song");
+    return found;
+  } catch (error) {
+    if (error instanceof Error && error.message === "listener_read_failed:404")
+      return null;
+    throw error;
+  }
 }
