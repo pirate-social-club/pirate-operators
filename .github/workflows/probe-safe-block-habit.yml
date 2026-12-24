@@ -1,0 +1,110 @@
+name: probe-safe-block-habit
+on:
+  push:
+    branches: [probe/safe-block-habit-20261224]
+permissions:
+  contents: read
+jobs:
+  types:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - run: |
+          npm ci --ignore-scripts & a=$!
+          npm ci --ignore-scripts --prefix apps/web & b=$!
+          npm ci --ignore-scripts --prefix apps/community-wizard & c=$!
+          wait $a; wait $b; wait $c
+      - name: Digests as built
+        continue-on-error: true
+        run: |
+          cat > built-digests.ts <<'T'
+          import { buildManagedWeb2WorkerBundle, MANAGED_WEB2_WORKER_ENTRIES } from "./harness/managed-package.ts";
+          import { hashText } from "./packages/community/common.ts";
+          for (const { kind, entry } of MANAGED_WEB2_WORKER_ENTRIES) {
+            const text = (await buildManagedWeb2WorkerBundle(entry)).outputFiles![0]!.text;
+            console.log("BUILT", kind, hashText(text), text.slice(-200).match(/export\s*\{[^}]*\}/)?.[0]);
+          }
+          T
+          node built-digests.ts
+          rm built-digests.ts
+      - if: always()
+        run: node --test test/managed-worker-bundle-pins.test.ts
+      - if: always()
+        run: npm run typecheck
+      - if: always()
+        run: npm run typecheck --prefix apps/web
+      - if: always()
+        run: node_modules/.bin/tsc --noEmit
+        working-directory: apps/community-wizard
+  root:
+    strategy:
+      fail-fast: false
+      matrix:
+        tests:
+          - test/public-slow-chain.test.ts test/web2-karaoke-reconnect.test.ts
+          - test/community-web2-private-study.test.ts test/dance-web2-public-media-selection.test.ts test/web2-upgrade-expired-publishing.test.ts
+          - test/dance-default-enabled.test.ts test/dance-private-submission.test.ts test/early-song-pins.test.ts test/web2-scheduled-drawing.test.ts test/web2-scheduled-reward-reconciliation.test.ts test/community-live-replay-expiry.test.ts
+          - test/community-application.test.ts test/posting-rpc-budget.test.ts test/web2-permission-end.test.ts test/lost-song-across-revisions.test.ts test/outdated-song-page.test.ts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.9.0
+      - run: |
+          npm ci --ignore-scripts & a=$!
+          npm ci --ignore-scripts --prefix apps/web & b=$!
+          npm ci --ignore-scripts --prefix apps/community-wizard & c=$!
+          wait $a; wait $b; wait $c
+          forge build
+          npm run build --prefix apps/community-wizard
+          harness/ci/install-caddy.sh
+          sudo apt-get update -q
+          sudo apt-get install -qy ffmpeg
+      - env:
+          TEST_SHARD: 1/1
+        run: |
+          mkdir -p .local
+          sudo --preserve-env=PATH,HOME,TEST_SHARD,PIRATE_CADDY_BINARY,PIRATE_CADDY_SHA256 unshare --net bash -c '
+            set -euo pipefail
+            ip link set lo up
+            TMPDIR="$(mktemp -d)"
+            PIRATE_TEST_RUN_PARENT="$(mktemp -d /run/pirate-root-tests.XXXXXXXX)"
+            export TMPDIR PIRATE_TEST_RUN_PARENT
+            node --require=./harness/ci/miniflare-sync-wait.cjs --test --test-concurrency=2 ${{ matrix.tests }}
+          '
+  web:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: apps/web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - run: |
+          npm ci --ignore-scripts --prefix ../.. & a=$!
+          npm ci --ignore-scripts & b=$!
+          wait $a; wait $b
+          npx playwright install --with-deps chromium
+      - run: npm test
+      - if: always()
+        run: npm run test:components
+      - if: always()
+        run: npm run test:ui:tokens
+      - if: always()
+        run: npm run build && npm run build:live
+      - if: always()
+        run: npx playwright test --config playwright.live.config.ts chain-wait moss-iframe practice-speed publish-bootstrap learning-entry dance-review-entry journey2 study --project=live
