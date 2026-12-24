@@ -270,7 +270,8 @@ export const UploadFailedThenEdited: Story = {
   ...UploadFailed,
   play: async ({ canvasElement }) => {
     const canvas = await post(canvasElement);
-    await userEvent.click(await canvas.findByRole("button", { name: "Edit song" }));
+    await canvas.findByRole("heading", { name: "Couldn’t upload your song" });
+    await userEvent.click(canvas.getByRole("button", { name: "Edit song" }));
     await expect(await canvas.findByLabelText(/^Title/)).toHaveValue(LONG_TITLE);
     await expect(canvas.getByLabelText(/^Lyrics/)).toHaveValue(LONG_LYRICS);
     await expect(await canvas.findByRole("button", { name: "Remove vocals" })).toBeVisible();

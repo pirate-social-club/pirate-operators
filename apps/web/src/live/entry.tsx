@@ -2743,7 +2743,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   const pageAsksToSignIn = () =>
     gate().kind === "signed-out" || practiceSignIn() !== null ||
     (gate().kind === "failed" && sessionStatus() === "unavailable") ||
-    (sessionStatus() === "ready" && !viewer() && (gateRoute() === "songs" || gateRoute() === "order"));
+    // A page that could not load does not ask, so the shell does.
+    (gate().kind !== "failed" && sessionStatus() === "ready" && !viewer() && (gateRoute() === "songs" || gateRoute() === "order"));
   const notificationsUnread = createUnreadNotifications({
     communityId: () => boot()?.communityId ?? "",
     authorId: () => session()?.authorId,
