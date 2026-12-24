@@ -221,7 +221,7 @@ import { clipRefusal, hasClips, publicClip, publicClipFeed, type ReusedClips } f
 import { keptSongProofs, type KeptSongProofs } from "./kept-song-proof.ts";
 import { songAhead } from "./song-ahead.ts";
 import { openLessonHeader, openLessonReading } from "./open-lesson-first.ts";
-import { expectedAuthority, keptAuthority, memberReading, reusedAuthority, showsOnly, type KeptAuthority } from "./member-reading.ts";
+import { asksBeforePost, expectedAuthority, keptAuthority, memberReading, reusedAuthority, showsOnly, type KeptAuthority } from "./member-reading.ts";
 import { SameBlockReads } from "./same-block-reads.ts";
 import { ownerAuthorizationRecord } from "../packages/community/owner-authorization-typed-data.ts";
 import { validateOwnerGrant } from "../packages/release/owner-grant.ts";
@@ -582,7 +582,8 @@ const configurationBytes = memoryIpfsCache({ entries: 64, bytes: 1024 * 1024 });
 const setupConfigurationBytes = memoryIpfsCache({ entries: 4, bytes: 256 * 1024 });
 /** Where this warm process last finished an authenticated Directory read. */
 const directoryCheckpoints = memoryWeb2HistoryCheckpoints();
-/** What the chain said at the present safe block, for `showsOnly` alone. */
+/** What the chain said at the present safe block, for `showsOnly` alone. The
+ * question before a post never sees it. */
 const sameBlockReads = new SameBlockReads();
 /** How long requests that show something share one good answer of the
  * publishing service. Whatever posts asks that service itself. */
@@ -1017,8 +1018,9 @@ function dependencies(
   slowAllowed: () => Promise<boolean> = async () => false,
   /** Whether it may stand on a configuration this process proved just now. */
   kept: KeptAuthority = "untouched",
-  /** Whether it only shows something (`showsOnly`). */
-  shows = false,
+  /** Where it may find what the chain said at the present safe block: for one
+   * that only shows something, or its own for the question before a post. */
+  blockReads?: SameBlockReads,
   /** Whether its timing also says what Dance asks of the database. */
   countsRows = false,
 ): CommunityDependencies {
@@ -1044,9 +1046,9 @@ function dependencies(
     };
   }
   let slow = false;
-  const sameBlock = shows && isWeb2Deployment(deployment) && env.PUBLIC_RESULTS
+  const sameBlock = blockReads && isWeb2Deployment(deployment) && env.PUBLIC_RESULTS
     ? <T>(proof: string, prove: (client: PublicReadPorts["client"]) => Promise<T>) =>
-        sameBlockReads.prove(`${proof}:${deployment.rpcUrl}`, client, prove)
+        blockReads.prove(`${proof}:${deployment.rpcUrl}`, client, prove)
     : undefined;
   /** `asked` when everything has to come from the chain now. */
   const readSettledSnapshot = async (asked = false): Promise<HistoryRead> => {
@@ -1201,7 +1203,7 @@ function dependencies(
     deployment,
     freshConfiguration:async()=> (await readHistory()).at(-1)!,
     liveConfiguration: async () => (await readHistorySnapshot(true)).history.at(-1)!,
-    ...(sameBlock ? { shownPermission: <T>(prove: (client: PublicReadPorts["client"]) => Promise<T>) =>
+    ...(sameBlock && blockReads === sameBlockReads ? { shownPermission: <T>(prove: (client: PublicReadPorts["client"]) => Promise<T>) =>
       timing.measure("owner_permission", () => sameBlock("permission", prove)) } : {}),
     privateDance: isWeb2Deployment(deployment)
       ? env.DANCE_PRODUCTION_INPUTS
@@ -1424,7 +1426,9 @@ async function answerRequest(
         (paidLiveSelected(businessEnv) && livePaymentPath(request.method, pathname)) ? "settled" : "included",
       async () => takingAway(request) || runningBroadcast(request) || (await practice()) ||
         publicReading(request, env.DB, deployment.directoryProfile.communityId),
-      keptAuthority(request), showsOnly(request), /^\/api\/(?:dance\/catalogue|media\/songs\/[^/]+\/preflight)$/.test(pathname));
+      keptAuthority(request),
+      showsOnly(request) ? sameBlockReads : asksBeforePost(request) ? new SameBlockReads() : undefined,
+      /^\/api\/(?:dance\/catalogue|media\/songs\/[^/]+\/preflight)$/.test(pathname));
     let actual = base;
     if (isWeb2Deployment(deployment)) {
       insist(!request.headers.has("X-Pirate-Native-Request"), "web2_native_profile_unqualified", 503);
