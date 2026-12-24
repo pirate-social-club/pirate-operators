@@ -58,7 +58,7 @@ const PAGE_STYLE = "<style>" +
   "h1{margin:0 0 8px;font-size:32px;line-height:40px;letter-spacing:-.025em}p{margin:0 0 16px;color:oklch(.65 .01 250)}" +
   "form+p{margin-top:28px;font-size:14px;line-height:20px}code{color:oklch(.87 .004 250)}form{margin-top:28px}label{font-size:14px;line-height:20px;font-weight:500}" +
   "input{display:block;width:100%;height:48px;margin:8px 0 28px;padding:0 12px;border:1px solid oklch(.36 .004 250);border-radius:8px;background:none;color:inherit;font:inherit}" +
-  "button,a{display:block;width:fit-content;margin-inline-start:auto;padding:12px 28px;border:0;border-radius:999px;background:oklch(.546 .245 262.881);color:#fff;font:600 16px/24px Inter,system-ui,sans-serif;text-decoration:none;cursor:pointer}" +
+  "button,a{display:block;width:fit-content;margin-inline-start:auto;padding:12px 28px;border:0;border-radius:10px;background:oklch(.546 .245 262.881);color:#fff;font:600 16px/24px Inter,system-ui,sans-serif;text-decoration:none;cursor:pointer}" +
   ":focus-visible{outline:2px solid oklch(.7 .15 262.881);outline-offset:2px}</style>";
 const pageHtml = (title: string, rest: string, alert = true) =>
   `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>${title}</title>${PAGE_STYLE}<header>Community setup</header><main${alert ? ' role="alert"' : ""}><h1>${title}</h1>${rest}</main>`;
