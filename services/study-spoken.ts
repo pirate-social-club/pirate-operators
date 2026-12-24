@@ -17,6 +17,7 @@ import {
   type StudySelection,
   type StudyAttemptLesson,
 } from "../packages/study/contracts.ts";
+import { logUnnamedError } from "../packages/community/unnamed-error-log.ts";
 import {
   reportStudySpeechRefusal,
   StudySpeechError,
@@ -261,6 +262,7 @@ export function makeStudyService(options: {
             );
           } catch (error) {
             reportStudySpeechRefusal(error);
+            if (!(error instanceof StudySpeechError)) logUnnamedError("study speech", error);
             const known =
               error instanceof StudySpeechError &&
               error.outcome === "known_failed";

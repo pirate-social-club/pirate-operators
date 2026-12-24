@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash, generateKeyPairSync } from "node:crypto";
+import { once } from "node:events";
 import { createWriteStream } from "node:fs";
 import { chmod, chown, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, truncate, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -243,8 +244,11 @@ ${line}
   await assert.rejects(run(await ssh("ssh-good", "copy")), /copy_key_outside_folders/);
 
   // The site's start removes what a killed copy left, and not a copy that runs.
-  const running = spawn("bash", ["-c", "sleep 30; :", "community-copy"], { stdio: "ignore" });
+  // `spawn` returns before the kernel has filled in the command line. Until then the
+  // process has no name. A real copy makes its folder itself, so it always has one.
+  const running = spawn("bash", ["-c", "echo started; sleep 30 >/dev/null; :", "community-copy"], { stdio: ["ignore", "pipe", "ignore"] });
   try {
+    await once(running.stdout, "data");
     const mine = `copy-work-${running.pid}`;
     await put(state, { [`${mine}/0`]: "", "copy-work-999999999/0": "" });
     await clearCopyWork(state);

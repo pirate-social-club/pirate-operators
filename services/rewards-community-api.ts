@@ -42,6 +42,11 @@ import { RewardTreasury } from "../packages/rewards/treasury.ts";
 import { rehearsalTerms } from "../packages/rewards/rehearsal.ts";
 import { rewardCloseReadiness } from "../packages/rewards/close-readiness.ts";
 
+interface RewardSong {
+  songKey: string;
+  title: string;
+  postId?: string;
+}
 export interface RewardsApiPorts {
   db: D1Database;
   profile: RewardsProfile;
@@ -53,7 +58,8 @@ export interface RewardsApiPorts {
   /** Throws while the owner has not released this work after a return. */
   requireReleased?: (work: "drawings" | "payouts") => Promise<void>;
   now?: () => number;
-  songs?: () => Promise<{ songKey: string; title: string; postId?: string }[]>;
+  /** With keys the songs they name, however old. Without, the newest ones. */
+  songs?: (songKeys?: readonly string[]) => Promise<RewardSong[]>;
   /** Safe-confirmed timestamp in Unix milliseconds; absence never unlocks closing. */
   confirmedCutoffTimestamp?: () => Promise<number>;
   /** Optional safe-confirmed chain timestamp in Unix milliseconds for offers
@@ -132,10 +138,17 @@ export async function rewardsCommunityApi(
   const reply = (value: unknown) => Response.json(value, { headers });
   const get = () => insist(request.method === "GET", "method_not_allowed", 405),
     post = () => insist(request.method === "POST", "method_not_allowed", 405);
+  /** The published songs among these keys. */
+  const songsOf = async (keys: readonly string[]) => {
+    const wanted = new Set(keys);
+    if (!wanted.size || !ports.songs) return [];
+    return (await ports.songs([...wanted])).filter((song) => wanted.has(song.songKey));
+  };
+  const songPublished = async (songKey: string) => (await songsOf([songKey])).length > 0;
   // A win is worth showing without its song when the songs cannot be read.
   const titled = async (credits: RewardCredit[]): Promise<RewardCredit[]> => {
     if (!credits.length) return credits;
-    const songs = await (ports.songs?.() ?? Promise.resolve([])).catch(() => []);
+    const songs = await songsOf(credits.flatMap((credit) => credit.song_key ?? [])).catch(() => []);
     return credits.map((credit) => ({
       ...credit,
       song_title: songs.find((s) => s.songKey === credit.song_key)?.title ?? null,
@@ -151,7 +164,7 @@ export async function rewardsCommunityApi(
         store.program, at, ports.profile.mode === "quicknet-6343" ? 1 : 0, at,
       )
       .all<OfferRow>();
-    const songs = await (ports.songs?.() ?? Promise.resolve([]));
+    const songs = await songsOf(rows.results.map((row) => row.song_key));
     return reply({
       practiceOnly: true,
       offers: rows.results.map((r) => ({
@@ -271,8 +284,7 @@ export async function rewardsCommunityApi(
           offerId: text(body.offerId, 128), songKey,
           opensAt: integer(body.opensAt, 0, Number.MAX_SAFE_INTEGER),
           cutoffAt: integer(body.cutoffAt, 0, Number.MAX_SAFE_INTEGER),
-        }, async () => (await (ports.songs?.() ?? Promise.resolve([])))
-          .some((song) => song.songKey === songKey)));
+        }, () => songPublished(songKey)));
       }
       exact(body, ["action", "offerId"]);
       insist(body.action === "close" || body.action === "recover" || body.action === "settle",
@@ -436,6 +448,13 @@ export async function rewardsCommunityApi(
             checkedAt,
             defaultConfirmedTimestamp,
           );
+      const newest = await (ports.songs?.() ?? Promise.resolve([]));
+      // Titles of older drawings. One that cannot be read must not take the
+      // buttons for closing and paying with it: then each is asked for alone.
+      const older = [...new Set(offers.results.map((row) => row.song_key))]
+        .filter((key) => !newest.some((song) => song.songKey === key));
+      const olderSongs = await songsOf(older).catch(async () =>
+        (await Promise.all(older.map((key) => songsOf([key]).catch(() => [])))).flat());
       return reply({
         closeReadiness,
         ...(managed ? { managedDrawings: true } : {}),
@@ -467,7 +486,7 @@ export async function rewardsCommunityApi(
         decimals: ports.profile.decimals,
         token: ports.profile.token,
         chainId: 6343,
-        songs: await (ports.songs?.() ?? Promise.resolve([])),
+        songs: [...newest, ...olderSongs],
       });
     }
     post();
@@ -609,8 +628,7 @@ export async function rewardsCommunityApi(
         if (missed) return reply(await offers.resolveMissed(
           { ...terms, purchaseHash: bytes32(body.anchorHash) }, bytes32(body.nextHash),
         ));
-        const songs = await (ports.songs?.() ?? Promise.resolve([]));
-        insist(songs.some((song) => song.songKey === songKey), "reward_song_not_published", 409);
+        insist(await songPublished(songKey), "reward_song_not_published", 409);
         if (reserve) return reply(await offers.reserveOpening(terms));
         return reply(await offers.attach({ ...terms, purchaseHash: bytes32(body.anchorHash) }));
       }
@@ -640,12 +658,7 @@ export async function rewardsCommunityApi(
               })(),
             }),
       };
-      const songs = await (ports.songs?.() ?? Promise.resolve([]));
-      insist(
-        songs.some((song) => song.songKey === input.songKey),
-        "reward_song_not_published",
-        409,
-      );
+      insist(await songPublished(input.songKey), "reward_song_not_published", 409);
       return reply(await offers.attach(input));
     }
     const offer =

@@ -1,5 +1,6 @@
 import type { Hex } from "viem";
 import { check } from "../packages/protocol/index.ts";
+import { logUnnamedError } from "../packages/community/unnamed-error-log.ts";
 import {
   reportStudySpeechRefusal,
   StudySpeechError,
@@ -66,6 +67,7 @@ export async function dispatchStudySpeech(options: {
     receipt = { state: "assessed", transcript };
   } catch (error) {
     reportStudySpeechRefusal(error);
+    if (!(error instanceof StudySpeechError || speechDayLimit(error))) logUnnamedError("study speech", error);
     receipt = {
       state:
         !dispatched ||
