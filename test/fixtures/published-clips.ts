@@ -27,8 +27,10 @@ export const clipSong = { title: "Feed song", audio, instrumental: audio, vocals
 export async function clipHost(f: Awaited<ReturnType<typeof web2FirstSongFixture>>) {
     const { env, deployment, db } = f.application;
     const config = f.application.configuration();
+    // An installed site has the media tables already.
+    const media = await db.prepare("SELECT 1 AS found FROM sqlite_schema WHERE name='community_media_recovery'").first();
     for (const sql of [
-      await readFile(new URL("../../apps/community-wizard/infra/migrations/0015_community_media.sql", import.meta.url), "utf8"),
+      ...(media ? [] : [await readFile(new URL("../../apps/community-wizard/infra/migrations/0015_community_media.sql", import.meta.url), "utf8")]),
       await readFile(new URL("../../packages/dance/schema.sql", import.meta.url), "utf8"),
       DANCE_HOST_INPUTS_SCHEMA_PROPOSAL,
       DANCE_SOURCE3_BINDINGS_SCHEMA_PROPOSAL,

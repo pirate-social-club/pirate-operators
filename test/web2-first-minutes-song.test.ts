@@ -65,10 +65,13 @@ const postOf = async (f: Fixture, id: string) => (await f.application.db.prepare
    WHERE e.job_id=? AND e.step='publication'`,
 ).bind(id).first<{ operation_id: string; status: string; prepared_json: string; fee: string; amount: string; actual: string | null }>())!;
 const hashOf = (post: { prepared_json: string }) => JSON.parse(post.prepared_json).replay.transactionHash as Hex;
-/** Other jobs of the tick may report their own errors. */
+/** One tick and the blocks after it. Other jobs may report their own errors;
+ * they are returned so that a failed test says why. */
 const tick = async (f: Fixture) => {
-  await communityScheduled(f.application.env).catch(() => {});
+  const errors = await communityScheduled(f.application.env).then(() => [], (error: unknown) =>
+    (error instanceof AggregateError ? error.errors : [error]).map((each) => (each instanceof Error ? each.stack : String(each))?.slice(0, 600)));
   await f.chain.mine({ method: "anvil_mine", params: ["0x40", "0x0"] });
+  return errors.join("\n");
 };
 
 test("a song posted before the registration is safe is public without waiting for it", { timeout: 240_000 }, async (t) => {
@@ -174,9 +177,9 @@ test("after a replaced registration block the lost song comes back by itself, an
         assert.deepEqual(f.effects, effects, "and nothing is sent again before the registration is safe");
         assert.equal((await view(f, author.cookie, id)).errorCode, "community_registration_confirming", "its author reads why");
         chain.releaseSafe();
-        await tick(f);
+        const errors = await tick(f);
+        assert.equal(f.effects.broadcasts - effects.broadcasts, 1, `sent once: ${errors} ${warned.join("\n")}`);
         assert.equal((await chain.client.getTransactionReceipt({ hash: hashOf(posted) })).status, "success", "the same bytes");
-        assert.equal(f.effects.broadcasts - effects.broadcasts, 1, "sent once");
         await deliver(f, { jobId: first.jobId });
         await deliver(f, { jobId: first.jobId });
       }
@@ -243,7 +246,8 @@ test("a lost video comes back too, and a lost song of earlier settings ends with
   await chain.rpc("anvil_mine", ["0x40", "0x0"]);
   assert.equal(await status(), "processing", "its author does not read that it is posted");
   let sent = f.effects.broadcasts;
-  await tick(f);
+  const errors = await tick(f);
+  assert.equal(f.effects.broadcasts - sent, 1, `sent by the tick: ${errors}`);
   await post();
   assert.equal(f.effects.broadcasts - sent, 1, "the same post, once");
   assert.equal(await status(), "ready");
