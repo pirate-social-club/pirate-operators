@@ -182,7 +182,7 @@ function evalProviderView(check: "storage_provider" | "speech_provider", label: 
   if (obs.outcome === "ok") {
     const gen = asPosInt(viewObj.generation) ?? "?";
     if (!withPins) return mkRow("wizard_providers", check, "PASS", `providers accepted when saved per Wizard (not a fresh provider check): gen=${gen}`);
-    const pins = typeof obs.pinCount === "number" ? obs.pinCount : typeof viewObj.pinCount === "number" ? viewObj.pinCount : "?";
+    const pins = typeof obs.pinCount === "number" ? obs.pinCount : "?";
     return mkRow("wizard_providers", check, "PASS", `providers accepted when saved per Wizard (not a fresh provider check): gen=${gen} pins=${pins}`);
   }
   if (obs.outcome === "declined") {
