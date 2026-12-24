@@ -540,7 +540,7 @@ async function exerciseSocket(root: string, agent: Web2HostAgentConfig, file: st
       try {
         const { scope, credential, custody } = delivery.record.body.registration.body;
         if (phase === "awaiting") {
-          await assert.rejects(client.withSecret(credential.keyReference, 1, async () => true), /key_channel_incomplete/);
+          await assert.rejects(client.withSecret(credential.keyReference, 1, async () => true), /install_handover_required/);
         } else if (phase === "after") {
           const currentInstalled = () => readPrivateJSON<SignedRecord<InstalledWeb2ManagedServiceInputs>>(cfg.managedInputsFile);
           const { publisher } = await createWeb2ManagedServiceInputs({ record: await currentInstalled(),
@@ -566,7 +566,7 @@ async function exerciseSocket(root: string, agent: Web2HostAgentConfig, file: st
           // A denied request must create no signed file and leave the same agent usable.
           const handoff = cfg.keyAgent.web2SigningDirectory;
           const signedFiles = async () => (await readdir(handoff)).filter(name => name.startsWith("web2-signed-"));
-          await assert.rejects(sign(hash("unapproved target")), /key_channel_incomplete/);
+          await assert.rejects(sign(hash("unapproved target")), /web2_record_signing_denied/);
           assert.deepEqual(await signedFiles(), []);
           const signed = await sign(body.targetDigest) as SignedRecord<typeof body>;
           assert.deepEqual(verifyRecord(signed, cfg.trust), body);
