@@ -46,15 +46,15 @@ export function authorJoinResolver(
     };
   };
 }
-/** The authors a feed names. The lookup takes 100 at most, and refuses all of
- * them for one id it cannot read, so the songs' come first. */
+/** The authors a feed names. The lookup refuses a whole group for one id it
+ * cannot read, so those are left out. */
 export function feedAuthorIds(
   feed: CommunityFeed | null | undefined,
   videos: readonly { readonly authorId?: string }[] = [],
 ): string[] {
   const ids = new Set(feed?.posts.map((song) => song.manifest.authorId));
   for (const { authorId } of [...(feed?.livePosts ?? []), ...videos])
-    if (ids.size < 100 && authorId && /^0x[0-9a-f]{64}$/.test(authorId)) ids.add(authorId);
+    if (authorId && /^0x[0-9a-f]{64}$/.test(authorId)) ids.add(authorId);
   return [...ids];
 }
 function projectLivePosts(

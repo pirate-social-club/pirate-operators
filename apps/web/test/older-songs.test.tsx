@@ -7,7 +7,9 @@
 //  5. A new button appears.
 //  6. A song withdrawn by the operator stays in the list, because the feed
 //     never named it.
-//  7. The video picker or the author's page stops at the first page.
+//  7. The names of the authors go away when there are many of them, are asked
+//     for again with every page, or are lost for good after one failure.
+//  8. The video picker or the author's page stops at the first page.
 import { render } from "@solidjs/web";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import type { CommunityFeed } from "../src/api-contract.ts";
@@ -20,11 +22,15 @@ vi.setConfig({ testTimeout: 120_000, hookTimeout: 120_000 });
 
 const id = "0x" + "1".repeat(64), author = "0x" + "3".repeat(64);
 const postId = (n: number) => "0x" + n.toString(16).padStart(64, "0");
+const singer = (n: number) => "0x" + (0xa000 + n).toString(16).padStart(64, "0");
 const song = (n: number) => ({
-  manifest: { schema: "pirate.community-post/3", postId: postId(n), authorId: author, title: `Song number ${n}.`, language: "en", rating: "general" },
+  manifest: { schema: "pirate.community-post/3", postId: postId(n), authorId: manyAuthors ? singer(n) : author, title: `Song number ${n}.`, language: "en", rating: "general" },
   audioUrl: `/api/public/posts/${postId(n)}/audio`, postUrl: `/#song-${postId(n)}`, transactionHash: id,
 });
+const profile = (authorId: string) => ({ schema: "pirate.community-profile/1", communityId: id, authorId, revision: 1,
+  displayName: `Singer ${Number(BigInt(authorId)) - 0xa000}.`, bio: null, avatarRef: null, coverRef: null });
 /** All songs, newest first. The feed lists the first four, a page has three. */
+let first: number, size: number, manyAuthors: boolean, asked: string[][], refuseAuthor: string | undefined;
 let all: number[], pages: string[], failing: boolean, signedIn: boolean, operator: boolean;
 let dispose: (() => void) | undefined, host: HTMLElement;
 const ends = new Set<{ node: Element; tell: (near: boolean) => void }>();
@@ -47,12 +53,22 @@ const scroll = (near: boolean) => { for (const end of [...ends]) end.tell(near);
 
 async function answer(input: RequestInfo | URL): Promise<Response> {
   const url = new URL(input instanceof Request ? input.url : String(input), location.href);
-  const feed = { communityId: id, name: "Harbor Collective", posts: all.slice(0, 4).map(song), livePosts: [],
-    ...(all.length > 4 ? { older: postId(all[3]!) } : {}) };
+  const feed = { communityId: id, name: "Harbor Collective", posts: all.slice(0, first).map(song), livePosts: [],
+    ...(all.length > first ? { older: postId(all[first - 1]!) } : {}) };
   const withdrawn = /^\/api\/operator\/songs\/(0x[0-9a-f]{64})\/withdraw$/.exec(url.pathname);
   if (withdrawn) {
     all = all.filter((n) => postId(n) !== withdrawn[1]);
     return Response.json({});
+  }
+  if (url.pathname === "/api/public/authors") {
+    const ids = url.searchParams.get("ids")!.split(",");
+    asked.push(ids);
+    if (ids.length > 32) return Response.json({ error: "invalid_profile_authors" }, { status: 400 });
+    if (refuseAuthor && ids.includes(refuseAuthor)) {
+      refuseAuthor = undefined;
+      return Response.json({ error: "internal_error" }, { status: 500 });
+    }
+    return Response.json({ schema: "pirate.community-profile-list/1", communityId: id, profiles: ids.map(profile) });
   }
   switch (url.pathname) {
     case "/api/session":
@@ -69,9 +85,9 @@ async function answer(input: RequestInfo | URL): Promise<Response> {
       const after = url.searchParams.get("after")!;
       pages.push(after);
       if (failing) return Response.json({ error: "posts_not_confirmed" }, { status: 503 });
-      const from = all.findIndex((n) => postId(n) === after) + 1, page = all.slice(from, from + 3);
+      const from = all.findIndex((n) => postId(n) === after) + 1, page = all.slice(from, from + size);
       return Response.json({ schema: "pirate.community-songs/1", communityId: id, posts: page.map(song),
-        next: from + 3 < all.length ? postId(page.at(-1)!) : null });
+        next: from + size < all.length ? postId(page.at(-1)!) : null });
     }
   }
   return Response.json({ error: "not_found" }, { status: 404 });
@@ -90,6 +106,11 @@ const quiet = () => new Promise((done) => setTimeout(done, 300));
 
 beforeEach(() => {
   all = [10, 9, 8, 7, 6, 5, 4, 3, 2, 1];
+  first = 4;
+  size = 3;
+  manyAuthors = false;
+  asked = [];
+  refuseAuthor = undefined;
   pages = [];
   failing = signedIn = operator = false;
   vi.stubGlobal("fetch", answer);
@@ -127,6 +148,58 @@ test("Your Songs goes on in the same way", async () => {
   await soon(() => expect(ends.size).toBeGreaterThan(0));
   scroll(true);
   await soon(() => expect([...shown()].sort((a, b) => b - a)).toEqual(all));
+});
+
+test("150 authors keep their names over several pages, and each is asked for once", async () => {
+  all = Array.from({ length: 150 }, (_, index) => 150 - index);
+  first = 100;
+  size = 20;
+  manyAuthors = true;
+  refuseAuthor = singer(45);
+  const named = () => new Set([...host.textContent!.matchAll(/Singer (\d+)\./g)].map((match) => Number(match[1])));
+  await open("/#/community");
+  await soon(() => expect(named().size).toBe(100));
+  await soon(() => expect(ends.size).toBeGreaterThan(0));
+  // One page, whose names cannot be read. The names above it stay.
+  scroll(true);
+  scroll(false);
+  await soon(() => expect(shown()).toHaveLength(120));
+  await soon(() => expect(refuseAuthor).toBeUndefined());
+  await quiet();
+  expect(named().size).toBeGreaterThanOrEqual(100);
+  scroll(true);
+  await soon(() => expect(shown()).toHaveLength(150));
+  await soon(() => expect([...named()].sort((a, b) => b - a)).toEqual(all));
+  expect(asked.every((ids) => ids.length <= 32)).toBe(true);
+  const times = new Map<string, number>();
+  for (const one of asked.flat()) times.set(one, (times.get(one) ?? 0) + 1);
+  // Only the ones that failed were asked for a second time.
+  expect([...times].filter(([, count]) => count > 1).map(([one]) => one).sort())
+    .toEqual(asked.find((ids) => ids.includes(singer(45)))!.slice().sort());
+});
+
+test("a failed page is tried again for somebody who waits at the end", async () => {
+  await open("/#/community");
+  await soon(() => expect(ends.size).toBeGreaterThan(0));
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  // The page's own work goes on in real time, only its waiting does not.
+  const pass = async (ms: number) => {
+    await vi.advanceTimersByTimeAsync(ms);
+    for (let n = 0; n < 50; n++) await new Promise<void>((done) => setImmediate(done));
+  };
+  try {
+    failing = true;
+    scroll(true);
+    await pass(10_000);
+    expect(pages).toHaveLength(1);
+    failing = false;
+    await pass(5_000);
+    expect(pages.length).toBeGreaterThan(1);
+    for (let n = 0; n < 200 && shown().length < 10; n++) await pass(20);
+    expect(shown()).toEqual(all);
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 test("a failed page waits until somebody scrolls to the end again", async () => {

@@ -451,6 +451,13 @@ export async function olderSongPage(
   after: string,
   limit: number,
 ) {
+  // While the index is read anew the mark can be missing. That is not the end.
+  insist(
+    await db.prepare("SELECT 1 FROM public_post_revisions WHERE community_id=? AND post_id=? LIMIT 1")
+      .bind(communityId, after).first(),
+    "public_index_catching_up",
+    503,
+  );
   const ids = await olderSongIds(db, communityId, after, limit + 1),
     page = ids.slice(0, limit);
   return { page, next: ids.length > limit ? page.at(-1)! : null };

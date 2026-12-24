@@ -58,6 +58,10 @@ test("songs behind the newest hundred come page by page, each once", { timeout: 
   for (const query of ["", "?after=", "?after=1", `?after=${first}&limit=1000`])
     assert.equal((await call(`/api/public/songs${query}`)).status, 400, query);
 
+  // A mark the index does not have: it may be read anew, and this is not the end.
+  const unknown = await call(`/api/public/songs?after=0x${"7".repeat(64)}`);
+  assert.deepEqual([unknown.status, await unknown.json()], [503, { error: "public_index_catching_up" }]);
+
   await t.test("the bot's list goes on behind the hundred", async () => {
     const config = f.application.configuration(), unavailable = async () => { throw Error("not in this test"); };
     const catalog = telegramPublishedCatalog({ db: env.DB, config, reads: { profile: publicPostsProfile(deployment), client: f.chain.client,

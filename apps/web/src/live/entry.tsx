@@ -767,7 +767,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     if (before) setFeed(renewFeed(before, withOlderSongs(before)));
     return olderSongs.next() !== null;
   }
-  /** After a failure nothing asks again until somebody scrolls to the end again. */
+  /** A failure is tried again by the end of the list that asks. */
   const loadOlderSongs = () =>
     olderSongs.load().then((read) => read && showOlderSongs(), () => false);
   const notSongs = new Set<string>();
