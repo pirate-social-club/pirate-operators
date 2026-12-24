@@ -54,7 +54,7 @@ m.load_choices = lambda path: choices
 sys.exit(m.main(["choices"], Machine()))
 `;
 
-async function host(t: TestContext) {
+async function host(t: TestContext, sizes = { archive: GIB, image: 2 * GIB }) {
   const base = await mkdtemp(join(tmpdir(), "space-")), shipment = join(base, "shipment");
   t.after(async () => {
     await restoreWritable(base);
@@ -69,7 +69,7 @@ async function host(t: TestContext) {
   // Only the three small files are read here. The large ones are named by size.
   const large = (size: number) => ({ size, sha256: "0".repeat(64) });
   const { sha256 } = await put("shipment.json", { schema: "pirate.web2-release-shipment/1", files: {
-    "release-primary.tar": large(GIB), "image.tar": large(2 * GIB), "web2-release-shipment-cli.py": large(1),
+    "release-primary.tar": large(sizes.archive), "image.tar": large(sizes.image), "web2-release-shipment-cli.py": large(1),
     "bootstrap-body.json": await put("bootstrap-body.json", { root: join(base, "release/gen1") }),
     "release-build-manifest.json": await put("release-build-manifest.json", { oci: { planDirectory: join(base, "state/plans") } }),
   } });
@@ -83,6 +83,17 @@ async function host(t: TestContext) {
 }
 const passed = { error: "reached_first_change" };
 const remedy = "Free or add space on each filesystem listed, then run the same command again. This run started no step.";
+
+test("the writer beside the site leaves what setup then asks for", async t => {
+  // The release of 24 December 2026.
+  const { start } = await host(t, { archive: 541378560, image: 769273344 });
+  const { stdout } = await run("/usr/bin/python3", ["-I", "-B", "-c",
+    "import sys; sys.path.insert(0, sys.argv[1]); import one_server; print(one_server.site_room(False))", join(import.meta.dirname, "../deploy/bee-writer")]);
+  const left = Number(stdout);
+  const oneDisk = (free: number) => Object.fromEntries(["s", "k", "lib", "release", "state", "docker", "containerd"].map(name => [name, [1, free]]));
+  assert.deepEqual((await start("clean", oneDisk(left))).error, passed);
+  assert.equal((await start("clean", oneDisk(left - 2 * GIB))).error.error, "disk_space_insufficient");
+});
 
 test("setup warns once before changes for discard on site and Docker filesystems only", async t => {
   for (const way of ["on", "off", "unknown", "clean"]) {
