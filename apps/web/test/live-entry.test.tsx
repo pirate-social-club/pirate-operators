@@ -97,7 +97,17 @@ const until = <T,>(check: () => T) =>
     if (!value) throw new Error(`Still waiting: ${text()}`);
     return value;
   }, { timeout: 90_000, interval: 100 });
-const broadcast = () => host.querySelector("[data-live-broadcast]");
+/** Going live, from its title on. */
+const broadcast = () => host.querySelector("[data-live-title], [data-live-broadcast]");
+/** Names the live, after which its camera opens. */
+async function toCamera() {
+  const title = await until(() => host.querySelector<HTMLInputElement>('input[aria-label="Live title"]'));
+  expect(cameraAsks).toBe(0);
+  title.value = "Tonight, live";
+  title.dispatchEvent(new Event("input", { bubbles: true }));
+  (await until(() => button("Continue")?.disabled === false && button("Continue")!)).click();
+  return await until(() => host.querySelector("[data-live-broadcast]"));
+}
 
 beforeEach(() => {
   vi.stubGlobal("fetch", answer);
@@ -127,7 +137,7 @@ test("a live host picks Live from New post, and the composer cannot take the bro
   expect(text()).toContain("New post");
   expect(broadcast()).toBeNull();
   live.click();
-  const shown = await until(broadcast);
+  const shown = await toCamera();
   expect(host.querySelector('input[aria-label="Choose a song file"]')).toBeNull();
 
   // The composer would now be refused: this member may no longer post.
@@ -149,7 +159,7 @@ async function recheck() {
 async function live() {
   await open();
   (await until(() => button("Live"))).click();
-  return await until(broadcast);
+  return await toCamera();
 }
 
 test("a session check that cannot be made keeps the host signed in and broadcasting; a 401 signs out", async () => {
@@ -197,7 +207,7 @@ test("back from the broadcast the host is on New post, and Song returns to the d
   await until(() => !field("#song-track-title"));
   location.hash = "#/publish";
   (await until(() => button("Live"))).click();
-  await until(broadcast);
+  await toCamera();
   (await until(() => field<HTMLButtonElement>('button[aria-label="Close live setup"]'))).click();
   await until(() => !broadcast() && button("Live"));
   expect(text()).toContain("New post");
@@ -212,7 +222,7 @@ const closeLive = async () =>
 
 test("a host who could not post keeps the broadcast when they can, and it still closes", async () => {
   await open({ publisher: false });
-  const shown = await until(broadcast);
+  const shown = await toCamera();
   server.publisher = true;
   await recheck();
   expect(broadcast()).toBe(shown);
