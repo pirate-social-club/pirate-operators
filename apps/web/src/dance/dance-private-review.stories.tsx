@@ -110,6 +110,6 @@ export const NotPassed = result(
 export const NotReviewed = result(
   "not_reviewed",
   "Not reviewed",
-  "Nobody checked it in 7 days. This isn’t a fail.",
+  "Nobody checked it in 7 days.",
   "Done",
 );

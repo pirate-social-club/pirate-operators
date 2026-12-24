@@ -218,7 +218,7 @@ export function KaraokePracticeSurface(props: KaraokePracticeSurfaceProps) {
         error: false,
       };
     if (playbackIssue() && !props.playbackInterrupted && props.singingStatus === "active")
-      return { title: "Couldn’t play audio", tone: "retryable", error: true };
+      return { title: "Couldn’t play audio", tone: "failed", error: true };
     if (
       props.startError &&
       (props.singingStatus === undefined || props.singingStatus === "idle" || props.singingStatus === "error")
@@ -243,7 +243,7 @@ export function KaraokePracticeSurface(props: KaraokePracticeSurfaceProps) {
     setCurrentTimeMs(0);
     props.onStartSinging?.(0);
   };
-  const startLabel = () => ended() ? "Sing again" : busy() ? "Start singing" : props.startError ? "Try again" : props.openTake ? "Resume" : "Start";
+  const startLabel = () => ended() ? "Sing again" : props.startError && !busy() ? "Try again" : props.openTake ? "Resume" : "Start";
   const resultsFooter = () => Boolean(ended() && props.onExit);
   // Paper Flows/Karaoke/Practice: closing while singing asks first; before Start
   // and after the song it leaves at once.
@@ -313,8 +313,9 @@ export function KaraokePracticeSurface(props: KaraokePracticeSurfaceProps) {
           secondaryIcon={resultsFooter() ? <IconArrowCounterClockwise class="size-5" /> : undefined}
           secondaryLabel={footerKind() === "start" && resultsFooter() ? "Sing again" : undefined}
           secondaryLoading={resultsFooter() && (busy() || Boolean(props.restarting))}
-          topSlot={props.statusSlot}
-          error={footerKind() === "start" && !ended() && !busy() ? props.microphoneError : undefined}
+          topSlot={props.statusSlot ?? (footerKind() === "start" && !ended() && !busy() && props.microphoneError ? (
+            <p role="alert" class="rounded-lg bg-card p-4 text-center">{props.microphoneError}</p>
+          ) : undefined)}
         />
       ) : undefined}
       header={showHeader() ? (
@@ -381,9 +382,9 @@ export function KaraokePracticeSurface(props: KaraokePracticeSurfaceProps) {
                     />
                   }
                 >
-                  <div class="flex flex-col items-center gap-3 text-center" role="status">
-                    <Spinner class="size-5" decorative />
-                    <Type as="h2" variant="h3">{status().title}</Type>
+                  <div role="status">
+                    <Spinner class="size-6" decorative />
+                    <h2 class="sr-only">{status().title}</h2>
                   </div>
                 </Show>
               </div>
@@ -438,9 +439,9 @@ export function KaraokePracticeSurface(props: KaraokePracticeSurfaceProps) {
       />
       {/* The song plays on behind the question, and its end answers it. */}
       <Modal open={askingToStop() && singing()} onOpenChange={setAskingToStop}>
-        <ModalContent class="flex flex-col gap-4 md:max-w-sm" mobileSide="bottom">
+        <ModalContent class="flex flex-col gap-4 md:max-w-sm" hideCloseButton mobileSide="bottom">
           <ModalHeader class="text-center">
-            <ModalTitle>Stop singing?</ModalTitle>
+            <ModalTitle class="pe-0">Stop singing?</ModalTitle>
           </ModalHeader>
           <Button class="w-full" size="lg" onClick={() => setAskingToStop(false)}>
             Keep singing
