@@ -97,6 +97,8 @@ type Copied={source:string;output:string;sha256:string};
 export const isShippedSource=(p:string)=>p.startsWith("packages/") || p.startsWith("services/") ||
  p.startsWith("harness/linux-full-target/") || p.startsWith("deploy/linux/") ||
  /^deploy\/bee-writer\/(bee-proxy\.mjs|viewer-pieces\.mjs|install-writer\.py|one_server\.py|writer_binding\.py)$/.test(p) || p.startsWith("apps/community-wizard/server/") ||
+ // It pins the code of the hosted Workers. `community-upgrade` compares it between two releases.
+ p==="harness/managed-configuration-delivery.ts" ||
  /^(package(-lock)?\.json|tsconfig[^/]*\.json)$/.test(p);
 /** Everything else that the entry points import: npm packages and other files. */
 export async function importedInputs(root:string,entries:Array<{source:string}>,backend:string,outdir:string){
