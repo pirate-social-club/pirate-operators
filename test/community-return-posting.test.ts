@@ -160,7 +160,12 @@ test("without the approval beside the inputs the key agent keeps the credential,
     await mkdir(dirname(at("state/returned/state", path)), { recursive: true, mode: 0o700 });
     await rename(at("state", path), at("state/returned/state", path));
   }
-  await assert.rejects(f.publish(await f.login()));
+  // The site tries again and again. Three refusals are enough here.
+  const deliver = async (_: string, run: () => Promise<void>) => {
+    await run();
+    if (asked.length >= 3) throw new Error("refused three times");
+  };
+  await assert.rejects(f.publish(await f.login(), { deliver }), /refused three times/);
   assert(asked.length > 0 && asked.every((state) => /key_channel_incomplete/.test(state)), JSON.stringify(asked));
   assert.deepEqual([f.effects.pinAdds, f.chain.broadcastTransactions.length], [0, 0]);
 });
