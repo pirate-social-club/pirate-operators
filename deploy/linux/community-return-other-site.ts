@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import dns from "node:dns/promises";
 import { connect as openTls, checkServerIdentity } from "node:tls";
 
@@ -17,7 +18,7 @@ export interface OtherSite {
 async function publicAddresses(hostname: string) {
   const none = (error: NodeJS.ErrnoException) => {
     if (["ENODATA", "ENOTFOUND"].includes(error.code ?? "")) return [];
-    throw Error("community_return_address_unread");
+    return assert.fail("community_return_address_unread");
   };
   return (await Promise.all([dns.resolve4(hostname).catch(none), dns.resolve6(hostname).catch(none)])).flat();
 }

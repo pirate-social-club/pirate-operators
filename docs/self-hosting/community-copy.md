@@ -28,10 +28,10 @@ A finished copy is one file, `SITE-2026-12-24T05-40-12Z.copy`, with the time at 
 | Exit code | What it means |
 | --- | --- |
 | 0 | The copy is there and nothing is missing from it. |
-| 3 | The copy is there and can be used, but something was already missing on the server. The error is `copy_not_complete`, and `notComplete` names each thing and the reason. |
+| 3 | The copy is there, but not everything is right. The error is `copy_not_complete`, and `notComplete` names each thing and the reason. If something was missing on the server, the copy can still be used without it. If it names `publishing permission`, the site was renewed and setup refuses the copy. |
 | 1 | There is no new copy. The error says why. |
 
-With code 3, repair the server and pull again. Keep the older copies until a pull ends with 0.
+With code 3, repair the server and pull again. Keep the older copies until a pull ends with 0. A renewed site has nothing to repair, and every pull of it ends with 3.
 
 The command never removes an old copy. Do that yourself, and only when a newer copy ended with code 0: a copy is also made when media is missing on the server, for example because its disk was not mounted. Watch the room on this machine: each copy contains all media.
 
@@ -43,9 +43,11 @@ Media goes first, while the site runs. Then all databases are copied as they are
 
 Each database gets a full check on the server before it is sent. If one is damaged, the command refuses with `copy_database_damaged` and names it. The older copies stay, so keep them until the database is repaired.
 
-If the file of a media object is gone from the server, or has another length than the site's index says, the copy is still made. The result names the object under `notComplete` with the reason. An empty list means that every object in the index has its file, whole in length, and that nothing of a Handshake name is missing. A community with a Handshake name has a key and a certificate for it. If one of them is gone from the server, the copy is still made and names it there too. Such a copy brings the community back without its Handshake address: that needs a new key, a new record at the name and a new policy. An older copy may still have the key. The copy itself holds this list and the one of what was left out, in its last file `copy-result.json`, and `open` shows both. `open` also ends with code 3 and `copy_not_complete` for such a copy, and the folder stays.
+If the file of a media object is gone from the server, or has another length than the site's index says, the copy is still made. The result names the object under `notComplete` with the reason. The site can also lose the index, for example because the disk of the media is not mounted. It then makes a new one and soon writes into it. So the command also compares the index with the community's database. It names each song, karaoke track, video and Live recording that the site still keeps and the index does not have. A Live is named once, however many of its files are missing. If there is no index at all, it names `state/data/objects` too. Song covers and profile pictures are not compared. If many songs are named at once, check that the disk is mounted, and keep the older copies. An empty list means that every object in the index has its file, whole in length, that no such song, video or recording is missing from the index, and that nothing of a Handshake name is missing. A community with a Handshake name has a key and a certificate for it. If one of them is gone from the server, the copy is still made and names it there too. Such a copy brings the community back without its Handshake address: that needs a new key, a new record at the name and a new policy. An older copy may still have the key. The copy itself holds this list and the one of what was left out, in its last file `copy-result.json`, and `open` shows both. `open` also ends with code 3 and `copy_not_complete` for such a copy, and the folder stays.
 
-A copy that could not bring the community back is not made. Without exactly one database of the community, the command refuses with `copy_community_database_not_one` and names those it found. Without a key that setup made, it refuses with `copy_key_missing` and names the key. Keep the older copies then.
+A copy that could not bring the community back is not made. Without exactly one database of the community, the command refuses with `copy_community_database_not_one` and names those it found. Without a key that setup made, it refuses with `copy_key_missing` and names the key. Without the identities, the host file, the issuer's public record or the private certificate of setup, or the Wizard's record of the registration, it refuses with `copy_record_missing` and names the file. Keep the older copies then.
+
+A site whose publishing permission was renewed cannot be brought back yet. Each copy of such a site is still made, names `publishing permission` under `notComplete` and ends with code 3. It holds the community's data and keys, but setup refuses it. Whether a copy from before the renewal still comes back has not been tried.
 
 Three limits are accepted:
 

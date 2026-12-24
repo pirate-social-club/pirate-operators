@@ -194,7 +194,7 @@ export function WalletWinnings(props: WalletWinningsProps) {
       class="mx-auto mt-4 flex w-full max-w-[640px] flex-col gap-4"
     >
       <Card class="flex flex-col p-6">
-        <Type variant="overline">Rewards</Type>
+        <Type variant="overline" class="text-xs">Rewards</Type>
         <Show when={failed()}>
           <Type role="alert">Couldn’t load your winnings.</Type>
           <Button variant="outline" onClick={() => void load()}>
@@ -202,7 +202,7 @@ export function WalletWinnings(props: WalletWinningsProps) {
           </Button>
         </Show>
         <Show when={!failed() && claimable().length === 0}>
-          <Type variant="body-strong">0</Type>
+          <Type variant="body-strong" class="text-xl">0</Type>
         </Show>
         <ul class="flex flex-col divide-y divide-border-soft">
           <For each={claimable()}>
@@ -210,8 +210,8 @@ export function WalletWinnings(props: WalletWinningsProps) {
               <li class="flex items-center justify-between gap-3 py-3 last:pb-0">
                 <div class="flex min-w-0 flex-col">
                   <Type variant="body-strong">{view.amount}</Type>
-                  <Type variant="caption">{view.source}</Type>
-                  <Type variant="caption" dir="auto">{view.detail}</Type>
+                  <Type variant="caption" class="text-sm">{view.source}</Type>
+                  <Type variant="caption" class="text-sm" dir="auto">{view.detail}</Type>
                 </div>
                 <Button
                   class="shrink-0"
@@ -246,9 +246,9 @@ export function WalletWinnings(props: WalletWinningsProps) {
                       {view.status}
                     </Type>
                   </div>
-                  <Type variant="caption">{view.source}</Type>
+                  <Type variant="caption" class="text-sm">{view.source}</Type>
                   <Show when={view.detail}>
-                    {(detail) => <Type variant="caption">{detail()}</Type>}
+                    {(detail) => <Type variant="caption" class="text-sm">{detail()}</Type>}
                   </Show>
                 </li>
               )}
@@ -256,8 +256,8 @@ export function WalletWinnings(props: WalletWinningsProps) {
             <For each={drawings()}>
               {(drawing) => (
                 <li class="py-3">
-                  <Type variant="caption">
-                    {new Date(drawing.cutoffAt).toLocaleDateString()}:{" "}
+                  <Type variant="caption" class="text-sm">
+                    {new Date(drawing.cutoffAt).toLocaleDateString(undefined, { day: "numeric", month: "short" })}:{" "}
                     {drawingStatus(drawing)}
                   </Type>
                 </li>

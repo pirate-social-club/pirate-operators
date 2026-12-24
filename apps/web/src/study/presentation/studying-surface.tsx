@@ -104,6 +104,23 @@ function LockedState(props: { state: Extract<StudyingSurfaceState, { kind: "lock
  * a coloured border and tint, with a check and Correct or a cross and
  * Incorrect. A spoken miss shows only what was heard.
  */
+/** Why an answer does not count yet, boxed as the board draws it. */
+function StudyNote(props: { error?: boolean; text: string }) {
+  return (
+    <Type
+      as="p"
+      class={cn(
+        "rounded-[var(--radius-lg)] border bg-card px-3.5 py-3",
+        props.error ? "border-destructive text-destructive-text" : "border-border-soft text-foreground",
+      )}
+      role={props.error ? "alert" : "status"}
+      variant="caption"
+    >
+      {props.text}
+    </Type>
+  );
+}
+
 function StudyResultBox(props: { correct: boolean; heard?: string }) {
   return (
     <div
@@ -159,14 +176,10 @@ function SayItBackState(props: { state: Extract<StudyingSurfaceState, { kind: "s
         <StudyResultBox correct={false} heard={props.state.heardTranscript} />
       </Show>
       <Show when={props.state.submitError}>
-        <Type as="p" class="text-destructive-text" role="alert" variant="caption">
-          {props.state.submitError}
-        </Type>
+        <StudyNote error text={props.state.submitError!} />
       </Show>
       <Show when={props.state.guidance}>
-        <Type as="p" class="text-muted-foreground" role="status" variant="body">
-          {props.state.guidance}
-        </Type>
+        <StudyNote text={props.state.guidance!} />
       </Show>
     </div>
   );
@@ -247,9 +260,7 @@ function MultipleChoiceState(props: {
       </Show>
 
       <Show when={props.state.submitError}>
-        <Type as="p" class="text-destructive-text" role="alert" variant="caption">
-          {props.state.submitError}
-        </Type>
+        <StudyNote error text={props.state.submitError!} />
       </Show>
     </div>
   );

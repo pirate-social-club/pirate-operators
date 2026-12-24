@@ -53,6 +53,7 @@ export async function shareCommunityLink(
   url: string,
   title: string,
   nav: ShareCapabilities = globalThis.navigator,
+  words = { copied: "Link copied", failed: "Couldn’t copy the link." },
 ): Promise<"shared" | "copied" | "dismissed" | "failed"> {
   if (nav.share !== undefined) {
     try {
@@ -67,10 +68,10 @@ export async function shareCommunityLink(
   try {
     if (nav.clipboard === undefined) throw new Error("clipboard unavailable");
     await nav.clipboard.writeText(url);
-    toast.success("Link copied");
+    toast.success(words.copied);
     return "copied";
   } catch {
-    toast.error("Couldn’t copy the link.");
+    toast.error(words.failed);
     return "failed";
   }
 }
