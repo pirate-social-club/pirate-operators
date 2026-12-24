@@ -282,7 +282,8 @@ test("Post waits while another recording is being read, and returns when that re
 // A file kept in the cloud can stall on a phone and never be read.
 for (const [entry, liveHost] of [["Upload audio", false], ["Choose a song file", true]] as const)
   test(`a recording whose read never ends gives way to another one (${entry})`, async ({ page }) => {
-    // "Choose a song file" is on the New post screen, where a live host starts.
+    // "Choose a song file" is on a phone's New post screen, where a live host starts.
+    if (liveHost) await page.setViewportSize({ width: 390, height: 844 });
     await serveCommunity(page, true, false, true, "strict-origin", {
       loseMasterAck: false,
       contentSecurityPolicy,

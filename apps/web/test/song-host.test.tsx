@@ -1,12 +1,22 @@
-// A live host always starts at New post, so Live is one tap away. A song they
+// On a phone a live host always starts at New post, so Live is one tap away. A song they
 // had begun or sent is behind Song, wherever it had got to, and nothing that
-// loads late may move them off New post.
+// loads late may move them off New post. A computer has the kinds in a row above
+// the form instead, and keeps them there over a sent song.
 
-import { afterEach, describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { browser, mp3, service, tab, until } from "./support/song-post.tsx";
 
+const width = (phone: boolean) =>
+  vi.stubGlobal("matchMedia", (media: string) => ({
+    matches: phone,
+    media,
+    addEventListener() {},
+    removeEventListener() {},
+  }));
 const tabs: ReturnType<typeof tab>[] = [];
+beforeEach(() => width(true));
 afterEach(() => {
+  vi.unstubAllGlobals();
   tabs.splice(0).forEach((open) => open.close());
   document.body.replaceChildren();
 });
@@ -142,4 +152,19 @@ describe("a live host with a draft", () => {
     await newPostWithDraft(page);
     expect(page.posted()).toBeNull();
   });
+});
+
+test("on a computer a live host keeps Live over the form and over a sent song", async () => {
+  width(false);
+  const { server, open } = setup();
+  const page = open();
+  await until(() => page.button("Live"), "the kinds over the form");
+  await page.fill("Sent from a computer");
+  await page.tap("Post");
+  await until(() => page.posted(), "the posted song");
+  expect(page.button("Live")).toBeDefined();
+
+  await page.reopen();
+  await until(() => page.posted() && page.button("Live"), "the sent song under the kinds");
+  expect(server.publishes()).toBe(1);
 });
