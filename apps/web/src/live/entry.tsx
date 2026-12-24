@@ -55,7 +55,7 @@ import {
   type CommunityLivePosts,
   type CommunitySessionView,
 } from "./api.ts";
-import { forgetEarlyReads } from "./early-read.ts";
+import { earlyRead, forgetEarlyReads } from "./early-read.ts";
 import { openingFeed } from "./opening-feed.ts";
 import "./style.css";
 import type { CommunityHostContext } from "../media/community-contracts.ts";
@@ -1818,7 +1818,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     location.pathname === "/" && view() === "home"
   ) {
     void import("../media/home-feed.tsx").catch(() => undefined);
-    const answer = fetch("/api/media/feed", { credentials: "same-origin" });
+    const answer = earlyRead("/api/media/feed") ?? fetch("/api/media/feed", { credentials: "same-origin" });
     answer.catch(() => undefined);
     earlyVideos = { answer, at: performance.now() };
   }
@@ -2274,6 +2274,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   createEffect(
     () => {
       if (view() === "publish") return "now";
+      if (walletPage || practiceOpen()) return "no";
       const mayPost = session() && (session()?.publisher || videoPublishing());
       const waiting =
         view() === "home" && boot()?.publicVideo === true && !homeShown();
@@ -2481,31 +2482,39 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       await profileIntegration.controller()?.load();
     }
   };
+  // The first answer about the session is no older than the page. Asking again
+  // before it is there would only make the page wait for the second one.
   const recheckDanceSession = () => {
-    if (!walletPage && dancing().kind !== "none" && boot() && !busy() &&
+    if (!walletPage && dancing().kind !== "none" && boot() && sessionReady() && !busy() &&
       !settling() && document.visibilityState !== "hidden") void refreshSession();
   };
   const recheckWalletSession = async () => {
     if (walletPage && session() && !busy() && !settling() &&
       document.visibilityState !== "hidden") await refreshSession();
   };
+  /** A page also says that it is shown when it was only just opened. */
+  const restored = (recheck: () => unknown) => (event: PageTransitionEvent) => {
+    if (event.persisted) void recheck();
+  };
+  const recheckRestoredDance = restored(recheckDanceSession),
+    recheckRestoredWallet = restored(recheckWalletSession);
   const recheckRestoredHost = (event: PageTransitionEvent) => {
     if (event.persisted && boot() && broadcastHost()) void refreshSession();
   };
   window.addEventListener("pageshow", recheckRestoredHost);
   window.addEventListener("focus", recheckDanceSession);
-  window.addEventListener("pageshow", recheckDanceSession);
+  window.addEventListener("pageshow", recheckRestoredDance);
   document.addEventListener("visibilitychange", recheckDanceSession);
   window.addEventListener("focus", recheckWalletSession);
-  window.addEventListener("pageshow", recheckWalletSession);
+  window.addEventListener("pageshow", recheckRestoredWallet);
   document.addEventListener("visibilitychange", recheckWalletSession);
   onCleanup(() => {
     window.removeEventListener("pageshow", recheckRestoredHost);
     window.removeEventListener("focus", recheckDanceSession);
-    window.removeEventListener("pageshow", recheckDanceSession);
+    window.removeEventListener("pageshow", recheckRestoredDance);
     document.removeEventListener("visibilitychange", recheckDanceSession);
     window.removeEventListener("focus", recheckWalletSession);
-    window.removeEventListener("pageshow", recheckWalletSession);
+    window.removeEventListener("pageshow", recheckRestoredWallet);
     document.removeEventListener("visibilitychange", recheckWalletSession);
   });
   const [chooseHandleLoaded, setChooseHandleLoaded] = createSignal(false);
@@ -2755,6 +2764,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     communityId: () => boot()?.communityId ?? "",
     authorId: () => session()?.authorId,
     open: () => !walletPage && view() === "notifications",
+    covered: practiceOpen,
   });
   /** The controller reviews this community's dances. */
   const reviewsDances = createMemo(() =>

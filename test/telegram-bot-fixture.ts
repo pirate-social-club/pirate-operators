@@ -236,6 +236,8 @@ export async function botFixture(
       const messageId =
         message.kind === "pin"
           ? target!
+          : message.kind === "unpin"
+            ? message.messageId
           : message.kind === "text" && message.editMessageId
             ? message.editMessageId
             : ++messageSequence;

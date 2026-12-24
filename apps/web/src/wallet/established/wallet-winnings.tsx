@@ -67,6 +67,8 @@ export type WalletWinningsProps = Readonly<{
   resumeCreditId?: string;
   navigate?: (url: string) => void | Promise<void>;
   currentCredits?: readonly RewardCredit[];
+  /** When the server last said how they stand. What a claim changed here is no read. */
+  creditsReadAt?: number;
   drawings?: RewardWalletView["drawings"];
   locale?: LocaleCode;
   disabled?: boolean;
@@ -289,7 +291,7 @@ export function WalletWinnings(props: WalletWinningsProps) {
   );
 
   const read = createMemo(() => ({
-    at: Date.now(),
+    at: props.creditsReadAt ?? Date.now(),
     rows: (props.currentCredits ?? credits() ?? []).filter(
       (credit) =>
         props.chainId === undefined || credit.chain_id === props.chainId,

@@ -59,7 +59,7 @@ function mountedBot(f: Fixture) {
       const body = (await request.json()) as {
         text?: string; message_id?: number; reply_markup?: { inline_keyboard?: Button[][] };
       };
-      if (method === "pinChatMessage") return Response.json({ ok: true, result: true });
+      if (method === "pinChatMessage" || method === "unpinChatMessage") return Response.json({ ok: true, result: true });
       const id = body.message_id ?? message;
       sent.push({ method, text: body.text ?? "", message: id, buttons: body.reply_markup?.inline_keyboard?.flat() ?? [] });
       return Response.json({ ok: true, result: { message_id: id } });

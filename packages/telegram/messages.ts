@@ -32,10 +32,13 @@ export type TelegramNativeMessage =
       expiresAt: number;
       lessonId?: string;
     }
-  | { kind: "pin"; targetEffect: string };
+  | { kind: "pin"; targetEffect: string }
+  | { kind: "unpin"; messageId: number };
 export interface TelegramDelivery {
   messageId: number;
 }
+/** The message to edit was deleted, or can no longer be edited. */
+export const TELEGRAM_MESSAGE_GONE = "telegram_message_gone";
 export type TelegramDeliveryDisposition =
   | "retryable"
   | "rate_limited"

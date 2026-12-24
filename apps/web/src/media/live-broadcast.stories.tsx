@@ -142,6 +142,8 @@ const goLive = async (canvasElement: HTMLElement) => {
 const endLive = async (canvas: ReturnType<typeof within>) => {
   await userEvent.click(canvas.getByRole("button", { name: "End live" }));
   const dialog = within(await within(document.body).findByRole("dialog", { name: "End live?" }));
+  // It takes the focus two frames after it opens. No person presses sooner.
+  await waitFor(() => expect(dialog.getByRole("button", { name: "Cancel" })).toHaveFocus());
   await userEvent.click(dialog.getByRole("button", { name: "End live" }));
 };
 
