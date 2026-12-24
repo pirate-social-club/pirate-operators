@@ -183,6 +183,24 @@ test.describe("Wizard session timer, expiry and live Filebase storage row", () =
       await expect(heading("Storage")).toBeVisible();
       await expect(storageSection).toContainText("Filebase refused the key.");
 
+      // The next check fails as a request: the key is still known to be refused.
+      await page.route(
+        "**/api/web2/storage-check",
+        (route) =>
+          route.fulfill({
+            status: 503,
+            contentType: "application/json",
+            body: JSON.stringify({
+              error: "Filebase check failed temporarily.",
+              code: "media_storage_unavailable",
+            }),
+          }),
+        { times: 1 },
+      );
+      await storageSection.getByRole("button", { name: "Check again", exact: true }).click();
+      await expect(storageSection).toContainText("Filebase check failed temporarily.");
+      await expect(storageSection).toContainText("Filebase refused the key.");
+
       // Replace key enters the existing storage detour; leaving clears any typed token.
       await storageSection.getByRole("button", { name: "Replace key", exact: true }).click();
       await expect(heading("Connect storage")).toBeVisible();

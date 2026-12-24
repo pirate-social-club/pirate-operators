@@ -26,6 +26,8 @@ export function canonical(value: unknown): string {
   return serializeCanonical(value);
 }
 export const MAX_AUDIO_BYTES = 25 * 1024 * 1024;
+/** Room that a new song needs: the recording, its two stems and the copy that is played later. */
+export const SONG_ROOM = 4 * MAX_AUDIO_BYTES;
 export class CommunityError extends Error {
   readonly code: string;
   readonly status: number;

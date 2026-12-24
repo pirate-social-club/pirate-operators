@@ -167,6 +167,7 @@ for (const direction of ["ltr", "rtl"] as const) {
 const waits: [string, () => Partial<Web2WizardView>, string, string, string][] = [
   ["the posting wallet is low", () => ({ postingWallet: { ...wallet, balance: { posts: 0, low: true, waitingSongs: 2 } } }), "Posting wallet", "Add funds", "Add funds. 2 posts are waiting."],
   ["there is little room for posts", () => ({ postRoom: { left: 3 * GB, low: true, live: false } }), "Room for new posts", "Almost full", "Get a larger disk, or posting stops."],
+  ["no song fits any more", () => ({ postRoom: { left: 100 * 1024 ** 2 - 1, low: true, live: true } }), "Room for new posts", "Almost full", "Almost full. Nobody can post a song or set up a new live."],
   ["Filebase refused the key", () => ({ mediaStorage: { state: "saved", generation: 1, observation: { outcome: "declined", checkedAt: 1 } } }), "Storage", "Needs attention", "Filebase refused the key."],
   ["Filebase did not answer the last check", () => ({ mediaStorage: { state: "saved", generation: 1, observation: { outcome: "unavailable", checkedAt: 1 } } }), "Storage", "Needs attention", "Couldn’t reach Filebase. Try again."],
   ["ElevenLabs refused the key", () => ({ speechCredential: { state: "saved", generation: 1, observation: { outcome: "unavailable", checkedAt: 2 }, definitiveObservation: { outcome: "declined", checkedAt: 1 } } }), "ElevenLabs", "Needs attention", "ElevenLabs"],
@@ -207,6 +208,25 @@ test("setup opens Settings while the .eth name is switched off", async ({ page }
   try {
     await settings(page);
     await expect(page.getByText("This server isn’t set up for ENS.")).toBeVisible();
+  } finally {
+    await w.close();
+  }
+});
+
+test("an address that cannot be copied is shown whole", async ({ page }) => {
+  await page.addInitScript(() => {
+    navigator.clipboard.writeText = () => Promise.reject(new Error("denied"));
+  });
+  const w = await wizard(page, settled());
+  try {
+    await openSettings(page);
+    await settingsRow(page, "Posting wallet").click();
+    await expect(page.getByText("0x5555…5555", { exact: true })).toBeVisible();
+    await button(page, "Copy address").click();
+    await expect(page.getByRole("alert")).toContainText("Copy the address manually");
+    await expect(page.getByText("0x5555…5555", { exact: true })).toHaveCount(0);
+    const whole = page.getByText(wallet.address, { exact: true });
+    expect((await whole.boundingBox())!.width).toBeGreaterThan(100);
   } finally {
     await w.close();
   }

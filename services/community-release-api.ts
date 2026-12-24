@@ -7,7 +7,7 @@ import {
   authenticatedWrite,
   type AuthContext,
 } from "../packages/community/accounts.ts";
-import { CommunityError, exact, insist, jsonBody, MAX_AUDIO_BYTES, text } from "../packages/community/common.ts";
+import { CommunityError, exact, insist, jsonBody, SONG_ROOM, text } from "../packages/community/common.ts";
 import { hasMediaRoom, mediaRoom, type MediaRoom } from "../packages/community-media/room.ts";
 import {
   type Submission,
@@ -58,8 +58,6 @@ interface ReleaseApiEnv {
   JOBS: PublicationWakeQueue;
   COMMUNITY_PIN_SERVICE?: { fetch(request: Request): Promise<Response> };
 }
-/** The recording, its two stems and the copy that is played later. */
-const SONG_ROOM = 4 * MAX_AUDIO_BYTES;
 export const requireSongRoom = async (room: MediaRoom) =>
   insist(await hasMediaRoom(room, SONG_ROOM), "media_capacity_full", 429);
 export interface ReleaseRuntime {

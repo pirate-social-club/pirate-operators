@@ -1,5 +1,5 @@
 // The box on a page that Settings opens: a few facts, each with its name.
-import type { ParentProps } from "solid-js";
+import { createSignal, Show, type ParentProps } from "solid-js";
 import { CopyButton } from "./setup-shell.tsx";
 
 export function SettingsFacts(props: ParentProps<{ label: string }>) {
@@ -24,18 +24,27 @@ export function SettingsFact(props: { label: string; value: string }) {
   );
 }
 
-/** Shortened to one line. Copy gives all of it, and so does a screen reader. */
+/** Shortened to one line. Copy gives all of it, and so does a screen reader. When
+ * copying fails it is shown whole, to be selected. */
 export function AddressFact(props: { address: string }) {
+  const [whole, setWhole] = createSignal(false);
   return (
     <div class={rowClass}>
       <span class="text-sm leading-5 text-muted-foreground">Address</span>
-      <span title={props.address}>
-        <span aria-hidden="true" class="font-mono text-[15px] leading-[22px]">
-          {props.address.slice(0, 6)}…{props.address.slice(-4)}
-        </span>
-        <span class="sr-only">{props.address}</span>
-      </span>
-      <CopyButton class="contents" label="address" value={props.address} />
+      <Show
+        when={whole()}
+        fallback={
+          <span title={props.address}>
+            <span aria-hidden="true" class="font-mono text-[15px] leading-[22px]">
+              {props.address.slice(0, 6)}…{props.address.slice(-4)}
+            </span>
+            <span class="sr-only">{props.address}</span>
+          </span>
+        }
+      >
+        <span class="select-all font-mono text-[15px] leading-[22px] wrap-anywhere">{props.address}</span>
+      </Show>
+      <CopyButton class="contents" label="address" onFailed={() => setWhole(true)} value={props.address} />
     </div>
   );
 }

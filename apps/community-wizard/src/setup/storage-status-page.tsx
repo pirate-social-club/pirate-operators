@@ -4,7 +4,7 @@
 import { Show } from "solid-js";
 import { Button } from "../design-system.ts";
 import type { Web2MediaStorageView } from "../../server/web2-storage-setup.ts";
-import { SetupErrorCode, SetupHeading, SetupShell } from "./setup-shell.tsx";
+import { SetupAlert, SetupErrorCode, SetupHeading, SetupShell } from "./setup-shell.tsx";
 import { storageRowStatus } from "./storage-status.ts";
 
 export interface StorageStatusPageProps {
@@ -25,11 +25,13 @@ export function StorageStatusPage(props: StorageStatusPageProps) {
   return (
     <SetupShell>
       <SetupHeading
-        error={props.error?.message ?? (status().warning ? status().detail : undefined)}
+        error={(refused() ? undefined : props.error?.message) ?? (status().warning ? status().detail : undefined)}
         line={status().detail}
         onBack={props.onBack}
         title="Storage"
       />
+      {/* A failed check does not take back that the key was refused. */}
+      <Show when={refused() && props.error}>{(error) => <SetupAlert>{error().message}</SetupAlert>}</Show>
       <Show when={props.error?.code}>{(code) => <SetupErrorCode code={code()} />}</Show>
       <div class="flex flex-wrap justify-end gap-3 pt-2">
         <Button
