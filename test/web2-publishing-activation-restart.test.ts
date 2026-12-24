@@ -3195,7 +3195,8 @@ test(
     for (let start = 0; start < 2; start++) {
       await service.shutdownService();
       service = (await h.openService()).service;
-      assert.equal((await service.resumeOriginal())?.state, "running");
+      await service.resumeOriginal();
+      assert.equal((await service.status(h.selection)).state, "running");
       const after = await h.docker.readState();
       assert.deepEqual([after.stopCount - before.stopCount, after.startCount - before.startCount], [1, 1]);
     }

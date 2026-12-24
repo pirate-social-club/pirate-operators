@@ -327,7 +327,7 @@ async function main() {
         // and stays unknown, as does every other failure.
         if (song && typeof error.code === "number" && !error.signal && !error.stdout) return { stdout: String(error.stderr), stderr: "" };
         const said = String(error.stderr).trim().split("\n").at(-1);
-        if (settles(req.operation) && error.code === 1 && !error.signal && !error.stdout &&
+        if (settles(req.operation) && error.code === 1 && !error.signal && !error.stdout && said &&
           unsettled.some(code => said === JSON.stringify({ error: code }))) return { stdout: said, stderr: "" };
         throw error;
       });
