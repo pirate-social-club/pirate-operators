@@ -653,6 +653,7 @@
     "test/web2-live-upgrade-plan.test.ts": 0.616,
     "test/web2-maintenance-restart.test.ts": 64.367,
     "test/web2-managed-service-inputs.test.ts": 73.38,
+    "test/web2-many-songs-upgrade.test.ts": 66.8,
     "test/web2-operator-signing.test.ts": 39.11,
     "test/web2-packaged-entrypoints.test.ts": 24.213,
     "test/web2-paired-startup.test.ts": 0.075,
