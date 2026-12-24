@@ -40,8 +40,8 @@ function hasPlan(file: string) {
       db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(table) !== undefined);
   } finally { db.close(); }
 }
-export async function returnedDatabase(state: string) {
-  const own = (await databases(join(state, "data/db"))).filter(hasPlan);
+export async function returnedDatabase(folder: string) {
+  const own = (await databases(folder)).filter(hasPlan);
   assert(own.length === 1, "community_return_database_not_one");
   return own[0]!;
 }
@@ -67,6 +67,8 @@ async function disconnectBot(state: string, now: number) {
  * The start block goes last. Without that block this does nothing. */
 export async function finishCommunityReturn(input: {
   maintenance: string; plans: string;
+  /** The folders of the stores, as the signed release names them. */
+  stores: { database: string; telegram?: string; operator?: string };
   /** The original that this machine's setup wrote and signed. */
   plan: string; migrationPlan: ReturnMigrationPlan; hostFingerprint: string;
   /** How many transactions the account has sent, from the chain. */
@@ -93,7 +95,7 @@ export async function finishCommunityReturn(input: {
   assert(now - site.readAt >= APART, "community_return_too_early");
   await input.assertStopped();
 
-  const own = await returnedDatabase(state), db = openSqliteD1(own);
+  const own = await returnedDatabase(input.stores.database), db = openSqliteD1(own);
   try {
     // Kept before anything changes, and never written again.
     const d1 = db as unknown as D1Database, keptFile = join(returned, "plan.json");
@@ -109,8 +111,8 @@ export async function finishCommunityReturn(input: {
     await checked();
     await input.assertApproved(await web2NativeOriginal(input.plan)); // Before the first change.
     const community = settleCommunity(own, now);
-    const telegram = (await databases(join(state, "data/telegram"))).map((file) => settleTelegram(file, now));
-    for (const file of await databases(join(state, "data/operator"))) settleOperator(file, site.accounts.operator.transactions);
+    const telegram = (input.stores.telegram ? await databases(input.stores.telegram) : []).map((file) => settleTelegram(file, now));
+    for (const file of input.stores.operator ? await databases(input.stores.operator) : []) settleOperator(file, site.accounts.operator.transactions);
     const botDisconnected = await disconnectBot(state, now);
     const { replaced } = await replaceReturnedPlan({ db: d1, permit, plan: input.plan, migrationPlan: input.migrationPlan,
       hostFingerprint: input.hostFingerprint, kept, assertStopped: input.assertStopped,

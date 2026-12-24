@@ -76,7 +76,7 @@ export async function permitHostReturn(input: { state: string; plans: string; is
   const placed = await readPrivateJSON<{ copySha256: string }>(join(input.state, "returned/placed.json"), LIMIT);
   const { bindingPolicyBody: policy } = await readPrivateJSON<{ bindingPolicyBody: { installationId: string; hostFingerprint: string;
     graph: { durableScope: string } } }>(input.provision, LIMIT);
-  const db = openSqliteD1(await returnedDatabase(input.state));
+  const db = openSqliteD1(await returnedDatabase(join(input.state, "data/db")));
   let plan;
   try { plan = await readReturnedPlan(db as unknown as D1Database); } finally { db.close(); }
   const { record: { body: old } } = JSON.parse(plan.original) as { record: { body: { draft: { enrollment: { communityId: string } } } } };

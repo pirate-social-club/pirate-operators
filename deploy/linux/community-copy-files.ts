@@ -22,7 +22,7 @@ export const FILES: Record<CopyRoot, RegExp[]> = {
   state: [
     /^installation-owner\.json$/,
     // The records of a machine that was lost before. A return keeps them here.
-    /^returned\/(placed\.json|(state|keys|setup)\/([\w.-]+\/)*[\w.-]+)$/,
+    /^returned\/((placed|site|plan)\.json|(state|keys|setup)\/([\w.-]+\/)*[\w.-]+)$/,
     /^data\/readiness\/web2-initialize-receipt\.json$/,
     // Keys that host setup makes once. swarm-auth.txt is a token.
     each("inputs/", "(publisher|operator|live-feed|drawing)\\.hex|readback\\.key|server\\.(key|crt)|upstream-ca\\.crt|probe-plan\\.json"),

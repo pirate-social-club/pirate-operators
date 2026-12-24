@@ -1,0 +1,135 @@
+/** A community that was upgraded loses its server and comes back from an encrypted
+ * copy, through the real tools, the installation that the owner approves, and the
+ * real application. Ways to fail: the site starts before the owner approved; it
+ * starts on the old plan or not at all; it needs a new registration; a member
+ * loses an account, a song or a private result; the old machine's records work. */
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { createSocket } from "node:dgram";
+import dns from "node:dns/promises";
+import { once } from "node:events";
+import { createWriteStream } from "node:fs";
+import { chmod, cp, lstat, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import test from "node:test";
+import { promisify } from "node:util";
+import { RETURN_HOLD } from "../services/return-hold.ts";
+import { readPublicKey } from "../deploy/linux/community-copy-format.ts";
+import { writeCommunityCopy } from "../deploy/linux/community-copy.ts";
+import { canonicalPublicKeyIdentity, signRecord } from "../deploy/linux/installed-records.ts";
+import { assertStartAllowed } from "../deploy/linux/maintenance-guard.ts";
+import { permitHostReturn, placeHostReturn } from "../deploy/linux/web2-host-return.ts";
+import type { Web2RuntimeBindingPolicy } from "../deploy/linux/web2-runtime-binding.ts";
+import { createWeb2Journal } from "../apps/community-wizard/server/web2-journal.ts";
+import { createKey, openCopy } from "../harness/community-copy.ts";
+import { createBranchBInstallation } from "./fixtures/web2-branch-b-installation.ts";
+import { runOperatorCli } from "./fixtures/web2-upgrade-installation.ts";
+
+const run = promisify(execFile);
+const sha = (character: string) => character.repeat(64);
+
+test("an upgraded community comes back from its copy on a new machine", { timeout: 600_000 }, async (t) => {
+  const f = await createBranchBInstallation(t), { root, dirs } = f;
+  const upgraded = await runOperatorCli(await f.writeOperation(), "upgrade");
+  assert.equal(upgraded.exitCode, 0, upgraded.stderr);
+  const before = await f.observe();
+
+  // The server is lost. What it held, in the folders that setup gives a site.
+  const [container] = (await f.docker.readState()).containers.filter((row) => row.State.Running);
+  await run(f.docker.docker, ["container", "stop", "--time", "30", container!.Id]);
+  const rows = await f.storedRows();
+  const docker = await f.docker.readState();
+  docker.containers = [];
+  await f.docker.writeState(docker);
+  const lost = (...path: string[]) => join(root, "lost", ...path);
+  const put = async (path: string, value: unknown) => {
+    await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+    await writeFile(path, value instanceof Uint8Array || typeof value === "string" ? value : JSON.stringify(value), { mode: 0o600 });
+  };
+  for (const [from, to] of [[dirs.database, "state/data/db"], [dirs.objects, "state/data/objects"], [f.wizardDir, "state/wizard"],
+    [dirs.plan, "state/plans"], [dirs.admission, "state/admission"]] as const) {
+    await mkdir(dirname(lost(to)), { recursive: true, mode: 0o700 });
+    await rename(from, lost(to));
+    await mkdir(from, { mode: 0o700 });
+  }
+  await run("chmod", ["-R", "go-rwx", lost()]);
+  for (const name of ["channel", "media", "speech", "publisher"]) await put(lost(`keys/roles/${name}.bin`), name);
+  await put(lost("keys/issuer/issuer-ed25519.pkcs8.der"), f.signingKey);
+  await put(lost("keys/issuer/issuer-public.json"), { schema: "pirate.web2-host-issuer-public/1", trust: f.trust,
+    issuerDigest: canonicalPublicKeyIdentity(f.trust) });
+  await put(lost("setup/public/identities.json"), { hostname: f.originHost, addresses: {
+    publisher: "0x" + "01".repeat(20), operator: "0x" + "02".repeat(20), "live-feed": "0x" + "03".repeat(20) } });
+  await put(lost("setup/public/host-0123456789abcdef/provision.json"), { dns: { serverIpv4: "127.0.0.4" }, rpcTransportUrl: f.proxyUrl });
+
+  const { privateKey, publicKey } = await createKey(join(root, "copy-key")), copy = join(root, "a.copy"), opened = join(root, "opened");
+  const written = await writeCommunityCopy({ site: f.installationId, publicKey: readPublicKey(await readFile(publicKey)),
+    out: createWriteStream(copy), state: lost("state"), keys: lost("keys"), setup: lost("setup"), steps: Buffer.from("{}"),
+    policy: { keys: [], tokens: [] }, readSpace: async () => ({ device: 1, free: 2 ** 50 }) });
+  assert.deepEqual(written.notComplete, []);
+  await rm(lost(), { recursive: true });
+  await openCopy({ copy, privateKeyFile: privateKey, folder: opened });
+
+  // Nobody has this hostname now. The service asks the system's resolver itself.
+  const server = createSocket("udp4", (query, from) => {
+    const answer = Buffer.from(query);
+    answer.writeUInt16BE(0x8183, 2); // No such name.
+    server.send(answer, from.port, from.address);
+  });
+  server.bind(0, "127.0.0.1");
+  await once(server, "listening");
+  const resolvers = dns.getServers();
+  dns.setServers([`127.0.0.1:${server.address().port}`]);
+  t.after(() => { dns.setServers(resolvers); server.close(); });
+
+  // Setup on the new machine.
+  for (const path of ["data", "plans", "service", "keys", "setup/public", "maintenance"]) await mkdir(join(root, path), { recursive: true, mode: 0o700 });
+  await rm(join(root, "service"), { recursive: true });
+  await mkdir(join(root, "service"), { mode: 0o700 });
+  await placeHostReturn({ opened, copySha256: sha("a"), state: root, keys: join(root, "keys"), setup: join(root, "setup"),
+    hostname: f.originHost, serverIpv4: "127.0.0.9", oldServer: "127.0.0.4" });
+  const gen5 = f.gen5PolicyBody, body: Web2RuntimeBindingPolicy = { ...gen5, generation: 1, hostFingerprint: "0x" + sha("7") };
+  delete body.retiredBindingPolicyFile;
+  delete body.retiredBindingPolicyDigest;
+  await put(join(root, "provision.json"), { bindingPolicyBody: body });
+  await permitHostReturn({ state: root, plans: dirs.plan, issuerDir: join(root, "keys/issuer"), provision: join(root, "provision.json") });
+  // This fixture keeps its stores in other folders than setup does.
+  for (const [from, to] of [["data/db", dirs.database], ["data/objects", dirs.objects]] as const) {
+    await rm(to, { recursive: true });
+    await cp(join(root, from), to, { recursive: true });
+    await run("chmod", ["-R", "go-rwx", to]);
+  }
+  // Setup read the accounts some minutes before the owner is ready.
+  const site = JSON.parse(await readFile(join(root, "returned/site.json"), "utf8"));
+  await writeFile(join(root, "returned/site.json"), JSON.stringify({ ...site, readAt: site.readAt - 600_000 }), { mode: 0o600 });
+  await chmod(join(root, "returned/site.json"), 0o600);
+
+  // The owner approves the new plan as the Wizard asks for it. No registration.
+  await f.freshSafeBlock();
+  const service = await f.openControlService(f.gen5Bootstrap, signRecord(body, f.trust, f.signingKey), { sign: true });
+  t.after(() => service.close());
+  const { port } = service.installation;
+  const store = await createWeb2Journal(f.wizardDir, f.hosted.policy, f.installationId, () => Math.floor(Date.now() / 1000));
+  assert.equal(store.journal.phase, "registered");
+  assert.equal(store.journal.installPlan, null);
+  const plan = await port.prepare(store.enrollmentDraft());
+  const selection = { planId: plan.planId, planDigest: plan.planDigest };
+  await assert.rejects(port.apply(selection), /community_return_not_approved/);
+  await assert.rejects(assertStartAllowed(dirs.maintenance), /deployment_in_maintenance/);
+  assert.equal((await f.docker.readState()).containers.length, 0);
+  assert.equal((await readdir(dirs.plan)).includes("web2-start-intent.json"), false);
+  await port.checkRegisteredApproval!(selection, await f.approve(plan.binding));
+  const observation = await port.apply(selection);
+  assert.equal(observation.state, "running");
+
+  // Everyone who was signed in signs in again; what they had is there.
+  await assert.rejects(lstat(join(dirs.maintenance, "maintenance-guard.json")), { code: "ENOENT" });
+  assert.equal(JSON.parse(await readFile(join(dirs.plan, RETURN_HOLD), "utf8")).payouts, true);
+  const after = await f.observe(), kept = await f.storedRows();
+  for (const [label, read] of Object.entries(before)) if (!/session|owner profile|member profile/.test(label))
+    assert.deepEqual(after[label], read, label);
+  const moving = new Set(["_pirate_web2_schema", "_pirate_linux_migrations", "_pirate_web2_active_release", "native_application_original",
+    "native_business_bindings", "native_readback_nonces", "chain_scan_state"]);
+  const gone = Object.entries(rows).filter(([table]) => !moving.has(table)).flatMap(([table, saved]) =>
+    saved.filter((row) => !(kept[table] ?? []).includes(row)).map((row) => `${table}: ${String(row).slice(0, 200)}`));
+  assert.deepEqual(gone, []);
+});

@@ -1235,6 +1235,7 @@ export async function createWeb2Installation(
   async function finishReturn(record: SignedRecord<Web2InstallPlan>, body: Web2InstallPlan, current: () => Promise<HostCheck>) {
     const finished = await finishCommunityReturn({
       maintenance: selected.target.maintenanceDirectory, plans: selected.planDirectory, hostFingerprint: selected.hostFingerprint,
+      stores: { database: release.graph.stateRoots.database!, telegram: release.graph.stateRoots.telegram, operator: release.graph.stateRoots.operator },
       plan: nativeCanonical({ schema: "pirate.web2-native-application-original/1", record,
         release: selected.applicationRelease, trust: selected.trust, durableScope: release.graph.durableScope }),
       // verifyInstalledRelease compared this file with the signed release.

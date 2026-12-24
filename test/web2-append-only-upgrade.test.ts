@@ -1299,7 +1299,7 @@ test("atomic D1 upgradeWeb2Schema applies 0022+0023 over populated b427d02b stat
     await keep("plans/web2-return.json", issuer.sign(permit));
     await keep("wizard/telegram-bot/state.json", { schema: "pirate.web2-telegram-setup/1", state: "connected", generation: 3, botId: "9" });
     const finish = (changed: Partial<Parameters<typeof finishCommunityReturn>[0]> = {}) => finishCommunityReturn({
-      maintenance, plans, plan: firstPlan, migrationPlan: returnedPlan, hostFingerprint: "fp-2",
+      maintenance, plans, stores: { database: join(state, "data/db") }, plan: firstPlan, migrationPlan: returnedPlan, hostFingerprint: "fp-2",
       transactions: async (address) => address === "0x02" ? 7 : 5, assertStopped: async () => {}, assertApproved: async () => {},
       now: () => readAt + 600_000, look: { addresses: async () => [], port: 1, timeoutMs: 1000 }, ...changed,
     });
