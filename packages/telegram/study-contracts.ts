@@ -78,6 +78,12 @@ export interface TelegramTrialRecord {
   revision: number;
   policy: StudyTranscriptGraderPolicyRevision;
   historyDeletedAt: number | null;
+  /** Set when starting this lesson ended another one. */
+  replaced?: TelegramEndedLesson;
+}
+export interface TelegramEndedLesson {
+  /** An answer had been sent and had no grade yet. It will not get one. */
+  answerWaiting: boolean;
 }
 export interface TelegramVoiceInput {
   fileId: string;

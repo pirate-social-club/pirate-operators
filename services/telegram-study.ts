@@ -9,6 +9,7 @@ import {
 } from "../packages/telegram/contracts.ts";
 import type {
   TelegramCatalogPort,
+  TelegramEndedLesson,
   TelegramLessonView,
   TelegramLinkedStudyPort,
   TelegramVoiceInput,
@@ -102,19 +103,7 @@ export class TelegramStudyService {
         remembered?.revokedAt === null
           ? await grants.assert(actor, remembered.id)
           : null;
-    let view: TelegramLessonView;
-    if (grant) {
-      const song = await this.options.catalog.song(actor, songKey, grant);
-      const lesson = await this.options.linked.start(
-        actor,
-        grant,
-        song,
-        `telegram_${digest([actorKey(actor), requestId]).slice(2)}`,
-      );
-      view = linkedLessonView(lesson, songKey);
-      await this.assertCurrentAuthority(actor, grant);
-    } else view = await this.options.trial.start(actor, songKey, requestId);
-    return grants.store.transaction(() => {
+    const commit = (view: TelegramLessonView) => {
       grants.binding(actor);
       if (controlId !== undefined)
         telegramCheck(
@@ -132,6 +121,42 @@ export class TelegramStudyService {
       grants.store.set(`active-session:${actorKey(actor)}`, view.id);
       grants.store.set(`active-song:${actorKey(actor)}`, songKey);
       return view;
+    };
+    if (!grant)
+      return this.options.trial.start(actor, songKey, requestId, commit);
+    const song = await this.options.catalog.song(actor, songKey, grant);
+    const lesson = await this.options.linked.start(
+      actor,
+      grant,
+      song,
+      `telegram_${digest([actorKey(actor), requestId]).slice(2)}`,
+    );
+    await this.assertCurrentAuthority(actor, grant);
+    return grants.store.transaction(() =>
+      commit(linkedLessonView(lesson, songKey)),
+    );
+  }
+  /** Ends the guest's open lesson. Null if there is none, if the lesson belongs
+   * to an account, or if the guest has chosen something since this update. */
+  stop(actor: ChatActor, updateId: number): TelegramEndedLesson | null {
+    const grants = this.options.grants;
+    return grants.store.transaction(() => {
+      grants.binding(actor);
+      const controlKey = `control:${actorKey(actor)}`;
+      if ((grants.store.get<number>(controlKey) ?? -1) > updateId) return null;
+      // A song picked before this must not start after it.
+      grants.store.set(controlKey, updateId);
+      const id = grants.store.get<string>(`active-session:${actorKey(actor)}`),
+        session = id
+          ? grants.store.get<TelegramStudySession>(this.sessionKey(actor, id))
+          : undefined;
+      if (session?.mode !== "trial") return null;
+      const ended = this.options.trial.end(actor, session.view.id);
+      this.save(actor, {
+        ...session,
+        view: this.options.trial.get(actor, session.view.id),
+      });
+      return ended;
     });
   }
   async resume(actor: ChatActor, controlId?: number) {
@@ -188,9 +213,9 @@ export class TelegramStudyService {
     const grants = this.options.grants,
       session = this.session(actor),
       view = session.view;
+    telegramCheck(view.status === "active", "telegram_choose_song", 409);
     telegramCheck(
-      view.status === "active" &&
-        view.prompt &&
+      view.prompt &&
         grants.store.get<string>(
           `prompt-delivery:${actorKey(actor)}:${replyMessageId}`,
         ) === view.prompt.key,
