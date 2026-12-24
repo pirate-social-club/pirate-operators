@@ -11,7 +11,11 @@
 //   indexes are missing or cover only new records;
 // - one step takes everything at once and holds up whoever is singing;
 // - a take that cannot be finished stops the others, or nobody hears of it;
-// - the fixtures' controls answer on an installed site.
+// - the fixtures' controls answer on an installed site;
+// - a server whose clock runs fast deletes what is still promised, in either
+//   minute job or when a member asks for a download;
+// - after a long outage of the chain, or once a slow clock is right again,
+//   nothing deletes what is due.
 // The operator is the real installed worker in workerd on its real clock, which
 // the test moves. Only the heard words are given to it instead of a provider.
 import assert from "node:assert/strict";
@@ -20,6 +24,7 @@ import { createServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
+import { inspect } from "node:util";
 import { build } from "esbuild";
 import { Miniflare } from "miniflare";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
@@ -28,7 +33,7 @@ import { accounts, keys } from "../harness/runtime.ts";
 import { digest, sign, type Signed, type Ticket } from "../packages/protocol/index.ts";
 import { quoteIdOf, type KaraokeResultBody, type OperatorQuote } from "../packages/protocol/payments.ts";
 import type { StudyAttempt } from "../packages/study/contracts.ts";
-import type { StudyLesson, StudyLessonSubmission } from "../packages/study/lesson.ts";
+import { STUDY_QUEUE_POLICY, type StudyLesson, type StudyLessonSubmission } from "../packages/study/lesson.ts";
 import { communityScheduled } from "../services/community-application.ts";
 import { karaokeRoute } from "../services/karaoke.ts";
 import { ScheduledJobs } from "../services/scheduled-jobs.ts";
@@ -102,8 +107,11 @@ async function installedOperator(t: TestContext) {
   type State = { now: number; records: { key: string; value: unknown }[] };
   const manifest = fixtureManifest({ communityId: "fixture-community", audio: "", lyrics: "", title: "", artwork: "", original: true });
   let takes = 0;
+  const proofs = new Map<string, string>();
   return {
     post, read,
+    /** What the singer's own page asks for. */
+    download: (ticketId: string) => post("/history", { ticketId, proof: proofs.get(ticketId) }),
     binding: { fetch: async (url: string, init: RequestInit) =>
       mf.dispatchFetch(url, init as Parameters<Miniflare["dispatchFetch"]>[1]) } as unknown as Fetcher,
     pass: (seconds: number) => read<State>("/test/pass", { seconds }),
@@ -132,6 +140,7 @@ async function installedOperator(t: TestContext) {
       } satisfies Ticket, keys[1], 31337);
       await read("/prepare", { ticket, manifest });
       const proof = await session.signMessage({ message: "connect:" + ticketId });
+      proofs.set(ticketId, proof);
       const opened = await mf.dispatchFetch(`http://service/attempt?ticketId=${ticketId}&proof=${proof}`,
         { headers: { Upgrade: "websocket" } });
       assert.equal(opened.status, 101);
@@ -235,13 +244,104 @@ test("the first runs after an update clear what is already too old, a part at a 
   await minute();
   await minute();
   assert.equal(await histories(), 0);
-  assert.ok(log.some((line) => line.includes("practice_cleanup_unfinished")));
-  assert.ok(jobs.failing().some(({ job }) => job === "practice_cleanup"),
-    "the operator hears of the take that cannot be finished");
+  assert.ok(log.some((line) => line.includes("practice_cleanup_unfinished_take_incomplete")));
+  assert.deepEqual(jobs.failing().filter(({ job }) => job === "practice_cleanup"),
+    [{ job: "practice_cleanup", since: 0, code: "practice_cleanup_unfinished_take_incomplete" }],
+    "the operator hears of the take that cannot be finished, and why");
   const records = await operator.records();
   assert.deepEqual(records.filter(({ value }) => JSON.stringify(value).includes(HEARD)).map(({ key }) => key), ["words:" + torn]);
   assert.equal(records.filter(({ key }) => key.startsWith("result:")).length, 46);
   assert.ok(records.some(({ key }) => key === "result:" + left));
+});
+
+/** An installed site with a take and a Study lesson that both end now. The
+ * chain, the site and the practice service each have a clock of their own. */
+async function keptPractice(t: TestContext) {
+  const f = await web2FirstSongFixture();
+  t.after(f.close);
+  const operator = await installedOperator(t);
+  const { env, db, configuration } = f.application;
+  env.KARAOKE_OPERATOR = operator.binding;
+  const real = Date.now;
+  let ahead = 0;
+  t.after(() => { Date.now = real; });
+  Date.now = () => real() + ahead * 1000;
+  const start = Math.floor(real() / 1000);
+
+  const take = await operator.sing(7);
+  await operator.pass(60);
+  await operator.read("/result", { ticketId: take });
+  const { communityId } = configuration();
+  const lessonId = "clock-lesson", endedAt = start * 1000, song = { postId: digest({ clock: "post" }) };
+  await db.prepare(`INSERT INTO study_lessons(lesson_id,account_id,community_id,request_id,song_json,state_json,started_at)
+    VALUES(?,'clock-member',?,'clock-request',?,?,?)`).bind(lessonId, communityId, JSON.stringify(song), JSON.stringify({
+    policy: STUDY_QUEUE_POLICY, song, items: [], startedAt: endedAt - 10_000, expiresAt: endedAt + 60_000,
+    completedAt: endedAt, status: "completed", completionReason: "all_resolved", terminalAbsences: null,
+    presentationCount: 0, currentIndex: null, currentAttemptId: null, lastAttemptId: null, takeNumber: 0,
+  }), endedAt - 10_000).run();
+  return {
+    operator, take,
+    /** Both services run on the one server, so on one clock. */
+    async serverAt(days: number) {
+      await operator.pass(days * DAY - ahead);
+      ahead = days * DAY;
+    },
+    async chainAt(days: number) {
+      await f.chain.rpc("evm_setNextBlockTimestamp", [start + days * DAY - 200]);
+      // Enough blocks, a second apart, that the safe one has the new time too.
+      await f.chain.rpc("anvil_mine", ["0x80"]);
+    },
+    /** One tick. What else fails in it, such as an ended permission, is not asked. */
+    minute: () => communityScheduled(env).then(() => "", (error: unknown) => inspect(error)),
+    async kept() {
+      const words = (await operator.records()).some(({ key }) => key === "words:" + take);
+      const row = await db.prepare("SELECT history_deleted_at FROM study_lessons WHERE lesson_id=?")
+        .bind(lessonId).first<{ history_deleted_at: number | null }>();
+      return { karaoke: words, study: row!.history_deleted_at === null };
+    },
+  };
+}
+const both = { karaoke: true, study: true }, neither = { karaoke: false, study: false };
+
+test("a server clock that is 31 days fast deletes nothing, in the minute job or for a download", { timeout: 300_000 }, async (t) => {
+  const site = await keptPractice(t);
+  await site.serverAt(31);
+  assert.match(await site.minute(), /community_authority_unavailable/);
+  assert.deepEqual(await site.kept(), both);
+  const refused = await site.operator.download(site.take);
+  assert.deepEqual([refused.status, await refused.json()], [400, { error: "history_not_found" }]);
+  assert.deepEqual(await site.kept(), both);
+
+  // Somebody sets the clock right. The member still has everything.
+  await site.serverAt(0);
+  await site.minute();
+  assert.deepEqual(await site.kept(), both);
+  const history = await site.operator.download(site.take);
+  assert.equal(history.status, 200);
+  assert.ok(JSON.stringify(await history.json()).includes(HEARD));
+});
+
+test("a chain outage of forty days deletes nothing, and the first tick after it catches up", { timeout: 300_000 }, async (t) => {
+  const site = await keptPractice(t);
+  for (const day of [10, 29, 31, 40]) {
+    await site.serverAt(day);
+    assert.match(await site.minute(), /community_authority_unavailable/);
+    assert.deepEqual(await site.kept(), both, "day " + day);
+  }
+  await site.chainAt(40);
+  await site.minute();
+  assert.deepEqual(await site.kept(), neither);
+});
+
+test("a slow server clock deletes late, not early and not never", { timeout: 300_000 }, async (t) => {
+  const site = await keptPractice(t);
+  await site.chainAt(31);
+  await site.serverAt(29);
+  await site.minute();
+  assert.deepEqual(await site.kept(), both);
+  await site.serverAt(31);
+  await site.minute();
+  assert.deepEqual(await site.kept(), neither);
 });
 
 test("an installed practice service has no fixture controls", { timeout: 120_000 }, async (t) => {
