@@ -1137,6 +1137,12 @@ export async function runWeb2ServiceCli(
     ((code: number) => {
       process.exit(code);
     });
+  // systemd starts the unit again only after a failure, so the code is set before
+  // the line is written: whoever ends the process first ends it with 1.
+  const refuse = (line: string) => {
+    if (!options?.exit) process.exitCode = 1;
+    writeStderr(line, () => exit(1));
+  };
   try {
     await run(configurationFile);
   } catch (error) {
@@ -1146,34 +1152,28 @@ export async function runWeb2ServiceCli(
       error.code === WEB2_STALE_SAFE_WAITING_CODE &&
       isStaleSafeError(error)
     ) {
-      writeStderr(
+      return refuse(
         "Waiting for network confirmation; service will retry startup.\n",
-        () => exit(1),
       );
-      return;
     }
     if (error instanceof CommunityError && error.code === INVALID_RUNTIME) {
-      writeStderr(
+      return refuse(
         INVALID_RUNTIME + ": the signed native runtime directory must be a private directory under /run " +
           "owned by the service user. Check the host binding and mount before pairing.\n",
-        () => exit(1),
       );
-      return;
     }
     // The unit sends stderr to the journal, so systemctl status shows this line.
     if (
       error instanceof CommunityError &&
       error.code === WEB2_DOCKER_SOCKET_ACCESS_DENIED
     ) {
-      writeStderr(WEB2_DOCKER_SOCKET_ACCESS_DENIED_STATUS + "\n", () => exit(1));
-      return;
+      return refuse(WEB2_DOCKER_SOCKET_ACCESS_DENIED_STATUS + "\n");
     }
     if (
       error instanceof CommunityError &&
       error.code === WEB2_SERVICE_HOME_MISMATCH
     ) {
-      writeStderr(WEB2_SERVICE_HOME_MISMATCH_STATUS + "\n", () => exit(1));
-      return;
+      return refuse(WEB2_SERVICE_HOME_MISMATCH_STATUS + "\n");
     }
     throw error;
   }
@@ -1187,4 +1187,7 @@ if (
     "supply_private_web2_service_configuration",
   );
   await runWeb2ServiceCli(process.argv[2]);
+  // The lease is back and every child has ended. A read of a stalled chain that
+  // the stop gave up on may still be open, and must not keep the unit alive.
+  process.exit();
 }

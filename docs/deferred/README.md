@@ -60,6 +60,11 @@ A community sends at most 200 new videos a day to its owner's storage, first com
 
 These are supporting design inputs, not deployed service commitments.
 
+## Automatic restart of the application
+
+- A `docker stop` leaves no trace if the container is already down, if the restart is already past that check, or if Docker has restarted or dropped the event since. The application is then started. For maintenance stop the web unit first.
+- An upgrade journal or maintenance guard written while a restart is past its own check, or a service stop just after the start command was sent, does not take that start back. The control lease keeps the upgrade tools from this, so only a tool or person that ignores the lease can meet it.
+
 ## While the chain is slow to confirm
 
 These are left for after launch.
