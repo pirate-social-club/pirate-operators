@@ -102,11 +102,11 @@ test("palm return resumes the same intent and source WalletWinnings claims the c
   const errors = await fixture(page);
   await claimWin(page);
   await expect(
-    page.getByAltText("Scan with Very to verify this claim"),
+    page.getByAltText("Scan with Very.org to verify this claim"),
   ).toBeVisible();
   await page.reload();
   await expect(
-    page.getByAltText("Scan with Very to verify this claim"),
+    page.getByAltText("Scan with Very.org to verify this claim"),
   ).toBeVisible();
   expect(await count(page, "fixture_intents")).toBe(1);
   await page.evaluate(() => localStorage.setItem("fixture_verified", "true"));

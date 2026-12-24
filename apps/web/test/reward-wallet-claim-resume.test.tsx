@@ -198,7 +198,7 @@ describe("Wallet claim-resume verified poll / refreshWallet abort race", () => {
 
     const scanBtn = Array.from(
       document.body.querySelectorAll<HTMLButtonElement>('[role="dialog"] button'),
-    ).find((b) => b.textContent?.trim() === "Open Very")!;
+    ).find((b) => b.textContent?.trim() === "Open Very.org app")!;
     scanBtn.click();
     await vi.waitFor(() => {
       expect(pollCalls).toBe(1);
@@ -298,7 +298,7 @@ describe("Wallet claim-resume verified poll / refreshWallet abort race", () => {
     await confirmClaim();
     await vi.advanceTimersByTimeAsync(0);
     Array.from(document.body.querySelectorAll<HTMLButtonElement>('[role="dialog"] button'))
-      .find((b) => b.textContent?.trim() === "Open Very")!
+      .find((b) => b.textContent?.trim() === "Open Very.org app")!
       .click();
     await vi.waitFor(() => {
       expect(pollCalls).toBe(1);
@@ -329,7 +329,7 @@ describe("Wallet claim-resume verified poll / refreshWallet abort race", () => {
     await confirmClaim();
     await vi.advanceTimersByTimeAsync(0);
     Array.from(document.body.querySelectorAll<HTMLButtonElement>('[role="dialog"] button'))
-      .find((b) => b.textContent?.trim() === "Open Very")!
+      .find((b) => b.textContent?.trim() === "Open Very.org app")!
       .click();
     await vi.waitFor(() => {
       expect(pollCalls).toBe(1);
@@ -365,7 +365,7 @@ describe("Wallet claim-resume verified poll / refreshWallet abort race", () => {
     await confirmClaim();
     await vi.advanceTimersByTimeAsync(0);
     Array.from(document.body.querySelectorAll<HTMLButtonElement>('[role="dialog"] button'))
-      .find((b) => b.textContent?.trim() === "Open Very")!
+      .find((b) => b.textContent?.trim() === "Open Very.org app")!
       .click();
     await vi.waitFor(() => {
       expect(pollCalls).toBe(1);
@@ -486,7 +486,7 @@ describe("Wallet claim expiry and opening-state recovery", () => {
     Array.from(
       document.body.querySelectorAll<HTMLButtonElement>('[role="dialog"] button'),
     )
-      .find((b) => b.textContent?.trim() === "Open Very")!
+      .find((b) => b.textContent?.trim() === "Open Very.org app")!
       .click();
 
     await vi.waitFor(() => {
@@ -566,7 +566,7 @@ describe("Wallet claim expiry and opening-state recovery", () => {
     Array.from(
       document.body.querySelectorAll<HTMLButtonElement>('[role="dialog"] button'),
     )
-      .find((b) => b.textContent?.trim() === "Open Very")!
+      .find((b) => b.textContent?.trim() === "Open Very.org app")!
       .click();
     await vi.waitFor(() => {
       expect(polled).toEqual(["intent_other_wallet", "intent_own_wallet"]);
@@ -684,7 +684,7 @@ describe("Wallet claim expiry and opening-state recovery", () => {
     Array.from(
       document.body.querySelectorAll<HTMLButtonElement>('[role="dialog"] button'),
     )
-      .find((b) => b.textContent?.trim() === "Open Very")!
+      .find((b) => b.textContent?.trim() === "Open Very.org app")!
       .click();
     await vi.waitFor(() => {
       expect(pollCalls).toBe(1);
@@ -743,7 +743,7 @@ describe("Wallet claim expiry and opening-state recovery", () => {
     await confirmClaim();
     await vi.advanceTimersByTimeAsync(0);
     const dialog = () => document.body.querySelector('[role="dialog"]');
-    press(dialog()!, "Open Very");
+    press(dialog()!, "Open Very.org app");
     await vi.waitFor(() => expect(dialog()?.textContent).toContain("Scan timed out"));
     expect(document.body.textContent).not.toContain("can no longer be claimed");
     press(dialog()!, "Try again");
@@ -779,7 +779,7 @@ describe("Wallet claim expiry and opening-state recovery", () => {
     await confirmClaim();
     await vi.advanceTimersByTimeAsync(0);
     const dialog = () => document.body.querySelector('[role="dialog"]');
-    press(dialog()!, "Open Very");
+    press(dialog()!, "Open Very.org app");
     await vi.waitFor(() => expect(polls).toBe(1));
     await vi.advanceTimersByTimeAsync(3_000);
     await vi.waitFor(() => expect(dialog()?.textContent).toBe("Couldn’t checkTry againCancel"));
@@ -881,7 +881,7 @@ describe("Wallet claim expiry and opening-state recovery", () => {
     Array.from(
       document.body.querySelectorAll<HTMLButtonElement>('[role="dialog"] button'),
     )
-      .find((b) => b.textContent?.trim() === "Open Very")!
+      .find((b) => b.textContent?.trim() === "Open Very.org app")!
       .click();
     await vi.waitFor(() => {
       expect(document.body.querySelector('[role="dialog"]')?.textContent).toBe(
@@ -935,7 +935,7 @@ describe("Wallet claim expiry and opening-state recovery", () => {
       .click();
     await confirmClaim();
     await vi.advanceTimersByTimeAsync(0);
-    press("Open Very");
+    press("Open Very.org app");
     await vi.waitFor(() =>
       expect(sheet()?.textContent).toBe("Prove you’re humanNext scan in 14 seconds.Cancel"));
     await vi.advanceTimersByTimeAsync(5_000);
@@ -947,11 +947,11 @@ describe("Wallet claim expiry and opening-state recovery", () => {
     if (cancels) expect(sheet()).toBeNull();
     else {
       expect(location.pathname).toBe("/verify/very");
-      expect(sheet()?.querySelector("a")?.textContent).toBe("Open Very");
+      expect(sheet()?.querySelector("a")?.textContent).toBe("Open Very.org app");
     }
   });
 
-  test("state === 'opening' with null launch_url from intent() or poll() says that Very didn’t open, stops polling and leaves a clean /wallet", async () => {
+  test("state === 'opening' with null launch_url from intent() or poll() says that no code came, stops polling and leaves a clean /wallet", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     let intentCalls = 0;
     let pollCalls = 0;
@@ -1019,12 +1019,12 @@ describe("Wallet claim expiry and opening-state recovery", () => {
     Array.from(
       document.body.querySelectorAll<HTMLButtonElement>('[role="dialog"] button'),
     )
-      .find((b) => b.textContent?.trim() === "Open Very")!
+      .find((b) => b.textContent?.trim() === "Open Very.org app")!
       .click();
 
     await vi.waitFor(() => {
       expect(document.body.querySelector('[role="dialog"]')?.textContent).toBe(
-        "Very didn’t openOpen VeryCancel",
+        "Couldn’t load the codeOpen Very.org appDownload app",
       );
     });
     expect(location.pathname + location.search).toBe("/wallet");
@@ -1053,7 +1053,7 @@ describe("Wallet claim expiry and opening-state recovery", () => {
     Array.from(
       document.body.querySelectorAll<HTMLButtonElement>('[role="dialog"] button'),
     )
-      .find((b) => b.textContent?.trim() === "Open Very")!
+      .find((b) => b.textContent?.trim() === "Open Very.org app")!
       .click();
     await vi.waitFor(() => {
       expect(pollCalls).toBe(1);
@@ -1063,7 +1063,7 @@ describe("Wallet claim expiry and opening-state recovery", () => {
     await vi.advanceTimersByTimeAsync(3000);
     await vi.waitFor(() => {
       expect(document.body.querySelector('[role="dialog"]')?.textContent).toBe(
-        "Very didn’t openOpen VeryCancel",
+        "Couldn’t load the codeOpen Very.org appDownload app",
       );
     });
     expect(location.pathname + location.search).toBe("/wallet");

@@ -210,9 +210,13 @@ own signing authority. The publisher submits song publications;
 `CommunityPostsV1.publishRevision` requires `msg.sender` to equal the configured
 publisher. The controller submits configuration changes, including later web
 address changes; Directory configuration requires the current controller and
-revision. Funding an address does not make Pirate either role. If a selected
-role is a smart account, qualify its actual execution and gas-paying path;
-sending ETH to the role address alone does not establish that path.
+revision. That is what the contract allows. As of December 24, 2026 the hosted
+services and the site support only one change after registration, the learning
+contract in approval 4. After any other, including a new publisher, controller
+or web address, posting stops and the site does not start again. Funding an
+address does not make Pirate either role. If a selected role is a smart account,
+qualify its actual execution and gas-paying path; sending ETH to the role
+address alone does not establish that path.
 
 Before funding, bind allowed recipients to the admitted community, current
 roles and proof of control. Record per-transfer, per-community and total pilot

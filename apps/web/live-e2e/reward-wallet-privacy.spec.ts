@@ -200,7 +200,7 @@ async function masked(page: Page) {
     );
   await expect(page.locator('[data-route-path="/verify/very"]')).toHaveCount(0);
   await expect(
-    page.getByAltText("Scan with Very to verify this claim"),
+    page.getByAltText("Scan with Very.org to verify this claim"),
   ).toHaveCount(0);
 }
 for (const width of [1440, 390])
@@ -240,7 +240,7 @@ for (const status of [401, 403]) {
     await page.setViewportSize({ width: 390, height: 844 });
     await page.clock.install();
     const f = await fixture(page);
-    // Cancel no longer waits for the first check, so wait for its answer here.
+    // The cross no longer waits for the first check, so wait for its answer here.
     const checked = page.waitForResponse((r) => r.url().endsWith("/complete"));
     await page
       .getByRole("button", { name: "Claim", exact: true })
@@ -250,10 +250,10 @@ for (const status of [401, 403]) {
     await sheet.getByRole("button", { name: "Claim", exact: true }).click();
     await checked;
     await expect(
-      page.getByAltText("Scan with Very to verify this claim"),
+      page.getByAltText("Scan with Very.org to verify this claim"),
     ).toBeVisible();
     await expect(
-      page.getByRole("button", { name: "Cancel", exact: true }),
+      sheet.getByRole("button", { name: "Close", exact: true }),
     ).toBeEnabled();
     await page.evaluate((status) => {
       window.__walletPrivacy.status = status;

@@ -28,7 +28,7 @@ export interface VerifySheetProps {
   readonly locale?: LocaleCode;
   readonly onCloseAutoFocus?: (event: Event) => void;
   readonly onChoose: (method: VerifyMethod) => void;
-  /** "Open Very", "Open ZKPassport" or, on iPhone, "Continue". */
+  /** "Open Very.org app", "Open ZKPassport" or, on iPhone, "Continue". */
   readonly onOpenApp: (method: VerifyMethod) => void;
   readonly onBack: () => void;
   readonly onCancel: () => void;
@@ -54,9 +54,9 @@ export function VerifySheet(props: VerifySheetProps) {
       case "start": return { mark: "scan", title: h("title"), line: t("start") };
       case "scan":
         return phone()
-          ? { mark: "scan", title: h("title"), line: palm() ? h("usePalmApp") : t("haveId") }
-          : { title: h("title"), line: palm() ? h("scanWithPhone") : t("scanWithPhoneHaveId") };
-      case "waiting": return { mark: "waiting", title: h("waiting", { app: palm() ? "Very" : "ZKPassport" }) };
+          ? { mark: palm() ? "palm" : "scan", title: h(palm() ? "scanPalm" : "title"), line: palm() ? h("uniqueHuman") : t("haveId") }
+          : { title: h(palm() ? "scanPalm" : "title"), line: palm() ? h("uniqueHuman") : t("scanWithPhoneHaveId") };
+      case "waiting": return { mark: "waiting", title: h("waiting", { app: palm() ? "Very.org" : "ZKPassport" }) };
       case "unchecked": return { mark: "failed", title: h("unchecked") };
       case "expired": return { mark: "late", title: h(phone() ? "timedOut" : "codeExpired") };
       case "linked": return { mark: "failed", title: h(palm() ? "palmUsed" : "idUsed"), line: h("linked") };
@@ -90,7 +90,12 @@ export function VerifySheet(props: VerifySheetProps) {
             line={view().line}
             code={
               <Show when={!phone() && props.state.step === "scan"}>
-                <ScanCode src={props.qrSrc} alt={t(palm() ? "palmCode" : "idCode")} loading={h("loadingCode")} />
+                <ScanCode
+                  src={props.qrSrc}
+                  alt={t(palm() ? "palmCode" : "idCode")}
+                  loading={h("loadingCode")}
+                  caption={palm() ? h("scanWithApp") : undefined}
+                />
               </Show>
             }
           >
@@ -112,7 +117,7 @@ export function VerifySheet(props: VerifySheetProps) {
             </Show>
             <Show when={["scan", "unchecked", "expired"].includes(props.state.step)}>
               <Button class="w-full" size="lg" variant="outline" onClick={() => props.onBack()}>
-                {t("back")}
+                {h("back")}
               </Button>
             </Show>
             <Show when={props.state.step === "waiting"}>

@@ -54,13 +54,13 @@ node harness/linux-full-target/operator-tools.ts --head "$HEAD" --tree "$TREE" \
 
 The archive holds the 26 commands listed in [the guide](BARE-SERVER-GUIDE.md#the-26-operator-commands). `operator-signing-helper-cli.ts` stays in the source checkout. The operator of the signing site runs it there, because it needs the `alchemy` program. Its `package` action also needs a retained dependency folder at a fixed path in one workstation’s home, and a checkout does not replace that. On any other machine it needs a source change first. Its page starts the command with `--import tsx`. Leave that out, because plain Node starts it and `tsx` is not a root package.
 
-The start test is separate from the packing, and it is the only part that runs without a network. It needs `/usr/bin/bwrap`. It unpacks the finished archive into an empty folder and starts each of the 21 commands with an empty home folder. Send its table, `COMMAND-SMOKE.md`, with the archive, and make sure that it names the same SHA-256. Without a passed test for that archive, do not tell an operator that the commands work without a checkout.
+The release build, [`harness/ci/build-release.sh`](../harness/ci/build-release.sh), packs the archive and runs the start test itself. When you pack by hand, run the test yourself. It is separate from the packing, and it is the only part that runs without a network. It needs `/usr/bin/bwrap`. It unpacks the finished archive into an empty folder and starts each of the 26 commands with an empty home folder. Send its table, `COMMAND-SMOKE.md`, with the archive, and make sure that it names the same SHA-256. Without a passed test for that archive, do not tell an operator that the commands work without a checkout.
 
 ```sh
 OPERATOR_TOOLS_ARCHIVE="$OUTPUT/operator-tools.tar.gz" node --test test/operator-tools-smoke.test.ts
 ```
 
-The test build of 22 December 2026 passed for all 21 commands. It came from `9c534f86d04192654be553d504ccb68c79753bc8` with the packing change, had 45,657 files and the list, and was 231,844,119 bytes. Download, install, pack, unpack and test took 7:37 together on a shared workstation. Its record has zeros in place of the commit, and it was deleted, so never expect its digests in a release. Pack and test again from the release commit.
+The test build of 22 December 2026 passed for the 21 commands of that time. It came from `9c534f86d04192654be553d504ccb68c79753bc8` with the packing change, had 45,657 files and the list, and was 231,844,119 bytes. Download, install, pack, unpack and test took 7:37 together on a shared workstation. Its record has zeros in place of the commit, and it was deleted, so never expect its digests in a release. Pack and test again from the release commit.
 
 The archive is not signed, so send its digest by another route.
 

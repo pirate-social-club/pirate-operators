@@ -33,7 +33,10 @@ The durable operation identity is community, post and lyric revision. A new
 grant cannot replenish it. Status for a missing operation creates nothing;
 denied authority cannot reserve its unique slot. Execution records running
 before the one upstream send. Raw receipts persist before interpretation, and
-unknown sends remain uncertain through repeated resumes. A late receipt from
+unknown sends remain uncertain through repeated resumes. A Web2 community's own
+sweep tries such a song again at most three times, 15 minutes, 2 hours and 12
+hours after the lost send started, each within the day's speech limit; see
+`services/karaoke-tries.ts`. Until then a late receipt from
 the original execution can still complete the same operation. An unavailable
 alignment never unpublishes the song.
 

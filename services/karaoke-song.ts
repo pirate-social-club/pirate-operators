@@ -37,6 +37,7 @@ import {
   publishedSongs,
   type PublicReadPorts,
 } from "./community-public.ts";
+import { countTries } from "./karaoke-tries.ts";
 import { songChange } from "./song-changes.ts";
 
 /** The operator quote's segment limit; a longer sung line cannot be sold. */
@@ -199,8 +200,9 @@ const alignedNothing = (response: Response, fromProxy: boolean) =>
 
 /**
  * Runs, resumes or reports the one forced alignment of a published lyric
- * revision. The operation identity, not the grant, bounds it to one purchase,
- * so a song keeps the grant that first opened its operation.
+ * revision. The operation identity, not the grant, bounds it to one send, so a
+ * song keeps the grant that first opened its operation. Only the host's own
+ * sweep reopens a lost one, a few times: see karaoke-tries.ts.
  */
 export async function alignPublishedSong(
   db: D1Database,
@@ -241,6 +243,12 @@ export async function alignPublishedSong(
   // be read has spent nothing.
   const vocal =
     !saved || saved.state === "planned" ? await vocalBytes() : undefined;
+  if (vocal)
+    await countTries(db, {
+      communityId: config.communityId,
+      postId,
+      lyricsRevision: lyrics.revision,
+    });
   return alignmentOperation(
     db,
     {
@@ -283,7 +291,11 @@ export async function alignPublishedSong(
                 const response = await transport.request(request);
                 unspent = alignedNothing(response, useManagedSpeech);
                 insist(!unspent, "alignment_provider_refused", 503);
-                insist(response.status < 500, "alignment_answer_lost", 503);
+                insist(
+                  response.status < 500 && response.status !== 408,
+                  "alignment_answer_lost",
+                  503,
+                );
                 return response;
               },
             },
