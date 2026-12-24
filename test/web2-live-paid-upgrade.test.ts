@@ -429,14 +429,15 @@ test("an upgrade refused for a replay says until when", async t => {
 // must not wait three days for the deadline.
 test("a replay that nothing has begun to close does not keep out the release that closes it", async t => {
   const f = await database(t);
-  const stuck = { replayPending: true, endReason: "grace_expired", replayUntilMs: now + 259_200_000, recovery: { source: 2, closing: 5 } };
+  const stuck = { replayPending: true, endReason: "grace_expired", replayUntilMs: now + 259_200_000, recovery: { source: 536, closing: 538 } };
   const playlist = (setup: string, sequence: number, status: string, slot: string | null) => f.db.prepare(`INSERT INTO live_swarm_publication_events
     (community_id,broadcast_id,sequence,path,kind,status,byte_length,received_at_ms,feed_index)
     VALUES (?,?,?,'live.m3u8','playlist',?,1,1,?)`).run(community, "b-" + setup, sequence, status, slot);
   f.broadcast("stuck", "ended", stuck, null);
   f.event("stuck", "confirmed");
-  playlist("stuck", 2, "confirmed", "0000000000000000");
-  playlist("stuck", 3, "skipped", null);
+  // f4's rows: 20 playlists skipped before they had a feed slot, 245 confirmed, the last of them the source.
+  for (let n = 0; n < 265; n++)
+    playlist("stuck", 8 + 2 * n, n < 20 ? "skipped" : "confirmed", n < 20 ? null : (n - 20).toString(16).padStart(16, "0"));
   const rows = () => f.db.prepare("SELECT broadcast_json FROM live_broadcasts").all(), before = rows();
   await f.check();
   assert.deepEqual(rows(), before);
@@ -453,11 +454,22 @@ test("a replay that nothing has begun to close does not keep out the release tha
   f.broadcast("written", "ended", stuck, null);
   playlist("written", 2, "failed", "0000000000000001");
   await refuses("written");
+  // An older release gave such a write up at the end. It may still be public.
+  f.broadcast("given-up", "ended", stuck, null);
+  playlist("given-up", 2, "skipped", "0000000000000001");
+  await refuses("given-up");
   f.broadcast("storing", "ended", stuck, null);
   f.event("storing", "uploading");
   await refuses("storing");
   f.broadcast("undated", "ended", { ...stuck, replayUntilMs: 0.5 }, null);
   await refuses("undated");
+  // Recovery of the new release would pass these by, so nothing would ever close them.
+  f.broadcast("other-end", "ended", { ...stuck, endReason: "host_ended" }, null);
+  await refuses("other-end");
+  f.broadcast("unmarked", "ended", { ...stuck, replayPending: "yes" }, null);
+  await refuses("unmarked");
+  f.broadcast("sealed", "ended", stuck, 1);
+  await refuses("sealed");
 });
 
 test("an upgrade needs exactly one application database to judge paid state", async t => {

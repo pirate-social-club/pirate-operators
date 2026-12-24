@@ -269,6 +269,11 @@ export async function startLiveCapture(
           if (part.path === "live.m3u8" && encoderStoppedAtMs === undefined &&
               Date.now() - (refusedAtMs ??= Date.now()) < budgetMs) {
             pending.delete(part);
+            // Nothing is waiting any more, so no time may run out either.
+            if (!pending.size && !held) {
+              alarm?.();
+              alarm = undefined;
+            }
             return;
           }
           rejectedUpload ??= error;

@@ -291,13 +291,18 @@ function unusedInit(media: readonly { path: string }[], index: number) {
   return /^init-r\d+\.m4s$/.test(media[index]!.path) &&
     (index + 1 === media.length || /^init-r\d+\.m4s$/.test(media[index + 1]!.path));
 }
+/** The same bounds as segmentTiming. Anything else could not be named by a target. */
+function checkPieceLength(line: string) {
+  const duration = Number(/^#EXTINF:([0-9.]+),/.exec(line)?.[1]);
+  if (!(duration > 0 && duration <= 60)) throw new CommunityError("invalid_live_media", 400);
+}
 /** A page that stood still records one long piece, on f4 5.8 s under a target of 2. HLS forbids both a
  * piece above the target and another target, but a wrong target would stay wrong for the whole
  * recording. So name the longest piece. Every other byte stays, and so does a target that fits. */
 function coverPieces(text: string, added = text) {
   let longest = 0;
   for (const [, duration] of added.matchAll(/^#EXTINF:([0-9.]+),/gm)) longest = Math.max(longest, Math.round(Number(duration)) || 0);
-  return text.replace(/^(#EXT-X-TARGETDURATION:)(\d+)/m, (line, tag: string, target: string) =>
+  return text.replace(/^(#EXT-X-TARGETDURATION:)(\d+)(?=\r?$)/m, (line, tag: string, target: string) =>
     longest > Number(target) ? tag + longest : line);
 }
 
@@ -2006,8 +2011,12 @@ export function createSwarmLiveTransport(
   // in the durable recording and joins the previous camera's playlist.
   async function continueUpload(input: LiveTransportUpload): Promise<LiveTransportUpload> {
     const part = input.continuation;
-    if (!part) return input.captureId && input.path === "live.m3u8"
-      ? { ...input, bytes: new TextEncoder().encode(coverPieces(new TextDecoder().decode(input.bytes))) } : input;
+    if (!part) {
+      if (!input.captureId || input.path !== "live.m3u8") return input;
+      const text = new TextDecoder().decode(input.bytes);
+      for (const line of text.split(/\r?\n/)) if (line.startsWith("#EXTINF:")) checkPieceLength(line);
+      return { ...input, bytes: new TextEncoder().encode(coverPieces(text)) };
+    }
     const init = `init-r${part.revision}.m4s`;
     const segment = (index: number) => `segment-${part.offset + index}.m4s`;
     if (input.path === "init.m4s") return { ...input, path: init };
@@ -2028,8 +2037,8 @@ export function createSwarmLiveTransport(
     for (const line of lines.slice(map + 1)) {
       if (!line) continue;
       if (line.startsWith("#EXTINF:")) {
-        const duration = Number(/^#EXTINF:([0-9.]+),$/.exec(line)?.[1]);
-        if (!(duration > 0)) throw new CommunityError("invalid_live_media", 400);
+        if (!line.endsWith(",")) throw new CommunityError("invalid_live_media", 400);
+        checkPieceLength(line);
       } else if (line === `segment-${count + 1}.m4s`) {
         joined.push(segment(++count));
         continue;

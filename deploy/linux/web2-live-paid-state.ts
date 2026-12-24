@@ -53,7 +53,7 @@ function inspect(db: DatabaseSync, live: Web2PaidLive, feedOwner: string, now: n
   // A replay that nothing has begun to close waits for no running work: all of it is stored, and the
   // new release closes it. This check comes with that release. One that could not be closed by the
   // installed release must not keep out its own repair. A saved close or a feed write whose outcome
-  // is unknown still belongs to the running release.
+  // is unknown still belongs to the running release. Only what recovery really goes on with may pass.
   const validUntil = `COALESCE(json_type(broadcast_json,'$.replayUntilMs')='integer'
     AND json_extract(broadcast_json,'$.replayUntilMs') BETWEEN 1 AND 8640000000000000,0)`;
   const replays = db.prepare(`SELECT CASE WHEN admission_state='ended'
@@ -62,9 +62,13 @@ function inspect(db: DatabaseSync, live: Web2PaidLive, feedOwner: string, now: n
     b WHERE COALESCE(json_extract(broadcast_json,'$.replayPending'),0)<>0
       AND NOT (admission_state='ended' AND COALESCE(json_type(broadcast_json,'$.recovery'),'')='object'
         AND json_type(broadcast_json,'$.recovery.intent') IS NULL AND ${validUntil}
+        AND json_extract(broadcast_json,'$.replayPending')=1
+        AND COALESCE(json_extract(broadcast_json,'$.endReason'),'')='grace_expired'
+        AND EXISTS (SELECT 1 FROM live_swarm_publications p
+          WHERE p.community_id=b.community_id AND p.broadcast_id=b.broadcast_id AND p.final_sequence IS NULL)
         AND NOT EXISTS (SELECT 1 FROM live_swarm_publication_events e
           WHERE e.community_id=b.community_id AND e.broadcast_id=b.broadcast_id AND e.kind='playlist'
-            AND e.feed_index IS NOT NULL AND e.status NOT IN ('confirmed','skipped')))`).all().map(row => row.until);
+            AND e.feed_index IS NOT NULL AND e.status<>'confirmed'))`).all().map(row => row.until);
   if (replays.length) {
     // Never repeat a stored value that is not a valid time.
     const valid = replays.every((until): until is number =>
