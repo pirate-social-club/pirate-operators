@@ -79,14 +79,14 @@ export function SignInSheet(props: SignInSheetProps) {
             />
           </Show>
           <ModalTitle
-            class={["text-center text-xl font-semibold leading-7", state() !== "account" && "mt-4"]}
+            class={`text-center text-xl font-semibold leading-7 ${state() === "account" ? "" : "mt-4"}`}
             {...(state() === "account" ? liveStatusLocaleAttrs(locale) : {})}
           >
             {heading()}
           </ModalTitle>
           <Show when={state() === "account"}>
-            <ModalDescription class="text-center" dir="ltr">
-              {props.account?.slice(0, 6)}…{props.account?.slice(-4)}
+            <ModalDescription class="text-center">
+              <span dir="ltr">{`${props.account?.slice(0, 6)}…${props.account?.slice(-4)}`}</span>
             </ModalDescription>
           </Show>
           <Show when={reasons[state()]}>

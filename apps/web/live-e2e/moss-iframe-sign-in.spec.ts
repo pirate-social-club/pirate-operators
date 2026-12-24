@@ -425,6 +425,8 @@ for (const width of [390, 1280])
       const sheet = page.getByRole("dialog", { name: "Sign in" });
       await signIn.click();
       await expect(sheet.getByText("0x4444…4444", { exact: true })).toBeVisible();
+      // The sheet slides in on a phone.
+      await expect(sheet.getByRole("button", { name: "Use another account", exact: true })).toBeInViewport({ ratio: 1 });
       await page.screenshot({ path: test.info().outputPath(`sign-in-account-${width}.png`) });
       // Closing it signs nobody in.
       await page.keyboard.press("Escape");
@@ -509,9 +511,10 @@ test("cancelling inside MOSS frees the Sign in button with no error sheet and al
     await expect(page.locator("[data-sign-in-state]")).toHaveCount(0);
     expect(state.verifiedChallengeIds).toEqual([]);
 
-    // Subsequent attempt completes cleanly.
+    // Subsequent attempt completes cleanly. The wallet stayed connected, so the
+    // page names that account instead of MOSS asking to connect again.
     await signInButton.click();
-    await clickMossButton(page, "#moss-connect");
+    await page.getByRole("dialog", { name: "Sign in" }).getByRole("button", { name: "Continue", exact: true }).click();
     await clickMossButton(page, "#moss-sign");
     await expect(
       page
@@ -562,8 +565,8 @@ test("verify succeeding with no session shows failed sheet, and retry closes she
     state.signedIn = false;
     await page.getByRole("button", { name: "Try again", exact: true }).click();
 
-    // Failed sheet must be closed before MOSS connect and sign prompts open.
-    await clickMossButton(page, "#moss-connect");
+    // The wallet stayed connected. No sheet may be open when MOSS asks to sign.
+    await page.getByRole("dialog", { name: "Sign in" }).getByRole("button", { name: "Continue", exact: true }).click();
     await clickMossButton(page, "#moss-sign");
 
     await expect(
@@ -604,7 +607,8 @@ test("second signInOnce prompt in settleSignIn closes working sheet before MOSS 
     await clickMossButton(page, "#moss-sign");
 
     // Second sign-in prompt after public-results/on must close working sheet before MOSS opens.
-    await clickMossButton(page, "#moss-connect");
+    // The wallet is connected by now and asks only for the signature.
+    await expect.poll(() => state.challengeIds).toEqual(["challenge-1", "challenge-2"]);
     await clickMossButton(page, "#moss-sign");
 
     await expect(
