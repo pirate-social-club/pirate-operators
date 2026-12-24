@@ -3969,7 +3969,7 @@ async function maintainWeb2Community(
           const errors: unknown[] = [];
           for (const work of [
             () => restoreReplacedPosts(posting, { clock, history, danceVerifier, filesLost, transport: ports.publicReads?.transport }),
-            () => endUnsentPosts(posting, clock, filesLost),
+            () => endUnsentPosts(posting, clock, filesLost, ports.publicReads?.transport),
             () => freeOutdatedNonce(posting, { clock, history, danceVerifier }),
           ])
             await work().catch((error: unknown) => errors.push(error));
