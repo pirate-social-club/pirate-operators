@@ -16,6 +16,7 @@ import {
 import {
   Button,
   IconArrowLeft,
+  IconPlus,
   IconButton,
   IconCaretRight,
   Type,
