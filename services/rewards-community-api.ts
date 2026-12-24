@@ -446,6 +446,12 @@ export async function rewardsCommunityApi(
             defaultConfirmedTimestamp,
           );
       const newest = await (ports.songs?.() ?? Promise.resolve([]));
+      // Titles of older drawings. One that cannot be read must not take the
+      // buttons for closing and paying with it: then each is asked for alone.
+      const older = [...new Set(offers.results.map((row) => row.song_key))]
+        .filter((key) => !newest.some((song) => song.songKey === key));
+      const olderSongs = await songsOf(older).catch(async () =>
+        (await Promise.all(older.map((key) => songsOf([key]).catch(() => [])))).flat());
       return reply({
         closeReadiness,
         ...(managed ? { managedDrawings: true } : {}),
@@ -477,8 +483,7 @@ export async function rewardsCommunityApi(
         decimals: ports.profile.decimals,
         token: ports.profile.token,
         chainId: 6343,
-        songs: [...newest, ...(await songsOf(offers.results.map((row) => row.song_key)
-          .filter((key) => !newest.some((song) => song.songKey === key))))],
+        songs: [...newest, ...olderSongs],
       });
     }
     post();
