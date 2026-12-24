@@ -6,6 +6,12 @@ permissions:
   contents: read
 jobs:
   root:
+    strategy:
+      fail-fast: false
+      matrix:
+        tests:
+          - test/web2-host-setup*.test.ts
+          - test/web2-host-names.test.ts test/web2-host-provision.test.ts test/web2-upgrade-host.test.ts test/web2-release-download.test.ts test/web2-owner-link.test.ts test/web2-system-updates.test.ts
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -34,7 +40,7 @@ jobs:
             TMPDIR="$(mktemp -d)"
             PIRATE_TEST_RUN_PARENT="$(mktemp -d /run/pirate-root-tests.XXXXXXXX)"
             export TMPDIR PIRATE_TEST_RUN_PARENT
-            node --test --test-concurrency=2 test/web2-host-setup*.test.ts test/web2-host-names.test.ts test/web2-host-provision.test.ts test/web2-upgrade-host.test.ts test/web2-release-download.test.ts test/web2-owner-link.test.ts test/web2-system-updates.test.ts
+            node --test --test-concurrency=2 ${{ matrix.tests }}
           '
   real:
     runs-on: ubuntu-24.04
