@@ -13,9 +13,12 @@ What could go wrong, and what each case below proves:
  9. Beside a site: a lost disk or a stop during setup ends in a second node key.
 10. Beside a site: a writer that cannot sell a Live is called ready, or a full disk is not told.
 11. Beside a site: a lost record of paid storage is not told, or a broken firewall stops the report.
+12. Beside a site: a Live is sold although the proxy cannot write the record of it, or the proof
+    leaves a file, or changes the record.
 Every name, hash, owner and batch here is synthetic. Root is only root of this namespace.
 """
 import contextlib
+import errno
 import hashlib
 import http.client
 import http.server
@@ -1032,6 +1035,41 @@ class BesideSite(Case):
         (run / "room.json").unlink()
         self.stops("network_limit_failed", lambda: osv.watch(host, run))
         self.assertFalse(report()["records"])
+
+    def test_a_folder_that_takes_no_new_record_is_told_before_anybody_pays(self):
+        host, run = Beside(fresh()), Path("/tmp/work/run")
+        self.waits(host)
+        host.answers = {"/readiness": {"status": "ready"}, "/chainstate": {"block": 1000, "chainTip": 1005}, "/peers": {"peers": [{}]}}
+        before = picture(host.bindings)
+
+        class Faulty:
+            """The folder's disk refuses one kind of step."""
+            def __init__(self, step, code):
+                self.step, self.code = step, code
+
+            def __getattr__(self, name):
+                def refuse(*args, **options):
+                    raise OSError(self.code, os.strerror(self.code))
+                return refuse if name == self.step else getattr(os, name)
+
+            def open(self, path, flags, *args, **options):
+                if self.step == "create" and flags & os.O_TMPFILE == os.O_TMPFILE:
+                    raise OSError(self.code, os.strerror(self.code))
+                return os.open(path, flags, *args, **options)
+
+        class Short(Faulty):
+            def write(self, fd, data):
+                return os.write(fd, data[:100])
+
+        for faulty in (Faulty("create", errno.EROFS), Faulty("write", errno.ENOSPC), Faulty("fsync", errno.EIO), Short("", 0), None):
+            osv.os = faulty or os
+            try:
+                seen = osv.watch(host, run)
+            finally:
+                osv.os = os
+            report = json.loads((run / "room.json").read_bytes())
+            self.assertEqual((seen["status"], report["records"]), ("records_not_writable", False) if faulty else ("ready", True))
+            self.assertEqual(picture(host.bindings), before)
 
     def test_the_real_programs_accept_the_units_and_the_rules(self):
         host = Beside(fresh())
