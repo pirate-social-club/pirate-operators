@@ -22,8 +22,7 @@ export function releasePostsFixture(
 ) {
   const code = "0x6000",
     blockHash = (number: bigint) =>
-      keccak256(stringToHex(`fixture block ${number}${branch}`));
-  let branch = "";
+      keccak256(stringToHex(`fixture block ${number}`));
   let raw: Hex | undefined,
     mined = false,
     broadcasts = 0;
@@ -191,10 +190,6 @@ export function releasePostsFixture(
     },
     mine: () => {
       mined = true;
-    },
-    /** The network puts the same transaction into another block. */
-    replaceBlock: () => {
-      branch += "'";
     },
     broadcasts: () => broadcasts,
   };

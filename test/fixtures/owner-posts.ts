@@ -25,7 +25,8 @@ export function ownerPostsFixture(
 ) {
   const code = "0x6000",
     blockHash = (number: bigint) =>
-      keccak256(stringToHex(`owner fixture block ${number}`));
+      keccak256(stringToHex(`owner fixture block ${number}${branch}`));
+  let branch = "";
   const sent: { raw: Hex; mined: boolean; block: bigint; timestamp?: bigint }[] = [];
   let broadcasts = 0;
   const decode = (raw: Hex) => {
@@ -228,6 +229,10 @@ export function ownerPostsFixture(
           t.timestamp = ts;
         }
       }
+    },
+    /** The network puts the same transactions into other blocks. */
+    replaceBlock: () => {
+      branch += "'";
     },
     broadcasts: () => broadcasts,
   };
