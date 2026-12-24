@@ -1682,6 +1682,8 @@ test("reconcilePendingDecisions maps ordinary thrown errors to dance_recovery_fa
       throw new Error("untrusted raw upstream detail");
     },
   };
+  const logged: string[] = [];
+  t.mock.method(console, "error", (line: unknown) => logged.push(String(line)));
   const ordinaryRes = await DancePrivateReviewService.reconcilePendingDecisions({
     db: f.db,
     communityId: f.communityId,
@@ -1703,6 +1705,26 @@ test("reconcilePendingDecisions maps ordinary thrown errors to dance_recovery_fa
     ],
     nextAfterReviewId: "",
   });
+
+  // The operator can read why it does not finish, once a minute however often it is tried.
+  const reason = (error: string, message: string) => ({
+    level: "error", event: "unnamed_error", route: "dance verdict", error, message,
+  });
+  const tryWith = (error: Error) =>
+    DancePrivateReviewService.reconcilePendingDecisions({
+      db: f.db,
+      communityId: f.communityId,
+      catalogue: f.dance.privateV2!,
+      media: f.dance.media,
+      verdictPublisher: { ...untrustedPublisher, publish: async () => { throw error; } },
+      now: f.nowMs,
+    });
+  await tryWith(new Error("untrusted raw upstream detail"));
+  assert.deepEqual(logged.map((line) => JSON.parse(line)), [reason("Error", "untrusted raw upstream detail")]);
+  logged.length = 0;
+  await tryWith(new CommunityError("dance_v2_historical_runtime_changed", 503));
+  assert.deepEqual(logged.map((line) => JSON.parse(line)), [reason("Error", "dance_v2_historical_runtime_changed")]);
+  logged.length = 0;
 
   const typedPublisher: DancePrivateVerdictPublisher = {
     mode: f.verdictPublisher.mode,
@@ -1732,4 +1754,6 @@ test("reconcilePendingDecisions maps ordinary thrown errors to dance_recovery_fa
     ],
     nextAfterReviewId: "",
   });
+  // Waiting for the safe block is ordinary.
+  assert.deepEqual(logged, []);
 });
