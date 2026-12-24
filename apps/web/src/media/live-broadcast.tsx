@@ -861,8 +861,10 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     const replay = await readReplay(id);
     if (!disposed) setHost(state => state.phase === "ended" ? { ...state, replay } : state);
   };
-  /** The upload stopped, but the server still holds the live open. */
-  const mayResume = () => cause() === "upload" && !!ports.active && !!ports.resume;
+  /** The upload stopped, but the server still holds the live open. It resumes
+   * only what viewers could see: a playlist from here, or from the page before. */
+  const mayResume = () => cause() === "upload" && !!ports.active && !!ports.resume &&
+    (previous()?.id === broadcast()?.id || !!capture()?.uploadedPaths().includes("live.m3u8"));
   const resumeHere = () => {
     const state = host();
     if (state.phase !== "interrupted") return;
