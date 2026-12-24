@@ -1,0 +1,61 @@
+name: probe-filebase-missing
+on:
+  push:
+    branches: ["probe/filebase-missing-*"]
+permissions:
+  contents: read
+jobs:
+  part:
+    name: ${{ matrix.part }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { part: types }
+          - { part: worker-pins, tests: "managed-worker-bundle-pins" }
+          - { part: pins, tests: "video-pin-recovery linux-community-publication-pins linux-community-pin-timing funded-pin" }
+          - { part: video-return, forge: "yes", tests: "community-video-publication community-return community-return-posting community-return-names community-return-release community-storage-replaced" }
+          - { part: songs, forge: "yes", tests: "web2-first-song early-song-pins" }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            apps/web/package-lock.json
+            apps/community-wizard/package-lock.json
+      - run: |
+          npm ci --ignore-scripts & a=$!
+          npm ci --ignore-scripts --prefix apps/community-wizard & b=$!
+          npm ci --ignore-scripts --prefix apps/web && wait $a && wait $b
+      - if: matrix.part != 'types' && matrix.part != 'worker-pins' && matrix.part != 'wizard-ens'
+        uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.9.0
+      - if: matrix.part != 'types' && matrix.part != 'worker-pins' && matrix.part != 'wizard-ens'
+        run: |
+          forge build
+          npm run build --prefix apps/community-wizard
+      - if: matrix.forge == 'yes'
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          harness/ci/install-caddy.sh
+      - if: matrix.part == 'types'
+        run: npm run typecheck
+      - if: matrix.part == 'types'
+        working-directory: apps/community-wizard
+        run: node_modules/.bin/tsc --noEmit
+      - if: matrix.part == 'wizard-ens'
+        working-directory: apps/community-wizard
+        run: node_modules/.bin/tsx --test test/web2-ens-mirror*.test.ts
+      - if: matrix.tests
+        env:
+          TESTS: ${{ matrix.tests }}
+        run: |
+          sudo --preserve-env=PATH,HOME,TESTS,PIRATE_CADDY_BINARY,PIRATE_CADDY_SHA256 unshare --net bash -c '
+            ip link set lo up; export TMPDIR="$(mktemp -d)" PIRATE_TEST_RUN_PARENT="$(mktemp -d /run/pirate-root-tests.XXXXXXXX)"
+            node --require=./harness/ci/miniflare-sync-wait.cjs --test --test-concurrency=2 $(for t in $TESTS; do echo test/$t.test.ts; done)'
