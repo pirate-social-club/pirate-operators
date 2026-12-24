@@ -11,6 +11,7 @@ import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { object } from "../../packages/community/common.ts";
 import { startHostedAnvil } from "./hosted-anvil.ts";
+import { refuseBodyless } from "./stray-request.ts";
 import { pendingSends } from "./anvil-confirmation.ts";
 import { ownedManagedPackageDependencies } from "./managed-package-dependencies.ts";
 import { hostedCommunityPackage, writeHostedCommunityPackage } from "../../harness/managed-package.ts";
@@ -233,8 +234,9 @@ export async function hostedFixture(overrides: Partial<HostedPolicy> = {}, optio
       res.end("fixture RPC unavailable");
       return;
     }
-    const body = Buffer.concat(chunks),
-      parsed = JSON.parse(body.toString()),
+    const body = Buffer.concat(chunks);
+    if (refuseBodyless(req, res, body)) return;
+    const parsed = JSON.parse(body.toString()),
       // The application sends reads it asks for together as one request, so
       // every fault below applies to each call in it.
       calls = Array.isArray(parsed) ? parsed : [parsed],
