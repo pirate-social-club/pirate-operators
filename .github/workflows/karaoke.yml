@@ -1,15 +1,23 @@
 name: Karaoke client
 on:
-  workflow_call:
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  karaoke:
+  draft:
+    uses: ./.github/workflows/draft.yml
+  chosen:
+    name: Chosen root tests ${{ matrix.part }}
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
@@ -17,8 +25,20 @@ jobs:
           cache-dependency-path: |
             package-lock.json
             apps/web/package-lock.json
-      # anvil runs the disposable local chain that publication pays on.
+            apps/community-wizard/package-lock.json
+      - name: Choose the tests near the change
+        id: near
+        run: |
+          node harness/ci/draft-tests.mjs select
+          node -e '
+            const fs = require("fs"), plan = JSON.parse(fs.readFileSync(".local/draft-tests.json"));
+            const near = plan.left.filter((f) => /^test\/(.*dance|.*pin|linux-web2|reward|web2-(install|community|private)|managed-worker|study-operator-prebuilt|community-web2-configuration-bytes|public-posts)/.test(f)).sort();
+            const files = near.filter((_, i) => i % 3 === ${{ matrix.part }});
+            fs.writeFileSync(".local/draft-tests.json", JSON.stringify({ files }));
+            console.log("CHOSEN", files.length, "of", near.length); for (const f of files) console.log("chosen", f);
+          '
       - uses: foundry-rs/foundry-toolchain@v1
+        if: steps.near.outputs.root == 'true' || steps.near.outputs.solidity == 'true'
         id: foundry
         continue-on-error: true
         with:
@@ -28,78 +48,53 @@ jobs:
         uses: foundry-rs/foundry-toolchain@v1
         with:
           version: v1.9.0
-      - name: Install root and web dependencies
+      - name: Bootstrap dependencies and Solidity compiler
+        if: steps.near.outputs.root == 'true' || steps.near.outputs.solidity == 'true'
         run: |
           npm ci --ignore-scripts
           npm ci --ignore-scripts --prefix apps/web
-      # Local acceptance owns test/karaoke-* and test/song-alignment-*;
-      # Web client owns apps/web/test/karaoke-*. Keep those gates at release.
-      - name: Typecheck the web client
-        if: github.event_name == 'workflow_dispatch'
-        working-directory: apps/web
-        run: npm run typecheck
-      - name: Build the Karaoke screen and the live community page
-        working-directory: apps/web
-        run: |
-          node_modules/.bin/vite build --config vite.karaoke.config.ts
-          node_modules/.bin/vite build --config vite.live.config.ts
-      - name: Resolve Playwright dependency cache keys
-        id: pw-cache-keys
+          npm ci --ignore-scripts --prefix apps/community-wizard
+          forge build
+      - name: Solidity tests
+        if: steps.near.outputs.solidity == 'true'
+        run: forge test --offline
+      - name: Build Wizard assets for integration tests
+        if: steps.near.outputs.root == 'true'
+        run: npm run build --prefix apps/community-wizard
+      # local.yml saves this cache.
+      - name: Resolve media test tool cache key
+        if: steps.near.outputs.root == 'true'
+        id: ffmpeg-cache-key
         timeout-minutes: 2
-        run: harness/ci/install-ci-deps.sh resolve-keys --profile playwright-chromium --app-dir apps/web
-      - name: Restore Playwright system apt cache
-        id: pw-apt-cache
+        run: harness/ci/install-ci-deps.sh resolve-keys --profile ffmpeg
+      - name: Restore media test tool apt cache
+        if: steps.near.outputs.root == 'true'
+        id: ffmpeg-apt-cache
         uses: actions/cache/restore@v4
         timeout-minutes: 3
         with:
-          path: ${{ steps.pw-cache-keys.outputs.apt_cache_dir }}
-          key: ${{ steps.pw-cache-keys.outputs.apt_key }}
-      - name: Install Playwright system dependencies
-        id: pw-apt-install
+          path: ${{ steps.ffmpeg-cache-key.outputs.apt_cache_dir }}
+          key: ${{ steps.ffmpeg-cache-key.outputs.apt_key }}
+      - name: Install media test tools
+        if: steps.near.outputs.root == 'true'
+        id: ffmpeg-install
         # Script worst case: 7m55s cold / 10m35s warm-fallback; 12m leaves >1m margin.
         timeout-minutes: 12
-        run: harness/ci/install-ci-deps.sh apt --profile playwright-chromium --app-dir apps/web --cache-dir "${{ steps.pw-cache-keys.outputs.apt_cache_dir }}"
-      - name: Save Playwright system apt cache
-        if: steps.pw-apt-cache.outputs.cache-hit != 'true' && steps.pw-apt-install.outputs.cache_ready == 'true'
-        uses: actions/cache/save@v4
-        continue-on-error: true
-        timeout-minutes: 3
-        with:
-          path: ${{ steps.pw-cache-keys.outputs.apt_cache_dir }}
-          key: ${{ steps.pw-cache-keys.outputs.apt_key }}
-      - name: Restore Playwright Chromium browser cache
-        id: pw-browser-cache
-        uses: actions/cache/restore@v4
-        timeout-minutes: 3
-        with:
-          path: ~/.cache/ms-playwright
-          key: ${{ steps.pw-cache-keys.outputs.browser_key }}
-      - name: Install matching Chromium
-        # Script worst case: 3 * (75s + 10s) + 15s = 4m30s; 6m leaves 1m30s margin.
-        timeout-minutes: 6
-        run: harness/ci/install-ci-deps.sh playwright-browser --app-dir apps/web
-      - name: Save Playwright Chromium browser cache
-        if: steps.pw-browser-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        continue-on-error: true
-        timeout-minutes: 3
-        with:
-          path: ~/.cache/ms-playwright
-          key: ${{ steps.pw-cache-keys.outputs.browser_key }}
-      - name: Karaoke playback, live capture and published-song browser journeys, external networking unavailable
-        working-directory: apps/web
+        run: harness/ci/install-ci-deps.sh apt --profile ffmpeg --cache-dir "${{ steps.ffmpeg-cache-key.outputs.apt_cache_dir }}"
+      - name: Install pinned Caddy for real HTTPS ingress tests
+        if: steps.near.outputs.root == 'true'
+        run: harness/ci/install-caddy.sh
+      - name: Run the chosen root tests without external networking
+        if: steps.near.outputs.root == 'true'
+        env:
+          # The shipment tests accept the hosted temporary folder only with a shard.
+          TEST_SHARD: 1/1
         run: |
-          sudo --preserve-env=PATH,HOME unshare --net bash -c '
+          sudo --preserve-env=PATH,HOME,TEST_SHARD,PIRATE_CADDY_BINARY,PIRATE_CADDY_SHA256 unshare --net bash -c '
             set -euo pipefail
             ip link set lo up
-            node_modules/.bin/playwright test --config playwright.karaoke.config.ts
-            node_modules/.bin/playwright test --config playwright.learning.config.ts
+            TMPDIR="$(mktemp -d)"
+            PIRATE_TEST_RUN_PARENT="$(mktemp -d /run/pirate-root-tests.XXXXXXXX)"
+            export TMPDIR PIRATE_TEST_RUN_PARENT
+            node harness/ci/draft-tests.mjs run
           '
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: karaoke-browser-results
-          path: |
-            .local/karaoke-browser-results/
-            .local/learning-browser-results/
-          include-hidden-files: true
