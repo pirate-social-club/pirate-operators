@@ -1,0 +1,103 @@
+name: probe-practice-speed
+on:
+  push:
+    branches: ['probe/practice-speed-*-20261224']
+permissions:
+  contents: read
+jobs:
+  types:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - &node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            apps/web/package-lock.json
+            apps/community-wizard/package-lock.json
+      - &deps
+        run: |
+          npm ci --ignore-scripts & a=$!
+          npm ci --ignore-scripts --prefix apps/web & b=$!
+          npm ci --ignore-scripts --prefix apps/community-wizard & c=$!
+          wait $a; wait $b; wait $c
+      - run: npx tsc --noEmit
+      - run: npm run typecheck
+        if: always()
+        working-directory: apps/web
+      - run: npm test
+        if: always()
+        working-directory: apps/web
+      - run: npm run test:components
+        if: always()
+        working-directory: apps/web
+      - run: npm run build && cat dist/budget.json
+        if: always()
+        working-directory: apps/web
+  live:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - *node
+      - run: |
+          npm ci --ignore-scripts
+          npm ci --ignore-scripts --prefix apps/web
+      - run: harness/ci/install-ci-deps.sh apt --profile playwright-chromium --app-dir apps/web --cache-dir "$RUNNER_TEMP/pw-apt"
+      - run: harness/ci/install-ci-deps.sh playwright-browser --app-dir apps/web
+      - name: The whole live suite
+        working-directory: apps/web
+        run: |
+          npm run build:live > /dev/null
+          npx playwright test --config playwright.live.config.ts --project live
+      - run: npm run test:e2e:wallet
+        if: always()
+        working-directory: apps/web
+  root:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    continue-on-error: ${{ matrix.before == true }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: before
+            before: true
+            tests: test/community-web2-private-study.test.ts test/dance-default-enabled.test.ts
+          - name: practice
+            tests: test/managed-worker-bundle-pins.test.ts test/community-web2-private-study.test.ts test/dance-default-enabled.test.ts test/member-reading-reuse.test.ts test/community-capabilities-read-budget.test.ts test/public-song-feed-reuse.test.ts test/public-opening-reuse.test.ts
+          - name: dance
+            tests: test/dance-web2-public-media-selection.test.ts test/dance-reference-selection.test.ts test/dance-verdict-return.test.ts test/dance-private-submission.test.ts test/public-checked-state.test.ts test/public-clip-reuse.test.ts test/media-feed-read-budget.test.ts test/public-slow-chain.test.ts test/web2-rewards-scope1.test.ts test/web2-scheduled-reward-reconciliation.test.ts
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - if: matrix.before
+        run: git checkout 9c720e75 -- services
+      - *node
+      - uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.9.0
+      - *deps
+      - run: forge build
+      - run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy ffmpeg
+      - env:
+          TEST_SHARD: 1/1
+          TESTS: ${{ matrix.tests }}
+        run: |
+          sudo --preserve-env=PATH,HOME,TEST_SHARD,TESTS unshare --net bash -c '
+            set -euo pipefail
+            ip link set lo up
+            TMPDIR="$(mktemp -d)"
+            PIRATE_TEST_RUN_PARENT="$(mktemp -d /run/pirate-root-tests.XXXXXXXX)"
+            export TMPDIR PIRATE_TEST_RUN_PARENT
+            node --require=./harness/ci/miniflare-sync-wait.cjs --test --test-concurrency=2 $TESTS
+          '
