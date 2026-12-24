@@ -39,6 +39,7 @@ import {
   verifiedTelegramReferenceAudio,
 } from "./telegram-selected-post-catalog.ts";
 import { telegramAlarmScheduler } from "./telegram-alarm.ts";
+import { telegramCleanup } from "./telegram-cleanup.ts";
 import { hasWaitingTelegramWork } from "./telegram-runtime.ts";
 import { telegramSignupFreeMount } from "./telegram-signup-free-mount.ts";
 import type { CommunityImages } from "../packages/community-setup/community-images.ts";
@@ -177,6 +178,7 @@ import { communityReleaseApi } from "./community-release-api.ts";
 import { communityLiveApi, findLiveBroadcastBySlug, isLiveHost, liveHostWallet, liveFeedPosts } from "./community-live.ts";
 import { cleanupExpiredLiveReplayMedia } from "./community-live-retention.ts";
 import { cleanupUnfinishedUploads } from "./unfinished-upload-cleanup.ts";
+import { deleteOldSignIns } from "./old-sign-ins.ts";
 import type { LiveOrderQuote } from "./community-live-evidence.ts";
 import { withInstalledPaidLive } from "./live-paid-runtime.ts";
 import type { LiveStartAdmission } from "./community-live-start.ts";
@@ -3708,6 +3710,7 @@ async function maintainWeb2Community(
       ...(await Promise.all([
         run("replay_cleanup", () => cleanupExpiredLiveReplayMedia(env.DB, env.MEDIA, config.communityId, ports.now)),
         run("upload_cleanup", () => cleanupUnfinishedUploads(env.DB, env.MEDIA, config.communityId, ports.now)),
+        run("sign_in_cleanup", () => deleteOldSignIns(env.DB, ports.now)),
         (async () => [
           ...await run("study_history", () => deleteExpiredStudyHistory(env.DB, config.communityId, ports.now)),
           ...(await Promise.all([
@@ -3806,6 +3809,11 @@ export async function communityScheduled(
       deployment.directoryProfile.communityId,
       provided?.now,
     );
+  } catch (error) {
+    failures.push(error);
+  }
+  try {
+    await deleteOldSignIns(env.DB, provided?.now);
   } catch (error) {
     failures.push(error);
   }
@@ -4455,6 +4463,7 @@ export class TelegramSignupFreeStateImplementation {
   async alarm() {
     try {
       await this.work();
+      await telegramCleanup(this.ctx.storage);
       this.#failedAlarms = 0;
     } catch (error) {
       const pause = Math.min(60_000, 1000 * 2 ** this.#failedAlarms++);

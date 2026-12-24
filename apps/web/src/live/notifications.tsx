@@ -24,6 +24,7 @@ const jobNames: Partial<Record<MaintenanceJob, string>> = {
   live_posts: "Saving live videos",
   replay_cleanup: "Cleaning up storage",
   upload_cleanup: "Cleaning up storage",
+  sign_in_cleanup: "Cleaning up storage",
   study_history: "Removing old Study history",
   study: "Study",
   karaoke: "Karaoke timing",
