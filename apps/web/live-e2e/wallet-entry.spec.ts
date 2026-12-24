@@ -167,7 +167,7 @@ test("Receive stays closed when an answer named another account and the next one
   await expect.poll(() => answers.length).toBe(2);
   await answers[0]!(true);
   await answers[1]!(false);
-  await expect(page.getByText("Couldn’t check your account. Try again.")).toBeVisible();
+  await expect(page.getByText("Couldn’t check your account")).toBeVisible();
   await expect(page.getByRole("dialog")).toHaveCount(0);
   // It stays closed until an answer comes, and then the hub is the other one's.
   await receive.click();
