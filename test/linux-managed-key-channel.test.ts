@@ -342,6 +342,58 @@ test(
 );
 
 test(
+  "the agent keeps answering after 10,000 requests, and no number that is still valid works twice",
+  { timeout: 300_000 },
+  async (t) => {
+    const virtual = createVirtualClock();
+    const fixture = await createChannelFixture({ clock: virtual.clock });
+    t.after(() => fixture.close());
+    const request = () => signPacket(fixture.authenticationKey, {
+      installationId: fixture.installationId,
+      action: "key",
+      ref: "master",
+      generation: 1,
+      body: null,
+      nonce: randomBytes(24).toString("hex"),
+      expiresAt: virtual.clock.now() + MANAGED_KEY_CHANNEL_TIMEOUT_MS,
+    });
+    const served = async (packet: ReturnType<typeof request>) =>
+      (await sendRawPacket(fixture.socket, packet))?.requestNonce === packet.request.nonce;
+    const serveMany = async (count: number) => {
+      const packets = Array.from({ length: count }, request);
+      for (let from = 0; from < count; from += 50) {
+        const answers = await Promise.all(packets.slice(from, from + 50).map(served));
+        assert(answers.every(Boolean), `a request after ${from} was refused`);
+      }
+      return packets;
+    };
+
+    const early = await serveMany(5_000);
+    virtual.advanceBy(MANAGED_KEY_CHANNEL_TIMEOUT_MS / 2);
+    const late = await serveMany(5_000);
+
+    // The early numbers are valid up to and including this moment, so all
+    // 10,000 still count.
+    virtual.advanceBy(MANAGED_KEY_CHANNEL_TIMEOUT_MS / 2);
+    assert.equal(await served(request()), false);
+    assert.equal(await served(early[0]!), false);
+
+    // One moment later the early ones have expired and make room.
+    virtual.advanceBy(1);
+    assert.equal(await served(request()), true);
+    await serveMany(100);
+    for (const packet of [early[0]!, early.at(-1)!, late[0]!, late.at(-1)!])
+      assert.equal(await served(packet), false);
+
+    await fixture.restartAgent();
+    assert(Number(late[0]!.request.expiresAt) > virtual.clock.now());
+    for (const packet of [early[0]!, late[0]!, late.at(-1)!])
+      assert.equal(await served(packet), false);
+    assert.equal(await served(request()), true);
+  },
+);
+
+test(
   "request with expiresAt beyond the agent bound or already expired is refused",
   { timeout: 20_000 },
   async (t) => {
