@@ -8,6 +8,7 @@
 //  7. nothing records which role refused the song, when, why and on what evidence
 //  8. a late reply is reported as a failure and retried after the song was refused
 //  9. the same late reply fails on an installation still without the history table
+// 10. a song that the service keeps at the gate can be ended by nobody
 import assert from "node:assert/strict";
 import test from "node:test";
 import { hashText } from "../packages/community/common.ts";
@@ -18,8 +19,9 @@ import { ReservationStore, type OriginalCall } from "../packages/recognition/res
 import { database } from "../harness/managed-install-cloud.ts";
 import { recognitionRecovery } from "../harness/recognition-recovery-cli.ts";
 import { drive } from "./recognition-reservation-helpers.ts";
-import { html, minutes, stallFixture, type StallFixture } from "./recognition-stall-fixture.ts";
+import { html, minutes, stallFixture, unknownMatch, type StallFixture } from "./recognition-stall-fixture.ts";
 
+const UNKNOWN = { status: { code: 0 }, metadata: { custom_files: [{ acrid: "missing" }] } };
 const wrong = `0x${"1".repeat(64)}`;
 /** The operator command over the remote D1 adapter, backed by the local database. */
 async function operator(s: StallFixture) {
@@ -177,8 +179,9 @@ test("an upload the provider definitely refused is resolved without deleting any
   const s = await stallFixture();
   try {
     s.upload.push(html(422));
-    const song = await s.song();
-    await drive(s.f, song.jobId, 0, 3);
+    // Changed: the service now ends such a song by itself at its next look, so
+    // the operator is asked before that.
+    const song = await s.enrolled();
     const recording = (await s.read("recordings"))[0]!, events = await s.read("events"), op = await operator(s);
     assert.equal(recording.state, "failed");
     const seen = await op.inspect();
@@ -211,22 +214,28 @@ for (const [name, answer, alter] of [
   const s = await stallFixture();
   try {
     s.upload.push(answer());
-    const song = await s.song();
-    await drive(s.f, song.jobId, 0, 3);
+    // Changed: an unaltered refusal ends at the service's next look.
+    const song = alter ? await s.enrolled() : await s.song();
+    if (!alter) await drive(s.f, song.jobId, 0, 3);
     if (alter) await s.f.db.prepare(alter).run();
     s.clock.offset += minutes(120);
     const seen = await inspect(s);
     assert.deepEqual([seen.status, seen.reason, seen.reservationId], ["blocked", "catalog_effect_uncertain", song.id]);
     await unchangedAfter(s, () => resolve(s, seen), "recognition_recovery_not_resolvable");
     assert.equal(s.sent.uploads, 1);
+    if (!alter) return;
+    // The operator cannot decide it. The service ends it, an hour after the failure.
+    await s.f.runShared(song.id);
+    assert.deepEqual([(await s.reservation(song.id)).state, await s.gate()], ["held", null]);
+    assert.ok((await s.read("gate_events")).some(e => e.kind === "resolved" && e.reason === "catalog_unclear" && e.holder === song.id));
   } finally { await s.f.dispose(); }
 });
 
 for (const [name, status, answer, alter, reason] of [
   ["an ambiguous match", 200, { status: { code: 0 }, metadata: { music: [{}] } }, null, "match_unresolved"],
-  // Changed: a 503 or code 2004 no longer keeps a song at the gate; HTTP 403 still does.
-  ["an altered answer", 403, { status: { code: 2004 } }, "UPDATE shared_recognition_original_calls SET receipt_json=json_set(receipt_json,'$.body','changed')", "evidence_invalid"],
-  ["an answer from another request", 403, { status: { code: 2004 } }, `UPDATE shared_recognition_original_calls SET request_sha256='${wrong}'`, "evidence_invalid"],
+  // Changed: HTTP 400 no longer keeps a song at the gate either; a match nobody knows does.
+  ["an altered answer", 200, UNKNOWN, "UPDATE shared_recognition_original_calls SET receipt_json=json_set(receipt_json,'$.body','changed')", "evidence_invalid"],
+  ["an answer from another request", 200, UNKNOWN, `UPDATE shared_recognition_original_calls SET request_sha256='${wrong}'`, "evidence_invalid"],
 ] as const) test(`${name} stays closed`, { timeout: 60_000 }, async () => {
   const s = await stallFixture();
   try {
@@ -241,11 +250,78 @@ for (const [name, status, answer, alter, reason] of [
   } finally { await s.f.dispose(); }
 });
 
+const elsewhere = `UPDATE shared_recognition_original_calls SET request_sha256='${wrong}'`;
+for (const [name, upload, answer, alter] of [
+  ["whose upload always gets a server error", true, null, null],
+  ["whose upload always gets a server error and whose lookup was altered", true, null, elsewhere],
+  ["with a match nobody can read", false, { status: { code: 0 }, metadata: { music: [{}] } }, null],
+  ["whose saved answer was altered", false, { status: { code: 1001 } }, "UPDATE shared_recognition_original_calls SET receipt_json=json_set(receipt_json,'$.body','changed')"],
+  ["whose saved lookup belongs to another request", false, { status: { code: 1001 } }, elsewhere],
+] as const) test(`an operator can release a song ${name}, and nothing of it becomes public`, { timeout: 300_000 }, async () => {
+  const s = await stallFixture({ second: true, windowSeconds: 86_400 });
+  try {
+    if (upload) for (let n = 0; n < 50; n++) s.upload.push(html(502));
+    else s.identify.push(() => { if (alter) s.f.communities.delete(community); return Response.json(answer); });
+    const song = await s.song(), community = song.intent.communityId, ports = s.f.communities.get(community)!, op = await operator(s);
+    await s.f.runShared(song.id).catch(() => {});
+    if (alter) await s.f.db.prepare(alter).run();
+    s.f.communities.set(community, ports);
+    const look = async () => { await s.f.recoverShared(); for (let n = 0; n < 6 && s.f.wakes.length; n++) await s.f.deliverShared(); };
+    if (upload) await look();
+    assert.equal((await op.inspect()).releaseSha256, undefined, "not in its first ten minutes");
+    s.clock.offset += minutes(11);
+    const seen = await op.inspect(), reviewed = { reservation: song.id, evidence: String(seen.releaseSha256) };
+    assert.notEqual(seen.status, "resolvable");
+    await unchangedAfter(s, () => op.run("recognition-resolve", { ...reviewed, evidence: String(seen.evidenceSha256) }), "recognition_recovery_not_resolvable");
+    // The service goes on in the meantime, and the reviewed value still holds.
+    if (upload) for (let n = 0; n < 3; n++) { s.clock.offset += minutes(11); await look(); }
+    assert.equal(await s.gate(), song.id);
+    const sent = { ...s.sent };
+    assert.equal((await op.run("recognition-resolve", reviewed)).alreadyResolved, false);
+    assert.equal((await op.run("recognition-resolve", reviewed)).alreadyResolved, true);
+    assert.deepEqual(s.sent, sent, "it sends nothing to the provider");
+    assert.deepEqual([(await s.reservation(song.id)).state, await s.gate()], ["held", null]);
+    assert.deepEqual((await s.read("gate_events")).filter(e => e.kind === "resolved").map(e => [e.actor_role, e.reason]), [["operator", "operator_released"]]);
+    assert.equal((await s.status(song)).state, "recognition_original_unresolved");
+    s.upload.length = 0;
+    const other = await s.song(1, "distinct");
+    assert.equal((await drive(s.f, other.jobId, 1)).phase, "published");
+    assert.equal((await drive(s.f, song.jobId, 0, 5)).phase, "failed");
+    assert.equal((await s.read("publications")).length, 1, "only the other song is public");
+    assert.equal(s.alerts.some(a => a.status === "file_left"), upload, "a file that may be there is noted");
+    assert.equal((await drive(s.f, (await s.song()).jobId, 0)).phase, "published", "its author can post it again");
+  } finally { await s.f.dispose(); }
+});
+
+test("an operator can release a cancelled song whose file cannot be removed", { timeout: 180_000 }, async () => {
+  const s = await stallFixture({ second: true, windowSeconds: 86_400 });
+  try {
+    const song = await s.enrolled(), other = await s.song(1, "distinct"), op = await operator(s), id = String((await s.read("recordings"))[0]!.recording_id);
+    await s.f.db.prepare("UPDATE shared_recognition_reservations SET state='cancelled',disposition_sha256=? WHERE reservation_id=?").bind(wrong, song.id).run();
+    s.removal.fails = true;
+    // Changed: the service itself now gives up ten minutes after its first try.
+    // Until then an operator can already release the song.
+    s.clock.offset += minutes(11);
+    await s.f.runRecording(id);
+    assert.equal((await s.read("recordings"))[0]!.state, "deleting");
+    const reviewed = { reservation: song.id, evidence: String((await op.inspect()).releaseSha256) };
+    assert.equal((await op.run("recognition-resolve", reviewed)).alreadyResolved, false);
+    assert.equal((await op.run("recognition-resolve", reviewed)).alreadyResolved, true);
+    assert.equal(await s.gate(), null);
+    s.clock.offset += minutes(11);
+    await s.f.runRecording(id);
+    assert.equal((await s.read("recordings"))[0]!.state, "deleted");
+    assert.deepEqual(s.alerts.filter(a => a.status === "file_left").map(a => a.reservationId), [song.id]);
+    s.f.files.clear();
+    assert.equal((await drive(s.f, other.jobId, 1)).phase, "published");
+  } finally { await s.f.dispose(); }
+});
+
 test("a database without the audit table refuses every resolution", { timeout: 60_000 }, async () => {
   const s = await stallFixture();
   try {
-    // Changed: a 503 or code 2004 no longer keeps a song at the gate; HTTP 403 still does.
-    s.identify.push(Response.json({ status: { code: 2004 } }, { status: 403 }));
+    // Changed: HTTP 400 no longer keeps a song at the gate either; a match nobody knows does.
+    s.identify.push(unknownMatch());
     const song = await s.song();
     await s.f.runShared(song.id);
     const seen = await inspect(s);

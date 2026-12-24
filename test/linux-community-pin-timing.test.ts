@@ -990,6 +990,7 @@ test("N1 regression: 200 replay with multiple intermediate config reads still en
     pins: {
       video: async () => { throw Error("unexpected_video_request"); },
       pin: async () => ({ state: "absent" }),
+      remove: async () => { throw Error("unexpected_pin_removal"); },
       journal: async () => null,
       close: async () => {},
       // Simulates a 200 replay that reads serviceCurrentConfiguration twice

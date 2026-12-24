@@ -599,6 +599,7 @@ test(
       grants: new Map([
         [c.profile.communityId, { validFrom: grant.validFrom, expiresAt: grant.expiresAt }],
       ]),
+      statusHoldMs: 0,
       quotas: { service: 100, community: 60 },
       journal: recognitionJournal,
       queue: {
@@ -639,9 +640,6 @@ test(
             next_page_url: null,
           });
         },
-      },
-      cancellation: async () => {
-        throw new Error("unused");
       },
       withdrawal: async () => {
         throw new Error("unused");

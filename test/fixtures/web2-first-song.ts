@@ -27,7 +27,7 @@ import {
   type CanonicalIntentPorts,
 } from "../../packages/recognition/canonical-intent.ts";
 import type { Recording } from "../../packages/recognition/model.ts";
-import type { Reservation, OriginalCall } from "../../packages/recognition/reservation-store.ts";
+import { ReservationStore, type Reservation, type OriginalCall } from "../../packages/recognition/reservation-store.ts";
 import type { CanonicalCommunity } from "../../packages/recognition/canonical-community.ts";
 import { reservationClient } from "../../packages/recognition/reservation-client.ts";
 import {
@@ -254,6 +254,8 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
       };
     let losePinAck: "any" | "audio" | undefined,
       lostPin = false,
+      loseRemovalOf: string | undefined,
+      pinnerAhead = 0,
       restarts = 0;
     const originalBeforeRestart = new Map<string, string>(),
       wakes: RecognitionWake[] = [],
@@ -285,6 +287,15 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
         return Response.json({
           Keys: c.contents.has(cid) ? { [cid]: { Type: "recursive" } } : {},
         });
+      }
+      if (url.pathname === "/api/v0/pin/rm") {
+        const cid = url.searchParams.get("arg")!;
+        if (loseRemovalOf === cid) {
+          loseRemovalOf = undefined;
+          throw Error("explicit removal without an answer, still under way");
+        }
+        assert.ok(c.contents.delete(cid), "only a stored file is removed");
+        return Response.json({ Pins: [cid] });
       }
       const bytes = c.contents.get(url.pathname.slice("/ipfs/".length));
       return bytes
@@ -596,6 +607,7 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
         communities,
         grants: recognitionGrants,
         now: clockNow,
+        statusHoldMs: 0,
         quotas: { service: 100, community: 60 },
         journal,
         queue: {
@@ -604,9 +616,6 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
           },
         },
         providerTransport: provider,
-        cancellation: async () => {
-          throw Error("cancellation not admitted in first-song proof");
-        },
         withdrawal: async () => {
           throw Error("withdrawal not admitted in first-song proof");
         },
@@ -707,7 +716,7 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
       startLocal = async () => {
         await listener?.close();
         await local?.close();
-        local = await openCommunityPinExecutor({...host, stateRoot:host.root, installationId:scope.hostInstallationId,vault,send});
+        local = await openCommunityPinExecutor({...host, stateRoot:host.root, installationId:scope.hostInstallationId,vault,send,now:()=>Date.now()+pinnerAhead});
         listener = await listenCommunityRelease(readbackKeyFile, deployment.origin, communityReleaseService({
           installationId:scope.hostInstallationId, deployment, currentConfiguration:pinnerConfiguration,
           currentAttachment:async () => installed.attachment, pins:local,
@@ -1095,6 +1104,11 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
         assert(recording&&originalCall);
         return {reservation,recording,originalCall,authorizationBytes:env.OWNER_AUTHORIZATION_JSON,attachmentBytes:env.WEB2_PUBLISHING_ATTACHMENT_JSON,operations:await operations(jobId)};
       },
+      /** The recognition service gives this song up, as its own cancellation does. */
+      async cancelRecognition(jobId:string) {
+        const {reservation}=await this.recognitionSnapshot(jobId);
+        await new ReservationStore(recognitionDb,reservation.namespace).cancel(JSON.parse(reservation.intent_json),`0x${"1".repeat(64)}`);
+      },
       async recognitionStatus(jobId:string) {
         const {intent}=await readCanonicalIntent(canonicalPorts(),jobId);
         return reservationClient({profile:recognition,publisher:web2Publisher,now:clockNow,current:async()=>{assert.equal(canonical((await readCanonicalIntent(canonicalPorts(),jobId)).intent),canonical(intent));},beforeSend:async()=>{},transport:request=>http!.transport(request)}).statusEvidence(intent);
@@ -1204,6 +1218,14 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
       sentPins: () => sentPins.map((pin) => ({ ...pin })),
       loseNextPinAcknowledgement(file: "any" | "audio" = "any") {
         losePinAck = file;
+      },
+      /** Sets the site's own pin service this many minutes ahead. */
+      pinnerClock(minutes: number) {
+        pinnerAhead = minutes * 60_000;
+      },
+      /** The next removal of this file gets no answer. The test lets it land. */
+      loseNextRemoval(uri: string) {
+        loseRemovalOf = uri.slice(7);
       },
       assertPublicSong,
       async assertCanonicalBoundaries(song: Song) {

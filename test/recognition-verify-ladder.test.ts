@@ -10,7 +10,7 @@ import { openSqliteD1 } from "../deploy/linux/d1-sqlite.ts";
 import { canonical, hashJson, hashText } from "../packages/community/common.ts";
 import { acceptedIntent, reservationId } from "../packages/recognition/intent.ts";
 import { RecognitionStore } from "../packages/recognition/store.ts";
-import { verificationFromReceipt } from "../packages/recognition/verification.ts";
+import { savedVerification, verificationFromReceipt } from "../packages/recognition/verification.ts";
 import { quickCheckDelay } from "../packages/recognition/wake.ts";
 import { advanceEnrollment } from "../packages/recognition/worker.ts";
 
@@ -27,7 +27,8 @@ const answer = (code: number, acrid?: string) => {
 
 /** `reply` decides each paid lookup from the seconds since the first run;
  * null is a send whose answer was lost. */
-async function song(t: TestContext, reply: (seconds: number) => ReturnType<typeof answer> | null) {
+async function song(t: TestContext, reply: (seconds: number) => ReturnType<typeof answer> | null,
+  options: { listed?: (seconds: number) => boolean; stopped?: (seconds: number) => boolean } = {}) {
   const db = openSqliteD1(":memory:");
   t.after(() => db.close());
   await db.exec(readFileSync(new URL("../packages/recognition/schema.sql", import.meta.url), "utf8"));
@@ -63,7 +64,7 @@ async function song(t: TestContext, reply: (seconds: number) => ReturnType<typeo
   const charged = new Set<string>();
   const deps: Parameters<typeof advanceEnrollment>[2] = {
     catalog: {
-      find: async () => ({
+      find: async () => options.listed?.(seconds()) === false ? { outcome: "none" } : ({
         outcome: "exact",
         file: { recordingId: RECORDING, namespace: NAMESPACE, audioSha256: intent.audioSha256, fileId: "1", matchId: MATCH, state: "ready" },
       }),
@@ -72,10 +73,10 @@ async function song(t: TestContext, reply: (seconds: number) => ReturnType<typeo
     },
     readAudio: async () => assert.fail("no audio is read"),
     authorizeSource: async () => {},
-    // Every paid send must bring its own spending identity to the quota.
     authorizeEffect: async (effect, _recording, operationId) => {
       if (effect !== "verify") return;
-      assert.ok(operationId && !charged.has(operationId), "a paid lookup reused a charge");
+      if (options.stopped?.(seconds())) throw new Error("simulated_stop_before_the_send");
+      assert.ok(operationId);
       charged.add(operationId);
       return () => {};
     },
@@ -91,15 +92,15 @@ async function song(t: TestContext, reply: (seconds: number) => ReturnType<typeo
     },
     recoverVerification: async (recording) => {
       const receipt = await store.verificationReceipt(recording);
-      return receipt ? verificationFromReceipt(recording, receipt) : null;
+      return receipt ? savedVerification(recording, receipt) : null;
     },
   };
   const state = async () => (await store.get(RECORDING))!.state;
+  const queue: { at: number; attempt?: number }[] = [{ at: start }];
+  let cronAt = start + 60_000;
   return {
     paid, charged, state, seconds,
     async until(limit: number) {
-      const queue: { at: number; attempt?: number }[] = [{ at: start }];
-      let cronAt = start + 60_000;
       while ((await state()) !== "ready") {
         queue.sort((a, b) => a.at - b.at);
         const byQueue = queue.length > 0 && queue[0]!.at <= cronAt;
@@ -130,7 +131,8 @@ for (const code of [1001, 2004])
     await s.until(300);
     assert.equal(await s.state(), "ready");
     assert.deepEqual({ ready: s.seconds(), paid: s.paid }, { ready: 10, paid: [0, 5, 10] });
-    assert.equal(s.charged.size, 3, "each paid lookup is charged once");
+    // Changed: a song pays for one check, however often it is asked.
+    assert.equal(s.charged.size, 1);
   });
 
 test("quick verifications stop after five more and the minute cron goes on alone", async (t) => {
@@ -142,15 +144,36 @@ test("quick verifications stop after five more and the minute cron goes on alone
   assert.deepEqual(s.paid.slice(6), [60, 120, 180], "one paid lookup a minute, as before");
 });
 
-test("a rejection and an unclear send are never followed by another paid lookup", async (t) => {
+// Changed: an unclear check used to stay so for good, then it was asked twelve
+// times. It is now asked with growing pauses up to ten minutes, without an end:
+// while the service fails, no song ends.
+test("a rejection is final, and a lost check is asked again with growing pauses under its first charge", async (t) => {
   const rejected = await song(t, () => answer(0, "someone-else"));
   await rejected.until(180);
   assert.deepEqual([rejected.paid, await rejected.state()], [[0], "failed"]);
   const lost = await song(t, () => null);
-  await lost.until(180);
-  assert.deepEqual([lost.paid, await lost.state()], [[0], "verification_unknown"]);
-  // Inconclusive first, then unclear: the earlier answer earns nothing more.
+  await lost.until(75 * 60);
+  assert.deepEqual([lost.paid.map((at) => at / 60), await lost.state()], [[0, 3, 7, 15, 25, 35, 45, 55, 65, 75], "verification_unknown"]);
+  assert.equal(lost.charged.size, 1);
+  // The answer comes at the second repeat.
+  const late = await song(t, (seconds) => (seconds < 300 ? null : answer(0, MATCH)));
+  await late.until(3600);
+  assert.deepEqual([late.paid, await late.state(), late.charged.size], [[0, 180, 420], "ready", 1]);
+  // Inconclusive first, then unclear.
   const both = await song(t, (seconds) => (seconds === 0 ? answer(1001) : null));
   await both.until(180);
-  assert.deepEqual([both.paid, await both.state()], [[0, 5], "verification_unknown"]);
+  assert.deepEqual([both.paid, await both.state()], [[0, 5, 180], "verification_unknown"]);
+});
+
+test("a repeat that stops before it is sent leaves the check open, so its song still goes on or ends", async (t) => {
+  const stopped = (seconds: number) => seconds >= 180 && seconds < 400;
+  const back = await song(t, (seconds) => (seconds === 0 ? null : answer(0, MATCH)), { stopped });
+  await back.until(300);
+  assert.deepEqual([back.paid, await back.state()], [[0], "verification_unknown"]);
+  await back.until(3600);
+  assert.equal(await back.state(), "ready");
+  // The file is gone after the stop.
+  const gone = await song(t, () => null, { stopped, listed: (seconds) => seconds < 400 });
+  await gone.until(2 * 3600);
+  assert.deepEqual([gone.paid, await gone.state()], [[0], "failed"]);
 });

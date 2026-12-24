@@ -175,7 +175,7 @@ test("synthetic registration, recognition and installed inputs verify through th
   const body: SharedRecognitionConfiguration = {
     schema: "pirate.shared-recognition-service/1", profile: c.profile, binding: c.binding,
     journal: { epoch: hashText("synthetic epoch"), restoreAnchorSha256: hashText("synthetic restore anchor") },
-    quotas: { service: 16, community: 8 }, communities: [signed],
+    quotas: { service: 16, community: 8 }, dailySongs: 500, communities: [signed],
   };
   const recognitionFile = file("signed-recognition.json");
   const pins: Record<string, string> = {
@@ -189,6 +189,7 @@ test("synthetic registration, recognition and installed inputs verify through th
     run([recognitionCli, ...Object.entries({ ...pins, ...change }).flatMap(([name, value]) => ["--" + name, value])]);
 
   const twice = { ...body, communities: [signed, signed] };
+  const none = { ...body, dailySongs: 0 };
   const altered = structuredClone(signed);
   altered.body.moderation.requestCap = 9;
   const other = hashText("not the reviewed value");
@@ -200,6 +201,7 @@ test("synthetic registration, recognition and installed inputs verify through th
     ["another community", { community: other }, "registration"],
     ["another body digest", { "body-digest": other.slice(2) }, "body"],
     ["two communities", { body: await save("twice.json", twice), "body-digest": canonicalDigest(twice) }, "body"],
+    ["no songs a day", { body: await save("none.json", none), "body-digest": canonicalDigest(none) }, "body"],
     ["another binding digest", { "binding-digest": other }, "binding"],
     ["another project", { "project-id": "3" }, "binding"],
     ["another bucket", { "bucket-id": "3" }, "binding"],

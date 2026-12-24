@@ -142,6 +142,9 @@ export interface SharedRecognitionConfiguration {
   binding: ManagedCatalogBinding;
   journal: { epoch: Hex; restoreAnchorSha256: Hex };
   quotas: { service: number; community: number };
+  /** New songs each community may have looked up in 24 hours. Without it 300.
+   * It is not saved anywhere, so the next deployment can change it. */
+  dailySongs?: number;
   communities: SignedRecord<ManagedPublishingRegistration>[];
 }
 export interface SharedRecognitionEnv {
@@ -160,12 +163,13 @@ export interface SharedRecognitionEnv {
 export function trustedRecognitionConfiguration(record: SignedRecord<SharedRecognitionConfiguration>, trust: TrustAnchor) {
   exact(object(record), ["schema", "keyId", "body", "signature"]);
   const c = structuredClone(verifyRecord(record, trust));
-  exact(object(c), ["schema", "profile", "binding", "journal", "quotas", "communities"]);
+  exact(object(c), ["schema", "profile", "binding", "journal", "quotas", "communities", ...(Object.hasOwn(c, "dailySongs") ? ["dailySongs"] : [])]);
   exact(object(c.journal), ["epoch", "restoreAnchorSha256"]); exact(object(c.quotas), ["service", "community"]);
   insist(c.schema === "pirate.shared-recognition-service/1" && Array.isArray(c.communities) && c.communities.length > 0 &&
     c.communities.length <= 100, "recognition_configuration_unavailable", 503);
   const profile = recognitionProfile(c.profile); managedDigest(c.journal.epoch); managedDigest(c.journal.restoreAnchorSha256);
   integer(c.quotas.service, 1, 1000000); integer(c.quotas.community, 1, c.quotas.service);
+  if (c.dailySongs !== undefined) integer(c.dailySongs, 1, 1000000);
   const communities = c.communities.map(r => authenticatedManagedRegistration(r, trust));
   insist(new Set(communities.map(r => r.scope.communityId)).size === communities.length && canonical(profile) === canonical(c.profile),
     "recognition_community_configuration_changed", 503);
@@ -241,8 +245,7 @@ export function configuredRecognitionRuntime(env: SharedRecognitionEnv, purpose:
         posts: { ...d.posts, deploymentBlock: BigInt(d.posts.deploymentBlock) }, ipfs: communityIpfsTransport(d) } }));
   }
   return sharedRecognitionRuntime({ db: env.DB, queue: env.JOBS, profile: c.profile, signer, credentials, binding: c.binding,
-    catalogToken, communities, grants, quotas: c.quotas, journal: c.journal,
-    async cancellation() { throw new Error("recognition_cancellation_not_supported"); },
+    catalogToken, communities, grants, quotas: c.quotas, dailySongs: c.dailySongs, journal: c.journal,
     async withdrawal() { throw new Error("recognition_withdrawal_not_supported"); },
   });
 }

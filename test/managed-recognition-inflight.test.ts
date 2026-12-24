@@ -133,9 +133,6 @@ test(
           async withdrawal() {
             throw Error("unused");
           },
-          async cancellation() {
-            throw Error("unused");
-          },
         });
         const result: string[] = [];
         await runtime.queue({

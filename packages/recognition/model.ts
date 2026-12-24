@@ -139,25 +139,34 @@ export interface CatalogFile {
   state: "processing" | "ready" | "error";
 }
 export type CatalogLookup =
-  | { outcome: "none" }
-  | { outcome: "ambiguous" }
+  /** `unproven`: one with the title is listed, but it is not provably ours. */
+  | { outcome: "none"; unproven?: true }
+  /** `files`: those listed that carry exactly this recording's marker. */
+  | { outcome: "ambiguous"; files: CatalogFile[] }
   | { outcome: "retryable" }
   | { outcome: "exact"; file: CatalogFile };
 export type CatalogUpload =
   | { outcome: "unknown" }
+  /** About this file. */
   | { outcome: "rejected" }
+  /** The service is at fault, and nothing was stored. */
+  | { outcome: "refused" }
   | { outcome: "accepted"; file: CatalogFile };
 export interface RecognitionCatalog {
+  /** Only files of this `enrollment` are found, unless one is known by its
+   * identity. A file that an earlier song of the recording left is no match. */
   find(
     recording: Recording,
     signal: AbortSignal,
     beforeSend: () => Promise<void>,
+    enrollment: number,
   ): Promise<CatalogLookup>;
   upload(
     recording: Recording,
     audio: Uint8Array,
     signal: AbortSignal,
     dispatch: import("./worker.ts").EffectDispatch,
+    enrollment: number,
   ): Promise<CatalogUpload>;
   remove(
     recording: Recording,

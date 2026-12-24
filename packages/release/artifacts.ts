@@ -24,6 +24,8 @@ export const releaseRoles = [
   "post_manifest",
 ] as const;
 export type ReleaseRole = (typeof releaseRoles)[number];
+/** A community's own pinner only: takes back a file of a song that ended. */
+export const OWNER_PIN_REMOVE_PATH = "/v1/owner-releases/pin/remove";
 export const pinOperationId = (grantHash: string, role: ReleaseRole) =>
   hashJson({ grantHash, role });
 async function confirmedArtifact(

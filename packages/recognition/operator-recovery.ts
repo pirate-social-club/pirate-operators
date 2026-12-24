@@ -5,12 +5,15 @@
 // nothing, and it keeps every answer and charge.
 import { canonical, hashJson, hashText, insist, object } from "../community/common.ts";
 import type { ProviderResponse } from "../moderation/provider-http.ts";
+import { releaseEnrollment } from "./failed-enrollment.ts";
 import { gateEvent, hasGateHistory, recordedEvent, requireGateHistory } from "./gate-watch.ts";
 import { acceptedIntent, originalOperationId, reservationId } from "./intent.ts";
 import type { Recording } from "./model.ts";
 import { firstLookupAt, identificationAnswer, lookupRepeat, outdatedAnswer, withoutFingerprint } from "./original-identification.ts";
 import { ORIGINAL_UNRESOLVED } from "./reservation-receipt.ts";
 import type { OriginalCall, Reservation } from "./reservation-store.ts";
+import { providerAnswer } from "./provider-answers.ts";
+import { SERVICE_FAILING } from "./store.ts";
 
 /** Longer than any request deadline and claim lease, so nothing is in flight. */
 export const UNANSWERED_AFTER_MS = 10 * 60_000;
@@ -20,21 +23,27 @@ export const UNAVAILABLE_AFTER_MS = 60 * 60_000;
 /** A lookup that is stopped before it is sent never counts as a repeat, so a
  * song whose permission ended or whose community is gone ends here instead. */
 export const ABANDONED_AFTER_MS = 7 * 24 * 60 * 60_000;
+/** An operator ended a song that the service would keep at the gate. */
+export const OPERATOR_RELEASED = "operator_released";
 const REJECTED_UPLOAD_EVENT = "recovery:upload_rejected";
+/** The service itself ended a song whose recording had failed. */
+export const ENDED_EVENT = "recovery:enrollment_failed";
 
 export type ResolvableReason = "identification_inconclusive" | "identification_unavailable" | "identification_unanswered" | "identification_superseded" | "upload_rejected";
 export type BlockedReason = "evidence_invalid" | "match_unresolved" | "catalog_effect_uncertain" | "catalog_unsettled";
 export type RecoveryInspection =
   | { status: "clear" }
-  | { status: "blocked"; reason: BlockedReason; reservationId: string | null; communityId: string | null; evidenceSha256: string }
+  | { status: "blocked"; reason: BlockedReason; reservationId: string | null; communityId: string | null; evidenceSha256: string; releaseSha256?: string }
   | { status: "automatic" | "resolvable"; reason: string; reservationId: string; communityId: string; evidenceSha256: string;
-      operationId: string | null; lastSentAt: number | null; answerStatus: number | null };
+      operationId: string | null; lastSentAt: number | null; answerStatus: number | null; releaseSha256?: string };
 
 export interface JournalEvent { event_id: number; kind: string; evidence_json: string; created_at: number }
 export interface Observation {
   gate: string | null; reservation: Reservation | null; call: OriginalCall | null; recording: Recording | null;
   events: JournalEvent[]; others: number; unsettled: number; revision: number | null;
 }
+export interface EndedEnrollment { reservationId: string; recordingId: string; failedEventId: number; failureSha256: string;
+  reason: "upload_rejected" | "processing_failed" | "verification_rejected" | "catalog_ambiguous" | "catalog_unclear" | "catalog_unanswered" | typeof OPERATOR_RELEASED }
 interface UploadEvidence { reservationId: string; recordingId: string; rejected: { eventId: number; evidenceSha256: string }[] }
 
 /** One transaction, so the facts cannot come from different moments. */
@@ -47,8 +56,9 @@ export async function observe(db: D1Database, namespace: string): Promise<Observ
     all(`SELECT * FROM shared_recognition_reservations WHERE reservation_id=${held} AND namespace=?`, 2),
     all(`SELECT * FROM shared_recognition_original_calls WHERE reservation_id=${held}`, 1),
     all(`SELECT * FROM shared_recognition_recordings WHERE recording_id=${recording} AND namespace=?`, 2),
-    // Lookup answers are reads. A confirmed deletion ends an earlier enrollment.
-    all(`SELECT event_id,kind,evidence_json,created_at FROM shared_recognition_events WHERE recording_id=${recording} AND kind<>'receipt:lookup'
+    // Lookup answers and what they showed are reads. A confirmed deletion ends an earlier enrollment.
+    all(`SELECT event_id,kind,evidence_json,created_at FROM shared_recognition_events WHERE recording_id=${recording}
+      AND kind NOT IN ('receipt:lookup','receipt:delete','file_fault')
       AND event_id>COALESCE((SELECT max(event_id) FROM shared_recognition_events WHERE recording_id=${recording} AND kind='deleted'),0) ORDER BY event_id`, 2),
     all(`SELECT (SELECT count(*) FROM shared_recognition_publications WHERE recording_id=${recording})
       +(SELECT count(*) FROM shared_recognition_reservations WHERE recording_id=${recording} AND reservation_id<>${held} AND state NOT IN ('held','cancelled')) AS n`, 3),
@@ -75,16 +85,15 @@ export function originalCall(r: Reservation, call: OriginalCall | null) {
   } catch { return null; }
 }
 
-/** Client errors that say the request itself was not accepted. A conflict,
- * timeout, rate limit or unlisted status may follow a stored file. */
-const definiteRefusals = new Set([400, 401, 403, 404, 405, 411, 413, 415, 422]);
+/** The answer says that no file was stored. A conflict, timeout or unlisted
+ * status may follow a stored file. */
 function definitelyRefused(value: unknown) {
   const receipt = object(value) as unknown as ProviderResponse;
-  return definiteRefusals.has(receipt.status) && typeof receipt.body === "string" && hashText(receipt.body) === receipt.bodySha256;
+  return !providerAnswer("upload", receipt).stored && typeof receipt.body === "string" && hashText(receipt.body) === receipt.bodySha256;
 }
 /** Every upload of this enrollment was refused or never sent, and nothing else
  * happened at the provider. Anything unexpected leaves the effect uncertain. */
-function rejectedUpload(o: Observation, now: number): UploadEvidence | null {
+export function rejectedUpload(o: Observation, now: number): UploadEvidence | null {
   const { recording: r, reservation, events } = o;
   if (!r || !reservation || r.state !== "failed" || r.provider_file_id !== null || r.provider_match_id !== null || r.lease_until > now || o.others !== 0) return null;
   const rejected: UploadEvidence["rejected"] = [], open = new Set<unknown>();
@@ -96,7 +105,8 @@ function rejectedUpload(o: Observation, now: number): UploadEvidence | null {
       else if (event.kind === "receipt:upload") {
         if (!open.delete(evidence.attempt) || !definitelyRefused(evidence.receipt)) return null;
         rejected.push({ eventId: event.event_id, evidenceSha256: hashText(event.evidence_json) });
-      } else if (event.kind !== "failed" || i !== events.length - 1 || evidence.reason !== "catalog_upload_rejected") return null;
+      } else if (event.kind === "pending" && evidence.reason === SERVICE_FAILING) continue;
+      else if (event.kind !== "failed" || i !== events.length - 1 || evidence.reason !== "catalog_upload_rejected") return null;
     }
   } catch { return null; }
   if (open.size || !rejected.length || events.at(-1)!.kind !== "failed") return null;
@@ -145,19 +155,38 @@ export function decide(o: Observation, now: number): Decision {
   }
   if (["deleting", "deleted"].includes(o.recording.state)) return blocked("catalog_effect_uncertain");
   const last = o.events.at(-1);
+  if (o.recording.state === "pending" && last?.kind === "pending") return automatic(SERVICE_FAILING);
   if (["upload_unknown", "verification_unknown"].includes(o.recording.state) && (!last || now - last.created_at >= UNANSWERED_AFTER_MS))
     return blocked("catalog_effect_uncertain");
-  return automatic("enrolling");
+  // An answer was saved and the request is still open: the service is at fault.
+  return automatic(o.recording.state.endsWith("_unknown") && last?.kind.startsWith("receipt:") ? SERVICE_FAILING : "enrolling");
 }
 
 const evidenceOf = (o: Observation) => hashJson({ purpose: "recognition-recovery-evidence/1", ...o,
   events: o.events.map(e => ({ eventId: e.event_id, kind: e.kind, createdAt: e.created_at, evidenceSha256: hashText(e.evidence_json) })) });
 
+/** What an operator passes back, in place of the evidence, to end a song that
+ * the service would keep. Null before the song has held the gate for ten
+ * minutes, and for one that may have been posted. It names the song and its
+ * lookup only: the state of a waiting song changes every minute. */
+function releaseOf(o: Observation, now: number): string | null {
+  const { reservation: r, call } = o;
+  if (!r || o.gate !== r.reservation_id || !call || now - call.started_at < UNANSWERED_AFTER_MS || r.posting_json !== null || r.publication_json !== null ||
+    !(r.state === "identification_unknown" ? r.recording_id === null
+      : o.recording && (r.state === "enrollment_pending" ? ENROLLING : r.state === "cancelled" ? REMOVING : []).includes(o.recording.state))) return null;
+  return hashJson({ purpose: "recognition-release/1", reservationId: r.reservation_id, recordingId: r.recording_id, lookup: releasedDisposition(r, call) });
+}
+/** Every state of a recording that is not in the catalog and not being removed. */
+const ENROLLING = ["pending", "upload_unknown", "processing", "verification_unknown", "failed"];
+/** A cancelled song whose file the service does not get rid of. */
+const REMOVING = ["processing", "failed", "deleting"];
+
 export async function inspectRecognition(db: D1Database, namespace: string, now: number): Promise<RecoveryInspection> {
   const o = await observe(db, namespace);
   if (o.gate === null) return o.unsettled === 0 ? { status: "clear" }
     : { status: "blocked", reason: "catalog_unsettled", reservationId: null, communityId: null, evidenceSha256: evidenceOf(o) };
-  const { status, reason } = decide(o, now), identity = { reservationId: o.gate, evidenceSha256: evidenceOf(o) };
+  const { status, reason } = decide(o, now), release = releaseOf(o, now),
+    identity = { reservationId: o.gate, evidenceSha256: evidenceOf(o), ...(release ? { releaseSha256: release } : {}) };
   if (status === "blocked") return { status, reason: reason as BlockedReason, communityId: o.reservation?.community_id ?? null, ...identity };
   let answerStatus: number | null = null;
   if (o.call?.state === "received") answerStatus = (JSON.parse(o.call.receipt_json!) as ProviderResponse).status;
@@ -170,15 +199,19 @@ const identificationDisposition = (call: OriginalCall) => hashJson({ reason: ORI
 /** The answer was a match or no-match about a catalog that has since moved. */
 const supersededDisposition = (call: OriginalCall) => hashJson({ reason: "recognition_original_superseded", request: call.request_sha256,
   answer: saved(call), catalogRevision: call.catalog_revision });
+/** Rests on the exact saved lookup, also where its answer was altered. */
+const releasedDisposition = (r: Reservation, call: OriginalCall) => hashJson({ reason: OPERATOR_RELEASED, intent: r.intent_sha256,
+  operation: call.operation_id, request: call.request_sha256, answer: call.receipt_json === null ? null : hashText(call.receipt_json) });
 const uploadDisposition = (call: OriginalCall, upload: UploadEvidence) =>
   hashJson({ reason: "recognition_upload_rejected", request: call.request_sha256, answer: saved(call), upload });
+export const endedDisposition = (call: OriginalCall, ended: EndedEnrollment) =>
+  hashJson({ reason: "recognition_enrollment_failed", request: call.request_sha256, answer: saved(call), ended });
 
 /** Why the service itself may end a song that has no recording, or null. An
  * identification changes nothing at the provider, so nothing stays uncertain.
  * Answers about our own access, altered answers and usable ones are not here. */
 export function serviceRefusal(call: OriginalCall, revision: number, now: number): ResolvableReason | null {
-  if (call.state === "unknown") return now - call.started_at >= UNANSWERED_AFTER_MS ? "identification_unanswered" : null;
-  if (!call.receipt_json) return null;
+  if (call.state === "unknown" || !call.receipt_json) return null;
   const receipt = JSON.parse(call.receipt_json) as ProviderResponse, answer = identificationAnswer(receipt);
   if (answer === "inconclusive") return withoutFingerprint(receipt) ? "identification_inconclusive" : null;
   const repeat = lookupRepeat(call, now, revision);
@@ -217,18 +250,22 @@ export async function refuseUnresolved(db: D1Database, r: Reservation, call: Ori
  * the journal, never inferred from the hold alone. */
 export async function operatorResolved(db: D1Database, r: Reservation, call: OriginalCall | null): Promise<boolean> {
   if (r.state !== "held" || !r.disposition_sha256) return false;
+  if (r.recording_id === null && call && releasedDisposition(r, call) === r.disposition_sha256) return true;
   const original = originalCall(r, call);
-  if (!original) return false;
   if (r.recording_id === null) {
+    if (!original) return false;
     const answer = call!.state === "received" ? identificationAnswer(saved(call!) as ProviderResponse) : null;
     if (answer === "invalid") return false;
     if (answer === "conclusive") return supersededDisposition(call!) === r.disposition_sha256;
     return identificationDisposition(call!) === r.disposition_sha256;
   }
-  const event = await db.withSession("first-primary").prepare(`SELECT evidence_json FROM shared_recognition_events
-    WHERE recording_id=? AND kind='${REJECTED_UPLOAD_EVENT}' AND json_extract(evidence_json,'$.reservationId')=?`)
-    .bind(r.recording_id, r.reservation_id).first<{ evidence_json: string }>();
-  return event !== null && uploadDisposition(call!, JSON.parse(event.evidence_json) as UploadEvidence) === r.disposition_sha256;
+  const event = await db.withSession("first-primary").prepare(`SELECT kind,evidence_json FROM shared_recognition_events
+    WHERE recording_id=? AND kind IN ('${REJECTED_UPLOAD_EVENT}','${ENDED_EVENT}') AND json_extract(evidence_json,'$.reservationId')=?`)
+    .bind(r.recording_id, r.reservation_id).first<{ kind: string; evidence_json: string }>();
+  if (event === null) return false;
+  const evidence = JSON.parse(event.evidence_json) as unknown;
+  if (!call || (!original && (evidence as EndedEnrollment).reason !== OPERATOR_RELEASED)) return false;
+  return (event.kind === ENDED_EVENT ? endedDisposition(call!, evidence as EndedEnrollment) : uploadDisposition(call!, evidence as UploadEvidence)) === r.disposition_sha256;
 }
 
 export interface RecoveryResult { reservationId: string; dispositionSha256: string; alreadyResolved: boolean;
@@ -241,8 +278,9 @@ export async function resolveRecognition(db: D1Database, namespace: string,
   const outcome = async (alreadyResolved: boolean): Promise<RecoveryResult | null> => {
     const row = await primary().prepare("SELECT * FROM shared_recognition_reservations WHERE reservation_id=? AND namespace=?").bind(id, namespace).first<Reservation>(),
       call = await primary().prepare("SELECT * FROM shared_recognition_original_calls WHERE reservation_id=?").bind(id).first<OriginalCall>();
-    return row && await operatorResolved(db, row, call) ? { reservationId: id, dispositionSha256: row.disposition_sha256!, alreadyResolved,
-      recordedAt: (await recordedEvent(db, namespace, id, "resolved"))?.created_at ?? null } : null;
+    const recorded = await recordedEvent(db, namespace, id, "resolved");
+    return row && (await operatorResolved(db, row, call) || (row.state === "cancelled" && recorded)) ? { reservationId: id,
+      dispositionSha256: row.disposition_sha256!, alreadyResolved, recordedAt: recorded?.created_at ?? null } : null;
   };
   await requireGateHistory(db);
   const o = await observe(db, namespace);
@@ -252,11 +290,18 @@ export async function resolveRecognition(db: D1Database, namespace: string,
     insist(earlier, "recognition_recovery_evidence_changed", 409);
     return earlier;
   }
-  insist(evidenceOf(o) === reviewed.evidenceSha256, "recognition_recovery_evidence_changed", 409);
-  const decision = decide(o, now);
+  const released = releaseOf(o, now) === reviewed.evidenceSha256;
+  insist(released || evidenceOf(o) === reviewed.evidenceSha256, "recognition_recovery_evidence_changed", 409);
+  if (released && o.reservation!.state !== "identification_unknown") {
+    const done = await releaseEnrollment(db, namespace, o, now) && await outcome(false);
+    // A worker is at it, or it moved on. Nothing or everything was written.
+    insist(done, "recognition_recovery_evidence_changed", 409);
+    return done;
+  }
+  const decision: Decision = released ? { status: "resolvable", reason: OPERATOR_RELEASED } : decide(o, now);
   insist(decision.status === "resolvable", "recognition_recovery_not_resolvable", 409);
   const r = o.reservation!, call = o.call!, upload = decision.upload,
-    disposition = upload ? uploadDisposition(call, upload)
+    disposition = released ? releasedDisposition(r, call) : upload ? uploadDisposition(call, upload)
       : decision.reason === "identification_superseded" ? supersededDisposition(call) : identificationDisposition(call);
   const gate = "EXISTS(SELECT 1 FROM shared_recognition_original_gate WHERE namespace=? AND reservation_id=?)",
     ended = "EXISTS(SELECT 1 FROM shared_recognition_reservations WHERE reservation_id=? AND state='held' AND disposition_sha256=?)";
