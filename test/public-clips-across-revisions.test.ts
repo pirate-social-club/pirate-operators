@@ -11,6 +11,8 @@
 // - a stranger or a former community owner removes one;
 // - a removed clip is still shown because a later step of the removal failed;
 // - that later step is never tried again, or its retry touches any other clip;
+// - the answer waits for storage or the chain, or comes before the clip is gone;
+// - a removal that stays unfinished is told to nobody, or to somebody else;
 // - a clip whose confirmation got lost is hidden by its deadline although it was posted;
 // - the ordinary worker sends its old bytes, or bytes that were never sent;
 // - one that was refused stays in publishing, keeps its fee or is asked about for ever;
@@ -337,6 +339,80 @@ test("a removal that failed is finished by the schedule after a new revision, an
   for (const { videoPost } of [untouched[0], untouched[1]])
     assert.equal((await onChain(videoPost.postId)).revision, 1n);
   assert.deepEqual(await feed(clips), [200, [watched]]);
+});
+
+test("a removal answers before storage and the chain, and the owner is told if they stay behind", { timeout: 180_000 }, async (t) => {
+  const clips = await publishedClips(3),
+    { f, ids, owner: author } = clips,
+    [hidden, own, left] = ids as [string, string, string],
+    { env, db } = f.application;
+  t.after(f.close);
+  const controller = await f.login("controller");
+  await f.chain.nextRevision();
+  let up = false,
+    fail!: (error: Error) => void;
+  const held = new Promise<never>((_, reject) => { fail = reject; });
+  held.catch(() => {});
+  env.COMMUNITY_PIN_SERVICE = {
+    async fetch(request: Request) {
+      if (!up) return held;
+      const body = new Uint8Array(await request.arrayBuffer()),
+        length = new DataView(body.buffer).getUint32(0),
+        { message } = JSON.parse(new TextDecoder().decode(body.subarray(4, 4 + length)));
+      return Response.json(message.action === "pin" ? { retained: message.intent } : { removed: true });
+    },
+  } as unknown as Fetcher;
+  const behind: Promise<unknown>[] = [];
+  env.LIVE_WAIT_UNTIL = (work) => { behind.push(work); };
+
+  // Storage does not answer at all, so an answer here did not wait for it.
+  assert.equal((await revoke(controller, hidden)).status, 204);
+  assert.deepEqual(await errorOf(await play(clips, hidden)), removed);
+  assert.deepEqual(await feed(clips), [200, [own, left]]);
+  const mine = await withdraw(author, own);
+  assert.deepEqual([mine.status, ((await mine.json()) as { state: string }).state], [200, "withdrawn"]);
+  assert.deepEqual(await errorOf(await play(clips, own)), removed);
+  assert.deepEqual(await feed(clips), [200, [left]]);
+  for (const id of [hidden, own]) assert.equal((await recordOf(clips, id)).erasePending, true);
+
+  // As after a restart: the work behind the answers ended without a result.
+  fail(new Error("fixture outage"));
+  await Promise.all(behind);
+  env.LIVE_WAIT_UNTIL = undefined;
+  const told = async ({ cookie }: Clips["owner"]) => {
+    const response = await f.application.fetch("/api/notifications", { headers: { cookie } }),
+      { items } = (await response.json()) as { items: { kind: string; id: string }[] };
+    return items.filter(({ kind }) => kind === "removal_unfinished").map(({ id }) => id).sort();
+  };
+  assert.deepEqual(await told(controller), [], "not while it may still be on its way");
+  await db
+    .prepare("UPDATE community_media SET body=json_set(body,'$.removedAt',?) WHERE state IN ('withdrawn','revoked')")
+    .bind(Date.now() - 11 * 60_000)
+    .run();
+  assert.deepEqual(await told(controller), [hidden, own].sort());
+  assert.deepEqual(await told(author), []);
+
+  up = true;
+  const tick = () => assert.rejects(communityScheduled(env)); // The policy does not match.
+  for (let run = 0; run < 6 && (await told(controller)).length; run++) {
+    await tick();
+    await f.chain.mine({ method: "anvil_mine", params: ["0x40", "0x0"] });
+  }
+  assert.deepEqual(await told(controller), []);
+  for (const id of [hidden, own]) {
+    const { erasePending, videoPost } = await recordOf(clips, id);
+    assert.deepEqual([erasePending, videoPost.removed], [false, true]);
+    assert.equal(
+      (await f.chain.client.readContract({
+        address: f.application.configuration().postsContract,
+        abi: postsAbi,
+        functionName: "getPost",
+        args: [f.application.configuration().communityId, videoPost.postId],
+      })).revision,
+      2n,
+    );
+  }
+  assert.deepEqual(await feed(clips), [200, [left]]);
 });
 
 test("a hide is not touched while the node reports an earlier revision than it was signed for", { timeout: 180_000 }, async (t) => {

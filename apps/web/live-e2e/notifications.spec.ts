@@ -18,6 +18,7 @@ const items = () => [
   { kind: "dance_reviewed", id: passed, at: Date.now() - 2 * hour, verdict: "pass" },
   { kind: "dance_reviewed", id: "0x" + "b".repeat(64), at: Date.now() - 26 * hour, verdict: "not_passed" },
   { kind: "site_job_failing", id: "drawing:1", at: Date.now() - 50 * hour, job: "drawing" },
+  { kind: "removal_unfinished", id: "video-0", at: Date.now() - 60 * hour },
   { kind: "video_failed", id: "video-1", at: Date.now() - 74 * hour, reason: "media_video_too_short" },
   { kind: "video_failed", id: "video-2", at: Date.now() - 98 * hour, reason: "media_processing_failed" },
 ] as const;
@@ -55,6 +56,7 @@ for (const [name, width, height] of [["phone", 390, 844], ["computer", 1440, 900
       "Your dance passed2hNew",
       "Your dance didn't pass1dNew",
       "The prize drawing isn’t working. The site keeps trying.2dNew",
+      "A removed video is gone from this site, but not yet from storage or the public record. The site keeps trying.2dNew",
       "Your video couldn’t be posted. It was shorter than your part of the song. Post a longer one.3dNew",
       "Your video couldn’t be posted. Post it again.4dNew",
     ]);
@@ -74,6 +76,7 @@ for (const [name, width, height] of [["phone", 390, 844], ["computer", 1440, 900
       "Your dance passed2h",
       "Your dance didn't pass1d",
       "The prize drawing isn’t working. The site keeps trying.2d",
+      "A removed video is gone from this site, but not yet from storage or the public record. The site keeps trying.2d",
       "Your video couldn’t be posted. It was shorter than your part of the song. Post a longer one.3d",
       "Your video couldn’t be posted. Post it again.4d",
     ]);
