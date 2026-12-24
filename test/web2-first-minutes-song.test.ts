@@ -31,7 +31,7 @@ type Fixture = Awaited<ReturnType<typeof web2FirstSongFixture>>;
 const saved = async (db: D1Database, id: string) =>
   await loadJob(db, id) as PublicationJob & { attempts: number; error_code: string | null };
 const newSite = async (t: { after(work: () => Promise<void>): void }, newest: Partial<Fixture["newest"]> = {}) => {
-  const f = await web2FirstSongFixture({ http: true, localStorage: true, authorizationVersion: 2, nativeOriginal: true, song: clipSong });
+  const f = await web2FirstSongFixture({ http: true, localStorage: true, authorizationVersion: 2, nativeOriginal: true, song: clipSong, allowsDerivatives: true });
   t.after(f.close);
   // Every test is a new process with the same community.
   registrationSettled(f.chain.profile.communityId);
