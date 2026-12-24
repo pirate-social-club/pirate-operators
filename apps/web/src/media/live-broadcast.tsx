@@ -386,17 +386,46 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       const state = host();
       return mine() && state.phase === "interrupted" ? state : undefined;
     };
+    /** Shows how it ended. False while that is not known. */
+    const over = async (code: string | undefined) => {
+      const stopped = waiting();
+      if (!stopped) return false;
+      const byItself = () => {
+        leaveCamera({ title: words.ended, action: words.done, locale,
+          line: stopped.cause === "end" ? words.endedItself : stopped.ending.line });
+        return true;
+      };
+      if (code === "live_capture_changed") {
+        lostCamera(code);
+        return true;
+      }
+      // Its time is up. An End live whose answer was lost may still be what ended it.
+      if (code === "live_capture_expired" && stopped.cause !== "end") return byItself();
+      const read = await ports.readBroadcast(stopped.broadcast.id).catch(() => undefined);
+      if (!waiting()) return false;
+      if (read?.endReason === "grace_expired") return byItself();
+      const known = read?.state === "ended" ? read : undefined;
+      if (!known && code === "live_capture_expired") return false;
+      setConfirmEnd(false);
+      setHost({ phase: "ended", broadcast: known ?? { ...stopped.broadcast, state: "ended" }, incomplete: stopped.incomplete,
+        replay: known ? replayOf(known, session.uploadedPaths()) : "unknown" });
+      void session.cancel().catch(() => undefined);
+      return true;
+    };
+    let failures = 0;
     for (let first = true; first || mine(); first = false) {
       try {
-        if (first || waiting()) await tell();
+        if (first || waiting()) {
+          await tell();
+          failures = 0;
+        }
       } catch (failure) {
-        const stopped = waiting(), code = errorCode(failure);
-        if (stopped && code === "live_capture_changed") return lostCamera(code);
-        if (stopped && lossOfControl(failure))
-          return leaveCamera({ title: words.ended, action: words.done, locale,
-            line: stopped.cause === "end" ? words.endedItself : stopped.ending.line });
+        if (lossOfControl(failure) && await over(errorCode(failure))) return;
+        failures++;
       }
-      await new Promise<void>(resolve => { overTimer = setTimeout(resolve, 3_000); });
+      // Slower and slower while there is no answer, up to every 30 seconds.
+      const pause = Math.min(3_000 * 2 ** Math.max(0, failures - 1), 30_000);
+      await new Promise<void>(resolve => { overTimer = setTimeout(resolve, pause); });
     }
   };
   let overTimer: ReturnType<typeof setTimeout> | undefined;
@@ -454,6 +483,16 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     () => broadcast()?.state === "live" && phase() !== "blocked",
     (live) => live ? holdLive(() => askToEnd(), asksFirst) : undefined,
   );
+  /** Only a live that viewers could already see can be resumed. */
+  const sayStillOpen = async (id: string) => {
+    const [read, active] = await Promise.all([
+      ports.readBroadcast(id).catch(() => undefined), ports.active?.().catch(() => undefined),
+    ]);
+    if (read?.state === "ended") return;
+    const resumable = active?.id === id;
+    toast.warning(read || resumable ? words.stillOpen : words.maybeOpen,
+      { description: resumable ? words.endsItself : words.endsAlone, duration: 10_000 });
+  };
   // The tab asks for as long as the server has the live open, also while it ends.
   createEffect(
     () => broadcast()?.state === "live" && phase() !== "blocked",
@@ -462,8 +501,8 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   onCleanup(() => {
     // Resume is the way on from a stopped camera, so leaving is free, but it
     // does not end the live. State may not be written here.
-    if (untrack(() => broadcast()?.state === "live" && phase() !== "blocked"))
-      queueMicrotask(() => toast.warning(words.stillOpen, { description: words.endsItself, duration: 10_000 }));
+    const left = untrack(() => phase() === "blocked" ? undefined : broadcast());
+    if (left?.state === "live") void sayStillOpen(left.id);
     disposed = true;
     clearTimeout(overTimer);
     clearTimeout(elsewhereTimer);
