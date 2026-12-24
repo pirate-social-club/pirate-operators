@@ -27,6 +27,34 @@ function wave() {
     );
   return bytes;
 }
+/** The live page's first reads leave before its application runs, and so before a
+ * case has put its answers in place of `fetch`. Those reads wait for them, each
+ * address once. Any other request goes out, and is reported as unexpected. */
+function answerEarlyReads() {
+  const early = new Set([
+      "/api/session",
+      "/.well-known/pirate-client.json",
+      "/api/public/community",
+      "/api/capabilities/opening",
+    ]),
+    network = window.fetch.bind(window),
+    waiting: (() => void)[] = [];
+  let answers: typeof fetch = (input, init) =>
+    typeof input === "string" && early.delete(input)
+      ? new Promise((resolve) => {
+          waiting.push(() => resolve(window.fetch(input, init)));
+        })
+      : network(input, init);
+  Object.defineProperty(window, "fetch", {
+    configurable: true,
+    get: () => answers,
+    set(next: typeof fetch) {
+      answers = next;
+      early.clear();
+      for (const ask of waiting.splice(0)) ask();
+    },
+  });
+}
 export async function sourceFixture(
   page: Page,
   query: string,
@@ -93,6 +121,7 @@ export async function sourceFixture(
       contentType: mime[extname(file)] ?? "text/html",
     });
   });
+  await page.addInitScript(answerEarlyReads);
   await page.goto(`${origin}/?${query}`);
   return { errors, unexpected };
 }
