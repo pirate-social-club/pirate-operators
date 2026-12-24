@@ -124,7 +124,7 @@ Rewards uses three separate accounts.
 
 | Account | Profile field | Purpose |
 | --- | --- | --- |
-| Program wallet | `operatorWallet` | The only account that may sign in to `/operator/rewards`. It sends nothing. No rule forbids the controller here, but nobody has tried that. |
+| Program wallet | `operatorWallet` | The only account that may sign in to `/operator/rewards`. The community page's More menu shows it Rewards, which opens that page: who has won, what is still to be paid, and the payments. It sends nothing. No rule forbids the controller here, but nobody has tried that. |
 | Payout account | `payoutWallet` | Holds the prize money and pays winners. |
 | Drawing account | `drawingWallet` | Sends the opening and seal transaction of each drawing. The site holds its key. |
 

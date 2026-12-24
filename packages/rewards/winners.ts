@@ -53,24 +53,20 @@ export async function rewardWinners(
   const cutoffAt = after?.cutoffAt ?? Number.MAX_SAFE_INTEGER,
     offerId = after?.offerId ?? "",
     creditId = after?.creditId ?? "";
-  // Each listed drawing has a winner, except that the one the last page ended in
-  // may have no more: this many drawings always fill a page and its next row.
+  // CROSS JOIN keeps this order of the tables: the drawings come from their index
+  // and the reading ends with the page. Left to choose, SQLite reads every credit.
   const { results } = await store
     .statement(
-      `WITH drawn AS (
-         SELECT o.offer_id,o.song_key,o.cutoff_at,o.${store.claimStartColumn} AS claim_start_at
-         FROM reward_offers o
-         WHERE o.program_id=?1 AND o.state='settled' AND (o.cutoff_at,o.offer_id)<=(?2,?3)
-           AND EXISTS (SELECT 1 FROM reward_credits x WHERE x.program_id=o.program_id AND x.offer_id=o.offer_id)
-         ORDER BY o.cutoff_at DESC,o.offer_id DESC LIMIT ${WINNERS_PAGE + 2})
-       SELECT c.credit_id,d.offer_id,d.song_key,d.cutoff_at,d.claim_start_at,c.wallet,c.amount_atomic,
-         c.paid_atomic,c.claim_state,c.payment_id,p.state AS payment_state,f.display_name AS name
-       FROM drawn d
-       JOIN reward_credits c ON c.program_id=?1 AND c.offer_id=d.offer_id
+      `SELECT c.credit_id,o.offer_id,o.song_key,o.cutoff_at,o.${store.claimStartColumn} AS claim_start_at,
+         c.wallet,c.amount_atomic,c.paid_atomic,c.claim_state,c.payment_id,p.state AS payment_state,
+         f.display_name AS name
+       FROM reward_offers o
+       CROSS JOIN reward_credits c ON c.program_id=o.program_id AND c.offer_id=o.offer_id
        LEFT JOIN reward_payments p ON p.payment_id=c.payment_id
        LEFT JOIN community_profiles f ON f.community_id=?5 AND f.account_id=c.account_id
-       WHERE d.offer_id<>?3 OR c.credit_id>?4
-       ORDER BY d.cutoff_at DESC,d.offer_id DESC,c.credit_id LIMIT ${WINNERS_PAGE + 1}`,
+       WHERE o.program_id=?1 AND o.state='settled' AND (o.cutoff_at,o.offer_id)<=(?2,?3)
+         AND (o.offer_id<>?3 OR c.credit_id>?4)
+       ORDER BY o.cutoff_at DESC,o.offer_id DESC,c.credit_id LIMIT ${WINNERS_PAGE + 1}`,
       store.program,
       cutoffAt,
       offerId,
