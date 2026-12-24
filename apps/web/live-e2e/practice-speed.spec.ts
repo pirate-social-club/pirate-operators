@@ -415,6 +415,27 @@ test("a window that comes to the front does not ask for the session again before
   await expect(dance).toHaveCount(0);
 });
 
+// A real first visit: the page's code comes after the session's answer, and the
+// browser then says that the page is shown.
+for (const { name, path, usable } of PAGES) {
+  const code = ({ dance: /\/dance-pages-[\w-]{8}\.js$/, wallet: /\/rewards-[\w-]{8}\.js$/ } as Record<string, RegExp>)[name];
+  if (code) test(`${name} asks for the session once when its code comes after the answer`, async ({ page }) => {
+    const state = await serve(page);
+    state.cold = false;
+    const session = page.waitForResponse(`${origin}/api/session`);
+    await page.route(code, async (route) => {
+      await (await session).finished();
+      await new Promise((done) => setTimeout(done, 500));
+      return route.fallback();
+    });
+    await page.goto(origin + path, { waitUntil: "commit" });
+    await expect(usable(page)).toBeVisible();
+    await page.waitForFunction(() => document.readyState === "complete");
+    await page.waitForTimeout(500);
+    expect(state.rows.filter((row) => row.path === "GET /api/session")).toHaveLength(1);
+  });
+}
+
 test("notifications are asked for once a dance page is closed", async ({ page }) => {
   const state = await serve(page);
   state.cold = false;
