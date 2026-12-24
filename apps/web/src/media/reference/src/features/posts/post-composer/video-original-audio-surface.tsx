@@ -19,6 +19,9 @@ import {
   cn,
 } from "../../../../../../design-system.ts";
 
+import { VideoPostPage } from "../../../../../post-page.tsx";
+import { FieldLabel } from "./fields.tsx";
+
 export type OriginalVideoCaptureStatus =
   | "idle"
   | "recording"
@@ -30,6 +33,8 @@ export type OriginalVideoCaptureStatus =
   | "guide_interrupted";
 
 export interface OriginalVideoCaptureSurfaceProps {
+  /** On a computer the file is chosen on the New post page. */
+  readonly page?: boolean;
   readonly preview?: JSX.Element;
   readonly channel?: "camera" | "upload";
   readonly status?: OriginalVideoCaptureStatus;
@@ -48,6 +53,8 @@ export interface OriginalVideoCaptureSurfaceProps {
   readonly onBack?: () => void;
   readonly onRecordToggle?: () => void;
   readonly onUpload?: () => void;
+  /** The song is being checked again; a file chosen now would be ignored. */
+  readonly uploadDisabled?: boolean;
   readonly onRetake?: () => void;
   readonly onFlipCamera?: () => void;
   /** The song this take is recorded to, shown in place of the title. */
@@ -285,7 +292,56 @@ export function OriginalVideoCaptureSurface(
         </section>
       }
     >
-      <OriginalVideoUploadSurface {...props} />
+      <Show when={props.page} fallback={<OriginalVideoUploadSurface {...props} />}>
+        <VideoPostPage
+          frame={
+            <div class="grid justify-items-center gap-4 px-4 text-center">
+              <IconUploadSimple aria-hidden="true" class="size-8 text-muted-foreground" />
+              <Button disabled={props.uploadDisabled} onClick={() => props.onUpload?.()} type="button">
+                Choose a video
+              </Button>
+              <Type as="p" variant="caption" class="text-muted-foreground">
+                MP4 or MOV, 3 to 15 seconds long.
+              </Type>
+            </div>
+          }
+          footer={
+            <>
+              <Button onClick={() => props.onClose?.()} size="lg" type="button" variant="outline">
+                Cancel
+              </Button>
+              <Button class="min-w-[120px]" disabled size="lg" type="button">
+                Post
+              </Button>
+            </>
+          }
+        >
+          <VideoSong label={props.songLabel} onChange={props.onSongTap} />
+          {props.notice}
+        </VideoPostPage>
+      </Show>
+    </Show>
+  );
+}
+
+/** The chosen song beside the frame, and the way back to it. */
+function VideoSong(props: { label?: string; onChange?: () => void; disabled?: boolean }) {
+  return (
+    <Show when={props.label}>
+      <section>
+        <FieldLabel label="Song" />
+        <div class="flex min-h-16 items-center gap-3 rounded-[var(--radius-2xl)] border border-input py-2 pe-2 ps-4">
+          <IconMusicNote aria-hidden="true" class="size-5 shrink-0 text-muted-foreground" />
+          <Type as="p" variant="body-strong" class="min-w-0 flex-1 truncate">
+            {props.label}
+          </Type>
+          <Show when={props.onChange}>
+            <Button aria-label="Change song" disabled={props.disabled} onClick={() => props.onChange?.()} type="button" variant="secondary">
+              Change
+            </Button>
+          </Show>
+        </div>
+      </section>
     </Show>
   );
 }
@@ -404,6 +460,11 @@ function CaptureSideAction(props: {
 }
 
 export interface OriginalVideoReviewSurfaceProps {
+  /** On a computer the review is the New post page. */
+  readonly page?: boolean;
+  readonly onClose?: () => void;
+  /** Takes this file away and asks for another. */
+  readonly onAnother?: () => void;
   readonly preview?: JSX.Element;
   readonly submitting?: boolean;
   readonly submitLabel?: string;
@@ -424,6 +485,45 @@ export interface OriginalVideoReviewSurfaceProps {
 export function OriginalVideoReviewSurface(
   props: OriginalVideoReviewSurfaceProps,
 ) {
+  return (
+    <Show when={props.page} fallback={<ReviewScreen {...props} />}>
+      <VideoPostPage
+        only
+        frame={props.preview}
+        footer={
+          <>
+            <Button disabled={props.submitting} onClick={() => props.onClose?.()} size="lg" type="button" variant="outline">
+              Cancel
+            </Button>
+            <Button
+              class="min-w-[120px]"
+              disabled={props.submitting || props.publishDisabled}
+              loading={props.submitting}
+              onClick={() => props.onPublish?.()}
+              size="lg"
+              type="button"
+            >
+              {props.submitLabel ?? "Post"}
+            </Button>
+          </>
+        }
+      >
+        <VideoSong disabled={props.submitting} label={props.songLabel} onChange={props.onSongTap} />
+        {props.details}
+        <Show when={props.notice}>
+          {(message) => <FormNote tone="warning">{message()}</FormNote>}
+        </Show>
+        <Show when={props.onAnother}>
+          <Button class="justify-self-start" disabled={props.submitting} onClick={() => props.onAnother?.()} type="button" variant="secondary">
+            Choose another video
+          </Button>
+        </Show>
+      </VideoPostPage>
+    </Show>
+  );
+}
+
+function ReviewScreen(props: OriginalVideoReviewSurfaceProps) {
   return (
     <ActionFooterShell
       class="bg-background text-foreground"
