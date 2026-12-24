@@ -75,12 +75,17 @@ for (const direct of [true, false]) {
       const root = mount(() => direct
         ? <LiveWatchPage slug="public-post" />
         : <LiveWatchPage postId={postId} />);
-      await vi.waitFor(() => expect(root.textContent).toContain("Replay unavailable"));
+      await vi.waitFor(() => expect(root.textContent).toContain("This replay has ended"));
       expect(request).toHaveBeenCalledWith(
         direct ? "/api/public/live-post/public-post" : "/api/public/live/" + postId,
         expect.anything(),
       );
-      checkLink(root, reportUrl === destination);
+      // Two presses: the menu, then Report. Without a page for reports there is no empty menu.
+      const more = root.querySelector<HTMLButtonElement>('button[aria-label="More options"]');
+      expect(!!more).toBe(reportUrl === destination);
+      more?.click();
+      if (more) await vi.waitFor(() => expect(document.querySelector('a[target="_blank"]')).not.toBeNull());
+      checkLink(document.body, reportUrl === destination);
     });
   }
 }

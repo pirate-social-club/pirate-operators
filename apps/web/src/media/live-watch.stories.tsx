@@ -4,6 +4,7 @@ import type { PublicLiveBroadcastView } from "../../../../packages/community/liv
 import { LiveWatchPage } from "./live-watch.tsx";
 
 const postId = "0x" + "ab".repeat(32);
+const authorId = "0x" + "cd".repeat(32);
 const slug = "saturday-studio-session-abababab";
 
 // Stands in for the phone's own player with a picture on screen: no file is read.
@@ -17,6 +18,7 @@ function phonePlayer(position = 60, edge = 72) {
     src: { get: () => "", set: () => undefined },
     readyState: { get: () => 4 },
     seekable: { get: () => ranges },
+    duration: { get: () => edge },
     currentTime: { get: () => currentTime, set: (at: number) => { currentTime = at; } },
     paused: { get: () => paused },
     play: {
@@ -47,13 +49,13 @@ function phonePlayer(position = 60, edge = 72) {
 // The viewer polls the same metadata endpoint until unmount. Intercept only
 // this fixture's request and restore fetch on story teardown.
 function replay(
-  state: "replay" | "mic-off" | "behind" | "preparing" | "expired" | "unavailable" | "gone" | "recover-preparing" | "interrupted" | "reconnecting",
+  state: "replay" | "playing" | "mic-off" | "behind" | "preparing" | "expired" | "unavailable" | "gone" | "recover-preparing" | "interrupted" | "reconnecting",
 ) {
   return () => {
     const pending = state === "preparing" || state === "recover-preparing";
-    const isInterrupted = state === "interrupted" || state === "reconnecting" || state === "mic-off" || state === "behind";
+    const isInterrupted = state === "interrupted" || state === "reconnecting" || state === "mic-off" || state === "behind" || state === "playing";
     const now = Date.now();
-    const playing = state === "replay" || state === "mic-off" || state === "behind";
+    const playing = state === "replay" || state === "playing" || state === "mic-off" || state === "behind";
     const endedAtMs = now - (pending ? 60_000 : playing ? 3_600_000 : 4 * 86_400_000);
     const broadcast: PublicLiveBroadcastView = isInterrupted
       ? {
@@ -63,12 +65,14 @@ function replay(
           slug,
           postPath: "/posts/" + slug + "/",
           title: "Saturday studio session",
+          authorId,
           state: "live",
           interrupted: state === "interrupted",
           ...(state === "mic-off" ? { micOff: true as const } : {}),
           startedAtMs: now - 10 * 60_000,
           replayUntilMs: now + 72 * 3_600_000,
           playlistPath: "live.m3u8",
+          reportUrl: "https://reports.example/",
         }
       : {
           schema: "pirate.community-live-broadcast/1",
@@ -77,6 +81,7 @@ function replay(
           slug,
           postPath: "/posts/" + slug + "/",
           title: "Saturday studio session",
+          authorId,
           state: "ended",
           replayPending: pending,
           startedAtMs: endedAtMs - (playing ? 42 : 60) * 60_000,
@@ -115,6 +120,12 @@ function replay(
       };
     }
     window.fetch = async (input, init) => {
+      if (String(input).startsWith("/api/public/authors?")) return Response.json({
+        schema: "pirate.community-profile-list/1", communityId: "catalog-community", profiles: [{
+          schema: "pirate.community-profile/1", communityId: "catalog-community", authorId, revision: 1,
+          displayName: "harbor.pirate", bio: null, avatarRef: null, coverRef: null,
+        }],
+      });
       if (input !== "/api/public/live/" + postId) return original(input, init);
       attempts += 1;
       if (state === "unavailable") return Response.json({ error: "service_unavailable" }, { status: 503 });
@@ -147,13 +158,14 @@ const meta = {
 export default meta;
 type Story = StoryObj<typeof meta>;
 
-/** How long it is, and until when it can be watched. */
+/** Like a video in the feed, with a line that can be dragged. */
 export const Replay: Story = {
   beforeEach: replay("replay"),
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
-    await expect(await canvas.findByText("Replay · 42 minutes")).toBeVisible();
-    await expect(canvas.getByText(/^Available until /)).toBeVisible();
+    await expect(await canvas.findByRole("slider", { name: "Position" }, { timeout: 5_000 })).toBeVisible();
+    await expect(await canvas.findByText("harbor.pirate")).toBeVisible();
+    await expect(canvas.queryByText(/until/)).toBeNull();
     await expect(canvas.queryByText("Preparing recording")).toBeNull();
   },
 };
@@ -164,7 +176,29 @@ export const MicOff: Story = {
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
     await expect(await canvas.findByText("Mic off")).toBeVisible();
-    await expect(canvas.getByText("Live")).toBeVisible();
+  },
+};
+
+/** The browser keeps the sound back until a tap. */
+export const TapForSound: Story = {
+  beforeEach: replay("playing"),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.click(await canvas.findByRole("button", { name: "Tap for sound" }, { timeout: 5_000 }));
+    await expect(canvas.queryByRole("button", { name: "Tap for sound" })).toBeNull();
+    await expect(canvas.getByRole("status")).toHaveTextContent("Live");
+  },
+};
+
+/** The page's words in Arabic, and Report in its menu. */
+export const MenuArabic: Story = {
+  args: { locale: "ar" },
+  beforeEach: replay("playing"),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement), page = within(canvasElement.ownerDocument.body);
+    await expect(await canvas.findByText("اضغط لتشغيل الصوت", {}, { timeout: 5_000 })).toBeVisible();
+    await userEvent.click(canvas.getByRole("button", { name: "خيارات أخرى" }));
+    await expect(await page.findByRole("link", { name: "إبلاغ" })).toBeVisible();
   },
 };
 
@@ -191,8 +225,7 @@ export const ExpiredReplay: Story = {
   beforeEach: replay("expired"),
   play: async ({ args, canvasElement }) => {
     const canvas = within(canvasElement);
-    await expect(await canvas.findByRole("heading", { name: "Replay unavailable" })).toBeVisible();
-    await expect(canvas.getByText("This replay has ended.")).toBeVisible();
+    await expect(await canvas.findByRole("heading", { name: "This replay has ended" })).toBeVisible();
     await userEvent.click(canvas.getByRole("button", { name: "Back" }));
     await expect(args.onBack).toHaveBeenCalledOnce();
   },
@@ -256,7 +289,7 @@ export const UnavailableArabic: Story = {
   },
 };
 
-/** The viewer's own connection is gone: no red Live mark over an old picture. */
+/** The viewer's own connection is gone: it is not called live. */
 export const Reconnecting: Story = {
   beforeEach: replay("reconnecting"),
   play: async ({ canvasElement }) => {
@@ -279,10 +312,5 @@ export const InterruptedArabic: Story = {
     await expect(interrupted).toBeVisible();
     await expect(interrupted).toHaveAttribute("lang", "ar");
     await expect(interrupted).toHaveAttribute("dir", "rtl");
-    const preparing = await canvas.findByText("جارٍ تجهيز البث المباشر");
-    await expect(preparing).toBeVisible();
-    const statusBox = preparing.closest('[role="status"]');
-    await expect(statusBox).toHaveAttribute("lang", "ar");
-    await expect(statusBox).toHaveAttribute("dir", "rtl");
   },
 };

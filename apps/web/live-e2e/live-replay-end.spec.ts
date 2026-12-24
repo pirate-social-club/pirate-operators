@@ -121,3 +121,66 @@ for (const resumed of ["opus", "aac"] as const) test(`replay ends naturally when
   expect(result.time).toBeCloseTo(10.5, 1);
   expect(result, JSON.stringify(result)).toMatchObject({ ended: true, trusted: true });
 });
+
+// Ways this can fail: a finger that scrolls or pauses instead of seeking, a line that
+// is deaf to the keyboard, or a player that stops where the sound changes from Opus to
+// AAC. No end date is shown, and a name without an ending gets none.
+test("the replay's line moves by touch and keyboard across the change from Opus to AAC", async ({ browser }) => {
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true });
+  const page = await context.newPage();
+  const files = await replayFiles(page, false, "aac");
+  const { liveStore } = await serveCommunity(page, false, false, false, "strict-origin", { ownerDisplayName: "harbor" });
+  await context.route("https://reports.example/**", route => route.fulfill({ contentType: "text/html", body: "<title>Reports</title>" }));
+  const id = randomUUID(), postId = "0x" + "a".repeat(64), now = Date.now();
+  liveStore.broadcasts.set(id, {
+    id, postId, setupId: randomUUID(), title: "Resumed replay", state: "ended", reportUrl: "https://reports.example/",
+    startedAtMs: now - 40_000, endedAtMs: now, replayUntilMs: now + 60_000, files,
+  });
+  liveStore.broadcastsByPost.set(postId, id);
+  await page.goto(origin + "/posts/fixture-live-aaaaaaaa/");
+  const video = page.locator('[aria-label="Watch replay"] video'), line = page.getByRole("slider", { name: "Position" });
+  const at = () => video.evaluate((node: HTMLVideoElement) => node.currentTime);
+  const sound = () => video.evaluate(node => (node as HTMLVideoElement & { webkitAudioDecodedByteCount: number }).webkitAudioDecodedByteCount);
+  await expect(line).toBeVisible();
+  await expect(line).toHaveAttribute("aria-valuemax", "10");
+  await expect(page.locator("[data-live-host]")).toHaveText("harbor");
+  await expect(page.locator("[data-live-watch]")).not.toContainText(/until/i);
+
+  // A finger, from the Opus part into the AAC part.
+  const cdp = await context.newCDPSession(page);
+  const touch = (type: "touchStart" | "touchMove" | "touchEnd", part = 0) =>
+    cdp.send("Input.dispatchTouchEvent", { type, touchPoints: type === "touchEnd" ? [] : [{ x: 390 * part, y: 844 - 12 }] });
+  await touch("touchStart", 0.1);
+  for (const part of [0.3, 0.5, 0.7]) await touch("touchMove", part);
+  await expect(page.getByText(/^0:07 \/ 0:10$/)).toBeVisible();
+  await expect(page.locator("[data-live-host]")).toBeHidden();
+  await touch("touchEnd");
+  await expect(page.locator("[data-live-host]")).toBeVisible();
+  const before = await sound();
+  await expect.poll(at).toBeGreaterThan(7.6);
+  const afterTouch = await at();
+  expect(afterTouch).toBeLessThan(10);
+  expect(await sound()).toBeGreaterThan(before);
+
+  // The keyboard, back into Opus and forward into AAC.
+  await line.focus();
+  await page.keyboard.press("Home");
+  await expect.poll(at).toBeLessThan(3);
+  await page.keyboard.press("ArrowRight");
+  await expect.poll(at).toBeGreaterThan(5);
+  const afterKeys = await at();
+  await expect.poll(at).toBeGreaterThan(afterKeys + 0.3);
+
+  // A tap on the picture pauses, and Play goes on.
+  await page.touchscreen.tap(195, 300);
+  await expect.poll(() => video.evaluate((node: HTMLVideoElement) => node.paused)).toBe(true);
+  await page.getByRole("button", { name: "Play", exact: true }).last().click();
+  await expect.poll(() => video.evaluate((node: HTMLVideoElement) => node.paused)).toBe(false);
+
+  // Report, in two presses.
+  await page.getByRole("button", { name: "More options" }).click();
+  const [report] = await Promise.all([context.waitForEvent("page"), page.getByRole("link", { name: "Report" }).click()]);
+  await expect(report).toHaveURL("https://reports.example/");
+  await test.info().attach("line", { body: JSON.stringify({ afterTouch, afterKeys }), contentType: "application/json" });
+  await context.close();
+});
