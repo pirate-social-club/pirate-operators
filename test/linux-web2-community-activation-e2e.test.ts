@@ -124,6 +124,10 @@ import type { Web2SchemaPlan } from "../deploy/linux/web2-initialization.ts";
 import type { InstalledContainer } from "../deploy/linux/local-target-controller.ts";
 import type { PublicIngress } from "../deploy/linux/public-ingress.ts";
 import { provisionDanceStorage } from "./fixtures/linux-web2-dance-publishing.ts";
+import { deriveHostAdmissions } from "../deploy/linux/web2-host-agent.ts";
+import { readConfirmedPendingPrivatePracticeActivation } from "../deploy/linux/web2-pending-private-practice.ts";
+import { nobodyAnswers, returnToNewServer } from "./fixtures/returned-community.ts";
+import { pairedTelegram } from "./fixtures/paired-telegram.ts";
 import { openInstalledCommunityTelegram } from "../deploy/linux/community-telegram-bootstrap.ts";
 import { openInstalledCommunityStorage } from "../deploy/linux/community-release-bootstrap.ts";
 import { mineAfterInclusion } from "./fixtures/anvil-confirmation.ts";
@@ -1417,13 +1421,19 @@ test(
       );
 
       // 3. Prepare directories, keys, TLS certs, external fixtures, and speech vault.
+      // The site's own folders and files have the names that setup gives them.
       const secretsDir = join(sandbox, "secrets");
-      const planDir = join(sandbox, "plan");
+      const inputsDir = join(sandbox, "inputs");
+      const issuerDir = join(sandbox, "keys", "issuer");
+      const rolesDir = join(sandbox, "keys", "roles");
+      const signedDir = join(sandbox, "keys", "signed");
+      const admissionDir = join(sandbox, "admission");
+      const planDir = join(sandbox, "plans");
       const maintenanceDir = join(sandbox, "maintenance");
-      const stateBase = join(sandbox, "state");
+      const stateBase = join(sandbox, "data");
       const rawOutputDir = join(sandbox, "raw");
       const releaseRoot = join(sandbox, "release");
-      const wizardStateDir = join(sandbox, "wizard-state");
+      const wizardStateDir = join(sandbox, "wizard");
       const wizardDistDir = join(sandbox, "wizard-dist");
       const assetFixtureDir = join(sandbox, "assets");
       const certsDir = join(sandbox, "certs");
@@ -1437,6 +1447,11 @@ test(
       const cohortDir = join(sandbox, "cohort");
       for (const dir of [
         secretsDir,
+        inputsDir,
+        issuerDir,
+        rolesDir,
+        signedDir,
+        admissionDir,
         planDir,
         maintenanceDir,
         stateBase,
@@ -1453,7 +1468,7 @@ test(
         web2SigningDir,
         opDir,
         cohortDir,
-        join(stateBase, "database"),
+        join(stateBase, "db"),
         join(stateBase, "objects"),
         join(stateBase, "jobs"),
         join(stateBase, "scheduler"),
@@ -1518,30 +1533,30 @@ test(
       const ingressRoot = join(ingressDataDir, "pki", "authorities", "local", "root.crt");
 
       const karaokeSignerKeyFile = join(secretsDir, "karaoke-signer.key");
-      const operatorKeyFile = join(secretsDir, "operator-signer.key");
-      const dancePublisherKeyFile = join(secretsDir, "dance-publisher.key");
-      const speechMasterKeyFile = join(secretsDir, "speech-master.key");
+      const operatorKeyFile = join(inputsDir, "operator.hex");
+      const dancePublisherKeyFile = join(inputsDir, "publisher.hex");
+      const speechMasterKeyFile = join(rolesDir, "speech.bin");
       const mediaKeyFile = join(secretsDir, "community-media.key");
       const rawPublisherFile = join(secretsDir, "community-publisher.key");
       if (browserLab) {
         await writeFile(mediaKeyFile, randomBytes(32), { mode: 0o600 });
         await writeFile(rawPublisherFile, Buffer.from(publisherKey.slice(2), "hex"), { mode: 0o600 });
       }
-      const releaseIssuerKeyFile = join(secretsDir, "release-issuer.der");
-      const readbackKeyFile = join(planDir, "readback.key");
-      const probePlanFile = join(planDir, "probe-plan.json");
-      const admissionFile = join(planDir, "web2-host-admission.json");
+      const releaseIssuerKeyFile = join(issuerDir, "issuer-ed25519.pkcs8.der");
+      const readbackKeyFile = join(inputsDir, "readback.key");
+      const probePlanFile = join(inputsDir, "probe-plan.json");
+      const admissionFile = join(admissionDir, "web2-host-admission.json");
       const publishingActivationFile = join(
-        planDir,
+        admissionDir,
         "web2-publishing-activation.json",
       );
       const privatePracticeActivationFile = join(
-        planDir,
+        admissionDir,
         "web2-private-practice-activation.json",
       );
       const originalPlanFile = join(planDir, "web2-original.json");
-      const bindingPolicyFile = join(planDir, "web2-binding-policy.json");
-      const bootstrapFile = join(planDir, "web2-bootstrap-release.json");
+      const bindingPolicyFile = join(signedDir, "binding-policy.json");
+      const bootstrapFile = join(signedDir, "bootstrap.json");
 
       await writeFile(karaokeSignerKeyFile, communityKaraokeSignerKey, {
         mode: 0o600,
@@ -1549,6 +1564,10 @@ test(
       await writeFile(operatorKeyFile, operatorSignerKey, { mode: 0o600 });
       await writeFile(dancePublisherKeyFile, publisherKey, { mode: 0o600 });
       await writeFile(speechMasterKeyFile, randomBytes(32), { mode: 0o600 });
+      const liveFeedKeyFile = join(inputsDir, "live-feed.hex"), swarmAuthFile = join(inputsDir, "swarm-auth.txt");
+      const liveFeedKey = generatePrivateKey();
+      await writeFile(liveFeedKeyFile, liveFeedKey, { mode: 0o600 });
+      await writeFile(swarmAuthFile, randomBytes(32).toString("hex"), { mode: 0o600 });
       await writeFile(readbackKeyFile, randomBytes(32).toString("hex"), {
         mode: 0o600,
       });
@@ -1700,7 +1719,7 @@ test(
         signer: operatorSignerAccount.address.toLowerCase(),
         providerBindingSha256: hashText("web2-activation-e2e-provider-binding"),
       };
-      const databaseRoot = join(stateBase, "database");
+      const databaseRoot = join(stateBase, "db");
       const rewards = mounted
         ? await (await import("./fixtures/paired-rewards.ts")).createPairedRewards({ operatorWallet: controllerAddress })
         : undefined;
@@ -1799,9 +1818,9 @@ test(
         karaoke: true,
         dance: true,
       };
-      const combinedMigrations = await splitNumberedMigrations(
-        web2PrivatePracticeMigrations(privatePracticeFlags),
-      );
+      // Setup selects Live and Telegram too. The browser run has no storage node.
+      const releaseMigrations = { ...web2PrivatePracticeMigrations(privatePracticeFlags), ...(mounted ? {} : { liveSwarm: true }) };
+      const combinedMigrations = await splitNumberedMigrations(releaseMigrations);
       const web2Schema = await sourceWeb2SchemaPlan();
       const shaFile = async (filePath: string) =>
         createHash("sha256").update(await readFile(filePath)).digest("hex");
@@ -1855,6 +1874,8 @@ test(
         "deploy/linux/web2-launch.ts",
         "deploy/linux/web2-service.ts",
         "deploy/linux/web2-runtime-binding.ts",
+        "deploy/linux/web2-telegram-release.ts",
+        "deploy/linux/web2-live-release.ts",
         "packages/community/web2-native-business-binding.ts",
       ];
       const backendModules = [
@@ -1882,7 +1903,9 @@ test(
         output: releaseRoot,
         rawOutputDirectory: rawOutputDir,
         lease,
-        migrations: web2PrivatePracticeMigrations(privatePracticeFlags),
+        telegram: true,
+        ...(mounted ? {} : { live: true }),
+        migrations: releaseMigrations,
         node: nodeExecPath,
         nodeSha256: await shaFile(nodeExecPath),
         esbuildCLI: esbuildCLIPath,
@@ -2155,8 +2178,8 @@ test(
         privateRuntimeDirectory,
       );
 
-      const bot = mounted ? (await import("./fixtures/paired-telegram.ts")).pairedTelegram(communityOrigin, stateBase) : undefined;
-      if (bot) await mkdir(bot.policy.stateRoot, { mode: 0o700 });
+      const bot = pairedTelegram(communityOrigin, stateBase);
+      await mkdir(bot.policy.stateRoot, { mode: 0o700 });
       const bindingPolicyBody: Web2RuntimeBindingPolicy = {
         schema: "pirate.web2-runtime-binding-policy/1",
         bootstrapArtifactDigest: bootstrapBody.artifactDigest,
@@ -2169,7 +2192,12 @@ test(
         hostFingerprint,
         preassignedCommunityKey,
         privatePracticeTemplate,
-        ...(bot ? { telegram: bot.policy } : {}),
+        telegram: bot.policy,
+        ...(mounted ? {} : { live: {
+          schema: "pirate.web2-live-policy/1", enabled: true, hostWallet: controllerAddress,
+          swarmNodeUrl: "https://swarm-node.test", swarmGatewayUrl: "https://swarm-gateway.test",
+          postageBatchId: "cd".repeat(32), feedKeyFile: liveFeedKeyFile, nodeAuthTokenFile: swarmAuthFile,
+        } }),
         graph: {
           installationId,
           durableScope,
@@ -2177,7 +2205,7 @@ test(
           schemaPath: join(releaseRoot, "workerd.capnp"),
           stateRoots: {
             configuration: planDir,
-            database: join(stateBase, "database"),
+            database: join(stateBase, "db"),
             objects: join(stateBase, "objects"),
             jobs: join(stateBase, "jobs"),
             scheduler: join(stateBase, "scheduler"),
@@ -2229,6 +2257,7 @@ test(
           allowedOrigins: [
             ...(mounted ? [recognitionBody.origin] : []),
             ...(rewards?.allowedOrigins ?? []),
+            ...(mounted ? [] : ["https://swarm-node.test"]),
             communityOrigin,
             "https://rpc.test",
             "https://ipfs.test",
@@ -2267,6 +2296,8 @@ test(
         mode: 0o600,
       });
 
+      const registrationAuthority = { registrar: registrarAccount.address.toLowerCase() as Address, registrarRevision: "1",
+        maxSafeBlockAgeSeconds: String(wizardPolicy.maxSafeBlockAgeSeconds) };
       // Start real managed key agent admitting all Web2 dynamic record purposes
       // including publishing-activation and private-practice-activation.
       const keyAuth = randomBytes(32);
@@ -2294,51 +2325,13 @@ test(
         capturedRoots: [cohortDir],
         web2Signing: {
           directory: web2SigningDir,
-          admissions: [
-            {
-              purpose: "full-release",
-              generation: 1,
-              durableScope,
-              bootstrapFile,
-            },
-            {
-              purpose: "application-release",
-              generation: 1,
-              durableScope,
-              bootstrapFile,
-            },
-            {
-              purpose: "host-admission",
-              generation: 1,
-              hostFingerprint,
-              releaseArtifactDigest: bootstrapBody.artifactDigest,
-              targetDigest,
-            },
-            {
-              purpose: "install-plan",
-              generation: 1,
-              durableScope,
-              hostFingerprint,
-              releaseArtifactDigest: bootstrapBody.artifactDigest,
-              releaseSourceDigest: bootstrapBody.sourceDigest,
-              targetDigest,
-            },
-            {
-              purpose: "publishing-activation",
-              generation: 1,
-              installPlanFile: originalPlanFile,
-            },
-            {
-              purpose: "private-practice-activation",
-              generation: 1,
-              installPlanFile: originalPlanFile,
-              bindingPolicyFile,
-            },
-          ],
+          // What the installed agent may sign, from its own code.
+          admissions: deriveHostAdmissions({ bootstrapFile, bindingPolicyFile, bootstrap: bootstrapBody, policy: bindingPolicyBody,
+            registrationAuthority }),
         },
       });
       cleanups.push(() => keyAgent.close());
-      const keyClient = await createManagedKeyClient({
+      let keyClient = await createManagedKeyClient({
         socket: join(keyAgentDir, "key.sock"),
         installationId,
         authenticationKey: keyAuth,
@@ -2844,11 +2837,11 @@ test(
       let installedStorage = await openStorage();
       if (installedStorage) cleanups.push(async () => installedStorage?.close());
       const mediaStorage = installedStorage?.vault;
-      const openTelegram = async () => bot
-        ? openInstalledCommunityTelegram(wizardStateDir, bindingInputs, { transport: bot.transport })
-        : undefined;
-      let telegram = await openTelegram();
-      if (telegram) cleanups.push(async () => telegram?.close());
+      const openTelegram = () => openInstalledCommunityTelegram(wizardStateDir, bindingInputs, { transport: bot.transport });
+      let telegram: Awaited<ReturnType<typeof openTelegram>> | undefined = await openTelegram();
+      cleanups.push(async () => telegram?.close());
+      const connectBot = (host: NonNullable<typeof telegram>, baseGeneration: number) => host.setup.act("telegram-connect",
+        { botToken: bot.fixture.credential, requestId: randomBytes(16).toString("hex"), baseGeneration }, { origin: communityOrigin });
 
       const inputs: Omit<Parameters<typeof createWeb2WizardRuntime>[0], "authorization"> = {
         directory: wizardStateDir,
@@ -2943,17 +2936,17 @@ test(
           const ui = browserLab && pairingAssets && storage
             ? await browserLab.connectBrowser({
                 assets: pairingAssets, origin: paired.origin, code, scope, named, key: controllerOwner,
-                storage: storage.fixtureCredential, speech: SIM_API_KEY, cleanups, bot: bot?.fixture,
+                storage: storage.fixtureCredential, speech: SIM_API_KEY, cleanups, bot: bot.fixture,
               }) : undefined;
           const operator = ui?.operator ?? await pairStagingWizard(paired.origin, code);
           assert.equal((await fetch(paired.origin + "/api/web2/state")).status, 403);
-          return { operator, ui };
+          return { operator, ui, close: () => paired.close() };
         } finally {
           nonce.fill(0);
         }
       }
       const [frontPort, innerPort] = await allocateDistinctLoopbackPorts(2) as [number, number];
-      const { operator, ui } = await pair(async (pairingSecret) => startPairedOperator({
+      const { operator, ui, close: closeWizard } = await pair(async (pairingSecret) => startPairedOperator({
         installationId,
         setup: "linux-web2",
         frontPort,
@@ -4490,6 +4483,7 @@ test(
         assert.deepEqual(await installedStorage.vault.status(), saved);
       }
       if (telegram) {
+        if (!ui) assert.equal((await connectBot(telegram, 0)).state, "connected");
         const saved = await telegram.setup.read();
         assert.equal(saved.state, "connected");
         await telegram.close();
@@ -4741,6 +4735,168 @@ test(
       console.log(
         `[activation-e2e] host-service-restart-rev2 pid=${pidBeforeHostRestart}->${pidAfterHostRestart} verifiedEvents=${verifiedBeforeHostRestart}->${verifiedAfterHostRestart} totalCompleted=${postRestartRendererHealth.totalCompleted} ffmpeg=${postRestartRendererHealth.ffmpeg.ffmpegVersion}`,
       );
+
+      // 15. The server is lost with everything on it. The community comes back
+      //     from its copy on another machine. The owner signs one new plan, and
+      //     the activation that is on the chain is taken over without a wallet.
+      if (!ui) {
+        await execFileAsync(dockerHarness.docker, ["container", "stop", "--time", "30", "ignored"]);
+        await closeWizard();
+        await bootstrapInstall.shutdownService();
+        await telegram?.close();
+        telegram = undefined;
+        await danceRenderer.close();
+        danceRenderer = undefined;
+        await speechHost.close();
+        speechHost.vault.dispose();
+        speechVault.dispose();
+        keyClient.dispose();
+        await keyAgent.close();
+        // The lost server sent more with the operator's key than its copy knows.
+        const operatorAddress = operatorSignerAccount.address.toLowerCase() as Address;
+        const operatorStore = async (writable = false) => {
+          const names = (await readdir(join(stateBase, "operator"), { recursive: true })).filter((name) => name.endsWith(".sqlite"));
+          for (const name of names) {
+            const db = new DatabaseSync(join(stateBase, "operator", name), { readOnly: !writable });
+            if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='records'").get()) return db;
+            db.close();
+          }
+          throw new Error("operator_store_missing");
+        };
+        const used = await operatorStore(true);
+        used.prepare("INSERT INTO records(key,value) VALUES('op:nonce','2') ON CONFLICT(key) DO UPDATE SET value='2'").run();
+        used.close();
+        await anvil.rpc("anvil_setNonce", [operatorAddress, "0x7"]);
+
+        const machineRoot = join(sandbox, "machine-2"), newDaemonId = "activation-e2e-new-machine";
+        const [newAgentDir, newSigningDir, newOpDir, nonceDir] = ["key-agent", "handoff", "op", "pairing"].map((name) => join(machineRoot, name)) as
+          [string, string, string, string];
+        for (const dir of [machineRoot, newAgentDir, newSigningDir, newOpDir, nonceDir]) await mkdir(dir, { mode: 0o700 });
+        for (const dir of [ingressDataDir, ingressConfigDir]) {
+          await rm(dir, { recursive: true });
+          await mkdir(dir, { mode: 0o700 });
+        }
+        ingressCa = undefined;
+        const docker = await createRealProcessDockerHarness(machineRoot, containerSpec, installationId, newDaemonId);
+        cleanups.push(() => docker.stopIfRunning());
+        const answersAgain = await nobodyAnswers();
+        cleanups.push(async () => answersAgain());
+        const returnedPolicy = await returnToNewServer({
+          root: sandbox, hostname: hostnameOrigin, trust: releaseTrust, rpcUrl: rpcProxy.url, policy: bindingPolicyBody,
+          addresses: { publisher: publisherAccount.address.toLowerCase(), operator: operatorAddress,
+            "live-feed": privateKeyToAccount(liveFeedKey).address.toLowerCase() },
+          machine: { daemonId: newDaemonId, docker: docker.docker, dockerSha256: docker.dockerSha256,
+            resourceDirectory: join(machineRoot, "resources"), outputDirectory: join(machineRoot, "raw") },
+        });
+        const signedReturnedPolicy = signRecord(returnedPolicy, releaseTrust, releasePkcs8);
+        await mkdir(signedDir, { recursive: true, mode: 0o700 });
+        await writeFile(bootstrapFile, canonical(signedBootstrap) + "\n", { mode: 0o600 });
+        await writeFile(bindingPolicyFile, canonical(signedReturnedPolicy) + "\n", { mode: 0o600 });
+        const latest = await anvil.client.getBlock({ blockTag: "latest" });
+        await anvil.rpc("evm_setNextBlockTimestamp", [Math.max(Number(latest.timestamp) + 1, Math.floor(Date.now() / 1000) - 2)]);
+        await anvil.rpc("evm_mine", []);
+
+        const newLease = await acquireOperation(newOpDir, "activation-e2e-return", installationId,
+          { purpose: "community-activation-e2e" }, selfFrame.pidNamespace);
+        cleanups.push(() => newLease.release());
+        const newAuth = randomBytes(32), socket = join(newAgentDir, "key.sock");
+        const newAgent = await startManagedKeyAgent({
+          socket, directory: newAgentDir, installationId, authenticationKey: newAuth, lease: newLease,
+          keys: [{ ref: "speech-master-key", generation: 1, path: speechMasterKeyFile, bytes: 32 }],
+          signingKeyFile: releaseIssuerKeyFile, trust: releaseTrust, permittedProfileDigests: new Set(), capturedRoots: [cohortDir],
+          web2Signing: { directory: newSigningDir, admissions: deriveHostAdmissions({
+            bootstrapFile, bindingPolicyFile, bootstrap: bootstrapBody, policy: returnedPolicy, registrationAuthority }) },
+        });
+        cleanups.push(() => newAgent.close());
+        keyClient = await createManagedKeyClient({ socket, installationId, authenticationKey: newAuth, lease: newLease,
+          web2SigningDirectory: newSigningDir });
+        const newClient = keyClient;
+        cleanups.push(async () => newClient.dispose());
+        const newInputs = { ...bindingInputs, policy: signedReturnedPolicy, lease: newLease };
+        const newVault = await openCommunitySpeechVault({ stateRoot: wizardStateDir, lease: newLease, channel: keyClient,
+          keyRef: "speech-master-key", keyGeneration: 1, installationId, send: fakeElevenLabsHttp });
+        const newSpeech = await openInstalledCommunitySpeech(wizardStateDir, newInputs,
+          { channel: keyClient, keyRef: "speech-master-key", keyGeneration: 1, send: fakeElevenLabsHttp });
+        const newRenderer = await openInstalledCommunityDanceRenderer(wizardStateDir, newInputs,
+          { ipfsGateways: [localIpfsGateway], renderTimeoutMs: 60_000 });
+        const newTelegram = await openInstalledCommunityTelegram(wizardStateDir, newInputs, { transport: bot.transport });
+        cleanups.push(async () => {
+          await newTelegram.close();
+          await newRenderer.close();
+          await newSpeech.close();
+          newSpeech.vault.dispose();
+          newVault.dispose();
+        });
+        const newInstall = await createWeb2BootstrapInstallation(newInputs, wizardStateDir);
+        cleanups.push(async () => { await newInstall.shutdownService(); });
+        const dnsDirectory = join(wizardStateDir, "dns-journal");
+        await mkdir(dnsDirectory, { recursive: true, mode: 0o700 });
+        // The host reads an activation that is only on the chain, as the installed service does.
+        const readRevision = async () => await resolvePrivatePracticeRevision() ?? (await readConfirmedPendingPrivatePracticeActivation({
+          wizardDirectory: wizardStateDir, privatePracticeActivationFile, privatePracticeTemplate,
+          draft: linuxWeb2DraftFrom((await readOriginalPlan())?.draft ?? originalPlan.draft), chain: chainAuthority }))?.revisionBinding;
+        const [newFront, newInner] = await allocateDistinctLoopbackPorts(2) as [number, number];
+        const { operator: owner } = await pair(async (pairingSecret) => startPairedOperator({
+          installationId, setup: "linux-web2", frontPort: newFront, innerPort: newInner, pairingSecret, pairingNonceDirectory: nonceDir,
+          assertHeld: () => newLease.assertHeld(),
+          createRuntime: async (authorization) => createWeb2WizardRuntime({ ...inputs, authorization, custody: newLease,
+            telegram: newTelegram.setup, speechCredential: newVault, installation: newInstall.port,
+            publishing: { ...inputs.publishing!, resolvePrivatePracticeRevision: readRevision },
+            dns: await createWeb2DnsSetup({ directory: dnsDirectory, serverIpv4: "203.0.113.11", hostname: hostnameOrigin }) }),
+        }));
+        await owner.send("speech-save", { apiKey: SIM_API_KEY, requestId: "b".repeat(32), baseGeneration: null });
+        // Only for what the copy holds, and only on this machine.
+        const refused = async (file: string, change: (saved: Record<string, any>) => object) => {
+          const kept = await readFile(file, "utf8");
+          await writeFile(file, JSON.stringify(change(JSON.parse(kept))));
+          await assert.rejects(owner.send("installation-prepare"), /install_current_authority_changed/, String(change));
+          await writeFile(file, kept);
+        };
+        const activationFile = join(wizardStateDir, "web2-activation-sidecar.json");
+        await refused(activationFile, (saved) => ({ ...saved, learningRecords: directory.address.toLowerCase() }));
+        await refused(activationFile, (saved) => ({ ...saved, configurationSha256: "0x" + "ab".repeat(32) }));
+        await refused(activationFile, (saved) => ({ ...saved, expiresAtSeconds: saved.expiresAtSeconds - 1 }));
+        await refused(join(planDir, "web2-return.json"), ({ body }) =>
+          signRecord({ ...body, hostFingerprint: "f".repeat(64) }, releaseTrust, releasePkcs8));
+        const planned = await owner.send("installation-prepare");
+        assert.notEqual(planned.installPlan?.binding.hostFingerprint, hostFingerprint);
+        const again = stagingApprovals(owner, { ...scope, host: { ...scope.host, hostFingerprint: returnedPolicy.hostFingerprint,
+          targetDigest: web2TargetDigest(returnedPolicy.target, ingress, privateRuntimeDirectory) } }, controllerOwner);
+        const started = await again.install();
+        assert.equal(started.observation?.state, "running");
+        assert.equal(started.enrollment?.operations.find((op) => op.kind === "registration")?.transactionHash, consumed.transactionHash);
+        const stored = await operatorStore();
+        assert.equal(Number((stored.prepare("SELECT value FROM records WHERE key='op:nonce'").get() as { value: unknown }).value), 7,
+          "the operator would use a transaction number that the lost server used");
+        stored.close();
+
+        const capabilities = async () => await (await callIngress("/api/capabilities")).json() as typeof postRestartCaps;
+        assert.equal((await capabilities()).study, false, "nothing new is signed yet");
+        const finished = await owner.send("activation-reconcile");
+        assert.deepEqual([finished.activation?.live, finished.activation?.transactionHash, finished.activation?.requestDigest],
+          [true, batchTxHash.toLowerCase(), approved.requestDigest]);
+        const { study, studyRuntime, learningServiceMode, dance } = await capabilities();
+        assert.deepEqual([study, studyRuntime, learningServiceMode, dance?.version],
+          [true, "private-v5", "internal", "pirate.dance-capability/2"]);
+
+        // The member and the results are the same ones. Nobody is still signed in.
+        assert.equal((await callIngress("/api/session", { headers: { cookie: learner.cookie } })).status, 401);
+        assert.equal((await signIn(learnerAccount)).accountId, learner.accountId);
+        const page = async (path: string) => JSON.stringify(await (await callIngress(`/api/public/${path}?wallet=${learner.wallet}`)).json());
+        assert.ok((await page("study/results")).includes(startedLesson.lessonId));
+        assert.ok((await page("karaoke/results")).includes(ticketId));
+        assert.ok((await page("dance/verdicts")).includes(danceCapture.captureId));
+
+        // What the lost server may have done after the copy waits for the owner.
+        const returnedOwner = await signIn(controllerAccount);
+        const held = await callIngress("/api/operator/return", { headers: { cookie: returnedOwner.cookie } });
+        assert.deepEqual(await held.json(), { held: ["broadcasts", "payouts", "drawings"], drawings: [] });
+        const lostBot = await newTelegram.setup.read();
+        assert.equal(lostBot.state, "disconnected");
+        assert.equal((await connectBot(newTelegram, lostBot.generation)).state, "connected");
+        console.log(JSON.stringify({ event: "activated-community-returned", communityId: expectedCommunityId,
+          activation: finished.activation?.transactionHash, study, dance: dance?.version, held: 3, telegram: "connected again" }));
+      }
     } finally {
       for (const cleanup of cleanups.reverse()) {
         await cleanup().catch(() => {});

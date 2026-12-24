@@ -5,9 +5,6 @@
  * loses an account, a song or a private result; the old machine's records work. */
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { createSocket } from "node:dgram";
-import dns from "node:dns/promises";
-import { once } from "node:events";
 import { createWriteStream } from "node:fs";
 import { chmod, cp, lstat, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -26,6 +23,7 @@ import { openSqliteD1 } from "../deploy/linux/d1-sqlite.ts";
 import { returnedDatabase } from "../deploy/linux/community-return-finish.ts";
 import { createKey, openCopy } from "../harness/community-copy.ts";
 import { createBranchBInstallation } from "./fixtures/web2-branch-b-installation.ts";
+import { nobodyAnswers } from "./fixtures/returned-community.ts";
 import { runOperatorCli } from "./fixtures/web2-upgrade-installation.ts";
 
 const run = promisify(execFile);
@@ -79,17 +77,7 @@ test("an upgraded community comes back from its copy on a new machine", { timeou
     await mkdir(path, { mode: 0o700 });
   }
 
-  // Nobody has this hostname now. The service asks the system's resolver itself.
-  const server = createSocket("udp4", (query, from) => {
-    const answer = Buffer.from(query);
-    answer.writeUInt16BE(0x8183, 2); // No such name.
-    server.send(answer, from.port, from.address);
-  });
-  server.bind(0, "127.0.0.1");
-  await once(server, "listening");
-  const resolvers = dns.getServers();
-  dns.setServers([`127.0.0.1:${server.address().port}`]);
-  t.after(() => { dns.setServers(resolvers); server.close(); });
+  t.after(await nobodyAnswers());
 
   // Setup on the new machine.
   for (const path of ["data", "plans", "service", "keys", "setup/public", "maintenance"]) await mkdir(join(root, path), { recursive: true, mode: 0o700 });
