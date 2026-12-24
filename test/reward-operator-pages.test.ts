@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { readFile } from "node:fs/promises";
 import { hashText } from "../packages/community/common.ts";
 import { rewardsCommunityApi } from "../services/rewards-community-api.ts";
+import { REWARD_CLAIM_EXPIRY_MS } from "../packages/rewards/validation.ts";
 import { manualRewardsFixture, rewardHash, rewardTestProfile } from "./manual-rewards-fixture.ts";
 
 const singer = (n: number) => `singer_${String(n).padStart(5, "0")}`;
@@ -24,18 +26,21 @@ async function operatorPage() {
   await f.settle("offer_pages_01", "41");
   // Without the shares of the drawing itself, only what `add` writes counts.
   await f.db.prepare("DELETE FROM reward_credits WHERE program_id=?").bind(f.store.program).run();
-  const get = async <T>(path: string) => {
+  const profiles = await readFile(new URL(
+    "../apps/community-wizard/infra/migrations/0019_community_profiles.sql", import.meta.url), "utf8");
+  await f.db.prepare(/CREATE TABLE community_profiles[^;]*/.exec(profiles)![0]).run();
+  const get = async <T>(path: string, status = 200) => {
     const response = (await rewardsCommunityApi(
       new Request(`${context.origin}${path}`, { headers: { cookie: `__Host-community_session=${token}` } }),
       { db: f.db, profile: rewardTestProfile, chain: f.chain, verification: f.provider,
         sources: f.sources, now: f.now, songs: async () => [] },
       context, new Headers(),
     ))!;
-    assert.equal(response.status, 200);
+    assert.equal(response.status, status);
     return await response.json() as T;
   };
   return {
-    ...f, get,
+    ...f, get, context, token,
     /** One credit each for the singers from..to, worth 100000 units. */
     async add(from: number, to: number, state: "accepted" | "unclaimed") {
       const range = "WITH RECURSIVE seq(n) AS (SELECT ?1 UNION ALL SELECT n+1 FROM seq WHERE n<?2)";
@@ -134,6 +139,122 @@ test("the operator's page adds up every unpaid credit, at 5,000 and past it", as
       .bind("credit_00003").run();
     assert.deepEqual((await f.get<Overview>("/api/operator/rewards")).liabilities,
       { total: "27000000000499800000", unclaimed: "27000000000499700000", held: "0", accepted: "100000" });
+  } finally {
+    await f.dispose();
+  }
+});
+
+// Ways the list of winners could fail, each covered below:
+//  1. A state is wrong: a prize is called ready while its payment is out, or
+//     expired after it was claimed.
+//  2. A winner is lost or listed twice where a page ends, inside a drawing or
+//     between two.
+//  3. The answer carries an account id, a whole wallet or another community's name.
+//  4. Somebody other than the program wallet reads it.
+type Winner = { id: string; name: string | null; wallet: string; amountAtomic: string; state: string; claimBy: number | null };
+type Winners = {
+  token: string; decimals: number; next: string | null;
+  drawings: { offerId: string; songTitle: string | null; drawnAt: number; winners: Winner[] }[];
+};
+const winnersPath = "/api/operator/rewards/winners";
+
+test("each winner has one state, from the win to the payment or the end of the claim time", async () => {
+  const f = await operatorPage();
+  try {
+    await f.add(1, 4, "unclaimed");
+    const name = (community: string, n: number, text: string) => f.db.prepare(
+      "INSERT INTO community_profiles(community_id,account_id,revision,display_name) VALUES(?,?,1,?)",
+    ).bind(community, singer(n), text).run();
+    await name(f.context.communityId, 1, "nightowl.pirate");
+    await name(rewardHash(602), 2, "Name on another site");
+    const settledAt = (await f.store.offer("offer_pages_01")).settled_at!;
+    const states = async () => {
+      const page = await f.get<Winners>(winnersPath);
+      assert.equal(page.drawings.length, 1);
+      return page.drawings[0]!.winners.map((winner) => winner.state);
+    };
+    const first = await f.get<Winners>(winnersPath);
+    const drawing = await f.store.offer("offer_pages_01");
+    assert.deepEqual(first, {
+      token: rewardTestProfile.token, decimals: 6, next: null,
+      drawings: [{
+        offerId: "offer_pages_01", songTitle: null, drawnAt: drawing.cutoff_at,
+        winners: [1, 2, 3, 4].map((n) => ({
+          id: `credit_${String(n).padStart(5, "0")}`,
+          name: n === 1 ? "nightowl.pirate" : null,
+          wallet: `0x0000…${wallet(n).slice(-4)}`,
+          amountAtomic: "100000", state: "unclaimed", claimBy: settledAt + REWARD_CLAIM_EXPIRY_MS,
+        })),
+      }],
+    });
+
+    await f.db.prepare("UPDATE reward_credits SET claim_state='accepted' WHERE credit_id IN ('credit_00001','credit_00002')").run();
+    // An older version kept a prize back when the palm was in use elsewhere.
+    await f.db.prepare("UPDATE reward_credits SET claim_state='subject_conflict' WHERE credit_id='credit_00004'").run();
+    assert.deepEqual(await states(), ["ready", "ready", "unclaimed", "unclaimed"]);
+
+    const funding = rewardHash(400);
+    f.transfers.set(funding, { ...f.receipt(funding, rewardTestProfile.payoutWallet, "2000000"),
+      blockNumber: "90", sender: `0x${"77".repeat(20)}` });
+    await f.payments.fund("funding_pages_01", funding, 2, { kind: "prefunding",
+      sourceUsdcAtomic: "0", sourceTransactionHash: null, feeUsdcAtomic: "0" });
+    const cancelled = await f.payments.prepare("payment_pages_01", singer(1));
+    assert.deepEqual(await states(), ["paying", "ready", "unclaimed", "unclaimed"]);
+    await f.payments.cancelPrepared(cancelled.paymentId);
+    assert.deepEqual(await states(), ["ready", "ready", "unclaimed", "unclaimed"]);
+
+    const payment = await f.payments.prepare("payment_pages_02", singer(1));
+    await f.payments.dispatch(payment.paymentId, "pay", "attempt_pages_02");
+    assert.deepEqual(await states(), ["paying", "ready", "unclaimed", "unclaimed"]);
+    const sent = rewardHash(401);
+    f.guard(payment, sent, [f.receipt(sent, payment.recipient, payment.amountAtomic)]);
+    await f.payments.attach(payment.paymentId, sent, "attempt_pages_02");
+    await f.payments.reconcile(payment.paymentId);
+    assert.deepEqual(await states(), ["paid", "ready", "unclaimed", "unclaimed"]);
+
+    // A claimed prize never lapses. The others do, at their last moment.
+    f.setNow(settledAt + REWARD_CLAIM_EXPIRY_MS - 1);
+    assert.deepEqual(await states(), ["paid", "ready", "unclaimed", "unclaimed"]);
+    f.setNow(settledAt + REWARD_CLAIM_EXPIRY_MS);
+    assert.deepEqual(await states(), ["paid", "ready", "expired", "expired"]);
+  } finally {
+    await f.dispose();
+  }
+});
+
+test("the winners go on page by page, inside a drawing and into older ones", async () => {
+  const f = await operatorPage();
+  try {
+    await f.add(1, 230, "unclaimed");
+    // The second drawing is newer and ends exactly with the first page.
+    await f.settle("offer_pages_02", "42");
+    await f.db.prepare("DELETE FROM reward_credits WHERE offer_id='offer_pages_02'").run();
+    await f.db.prepare("UPDATE reward_credits SET offer_id='offer_pages_02' WHERE credit_id<='credit_00100'").run();
+    // A drawing that nobody won is not listed.
+    await f.settle("offer_pages_03", "43");
+    await f.db.prepare("DELETE FROM reward_credits WHERE offer_id='offer_pages_03'").run();
+    const pages: [string, number][][] = [], ids: string[] = [];
+    for (let after: string | null = ""; after !== null; ) {
+      const page: Winners = await f.get<Winners>(`${winnersPath}${after && `?after=${after}`}`);
+      pages.push(page.drawings.map((drawing) => [drawing.offerId, drawing.winners.length]));
+      ids.push(...page.drawings.flatMap((drawing) => drawing.winners.map((winner) => winner.id)));
+      after = page.next;
+    }
+    assert.deepEqual(pages, [[["offer_pages_02", 100]], [["offer_pages_01", 100]], [["offer_pages_01", 30]]]);
+    assert.deepEqual(ids, Array.from({ length: 230 }, (_, i) => `credit_${String(i + 1).padStart(5, "0")}`));
+    await assert.rejects(f.get(`${winnersPath}?after=nonsense`), { code: "invalid_reward_page" });
+  } finally {
+    await f.dispose();
+  }
+});
+
+test("only the program wallet reads the winners", async () => {
+  const f = await operatorPage();
+  try {
+    await f.add(1, 1, "unclaimed");
+    await f.db.prepare("UPDATE community_sessions SET account_id=?,binding_id='binding_0'")
+      .bind(f.principals[0]!.accountId).run();
+    await assert.rejects(f.get(winnersPath), { code: "reward_operator_required", status: 403 });
   } finally {
     await f.dispose();
   }

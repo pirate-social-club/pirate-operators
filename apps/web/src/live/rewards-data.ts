@@ -261,6 +261,23 @@ export const moreReadyRewards = (after: string) =>
     `/api/operator/rewards/ready?after=${encodeURIComponent(after)}`,
     { timeoutMs: 15000 },
   );
+/** Who won, newest drawing first. A long drawing goes on in the next page. */
+export interface RewardWinnersPage {
+  token: string;
+  decimals: number;
+  drawings: {
+    offerId: string;
+    songTitle: string | null;
+    drawnAt: number;
+    winners: import("../../../../packages/rewards/winners.ts").RewardWinnerView[];
+  }[];
+  next: string | null;
+}
+export const rewardWinners = (after?: string) =>
+  get<RewardWinnersPage>(
+    `/api/operator/rewards/winners${after ? `?after=${encodeURIComponent(after)}` : ""}`,
+    { timeoutMs: 15000 },
+  );
 export function drawingsData(csrf: string) {
   const path = "/api/operator/rewards/drawings";
   return {

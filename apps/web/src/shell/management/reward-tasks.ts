@@ -28,6 +28,10 @@ export interface RewardWinner {
   readonly name: string;
   readonly amount: string;
   readonly status: WinnerStatus;
+  /** Their shortened address, under a name that anyone could have chosen. */
+  readonly wallet?: string;
+  /** "until 28 Dec": when the time to claim ends or ended. */
+  readonly until?: string;
 }
 
 interface RewardTaskBase {

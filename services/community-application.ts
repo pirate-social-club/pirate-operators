@@ -2116,6 +2116,7 @@ async function communityFetchBusiness(
       const sourcesOptional = url.pathname === "/api/operator/rewards" ||
         url.pathname === "/api/operator/rewards/songs" ||
         url.pathname === "/api/operator/rewards/ready" ||
+        url.pathname === "/api/operator/rewards/winners" ||
         /^\/api\/operator\/rewards\/payments\/[^/]+\/dispatch$/.test(url.pathname);
       // What paying an accepted claim needs. Only these go on after the
       // community changed its publisher.
@@ -2376,15 +2377,15 @@ async function communityFetchBusiness(
       profileResponse.headers.set("server-timing", timing.header());
       return profileResponse;
     }
+    const rewards = () => {
+      try {
+        if (web2) return requirePrivateRewards(env, privatePractice);
+        return env.REWARDS_PROFILE_JSON ? rewardProfile(env.REWARDS_PROFILE_JSON) : null;
+      } catch {
+        return null; // The wallet offers no claims here either.
+      }
+    };
     if (url.pathname === "/api/notifications") {
-      const rewards = () => {
-        try {
-          if (web2) return requirePrivateRewards(env, privatePractice);
-          return env.REWARDS_PROFILE_JSON ? rewardProfile(env.REWARDS_PROFILE_JSON) : null;
-        } catch {
-          return null; // The wallet offers no claims here either.
-        }
-      };
       const listed = await communityNotificationsApi(request, {
         db: env.DB,
         context,
@@ -2488,6 +2489,9 @@ async function communityFetchBusiness(
         ...(liveHost && paidLiveSelected(env) ? { livePaid: true } : {}),
         ...(sessionConfig?.controller.toLowerCase() === session.wallet.toLowerCase()
           ? { operator: true }
+          : {}),
+        ...(rewards()?.operatorWallet === session.wallet.toLowerCase()
+          ? { rewardsOperator: true }
           : {}),
         danceBootstrap,
       };

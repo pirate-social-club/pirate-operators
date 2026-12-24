@@ -3,6 +3,7 @@ import { expect, fn, userEvent, within } from "storybook/test";
 import { LiveRewardOperator } from "../live/reward-operator.tsx";
 import {
   createRewardOperatorStoryData,
+  storyWinners,
   type RewardOperatorStoryScenario,
 } from "./reward-operator-story-fixtures.ts";
 
@@ -13,6 +14,7 @@ function RewardOperatorRouteFixture(props: { scenario: RewardOperatorStoryScenar
         csrf="catalog-session"
         onExit={fn()}
         data={createRewardOperatorStoryData(props.scenario)}
+        winners={storyWinners}
         sign={async () => ({ outcome: "approved", transactionHash: null })}
       />
     </div>
@@ -51,6 +53,18 @@ export const Ready: Story = {
     await expect(
       canvas.getByRole("heading", { name: "Attach purchased tickets" }),
     ).toBeVisible();
+  },
+};
+
+/** Who won, in the words of the drawing, above the payments. */
+export const Winners: Story = {
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    const drawing = await canvas.findByRole("region", { name: /^Paper Moon · / });
+    const rows = within(drawing).getAllByRole("listitem");
+    const said = ["Ready", "Paying", "Not claimed yet", "Paid", "Expired"];
+    await expect(rows).toHaveLength(said.length);
+    for (const [index, text] of said.entries()) await expect(rows[index]).toHaveTextContent(text);
   },
 };
 

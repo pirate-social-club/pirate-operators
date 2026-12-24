@@ -3119,6 +3119,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
               offers={rewardOffers()}
               onManage={reviewsDances() ? () => openDance({ kind: "queue" }) : undefined}
               manageCount={dancesToReview()}
+              onRewards={boot() && !settling() && session()?.rewardsOperator === true
+                ? () => location.assign("/operator/rewards")
+                : undefined}
               integrations={{
                 ...props.integrations,
                 version: 1,

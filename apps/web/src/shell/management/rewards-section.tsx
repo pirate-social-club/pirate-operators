@@ -197,6 +197,38 @@ const winnerStatus: Record<WinnerStatus, { label: string; class: string }> = {
   expired: { label: "Expired", class: "text-muted-foreground" },
 };
 
+/** One winner: who, how much, and how it stands, or what `action` offers. */
+export function WinnerRow(props: { readonly winner: RewardWinner; readonly action?: JSX.Element }) {
+  return (
+    <li class="flex items-center gap-3 py-3">
+      <Avatar size="sm" class="size-8 shrink-0" fallback={props.winner.name} fallbackSeed={props.winner.id} />
+      <span class="flex min-w-0 flex-1 flex-col">
+        <span class="truncate font-medium">{props.winner.name}</span>
+        <Show when={props.winner.wallet}>
+          <span class="truncate text-sm text-muted-foreground">{props.winner.wallet}</span>
+        </Show>
+      </span>
+      <Show
+        when={props.action}
+        fallback={
+          <span class="flex shrink-0 flex-col items-end">
+            <span class={cn("font-semibold", props.winner.status === "expired" && "text-muted-foreground")}>
+              {props.winner.amount}
+            </span>
+            <span class={cn("text-sm", winnerStatus[props.winner.status].class)}>
+              {winnerStatus[props.winner.status].label}
+              {props.winner.until ? ` · ${props.winner.until}` : ""}
+            </span>
+          </span>
+        }
+      >
+        <span class="shrink-0 font-semibold">{props.winner.amount}</span>
+        {props.action}
+      </Show>
+    </li>
+  );
+}
+
 /** Everyone a drawing owes, and how each one stands. */
 export function RewardWinners(props: {
   readonly task: Extract<RewardTask, { kind: "winners" }>;
@@ -216,45 +248,31 @@ export function RewardWinners(props: {
       <ul class="flex flex-col divide-y divide-border-soft border-b border-border-soft">
         <For each={props.task.winners}>
           {(winner) => (
-            <li class="flex items-center gap-3 py-3">
-              <Avatar size="sm" class="size-8 shrink-0" fallback={winner.name} fallbackSeed={winner.id} />
-              <span class="min-w-0 flex-1 truncate font-medium">{winner.name}</span>
-              <Show
-                when={
-                  props.task.oneAtATime &&
-                  (winner.status === "ready" || props.task.open?.winnerId === winner.id)
-                }
-                fallback={
-                  <span class="flex shrink-0 flex-col items-end">
-                    <span class={cn("font-semibold", winner.status === "expired" && "text-muted-foreground")}>
-                      {winner.amount}
-                    </span>
-                    <span class={cn("text-sm", winnerStatus[winner.status].class)}>
-                      {winnerStatus[winner.status].label}
-                    </span>
-                  </span>
-                }
-              >
-                <span class="shrink-0 font-semibold">{winner.amount}</span>
-                <Show
-                  when={props.task.open?.winnerId === winner.id}
-                  fallback={
-                    <Button
-                      size="sm"
-                      aria-label={`Pay ${winner.name}`}
-                      disabled={held()}
-                      onClick={() => props.onPayOne(winner)}
-                    >
-                      Pay
+            <WinnerRow
+              winner={winner}
+              action={
+                props.task.oneAtATime &&
+                (winner.status === "ready" || props.task.open?.winnerId === winner.id) ? (
+                  <Show
+                    when={props.task.open?.winnerId === winner.id}
+                    fallback={
+                      <Button
+                        size="sm"
+                        aria-label={`Pay ${winner.name}`}
+                        disabled={held()}
+                        onClick={() => props.onPayOne(winner)}
+                      >
+                        Pay
+                      </Button>
+                    }
+                  >
+                    <Button size="sm" variant="secondary" onClick={() => props.onOpen()}>
+                      {props.task.checking ? "Check" : "Finish"}
                     </Button>
-                  }
-                >
-                  <Button size="sm" variant="secondary" onClick={() => props.onOpen()}>
-                    {props.task.checking ? "Check" : "Finish"}
-                  </Button>
-                </Show>
-              </Show>
-            </li>
+                  </Show>
+                ) : undefined
+              }
+            />
           )}
         </For>
       </ul>

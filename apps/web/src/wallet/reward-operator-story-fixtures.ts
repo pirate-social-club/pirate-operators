@@ -5,6 +5,7 @@ import type {
 import type {
   RewardOperatorView,
   RewardsData,
+  RewardWinnersPage,
 } from "../live/rewards-data.ts";
 
 export type RewardOperatorStoryScenario = "ready" | "loading" | "failure";
@@ -83,6 +84,29 @@ const view: RewardOperatorView = {
 const unavailable = async (): Promise<never> => {
   throw Error("This action is not available in the catalog fixture.");
 };
+
+/** One winner in each state. */
+export const storyWinners = async (): Promise<RewardWinnersPage> => ({
+  token,
+  decimals: 6,
+  next: null,
+  drawings: [{
+    offerId: offer.offerId,
+    songTitle: "Paper Moon",
+    drawnAt: now - 86400000,
+    winners: ([
+      ["nightowl.pirate", "ready"], ["wavemaker.pirate", "paying"], ["tidewatcher.pirate", "unclaimed"],
+      ["reef.pirate", "paid"], [null, "expired"],
+    ] as const).map(([name, state], index) => ({
+      id: `credit-winner-${index}`,
+      name,
+      wallet: `0x${index}a4f…c8d${index}`,
+      amountAtomic: "30000000",
+      state,
+      claimBy: state === "unclaimed" ? now + 2592000000 : null,
+    })),
+  }],
+});
 
 /** Mock the operator route's data port, never the panel's presentation props. */
 export function createRewardOperatorStoryData(

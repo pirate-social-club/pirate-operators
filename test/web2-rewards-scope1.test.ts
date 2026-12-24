@@ -2429,6 +2429,16 @@ test(
       const [otherPrize] = await notices(karaokeLearner);
       assert.notEqual(otherPrize!.id, prize.id);
       assert.deepEqual(await notices(operator), []);
+
+      // Only the wallet that pays is told so, and only while Rewards is chosen.
+      const paysPrizes = async (user: typeof studyLearner, customEnv = env) => {
+        const response = await authed(user, "/api/session", "GET", undefined, customEnv);
+        assert.equal(response.status, 200, await response.clone().text());
+        return ((await response.json()) as { rewardsOperator?: true }).rewardsOperator;
+      };
+      assert.equal(await paysPrizes(operator), true);
+      assert.equal(await paysPrizes(studyLearner), undefined);
+      assert.equal(await paysPrizes(operator, { ...env, REWARDS_PROFILE_JSON: undefined }), undefined);
       // Without Rewards there is no claim page to open, so nothing is listed.
       assert.deepEqual(
         await notices(studyLearner, { ...env, REWARDS_PROFILE_JSON: undefined }),
