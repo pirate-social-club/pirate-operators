@@ -165,6 +165,7 @@ export function WalletHub(props: WalletHubProps) {
             <Button
               size="sm"
               variant="ghost"
+              class="px-0 text-sm font-medium text-primary-text hover:bg-transparent"
               aria-label="Refresh balances"
               aria-busy={props.walletActionsPending ? "true" : "false"}
               disabled={props.walletActionsPending || !props.walletAddress}
@@ -189,7 +190,7 @@ export function WalletHub(props: WalletHubProps) {
 
       <Card>
         <CardHeader>
-          <Type variant="overline">Balance</Type>
+          <Type variant="caption" class="text-sm">Balance</Type>
           <Type variant="display" as="p" class="break-all">
             {view().totalBalanceLabel ?? "—"}
           </Type>
