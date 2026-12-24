@@ -136,7 +136,7 @@ function PaidLiveHost(props: HostProps) {
       return;
     }
     const waiting = await client.reserved();
-    if (waiting && "setup" in waiting) {
+    if (waiting?.setup) {
       const { setup } = waiting;
       const handle = await client.paymentLink(setup, false).catch((e: unknown) => {
         // A reservation can exist before its host issues the public link.
