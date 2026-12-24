@@ -56,6 +56,10 @@ These are testnet research and expanded-release inputs. They establish no live d
 
 These are supporting design inputs, not deployed service commitments.
 
+## While the chain is slow to confirm
+
+The community owner cannot remove a member's profile picture until the chain confirms again; songs and clips can be removed. This is left for after launch.
+
 ## Reports
 
 A list of reports inside the community comes after launch. Until then Report opens the community's own page for them, and shows only where that page is set.
