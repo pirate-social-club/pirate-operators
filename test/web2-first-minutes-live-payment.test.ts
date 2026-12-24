@@ -62,7 +62,8 @@ test("paying for a livestream opens once the registration is safe, and says so u
   assert.equal(opened.status, 201, await opened.clone().text());
   const { reservationPath } = await opened.json() as { reservationPath: string };
   assert.match(reservationPath, /^\/api\/live\/setup\/reserve\/[0-9a-f]{64}$/);
-  assert.deepEqual(await (await read("/api/live/reserved-setup")).json(), { setupId: null });
+  assert.deepEqual(await (await read("/api/live/reserved-setup")).json(),
+    { setupId: null, invitation: { title: "Opening night", reservationPath } }, "the host can go on with it");
   for (const [name, ask] of others)
     assert.notEqual((await answer(await ask()))[1], "community_registration_confirming", name);
 });
