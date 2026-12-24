@@ -166,6 +166,7 @@ export function LiveRewardWallet(props: LiveRewardWalletProps) {
               walletLabel={current().wallet.displayName}
               chainId={6343}
               currentCredits={wallet.credits()}
+              onLapsed={wallet.refreshAfterSend}
               drawings={wallet.view()?.drawings}
               locale={wallet.locale}
               disabled={

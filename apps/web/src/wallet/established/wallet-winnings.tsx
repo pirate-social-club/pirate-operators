@@ -41,6 +41,7 @@ import {
   claimCard,
   ClaimStillOpenError,
   claimStep,
+  outOfTime,
   verifyToClaimUrl,
   type ActivityView,
   type ClaimCard,
@@ -75,6 +76,8 @@ export type WalletWinningsProps = Readonly<{
   walletLabel: string;
   /** Show only winnings belonging to the selected wallet persona. */
   personaId?: string;
+  /** A prize ran out of time on this page: the wallet is read again. */
+  onLapsed?: () => void;
   /** Show only winnings on this chain, the row's own. */
   chainId?: number;
 }>;
@@ -158,7 +161,9 @@ export function WalletWinnings(props: WalletWinningsProps) {
   const [loaded, setLoaded] = createSignal(false);
   const [failed, setFailed] = createSignal(false);
   const [busy, setBusy] = createSignal(false);
-  const [notice, setNotice] = createSignal("");
+  const [message, setMessage] = createSignal<{ text: string; open?: readonly string[] }>();
+  const setNotice = (text: string, open?: readonly string[]) =>
+    setMessage(text ? { text, open } : undefined);
   const [confirming, setConfirming] = createSignal<ClaimCard>();
   const [more, setMore] = createSignal<ActivityView>();
   const locale = () => props.locale ?? "en";
@@ -167,8 +172,17 @@ export function WalletWinnings(props: WalletWinningsProps) {
     walletStatusMessage(locale(), key, values);
   let alive = true;
   let lastResumed: string | undefined;
+  let askedAt = 0;
+  // The time left runs on while the page is open. A hidden tab may stop its
+  // timers, so the clock is also read when somebody comes back.
+  const [now, setNow] = createSignal(Date.now());
+  const tick = () => void setNow(Date.now());
+  const clock = setInterval(tick, 1000);
+  document.addEventListener("visibilitychange", tick);
   onCleanup(() => {
     alive = false;
+    clearInterval(clock);
+    document.removeEventListener("visibilitychange", tick);
   });
   const navigate = (url: string) =>
     (props.navigate ?? ((next: string) => window.location.assign(next)))(url);
@@ -190,7 +204,8 @@ export function WalletWinnings(props: WalletWinningsProps) {
   const claim = async (creditIds: readonly string[], resumed: boolean) => {
     setBusy(true);
     setNotice("");
-    let lapsed = false, unconfirmed = false;
+    let lapsed = false;
+    const unconfirmed: string[] = [];
     try {
       for (const [index, creditId] of creditIds.entries()) {
         // An answer can say something about the prizes behind it too.
@@ -206,7 +221,7 @@ export function WalletWinnings(props: WalletWinningsProps) {
             if (!alive) return;
             continue;
           }
-          unconfirmed = true;
+          unconfirmed.push(creditId);
           // Nobody knows how this one ended, so no other one is asked for.
           if (!(error instanceof ClaimStillOpenError)) break;
           continue;
@@ -231,7 +246,7 @@ export function WalletWinnings(props: WalletWinningsProps) {
         if (step.kind === "unavailable") lapsed = true;
       }
       if (!alive) return;
-      if (unconfirmed) setNotice(t("claimUnconfirmed"));
+      if (unconfirmed.length) setNotice(t("claimUnconfirmed"), unconfirmed);
       else if (lapsed) setNotice(t("rewardUnavailable"));
     } catch {
       if (alive) setNotice(t("claimUnconfirmed"));
@@ -268,12 +283,50 @@ export function WalletWinnings(props: WalletWinningsProps) {
     },
   );
 
-  const known = () =>
-    (props.currentCredits ?? credits() ?? []).filter(
+  const read = createMemo(() => ({
+    at: Date.now(),
+    rows: (props.currentCredits ?? credits() ?? []).filter(
       (credit) =>
         props.chainId === undefined || credit.chain_id === props.chainId,
+    ),
+  }));
+  // Ids as one string, so that a second that changes nothing redraws nothing.
+  // One that the server still called open after its time stays open: then this
+  // device's clock is ahead, and the server decides.
+  const lapsed = createMemo(() =>
+    outOfTime(read().rows, now())
+      .filter((credit) => credit.claim.claim_by! > read().at)
+      .map((credit) => credit.credit_id)
+      .join(" "),
+  );
+  const known = createMemo(() => {
+    const over = new Set(lapsed().split(" "));
+    return read().rows.map((credit) =>
+      over.has(credit.credit_id)
+        ? { ...credit, claim: { ...credit.claim, status: "expired" as const } }
+        : credit,
     );
-  const card = createMemo(() => claimCard(known(), locale()));
+  });
+  createEffect(
+    () => [now(), busy() || !outOfTime(read().rows, now()).length] as const,
+    ([at, settled]) => {
+      // A claim reads the wallet itself. Otherwise the server is asked what
+      // became of the prize, at most once a minute.
+      if (settled || at - askedAt < 60_000) return;
+      askedAt = at;
+      void Promise.resolve().then(() => {
+        if (alive) props.onLapsed?.();
+      });
+    },
+  );
+  const card = createMemo(() => claimCard(known(), locale(), now()));
+  /** A prize that nobody could confirm: the words go once it is settled. */
+  const notice = createMemo(() => {
+    const said = message();
+    if (!said) return "";
+    const { text, open } = said;
+    return !open || card()?.creditIds.some((id) => open.includes(id)) ? text : "";
+  });
   const activity = createMemo(() => activityViews(known(), props.drawings, locale()));
   return (
     <div

@@ -8,7 +8,12 @@
 // 3. an answer that never came is called a failure although the claim arrived;
 // 4. nobody can say how one ended, and the page goes on asking for the next;
 // 5. a palm that is used elsewhere leaves some prizes to claim;
-// 6. after the scan only the prize that asked for it is claimed.
+// 6. after the scan only the prize that asked for it is claimed;
+// 7. the time left stands still on an open page, and a prize lapses unnoticed;
+// 8. a prize whose time is over can still be pressed, or is taken away although
+//    the server still holds it open, because this device's clock is ahead;
+// 9. a claim without an answer holds the page forever, or is sent again blindly;
+// 10. "Try again" stays although a refresh showed the prize as claimed.
 import { render } from "@solidjs/web";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import type { RewardCredit, RewardWalletView } from "../../../packages/rewards/contracts.ts";
@@ -20,7 +25,7 @@ import { LiveRewardWallet } from "../src/live/rewards.tsx";
 const accountId = "11111111-1111-4111-8111-111111111111";
 const token = `0x${"33".repeat(20)}`;
 const songs = ["Harbor Lights", "Night Ferry", "Midnight Waves"];
-type Answer = "accepted" | "lapsed" | "refused" | "lost" | "lost-but-arrived" | "scan" | "conflict";
+type Answer = "accepted" | "lapsed" | "refused" | "lost" | "lost-but-arrived" | "hangs" | "hangs-but-arrived" | "scan" | "conflict";
 
 let dispose: (() => void) | undefined;
 beforeEach(() => history.replaceState(null, "", "/wallet"));
@@ -28,15 +33,16 @@ afterEach(() => {
   dispose?.();
   dispose = undefined;
   toast.clear();
+  vi.useRealTimers();
   vi.restoreAllMocks();
   document.body.replaceChildren();
   history.replaceState(null, "", "/wallet");
 });
 
-function community(answers: Answer[]) {
+function community(answers: Answer[], claimBy: number | null = null) {
   const status = answers.map((): RewardCredit["claim"]["status"] => "unclaimed");
   const asked: number[] = [];
-  let offline = false, scanned = false;
+  let offline = false, scanned = false, reads = 0;
   const credit = (index: number): RewardCredit => ({
     credit_id: `credit_000${index}`,
     offer_id: `offer_000${index}`,
@@ -48,7 +54,7 @@ function community(answers: Answer[]) {
     amount_atomic: `${index + 1}000000`,
     paid_atomic: "0",
     payment_id: null,
-    claim: { status: status[index]!, payout_status: "awaiting_payment" },
+    claim: { status: status[index]!, payout_status: "awaiting_payment", claim_by: claimBy },
   });
   const read = <T,>(value: T) => {
     if (offline) throw new TypeError("Failed to fetch");
@@ -59,7 +65,7 @@ function community(answers: Answer[]) {
       schema: "pirate.learner-wallet/1", accountId, address: `0x${"11".repeat(20)}`, chainId: 6343, token,
       decimals: 6, balanceAtomic: "0", operator: false, practiceOnly: true, drawings: [],
     } as RewardWalletView),
-    credits: async () => read(answers.map((_, index) => credit(index))),
+    credits: async () => (reads++, read(answers.map((_, index) => credit(index)))),
     claim: async (id: string) => {
       const index = Number(id.at(-1));
       asked.push(index);
@@ -71,6 +77,10 @@ function community(answers: Answer[]) {
       }
       if (answer === "refused") throw new CommunityRequestError("Not now.", 503, "service_unavailable");
       if (answer === "lost") offline = true;
+      if (answer.startsWith("hangs")) {
+        if (answer === "hangs-but-arrived") status[index] = "accepted";
+        return new Promise(() => {});
+      }
       if (answer === "conflict") {
         status.fill("subject_conflict");
         return { outcome: "subject_conflict", credit: credit(index) };
@@ -80,7 +90,8 @@ function community(answers: Answer[]) {
       return { outcome: "accepted", credit: credit(index) };
     },
   } as unknown as RewardsData;
-  return { data, asked, scan: () => { scanned = true; } };
+  return { data, asked, scan: () => { scanned = true; }, reads: () => reads,
+    settle: (to: RewardCredit["claim"]["status"]) => { status.fill(to); } };
 }
 
 async function open(data: RewardsData) {
@@ -150,4 +161,75 @@ test("after one scan every prize is claimed, and a reload claims nothing again",
   dispose = render(() => <LiveRewardWallet csrf="csrf-several" onExit={() => {}} data={server.data} />, host);
   await vi.waitFor(() => expect(page(host)).toEqual({ ...shown, says: null }));
   expect(server.asked).toEqual([2, 0, 1]);
+});
+
+test.each<[string, Answer[], number[], ReturnType<typeof page>]>([
+  ["it arrived, so the next one is claimed", ["hangs-but-arrived", "accepted"], [0, 1], { card: null, rows: [paid(0), paid(1)], says: null }],
+  ["it is still open, so the round stops", ["hangs", "accepted"], [0], { card: "$3.00", rows: [], says: unsure }],
+])("a claim without an answer is read again after a while and not sent again: %s", async (_label, answers, asked, shown) => {
+  vi.useFakeTimers();
+  const server = community(answers);
+  const host = await open(server.data);
+  await claimAll(host);
+  await vi.advanceTimersByTimeAsync(10_000);
+  expect(button(host, "Claim")?.getAttribute("aria-busy")).toBe("true");
+  expect(server.asked).toEqual([0]);
+  await vi.advanceTimersByTimeAsync(11_000);
+  expect(page(host)).toEqual(shown);
+  expect(button(host, "Claim")?.getAttribute("aria-busy") ?? null).toBeNull();
+  expect(server.asked).toEqual(asked);
+});
+
+test("Try again goes once a refresh shows the prize as claimed", async () => {
+  const server = community(["refused"]);
+  const host = await open(server.data);
+  await claimAll(host);
+  await vi.waitFor(() => expect(page(host).says).toBe(unsure));
+  server.settle("accepted");
+  button(host, "Refresh balances")!.click();
+  await vi.waitFor(() => expect(page(host)).toEqual({ card: null, rows: [paid(0)], says: null }));
+  expect(server.asked).toEqual([0]);
+});
+
+const hour = 3_600_000, start = Date.UTC(2026, 11, 1, 12);
+/** The page as somebody finds it who comes back: the clock went on, no timer ran. */
+async function comeBack(at: number) {
+  vi.setSystemTime(at);
+  document.dispatchEvent(new Event("visibilitychange"));
+  await vi.advanceTimersByTimeAsync(0);
+}
+
+test("the time left runs on, also in a tab that was left, and a lapsed prize loses its Claim", async () => {
+  vi.useFakeTimers({ now: start });
+  const deadline = start + 8 * 24 * hour;
+  const server = community(["accepted"], deadline);
+  const host = await open(server.data);
+  expect(host.textContent).not.toMatch(/ left/);
+  await comeBack(deadline - 5.5 * hour);
+  expect(host.textContent).toContain("5 hours left");
+  await comeBack(deadline - 1.5 * hour);
+  expect(host.textContent).toContain("1 hour left");
+  // Without leaving the tab, too.
+  await vi.advanceTimersByTimeAsync(hour);
+  expect(host.textContent).toContain("Less than an hour left");
+  const before = server.reads();
+  server.settle("expired");
+  await vi.advanceTimersByTimeAsync(0.5 * hour + 2_000);
+  expect(page(host)).toEqual({ card: null, rows: ["Harbor LightsExpired$1.00"], says: null });
+  expect(button(host, "Claim")).toBeUndefined();
+  expect(server.reads()).toBe(before + 1);
+  expect(server.asked).toEqual([]);
+});
+
+test("a clock that is ahead takes no prize away that the server holds open", async () => {
+  vi.useFakeTimers({ now: start });
+  const server = community(["accepted"], start + hour);
+  const host = await open(server.data);
+  await comeBack(start + 2 * hour);
+  await vi.waitFor(() => expect(page(host).card).toBe("$1.00"));
+  expect(host.textContent).toContain("Less than an hour left");
+  // The server is asked again now and then, and has the last word.
+  server.settle("expired");
+  await vi.advanceTimersByTimeAsync(61_000);
+  expect(page(host)).toEqual({ card: null, rows: ["Harbor LightsExpired$1.00"], says: null });
 });

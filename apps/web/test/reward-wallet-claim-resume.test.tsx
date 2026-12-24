@@ -577,6 +577,56 @@ describe("Wallet claim expiry and opening-state recovery", () => {
     );
   });
 
+  // A check that hangs is not counted as missed and plans no other one, so the
+  // sheet would wait until the browser gives up, long after the code is over.
+  test.each([
+    ["back from Very", 1],
+    ["while the sheet waits", 2],
+  ])("a check without an answer is given up and the scan is checked again, %s", async (_label, hanging) => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    window.history.replaceState(
+      null,
+      "",
+      "/verify/very?purpose=reward_claim&return_to=%2Fwallet%3Fclaim%3Dcredit_0001&intent=intent_0001",
+    );
+    let polls = 0, intents = 0, claims = 0;
+    const data: RewardsData = {
+      wallet: async () => makeView(),
+      credits: async () => [makeCredit(claims > 0)],
+      claim: async () => {
+        claims += 1;
+        return { outcome: "accepted", credit: makeCredit(true) };
+      },
+      intent: async () => {
+        intents += 1;
+        throw Error("a second scan");
+      },
+      poll: async (): Promise<VerificationIntent> => {
+        polls += 1;
+        if (polls === hanging) return new Promise(() => {});
+        return {
+          intent_id: "intent_0001",
+          state: polls > hanging ? "verified" : "pending",
+          expires_at: Date.now() + 300_000,
+          launch_url: null,
+        };
+      },
+      operator: async () => {
+        throw Error("unused");
+      },
+      operation: async () => {
+        throw Error("unused");
+      },
+    };
+    const host = mount(() => (
+      <LiveRewardWallet csrf="csrf-hanging-check" onExit={() => {}} data={data} />
+    ));
+    await vi.waitFor(() => expect(polls).toBe(hanging));
+    await vi.advanceTimersByTimeAsync(24_000);
+    await vi.waitFor(() => expect(host.textContent).toContain("Not paid yet"));
+    expect([polls, intents, claims]).toEqual([hanging + 1, 0, 1]);
+  });
+
   test("HTTP 410 reward_credit_expired on poll() stops polling immediately without retries, moves the expired prize to Activity, and restores /wallet", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     let expired = false;

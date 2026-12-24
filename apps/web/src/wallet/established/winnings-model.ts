@@ -38,6 +38,11 @@ function timeLeft(left: number, locale: LocaleCode): string {
   });
 }
 
+/** The prizes whose time ran out according to this device. */
+export const outOfTime = (credits: readonly RewardCredit[], now: number) =>
+  credits.filter(({ claim }) =>
+    claim?.status === "unclaimed" && typeof claim.claim_by === "number" && claim.claim_by <= now);
+
 /** One card for every prize that can be claimed now, or none. */
 export function claimCard(
   credits: readonly RewardCredit[],

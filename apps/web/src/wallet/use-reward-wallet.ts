@@ -48,8 +48,31 @@ const CODE_REQUEST_LIMIT_MS = 20_000;
 const CODE_TIMEOUT_NOTICE = "The code took too long to load.";
 /** An app that opens covers the page well before this. */
 const APP_OPEN_LIMIT_MS = 2_500;
+/** A claim, a check of the scan or the read after a claim that has no answer by now is given up. */
+const ANSWER_LIMIT_MS = 20_000;
 /** Checks without an answer, three seconds apart, before the sheet says so. */
 const MISSED_CHECKS = 5;
+
+const noAnswer = (error: unknown) =>
+  error instanceof DOMException && error.name === "TimeoutError";
+
+/** Gives up waiting, not the request: it may still arrive at the server. */
+async function answered<T>(request: Promise<T>): Promise<T> {
+  let limit: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      request,
+      new Promise<never>((_, reject) => {
+        limit = setTimeout(
+          () => reject(new DOMException("No answer in time.", "TimeoutError")),
+          ANSWER_LIMIT_MS,
+        );
+      }),
+    ]);
+  } finally {
+    clearTimeout(limit);
+  }
+}
 
 function isBrowserNetworkError(error: unknown): boolean {
   if (error instanceof TypeError) return true;
@@ -397,6 +420,15 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     else refreshFailed();
     return rows;
   }
+  /** The read after a claim. One that hangs is stopped, and then counts as failed. */
+  async function readAfterClaim(serial: number) {
+    try {
+      return await answered(refreshWallet(() => currentVerification(serial)));
+    } catch (error) {
+      if (noAnswer(error) && currentVerification(serial)) readRequest?.abort();
+      throw error;
+    }
+  }
   async function refresh() {
     const serial = verificationSerial;
     await refreshWallet(() => currentVerification(serial));
@@ -460,7 +492,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     timer = undefined;
     let next: VerificationIntent;
     try {
-      next = await data.poll(id);
+      next = await answered(data.poll(id));
     } catch (error) {
       if (currentVerification(serial) && rewardAuthorityLost(error)) {
         loseAuthority();
@@ -626,7 +658,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
           }
           let next: VerificationIntent;
           try {
-            next = existing ? await data.poll(existing) : await requestCode();
+            next = existing ? await answered(data.poll(existing)) : await requestCode();
           } catch (error) {
             if (
               currentVerification(serial) &&
@@ -884,7 +916,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
       let result: { outcome: ClaimOutcome; credit: RewardCredit };
       try {
         result = await privateRequest(
-          () => data.claim(id),
+          () => answered(data.claim(id)),
           () => currentVerification(serial),
         );
       } catch (error) {
@@ -900,13 +932,17 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
         // is read again before anything is said about it.
         let rows: RewardCredit[] | undefined;
         try {
-          rows = await refreshWallet(() => currentVerification(serial));
+          rows = await readAfterClaim(serial);
         } catch {
           throw error;
         }
         const now = rows?.find((credit) => credit.credit_id === id);
         if (!now || !currentVerification(serial)) throw error;
-        if (now.claim.status === "unclaimed") throw new ClaimStillOpenError();
+        if (now.claim.status === "unclaimed") {
+          // One without an answer may still arrive, so this says nothing final.
+          if (noAnswer(error)) throw error;
+          throw new ClaimStillOpenError();
+        }
         return { outcome: now.claim.status, credit: now };
       }
       if (currentVerification(serial)) {
@@ -925,7 +961,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
       if (currentVerification(serial)) {
         const failures = refreshFailures;
         try {
-          await refreshWallet(() => currentVerification(serial));
+          await readAfterClaim(serial);
         } catch (error) {
           if (!currentVerification(serial) || rewardAuthorityLost(error)) {
             throw error;
