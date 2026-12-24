@@ -91,6 +91,7 @@ import {
 } from "../packages/community/web2-installation-readback.ts";
 import { includedWeb2Configuration, notYetSafe } from "./community-included-configuration.ts";
 import { postGone, restoreReplacedPosts } from "./replaced-posts.ts";
+import { passLostPosts } from "./feed-past-lost-posts.ts";
 import { endUnsentPosts } from "./unsent-posts.ts";
 import { recoverableWeb2Registration } from "../packages/community-setup/linux-web2-profile.ts";
 import type { Web2CommunityConfig } from "../packages/community/web2-config-manifest.ts";
@@ -309,6 +310,8 @@ import {
   ownerOnly,
 } from "../packages/community/owner-policy.ts";
 import { requireAuthorizedOwner } from "../packages/community/owner-authorization.ts";
+import { FILES_LOST_PATH } from "../packages/community/lost-files.ts";
+import { managedRequest } from "../packages/community/managed-client.ts";
 import { installedPermissionValid } from "../packages/community/publication-permission.ts";
 import { confirmedRewardTimestamp } from "./reward-close-clock.ts";
 import { requireCuratedOwner } from "../packages/community/curated-amendment.ts";
@@ -3991,7 +3994,12 @@ async function maintainWeb2Community(
   const nonces =
     env.OWNER_GRANT_JSON && env.OWNER_AUTHORIZATION_JSON
       ? await run("lost_posts", async () => {
-          const { posting } = firstSongRuntime(env, config, freshAuthority(ports, deployment), deployment),
+          const { posting, release } = firstSongRuntime(env, config, freshAuthority(ports, deployment), deployment),
+            // Without an answer nothing is decided, and the next tick asks again.
+            filesLost = async (jobId: string) => !!release.communityStorage && !!release.ownerGrant &&
+              (await managedRequest(release.client, FILES_LOST_PATH, "release_files_lost", { jobId })).body.lost === true,
+            manifestLost = async (manifestUri: string, postedAt: number) => !!release.communityStorage && !!release.ownerGrant &&
+              (await managedRequest(release.client, FILES_LOST_PATH, "release_files_lost", { manifestUri, postedAt })).body.lost === true,
             clock = env.CLOCK_NOW ?? ports.now,
             history = ports.publicReads?.configurationHistory,
             danceVerifier = env.DANCE_PRIVATE_V2_SOURCE_JSON
@@ -3999,9 +4007,10 @@ async function maintainWeb2Community(
               : undefined;
           const errors: unknown[] = [];
           for (const work of [
-            () => restoreReplacedPosts(posting, { clock, history, danceVerifier, transport: ports.publicReads?.transport }),
-            () => endUnsentPosts(posting, clock),
+            () => restoreReplacedPosts(posting, { clock, history, danceVerifier, filesLost, transport: ports.publicReads?.transport }),
+            () => endUnsentPosts(posting, clock, filesLost, ports.publicReads?.transport),
             () => freeOutdatedNonce(posting, { clock, history, danceVerifier }),
+            async () => ports.publicReads && passLostPosts(posting, ports.publicReads, manifestLost, clock),
           ])
             await work().catch((error: unknown) => errors.push(error));
           if (errors.length > 1) throw new AggregateError(errors, "lost_posts_failed");

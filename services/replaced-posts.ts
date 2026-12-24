@@ -9,8 +9,11 @@
 // is written to the record. A refused post ends once a safe block has the
 // refusal, and not before. Nothing here signs.
 //
-// A song whose public files cannot be read waits instead, and its nonce with it:
-// the song index stops at a post it cannot read, and the feed with it.
+// A song whose manifest cannot be read waits instead, and its nonce with it: the
+// song index stops at a post it cannot read, and the feed with it. If its files
+// were in a bucket that is recorded as lost, it would wait for ever. Then the
+// song ends, the site keeps its post from the index, and the post goes out to
+// use up the nonce.
 import {
   parseTransaction,
   recoverTransactionAddress,
@@ -22,6 +25,8 @@ import {
 import { amount, canonical, insist, object, token } from "../packages/community/common.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import { fetchPublicIpfs, type IpfsTransport, type PinIntent } from "../packages/community/ipfs.ts";
+import { filesLostGuard, postsWithoutFiles } from "../packages/community/lost-files.ts";
+import { STORAGE_REPLACED } from "../packages/community/publication.ts";
 import { outdatedPosted } from "../packages/community/outdated-posted.ts";
 import { observePublication, type FirstPublication } from "../packages/community/post-chain.ts";
 import type { PostingPorts } from "../packages/community/publication-posting.ts";
@@ -274,33 +279,68 @@ async function end(found: Found, tx: StoredTransaction, ports: PostingPorts, cos
 const say = (event: string, post: StoredPost, transactionHash: Hex, nonce: number) =>
   console.warn(JSON.stringify({ event, kind: post.kind, id: post.id, transactionHash, nonce }));
 
-/** All files of a song together, so that a silent gateway holds up no tick. */
-const FILES_MS = 10_000;
-async function filesReadable(db: D1Database, jobId: string, transport: IpfsTransport = fetch) {
+/** Whether the song index will be able to read the post. The song itself may be
+ * slow to load, or missing for a while: that holds up only its own page. */
+export async function manifestReadable(db: D1Database, jobId: string, transport: IpfsTransport = fetch) {
   const progress = object(JSON.parse((await db.withSession("first-primary")
       .prepare("SELECT progress_json FROM publication_jobs WHERE job_id=?").bind(jobId).first<string>("progress_json"))!)),
-    deadline = AbortSignal.timeout(FILES_MS);
+    { uri, sha256, byteLength } = object(object(progress.pin_manifest).pin) as unknown as PinIntent;
   try {
-    await Promise.all(["pin_audio", "pin_lyrics", "pin_manifest"].map(async (step) => {
-      const { uri, sha256, byteLength } = object(object(progress[step]).pin) as unknown as PinIntent;
-      await fetchPublicIpfs(uri, sha256, byteLength, (request) =>
-        transport(new Request(request, { signal: AbortSignal.any([request.signal, deadline]) })));
-    }));
+    await fetchPublicIpfs(uri, sha256, byteLength, transport);
     return true;
   } catch {
     return false;
   }
 }
 
+const postIdOf = (song: ExternalOperation) =>
+  (JSON.parse(song.request_json) as { publication: FirstPublication }).publication.postId;
+
+/** The files of this song are gone for good. Its author may post it again, and
+ * its post, which can still go out or is there already, is never shown. */
+export async function loseFiles(post: StoredPost, ports: PostingPorts, transactionHash: Hex, nonce: number, now: number) {
+  const { db } = ports, { communityId } = ports.config, code = STORAGE_REPLACED,
+    postId = await db.prepare("SELECT json_extract(request_json,'$.publication.postId') AS id FROM external_operations WHERE operation_id=?")
+      .bind(post.operation_id).first<string>("id");
+  insist(postId, "publication_nonce_record_missing", 503);
+  await db.batch([
+    db.prepare("INSERT INTO transaction_guards(guard_id,valid) VALUES(?,1) ON CONFLICT DO NOTHING")
+      .bind(filesLostGuard(communityId, postId)),
+    db
+      .prepare(
+        `UPDATE external_operations SET status='failed',error_code=?,result_json=?,provider_id=?,completed_at=?
+         WHERE operation_id=? AND status IN ('running','uncertain','confirmed')`,
+      )
+      .bind(code, canonical({ kind: "rejected", code, providerId: transactionHash, value: { transactionHash } }),
+        transactionHash, now, post.operation_id),
+    db
+      .prepare(
+        `UPDATE external_operations SET status='failed',error_code=?,completed_at=?
+         WHERE job_id=? AND step='catalog_confirm' AND status<>'confirmed'`,
+      )
+      .bind(code, now, post.id),
+    db
+      .prepare(
+        `UPDATE publication_jobs SET phase='failed',error_code=?,lease_token=NULL,lease_until=0,updated_at=?,revision=revision+1
+         WHERE job_id=? AND phase<>'failed'`,
+      )
+      .bind(code, now, post.id),
+    db.prepare("DELETE FROM transaction_guards WHERE guard_id=?").bind(outdatedPosted(post.operation_id)),
+  ]);
+  say("publication_files_lost", post, transactionHash, nonce);
+}
+
 /** Goes through the claimed nonces that no safe block is past yet. A site whose
  * posts are all settled asks the chain nothing. */
 export async function restoreReplacedPosts(
   ports: PostingPorts,
-  { clock = Date.now, history = async () => [], danceVerifier, transport }: {
+  { clock = Date.now, history = async () => [], danceVerifier, transport, filesLost = async () => false }: {
     clock?: () => number;
     history?: () => Promise<readonly CommunityConfig[]>;
     danceVerifier?: Address;
     transport?: IpfsTransport;
+    /** Whether a file of this song was in a bucket that is recorded as lost. */
+    filesLost?: (jobId: string) => Promise<boolean>;
   } = {},
 ) {
   const { client, db } = ports, address = ports.config.publisher,
@@ -310,16 +350,39 @@ export async function restoreReplacedPosts(
     [safe, open] = await Promise.all((["safe", "latest"] as const).map((blockTag) =>
       client.getTransactionCount({ address, blockTag }))) as [number, number],
     owner = (nonce: number) => publisherNonce(db.withSession("first-primary"), address, nonce).owner(),
-    errors: unknown[] = [];
+    errors: unknown[] = [],
+    marked = async (song: ExternalOperation) =>
+      (await postsWithoutFiles(db, ports.config.communityId)).has(postIdOf(song)),
+    indexed = async (song: ExternalOperation) =>
+      await db.prepare("SELECT 1 FROM public_post_revisions WHERE community_id=? AND post_id=?")
+        .bind(ports.config.communityId, postIdOf(song)).first() !== null;
 
   /** The chain has used this nonce. Writes what became of its post, and is true
    * once nothing about it is open. It is final below the safe nonce. */
   const record = async (nonce: number, final: boolean) => {
     const hash = await owner(nonce), found = hash && await postOf(ports, hash);
-    if (!found || (final && found.ended)) return true;
+    if (!found) return true;
+    const without = "song" in found && await marked(found.song);
+    if (final && found.ended && !without) return true;
     const receipt = await receiptOf(ports, hash);
     if (!receipt || receipt.blockNumber > head) return false;
+    if (without) {
+      // Only its fee is still open.
+      const tx = await stored(found.post, ports), result = await outcome(tx, ports, head);
+      if (!result) return false;
+      await correctFee(found.post, tx, ports, result.cost);
+      await settle(found.post, tx, ports, result.cost);
+      return true;
+    }
     const { post, confirmed, ended } = found, refused = receipt.status === "reverted";
+    // Sent before the site was lost, and not known to the copy it returned from.
+    // The index cannot read it, and stops there. Another gateway may still have it.
+    if ("song" in found && !ended && !refused && !(await indexed(found.song)) &&
+      (await stored(post, ports)).revision === BigInt(ports.config.configurationRevision) && await filesLost(post.id) &&
+      !(await manifestReadable(db, post.id, transport))) {
+      await loseFiles(post, ports, hash, nonce, clock());
+      return false;
+    }
     // The network could still take a refused post in again where it succeeds.
     if (refused && !final) return false;
     if ("dance" in found) {
@@ -328,8 +391,7 @@ export async function restoreReplacedPosts(
       if (refused && meta.changes) say("publication_refused", post, hash, nonce);
       return true;
     }
-    // The video's own sweep archives a refused removal and signs the next one.
-    if (refused ? post.kind === "video_hide" && !confirmed : ended) return true;
+    if (!refused && ended) return true;
     const cost = receipt.gasUsed * receipt.effectiveGasPrice,
       fee = await db.withSession("first-primary")
         .prepare("SELECT period,status,actual FROM spending_reservations WHERE reservation_id=? AND asset='post_fee_wei'")
@@ -339,10 +401,17 @@ export async function restoreReplacedPosts(
       // own run refuses the new window, so what the chain has is written here.
       renewed = "song" in found && !confirmed && !!fee && !!ports.ownerGrant &&
         fee.period !== ownerBudgetKey(ports.ownerGrant, "post_fee_wei").period,
-      charged = fee?.status === "settled" && fee.actual !== cost.toString();
-    if (!refused && !moved && !renewed && !charged) return true;
+      charged = fee?.status === "settled" && fee.actual !== cost.toString(),
+      // The video's own sweep archives a refused removal and signs the next one.
+      // It settles this cost too, and cannot while another one stands there.
+      sweeps = refused && post.kind === "video_hide" && !confirmed;
+    if ((sweeps || (!refused && !moved && !renewed)) && !charged) return true;
     const tx = await stored(post, ports), result = await outcome(tx, ports, head);
     if (!result || result.refused !== refused) return false;
+    if (sweeps) {
+      await correctFee(post, tx, ports, result.cost);
+      return true;
+    }
     if (refused) {
       await end(found, tx, ports, result.cost, clock());
       say("publication_refused", post, hash, nonce);
@@ -350,8 +419,8 @@ export async function restoreReplacedPosts(
     }
     if (charged) await correctFee(post, tx, ports, result.cost);
     if (moved) await renewReceipt(found, tx, ports, history);
-    if (renewed) await closeSong(post, tx, ports, result, clock(), [...await history(), ports.config]);
-    return true;
+    // A node that lags behind may not have it a moment later.
+    return !renewed || closeSong(post, tx, ports, result, clock(), [...await history(), ports.config]);
   };
   let done = settled, unbroken = true;
   for (let nonce = settled; nonce < Math.min(open, settled + POSTS_PER_RUN); nonce++) {
@@ -380,10 +449,15 @@ export async function restoreReplacedPosts(
         decide = (revision: bigint) => decideResend(tx, revision, ports, clock(), true),
         decision = await decide(present);
       // One of an earlier configuration is refused, so it never reaches the index.
-      if (decision.kind === "send" && "song" in found && tx.revision === present &&
-        !(await filesReadable(db, found.post.id, transport)))
-        say("publication_files_unreadable", found.post, hash, open);
-      else if (decision.kind === "send")
+      let ready = true;
+      if (decision.kind === "send" && "song" in found && tx.revision === present && !(await marked(found.song))) {
+        ready = await manifestReadable(db, found.post.id, transport);
+        if (!ready && await filesLost(found.post.id)) {
+          await loseFiles(found.post, ports, hash, open, clock());
+          ready = true; // Nobody is shown it, and it frees its nonce.
+        } else if (!ready) say("publication_files_unreadable", found.post, hash, open);
+      }
+      if (decision.kind === "send" && ready)
         await resendStored(found.post, tx, ports, head, clock(), decision.reason, async () => {
           const again = await decide((await presentRevision(ports)).present);
           // For another reason it has to be looked at from the beginning.

@@ -16,6 +16,10 @@
 // - a post whose nonce another one took between its signature and its claim
 //   stays in processing, is posted twice, or keeps its fee held;
 // - after a return from a copy, a removal that the chain already has never ends;
+// - a removal that was paid for and not recorded, and that the contract then
+//   refuses in another block, keeps the first cost and can never be settled;
+// - a returned copy that knows a refused removal, and not the one after it, is
+//   done although a file of the video is still stored;
 // - a post is lost after its fee was settled and before its record says that it
 //   is there, because a file could not be read or removed meanwhile;
 // - a video that its author withdrew before it was seen on the chain keeps its
@@ -23,6 +27,12 @@
 // - a song that was sent before the owner renewed the permission does the same;
 // - a song that never reached the chain goes out although its public files are
 //   gone, and makes the feed unreadable, or never goes out once they are back;
+// - it waits although only its sound is missing or slow, which the feed does not
+//   read;
+// - its files were in a bucket that is gone for good, and it waits for ever,
+//   shows to anyone, stops the feed, or cannot be posted again by its author.
+//   The same if the owner has renewed the permission, if the site stops between
+//   its end and its last send, or if the chain already has it;
 // - a refused post of an earlier configuration ends while its refusal can still
 //   be replaced, and nobody looks after its nonce any more.
 //
@@ -626,6 +636,73 @@ test("a song that was lost when the owner renewed the permission comes to its en
   await ended(s);
 });
 
+test("a removal that was paid for and not recorded, and then refused, comes to its end", { timeout: 600_000 }, async (t) => {
+  const s = await site(t);
+  for (const restarted of [false, true]) {
+    const id = await s.unposted();
+    await s.show(id);
+    await s.mine();
+    const snapshot = await s.mark(), removable = s.unremovable();
+    await s.withdraw(id);
+    const hide = (await s.video(id)).videoPost!.hide!, paid = () => s.db.prepare("SELECT actual FROM spending_reservations WHERE reservation_id=?")
+      .bind(hide.operation_id + ":fee").first<string>("actual");
+    await s.settle("the fee of a removal", async () => await s.feeOf(hide) === "settled");
+    assert.notEqual((await s.video(id)).videoPost!.removed, true);
+    const first = await paid();
+    await refuse(s, snapshot, [replayOf(hide).signedTransaction]);
+    if (restarted) s.restart();
+    removable();
+    await s.settle("the refused removal", async () => await s.revision(id) === 2n && (await s.video(id)).videoPost!.removed);
+    const refusal = (await s.receipt(replayOf(hide).transactionHash))!, cost = (refusal.gasUsed * refusal.effectiveGasPrice).toString();
+    assert.equal(refusal.status, "reverted");
+    assert.notEqual(cost, first, "the two blocks cost something different");
+    assert.equal(await paid(), cost, "the owner's limit counts what the chain charged");
+  }
+  await ended(s);
+});
+
+test("a returned copy that knows only a refused removal is done once the files are removed", { timeout: 600_000 }, async (t) => {
+  const s = await site(t), { db } = s, id = await s.unposted();
+  await s.show(id);
+  await s.mine();
+  const snapshot = await s.mark();
+  await s.withdraw(id);
+  const refused = (await s.video(id)).videoPost!.hide!;
+  await refuse(s, snapshot, [replayOf(refused).signedTransaction]);
+  const row = (await db.prepare("SELECT * FROM community_media WHERE id=?").bind(id).first<Record<string, string | number>>())!,
+    { results: settled } = await db.prepare("SELECT guard_id FROM transaction_guards WHERE guard_id LIKE 'settled-posts:%'").all<{ guard_id: string }>();
+  assert.notEqual(JSON.parse(String(row.body)).videoPost.removed, true);
+  await s.settle("the next removal", async () => await s.revision(id) === 2n && (await s.video(id)).videoPost!.removed);
+  const next = (await s.video(id)).videoPost!.hide!;
+  assert.notEqual(replayOf(next).transactionHash, replayOf(refused).transactionHash);
+  // The copy is older than the second signed removal.
+  const columns = Object.entries(row).filter(([name]) => name !== "id");
+  await db.batch([
+    db.prepare(`UPDATE community_media SET ${columns.map(([name]) => `${name}=?`).join(",")} WHERE id=?`).bind(...columns.map(([, value]) => value), id),
+    db.prepare("DELETE FROM transaction_guards WHERE substr(guard_id,-66)=?").bind(replayOf(next).transactionHash),
+    db.prepare("DELETE FROM transaction_guards WHERE guard_id LIKE 'settled-posts:%'"),
+    ...settled.map(({ guard_id }) => db.prepare("INSERT INTO transaction_guards(guard_id,valid) VALUES(?,1)").bind(guard_id)),
+  ]);
+  s.restart();
+  const sent = s.effects.broadcasts, removable = s.unremovable();
+  let looks = 0;
+  await s.settle("a removal without its files", async () => {
+    assert.notEqual((await s.video(id)).videoPost!.removed, true, "a file is still stored");
+    return ++looks > 4;
+  });
+  removable();
+  await s.settle("a removal with its files", async () => {
+    const { videoPost, erasePending } = await s.video(id) as Video & { erasePending?: boolean };
+    return videoPost!.removed && erasePending === false;
+  });
+  assert.equal(s.effects.broadcasts, sent, "nothing is signed or sent again");
+  assert.equal(await s.revision(id), 2n);
+  // The copy does not know the last nonce that the chain has used. After the
+  // next song it does, and then nothing is left behind.
+  assert.equal(await s.phase((await s.song("published")).id), "published", "and the next song is posted");
+  await s.quiet();
+});
+
 test("a refused post of earlier settings ends only once its refusal is safe", { timeout: 600_000 }, async (t) => {
   const s = await site(t), { chain } = s;
   for (const kind of ["song", "video", "removal"] as const) {
@@ -672,19 +749,75 @@ test("a refused post of earlier settings ends only once its refusal is safe", { 
   await ended(s);
 });
 
+const feedOf = async (s: Site) => {
+  const response = await s.f.application.fetch("/api/feed");
+  assert.equal(response.status, 200, await response.clone().text());
+  return response.text();
+};
+const publicationOf = async (s: Site, id: string) => (JSON.parse((await s.db
+  .prepare("SELECT request_json FROM external_operations WHERE job_id=? AND step='publication'").bind(id).first<string>("request_json"))!) as {
+    publication: { manifestURI: string; postId: Hex } }).publication;
+
+for (const state of ["lost", "lost, with the site stopped before its last send", "lost, under an earlier permission", "never sent", "on the chain already"] as const)
+  test(`a song whose bucket is gone ends: ${state}`, { timeout: 600_000 }, async (t) => {
+    const earlier = state === "lost, under an earlier permission",
+      s = await site(t, earlier ? { nativeOriginal: false, ownerWindowSeconds: 120 } : {}), { chain } = s,
+      { expiresAt } = s.f.application.grant, { id, hash, raw } = await s.song("sent and not confirmed"),
+      { postId } = await publicationOf(s, id), sent = state !== "never sent";
+    if (earlier) {
+      const left = expiresAt * 1000 - Date.now();
+      assert.ok(left > 0, "SETUP TOO SLOW: the song was lost only after the end. Nothing was tested.");
+      await new Promise((resolve) => setTimeout(resolve, left + 1000));
+      await s.f.installOwnerWindow({ validFrom: expiresAt, expiresAt: expiresAt + 3600 });
+    }
+    if (!sent) await s.unclaim(hash);
+    if (state === "on the chain already") assert.equal((await s.include(raw)).status, "success");
+    await s.f.replaceStorage();
+    s.restart();
+    if (state === "lost, with the site stopped before its last send") {
+      chain.dropNextBroadcast();
+      await s.settle("the song", async () => await s.phase(id) === "failed");
+      assert.equal(await s.receipt(hash), null);
+      s.restart();
+    }
+    const over = async () => await s.phase(id) === "failed" && (await s.operation(id)).fee === "settled" && (!sent || await back(s, hash));
+    await s.settle("the song whose bucket is gone", over);
+    assert.equal((await s.view(id)).errorCode, "publication_storage_replaced");
+    const included = await s.receipt(hash), { status, actual } = await s.operation(id);
+    assert.deepEqual([status, actual, !!included],
+      ["failed", included ? (included.gasUsed * included.effectiveGasPrice).toString() : "0", sent]);
+    assert.equal((await feedOf(s)).includes(postId), false, "nobody is shown it");
+
+    const again = await s.song("published"), shown = await feedOf(s);
+    await s.published(again.id);
+    assert.ok(shown.includes((await publicationOf(s, again.id)).postId), "its author posts it again");
+    assert.equal(shown.includes(postId), false);
+    await s.quiet();
+    assert.deepEqual([(await s.operation(id)).status, (await s.operation(id)).actual], ["failed", actual], "it stays ended and is paid for once");
+  });
+
+test("a song whose sound alone cannot be read goes out all the same", { timeout: 600_000 }, async (t) => {
+  const s = await site(t), { contents } = s.chain, { id, hash } = await s.song("sent and not confirmed"),
+    { manifestURI, postId } = await publicationOf(s, id), { media } = JSON.parse(Buffer.from(contents.get(manifestURI.slice(7))!).toString()) as { media: { role: string; uri: string }[] },
+    cid = media.find(({ role }) => role === "audio")!.uri.slice(7), bytes = contents.get(cid)!;
+  contents.delete(cid);
+  s.restart();
+  await s.settle("the song without its sound", () => back(s, hash));
+  await feedOf(s);
+  contents.set(cid, bytes);
+  await s.settle("the song itself", async () => await s.phase(id) === "published");
+  await s.published(id);
+  assert.ok((await feedOf(s)).includes(postId), "the feed shows it");
+  await ended(s);
+});
+
 test("a signed song whose files are gone waits for them, or leaves its nonce to the next post", { timeout: 600_000 }, async (t) => {
-  const s = await site(t), { contents } = s.chain;
-  const feed = async () => {
-    const response = await s.f.application.fetch("/api/feed");
-    assert.equal(response.status, 200, await response.clone().text());
-    return response.text();
-  };
+  const s = await site(t), { contents } = s.chain, feed = () => feedOf(s);
   for (const claimed of [true, false]) {
     const { id, hash } = await s.song("sent and not confirmed");
     assert.equal(await s.receipt(hash), null);
     if (!claimed) await s.unclaim(hash);
-    const request = (await s.db.prepare("SELECT request_json FROM external_operations WHERE job_id=? AND step='publication'").bind(id).first<string>("request_json"))!,
-      { publication: { manifestURI, postId } } = JSON.parse(request) as { publication: { manifestURI: string; postId: Hex } },
+    const { manifestURI, postId } = await publicationOf(s, id),
       manifest = Buffer.from(contents.get(manifestURI.slice(7))!).toString();
     const files = [manifestURI, ...manifest.match(/ipfs:\/\/[A-Za-z0-9]+/g)!].map((uri) => uri.slice(7));
     assert.ok(files.length > 1 && files.every((cid) => contents.has(cid)));
