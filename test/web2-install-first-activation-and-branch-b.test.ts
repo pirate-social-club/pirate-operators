@@ -3690,7 +3690,7 @@ test(
           },
           generation: 2,
         }),
-      /web2_record_signing_denied|key_channel_incomplete/,
+      /^Error: web2_plan_successor_configuration_changed$/,
     );
 
     // 3. Negative: mismatched learningRecords contract refused.
@@ -3710,7 +3710,7 @@ test(
           },
           generation: 2,
         }),
-      /web2_record_signing_denied|key_channel_incomplete/,
+      /^Error: web2_plan_successor_configuration_changed$/,
     );
 
     // 4. Negative: mismatched configurationRevision (3 vs policy 2) refused.
@@ -3731,7 +3731,7 @@ test(
           },
           generation: 2,
         }),
-      /web2_record_signing_denied|key_channel_incomplete/,
+      /^Error: web2_plan_successor_revision_changed$/,
     );
 
     // 5. Negative: installation-authorization/1 at rev 2 refused.
@@ -4113,7 +4113,7 @@ test(
           body: staleRev1EvidencePlan,
           generation: 2,
         }),
-      /web2_record_signing_denied|key_channel_incomplete/,
+      /^Error: web2_plan_successor_revision_invalid$/,
     );
     const rev1AuthPlan = {
       ...validRev2Plan,
@@ -4138,7 +4138,7 @@ test(
           body: rev1AuthPlan,
           generation: 2,
         }),
-      /web2_record_signing_denied|key_channel_incomplete/,
+      /^Error: web2_plan_practice_requires_registration$/,
     );
 
     // F1 positive preservation (at real agent socket): a policy with
@@ -4272,7 +4272,7 @@ test(
           },
           validRev2Plan,
         ),
-      /web2_record_signing_denied|key_channel_incomplete/,
+      /^Error: web2_plan_community_not_pinned$/,
     );
 
     const signedStudyOnlyPolicy = signRecord(
@@ -4332,7 +4332,7 @@ test(
             }),
           },
         }),
-      /web2_record_signing_denied|key_channel_incomplete/,
+      /^Error: web2_plan_successor_revision_changed$/,
     );
 
     // 14. F2 negative (at real agent socket): policy origin differing from draft
@@ -4372,7 +4372,7 @@ test(
           },
           validRev2Plan,
         ),
-      /web2_record_signing_denied|key_channel_incomplete/,
+      /^Error: web2_plan_policy_changed$/,
     );
 
     // 15. F12 negative (at real agent socket): validly signed bound.release with
@@ -4433,7 +4433,7 @@ test(
           },
           validRev2Plan,
         ),
-      /web2_record_signing_denied|key_channel_incomplete/,
+      /^Error: web2_plan_practice_binding_changed$/,
     );
 
     const wrongDancePolicyRelease: FullRelease = {
@@ -4485,7 +4485,7 @@ test(
           },
           validRev2Plan,
         ),
-      /web2_record_signing_denied|key_channel_incomplete/,
+      /^Error: web2_plan_practice_binding_changed$/,
     );
   },
 );

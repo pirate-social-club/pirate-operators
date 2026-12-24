@@ -37,6 +37,8 @@ import { songKeyOf } from "../packages/protocol/records.ts";
 import { communityScheduled } from "../services/community-application.ts";
 import type { DancePrivatePolicyV2 } from "../services/dance-private-catalogue.ts";
 import { probeDanceSongAudio } from "../services/dance-song-projection.ts";
+import { keptSongProofs } from "../services/kept-song-proof.ts";
+import { ChainUnreachable } from "../services/public-chain-watch.ts";
 import { createPublicResults } from "../services/public-song-feed.ts";
 import { web2FirstSongFixture } from "./fixtures/web2-first-song.ts";
 import {
@@ -672,4 +674,157 @@ test("opening Dance stands on the song's proof of a moment ago, and a take does 
   assert.equal((await controller.post(`/api/dance/songs/${postId}/switch`, { enabled: false })).status, 200);
   assert.deepEqual(choices((await measured(reads.list)).text), []);
   await Promise.all(refreshes);
+});
+
+// Ways a kept proof of a song can fail its reader:
+// 1. It is given to another member with the first one's own rights.
+// 2. It ends with a silent chain although it is young, or lasts longer than 90 s.
+// 3. A new configuration leaves it in use.
+// 4. After a replaced block the list refuses with 409 until the index has passed
+//    the old height, because the proof names the index's former place.
+test("a kept song proof ends with its 90 s, a new configuration or a replaced block, and outlasts a silent chain", { timeout: 300_000 }, async (t) => {
+  const f = await danceCommunity({ song: song48k() });
+  t.after(f.close);
+  f.install(f.policy("Stay on the beat."));
+  await f.publish(await f.login());
+  const postId = await f.posted(),
+    { env, db, fetch } = f.application,
+    learner = await f.signIn(web2Other as Signer),
+    controller = await f.signIn(web2Controller),
+    list = `/api/dance/catalogue?songKey=${f.songKey(postId)}`,
+    facts = `/api/media/songs/${postId}`;
+  let now = Date.now(), refreshes: Promise<unknown>[] = [];
+  const settle = async () => { await Promise.all(refreshes); refreshes = []; };
+  /** The status, and whether the chain was asked before the answer. */
+  const read = async (path: string, who = learner) => {
+    const start = f.chain.rpcMethods.length, response = await who.get(path),
+      asked = f.chain.rpcMethods.length > start, body = (await response.json()) as { owner?: boolean; choices?: unknown[] };
+    await settle();
+    return { status: response.status, asked, body };
+  };
+  const both = async () => {
+    const answers = [await read(list), await read(facts)];
+    return answers.map(({ status, asked }) => [status, asked]);
+  };
+  const open = async (path: string) => {
+    assert.equal((await fetch(path)).status, 200, path);
+    await settle();
+  };
+  const kept = [[200, false], [200, false]], proved = [[200, true], [200, true]];
+  await both(); // Measures the sound once.
+  env.PUBLIC_RESULTS = createPublicResults(() => now);
+  env.LIVE_WAIT_UNTIL = (work) => { refreshes.push(work); };
+  await open("/api/feed");
+  await both();
+  assert.deepEqual(await both(), kept);
+
+  await t.test("two members share the proof and not what each may do", async () => {
+    const [mine, theirs] = [await read(list), await read(list, controller)];
+    assert.deepEqual([mine.asked, theirs.asked], [false, false]);
+    assert.deepEqual([mine.body.owner, theirs.body.owner], [false, true]);
+    assert.deepEqual(mine.body.choices, theirs.body.choices);
+  });
+
+  await t.test("a silent chain leaves a young proof, and none after 90 s", async () => {
+    now += 20_000;
+    f.chain.unavailable(true);
+    assert.deepEqual((await both()).map(([status]) => status), [200, 200]);
+    now += 71_000;
+    const late = await both();
+    f.chain.unavailable(false);
+    assert.ok(late.every(([status]) => (status as number) >= 500), JSON.stringify(late));
+    await open("/api/feed");
+    await both();
+    assert.deepEqual(await both(), kept, "it is kept again once the chain answers");
+  });
+
+  await t.test("a proof ends after 90 s although the configuration is new", async () => {
+    now += 91_000;
+    await open("/api/public/dance/verdicts");
+    assert.deepEqual(await both(), proved);
+    assert.deepEqual(await both(), kept);
+  });
+
+  await t.test("a replaced block has the list proved again, and refuses nobody", async () => {
+    const place = () => db.prepare("SELECT next_block,checkpoint_hash FROM chain_scan_state WHERE contract_address=?")
+        .bind(f.application.configuration().postsContract).first<{ next_block: string; checkpoint_hash: string }>(),
+      height = async () => Number(await f.chain.rpc("eth_blockNumber")),
+      snapshot = await f.chain.rpc("evm_snapshot", []),
+      top = (await height()) + 4,
+      mineToTop = async () => {
+        for (let at = await height(); at < top; at = await height())
+          await f.chain.rpc("anvil_mine", ["0x" + (top - at).toString(16), "0x0"]);
+        assert.equal(await height(), top);
+      };
+    await mineToTop();
+    now += 91_000;
+    await open("/api/feed");
+    await both();
+    assert.deepEqual(await both(), kept);
+    const before = (await place())!;
+    assert.equal(await f.chain.rpc("evm_revert", [snapshot]), true);
+    await f.chain.rpc("anvil_setCoinbase", ["0x00000000000000000000000000000000000000aa"]);
+    await mineToTop();
+    now += 20_000;
+    await open("/api/feed");
+    const after = (await place())!;
+    assert.ok(BigInt(after.next_block) <= BigInt(before.next_block), "it is not past the old height");
+    assert.notEqual(after.checkpoint_hash, before.checkpoint_hash, "the index has followed the chain");
+    const again = await read(list);
+    assert.deepEqual([again.status, again.asked], [200, true]);
+    assert.equal((await read(list)).asked, false);
+  });
+
+  // On the song's facts only: the list needs the policy Dance was set up with,
+  // and that one names the configuration.
+  await t.test("a new configuration has a song proved again", async () => {
+    await both();
+    assert.deepEqual(await both(), kept);
+    await f.chain.transferController(web2Other);
+    const policy = f.policy("Stay on the beat.");
+    f.install({ ...policy, configurationRevision: policy.configurationRevision + 1 });
+    now += 20_000;
+    // Another page finds the new configuration, and keeps no song.
+    await open("/api/public/dance/verdicts");
+    const answer = await read(facts);
+    assert.deepEqual([answer.status, answer.asked], [200, true]);
+    assert.equal((await read(facts)).asked, false);
+  });
+});
+
+// Kept alone because no request can be stopped between two of these steps. Ways
+// it can fail: an answer that no longer fits is given after the second try; what
+// was built on a kept song counts its own 90 s from its own start.
+test("a kept song proof is compared before every answer, and is as old as what it stands on", { timeout: 120_000 }, async (t) => {
+  const f = await web2FirstSongFixture();
+  t.after(f.close);
+  const config = f.application.configuration();
+  let now = Date.now(), refreshes: Promise<unknown>[] = [];
+  const kept = keptSongProofs({
+    store: createPublicResults(() => now),
+    db: f.application.db,
+    background: (work) => { refreshes.push(work); },
+  });
+  let truth = 1, proofs = 0;
+  const answer = await kept("song", "changing", config, async () => {
+    const seen = truth;
+    if (++proofs <= 2) truth++;
+    return seen;
+  }, { holds: async (value) => value === truth });
+  assert.deepEqual([answer, truth], [3, 3]);
+
+  let away = false;
+  const song = (provedAt?: (at: number) => void) => kept("song", "older", config, async () => {
+      if (away) throw new ChainUnreachable("chain_unreachable", { cause: new Error("away") });
+      return "song";
+    }, provedAt ? { provedAt } : {}),
+    facts = () => kept("songfacts", "older", config, (standsOn) => song(standsOn));
+  assert.equal(await song(), "song");
+  away = true;
+  now += 80_000;
+  assert.equal(await facts(), "song", "80 s old");
+  await Promise.all(refreshes);
+  refreshes = [];
+  now += 20_000;
+  await assert.rejects(facts(), /away/, "100 s old");
 });

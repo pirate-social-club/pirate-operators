@@ -747,7 +747,7 @@ test("active template gen-2 upgrade verifies directly and through real managed-k
         },
         generation: 2,
       }),
-    /web2_record_signing_denied|key_channel_incomplete/,
+    /^Error: web2_plan_successor_revision_changed$/,
   );
 });
 
@@ -770,11 +770,11 @@ test("the first plan of a community that comes back names its activation only wi
     communityId: COMMUNITY_ID, copySha256: "d".repeat(64), originalDigest: "e".repeat(64), hostFingerprint: HOST_FINGERPRINT };
   const permitted = (change: Partial<CommunityReturn> = {}) => writePrivateJson(permitFile, signRecord({ ...permit, ...change }, fx.trust, fx.pkcs8));
 
-  await assert.rejects(sign(), "a new community cannot begin with an activation");
+  await assert.rejects(sign(), { message: "web2_plan_return_not_permitted" }, "a new community cannot begin with an activation");
   for (const change of [{ hostFingerprint: "f".repeat(64) }, { installationId: "inst-another" }, { durableScope: "f".repeat(64) },
     { communityId: HEX32("9") }]) {
     await permitted(change);
-    await assert.rejects(sign(), JSON.stringify(change));
+    await assert.rejects(sign(), { message: "web2_plan_return_not_permitted" }, JSON.stringify(change));
   }
   await writePrivateJson(permitFile, signRecord(permit, fx.otherTrust, fx.otherPkcs8));
   await assert.rejects(sign(), "signed by another issuer");
@@ -783,13 +783,13 @@ test("the first plan of a community that comes back names its activation only wi
   await sign();
   const settings = (change: object, revision = 2) => ({ ...plan, enrollment: { ...plan.enrollment, configurationRevision: revision,
     configurationSha256: canonicalDigest({ ...fx.configRev2, configurationRevision: revision, ...change }) } });
-  await assert.rejects(sign(settings({ learningRecords: DANCE_VERIFIER })), "another contract");
-  await assert.rejects(sign(settings({ controller: OWNER_WALLET })), "another owner");
-  await assert.rejects(sign(settings({ app: { label: "Another", origin: ORIGIN } })), "other content");
-  await assert.rejects(sign(settings({}, 3)), "a later revision");
+  await assert.rejects(sign(settings({ learningRecords: DANCE_VERIFIER })), { message: "web2_plan_successor_configuration_changed" }, "another contract");
+  await assert.rejects(sign(settings({ controller: OWNER_WALLET })), { message: "web2_plan_successor_configuration_changed" }, "another owner");
+  await assert.rejects(sign(settings({ app: { label: "Another", origin: ORIGIN } })), { message: "web2_plan_successor_configuration_changed" }, "other content");
+  await assert.rejects(sign(settings({}, 3)), { message: "web2_plan_successor_revision_changed" }, "a later revision");
   // The activation that the lost machine signed must not be here.
   await writePrivateJson(fx.activationFile, signRecord(fx.activationBody, fx.trust, fx.pkcs8));
-  await assert.rejects(sign(), "an activation for another plan");
+  await assert.rejects(sign(), { message: "web2_plan_practice_already_activated" }, "an activation for another plan");
 });
 
 test("template negative controls: binding/secret/actor/role/stateRoot drift, mixed/missing representations, downgrade, wrong revision and digest", async (t) => {

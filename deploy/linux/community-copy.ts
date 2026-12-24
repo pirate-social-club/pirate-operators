@@ -10,7 +10,7 @@ import { setTimeout as pause } from "node:timers/promises";
 import { createPrivateKey, createPublicKey, X509Certificate, type KeyObject } from "node:crypto";
 import type { Writable } from "node:stream";
 import { backup, DatabaseSync } from "node:sqlite";
-import { DATABASES, FILES, leftOutReason, NEEDED_KEYS, NEEDED_RECORDS, RENEWED, type CopyRoot } from "./community-copy-files.ts";
+import { AGENT, APPROVED_INPUTS, asksForApproval, NEEDED_TO_POST, DATABASES, FILES, leftOutReason, NEEDED_KEYS, NEEDED_RECORDS, RENEWED, type CopyRoot } from "./community-copy-files.ts";
 import { copyWriter, databaseWhole, REPORT } from "./community-copy-format.ts";
 import { privateDirectory } from "./backend-state.ts";
 import { accountAddress, type HostIdentities } from "./web2-host-keys.ts";
@@ -300,6 +300,7 @@ export async function writeCommunityCopy(input: {
   const { handshake } = input.policy;
   /** Names and paths of keys that are compared with another file, and their bytes as they went into the copy. */
   const compared = new Set([ISSUER_KEY, ISSUER_PUBLIC, handshake?.key, handshake?.certificate]), bytes = new Map<string | undefined, Buffer>();
+  let attended = false;
   const add = (name: string, file: FileHandle) => reading(file, async (length, content) => {
     await writer.file(name, length, content);
     count++;
@@ -325,6 +326,7 @@ export async function writeCommunityCopy(input: {
       }
       if (key && !keyWhole(key, body, addresses)) throw new CopyRefused("copy_key_damaged", { path: name });
       for (const id of [name, path]) if (compared.has(id)) bytes.set(id, body);
+      if (AGENT.test(name)) attended ||= asksForApproval(body);
       await writer.file(name, body.length, [body]);
       count++;
       return;
@@ -406,6 +408,9 @@ export async function writeCommunityCopy(input: {
       for (const object of unnamed) notComplete.push({ object, reason: "the site's index of media does not name it" });
       if (files.some(row => row.name.startsWith("state/") && RENEWED.test(row.name.slice("state/".length))))
         notComplete.push({ object: "publishing permission", reason: "it was renewed, and a return cannot bring such a site back yet" });
+      const there = (name: string) => files.some(row => row.name === name) && !removed.some(row => row.path === name);
+      if (attended && there(APPROVED_INPUTS)) for (const object of NEEDED_TO_POST) if (!there(object))
+        notComplete.push({ object, reason: "it is missing on the server, and nobody can post without it" });
       // Setup makes this key once. A new one needs a new record at the name.
       if (handshake) {
         const named = (path: string) => path.startsWith(keys + "/") ? "keys" + path.slice(keys.length) : path;
