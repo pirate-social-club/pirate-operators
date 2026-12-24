@@ -48,33 +48,47 @@ export class PairedOperatorStartupFailure extends AggregateError {
     super(errors,"paired_runtime_cleanup_failed");this.close=close;
   }
 }
+/** These pages come before the Wizard, whose files need a session. So its dark
+ * colours and sizes are repeated here, without a file to load. */
+const PAGE_STYLE = "<style>" +
+  ":root{color-scheme:dark}*{box-sizing:border-box}" +
+  "body{margin:0;min-height:100dvh;display:flex;flex-direction:column;background:oklch(.145 0 0);color:oklch(.87 .004 250);font:16px/24px Inter,system-ui,sans-serif}" +
+  "header{padding:22px 20px;border-bottom:1px solid oklch(.26 0 0);color:oklch(.65 .01 250);font-size:15px;line-height:20px;font-weight:500}" +
+  "main{width:440px;max-width:100%;margin:auto;padding:20px;overflow-wrap:anywhere}" +
+  "h1{margin:0 0 8px;font-size:32px;line-height:40px;letter-spacing:-.025em}p{margin:0 0 16px;color:oklch(.65 .01 250)}" +
+  "code{color:oklch(.87 .004 250)}form{margin-top:28px}label{font-size:14px;line-height:20px;font-weight:500}" +
+  "input{display:block;width:100%;height:48px;margin:8px 0 28px;padding:0 12px;border:1px solid oklch(.36 .004 250);border-radius:8px;background:none;color:inherit;font:inherit}" +
+  "button,a{display:block;width:fit-content;margin-inline-start:auto;padding:12px 28px;border:0;border-radius:999px;background:oklch(.546 .245 262.881);color:#fff;font:600 16px/24px Inter,system-ui,sans-serif;text-decoration:none;cursor:pointer}" +
+  ":focus-visible{outline:2px solid oklch(.7 .15 262.881);outline-offset:2px}</style>";
+const pageHtml = (title: string, rest: string, alert = true) =>
+  `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>${title}</title>${PAGE_STYLE}<header>Community setup</header><main${alert ? ' role="alert"' : ""}><h1>${title}</h1>${rest}</main>`;
 const RETURNING_HTML =
   "<p>If you used this page before, your setup is saved. The setup service restarted or your session ended, so you need a new code. Ask the administrator of this server for it.</p>";
 const PAIRING_REQUIRED_HTML =
-  '<!doctype html><meta name="viewport" content="width=device-width"><title>Connect this operator</title><main role="alert"><h1>Pairing code required</h1><p>Already connected in another browser? Continue there. Only one browser can be connected at a time, and a private window counts as another one.</p><p>Your community keeps running.</p>' + RETURNING_HTML +
-  '<p>If your first code expired before you connected, reopen the private setup file and use the last code. If you started setup in a terminal, type <code>pair</code> there to get a new code. Once the site runs, the administrator runs <code>sudo community-open</code> on the server to get a new link.</p><p><a href="/">Open pairing page</a></p></main>';
+  pageHtml("Pairing code required", '<p>Already connected in another browser? Continue there. Only one browser can be connected at a time, and a private window counts as another one.</p><p>Your community keeps running.</p>' + RETURNING_HTML +
+  '<p>If your first code expired before you connected, reopen the private setup file and use the last code. If you started setup in a terminal, type <code>pair</code> there to get a new code. Once the site runs, the administrator runs <code>sudo community-open</code> on the server to get a new link.</p><p><a href="/">Open pairing page</a></p>');
 const PAIRING_FORM_HTML =
-  '<form method="post" action="/pair"><label>Private operator pairing code <input name="code" type="password" autocomplete="off" required></label><button>Connect</button></form>';
-const refusedCodeHtml = (title: string, rest: string) =>
-  `<!doctype html><meta name="viewport" content="width=device-width"><title>${title}</title><main role="alert"><h1>${title}</h1>${rest}</main>`;
+  '<form method="post" action="/pair"><label>Code <input name="code" type="password" autocomplete="off" required></label><button>Connect</button></form>';
 const OPEN_PAIRING_PAGE = '<p><a href="/">Open pairing page</a></p>';
 const FROM_SETUP = "If you started setup in a terminal, type <code>pair</code> there.</p>" + OPEN_PAIRING_PAGE;
 const FROM_ROOT = "<p>The administrator runs <code>sudo community-open</code> on the server to get a new link.</p>" + OPEN_PAIRING_PAGE;
 const refusedCodePages = (siteRuns: boolean) => ({
-  wrong: refusedCodeHtml("That code didn’t work", "<p>Copy it again.</p>" + PAIRING_FORM_HTML),
-  locked: refusedCodeHtml("Too many tries",
+  wrong: pageHtml("That code didn’t work", "<p>Copy it again.</p>" + PAIRING_FORM_HTML),
+  locked: pageHtml("Too many tries",
     siteRuns ? FROM_ROOT : "<p>A new code is in your private setup file in 30 minutes. " + FROM_SETUP),
-  expired: refusedCodeHtml("Code expired",
+  expired: pageHtml("Code expired",
     siteRuns ? FROM_ROOT : "<p>The latest code is in your private setup file. " + FROM_SETUP),
 });
 /** A link can carry the code after #. The code leaves the address first, so a
  * reload never sends a used or wrong one again. */
 const PAIRING_LINK_SCRIPT =
   '<script>const code=location.hash.slice(1);if(/^[A-Za-z0-9_-]{43}$/.test(code)){history.replaceState(null,"","/");const form=document.forms[0];form.code.value=code;form.requestSubmit();}</script>';
+const PAIRING_PAGE_HTML =
+  pageHtml("Enter your setup code", "<p>It’s shown on your server.</p>" + PAIRING_FORM_HTML, false) + PAIRING_LINK_SCRIPT;
 /** For a link that was clicked on another website, such as webmail. The refusal
  * protects the pairing attempts, so the owner has to enter the address. */
 const FOREIGN_LINK_HTML =
-  '<!doctype html><meta name="viewport" content="width=device-width"><title>Paste the link</title><main role="alert"><h1>Paste the link into the address bar</h1><p>This page does not open from a link on another website, such as webmail. Copy the link, open a new tab and paste it into the address bar. The link still works.</p></main>';
+  pageHtml("Paste the link into the address bar", '<p>This page does not open from a link on another website, such as webmail. Copy the link, open a new tab and paste it into the address bar. The link still works.</p>');
 /** Only this proxy may set it. web2-provisioning-preflight.ts reads it. */
 const SERVICE_HOME_HEADER = "x-pirate-service-home";
 
@@ -187,7 +201,7 @@ export async function startPairedOperator(value:PairedOperatorInputs){
     // A link opens "/". The page of a browser that is still paired has a query.
     if(sessionState.canServePairingForm() && (!sessionState.isPaired() || req.url==="/") && req.method==="GET" && new URL(req.url??"/",origin).pathname==="/"){
       res.setHeader("Content-Type","text/html; charset=utf-8");
-      res.end('<!doctype html><meta name="viewport" content="width=device-width"><title>Connect this operator</title>'+RETURNING_HTML+PAIRING_FORM_HTML+PAIRING_LINK_SCRIPT);return;
+      res.end(PAIRING_PAGE_HTML);return;
     }
     if(req.method==="POST" && req.url==="/pair"){
       assert(req.headers.origin===origin);
