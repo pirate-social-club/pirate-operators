@@ -180,6 +180,8 @@ export class RewardTreasury {
       "reward_cost_receipt_changed",
       409,
     );
+    // A database that came back from a copy may not know this payment any more.
+    insist(!verified.payOnce, "reward_cost_is_payment", 409);
     await this.store.atomic(async () => {
       const existing = await this.store
         .statement(

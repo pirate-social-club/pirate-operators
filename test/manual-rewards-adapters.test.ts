@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { encodeEventTopics, encodeAbiParameters, erc20Abi } from "viem";
 import { rewardChain } from "../packages/rewards/chain.ts";
+import { payOnceAbi } from "../packages/rewards/guard-chain.ts";
+import { PAY_ONCE } from "../packages/rewards/pay-once.ts";
 import { RewardTreasury } from "../packages/rewards/treasury.ts";
 import { RewardClaims } from "../packages/rewards/claims.ts";
 import { rewardVeryProvider } from "../packages/rewards/very-provider.ts";
@@ -373,6 +375,21 @@ test("an audit across a payment that also approves lists only its transfer, and 
       )?.cost_atomic,
       "1000",
     );
+
+    // The same transfer, made by PayOnce for a prize. A database that came back
+    // from a copy no longer knows that payment, and must not book it as an expense.
+    logs = [...receipt.logs, extra(103, {}), {
+      ...transfer, logIndex: "0x66", address: PAY_ONCE.address,
+      topics: encodeEventTopics({ abi: payOnceAbi, eventName: "Paid", args: { payer, id: `0x${"01".repeat(32)}`, recipient } }),
+      data: encodeAbiParameters([{ type: "address" }, { type: "uint256" }], [f.store.profile.token as `0x${string}`, 500n]),
+    }];
+    const prize = (await chain.outgoing(f.store.profile, String(block), String(block))).find((e) => e.logIndex === 103)!;
+    assert.equal(prize.payOnce, true);
+    await f.store.statement(
+      "INSERT INTO reward_outgoing(program_id,transaction_hash,log_index,receipt_json) VALUES(?,?,?,?)",
+      f.store.program, prize.transactionHash, prize.logIndex, JSON.stringify(prize),
+    ).run();
+    await assert.rejects(treasury.cost("cost_0003", hash, 103), { code: "reward_cost_is_payment" });
 
     // An approval alone moves nothing, so it is neither a payment nor a deposit.
     logs = receipt.logs.filter((log: Log) => log.logIndex === "0x4c");
