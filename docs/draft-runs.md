@@ -3,6 +3,7 @@
 A lane does not write its own workflow. Push the branch, then start
 `.github/workflows/draft.yml` on it with a lane name and a list of tests. This is
 early feedback only: `release-ready` still needs the complete run.
+The branch must already contain this version of `draft.yml`.
 
 Start one run. A new run with the same lane name cancels the older one of that name,
 and no other. Give two runs that belong side by side two names.
@@ -60,3 +61,5 @@ cases, name it in the newest commit message:
 Draft-Tests: test/early-song-pins.test.ts
 Draft-Tests: test/web2-upgrade-stuck.test.ts :: part of a case name
 ```
+
+The run is red when a named file or filter runs no case.
