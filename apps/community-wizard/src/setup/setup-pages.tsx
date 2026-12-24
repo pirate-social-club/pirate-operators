@@ -3,6 +3,7 @@
 // Reference: Paper "Proposed · Simple setup", flow and recovery rows.
 import { For, Show, createSignal } from "solid-js";
 import { Button, IconCheckCircle, IconGlobe, Spinner, cn } from "../design-system.ts";
+import { HandshakeLogo } from "./handshake-logo.tsx";
 import {
   CopyButton,
   SetupAction,
@@ -76,6 +77,7 @@ export function AddressesPage(props: AddressesPageProps) {
     <SetupShell step="addresses">
       <SetupHeading title="Domains" />
       <SetupRow
+        addIcon
         addLabel="Add Web2 domain"
         icon={<IconGlobe class="size-[22px]" />}
         label="Web2 domain"
@@ -92,7 +94,7 @@ export function AddressesPage(props: AddressesPageProps) {
             class="flex items-center gap-4 rounded-2xl border border-border px-5 py-4"
           >
             <span aria-hidden="true" class="flex size-10 shrink-0 items-center justify-center rounded-lg bg-secondary">
-              <IconGlobe class="size-[22px]" />
+              <HandshakeLogo class="size-5" />
             </span>
             <p class="min-w-0 flex-1 text-base font-semibold leading-6 [overflow-wrap:anywhere]">{name()}</p>
           </section>

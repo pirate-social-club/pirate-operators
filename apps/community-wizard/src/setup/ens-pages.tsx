@@ -3,7 +3,7 @@
 // server checks the name and the exact page again.
 import { createSignal, Match, Show, Switch } from "solid-js";
 import type { EnsCheckOutcome, EnsPublishOutageCode } from "../../server/web2-ens-mirror.ts";
-import { Button, buttonVariants, cn, IconCheckCircle, Spinner } from "../design-system.ts";
+import { Button, buttonVariants, cn, IconCheckCircle, Spinner, TokenETH } from "../design-system.ts";
 import {
   ENS_BLOCKED,
   ENS_BLOCKED_FIX,
@@ -45,6 +45,7 @@ const rowProblem = (props: EnsNameProps & { blocked?: EnsBlocked }) =>
 export function EnsRow(props: EnsNameProps & { blocked?: EnsBlocked; onOpen?: () => void }) {
   return (
     <NameRow
+      icon={<TokenETH class="size-[22px]" />}
       label="ENS name"
       name={props.name}
       onOpen={props.onOpen}

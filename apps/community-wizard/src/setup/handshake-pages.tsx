@@ -2,6 +2,7 @@
 // is only shown here. The redirect line is the server's report about itself: it
 // does not prove the records or that visitors reach the name.
 import { For } from "solid-js";
+import { HandshakeLogo } from "./handshake-logo.tsx";
 import { RecordRow } from "./setup-pages.tsx";
 import { NameRow, SetupHeading, SetupShell } from "./setup-shell.tsx";
 
@@ -17,6 +18,7 @@ export interface HandshakeRowProps {
 export function HandshakeRow(props: HandshakeRowProps) {
   return (
     <NameRow
+      icon={<HandshakeLogo class="size-5" />}
       label="Handshake name"
       name={props.name}
       onOpen={props.onOpen}
