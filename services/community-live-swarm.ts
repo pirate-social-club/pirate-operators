@@ -89,6 +89,8 @@ const SOC_QUIET_MS = 30_000;
 // Bee's own timeout option does not cancel a request, so recovery sets limits.
 // A feed call must end before SOC_QUIET_MS lets the same slot be sent again.
 const FEED_CALL_MS = 20_000;
+/** One read of the last playlist while Resume waits for it. */
+const RESUME_READ_MS = 8_000;
 const MEDIA_UPLOAD_MS = 60_000;
 // How long one broadcast can hold up the recovery of the next one.
 const RECOVERY_TURN_MS = 30_000;
@@ -1896,12 +1898,30 @@ export function createSwarmLiveTransport(
   }
 
   async function resume(broadcast: Recoverable, revision: number, captureId: string) {
+    const until = Date.now() + DISPATCH_MS;
+    const capture = broadcast.hostCapture;
+    for (;;) {
+      const refusal = await resumeOnce(broadcast, revision, captureId, until);
+      if (!refusal) return;
+      // A paid writer works only while a request keeps it alive, so what the page
+      // before had sent may arrive or finish now, and a request that was cut off
+      // may leave its lease behind. That passes. It is no other host's live.
+      if (!capture || !("paidOwner" in config) || refusal === "final")
+        throw new CommunityError("live_resume_unavailable", 409);
+      const now = Date.now();
+      if (captureExpired(capture, now)) throw new CommunityError("live_capture_expired", 409);
+      if (now + 500 >= until) throw new CommunityError("live_resume_pending", 503);
+      await sleep(500);
+    }
+  }
+  /** One attempt. "unsettled" may pass by itself, "final" does not. */
+  async function resumeOnce(broadcast: Recoverable, revision: number, captureId: string, until: number) {
     await checkPublication(broadcast);
     const capture = broadcast.hostCapture;
     if (capture && "paidOwner" in config) {
-      // A paid writer works only while a request keeps it alive. The page that
-      // went away may have left its last files unfinished, and scheduled recovery
-      // can come after the grace period. Finish them here, within one request.
+      // The page that went away may have left its last files unfinished, and
+      // scheduled recovery can come after the grace period. Finish them here,
+      // within one request.
       const held = `EXISTS (SELECT 1 FROM live_broadcasts b WHERE b.community_id=? AND b.broadcast_id=?
         AND b.admission_state='live' AND json_extract(b.broadcast_json,'$.hostCapture.id')=?)`;
       const args = [broadcast.communityId, broadcast.id, capture.id];
@@ -1911,17 +1931,21 @@ export function createSwarmLiveTransport(
          WHERE community_id=? AND broadcast_id=? AND kind='media' AND status='failed' AND ${held}`,
       ).bind(broadcast.communityId, broadcast.id, ...args).run();
       // The checks below decide what a failed or incomplete turn left behind.
-      await pump(broadcast, runtimeFor(broadcast), undefined, Date.now() + DISPATCH_MS).catch(() => undefined);
+      await pump(broadcast, runtimeFor(broadcast), undefined, until).catch(() => undefined);
     }
     const snapshot = await recordingBoundary(broadcast);
+    if ((snapshot?.rows ?? await events(broadcast)).some(row => row.status === "pending" || row.status === "uploading"))
+      return "unsettled" as const;
     if (!capture || !snapshot || snapshot.alreadyClosed || snapshot.state.finalSequence !== undefined ||
         snapshot.rows.some(row => row.status !== "confirmed" && !(row.status === "skipped" &&
           (row.kind === "master" || (row.kind === "playlist" && !row.feedIndex && row.sequence < snapshot.prior.sequence)))))
-      throw new CommunityError("live_resume_unavailable", 409);
+      return "final" as const;
     const { state, rows, prior, suffix, offset, rewritten } = snapshot;
-    const actual = await downloadPlaylist(broadcast);
-    if (!actual || new TextDecoder().decode(actual) !== rewritten)
-      throw new CommunityError("live_resume_unavailable", 409);
+    // The journal names the slot. A search for the newest one is slow, can miss
+    // it or fail, and says nothing more. A read that fails refuses nothing.
+    const actual = await slotPlaylist(state, prior, Math.min(until, Date.now() + RESUME_READ_MS));
+    if (!actual) return "unsettled" as const;
+    if (actual === "conflict" || new TextDecoder().decode(actual) !== rewritten) return "final" as const;
     const now = Date.now();
     if (captureExpired(capture, now)) throw new CommunityError("live_capture_expired", 409);
     const next: HostCapture = {
@@ -1931,20 +1955,31 @@ export function createSwarmLiveTransport(
     // Check both allocation and insertion. A delayed version write can insert
     // an already allocated sequence without changing the sequence counter.
     // Recheck grace at execution time, even if the service clock is behind.
+    // The capture names the one Resume that wins. The revision is not compared
+    // here: under the same capture only a late pulse of the page that went away
+    // moves it, and that must not refuse the host who came back.
     const dbNow = "CAST(unixepoch('subsec') * 1000 AS INTEGER)";
     const changed = await db.prepare(
       `UPDATE live_broadcasts SET broadcast_json=json_set(broadcast_json,'$.hostCapture',json(?)),
          updated_at_ms=?,revision=revision+1
-       WHERE community_id=? AND broadcast_id=? AND admission_state='live' AND revision=?
+       WHERE community_id=? AND broadcast_id=? AND admission_state='live'
          AND json_extract(broadcast_json,'$.hostCapture.id')=?
          AND json_extract(broadcast_json,'$.hostCapture.lastAtMs') + ${LIVE_SILENCE_MS + LIVE_GRACE_MS} > ${dbNow}
          AND COALESCE(json_extract(broadcast_json,'$.hostCapture.failedAtMs'), ${dbNow}) + ${LIVE_GRACE_MS} > ${dbNow}
          AND EXISTS (SELECT 1 FROM live_swarm_publications p WHERE p.community_id=? AND p.broadcast_id=?
            AND p.next_sequence=? AND p.final_sequence IS NULL AND p.lease_expires_at_ms<=?)
          AND (SELECT COUNT(*) FROM live_swarm_publication_events WHERE community_id=? AND broadcast_id=?)=?`,
-    ).bind(JSON.stringify(next), now, broadcast.communityId, broadcast.id, revision, capture.id,
+    ).bind(JSON.stringify(next), now, broadcast.communityId, broadcast.id, capture.id,
       broadcast.communityId, broadcast.id, state.nextSequence, now, broadcast.communityId, broadcast.id, rows.length).run();
-    if (changed.meta.changes !== 1) throw new CommunityError("live_capture_changed", 409);
+    if (changed.meta.changes === 1) return undefined;
+    // Only a file or a lease in the way passes by itself. Another capture or
+    // state is a winner or the end, and the caller tells them apart.
+    const same = "paidOwner" in config && await db.prepare(
+      `SELECT 1 FROM live_broadcasts WHERE community_id=? AND broadcast_id=? AND admission_state='live'
+         AND json_extract(broadcast_json,'$.hostCapture.id')=?`,
+    ).bind(broadcast.communityId, broadcast.id, capture.id).first();
+    if (same) return "unsettled" as const;
+    throw new CommunityError("live_capture_changed", 409);
   }
 
   // The encoder starts from one on each page. Only the service assigns paths

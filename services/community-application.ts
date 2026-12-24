@@ -1534,6 +1534,16 @@ function livePaymentSelected(env: CommunityEnv, ports: CommunityDependencies) {
   return paidLiveSelected(env) || "liveStartAdmission" in ports || "liveOrderQuote" in ports;
 }
 
+/** Why the host of a running broadcast was refused, for the operator. The path
+ * names the broadcast and the file, and nothing here names a person. */
+function logLiveRefusal(request: Request, error: unknown) {
+  const { pathname } = new URL(request.url);
+  if (!/^\/api\/live\/broadcast\/[a-f0-9-]{36}\/(?:resume|journal|heartbeat|end|file\/[A-Za-z0-9._-]{1,128})$/.test(pathname)) return;
+  const known = error instanceof CommunityError;
+  console.error(JSON.stringify({ level: "warn", event: "live_request_refused", method: request.method, path: pathname,
+    status: known ? error.status : 503, code: known ? error.code : "unnamed_error" }));
+}
+
 async function communityFetchBusiness(
   request: Request,
   env: CommunityEnv,
@@ -2694,7 +2704,10 @@ async function communityFetchBusiness(
         firstSongRuntime(env, config, freshAuthority(ports,deployment),deployment, timing.chainCall);
       writer = runtime.liveTransport;
       return { ports: runtime };
-    }, ports.now, paidStart, ports.liveOrderQuote);
+    }, ports.now, paidStart, ports.liveOrderQuote).catch((error: unknown) => {
+      logLiveRefusal(request, error);
+      throw error;
+    });
     if (live) {
       // Include the time to read the playlist or segment. Binary responses
       // bypass reply(), and JSON replies were created before this measurement.
