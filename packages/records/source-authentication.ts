@@ -5,21 +5,22 @@ import type { CommunityConfig } from "../community/config-manifest.ts";
 import { fetchPublicIpfs, type IpfsTransport } from "../community/ipfs.ts";
 import { validateLyrics } from "../community/lyric-manifest.ts";
 import { postsAbi, publicationEvent, type PostsProfile } from "../community/post-chain.ts";
+import { songLogRanges } from "../community/song-log-ranges.ts";
 import { validatePostForEvent } from "../community/post-manifest.ts";
 import { isSectionCue } from "../alignment/elevenlabs-response.ts";
 import type { KaraokeManifest } from "../protocol/payments.ts";
 
 export function sourceAuthenticator(input: { client: PublicClient; posts: PostsProfile; head: bigint;
-  history: readonly CommunityConfig[]; transport?: IpfsTransport }) {
+  history: readonly CommunityConfig[]; transport?: IpfsTransport; db?: D1Database }) {
   return async (manifest: KaraokeManifest): Promise<boolean> => {
     if (!manifest.song || !manifest.source || manifest.song.chainId !== 6343 ||
       manifest.song.posts.toLowerCase() !== input.posts.address.toLowerCase() || await input.client.getChainId() !== 6343) return false;
     const code = await input.client.getCode({ address: input.posts.address, blockNumber: input.head });
     if (!code || keccak256(code) !== input.posts.runtimeCodeHash) return false;
-    for (let from = input.posts.deploymentBlock; from <= input.head; from += 10000n) {
+    for (const { from, to } of await songLogRanges(input.db, input.posts, manifest.song, input.head)) {
       const logs = await input.client.getLogs({ address: input.posts.address, event: postsAbi[3],
         args: { communityId: manifest.song.communityId, postId: manifest.song.postId },
-        fromBlock: from, toBlock: from + 9999n < input.head ? from + 9999n : input.head, strict: true });
+        fromBlock: from, toBlock: to, strict: true });
       for (const log of logs) {
         if (log.removed || log.args.kind !== 0) continue;
         const event = publicationEvent(log.args, input.posts);

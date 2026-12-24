@@ -17,6 +17,9 @@ from base import (
 )
 
 
+LOGS = 3  # Of each action.
+
+
 class Machine:
     def __init__(self, site, release, command=()):
         """`release` is the digest of its shipment. `command` repeats this run."""
@@ -114,6 +117,11 @@ class Machine:
             raise Stop(reason) from None
         kept.append(fd)
 
+    def unlock(self):
+        for kept in (self.locks, self.private):
+            while kept:
+                os.close(kept.pop())
+
     def save(self, name, value):
         self.done[name] = value
         write(self.state / "steps.json", json.dumps(self.done))
@@ -141,12 +149,18 @@ class Machine:
         row = {"argv": [str(a) for a in argv], "asServiceUser": user, "exit": code, "startedAt": round(began, 3),
                "seconds": round(time.time() - began, 3), "stdoutSha256": digest(out), "stderrSha256": digest(err),
                **({"digestsCoverOnlyTheStart": True} if max(len(out), len(err)) > limit else {})}
-        with open(self.state / "receipts.jsonl", "a", opener=lambda p, f: os.open(p, f | os.O_NOFOLLOW, 0o600)) as f:
+        receipts = self.state / "receipts.jsonl"
+        if receipts.exists() and receipts.stat().st_size > MAX:
+            os.replace(receipts, self.state / "receipts-before.jsonl")
+        with open(receipts, "a", opener=lambda p, f: os.open(p, f | os.O_NOFOLLOW, 0o600)) as f:
             f.write(json.dumps(row) + "\n")
             f.flush()
             os.fsync(f.fileno())
         if log:
             write(self.state / f"{log}-{int(began)}.log", done.stdout + b"\n--- stderr\n" + done.stderr)
+            # The boot unit can repeat this for days.
+            for old in sorted(self.state.glob(f"{log}-[0-9]*.log"), key=lambda p: int(p.stem.rpartition("-")[2]))[:-LOGS]:
+                old.unlink()
         if check and code:
             found = re.search(rb'"(?:error|code)": ?"([a-z][a-z0-9_]{2,96})"', err)
             raise Stop("command_failed", command=name, exit=code, **({"code": found[1].decode()} if found else {}))

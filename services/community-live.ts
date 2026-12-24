@@ -226,7 +226,10 @@ async function releasedOrders(
 
 // A signed payment can be mined long after its price expires, with nobody left to
 // press Verify. The contract takes it at any time, so ask it about every expired
-// order before offering to pay again.
+// order before offering to pay again. They add up over the months, so a few are
+// asked about at a time, and an order without an answer once more after a pause.
+const LATE_PAYMENTS_AT_ONCE = 3;
+const LATE_PAYMENT_PAUSE_MS = 500;
 async function latePayment(
   env: LiveEnv, communityId: string, accountId: string, hostWallet: string, owner: string, now: () => number,
   reader: LiveStartAdmission,
@@ -236,19 +239,35 @@ async function latePayment(
     ORDER BY expires_ms, setup_id`)
     .bind(communityId, accountId, hostWallet, owner, now())
     .all<{ setup_id: string; nonce: string }>();
-  const found = await Promise.all(results.map(async ({ setup_id: setupId, nonce: order }) => {
-    const result = await reader.confirm?.({ communityId, setupId, accountId, hostWallet }, order, hostWallet, accountId)
+  // Whether it was paid, or null without an answer.
+  const paid = async ({ setup_id: setupId, nonce: order }: typeof results[number]) => {
+    try {
+      const result = await reader.confirm?.({ communityId, setupId, accountId, hostWallet }, order, hostWallet, accountId);
+      return result ? "tx" in result : null;
+    } catch (error) {
       // Both providers agree that the payer bought something else under this
       // order's id. That order stays unpaid and must not stop the next one.
-      .catch(error => {
-        if (error instanceof OtherPurchase) return { phase: "expired" as const };
-        throw error;
-      });
-    // An outage proves nothing. Never answer it with an offer to pay.
-    insist(result, "live_payment_unavailable", 503);
-    return "tx" in result ? { setupId, order } : null;
-  }));
-  return found.find(row => row !== null) ?? null;
+      return error instanceof OtherPurchase ? false : null;
+    }
+  };
+  let found: { setupId: string; order: string } | null = null, unanswered = false;
+  for (let at = 0; at < results.length; at += LATE_PAYMENTS_AT_ONCE) {
+    const group = results.slice(at, at + LATE_PAYMENTS_AT_ONCE);
+    const answers = await Promise.all(group.map(paid));
+    if (answers.includes(null)) {
+      await new Promise(resolve => setTimeout(resolve, LATE_PAYMENT_PAUSE_MS));
+      await Promise.all(group.map(async (row, i) => { answers[i] ??= await paid(row); }));
+    }
+    const row = group[answers.indexOf(true)];
+    if (row) found ??= { setupId: row.setup_id, order: row.nonce };
+    // One order without an answer must not hide the payment of a later one, but
+    // when a whole group has none, the providers are away.
+    unanswered ||= answers.includes(null);
+    if (answers.every(answer => answer === null)) break;
+  }
+  // An outage proves nothing. Never answer it with an offer to pay.
+  insist(!unanswered, "live_payment_unavailable", 503);
+  return found;
 }
 
 // The authenticated binding is the only selector. A pinned purchase survives
@@ -616,7 +635,9 @@ function publicBroadcast(row: StoredLiveBroadcast, reportUrl?: string): PublicLi
   const { schema, communityId, postId, slug, postPath, title, state, startedAtMs, endedAtMs, replayUntilMs, playlistPath } = row;
   return { schema, communityId, postId, slug, postPath, title, state, startedAtMs, endedAtMs, replayUntilMs, playlistPath,
     ...publicReport(reportUrl),
-    interrupted: hostView(row).interrupted, endReason: row.endReason, replayPending: row.replayPending };
+    interrupted: hostView(row).interrupted, endReason: row.endReason, replayPending: row.replayPending,
+    // An interrupted live has no sound for another reason.
+    ...(state === "live" && row.hostCapture?.micOff && !hostView(row).interrupted ? { micOff: true as const } : {}) };
 }
 export function publicExpiryReply(broadcast: Pick<StoredLiveBroadcast, "state" | "replayUntilMs" | "replayLostAtMs">, nowMs: number) {
   return broadcast.state === "ended" && (broadcast.replayLostAtMs !== undefined || nowMs >= broadcast.replayUntilMs);
@@ -1336,8 +1357,9 @@ export async function communityLiveApi(
     insist(request.method === "POST", "method_not_allowed", 405);
     if (!paidRow) requireLiveHost(env, session, livePorts);
     const body = object(await jsonBody(request));
-    exact(body, ["failed"]);
-    insist(typeof body.failed === "boolean", "invalid_request", 400);
+    // A page from before this field never sends it. Absent means on.
+    exact(body, "micOff" in body ? ["failed", "micOff"] : ["failed"]);
+    insist(typeof body.failed === "boolean" && (body.micOff === undefined || typeof body.micOff === "boolean"), "invalid_request", 400);
     insist(stored.endReason !== "grace_expired", "live_capture_expired", 409);
     insist(stored.state === "live", "live_broadcast_ended", 409);
     insist(capture && broadcastOwnerAuthority, "live_capture_changed", 409);
@@ -1347,7 +1369,7 @@ export async function communityLiveApi(
     const lastAt = "json_extract(broadcast_json,'$.hostCapture.lastAtMs')";
     const heartbeat = body.failed
       ? `'$.hostCapture.failedAtMs', MIN(?, ${lastAt} + ${LIVE_SILENCE_MS})`
-      : "'$.hostCapture.lastAtMs', ?";
+      : `'$.hostCapture.lastAtMs', ?, '$.hostCapture.micOff', json('${body.micOff === true}')`;
     const result = await env.DB.prepare(
       `UPDATE live_broadcasts SET broadcast_json=json_set(broadcast_json, ${heartbeat}),
          updated_at_ms=MAX(updated_at_ms, ?), revision=revision+1

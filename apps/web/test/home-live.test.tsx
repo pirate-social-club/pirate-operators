@@ -97,7 +97,7 @@ async function home(options: {
       communityId={communityId}
       songs={[]}
       livePosts={live()}
-      nameOf={(id) => (id === onAir.authorId ? "harbor" : undefined)}
+      authorOf={(id) => (id === onAir.authorId ? { handle: "harbor" } : undefined)}
       communityName="Harbor Sound"
       activities={() => []}
       navigate={() => {}}

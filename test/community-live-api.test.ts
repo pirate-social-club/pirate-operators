@@ -4266,6 +4266,56 @@ test("Live host interruption survives transport replacement and only its capture
   }
 });
 
+// The host's microphone, as viewers are told. Ways to fail, before the code:
+// 1. Off is not shown, or stays after the host turned it on again.
+// 2. A page from before this field is refused, and its live ends.
+// 3. An interrupted live says the microphone is off, as if that were the cause.
+// 4. The private capture leaks with it.
+// 5. A value that is not true or false is stored.
+test("viewers read that the host's microphone is off, until it is on again", async () => {
+  const fixture = await startSwarmFixture();
+  const harness = await swarmServiceHarness(fixture);
+  try {
+    const setup = await harness.createSetup("fixture-live-mic-off");
+    const capture = crypto.randomUUID();
+    const headers = { ...harness.ownerHeaders, "x-live-capture": capture };
+    const started = await harness.call(`/api/live/setup/${setup.id}/go-live`, "POST", undefined, headers);
+    assert.equal(started!.status, 201);
+    const { broadcast: b } = await started!.json() as { broadcast: { id: string; postId: string } };
+    const beat = async (body: object) => (await harness.call(`/api/live/broadcast/${b.id}/heartbeat`, "POST",
+      JSON.stringify(body), { ...headers, "content-type": "application/json" }))!.status;
+    for (const [name, value] of [["init.m4s", "fixture-init"], ["segment-1.m4s", "fixture-first"],
+      ["live.m3u8", '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:2.0,\nsegment-1.m4s\n']] as const) {
+      const bytes = new TextEncoder().encode(value);
+      assert.equal((await harness.call(`/api/live/broadcast/${b.id}/file/${name}`, "PUT", bytes, {
+        ...headers, "content-type": "application/octet-stream", "content-length": String(bytes.length) }))!.status, 201);
+    }
+    const path = "/api/public/live/" + b.postId;
+    await waitFor(async () => (await harness.call(path))?.status === 200, "never admitted");
+    const micOff = async () => {
+      const { broadcast } = await (await harness.call(path))!.json() as { broadcast: Record<string, unknown> };
+      assert.equal(JSON.stringify(broadcast).includes(capture), false);
+      assert.equal("hostCapture" in broadcast, false);
+      return broadcast.micOff;
+    };
+    assert.equal(await beat({ failed: false }), 200);
+    assert.equal(await micOff(), undefined);
+    assert.equal(await beat({ failed: false, micOff: true }), 200);
+    assert.equal(await micOff(), true);
+    assert.equal(await beat({ failed: false, micOff: "yes" }), 400);
+    assert.equal(await micOff(), true);
+    assert.equal(await beat({ failed: false }), 200);
+    assert.equal(await micOff(), undefined);
+    assert.equal(await beat({ failed: false, micOff: true }), 200);
+    assert.equal(await beat({ failed: true }), 200);
+    assert.equal(await micOff(), undefined);
+  } finally {
+    harness.closeTransport();
+    await harness.community.dispose();
+    await fixture.close();
+  }
+});
+
 test("a reported Live capture failure interrupts immediately and a stale heartbeat cannot undo it", async () => {
   const fixture = await startSwarmFixture();
   const harness = await swarmServiceHarness(fixture);

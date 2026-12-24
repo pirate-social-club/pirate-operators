@@ -53,6 +53,7 @@ These are testnet research and expanded-release inputs. They establish no live d
 - [Portable storage boundary](storage-provider-boundary.md)
 - [Wallet payments: known gaps for after launch](wallet-payments-after-launch.md)
 - [Lives that an old page left open](live-without-heartbeats.md)
+- [Upgrades that cannot finish or go back by themselves](upgrade-recovery.md)
 
 These are supporting design inputs, not deployed service commitments.
 

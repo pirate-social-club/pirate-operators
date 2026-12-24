@@ -97,7 +97,7 @@ function mountFeed(
     () => (
       <MediaFeed
         client={client}
-        share={() => ({ label: "Share", open: () => {} })}
+        onShare={() => {}}
         onSong={() => {}}
         onBrowse={() => {}}
       />
