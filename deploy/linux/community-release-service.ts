@@ -1,4 +1,4 @@
-import { VIDEO_PIN_PATH } from "../../packages/community-media/video-pin.ts";
+import { VIDEO_HELD_PATH, VIDEO_PIN_PATH } from "../../packages/community-media/video-pin.ts";
 import {
   canonical,
   CommunityError,
@@ -105,6 +105,7 @@ export function communityReleaseService(input: CommunityReleaseInputs) {
           !url.search &&
           [
             VIDEO_PIN_PATH,
+            VIDEO_HELD_PATH,
             "/v1/owner-releases/pin",
             "/v1/owner-releases/pin/status",
             OWNER_PIN_REMOVE_PATH,
@@ -222,6 +223,11 @@ export function communityReleaseService(input: CommunityReleaseInputs) {
         }
       };
       const checkClosingConfiguration = requireUnchangedConfiguration;
+      if (url.pathname === VIDEO_HELD_PATH) {
+        const response = await input.pins.held(request, openingConfig);
+        await checkClosingConfiguration();
+        return response;
+      }
       if (url.pathname === VIDEO_PIN_PATH) {
         const response = await input.pins.video(
           request,

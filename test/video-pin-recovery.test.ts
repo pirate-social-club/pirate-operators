@@ -115,7 +115,7 @@ async function setup(t: TestContext, content = bytes, token = "offline-fixture")
     loseAdd: false,
     loseRemove: false,
     list: undefined as undefined | (() => Response),
-    remove: undefined as undefined | (() => Response),
+    remove: undefined as undefined | (() => Response | Promise<Response>),
   };
   const send = async (req: Request) => {
     const url = new URL(req.url);
@@ -944,6 +944,26 @@ test("the service checks closing configuration even for a signed no-cost removal
   const replay = await service(await request(second));
   assert.equal(replay.status, 403);
   assert.deepEqual(await replay.json(), { error: "community_authority_changed" });
+});
+
+// Ways to fail: the question waits behind a slow removal, or a removal behind the
+// question; the installed service does not know the question; it adds or removes.
+test("whether the storage has a video is answered while a removal is under way", async (t) => {
+  const f = await setup(t), { provider } = f;
+  await f.run();
+  const { service } = await mountedRelease(f, true);
+  const begun = Promise.withResolvers<void>(), finish = Promise.withResolvers<Response>();
+  provider.remove = () => (begun.resolve(), finish.promise);
+  const removal = f.run(post, true);
+  await begun.promise;
+  const held = await service(await videoPinRequest(config, publisher, post, "video", intent, undefined, "held"));
+  assert.deepEqual([held.status, await held.json()], [200, { storage: "held" }]);
+  provider.retained = false;
+  finish.resolve(Response.json({ Pins: [cid] }));
+  assert.deepEqual(await (await removal).json(), { removed: true });
+  const gone = await service(await videoPinRequest(config, publisher, post, "video", intent, undefined, "held"));
+  assert.deepEqual(await gone.json(), { storage: "missing" });
+  assert.deepEqual([provider.adds, provider.removals], [1, 1]);
 });
 
 test("a failed add cannot be charged to another owner or exclude a live shared reference", async (t) => {

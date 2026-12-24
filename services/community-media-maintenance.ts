@@ -155,30 +155,34 @@ async function awaitsOutdatedReceipt(service: CommunityMedia, record: MediaRecor
 
 /** Once the local copy is gone the pinned one is the only one. So the owner's
  * storage must say that it has the file, because a gateway can still answer for
- * one that is gone there, and then the file is read back and compared. A sweep
- * asks for one video and has to end well inside the scheduler's 30 seconds. One
- * that is not confirmed waits a day, so it neither holds up the others nor
- * repeats its notice every minute. */
+ * one that is gone there, and then the file is read back and compared. The
+ * storage is asked again after that, because it can be changed meanwhile, and the
+ * copy is deleted at once. A sweep does this for one video and has to end well
+ * inside the scheduler's 30 seconds. */
+const STORAGE_ASK_MS = 5_000;
 const PINNED_READ_MS = 15_000;
 const PINNED_RETRY_MS = 24 * 60 * 60_000;
-/** When to look at a video's local copy again. */
+/** When a video that was not confirmed may be tried again. */
 const nextTrim = new Map<string, number>();
+const triedAt = (record: MediaRecord) => nextTrim.get(record.id) ?? 0;
+
+async function inStorage(service: CommunityMedia, record: MediaRecord) {
+  const storage = await storageHolds(service, record.videoPost!, AbortSignal.timeout(STORAGE_ASK_MS));
+  if (storage === "held") return true;
+  console.warn(
+    JSON.stringify({
+      event: storage === "missing" ? "video_missing_in_storage" : "video_storage_unconfirmed",
+      mediaId: record.id,
+      uri: record.videoPost!.video.uri,
+    }),
+  );
+  return false;
+}
 async function pinnedCopyReads(service: CommunityMedia, record: MediaRecord) {
   const { uri, sha256, byteLength } = record.videoPost!.video;
-  const deadline = AbortSignal.timeout(PINNED_READ_MS);
-  const storage = await storageHolds(service, record.videoPost!, deadline);
-  if (storage !== "held") {
-    console.warn(
-      JSON.stringify({
-        event: storage === "missing" ? "video_missing_in_storage" : "video_storage_unconfirmed",
-        mediaId: record.id,
-        uri,
-      }),
-    );
-    return false;
-  }
   try {
     const { transport } = service.ports.video!.reads;
+    const deadline = AbortSignal.timeout(PINNED_READ_MS);
     await fetchPublicIpfs(uri, sha256, byteLength, (request) => {
       const bounded = new Request(request, {
         signal: AbortSignal.any([request.signal, deadline]),
@@ -199,6 +203,30 @@ async function pinnedCopyReads(service: CommunityMedia, record: MediaRecord) {
   }
 }
 
+/** Deletes the local copy of one of these videos. One that was tried goes behind
+ * the others, so those that stay for good never keep another from its turn. */
+async function trimOne(service: CommunityMedia, due: MediaRecord[]) {
+  const [record] = due.sort((a, b) => triedAt(a) - triedAt(b));
+  if (!record) return;
+  nextTrim.set(record.id, service.ports.now() + PINNED_RETRY_MS);
+  if (
+    !(await inStorage(service, record)) ||
+    !(await pinnedCopyReads(service, record)) ||
+    !(await inStorage(service, record))
+  )
+    return;
+  try {
+    await service.ports.bucket.delete(record.renditionKey!);
+  } catch {
+    // The next sweep tries again.
+    nextTrim.delete(record.id);
+    return;
+  }
+  nextTrim.delete(record.id);
+  // Until then its bytes count as stored.
+  await service.ports.repository.noteTrimmed(record);
+}
+
 /** Waiting videos that one sweep sends on. The next sweep takes the next ones. */
 const TURNS_AT_ONCE = 20;
 
@@ -209,8 +237,7 @@ export async function recoverCommunityMedia(
   const records = await service.ports.repository.records(100, after);
   const wakes: string[] = [];
   const disposable = new Set<string>();
-  const trimmed: MediaRecord[] = [];
-  let readBack = false;
+  const due: MediaRecord[] = [];
   for (let record of records) {
     // Nobody but freeOutdatedNonce may touch it, so it is not woken either.
     if (await awaitsOutdatedReceipt(service, record)) continue;
@@ -253,18 +280,10 @@ export async function recoverCommunityMedia(
         service.ports.now() - record.readyAt >= PUBLIC_RETENTION_MS &&
         !record.renditionTrimmed &&
         record.renditionKey?.startsWith(service.prefix(record.id)) &&
-        !readBack &&
-        (nextTrim.get(record.id) ?? 0) <= service.ports.now()
+        triedAt(record) <= service.ports.now()
       ) {
-        if (!(await service.ports.bucket.head(record.renditionKey)))
-          trimmed.push(record);
-        else {
-          readBack = true;
-          if (await pinnedCopyReads(service, record)) {
-            disposable.add(record.renditionKey);
-            trimmed.push(record);
-          } else nextTrim.set(record.id, service.ports.now() + PINNED_RETRY_MS);
-        }
+        if (await service.ports.bucket.head(record.renditionKey)) due.push(record);
+        else await service.ports.repository.noteTrimmed(record);
       }
     }
     if (
@@ -305,13 +324,9 @@ export async function recoverCommunityMedia(
   // used at once, however many videos there are.
   wakes.push(...await service.ports.repository.storageTurns(
     service.ports.now(), TURNS_AT_ONCE, service.ports.quota));
-  // At most two keys per row. A failed trim remains eligible next sweep.
+  // One key per row. A failed deletion remains eligible next sweep.
   if (disposable.size)
-    await service.ports.bucket.delete([...disposable]).then(async () => {
-      // Until then its bytes count as stored.
-      for (const record of trimmed)
-        await saveRecovery(service, record, { renditionTrimmed: true });
-    }, () => {});
+    await service.ports.bucket.delete([...disposable]).catch(() => {});
   // Retention is independent of the transport. Queued rows are already the
   // durable wake intent, so failure leaves them eligible on the next sweep.
   for (const id of wakes) {
@@ -321,5 +336,7 @@ export async function recoverCommunityMedia(
       // Keep the row queued and finish the cursor page.
     }
   }
+  // Last, because it can take long and nothing else may wait for it.
+  await trimOne(service, due);
   return records.length === 100 ? records.at(-1)!.id : null;
 }

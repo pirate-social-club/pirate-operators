@@ -274,6 +274,18 @@ export class MediaRepository {
     requireMedia(result.meta.changes === 1, "media_state_changed", 409);
     return next;
   }
+  /** Notes that the converted copy is deleted here. The revision stays, so
+   * that a play under way goes on. If another writer
+   * was faster, or overwrites it, the next sweep notes it again. */
+  async noteTrimmed(record: MediaRecord) {
+    await this.db
+      .prepare(
+        `UPDATE community_media SET body=json_set(body,'$.renditionTrimmed',json('true'))
+         WHERE id=? AND community_id=? AND revision=?`,
+      )
+      .bind(record.id, this.communityId, record.revision)
+      .run();
+  }
   /** Whether a video may be sent to storage today. One that has not waited yet
    * goes behind all that do. */
   storageTurn(

@@ -1,6 +1,6 @@
 import type { VideoRole } from "../../packages/community-media/video-pin.ts";
 import { openRemoval, removeSongPin, songFilesLost, type EarlyPinAuthority } from "./community-early-pins.ts";
-import { bucketsGone, videoPins, videoPinSchema } from "./community-video-pins.ts";
+import { bucketsGone, videoHeld, videoPins, videoPinSchema } from "./community-video-pins.ts";
 import assert from "node:assert/strict";
 import { mkdir } from "node:fs/promises";
 import { join, resolve } from "node:path";
@@ -122,6 +122,8 @@ export interface CommunityPinJournalView {
 
 export interface CommunityPinExecutor {
   video: ReturnType<typeof videoPins>;
+  /** Whether the storage in use has the file of a video. Changes nothing. */
+  held(request: Request, config: Parameters<typeof videoHeld>[3]): Promise<Response>;
   /** Execute or reconcile one immutable pin operation. Execute mode journals
    * and submits; reconcile mode never submits and reports absent for an
    * unknown operation. Both modes confirm through the same retention and
@@ -356,6 +358,7 @@ export async function openCommunityPinExecutor(
     };
   const executor: CommunityPinExecutor = {
     video: videoPins(db as unknown as D1Database, input, send, pinFor),
+    held: (request, config) => videoHeld(input, send, request, config),
     pin: pinFor(),
     async release(request, authority, beforePurchase) {
       await input.lease.assertHeld();

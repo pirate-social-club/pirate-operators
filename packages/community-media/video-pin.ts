@@ -4,6 +4,8 @@ import type { CommunityConfig } from "../community/config-manifest.ts";
 import type { PinIntent } from "../community/ipfs.ts";
 
 export const VIDEO_PIN_PATH = "/v1/owner-releases/video";
+/** Where the site asks whether the storage in use has a video. It changes nothing. */
+export const VIDEO_HELD_PATH = "/v1/owner-releases/video/held";
 export const VIDEO_PIN_LIMIT = 32 * 1024 * 1024 + 8196;
 export type VideoRole = "video" | "manifest" | "hidden";
 
@@ -44,7 +46,7 @@ export async function videoPinRequest(
   new DataView(body.buffer).setUint32(0, header.length);
   body.set(header, 4);
   if (bytes) body.set(bytes, header.length + 4);
-  return new Request(config.app.origin + VIDEO_PIN_PATH, {
+  return new Request(config.app.origin + (action === "held" ? VIDEO_HELD_PATH : VIDEO_PIN_PATH), {
     method: "POST",
     body,
     redirect: "manual",
