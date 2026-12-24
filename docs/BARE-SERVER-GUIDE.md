@@ -384,14 +384,15 @@ Do this before the setup program, because the writer first reads the Gnosis chai
    curl --fail --location --output bee https://github.com/ethersphere/bee/releases/download/v2.8.5/bee-linux-amd64
    ```
 
-3. Write `writer.json` there. `site` is the hostname of the community.
+3. Write `writer.json` there. `site` is the hostname of the community. `lineMbit` is how fast this server can send, in Mbit/s, at least 100. Take it from the provider’s offer, and the smaller number if there are two. It decides [how many people can watch](#how-many-people-can-watch).
 
    ```json
    {
      "site": "community.example",
      "writerHost": "swarm-writer.community.example",
      "gatewayHost": "swarm-gateway.community.example",
-     "gnosisRpcUrl": "https://gnosis-rpc.example"
+     "gnosisRpcUrl": "https://gnosis-rpc.example",
+     "lineMbit": 500
    }
    ```
 
@@ -425,6 +426,21 @@ Do this before the setup program, because the writer first reads the Gnosis chai
    ```
 
    If `sudo` on the server asks for a password, this cannot work from outside. Then log in to the server, run `sudo -v`, run the same block there without `ssh ADMIN@SERVER`, fetch the file with `scp` and delete it on the server.
+
+#### How many people can watch
+
+A viewer needs 1.2 Mbit/s. All viewers together get three quarters of the line, less 40 Mbit/s that the storage writer may use itself, so the site always keeps a quarter.
+
+| `lineMbit` | People at the same time, about |
+| --- | --- |
+| 100 | 20 |
+| 250 | 90 |
+| 500 | 200 |
+| 1000 | 400 |
+
+All Lives and replays on this server count together. The table keeps a fifth in reserve for people who open the page at the same moment. When all places are taken, a player waits and asks again, so the picture can stop for some. The proxy was tested with 200 viewers and a stand-in for the storage. The rest is calculated, and nothing was measured on a real server yet.
+
+To change `lineMbit` later, correct `writer.json` and run the command of step 4 again, but not during a Live.
 
 The writer never stops the site. [Its limits, and what a restart, an upgrade or a lost server does to it](../deploy/bee-writer/README.md#beside-the-site-on-one-server), are on its own page.
 

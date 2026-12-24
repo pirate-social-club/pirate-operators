@@ -30,7 +30,8 @@ PROGRAMS = {
     "bee": "a2a5ab6245100e08fdfaa56d2f75a38b07cb286e5ff3d7fd5143775c48e3bedd",  # 2.8.5, linux-amd64
     "caddy": "a563843e11cbce39c557bd429ebb787d56f49d51d9bbb3292cd9b36b37a60cdf",  # 2.11.9
     "node": "f3432a45b03b2da0d270095fdd8813dc34cbea73f5fc8b18c7a384b7cf9b333a",  # 24.18.1
-    "bee-proxy.mjs": "84943f25d41a18ca6d4117f0b7424a326c96e04ac42d5de7a71989a7d811e4da",
+    "bee-proxy.mjs": "e15dc31ba509baa2f27dddf996e0637358bba5fd33c1a70c8085ea34870ad7db",
+    "viewer-pieces.mjs": "b9d1885a2605044e210fd215e2b7481b0851012add997c7f4d0182b1392552de",
 }
 BEE, TLS, PROXY = "pirate-writer-bee", "pirate-writer-tls", "pirate-writer-proxy"
 PORTS = {BEE: 1633, TLS: 443, PROXY: 17633}
@@ -174,7 +175,7 @@ class Setup(OneServer, BindingFile):
         self.binding_file()
         self.settings("public.json", sites)
         self.put_unit(PROXY, self.proxy_unit(len(sites)))
-        self.start(PROXY, "bee-proxy.mjs", "public.json", "node")
+        self.start(PROXY, "bee-proxy.mjs", "viewer-pieces.mjs", "public.json", "node")
 
     # Programs, node identity and services.
 
@@ -245,7 +246,7 @@ class Setup(OneServer, BindingFile):
     def settings(self, name, sites):
         value = {"writerHost": self.c["writerHost"], "gatewayHost": self.c["gatewayHost"],
                  "batchBindingsFile": str(self.h.bindings / BINDINGS), "deniedBatches": self.c.get("deniedBatches", []),
-                 **({"retainedBatches": self.c["retainedBatches"]} if "retainedBatches" in self.c else {}), "sites": sites}
+                 **({"retainedBatches": self.c["retainedBatches"]} if "retainedBatches" in self.c else {}), "sites": sites, **self.viewers()}
         self.replace(self.etc, name, [(json.dumps(value, indent=2) + "\n").encode()], 0o644, self.root)
 
     def put_unit(self, name, text):
@@ -341,7 +342,7 @@ RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
 """)
 
     def proxy_unit(self, sites):
-        # Each site can hold 16 uploads of 16 MiB in memory.
+        # Each site can hold 16 uploads of 16 MiB in memory. The viewers' pieces take 64 MiB.
         unit = self.unit("Swarm writer proxy", "", f"""User={PROXY}
 Group={PROXY}
 ReadWritePaths={self.h.bindings}
@@ -358,7 +359,7 @@ def load_choices(path):
         data = f.read(16385)
     require(len(data) <= 16384, "choices_invalid")
     c = strict_json(data, "choices_invalid")
-    needed, optional = {"writerHost", "gatewayHost", "gnosisRpcUrl"}, {"sites", "deniedBatches", "retainedBatches", "site"}
+    needed, optional = {"writerHost", "gatewayHost", "gnosisRpcUrl"}, {"sites", "deniedBatches", "retainedBatches", "site", "lineMbit"}
     require(type(c) is dict and needed <= set(c) <= needed | optional, "choices_invalid")
     for name in ("writerHost", "gatewayHost"):
         require(type(c[name]) is str and len(c[name]) <= 253 and DNS.fullmatch(c[name]), "choices_invalid", field=name)
@@ -369,7 +370,10 @@ def load_choices(path):
         # The site's setup hands over the entry of the site, so it cannot be here as well.
         require(type(c["site"]) is str and len(c["site"]) <= 200 and DNS.fullmatch(c["site"]) and "sites" not in c
                 and c["site"] not in (c["writerHost"], c["gatewayHost"]), "choices_invalid", field="site")
-    for name in (optional - {"site"}) & set(c):
+    # Beside a site the viewers must leave it a quarter of the line, so its speed is needed.
+    require(("lineMbit" in c) == ("site" in c) and type(c.get("lineMbit", 100)) is int and 100 <= c.get("lineMbit", 100) <= 100000,
+            "choices_invalid", field="lineMbit")
+    for name in (optional - {"site", "lineMbit"}) & set(c):
         require(type(c[name]) is list, "choices_invalid", field=name)
     return c
 

@@ -876,7 +876,7 @@ class BesideSite(Case):
         (self.small / "caddy").unlink()  # Not needed: the site has its own.
 
     def install(self, host, **change):
-        return iw.Setup(host, {**CHOICES, "site": self.SITE, **change}, self.small).main()
+        return iw.Setup(host, {**CHOICES, "site": self.SITE, "lineMbit": 500, **change}, self.small).main()
 
     def waits(self, host):
         with self.assertRaises(wb.Stop) as caught:
@@ -921,6 +921,19 @@ class BesideSite(Case):
         self.install(host)  # The first command again, now with a known site.
         self.assertNotIn("restart", [call[0] for call in host.calls])
         self.stops("site_entry_invalid", lambda: osv.command(["--site", str(self.entry(host, site="other.example.test"))], host, iw.Setup, iw.load_choices))
+
+    def test_the_viewers_leave_the_site_a_quarter_of_the_line(self):
+        host, path = Beside(fresh()), Path("/tmp/work/choices.json")
+        self.waits(host)
+        self.joined(host)
+        viewers = json.loads((host.etc / "public.json").read_bytes())["viewerMbit"]
+        self.assertEqual(viewers, 335)  # Of 500, with 40 more for Bee itself.
+        for change in ({}, {"lineMbit": 99}, {"lineMbit": 100001}, {"lineMbit": "500"}, {"lineMbit": 500.5}, {"lineMbit": True}):
+            with self.subTest(change):
+                path.write_text(json.dumps({**CHOICES, "site": self.SITE, **change}))
+                self.stops("choices_invalid", lambda: iw.load_choices(path))
+        path.write_text(json.dumps({**CHOICES, "lineMbit": 500}))  # A server of its own has no site to protect.
+        self.stops("choices_invalid", lambda: iw.load_choices(path))
 
     def test_a_server_that_is_too_small_is_refused_before_a_key_exists(self):
         for change, code in (({"memory": 4 * osv.GIB}, "server_too_small"), ({"free": 19 * osv.GIB}, "disk_space_insufficient")):

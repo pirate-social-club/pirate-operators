@@ -10,6 +10,6 @@ echo "started $(date -u +%FT%TZ), $(python3 --version), node $("$node" -v)"
 exec bwrap --unshare-all --uid 0 --gid 0 --cap-add CAP_NET_BIND_SERVICE --cap-add CAP_NET_ADMIN --die-with-parent --ro-bind / / --dev /dev --proc /proc \
   --size 671088640 --tmpfs /tmp --ro-bind "$here" /tmp/package \
   --ro-bind "$node" /tmp/tools/node --ro-bind "$caddy" /tmp/tools/caddy --ro-bind "$bee" /tmp/tools/bee \
-  --ro-bind "$here/bee-proxy.mjs" /tmp/tools/bee-proxy.mjs \
+  --ro-bind "$here/bee-proxy.mjs" /tmp/tools/bee-proxy.mjs --ro-bind "$here/viewer-pieces.mjs" /tmp/tools/viewer-pieces.mjs \
   --chdir /tmp --clearenv --setenv PATH /usr/sbin:/usr/bin:/sbin:/bin --setenv HOME /tmp \
   /usr/bin/python3 -B /tmp/package/test_install_writer.py "$@"
