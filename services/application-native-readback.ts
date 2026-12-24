@@ -29,37 +29,71 @@ export async function nativeApplicationOriginal(env: ApplicationNativeEnv) {
     stored.original_json===nativeCanonical(original),"native_application_original_changed",503);
   return original;
 }
+function frozen<T>(value: T): T {
+  if (value && typeof value === "object" && !Object.isFrozen(value)) {
+    Object.freeze(value);
+    Object.values(value).forEach(frozen);
+  }
+  return value;
+}
+/** Signed texts of this installation, checked once per process. The same text
+ * under the same trust always gives the same answer: no clock and no database
+ * is asked. What the database says is compared in every request. */
+function provedOnce<T>(prove: (...texts: string[]) => Promise<T>) {
+  let last: { texts: string[]; value: T } | undefined;
+  return async (...texts: string[]) => {
+    const known = last;
+    if (known && known.texts.every((text, at) => text === texts[at])) return known.value;
+    const value = frozen(await prove(...texts));
+    last = { texts, value };
+    return value;
+  };
+}
+const provedOriginal = provedOnce(async (raw) => {
+  const original = await web2NativeOriginal(raw);
+  return { original, digest: nativeDigest(original), text: nativeCanonical(original) };
+});
+const provedUpgrade = provedOnce(async (raw, originalRaw) => {
+  const { originalDigest, upgradeDigest, upgrade } = await web2NativeUpgrade(raw, originalRaw!);
+  return { originalDigest, upgradeDigest, generation: upgrade.record.body.generation,
+    releaseSha256: upgrade.releaseSha256, text: nativeCanonical(upgrade) };
+});
 export async function web2ApplicationOriginal(env: ApplicationNativeEnv) {
   insist(env.NATIVE_APPLICATION_ORIGINAL_JSON,"web2_native_original_required",503);
-  const original=await web2NativeOriginal(env.NATIVE_APPLICATION_ORIGINAL_JSON);
+  const {original,digest,text}=await provedOriginal(env.NATIVE_APPLICATION_ORIGINAL_JSON);
   const session=env.DB.withSession("first-primary");
-  // One request for both: every request here costs a synced disk write.
-  const [originals,upgradeTables]=await session.batch([
+  const activeRelease=()=>session.prepare(
+    "SELECT original_digest,generation,upgrade_digest,release_sha256,upgrade_json FROM _pirate_web2_active_release WHERE singleton=1",
+  );
+  const known=()=>[
     session.prepare("SELECT original_digest,original_json FROM native_application_original WHERE singleton=1"),
     session.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name='_pirate_web2_active_release'"),
-  ]);
+  ];
+  // One request for all: every request here costs a synced disk write. An
+  // upgraded site has the table. Where it is missing, the last read fails.
+  const together=env.NATIVE_APPLICATION_UPGRADE_JSON
+    ? await session.batch([...known(),activeRelease()]).catch(()=>undefined) : undefined;
+  const [originals,upgradeTables,actives]=together ?? await session.batch(known());
   const row=originals?.results[0] as {original_digest:string;original_json:string}|undefined;
-  insist(row?.original_digest===nativeDigest(original) && row.original_json===nativeCanonical(original),
+  insist(row?.original_digest===digest && row.original_json===text,
     "web2_native_original_changed",503);
   if (upgradeTables?.results.length) {
-    const active=await session.prepare(
-      "SELECT original_digest,generation,upgrade_digest,release_sha256,upgrade_json FROM _pirate_web2_active_release WHERE singleton=1",
-    ).first<{
+    const active=(actives ? actives.results[0] : await activeRelease().first()) as {
       original_digest:string;
       generation:number;
       upgrade_digest:string;
       release_sha256:string;
       upgrade_json:string;
-    }>();
+    }|null|undefined;
     insist(active,"web2_native_upgrade_changed",503);
     insist(env.NATIVE_APPLICATION_UPGRADE_JSON,"web2_native_upgrade_required",503);
-    const verified=await web2NativeUpgrade(env.NATIVE_APPLICATION_UPGRADE_JSON,env.NATIVE_APPLICATION_ORIGINAL_JSON);
+    const verified=await provedUpgrade(env.NATIVE_APPLICATION_UPGRADE_JSON,env.NATIVE_APPLICATION_ORIGINAL_JSON);
     insist(
       active.original_digest===verified.originalDigest &&
-        active.generation===verified.upgrade.record.body.generation &&
+        active.generation===verified.generation &&
         active.upgrade_digest===verified.upgradeDigest &&
-        active.release_sha256===verified.upgrade.releaseSha256 &&
-        active.upgrade_json===nativeCanonical(verified.upgrade),
+        active.release_sha256===verified.releaseSha256 &&
+        active.upgrade_json===verified.text,
       "web2_native_upgrade_changed",
       503,
     );
