@@ -271,8 +271,11 @@ interface LyricsList {
 }
 const lyricsLists = new Set<LyricsList>();
 const otherLists = (own: LyricsList) => {
-  for (const list of lyricsLists)
-    if (Date.now() - list.alive > LIST_LOST_MS) lyricsLists.delete(list);
+  for (const list of lyricsLists) {
+    const silent = Date.now() - list.alive;
+    // Below zero the clock was set back. A living list is back at its next beat.
+    if (silent < 0 || silent > LIST_LOST_MS) lyricsLists.delete(list);
+  }
   own.alive = Date.now();
   lyricsLists.add(own);
   return [...lyricsLists].filter((list) => list !== own);

@@ -315,7 +315,8 @@ test("many files that no gateway answers for cost a list one short wait, and it 
       transport: () => new Promise<Response>(() => {}),
       contentCache: { read: async (uri: string) => gone.has(uri) ? undefined : copies.get(uri), write: async () => {} },
     } as unknown as Parameters<typeof readableLyrics>[1];
-  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_800_000_000_000 });
+  const clock = (now: number) => t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now });
+  clock(1_800_000_000_000);
   const store = new PublicResultStore({ now: Date.now, unreachable: () => false }),
     list = async () => {
       const started = Date.now();
@@ -337,4 +338,13 @@ test("many files that no gateway answers for cost a list one short wait, and it 
   assert.deepEqual(store.peek("songs:slow"), first.texts);
   gone.clear();
   assert.deepEqual((await list()).texts, all);
+
+  // The first list ends here without giving back its 16 places, as one that the
+  // runtime cuts off does. Then the clock is set back an hour.
+  t.mock.timers.reset();
+  clock(1_800_000_000_000 - 3_600_000);
+  gone.add(posts[30]!.media[0]!.uri);
+  ports.transport = async () => new Response(copies.get(posts[30]!.media[0]!.uri));
+  const after = await readableLyrics([posts[30]] as never, ports).then(([lyrics]) => lyrics?.sourceText);
+  assert.equal(after, all[30]);
 });
