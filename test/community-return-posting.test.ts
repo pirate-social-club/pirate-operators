@@ -125,7 +125,7 @@ async function returnedSite(t: TestContext, { approved = true } = {}) {
     readSpace: async () => ({ device: 1, free: 2 ** 50 }) });
   for (const name of ["state", "keys", "setup"]) await rm(at(name), { recursive: true });
   await openCopy({ copy, privateKeyFile: privateKey, folder: opened });
-  for (const path of ["state/maintenance", "state/data", "state/plans", "state/wizard", "state/service", "state/inputs", "keys", "setup/public"])
+  for (const path of ["state/maintenance", "state/data", "state/plans", "state/wizard", "state/service/service-secrets", "state/inputs", "keys", "setup/public"])
     await mkdir(at(path), { recursive: true, mode: 0o700 });
   await chmod(at("setup"), 0o755); // As setup makes it.
   await placeCommunityReturn({ opened, copySha256: "a".repeat(64), state: at("state"), keys: at("keys"), setup: at("setup") });
