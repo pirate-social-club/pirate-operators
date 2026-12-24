@@ -1677,13 +1677,15 @@ export async function prepareDisposableSong(
     configurationRevision?: number;
     allowsDerivatives?: boolean;
     lyrics?: string;
+    postId?: Hex;
   },
 ) {
   const { audioBytes, authorId } = options;
   const audioPin = await preparePin(audioBytes, "audio/mpeg");
   hosted.pins.set(audioPin.uri, audioBytes);
 
-  const postId = hashText("upgrade-fixture-original-post-4") as Hex;
+  const postId =
+    options.postId ?? (hashText("upgrade-fixture-original-post-4") as Hex);
   const lyrics = createLyrics(
     {
       chainId: 6343,
@@ -1781,13 +1783,12 @@ export async function prepareDisposableSong(
 }
 export type DisposableSong = Awaited<ReturnType<typeof prepareDisposableSong>>;
 
-/** Publish the song's manifest on the community's posts contract. */
-export async function publishDisposableSong(
-  hosted: HostedCommunity,
+/** Send the song's manifest to the community's posts contract. */
+export const sendDisposableSong = (
   publisherWallet: DisposableCommunityHost["publisherWallet"],
   song: DisposableSong,
-) {
-  const hash = await publisherWallet.sendTransaction({
+) =>
+  publisherWallet.sendTransaction({
     to: song.manifest.postsContract,
     data: encodeFunctionData({
       abi: postsAbi,
@@ -1804,6 +1805,14 @@ export async function publishDisposableSong(
       ],
     }),
   });
+
+/** Publish the song's manifest on the community's posts contract. */
+export async function publishDisposableSong(
+  hosted: HostedCommunity,
+  publisherWallet: DisposableCommunityHost["publisherWallet"],
+  song: DisposableSong,
+) {
+  const hash = await sendDisposableSong(publisherWallet, song);
   await hosted.mine([hash]);
   const receipt = await hosted.client.getTransactionReceipt({ hash });
   assert.equal(receipt.status, "success");

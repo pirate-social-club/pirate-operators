@@ -131,6 +131,7 @@ import {
   makeContainerSpec,
   prepareDisposableSong,
   publishDisposableSong,
+  sendDisposableSong,
   restoreWritable,
   seedDisposableSong,
   waitForUpstreamReady,
@@ -1690,6 +1691,30 @@ export async function createBranchBInstallation(
   state.counts = { create: 0, start: 0, stop: 0, rm: 0 };
   await docker.writeState(state);
 
+  /** Further songs with these lyrics, all on the chain when it returns. Many
+   * share a block, because each block moves the chain's clock on by a second. */
+  const publishSongs = async (lyrics: string[]) => {
+    const automine = (on: boolean) =>
+      hosted.client.request({ method: "evm_setAutomine" as never, params: [on] as never });
+    await automine(false);
+    let sent: Hex[] = [];
+    for (const [index, words] of lyrics.entries()) {
+      const more = await prepareDisposableSong(hosted, input.config, {
+        authorId: owner.authorId,
+        audioBytes,
+        configurationRevision: 2,
+        lyrics: words,
+        postId: hashText(`further-song-${index}`) as Hex,
+      });
+      sent.push(await sendDisposableSong(publisherWallet, more));
+      if (sent.length === 50 || index === lyrics.length - 1) {
+        await hosted.mine(sent);
+        sent = [];
+      }
+    }
+    await automine(true);
+  };
+
   return {
     root,
     dirs,
@@ -1731,6 +1756,7 @@ export async function createBranchBInstallation(
     durableScope,
     studyProfileHash,
     freshSafeBlock,
+    publishSongs,
     writeOperation,
     restartControlService,
     reopenJournal,
