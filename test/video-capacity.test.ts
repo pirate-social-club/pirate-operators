@@ -762,6 +762,44 @@ test("videos that stay for good keep no other from its turn, however long a roun
   assert.deepEqual(there, [true, true, false]);
 });
 
+test("a video whose deletion fails waits a day behind the others, with one notice", async (t) => {
+  const f = await videos(t);
+  const posts = [await f.publish("video_one"), await f.publish("video_two"), await f.publish("video_three")]
+    .sort((a, b) => (a.id < b.id ? -1 : 1));
+  const first = posts[0]!, { bucket } = f.ports;
+  const notices: unknown[] = [];
+  t.mock.method(console, "warn", (line: string) => {
+    const { event, mediaId } = JSON.parse(line);
+    notices.push([event, mediaId]);
+  });
+  let broken = true, tries = 0;
+  f.ports.bucket = new Proxy(bucket, {
+    get(real, name) {
+      const value: unknown = Reflect.get(real, name);
+      if (typeof value !== "function") return value;
+      if (name !== "delete") return value.bind(real);
+      return async (keys: string | string[]) => {
+        if (keys === first.renditionKey) {
+          tries++;
+          if (broken) throw Error("storage failed");
+        }
+        return real.delete(keys);
+      };
+    },
+  });
+  const there = () => Promise.all(posts.map(async (post) => !!(await f.media.head(post.renditionKey!))));
+  f.setNow(f.now() + PUBLIC_RETENTION_MS);
+  for (let sweep = 0; sweep < 3; sweep++) await f.service.recover();
+  assert.deepEqual(await there(), [true, false, false]);
+  assert.equal(tries, 1);
+  assert.deepEqual(notices, [["video_local_copy_not_deleted", first.id]]);
+  broken = false;
+  f.setNow(f.now() + 86_400_000);
+  await f.service.recover();
+  assert.deepEqual(await there(), [false, false, false]);
+  assert.equal(notices.length, 1);
+});
+
 // How one slow deletion can hold up the scheduler: each step has a limit of its own,
 // and together they outlast its 30 seconds, or a step is not ended at all.
 test("both questions and the reading of one deletion share one time limit", { timeout: 90_000 }, async (t) => {

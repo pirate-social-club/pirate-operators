@@ -219,8 +219,14 @@ async function trimOne(service: CommunityMedia, due: MediaRecord[]) {
   try {
     await service.ports.bucket.delete(record.renditionKey!);
   } catch {
-    // The next sweep tries again.
-    nextTrim.delete(record.id);
+    // Like any other failed try: again in a day, behind the others.
+    console.warn(
+      JSON.stringify({
+        event: "video_local_copy_not_deleted",
+        mediaId: record.id,
+        uri: record.videoPost!.video.uri,
+      }),
+    );
     return;
   }
   nextTrim.delete(record.id);
