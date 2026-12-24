@@ -206,7 +206,10 @@ export function paymentView({ purchase, last, inFlight, quote }: PaymentState) {
     /** Why only a person can go further, when the service refused. */
     refused: last.kind === "failed" ? last.message : undefined,
     stale: last.kind === "stale",
-    message: message(), failed, recorded: kept,
+    message: message(),
+    /** The service itself says that this price is over and has found no payment. */
+    over: result?.phase === "expired" && message() === messages.expired,
+    failed, recorded: kept,
     tx: purchase.kind === "none" ? undefined : purchase.tx,
     released: purchase.kind === "released",
     ready: result?.phase === "ready" ? result : undefined,

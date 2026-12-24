@@ -186,6 +186,7 @@ export function SongStep(props: {
         fallback={
           <Input
             id="song-track-title"
+            aria-required="true"
             disabled={audioLocked()}
             maxlength={200}
             onInput={(event) => setTitle(event.currentTarget.value)}
@@ -195,6 +196,7 @@ export function SongStep(props: {
       >
         <Textarea
           id="song-track-title"
+          aria-required="true"
           class="min-h-[104px] resize-none text-lg font-semibold [field-sizing:content]"
           disabled={audioLocked()}
           maxlength={200}
@@ -223,6 +225,8 @@ export function SongStep(props: {
       <section>
         <div class="flex items-baseline justify-between gap-3">
           <FieldLabel label="Audio" required />
+          {/* The mark on the label is only drawn. A row without its file refers to this. */}
+          <span hidden id={AUDIO_REQUIRED_ID}>Required</span>
           <Show when={anyEmpty()}>
             <Type as="span" variant="caption" class="mb-2 text-muted-foreground">
               MP3, up to 25 MB
@@ -344,6 +348,8 @@ export function SongStep(props: {
   );
 }
 
+const AUDIO_REQUIRED_ID = "song-audio-required";
+
 /** One of the song's three recordings: its name, its file once there is one,
  * and Add or remove. A saved song's rows offer neither. */
 function AudioRow(props: {
@@ -359,6 +365,7 @@ function AudioRow(props: {
   onRemove: () => void;
 }) {
   let input: HTMLInputElement | undefined;
+  const describedBy = () => props.file || props.attached ? undefined : AUDIO_REQUIRED_ID;
   return (
     <div class="relative flex min-h-16 items-center gap-3 py-2 pe-3 ps-4" data-audio-row={props.name} aria-busy={props.busy ? "true" : undefined}>
       <IconMusicNote aria-hidden="true" class="size-5 shrink-0 text-muted-foreground" />
@@ -376,6 +383,7 @@ function AudioRow(props: {
           fallback={
             // Its area covers the row, so a press anywhere on it chooses the file.
             <IconButton
+              aria-describedby={describedBy()}
               aria-label={`Add ${props.name.toLowerCase()}`}
               class="static after:absolute after:inset-0"
               onClick={() => input?.click()}
@@ -392,6 +400,7 @@ function AudioRow(props: {
       </Show>
       <input
         accept=".mp3,audio/mpeg"
+        aria-describedby={describedBy()}
         aria-label={props.inputLabel}
         class="sr-only"
         disabled={props.locked}

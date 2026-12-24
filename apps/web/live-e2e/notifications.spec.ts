@@ -89,6 +89,27 @@ for (const [name, width, height] of [["phone", 390, 844], ["computer", 1440, 900
     expect(state.events.filter((event) => event.path.endsWith("/claim"))).toEqual([]);
   });
 
+// The rows' links name the community. Way this can fail: the member is known
+// first, and the page says for good that it could not load.
+test("the list waits for a community that is known after the member", async ({ page }) => {
+  const state = await serve(page, true, false, true, "strict-origin", options());
+  let release = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  await page.route(`${origin}/api/public/community`, async (route) => {
+    await held;
+    await route.fallback();
+  });
+  const member = page.waitForResponse(`${origin}/api/session`);
+  await page.goto(origin + "/#/notifications");
+  await (await member).finished();
+  // Time enough for a page that does not wait to ask, and to fail.
+  await page.waitForTimeout(500);
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  expect(state.events.filter((event) => event.path === "/api/notifications")).toEqual([]);
+  release();
+  await expect(page.getByRole("list", { name: "Activity" }).getByRole("listitem")).toHaveCount(items().length);
+});
+
 test("a failed read says so and can be tried again", async ({ page }) => {
   await serve(page, true, false, true, "strict-origin", { ...options(), notifications: [] });
   let down = true;
