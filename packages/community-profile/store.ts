@@ -179,9 +179,8 @@ export class CommunityProfileStore {
     }
     return saved;
   }
-  async page<
-    T extends { manifest: { postId: string }; transactionHash: string },
-  >(
+  /** The stored offset counts pages, not songs: the table ends at 100. */
+  async page<T extends { postId: string; transactionHash: string }>(
     author: string,
     items: readonly T[],
     limit: number,
@@ -195,7 +194,7 @@ export class CommunityProfileStore {
         author,
         profileRevision,
         publications: items.map((item) => [
-          item.manifest.postId,
+          item.postId,
           item.transactionHash,
         ]),
       });
@@ -224,13 +223,13 @@ export class CommunityProfileStore {
       );
       insist(row.expires_at > now, "profile_cursor_expired", 410);
       insist(row.snapshot_hash === snapshot, "profile_activity_changed", 409);
-      offset = row.page_offset;
+      offset = row.page_offset * limit;
       insist(offset > 0 && offset < items.length, "invalid_profile_cursor");
     }
     let nextCursor: string | null = null;
-    if (offset + limit < items.length) {
+    const next = offset / limit + 1;
+    if (next * limit < items.length && next <= 100) {
       const expires = (Math.floor(now / 600_000) + 1) * 600_000;
-      const next = offset + limit;
       await this.db.batch([
         this.db
           .prepare(

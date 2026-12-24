@@ -31,7 +31,7 @@ interface Server {
   fullAnswer?: "waits";
   publisher?: boolean;
   /** A song older than the feed lists. The link to it can also fail once. */
-  olderSong?: "there" | "fails";
+  olderSong?: "there" | "fails" | "slow" | "removed";
 }
 
 let server: Server;
@@ -74,6 +74,11 @@ async function answer(input: RequestInfo | URL): Promise<Response> {
   if (url.pathname === "/api/capabilities")
     return Response.json({ schema: "pirate.community-capabilities/1", signIn: server.signIn, study: true,
       learningServiceMode: "internal", policyVersion: "x" });
+  if (url.pathname.startsWith("/api/public/live/")) return fail(404, "live_broadcast_not_found");
+  if (url.pathname === "/api/public/posts/" + olderId && server.olderSong === "slow")
+    await new Promise<void>((resolve) => { server.release = resolve; });
+  if (url.pathname === "/api/public/posts/" + olderId && server.olderSong === "removed")
+    return fail(404, "public_song_not_found");
   if (url.pathname === "/api/public/posts/" + olderId && server.olderSong)
     return server.olderSong === "fails" ? fail(503, "posts_not_confirmed") : Response.json({
       manifest: { schema: "pirate.community-post/3", postId: olderId, authorId: "0x" + "5".repeat(64), title: "First Tide", language: "en", rating: "general" },
@@ -360,4 +365,46 @@ test("an older song that cannot be read now is not called missing", async () => 
   await open(`/?sing=${olderId}`, { olderSong: "fails" });
   await shows("Couldn’t load this song");
   expect(text()).not.toContain("This isn’t here");
+});
+
+// The page also asks whether the link is a broadcast, and shows that on top of
+// the song page. Neither of the two may call a song gone too early: not while the song is still read, nor after its read failed.
+const askedForBroadcast = () => vi.waitFor(() =>
+  expect(server.reads.some((path) => path.startsWith("/api/public/live/"))).toBe(true), { timeout: 30_000, interval: 100 });
+
+test("a song page link is not gone while an older song is still being read", async () => {
+  await open(`/#song-${olderId}`, { olderSong: "slow" });
+  await askedForBroadcast();
+  await turn(200);
+  expect(text()).not.toContain("This post is gone");
+  server.release!();
+  await shows("First Tide");
+});
+
+test("a song page link to an older song that cannot be read now can be tried again", async () => {
+  await open(`/#song-${olderId}`, { olderSong: "fails" });
+  await askedForBroadcast();
+  await shows("This post could not be loaded here.");
+  await turn(200);
+  expect(text()).not.toContain("This post is gone");
+  // The button goes away while the song is read. If that fails again, the new
+  // one has the focus, so the keyboard does not start from the top of the page.
+  const tryAgain = () => buttons("Try again").find((button) => button.closest("[data-live-watch]"));
+  const first = tryAgain()!;
+  first.focus();
+  first.click();
+  await vi.waitFor(() => {
+    expect(first.isConnected).toBe(false);
+    expect(tryAgain()).toBeDefined();
+    expect(document.activeElement === tryAgain()).toBe(true);
+  }, { timeout: 5_000, interval: 50 });
+  server.olderSong = "there";
+  tryAgain()!.click();
+  await shows("First Tide");
+});
+
+test.each([["removed", "removed"], ["unknown", undefined]] as const)("a song page link to a song that is %s says so", async (_, olderSong) => {
+  await open(`/#song-${olderId}`, { olderSong });
+  await shows("This post is gone");
+  expect(buttons("Try again")).toHaveLength(0);
 });

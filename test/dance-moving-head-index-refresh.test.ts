@@ -1,4 +1,4 @@
-import { publicSongs } from "../services/community-public.ts";
+import { publicAuthorSongs, publicSongs } from "../services/community-public.ts";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
@@ -736,6 +736,36 @@ test("a window with more than 100 songs is indexed in parts that end with a bloc
   assert.equal(f.readCursor()?.next_block, "200");
   assert.equal(f.readCursor()?.checkpoint_hash, f.hashForBlock(199n));
   assert.equal(f.db.sqlite.prepare("SELECT 1 FROM public_post_revisions").all().length, 241);
+});
+
+test("an author's oldest songs are found behind the newest hundred, and only the page is proved", async (t) => {
+  const f = await makeMovingHeadFixture({
+    seedCursor: null,
+    seedPostRow: false,
+    latestBlock: 200n,
+    extraEvents: { kind: 0, count: 130 },
+  });
+  t.after(() => f.close());
+  const withdrawn = dh(1000);
+  f.db.sqlite
+    .prepare("INSERT INTO karaoke_state(key,value) VALUES(?,?)")
+    .run(`publicSong:${f.config.communityId}:${withdrawn}`, JSON.stringify({ withdrawnAt: 1 }));
+
+  const read = async (author: string, take: number) => {
+    let all: string[] = [];
+    const views = await publicAuthorSongs(f.db.asD1(), f.config, f.reads, author, async (songs) => {
+      all = songs.map((song) => song.postId);
+      return all.slice(-take);
+    });
+    return { all, shown: views.map((view) => view.manifest.postId) };
+  };
+  const last = await read(f.post.authorId, 20);
+  assert.equal(last.all.length, 130);
+  assert.ok(!last.all.includes(withdrawn));
+  assert.equal(last.all.at(-1), f.post.postId);
+  assert.deepEqual(last.shown, last.all.slice(-20));
+  assert.equal(f.state.songReads, 20);
+  assert.deepEqual(await read(dh(999), 20), { all: [], shown: [] });
 });
 
 test("a caller-pinned Song read uses the historical height with a newer cursor", async (t) => {
