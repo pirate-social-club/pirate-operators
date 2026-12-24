@@ -1,0 +1,10 @@
+components-feedback-pagestates--signed-out-post computer
+components-feedback-pagestates--signed-out-post wide
+components-feedback-pagestates--signed-out-post phone
+community-flows-song-composer--upload-failed computer
+community-flows-song-composer--upload-failed wide
+community-flows-song-composer--upload-failed phone
+community-flows-management--not-enough-money computer
+community-flows-management--collect-prize computer
+community-flows-management--open-payment-wrong-account computer
+community-flows-management--pay-winners computer
