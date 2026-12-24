@@ -317,7 +317,7 @@ export async function loginVerify(
       AND NOT EXISTS(SELECT 1 FROM learning_settings s WHERE s.account_id=b.account_id AND s.public_results_withdrawn_at IS NOT NULL)
       AND NOT EXISTS(SELECT 1 FROM learning_authorizations r WHERE r.account_id=b.account_id AND r.state='recorded' AND ${counted("r")})
       AND NOT EXISTS(SELECT 1 FROM learning_authorizations r WHERE r.account_id=b.account_id AND r.state='pending'
-        AND (r.relay_requested_at IS NOT NULL OR r.issued_at>?6) AND ${counted("r")})`,
+        AND (r.relay_requested_at IS NOT NULL OR r.issued_at>?6) AND ${counted("r")}) RETURNING 1`,
         )
         .bind(
           signIn.id,
@@ -364,7 +364,8 @@ export async function loginVerify(
   return {
     cookie: cookie(sessionToken),
     csrf,
-    ...(signIn && result[3]!.meta.changes === 1
+    // The row itself: meta.changes also counts what the learning triggers write.
+    ...(signIn && result[3]!.results.length === 1
       ? { authorizationId: signIn.id }
       : {}),
   };
