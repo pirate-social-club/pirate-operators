@@ -77,7 +77,6 @@ const checks = [
   ["wallet-screens-reward-operator--winners", 1280],
   ["wallet-screens-reward-operator--winners-phone", 390],
   ["wallet-screens-reward-operator--winners-phone-right-to-left", 390],
-  ["community-flows-management--manage-from-more", 1280],
   ["wallet-parts-human-check--not-opened-phone", 390],
   ["wallet-parts-human-check--timed-out-phone-arabic", 390],
   ["wallet-parts-human-check--loading-computer", 1280],

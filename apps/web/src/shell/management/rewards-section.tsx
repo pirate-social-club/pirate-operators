@@ -189,7 +189,7 @@ export function RewardsHome(props: RewardsHomeProps) {
 }
 
 const winnerStatus: Record<WinnerStatus, { label: string; class: string }> = {
-  ready: { label: "Ready", class: "text-primary" },
+  ready: { label: "Ready", class: "text-primary-text" },
   paying: { label: "Paying", class: "text-muted-foreground" },
   unclaimed: { label: "Not claimed yet", class: "text-muted-foreground" },
   paid: { label: "Paid", class: "text-success" },
@@ -202,9 +202,14 @@ export function WinnerRow(props: { readonly winner: RewardWinner; readonly actio
     <li class="flex items-center gap-3 py-3">
       <Avatar size="sm" class="size-8 shrink-0" fallback={props.winner.name} fallbackSeed={props.winner.name} />
       <span class="flex min-w-0 flex-1 flex-col">
-        <span class="line-clamp-2 font-medium [overflow-wrap:anywhere]" data-winner-name><bdi>{props.winner.name}</bdi></span>
+        <span class="line-clamp-2 font-medium [overflow-wrap:anywhere]" data-winner-name>
+          {/* "tidewatcher.pirate" goes on at its dot, not at its last letter. */}
+          <bdi>
+            <For each={props.winner.name.split(/(?=\.)/)}>{(part) => <><wbr />{part}</>}</For>
+          </bdi>
+        </span>
         <Show when={props.winner.wallet}>
-          <bdi class="truncate text-sm text-muted-foreground">{props.winner.wallet}</bdi>
+          <span class="truncate text-sm text-muted-foreground"><bdi>{props.winner.wallet}</bdi></span>
         </Show>
       </span>
       <Show
