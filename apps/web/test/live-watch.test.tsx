@@ -307,7 +307,7 @@ test.each(["manifestLoadError", "levelLoadError"])("expiry cancels a pending %s 
   ui.serve({ state: "ended", replayUntilMs: 1 });
   await advance(100);
   expect(ui.attribute("data-live-watch-state")).toBe("expired");
-  expect(ui.host.textContent).toContain("Replay unavailable");
+  expect(ui.host.textContent).toContain("This replay has ended");
   await advance(5_000);
   expect(players).toHaveLength(1);
   expect(players[0]!.destroyed).toBe(true);
@@ -663,6 +663,10 @@ test("tapping for sound sets video.muted to false on the element before calling 
   const ui = await watch();
   const video = ui.video()!;
   expect(video.muted).toBe(true);
+  // Sound is offered once there is a picture.
+  Object.defineProperty(video, "readyState", { configurable: true, get: () => 2 });
+  video.dispatchEvent(new Event("loadeddata"));
+  flush();
   const mutedAtPlay: boolean[] = [];
   ui.play.mockImplementation(function (this: HTMLMediaElement) {
     mutedAtPlay.push(this.muted);

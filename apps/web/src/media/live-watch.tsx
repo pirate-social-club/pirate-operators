@@ -730,7 +730,7 @@ export function LiveWatchPage(props: {
             <Show
               when={state() === "ready" && broadcast() ? broadcast() : undefined}
               fallback={
-                <section class="grid size-full place-items-center px-6 pb-16 text-center">
+                <section class="grid size-full place-items-center px-6 text-center">
                   <Switch>
                     <Match when={shown() === "loading"}>{waitingMark("loadingPost")}</Match>
                     <Match when={state() === "preparing"}>
@@ -817,7 +817,7 @@ export function LiveWatchPage(props: {
                         });
                       for (const event of ["timeupdate", "seeked", "pause"])
                         element.addEventListener(event, noteBehindLive);
-                      for (const event of ["timeupdate", "seeked", "durationchange"])
+                      for (const event of ["loadeddata", "timeupdate", "seeked", "durationchange"])
                         element.addEventListener(event, () => {
                           setDuration(Number.isFinite(element.duration) ? element.duration : 0);
                           if (!held() && !element.seeking) setPosition(element.currentTime);
@@ -841,7 +841,7 @@ export function LiveWatchPage(props: {
                       wide() ? "left-3" : "left-16", !controls() && "pointer-events-none opacity-0",
                     )}
                   >
-                    <Show when={replaying() && !liveEnded()}>
+                    <Show when={replaying() && !liveEnded() && (wide() || !paused())}>
                       <Button class={roundControl} aria-label={t(paused() ? "play" : "pause")} onClick={togglePlay} type="button" variant="ghost">
                         <Drawn d={paused() ? PLAY : PAUSE} class="size-7" />
                       </Button>

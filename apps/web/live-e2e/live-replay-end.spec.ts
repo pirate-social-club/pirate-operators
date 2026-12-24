@@ -174,7 +174,7 @@ test("the replay's line moves by touch and keyboard across the change from Opus 
   // A tap on the picture pauses, and Play goes on.
   await page.touchscreen.tap(195, 300);
   await expect.poll(() => video.evaluate((node: HTMLVideoElement) => node.paused)).toBe(true);
-  await page.getByRole("button", { name: "Play", exact: true }).last().click();
+  await page.getByRole("button", { name: "Play", exact: true }).click();
   await expect.poll(() => video.evaluate((node: HTMLVideoElement) => node.paused)).toBe(false);
 
   // Report, in two presses.
