@@ -119,7 +119,11 @@ test("the feed recovers by itself when the chain replaces the index's saved bloc
     const head = Number(await rpc("eth_blockNumber")),
       searches = f.chain.logSearches.length;
     // An empty block can come back as it was. One with a transaction cannot.
-    await rpc("anvil_reorg", [5, [[{ from: web2Owner.address, to: web2Owner.address, value: "0x0" }, 0]]]);
+    const other = await web2Owner.signTransaction({
+      type: "legacy", chainId: 6343, to: web2Owner.address, value: 0n, gas: 21_000n, gasPrice: 1_000_000_000n,
+      nonce: Number(await rpc("eth_getTransactionCount", [web2Owner.address, "latest"])),
+    });
+    await rpc("anvil_reorg", [5, [[other, 0]]]);
     assert.notEqual(await hashAt(head - 1), (await place()).checkpoint_hash);
     assert.deepEqual(await feed(), [200, []]);
     assert.ok(f.chain.logSearches.slice(searches).includes(BigInt(earlier.next_block)));
