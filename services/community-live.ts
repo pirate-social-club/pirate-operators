@@ -1422,8 +1422,14 @@ export async function communityLiveApi(
       insist(capture && /^segment-[1-9]\d*\.m4s$/.test(path) && segmentTiming(timing), "invalid_live_media", 400);
     const length = Number(request.headers.get("content-length") ?? "0");
     insist(Number.isSafeInteger(length) && length > 0 && length <= 16 * 1024 * 1024, "invalid_live_media", 400);
-    const body = await request.arrayBuffer();
+    // Without room the recording stops here. Only new segments are refused: the
+    // playlist, End and the replay still fit into the reserve.
+    const [body, room] = await Promise.all([
+      request.arrayBuffer(),
+      path.startsWith("segment-") ? mediaRoom(env.COMMUNITY_PIN_SERVICE, context.origin) : undefined,
+    ]);
     insist(body.byteLength === length, "invalid_live_media", 400);
+    insist(room === undefined || room >= length, "live_disk_full", 507);
     const uploadTransport = broadcastTransport(stored, configuredTransport);
     const captureHeader = Number(request.headers.get("x-live-capture-completed-at-ms"));
     const captureCompletedAtMs = Number.isSafeInteger(captureHeader) && captureHeader > 0 ? captureHeader : undefined;
