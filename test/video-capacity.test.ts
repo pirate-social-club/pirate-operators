@@ -762,6 +762,30 @@ test("videos that stay for good keep no other from its turn, however long a roun
   assert.deepEqual(there, [true, true, false]);
 });
 
+// How one slow deletion can hold up the scheduler: each step has a limit of its own,
+// and together they outlast its 30 seconds, or a step is not ended at all.
+test("both questions and the reading of one deletion share one time limit", { timeout: 90_000 }, async (t) => {
+  const f = await videos(t);
+  const post = await f.publish("ordinary_video"), video = f.service.ports.video!;
+  const notices: string[] = [];
+  t.mock.method(console, "warn", (line: string) => notices.push(JSON.parse(line).event));
+  video.pin = async () => {
+    await new Promise((resolve) => setTimeout(resolve, 4_500));
+    return Response.json({ storage: "held" });
+  };
+  video.reads.transport = (request) =>
+    new Promise((_, reject) => {
+      request.signal.addEventListener("abort", () => reject(request.signal.reason), { once: true });
+    });
+  f.setNow(f.now() + PUBLIC_RETENTION_MS);
+  const begun = performance.now();
+  await f.service.recover();
+  const seconds = (performance.now() - begun) / 1000;
+  assert.ok(seconds < 18, `the sweep took ${seconds.toFixed(1)} s`);
+  assert.ok(await f.media.head(post.renditionKey!));
+  assert.deepEqual(notices, ["video_pinned_copy_unreadable"]);
+});
+
 test("a question that nobody waits for any more ends, and a pin that has begun does not", async (t) => {
   const folder = await mkdtemp(join(tmpdir(), "held-"));
   t.after(() => rm(folder, { recursive: true }));

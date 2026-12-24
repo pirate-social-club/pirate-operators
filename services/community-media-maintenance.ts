@@ -157,17 +157,18 @@ async function awaitsOutdatedReceipt(service: CommunityMedia, record: MediaRecor
  * storage must say that it has the file, because a gateway can still answer for
  * one that is gone there, and then the file is read back and compared. The
  * storage is asked again after that, because it can be changed meanwhile, and the
- * copy is deleted at once. A sweep does this for one video and has to end well
- * inside the scheduler's 30 seconds. */
+ * copy is deleted at once. A sweep does this for one video. Both questions and
+ * the reading share one limit, well inside the scheduler's 30 seconds. */
+const TRIM_MS = 15_000;
 const STORAGE_ASK_MS = 5_000;
-const PINNED_READ_MS = 15_000;
 const PINNED_RETRY_MS = 24 * 60 * 60_000;
 /** When a video that was not confirmed may be tried again. */
 const nextTrim = new Map<string, number>();
 const triedAt = (record: MediaRecord) => nextTrim.get(record.id) ?? 0;
 
-async function inStorage(service: CommunityMedia, record: MediaRecord) {
-  const storage = await storageHolds(service, record.videoPost!, AbortSignal.timeout(STORAGE_ASK_MS));
+async function inStorage(service: CommunityMedia, record: MediaRecord, limit: AbortSignal) {
+  const signal = AbortSignal.any([limit, AbortSignal.timeout(STORAGE_ASK_MS)]);
+  const storage = await storageHolds(service, record.videoPost!, signal);
   if (storage === "held") return true;
   console.warn(
     JSON.stringify({
@@ -178,14 +179,13 @@ async function inStorage(service: CommunityMedia, record: MediaRecord) {
   );
   return false;
 }
-async function pinnedCopyReads(service: CommunityMedia, record: MediaRecord) {
+async function pinnedCopyReads(service: CommunityMedia, record: MediaRecord, limit: AbortSignal) {
   const { uri, sha256, byteLength } = record.videoPost!.video;
   try {
     const { transport } = service.ports.video!.reads;
-    const deadline = AbortSignal.timeout(PINNED_READ_MS);
     await fetchPublicIpfs(uri, sha256, byteLength, (request) => {
       const bounded = new Request(request, {
-        signal: AbortSignal.any([request.signal, deadline]),
+        signal: AbortSignal.any([request.signal, limit]),
       });
       return transport ? transport(bounded) : fetch(bounded);
     });
@@ -209,10 +209,11 @@ async function trimOne(service: CommunityMedia, due: MediaRecord[]) {
   const [record] = due.sort((a, b) => triedAt(a) - triedAt(b));
   if (!record) return;
   nextTrim.set(record.id, service.ports.now() + PINNED_RETRY_MS);
+  const limit = AbortSignal.timeout(TRIM_MS);
   if (
-    !(await inStorage(service, record)) ||
-    !(await pinnedCopyReads(service, record)) ||
-    !(await inStorage(service, record))
+    !(await inStorage(service, record, limit)) ||
+    !(await pinnedCopyReads(service, record, limit)) ||
+    !(await inStorage(service, record, limit))
   )
     return;
   try {
