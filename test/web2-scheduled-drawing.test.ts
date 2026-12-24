@@ -177,7 +177,7 @@ async function installation(managed = true, site?: Awaited<ReturnType<typeof web
     const { client, pool, opensAt, deposit } = await installedEvidence(profile, {
       outgoing: async () => [], guard: async () => null,
     } as unknown as RewardChain, cutoffAt);
-    const chain: RewardChain = { ...pool, async confirmedPosition(p) {
+    const chain: RewardChain = { ...pool, balance: async () => "500", async confirmedPosition(p) {
       audits++;
       if (payments.fail) throw Error("payment rpc down");
       return pool.confirmedPosition(p);
