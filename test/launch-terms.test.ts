@@ -33,11 +33,11 @@ test("the terms record has one digest and refuses an incomplete or loose record"
   // Every limit of these terms is small, and each is named with the songs it is enough for.
   assert.deepEqual(warnings.map((line: string) => /^(\S+) is enough for about (\d+) songs/.exec(line)?.slice(1)), [["songs", "2"], ["pinAdds", "3"],
     ["pinBytes", "0"], ["recognitionRequests", "4"], ["postFeeWei", "3"], ["quotas.service", "250"], ["quotas.community", "125"]]);
-  // A thousand of the largest songs with the longest lyrics do not fit into 26,000 MiB.
+  // A thousand songs a day for these ten years, each of the largest size with the longest lyrics, need 98,550,000 MiB.
   const room = async (mib: bigint) => JSON.parse((await record({ ...terms, limits: { ...limits, pinBytes: String(mib * 1024n ** 2n) } })).stdout)
     .warnings.filter((line: string) => line.startsWith("pinBytes"));
-  assert.match((await room(26_000n)).join(), /^pinBytes is enough for about 962 songs/);
-  assert.deepEqual(await room(27_000n), []);
+  assert.match((await room(98_549_999n)).join(), /^pinBytes is enough for about 3649999 songs, fewer than 1000 a day/);
+  assert.deepEqual(await room(98_550_000n), []);
   // People copy the examples, so a site made from one must not stop early.
   for (const [guide, title] of [["docs/BARE-SERVER-GUIDE.md", "### Publishing terms"], ["docs/self-hosting/launch-commands.md", "## Launch terms"]] as const) {
     const example = (await readFile(guide, "utf8")).split(title + "\n")[1]!.split("```json\n")[1]!.split("```")[0]!;

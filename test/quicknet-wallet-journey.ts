@@ -17,6 +17,8 @@ export async function walletJourney(input: {
   cutoffAt: number; state: { now: number }; pool: RewardChain; veryUrls: string[];
   checkPending: (chain: RewardChain, nonce: string) => Promise<void>;
   db: D1Database; profile: RewardsProfile; send: (request: Request, chain: RewardChain, away: boolean) => Promise<Response>;
+  /** How often the Karaoke operator was asked. */
+  probes: () => number;
   /** Set when the community changes its publisher after the claim is accepted. */
   publisherChange?: PublisherChange;
 }) {
@@ -152,6 +154,14 @@ export async function walletJourney(input: {
   assert.equal((await away<RewardWalletView>(learner, "/api/rewards/wallet")).address, learner.wallet);
   const page = await away<{ payments: RewardPayment[] }>(signer, "/api/operator/rewards");
   assert.deepEqual(page.payments, [submitted]);
+  // The list of winners never asks the operator, whether it is there or not.
+  const asked = input.probes();
+  const prizes = async (read: typeof call) => (await read<{ drawings: { winners: { id: string; state: string }[] }[] }>(
+    signer, "/api/operator/rewards/winners")).drawings.flatMap((drawing) => drawing.winners)
+    .find((winner) => winner.id === waiting.credit_id)?.state;
+  assert.equal(await prizes(call), "paying");
+  assert.equal(await prizes(away), "paying");
+  assert.equal(input.probes(), asked);
   assert.deepEqual(await away(signer, path + "/outcome", ack), submitted);
   assert.deepEqual(await away(signer, path + "/reconcile", {}), submitted);
   for (const [user, route, body] of [
@@ -164,6 +174,7 @@ export async function walletJourney(input: {
   const cancelling = await away<RewardPayment>(signer, path + "/dispatch",
     { attemptId: "attempt_group_03", action: "cancel" });
   assert.equal(cancelling.attempts.length, 2);
+  assert.equal(await prizes(away), "finish");
 
   // Only a confirmed guard receipt can turn acknowledgement into payment.
   mined = await minedPaymentGuard({

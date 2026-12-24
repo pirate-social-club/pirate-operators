@@ -28,7 +28,7 @@ SLICE = "piratewriter.slice"
 WATCH, MARK = "pirate-writer-watch", 0x40000000
 OWN_FILES = ("install-writer.py", "writer_binding.py", "one_server.py")
 SITE_KEYS = ("site", "serviceIP", "serviceHash", "feedOwner", "origin")
-LONG = "The first synchronization usually takes 3 to 10 minutes."
+LONG = "The first synchronization can take 20 minutes."
 
 # needrestart restarts every service that uses a library which an update replaced.
 RULES_FILE, RULES = "51-pirate-writer.conf", """\
