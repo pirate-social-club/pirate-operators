@@ -704,6 +704,7 @@ test("a link opens a song older than the list, the list goes on at its end, and 
   expect(new Set(await rows.evaluateAll((all) => all.map((row) => row.getAttribute("data-community-post")))).size).toBe(141);
   await expect(rows.last()).toContainText(harness.authorDisplayName);
   await expect(page.locator("[data-list-end]")).toHaveCount(0);
+  await expect(page.getByRole("link", { name: /^More songs on/ })).toHaveCount(0);
 
   // Still in this list, and no longer at the community.
   const state = page.locator("[data-public-post-state]");
@@ -756,6 +757,58 @@ test("a link to a song in a later format leads to the community's own site", asy
   await page.locator("main a[data-action='open-canonical-song']").click();
   await page.waitForURL(`${harness.canonicalOrigin}/#song-${harness.postId}`);
   await expect(page.locator(`[data-community-post="${harness.postId}"]`)).toContainText(harness.songTitle);
+
+  const violations = await watcher.readViolations();
+  expect(violations.pageErrors).toEqual([]);
+  expect(violations.cspViolations).toEqual([]);
+  await context.close();
+});
+
+// Ways this can fail: nothing is said, it is said for every song left out, it
+// stands in the wrong place, or a later page has no part in it. The lists are
+// stand-ins made from the real song.
+test("the list says once, where the newest one is missing, that songs were left out", async ({ browser }) => {
+  const context = await browser.newContext({ ignoreHTTPSErrors: true, viewport: { width: 390, height: 844 } });
+  const page = await context.newPage();
+  const watcher = watchBrowser(page);
+  await watcher.attachCspListener();
+  await harness.publishFixtureSong();
+  const read = async (path: string) => (await context.request.get(harness.canonicalOrigin + path)).json();
+  const feed = await read("/api/feed"), real = await read(`/api/public/posts/${harness.postId}`);
+  const idOf = (n: number) => "0x" + n.toString(16).padStart(64, "0");
+  let later: number[] = [];
+  const listed = (...numbers: number[]) => numbers.map((n) => ({
+    ...real, audioUrl: `/api/public/posts/${idOf(n)}/audio`,
+    manifest: { ...real.manifest, postId: idOf(n), schema: later.includes(n) ? "pirate.community-post/5" : real.manifest.schema },
+  }));
+  const headers = { "access-control-allow-origin": "*" };
+  await page.route("**/api/feed", (route) =>
+    route.fulfill({ headers, json: { ...feed, posts: listed(1, 2, 3, 4), older: idOf(4) } }));
+  await page.route("**/api/public/songs?after=*", (route) => route.fulfill({ headers, json: {
+    schema: "pirate.community-songs/1", communityId: harness.communityId, posts: listed(5, 6, 7), next: null } }));
+  const more = page.getByRole("link", { name: `More songs on ${new URL(harness.canonicalOrigin).host}`, exact: true });
+  const shown = async () => (await page.locator("main [data-community-post], main a[data-action='open-canonical-home']")
+    .evaluateAll((all) => all.map((one) => one.getAttribute("data-community-post") ?? "more")))
+    .map((id) => id === "more" ? id : Number(BigInt(id)));
+  for (const [left, expected] of [
+    [[3, 4, 6], [1, 2, "more", 5, 7]],
+    [[1], ["more", 2, 3, 4, 5, 6, 7]],
+    [[5, 7], [1, 2, 3, 4, "more", 6]],
+    [[1, 2, 3, 4, 5, 6, 7], ["more"]],
+    [[], [1, 2, 3, 4, 5, 6, 7]],
+  ] as [number[], (number | "more")[]][]) {
+    later = left;
+    await page.goto("about:blank");
+    await page.goto(`${harness.mirrorOrigin}/`);
+    await expect(page.getByText("Loading community…")).toHaveCount(0);
+    await expect(async () => {
+      await page.evaluate(() => scrollTo(0, document.body.scrollHeight));
+      await expect(page.locator("[data-list-end]")).toHaveCount(0, { timeout: 500 });
+    }).toPass();
+    expect(await shown(), `left out: ${left}`).toEqual(expected);
+    if (left.length) await expect(more).toHaveAttribute("href", `${harness.canonicalOrigin}/#/`);
+  }
+  expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(0);
 
   const violations = await watcher.readViolations();
   expect(violations.pageErrors).toEqual([]);
