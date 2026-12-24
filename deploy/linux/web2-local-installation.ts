@@ -1351,7 +1351,7 @@ export async function createWeb2Installation(
       plan: nativeCanonical({ schema: "pirate.web2-native-application-original/1", record,
         release: selected.applicationRelease, trust: selected.trust, durableScope: release.graph.durableScope }),
       // verifyInstalledRelease compared this file with the signed release.
-      migrationPlan: JSON.parse(await readFile(release.graph.migrationPlanFile, "utf8")) as ReturnMigrationPlan,
+      migrationPlan: async () => JSON.parse(await readFile(release.graph.migrationPlanFile, "utf8")) as ReturnMigrationPlan,
       transactions: async (address) => chain.client.getTransactionCount({ address: address as Hex }),
       async assertStopped() {
         await lease.assertHeld();
