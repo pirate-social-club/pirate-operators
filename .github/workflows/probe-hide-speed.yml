@@ -1,0 +1,131 @@
+name: probe-hide-speed
+on:
+  push:
+    branches: ['probe/hide-speed-*-20261224']
+permissions:
+  contents: read
+jobs:
+  types:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - &checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - &node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            apps/web/package-lock.json
+            apps/community-wizard/package-lock.json
+      - &deps
+        run: |
+          npm ci --ignore-scripts & a=$!
+          npm ci --ignore-scripts --prefix apps/web & b=$!
+          npm ci --ignore-scripts --prefix apps/community-wizard & c=$!
+          wait $a; wait $b; wait $c
+      - name: Bundle digests
+        run: |
+          cat > digests.ts <<'EOF'
+          import { buildManagedWeb2WorkerBundle, MANAGED_WEB2_WORKER_ENTRIES } from "./harness/managed-package.ts";
+          import { hashText } from "./packages/community/common.ts";
+          for (const { kind, entry } of MANAGED_WEB2_WORKER_ENTRIES) {
+            const text = (await buildManagedWeb2WorkerBundle(entry)).outputFiles![0]!.text;
+            console.log("DIGEST", kind, hashText(text), text.slice(-120));
+          }
+          EOF
+          node digests.ts
+          rm digests.ts
+      - run: npm run typecheck
+        if: always()
+      - run: npm run typecheck --prefix apps/web
+        if: always()
+      - run: node_modules/.bin/tsc --noEmit
+        if: always()
+        working-directory: apps/community-wizard
+      - run: npm run check
+        if: always()
+        working-directory: apps/community-wizard
+  root:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: removal
+            tests: test/managed-worker-bundle-pins.test.ts test/public-clips-across-revisions.test.ts
+          - name: reuse
+            tests: test/public-clip-reuse.test.ts test/public-slow-chain.test.ts test/video-failed-notification.test.ts test/dance-verdict-return.test.ts
+          - name: media
+            tests: $(ls test/community-media*.test.ts) test/community-video-publication.test.ts test/video-pin-recovery.test.ts test/video-capacity.test.ts test/dance-media-integration.test.ts
+    steps:
+      - *checkout
+      - *node
+      - uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.9.0
+      - *deps
+      - run: forge build
+      - run: npm run build --prefix apps/community-wizard
+      - run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy ffmpeg
+      - env:
+          TEST_SHARD: 1/1
+          TESTS: ${{ matrix.tests }}
+        run: |
+          sudo --preserve-env=PATH,HOME,TEST_SHARD,TESTS unshare --net bash -c '
+            set -euo pipefail
+            ip link set lo up
+            TMPDIR="$(mktemp -d)"
+            PIRATE_TEST_RUN_PARENT="$(mktemp -d /run/pirate-root-tests.XXXXXXXX)"
+            export TMPDIR PIRATE_TEST_RUN_PARENT
+            node --require=./harness/ci/miniflare-sync-wait.cjs --test --test-concurrency=2 $(eval echo "$TESTS")
+          '
+  # The new tests over the source without the repair. This job is meant to fail.
+  control:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - *checkout
+      - *node
+      - uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.9.0
+      - *deps
+      - run: forge build
+      - run: npm run build --prefix apps/community-wizard
+      - run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy ffmpeg
+      - run: git checkout fb7d1e51 -- packages services
+      - env:
+          TEST_SHARD: 1/1
+          TESTS: test/public-clips-across-revisions.test.ts
+        run: |
+          sudo --preserve-env=PATH,HOME,TEST_SHARD,TESTS unshare --net bash -c '
+            set -euo pipefail
+            ip link set lo up
+            TMPDIR="$(mktemp -d)"
+            PIRATE_TEST_RUN_PARENT="$(mktemp -d /run/pirate-root-tests.XXXXXXXX)"
+            export TMPDIR PIRATE_TEST_RUN_PARENT
+            node --require=./harness/ci/miniflare-sync-wait.cjs --test --test-concurrency=2 $(eval echo "$TESTS")
+          '
+  page:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - *checkout
+      - *node
+      - *deps
+      - working-directory: apps/web
+        run: |
+          npx playwright install --with-deps chromium
+          npm run test:components
+          npm run build:live
+          npx playwright test --config playwright.live.config.ts notifications.spec.ts
