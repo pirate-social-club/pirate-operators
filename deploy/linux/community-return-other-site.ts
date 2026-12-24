@@ -1,4 +1,4 @@
-import { resolve4, resolve6 } from "node:dns/promises";
+import dns from "node:dns/promises";
 import { connect as openTls, checkServerIdentity } from "node:tls";
 
 /** Whether a machine other than this one still answers as the community. It finds
@@ -19,7 +19,7 @@ async function publicAddresses(hostname: string) {
     if (["ENODATA", "ENOTFOUND"].includes(error.code ?? "")) return [];
     throw Error("community_return_address_unread");
   };
-  return (await Promise.all([resolve4(hostname).catch(none), resolve6(hostname).catch(none)])).flat();
+  return (await Promise.all([dns.resolve4(hostname).catch(none), dns.resolve6(hostname).catch(none)])).flat();
 }
 /** Another customer can have the old address by now. Only a certificate for this
  * hostname makes an answer the community's, valid or expired. */
