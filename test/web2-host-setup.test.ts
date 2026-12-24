@@ -359,6 +359,15 @@ test("speech units that upgrades had raised come back beside the signed limits",
   assert(!("speechDailyUnits" in (await plain.compose({}, { speechUnits: raised })).provision.bindingPolicyBody));
 });
 
+// Ways to fail: lessons of a returned site name a release that its policy does not; a
+// first setup gets no release or another one than its own.
+test("a returned site keeps the learning release of the lost one", async t => {
+  const { compose } = await composed(t, ["study", "dance"]), learningRelease = h("7");
+  const release = async (facts: Partial<HostFacts>) =>
+    (await compose({}, facts)).provision.bindingPolicyBody.privatePracticeTemplate!.learning!.releaseHash;
+  assert.deepEqual([await release({ returning: true, learningRelease }), await release({})], [learningRelease, h("1")]);
+});
+
 // Ways to fail: a used site must first refill the first amount; a return asks for more than
 // a first setup did; a first setup asks for less than the services file says.
 test("a return asks the publisher for enough to post, and a first setup for the first amount", async t => {

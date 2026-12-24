@@ -64,6 +64,8 @@ export interface HostFacts {
   redirect?: HnsRedirectTls;
   /** The amounts that upgrades of a community that comes back had raised. */
   speechUnits?: SpeechRaises;
+  /** The `releaseHash` that the lost site ran with. Its lessons can be opened only with the same one. */
+  learningRelease?: string;
   /** This community comes back from a copy, so its publisher has paid for posts already. */
   returning?: true;
   /** The Swarm writer on this same server, as its own installer reported it. */
@@ -294,7 +296,7 @@ export async function composeHost(input: {
     learning = fields(row.learning, ["contract", "paymentToken", "speechAdmission"]);
     practice.learning = {
       study: has("study"), karaoke: has("karaoke"), contract: address(learning.contract),
-      releaseHash: bootstrap.artifactDigest, speechAdmission: speechLimits(learning.speechAdmission, identities.communityId),
+      releaseHash: facts.learningRelease ?? bootstrap.artifactDigest, speechAdmission: speechLimits(learning.speechAdmission, identities.communityId),
       speechBudget: { service: "operator", className: "SpeechBudget" },
       karaokeOperator: {
         service: "operator", address: identities.addresses.operator, issuerAddress: publisher,

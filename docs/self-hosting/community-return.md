@@ -17,7 +17,7 @@ You need:
 - a copy, and the private key that opens it;
 - the same release as on the lost server. The sending command below prints its commit as `release`, or `null` if the copy does not name it. Bring the community back first and upgrade it afterwards;
 - the choices file of the first setup, with the new server's address;
-- the same `services.json` as on the lost server, unchanged. Setup does not compare it with the copy. With another file the community could come back with other rules or limits, and nothing would say so. Do not write speech units into it that an upgrade raised: setup takes those from the copy and shows them as `speechUnits` under `names_returned`;
+- the same `services.json` as on the lost server, unchanged. Setup does not compare it with the copy. With another file the community could come back with other rules or limits, and nothing would say so. Do not write speech units into it that an upgrade raised: setup takes those from the copy and shows them as `speechUnits` under `names_returned`. The speech limits in it must stay exactly as they were, because every Study lesson names them. With others, no lesson that was begun before can go on, and earlier Study results are not shown;
 - the services of the site as they were, at the same addresses. The signing site is asked by setup, and the owner signs the new plan there. The publishing Worker, with its database, queue and secrets, puts the permission to publish in force again. The recognition Worker, with its database, bucket, queue and the queue's subscription, checks new songs. Never remove any of them while the community exists, also not after the server is lost;
 - the registration Worker and its database. Keep them too. If the Worker is gone, setup says `registration_service_silent` and goes on, because the community is registered already;
 - the recognition binding file and the provider's access key, for the same project as before. Setup asks for the key again;
@@ -81,6 +81,8 @@ After a power cut the Wizard opens again. Continue there.
 Nobody can post when the site starts, and Study, Karaoke and Dance are off. Keep the Wizard's page open until it says that the community is live. It first puts the owner's permission to publish in force again. If the community used Study, Karaoke or Dance, it then looks on the chain for what the owner approved for them and switches them on again. The owner signs nothing more for this.
 
 Study, Karaoke and Dance come back only if the chain still names the contract, the owner and the settings that are in the copy. If one of them is different, the Wizard cannot make the new plan and answers `install_current_authority_changed`. The site then does not start at all. Practice that was switched on after the copy was made is such a case, so use the newest copy.
+
+Members go on with the Study lessons that were half finished in the copy. For this, setup takes from the copy the release that the site was first installed with, as every upgrade does. The owner does not sign that value: the community's own issuer signed it, before the loss and again now. A site that was upgraded and then returned with an earlier version of setup has the wrong value for good. There a half-finished lesson says that it cannot be opened again and offers a new one.
 
 ## 5. The owner starts what is on hold
 

@@ -42,6 +42,13 @@ async function copiedPolicy(opened: string) {
 /** The speech units that upgrades raised. Setup's own files know only the first ones. */
 export const copiedSpeechUnits = async (opened: string) => policySpeechUnits((await copiedPolicy(opened)).policy);
 
+/** The release that the site had first. Upgrades keep it, because every lesson and
+ * result of Study names a digest that contains it. */
+export async function copiedLearningRelease(opened: string) {
+  const { policy } = await copiedPolicy(opened);
+  return (policy.privatePractice ?? policy.privatePracticeTemplate)?.learning?.releaseHash;
+}
+
 export async function copiedNames(opened: string): Promise<CopiedNames> {
   const { trust, policy, ensAdmissionFile } = await copiedPolicy(opened), redirect = policy.ingress?.hnsRedirect;
   return {

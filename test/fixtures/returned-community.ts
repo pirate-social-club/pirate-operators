@@ -41,6 +41,15 @@ export async function recordRelease(db: DatabaseSync, plan: ReturnMigrationPlan)
   db.prepare("INSERT INTO _pirate_web2_schema VALUES(1,?)").run(manifestSha256);
 }
 
+/** The practice settings that setup's `composeHost` makes for a site that comes back. The
+ * services file gives the same ones again, but the release is this one, unless the copy names another. */
+export function composedPractice(policy: Web2RuntimeBindingPolicy, placed: { learningRelease?: string }) {
+  const composed = structuredClone(policy);
+  for (const { learning } of [composed.privatePractice, composed.privatePracticeTemplate].filter((row) => row !== undefined))
+    if (learning) learning.releaseHash = placed.learningRelease ?? policy.bootstrapArtifactDigest;
+  return composed;
+}
+
 const FOLDERS = ["data", "plans", "admission", "wizard", "inputs"];
 
 /** Returns the policy that setup makes on the new server. It names the new
@@ -91,9 +100,10 @@ export async function returnToNewServer(site: {
   await put(policy.graph.probePlanFile, probes);
   const copySha256 = "a".repeat(64);
   await put(join(opened, "copy-sha256"), copySha256 + "\n"); // The receiving script does it.
-  assert("placed" in await placeHostReturn({ opened, copySha256, state: root, keys: join(root, "keys"), setup: join(root, "setup"),
-    hostname: site.hostname, serverIpv4: "127.0.0.9", oldServer: "127.0.0.4", migrationPlan: policy.graph.migrationPlanFile }));
-  const now = Date.now(), body: Web2RuntimeBindingPolicy = { ...policy, target, issuedAt: now - 60_000, expiresAt: now + 86_400_000,
+  const placed = await placeHostReturn({ opened, copySha256, state: root, keys: join(root, "keys"), setup: join(root, "setup"),
+    hostname: site.hostname, serverIpv4: "127.0.0.9", oldServer: "127.0.0.4", migrationPlan: policy.graph.migrationPlanFile });
+  assert("placed" in placed);
+  const now = Date.now(), body: Web2RuntimeBindingPolicy = { ...composedPractice(policy, placed), target, issuedAt: now - 60_000, expiresAt: now + 86_400_000,
     hostFingerprint: canonicalDigest({ machineId: (await readFile("/etc/machine-id", "utf8")).trim(), daemonId: target.daemonId,
       installationId: policy.installationId, stateRoot: target.stateRoot }) };
   await put(join(root, "provision.json"), { bindingPolicyBody: body });
