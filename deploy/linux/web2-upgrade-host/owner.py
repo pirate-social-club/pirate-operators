@@ -60,7 +60,8 @@ class Approved(Names, Copy):
             say(status="owner_page_opening", readThisFile=access, attempt=attempt, next="The page is being prepared until this file exists. It holds the SSH command and the link for the owner.")
             waiting = Stop("awaiting_owner_approval", 3, readThisFile=access, attempt=attempt)
             try:
-                done = self.h.page_tool("serve", str(page), pin, check=False)
+                with self.h.updates.on(self.h.hold_updates):
+                    done = self.h.page_tool("serve", str(page), pin, check=False)
             except KeyboardInterrupt:
                 raise waiting from None
             if done.returncode == 2:  # Closed before the owner approved.

@@ -18,6 +18,15 @@ export function asksWhichAccount(address: string): boolean {
 export function rememberSignIn(address: string) {
   keep(address.toLowerCase());
 }
+/** For a session signed in before the address was kept. It never replaces what
+ * is kept, a sign-out included: another tab's read can be answered after it. */
+export function rememberSession(address: string) {
+  try {
+    if (localStorage.getItem(KEY) === null) rememberSignIn(address);
+  } catch {
+    /* Without storage sign-in never asks. */
+  }
+}
 /** Not for a session that merely ended. */
 export function forgetSignIn() {
   keep(SIGNED_OUT);

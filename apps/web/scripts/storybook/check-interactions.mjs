@@ -81,6 +81,7 @@ const checks = [
   ["live-flows-broadcast--desktop-preview", 1280],
   ["live-flows-broadcast--desktop-live", 1280],
   ["live-flows-broadcast--desktop-ended", 1280],
+  ["live-flows-storage-payment--host-shares-link", 390],
   ["live-flows-storage-payment--submitted-after-reload", 390],
   ["live-flows-storage-payment--mined-receipt", 390],
   ["live-flows-storage-payment--reverted-receipt", 390],
