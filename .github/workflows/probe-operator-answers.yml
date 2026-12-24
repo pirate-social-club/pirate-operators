@@ -1,0 +1,44 @@
+name: Probe operator answers
+on:
+  push:
+    branches: [probe/operator-answers-20261224]
+permissions:
+  contents: read
+jobs:
+  root:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: "24", cache: npm }
+      - run: |
+          npm ci --ignore-scripts
+          npm ci --ignore-scripts --prefix apps/web
+          npm ci --ignore-scripts --prefix apps/community-wizard
+      - run: npx tsc --noEmit
+      - name: As the root tests, without a network
+        run: |
+          smoke() { sudo --preserve-env=PATH,HOME unshare --net bash -c 'ip link set lo up; node --experimental-transform-types --test --test-reporter=tap test/operator-tools-smoke.test.ts'; }
+          smoke | tee good.tap
+          grep -qx '# pass 3' good.tap
+          grep -qx '# skipped 1' good.tap
+          sed -i 's/,"needed":\["--copy".*"--site"\]//' test/operator-tools-smoke.test.ts
+          git diff --stat
+          smoke > old.tap || true
+          grep -E '^(not )?ok|^# (pass|fail)' old.tap
+          grep -qx '# fail 1' old.tap
+          grep -q '^not ok .*from the checkout' old.tap
+  tools:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0, persist-credentials: false }
+      - uses: actions/setup-node@v4
+        with: { node-version: "24.18.1" }
+      - uses: foundry-rs/foundry-toolchain@v1
+        with: { version: v1.9.0, cache: false }
+      - run: harness/ci/build-release.sh tools f8068ff3d140becdd05c4fba21efb383a479c31e --trial
+      - if: always()
+        run: grep -E '^(not )?ok|^# (pass|fail|skipped)' /artifacts/smoke.tap
