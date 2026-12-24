@@ -22,6 +22,10 @@ const DAY_MS = 86_400_000;
 /** Telegram repeats an update for a day at most. */
 const FINISHED_MS = 7 * DAY_MS;
 const PAGE = 100;
+/** Lessons that go at one alarm. Each part asks the chain about the clock anew. */
+const STEP = 20;
+const NEXT_STEP_MS = 60_000;
+const ASK_AGAIN_MS = 300_000;
 const NEXT = "cleanup-at";
 
 /** Lets a member's message in between two pages. */
@@ -95,10 +99,13 @@ const gradable = (store: TelegramJournal) =>
   }).length;
 
 /** Call at every alarm. It works once a day and always leaves the next alarm.
+ * What goes here cannot be brought back, so `clockConfirmed` has to hold the
+ * server's clock against the chain first. While it throws, nothing goes.
  * `work` is one round of the bot's own work, when it is connected. */
 export async function telegramCleanup(
   storage: Pick<DurableObjectStorage, "sql" | "transactionSync"> &
     TelegramAlarmStorage,
+  clockConfirmed: () => Promise<unknown>,
   work?: () => Promise<unknown>,
 ) {
   const store = new TelegramSqlJournal(storage),
@@ -115,6 +122,12 @@ export async function telegramCleanup(
       await work();
       left = gradable(store);
     }
+  try {
+    await clockConfirmed();
+  } catch {
+    // The site's minute job asks the same and tells the operator.
+    return schedule(Date.now() + ASK_AGAIN_MS);
+  }
   const now = Date.now();
   const unavailable = async (): Promise<never> => {
     throw new Error("telegram_cleanup_reads_nothing");
@@ -124,13 +137,17 @@ export async function telegramCleanup(
     {} as TelegramCatalogPort,
     { perUserDailySpeech: 1, maxOpenLessons: 1 },
   );
-  while (
-    telegramTrialRetention(trial, bot.value.communityId, PAGE).scanned === PAGE
-  )
+  let left = STEP;
+  for (;;) {
+    const page = telegramTrialRetention(trial, bot.value.communityId, PAGE, left);
+    left -= page.erased;
+    if (left <= 0 || page.scanned < PAGE) break;
     await pause();
-  await deleteFinished(store, now);
-  store.set(NEXT, now + DAY_MS);
-  await schedule(now + DAY_MS);
+  }
+  if (left > 0) await deleteFinished(store, now);
+  const next = now + (left > 0 ? DAY_MS : NEXT_STEP_MS);
+  store.set(NEXT, next);
+  await schedule(next);
   // An expired recording gives its reserved speech back.
   if (hasWaitingTelegramWork(storage)) await schedule(now + 1000);
 }

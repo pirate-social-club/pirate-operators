@@ -4507,9 +4507,11 @@ export class TelegramSignupFreeStateImplementation {
   };
   private readonly ctx: DurableObjectState;
   private readonly env: CommunityEnv;
-  constructor(ctx: DurableObjectState, env: CommunityEnv) {
+  private readonly provided?: CommunityDependencies;
+  constructor(ctx: DurableObjectState, env: CommunityEnv, provided?: CommunityDependencies) {
     this.ctx = ctx;
     this.env = env;
+    this.provided = provided;
   }
   private async composeWith(input: {
     botId: string;
@@ -4847,7 +4849,11 @@ export class TelegramSignupFreeStateImplementation {
   async alarm() {
     try {
       const connected = await this.work();
-      await telegramCleanup(this.ctx.storage, connected?.alarm);
+      // The minute job's own question, also while no bot is connected.
+      await telegramCleanup(this.ctx.storage, async () => {
+        const ports = this.provided ?? dependencies(this.env);
+        await freshAuthority(ports, ports.deployment ?? deploymentProfile(this.env))();
+      }, connected?.alarm);
       this.#failedAlarms = 0;
     } catch (error) {
       const pause = Math.min(60_000, 1000 * 2 ** this.#failedAlarms++);

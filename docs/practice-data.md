@@ -4,7 +4,7 @@ The service behind Study and Karaoke has a store of its own, apart from the site
 
 The site's minute job asks the service for one step of the clean-up (`services/practice-cleanup.ts`). A step takes at most twenty takes and twenty lessons and finds them by index. It starts with the site, waits while an upgrade is not finished, and needs nothing from the operator. If a step fails, the operator sees it in the notifications, with the reason.
 
-Deleted practice data cannot be brought back, so a step runs only when the site has just read the chain and its newest safe block agrees with the server's clock. While the chain is out or the clock is wrong, the data therefore stays longer than thirty days, and goes by itself afterwards.
+Deleted practice data cannot be brought back, so a step runs only when the site has just read the chain and its newest safe block agrees with the server's clock. While the chain is out or the clock is wrong, the data therefore stays longer than thirty days, and goes by itself afterwards. The Telegram bot's own store follows the same rule, at most twenty lessons a minute.
 
 ## Karaoke
 

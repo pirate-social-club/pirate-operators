@@ -29,9 +29,12 @@ export function telegramTrialRetention(
   trial: TelegramTrialLessons,
   communityId: string,
   limit = 50,
+  /** Stops after this many lessons. The next call goes on behind them. */
+  most = limit,
 ) {
   telegramCheck(
-    Number.isSafeInteger(limit) && limit > 0 && limit <= 100,
+    Number.isSafeInteger(limit) && limit > 0 && limit <= 100 &&
+      Number.isSafeInteger(most) && most > 0,
     "telegram_retention_limit_invalid",
   );
   const grants = trial.grants,
@@ -45,10 +48,13 @@ export function telegramTrialRetention(
   const cursorKey = `retention-cursor:${communityId}`,
     cursor = store.get<string>(cursorKey);
   const rows = store.entries<TelegramTrialRecord>("trial:", limit, cursor);
-  let erased = 0,
+  let scanned = 0,
+    erased = 0,
     recoveryHeld = 0,
     handlesErased = 0;
   for (const row of rows) {
+    if (erased === most) break;
+    scanned++;
     if (
       row.value.historyDeletedAt !== null ||
       row.value.actor.communityId !== communityId
@@ -187,11 +193,12 @@ export function telegramTrialRetention(
       erased++;
     });
   }
-  if (rows.length === limit) store.set(cursorKey, rows.at(-1)!.key);
+  if (rows.length === limit || scanned < rows.length)
+    store.set(cursorKey, rows[scanned - 1]!.key);
   else store.delete(cursorKey);
   const copies = telegramCopyRetention(grants, communityId, limit);
   return {
-    scanned: rows.length,
+    scanned,
     erased: erased + copies.linkedErased,
     recoveryHeld,
     handlesErased: handlesErased + copies.handlesErased,
