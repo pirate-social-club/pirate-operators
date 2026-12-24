@@ -71,7 +71,7 @@ export function tasks(oneAtATime?: boolean): readonly RewardTask[] {
         { id: "nightowl", name: "nightowl.pirate", amount: "$30", status: "ready" },
         { id: "wavemaker", name: "wavemaker.pirate", amount: "$30", status: "ready" },
         { id: "tidewatcher", name: "tidewatcher.pirate", amount: "$30", status: "unclaimed" },
-        { id: "loop", name: "loop.pirate", amount: "$30", status: "on_hold" },
+        { id: "loop", name: "loop.pirate", amount: "$30", status: "unclaimed" },
         { id: "reef", name: "reef.pirate", amount: "$20", status: "paid" },
         { id: "kelp", name: "kelp.pirate", amount: "$20", status: "expired" },
       ],

@@ -18,6 +18,7 @@ const walletEn = {
   networkAction:
     "Could not reach the community. Check your connection and try again.",
   scanTooSoon: "Try again in a minute.",
+  nextScan: "Next scan in {time}.",
   stepFailed: "This step could not complete. Refresh to check again.",
   palmLinkIncomplete:
     "This palm verification link is incomplete. Press Claim to start again.",
@@ -43,8 +44,6 @@ const walletEn = {
   notPaidLine: "The community pays each prize by hand.",
   notConfirmed: "Not confirmed yet",
   notConfirmedLine: "The payment may already be on its way.",
-  cannotClaim: "Can’t claim",
-  cannotClaimLine: "Your palm is linked to another account.",
   expired: "Expired",
   entered: "Entered",
   notEntered: "Not entered",
@@ -85,6 +84,7 @@ const walletAr: MessageCatalog<WalletStatusKey> = {
   networkAction:
     "تعذّر الوصول إلى المجتمع. تحقّق من اتصالك وحاول مرة أخرى.",
   scanTooSoon: "حاول مرة أخرى بعد دقيقة.",
+  nextScan: "المسح التالي بعد {time}.",
   stepFailed: "تعذّر إكمال هذه الخطوة. حدّث المحفظة للتحقّق مرة أخرى.",
   palmLinkIncomplete:
     "رابط التحقّق براحة اليد غير مكتمل. اضغط على «المطالبة» للبدء من جديد.",
@@ -111,8 +111,6 @@ const walletAr: MessageCatalog<WalletStatusKey> = {
   notPaidLine: "يدفع المجتمع كل جائزة يدوياً.",
   notConfirmed: "لم تتأكد بعد",
   notConfirmedLine: "قد تكون الدفعة في طريقها إليك.",
-  cannotClaim: "لا يمكن المطالبة بها",
-  cannotClaimLine: "راحة يدك مرتبطة بحساب آخر.",
   expired: "انتهت مهلتها",
   entered: "مشارك",
   notEntered: "غير مشارك",

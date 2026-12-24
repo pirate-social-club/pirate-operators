@@ -115,6 +115,14 @@ function walletActionNotice(
   };
 }
 
+/** The seconds that the server asks to wait before the next scan, or 0. */
+function scanWait(error: unknown): number {
+  const { code, retryAfterSeconds } = (error ?? {}) as { code?: unknown; retryAfterSeconds?: unknown };
+  return code === "reward_scan_too_soon" && Number.isSafeInteger(retryAfterSeconds)
+    ? Math.max(0, Number(retryAfterSeconds))
+    : 0;
+}
+
 function isTerminalClaimUnavailableError(error: unknown): boolean {
   if (!error || typeof error !== "object") return false;
   const status = "status" in error ? error.status : undefined;
@@ -334,6 +342,23 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     setQr("");
     setScanProblem(problem);
     setPromptCreditId(creditId);
+  }
+  /** Says how long, and asks for the code when that is over. The line is read
+   * aloud when it changes, so it changes at each full ten seconds only. */
+  function waitForScan(creditId: string, seconds: number, serial: number) {
+    endScan(creditId, "tooSoon");
+    const until = Date.now() + seconds * 1000;
+    const step = () => {
+      if (!currentVerification(serial)) return;
+      const left = Math.ceil((until - Date.now()) / 1000);
+      if (left <= 0) return void verify(creditId);
+      const time = new Intl.NumberFormat(locale === "ar" ? "ar" : "en", {
+        style: "unit", unit: "second", unitDisplay: "long",
+      }).format(left);
+      setNotice(walletStatusMessage(locale, "nextScan", { time }), true);
+      timer = setTimeout(step, (left % 10 || 10) * 1000);
+    };
+    step();
   }
   /** The server calls a refused scan expired too, but then before its time. */
   const endedBy = (next: VerificationIntent): ScanProblem =>
@@ -703,6 +728,11 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
             if (!currentVerification(serial) || rewardAuthorityLost(error))
               throw error;
             if (!existing) {
+              const seconds = scanWait(error);
+              if (seconds) {
+                waitForScan(creditId, seconds, serial);
+                return;
+              }
               if (!(error instanceof Error && error.message === CODE_TIMEOUT_NOTICE))
                 throw error;
               endScan(creditId, "noCode");
@@ -827,9 +857,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     history.replaceState(null, "", "/wallet");
     await refreshWallet(() => currentVerification(serial));
     if (!currentVerification(serial)) return;
-    if (outcome.outcome === "subject_conflict")
-      setLocalizedNotice("cannotClaimLine");
-    else if (outcome.outcome === "expired")
+    if (outcome.outcome === "subject_conflict" || outcome.outcome === "expired")
       setLocalizedNotice("rewardUnavailable");
   }
   /** Claims one prize. Its state is read again before anything is said about it. */
@@ -980,6 +1008,8 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     },
     dismissClaimPrompt() {
       if (!active()) return;
+      // A wait for the next scan ends with its sheet.
+      clearTimeout(timer);
       if (verifyingCreditId()) {
         invalidateVerification();
         ++busySerial;
