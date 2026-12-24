@@ -17,6 +17,7 @@
 // fixture's chain never grows, so a feed read before the post would move the
 // song index past the block that is to hold it.
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { catalogObligation } from "../packages/community/catalog-outbox.ts";
 import { loadJob } from "../packages/community/publication-store.ts";
@@ -34,6 +35,9 @@ test("a posted song shows and plays while its catalogue entry is open, and nothi
     authorId = (await db.prepare("SELECT author_id FROM media_submissions WHERE post_id=?")
       .bind(intent.postId).first<string>("author_id"))!,
     refreshes: Promise<unknown>[] = [];
+  // The author's page reads profiles, whose tables this fixture leaves out.
+  const profiles = await readFile(new URL("../apps/community-wizard/infra/migrations/0019_community_profiles.sql", import.meta.url), "utf8");
+  await db.batch(profiles.replace(/--[^\n]*/g, "").split(";").map((sql) => sql.trim()).filter(Boolean).map((sql) => db.prepare(sql)));
   // The answer a site keeps between readers, beside the route that keeps none.
   const kept = {
     store: createPublicResults(), communityId: configuration.communityId, db, reads,
