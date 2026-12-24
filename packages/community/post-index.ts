@@ -198,10 +198,12 @@ export async function syncPublicPosts(
   const restarted = { caughtUp: false, restarted: true, head };
   let cursor = await loadCursor(db, profile);
   // The log search waits: it must start at a place that is on the chain. And
-  // only the right contract's chain may move the saved place.
-  const [, kept] = await together([
+  // only the right contract's chain may move the saved place. The head's hash is
+  // read before any search: while it stays, so does every block below it.
+  let [, kept, newest] = await together([
     checkPostsDeployment(client, profile, current, head),
     cursorOnChain(client, cursor),
+    client.getBlock({ blockNumber: head }),
   ]);
   if (!kept) {
     cursor = await placeOnChain(db, client, profile, current.communityId, cursor);
@@ -219,7 +221,7 @@ export async function syncPublicPosts(
         toBlock: to,
         strict: true,
       }),
-      client.getBlock({ blockNumber: to }),
+      to === head ? newest : client.getBlock({ blockNumber: to }),
     ]);
     // Video revisions share the contract but never enter the song index.
     let songs = logs.filter((log) => log.args.kind === 0);
@@ -293,7 +295,11 @@ export async function syncPublicPosts(
           ),
       );
     }
-    insist(checkpoint.hash, "public_index_block_unavailable", 503);
+    insist(
+      checkpoint.hash && newest.hash,
+      "public_index_block_unavailable",
+      503,
+    );
     writes.push(savePlace(db, scanKey(profile), to, checkpoint.hash));
     let earlier = cursor?.earlier ?? null;
     const behind = from - 1n - EARLIER_BLOCKS;
@@ -307,10 +313,15 @@ export async function syncPublicPosts(
       writes.push(savePlace(db, earlierKey(profile), behind, hash));
       earlier = (behind + 1n).toString();
     }
-    // The saved block once more: if it was replaced since the check above, its new
-    // songs are not on this page, and the new checkpoint would hide that for good.
+    // Both once more. If the saved block or one of this page was replaced
+    // meanwhile, its new songs may not be among these, and the new checkpoint
+    // would hide that for good.
+    const unchanged = await together([
+      cursorOnChain(client, cursor),
+      onChain(client, head, newest.hash),
+    ]);
     if (
-      !(await cursorOnChain(client, cursor)) ||
+      unchanged.includes(false) ||
       !(await writeFrom(db, profile, cursor, writes))
     ) {
       // Or another reader moved the cursor first, forward or back.
@@ -320,7 +331,11 @@ export async function syncPublicPosts(
         "public_index_progress_changed",
         503,
       );
-      if (!(await cursorOnChain(client, cursor)))
+      [kept, newest] = await together([
+        cursorOnChain(client, cursor),
+        client.getBlock({ blockNumber: head }),
+      ]);
+      if (!kept)
         cursor = await placeOnChain(db, client, profile, current.communityId, cursor);
       if (!cursor) return restarted;
       from = BigInt(cursor.next_block);

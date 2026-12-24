@@ -4,7 +4,7 @@
 // song that outlives its block, a song published again that is not shown, a
 // withdrawn song that comes back, a kept list that ends during the repair, and a
 // repair that reads everything since the last song again. Also a block replaced
-// between its check and the read of the next ones, whose song would be missing.
+// between two reads of one check, whose song would be missing for good.
 import assert from "node:assert/strict";
 import test from "node:test";
 import { keccak256, type Hex } from "viem";
@@ -117,6 +117,23 @@ test("the feed recovers by itself when the chain replaces the index's saved bloc
     assert.ok(replaced);
     assert.equal(Number((await row(newer))!.block_number), saved, "it is in the replaced block, not after it");
     await replaceFrom(saved);
+    assert.deepEqual(await feed(), [200, []]);
+  });
+
+  await t.test("so does one replaced between the search for songs and the read of its hash", async () => {
+    await rpc("evm_mine");
+    const saved = Number((await place()).next_block) - 1,
+      last = Number(await rpc("eth_blockNumber")) - 1;
+    assert.equal(last, saved + 1);
+    let replaced = false;
+    f.chain.afterNextSearch(BigInt(last), BigInt(last), async () => {
+      await rpc("anvil_reorg", [2, [[signed, 0]]]);
+      replaced = true;
+    });
+    assert.deepEqual(await feed(), [200, [newer]]);
+    assert.ok(replaced);
+    assert.equal(Number((await row(newer))!.block_number), last, "it is in the replaced block, not after it");
+    await replaceFrom(last);
     assert.deepEqual(await feed(), [200, []]);
   });
 
