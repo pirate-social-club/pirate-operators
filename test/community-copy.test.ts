@@ -5,6 +5,7 @@ import { once } from "node:events";
 import { createWriteStream, existsSync, rmSync } from "node:fs";
 import { chmod, chown, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, truncate, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { setTimeout as pause } from "node:timers/promises";
 import { Writable } from "node:stream";
 import { DatabaseSync } from "node:sqlite";
 import { basename, join } from "node:path";
@@ -12,10 +13,12 @@ import { test, type TestContext } from "node:test";
 import { Miniflare } from "miniflare";
 import { copyWriter, readPublicKey } from "../deploy/linux/community-copy-format.ts";
 import { clearCopyWork, writeCommunityCopy } from "../deploy/linux/community-copy.ts";
-import type { CopiedSite } from "../deploy/linux/community-copy-checks.ts";
+import { damagedTogether, type CopiedSite } from "../deploy/linux/community-copy-checks.ts";
 import { policyFiles } from "../deploy/linux/community-copy-files.ts";
 import { renderFullNativeConfig } from "../deploy/linux/full-native-config.ts";
 import { signRecord } from "../deploy/linux/installed-records.ts";
+import { hostEnsName } from "../deploy/linux/web2-host-ens-name.ts";
+import { prepareHostEns } from "../deploy/linux/web2-host-ens-setup.ts";
 import { createHostIdentities, createRedirectLeaf } from "../deploy/linux/web2-host-keys.ts";
 import type { Web2RuntimeBindingPolicy } from "../deploy/linux/web2-runtime-binding.ts";
 import { createKey, openCopy, pull, runCopyCommand } from "../harness/community-copy.ts";
@@ -23,6 +26,7 @@ import { hashJson } from "../packages/community/common.ts";
 import { directoryInstanceId } from "../packages/community/shared-identity.ts";
 import { privateKeyToAccount } from "viem/accounts";
 import { siteAddresses, siteIssuer, siteKeys } from "./fixtures/site-keys.ts";
+import * as ensSite from "./fixtures/web2-host-ens.ts";
 
 const SITE = "community-example";
 const root = join(import.meta.dirname, "..");
@@ -730,6 +734,64 @@ test("a copy names a server certificate, key or identities that do not belong to
   assert.deepEqual((await notComplete({ ...about, origin: "https://other.example.test" })).map(row => row.object), [record]);
 });
 
+// Ways to fail: the Wizard is just writing a record that it made empty, or the disk is full or fails for
+// a moment, and a healthy site is called damaged or gets no copy; what was not checked passes as whole.
+test("a record that is just being written, or a disk that fails, does not make a healthy site damaged", async t => {
+  const { folder } = await smallSite(t), hex = (digit: string) => "0x" + digit.repeat(64);
+  const selection = "state/wizard/web2-signing-selection.json";
+  const text = JSON.stringify({ schema: "pirate.web2-signing-sidecar/1", selection: { selectionDigest: hex("1") }, custodyBindingDigest: hex("2"),
+    authorization: {}, accepted: null, attachmentPending: false, attachment: null });
+  await put(folder, { [selection]: "" });
+  // The free room is asked for the second time right before the files are read.
+  let asked = 0, writing: Promise<void> | undefined;
+  const { done, opened } = await copyAndOpen(folder, async () => {
+    if (++asked === 2) writing = pause(300).then(() => writeFile(join(folder, selection), text));
+    return { device: 1, free: 2 ** 50 };
+  });
+  await writing;
+  assert.deepEqual(done.notComplete, []);
+  assert.equal(await readFile(join(opened, selection), "utf8"), text);
+
+  // A folder that cannot be written stands for a full disk. One that comes back stands for a passing error.
+  const work = join(folder, "work"), check = (body: string) => damagedTogether(new Map([[selection, Buffer.from(body)]]), work, {} as never, undefined, false);
+  assert.deepEqual(await check(text), { damaged: new Set(), unchecked: new Set([selection]), nameless: undefined });
+  const back = pause(300).then(() => mkdir(work, { mode: 0o700 }));
+  assert.deepEqual(await check(text), { damaged: new Set(), unchecked: new Set(), nameless: undefined });
+  await back;
+  assert.deepEqual(await check("{}"), { damaged: new Set([selection]), unchecked: new Set(), nameless: undefined });
+  assert.deepEqual(await readdir(work), []);
+});
+
+// Ways to fail: the .eth name of a copy that is called good comes back without its key, so the name goes
+// dark; the file of an older page is blamed or accepted; a site without a name is asked for one.
+test("a copy names the signed file of the .eth name if a return would not find it whole", async t => {
+  const { folder, notComplete } = await smallSite(t), f = await ensSite.ensHost(t);
+  const page = await prepareHostEns(f.request, request => hostEnsName(request, async () => ({ kind: "none" })));
+  assert(page.state === "ready");
+  const good = await readFile(page.admissionFile, "utf8"), object = "keys" + page.admissionFile.slice(f.at("keys").length);
+  const about = { installationId: ensSite.installationId, origin: "https://" + ensSite.hostname };
+  const configured = "/srv/site/" + object, sha256 = createHash("sha256").update(good).digest("hex");
+  const eth = async (policy: { ensMirrorAdmissionSha256?: string }, more: { configured?: string } = {}) =>
+    (await notComplete({ ...about, ens: { trust: f.trust, policy: { ...about, ...policy }, ...more } })).filter(row => /admission/.test(row.object)).map(row => row.object);
+  assert.deepEqual(await eth({}), [], "a site without a name");
+  // The policy names the digest. An older one does not, and then the service's own file counts.
+  for (const [policy, more] of [[{ ensMirrorAdmissionSha256: sha256 }, { configured }], [{}, { configured }]] as const) {
+    assert.deepEqual(await eth(policy, more), [object], "it is gone");
+    await put(folder, { [object]: good, "keys/ens/0f/admission.json": "{}" });
+    assert.deepEqual(await eth(policy, more), []);
+    for (const damaged of ["", good.replace(ensSite.hostname, "b.community.example")]) {
+      await put(folder, { [object]: damaged });
+      assert.deepEqual(await eth(policy, more), [object]);
+    }
+    await rm(join(folder, object));
+  }
+  const byDefault = "state/wizard/web2-ens-mirror-admission.json";
+  await put(folder, { [byDefault]: good });
+  assert.deepEqual(await eth({}), []);
+  await put(folder, { [byDefault]: good.slice(0, -9) });
+  assert.deepEqual(await eth({}), [byDefault]);
+});
+
 // Ways to fail: the answer is longer than what the pulling machine keeps, so it cannot be read and the
 // new copy is deleted, just when media is lost; the short answer hides a file that the site needs.
 test("a copy of a site that lost thousands of files arrives, with all of them named inside", { timeout: 120_000 }, async t => {
@@ -852,7 +914,13 @@ test("a copy of an approved site names what is missing for posting", async t => 
     assert.deepEqual(await notComplete(), told(path));
     await put(folder, { [path]: path === credential ? "c".repeat(43) : "{}" });
   }
-  for (const path of [credential, request, proof]) await take(path);
+  // The proof shows that the site was approved.
+  await take(inputs);
+  assert.deepEqual(await notComplete(), told(inputs));
+  await take(proof);
+  assert.deepEqual(await notComplete(), [], "a request alone waits for the owner");
+  await put(folder, { [inputs]: "{}" });
+  for (const path of [credential, request]) await take(path);
   assert.deepEqual(await notComplete(), told(credential, request, proof));
   await put(folder, { [agent]: agentWith({}) });
   assert.deepEqual(await notComplete(), [], "installed by hand");

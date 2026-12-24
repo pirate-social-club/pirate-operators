@@ -18,8 +18,8 @@ const MAX = 16 * 1024 ** 2;
 async function main([site = "", service = "", keys = "", setup = "", publicKey = ""]: string[]) {
   if (!SITE.test(site) || ![service, keys, setup].every(path => path.startsWith("/")) || !publicKey) throw new CopyRefused("copy_arguments_invalid");
   const { trust } = await readPrivateJSON<{ trust: TrustAnchor }>(service, MAX);
-  const { bindingPolicy, wizard, managedInputsFile, managedInputsTrust } = await readPrivateJSON<{ bindingPolicy: SignedRecord<Web2RuntimeBindingPolicy>;
-    wizard?: { policy?: unknown }; managedInputsFile?: string; managedInputsTrust?: TrustAnchor }>(
+  const { bindingPolicy, wizard, managedInputsFile, managedInputsTrust, ensMirrorAdmissionFile } = await readPrivateJSON<{ bindingPolicy: SignedRecord<Web2RuntimeBindingPolicy>;
+    wizard?: { policy?: unknown }; managedInputsFile?: string; managedInputsTrust?: TrustAnchor; ensMirrorAdmissionFile?: string }>(
     join(dirname(service), "service-secrets/backend.json"), MAX);
   const policy = verifyRecord(bindingPolicy, trust), { target: { stateRoot: state }, graph } = policy;
   // A store elsewhere would be missing from the copy without a word.
@@ -34,6 +34,7 @@ async function main([site = "", service = "", keys = "", setup = "", publicKey =
   });
   return writeCommunityCopy({ site, publicKey: readPublicKey(publicKey), out: process.stdout, state, keys, setup, steps,
     policy: policyFiles(policy), about: { installationId: policy.installationId, origin: policy.origin, wizardPolicy: wizard?.policy,
+      ens: { trust, policy, ...(ensMirrorAdmissionFile ? { configured: ensMirrorAdmissionFile } : {}) },
       ...(managedInputsFile && managedInputsTrust ? { approval: { managedInputsFile, inputsTrust: managedInputsTrust } } : {}) } });
 }
 

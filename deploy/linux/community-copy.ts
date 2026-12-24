@@ -11,7 +11,7 @@ import { createHash, createPrivateKey, createPublicKey, type Hash, type KeyObjec
 import type { Writable } from "node:stream";
 import { backup, DatabaseSync } from "node:sqlite";
 import { AGENT, APPROVED_INPUTS, asksForApproval, databaseBytes, NEEDED_TO_POST, NOT_OURS, notOurs, DATABASES, FILES, leftOutReason, NEEDED_KEYS, NEEDED_RECORDS, RENEWED, type CopyRoot } from "./community-copy-files.ts";
-import { damagedTogether, READ_ALONE, reads, TOGETHER, type CopiedSite } from "./community-copy-checks.ts";
+import { damagedTogether, ENS_ADMISSION, READ_ALONE, reads, TOGETHER, type CopiedSite } from "./community-copy-checks.ts";
 import { copyWriter, databaseWhole, REPORT } from "./community-copy-format.ts";
 import { returnedJournal } from "./community-return-files.ts";
 import { privateDirectory } from "./backend-state.ts";
@@ -345,8 +345,10 @@ export async function writeCommunityCopy(input: {
         if (attempt === 5 || (error as Error).message !== "copy_source_changed") throw error;
         continue;
       }
+      // The Wizard makes some of its records empty and writes them right after.
+      if (!body.length && attempt < 5 && name.startsWith("state/wizard/")) { await pause(250); continue; }
       if (key && !keyWhole(key, body)) throw new CopyRefused("copy_key_damaged", { path: name });
-      for (const id of [name, path]) if (compared.has(id)) bytes.set(id, body);
+      for (const id of [name, path]) if (compared.has(id) || ENS_ADMISSION.test(id)) bytes.set(id, body);
       if (READ_ALONE.some(([pattern, read]) => pattern.test(name) && !reads(() => read(body, identities)))) unread.add(name);
       if (AGENT.test(name)) attended ||= asksForApproval(body);
       await writer.file(name, body.length, [body]);
@@ -434,14 +436,18 @@ export async function writeCommunityCopy(input: {
       if (renewed)
         notComplete.push({ object: "publishing permission", reason: "it was renewed, and a return cannot bring such a site back yet" });
       const there = (name: string) => files.some(row => row.name === name) && !removed.some(row => row.path === name);
-      if (attended && there(APPROVED_INPUTS)) for (const object of NEEDED_TO_POST) if (!there(object))
+      // Only an approved site that setup made has the proof. A request alone still waits for the owner.
+      if (attended && there(APPROVED_INPUTS) || there(NEEDED_TO_POST[2]!)) for (const object of [APPROVED_INPUTS, ...NEEDED_TO_POST]) if (!there(object))
         notComplete.push({ object, reason: "it is missing on the server, and nobody can post without it" });
       if (!registrationReads(bytes.get(REGISTRATION)))
         notComplete.push({ object: REGISTRATION, reason: "it is damaged or names no finished registration, and a return stops without one" });
       for (const object of unread) notComplete.push({ object, reason: "it is damaged, and a return stops with it" });
-      for (const object of await damagedTogether(bytes, work, identities, input.about, renewed))
+      const { damaged, unchecked, nameless } = await damagedTogether(bytes, work, identities, input.about, renewed);
+      for (const object of damaged)
         if (!notComplete.some(row => row.object === object))
           notComplete.push({ object, reason: "it is damaged, and a site that comes back would not start or could not post with it" });
+      for (const object of unchecked) notComplete.push({ object, reason: "it could not be checked, so pull again" });
+      if (nameless) notComplete.push({ object: nameless, reason: "it is missing or damaged, and a return cannot bring the .eth name back with its key" });
       // Setup makes this key once. A new one needs a new record at the name.
       if (handshake) {
         const named = (path: string) => path.startsWith(keys + "/") ? "keys" + path.slice(keys.length) : path;

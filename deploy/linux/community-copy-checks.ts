@@ -3,8 +3,9 @@
  * reads it there. Nothing here refuses a copy. */
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { setTimeout as pause } from "node:timers/promises";
 import { createWeb2ActivationJournal } from "../../apps/community-wizard/server/web2-activation-setup.ts";
 import { savedEnsMirror } from "../../apps/community-wizard/server/web2-ens-mirror.ts";
 import { createWeb2Journal } from "../../apps/community-wizard/server/web2-journal.ts";
@@ -13,6 +14,7 @@ import { savedTelegramState } from "../../apps/community-wizard/server/web2-tele
 import { parsePolicyDocument } from "../../packages/community/hosted-enrollment.ts";
 import { APPROVED_INPUTS, NEEDED_TO_POST } from "./community-copy-files.ts";
 import { CHANGED, returnedActivation, returnedHost, returnedPublishing } from "./community-return-files.ts";
+import { copiedEnsAdmission, type EnsAdmission } from "./community-return-names.ts";
 import { refusedApproval, type AttendedGate } from "./web2-attended-import.ts";
 import { certificateFits, requireHostIdentities, requireServerCertificate, requireServiceCredential, type HostIdentities } from "./web2-host-keys.ts";
 import { web2HostIssuerPublic } from "./web2-host-issuer.ts";
@@ -24,6 +26,8 @@ export interface CopiedSite {
   wizardPolicy?: unknown;
   /** Where the key service looks for the owner's approval, and whose signature it asks for. */
   approval?: AttendedGate;
+  /** How the signed file of the .eth name is found. */
+  ens?: EnsAdmission;
 }
 
 const WIZARD = "state/wizard/", ORIGINAL = "web2-wizard-original.json", INITIALIZED = "web2-wizard-initialized.json",
@@ -34,6 +38,9 @@ const CREDENTIAL = NEEDED_TO_POST[0]!, IDENTITIES = "setup/public/identities.jso
 /** The files that are read together. */
 export const TOGETHER = new Set([...[ORIGINAL, INITIALIZED, ACTIVATION, SELECTION, ...SIGNING].map(name => WIZARD + name),
   AUTHORITY, CERTIFICATE, KEY, IDENTITIES, APPROVED_INPUTS, ...NEEDED_TO_POST]);
+
+/** The signed file of the .eth name. It holds no key. */
+export const ENS_ADMISSION = /^(state\/wizard\/web2-ens-mirror-admission|keys\/ens\/[^/]+\/admission)\.json$/;
 
 const json = (body: Buffer) => JSON.parse(body.toString("utf8")) as unknown;
 export const reads = (use: () => unknown) => { try { use(); return true; } catch { return false; } };
@@ -52,12 +59,40 @@ export const READ_ALONE: [name: RegExp, read: (body: Buffer, identities: HostIde
   [/^state\/inputs\/upstream-ca\.crt$/, (body, identities) => assert(authorityWhole(body, identities))],
 ];
 
-/** The damaged ones among the files that are read together. `files` holds their
- * bytes as they went into the copy. `work` is a private folder of this copy: the
+/** Lays files in a private folder and lets the site's own reader open it there. A full disk or a
+ * passing error looks like a refusal to some readers, so a refusal counts only twice, and only
+ * while the folder can be written and read. Undefined if nothing can be said. */
+async function opens<T>(work: string, files: [name: string, body: string | Buffer][], open: (directory: string) => Promise<T>) {
+  for (let refused = 0, attempt = 1; attempt <= 4; attempt++) {
+    if (attempt > 1) await pause(250);
+    let directory: string | undefined;
+    try {
+      directory = await mkdtemp(join(work, "read-"));
+      for (const [name, body] of files) {
+        await mkdir(dirname(join(directory, name)), { recursive: true, mode: 0o700 });
+        await writeFile(join(directory, name), body, { mode: 0o600, flag: "wx" });
+      }
+      const answer = await open(directory).then(value => ({ value }), () => undefined);
+      if (answer) return answer;
+      await writeFile(join(directory, "probe"), "probe", { mode: 0o600 });
+      for (const [name] of files) await readFile(join(directory, name));
+      if (++refused === 2) return { refused: true as const };
+    } catch { /* Tried again. */ } finally {
+      // The copy removes its whole work folder in the end.
+      if (directory) await rm(directory, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+  return undefined;
+}
+
+/** The damaged ones among the files that are read together, and those that could not be
+ * checked. `files` holds their bytes as they went into the copy. `work` is a private folder of this copy: the
  * Wizard's own readers take a folder, so its records are laid there. No key is. */
 export async function damagedTogether(files: ReadonlyMap<string | undefined, Buffer>, work: string,
   identities: HostIdentities, site: CopiedSite | undefined, renewed: boolean) {
-  const damaged = new Set<string>();
+  const damaged = new Set<string>(), unchecked = new Set<string>();
+  /** The signed file of the .eth name, if a return would not find it whole. */
+  let nameless: string | undefined;
   const certificate = files.get(CERTIFICATE), key = files.get(KEY), authority = files.get(AUTHORITY);
   // A damaged authority is named above, and says nothing about the certificate.
   if (certificate && authority && authorityWhole(authority, identities) && !reads(() => requireServerCertificate(certificate, authority, identities.hostname))) damaged.add(CERTIFICATE);
@@ -66,16 +101,14 @@ export async function damagedTogether(files: ReadonlyMap<string | undefined, Buf
 
   /** As the first start finds them: the return has changed some. */
   async function starts(names: string[], open: (directory: string) => Promise<unknown>) {
-    const directory = await mkdtemp(join(work, "read-"));
-    try {
-      for (const name of names) {
-        const body = files.get(WIZARD + name), change = CHANGED["wizard/" + name];
-        let text: string | Buffer | undefined = body;
-        try { if (body && change) text = JSON.stringify(change(body.toString("utf8"))); } catch { return false; }
-        if (text !== undefined) await writeFile(join(directory, name), text, { mode: 0o600, flag: "wx" });
-      }
-      return await open(directory).then(() => true, () => false);
-    } finally { await rm(directory, { recursive: true, force: true }); }
+    const laid: [string, string | Buffer][] = [];
+    for (const name of names) {
+      const body = files.get(WIZARD + name), change = CHANGED["wizard/" + name];
+      try { if (body) laid.push([name, change ? JSON.stringify(change(body.toString("utf8"))) : body]); } catch { return false; }
+    }
+    const answer = await opens(work, laid, open);
+    if (!answer) unchecked.add(WIZARD + names.at(-1)!);
+    return !answer || !("refused" in answer);
   }
   const there = (name: string) => files.has(WIZARD + name);
   // An address that Pirate's own service gave out needs that service's keys here. Such a site is not made by setup.
@@ -105,5 +138,16 @@ export async function damagedTogether(files: ReadonlyMap<string | undefined, Buf
     const names = { credential: CREDENTIAL, request: NEEDED_TO_POST[1]!, proof: NEEDED_TO_POST[2]!, record: APPROVED_INPUTS };
     for (const part of refusedApproval(site.approval, site.installationId, { credential, request, proof, record })) damaged.add(names[part]);
   }
-  return damaged;
+
+  // The .eth name itself is in another file, but the label of its key is only in the signed one.
+  if (site?.ens) {
+    const { ens } = site, own = [...files].filter((row): row is [string, Buffer] => ENS_ADMISSION.test(row[0] ?? ""));
+    const answer = await opens(work, own, directory => copiedEnsAdmission(directory, ens));
+    const page = ens.configured?.match(/\/ens\/[^/]+\/admission\.json$/)?.[0];
+    const file = page ? "keys" + page : ens.configured?.endsWith("/wizard/web2-ens-mirror-admission.json") === false ? ens.configured
+      : WIZARD + "web2-ens-mirror-admission.json";
+    if (!answer) unchecked.add(file);
+    else if ("refused" in answer || answer.value && !answer.value.ensConfig) nameless = file;
+  }
+  return { damaged, unchecked, nameless };
 }
