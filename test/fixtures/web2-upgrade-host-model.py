@@ -23,6 +23,8 @@ LINUX = Path(__file__).resolve().parents[2] / "deploy/linux"
 sys.path.insert(0, str(LINUX / "web2-upgrade-host"))
 import account  # noqa: E402
 import base  # noqa: E402
+import clean  # noqa: E402
+import download  # noqa: E402
 import host  # noqa: E402
 import owner  # noqa: E402
 import prepare  # noqa: E402
@@ -226,6 +228,7 @@ def command(server, *flags):
 
 def command_into(out, server, *flags):
     with (mock.patch.object(host, "Host", lambda *_: server), mock.patch.object(owner, "Approved", Owner), mock.patch.object(cli.signal, "signal"),
+          mock.patch.object(clean, "clean", lambda *_: True),
           mock.patch("sys.stdout", out), mock.patch("sys.stderr", out)):
         return cli.upgrade(Path("/srv/release"), "0" * 64, set(flags), "site")
 
@@ -562,7 +565,8 @@ class Upgrade(unittest.TestCase):
             with self.subTest(after=whole.trace[number - 1]):
                 s = Pressed()
                 s.press = number
-                with mock.patch.object(host, "Host", lambda *_: s), mock.patch.object(owner, "Approved", Owner):
+                with (mock.patch.object(host, "Host", lambda *_: s), mock.patch.object(owner, "Approved", Owner),
+                      mock.patch.object(clean, "clean", lambda *_: True)):
                     code, said = self.pressed(lambda: cli.upgrade(Path("/srv/release"), "0" * 64, set(), "site"))
                 self.assertEqual((code, [row["status"] for row in said]), (0, ["upgrade_goes_on"]))
                 self.ends(s, 2)
@@ -575,6 +579,18 @@ class Upgrade(unittest.TestCase):
         self.assertEqual((code, said[-1]["error"]), (1, "live_work_unfinished"))
         self.assertNotIn("upgrade goes on", said[0]["next"])
         self.ends(s, 1)
+
+    def test_the_clean_up_comes_only_after_an_answer_and_never_changes_the_result(self):
+        for options, answers, code, cleaned in (({}, True, 0, 1), ({}, False, 5, 0), ({"fail_at": "created", "always": True}, True, 4, 0)):
+            with self.subTest(code=code):
+                s, seen = Server(**options), []
+                def tidy(h):
+                    seen.append((h.stage(), h.armed))
+                    os.kill(os.getpid(), signal.SIGINT)  # Now Ctrl-C may end the command.
+                with (mock.patch.object(host, "Host", lambda *_: s), mock.patch.object(owner, "Approved", Owner), mock.patch.object(clean, "clean", tidy),
+                      mock.patch.object(Server, "site_answers", lambda s: answers and WEB in s.running)):
+                    self.assertEqual(self.pressed(lambda: cli.upgrade(Path("/srv/release"), "0" * 64, set(), "site"))[0], code)
+                self.assertEqual(seen, [("done", False)] * cleaned)
 
     def test_the_first_run_of_a_release_clears_what_another_one_left(self):
         with tempfile.TemporaryDirectory() as folder:

@@ -15,6 +15,9 @@ this run stopped nothing, 3 waiting for the owner, 4 the old version is back, 5 
 site may be down: read the message and repeat. Ctrl-C ends the command with one of
 these too, until the switch begins. From then on the upgrade goes on.
 
+After a finished upgrade it deletes older versions. The running one and the one before
+it stay, see web2-upgrade-host/clean.py.
+
 Any copy of this file may start. It checks the release against the digest, takes
 the upgrade program from that release into a folder of root, and starts it. So
 the program always belongs to the release that it installs.
@@ -214,6 +217,7 @@ def boot_id():
 def upgrade(folder, digest, flags, site):
     sys.path.insert(0, str(Path(__file__).resolve().parent / "web2-upgrade-host"))
     from base import PYTHON, Stop, say
+    from clean import clean
     from host import UNFINISHED, Host
     from owner import Approved
     from switch import Switch
@@ -230,6 +234,13 @@ def upgrade(folder, digest, flags, site):
         back = "The old version is back with its data. A repeat asks the owner for a new approval."
         say(status=stage, siteOk=ok, receipts=str(h.state / "receipts.jsonl"), **({"reason": why} if why else {}),
             **({"next": " ".join(filter(None, [back, UNFINISHED.get(why)]))} if stage == "rolled_back" else {}))
+        if ok and stage == "done":
+            # The upgrade is over. From here on Ctrl-C ends only the clean-up.
+            signal.signal(signal.SIGINT, signal.default_int_handler)
+            try:
+                clean(h)
+            except KeyboardInterrupt:
+                say(status="clean_up_stopped", next="The new version runs. The next run of the command removes the rest.")
         return 5 if not ok else 0 if stage == "done" else 4
 
     try:

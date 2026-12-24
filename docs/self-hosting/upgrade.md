@@ -18,7 +18,7 @@ sudo chmod -R go-w /srv/release-folder
 sudo community-upgrade /srv/release-folder RELEASE_DIGEST
 ```
 
-Leave the folder where it is until the command has ended with 0 or 4. A repeat needs it. After that you can delete it.
+Leave the folder where it is until the command has ended with 0 or 4. A repeat needs it. After that you can delete it. A folder that the command downloaded itself goes by itself, see [below](#what-is-deleted-afterwards).
 
 Add `--names` to add a Handshake name or an ENS name, see [below](#add-a-name). Add `--check` to prepare and show the upgrade without stopping anything. Add `--site NAME` if the server has more than one community.
 
@@ -98,6 +98,16 @@ The command does not stop the site while a live runs or is being prepared, becau
 After the approval the command stops the site, backs up its database, starts the new version and checks it. The site opens only after that check, so going back loses nothing that a visitor did.
 
 The restart ends the owner's session in the Wizard. `sudo community-open` gives a new link whenever the owner needs that page, see [the guide](../BARE-SERVER-GUIDE.md#open-the-setup-page-again). The upgrade installs that command.
+
+## What is deleted afterwards
+
+Once the new version answers, the command deletes what older upgrades left: their release folders, images, prepared files and database backups, and the downloads in `/srv/pirate-downloads`. It keeps the running version, the one before it and the backup of this upgrade. It deletes in small steps while the site runs, so it can take some minutes. The upgrade is finished by then, and Ctrl-C ends only the clean-up. The next run removes the rest.
+
+If the next release has no room, the command does the same before it copies anything, also with `--check`. If it still ends with `disk_space_insufficient`, free or add space yourself.
+
+It deletes nothing if anything is unclear, for example while an upgrade or a restore is unfinished, or after somebody brought an older version back by hand. It never deletes the files of the first installation, a folder that you brought yourself, or what a restore put aside in `restore-preserved`. If the server has more than one community, release folders, images and downloads stay, because another community may use them.
+
+`old_versions_not_removed` is only a warning. The upgrade itself has succeeded.
 
 ## If it is interrupted
 

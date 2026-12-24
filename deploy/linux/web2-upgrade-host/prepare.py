@@ -67,6 +67,16 @@ class Copy:
         if needs:
             require_space(needs)
 
+    def room(self, check):
+        """Old versions go early only if the new one has no room beside them."""
+        try:
+            check()
+        except Stop as short:
+            from clean import clean
+            if short.reason != "disk_space_insufficient" or not clean(self.h, self.folder):
+                raise
+            check()
+
     def child(self, action, feed=b""):
         """The service account reads and unpacks the shipment. Root takes what it
         answers only if the manifest that root has read says the same."""
@@ -174,7 +184,7 @@ class Copy:
         require(release["planDirectory"] == now["bindingDirectory"], "release_plan_directory_changed",
                 installed=now["bindingDirectory"], release=release["planDirectory"])
         h.check_docker()  # Before anyone is asked to sign. Switch checks again.
-        h.check_space()  # The next two copy the database.
+        self.room(h.check_space)  # The next two copy the database.
         h.check_live()
         h.check_rewards()
 
@@ -230,11 +240,11 @@ class Copy:
     def all(self, ask=False):
         h = self.h
         h.step("release", self.release)
-        self.check_space()
+        self.room(self.check_space)
         for name, action in (("receive", self.receive), ("verify", lambda: self.child("verify")), ("image", self.image),
                              ("parent", self.parent), ("place", lambda: self.child("place", json.dumps(h.done["image"]["view"]).encode()))):
             if name in ("image", "place") and name not in h.done:
-                self.check_space()
+                self.room(self.check_space)
             h.step(name, action)
         self.look()
         names = self.names(ask)
