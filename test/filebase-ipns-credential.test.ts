@@ -15,7 +15,7 @@ import test, { type TestContext } from "node:test";
 import { base36 } from "multiformats/bases/base36";
 import { CID } from "multiformats/cid";
 import { create as createDigest } from "multiformats/hashes/digest";
-import { filebasePinLs } from "./fixtures/filebase-pin-ls.ts";
+import { filebasePinLs, filebaseUnresolved } from "./fixtures/filebase-pin-ls.ts";
 import { createWeb2EnsMirrorSetup } from "../apps/community-wizard/server/web2-ens-mirror.ts";
 import type { CommunityMediaGeneration } from "../deploy/linux/community-media-storage.ts";
 import { filebaseIpnsCredential } from "../deploy/linux/filebase-ipns-credential.ts";
@@ -136,7 +136,7 @@ test("only the site's own key is created and used, and another bucket's key cann
       return Response.json({ Name: ipnsKey(7), Value: arg });
     }
     if (action === "name/resolve")
-      return bucket.target ? Response.json({ Path: bucket.target }) : new Response("no name", { status: 500 });
+      return bucket.target ? Response.json({ Path: bucket.target }) : filebaseUnresolved();
     throw new Error("the publisher must not call " + action);
   };
   const setup = await createWeb2EnsMirrorSetup({
