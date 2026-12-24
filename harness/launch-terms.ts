@@ -39,8 +39,9 @@ const FEW_SONGS = 1000n;
 /** How many songs each limit is enough for, if songs were all that used it. A
  * song is charged for three files: its audio of at most 25 MiB, its lyrics of at most
  * 1 MiB and its post record, for which 1 MiB is ample. It uses two song checks
- * (its identification and the check of its own catalog entry), and four
- * recognition effects when nothing has to be repeated. */
+ * (its identification and the check of its own catalog entry), and two
+ * recognition effects, its upload and its check. The sum below divides by four,
+ * so its warning about the quotas comes early and never late. */
 export function lowLimits({ limits, quotas }: Terms) {
   const enough: [string, bigint][] = [
     ["songs", BigInt(limits.songs)], ["pinAdds", BigInt(limits.pinAdds) / 3n], ["pinBytes", BigInt(limits.pinBytes) / (27n * 1024n ** 2n)],

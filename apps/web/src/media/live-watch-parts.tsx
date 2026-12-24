@@ -1,13 +1,7 @@
 // The replay's line and the page's menu (Paper 66I-0).
 import { createSignal, For, onCleanup, Show } from "solid-js";
+import { clock } from "./live-clock.ts";
 import { cn, IconDotsThree, Sheet, SheetContent, SheetTitle } from "../design-system.ts";
-
-/** 12:36, or 1:02:36 from an hour on. */
-export function clock(seconds: number) {
-  const whole = Math.max(0, Math.floor(seconds)), pad = (value: number) => String(value).padStart(2, "0");
-  const minutes = Math.floor(whole / 60) % 60, hours = Math.floor(whole / 3600);
-  return (hours ? `${hours}:${pad(minutes)}` : String(minutes)) + `:${pad(whole % 60)}`;
-}
 
 /** Where a replay is. It is taken anywhere in the lowest 24px, by finger, mouse
  * or keyboard. The caller seeks; `onHold` says when a finger has it. */

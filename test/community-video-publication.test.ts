@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { filebasePinLs } from "./fixtures/filebase-pin-ls.ts";
 import {
   ownerGrantDigest,
   validateOwnerGrant,
@@ -231,11 +232,7 @@ test(
     const send = async (req: Request) => {
       const url = new URL(req.url);
       if (url.pathname === "/api/v0/pin/ls")
-        return Response.json({
-          Keys: Object.fromEntries(
-            [...objects.keys()].map((cid) => [cid, { Type: "recursive" }]),
-          ),
-        });
+        return filebasePinLs(url, objects.keys());
       if (url.pathname === "/api/v0/add") {
         const file = (await req.formData()).get("file") as File;
         const bytes = new Uint8Array(await file.arrayBuffer());

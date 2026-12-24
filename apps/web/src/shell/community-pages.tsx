@@ -32,6 +32,7 @@ import {
 } from "./song-operator-dialog.tsx";
 import { YourLivestream } from "./your-livestream.tsx";
 import { LiveNotifications } from "../live/notifications.tsx";
+import { NotificationsContent } from "./notifications-content.tsx";
 import { NotificationsPage } from "./notifications-page.tsx";
 import {
   IconPerson,
@@ -570,7 +571,12 @@ export function CommunityPages(props: CommunityPagesProps) {
       <Show when={props.view === "songs" && props.session}>{songsEnd("songs")}</Show>
       <Show when={props.view === "notifications"}>
         <NotificationsPage>
-          <Show when={props.session?.authorId} keyed>
+          {/* The session can be known before the community, which the rows' links name. */}
+          <Show
+            when={props.communityId ? props.session?.authorId : undefined}
+            keyed
+            fallback={props.session && <NotificationsContent view={{ status: "loading" }} />}
+          >
             {(authorId) => (
               <LiveNotifications
                 communityId={props.communityId}

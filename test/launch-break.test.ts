@@ -47,6 +47,9 @@ import { accountId, accountInventory, communityConfig, completeFile, preparation
 // anything: nothing was deployed, and it begins again.
 // It may also outlive the program, and save its intent and outcome while the next
 // start already looks, or deploy later: then it only recovers. The killed command may have left the signing key in memory.
+// The login to the approvals runs beside the deployment. It may fail once or for
+// good, or still run when the deployment fails: it must be named, must not hide or
+// repeat the deployment, and must have ended when the program stops.
 // Attach and health follow approval 4. The registration may not be safe yet then,
 // which must not stop the setup, and nothing before them may be repeated.
 const forbidden: Record<string, string> = {
@@ -63,7 +66,7 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
   "deploy-unbegun", "deploy-killed", "deploy-planless", "deploy-late", "deploy-running", "close-slow", "close-lost", "close-redeploys", "setup", "setup-interrupted", "setup-late", "setup-changed",
   "setup-outage", "setup-offline", "setup-cut", "setup-sent", "setup-sent-soon", "setup-unsettled", "setup-lost-opening", "setup-no-opening", "setup-busy", "setup-given-up", "setup-planned", "setup-plan-unanswered",
   "lost-preparation", "lost-registration", "lost-recognition", "lost-seal", "seal-tomorrow", "sealed-tomorrow", "paste-tomorrow", "left-key", "left-key-late", "left-key-unknown",
-  "absent-registration", "absent-recognition", "absent-seal", "safe-behind", "lost-attach",
+  "absent-registration", "absent-recognition", "absent-seal", "safe-behind", "lost-attach", "login-once", "login-refused",
   ...Object.keys(forbidden)]) test("attended handoff / " + scenario, async t => {
   const lost = scenario === "lost";
   const dir = await mkdtemp(join(tmpdir(), "launch-break-"));
@@ -173,7 +176,7 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
   };
   const interruptions = new Set<string>();
   let stateDir = "", absences = 0, planned = 0, finishing: [string, string][] = [];
-  let opened = 0, dropped = false;
+  let opened = 0, dropped = false, logins = 0, loggingIn = 0, repaired = false;
   const ports: Ports = {
     wait: async ms => {
       if (!timedOut) return;
@@ -262,7 +265,17 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
         // The value is saved, only the answer is lost.
         throw Error("lost");
       },
-      has: async at => grants.has(at.secretName),
+      has: async at => {
+        logins++;
+        if (lost && logins === 1) {
+          loggingIn++;
+          await deployment;
+          await new Promise(done => setTimeout(done, 300));
+          loggingIn--;
+        }
+        if (scenario === "login-once" && logins === 1 || scenario === "login-refused" && !repaired) throw Error("login");
+        return grants.has(at.secretName);
+      },
       read: async at => ({ value: grants.get(at.secretName)!, version: versions.get(at.secretName) ?? 1 }),
       writer: async () => ({ create: async (at, value) => { if (/ATTACH|HEALTH/.test(at.secretName)) assert(activated);
         assert(!grants.has(at.secretName)); grants.set(at.secretName, value); } }),
@@ -602,10 +615,21 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
   }
   if (lost) {
     await assert.rejects(run());
+    assert.deepEqual([logins, loggingIn], [1, 0], "the early login has ended when the program stops");
     // Nothing may be prepared or sealed before the deployment is read back and compared.
     assert.equal(grants.size, 0);
     // Closing runs beside the deployment and may finish on either side of it.
     assert.equal(events.filter(x => x !== "closed").at(-1), "deploy");
+  }
+  if (scenario === "login-refused") {
+    await assert.rejects(run(), /login/);
+    const early = notices.findIndex(line => line.startsWith("The early login to the approvals in Infisical failed"));
+    assert(early >= 0 && early < notices.findIndex(line => line.startsWith("Stop at approval-window-initial")), notices.join("\n"));
+    // It stops after the deployment, which is kept, and before anything that needs an approval.
+    assert.equal(events.filter(x => x === "deploy").length, 1);
+    assert(events.includes("closed") && !events.includes("seal") && !events.includes("stage"));
+    assert.equal(grants.size, 0);
+    repaired = true;
   }
   const again = ["deploy-unbegun", "deploy-killed", "deploy-planless", "deploy-late"].includes(scenario), running = scenario === "deploy-running";
   if (again) {
@@ -628,6 +652,7 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
     await new Promise(done => holder.once("exit", done));
   }
   await run();
+  if (scenario === "login-once") assert.equal(notices.filter(line => line.startsWith("The early login")).length, 1);
   if (again) assert(captures === 2 && notices.some(line => line.includes("stopped before it created anything")));
   // The key left within the limit, although the result came an hour later.
   if (sent) assert(longest <= 12 * 60_000 && Date.now() - now >= 60 * 60_000 && !armed, "closed after " + longest);

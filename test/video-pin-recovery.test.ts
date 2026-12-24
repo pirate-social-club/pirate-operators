@@ -27,6 +27,7 @@ import { openCommunityPinExecutor } from "../deploy/linux/community-publication-
 import { placeCommunityReturn } from "../deploy/linux/community-return-files.ts";
 import { communityReleaseService } from "../deploy/linux/community-release-service.ts";
 import { communityStorageHost } from "./fixtures/community-storage-host.ts";
+import { filebaseMissing, filebasePinLs } from "./fixtures/filebase-pin-ls.ts";
 import { largeBucket } from "./fixtures/large-bucket.ts";
 import {
   configuration,
@@ -88,15 +89,7 @@ const request = (id: string, remove = false) =>
     intent,
     remove ? undefined : bytes,
   );
-const missing = (key = cid) =>
-  Response.json(
-    {
-      Message: `path '/ipfs/${key}' is not pinned`,
-      Type: "error",
-      Code: 0,
-    },
-    { status: 500 },
-  );
+const missing = (key = cid) => filebaseMissing(key);
 
 // Only the storage provider and gateways are simulated. Reopen the same
 // SQLite journal and encrypted fixture vault across interrupted calls.
@@ -134,17 +127,14 @@ async function setup(t: TestContext, content = bytes) {
       if (url.searchParams.has("arg")) {
         provider.lookups++;
         if (req.headers.get("authorization") === "Bearer wrong-bucket") {
-          const root = url.searchParams.get("arg")!;
-          return root === provider.elsewhere ? Response.json({ Keys: { [root]: { Type: "recursive" } } }) : missing(root);
+          return filebasePinLs(url, [provider.elsewhere]);
         }
         if (req.headers.get("authorization") !== "Bearer offline-fixture")
           return new Response(null, { status: 403 });
       }
       if (provider.offline) return new Response(null, { status: 503 });
       if (url.searchParams.has("arg") && provider.list) return provider.list();
-      return Response.json({
-        Keys: Object.fromEntries([...(provider.retained ? [cid] : []), ...provider.kept].map((root) => [root, { Type: "recursive" }])),
-      });
+      return filebasePinLs(url, [...(provider.retained ? [cid] : []), ...provider.kept]);
     }
     if (url.pathname === "/api/v0/pin/rm") {
       assert.equal(url.searchParams.get("arg"), cid);
@@ -391,11 +381,14 @@ test("a lost removal reply can be reconciled against a nonempty bucket after res
   await f.restart();
   const other = (await preparePin(new Uint8Array([7]), "video/mp4")).uri.slice(7);
   f.provider.list = () => Response.json({ Keys: { [other]: { Type: "direct" } } });
+  await assert.rejects(f.run(post, true), /video_unpin_pending/, "an answer about other files says nothing about this one");
+  f.provider.list = undefined;
+  f.provider.kept = [other];
   assert.equal((await f.run(post, true)).status, 200);
   assert.equal(f.provider.removals, 1);
 });
 
-test("a file is removed from a bucket whose whole list is longer than 1 MiB, and a cut-off list proves nothing", async (t) => {
+test("a file is removed from a bucket whose whole list is longer than 1 MiB, and a list without it proves nothing", async (t) => {
   const f = await setup(t);
   await f.run();
   f.provider.list = () => largeBucket(f.provider.retained ? [cid] : []);
@@ -404,6 +397,8 @@ test("a file is removed from a bucket whose whole list is longer than 1 MiB, and
   f.provider.list = () => largeBucket([], 40);
   await assert.rejects(f.run(post, true));
   f.provider.list = () => largeBucket();
+  await assert.rejects(f.run(post, true), /video_unpin_pending/);
+  f.provider.list = missing;
   assert.equal((await f.run(post, true)).status, 200);
   assert.equal(f.provider.removals, 1);
 });
@@ -1164,46 +1159,41 @@ test("operator completes only outstanding settlements after an interrupted confi
   assert.equal(f.provider.removals, 0);
 });
 
-test("HTTP 400 exact missing-pin on pin/ls completes removal while arbitrary 400 stays video_unpin_pending 503", async (t) => {
-  for (const missingMessage of [
-    `path '/ipfs/${cid}' is not pinned`,
-    `path '${cid}' is not pinned`,
-  ]) {
-    const f = await setup(t);
-    await f.run();
-    f.provider.loseRemove = true;
-    await assert.rejects(f.run(post, true));
-
-    for (const bad400 of [
-      () => Response.json({ Type: "error", Code: 0, Message: "bad request" }, { status: 400 }),
-      () =>
-        Response.json(
-          { Type: "error", Code: 0, Message: `path '/ipfs/${cid}x' is not pinned` },
-          { status: 400 },
-        ),
-      () => Response.json({ Type: "error", Code: 1, Message: missingMessage }, { status: 400 }),
-      () => Response.json({ Type: "warning", Code: 0, Message: missingMessage }, { status: 400 }),
-      () =>
-        Response.json(
-          { Type: "error", Code: 0, Message: missingMessage, Extra: true },
-          { status: 400 },
-        ),
-    ]) {
-      f.provider.list = bad400;
-      await assert.rejects(
-        () => f.run(post, true),
-        (err: unknown) =>
-          err instanceof CommunityError &&
-          err.code === "video_unpin_pending" &&
-          err.status === 503,
-      );
-    }
-
-    f.provider.list = () =>
-      Response.json({ Message: missingMessage, Type: "error", Code: 0 }, { status: 400 });
-    const removed = await f.run(post, true);
-    assert.equal(removed.status, 200);
-    assert.deepEqual(await removed.json(), { removed: true });
-    assert.equal(f.provider.removals, 1);
+// A removal of 2026-12-24: sent once, the file is gone, and the site asked for ever.
+test("a removal that was already sent ends by itself with the real answer for a missing file, and with no other", async (t) => {
+  const message = `path '${cid}' is not pinned`;
+  const f = await setup(t);
+  await f.run();
+  f.provider.loseRemove = true;
+  await assert.rejects(f.run(post, true));
+  await f.restart();
+  for (const [answer, status] of [
+    [{ Message: "bad request", Code: 1, Type: "error" }, 400],
+    [{ Message: `invalid path "${cid}"`, Code: 1, Type: "error" }, 400],
+    [{ Message: `path '${second}' is not pinned`, Code: 1, Type: "error" }, 400],
+    [{ Message: message, Code: 0, Type: "error" }, 400],
+    [{ Message: message, Code: 1, Type: "warning" }, 400],
+    [{ Message: message, Code: 1, Type: "error", Extra: true }, 400],
+    [{ Message: message, Code: 1, Type: "error" }, 429],
+    [{ Message: message, Code: 1, Type: "error" }, 500],
+    [{ Keys: {} }, 200],
+  ] as const) {
+    f.provider.list = () => Response.json(answer, { status });
+    await assert.rejects(
+      () => f.run(post, true),
+      (err: unknown) =>
+        err instanceof CommunityError &&
+        err.code === "video_unpin_pending" &&
+        err.status === 503,
+    );
   }
+  f.provider.list = () => Response.json({ Message: message, Code: 1, Type: "error" }, { status: 400 });
+  const removed = await f.run(post, true);
+  assert.equal(removed.status, 200);
+  assert.deepEqual(await removed.json(), { removed: true });
+  assert.equal(f.provider.removals, 1);
+  // It is over: the provider is not asked again.
+  const lookups = f.provider.lookups;
+  assert.equal((await f.run(post, true)).status, 200);
+  assert.equal(f.provider.lookups, lookups);
 });

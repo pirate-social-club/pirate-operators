@@ -7,6 +7,7 @@ import { check, evidence, read, remember } from "./launch-break-inputs.ts";
 import type { Step } from "./launch-break-journal.ts";
 import { pinnedJSON } from "./launch-cli.ts";
 import { LoginRefused } from "./launch-login.ts";
+import { every } from "./managed-install-host.ts";
 
 const hour = 3600000;
 const operations = ["recover", "init", "seal", "attach", "health"];
@@ -94,7 +95,7 @@ export async function ensureApprovals(req: Request) {
   await step(start, "repeat", async () => {
     const session = await store();
     const absent = group === "finish" ? keys : req.recovered ? [1, 2, 3, 4] : [0, 1, 2, 3, 4];
-    for (const i of absent) check(!await session.has(at(i)));
+    for (const saved of await every(absent.map(i => session.has(at(i))))) check(!saved);
     if (!(await readdir(dir)).includes(start + ".json")) await createJSON(dir, start, { stamp: Date.now() });
   }, evidence(file), async () => freshLook(access));
   // An approval ends, so that it is not left valid for good. That must not end
@@ -181,10 +182,10 @@ export async function ensureApprovals(req: Request) {
     for (;;) {
       await guard();
       const block: Record<string, string> = {};
-      const results: (Saved | null)[] = [];
+      let results: (Saved | null)[];
       try {
-        session ??= await store();
-        for (const i of keys) results.push(await session.has(at(i)) ? await session.read(at(i)) : null);
+        const from = session ??= await store();
+        results = await every(keys.map(async i => await from.has(at(i)) ? await from.read(at(i)) : null));
         failures = 0;
       } catch (error) {
         if (!shown || ++failures >= 10) throw error;
@@ -225,8 +226,9 @@ export async function ensureApprovals(req: Request) {
     check(asked.length && asked.every(i => keys.includes(i)));
     await settle();
     const session = await store();
-    for (const i of asked) {
-      const row = await session.read(at(i));
+    const rows = await every(asked.map(i => session.read(at(i))));
+    for (const [index, i] of asked.entries()) {
+      const row = rows[index]!;
       ours(i, row);
       check(row.value === value(i));
     }

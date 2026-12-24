@@ -9,6 +9,7 @@ import { CID } from "multiformats/cid";
 import { identity } from "multiformats/hashes/identity";
 import { sha256 } from "multiformats/hashes/sha2";
 import { encodeFunctionResult, parseAbi, type Hex } from "viem";
+import { filebasePinLs } from "../../../test/fixtures/filebase-pin-ls.ts";
 import { filebaseIpnsCredential } from "../../../deploy/linux/filebase-ipns-credential.ts";
 import { directoryInstanceId } from "../../../packages/community/shared-identity.ts";
 import { encodeIpnsContenthash } from "../server/ens-contenthash.ts";
@@ -112,10 +113,7 @@ test("Status publishes the ENS name set on the server with one click, shows Cont
         return Response.json({ Name: "community-listener", Id: ipnsKey });
       }
       if (url.pathname === "/api/v0/pin/ls") {
-        if (!pinnedRoot) {
-          return Response.json({ Message: "path is not pinned" }, { status: 500 });
-        }
-        return Response.json({ Keys: { [rootCid]: { Type: "recursive" } } });
+        return filebasePinLs(url, pinnedRoot ? [rootCid] : []);
       }
       if (url.pathname === "/api/v0/dag/import") {
         pinnedRoot = true;

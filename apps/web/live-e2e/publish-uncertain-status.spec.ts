@@ -56,6 +56,8 @@ async function startSongStatusFixture(state: {
   completed?: number;
   failReads?: boolean;
   failedReads?: number;
+  /** A failing job read is answered only once this settles. */
+  held?: Promise<void>;
 }) {
   let origin = "";
   let masterUploaded = false;
@@ -195,6 +197,7 @@ async function startSongStatusFixture(state: {
     if (p.startsWith("/api/jobs/") && m === "GET") {
       if (state.failReads) {
         state.failedReads = (state.failedReads ?? 0) + 1;
+        await state.held;
         return json(res, 503, { error: "community_service_unavailable" });
       }
       return json(res, 200, {
@@ -365,6 +368,7 @@ test("unanswered status reads say so and recover by themselves when the connecti
     completed: 4,
     failReads: false,
     failedReads: 0,
+    held: undefined as Promise<void> | undefined,
   };
   const srv = await startSongStatusFixture(state);
   const online = () => page.evaluate(() => window.dispatchEvent(new Event("online")));
@@ -387,11 +391,22 @@ test("unanswered status reads say so and recover by themselves when the connecti
     await expect(heading).toBeVisible();
     await expect(posted.getByRole("button")).toHaveCount(1);
 
-    // After three failures the next timed read is over twenty seconds away.
+    // After three failures the next timed read is over twenty seconds away. The
+    // connection returns while one more read is running, and that one still fails.
+    let release = () => {};
+    state.held = new Promise((resolve) => { release = resolve; });
+    const before = state.failedReads;
+    await expect
+      .poll(async () => {
+        await online();
+        return state.failedReads;
+      })
+      .toBeGreaterThan(before);
     state.failReads = false;
     state.jobPhase = "published";
     state.publishedInFeed = true;
     await online();
+    release();
     await expect(posted.getByRole("link", { name: "View song", exact: true })).toBeVisible({
       timeout: 5000,
     });

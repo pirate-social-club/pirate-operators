@@ -1,6 +1,6 @@
 # Setup with one start
 
-The operator starts one program before the setup page is opened. It does the operator’s part of steps 8 and 9 of the [bare server guide](../BARE-SERVER-GUIDE.md) and ends when publishing is healthy. No second person has to compare digests: the program compares every record itself, and the owner sees the address, the wallet and the limits in the approvals. This path has not run on a real server yet. [Timed install](timed-install.md) has every command from an empty server to the open site.
+The operator starts one program before the setup page is opened. It does the operator’s part of steps 8 and 9 of the [bare server guide](../BARE-SERVER-GUIDE.md) and ends when publishing is healthy. No second person has to compare digests: the program compares every record itself, and the owner sees the address, the wallet and the limits in the approvals. It has completed two installs on a test server, the second on 24 December 2026 in 470 seconds from pairing to the first healthy answer, with a program that answered for the owner. [Timed install](timed-install.md) has every command from an empty server to the open site.
 
 | While the owner | The program |
 | --- | --- |

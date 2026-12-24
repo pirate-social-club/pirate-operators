@@ -68,15 +68,24 @@ export async function studyV5PrivateHttp(
     studyCheck(!lost, "study_private_v5_runtime_changed", 409);
   };
   const fences: DanceFence[] = [];
-  const db = studyV5Database(ports.db, session, runtime, () => fences);
+  const lessons = url.pathname === "/api/study/lessons",
+    db = studyV5Database(ports.db, session, runtime, () => fences),
+    // Opening Study. Not where a recording or another body is read between.
+    near =
+      request.method === "GET" || lessons
+        ? studyV5Database(ports.db, session, runtime, () => fences, true)
+        : db;
   const check = async () => {
     runtime();
     await session.check();
     runtime();
   };
-  await check();
-  if (request.method === "POST" && url.pathname === "/api/study/lessons") {
-    const body = await jsonBody(request.clone());
+  // The session has just been checked, at the end of `open`.
+  runtime();
+  let asked = request;
+  if (request.method === "POST" && lessons) {
+    // Not from a copy: refusing one that is too large would wait for the other.
+    const body = await jsonBody(request);
     await check();
     studyCheck(
       body.publication === undefined ||
@@ -86,17 +95,28 @@ export async function studyV5PrivateHttp(
     );
     studyCheck(
       Object.keys(body).every((key) =>
-        ["requestId", "song", "publication"].includes(key),
-      ),
+        ["requestId", "song", "publication", "resume"].includes(key),
+      ) &&
+        (body.resume === undefined || body.resume === true),
       "invalid_study_request",
     );
+    asked = new Request(request.url, {
+      method: "POST",
+      headers: request.headers,
+      body: JSON.stringify(body),
+    });
   }
   const response = await studyCommunityApi(
-    request,
+    asked,
     {
       ...ports,
       db,
-      privateV5: { session, check, accept: (fence) => fences.push(fence) },
+      privateV5: {
+        session,
+        check,
+        near,
+        accept: (fence) => fences.push(fence),
+      },
     },
     context,
     headers,

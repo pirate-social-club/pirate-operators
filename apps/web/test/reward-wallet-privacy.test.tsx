@@ -2,6 +2,7 @@
 import { render } from "@solidjs/web";
 import { createSignal, flush } from "solid-js";
 import { afterEach, expect, test, vi } from "vitest";
+import { toast, Toaster } from "../src/design-system.ts";
 import { LiveRewardWallet } from "../src/live/rewards.tsx";
 import { useRewardWalletController } from "../src/wallet/use-reward-wallet.ts";
 const a = "11111111-1111-4111-8111-111111111111";
@@ -190,7 +191,10 @@ function mount(page = false) {
   const dispose = render(
     () =>
       page ? (
-        <LiveRewardWallet csrf={csrf()} onExit={() => {}} />
+        <>
+          <LiveRewardWallet csrf={csrf()} onExit={() => {}} />
+          <Toaster />
+        </>
       ) : (
         <Controller />
       ),
@@ -350,45 +354,50 @@ test("temporary 503 retains the same projection and explicit retry can recover w
   expect(f.requests.some((r) => r.method === "POST")).toBe(false);
 });
 
-test("network drop on post-load refresh shows fixed copy and Try again while keeping loaded balances visible", async () => {
+// How old numbers can pass for new ones:
+// 1. a failed refresh says nothing, or a second one after the first was closed;
+// 2. the server answers without a balance, and the last one disappears;
+// 3. the words stay after a refresh that worked.
+test("a failed refresh keeps the numbers and says that they are from before, until one works", async () => {
   const f = http();
   const x = mount(true);
   await vi.waitFor(() => expect(x.host.textContent).toContain("0.03"));
 
   const originalFetch = globalThis.fetch;
-  let failOnce = true;
+  let mode: "network" | "no-balance" | "ok" = "network";
   vi.stubGlobal(
     "fetch",
     vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      if (failOnce) {
-        failOnce = false;
-        throw new TypeError("Failed to fetch");
-      }
-      return originalFetch(input, init);
+      if (mode === "network") throw new TypeError("Failed to fetch");
+      const response = await originalFetch(input, init);
+      if (mode === "ok" || !String(input).endsWith("/api/rewards/wallet")) return response;
+      return Response.json({ ...(await response.json()), balanceAtomic: null });
     }),
   );
+  const refresh = () =>
+    x.host.querySelector<HTMLButtonElement>('button[aria-label="Refresh balances"]')!;
+  const said = () => x.host.textContent!.includes("Couldn’t refreshThese are the numbers from before.");
 
-  const refresh = x.host.querySelector<HTMLButtonElement>(
-    'button[aria-label="Refresh balances"]',
-  )!;
-  refresh.click();
+  for (mode of ["network", "network", "no-balance"] as const) {
+    await vi.waitFor(() => expect(refresh().disabled).toBe(false));
+    refresh().click();
+    await vi.waitFor(() => expect(said()).toBe(true));
+    expect(x.host.textContent).not.toContain("Failed to fetch");
+    expect(x.host.textContent).toContain("0.03");
+    expect(x.host.textContent).not.toContain("Unavailable");
+    await vi.waitFor(() => expect(refresh().disabled).toBe(false));
+    // Closed by the member. The next failure has to be said again.
+    toast.clear();
+    await vi.waitFor(() => expect(said()).toBe(false));
+  }
 
-  await vi.waitFor(() =>
-    expect(x.host.querySelector('[role="alert"]')?.textContent).toContain(
-      "Balances couldn’t be read. These may be out of date.",
-    ),
-  );
-  expect(x.host.textContent).not.toContain("Failed to fetch");
-  expect(x.host.textContent).toContain("0.03");
-  const retry = [...x.host.querySelectorAll("button")].find(
-    (button) => button.textContent?.trim() === "Try again",
-  )!;
-  expect(retry).toBeTruthy();
-
-  retry.click();
-  await vi.waitFor(() =>
-    expect(x.host.querySelector('[role="alert"]')).toBeNull(),
-  );
+  mode = "network";
+  refresh().click();
+  await vi.waitFor(() => expect(said()).toBe(true));
+  mode = "ok";
+  await vi.waitFor(() => expect(refresh().disabled).toBe(false));
+  refresh().click();
+  await vi.waitFor(() => expect(said()).toBe(false));
   expect(x.host.textContent).toContain("0.03");
   expect(f.requests.some((r) => r.method === "POST")).toBe(false);
 });
@@ -585,7 +594,7 @@ test("LiveRewardWallet uses explicit loadState for initial loading and account-c
   expect(host.querySelector('[role="alert"]')).toBeNull();
 });
 
-test("explicit ?lang=ar localizes wallet ErrorState and fixed failure notices in RTL while keeping amounts and raw server errors LTR", async () => {
+test("explicit ?lang=ar localizes wallet ErrorState and fixed failure notices in RTL while keeping the amounts", async () => {
   const setItem = vi.spyOn(Storage.prototype, "setItem");
   document.documentElement.dir = "ltr";
   document.documentElement.lang = "en";
@@ -612,60 +621,22 @@ test("explicit ?lang=ar localizes wallet ErrorState and fixed failure notices in
   expect(setItem).not.toHaveBeenCalled();
   x1.dispose();
 
-  // 2. Post-load network refresh drop shows Arabic RTL notice and Try again while keeping amounts untranslated,
-  //    and raw server error text stays LTR without lang="ar".
-  const f2 = http();
+  // 2. A failed refresh says so in Arabic, never in the words of the failure, and the amounts stay.
+  http();
   const x2 = mount(true);
   await vi.waitFor(() => expect(x2.host.textContent).toContain("0.03"));
-
-  const originalFetch = globalThis.fetch;
-  let mode: "network" | "server" | "ok" = "network";
   vi.stubGlobal(
     "fetch",
-    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      if (mode === "network") {
-        mode = "server";
-        throw new TypeError("Failed to fetch");
-      }
-      if (mode === "server") {
-        mode = "ok";
-        throw new Error("reward_backend_503");
-      }
-      return originalFetch(input, init);
+    vi.fn(async () => {
+      throw new Error("reward_backend_503");
     }),
   );
-
-  const refresh = x2.host.querySelector<HTMLButtonElement>(
-    'button[aria-label="Refresh balances"]',
-  )!;
-  refresh.click();
-
+  x2.host.querySelector<HTMLButtonElement>('button[aria-label="Refresh balances"]')!.click();
   await vi.waitFor(() =>
-    expect(x2.host.querySelector('[role="alert"]')?.textContent).toContain(
-      "تعذّرت قراءة الأرصدة. قد لا تكون هذه المبالغ محدّثة.",
-    ),
+    expect(x2.host.textContent).toContain("تعذّر التحديثهذه هي الأرقام السابقة."),
   );
-  const refreshAlert = x2.host.querySelector('[role="alert"]')!;
-  expect(refreshAlert.getAttribute("lang")).toBe("ar");
-  expect(refreshAlert.getAttribute("dir")).toBe("rtl");
+  expect(x2.host.textContent).not.toContain("reward_backend_503");
   expect(x2.host.textContent).toContain("0.03");
-  const retry = [...x2.host.querySelectorAll("button")].find(
-    (button) => button.textContent?.trim() === "حاول مرة أخرى",
-  )!;
-  expect(retry).toBeTruthy();
-  expect(retry.getAttribute("lang")).toBe("ar");
-  expect(retry.getAttribute("dir")).toBe("rtl");
-
-  // Retry returns raw untranslated error code -> stays untranslated with dir="ltr".
-  retry.click();
-  await vi.waitFor(() =>
-    expect(x2.host.querySelector('[role="alert"]')?.textContent).toBe(
-      "reward_backend_503",
-    ),
-  );
-  const rawAlert = x2.host.querySelector('[role="alert"]')!;
-  expect(rawAlert.getAttribute("dir")).toBe("ltr");
-  expect(rawAlert.getAttribute("lang")).toBeNull();
   expect(setItem).not.toHaveBeenCalled();
 });
 

@@ -34,7 +34,7 @@ The import needs Linux 5.8 or newer. Ubuntu 24.04 has that. If the import report
 
 A server that was provisioned before `2e37d503` keeps its original unit without the new lines. [`deploy/linux/README-web2-host-provision.md`](../deploy/linux/README-web2-host-provision.md#native-runtime-directory-and-start-order) has the drop-in for it.
 
-The host setup program has isolated tests with a stand-in for the machine. It has never run on a real server.
+The host setup program has isolated tests with a stand-in for the machine, and has completed several sites on a test server.
 
 ## Pack the operator tools
 

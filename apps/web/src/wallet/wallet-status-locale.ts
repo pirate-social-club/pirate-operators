@@ -13,25 +13,16 @@ const walletEn = {
   signInAgain: "Sign in again",
   signInAgainNotice: "Sign in again to view your wallet.",
   rewardUnavailable: "This reward can no longer be claimed.",
-  openingRecovery: "Didn’t open. Press Claim again.",
-  networkRefresh:
-    "Balances couldn’t be read. These may be out of date.",
+  refreshFailed: "Couldn’t refresh",
+  refreshFailedLine: "These are the numbers from before.",
   networkAction:
     "Could not reach the community. Check your connection and try again.",
   stepFailed: "This step could not complete. Refresh to check again.",
-  verificationPending:
-    "Still checking. Your winnings are held.",
-  verificationCheckFailed:
-    "Couldn’t check your scan. Your winnings are held. Press Check palm scan.",
-  subjectConflict:
-    "This palm is already linked to another account.",
   palmLinkIncomplete:
     "This palm verification link is incomplete. Press Claim to start again.",
   palmClaimNotReady:
     "Couldn’t claim with this scan. Scan again.",
   amountHeldSupport: "Your winnings are held.",
-  codeExpired: "Code expired. Your winnings are held.",
-  codeTimedOut: "Couldn’t load the code. Try again.",
   claimBy: "Claim by {time}",
   awaitingPayment: "Waiting to be paid. The community pays each prize by hand.",
   receiveToken: "Send {token} to this address.",
@@ -64,24 +55,16 @@ const walletAr: MessageCatalog<WalletStatusKey> = {
   signInAgain: "سجّل الدخول مرة أخرى",
   signInAgainNotice: "سجّل الدخول مرة أخرى لعرض محفظتك.",
   rewardUnavailable: "لم يعد بالإمكان المطالبة بهذه المكافأة.",
-  openingRecovery: "لم يُفتح. اضغط على Claim مرة أخرى.",
-  networkRefresh:
-    "تعذّرت قراءة الأرصدة. قد لا تكون هذه المبالغ محدّثة.",
+  refreshFailed: "تعذّر التحديث",
+  refreshFailedLine: "هذه هي الأرقام السابقة.\u200f",
   networkAction:
     "تعذّر الوصول إلى المجتمع. تحقّق من اتصالك وحاول مرة أخرى.",
   stepFailed: "تعذّر إكمال هذه الخطوة. حدّث المحفظة للتحقّق مرة أخرى.",
-  verificationPending: "ما زال التحقّق جارياً. مكافأتك محفوظة.",
-  verificationCheckFailed:
-    "تعذّر التحقّق من المسح. مكافأتك محفوظة. اضغط على Check palm scan.",
-  subjectConflict:
-    "راحة اليد هذه مرتبطة بحساب آخر.",
   palmLinkIncomplete:
     "رابط التحقّق براحة اليد غير مكتمل. اضغط على Claim للبدء من جديد.",
   palmClaimNotReady:
     "تعذّرت المطالبة بهذا المسح. امسح مجدداً.",
   amountHeldSupport: "مكافأتك محفوظة.",
-  codeExpired: "انتهت صلاحية الرمز. مكافأتك محفوظة.",
-  codeTimedOut: "تعذّر تحميل الرمز. حاول مجددًا.",
   claimBy: "طالِب بها قبل {time}",
   awaitingPayment: "في انتظار الدفع. يدفع المجتمع كل جائزة يدوياً.",
   receiveToken: "أرسل {token} إلى هذا العنوان.",

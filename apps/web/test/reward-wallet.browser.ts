@@ -375,9 +375,9 @@ test("a refresh during a send keeps its screen and offers no second send", async
   // Dispatched, so that a press outside the dialog is not what is tested here.
   await page.evaluate(() => localStorage.setItem("fixture_hold_wallet", "true"));
   await refresh.dispatchEvent("click");
-  await expect(refresh).toHaveText("Refreshing…");
+  await expect(refresh).toHaveAttribute("aria-busy", "true");
   await page.evaluate(() => (window as unknown as { releaseWalletRead(): void }).releaseWalletRead());
-  await expect(refresh).toHaveText("Refresh");
+  await expect(refresh).toBeEnabled();
   await expect(check).toBeVisible();
   await expect(dialog.getByRole("button", { name: "Continue in wallet", exact: true })).toHaveCount(0);
   expect(await count(page, "fixture_sends")).toBe(1);
