@@ -56,7 +56,8 @@ async function replaceRegistration({ chain }: Fixture) {
   await chain.client.sendRawTransaction({ serializedTransaction: chain.original.rawTransaction });
   const receipt = await chain.client.waitForTransactionReceipt({ hash: chain.original.transactionHash });
   assert.notEqual(receipt.blockHash, old, "the registration is in another block");
-  await chain.rpc("anvil_mine", ["0x40", "0x0"]);
+  // Empty blocks bring the network fee back to what the lost post offered.
+  await chain.rpc("anvil_mine", ["0x100", "0x0"]);
   await chain.holdSafe(receipt.blockNumber - 1n);
 }
 const postOf = async (f: Fixture, id: string) => (await f.application.db.prepare(
@@ -207,7 +208,7 @@ test("after a replaced registration block the lost song comes back by itself, an
   const state = async () => (await db.prepare("SELECT state,body FROM community_media WHERE id=?")
     .bind(video).first<{ state: string; body: string }>())!;
   for (let n = 0; n < 10 && (await state()).state !== "ready"; n++) {
-    await deliver(f, { kind: "community-media/1", mediaId: video });
+    await deliver(f, { kind: "community-media/1", communityId: f.application.configuration().communityId, mediaId: video });
     await chain.mine({ method: "anvil_mine", params: ["0x2", "0x0"] });
   }
   const shown = await state();
@@ -223,14 +224,14 @@ test("a lost video comes back too, and a lost song of earlier settings ends with
   const { chain } = f, { db } = f.application, author = await f.login();
   chain.releaseSafe();
   await f.publish(author);
-  const { unposted } = await clipHost(f), video = await unposted();
+  const { unposted, installPolicy } = await clipHost(f), video = await unposted();
   const state = async () => (await db.prepare("SELECT state FROM community_media WHERE id=?").bind(video).first<string>("state"))!;
   const post = async () => {
     for (let n = 0; n < 10 && (await state()) !== "ready"; n++) {
-      await deliver(f, { kind: "community-media/1", mediaId: video });
+      await deliver(f, { kind: "community-media/1", communityId: f.application.configuration().communityId, mediaId: video });
       await chain.mine({ method: "anvil_mine", params: ["0x2", "0x0"] });
     }
-    assert.equal(await state(), "ready");
+    assert.equal(await state(), "ready", (await db.prepare("SELECT body FROM community_media WHERE id=?").bind(video).first<string>("body"))!);
   };
   const status = async () => {
     const answer = await f.application.fetch(`/api/media/${video}`, { headers: { cookie: author.cookie } });
@@ -243,7 +244,7 @@ test("a lost video comes back too, and a lost song of earlier settings ends with
   await post();
   assert.equal(await status(), "ready");
   assert.equal(await chain.rpc("evm_revert", [before]), true);
-  await chain.rpc("anvil_mine", ["0x40", "0x0"]);
+  await chain.rpc("anvil_mine", ["0x100", "0x0"]);
   assert.equal(await status(), "processing", "its author does not read that it is posted");
   let sent = f.effects.broadcasts;
   const errors = await tick(f);
@@ -257,8 +258,9 @@ test("a lost video comes back too, and a lost song of earlier settings ends with
   await chain.holdSafe();
   const lost = await f.publish(author);
   assert.equal(await chain.rpc("evm_revert", [before]), true);
-  await chain.rpc("anvil_mine", ["0x40", "0x0"]);
+  await chain.rpc("anvil_mine", ["0x100", "0x0"]);
   await chain.nextRevision();
+  installPolicy(f.application.configuration().configurationRevision);
   chain.releaseSafe();
   sent = f.effects.broadcasts;
   for (let n = 0; n < 4 && (await saved(db, lost.jobId)).phase !== "failed"; n++) await tick(f);
