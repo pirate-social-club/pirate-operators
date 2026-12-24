@@ -588,7 +588,9 @@ test("a video that its author withdrew while it was lost fills its nonce and nev
     await (included ? s.deliver({ kind: "community-media/1", communityId: s.communityId, mediaId: id }).then(() => {}) : s.show(id));
     const hash = replayOf((await s.video(id)).videoPost!.operation!).transactionHash;
     assert.equal(!!(await s.receipt(hash)), included);
-    if (included) await s.undo(snapshot);
+    // Mined as well, but the site has not looked since: nothing is recorded.
+    if (included) { await s.mine("0x2"); await s.undo(snapshot); }
+    assert.equal((await s.video(id)).videoPost!.transactionHash, undefined);
     await s.withdraw(id, false);
     s.restart();
     let filled = 0;
@@ -612,7 +614,8 @@ test("a song that was lost when the owner renewed the permission comes to its en
   s.restart();
   await s.settle("the song of the earlier permission", () => back(s, hash));
   // Its own run refuses the new permission, so its catalogue entry stays open.
-  await s.settle("its record", async () => (await s.view(id)).errorCode === "publication_outdated_posted");
+  await s.settle("its record", async () => (await s.operation(id)).status === "confirmed");
+  assert.equal((await s.view(id)).errorCode, "publication_outdated_posted");
   const { status, fee } = await s.operation(id);
   assert.deepEqual([status, fee], ["confirmed", "settled"]);
   await ended(s);

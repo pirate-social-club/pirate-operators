@@ -25,6 +25,7 @@ import { directoryAbi } from "../packages/community/directory-wire.ts";
 import {
   observePublication,
   postsAbi,
+  safeBlockHas,
   verifiedPostsHead,
   type FirstPublication,
 } from "../packages/community/post-chain.ts";
@@ -38,7 +39,7 @@ import {
 import { isPriorBudgetPeriod, ownerBudgetKey } from "../packages/release/owner-grant.ts";
 import { settleBudget } from "../packages/community/budgets.ts";
 import { outdatedPosted } from "../packages/community/outdated-posted.ts";
-import { nonceSafe, publisherNonce } from "../packages/community/publisher-nonce.ts";
+import { publisherNonce } from "../packages/community/publisher-nonce.ts";
 import {
   resendDecision,
   type ResendDecision,
@@ -327,7 +328,7 @@ export type StoredTransaction = Awaited<ReturnType<typeof stored>>;
 export async function outcome(tx: StoredTransaction, ports: PostingPorts, head: bigint) {
   const receipt = await receiptOf(ports, tx.hash);
   if (!receipt || receipt.blockNumber > head) return null;
-  if (receipt.status === "reverted" && !(await nonceSafe(ports.client, tx.from, tx.nonce))) return null;
+  if (receipt.status === "reverted" && !(await safeBlockHas(ports.client, receipt.blockNumber))) return null;
   const { transaction } = await canonicalReceiptTransaction(ports.client, {
     hash: tx.hash,
     receipt,

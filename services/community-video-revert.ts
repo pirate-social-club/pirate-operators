@@ -11,8 +11,7 @@ import {
   CanonicalTransactionError,
   canonicalReceiptTransaction,
 } from "../packages/community/canonical-transaction.ts";
-import { verifiedPostsHead } from "../packages/community/post-chain.ts";
-import { nonceSafe } from "../packages/community/publisher-nonce.ts";
+import { safeBlockHas, verifiedPostsHead } from "../packages/community/post-chain.ts";
 import {
   reconcilePosting,
   settleVideoFee,
@@ -101,9 +100,9 @@ async function settleRevertedPosting(
   const signed = await signedVideoPosting(operation, ports);
   const original = parseTransaction(signed.raw);
   const hash = bytes32(signed.hash);
-  // Archived before that, it could still succeed in another block unseen.
-  insist(await nonceSafe(client, config.publisher, signed.nonce), "video_transaction_pending", 503);
   const receipt = await client.getTransactionReceipt({ hash });
+  // Archived before that, it could still succeed in another block unseen.
+  insist(await safeBlockHas(client, receipt.blockNumber), "video_transaction_pending", 503);
   const head = await verifiedPostsHead(client, profile, config);
   const {
     blockNumber,
