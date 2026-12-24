@@ -20,10 +20,11 @@ export const UPGRADE_DATABASE_COPIES = { maintenance: 3, database: 2 } as const;
  * image as prepare.py counts it, and the opened release. That was 5.9 GiB on 2026-12-24. */
 const UPGRADE_RELEASE = 6.5 * 1024 ** 3;
 /** What uploads leave free, so that an upgrade still fits after they filled the disk, with the
- * half GiB that `community-upgrade` wants beside the reserve. The daily copy needs less, also
- * once the databases have doubled. */
+ * half GiB that `community-upgrade` wants beside the reserve. The databases grow on after that,
+ * and each byte then counts six times: as used room, and in five copies. Three more copies let
+ * them grow by half. The daily copy needs less, also once they have doubled. */
 export const uploadsLeave = (databases: number) => DISK_RESERVE + 512 * 1024 ** 2 + UPGRADE_RELEASE +
-  (UPGRADE_DATABASE_COPIES.maintenance + UPGRADE_DATABASE_COPIES.database) * databases;
+  (UPGRADE_DATABASE_COPIES.maintenance + UPGRADE_DATABASE_COPIES.database + 3) * databases;
 
 /** The owner is told from here on, before new posts and Lives stop. */
 const POST_ROOM_LOW = 5 * 1024 ** 3;
@@ -53,11 +54,12 @@ type MediaHost = { fetch(request: Request): Promise<Response> } | undefined;
 const size = (value: unknown): value is number =>
   typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 
-/** What the host says of its disk, or nothing if it does not say. */
-export async function readMediaDisk(host: MediaHost, origin: string): Promise<MediaDisk | undefined> {
+/** What the host says of its disk, or nothing if it does not say in time. A segment of a
+ * Live cannot wait long. */
+export async function readMediaDisk(host: MediaHost, origin: string, waitMs = 2_000): Promise<MediaDisk | undefined> {
   try {
     const response = await host?.fetch(
-      new Request(origin + MEDIA_ROOM_PATH, { signal: AbortSignal.timeout(2_000) }),
+      new Request(origin + MEDIA_ROOM_PATH, { signal: AbortSignal.timeout(waitMs) }),
     );
     if (response?.status !== 200) return undefined;
     const { bytes, uploads, below, writerFull, writerUnknown } = (await response.json()) as Record<string, unknown>;
@@ -68,7 +70,8 @@ export async function readMediaDisk(host: MediaHost, origin: string): Promise<Me
   }
 }
 
-/** Bytes of room for uploads. None while the host does not say, so they wait. Nothing without a host. */
+/** Bytes of room for uploads. None while the host does not say, so they wait. Nothing without a
+ * host. A disk that stalls for some seconds refuses no post. */
 export async function mediaRoom(host: MediaHost, origin: string): Promise<number | undefined> {
-  return host && ((await readMediaDisk(host, origin))?.uploads ?? 0);
+  return host && ((await readMediaDisk(host, origin, 10_000))?.uploads ?? 0);
 }

@@ -125,7 +125,10 @@ with contextlib.redirect_stdout(io.StringIO()):
 print(json.dumps(answer))`, parts, String(free), String(database), JSON.stringify(release)])).stdout) as string;
   for (const database of [0, GIB, 20 * GIB]) {
     assert.equal(await fits(uploadsLeave(database), database), "fits");
-    assert.equal(await fits(uploadsLeave(database) - GIB, database), "disk_space_insufficient");
+    // The databases go on growing when no upload fits any more, by half and then by more.
+    const half = database / 2, full = uploadsLeave(database);
+    assert.equal(await fits(full - half, database + half), "fits");
+    assert.equal(await fits(full - 2 * half - GIB, database + 2 * half), "disk_space_insufficient");
   }
 });
 
