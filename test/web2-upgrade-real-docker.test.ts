@@ -44,7 +44,6 @@ import {
   classifyDockerStoreMode,
   deriveDockerOciImageBindingFromTarFile,
   verifyDaemonImageForSpec,
-  writeDockerOciImageBinding,
   type DockerOciImageBinding,
 } from "../deploy/linux/docker-image-identity.ts";
 import { type NativeGraph } from "../deploy/linux/full-native-config.ts";
@@ -137,8 +136,14 @@ const IMAGE = "node@sha256:a09aabc645e86e81e23dab78e0c0f2eaa233cab4277c718823218
 const ACCOUNT = `${process.getuid!()}:${process.getgid!()}`;
 
 /** One image for each release, as a release ships it: an OCI archive with plain
- * layers and the start command. Docker's containerd store accepts nothing else. */
-async function releaseImages(docker: string, folder: string, argvs: string[][]) {
+ * layers and the start command. Docker's containerd store accepts nothing else.
+ * `take` gets the folder with inbox/image.tar while that file is there. */
+async function releaseImages(
+  docker: string,
+  folder: string,
+  argvs: string[][],
+  take: (image: DockerOciImageBinding) => Promise<void>,
+) {
   const blobs = join(folder, "blobs/sha256");
   await mkdir(blobs, { recursive: true, mode: 0o700 });
   const run = async (...args: string[]) => (await execFileAsync(docker, args)).stdout.trim();
@@ -182,12 +187,14 @@ async function releaseImages(docker: string, folder: string, argvs: string[][]) 
     await writeFile(join(folder, "manifest.json"), JSON.stringify([
       { Config: blob(config.digest), RepoTags: null, Layers: [blob(layer)] },
     ]), { mode: 0o600 });
-    const archive = join(folder, "image.tar");
+    const archive = join(folder, "inbox/image.tar");
+    await mkdir(dirname(archive), { recursive: true, mode: 0o700 });
     await execFileAsync("tar", ["--format=ustar", "-cf", archive, "-C", folder, "oci-layout", "index.json", "manifest.json",
       blob(config.digest), blob(manifest.digest), blob(layer)]);
     await chmod(archive, 0o600);
-    images.push(await deriveDockerOciImageBindingFromTarFile(archive, config.digest));
-    await run("image", "load", "--input", archive);
+    const image = await deriveDockerOciImageBindingFromTarFile(archive, config.digest);
+    await take(image);
+    images.push(image);
   }
   await rm(folder, { recursive: true });
   return images;
@@ -658,12 +665,36 @@ await import(${JSON.stringify(DISPOSABLE_CONTAINER_SCRIPT)});
     realDockerBin,
     join(root, "images"),
     [launch(dirs.gen1Release), launch(dirs.gen2Release)],
+    async (image) => {
+      const containerd = storeMode !== DOCKER_STORE_CLASSIC;
+      const daemonImage = containerd ? image.manifestDigest : image.configDigest;
+      images.push(daemonImage);
+      await assert.rejects(execFileAsync(realDockerBin, ["image", "inspect", daemonImage]));
+      const work = join(root, "images");
+      const steps = async () => {
+        const child = execFileAsync("python3", ["-I", "-B", "test/fixtures/web2-upgrade-image-steps.py"]);
+        child.child.stdin!.end(JSON.stringify({
+          work,
+          node: process.execPath,
+          resourceDirectory: dirs.resources,
+          imageId: image.configDigest,
+          derivedManifest: image.manifestDigest,
+          tarSha256: hash(await readFile(join(work, "inbox/image.tar"))),
+        }));
+        return JSON.parse((await child).stdout) as {
+          image: { daemonImage: string; containerd: boolean };
+          bind: { needed?: boolean; manifestDigest?: string };
+        };
+      };
+      const first = await steps();
+      assert.deepEqual([first.image.daemonImage, first.image.containerd], [daemonImage, containerd]);
+      if (containerd) assert.equal(first.bind.manifestDigest, image.manifestDigest);
+      else assert.deepEqual(first.bind, { needed: false });
+      // A run that was interrupted after them does both again.
+      assert.deepEqual(await steps(), first);
+    },
   );
   assert(gen1Image && gen2Image);
-  for (const image of [gen1Image, gen2Image]) {
-    images.push(storeMode === DOCKER_STORE_CLASSIC ? image.configDigest : image.manifestDigest);
-    await writeDockerOciImageBinding(dirs.resources, image);
-  }
 
   const gen1Bootstrap = await buildDockerReleaseTree(
     dirs.gen1Release,
