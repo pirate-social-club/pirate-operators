@@ -62,7 +62,7 @@ import { DifferentWalletPage, RegisterApprovalPage } from "./setup/wallet-pages.
 import { CommunityNameStep } from "./web2-identity.tsx";
 import { SpeechPage, SpeechRow } from "./setup/speech-pages.tsx";
 import { saveRefusal, type SaveRefusal } from "./setup/save-refusal.ts";
-import { keepSentActivation, sentActivation, type SentActivation } from "./setup/sent-activation.ts";
+import { askedActivationUntil, keepAskedActivation, keepSentActivation, sentActivation, type SentActivation } from "./setup/sent-activation.ts";
 import { SetupHeading, SetupNav, SetupShell, type SetupStep } from "./setup/setup-shell.tsx";
 import {
   ACTIVATION_OBSERVE_MS,
@@ -741,20 +741,28 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
 
   const [checkingSent, setCheckingSent] = createSignal(false);
   /** MOSS says "cancelled" whenever its window closes, also when the transaction
-   * is on its way. So the chain is read for a while before it is asked again. */
-  async function awaitSentActivation(): Promise<Web2Snapshot | null> {
-    const until = Date.now() + SENT_ACTIVATION_LOOK_MS;
+   * is on its way. So the chain is read for a while before it is asked again,
+   * also after a reload. */
+  async function awaitSentActivation(requestDigest: Hex): Promise<Web2Snapshot | null> {
+    const until = askedActivationUntil(requestDigest, SENT_ACTIVATION_LOOK_MS) ?? Date.now() + SENT_ACTIVATION_LOOK_MS;
+    keepAskedActivation({ requestDigest, until });
     setCheckingSent(true);
     try {
       for (;;) {
         try {
           const finished = await finishSentActivation();
-          if (finished || Date.now() >= until) return finished;
+          if (finished || Date.now() >= until) {
+            keepAskedActivation(null);
+            return finished;
+          }
         } catch (error) {
           // Found and confirming: the page waits for it. Another fault says nothing yet.
           if (isActivationPendingError(error) || Date.now() >= until) throw error;
           const fresh = await api.state();
-          if (fresh.view.activation?.transactionHash || fresh.view.activation?.live) return fresh;
+          if (fresh.view.activation?.transactionHash || fresh.view.activation?.live) {
+            keepAskedActivation(null);
+            return fresh;
+          }
           setSnapshot(fresh);
         }
         await new Promise((resolve) => setTimeout(resolve, OBSERVE_MS));
@@ -1534,6 +1542,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   const STATUS_REREAD_BUDGET_MS = 60_000;
   /** Sending takes seconds. Once included, the server's read finds it at once. */
   const SENT_ACTIVATION_LOOK_MS = 30_000;
+  const CHECKING_SENT = { kind: "activating-activities", line: "Checking whether it was sent." } as const;
   const rereadSince = new Map<string, number>();
   /** When this page entered each bounded step. */
   const observedSince = new Map<string, number>();
@@ -1612,7 +1621,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     const v = view()!;
     const next = nextStage();
     if (installing()) return { page: "wait", kind: "installing" };
-    if (checkingSent()) return { page: "wait", kind: "activating-activities", line: "Checking whether it was sent." };
+    if (checkingSent()) return { page: "wait", ...CHECKING_SENT };
     // While the server works on a step, show its wait and start nothing new.
     if (v.busy && next.page !== "live")
       return {
@@ -1885,13 +1894,15 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
           auto: [`activation-confirm:${returned.transactionHash}`, () => recordActivation(returned)],
         };
       if (!activationLooked()) {
+        const unanswered = askedActivationUntil(activation.requestDigest, SENT_ACTIVATION_LOOK_MS) !== null;
+        const askedDigest = activation.requestDigest;
         return {
           page: "wait",
-          kind: "resuming",
+          ...(unanswered ? CHECKING_SENT : { kind: "resuming" as const }),
           auto: [
             "activation-reconcile",
             async () => {
-              const finished = await finishSentActivation();
+              const finished = unanswered ? await awaitSentActivation(askedDigest) : await finishSentActivation();
               if (finished) return finished;
               resetAttempts();
               setActivationLooked(true);
@@ -1914,12 +1925,15 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
         approve: async () => {
           let transactionHash: Hex;
           try {
+            keepAskedActivation({ requestDigest });
             transactionHash = await executeActivationBatch(batch, requestDigest);
           } catch (unfinished) {
             let finished: Web2Snapshot | null;
+            const closed = unfinished instanceof WalletError && unfinished.kind === "not-finished";
+            if (!closed) keepAskedActivation(null);
             try {
-              finished = unfinished instanceof WalletError && unfinished.kind === "not-finished"
-                ? await awaitSentActivation()
+              finished = closed
+                ? await awaitSentActivation(requestDigest)
                 : await finishSentActivation();
             } catch {
               // Not known yet. The page waits and looks again before it offers this.
@@ -1931,6 +1945,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
           }
           const returned = { transactionHash, requestDigest };
           keepSent(returned);
+          keepAskedActivation(null);
           try {
             return await recordActivation(returned);
           } catch (error) {
