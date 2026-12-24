@@ -1,0 +1,62 @@
+name: probe-first-song-wait
+on:
+  push:
+    branches: ['probe/first-song-wait-*-20261224']
+permissions:
+  contents: read
+jobs:
+  root:
+    strategy:
+      fail-fast: false
+      matrix:
+        tests:
+          - '--test-name-pattern="a song that was lost when" test/replaced-posts-table.test.ts'
+          - '--test-name-pattern="a song that was lost when" test/zz-renewal-disjoint.test.ts'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            apps/web/package-lock.json
+            apps/community-wizard/package-lock.json
+      - uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.9.0
+      - run: |
+          python3 - <<'P'
+          p='test/fixtures/web2-first-song.ts'; s=open(p).read()
+          s=s.replace("        now: clockNow,\n        statusHoldMs: 0,","        now: clockNow,\n        diagnostics: (e: unknown) => console.log('RECFAIL ' + JSON.stringify(e)),\n        statusHoldMs: 0,",1)
+          assert 'RECFAIL' in s; open(p,'w').write(s)
+          p='test/replaced-posts-table.test.ts'; s=open(p).read()
+          s=s.replace("{ validFrom: validFrom + 1, expiresAt }","{ validFrom: Math.floor(Date.now() / 1000) - 5, expiresAt: expiresAt + 3600 }",1)
+          assert "Date.now() / 1000) - 5" in s; open('test/zz-renewal-disjoint.test.ts','w').write(s)
+          P
+          npm ci --ignore-scripts & a=$!
+          npm ci --ignore-scripts --prefix apps/web & b=$!
+          npm ci --ignore-scripts --prefix apps/community-wizard & c=$!
+          wait $a; wait $b; wait $c
+          forge build
+          npm run build --prefix apps/community-wizard
+          harness/ci/install-caddy.sh
+          harness/ci/install-ci-deps.sh resolve-keys --profile ffmpeg
+      - run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy ffmpeg
+      - env:
+          TEST_SHARD: 1/1
+        run: |
+          sudo --preserve-env=PATH,HOME,TEST_SHARD,PIRATE_CADDY_BINARY,PIRATE_CADDY_SHA256 unshare --net bash -c '
+            set -euo pipefail
+            ip link set lo up
+            TMPDIR="$(mktemp -d)"
+            PIRATE_TEST_RUN_PARENT="$(mktemp -d /run/pirate-root-tests.XXXXXXXX)"
+            export TMPDIR PIRATE_TEST_RUN_PARENT
+            node --require=./harness/ci/miniflare-sync-wait.cjs --test --test-concurrency=2 ${{ matrix.tests }}
+          '
