@@ -60,6 +60,8 @@ const eventFor = (
   manifestSha256: row.manifest_sha256,
 });
 
+/** Songs saved in one step, unless a single block holds more. */
+const SONGS_AT_ONCE = 100;
 /** Bounded, restartable public index. A cursor moves atomically with validated
  * content. A changed canonical checkpoint fails closed for explicit recovery. */
 export async function syncPublicPosts(
@@ -85,8 +87,8 @@ export async function syncPublicPosts(
       : undefined,
   ]);
   for (let page = 0; page < 8 && from <= head; page++) {
-    const to = from + 9999n < head ? from + 9999n : head;
-    const [logs, checkpoint] = await together([
+    let to = from + 9999n < head ? from + 9999n : head;
+    let [logs, checkpoint] = await together([
       client.getLogs({
         address: profile.address,
         event: postsAbi[3],
@@ -98,8 +100,15 @@ export async function syncPublicPosts(
       client.getBlock({ blockNumber: to }),
     ]);
     // Video revisions share the contract but never enter the song index.
-    const songs = logs.filter((log) => log.args.kind === 0);
-    insist(songs.length <= 100, "public_index_page_too_large", 503);
+    let songs = logs.filter((log) => log.args.kind === 0);
+    if (songs.length > SONGS_AT_ONCE) {
+      // The cursor names a block, so a part ends with one. A single block
+      // that holds more is taken whole.
+      const next = songs[SONGS_AT_ONCE]!.blockNumber;
+      to = next > songs[0]!.blockNumber ? next - 1n : next;
+      songs = songs.filter((log) => log.blockNumber <= to);
+      checkpoint = await client.getBlock({ blockNumber: to });
+    }
     const writes: D1PreparedStatement[] = [];
     for (const log of songs) {
       const publication = publicationEvent(log.args, profile),

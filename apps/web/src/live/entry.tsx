@@ -253,6 +253,10 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     (capabilitiesReady() && !capabilities());
   const [studyLesson, setStudyLesson] = createSignal<string | undefined>();
   const [liveWatchPostId, setLiveWatchPostId] = createSignal<string | undefined>();
+  /** The song a link asks for, until the server has said whether it exists. */
+  const [songLookup, setSongLookup] = createSignal<
+    { postId: string; state: "reading" | "failed" } | undefined
+  >();
   const [historyGeneration, setHistoryGeneration] = createSignal(0);
   // True while sign-in is settling its permission. The wallet pages and the
   // practice buttons wait, so nothing mounts with the first of two sessions.
@@ -376,10 +380,11 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         // it joins the feed and this runs again.
         setLiveWatchPostId(postId);
         if (!currentFeed.livePosts?.some((post) => post.postId === postId))
-          void readLinkedSong(postId).catch(() => {});
+          lookUpSong(postId);
         return;
       }
       setLiveWatchPostId(undefined);
+      setSongLookup(undefined);
     },
   );
   const learningRoute = createMemo(() => {
@@ -777,6 +782,22 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     setFeed(shown);
     return shown;
   }
+  /** For the song page. After a failure a later look stays quiet until it is
+   * asked for with `again` or finds the song. */
+  function lookUpSong(postId: string, again = false) {
+    setSongLookup((last) =>
+      !again && last?.postId === postId && last.state === "failed"
+        ? last
+        : { postId, state: "reading" });
+    const settle = (state?: "failed") =>
+      setSongLookup((last) =>
+        last?.postId === postId ? state && { postId, state } : last);
+    readLinkedSong(postId).then(() => settle(), () => settle("failed"));
+  }
+  const linkedSong = () => {
+    const lookup = songLookup();
+    return lookup && { state: lookup.state, retry: () => lookUpSong(lookup.postId, true) };
+  };
   function withLinkedSongs(shown: CommunityFeed): CommunityFeed {
     const older = [...linkedSongs.values()].filter(({ manifest }) =>
       !shown.posts.some((post) => post.manifest.postId === manifest.postId));
@@ -2801,6 +2822,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
               telegramBot={telegramBot()}
               communityId={boot()?.communityId ?? ""}
               feed={feed()}
+              linkedSong={linkedSong()}
               session={session()}
               sessionPending={!sessionReady()}
               accountHandle={accountHandle()}
@@ -3015,6 +3037,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
             <LazyLiveWatchPage
               besideSidebar
               postId={postId()}
+              song={linkedSong()?.state}
+              onRetry={() => linkedSong()?.retry()}
               onBack={() => navigateInApp("/#/community")}
             />
           </DeferredFeatureBoundary>

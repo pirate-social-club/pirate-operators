@@ -758,7 +758,8 @@ class Upgrade(unittest.TestCase):
     def test_a_changed_site_after_a_fallback_gets_a_new_folder_for_its_signed_records(self):
         """The issuer signs one plan in a folder and refuses every other one there."""
         site = {"stateRoot": "/state", "priorRoot": "/srv/old", "bindingDirectory": "/binding", "nextGeneration": 2, "telegram": None,
-                "priorExpiresAt": 1_900_000_000_000, "priorAdmissionExpiresAt": 1_900_000_000_000, "service": "/service.json"}
+                "priorExpiresAt": 1_900_000_000_000, "priorAdmissionExpiresAt": 1_900_000_000_000, "service": "/service.json",
+                "dockerSha256": "d"}
         h = host.Host("site", "a" * 64)
         h.save = lambda name, value: h.done.__setitem__(name, value)
         h.installed_facts = lambda _: dict(site)
@@ -766,6 +767,8 @@ class Upgrade(unittest.TestCase):
         h.done.update(release={"root": "/srv/new", "planDirectory": "/binding"}, place={"root": "/srv/new"}, verify={"imageId": "sha256:1"})
         copy, clock, signed = APPROVED(h, None), 1_800_000_000, {}
         copy.service_file = lambda: "/service.json"
+        copy.pass_config = lambda _: {"review": "/review", "requestSha256": "r"}
+        h.get = lambda *_: json.dumps({"successorPolicyBody": {"target": {"dockerSha256": "d"}}})
         def attempt():
             """Up to the signature of the host, as the command and the issuer do it."""
             copy.look()
@@ -791,8 +794,22 @@ class Upgrade(unittest.TestCase):
             for asked in (900, None):
                 units = copy.speech_units(asked)
                 h.step("candidate", lambda: copy.candidate({}, units))
+                h.step("first", copy.first)
                 self.assertEqual(h.done["candidate"]["value"]["speechDailyUnits"], 900)
                 self.assertNotEqual(h.done["candidate"]["keys"], before)
+            # One that the release refuses is not kept, so a repeat without it goes on:
+            # with the number from before, or without any on a site that has no speech.
+            for kept in (900, None):
+                if kept is None:
+                    h.done.pop("speechUnits")
+                units = copy.speech_units(5)
+                h.step("candidate", lambda: copy.candidate({}, units))
+                with mock.patch.object(copy, "pass_config", side_effect=base.Stop("speech_units_invalid")), self.assertRaises(base.Stop):
+                    h.step("first", copy.first)
+                units = copy.speech_units(None)
+                h.step("candidate", lambda: copy.candidate({}, units))
+                h.step("first", copy.first)
+                self.assertEqual(h.done["candidate"]["value"].get("speechDailyUnits"), kept)
 
     def test_a_live_that_began_just_before_the_stop_goes_on(self):
         whole = Server()
