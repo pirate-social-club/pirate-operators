@@ -4,7 +4,7 @@
  * no cookies, no accountIds, no session material, no raw audio, and no private
  * speech transcripts.
  *
- * Study results are strictly scoped to finished Web2 private-v5 lessons matching the
+ * Study results are strictly scoped to Web2 private-v5 lessons matching the
  * active profileHash and carrying an immutable assessment learner wallet
  * (never joining mutable credential_bindings, never exposing legacy V3/V4 or
  * Telegram lessons). Karaoke results are cryptographically re-verified against
@@ -92,7 +92,7 @@ function optionalPostId(raw: string | null): Hex | null {
   return bytes32(raw);
 }
 
-/** Reads public results of finished Web2 private-v5 Study lessons without requiring a session. */
+/** Reads public, assessed Web2 private-v5 Study results without requiring a session. */
 export async function readPublicStudyResults(input: {
   db: D1Database;
   communityId: Hex;
@@ -127,7 +127,6 @@ export async function readPublicStudyResults(input: {
            FROM study_lessons l
            WHERE l.community_id = ?
              AND l.history_deleted_at IS NULL
-             AND json_extract(l.state_json, '$.status') = 'completed'
              AND json_extract(l.state_json, '$.telegram') IS NULL
              AND json_extract(l.state_json, '$.privateV5.schema') = 'pirate.study-private-entry/5'
              AND json_extract(l.state_json, '$.privateV5.version') = 5
@@ -284,7 +283,7 @@ export async function readPublicStudyResults(input: {
   };
 }
 
-/** Reads operator-signed public results of finished Karaoke takes for a community without requiring a session. */
+/** Reads operator-signed public Karaoke results for a community without requiring a session. */
 export async function readPublicKaraokeResults(input: {
   db: D1Database;
   communityId: Hex;
@@ -322,7 +321,6 @@ export async function readPublicKaraokeResults(input: {
              AND (? IS NULL OR key < ?)
              AND json_valid(value)
              AND lower(json_extract(value, '$.result.body.communityId')) = ?
-             AND json_extract(value, '$.result.body.status') = 'completed'
              AND (? IS NULL OR lower(json_extract(value, '$.postId')) = ?)
              AND (? IS NULL OR lower(json_extract(value, '$.result.body.participant')) = ?)
            ORDER BY key DESC
