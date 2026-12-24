@@ -156,10 +156,10 @@ function PaidLiveHost(props: HostProps) {
         setReservation(undefined);
       }
       if (!waiting && invitation()) {
-        // Someone reserved with it, and the price ran out unpaid. It takes no second order.
+        // It was used and its order is over. It takes no second one.
         creation = undefined;
         setInvitation(undefined);
-        setProblem("The price ran out before anyone paid. Continue for a new link.");
+        setProblem("This link no longer works. Continue for a new one.");
       } else if (waiting && !loaded()) {
         // One made before a reload, or on another device. Not the one just left.
         setTitle(waiting.title);

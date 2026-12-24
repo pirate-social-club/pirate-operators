@@ -270,12 +270,16 @@ export const ReadyToPay: StoryObj<typeof meta> = {
 export const HostTitle: StoryObj<typeof meta> = {
   beforeEach: () => {
     const original = window.fetch;
+    let invitation: { title: string; reservationPath: string } | undefined;
     window.fetch = async (input, init) => {
       const path = String(input);
       if (path === "/api/live/active") return Response.json({ active: null });
-      if (path === "/api/live/reserved-setup") return Response.json({ setupId: null });
-      if (path === "/api/live/setup") return Response.json({ reservationPath: "/api/live/setup/reserve/" + invite,
-        setup: { id: "11111111-1111-4111-8111-111111111111", title: (JSON.parse(String(init?.body)) as { title: string }).title } });
+      if (path === "/api/live/reserved-setup") return Response.json({ setupId: null, invitation });
+      if (path === "/api/live/setup") {
+        const { title } = JSON.parse(String(init?.body)) as { title: string };
+        invitation = { title, reservationPath: "/api/live/setup/reserve/" + invite };
+        return Response.json({ reservationPath: invitation.reservationPath, setup: { id: "11111111-1111-4111-8111-111111111111", title } });
+      }
       return original(input, init);
     };
     return () => { window.fetch = original; };
