@@ -31,6 +31,7 @@ test("a community that comes back is installed before its permission is put in f
     await expect.poll(() => posts[0], { timeout: 15_000 }).toBe("installation-prepare");
     expect(posts).not.toContain("publishing-reconcile");
   } finally {
+    await page.unrouteAll({ behavior: "ignoreErrors" }); // The page keeps asking for the state.
     await f.close();
     process.chdir(previous);
   }
