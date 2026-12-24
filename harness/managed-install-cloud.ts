@@ -9,6 +9,7 @@ import { megaethReadClient } from "../packages/community/chain.ts";
 import { managedDigest, managedPrivatePracticeTarget } from "../packages/release/managed-publishing-admission.ts";
 import { readPinnedManagedCommunity } from "../services/shared-recognition-configuration.ts";
 import { required, stack, preflightStack, type Stack } from "./managed-install-stack.ts";
+import { every } from "./managed-install-host.ts";
 import type { InstallConfig, InstallPorts, SetupConfirmation } from "./managed-install.ts";
 import { recognitionMigrations, type LoadedManagedWeb2Package } from "./managed-web2-operations.ts";
 import { acceptReceipt, type VerifiedWorkerUpdate } from "./managed-worker-update.mjs";
@@ -73,14 +74,6 @@ async function request(url: string, auth: string, body?: unknown) {
 function one<T>(list: T[]): T {
   insist(Array.isArray(list) && list.length === 1, "install_ambiguous_resource", 409);
   return list[0]!;
-}
-
-/** Waits for reads that run at the same time. No read is left running after a
- * refusal, and the first refusal in the order given is the one reported. */
-async function every<const T extends readonly unknown[]>(reads: T): Promise<{ -readonly [K in keyof T]: Awaited<T[K]> }> {
-  const settled = await Promise.allSettled(reads);
-  for (const read of settled) if (read.status === "rejected") throw read.reason;
-  return settled.map(read => (read as PromiseFulfilledResult<unknown>).value) as { -readonly [K in keyof T]: Awaited<T[K]> };
 }
 
 // Provider membership confirms project and bucket linkage. Exclusive usage
@@ -278,8 +271,9 @@ export function cloud(config: InstallConfig, action: string, reviewed?: { reserv
     return auth;
   }
   async function check(loaded: LoadedManagedWeb2Package, confirmation?: SetupConfirmation, finishing?: boolean) {
-    await checkCommunity(loaded, confirmation, finishing);
-    await catalog(loaded, ["deploy", "init", "seal", "init-seal"].includes(action));
+    // Beside each other. If both refuse, the community's reason is reported.
+    await every([checkCommunity(loaded, confirmation, finishing),
+      catalog(loaded, ["deploy", "init", "seal", "init-seal"].includes(action))]);
   }
   let bootstrap: string | undefined;
   return {
