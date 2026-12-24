@@ -1024,12 +1024,12 @@ export async function createBranchBInstallation(
   const audioBytes = realMp3(500);
   const earlier: { song: DisposableSong; transactionHash: Hex }[] = [];
   if (options.earlierSongs) {
-    // Many share a block, because each block moves the chain's clock on by a second.
+    // Many share a block. Each block moves the chain's clock on by a second, and
+    // the application refuses a safe block that is ahead of its own clock.
     const anvil = (method: string, ...params: unknown[]) =>
       hosted.client.request({ method: method as never, params: params as never });
     await anvil("evm_setAutomine", false);
     for (let at = 0; at < options.earlierSongs.length; at += 50) {
-      const sent: Hex[] = [];
       for (const [index, lyrics] of options.earlierSongs.slice(at, at + 50).entries()) {
         const song = await prepareDisposableSong(hosted, input.config, {
           authorId: owner.authorId,
@@ -1040,12 +1040,11 @@ export async function createBranchBInstallation(
         });
         const transactionHash = await sendDisposableSong(publisherWallet, song);
         earlier.push({ song, transactionHash });
-        sent.push(transactionHash);
       }
-      await anvil("anvil_mine", "0x2");
-      await hosted.mine(sent);
+      await anvil("evm_mine");
     }
     await anvil("evm_setAutomine", true);
+    await hosted.mine(earlier.map((row) => row.transactionHash));
   }
   const song = await prepareDisposableSong(hosted, input.config, {
     authorId: owner.authorId,
