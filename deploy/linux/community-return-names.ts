@@ -31,13 +31,13 @@ const exists = async (path: string) => await orMissing(lstat(path)) !== undefine
 
 export async function copiedNames(opened: string): Promise<CopiedNames> {
   const { trust } = await readWeb2HostIssuerPublic(join(opened, "keys/issuer"));
-  const backend = await orMissing(readPrivateJSON<{ bindingPolicy: SignedRecord<Web2RuntimeBindingPolicy> }>(
+  const backend = await orMissing(readPrivateJSON<{ bindingPolicy: SignedRecord<Web2RuntimeBindingPolicy>; ensMirrorAdmissionFile?: string }>(
     join(opened, "state/service/service-secrets/backend.json"), 16 * 1024 ** 2));
   assert(backend, "community_return_copy_incomplete");
   const policy = verifyRecord(backend.bindingPolicy, trust), redirect = policy.ingress?.hnsRedirect;
   return {
     hns: redirect ? { name: redirect.hnsHostname, folder: await leafFolder(join(opened, "keys"), redirect.allowedSpkiSha256) } : null,
-    ens: await copiedEns(opened, policy, trust),
+    ens: await copiedEns(opened, policy, trust, backend.ensMirrorAdmissionFile),
   };
 }
 
@@ -51,12 +51,16 @@ async function leafFolder(keys: string, allowed: readonly string[]) {
   return null;
 }
 
-async function copiedEns(opened: string, policy: Web2RuntimeBindingPolicy, trust: Parameters<typeof verifyRecord>[1]): Promise<CopiedNames["ens"]> {
+async function copiedEns(opened: string, policy: Web2RuntimeBindingPolicy, trust: Parameters<typeof verifyRecord>[1],
+  configured?: string): Promise<CopiedNames["ens"]> {
   const expectedSha256 = policy.ensMirrorAdmissionSha256, byDefault = join(opened, "state/wizard/web2-ens-mirror-admission.json");
-  if (!expectedSha256 && !await exists(byDefault)) return null;
+  if (!expectedSha256 && !configured && !await exists(byDefault)) return null;
   const folder = join(opened, "keys/ens"), made = await orMissing(readdir(folder)) ?? [];
   let config;
-  for (const admissionFile of [byDefault, ...made.map((name) => join(folder, name, "admission.json"))]) {
+  for (const [end, admissionFile] of [["/wizard/web2-ens-mirror-admission.json", byDefault],
+    ...made.map((name) => [`/ens/${name}/admission.json`, join(folder, name, "admission.json")])] as [string, string][]) {
+    // An older policy does not name the digest. Then only the file that the site was set to counts.
+    if (!expectedSha256 && !(configured ?? byDefault).endsWith(end)) continue;
     const bytes = await orMissing(readFile(admissionFile));
     if (!bytes || expectedSha256 && hash(bytes) !== expectedSha256) continue;
     config = (await readSignedWeb2EnsMirrorAdmission({ admissionFile, optional: false, trust, installationId: policy.installationId,
