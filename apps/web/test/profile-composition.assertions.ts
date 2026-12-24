@@ -69,10 +69,10 @@ export async function assertActivityRetryAndSupportedSettingsOnly(page: Page) {
 
 export async function assertLogoutSurvivesProfileReadFailure(page: Page) {
   await expect(
-    page.getByText("Couldn’t load your account.", { exact: true }),
+    page.getByRole("heading", { name: "Couldn’t load your account", exact: true }),
   ).toBeVisible();
   await expect(
-    page.getByRole("button", { name: "Check again", exact: true }),
+    page.getByRole("button", { name: "Try again", exact: true }),
   ).toBeEnabled();
   await page.getByRole("button", { name: "Sign out", exact: true }).click();
   await expect(page.locator("[data-profile-fixture]")).toHaveAttribute(
