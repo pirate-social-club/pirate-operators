@@ -42,7 +42,8 @@ export type KaraokeAttemptView =
 export interface OperatorKaraokePort {
   playbackUrl(): string | undefined;
   song(): Promise<KaraokeSong>;
-  attempt(): Promise<KaraokeAttemptView>;
+  /** `opening` for the read a page opens with, beside its song. */
+  attempt(opening?: boolean): Promise<KaraokeAttemptView>;
   ticket(): Promise<OpenKaraokeTake>;
   request<T>(path: string, body: unknown): Promise<T>;
   dispose(): void;
@@ -67,7 +68,7 @@ export function createOperatorKaraokePort(options: {
   let startUnknownUntil = 0;
   let originalStartFailure: unknown;
   let disposed = false;
-  const request = async <T>(path: string, body?: unknown): Promise<T> => {
+  const request = async <T>(path: string, body?: unknown, opening?: boolean): Promise<T> => {
     if (disposed) throw new Error("Karaoke was closed.");
     try {
       const result = options.request
@@ -77,6 +78,7 @@ export function createOperatorKaraokePort(options: {
             csrf: options.csrf(),
             body,
             signal: controller.signal,
+            opening,
           });
       if (disposed) throw new Error("Karaoke was closed.");
       return result;
@@ -90,9 +92,11 @@ export function createOperatorKaraokePort(options: {
       }
     }
   };
-  const attempt = () =>
+  const attempt = (opening?: boolean) =>
     request<KaraokeAttemptView>(
       `/api/karaoke/attempt?postId=${encodeURIComponent(options.postId)}`,
+      undefined,
+      opening,
     );
   const opened = (
     view: Extract<KaraokeAttemptView, { state: "open" }>,
@@ -109,11 +113,13 @@ export function createOperatorKaraokePort(options: {
   return {
     playbackUrl: () =>
       `/api/karaoke/posts/${encodeURIComponent(options.postId)}/instrumental`,
-    request,
+    request: (path, body) => request(path, body),
     attempt,
     song: () =>
       request<KaraokeSong>(
         `/api/public/posts/${encodeURIComponent(options.postId)}/karaoke`,
+        undefined,
+        true,
       ),
     ticket() {
       if (inFlight) return inFlight;
