@@ -91,7 +91,7 @@ export function winningViews(
           {
             ...base,
             status: "Claimed",
-            detail: "Waiting to be paid. Payments go out daily.",
+            detail: walletStatusMessage(locale, "awaitingPayment"),
             canClaim: false,
           },
         ];

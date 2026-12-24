@@ -416,7 +416,7 @@ test("a genuine current simulated verification result still resumes the original
     window.rewardVerificationFixture.settlePoll(0, "verified"),
   );
   await expect(
-    page.getByText("Waiting to be paid. Payments go out daily.", {
+    page.getByText("Waiting to be paid. The community pays each prize by hand.", {
       exact: true,
     }),
   ).toBeVisible();

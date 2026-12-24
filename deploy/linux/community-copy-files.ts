@@ -1,6 +1,8 @@
 /** Which files a community copy takes. A file that no line here names is left out
  * and listed in the result, so a new file, or a token under a new name, can never
  * get into a copy unseen. Name each file as exactly as its writer allows. */
+import { lstat, readdir } from "node:fs/promises";
+import { join } from "node:path";
 import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
 
 const HEX = "(0x)?[0-9a-f]+";
@@ -119,6 +121,24 @@ const LEFT_OUT: Record<CopyRoot, [pattern: RegExp, reason: string][]> = {
 };
 export const leftOutReason = (root: CopyRoot, path: string) => LEFT_OUT[root].find(([pattern]) => pattern.test(path))?.[1];
 
+/** Bytes of all databases with their logs: what a copy lays on the disk. The site can
+ * remove a file or a folder meanwhile. */
+export async function databaseBytes(state: string) {
+  const gone = (error: unknown) => { if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw error; };
+  let total = 0;
+  async function visit(inside: string) {
+    for (const entry of await readdir(join(state, inside), { withFileTypes: true }).catch(gone) ?? []) {
+      const below = inside + entry.name;
+      if (entry.isDirectory()) {
+        if (entry.name !== "blobs" && !leftOutReason("state", below)) await visit(below + "/");
+      } else if (entry.isFile() && DATABASES.some(pattern => pattern.test(below.replace(/-wal$/, ""))))
+        total += (await lstat(join(state, below)).catch(gone))?.size ?? 0;
+    }
+  }
+  for (const folder of ["data/", "wizard/"]) await visit(folder);
+  return total;
+}
+
 /** Keys among the policy's secret bindings. Any other binding stays unknown. */
 const KEY_BINDINGS = new Set(["COMMUNITY_PUBLISHER_PRIVATE_KEY", "DANCE_PUBLISHER_PRIVATE_KEY", "KARAOKE_SIGNER_PRIVATE_KEY", "PRIVATE_KEY"]);
 
@@ -128,9 +148,11 @@ export function policyFiles(policy: Pick<Web2RuntimeBindingPolicy, "graph" | "in
   const { graph, live, telegram, pirateNames } = policy, redirect = policy.ingress?.hnsRedirect;
   const present = (paths: (string | undefined)[]) => [...new Set(paths.filter(path => path !== undefined))];
   const practice = [policy.privatePractice, policy.privatePracticeTemplate];
+  const rewards = practice.map(row => row?.rewards).find(row => row?.drawingKeyFile && row.profile.drawingWallet);
   return {
     // The community can come back without these, so their absence is told and refuses nothing.
     ...(redirect && { handshake: { name: redirect.hnsHostname, key: redirect.tlsKeyFile, certificate: redirect.tlsCertFile } }),
+    ...(rewards && { drawing: { key: rewards.drawingKeyFile!, wallet: rewards.profile.drawingWallet! } }),
     keys: present([
       graph.readbackKeyFile, graph.tls?.keyFile, graph.tls?.certificateFile,
       ...(graph.secretBindings ?? []).filter(row => KEY_BINDINGS.has(row.name)).map(row => row.path),
