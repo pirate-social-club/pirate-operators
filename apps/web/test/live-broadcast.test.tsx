@@ -1605,7 +1605,7 @@ test("the running time is the site's, also on a device with a wrong clock and af
   }, sampleSetup, undefined, "Resume live");
   await advance(500);
   expect(runningTime(back.host)).toBe("Live 12:36");
-  expect(back.host.textContent).not.toContain("Resume with this camera");
+  expect(back.host.textContent).not.toContain("Resume within");
 });
 
 test("the running time is left out while the site's time is missing or in doubt", async () => {
