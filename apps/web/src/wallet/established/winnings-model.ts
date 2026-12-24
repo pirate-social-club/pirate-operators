@@ -138,6 +138,10 @@ export function activityViews(
   return rows.sort((a, b) => b.at - a.at).map(({ row }) => row);
 }
 
+/** The account scanned with another wallet, and the server pays only that one. */
+export const isOtherWallet = (error: unknown) =>
+  !!error && typeof error === "object" && "code" in error && error.code === "reward_claim_wallet_changed";
+
 /** The claim got no clear answer. Its prize was read again and is still open. */
 export class ClaimStillOpenError extends Error {}
 

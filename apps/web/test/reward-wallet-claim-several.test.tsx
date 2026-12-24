@@ -13,7 +13,11 @@
 // 8. a prize whose time is over can still be pressed, or is taken away although
 //    the server still holds it open, because this device's clock is ahead;
 // 9. a claim without an answer holds the page forever, or is sent again blindly;
-// 10. "Try again" stays although a refresh showed the prize as claimed.
+// 10. "Try again" stays although a refresh showed the prize as claimed;
+// 11. a refresh pressed during a claim takes over its read, and what was claimed
+//     is shown as still to claim;
+// 12. an account whose wallet changed is told to try again, once for every prize;
+// 13. the sheet names an amount that can no longer be claimed.
 import { render } from "@solidjs/web";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import type { RewardCredit, RewardWalletView } from "../../../packages/rewards/contracts.ts";
@@ -25,7 +29,7 @@ import { LiveRewardWallet } from "../src/live/rewards.tsx";
 const accountId = "11111111-1111-4111-8111-111111111111";
 const token = `0x${"33".repeat(20)}`;
 const songs = ["Harbor Lights", "Night Ferry", "Midnight Waves"];
-type Answer = "accepted" | "lapsed" | "refused" | "lost" | "lost-but-arrived" | "hangs" | "hangs-but-arrived" | "scan" | "conflict";
+type Answer = "accepted" | "lapsed" | "other-wallet" | "refused" | "lost" | "lost-but-arrived" | "hangs" | "hangs-but-arrived" | "scan" | "conflict";
 
 let dispose: (() => void) | undefined;
 beforeEach(() => history.replaceState(null, "", "/wallet"));
@@ -71,6 +75,8 @@ function community(answers: Answer[], claimBy: number | null = null) {
       asked.push(index);
       const answer = answers[index]!;
       if (answer === "scan" && !scanned) return { outcome: "verification_missing", credit: credit(index) };
+      if (answer === "other-wallet")
+        throw new CommunityRequestError("That didn’t work. Try again.", 409, "reward_claim_wallet_changed");
       if (answer === "lapsed") {
         status[index] = "expired";
         throw new CommunityRequestError("That didn’t work. Try again.", 410, "reward_credit_expired");
@@ -135,6 +141,9 @@ test.each<[string, Answer[], number[], ReturnType<typeof page>]>([
     { card: null, rows: [paid(0), paid(1), paid(2)], says: null }],
   // Nobody knows how the second ended, so the third is not asked for.
   ["three, and the connection goes in the middle", ["accepted", "lost", "accepted"], [0, 1], { card: "$5.00", rows: [paid(0)], says: unsure }],
+  // The account scanned with its first wallet: nothing here can be claimed.
+  ["two, and the account's wallet has changed", ["other-wallet", "other-wallet"], [0],
+    { card: "$3.00", rows: [], says: "This account’s prizes belong to its first wallet." }],
   ["two on a palm that is used elsewhere", ["conflict", "accepted"], [0],
     { card: null, rows: ["Harbor LightsCan’t claim$1.00", "Night FerryCan’t claim$2.00"], says: null }],
 ])("%s: each is asked for once, and the page says what is known", async (_label, answers, asked, shown) => {
@@ -191,6 +200,20 @@ test("Try again goes once a refresh shows the prize as claimed", async () => {
   expect(server.asked).toEqual([0]);
 });
 
+test("no refresh comes between a claim and the read that settles it", async () => {
+  vi.useFakeTimers();
+  const server = community(["hangs-but-arrived"]);
+  const host = await open(server.data);
+  await claimAll(host);
+  await vi.advanceTimersByTimeAsync(1_000);
+  const before = server.reads();
+  button(host, "Refresh balances")!.click();
+  await vi.advanceTimersByTimeAsync(1_000);
+  expect(server.reads()).toBe(before);
+  await vi.advanceTimersByTimeAsync(20_000);
+  expect(page(host)).toEqual({ card: null, rows: [paid(0)], says: null });
+});
+
 const hour = 3_600_000, start = Date.UTC(2026, 11, 1, 12);
 /** The page as somebody finds it who comes back: the clock went on, no timer ran. */
 async function comeBack(at: number) {
@@ -232,4 +255,16 @@ test("a clock that is ahead takes no prize away that the server holds open", asy
   server.settle("expired");
   await vi.advanceTimersByTimeAsync(61_000);
   expect(page(host)).toEqual({ card: null, rows: ["Harbor LightsExpired$1.00"], says: null });
+});
+
+test("the sheet goes when the prize it names lapses", async () => {
+  vi.useFakeTimers({ now: start });
+  const server = community(["accepted"], start + hour);
+  const host = await open(server.data);
+  button(host, "Claim")!.click();
+  await vi.waitFor(() => expect(document.body.querySelector('[role="dialog"]')?.textContent).toContain("Claim $1.00"));
+  server.settle("expired");
+  await comeBack(start + 2 * hour);
+  await vi.waitFor(() => expect(document.body.querySelector('[role="dialog"]')).toBeNull());
+  expect(server.asked).toEqual([]);
 });
