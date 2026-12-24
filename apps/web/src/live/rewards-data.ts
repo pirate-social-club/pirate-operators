@@ -56,7 +56,9 @@ export interface RewardOperatorView {
   rehearsal?:
     | import("../../../../packages/rewards/contracts.ts").RewardRehearsalTerms
     | null;
+  /** The newest songs. The ones behind them start after `songsEnd`. */
   songs: { songKey: string; title: string }[];
+  songsEnd?: string | null;
   unmatched: import("../../../../packages/rewards/contracts.ts").ConfirmedTransfer[];
   observedBalanceAtomic: string | null;
   closeReadiness?: RewardCloseReadinessV1;
@@ -212,6 +214,11 @@ function drawingStatus(value: DrawingStatus): DrawingStatus {
     ...(gas && { gas: { address: gas.address, remaining: gas.remaining } }),
   };
 }
+export const olderRewardSongs = (after: string) =>
+  get<{ songs: RewardOperatorView["songs"]; next: string | null }>(
+    `/api/operator/rewards/songs?after=${encodeURIComponent(after)}`,
+    { timeoutMs: 20000 },
+  );
 export function drawingsData(csrf: string) {
   const path = "/api/operator/rewards/drawings";
   return {

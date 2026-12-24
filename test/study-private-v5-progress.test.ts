@@ -23,13 +23,25 @@ test(
       const { lesson } = await f.start(auth);
       const { state } = await f.lessonRow(lesson.lessonId);
       const route = path(lesson.lessonId);
+      const taken: { text: string }[] = [];
       const checkProgress = async (current: StudyLesson) => {
         const page = await readPublicStudyResults({
           db: f.db,
           communityId: f.config.communityId,
           profileHash: state.privateV5.profileHash,
         });
+        if (current.status !== "completed") {
+          assert.deepEqual(page.items, [], "an unfinished lesson is not public");
+          return;
+        }
         assert.equal(page.items.length, 1);
+        // Neither the account, what was heard nor the lyrics are in it.
+        assert.doesNotMatch(
+          JSON.stringify(page),
+          /accountId|heardTranscript|purple lanterns/,
+        );
+        for (const { text } of taken)
+          assert.equal(JSON.stringify(page).includes(text), false);
         const result = page.items[0]!;
         assert.equal(result.lessonId, lesson.lessonId);
         assert.equal(result.status, current.status);
@@ -50,6 +62,7 @@ test(
         assert.ok(++takes <= 20);
         const { presentationNumber, takeNumber, line } = current.current;
         if (line.lineId !== first) second ??= line.lineId;
+        taken.push(line);
         const miss = presentationNumber === 1 || line.lineId === second;
         const { attempt } = await json<{ attempt: StudyAttempt }>(
           await f.post(

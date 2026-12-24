@@ -4851,21 +4851,11 @@ if (cmd[0] === "info") {
       await publicStudyRes.clone().text(),
     );
     const publicStudyText = await publicStudyRes.clone().text();
-    assert.equal(publicStudyText.includes(learner.accountId), false);
-    assert.equal(publicStudyText.includes("heardTranscript"), false);
     const publicStudy = JSON.parse(publicStudyText) as PublicStudyResultsPage;
     assert.equal(publicStudy.schema, "pirate.public-study-results/1");
-    assert.ok(
-      publicStudy.items.some(
-        (item) =>
-          item.lessonId === studyLessonId &&
-          item.wallet === learner.wallet &&
-          item.postId === chain.songPostId &&
-          item.progress.firstPassCorrect === 1 &&
-          item.assessedAttempts.some((a) => a.correct),
-      ),
-      `signed-out /api/public/study/results missing Study result after restart: ${publicStudyText}`,
-    );
+    // One line is answered; the lesson is not finished, so nobody else sees it.
+    assert.equal(studyAfterRestart.status, "active");
+    assert.deepEqual(publicStudy.items, [], publicStudyText);
 
     // 12b. Karaoke readback after restart (signed-in attempt + history AND signed-out public readback).
     const karaokeAfterRestartRes = await rt.call(

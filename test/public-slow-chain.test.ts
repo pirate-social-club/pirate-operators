@@ -39,6 +39,7 @@ test("public pages stay open while the chain is only slow, and nothing else does
     pages = [
       "/api/feed",
       "/api/public/community",
+      `/api/public/songs?after=${song}`,
       "/.well-known/pirate-client.json",
       "/api/capabilities/opening",
       `/api/public/posts/${song}`,
