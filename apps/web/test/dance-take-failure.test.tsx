@@ -10,8 +10,8 @@
 // 3. the capture layer's file-picker wording ("Choose an MP4 or MOV") reaches
 //    a dancer who recorded with the camera;
 // 4. the browser's own exception text reaches the screen;
-// 5. a dancer with too many unfinished dances is sent to Settings, which lists
-//    none of them.
+// 5. a dancer who has no place left is told only of dances or only of videos,
+//    although both fill the same places and each clears in its own way.
 import { render } from "@solidjs/web";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { DanceStory, type TakeFailureMode } from "./dance-story-fixtures.tsx";
@@ -86,7 +86,7 @@ test.each([
   ["take_turned", "Phone turned", "Hold it upright and record again.", "Record again"],
   ["take_left", "Recording stopped", "You left the page. Record again.", "Record again"],
   ["take_unusable", "Couldn’t use the recording", "Record again.", "Record again"],
-  ["take_refused", "Couldn’t save your dance", "You have too many unfinished dances. Try again in 2 days.", "Try again"],
+  ["take_refused", "Couldn’t save your dance", "Too many unfinished videos or dances. Withdraw a video in Settings, Your videos. Unfinished dances clear after 2 days.", "Try again"],
   ["storage_full", "Phone is out of space", "Free some space, then save again.", "Save again"],
 ] as [TakeFailureMode, string, string, string][])(
   "a take that fails in %s mode says what happened and what to do",

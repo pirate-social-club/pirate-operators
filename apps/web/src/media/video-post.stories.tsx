@@ -422,7 +422,7 @@ export const TooManyUnfinished: Story = {
   play: async ({ canvasElement }) => {
     await waitFor(() =>
       expect(within(canvasElement).getByRole("alert")).toHaveTextContent(
-        "You have too many unfinished videos. Withdraw one in Settings, Your videos.",
+        "Too many unfinished videos or dances. Withdraw a video in Settings, Your videos. Unfinished dances clear after 2 days.",
       ),
     );
   },
