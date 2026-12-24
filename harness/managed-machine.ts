@@ -56,7 +56,7 @@ const expired = "machine_deadline_elapsed";
 /** The one refusal of attach and health that only waiting clears. Both check the
  * registration before they change anything, so the caller may repeat them. */
 const unsettled = "managed_registration_not_safe";
-const settles = (operation: string) => operation === "attach" || operation === "health";
+const settles = (operation: string) => ["attach", "health", "attach-health"].includes(operation);
 const id = /^[a-f0-9]{32}(?![\s\S])/;
 
 /** Song recovery runs its own command. The two reading actions take no reviewed
@@ -71,12 +71,13 @@ const refusal = /^(?:recognition|install)_[a-z0-9_]{1,80}(?![\s\S])/;
 function operationAllowed(action: unknown): asserts action is string {
   // Creation requires a separate authorization. Only the install CLI opens the signer.
   insist(typeof action === "string" &&
-    (["recover", "init", "seal", "init-seal", "attach", "health"].includes(action) || recovery.has(action)), existing);
+    (["recover", "init", "seal", "init-seal", "attach", "health", "attach-health"].includes(action) || recovery.has(action)), existing);
 }
 
 const seals = (operation: string) => operation === "seal" || operation === "init-seal";
-/** Preparing and sealing in one process still needs both approvals. */
-const approvedParts = (operation: string) => operation === "init-seal" ? ["init", "seal"] : [operation];
+/** Two operations in one process still need both approvals. */
+const approvedParts = (operation: string) => operation === "init-seal" ? ["init", "seal"] :
+  operation === "attach-health" ? ["attach", "health"] : [operation];
 
 function reviewedValues({ operation, reservation, evidence }: Request) {
   if (recovery.get(operation)?.changes) {

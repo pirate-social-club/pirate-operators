@@ -24,7 +24,7 @@ const sections: Record<string, string> = {
   "inventory-to-dispatch": "Prove that nobody else writes to the catalog, then Deploy once",
   deployment: "Deploy once", recover: "Deploy once", seal: "Initialize and seal", receiver: "Stage the packet", stage: "Stage the packet",
   receipt: "Approval 3, Turn on publishing", activation: "Attach and check health",
-  attach: "Attach and check health", health: "Attach and check health",
+  "attach-health": "Attach and check health",
 };
 
 export async function runBreak(file: string, pin: string, ports: Ports, lookFile: string, lookPin: string,
