@@ -7,7 +7,7 @@ import { pinOperationId, type ReleaseRole } from "../../packages/release/artifac
 import type { OwnerBudgetGrant } from "../../packages/release/owner-grant.ts";
 import { ownerReleaseKey, ownerReleaseRoles } from "../../packages/release/owner-release.ts";
 import type { CommunityPinExecutorInputs } from "./community-publication-pins.ts";
-import { LATE_ADD_MS, removalImpossible, removeRoot } from "./community-video-pins.ts";
+import { bucketsGone, LATE_ADD_MS, removalImpossible, removeRoot } from "./community-video-pins.ts";
 
 export interface EarlyPinAuthority {
   origin: string;
@@ -28,22 +28,6 @@ export const openRemoval = async (db: D1Database, uri: string, now: number) => a
    JOIN funded_pins f ON f.operation_id=a.operation_id LEFT JOIN pin_removals_unanswered u ON u.operation_id=a.operation_id
    WHERE json_extract(f.intent_json,'$.uri')=? AND (r.completed=0 OR u.sent_at>?)`,
 ).bind(uri, now - LATE_ADD_MS).first() !== null;
-
-/** The highest token number whose bucket the owner has given up, or 0. The vault
- * is in no copy, so this journal keeps it for a later return. `here`: it was given
- * up on this server, so the site has been in no later bucket than the present one. */
-export async function bucketsGone(db: D1Database, input: Pick<CommunityPinExecutorInputs, "vault" | "now">) {
-  const here = await input.vault.goneThrough(), kept = () => db
-    .prepare("SELECT through,noted_at FROM pin_buckets_gone ORDER BY through DESC LIMIT 1").first<{ through: number; noted_at: number }>();
-  let noted = await kept();
-  if (here > (noted?.through ?? 0)) {
-    // Before the first file, so before every post, of the new bucket.
-    await db.prepare("INSERT INTO pin_buckets_gone(through,noted_at) VALUES(?,?) ON CONFLICT DO NOTHING")
-      .bind(here, (input.now ?? Date.now)()).run();
-    noted = await kept();
-  }
-  return { through: noted?.through ?? 0, notedAt: noted?.noted_at ?? 0, here: here > 0 && here === noted?.through };
-}
 
 /** The clocks of the server and of the chain may differ by this much. */
 const CLOCKS_MS = 10 * 60_000;
@@ -133,7 +117,7 @@ export async function removeSongPin(
         const since = await db.prepare("SELECT since FROM video_pin_removals_unconfirmed WHERE operation_id=?").bind(id).first<number>("since");
         settled = since !== null && since < now - LATE_ADD_MS;
       }
-      if (row.generation <= await input.vault.goneThrough()) await removalImpossible(db, id);
+      if (row.generation <= (await bucketsGone(db, input)).through) await removalImpossible(db, id);
       else await input.vault.useToken((token) => removeRoot(db, id, uri.slice(7), settled, token, send, input.now),
         await input.vault.removalGeneration(row.generation));
     }

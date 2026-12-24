@@ -1248,6 +1248,11 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
         losePinAck = file;
       },
       /** Sets the site's own pin service this many minutes ahead. */
+      /** The site's own clock goes ahead. The chain's does not, so the site takes its
+       * newest block for old after ten minutes. */
+      siteClock(ms: number) {
+        clockOffsetMs = ms;
+      },
       pinnerClock(minutes: number) {
         pinnerAhead = minutes * 60_000;
       },
