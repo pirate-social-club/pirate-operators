@@ -732,6 +732,37 @@ test("a link opens a song older than the list, the list goes on at its end, and 
   await context.close();
 });
 
+// A published page stays as it is while the community goes on. This format is a
+// stand-in for one that comes later; everything else is the real answer.
+test("a link to a song in a later format leads to the community's own site", async ({ browser }) => {
+  const context = await browser.newContext({ ignoreHTTPSErrors: true, viewport: { width: 390, height: 844 } });
+  const page = await context.newPage();
+  const watcher = watchBrowser(page);
+  await watcher.attachCspListener();
+  await harness.publishFixtureSong();
+  const later = (song: { manifest: object }) => ({ ...song, manifest: { ...song.manifest, schema: "pirate.community-post/5" } });
+  const read = async (path: string) => (await context.request.get(harness.canonicalOrigin + path)).json();
+  const feed = await read("/api/feed"), song = await read(`/api/public/posts/${harness.postId}`);
+  const headers = { "access-control-allow-origin": "*" };
+  const onMirror = (route: import("@playwright/test").Route, json: object) =>
+    route.request().headers().origin === harness.mirrorOrigin ? route.fulfill({ headers, json }) : route.continue();
+  await page.route("**/api/feed", (route) => onMirror(route, { ...feed, posts: feed.posts.map(later) }));
+  await page.route(`**/api/public/posts/${harness.postId}`, (route) => onMirror(route, later(song)));
+
+  await page.goto(`${harness.mirrorOrigin}/#song-${harness.postId}`);
+  await expect(page.locator("[data-public-post-state]")).toHaveAttribute("data-public-post-state", "elsewhere");
+  await expect(page.getByRole("heading", { name: "Not available here" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Try again" })).toHaveCount(0);
+  await page.locator("main a[data-action='open-canonical-song']").click();
+  await page.waitForURL(`${harness.canonicalOrigin}/#song-${harness.postId}`);
+  await expect(page.locator(`[data-community-post="${harness.postId}"]`)).toContainText(harness.songTitle);
+
+  const violations = await watcher.readViolations();
+  expect(violations.pageErrors).toEqual([]);
+  expect(violations.cspViolations).toEqual([]);
+  await context.close();
+});
+
 test("a phone can install the community from its own site, and the ENS page offers no install", async () => {
   // Only the full browser checks installability. The headless shell reports no errors for any page.
   const browser = await chromium.launch({ channel: "chromium" });
