@@ -69,6 +69,9 @@ async function parse<T>(response: Response): Promise<T> {
 /** Same-origin authenticated live setup and host publication transport. */
 export function liveClient(csrf: () => string, transport: typeof fetch = fetch) {
   let captureId = crypto.randomUUID();
+  // The site's clock over this page's own. An answer names its second only, and
+  // arrives later still, so the highest seen is the nearest.
+  let siteAheadMs: number | undefined;
   const call = async <T>(path: string, init: RequestInit = {}) => {
     const headers = new Headers(init.headers);
     if (init.method && !["GET", "HEAD"].includes(init.method)) {
@@ -76,6 +79,8 @@ export function liveClient(csrf: () => string, transport: typeof fetch = fetch) 
       if (path !== "/api/live/setup") headers.set("x-live-capture", captureId);
     }
     const response = await transport(path, { ...init, headers, credentials: "same-origin" });
+    const ahead = Date.parse(response.headers.get("date") ?? "") - performance.now();
+    if (ahead > (siteAheadMs ?? -Infinity)) siteAheadMs = ahead;
     const { status } = response;
     if (init.method === "PUT" && (status === LIVE_DISK_FULL ||
         (status >= 400 && status < 500 && status !== 408 && status !== 429))) {
@@ -85,6 +90,8 @@ export function liveClient(csrf: () => string, transport: typeof fetch = fetch) 
     return parse<T>(response);
   };
   return {
+    /** The time at the site. A device can have its clock wrong. */
+    now: () => siteAheadMs === undefined ? Date.now() : siteAheadMs + performance.now(),
     async active(): Promise<ActiveLiveHost | null> {
       const reply = await call<{ active: ActiveLiveHost | null }>("/api/live/active", {
         cache: "no-store", signal: AbortSignal.timeout(4_000),

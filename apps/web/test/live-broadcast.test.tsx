@@ -303,17 +303,16 @@ function stubPhoneViewport() {
 
 const endButton = (within: ParentNode) =>
   [...within.querySelectorAll("button")].find(b => b.textContent?.trim() === "End live");
-/** On an ending, End live is its button. While live, the close mark asks first. */
+/** End live asks first, except to try again an end that was chosen before. */
 async function pressEnd(host: HTMLElement) {
-  if (!endButton(host)) {
-    host.querySelector<HTMLButtonElement>('button[aria-label="Close live setup"]')!.click();
-    await advance();
-  }
-  (endButton(host) ?? endButton(document.querySelector('[role="dialog"]')!)!).click();
+  endButton(host)!.click();
+  await advance();
+  const dialog = document.querySelector('[role="dialog"]');
+  if (dialog) endButton(dialog)!.click();
 }
 
 async function mountMobileLive(overrides: Partial<LiveBroadcastPorts> = {}, initialSetup?: LiveSetupView,
-  beforeStart?: (host: HTMLElement) => Promise<void>) {
+  beforeStart?: (host: HTMLElement) => Promise<void>, start = "Go live") {
   stubPhoneViewport();
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
   const frontVideo = new FakeTrack("video", "front");
@@ -364,7 +363,7 @@ async function mountMobileLive(overrides: Partial<LiveBroadcastPorts> = {}, init
     await advance();
   }
   await beforeStart?.(host);
-  const goLiveButton = [...host.querySelectorAll("button")].find(b => b.textContent?.trim() === "Go live")!;
+  const goLiveButton = [...host.querySelectorAll("button")].find(b => b.textContent?.trim() === start)!;
   goLiveButton.click();
   await advance();
 
@@ -1536,6 +1535,94 @@ test("every way out of a live asks first, and is free again once it has ended", 
   await advance();
   expect(ui.host.textContent).toContain("Live ended");
   expect(press()).toBe(true);
+});
+
+test("End live asks from every state of a live, and Cancel leaves all as it was", async () => {
+  const dialog = () => document.querySelector('[role="dialog"]');
+  const cancel = () => [...dialog()!.querySelectorAll("button")].find(b => b.textContent?.trim() === "Cancel")!;
+  for (const state of ["live", "reconnecting", "upload stopped", "camera stopped"] as const) {
+    const ui = await mountMobileLive();
+    // Nothing else on the page leaves a live.
+    expect(ui.host.querySelector('button[aria-label="Close live setup"]')).toBeNull();
+    if (state === "reconnecting") {
+      ui.heartbeat.mockRejectedValue(new TypeError("Failed to fetch"));
+      await advance(3_000);
+      expect(ui.host.textContent).toContain("Reconnecting");
+    }
+    if (state === "upload stopped") ui.failUpload(new Error("live_upload_timeout"));
+    if (state === "camera stopped") ui.frontVideo.endExternally();
+    await advance();
+    ui.endButton()!.click();
+    await advance();
+    expect(dialog()?.textContent).toContain("End live?");
+    cancel().click();
+    await advance(1_000);
+    expect(dialog()).toBeNull();
+    expect(ui.stopCapture).not.toHaveBeenCalled();
+    expect(ui.endBroadcast).not.toHaveBeenCalled();
+    await ui.end();
+    await advance();
+    expect(ui.endBroadcast).toHaveBeenCalledTimes(1);
+    expect(ui.host.textContent).toContain("Live ended");
+    unmount();
+  }
+});
+
+test("the running time is the site's, also on a device with a wrong clock and after a resume", async () => {
+  const site = Date.UTC(2026, 11, 24, 12);
+  // This device is an hour behind the site.
+  vi.spyOn(Date, "now").mockReturnValue(site - 3_600_000);
+  const time = (host: HTMLElement) => host.querySelector('[role="timer"]')?.textContent;
+  let answeredAt = site;
+  const client = liveClient(() => "csrf", async (path) => Response.json(
+    String(path).endsWith("/go-live") ? { setup: sampleSetup, broadcast: { ...sampleBroadcast, startedAtMs: site } }
+      : { broadcast: { ...sampleBroadcast, startedAtMs: site } },
+    { headers: { date: new Date(answeredAt).toUTCString() } }));
+  const heartbeat = vi.fn(async () => { throw new TypeError("Failed to fetch"); });
+  const ui = await mountMobileLive({ now: client.now, goLive: client.goLive, heartbeat });
+  expect(time(ui.host)).toBe("Live 0:00");
+  // It goes on while the connection is lost.
+  const ticks = vi.spyOn(performance, "now");
+  ticks.mockReturnValue(performance.now() + 65_000);
+  await advance(1_000);
+  expect(ui.host.textContent).toContain("Reconnecting");
+  expect(time(ui.host)).toBe("Live 1:05");
+  ticks.mockRestore();
+  unmount();
+
+  answeredAt = site + 756_000;
+  const back = await mountMobileLive({
+    now: client.now, heartbeat, active: async () => interrupted, resume: client.resume,
+  }, sampleSetup, undefined, "Resume live");
+  expect(time(back.host)).toBe("Live 12:36");
+  expect(back.host.textContent).not.toContain("Resume with this camera");
+});
+
+test("the camera, the question and a failed end are in Arabic when that is asked for", async () => {
+  history.replaceState(null, "", "/?lang=ar");
+  try {
+    const ui = await mountMobileLive({}, sampleSetup, undefined, "بدء البث");
+    ui.endBroadcast.mockRejectedValueOnce(new Error("timeout"));
+    const surface = ui.host.querySelector("[data-live-broadcast]")!;
+    expect([surface.getAttribute("lang"), surface.getAttribute("dir")]).toEqual(["ar", "rtl"]);
+    const button = (within: ParentNode, label: string) =>
+      [...within.querySelectorAll("button")].find(b => (b.getAttribute("aria-label") ?? b.textContent?.trim()) === label);
+    button(ui.host, "إيقاف الميكروفون")!.click();
+    await advance();
+    expect(button(ui.host, "تشغيل الميكروفون")).toBeTruthy();
+    button(ui.host, "إنهاء البث")!.click();
+    await advance();
+    const dialog = document.querySelector('[role="dialog"]')!;
+    expect(dialog.textContent).toContain("هل تريد إنهاء البث؟");
+    expect(button(dialog, "إلغاء")).toBeTruthy();
+    button(dialog, "إنهاء البث")!.click();
+    await advance();
+    expect(ui.host.textContent).toContain("تعذّر تأكيد الإنهاء");
+    expect(button(ui.host, "إنهاء البث")).toBeTruthy();
+  } finally {
+    unmount();
+    history.replaceState(null, "", "/");
+  }
 });
 
 test("a camera that is missing or in use is not taken for a refusal", async () => {
