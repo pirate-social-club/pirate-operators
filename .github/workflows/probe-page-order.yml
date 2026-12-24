@@ -1,0 +1,39 @@
+name: probe-page-order
+on:
+  push:
+    branches: ["probe/page-order-*-20261224"]
+permissions:
+  contents: read
+jobs:
+  run:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [old, new]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            apps/web/package-lock.json
+            apps/community-wizard/package-lock.json
+      - run: |
+          npm ci --ignore-scripts & a=$!
+          npm ci --ignore-scripts --prefix apps/web & b=$!
+          npm ci --ignore-scripts --prefix apps/community-wizard & c=$!
+          wait $a; wait $b; wait $c
+      - run: |
+          harness/ci/install-ci-deps.sh apt --profile playwright-chromium --app-dir apps/web --cache-dir "$RUNNER_TEMP/pw-apt"
+          harness/ci/install-ci-deps.sh playwright-browser --app-dir apps/web
+      - working-directory: apps/web
+        run: |
+          if [ "${{ matrix.part }}" = old ]; then git checkout 4738bdada029514dbf35a2d4764384623ac6e464 -- src vite.live.config.ts; fi
+          npm run build:live > /dev/null
+          npx playwright test --config playwright.live.config.ts --project=live live-e2e/practice-speed.spec.ts -g DIAG --workers=2

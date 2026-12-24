@@ -587,3 +587,35 @@ for (const { name, path, usable } of PAGES)
         expect(reads()).toBe(times);
         expect(errors).toEqual([]);
       });
+
+for (const { name, path, usable } of PAGES)
+  for (const slow of [0, 1500])
+    if (name === "dance" || name === "wallet") test(`DIAG ${name} files +${slow}`, async ({ page }) => {
+      const state = await serve(page);
+      await page.addInitScript(() => {
+        const log: string[] = ((window as any).diag = []);
+        const say = (what: string) => log.push(Math.round(performance.now()) + " " + what);
+        for (const type of ["load", "pageshow", "pagehide", "focus", "blur"])
+          window.addEventListener(type, (e) => { if (e.target === window || e.target === document) say(type + " persisted=" + (e as any).persisted); }, true);
+        document.addEventListener("visibilitychange", () => say("visibility " + document.visibilityState), true);
+        document.addEventListener("DOMContentLoaded", () => say("DOMContentLoaded"));
+        const real = window.fetch;
+        window.fetch = function (input: any, init: any) {
+          const url = String(input?.url ?? input);
+          if (url.includes("/api/session")) say("SESSION " + (new Error().stack ?? "").split("\n").slice(2, 9).map((l) => l.trim()).join(" < "));
+          return real.call(window, input, init);
+        } as typeof fetch;
+      });
+      // The page's own part and its pictures take longer, as on a real line.
+      if (slow) await page.route(/\/app\/assets\/(?!index-|early-reads-|rolldown).*/, async (route) => {
+        await new Promise((done) => setTimeout(done, slow));
+        return route.fallback();
+      });
+      await page.goto(origin + path, { waitUntil: "commit" });
+      await usable(page).waitFor();
+      await page.waitForTimeout(2500);
+      const log = await page.evaluate(() => (window as any).diag.concat(performance.getEntriesByType("resource").filter((r: any) => !r.name.includes("/api/"))
+        .map((r: any) => Math.round(r.responseEnd) + " file from " + Math.round(r.startTime) + " " + r.initiatorType + " " + r.name.split("/").pop())));
+      log.sort((a: string, b: string) => parseInt(a) - parseInt(b));
+      console.log(`DIAG ${name} +${slow} reads=${state.rows.filter((r) => r.path === "GET /api/session").length}\n` + log.map((l: string) => "DIAG   " + l).join("\n"));
+    });
