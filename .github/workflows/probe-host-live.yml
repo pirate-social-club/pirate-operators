@@ -1,0 +1,63 @@
+name: probe-host-live
+on:
+  push:
+    branches: ["probe/host-live-1-20261224"]
+permissions:
+  contents: read
+jobs:
+  run:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [types, tests, stories, browser, demo]
+    defaults: { run: { working-directory: apps/web } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            apps/web/package-lock.json
+      - working-directory: .
+        run: |
+          npm ci --ignore-scripts & a=$!
+          npm ci --ignore-scripts --prefix apps/web & b=$!
+          wait $a; wait $b
+      - if: matrix.part == 'types'
+        run: |
+          bad=0
+          for c in typecheck check:ui:tokens check:ui:stories check:storybook:imports check:storybook:boards test; do
+            if npm run $c; then echo "RESULT $c pass"; else echo "RESULT $c FAIL"; bad=1; fi
+          done
+          exit $bad
+      - if: matrix.part == 'tests'
+        run: npm run test:components
+      - if: matrix.part == 'stories'
+        run: |
+          npm run build-storybook -- --output-dir "$RUNNER_TEMP/sb"
+          npx playwright install --with-deps chromium
+          bad=0
+          node scripts/shots.mjs "$RUNNER_TEMP/sb" pics || bad=1
+          npm run check:storybook:interactions -- "$RUNNER_TEMP/sb" || bad=1
+          exit $bad
+      - if: matrix.part == 'browser'
+        run: |
+          npm run build && npm run build:live && npx playwright install --with-deps chromium
+          npx playwright test --config playwright.live.config.ts --no-deps live-e2e/live-checkout.spec.ts live-e2e/community.spec.ts live-e2e/live-replay-end.spec.ts live-e2e/live-watch-pause.spec.ts live-e2e/first-listen-journey.spec.ts
+      - if: matrix.part == 'demo'
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          npm run build && npm run build:live && npx playwright install --with-deps chromium
+          npx playwright test --config playwright.live.config.ts --no-deps --project live-demo
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ${{ matrix.part }}
+          path: |
+            apps/web/pics
+            apps/web/test-results
+          if-no-files-found: ignore
