@@ -202,7 +202,7 @@ export function WinnerRow(props: { readonly winner: RewardWinner; readonly actio
     <li class="flex items-center gap-3 py-3">
       <Avatar size="sm" class="size-8 shrink-0" fallback={props.winner.name} fallbackSeed={props.winner.name} />
       <span class="flex min-w-0 flex-1 flex-col">
-        <span class="truncate font-medium">{props.winner.name}</span>
+        <span class="truncate font-medium" data-winner-name><bdi>{props.winner.name}</bdi></span>
         <Show when={props.winner.wallet}>
           <span class="truncate text-sm text-muted-foreground">{props.winner.wallet}</span>
         </Show>
