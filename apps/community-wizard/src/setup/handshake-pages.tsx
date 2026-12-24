@@ -1,4 +1,4 @@
-// The Handshake name on online Status. It comes from the signed policy, so it
+// The Handshake name in Settings. It comes from the signed policy, so it
 // is only shown here. The redirect line is the server's report about itself: it
 // does not prove the records or that visitors reach the name.
 import { For } from "solid-js";
@@ -14,7 +14,7 @@ export interface HandshakeRowProps {
   onOpen?: () => void;
 }
 
-/** One row on Status that opens the records. */
+/** One row in Settings that opens the records. */
 export function HandshakeRow(props: HandshakeRowProps) {
   return (
     <NameRow

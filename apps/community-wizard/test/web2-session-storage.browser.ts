@@ -2,7 +2,7 @@ import { test, expect, type BrowserContext, type Page } from "@playwright/test";
 import { fileURLToPath } from "node:url";
 import { hostedWizardFixture } from "../../../test/fixtures/web2-hosted-wizard.ts";
 import { setupLayoutProblems } from "./setup-layout.ts";
-import { goLive } from "./web2-live.ts";
+import { goLive, openSettings } from "./web2-live.ts";
 
 const savedToken = "filebase_fixture_saved_secret";
 const replacementToken = "filebase_fixture_replacement_secret";
@@ -128,6 +128,7 @@ test.describe("Wizard session timer, expiry and live Filebase storage row", () =
       await w.open();
       await button("Skip").click();
       await expect(heading("Your community is live")).toBeVisible();
+      await openSettings(page);
 
       const storageSection = page.locator("[data-storage-row]");
       await expect(storageSection).toBeVisible();
@@ -158,7 +159,7 @@ test.describe("Wizard session timer, expiry and live Filebase storage row", () =
         { times: 1 },
       );
       await storageSection.getByRole("button", { name: "Check storage", exact: true }).click();
-      await expect(heading("Your community is live")).toBeVisible();
+      await expect(heading("Settings")).toBeVisible();
       await expect(storageSection).toContainText("Filebase check failed temporarily.");
       await expect(storageSection.locator('[data-error-code="media_storage_unavailable"]')).toBeVisible();
       await checkMobileAndDesktopLayout(page, "live-storage-row-error", false);
@@ -166,7 +167,7 @@ test.describe("Wizard session timer, expiry and live Filebase storage row", () =
       // A declined observation from storage-check stays inline and prompts replacement.
       f.filebase.accepted.clear();
       await storageSection.getByRole("button", { name: "Check storage", exact: true }).click();
-      await expect(heading("Your community is live")).toBeVisible();
+      await expect(heading("Settings")).toBeVisible();
       await expect(storageSection).toContainText("Key declined by Filebase. Replace token.");
 
       // Replace token enters the existing storage detour; leaving clears any typed token.
@@ -177,7 +178,7 @@ test.describe("Wizard session timer, expiry and live Filebase storage row", () =
       await expect(field).toHaveAttribute("type", "password");
       await field.fill(badToken);
       await button("Back").click();
-      await expect(heading("Your community is live")).toBeVisible();
+      await expect(heading("Settings")).toBeVisible();
 
       // Re-entering the detour starts with an empty input and saves the new token back to live.
       await storageSection.getByRole("button", { name: "Replace token", exact: true }).click();
@@ -185,7 +186,7 @@ test.describe("Wizard session timer, expiry and live Filebase storage row", () =
       f.filebase.accepted.set(replacementToken, 7);
       await page.getByLabel("Filebase key").fill(replacementToken);
       await button("Save").click();
-      await expect(heading("Your community is live")).toBeVisible();
+      await expect(heading("Settings")).toBeVisible();
       await expect(storageSection).toContainText("Connected · 7 pins");
       expect((await f.state()).mediaStorage?.pinCount).toBe(7);
       expect(f.broadcasts()).toBe(broadcastsBefore);
@@ -290,6 +291,7 @@ test.describe("Wizard session timer, expiry and live Filebase storage row", () =
     try {
       await w.open();
       await expect(heading("Your community is live")).toBeVisible();
+      await openSettings(page);
       await expect(page.locator("[data-session-badge], [data-session-remaining]")).toHaveCount(0);
       // Without a saved Filebase token, Check storage stays disabled.
       const storageSection = page.locator("[data-storage-row]");

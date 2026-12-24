@@ -13,6 +13,7 @@ import { batchFor } from "../../../test/fixtures/launch-approval4.ts";
 import { hostedWizardFixture } from "../../../test/fixtures/web2-hosted-wizard.ts";
 import { setupLayoutProblems } from "./setup-layout.ts";
 import { skipTelegramStep } from "./telegram-step.ts";
+import { openSettings } from "./web2-live.ts";
 
 // Under D1 the fresh-install publishing approval has no editable owner field:
 // the connected controller wallet is always used as the publishing owner.
@@ -728,6 +729,7 @@ test("Approval 4 is offered only while the chain has none, and one that took eff
     expect(context.pages()).toHaveLength(1);
     await skipTelegramStep(page);
     await expect(heading("Your community is live")).toBeVisible({ timeout: 15_000 });
+    await openSettings(page);
 
     // The wallet that pays for posts, as the real server reads it on this chain.
     const { postingWallet } = await f.state();

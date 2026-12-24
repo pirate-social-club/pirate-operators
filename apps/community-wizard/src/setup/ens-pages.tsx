@@ -1,4 +1,4 @@
-// The ENS name on online Status. It is chosen in host setup, so it is only
+// The ENS name in Settings. It is chosen in host setup, so it is only
 // shown here. Publish happens on the owner's click and never by itself. The
 // server checks the name and the exact page again.
 import { createSignal, Match, Show, Switch } from "solid-js";
@@ -9,6 +9,7 @@ import {
   ENS_BLOCKED_FIX,
   ENS_FAILED,
   ENS_FAILED_FIX,
+  ensRowProblem,
   type EnsBlocked,
   type EnsFix,
 } from "./ens-mirror-model.ts";
@@ -33,16 +34,7 @@ export interface EnsNameProps {
   attention?: boolean;
 }
 
-/** A published name still opens nothing, or another page, while its record is
- * known to be wrong or something blocks the page. */
-const rowProblem = (props: EnsNameProps & { blocked?: EnsBlocked }) =>
-  !props.content
-    ? "Not published"
-    : props.attention || props.blocked || props.check === "elsewhere" || props.check === "missing"
-      ? "Needs attention"
-      : undefined;
-
-/** One row on Status that opens the page. */
+/** One row in Settings that opens the page. */
 export function EnsRow(props: EnsNameProps & { blocked?: EnsBlocked; onOpen?: () => void }) {
   return (
     <NameRow
@@ -51,7 +43,7 @@ export function EnsRow(props: EnsNameProps & { blocked?: EnsBlocked; onOpen?: ()
       name={props.name}
       onOpen={props.onOpen}
       openLabel={`Open ${props.name}`}
-      problem={rowProblem(props)}
+      problem={ensRowProblem(props)}
     />
   );
 }

@@ -96,7 +96,7 @@ The server’s address is signed too. Another server means [bringing the communi
 
 ### The server
 
-The server needs Ubuntu 24.04 on x86-64, systemd, a public IPv4 address, administrator rights through SSH and nothing on ports 80 and 443. Before it changes anything, the setup program prints the free and required space of each filesystem that it will use, and stops if one is short. If they are all one filesystem, it asks for about three times the size of the shipment plus 14 GB, which is about 18 GB free for a 1.3 GB shipment. That is counted after the shipment has been copied to the server, so with the copy plan about 20 GB. Give a community a disk of 40 GB or more. Members’ videos may use all of it except the last 9 GiB plus eight times the size of the databases, which stay free for the site, its next upgrade and the daily copy. The server keeps an ordinary video for 30 days after it was posted, and a dance that others can learn for good. When the disk is that full, or its free space cannot be read, the site goes on and only refuses new songs, videos and dance recordings, and sells no new Live. A Live that is paid or on air goes on. The member reads only that posting is not possible right now, and the owner reads under Notifications that the disk is nearly full and what to do, until there is room again. The owner need not wait for that: Status in the Wizard always says how much room is left for new posts, and warns once it is less than 5 GiB. A larger disk ends it. If space is short, setup stops with `disk_space_insufficient`, names each filesystem and has started no step. Processor count and memory have not been measured, so there is no tested minimum. For paid Live on the same server take at least 4 processor cores, 8 GB of memory and 40 GB of disk. The writer takes 8 GB of that disk for itself, and its installer refuses unless it leaves the site what setup then asks for, so 26 GiB must be free before it. On 40 GB about 12 GiB remain for posts after a second version is installed, and with the writer beside the site only about 4. That is enough for a quiet community. Songs and dances that others can learn stay for good, so take 80 GB or more if you expect many, or paid Lives with replays. All this is calculated and has not been measured. The operator machine is a second Linux x86-64 computer.
+The server needs Ubuntu 24.04 on x86-64, systemd, a public IPv4 address, administrator rights through SSH and nothing on ports 80 and 443. Before it changes anything, the setup program prints the free and required space of each filesystem that it will use, and stops if one is short. If they are all one filesystem, it asks for about three times the size of the shipment plus 14 GB, which is about 18 GB free for a 1.3 GB shipment. That is counted after the shipment has been copied to the server, so with the copy plan about 20 GB. Give a community a disk of 40 GB or more. Members’ videos may use all of it except the last 9 GiB plus eight times the size of the databases, which stay free for the site, its next upgrade and the daily copy. The server keeps an ordinary video for 30 days after it was posted, and a dance that others can learn for good. When the disk is that full, or its free space cannot be read, the site goes on and only refuses new songs, videos and dance recordings, and sells no new Live. A Live that is paid or on air goes on. The member reads only that posting is not possible right now, and the owner reads under Notifications that the disk is nearly full and what to do, until there is room again. The owner need not wait for that: Settings in the Wizard always says how much room is left for new posts, and warns once it is less than 5 GiB. A larger disk ends it. If space is short, setup stops with `disk_space_insufficient`, names each filesystem and has started no step. Processor count and memory have not been measured, so there is no tested minimum. For paid Live on the same server take at least 4 processor cores, 8 GB of memory and 40 GB of disk. The writer takes 8 GB of that disk for itself, and its installer refuses unless it leaves the site what setup then asks for, so 26 GiB must be free before it. On 40 GB about 12 GiB remain for posts after a second version is installed, and with the writer beside the site only about 4. That is enough for a quiet community. Songs and dances that others can learn stay for good, so take 80 GB or more if you expect many, or paid Lives with replays. All this is calculated and has not been measured. The operator machine is a second Linux x86-64 computer.
 
 You need no external name reader and no mirror file. Those belong to sites with a name outside public DNS.
 
@@ -505,10 +505,10 @@ Skip this without an ENS name. Ask the release builder first whether your releas
 
 1. The owner enters the name on [the names page](#choose-the-names).
 2. The owner opens the Wizard and pastes their Filebase key under Connect storage, as for every site. It also publishes the name.
-3. When the permanent site runs, the administrator [opens the setup page again](#open-the-setup-page-again). The owner opens the name on the Status page and chooses Publish.
+3. When the permanent site runs, the administrator [opens the setup page again](#open-the-setup-page-again). The owner opens the name in Settings and chooses Publish.
 4. The owner copies the value from that page and sets it in the ENS app as the Content record of the name. This costs a small Ethereum fee, once. Then they choose Check once. The page keeps looking by itself until it says Connected. If it stops, the Check button is back.
 
-Setup makes the page and signs it. It publishes nothing and never changes the ENS name. The server renews the page every day and needs no further Ethereum fee. New songs and pictures appear by themselves, because the page reads the site each time it opens. If renewal keeps failing, the name’s row on Status says “Needs attention”, and its page says what the owner can do. That is after three failures in a row, or after two days without a renewal. A published page works for seven days without one.
+Setup makes the page and signs it. It publishes nothing and never changes the ENS name. The server renews the page every day and needs no further Ethereum fee. New songs and pictures appear by themselves, because the page reads the site each time it opens. If renewal keeps failing, the name’s row in Settings says “Needs attention”, and its page says what the owner can do. That is after three failures in a row, or after two days without a renewal. A published page works for seven days without one.
 
 Do not use `ensName` together with `ensMirrorAdmissionFile`. Setup refuses that with `choices_ens_name_and_admission_file`.
 
@@ -522,7 +522,7 @@ Setup stops in these cases before the policy is signed. To go on without the nam
 
 Filebase allows one IPNS name on its free plan. When the limit is reached, Publish says so and creates nothing.
 
-The site makes its IPNS key once, in the Filebase account of the first Publish. With any other account the page says “This Filebase account didn’t publish this name.”, and the owner connects the first one again under Storage on Status, after `sudo community-open`. If that account or its key is lost for good, the site cannot publish this name any more. Ask the release builder, and delete nothing.
+The site makes its IPNS key once, in the Filebase account of the first Publish. With any other account the page says “This Filebase account didn’t publish this name.”, and the owner connects the first one again under Filebase in Settings, after `sudo community-open`. If that account or its key is lost for good, the site cannot publish this name any more. Ask the release builder, and delete nothing.
 
 #### A Filebase account for each site
 
@@ -660,7 +660,7 @@ Skip this if the community will have neither a Handshake name nor an ENS name. D
 
 2. It prints the path of a private file as `readThisFile`. The administrator reads that file with `sudo cat` in a second terminal and gives the owner the `ssh` command and the link, by phone or private message. The link works once and lasts 24 hours. A new one then replaces it in the same file.
 3. The owner runs the `ssh` command, pastes the link into the address bar of a new tab, enters one name, both or none, and chooses Save.
-4. The page shows an `A` and a `TLSA` record for the Handshake name. The owner sets both where they manage that name. An ENS name needs nothing yet. [Its Content value](#ens-name) comes from the Status page once the community is online.
+4. The page shows an `A` and a `TLSA` record for the Handshake name. The owner sets both where they manage that name. An ENS name needs nothing yet. [Its Content value](#ens-name) comes from Settings in the Wizard once the community is online.
 5. If the page asks for the low ports, the administrator [opens them](#open-the-low-ports-for-a-handshake-name).
 6. The owner chooses Finish. Setup prints `names_saved` and goes on to its usual stop.
 
@@ -1256,7 +1256,7 @@ The owner does this in the browser, except where another role is named.
 6. Once both records resolve, choose Check. Afterwards remove only the TXT record.
 7. When the check succeeds, the page returns to Domains and shows your domain. Choose Continue there. In “Connect speech”, paste the ElevenLabs key and choose Save. It needs the Speech to Text, Forced Alignment and User read permissions.
 
-   Both key checks together took 5 seconds in the recorded run. If one shows no result after 2 minutes, choose “Check again” once. Do not paste a key again before that. The storage check proves access to the pin list only. The first song proves a real upload. To replace a key once the site runs, [open the setup page again](#open-the-setup-page-again) and choose Replace on Status. Use a key of the same bucket: the running site accepts one of another bucket without a warning, and then cannot remove earlier files or renew the page of its ENS name.
+   Both key checks together took 5 seconds in the recorded run. If one shows no result after 2 minutes, choose “Check again” once. Do not paste a key again before that. The storage check proves access to the pin list only. The first song proves a real upload. To replace a key once the site runs, [open the setup page again](#open-the-setup-page-again) and choose Replace in Settings. Use a key of the same bucket: the running site accepts one of another bucket without a warning, and then cannot remove earlier files or renew the page of its ENS name.
 
 8. Before Connect wallet, the administrator repeats the server checks for lifetimes, signing, enrollment, the chain and DNS. Leave the owner’s session in the paired browser. Never copy or send a session cookie.
 
@@ -1758,7 +1758,7 @@ If a post or a removal is on its way during approval 4, the schedule repairs it:
 
 ### When network fees are high
 
-The site pays at most 0.03 gwei per unit of gas for a post. While the network asks for more, songs and videos wait. They are saved, and they go out by themselves once the fee falls, so nobody posts them again. A waiting song says “Waiting for lower fees.” On Status, the “Posting wallet” row says “Network fees are too high.”, and adds “Posts are waiting.” when there are any. More money in the wallet does not help.
+The site pays at most 0.03 gwei per unit of gas for a post. While the network asks for more, songs and videos wait. They are saved, and they go out by themselves once the fee falls, so nobody posts them again. A waiting song says “Waiting for lower fees.” In Settings, the “Posting wallet” row says “Network fees are too high.”, and adds “Posts are waiting.” when there are any. More money in the wallet does not help.
 
 If the log says `publication_nonce_fee_too_low`, the network fee is above what one lost transaction may pay, and nobody can post until it falls. The site then sends that transaction again by itself. This can happen below 0.03 gwei, and then the row on Status does not mention fees.
 
@@ -1777,7 +1777,7 @@ If somebody else may also have been on the server, they may have the storage key
 - Storage: at Filebase, [rotate the key pair of the account](#a-filebase-account-for-each-site). Here confirm the rotation at once, before the site has the new key, because the old one works until then. A file that is on its way may then stay unconfirmed for good, and no new post can be stored until the new key is entered.
 - Speech: delete the key at ElevenLabs and make a new one. Until the new one is entered, nothing that needs speech recognition works.
 
-Enter the new keys on Status, in the rows “Filebase” and “ElevenLabs”, only when the reviewer says that the server is safe again, or they are lost in the same way.
+Enter the new keys in Settings, in the rows “Filebase” and “ElevenLabs”, only when the reviewer says that the server is safe again, or they are lost in the same way.
 
 ### Attach and check health
 
@@ -1837,7 +1837,7 @@ A healthy answer has `"infrastructure":"provisioned"` and `"signIn":"available"`
 
 ### Open the setup page again
 
-The owner needs the Wizard again to connect a Telegram bot, publish the `.eth` name or replace a storage or speech key. The permanent service shows its code nowhere, and a restart or an upgrade ends every earlier session. The administrator opens the page at any time, as often as needed:
+The owner needs the Wizard again to connect a Telegram bot, publish the `.eth` name or replace a storage or speech key. The permanent service shows its code nowhere, and a restart or an upgrade ends every earlier session. All of this is behind the Settings button of the finished page. Settings opens by itself when something there waits for the owner, such as an almost empty posting wallet. The administrator opens the page at any time, as often as needed:
 
 ```sh
 sudo community-open
@@ -1856,7 +1856,7 @@ The link works once and for 24 hours, or until the site restarts. A new link end
 
 ### Connect a Telegram bot
 
-Only for a site that was set up with `telegram`. When the site is live, the administrator [opens the setup page](#open-the-setup-page-again) for the owner. On Status, the owner chooses the Telegram row, pastes the token of the bot and saves it. The same row replaces or disconnects the bot later.
+Only for a site that was set up with `telegram`. When the site is live, the administrator [opens the setup page](#open-the-setup-page-again) for the owner. In Settings, the owner chooses the Telegram row, pastes the token of the bot and saves it. The same row replaces or disconnects the bot later.
 
 ### Clean up after the site is open
 

@@ -25,6 +25,7 @@ import {
   type Web2EnsMirrorView,
 } from "../server/web2-ens-mirror.ts";
 import type { Web2ActionView, Web2WizardView } from "../server/web2-setup.ts";
+import { openSettings } from "./web2-live.ts";
 
 const COMMUNITY_KEY: Hex = `0x${"ab".repeat(32)}`;
 const COMMUNITY_ID: Hex = directoryInstanceId(6343, COMMUNITY_KEY);
@@ -324,7 +325,7 @@ test("Status publishes the ENS name set on the server with one click, shows Cont
     const sentPublishes = () => received.filter((path) => path.endsWith("/ens-publish")).length;
 
     // 1. The name comes from the server, and nothing here can change it.
-    await expect(page.getByText("songs.example.com")).toBeVisible();
+    await expect(page.getByRole("heading", { level: 1, name: "Settings", exact: true })).toBeVisible();
     await expect(row).toContainText("harbor.eth");
     await expect(row).toContainText("Not published");
 
@@ -499,6 +500,7 @@ test("Status publishes the ENS name set on the server with one click, shows Cont
     ensMirror = await makeEnsMirror();
     ensMirrorCache = await ensMirror.read(selection);
     await page.reload();
+    await openSettings(page);
     await expect(row).toBeVisible();
     await expect(row).not.toContainText("Needs attention");
     nowSec += 2 * IPNS_REFRESH_INTERVAL_SECONDS;

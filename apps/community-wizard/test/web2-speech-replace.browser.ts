@@ -4,7 +4,7 @@ import { web2RequestTimeoutMs } from "../../../packages/community-setup/web2-req
 import { elevenLabsMissingPermission, elevenLabsRefusal } from "../../../test/fixtures/elevenlabs.ts";
 import { hostedWizardFixture } from "../../../test/fixtures/web2-hosted-wizard.ts";
 import { setupLayoutProblems } from "./setup-layout.ts";
-import { goLive } from "./web2-live.ts";
+import { goLive, openSettings } from "./web2-live.ts";
 
 // Replacing the community's ElevenLabs key from the finish page. ElevenLabs is
 // simulated; the Wizard server, its encrypted key vault and the page are real.
@@ -92,6 +92,7 @@ test.describe("ElevenLabs key replacement", () => {
       await w.open();
       await button("Skip").click();
       await expect(heading("Your community is live")).toBeVisible();
+      await openSettings(page);
       // Beside Telegram, and only here.
       await expect(button("Add Telegram")).toBeVisible();
       await expect(w.row().getByRole("img", { name: "Connected" })).toBeVisible();
@@ -116,7 +117,7 @@ test.describe("ElevenLabs key replacement", () => {
 
       f.elevenlabs.accepted.add(newKey);
       await w.save(newKey);
-      await expect(heading("Your community is live")).toBeVisible();
+      await expect(heading("Settings")).toBeVisible();
       expect(await w.generation()).toBe(2);
       await w.expectNoKeyShown();
 
@@ -129,13 +130,14 @@ test.describe("ElevenLabs key replacement", () => {
 
       const before = f.elevenlabs.calls.length;
       await button("Check again").click();
-      await expect(heading("Your community is live")).toBeVisible();
+      await expect(heading("Settings")).toBeVisible();
       const used = f.elevenlabs.calls.slice(before).map(({ apiKey }) => apiKey);
       expect(used.length).toBeGreaterThan(0);
       expect(used.every((key) => key === newKey)).toBe(true);
 
       await page.reload();
       await expect(heading("Your community is live")).toBeVisible();
+      await openSettings(page);
       await expect(w.row().getByRole("img", { name: "Connected" })).toBeVisible();
       expect(w.sent.map(({ action }) => action)).toEqual(["speech-save", "speech-check"]);
       expect(f.broadcasts()).toBe(broadcasts);
@@ -155,6 +157,7 @@ test.describe("ElevenLabs key replacement", () => {
     try {
       await goLive(f);
       await w.open();
+      await openSettings(page);
       await button(replaceHeading).click();
 
       await w.save(badKey);
@@ -210,7 +213,7 @@ test.describe("ElevenLabs key replacement", () => {
       expect(await w.generation()).toBe(1);
       await w.expectNoKeyShown();
       await button("Check again").click();
-      await expect(heading("Your community is live")).toBeVisible();
+      await expect(heading("Settings")).toBeVisible();
 
       // A key saved in another tab is not this save's success.
       refuse();
@@ -220,7 +223,7 @@ test.describe("ElevenLabs key replacement", () => {
       await w.expectStillReplacing("The key was changed in another tab. Enter it again.");
       expect(await w.generation()).toBe(2);
       await w.save(newKey);
-      await expect(heading("Your community is live")).toBeVisible();
+      await expect(heading("Settings")).toBeVisible();
       expect(await w.generation()).toBe(3);
       await w.expectNoKeyShown();
     } finally {
@@ -307,6 +310,7 @@ test.describe("ElevenLabs key replacement", () => {
       await goLive(f);
       f.elevenlabs.accepted.add(newKey);
       await w.open();
+      await openSettings(page);
       await button(replaceHeading).click();
 
       // The save times out before the runner sees it: the key saved during
@@ -321,9 +325,10 @@ test.describe("ElevenLabs key replacement", () => {
       await expectUnconfirmed();
       // Leaving the page does not answer the save either.
       await button("Back").click();
-      await expect(heading("Your community is live")).toBeVisible();
+      await expect(heading("Settings")).toBeVisible();
       await page.reload();
       await expect(heading("Your community is live")).toBeVisible();
+      await openSettings(page);
       await button(replaceHeading).click();
       await expectUnconfirmed();
       await button("Check again").click();
@@ -370,7 +375,7 @@ test.describe("ElevenLabs key replacement", () => {
       await page.unroute(f.origin + "/api/web2/speech-reconcile");
       expect(f.elevenlabs.calls.length).toBe(probes);
       await button("Check again").click();
-      await expect(heading("Your community is live")).toBeVisible();
+      await expect(heading("Settings")).toBeVisible();
       expect(f.elevenlabs.calls.length).toBe(probes);
       const [save, ...checks] = w.sent.slice(2);
       expect(checks.map(({ action }) => action)).toEqual(["speech-reconcile", "speech-reconcile"]);
@@ -380,6 +385,7 @@ test.describe("ElevenLabs key replacement", () => {
       // Answered, so a reload finishes.
       await page.reload();
       await expect(heading("Your community is live")).toBeVisible();
+      await openSettings(page);
       await w.expectNoKeyShown();
 
       // A whole 503 can follow a committed save. Even a coded 403 on the
@@ -410,7 +416,7 @@ test.describe("ElevenLabs key replacement", () => {
       await expect(button("Check again")).toBeEnabled();
       await w.expectStillReplacing(denied.error);
       await button("Check again").click();
-      await expect(heading("Your community is live")).toBeVisible();
+      await expect(heading("Settings")).toBeVisible();
       expect(w.sent.slice(beforeFailure)).toEqual([
         { action: "speech-save", requestId: original },
         { action: "speech-reconcile", requestId: original },
@@ -456,6 +462,7 @@ test.describe("ElevenLabs key replacement", () => {
     try {
       await goLive(f);
       await w.open();
+      await openSettings(page);
       await expect(w.row().getByRole("img", { name: "Connected" })).toBeVisible();
       f.elevenlabs.refusals.set(savedKey, (path) =>
         path === "/v1/user" ? undefined : path === "/v1/forced-alignment" ? undefined : elevenLabsMissingPermission("speech_to_text"),
@@ -464,10 +471,11 @@ test.describe("ElevenLabs key replacement", () => {
       await button("Check again").click();
       await w.expectStillReplacing(why);
       await button("Back").click();
-      await expect(heading("Your community is live")).toBeVisible();
+      await expect(heading("Settings")).toBeVisible();
       await expect(w.row().getByRole("img", { name: "Connected" })).toHaveCount(0);
       await page.reload();
       await expect(heading("Your community is live")).toBeVisible();
+      await openSettings(page);
       await expect(w.row().getByRole("img", { name: "Connected" })).toHaveCount(0);
       await button(replaceHeading).click();
       await w.expectStillReplacing(why);
@@ -475,7 +483,7 @@ test.describe("ElevenLabs key replacement", () => {
       // Turning the permission on is enough: the same key works again.
       f.elevenlabs.refusals.delete(savedKey);
       await button("Check again").click();
-      await expect(heading("Your community is live")).toBeVisible();
+      await expect(heading("Settings")).toBeVisible();
       await expect(w.row().getByRole("img", { name: "Connected" })).toBeVisible();
       expect(await w.generation()).toBe(1);
       await w.expectNoKeyShown();

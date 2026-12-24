@@ -290,8 +290,11 @@ export async function connectBrowser(input: {
         const connected = await click("telegram-connect", "Save");
         assert.equal(connected.telegram?.state, "connected");
         assert.equal(connected.telegram?.username, "@" + input.bot.username);
+        await page.getByRole("heading", { name: "Your community is live", exact: true }).waitFor();
+        await page.getByRole("button", { name: "Settings", exact: true }).click();
         await page.getByRole("button", { name: "Telegram bot @" + input.bot.username, exact: true }).waitFor();
         assert.ok(!(await page.content()).includes(input.bot.credential));
+        await page.getByRole("button", { name: "Back", exact: true }).click();
       }
       await page.getByRole("heading", { name: "Your community is live", exact: true }).waitFor();
       if (failure) throw failure;

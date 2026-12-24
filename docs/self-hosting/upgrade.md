@@ -58,7 +58,7 @@ The command first opens a page for the names and prints `readThisFile`. That fil
 
 Closing the page in the browser ends nothing: the command still waits. Stop it with Ctrl-C and it ends with 3. A repeat opens the page again with a new link, with or without `--names`. To change the names before the upgrade begins, repeat with `--names`. To leave them out, press Change if the page shows saved names, clear every field, press Continue without names, and then Finish.
 
-A Handshake name needs [the low ports](../BARE-SERVER-GUIDE.md#open-the-low-ports-for-a-handshake-name). The command stops with `hns_unprivileged_ports_required` until they are open, and keeps the names. An ENS name is published after the upgrade, from Status in the Wizard. Open it with [`sudo community-open`](../BARE-SERVER-GUIDE.md#open-the-setup-page-again). If the name already shows other IPNS content, clear its Content record in the ENS app first.
+A Handshake name needs [the low ports](../BARE-SERVER-GUIDE.md#open-the-low-ports-for-a-handshake-name). The command stops with `hns_unprivileged_ports_required` until they are open, and keeps the names. An ENS name is published after the upgrade, from Settings in the Wizard. Open it with [`sudo community-open`](../BARE-SERVER-GUIDE.md#open-the-setup-page-again). If the name already shows other IPNS content, clear its Content record in the ENS app first.
 
 An upgrade cannot change or remove a name that the site has.
 
@@ -157,7 +157,7 @@ The command replaces only the code, and only of a Worker that is not current. Se
 | `"status":"updated"` | The Workers named in `changed` have the new code |
 | `"status":"current"` | Both have the new code already, and publishing answers the site |
 | `new_workers_do_not_answer` | Publishing no longer answered the site with the new code, so the earlier code is back |
-| `publishing_does_not_answer` | Both have the new code, but publishing does not answer the site. The code is not the known reason, so it stays. Look at Status in the Wizard |
+| `publishing_does_not_answer` | Both have the new code, but publishing does not answer the site. The code is not the known reason, so it stays. Look at Settings in the Wizard |
 | `tools_of_another_release` | These operator tools are not those of the release that the site runs. Repeating `community-upgrade` with the same values shows its answer again |
 | `token_lacks_rights` | `missing` names the rights. Nothing was changed |
 | `update_failed` | With `"rolledBack":true` the earlier code serves again. `next` says what to do |

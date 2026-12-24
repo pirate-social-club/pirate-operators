@@ -1,9 +1,7 @@
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
-import { EnsPage, EnsRow } from "./ens-pages.tsx";
-import { StatusPage } from "./setup-states.tsx";
-import { domain } from "./setup-story-fixtures.ts";
+import { EnsPage } from "./ens-pages.tsx";
 
-// The ENS name on online Status. The name and the value are invented.
+// The pages of the ENS name. The name and the value are invented.
 const meta = {
   title: "Wizard/Screens/ENS name",
   tags: ["screen"],
@@ -17,14 +15,6 @@ const content = `ipns://k51${"example".repeat(8)}`;
 const first = { name, onBack: act, onPublish: act, onCheckPublish: act, onConnectStorage: act, onRefresh: act };
 const published = { name, content, onBack: act, onCheck: act, onConnectStorage: act, onRefresh: act };
 
-export const LiveEns: Story = {
-  name: "live-ens",
-  render: () => (
-    <StatusPage domain={domain} kind="live">
-      <EnsRow name={name} onOpen={act} />
-    </StatusPage>
-  ),
-};
 export const Publish: Story = { name: "ens-publish", render: () => <EnsPage {...first} /> };
 export const Publishing: Story = {
   name: "ens-publishing",
@@ -88,21 +78,5 @@ export const RenewalFails: Story = {
       onPublish={act}
       renewal="This name wasn’t renewed for two days."
     />
-  ),
-};
-export const LiveEnsConnected: Story = {
-  name: "live-ens-connected",
-  render: () => (
-    <StatusPage domain={domain} kind="live">
-      <EnsRow check="found" content={content} name={name} onOpen={act} />
-    </StatusPage>
-  ),
-};
-export const LiveEnsAttention: Story = {
-  name: "live-ens-attention",
-  render: () => (
-    <StatusPage domain={domain} kind="live">
-      <EnsRow attention content={content} name={name} onOpen={act} />
-    </StatusPage>
   ),
 };
