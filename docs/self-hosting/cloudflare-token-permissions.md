@@ -1,6 +1,7 @@
 # Cloudflare API token permissions
 
-A managed installation uses three Cloudflare API tokens. This page gives the
+A managed installation uses three Cloudflare API tokens, and a later update of its
+Workers uses a fourth, short one. This page gives the
 smallest set of permissions that the source needs for each one, and the calls
 that need them.
 
@@ -19,6 +20,9 @@ changes can move them, so each row also names the function.
 | Enrollment runner | `CLOUDFLARE_API_TOKEN` under `/runner` | Create the enrollment Worker and D1 database, read them back, arm and disarm the registrar |
 | Publishing bootstrap | The location in the approved deployment plan. The install config records its ID as `bootstrapTokenId` | Create the publishing and recognition stack once |
 | Publishing automation | `CLOUDFLARE_API_TOKEN` under `/services/<prefix>/automation`. The install config records its ID as `cloudTokenId` | `recover`, `init`, `seal`, `attach`, `health` and the four `recognition-*` actions |
+
+The [Worker update](#worker-update-calls) has a token of its own. None of the
+three above is used for it.
 
 The two publishing tokens must have different IDs. `managed-install-cloud.ts`
 refuses the same ID for both.
@@ -108,6 +112,41 @@ with this token deploys a Worker, changes a queue or reads or writes an object
 in the bucket. For these actions `managed-install-stack.ts` reads only the local
 encrypted state.
 
+## Worker update calls
+
+`harness/workers-update.ts` brings the two publishing Workers to the code of a
+later release, see [the owner's guide](upgrade.md#bring-the-workers-at-cloudflare-up-to-date).
+The owner makes the token for this one use. It is asked for in the terminal and
+kept nowhere. The automation token stays without the right to write a Worker,
+and the bootstrap token is not used again: the command refuses the IDs of both.
+It also refuses a token without an end, or with one more than 8 days away.
+
+| Account permission | Worker update |
+| --- | --- |
+| Workers Scripts | Edit |
+| D1 | Read |
+| Queues | Read |
+| Workers R2 Storage | Read |
+| Any zone permission | None |
+
+| Call | Source in `harness/` | Permission |
+| --- | --- | --- |
+| `GET /accounts/{account}/tokens/verify` | `workers-update.ts`, `checkToken` | None beyond a valid token |
+| `GET /workers/workers`, every page, to find the two Workers by name | `workers-update.ts`, `checkRights` | Workers Scripts Read |
+| `POST /workers/scripts/{prefix}-rights-check/deployments` for a Worker and a version that do not exist | `managed-worker-update.mjs`, `rightsCheck` | Workers Scripts Edit |
+| Deployments, schedules, address, secret names, domains, Worker record and versions of the two Workers | `managed-worker-update.mjs`, `observe` | Workers Scripts Read |
+| `GET /queues`, `/queues/{id}` and its consumers | `observe` | Queues Read |
+| `GET /d1/database/{id}` and `POST /d1/database/{id}/query` with one fixed `SELECT` | `observe` | D1 Read |
+| `GET /r2/buckets/{name}`, `/domains/managed`, `/domains/custom` | `observe` | Workers R2 Storage Read |
+| `POST /workers/workers/{id}/versions` and `POST /workers/scripts/{name}/deployments` | `managed-worker-update.mjs`, `run` | Workers Scripts Edit |
+
+`guard` in `managed-worker-update.mjs` lets no other request leave the program.
+The rights check relies on Cloudflare answering 403 without the right to write,
+and 404 or 400 with it. That order has not been seen live. If it is wrong, the
+first upload is refused instead, and nothing serves new code. Cloudflare's
+reference lists D1 Read for the query. If it is refused, the command asks for D1
+Edit by name.
+
 ## Calls made by the provider package
 
 The three `A.apply` calls go through the pinned `@alchemy.run/cloudflare`
@@ -135,7 +174,7 @@ operator creates that record at their own DNS provider. No code in `harness/` or
 API call at all.
 
 If the hostname is hosted at Cloudflare, make the record by hand or with a
-separate token. Do not add DNS permissions to these three.
+separate token. Do not add DNS permissions to any of these.
 
 ## Other commands in `harness/`
 
@@ -182,6 +221,9 @@ the token value.
    queue or change the bucket.
 5. The enrollment runner is refused for queues and R2, and all three are refused
    for DNS records.
+
+6. The Worker update completes with exactly its four permissions, and the rights
+   check gets 403 from a token with Workers Scripts Read only.
 
 If a permission turns out to be missing, stop and review it. Do not add a broad
 permission to get past an error.

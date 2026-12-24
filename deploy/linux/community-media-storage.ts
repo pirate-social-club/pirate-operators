@@ -11,6 +11,7 @@ import {
 import { privateDirectory, type OperationLease } from "./backend-state.ts";
 import {
   checkPinListAccess,
+  holdsPin,
   type IpfsTransport,
 } from "../../packages/community/ipfs.ts";
 import { insist } from "../../packages/community/common.ts";
@@ -35,6 +36,8 @@ export interface CommunityMediaStorageInputs {
   keyGeneration: number;
   installationId: string;
   send?: IpfsTransport;
+  /** Files that were to be removed and are not known to be gone. */
+  openRemovals?: () => string[];
   now?: () => number;
 }
 export interface CommunityMediaGeneration {
@@ -72,7 +75,12 @@ interface CipherRecord {
   savedAt: number;
   /** Without a count and a digest if the bucket holds too many files to read. */
   check: { pinCount?: number; responseSha256?: string; checkedAt: number };
+  /** Only in the first record after a return whose owner said that the old
+   * bucket is gone. Every lower number names a file in that bucket. */
+  oldBucketGone?: { notRemoved: string[] };
 }
+const leftBehind = (record: CipherRecord) =>
+  record.oldBucketGone?.notRemoved.length ? { notRemoved: record.oldBucketGone.notRemoved } : {};
 const counted = (check: { pinCount?: number; responseSha256?: string }) =>
   check.pinCount === undefined
     ? {}
@@ -81,11 +89,14 @@ const CREDENTIAL_ID = "filebase-ipfs-rpc";
 const fileName = (generation: number) =>
   evidenceId(CREDENTIAL_ID) + "-" + generation + ".json";
 /** Written by a return. The pin journals came back with token numbers up to
- * `last`, and the tokens themselves did not. */
+ * `last`, and the tokens themselves did not. `last` is 0 if the only number was
+ * 1, which the first token here gets again. `roots` are files that the lost
+ * site had stored: the first token must see one of them. */
 export const RETURNED_TOKENS = "returned-tokens.json";
 export interface ReturnedTokens {
   schema: "pirate.community-media-returned-tokens/1";
   last: number;
+  roots?: string[];
 }
 const observationName = (sequence: number) =>
   evidenceId(CREDENTIAL_ID) + "-observation-" + sequence + ".json";
@@ -112,10 +123,16 @@ export async function createCommunityMediaStorage(
     !returned ||
       (returned.schema === "pirate.community-media-returned-tokens/1" &&
         Number.isSafeInteger(returned.last) &&
-        returned.last > 0),
+        returned.last >= 0 &&
+        (returned.roots === undefined ||
+          (Array.isArray(returned.roots) &&
+            returned.roots.every((root) => typeof root === "string" && /^[A-Za-z0-9]+$/.test(root))))),
     "community_media_returned_tokens_invalid",
   );
-  const lost = returned?.last ?? 0;
+  const lost = returned?.last ?? 0,
+    lostRoots = returned?.roots ?? [];
+  /** Settled for good by the first token of this server. */
+  let gone: number | undefined;
   const aad = (generation: number) =>
     Buffer.from(
       canonicalDigest({
@@ -219,6 +236,7 @@ export async function createCommunityMediaStorage(
       requestId,
       token,
       baseGeneration,
+      oldStorageGone,
     }: {
       requestId: string;
       token: string;
@@ -226,10 +244,14 @@ export async function createCommunityMediaStorage(
        * or null when no generation existed. Binds a replacement to its review
        * so a stale tab cannot overwrite a later rotation. */
       baseGeneration: number | null;
+      /** The owner's word, after a refusal, that the bucket of the lost site is
+       * gone. It counts only if this token really sees none of its files. */
+      oldStorageGone?: boolean;
     }): Promise<
-      | { state: "saved"; generation: number; recovered: boolean }
+      | { state: "saved"; generation: number; recovered: boolean; notRemoved?: string[] }
       | { state: "declined" }
       | { state: "unavailable" }
+      | { state: "other-bucket" }
     > {
       assert(!disposed);
       await input.lease.assertHeld();
@@ -244,7 +266,7 @@ export async function createCommunityMediaStorage(
       for (const existing of await generations()) {
         const record = await load(existing);
         if (record.requestId === requestId)
-          return { state: "saved", generation: existing, recovered: true };
+          return { state: "saved", generation: existing, recovered: true, ...leftBehind(record) };
       }
       const list = await generations();
       const activeGeneration = list.length ? list[list.length - 1]! : null;
@@ -256,7 +278,21 @@ export async function createCommunityMediaStorage(
       const outcome = await checkPinListAccess(token, send);
       if (outcome.state === "declined") return { state: "declined" };
       if (outcome.state === "unavailable") return { state: "unavailable" };
-      const generation = (list[list.length - 1] ?? lost) + 1;
+      // The first token after a return stands in for the lost ones for good. One
+      // of another bucket would never find their files, and could not be corrected.
+      let oldBucketGone: CipherRecord["oldBucketGone"];
+      if (!list.length && lostRoots.length) {
+        let seen = false;
+        for (const root of lostRoots) {
+          const held = await holdsPin(root, token, send);
+          if (held === "unavailable") return { state: "unavailable" };
+          if ((seen = held === "held")) break;
+        }
+        if (!seen && !oldStorageGone) return { state: "other-bucket" };
+        if (!seen) oldBucketGone = { notRemoved: input.openRemovals?.() ?? [] };
+      }
+      // Then no number of the lost site may name this token, also not number 1.
+      const generation = (list[list.length - 1] ?? (oldBucketGone ? Math.max(lost, 1) : lost)) + 1;
       const value = Buffer.from(token, "utf8");
       const iv = randomBytes(12);
       try {
@@ -283,6 +319,7 @@ export async function createCommunityMediaStorage(
                 ...counted(outcome),
                 checkedAt: now(),
               },
+              ...(oldBucketGone ? { oldBucketGone } : {}),
             };
             await immutableRecord(
               input.directory,
@@ -295,12 +332,12 @@ export async function createCommunityMediaStorage(
       } finally {
         value.fill(0);
       }
-      return { state: "saved", generation, recovered: false };
+      return { state: "saved", generation, recovered: false, ...(oldBucketGone?.notRemoved.length ? oldBucketGone : {}) };
     },
     /** Recover a possibly-completed save after a lost reply. The request id is
      * the only handle; no secret is ever required or returned. */
     async reconcile({ requestId }: { requestId: string }): Promise<
-      | { state: "saved"; generation: number }
+      | { state: "saved"; generation: number; notRemoved?: string[] }
       | { state: "not-saved" }
     > {
       assert(!disposed);
@@ -308,7 +345,7 @@ export async function createCommunityMediaStorage(
       for (const generation of await generations()) {
         const record = await load(generation);
         if (record.requestId === requestId)
-          return { state: "saved", generation };
+          return { state: "saved", generation, ...leftBehind(record) };
       }
       return { state: "not-saved" };
     },
@@ -319,11 +356,20 @@ export async function createCommunityMediaStorage(
       const record = await active();
       return record ? await metadata(record) : null;
     },
+    /** The highest token number whose bucket is gone for good, or 0. */
+    async goneThrough(): Promise<number> {
+      assert(!disposed);
+      if (gone !== undefined) return gone;
+      const first = (await generations())[0];
+      if (first === undefined) return 0;
+      return (gone = (await load(first)).oldBucketGone ? first - 1 : 0);
+    },
     /** Resolve the active generation for local publication use only. The
      * plaintext exists inside the action callback and is zeroized after. */
     async useToken<T>(action: (token: string) => Promise<T>, generation?: number): Promise<T> {
       assert(!disposed);
       await input.lease.assertHeld();
+      insist(generation === undefined || generation > (await api.goneThrough()), "media_storage_bucket_gone", 409);
       // The first token of this server stands in for all that the lost one had.
       const number =
         generation !== undefined && generation <= lost

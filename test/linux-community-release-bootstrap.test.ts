@@ -448,6 +448,7 @@ test(
       expiresAt: Date.now() + 3_600_000,
       origin: deployment.origin,
       hostFingerprint,
+      target: { stateRoot },
       graph: {
         installationId,
         durableScope,

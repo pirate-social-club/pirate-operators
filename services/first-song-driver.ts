@@ -53,7 +53,7 @@ import type {
   PublicationStep,
 } from "../packages/community/publication-store.ts";
 import { activeAdmissionOperation } from "../packages/community/publication-store.ts";
-import { preparedOperation } from "../packages/community/publication.ts";
+import { preparedOperation, STORAGE_REPLACED } from "../packages/community/publication.ts";
 import { originalOperationId } from "../packages/recognition/intent.ts";
 import { ownerBudgetKey, settleOwnerBudget } from "../packages/release/owner-grant.ts";
 import type {
@@ -445,7 +445,15 @@ export function firstSongDriver(
         return {replay:{kind:"provider_idempotency",provider:"pirate-recognition-reservation/1",key:operation.operation_id},payload:{intentHash:input.job.input_hash}};
       }
       if (operation.step === "publication") {
-        await mediaPublic(job, input);
+        try {
+          await mediaPublic(job, input);
+        } catch (error) {
+          // The files cannot be read. If their bucket is gone, they never will be.
+          const asked = ports.release.communityStorage && ports.release.ownerGrant &&
+            await releasePin(input, ports.release, "audio", "reconcile").catch(() => null);
+          insist(!asked || asked.kind !== "rejected", STORAGE_REPLACED, 409);
+          throw error;
+        }
         await ownerForPlanning();
         return preparePosting(operation, plannedPosting());
       }

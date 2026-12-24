@@ -103,6 +103,8 @@ function mountView(view: () => JSX.Element, script: Record<string, Reply[]> = {}
     ["GET /api/public/live-payment/" + handle]: [200, { funding }],
     [reviewPath]: [200, { handle, chainId: 100, funding: { ...funding, review } }],
     [confirmPath]: [200, { handle, chainId: 100, phase: "waiting" }],
+    // Nothing was reserved with the invitation yet.
+    ["POST /api/live/payer/live-invite/" + handle + "/continue"]: [404, { error: "live_payment_not_found" }],
     [openedPath]: [200, { recorded: true }],
     [sentPath]: [200, { recorded: true }],
     "GET /api/live/active": [200, { active: null }],
@@ -214,8 +216,9 @@ test("after a reload a sent purchase is followed without a press and never offer
   await appears(() => ui.line() === checking, "a receipt outranks not found");
   expectNothingToPay(ui.button);
 
+  // The answer counts for a minute, so the page has to ask while it is fresh.
   script[confirmPath] = [reply("ready")];
-  await advance(60_000);
+  document.dispatchEvent(new Event("visibilitychange"));
   await appears(() => ui.line() === paid, "the service marks it paid");
   // Reading never asked the wallet for anything.
   expect(wallet.methods).not.toContain("eth_requestAccounts");
@@ -898,7 +901,7 @@ test("another account or network is named before Pay can be pressed, and a chang
   expect(wallet.sends).toEqual([]);
 });
 
-test("a host whose sponsor reserved can only send the link", async () => {
+test("a host whose sponsor reserved can send the link or open it, and nothing is asked of a wallet here", async () => {
   const wallet = stubWallet(() => null);
   const signIn = vi.fn();
   const setup = { id: setupId, communityId: community, title: "Studio stream", createdAtMs: 1 };
@@ -988,6 +991,8 @@ test("a host whose session ends keeps the price, how long it holds and the link,
   expect(ui.text()).toContain("Price held until");
   expect(ui.button("Copy payment link")).toBeTruthy();
   expectNothingToPay(ui.button);
+  // No wallet in this browser, so no way to pay here.
+  expect([...ui.root.querySelectorAll("a")].map(a => a.textContent)).not.toContain("Pay");
   await ui.click("Sign in");
   expect(signIn).toHaveBeenCalledTimes(1);
 });
@@ -1025,7 +1030,7 @@ test("a new community's payment pages say what they wait for and open afterwards
   });
   await invite.click("Reserve");
   await appears(() => invite.line() === wait, "the invitation names the wait");
-  expect(invite.text()).not.toContain("Ask the host for the payment link.");
+  expect(location.hash).toBe("#/live-invite/" + handle);
   unmount();
 
   const host = mountView(
@@ -1104,6 +1109,133 @@ test("while an earlier payment may still arrive everyone who waits reads why and
   await appears(notice, "the host");
   await advance(21 * 60_000);
   expect(notice()).toBe(false);
+});
+
+test("after a payer declines in the wallet, the page offers the same payment again at once", async () => {
+  const wallet = stubWallet(() => null);
+  const provider = (window as unknown as { ethereum: { request: (ask: { method: string }) => Promise<unknown> } }).ethereum;
+  const answer = provider.request;
+  let declined = 0;
+  provider.request = async ask => {
+    if (ask.method === "eth_sendTransaction" && !declined++) throw Object.assign(new Error("declined"), { code: 4001 });
+    return answer(ask);
+  };
+  const script: Record<string, Reply[]> = {};
+  const ui = openPayment(script);
+  await ui.click("Pay");
+  await ui.click("Pay 6.08 xBZZ");
+  // From here on the service knows that the wallet was asked. This page knows more.
+  script[confirmPath] = [[200, { handle, chainId: 100, phase: "waiting", reported: "opened" }]];
+  await appears(() => ui.line() === "Not paid / You declined it in your wallet.", "declined");
+  await ui.click("Try again");
+  await appears(() => ui.button("Pay 6.08 xBZZ")?.disabled === false, "the same payment");
+  expect(ui.text()).toContain("Price held until");
+  await advance(15_000);
+  expect(ui.text()).not.toContain("may be on its way");
+  expect(wallet.sends).toEqual([]);
+  await ui.click("Pay 6.08 xBZZ");
+  await appears(() => ui.line() === checking, "sent");
+  expect(wallet.sends).toHaveLength(1);
+});
+
+test("another browser says that a payment is on its way, or to look in the wallet first", async () => {
+  const wallet = stubWallet(() => null);
+  const said = (reported: string): Reply => [200, { handle, chainId: 100, phase: "waiting", heldUntilMs: Date.now() + 40 * 60_000, reported }];
+  // Sent just after the page last asked: pressing Pay asks again and stops there.
+  const script: Record<string, Reply[]> = { [confirmPath]: [reply("waiting", false), said("sent")] };
+  const sent = openPayment(script);
+  await sent.click("Pay");
+  await appears(() => sent.line() === "A payment is on its way / Don’t pay again.", "sent elsewhere");
+  expectNothingToPay(sent.button);
+  await advance(6 * 60_000);
+  expectNothingToPay(sent.button);
+  script[confirmPath] = [reply("preparing")];
+  document.dispatchEvent(new Event("visibilitychange"));
+  await appears(() => sent.line() === preparing, "it arrived");
+  unmount();
+  vi.useRealTimers();
+
+  // Only asked: it may have been declined, so paying stays possible.
+  const opened = openPayment({ [confirmPath]: [said("opened")] });
+  await advance(5_000);
+  await appears(() => opened.text().includes("A payment may be on its way. Check your wallet first."), "the warning");
+  expect(opened.text()).toContain("6.08 xBZZ");
+  await opened.click("Pay");
+  await appears(() => opened.button("Pay 6.08 xBZZ"), "the payment");
+  expect(opened.text()).toContain("Check your wallet first.");
+  expect(wallet.sends).toEqual([]);
+});
+
+test("once the live has started or ended the payer reads so, and the page stops asking", async () => {
+  const funding = { method: "contract", network: "Gnosis", community, contractAddress: postage, amountDisplay: amount,
+    expiresAtMs: Date.now() - 60_000, phase: "preparing", transactions: [{ kind: "purchase", href: "https://gnosisscan.io/tx/" + purchaseHash }] };
+  for (const [phase, line] of [["live", "Paid / The live has started."], ["ended", "Paid / The live is over."]] as const) {
+    const ui = openPayment({ ["GET /api/public/live-payment/" + handle]: [[200, { funding }]],
+      [confirmPath]: [[200, { handle, chainId: 100, phase, tx: purchaseHash }]] });
+    await appears(() => ui.line() === line, phase);
+    const asked = () => ui.calls.filter(call => call === confirmPath).length;
+    const before = asked();
+    await advance(10 * 60_000);
+    expect(ui.line()).toBe(line);
+    expect(asked()).toBe(before);
+    expect(ui.button("Done")).toBeTruthy();
+    expectNothingToPay(ui.button);
+    unmount();
+    vi.useRealTimers();
+  }
+  // A page left open since the payment was ready promises nothing about a live it does not follow.
+  const left = openPayment({ [confirmPath]: [reply("ready")] });
+  await appears(() => left.line() === paid, "ready");
+  await advance(70_000);
+  expect(left.line()).toBe("Paid / Your part is done.");
+});
+
+const clock = (at: number) => new Intl.DateTimeFormat("en-GB", { hour: "2-digit", minute: "2-digit" }).format(at);
+
+test("a failed payment names the time from which another price can be paid, not the end of this one", async () => {
+  localStorage.setItem(await storageSlot(order, payer), "buy:" + purchaseHash);
+  stubWallet(() => receiptOf("0x0"));
+  const script: Record<string, Reply[]> = { [confirmPath]: ["lost"] };
+  const ui = openPayment(script);
+  // Without the service's answer no time is promised.
+  await appears(() => ui.line() === "Payment failed / Ask the host for a new link later.", "no answer yet");
+  // A whole minute, well after the price ends in ten.
+  const heldUntilMs = Math.ceil((Date.now() + 35 * 60_000) / 60_000) * 60_000;
+  script[confirmPath] = [[200, { handle, chainId: 100, phase: "waiting", heldUntilMs }]];
+  const named = "Payment failed / Ask the host for a new link after " + clock(heldUntilMs) + ".";
+  await advance(61_000);
+  await appears(() => ui.line() === named, "the end of the wait");
+  // Also once this price is over.
+  script[confirmPath] = [[200, { handle, chainId: 100, phase: "expired", heldUntilMs }]];
+  await advance(12 * 60_000);
+  expect(ui.line()).toBe(named);
+  expectNothingToPay(ui.button);
+});
+
+test("the host's order page says from when there is another price once this one is over", async () => {
+  const setup = { id: setupId, communityId: community, title: "Studio stream", createdAtMs: 1 };
+  const heldUntilMs = Math.ceil((Date.now() + 30 * 60_000) / 60_000) * 60_000;
+  const confirmations: Reply[] = [[200, { handle, chainId: 100, phase: "waiting", heldUntilMs }]];
+  const ui = mountView(
+    () => <LiveBroadcastMount csrf={() => "csrf"} host={{ mossAddress: payer, livePaid: true }} onClose={() => {}} />,
+    {
+      "GET /api/live/reserved-setup": [[200, { setupId }]],
+      ["GET /api/live/setup/" + setupId]: [[200, { setup }]],
+      ["GET /api/live/setup/" + setupId + "/payment-link"]: [[200, { sponsorUrl: "/api/public/live-payment/" + handle }]],
+      [confirmPath]: confirmations,
+    },
+  );
+  await appears(() => ui.button("Copy payment link"), "the link");
+  await advance(5_000);
+  // While this price holds, it is the one to pay.
+  expect(ui.text()).not.toContain("The next price opens");
+  confirmations[0] = [200, { handle, chainId: 100, phase: "expired", heldUntilMs }];
+  await advance(11 * 60_000);
+  expect(ui.line()).toBe("This price expired / An earlier payment may still arrive. The next price opens after " + clock(heldUntilMs) + ".");
+  expect(ui.button("Copy payment link")).toBeUndefined();
+  confirmations[0] = [200, { handle, chainId: 100, phase: "expired" }];
+  await advance(21 * 60_000);
+  expect(ui.line()).toBe(expired);
 });
 
 test("when both were charged, host and payer read which storage waits, until when and how it is used", async () => {

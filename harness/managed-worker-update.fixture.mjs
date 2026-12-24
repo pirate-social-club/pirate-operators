@@ -53,20 +53,23 @@ export function world({ next = NEW, old = OLD, target = {} } = {}) {
   const answer = (method, path, body) => {
     const p = path.replace("/accounts/" + A, ""), [, , , x, y] = p.split("/")
     if (path.startsWith("/zones/")) return w.routes
+    const paged = rows => { const page = Number(/[?&]page=([0-9]+)/.exec(p)[1]); return rows.slice(page * 100 - 100, page * 100) }
+    if (p.startsWith("/workers/workers?")) return paged([...(w.others ?? []), ...Object.entries(w.workers).map(([name, k]) => ({ id: k.record.id, name }))])
+    if (x?.endsWith("-rights-check")) throw Object.assign(Error("absent"), { status: w.writer === false ? 403 : 404 })
     if (p === "/tokens/verify") return { id: TID, status: "active", expires_on: new Date(Date.now() + 1200000).toISOString(), ...w.token }
     if (p.startsWith("/r2/")) return p.endsWith("/managed") ? w.managed : p.endsWith("/custom") ? w.custom : w.bucket
-    if (p.startsWith("/queues?")) return w.queues.map(({ full, ...q }) => q)
+    if (p.startsWith("/queues?")) return paged(w.queues.map(({ full, ...q }) => q))
     if (p.startsWith("/queues/")) { const { full, ...q } = w.queues.find(q => q.queue_id === p.split("/")[2]); return p.endsWith("/consumers") ? full : q }
     if (p.startsWith("/d1/")) { const d = w.dbs[p.split("/")[3]]; return method === "POST" ? [{ success: true, results: w.rows?.(body.sql) ?? d.ledger, meta: { served_by_primary: true, changes: 0 } }] : { uuid: d.uuid, name: d.name, file_size: w.calls.length } }
     if (p.startsWith("/workers/domains?service=")) return w.workers[p.split("=")[1]].domains
     if (p.startsWith("/workers/workers/")) {
       const name = x === WID.publish ? P : R, k = w.workers[name]
       if (!y) return { ...k.record, updated_on: w.calls.length }
-      if (method === "GET" && y.startsWith("versions?")) return Object.values(k.versions).map(({ id, number }) => ({ id, number }))
+      if (method === "GET" && y.startsWith("versions?")) return paged(Object.values(k.versions).map(({ id, number }) => ({ id, number })))
       if (method === "GET") return k.versions[p.split("/")[5].split("?")[0]]
       assert(readdirSync(w.state).some(f => f.startsWith("intent-")), "intent first")
       const id = uuid(w.ids++), n = { id, number: w.number++, created_on: "y", source: "api", ...clone(body), bindings: body.bindings.map(b => clone(k.versions[b.version_id].bindings.find(o => o.name === b.name))) }
-      w.writes.push("upload " + ROLE[name]); w.hooks.upload?.(n, name); k.versions[id] = n; return { id }
+      w.writes.push("upload " + ROLE[name]); w.hooks.upload?.(n, name); k.versions[id] = n; w.hooks.uploaded?.(name); return { id }
     }
     const k = w.workers[x]
     if (y === "deployments") { if (method === "GET") return { deployments: k.deployments }
@@ -78,7 +81,8 @@ export function world({ next = NEW, old = OLD, target = {} } = {}) {
   }
   w.fetch = async (url, o) => {
     const path = url.replace("https://api.cloudflare.com/client/v4", ""); assert.equal(o.headers.authorization, "Bearer " + TOKEN); const method = o.method ?? (o.body ? "POST" : "GET"); w.calls.push(method + " " + path)
-    let result; try { result = clone(answer(method, path, o.body && JSON.parse(o.body))) } catch (e) { if (e.code === "ERR_ASSERTION") throw e; if (e.message === "reply lost") throw e; return reply(e.status ?? 400, { success: false, errors: [{ message: CANARY }] }) }
+    if (w.hooks.before?.(method, path) === "refuse") return reply(403, { success: false, errors: [{ message: CANARY }] })
+    let result; try { w.hooks.answer?.(); result = clone(answer(method, path, o.body && JSON.parse(o.body))) } catch (e) { if (e.code === "ERR_ASSERTION") throw e; if (e.message === "power cut") return new Promise(() => {}); if (e.message === "reply lost") throw e; return reply(e.status ?? 400, { success: false, errors: [{ message: CANARY }] }) }
     return reply(200, { success: true, errors: path.includes("/queues") ? null : [], messages: [CANARY], result })
   }
   w.run = (mode, approve = w.digest) => m.run({ mode, state, target: file, approve }, x => m.cloudflare(x, TOKEN, w.fetch))

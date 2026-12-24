@@ -16,6 +16,11 @@ import {
   type PublicationStep,
 } from "./publication-store.ts";
 
+/** Files of the song were in a bucket that its owner has given up. It has not
+ * been posted, and can be posted again from the start. It is here because an
+ * import from publication-release.ts would add that file to both hosted Workers. */
+export const STORAGE_REPLACED = "publication_storage_replaced";
+
 export type OperationResult =
   | { kind: "confirmed"; providerId: string; value: Record<string, unknown> }
   | {
@@ -334,6 +339,9 @@ async function performStep(
     try {
       prepared = await driver.prepare(operation, job);
     } catch (error) {
+      // Nothing was signed or sent for this step.
+      if (step === job.phase && error instanceof CommunityError && error.code === STORAGE_REPLACED)
+        return { kind: "parked", phase: "failed", code: error.code };
       if (
         step === job.phase &&
         error instanceof CommunityError &&

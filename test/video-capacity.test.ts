@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { communityPinSocket } from "../deploy/linux/community-release-path.ts";
 import { listenCommunityRelease } from "../deploy/linux/community-release-socket.ts";
 import { readFilesystemSpace } from "../deploy/linux/web2-upgrade-space.ts";
-import { DISK_RESERVE, mediaDisk, mediaRoom, readMediaDisk } from "../packages/community-media/room.ts";
+import { copyNeeds, DISK_RESERVE, mediaDisk, mediaRoom, readMediaDisk } from "../packages/community-media/room.ts";
 import { CommunityError } from "../packages/community/common.ts";
 import { VIDEO_CONSENT } from "../packages/community-media/contracts.ts";
 import { MAX_MEDIA_BYTES, MediaError, PUBLIC_RETENTION_MS } from "../packages/community-media/validation.ts";
@@ -240,8 +240,52 @@ test("the host answers with the free disk less a reserve for the site", async (t
   assert.equal(await mediaRoom(host, "https://other.test"), undefined);
   const below = (await readMediaDisk(host, origin))!.below;
   assert.ok(Math.abs(below - Math.max(0, DISK_RESERVE - free)) < 1024 ** 3);
-  assert.deepEqual(mediaDisk(DISK_RESERVE - 7), { bytes: 0, below: 7 });
-  assert.deepEqual(mediaDisk(DISK_RESERVE + 7), { bytes: 7, below: 0 });
+  assert.deepEqual(mediaDisk(DISK_RESERVE - 7, 0), { bytes: 0, uploads: 0, below: 7 });
+  assert.deepEqual(mediaDisk(DISK_RESERVE + 7, 0), { bytes: 7, uploads: 0, below: 0 });
+});
+
+// Ways to fail: uploads fill the disk and the next copy is refused, at once or when the
+// databases have grown; a new, small server refuses uploads; a Live that is paid or on air
+// loses room; a log is not counted, or media is counted as a database.
+test("uploads leave the room that the daily copy needs", async (t) => {
+  const MIB = 1024 ** 2, GIB = 1024 ** 3;
+  for (const databases of [0, 50 * MIB, GIB, 20 * GIB]) {
+    // The least free disk at which one more byte is still taken.
+    let free = 0;
+    for (let step = 2 ** 40; step >= 1; step /= 2) if (mediaDisk(free + step, databases).uploads === 0) free += step;
+    for (const grown of [databases, databases + 200 * MIB, 2 * databases])
+      assert.ok(free - (grown - databases) >= copyNeeds(grown), `${databases} grown to ${grown}`);
+    assert.ok(mediaDisk(free, databases).bytes > 0, "a paid Live goes on");
+  }
+  // Setup leaves at least 6 GiB free.
+  assert.ok(mediaDisk(6 * GIB, 50 * MIB).uploads > 3 * GIB);
+
+  const folder = await mkdtemp(join(tmpdir(), "room-"));
+  t.after(() => rm(folder, { recursive: true }));
+  const state = join(folder, "state"), origin = "https://fixture.test", key = join(folder, "readback");
+  // Files without content, so that they take no room themselves.
+  const sparse = async (path: string, bytes: number) => {
+    await mkdir(join(state, path, ".."), { recursive: true });
+    await writeFile(join(state, path), "");
+    await truncate(join(state, path), bytes);
+  };
+  await sparse("data/objects/store/blobs/ab.sqlite", 2 ** 40);
+  await sparse("data/objects/store/other", 2 ** 40);
+  const { free } = await readFilesystemSpace(folder);
+  const each = Math.floor(free / 16);
+  const listener = await listenCommunityRelease(key, origin, async () => new Response(null, { status: 503 }),
+    undefined, folder, false, undefined, state);
+  t.after(() => listener.close());
+  const host = { fetch: (request: Request) => socketFetch(communityPinSocket(key), request) } as Fetcher;
+  const before = (await readMediaDisk(host, origin))!;
+  await sparse("data/db/main/one.sqlite", each);
+  await sparse("data/db/main/one.sqlite-wal", each);
+  const after = (await readMediaDisk(host, origin))!;
+  // Other programs write to this disk at the same time.
+  assert.ok(Math.abs(before.bytes - after.bytes) < GIB);
+  assert.ok(Math.abs(after.uploads - mediaDisk(free, 2 * each).uploads) < GIB);
+  assert.ok(before.uploads > after.uploads);
+  assert.equal(await mediaRoom(host, origin).then((room) => Math.abs(room! - after.uploads) < GIB), true);
 });
 
 test("twenty videos a day for one member, removed ones included and failed ones not", async (t) => {

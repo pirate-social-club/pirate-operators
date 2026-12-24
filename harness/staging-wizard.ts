@@ -21,7 +21,7 @@ function check(value: unknown, code = "staging_wizard_scope_mismatch"): asserts 
   if (!value) throw Error(code);
 }
 
-type Action = "speech-save" | "prepare" | "authorize" | "installation-prepare" | "install" |
+type Action = "speech-save" | "storage-save" | "prepare" | "authorize" | "installation-prepare" | "install" |
   "installation-observe" | "registration-status" | "reconcile" | "publishing-prepare" |
   "publishing-authorize" | "publishing-attach" | "publishing-reconcile" |
   "activation-prepare" | "activation-confirm" | "activation-reconcile";

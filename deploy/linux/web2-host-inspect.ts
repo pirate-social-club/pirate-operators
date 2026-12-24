@@ -103,7 +103,7 @@ const ALLOWED_ERROR_CODES = new Set([
   "pin_operation_changed", "receipt_operation_changed", "receipt_check_cannot_send",
   "step_outside_job_sequence", "unsupported_post_event", LOW_BALANCE_CODE,
   "publication_permission_ended", "publication_permission_renewed", "publication_upload_unclear",
-  "publication_configuration_outdated",
+  "publication_configuration_outdated", "publication_storage_replaced",
 ]);
 
 export type InspectErrorCode =

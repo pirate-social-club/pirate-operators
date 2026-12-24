@@ -10,12 +10,13 @@ import {
 import { type ErrorStateTone, resolveStatusGlyphKind, StatusGlyph } from "../ui/error-state.tsx";
 import { liveStatusLocale, liveStatusLocaleAttrs, type LocaleCode } from "../live-status-locale.ts";
 import { livePayerCatalog } from "./live-payer-locale.ts";
+import { message } from "../locale.ts";
 import { checkUntilAnswered, type Checking } from "../../../../packages/page/check-until-answered.ts";
 import {
   approvalUnknown, createStoragePayer, roundedUp, storagePrice, transactionHref, type StoragePayer,
 } from "../media/live-storage-payment.tsx";
 import {
-  CheckoutUnavailable, diskFull, diskUnknown, liveCheckout, liveHeld, networkUnconfirmed, paymentOnItsWay, stillSettling, tryAfter, whileSettling, type LiveCheckout, type Observation,
+  CheckoutUnavailable, diskFull, diskUnknown, liveCheckout, liveHeld, networkUnconfirmed, paymentOnItsWay, stillSettling, tryAfter, waitOver, whileSettling, type LiveCheckout, type Observation,
 } from "./live-checkout.ts";
 import { initialPayment, paymentTransition, paymentView, type PaymentState, type Refusal, youCanLeave } from "./live-payment-state.ts";
 
@@ -55,6 +56,15 @@ export function CopyLink(props: {
       {state() === "copied" ? words().copied : words().copy}
     </Button>
   </Show>;
+}
+
+export const hasWallet = () =>
+  typeof (window as Window & { ethereum?: { request?: unknown } }).ethereum?.request === "function";
+/** Opens the payer's own page beside the host's, which stays and follows the
+ * payment. The wallet itself is not asked anything here. */
+export function PayHere(props: { route: "live-payment" | "live-invite"; handle: string; label: string }) {
+  return <a class={cn(buttonVariants({ size: "lg" }), "w-full")} target="_blank" rel="noopener noreferrer"
+    href={location.origin + "/#/" + props.route + "/" + props.handle}>{props.label}</a>;
 }
 
 export interface Screen {
@@ -249,7 +259,11 @@ export function LiveOrder(props: {
     const value = terms(), address = account();
     if (!value || !address || replaced() || props.share) return;
     return untrack(() => createStoragePayer({
-      handle: props.handle, terms: value.funding, client: props.client, payer: address, current: props.current,
+      handle: props.handle, terms: value.funding, payer: address, current: props.current,
+      client: { ...props.client, progress(order, step, signal) {
+        if (step === "opened") setOpenedHere(true);
+        return props.client.progress(order, step, signal);
+      } },
       canPay: () => !!view()?.canPay,
       async look() {
         stopChecking();
@@ -260,7 +274,7 @@ export function LiveOrder(props: {
           send({ type: "failed", message });
         }
         flush();
-        return !!view()?.canPay;
+        return !!view()?.canPay && !sentElsewhere();
       },
       submitted: (tx, sent) => send({ type: "submitted", tx, sent }),
       receipt: (outcome, tx) => send({ type: "receipt", outcome, tx }),
@@ -277,6 +291,10 @@ export function LiveOrder(props: {
   }
   /** One look by the service. It reads the chain and never starts a payment. */
   const [second, setSecond] = createSignal<Observation["second"]>();
+  // This page knows itself what became of a request it made.
+  const [openedHere, setOpenedHere] = createSignal(false);
+  /** A payment was sent from another browser or tab. It has not arrived yet. */
+  const sentElsewhere = () => view()?.reported === "sent";
   async function confirm(automatic: boolean, known: string | undefined) {
     const controller = new AbortController();
     const { signal } = controller;
@@ -337,7 +355,7 @@ export function LiveOrder(props: {
           throw failure;
         }
         if (!result) return false;
-        if (result.phase === "ready" || result.phase === "released") return true;
+        if (["ready", "released", "live", "ended"].includes(result.phase)) return true;
         if (!result.tx && previous.receiptOf) await payer()?.readReceipt();
         // The person asks, the service found nothing, and the chain decides.
         if (pressed && result.phase === "waiting" && untrack(view)?.lost) {
@@ -376,7 +394,8 @@ export function LiveOrder(props: {
     return {
       amount: true, title: storagePrice(value.funding.amountDisplay) + " xBZZ",
       // Only here can someone still pay, so the warning goes before the usual line.
-      detail: detail || props.share?.warning || "For this live stream and its replay",
+      detail: detail || (!props.share && view()?.reported && !openedHere() ? "A payment may be on its way. Check your wallet first."
+        : props.share ? props.share.warning || livePayerCatalog("en").invite : "For this live stream and its replay"),
       rows: [
         ...streamRow(props.share?.title ?? props.title),
         ...(step ? [["Step", step] as const] : []),
@@ -426,7 +445,10 @@ export function LiveOrder(props: {
     detail: "Check the link and your account.", button });
   const screen = (value: Public): Screen => {
     const now = view()!, current = payer();
-    const said: Screen = now.message;
+    const waitsUntil = now.heldUntilMs ?? 0;
+    // Once this price is over the host reads here from when there can be another.
+    const said: Screen = props.share && !now.open && !now.sent && waitsUntil > Date.now()
+      ? { ...now.message, detail: message(livePayerCatalog("en"), "earlierPayment", { time: waitOver(waitsUntil) }) } : now.message;
     if (now.refused === "not_found") return notFound(again);
     // The host's price and link still hold. Only whether it is paid cannot be read.
     if (now.refused === "sign_in" && props.share && now.open)
@@ -436,16 +458,22 @@ export function LiveOrder(props: {
       detail: "Then this payment can be checked.", button: props.signIn ? { label: "Sign in", press: props.signIn } : again };
     if (now.refused === "unchecked")
       return { mark: "uncertain", title: "Couldn’t check your payment", detail: dontPayAgain, button: again };
-    // A sponsor has nothing left to do, however long ago it was checked.
+    if (now.used) return { ...said, button: done };
+    // A sponsor has nothing left to do, however long ago it was checked. By now
+    // the live may have started or be over, so nothing is said about it.
     if (now.stale) return props.ready
       ? { mark: "recoverable", title: "Checked a while ago", detail: "Check before you go live.", button: again }
-      : { mark: "done", title: "Paid", detail: "The host can go live now.", button: done };
+      : { mark: "done", title: "Paid", detail: "Your part is done.", button: done };
+    if (sentElsewhere() && !held()) return { mark: "waiting", title: "A payment is on its way", detail: dontPayAgain };
     // A request that is open in the wallet stays in view when the price runs out.
     if (current && !now.sent && (now.open || current.step().kind === "working")) return payScreen(current, value);
     // The host's account cannot pay, so signing in here would lead nowhere.
     if (now.open) return price(value, !props.share && props.signIn ? { label: "Sign in to pay", press: props.signIn } : undefined);
     if (now.failed) {
-      const until = value.funding.expiresAtMs, after = until > Date.now() ? " after " + time(until, false) : "";
+      // The service knows how long a payment may still arrive. Until it has
+      // answered, the end of the price would be too early a promise.
+      const until = Math.max(waitsUntil, value.funding.expiresAtMs);
+      const after = !now.answered ? " later" : until > Date.now() ? " after " + waitOver(until) : "";
       return { mark: "failed", title: "Payment failed",
         detail: (props.share ? "Set up a new stream" : "Ask the host for a new link") + after + ".", button: done };
     }
@@ -482,7 +510,7 @@ export function LiveOrder(props: {
     return view()?.tx ?? (view()?.open && step?.kind === "approval" ? step.hash : undefined);
   };
   /** The link can still be sent while nobody has begun to pay. */
-  const shares = () => !!props.share && !!view()?.open;
+  const shares = () => !!props.share && !!view()?.open && !sentElsewhere();
   /** This wallet cannot pay the order, and nothing was sent from it. */
   const wrongWallet = () => {
     const step = payer()?.step(), now = view();
@@ -501,6 +529,9 @@ export function LiveOrder(props: {
     {value => <PayFrame onClose={props.leave} held={held()} screen={shown(value)} tx={tx()} extra={<>
       <Show when={shares()}>
         <Show when={props.share?.warning && !screen(value).amount}><p class="text-center text-muted-foreground">{props.share?.warning}</p></Show>
+        <Show when={hasWallet() && !screen(value).button}>
+          <PayHere route="live-payment" handle={props.handle} label="Pay" />
+        </Show>
         <CopyLink route="live-payment" handle={props.handle} variant="secondary" />
       </Show>
       <Show when={wrongWallet() && props.otherWallet}>
@@ -528,10 +559,27 @@ export function LivePaymentPage(props: {
   onCleanup(() => lifetime.abort());
   const client = liveCheckout(current, lifetime.signal, true);
   const handle = route.split("/").at(-1)!;
-  type Reserving = "ready" | "waiting" | "reserved" | "settling" | "unconfirmed" | "full" | "unknown" | "held" | "earlier" | "failed";
-  const [reserving, setReserving] = createSignal<Reserving>("ready");
+  const invited = route.startsWith("#/live-invite/");
+  type Reserving = "opening" | "ready" | "waiting" | "reserved" | "settling" | "unconfirmed" | "full" | "unknown" | "held" | "earlier" | "failed" | "stuck" | "unopened" | "signed-out";
+  const [reserving, setReserving] = createSignal<Reserving>(invited && session ? "opening" : "ready");
   const [settling, setSettling] = createSignal(false);
   const [earlierUntil, setEarlierUntil] = createSignal<number>();
+  /** From the invitation to the price of the order this wallet reserved. */
+  async function goOn(otherwise: "unopened" | "stuck") {
+    try {
+      const payment = await client.carryOn(handle);
+      current();
+      location.replace("#/live-payment/" + payment);
+    } catch (error) {
+      if (lifetime.signal.aborted) return;
+      const status = error instanceof CheckoutUnavailable ? error.status : 0;
+      // Only the service's own no means that nothing is reserved. Anything else
+      // may hide a payment, so it never leads to another reservation.
+      setReserving(status === 401 ? "signed-out" : status === 404 && otherwise === "unopened" ? "ready" : otherwise);
+    }
+  }
+  // Whoever opens the one link again finds the order they reserved with it.
+  onSettled(() => { if (untrack(reserving) === "opening") void goOn("unopened"); });
   async function reserve() {
     if (reserving() === "waiting") return;
     setReserving("waiting");
@@ -539,22 +587,30 @@ export function LivePaymentPage(props: {
       await whileSettling(() => client.reserve(handle), lifetime.signal, message => setSettling(!!message));
       current();
       setReserving("reserved");
+      void goOn("stuck");
     } catch (error) {
       if (!lifetime.signal.aborted) setEarlierUntil(paymentOnItsWay(error)?.untilMs);
-      if (!lifetime.signal.aborted) setReserving(paymentOnItsWay(error) ? "earlier" : networkUnconfirmed(error) ? "unconfirmed" : stillSettling(error) ? "settling" : diskFull(error) ? "full" : diskUnknown(error) ? "unknown" : liveHeld(error) ? "held" : "failed");
+      if (!lifetime.signal.aborted) setReserving(error instanceof CheckoutUnavailable && error.status === 401 ? "signed-out" : paymentOnItsWay(error) ? "earlier" : networkUnconfirmed(error) ? "unconfirmed" : stillSettling(error) ? "settling" : diskFull(error) ? "full" : diskUnknown(error) ? "unknown" : liveHeld(error) ? "held" : "failed");
     }
   }
   const screen = (): Screen => {
     if (settling()) return { mark: "waiting", title: "Getting the price", detail: "Nothing is reserved yet." };
     const line = "Reserve with the account that pays.";
-    if (!session) return { title: "Reserve storage", detail: line, button: { label: "Sign in", press: props.signIn } };
+    // Whoever comes back may have reserved and paid already. Only the sign-in tells.
+    if (!session) return { title: "Sign in to open this link", detail: "Use the wallet that pays.", button: { label: "Sign in", press: props.signIn } };
     const press = () => void reserve();
     const rows = [...streamRow(props.title), ["Wallet", shortAddress(session.mossAddress)] as const];
     switch (reserving()) {
       case "ready": return { title: "Reserve storage", detail: line, rows, button: { label: "Reserve", press } };
       case "waiting": return { title: "Reserve storage", detail: line, rows, button: { label: "Reserve" } };
-      case "reserved": return { mark: "done", title: "Reserved", detail: "Ask the host for the payment link.",
-        button: { label: "Done", press: () => props.leave() } };
+      case "opening": return { mark: "waiting", title: "Opening this link" };
+      case "reserved": return { mark: "waiting", title: "Opening this payment" };
+      case "unopened": return { mark: "recoverable", title: "Couldn’t open this link",
+        button: { label: "Try again", press: () => { setReserving("opening"); void goOn("unopened"); } } };
+      case "signed-out": return { mark: "recoverable", title: "Sign in again", detail: "Then this link opens.",
+        button: { label: "Sign in", press: props.signIn } };
+      case "stuck": return { mark: "recoverable", title: "Couldn’t open this payment", detail: "It’s reserved. Nothing was paid.",
+        button: { label: "Try again", press: () => { setReserving("reserved"); void goOn("stuck"); } } };
       case "settling": return { mark: "recoverable", title: "Couldn’t get the price", detail: "Try again in a few minutes.",
         button: { label: "Try again", press } };
       case "unconfirmed": return { ...unconfirmed, button: { label: "Try again", press } };
@@ -570,7 +626,7 @@ export function LivePaymentPage(props: {
         button: { label: "Try again", press } };
     }
   };
-  return <Show when={route.startsWith("#/live-invite/")} fallback={
+  return <Show when={invited} fallback={
     <LiveOrder client={client} community={props.community} handle={handle} leave={props.leave}
       payer={session?.mossAddress} current={current} signIn={props.signIn} otherWallet={props.otherWallet} title={props.title} />
   }>

@@ -726,6 +726,7 @@ export async function verifyInternalActivationCapabilities(input: {
         schema?: string;
         upload?: unknown;
         publication?: unknown;
+        waiting?: unknown;
         study?: unknown;
         studyRuntime?: unknown;
         learningServiceMode?: unknown;
@@ -739,6 +740,9 @@ export async function verifyInternalActivationCapabilities(input: {
         : caps.upload === true && caps.publication === true;
       const activitiesReady =
         caps.schema === "pirate.community-capabilities/1" &&
+        // Posting is off in an answer given while the chain is slow, which says
+        // nothing about the permission.
+        caps.waiting === undefined &&
         publishingReady &&
         (!expectedStudy ||
           (caps.study === true && caps.studyRuntime === "private-v5")) &&

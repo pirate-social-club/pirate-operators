@@ -14,6 +14,7 @@ import type {
 } from "../api-contract.ts";
 import { earlyRead } from "./early-read.ts";
 import { ShownError } from "../ui/readable-error.ts";
+import { chainWaitCode, chainWaitWords } from "./chain-wait.ts";
 import {
   OLD_PAYMENT_MESSAGE,
   PAY_ONCE_MISSING_MESSAGE,
@@ -85,7 +86,9 @@ export async function get<T>(
         ? "Almost ready. Try again shortly."
         : error.error === "study_account_changed"
           ? messages.study_account_changed
-          : "Couldn’t load the community.",
+          : chainWaitCode(error.error)
+            ? chainWaitWords().action
+            : "Couldn’t load the community.",
       response.status,
       error.error,
     );
@@ -128,7 +131,9 @@ export async function post<T>(
     throw new CommunityRequestError(
       (value.error === "reward_window_too_long" && value.longestWindowMs
         ? `Entries can stay open for at most ${longest(value.longestWindowMs)}. Choose an earlier closing time.`
-        : messages[value.error ?? ""]) ?? "That didn’t work. Try again.",
+        : chainWaitCode(value.error)
+          ? chainWaitWords().action
+          : messages[value.error ?? ""]) ?? "That didn’t work. Try again.",
       response.status,
       value.error,
     );
@@ -144,7 +149,7 @@ export async function putAudio(path: string, file: File, csrf: string) {
   const value = (await response.json()) as { error?: string };
   if (!response.ok)
     throw new ShownError(
-      messages[value.error ?? ""] ??
+      (chainWaitCode(value.error) ? chainWaitWords().action : messages[value.error ?? ""]) ??
         "The upload didn’t finish. Continue with your saved recording.",
     );
 }

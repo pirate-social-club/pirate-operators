@@ -8,6 +8,7 @@ import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
+import { packageInputs } from "../harness/workers-update.ts";
 import { hashText } from "../packages/community/common.ts";
 import {
   LAUNCH1_ADMISSION_MIGRATION_NAME,
@@ -195,6 +196,12 @@ test("a pinned release prebundle produces the same community package without a c
         assert.deepEqual(await readFile(join(dir, "offline/deployment", file)),
           await readFile(join(dir, "fresh/deployment", file)));
       }
+      // workers-update.ts has only the installed package. The values in it must give the same Workers again.
+      const installed = JSON.parse(await readFile(join(dir, "fresh/deployment/managed-web2-package.json"), "utf8"));
+      await write(config, { directory: join(dir, "again"), inputs: packageInputs(installed) });
+      const again = fromBundle(pin(artifact));
+      assert.equal(again.status, 0, again.stderr);
+      assert.equal(JSON.parse(again.stdout).profileHash, JSON.parse(fresh.stdout).profileHash);
       await write(config, { directory: join(dir, "refused"), inputs });
       assert.match(fromBundle("0".repeat(64)).stderr, /install_prebundle_changed/);
       const stale = JSON.parse(artifact);

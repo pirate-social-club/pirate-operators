@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
-import { chmod, mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { DatabaseSync } from "node:sqlite";
 import { dirname, join } from "node:path";
 import { canonical, hashText } from "../packages/community/common.ts";
 import { preparePin } from "../packages/community/ipfs.ts";
@@ -14,6 +15,7 @@ import type { Web2BootstrapRelease, FullRelease } from "../deploy/linux/installe
 import { web2ApplicationReleaseBody } from "../packages/community/web2-native-business-binding.ts";
 import { openCommunityMediaVault } from "../deploy/linux/community-media-bootstrap.ts";
 import { openWeb2ConfigurationPins } from "../deploy/linux/web2-configuration-pins.ts";
+import { filebaseBuckets } from "./fixtures/filebase-buckets.ts";
 
 const digestBytes = async (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 async function makeLargeBootstrap(root: string, trust: TrustAnchor, issuer: Uint8Array) {
@@ -310,6 +312,82 @@ test("a setup file that never left is sent by the repeat, and by the same call a
   assert.equal(adds, 2);
   await pins.pin(second);
   assert.equal(adds, 2);
+});
+
+// Ways to fail: the site that came back looks for its setup file in the lost bucket for
+// ever and cannot be activated; the file is sent again on every repeat; one error of
+// Filebase, or a power cut before the file is sent, ends it for good; a file that arrived is sent twice; a key that was replaced
+// and revoked is still needed.
+test("a setup file of a bucket that is gone is stored in the new one, also after an error or a change of the key", { timeout: 30000 }, async (t) => {
+  const fixture = await custodyFixture();
+  t.after(() => fixture.close());
+  const published = new Map<string, Uint8Array>(), filebase = filebaseBuckets(published), directory = join(fixture.root, "wizard"), { send } = filebase;
+  const file = async (name: string) => {
+    const bytes = new TextEncoder().encode(canonical({ schema: "disposable-configuration", name })), prepared = await preparePin(bytes, "application/json");
+    return { operationId: hashText(name) as `0x${string}`, uri: prepared.uri, bytes, sha256: prepared.sha256 };
+  };
+  const [first, second, third, fourth] = await Promise.all([file("first"), file("second"), file("third"), file("fourth")]);
+  const open = async () => {
+    const vault = await openCommunityMediaVault({ stateRoot: directory, lease: fixture.lease, channel: fixture.key,
+      keyRef: "community-media", keyGeneration: 1, installationId: fixture.installationId, send });
+    const pins = await openWeb2ConfigurationPins({ stateRoot: directory, vault, lease: fixture.lease, installationId: fixture.installationId, send });
+    return { vault, pins };
+  };
+  filebase.key("token-old-bucket");
+  const lost = await open();
+  await lost.vault.checkAndSave({ requestId: "aa".repeat(16), token: "token-old-bucket", baseGeneration: null });
+  for (const one of [first, second, third]) await lost.pins.pin(one);
+  await lost.pins.close();
+  lost.vault.dispose();
+
+  published.clear();
+  filebase.revoke("token-old-bucket");
+  const tokens = join(directory, "community-media-vault");
+  await rename(tokens, tokens + "-lost");
+  await mkdir(tokens, { mode: 0o700 });
+  await writeFile(join(tokens, "returned-tokens.json"), JSON.stringify({ schema: "pirate.community-media-returned-tokens/1", last: 0,
+    roots: [first.uri.slice(7)] }), { mode: 0o600 });
+  const { vault, pins } = await open();
+  t.after(() => vault.dispose());
+  t.after(() => pins.close());
+  const state = async (one: typeof first) => {
+    const row = await pins.journal(one.operationId);
+    return [row?.state, row?.generation, filebase.adds];
+  };
+  filebase.key("token-new-bucket");
+  const save = { requestId: "bb".repeat(16), token: "token-new-bucket", baseGeneration: null };
+  assert.deepEqual(await vault.checkAndSave(save), { state: "other-bucket" });
+  assert.deepEqual(await vault.checkAndSave({ ...save, oldStorageGone: true }), { state: "saved", generation: 2, recovered: false });
+  await pins.pin(first);
+  await pins.pin(first);
+  assert.deepEqual(await state(first), ["confirmed", 2, 4]);
+
+  // An error answer: Filebase does not have it, so it is sent again.
+  filebase.failNextAdd("refused");
+  await assert.rejects(pins.pin(second), /pin_provider_unavailable/);
+  assert.deepEqual(await state(second), ["uncertain", 2, 5]);
+  await pins.pin(second);
+  assert.deepEqual(await state(second), ["confirmed", 2, 6]);
+
+  // The power went after the file was marked as being sent and before it was.
+  const cut = new DatabaseSync(join(directory, "web2-configuration-pins/configuration-pins.sqlite"));
+  assert.equal(cut.prepare("INSERT INTO setup_pins(operation_id,uri,sha256,byte_length,generation,state,created_at) VALUES(?,?,?,?,2,'running',1)")
+    .run(fourth.operationId, fourth.uri, fourth.sha256, fourth.bytes.length).changes, 1);
+  cut.close();
+  await pins.pin(fourth);
+  assert.deepEqual(await state(fourth), ["confirmed", 2, 7]);
+
+  // The file arrived without an answer, and its key was replaced and revoked since.
+  filebase.failNextAdd("lost");
+  await assert.rejects(pins.pin(third), /answer was lost/);
+  filebase.key("token-new-bucket-2", "token-new-bucket");
+  assert.deepEqual(await vault.checkAndSave({ requestId: "cc".repeat(16), token: "token-new-bucket-2", baseGeneration: 2 }),
+    { state: "saved", generation: 3, recovered: false });
+  filebase.revoke("token-new-bucket");
+  await pins.pin(third);
+  assert.deepEqual(await state(third), ["confirmed", 3, 8], "it is not sent twice");
+  for (const one of [first, second, fourth]) await pins.pin(one);
+  assert.equal(filebase.adds, 8);
 });
 
 test("managed key channel signs the two install authorities and authenticates rediscovery", { timeout: 120000 }, async t => {

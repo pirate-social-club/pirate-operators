@@ -12,7 +12,7 @@ import { CheckoutUnavailable, diskFull, diskUnknown, liveCheckout, liveHeld, net
 import { liveStatusLocale } from "../live-status-locale.ts";
 import { message } from "../locale.ts";
 import { livePayerCatalog } from "./live-payer-locale.ts";
-import { CopyLink, LiveOrder, PayFrame } from "./live-payment-status.tsx";
+import { CopyLink, hasWallet, LiveOrder, PayFrame, PayHere } from "./live-payment-status.tsx";
 
 interface HostProps {
   csrf: () => string;
@@ -253,6 +253,8 @@ function PaidLiveHost(props: HostProps) {
       }} />;
   }
 
+  /** Not while the host has to sign in, or while the next price has to wait. */
+  const payHere = () => hasWallet() && !signedOut() && !heldUntil();
   const notices = () => [releaseNotice(), heldNotice(), captureNotice()].filter(Boolean);
   // A released order stays known until the server has been asked again.
   const unread = () => !busy() && (!loaded() || !!reservation());
@@ -276,7 +278,8 @@ function PaidLiveHost(props: HostProps) {
           extra={<>
             <Show when={heldNotice()}><p class="text-center text-muted-foreground">{heldNotice()}</p></Show>
             <Show when={captureNotice()}><p class="text-center text-muted-foreground">{captureNotice()}</p></Show>
-            <CopyLink route="live-invite" handle={invite()}
+            <Show when={payHere()}><PayHere route="live-invite" handle={invite()} label={words.pay} /></Show>
+            <CopyLink route="live-invite" handle={invite()} variant={payHere() ? "secondary" : undefined}
               words={{ copy: words.copyLink, copied: words.copied, field: words.inviteLink }} />
             <Button class="w-full" size="lg" variant="ghost" onClick={() => setInvitation(undefined)}>{words.changeTitle}</Button>
           </>} />}

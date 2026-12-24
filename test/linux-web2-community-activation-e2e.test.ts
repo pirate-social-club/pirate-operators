@@ -131,6 +131,9 @@ import { credentialedGrants, deliverPublishing } from "./fixtures/attended-publi
 import { nobodyAnswers, returnToNewServer } from "./fixtures/returned-community.ts";
 import { pairedTelegram } from "./fixtures/paired-telegram.ts";
 import { openInstalledCommunityTelegram } from "../deploy/linux/community-telegram-bootstrap.ts";
+import { openCommunityMediaVault } from "../deploy/linux/community-media-bootstrap.ts";
+import { openWeb2ConfigurationPins } from "../deploy/linux/web2-configuration-pins.ts";
+import { filebaseBuckets } from "./fixtures/filebase-buckets.ts";
 import { openInstalledCommunityStorage } from "../deploy/linux/community-release-bootstrap.ts";
 import { mineAfterInclusion } from "./fixtures/anvil-confirmation.ts";
 import { createWeb2WizardRuntime } from "../apps/community-wizard/server/web2-runtime.ts";
@@ -4819,7 +4822,8 @@ test(
         const newAgent = await startManagedKeyAgent({
           socket, directory: newAgentDir, installationId, authenticationKey: newAuth, lease: newLease,
           keys: [{ ref: "speech-master-key", generation: 1, path: speechMasterKeyFile, bytes: 32 }, serviceKey,
-            { ref: "publisher", generation: 1, path: join(rolesDir, "publisher.bin"), bytes: 32 }],
+            { ref: "publisher", generation: 1, path: join(rolesDir, "publisher.bin"), bytes: 32 },
+            { ref: "community-media", generation: 1, path: join(rolesDir, "media.bin"), bytes: 32 }],
           signingKeyFile: releaseIssuerKeyFile, trust: releaseTrust, permittedProfileDigests: new Set(), capturedRoots: [cohortDir],
           web2Signing: { directory: newSigningDir, admissions: deriveHostAdmissions({
             bootstrapFile, bindingPolicyFile, bootstrap: bootstrapBody, policy: returnedPolicy, registrationAuthority }) },
@@ -4854,16 +4858,49 @@ test(
         const readRevision = async () => await resolvePrivatePracticeRevision() ?? (await readConfirmedPendingPrivatePracticeActivation({
           wizardDirectory: wizardStateDir, privatePracticeActivationFile, privatePracticeTemplate: hostPractice,
           draft: linuxWeb2DraftFrom((await readOriginalPlan())?.draft ?? originalPlan.draft), chain: chainAuthority }))?.revisionBinding;
+        // The old bucket is gone, and with it both configurations of the community.
+        const configurations = [originalPlan.draft.enrollment.configurationUri,
+          (JSON.parse(await readFile(join(wizardStateDir, "web2-activation-sidecar.json"), "utf8")) as { configurationUri: string }).configurationUri]
+          .map((uri) => uri.slice("ipfs://".length));
+        assert.equal(new Set(configurations).size, 2);
+        for (const cid of configurations) assert.ok(ipfsDocs.delete(cid));
+        const mediaTokens = join(wizardStateDir, "community-media-vault");
+        await mkdir(mediaTokens, { recursive: true, mode: 0o700 });
+        await writeFile(join(mediaTokens, "returned-tokens.json"), JSON.stringify({ schema: "pirate.community-media-returned-tokens/1",
+          last: 0, roots: configurations.slice(0, 1) }), { mode: 0o600 });
+        const filebase = filebaseBuckets(ipfsDocs);
+        const newStorage = await openCommunityMediaVault({ stateRoot: wizardStateDir, lease: newLease, channel: newClient,
+          keyRef: "community-media", keyGeneration: 1, installationId, send: filebase.send });
+        cleanups.push(async () => newStorage.dispose());
+        const newPins = await openWeb2ConfigurationPins({ stateRoot: wizardStateDir, vault: newStorage, lease: newLease, installationId, send: filebase.send });
+        cleanups.push(() => newPins.close());
         const [newFront, newInner] = await allocateDistinctLoopbackPorts(2) as [number, number];
         const { operator: owner } = await pair(async (pairingSecret) => startPairedOperator({
           installationId, setup: "linux-web2", frontPort: newFront, innerPort: newInner, pairingSecret, pairingNonceDirectory: nonceDir,
           assertHeld: () => newLease.assertHeld(),
           createRuntime: async (authorization) => createWeb2WizardRuntime({ ...inputs, authorization, custody: newLease,
-            telegram: newTelegram.setup, speechCredential: newVault, installation: newInstall.port,
+            mediaStorage: newStorage, pinConfiguration: (pin) => newPins.pin(pin), telegram: newTelegram.setup, speechCredential: newVault, installation: newInstall.port,
             publishing: { ...inputs.publishing!, grants: newGrants, resolvePrivatePracticeRevision: readRevision },
             activation: { ...inputs.activation!, template: hostPractice },
             dns: await createWeb2DnsSetup({ directory: dnsDirectory, serverIpv4: "203.0.113.11", hostname: hostnameOrigin }) }),
         }));
+        const replaceKey = async (letter: string, token: string, old: string, baseGeneration: number) => {
+          filebase.key(token, old);
+          // The new key is saved while the old one is already revoked, as the guide allows.
+          filebase.revoke(old);
+          const { outcome } = await owner.send("storage-save", { token, requestId: letter.repeat(32), baseGeneration });
+          assert.deepEqual(outcome, { action: "storage-save", state: "saved", generation: baseGeneration + 1, recovered: false });
+        };
+        filebase.key("token-of-another-bucket");
+        const storageKey = { token: "token-of-another-bucket", requestId: "c".repeat(32), baseGeneration: null };
+        await owner.send("storage-save", storageKey);
+        assert.ok(configurations.every((cid) => !ipfsDocs.has(cid)), "nothing is saved or stored before the owner chooses");
+        // One error of Filebase must not end the return.
+        filebase.failNextAdd("refused");
+        await assert.rejects(owner.send("storage-save", { ...storageKey, oldStorageGone: true }), /pin_provider_unavailable/);
+        await owner.send("storage-save", { ...storageKey, oldStorageGone: true });
+        assert.ok(configurations.every((cid) => ipfsDocs.has(cid)), "nobody can post without the community's configuration");
+        await replaceKey("d", "token-before-the-plan", "token-of-another-bucket", 2);
         await owner.send("speech-save", { apiKey: SIM_API_KEY, requestId: "b".repeat(32), baseGeneration: null });
         // Without the approval of the publishing inputs there is no plan. The page and the log name the reason.
         const approvals = ["request", "proof"].map((name) => managedInputsFile + ".attended-" + name);
@@ -4913,6 +4950,10 @@ test(
         const { study, studyRuntime, learningServiceMode, dance, upload, publication } = await capabilities();
         assert.deepEqual([study, studyRuntime, learningServiceMode, dance?.version, upload, publication],
           [true, "private-v5", "internal", "pirate.dance-capability/2", true, true]);
+
+        // The owner replaces the key of the running site.
+        await replaceKey("e", "token-of-the-running-site", "token-before-the-plan", 3);
+        assert.equal(filebase.adds, 3, "one error, and each configuration once");
 
         // The member and the results are the same ones. Nobody is still signed in.
         assert.equal((await callIngress("/api/session", { headers: { cookie: learner.cookie } })).status, 401);

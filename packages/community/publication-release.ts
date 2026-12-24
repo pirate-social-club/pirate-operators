@@ -22,7 +22,7 @@ import { pinOperationId, type ReleaseRole } from "../release/artifacts.ts";
 import { ownerReleaseKey } from "../release/owner-release.ts";
 import type { OwnerBudgetGrant } from "../release/owner-grant.ts";
 import type { RetainedPin } from "../release/pin-operations.ts";
-import type { OperationResult, Reconciliation } from "./publication.ts";
+import { STORAGE_REPLACED, type OperationResult, type Reconciliation } from "./publication.ts";
 
 export interface ReleasePorts {
   client: ManagedClient;
@@ -152,6 +152,8 @@ export async function releasePin(
       code: String(value.code),
       value: { serviceState: "refused", errorCode: value.code },
     };
+  if (value.state === "lost" && ports.ownerGrant)
+    return { kind: "rejected", providerId: id, code: STORAGE_REPLACED, value: { serviceState: "lost" } };
   if (value.state !== "confirmed") return { kind: "unknown" };
   const pin = validatedPin(value.pin);
   return { kind: "confirmed", providerId: pin.uri, value: { pin } };
@@ -330,6 +332,7 @@ export function validateRetainedPin(
 ) {
   insist(ports.ownerGrant, "invalid_release_outcome", 503);
   if (refusedByOwnerBudget(ports, result)) return;
+  if (result.kind === "rejected" && result.code === STORAGE_REPLACED) return;
   insist(result.kind === "confirmed", "invalid_release_outcome", 503);
   const pin = validatedPin(result.value.pin);
   insist(result.providerId === pin.uri, "release_pin_result_mismatch", 503);

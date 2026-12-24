@@ -304,6 +304,28 @@ export async function checkPinListAccess(
     return { state: "unavailable", status: response.status };
   }
 }
+/** Whether the bucket of this token holds a file. An answer about the file
+ * itself, also an error, is an answer; anything else is not. */
+export async function holdsPin(
+  root: string,
+  token: string,
+  send: IpfsTransport = transport,
+): Promise<"held" | "missing" | "unavailable"> {
+  try {
+    const response = await send(rpc(token, `/api/v0/pin/ls?arg=${root}`));
+    if (!response.ok) {
+      const raw = await readBounded(response, 65536, false);
+      const body = object(JSON.parse(new TextDecoder().decode(raw)));
+      return body.Type === "error" ? "missing" : "unavailable";
+    }
+    insist(response.body, "ipfs_unavailable", 503);
+    for await (const [found] of pinEntries(response.body))
+      if (found === root) return "held";
+    return "missing";
+  } catch {
+    return "unavailable";
+  }
+}
 export async function reconcilePin(
   intent: PinIntent,
   token: string,
