@@ -4,6 +4,7 @@ import { createMemo, lazy, Show } from "solid-js";
 import { Type } from "../design-system.ts";
 import { DeferredFeatureBoundary } from "../ui/deferred-feature-boundary.tsx";
 import { SignedOut } from "../ui/page-states.tsx";
+import { WalletSkeleton } from "../ui/wallet-skeleton.tsx";
 
 const LazyRewardWallet = lazy(() => import("./rewards.tsx"), {
   export: "LiveRewardWallet",
@@ -51,9 +52,7 @@ function Notice(props: { children: JSX.Element }) {
 }
 const Loading = () => (
   <Notice>
-    <Type as="p" role="status">
-      Loading wallet…
-    </Type>
+    <WalletSkeleton label="Loading wallet…" />
   </Notice>
 );
 

@@ -595,7 +595,7 @@ test("setup removes the provider key file on every exit", async t => {
   };
   assert.deepEqual(await attempt("finish"), { code: 0, killed: null, output: "" });
   // A run that stops says that the key has to be sent again.
-  const again = { recognitionKey: "Every run removes recognition-key.json, also one that stops. Send the key again, then run setup again." };
+  const again = { recognitionKey: "Every run removes recognition-key.json, also one that stops. The server removes it too when the last login of the account that sent it ends, so keep one open. Send the key again, then run setup again." };
   const paused = await attempt("pause"), refused = await attempt("refusal");
   assert.deepEqual([paused.code, JSON.parse(paused.output)], [3, { status: "some_pause", ...again }]);
   assert.deepEqual([refused.code, JSON.parse(refused.output)], [1, { error: "some_refusal", ...again }]);
@@ -683,6 +683,7 @@ class Accounts:
         return types.SimpleNamespace(pw_name=next(name for name in users if users[name] == number), pw_gid=number)
 sys.modules["web2_host_setup_host"].pwd = Accounts()
 class Machine(m.Host):
+    updates = type(m.Host.updates)(base / "system")
     setup = base / "s"
     def check(self): pass
     def own(self, path): pass

@@ -69,6 +69,9 @@ function start(view: () => JSX.Element, script: Record<string, Reply[]>) {
   vi.stubGlobal("fetch", async (path: string, init: RequestInit = {}) => {
     const key = (init.method ?? "GET") + " " + path;
     calls.push(key);
+    // Both take only the payer's session, which the payer's page names. A member gets 401.
+    if (/\/(?:reserve|payment-review)\//.test(path) && new Headers(init.headers).get("x-live-payer") !== "1")
+      return Response.json({ error: "session_required" }, { status: 401 });
     const queue = script[key];
     const reply = queue ? queue.length > 1 ? queue.shift()! : queue[0]! : standard[key];
     if (!reply) throw new Error("unexpected request " + key);
@@ -149,15 +152,17 @@ test("only a confirmed refusal repeats, never a lost reply, conflict or other ou
   }
 });
 
-test("a late answer of an older check does not put Pay back over the offered amount", async () => {
-  let late: ((accounts: string[]) => void) | undefined, hold = false;
+test.each(["eth_accounts", "eth_chainId", "the order"])("a late answer of an older check, held at %s, does not put Pay back over the offered amount", async point => {
+  let late: (() => void) | undefined, hold = "";
+  const held = async (asked: string) => {
+    if (hold !== asked) return;
+    hold = "";
+    await new Promise<void>(resolve => { late = resolve; });
+  };
   vi.stubGlobal("ethereum", { async request({ method, params }: { method: string; params?: { data: string }[] }) {
+    await held(method);
     switch (method) {
-      case "eth_accounts":
-        if (!hold) return [payer];
-        hold = false;
-        return new Promise<string[]>(resolve => { late = resolve; });
-      case "eth_requestAccounts": return [payer];
+      case "eth_accounts": case "eth_requestAccounts": return [payer];
       case "eth_chainId": return "0x64";
       case "eth_getCode": return "0x";
       case "eth_call": return "0x" + word(params![0]!.data.startsWith("0xdd62ed3e") ? 0n : total);
@@ -170,16 +175,24 @@ test("a late answer of an older check does not put Pay back over the offered amo
     locks: { request: (_: string, __: unknown, work: (lock: object) => unknown) => work({}) },
   }));
   const ui = start(sponsor(payment), {});
-  await appears(() => ui.button("Pay"), "pay offered");
-  hold = true;
+  const answer = globalThis.fetch;
+  vi.stubGlobal("fetch", async (path: string, init: RequestInit) => {
+    if (path.includes("/payment-review/")) await held("the order");
+    return answer(path, init);
+  });
+  // Pay is on screen, but off, while the first look is still going on.
+  await appears(() => ui.button("Pay")?.disabled === false, "pay offered");
+  hold = point;
   document.dispatchEvent(new Event("visibilitychange"));
   await appears(() => late, "the older check");
   await ui.click("Pay");
   await appears(() => ui.button("Approve 6.08 xBZZ"), "the offered amount");
-  late!([payer]);
-  await advance();
-  expect(ui.button("Approve 6.08 xBZZ")).toBeTruthy();
-  expect(ui.button("Pay")).toBeUndefined();
+  late!();
+  for (let turn = 0; turn < 20; turn++) {
+    await advance();
+    expect(ui.button("Approve 6.08 xBZZ")).toBeTruthy();
+    expect(ui.button("Pay"), "Pay is back").toBeUndefined();
+  }
 });
 
 test("leaving the page or changing the link ends the wait", async () => {
@@ -209,7 +222,6 @@ test("a broadcaster finds the sponsor's reservation and sees the price without a
     ["GET /api/live/setup/" + setupId]: [[200, { setup }]],
     ["GET " + link]: [[404, {}]],
     ["POST " + link]: [[200, { sponsorUrl: "/api/public/live-payment/" + handle }]],
-    [reviewPath]: [[404, {}]],
   });
   await advance();
   const title = ui.root.querySelector<HTMLInputElement>("input")!;
@@ -225,7 +237,9 @@ test("a broadcaster finds the sponsor's reservation and sees the price without a
   await advance(60_000);
   expect(ui.text()).toContain("6.08 xBZZ");
   expect(ui.button("Pay")).toBeUndefined();
+  expect(ui.text()).toContain("Price held until");
   expect(ui.count(reservePath)).toBe(0);
+  expect(ui.count(reviewPath)).toBe(0);
   expect(ui.count("POST /api/live/setup")).toBe(1);
   // The browser wallet beside the host's account is not even read.
   expect(provider.request).not.toHaveBeenCalled();
@@ -310,7 +324,7 @@ test("an open page asks again before it shows Pay, and offers none while the ser
   vi.stubGlobal("ethereum", { request });
   const script: Record<string, Reply[]> = {};
   const ui = start(sponsor(payment), script);
-  await appears(() => ui.button("Pay"), "pay offered");
+  await appears(() => ui.button("Pay")?.disabled === false, "pay offered");
   const back = async () => { document.dispatchEvent(new Event("visibilitychange")); await advance(); };
   // A lost answer says nothing about the disk. Pay asks again when it is pressed.
   script[reviewPath] = ["lost"];

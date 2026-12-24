@@ -11,7 +11,8 @@ from web2_host_setup_download import https
 
 FEATURES = ("study", "karaoke", "dance", "live", "rewards", "telegram")
 KEY_FILE = "recognition-key.json"
-KEY_AGAIN = {"recognitionKey": "Every run removes " + KEY_FILE + ", also one that stops. Send the key again, then run setup again."}
+KEY_AGAIN = {"recognitionKey": "Every run removes " + KEY_FILE + ", also one that stops. The server removes it too when the last login of the account "
+             "that sent it ends, so keep one open. Send the key again, then run setup again."}
 
 
 def closed(value, required, optional=()):

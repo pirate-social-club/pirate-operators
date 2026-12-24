@@ -28,14 +28,18 @@ import {
   type DanceResult,
 } from "./dance-review-api.ts";
 
-function danceResultGlyphKind(result: DanceResult): StatusGlyphKind | "clock" {
+/** The two marks only a dance has, drawn in the size of the shared ones. */
+const DANCE_MARKS = { clock: "M28 15V28H38", unchecked: "M19 28H37" } as const;
+
+function danceResultGlyphKind(result: DanceResult): StatusGlyphKind | keyof typeof DANCE_MARKS {
+  if (result.kind === "review" && result.review.state === "expired" && !result.review.canonical?.canonical)
+    return "unchecked";
   if (result.kind === "review" && result.review.canonical?.canonical) {
     return result.review.canonical.verdict === "pass" ? "done" : "calm";
   }
   if (
     (result.kind === "review" &&
-      (result.review.state === "expired" ||
-        result.review.localDenied ||
+      (result.review.localDenied ||
         result.review.state === "withdrawal_pending")) ||
     (result.kind === "receipt" && result.state === "withdrawal_pending")
   ) {
@@ -154,6 +158,7 @@ export function DanceResultPage(props: {
         <Show when={phase() === "anonymous"}>
           <div class="flex flex-1 flex-col items-center justify-center py-12">
             <ErrorState
+              centered
               title="Sign in to view your dance result."
               primaryAction={{ label: "Sign in", onClick: props.onSignIn }}
             />
@@ -183,7 +188,7 @@ export function DanceResultPage(props: {
               >
                 {(() => {
                   const glyphKind = danceResultGlyphKind(value);
-                  return glyphKind === "clock" ? (
+                  return glyphKind === "clock" || glyphKind === "unchecked" ? (
                     <svg
                       aria-hidden="true"
                       width="56"
@@ -200,7 +205,7 @@ export function DanceResultPage(props: {
                         stroke-width="4"
                       />
                       <path
-                        d="M28 15V28H38"
+                        d={DANCE_MARKS[glyphKind]}
                         fill="none"
                         stroke="currentColor"
                         stroke-width="4"
@@ -209,7 +214,7 @@ export function DanceResultPage(props: {
                       />
                     </svg>
                   ) : (
-                    <StatusGlyph kind={glyphKind} />
+                    <StatusGlyph kind={glyphKind} size="page" />
                   );
                 })()}
                 <div class="flex flex-col items-center gap-1.5">

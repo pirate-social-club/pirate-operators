@@ -496,6 +496,31 @@ reports no new errors. Repeat the checks after reboot.
 Weekly `fstrim` sends the same requests in a batch, so check the schedule with `systemctl list-timers --all fstrim.timer`
 and plan for a quiet time. An unknown status means setup could not verify it.
 
+### Let the server start without its boot partition
+
+Ubuntu's cloud images mount `/boot` and `/boot/efi` as disks that the server cannot start without. After a power cut such a disk can be late or damaged. The server then stops before anybody can log in, and the site stays down until somebody uses the provider's console. Look before setup.
+
+```sh
+grep -E '^[^#]+[[:space:]]/boot(/efi)?/?[[:space:]]' /etc/fstab
+```
+
+No output means that there is nothing to do. Otherwise each line needs `nofail` and a short limit in its fourth field. Setup and `community-upgrade` name the lines that lack them in a warning and go on. They never change `/etc/fstab`. Keep a copy of the file, then add `,nofail,x-systemd.device-timeout=10s` to the options that are there, for example:
+
+```text
+LABEL=BOOT  /boot      ext4  defaults,nofail,x-systemd.device-timeout=10s    0 2
+LABEL=UEFI  /boot/efi  vfat  umask=0077,nofail,x-systemd.device-timeout=10s  0 1
+```
+
+Leave the line of `/` as it is. Then run `sudo systemctl daemon-reload` and `sudo findmnt --verify`, which must report no new errors. The next start uses it.
+
+After a power cut, run `findmnt /boot`. If it prints nothing although the file has a line for it, run `sudo mount /boot` and, if there is a line for it, `sudo mount /boot/efi` before the next system update. Otherwise a new kernel is written to the wrong disk.
+
+### System updates during setup
+
+Leave Ubuntu's automatic updates on. They are security updates. A new server often updates itself in its first hour, and the update restarts services. So setup waits while an update runs and says `waiting_for_system_update`. No automatic update begins while setup works. As soon as the program ends, for whatever reason, or while it waits on the names page or for a typed answer, updates can run again. After half an hour of waiting it ends with `system_update_running`. Run the same command again later. Do not install packages by hand while setup works.
+
+Setup also writes `/etc/needrestart/conf.d/50-pirate-web2-<site>.conf`. With it an update does not restart the setup page, the site or an unfinished upgrade. [What that means for the site](#system-updates-on-the-permanent-site) is below.
+
 ### Run setup for the first time
 
 Every site needs this step, with or without a Handshake name. The administrator runs it in the home folder, where `choices.json` is.
@@ -837,7 +862,7 @@ One registration reserves `registrationGas` times `maxFeePerGas`, plus `extraFee
 
 ### Registration service
 
-`BOOTSTRAP_REQUEST` is a private file outside `directory`. Add `registrarRevision` beside the policy only when the revision is not `9`.
+`BOOTSTRAP_REQUEST` is a private file outside `directory`. Make `directory` first, with `mkdir -m 0700`. If it is missing or open to others, `plan` answers `bootstrap_directory_missing_or_not_private` and nothing has begun. Add `registrarRevision` beside the policy only when the revision is not `9`.
 
 ```json
 {
@@ -987,7 +1012,7 @@ sudo sha256sum /var/lib/pirate-web2-operator/*.json
 
 Those are two more fields of the same object in `choices.json`. Change nothing else there except the ENS fields, because setup refuses other changed choices.
 
-Setup compares the recognition key with the profile before anything is signed. A mistake there could not be corrected after registration. The operator sends the key to the server’s memory, straight from Infisical. `IDENTIFY_HOST` is the host in the binding.
+Setup compares the recognition key with the profile before anything is signed. A mistake there could not be corrected after registration. The operator sends the key to the server’s memory, straight from Infisical. Before that, the administrator logs in to the server with the account in `ADMIN_DESTINATION` and stays logged in until setup has started. Without an open login of that account, Ubuntu removes the file as soon as it has been sent. `IDENTIFY_HOST` is the host in the binding.
 
 ```sh
 (
@@ -1008,7 +1033,7 @@ Redirecting stdin from `/dev/null` makes setup stop cleanly at `awaiting_review`
 
 | It stops with | What to do |
 | --- | --- |
-| `awaiting_recognition_check` | There was no key file. Every run removes it, also one that stops. Send the key again and rerun |
+| `awaiting_recognition_check` | There was no key file. Every run removes it, also one that stops, and the server removes it when the last login of the account that sent it ends. Keep one open, send the key again and rerun |
 | `host_setup_recognition_access_key_raw_sha256`, `host_setup_recognition_access_key_mismatch` | The binding has the wrong key digest. Make the binding, the evidence, the profile and `services.json` again |
 | `preflight_refused` | Correct the listed check and rerun. The missing storage and speech keys are expected and are not listed |
 | `waiting_for_current_block` | The newest block is too old. Rerun after a minute |
@@ -1758,6 +1783,12 @@ It must report `closed`. Until then no other community can be registered with th
 If a song says “Waiting for funds to post.”, the operator sends the publisher another 0.01 test ETH. The saved song is tried again by itself. The time was not measured. If it has not moved 15 minutes after the balance shows at the safe block, call the operator.
 
 All communities on one recognition service share a queue. A song that waits for its next check lets the others pass, but a song that needs the operator holds up new songs for all of them. Songs that are already public keep playing. The operator clears it as described in [Clear a stalled song check](BARE-SERVER-REFERENCE.md#clear-a-stalled-song-check). Its last action, `recognition-adopt`, can cost one paid recognition check each time it is run by hand.
+
+### System updates on the permanent site
+
+An automatic update may restart the key agent, and the site finds it again by itself. It does not restart the site, because a live that is running would end for good. The site then uses a replaced system library only after its next start. An upgrade of the community is such a start. Once a month, and after news of a serious fault in a system library, run `sudo needrestart -r l` while nobody is live. If it lists `$WEB_UNIT`, run `sudo systemctl restart "$WEB_UNIT"`. Visitors cannot reach the site for about a minute.
+
+A server that was set up by an earlier release gets these rules with its next `community-upgrade`.
 
 ### Check a reboot
 

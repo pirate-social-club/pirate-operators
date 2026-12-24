@@ -29,13 +29,14 @@ FOLDER = "web2-host-setup"
 PARTS = {
     "base": "acb14b3a131d5a824a61c727ad0237039ab8ce89aff431a26cbd415bc211a302",
     "download": "81b9e3a8c546c00c100797a4308d127c5c5017317e5b78160c57dacb312be6d8",
-    "choices": "103aabdbd5a1fe4fdfd260f073c2ea43280e08294385d000f72ce199b114dc51",
-    "host": "ee5338bdf86ad96d411fd86b6ea4af1ec75e86f06d2068ab2b2484434d3f3d3c",
+    "updates": "85ee3be9c5c8a7609c5b1c75874b515b9d51082ed22165135f9ff62ace2e5040",
+    "choices": "5bb2f1ccae4beb65f8f343a93b54a1db940d88ed5ea02048b6d81d0779ba3dba",
+    "host": "a83e140aafc711ab02d92444e5fc96db2c59fb972685fdb4afa6da9bb4d5fc3d",
     "record": "2b59bbf77ff84138577f067a57f6d28ab8a242eba949c14478871e3be18f5d58",
-    "space": "56b45e57a8768a3e4a5c35246fe5d27493ab7b331829377a6743e78f29184cae",
+    "space": "4b57a9f2fa3045b666151fd2b5809ae91bd5049d5fc52488e37e27fe133b9799",
     "release": "c87fce6d7e1e9eb04866d89c721530af11678289dd4a67ba80c2cc323d3c2653",
-    "names": "394dd909febb6d97782f3ecb14fe1732d1b300254324c6e543551e645b87b4e1",
-    "compose": "e011e294efe8cc1b9916358ab9a2f1510e96d1fe4936b6f883bab78a5ad18eee",
+    "names": "2686f5097ffe2cbb8a9c5a81ca7dbc7e282249cd106937aff5222449d53cecf6",
+    "compose": "402af97f3e6fe96b2b826bb2bb16a43d3e089de3b926b787138c07757e01677f",
     "approval": "c8fd7bb028dbbe3ecfc0ad4e3f3bf5ad99f3c734c6478cdaf7091fa2dd2862cd",
     "units": "1d760f0ec118ad8e19e3abeac26f9209d25a2dfeb40c7d4e152581e1e834a830",
     "attended": "dcab3536a50c975b67b2ae02a26076a975c1cf1a33bcbf8b2453426c97bc2e73",
@@ -95,9 +96,15 @@ class Setup(ReleaseSteps, ComposeSteps, NamesSteps, ApprovalSteps, AttendedSteps
             raise Stop("setup_already_running")
         try:
             self.recorded(adopt=not stop_attended)
-            self.stop_attended() if stop_attended else self.steps()
+            if stop_attended:
+                self.stop_attended()
+            else:
+                self.h.updates.write_rules(self.id)
+                self.h.hold_updates()
+                self.steps()
         finally:
             self.end_session()
+            self.h.updates.release()
             os.close(lock)
 
     def recorded(self, adopt=True):

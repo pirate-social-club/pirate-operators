@@ -17,6 +17,7 @@ from base import (
 )
 from machine import Machine
 
+UPDATE_WAIT = {False: 1800, True: 300}  # Seconds for an update of the server, less if the site is down.
 SITE_WAIT = 300  # Seconds until a started site must answer.
 PAGE = "web2-upgrade-approval-cli.ts"  # The release's own page, and the only way in for the owner.
 # In order. All of them rest on the installed site, and from `candidate` on they rest on one attempt.
@@ -106,6 +107,16 @@ class Host(Machine):
     low_ports_restricted = staticmethod(low_ports_restricted)
     warned = False
 
+    def hold_updates(self, down=False):
+        """To the end, except while the owner is awaited. An update can restart the key agent."""
+        def waiting():
+            say(status="waiting_for_system_update", next="The server is updating itself. The command goes on by itself afterwards.")
+        if not down:
+            self.updates.write_rules(self.id)
+        if not self.updates.hold(UPDATE_WAIT[down], waiting):
+            require(down, "system_update_running", next="The server is still updating itself. The site was not stopped. Repeat the command later.")
+            say(warning="system_update_still_runs", next="The site is down, so the upgrade goes on beside the update.")
+
     def check_space(self):
         """What the release's own check wants, and a little more. That check comes
         after the stop, so a refusal there costs an outage. Then every other disk
@@ -123,11 +134,15 @@ class Host(Machine):
             raise Stop("disk_space_unknown", cause=getattr(error, "reason", type(error).__name__),
                        next="The space that the upgrade needs cannot be read. The site keeps running on the old version.") from None
         require_space(needs, SPACE_MARGIN, [(RUNTIME, 0)])
-        mounts = [] if self.warned else discard_mounts(folder for folder, _ in needs)
-        if mounts:
-            self.warned = True  # This runs up to three times in one command.
+        if self.warned:
+            return  # This runs up to three times in one command.
+        self.warned = True
+        if mounts := discard_mounts(folder for folder, _ in needs):
             say(warning="disk_mounted_with_discard", mounts=mounts, next="The upgrade deletes large files. On a slow disk with discard that can stall "
                 "the site or the server. The upgrade goes on. The upgrade guide says how to remove discard, best before the upgrade.")
+        if mounts := self.updates.boot_mounts():
+            say(warning="server_start_needs_boot_mounts", mounts=mounts, next="After a power cut this server may not start far enough for a login, "
+                "because it insists on these mounts. The upgrade goes on. The server guide says how to add nofail.")
 
     def check_live(self):
         """While the site runs, so that it can finish the work and nobody has to

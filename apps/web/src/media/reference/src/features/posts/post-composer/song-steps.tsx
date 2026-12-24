@@ -185,9 +185,7 @@ function recipientLabel(
   const profile = recipients.find(
     (candidate) => candidate.personaId === allocation.recipientId,
   );
-  const handle = profile?.handle?.trim();
-  if (handle) return handle.startsWith("@") ? handle : `@${handle}`;
-  return profile?.displayName?.trim() || "Collaborator";
+  return profile?.handle?.trim() || profile?.displayName?.trim() || "Collaborator";
 }
 
 export function SongReviewStep(props: {

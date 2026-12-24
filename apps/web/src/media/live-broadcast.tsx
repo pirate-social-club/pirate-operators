@@ -796,39 +796,39 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   const closeButton = (light = false) => (
     <Button
       aria-label="Close live setup"
-      class={`size-10 rounded-full p-0 ${light ? "text-white hover:bg-white/10" : ""}`}
+      class={`rounded-full p-0 ${light ? "size-11 text-white hover:bg-white/10" : "size-10"}`}
       disabled={busy()}
       onClick={(event) => close(event.currentTarget)}
       type="button"
       variant="ghost"
     >
-      <IconX class="size-5" />
+      <IconX class={light ? "size-[22px]" : "size-5"} />
     </Button>
   );
-  const micButton = (light = false) => (
+  const micButton = (mobile = false) => (
     <Button
       aria-label={micOn() ? "Turn microphone off" : "Turn microphone on"}
-      class={`relative size-10 rounded-full p-0 ${light ? "text-white hover:bg-white/10" : ""}`}
+      class={`relative rounded-full p-0 text-white hover:bg-white/10 ${mobile ? "size-14" : "size-11"}`}
       onClick={switchMicrophone}
       type="button"
       variant="ghost"
     >
-      <IconMicrophone class="size-5" />
+      <IconMicrophone class={mobile ? "size-8" : "size-6"} />
       <Show when={!micOn()}>
-        <span aria-hidden="true" class="absolute h-6 w-0.5 -rotate-45 rounded-full bg-current" />
+        <span aria-hidden="true" class={`absolute w-0.5 -rotate-45 rounded-full bg-current ${mobile ? "h-9" : "h-7"}`} />
       </Show>
     </Button>
   );
   const flipButton = () => (
     <Button
       aria-label="Flip camera"
-      class="size-10 rounded-full p-0 text-white hover:bg-white/10"
+      class="size-14 rounded-full p-0 text-white hover:bg-white/10"
       disabled={flipping() || busy() || !stream() || encoderStoppedAtMs() !== undefined || phase() === "ended" || phase() === "interrupted"}
       onClick={() => void flipCamera()}
       type="button"
       variant="ghost"
     >
-      <IconArrowsClockwise class="size-5" />
+      <IconArrowsClockwise class="size-8" />
     </Button>
   );
   const titleField = (light = false) => (
@@ -861,8 +861,8 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   const setupFields = (mobile: boolean) => (
     <Show when={previous()} fallback={titleField(mobile)}>
       {(live) => (
-        <div class="grid gap-2" role="status">
-          <span class="break-words font-medium">{live().title}</span>
+        <div class={mobile ? "grid gap-1" : "grid gap-2"} role="status">
+          <span class={`break-words ${mobile ? "text-xl font-semibold leading-7" : "font-medium"}`}>{live().title}</span>
           <span>{live().interrupted ? "Live stopped. Resume with this camera."
             : elsewhere() ? "Broadcasting on another page." : "Checking your live."}</span>
         </div>
@@ -871,8 +871,8 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   );
   const reconnectingMark = () => (
     <Show when={phase() === "broadcasting" && reconnecting()}>
-      <div role="status" class="inline-flex items-center gap-2.5 rounded-full bg-black/60 px-3 py-1.5 text-sm font-semibold leading-5 text-white">
-        <Spinner decorative />
+      <div role="status" class="inline-flex items-center h-11 gap-2.5 rounded-full bg-black/70 px-4 text-[15px] font-semibold leading-5 text-white">
+        <Spinner class="size-5" decorative />
         Reconnecting
       </div>
     </Show>
@@ -894,16 +894,16 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       <div class="absolute inset-0 bg-neutral-900" aria-hidden="true" />
       <video autoplay class="absolute inset-0 h-full w-full object-cover" muted playsinline ref={setVideoElement} />
       <div class="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/70 via-black/10 to-black/20" aria-hidden="true" />
-      <header class="absolute inset-x-0 top-0 z-20 grid grid-cols-[3rem_1fr_3rem] items-center px-2 pt-[calc(env(safe-area-inset-top)+1rem)]">
-        <div class="justify-self-start self-start">{closeButton(true)}</div>
-        <div class="justify-self-center self-start pt-1">{reconnectingMark()}</div>
-        <div class="flex flex-col items-center gap-2 justify-self-end">
+      <header class="absolute inset-x-0 top-0 z-20 flex items-start justify-between pe-1 ps-4 pt-[calc(env(safe-area-inset-top)+0.5rem)]">
+        <div class="pt-1.5">{closeButton(true)}</div>
+        <div class="flex flex-col items-center gap-2">
           {flipButton()}
           {micButton(true)}
         </div>
       </header>
+      <div class="pointer-events-none absolute inset-0 z-10 grid place-items-center">{reconnectingMark()}</div>
       <Show when={error() || setupAdvisory()}>
-        <div class="absolute inset-x-4 top-32 z-20 grid gap-2 rounded-xl bg-background px-4 py-3">
+        <div class="absolute inset-x-4 top-[calc(env(safe-area-inset-top)+8.5rem)] z-20 grid gap-2 rounded-xl bg-background px-4 py-3">
           <Show when={setupAdvisory()}>
             {(message) => (
               <div role="status" class="grid gap-2">
@@ -928,7 +928,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     <div class="relative aspect-video overflow-hidden rounded-xl bg-neutral-900">
       <video autoplay class="h-full w-full object-cover" muted playsinline ref={setVideoElement} />
       <div class="absolute inset-0 grid place-items-center">{reconnectingMark()}</div>
-      <div class="absolute right-3 top-3">{micButton(true)}</div>
+      <div class="absolute right-2 top-2">{micButton()}</div>
     </div>
   );
   const desktopSurface = () => (

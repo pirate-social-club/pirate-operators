@@ -8,11 +8,15 @@
  * The first case uses the real command runner, so a changed message there
  * breaks this test. No command starts, because the refusal comes first. */
 import assert from "node:assert/strict";
+import { createSocket } from "node:dgram";
+import dns from "node:dns/promises";
+import { once } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { runOwnedCommand, type OwnedCommandInput } from "../../../deploy/linux/backend-command.ts";
+import { otherSites } from "../../../deploy/linux/community-return-other-site.ts";
 import { createWizardServer } from "../server/http.ts";
 import type { Web2Setup } from "../server/web2-setup.ts";
 
@@ -72,5 +76,35 @@ test("every other message around that code stays withheld", async (t) => {
     assert.equal(reply.status, 502, candidate.message);
     assert.equal(reply.code, undefined, candidate.message);
     assert(!/HOME|PATH|fixture-private-home/i.test(reply.text), candidate.message);
+  }
+});
+
+// Ways to fail: the owner is only told to try again while the old server still pays
+// and posts; the refusal is no coded one, so its text never reaches the page.
+test("the refusals of a return say what to do about the old server", async (t) => {
+  let refusal: () => Promise<unknown> = async () => {};
+  const post = await wizard(t, () => refusal());
+  const said = async (code: string) => {
+    const reply = await post();
+    assert.deepEqual([reply.status, reply.code], [409, code]);
+    return (JSON.parse(reply.text) as { error: string }).error;
+  };
+  // The real lookup, whose failure was an ordinary error before.
+  const resolvers = dns.getServers();
+  const refusing = createSocket("udp4", (query, from) => {
+    const answer = Buffer.from(query);
+    answer.writeUInt16BE(0x8185, 2); // Refused.
+    refusing.send(answer, from.port, from.address);
+  });
+  refusing.bind(0, "127.0.0.1");
+  await once(refusing, "listening");
+  dns.setServers([`127.0.0.1:${refusing.address().port}`]);
+  t.after(() => { dns.setServers(resolvers); refusing.close(); });
+  refusal = () => otherSites({ hostname: "community.example", own: [], old: [] });
+  assert.match(await said("community_return_address_unread"), /address/);
+  for (const [code, text] of [["community_return_too_early", /Wait five minutes/], ["community_return_old_site_answers", /old server still answers/],
+    ["community_return_keys_in_use", /old server is still running.*destroyed/]] as const) {
+    refusal = async () => assert.fail(code);
+    assert.match(await said(code), text);
   }
 });
