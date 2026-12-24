@@ -147,15 +147,24 @@ export function liveCheckout(csrf: () => string, lifetime: AbortSignal, payer = 
       const reply = await request<{ reserved: boolean }>(setupPath + "reserve/" + handle, { post: true });
       check(reply.reserved === true);
     },
-    /** `held` learns until when an earlier payment may still arrive, if one may. */
+    /**
+     * The order that waits, or else the invitation that nobody has used yet.
+     * `held` learns until when an earlier payment may still arrive, if one may.
+     */
     async reserved(held?: (untilMs?: number) => void) {
-      const { setupId, heldUntilMs } = await request<{ setupId: string | null; heldUntilMs?: number }>("/api/live/reserved-setup");
+      const { setupId, invitation, heldUntilMs } = await request<{
+        setupId: string | null; invitation?: { title: string; reservationPath: string }; heldUntilMs?: number;
+      }>("/api/live/reserved-setup");
       held?.(Number.isSafeInteger(heldUntilMs) ? heldUntilMs : undefined);
-      if (setupId === null) return null;
+      if (setupId === null) {
+        if (!invitation) return null;
+        check(typeof invitation.title === "string" && invitation.title.trim());
+        return { title: invitation.title, invitation: parseLink(setupPath + "reserve/", invitation.reservationPath) };
+      }
       check(typeof setupId === "string" && id.test(setupId));
       const { setup } = await request<{ setup: LiveSetupView }>(setupPath + setupId);
       check(setup.id === setupId && typeof setup.title === "string" && setup.title.trim());
-      return setup;
+      return { setup };
     },
     async paymentLink(setup: LiveSetupView, issue: boolean) {
       check(id.test(setup.id));

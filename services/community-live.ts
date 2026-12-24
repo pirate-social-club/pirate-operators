@@ -154,6 +154,10 @@ function invitationHandle(setup: StoredLiveSetup, host: string, owner: string) {
 function invitationKey(communityId: string, handle: string) {
   return `live/${communityId}/reservation/${hashJson(handle).slice(2)}.json`;
 }
+/** The host's latest invitation, so that any of their devices can go on with it. */
+function latestInvitationKey(communityId: string, accountId: string) {
+  return `live/${communityId}/invited/${hashJson(accountId).slice(2)}.json`;
+}
 function paymentPointer(communityId: string, handle: string) {
   return `live/${communityId}/payment-link/${hashJson(handle).slice(2)}.json`;
 }
@@ -178,6 +182,19 @@ async function invitedSetup(env: LiveEnv, communityId: string, hostWallet: strin
   const setup = validSetup(await readJson<StoredLiveSetup>(env.MEDIA, key(communityId, setupId)));
   return setup && setup.paidOwner === owner && setup.id === setupId && setup.communityId === communityId &&
     invitationHandle(setup, hostWallet, owner) === handle ? setup : null;
+}
+
+/** Null once anyone has reserved with it: an invitation is good for one order. */
+async function waitingInvitation(env: LiveEnv, communityId: string, accountId: string, hostWallet: string, owner: string) {
+  const pointer = await readJson<{setupId?: unknown}>(env.MEDIA, latestInvitationKey(communityId, accountId));
+  const setupId = pointer?.setupId;
+  if (typeof setupId !== "string" || !/^[a-f0-9-]{36}$/.test(setupId)) return null;
+  const setup = validSetup(await readJson<StoredLiveSetup>(env.MEDIA, key(communityId, setupId)));
+  if (!setup || setup.id !== setupId || setup.communityId !== communityId || setup.accountId !== accountId ||
+    setup.paidOwner !== owner) return null;
+  if (await env.DB.prepare("SELECT 1 FROM live_paid_orders WHERE community_id=? AND setup_id=? LIMIT 1")
+    .bind(communityId, setupId).first()) return null;
+  return { title: setup.title, reservationPath: "/api/live/setup/reserve/" + invitationHandle(setup, hostWallet, owner) };
 }
 
 // A start that never reached viewers leaves its paid storage usable.
@@ -997,12 +1014,17 @@ export async function communityLiveApi(
     const current = await currentReservedSetup(env, context.communityId, session.account_id, host, owner, now, paidStart)
       .catch(() => { throw new CommunityError("live_payment_unavailable", 503); });
     const setupId = current?.setupId ?? null;
+    const invitation = setupId || shareRead ? null
+      : await waitingInvitation(env, context.communityId, session.account_id, host, owner)
+        .catch(() => { throw new CommunityError("live_payment_unavailable", 503); });
     // Why the next price has to wait, and how long.
-    const heldUntilMs = setupId ? undefined : (await openedPayments(env, {
+    const heldUntilMs = setupId || shareRead ? undefined : (await openedPayments(env, {
       communityId: context.communityId, accountId: session.account_id, hostWallet: host, owner,
     }, now()).catch(() => { throw new CommunityError("live_payment_unavailable", 503); })).heldUntilMs;
-    let payload: { setupId: string | null; heldUntilMs?: number } | { sponsorUrl: string } =
-      { setupId, ...(heldUntilMs ? { heldUntilMs } : {}) };
+    let payload: {
+      setupId: string | null; invitation?: { title: string; reservationPath: string }; heldUntilMs?: number;
+    } | { sponsorUrl: string } =
+      { setupId, ...(invitation ? { invitation } : {}), ...(heldUntilMs ? { heldUntilMs } : {}) };
     if (shareRead) {
       insist(setupId && setupId === shareRead[1], "live_payment_not_found", 404);
       // Only recover a previously issued handle. Never mint a pointer on GET.
@@ -1152,6 +1174,7 @@ export async function communityLiveApi(
       });
       const saved = await readJson<{setupId?: unknown}>(env.MEDIA, pointer);
       insist(saved?.setupId === setup.id, "live_order_unavailable", 503);
+      await writeJson(env.MEDIA, latestInvitationKey(context.communityId, session.account_id), { setupId: setup.id });
       const response = reply({ setup: view, reservationPath: "/api/live/setup/reserve/" + handle }, status);
       response.headers.set("cache-control", "private, no-store");
       return response;

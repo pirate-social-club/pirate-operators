@@ -462,8 +462,9 @@ export class CommunityMedia {
       : await this.ports.repository.save(record, {
           state: "withdrawn",
           erasePending: true,
+          removedAt: this.ports.now(),
         });
-    await this.erase(removed);
+    await this.takeBack(removed);
     return this.statusOf(await this.ports.repository.get(id));
   }
   /** Trusted moderator entrypoint; HTTP adapter never accepts an actor assertion. */
@@ -480,8 +481,19 @@ export class CommunityMedia {
       : await this.ports.repository.save(record, {
           state: "revoked",
           erasePending: true,
+          removedAt: this.ports.now(),
         });
-    await this.erase(removed);
+    await this.takeBack(removed);
+  }
+  /** The saved state already keeps it from everybody here. Taking a sent video
+   * out of storage and off the chain takes many seconds, so the answer does not
+   * wait for that: `erasePending` lets the schedule finish it after a failure or
+   * a restart. One that was never sent has only local files, which free a place
+   * for the member's next upload before the answer. */
+  private async takeBack(removed: MediaRecord) {
+    const work = this.erase(removed);
+    if (removed.videoPost && this.ports.background) this.ports.background(work);
+    else await work;
   }
   erase(record: MediaRecord) {
     return eraseCommunityMedia(this, record);

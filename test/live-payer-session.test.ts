@@ -207,7 +207,9 @@ test("nobody is asked to pay for another order while an earlier payment may stil
   // The price ends with the request still open in the wallet.
   s.clock.now = ends;
   assert.deepEqual(await s.read(await second.reserve(stranger), 409), held(ends + 10 * minute));
-  assert.deepEqual(await waiting(), { setupId: null, heldUntilMs: ends + 10 * minute });
+  // The host also keeps the invitation that nobody has used yet.
+  const unused = { title: "Evening", reservationPath: fourth.path };
+  assert.deepEqual(await waiting(), { setupId: null, invitation: unused, heldUntilMs: ends + 10 * minute });
   // It is confirmed there after all. The wait counts from the first report.
   s.clock.now = ends + minute;
   for (let again = 0; again < 2; again++) {
@@ -217,7 +219,7 @@ test("nobody is asked to pay for another order while an earlier payment may stil
   }
   // It never arrived, so the host goes on.
   s.clock.now = ends + 31 * minute;
-  assert.deepEqual(await waiting(), { setupId: null });
+  assert.deepEqual(await waiting(), { setupId: null, invitation: unused });
   assert.deepEqual(await s.read(await second.reserve(stranger)), { reserved: true });
 
   // Nobody opened a wallet for this one, and in its last seconds nobody can.

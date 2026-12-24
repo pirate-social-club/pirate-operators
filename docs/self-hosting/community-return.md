@@ -23,6 +23,7 @@ You need:
 - the recognition binding file and the provider's access key, for the same project as before. Setup asks for the key again;
 - an empty server for the site, with room for the media twice while setup runs;
 - the community owner's wallet;
+- 0.0001 test ETH on the account that pays for the posts, or the `publisherMinimumWei` of `services.json` if that is less. This is enough for about 260 posts at the price that was measured, about 0.00000038 test ETH each. A site that has only posted usually still has it. If it is short, setup says `awaiting_funding` with the address, the chain (6343) and the missing amount in `missingWei` and in words. Send at least that much from any account. Setup goes on by itself once it is there. It waits for an hour, and after that you run the same command again;
 - with paid Live and the storage writer on the lost server, a new writer on the new one, [installed](../BARE-SERVER-GUIDE.md#for-live-only-install-the-storage-writer) before setup. Give it the same two names, or replays from before stop playing.
 
 This cannot bring back a site whose publishing permission was renewed. The copy says so itself, under `notComplete`, and setup refuses it with `community_return_after_renewal_unsupported`. A community that uses Study, Karaoke or Dance comes back with them. The permission for them lasts ten years from the day it was given, and cannot be renewed after a return yet.

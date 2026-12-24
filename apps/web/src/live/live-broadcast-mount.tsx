@@ -1,6 +1,7 @@
 import { createEffect, createMemo, createSignal, Match, onCleanup, onSettled, Show, Switch, untrack } from "solid-js";
 import { checkUntilAnswered } from "../../../../packages/page/check-until-answered.ts";
 import type { ActiveLiveHost, LiveSetupView } from "../../../../packages/community/live.ts";
+import { Button } from "../design-system.ts";
 import { LiveBroadcastFlow, LiveStorageCheckFailed } from "../media/live-broadcast.tsx";
 import { LiveEnding } from "../media/live-broadcast-ending.tsx";
 import { LiveTitle } from "../media/live-title.tsx";
@@ -146,8 +147,9 @@ function PaidLiveHost(props: HostProps) {
       setCapture({active});
       return;
     }
-    const setup = await client.reserved(until => setHeldUntil(until));
-    if (setup) {
+    const waiting = await client.reserved(until => setHeldUntil(until));
+    if (waiting?.setup) {
+      const { setup } = waiting;
       const handle = await client.paymentLink(setup, false).catch((e: unknown) => {
         // A reservation can exist before its host issues the public link.
         // Issuing it again gives the same link, and pays nothing.
@@ -164,6 +166,16 @@ function PaidLiveHost(props: HostProps) {
         creation = undefined;
         setInvitation(undefined);
         setReservation(undefined);
+      }
+      if (!waiting && invitation()) {
+        // It was used and its order is over. It takes no second one.
+        creation = undefined;
+        setInvitation(undefined);
+        setProblem("This link no longer works. Continue for a new one.");
+      } else if (waiting && !loaded()) {
+        // One made before a reload, or on another device. Not the one just left.
+        setTitle(waiting.title);
+        setInvitation(waiting.invitation);
       }
     }
     setLoaded(true);
@@ -266,6 +278,7 @@ function PaidLiveHost(props: HostProps) {
             <Show when={captureNotice()}><p class="text-center text-muted-foreground">{captureNotice()}</p></Show>
             <CopyLink route="live-invite" handle={invite()}
               words={{ copy: words.copyLink, copied: words.copied, field: words.inviteLink }} />
+            <Button class="w-full" size="lg" variant="ghost" onClick={() => setInvitation(undefined)}>{words.changeTitle}</Button>
           </>} />}
       </Match>
     </Switch>

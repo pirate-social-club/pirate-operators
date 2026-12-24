@@ -359,6 +359,17 @@ test("speech units that upgrades had raised come back beside the signed limits",
   assert(!("speechDailyUnits" in (await plain.compose({}, { speechUnits: raised })).provision.bindingPolicyBody));
 });
 
+// Ways to fail: a used site must first refill the first amount; a return asks for more than
+// a first setup did; a first setup asks for less than the services file says.
+test("a return asks the publisher for enough to post, and a first setup for the first amount", async t => {
+  const { compose } = await composed(t, []);
+  const asked = async (publisherMinimumWei: string, facts = {}) =>
+    (await compose({ funding: { publisherMinimumWei } }, facts)).funding.accounts[0]!.minimumWei;
+  assert.equal(await asked("10000000000000000"), "10000000000000000");
+  assert.equal(await asked("10000000000000000", { returning: true }), "100000000000000");
+  assert.equal(await asked("1000", { returning: true }), "1000");
+});
+
 test("a drawing sender composes with its key outside every state root", { skip: !supportsDrawing && "this release has no drawing sender" }, async t => {
   const { base, compose, services } = await composed(t, ["study", "karaoke", "rewards"]);
   await folders(base, "keys/drawing", "state/data/db");

@@ -93,7 +93,8 @@ function checkout(publicPhase: "review" | "expired" | "preparing" = "review") {
       if (path === "/api/live/reserved-setup") {
         expect(host && method === "GET").toBe(true);
         if (state.failed) return json({}, 503);
-        return json({ setupId: state.reserved ? setup().id : null });
+        return json(state.reserved ? { setupId: setup().id } : { setupId: null, ...(store.setups.size
+          ? { invitation: { title: setup().title, reservationPath: "/api/live/setup/reserve/" + invite } } : {}) });
       }
       if (path.endsWith("/go-live")) {
         expect(host && state.ready && method === "POST").toBe(true);
@@ -185,6 +186,10 @@ test("a paid host recovers the same reservation and waits for private readiness 
   await page.getByLabel("Live title").fill("Evening session");
   await button(page, "Continue to payment").click();
   await expectInvitation(page);
+  // A reload, or another device, comes back to the same invitation.
+  await page.reload();
+  await expectInvitation(page);
+  expect(store.setups.size).toBe(1);
   expect(state.camera).toBe(0);
   await expect(button(page, "Go live")).toHaveCount(0);
   const sponsor = await browser.newPage();

@@ -909,8 +909,10 @@ function web2PrivateDanceV2Factory(
         config: captured,
         song,
         video,
-        freshConfiguration: freshConfig,
+        // Whoever has just read the chain for this request need not read it twice.
+        freshConfiguration: justRead ? checkedConfig : freshConfig,
         current,
+        background: env.LIVE_WAIT_UNTIL,
         now,
       });
     const selectedInputs = resolveWeb2PrivateDanceV2Inputs(
@@ -1659,7 +1661,7 @@ async function communityFetchBusiness(
         );
       }
       const response = await runtime.fetch(request, context, security, reused?.reuse);
-      if (response && publicRead)
+      if (response && (publicRead || publicControl))
         response.headers.set("server-timing", timing.header());
       if (response) return response;
     }
