@@ -87,9 +87,10 @@ export interface EnsAdmission {
 export async function copiedEnsAdmission(opened: string, { trust, policy, configured }: EnsAdmission) {
   const expectedSha256 = policy.ensMirrorAdmissionSha256, byDefault = join(opened, "state/wizard/web2-ens-mirror-admission.json");
   if (!expectedSha256 && !configured && !await exists(byDefault)) return undefined;
-  const folder = join(opened, "keys/ens"), made = await orMissing(readdir(folder)) ?? [];
+  const folder = join(opened, "keys/ens"), made = await orMissing(readdir(folder, { withFileTypes: true })) ?? [];
   for (const [end, admissionFile] of [["/wizard/web2-ens-mirror-admission.json", byDefault],
-    ...made.map((name) => [`/ens/${name}/admission.json`, join(folder, name, "admission.json")])] as [string, string][]) {
+    ["/ens/admission.json", join(folder, "admission.json")], // Signed by the operator.
+    ...made.filter((entry) => entry.isDirectory()).map(({ name }) => [`/ens/${name}/admission.json`, join(folder, name, "admission.json")])] as [string, string][]) {
     // An older policy does not name the digest. Then only the file that the site was set to counts.
     if (!expectedSha256 && !(configured ?? byDefault).endsWith(end)) continue;
     const bytes = await orMissing(readFile(admissionFile));

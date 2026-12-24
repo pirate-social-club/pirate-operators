@@ -768,23 +768,26 @@ test("a copy names the signed file of the .eth name if a return would not find i
   const { folder, notComplete } = await smallSite(t), f = await ensSite.ensHost(t);
   const page = await prepareHostEns(f.request, request => hostEnsName(request, async () => ({ kind: "none" })));
   assert(page.state === "ready");
-  const good = await readFile(page.admissionFile, "utf8"), object = "keys" + page.admissionFile.slice(f.at("keys").length);
+  const good = await readFile(page.admissionFile, "utf8");
   const about = { installationId: ensSite.installationId, origin: "https://" + ensSite.hostname };
-  const configured = "/srv/site/" + object, sha256 = createHash("sha256").update(good).digest("hex");
+  const sha256 = createHash("sha256").update(good).digest("hex");
   const eth = async (policy: { ensMirrorAdmissionSha256?: string }, more: { configured?: string } = {}) =>
     (await notComplete({ ...about, ens: { trust: f.trust, policy: { ...about, ...policy }, ...more } })).filter(row => /admission/.test(row.object)).map(row => row.object);
   assert.deepEqual(await eth({}), [], "a site without a name");
+  // Setup makes a folder for the file. An operator who signs it puts it where the setup guide says.
   // The policy names the digest. An older one does not, and then the service's own file counts.
-  for (const [policy, more] of [[{ ensMirrorAdmissionSha256: sha256 }, { configured }], [{}, { configured }]] as const) {
-    assert.deepEqual(await eth(policy, more), [object], "it is gone");
-    await put(folder, { [object]: good, "keys/ens/0f/admission.json": "{}" });
-    assert.deepEqual(await eth(policy, more), []);
-    for (const damaged of ["", good.replace(ensSite.hostname, "b.community.example")]) {
-      await put(folder, { [object]: damaged });
-      assert.deepEqual(await eth(policy, more), [object]);
+  for (const object of ["keys" + page.admissionFile.slice(f.at("keys").length), "keys/ens/admission.json"])
+    for (const policy of [{ ensMirrorAdmissionSha256: sha256 }, {}]) {
+      const more = { configured: "/srv/site/" + object };
+      assert.deepEqual(await eth(policy, more), [object], "it is gone");
+      await put(folder, { [object]: good, "keys/ens/0f/admission.json": "{}" });
+      assert.deepEqual(await eth(policy, more), []);
+      for (const damaged of ["", good.replace(ensSite.hostname, "b.community.example")]) {
+        await put(folder, { [object]: damaged });
+        assert.deepEqual(await eth(policy, more), [object]);
+      }
+      await rm(join(folder, object));
     }
-    await rm(join(folder, object));
-  }
   const byDefault = "state/wizard/web2-ens-mirror-admission.json";
   await put(folder, { [byDefault]: good });
   assert.deepEqual(await eth({}), []);

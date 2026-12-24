@@ -40,7 +40,7 @@ export const TOGETHER = new Set([...[ORIGINAL, INITIALIZED, ACTIVATION, SELECTIO
   AUTHORITY, CERTIFICATE, KEY, IDENTITIES, APPROVED_INPUTS, ...NEEDED_TO_POST]);
 
 /** The signed file of the .eth name. It holds no key. */
-export const ENS_ADMISSION = /^(state\/wizard\/web2-ens-mirror-admission|keys\/ens\/[^/]+\/admission)\.json$/;
+export const ENS_ADMISSION = /^(state\/wizard\/web2-ens-mirror-admission|keys\/ens\/([^/]+\/)?admission)\.json$/;
 
 const json = (body: Buffer) => JSON.parse(body.toString("utf8")) as unknown;
 export const reads = (use: () => unknown) => { try { use(); return true; } catch { return false; } };
@@ -143,7 +143,7 @@ export async function damagedTogether(files: ReadonlyMap<string | undefined, Buf
   if (site?.ens) {
     const { ens } = site, own = [...files].filter((row): row is [string, Buffer] => ENS_ADMISSION.test(row[0] ?? ""));
     const answer = await opens(work, own, directory => copiedEnsAdmission(directory, ens));
-    const page = ens.configured?.match(/\/ens\/[^/]+\/admission\.json$/)?.[0];
+    const page = ens.configured?.match(/\/ens\/([^/]+\/)?admission\.json$/)?.[0];
     const file = page ? "keys" + page : ens.configured?.endsWith("/wizard/web2-ens-mirror-admission.json") === false ? ens.configured
       : WIZARD + "web2-ens-mirror-admission.json";
     if (!answer) unchecked.add(file);

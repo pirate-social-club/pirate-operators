@@ -76,6 +76,8 @@ export const FILES: Record<CopyRoot, RegExp[]> = {
     each("drawing/", "drawing\\.hex"),
     /^(redirect|redirects\/[\w.-]+)\/leaf\.(pem|key)$/,
     each(`ens/${HEX}/`, "(admission|receipt)\\.json|page/car/site\\.car"),
+    // Signed by the operator, as host-setup.md describes.
+    each("ens/", "admission\\.json"),
     each("names/", "names\\.json"),
     each("agent/handoff/", `web2-(intent|signed|transaction)-${HEX}\\.json`),
     each("signed/", "(bootstrap|binding-policy)\\.json"),
