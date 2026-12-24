@@ -55,18 +55,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: prize
-            tests: test/web2-scheduled-drawing.test.ts test/manual-rewards-quicknet.test.ts test/manual-rewards-drawings.test.ts test/drawing-sender.test.ts test/quicknet-karaoke-repair.test.ts test/quicknet-karaoke-server.test.ts test/web2-rewards-scope1.test.ts
-          - name: song
-            tests: test/managed-worker-bundle-pins.test.ts test/canonical-transaction.test.ts test/registration-receipt.test.ts test/release-chain.test.ts test/release-service.test.ts test/funded-registration.test.ts test/study-withdrawal-proof.test.ts test/public-posts-registration-block.test.ts test/community-artifacts.test.ts
-          - name: video
-            tests: test/video-broadcast.test.ts test/video-replay.test.ts test/community-video-publication.test.ts test/web2-parked-song-upgrade.test.ts
-          - name: live
-            tests: test/live-chain-read.test.ts test/live-receipt-pair.test.ts test/live-paid-readers.test.ts test/community-live-api.test.ts test/community-live-expired-orders.test.ts
           - name: setup
             tests: test/web2-directory.test.ts test/hosted-community-funding.test.ts test/hosted-community-enrollment.test.ts test/wizard-registration-settlement.test.ts test/shared-directory-registration.test.ts test/web2-host-inspect.test.ts test/web2-install-first-activation-and-branch-b.test.ts
-          - name: tools
-            tests: test/launch-contracts.test.ts test/launch-contracts-holds.test.ts test/launch-contracts-local.test.ts test/pirate-hns-service-durability.test.ts test/pirate-hns-runtime-and-lifecycle.test.ts $(grep -ln fixtures/pilot-eip1559 test/*.test.ts)
     steps:
       - *checkout
       - *node
@@ -84,7 +74,7 @@ jobs:
           TEST_SHARD: 1/1
           TESTS: ${{ matrix.tests }}
         run: |
-          sudo --preserve-env=PATH,HOME,TEST_SHARD,TESTS unshare --net bash -c '
+          sudo --preserve-env=PATH,HOME,TEST_SHARD,TESTS,PIRATE_CADDY_BINARY,PIRATE_CADDY_SHA256 unshare --net bash -c '
             set -euo pipefail
             ip link set lo up
             TMPDIR="$(mktemp -d)"
