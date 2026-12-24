@@ -7,7 +7,6 @@ export type AppView =
   | "account"
   | "publish"
   | "settings"
-  | "telegram"
   | "song"
   | "missing";
 export type ActivityRoute =
@@ -33,7 +32,6 @@ export function appView(hash: string): AppView {
       "account",
       "publish",
       "settings",
-      "telegram",
     ].includes(view)
     ? (view as AppView)
     : "missing";

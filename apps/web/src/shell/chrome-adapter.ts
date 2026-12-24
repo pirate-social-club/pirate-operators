@@ -12,7 +12,7 @@ export function communityChrome(
 ) {
   if (pathname.startsWith("/operator"))
     return resolveApplicationChrome("/c/current/settings/rewards");
-  if (practiceOpen || view === "telegram")
+  if (practiceOpen)
     return resolveApplicationChrome("/posts/current/study");
   if (pathname.startsWith("/verify")) return resolveApplicationChrome(pathname);
   if (pathname === "/wallet") return resolveApplicationChrome("/wallet");
