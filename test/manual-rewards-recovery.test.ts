@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { RewardPayments } from "../packages/rewards/payments.ts";
 import {
   manualRewardsFixture,
   rewardHash,
@@ -352,6 +353,50 @@ test("a third account's payment found after the next payment was prepared stops 
       /reward_payment_credit_limit/,
     );
     await settledByThird(context, rewardHash(245));
+  } finally {
+    await f.dispose();
+  }
+});
+
+test("a third account's payment found while another preparation took the credit stops that one, and is never paid twice", async () => {
+  const context = await ready();
+  const { f, learner, payment } = context;
+  try {
+    await f.payments.dispatch(payment.paymentId, "pay", "attempt_001");
+    f.guard(payment, rewardHash(250));
+    await f.payments.reconcile(payment.paymentId);
+    // The first preparation waits in its search for the cancelled payment.
+    let release!: () => void, started!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; }),
+      searching = new Promise<void>((resolve) => { started = resolve; });
+    const slow = new RewardPayments(f.store, {
+      ...f.chain,
+      async guard(...args) {
+        if (args[1] === payment.guardNonce) {
+          started();
+          await gate;
+        }
+        return f.chain.guard(...args);
+      },
+    }, f.now);
+    const first = slow.prepare("payment_002", learner.accountId);
+    const refused = assert.rejects(first, /reward_payout_account_busy/);
+    await searching;
+    const next = await f.payments.prepare("payment_003", learner.accountId);
+    paidByThird(context, rewardHash(251));
+    release();
+    await refused;
+    assert.equal((await f.store.payment(payment.paymentId)).state, "cancelled");
+    await assert.rejects(
+      f.payments.dispatch(next.paymentId, "pay", "attempt_002"),
+      /reward_payment_earlier_paid/,
+    );
+    await f.payments.cancelPrepared(next.paymentId);
+    await assert.rejects(
+      f.payments.prepare("payment_004", learner.accountId),
+      /reward_payment_credit_limit/,
+    );
+    await settledByThird(context, rewardHash(251));
   } finally {
     await f.dispose();
   }
