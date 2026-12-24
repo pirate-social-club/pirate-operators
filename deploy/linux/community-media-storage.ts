@@ -11,6 +11,7 @@ import {
 import { privateDirectory, type OperationLease } from "./backend-state.ts";
 import {
   checkPinListAccess,
+  holdsPin,
   type IpfsTransport,
 } from "../../packages/community/ipfs.ts";
 import { insist } from "../../packages/community/common.ts";
@@ -81,11 +82,14 @@ const CREDENTIAL_ID = "filebase-ipfs-rpc";
 const fileName = (generation: number) =>
   evidenceId(CREDENTIAL_ID) + "-" + generation + ".json";
 /** Written by a return. The pin journals came back with token numbers up to
- * `last`, and the tokens themselves did not. */
+ * `last`, and the tokens themselves did not. `last` is 0 if the only number was
+ * 1, which the first token here gets again. `roots` are files that the lost
+ * site had stored: the first token must see one of them. */
 export const RETURNED_TOKENS = "returned-tokens.json";
 export interface ReturnedTokens {
   schema: "pirate.community-media-returned-tokens/1";
   last: number;
+  roots?: string[];
 }
 const observationName = (sequence: number) =>
   evidenceId(CREDENTIAL_ID) + "-observation-" + sequence + ".json";
@@ -112,10 +116,14 @@ export async function createCommunityMediaStorage(
     !returned ||
       (returned.schema === "pirate.community-media-returned-tokens/1" &&
         Number.isSafeInteger(returned.last) &&
-        returned.last > 0),
+        returned.last >= 0 &&
+        (returned.roots === undefined ||
+          (Array.isArray(returned.roots) &&
+            returned.roots.every((root) => typeof root === "string" && /^[A-Za-z0-9]+$/.test(root))))),
     "community_media_returned_tokens_invalid",
   );
-  const lost = returned?.last ?? 0;
+  const lost = returned?.last ?? 0,
+    lostRoots = returned?.roots ?? [];
   const aad = (generation: number) =>
     Buffer.from(
       canonicalDigest({
@@ -230,6 +238,7 @@ export async function createCommunityMediaStorage(
       | { state: "saved"; generation: number; recovered: boolean }
       | { state: "declined" }
       | { state: "unavailable" }
+      | { state: "other-bucket" }
     > {
       assert(!disposed);
       await input.lease.assertHeld();
@@ -256,6 +265,17 @@ export async function createCommunityMediaStorage(
       const outcome = await checkPinListAccess(token, send);
       if (outcome.state === "declined") return { state: "declined" };
       if (outcome.state === "unavailable") return { state: "unavailable" };
+      // The first token after a return stands in for the lost ones for good. One
+      // of another bucket would never find their files, and could not be corrected.
+      if (!list.length && lostRoots.length) {
+        let seen = false;
+        for (const root of lostRoots) {
+          const held = await holdsPin(root, token, send);
+          if (held === "unavailable") return { state: "unavailable" };
+          if ((seen = held === "held")) break;
+        }
+        if (!seen) return { state: "other-bucket" };
+      }
       const generation = (list[list.length - 1] ?? lost) + 1;
       const value = Buffer.from(token, "utf8");
       const iv = randomBytes(12);

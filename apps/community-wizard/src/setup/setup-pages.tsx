@@ -270,6 +270,7 @@ const STORAGE_ERRORS = {
   empty: "Enter a key.",
   "not-saved": "Not saved. Enter the key again.",
   rejected: "That key didn’t work. Copy it again.",
+  "other-bucket": "That key can’t see your community’s files. Use a key of the same bucket as before.",
   unreachable: "Couldn’t reach Filebase. Try again.",
   "saved-unchecked": "Key saved. Couldn’t reach Filebase.",
 } as const;
@@ -281,7 +282,7 @@ export function StoragePage(
     onBack?: () => void;
   },
 ) {
-  const inField = () => props.error === "empty" || props.error === "not-saved" || props.error === "rejected";
+  const inField = () => ["empty", "not-saved", "rejected", "other-bucket"].includes(props.error ?? "");
   return (
     <SetupShell step="storage">
       <SetupKeyForm

@@ -115,6 +115,8 @@ async function setup(t: TestContext, content = bytes) {
     adds: 0,
     removals: 0,
     offline: false,
+    kept: [] as string[],
+    elsewhere: "",
     loseAdd: false,
     loseRemove: false,
     list: undefined as undefined | (() => Response),
@@ -131,13 +133,17 @@ async function setup(t: TestContext, content = bytes) {
     if (url.pathname === "/api/v0/pin/ls") {
       if (url.searchParams.has("arg")) {
         provider.lookups++;
+        if (req.headers.get("authorization") === "Bearer wrong-bucket") {
+          const root = url.searchParams.get("arg")!;
+          return root === provider.elsewhere ? Response.json({ Keys: { [root]: { Type: "recursive" } } }) : missing(root);
+        }
         if (req.headers.get("authorization") !== "Bearer offline-fixture")
           return new Response(null, { status: 403 });
       }
       if (provider.offline) return new Response(null, { status: 503 });
       if (url.searchParams.has("arg") && provider.list) return provider.list();
       return Response.json({
-        Keys: provider.retained ? { [cid]: { Type: "recursive" } } : {},
+        Keys: Object.fromEntries([...(provider.retained ? [cid] : []), ...provider.kept].map((root) => [root, { Type: "recursive" }])),
       });
     }
     if (url.pathname === "/api/v0/pin/rm") {
@@ -236,7 +242,8 @@ async function setup(t: TestContext, content = bytes) {
 // Ways to fail: the new server has no token of the old number, so a file that was
 // half sent and one that must go wait for ever; the old number means a later token
 // of the new server; a file is sent and paid for twice; a site that never replaced
-// its token starts at another number and loses its files.
+// its token starts at another number and loses its files; a token of another bucket
+// is saved as the first one, or found right by a file that the lost site had removed.
 for (const replaced of [true, false])
   test(`after a return ${replaced ? "the first new token stands in for the replaced ones of" : "the only token has the same number as on"} the lost server`, async (t) => {
     const f = await setup(t);
@@ -253,12 +260,22 @@ for (const replaced of [true, false])
     const live = new DatabaseSync(f.journalPath, { readOnly: true }), journal = at("opened/state/wizard/community-pin-journal/pin-journal.sqlite");
     await backup(live, journal);
     live.close();
+    const [kept, gone] = await Promise.all(["kept", "gone"].map(async (name) => preparePin(new TextEncoder().encode(name), "application/json")));
+    f.provider.kept = [kept!.uri.slice(7)];
+    f.provider.elsewhere = gone!.uri.slice(7);
     const copied = new DatabaseSync(journal);
     copied.exec("PRAGMA journal_mode=DELETE"); // As the copy does.
+    const stored = (id: string, pin: typeof kept) => copied.prepare("INSERT INTO funded_pins VALUES(?,'r','g',?,'confirmed',NULL,NULL,1)").run(id, JSON.stringify(pin));
+    stored("gone", gone);
+    copied.exec("INSERT INTO video_pin_removals VALUES('gone',1)");
+    if (!replaced) stored("kept", kept);
     copied.close();
     if (replaced) {
       const setupPins = new DatabaseSync(at("opened/state/wizard/web2-configuration-pins/configuration-pins.sqlite"));
-      setupPins.exec("CREATE TABLE setup_pins(generation INTEGER); INSERT INTO setup_pins VALUES(NULL),(3)");
+      setupPins.exec("CREATE TABLE setup_pins(operation_id TEXT, uri TEXT, generation INTEGER, state TEXT, created_at INTEGER)");
+      const row = setupPins.prepare("INSERT INTO setup_pins VALUES(?,?,?,?,1)");
+      row.run("prepared", gone!.uri, null, "prepared");
+      row.run("confirmed", kept!.uri, 3, "confirmed");
       setupPins.close();
     }
     await writeFile(at("opened/state/wizard/web2-wizard-original.json"), JSON.stringify({ schema: "pirate.web2-wizard-original/1", revision: 1,
@@ -273,6 +290,8 @@ for (const replaced of [true, false])
     const run = async (remove = false) => pins.video(await request(post, remove), config, f.grant, async () => {});
     const first = replaced ? 4 : 1;
     if (replaced) await assert.rejects(run(), /media_storage_credential_missing/);
+    assert.deepEqual(await save(vault, "wrong-bucket", null), { state: "other-bucket" });
+    assert.equal(await vault.activeGeneration(), null);
     assert.deepEqual(await save(vault, "offline-fixture", null), { state: "saved", generation: first, recovered: false });
     // The provider refuses this one for the files of the community.
     assert.deepEqual(await save(vault, "another-bucket", first), { state: "saved", generation: first + 1, recovered: false });

@@ -84,7 +84,7 @@ Study, Karaoke and Dance come back only if the chain still names the contract, t
 
 ## 5. The owner starts what is on hold
 
-Everybody has to sign in again, the owner too. Telegram and Filebase are connected again in the Wizard. The first Filebase token must be a new one of the same account and bucket as before. With it the site finishes the songs that were half posted when the copy was made, and removes files that it still had to remove.
+Everybody has to sign in again, the owner too. Telegram and Filebase are connected again in the Wizard. The first Filebase token has to be of the bucket that holds the community’s files. The Wizard looks for some of them and saves nothing if it finds none. The first Filebase token must be a new one of the same account and bucket as before. With it the site finishes the songs that were half posted when the copy was made, and removes files that it still had to remove.
 
 The page of the `.eth` name lives for seven days after its last renewal, and the site cannot renew it without Filebase. So connect Filebase within that time, with a new token of the same account and bucket, because the key of the name is in that account. If the page was last published with the release that runs now, the renewal then goes on by itself, at the latest an hour later. If the lost site was upgraded after it last published the page, the new site has a newer page. The owner then chooses “Publish update” once in the Wizard, and the renewal goes on from there. `names_returned` says which of the two it is.
 

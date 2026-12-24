@@ -61,6 +61,10 @@ export const KeyRejected: Story = {
   name: "key-rejected",
   render: () => <StoragePage error="rejected" onBack={back} value="FBK3X9M2QW7RT5LP" />,
 };
+export const StorageOtherBucket: Story = {
+  name: "storage-other-bucket",
+  render: () => <StoragePage error="other-bucket" onBack={back} value="FBK3X9M2QW7RT5LP" />,
+};
 export const StorageNotChecked: Story = {
   name: "storage-not-checked",
   render: () => <StoragePage error="unreachable" onBack={back} value="FBK3X9M2QW7RT5LP" />,

@@ -210,7 +210,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   const [token, setToken] = createSignal("");
   const [addressDraft, setAddressDraft] = createSignal<CommunityAddress>();
   const [addressError, setAddressError] = createSignal<string>();
-  const [storageError, setStorageError] = createSignal<"empty" | "not-saved" | "rejected" | "unreachable">();
+  const [storageError, setStorageError] = createSignal<"empty" | "not-saved" | "rejected" | "other-bucket" | "unreachable">();
   const [pending, setPending] = createSignal(pendingRequest());
   const [telegramScreen, setTelegramScreen] = createSignal<"auto" | "live" | "connect" | "bot">("auto");
   const [telegramReplacing, setTelegramReplacing] = createSignal(false);
@@ -1037,7 +1037,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     else {
       // Nothing was saved. The key stays, to correct it or to try again.
       setToken(entered);
-      setStorageError(outcome?.state === "declined" ? "rejected" : "unreachable");
+      setStorageError(outcome?.state === "declined" ? "rejected" : outcome?.state === "other-bucket" ? "other-bucket" : "unreachable");
     }
   }
   /** Settles a save whose reply was lost, by its retained request id. */

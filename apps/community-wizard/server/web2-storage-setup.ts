@@ -26,6 +26,7 @@ export type Web2StorageOutcome =
   | { action: "storage-save"; state: "saved"; generation: number; recovered: boolean }
   | { action: "storage-save"; state: "declined" }
   | { action: "storage-save"; state: "unavailable" }
+  | { action: "storage-save"; state: "other-bucket" }
   | { action: "storage-reconcile"; state: "saved"; generation: number }
   | { action: "storage-reconcile"; state: "not-saved" }
   | { action: "storage-check"; state: "ok"; pinCount?: number }

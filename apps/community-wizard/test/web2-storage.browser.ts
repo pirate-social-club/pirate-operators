@@ -166,3 +166,30 @@ test("operator saves the media token, loses the reply, and recovers the same gen
     await f.close();
   }
 });
+
+test("after a return a key of another bucket is refused in plain words, and the right one is saved", async ({ page, context }) => {
+  test.setTimeout(120000);
+  const previous = process.cwd();
+  process.chdir(fileURLToPath(new URL("../../../", import.meta.url)));
+  const f = await hostedWizardFixture({ preVerifyDns: false, returnedRoots: ["bafybeig" + "0".repeat(40)] });
+  try {
+    await context.addCookies([{ name: "wizard_fixture", value: "paired", url: f.origin }]);
+    await page.goto(f.origin + "/?setup=linux-web2");
+    await page.getByLabel("Community name").fill(f.communityName);
+    await page.getByRole("button", { name: "Continue", exact: true }).click();
+    const field = page.getByLabel("Filebase key");
+    f.filebase.accepted.set("token-other", 0).set("token-same", 3);
+    await field.fill("token-other");
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    await expect(page.getByText("That key can’t see your community’s files. Use a key of the same bucket as before.", { exact: true })).toBeVisible();
+    await expect(field).toHaveValue("token-other");
+    expect((await f.state()).mediaStorage?.state).toBe("empty");
+    await field.fill("token-same");
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    await expect(page.getByRole("heading", { level: 1, name: "Domains", exact: true })).toBeVisible();
+    expect((await f.state()).mediaStorage?.state).toBe("saved");
+  } finally {
+    process.chdir(previous);
+    await f.close();
+  }
+});
