@@ -23,7 +23,10 @@ import {
   TextFieldLabel,
   Type,
 } from "../../design-system.ts";
+import { liveStatusLocale, liveStatusLocaleAttrs } from "../../live-status-locale.ts";
 import { ErrorState, type ErrorStateTone } from "../../ui/error-state.tsx";
+import { walletStatusMessage, type WalletStatusKey } from "../wallet-status-locale.ts";
+import { HostedSendStatus } from "./hosted-send-status.tsx";
 import {
   WalletPortResponseValidationError as ApiClientResponseValidationError,
   WalletPortInputError,
@@ -161,6 +164,9 @@ function SponsoredSendSheet(
   const network = dependencies.data.network;
   const USDC = network.token;
   const DECIMALS = network.decimals;
+  const locale = liveStatusLocale();
+  const words = liveStatusLocaleAttrs(locale);
+  const t = (key: WalletStatusKey) => walletStatusMessage(locale, key);
   const [quote, setQuote] = createSignal<WalletSendQuoteV1>();
   const [hostedOutcome, setHostedOutcome] = createSignal<HostedSendOutcome>();
   /** The wallet has been asked in this sheet, and may send from then on. */
@@ -545,17 +551,15 @@ function SponsoredSendSheet(
   const begin = () =>
     run(async () => {
       setTouched(true);
-      if (!dependencies.hosted) {
-        const to = recipientCheck(),
-          value = amountCheck();
-        if (!to.ok || !value.ok) return;
-        const preview = await dependencies.data.preview(
-          to.address,
-          value.atomic.toString(),
-        );
-        if (!alive) return;
-        setQuote(preview);
-      }
+      const to = recipientCheck(),
+        value = amountCheck();
+      if (!to.ok || !value.ok) return;
+      const preview = await dependencies.data.preview(
+        to.address,
+        value.atomic.toString(),
+      );
+      if (!alive) return;
+      setQuote(preview);
       const current = await openWallet();
       const restored = await current.restoreAuthorization();
       if (alive) setStep(restored ? "review" : "authorization");
@@ -683,6 +687,14 @@ function SponsoredSendSheet(
       setTouched(false);
       setStep("details");
     });
+  /** The wallet said for certain that nothing was sent. */
+  const hostedAgain = () => {
+    setHostedOutcome(undefined);
+    setHostedAsked(false);
+    setEarlierSend(dependencies.hosted!.asked());
+    setError("");
+    setStep("details");
+  };
   const max = () =>
     run(async () => {
       const to = recipientCheck();
@@ -753,7 +765,8 @@ function SponsoredSendSheet(
     });
   /** The dialog keeps one name; these steps show their own heading. */
   const ownHeading = () =>
-    step() === "review" || (step() === "status" && record() !== null);
+    step() === "review" ||
+    (step() === "status" && (record() !== null || dependencies.hosted !== undefined));
   return (
     <Modal
       open
@@ -781,7 +794,11 @@ function SponsoredSendSheet(
           <Show when={dependencies.hosted && step() !== "status" && !error()}>
             <Show
               when={earlierSend()}
-              fallback={<ModalDescription>{network.feeDescription}</ModalDescription>}
+              fallback={
+                <ModalDescription>
+                  <span {...words}>{network.feeDescription}</span>
+                </ModalDescription>
+              }
             >
               {(at) => (
                 <div class="flex flex-col items-start gap-2">
@@ -919,9 +936,19 @@ function SponsoredSendSheet(
               <Show
                 when={heldHere()}
                 fallback={
-                  <Button disabled={busy()} onClick={() => void begin()}>
-                    Next
-                  </Button>
+                  <Show
+                    when={dependencies.hosted}
+                    fallback={
+                      <Button disabled={busy()} onClick={() => void begin()}>
+                        Next
+                      </Button>
+                    }
+                  >
+                    {/* The wallet reviews recipient, amount and fee itself. */}
+                    <Button disabled={busy()} onClick={() => void confirm()} {...words}>
+                      {t("sendContinue")}
+                    </Button>
+                  </Show>
                 }
               >
                 <Button onClick={reload}>Reload</Button>
@@ -958,43 +985,37 @@ function SponsoredSendSheet(
               <dl class="grid grid-cols-[auto_1fr] gap-x-4 gap-y-2 text-sm">
                 <dt>Amount</dt>
                 <dd>
-                  {dependencies.hosted
-                    ? "Choose in wallet"
-                    : (() => {
-                        const check = amountCheck();
-                        return check.ok ? format(check.atomic) : "Invalid";
-                      })()}
+                  {(() => {
+                    const check = amountCheck();
+                    return check.ok ? format(check.atomic) : "Invalid";
+                  })()}
                 </dd>
                 <dt>From</dt>
                 <dd>{short(sender()?.address ?? props.walletAddress)}</dd>
                 <dt>To</dt>
                 {/* Shown whole: this is the last chance to check it. */}
                 <dd class="break-all">
-                  {dependencies.hosted ? "Choose in wallet" : recipient()}
+                  {recipient()}
                 </dd>
                 <dt>Network</dt>
                 <dd>{network.label}</dd>
                 <dt>Fee</dt>
                 <dd>
-                  {quote()
-                    ? `${formatUnits(BigInt(quote()!.fee.reserveAtomic), quote()!.fee.decimals)} ${quote()!.fee.symbol} reserved`
-                    : "Review in wallet"}
+                  {`${formatUnits(BigInt(quote()!.fee.reserveAtomic), quote()!.fee.decimals)} ${quote()!.fee.symbol} reserved`}
                 </dd>
               </dl>
               <Button disabled={busy()} onClick={() => void confirm()}>
-                {dependencies.hosted
-                  ? "Continue in wallet"
-                  : (() => {
-                      const check = amountCheck();
-                      return check.ok ? `Send ${format(check.atomic)}` : "Send";
-                    })()}
+                {(() => {
+                  const check = amountCheck();
+                  return check.ok ? `Send ${format(check.atomic)}` : "Send";
+                })()}
               </Button>
               <Button
                 variant="ghost"
                 disabled={busy()}
                 onClick={() => setStep("details")}
               >
-                {dependencies.hosted ? "Back" : "Change"}
+                Change
               </Button>
             </div>
           </Match>
@@ -1121,27 +1142,16 @@ function SponsoredSendSheet(
                 }}
               </Show>
               <Show when={dependencies.hosted}>
-                <Type role="status">
-                  {!submitting()
-                    ? hostedOutcome()?.accountChanged
-                      ? "The account in your wallet changed. Check both accounts for this send."
-                      : "Check your wallet for sends you approved."
-                    : hostedAsked()
-                      ? "Your wallet may still send after you close this."
-                      : "Opening your wallet."}
-                </Type>
-                <Show when={hostedOutcome()?.hash}>
-                  <Type class="break-all text-sm">
-                    Transaction to check: {hostedOutcome()?.hash}
-                  </Type>
-                </Show>
-                <Button
-                  variant="outline"
-                  disabled={busy()}
-                  onClick={() => void run(() => dependencies.hosted!.history())}
-                >
-                  Open wallet history
-                </Button>
+                <HostedSendStatus
+                  submitting={submitting()}
+                  asked={hostedAsked()}
+                  busy={busy()}
+                  outcome={hostedOutcome()}
+                  transactionUrl={network.explorerTransactionUrl}
+                  onAgain={hostedAgain}
+                  onHistory={() => void run(() => dependencies.hosted!.history())}
+                  onClose={close}
+                />
               </Show>
               <Show when={!dependencies.hosted && record() === null}>
                 <Button
@@ -1152,11 +1162,11 @@ function SponsoredSendSheet(
                   Check again
                 </Button>
               </Show>
-              <Show when={record() === null}>
+              <Show when={!dependencies.hosted && record() === null}>
                 <Button
                   variant="ghost"
-                  disabled={!dependencies.hosted && (busy() || submitting())}
-                  onClick={dependencies.hosted ? close : requestClose}
+                  disabled={busy() || submitting()}
+                  onClick={requestClose}
                 >
                   Close
                 </Button>

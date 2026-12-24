@@ -214,6 +214,31 @@ export const CheckStopped = recorded(
   6,
 );
 
+/** The wallet takes recipient and amount itself, and answers with one of these. */
+const answered = (scenario: WalletSendStoryScenario, heading: string, buttons: string[]): Story => ({
+  args: { scenario },
+  play: async ({ canvasElement }) => {
+    const sheet = within(await openSendDialog(canvasElement));
+    await userEvent.click(await sheet.findByRole("button", { name: "Continue in wallet" }));
+    await expect(await sheet.findByRole("heading", { name: heading })).toBeVisible();
+    for (const name of buttons)
+      await expect(sheet.getByRole("button", { name })).toBeEnabled();
+    if (!buttons.includes("Try again"))
+      await expect(sheet.queryByRole("button", { name: "Try again" })).toBeNull();
+  },
+});
+export const InWallet: Story = {
+  args: { scenario: "hosted-details" },
+  play: async ({ canvasElement }) => {
+    const sheet = within(await openSendDialog(canvasElement));
+    await expect(await sheet.findByRole("button", { name: "Continue in wallet" })).toBeEnabled();
+  },
+};
+export const InWalletSent = answered("hosted-sent", "Sent", ["Done"]);
+export const InWalletDeclined = answered("hosted-declined", "Not sent", ["Try again", "Cancel"]);
+export const InWalletFailed = answered("hosted-failed", "Send failed", ["Try again", "Cancel"]);
+export const InWalletUnknown = answered("hosted-unknown", "Couldn’t confirm the send", ["Open wallet history"]);
+
 export const AuthorizationExpired: Story = {
   args: { scenario: "authorization-expired" },
   play: async ({ canvasElement }) => {

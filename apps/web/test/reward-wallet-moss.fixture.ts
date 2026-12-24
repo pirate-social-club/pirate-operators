@@ -47,7 +47,14 @@ export const mega = {
     if (status === "late")
       await new Promise<void>((resolve) => Object.assign(window, { answerSend: resolve }));
     if (status === "late" || status === "approved")
-      return { status: "approved", receipt: { chainId: 6343, transactionHash: `0x${"aa".repeat(32)}` } };
+      return {
+        status: "approved",
+        receipt: {
+          chainId: 6343,
+          transactionHash: `0x${"aa".repeat(32)}`,
+          status: localStorage.getItem("fixture_receipt_status") ?? "success",
+        },
+      };
     if (status === "unknown") throw Error("simulated lost wallet response");
     return { status };
   },

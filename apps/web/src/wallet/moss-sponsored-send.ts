@@ -11,7 +11,9 @@ import {
   rewardWalletIdentity,
   sendHostedReward,
 } from "./hosted-send.ts";
+import { liveStatusLocale } from "../live-status-locale.ts";
 import { askedSend, rememberAskedSend } from "./asked-send.ts";
+import { walletStatusMessage } from "./wallet-status-locale.ts";
 import { holdWallet, WalletBusyError } from "./wallet-lock.ts";
 import {
   sameSendIntent,
@@ -111,7 +113,7 @@ export function mossSponsoredSendDependencies(options: {
         explorerTransactionUrl: (hash) => `https://testnet-mega.etherscan.io/tx/${hash}`,
         feeDescription: adapter
           ? "Your wallet uses the quoted fee reserve. Unused reserve returns to your wallet."
-          : "Choose a recipient and amount in your wallet. Review the amount they receive and the fee before approval. Your wallet can pay gas in USDm when you have no ETH. Max reserves a fee allowance; unused allowance returns to your wallet.",
+          : walletStatusMessage(liveStatusLocale(), "sendChoose"),
       },
       async sender(key) {
         const view = check();
@@ -318,8 +320,8 @@ export function mossSponsoredSendDependencies(options: {
               const result = await beforeSending(() =>
                 sendHostedReward(view, browserSendLock(), load, signal, ask),
               );
-              // Only the wallet's yes is a result. An earlier send stays open.
-              if (result.outcome === "approved")
+              // Only a clear yes or no is a result. An earlier send stays open.
+              if (result.outcome === "approved" || result.outcome === "cancelled")
                 rememberAskedSend(identity, earlier);
               return result;
             },

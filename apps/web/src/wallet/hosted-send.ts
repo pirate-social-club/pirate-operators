@@ -11,6 +11,8 @@ import { holdWallet, WalletBusyError } from "./wallet-lock.ts";
 export interface HostedSendOutcome extends RewardWalletOutcome {
   /** The wallet ended on another account, so nobody can say which one sent. */
   accountChanged?: true;
+  /** What the receipt of an approved send says. Absent when it says neither. */
+  receipt?: "success" | "reverted";
 }
 export interface SendLock {
   exclusive<T>(key: string, work: () => Promise<T>): Promise<T>;
@@ -32,6 +34,17 @@ export function rewardWalletIdentity(view: RewardWalletView) {
     ":" +
     view.token.toLowerCase()
   );
+}
+/** Every receipt must say the same; anything else proves nothing. */
+function receiptOf(result: unknown): "success" | "reverted" | undefined {
+  const { receipt, receipts = [] } = result as {
+    receipt?: { status?: unknown };
+    receipts?: { status?: unknown }[];
+  };
+  const said = [...(receipt ? [receipt] : []), ...receipts].map(({ status }) =>
+    status === "success" || status === "0x1" ? "success"
+      : status === "reverted" || status === "0x0" ? "reverted" : undefined);
+  return said.every((each) => each === said[0]) ? said[0] : undefined;
 }
 const inFlight = new Set<string>();
 export function browserSendLock(): SendLock {
@@ -98,13 +111,16 @@ export async function sendHostedReward(
       network: "testnet",
       expectedAccountVerified: true,
     });
+    const outcome =
+      (parsed.outcome === "cancelled" && parsed.hash) ||
+      (parsed.outcome === "approved" && after !== "same")
+        ? "unknown"
+        : parsed.outcome;
+    const receipt = outcome === "approved" ? receiptOf(result) : undefined;
     return {
-      outcome:
-        (parsed.outcome === "cancelled" && parsed.hash) ||
-        (parsed.outcome === "approved" && after !== "same")
-          ? "unknown"
-          : parsed.outcome,
+      outcome,
       ...(parsed.hash ? { hash: parsed.hash } : {}),
+      ...(receipt ? { receipt } : {}),
     };
   }));
 }
