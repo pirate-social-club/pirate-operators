@@ -76,6 +76,7 @@ class Disk:
     def __init__(self, root, stop_after=None, torn=False, kill=False):
         self.root, self.stop_after, self.torn, self.kill = Path(root), stop_after, torn, kill
         self.log, self.dead, self.inside = [], False, False
+        self.nameless = set()  # Open files that no directory names. A stop or a power loss leaves nothing of them.
         self.data, self.names = {}, {}  # By inode: synced contents of files, synced entries of directories.
         for path in [self.root, *self.root.rglob("*")]:
             self.sync(path)
@@ -93,12 +94,28 @@ class Disk:
             self.data[info.st_ino] = (Path(path).read_bytes(), stat.S_IMODE(info.st_mode))
 
     def open(self, path, flags, mode=0o777, *, dir_fd=None):
+        if flags & os.O_TMPFILE == os.O_TMPFILE:
+            if self.dead:
+                raise Crash()
+            self.inside = True
+            try:
+                fd = os.open(path, flags, mode, dir_fd=dir_fd)
+            finally:
+                self.inside = False
+            self.nameless.add(fd)
+            return fd
         if flags & os.O_CREAT:
             return self.change("create", path, lambda: os.open(path, flags, mode, dir_fd=dir_fd))
         return os.open(path, flags, mode, dir_fd=dir_fd)
 
+    def close(self, fd):
+        self.nameless.discard(fd)
+        os.close(fd)
+
     def wrap(self, name):
         def call(*args, **options):
+            if type(args[0]) is int and args[0] in self.nameless:
+                return getattr(os, name)(*args, **options)
             def act():
                 if name == "write" and self.torn and len(self.log) + 1 == self.stop_after:
                     return os.write(args[0], args[1][:len(args[1]) // 2])
