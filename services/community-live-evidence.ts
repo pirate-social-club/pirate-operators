@@ -77,7 +77,11 @@ function orderStore(db: D1Database, owner: string, now = Date.now) {
   // Authenticated reservation only. The caller generates all quote fields
   // server-side and derives the payer from the authenticated sponsor session.
   // released names paid orders already recorded as too short to start.
-  async function reserve(b: Binding, payer: string, q: Order, expires: number, released: readonly string[] = []) {
+  // checkedAt is when expired orders were last checked for a late payment. One
+  // that has expired since then has not been, so it still blocks this one.
+  async function reserve(
+    b: Binding, payer: string, q: Order, expires: number, released: readonly string[] = [], checkedAt = now(),
+  ) {
     request(q);
     requireEvidence(
       q.community === b.communityId &&
@@ -119,7 +123,7 @@ function orderStore(db: D1Database, owner: string, now = Date.now) {
         b.accountId,
         b.hostWallet,
         owner,
-        now(),
+        checkedAt,
         JSON.stringify(released),
       )
       .run();
@@ -281,6 +285,7 @@ export async function reserveLiveOrder(
   }
   if (await alreadyReserved()) return;
   // Check older orders first. A slow reading must not age the new quote.
+  const checkedAt = now();
   const names = await released();
   const terms = await quote({ ...binding, owner, payer });
   const at = now();
@@ -313,6 +318,7 @@ export async function reserveLiveOrder(
       },
       terms.expiresAtMs,
       names,
+      checkedAt,
     )
     .catch(async (error) => {
       // A simultaneous request may have won while this quote was in flight.

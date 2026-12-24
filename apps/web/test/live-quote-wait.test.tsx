@@ -65,6 +65,8 @@ function start(view: () => JSX.Element, script: Record<string, Reply[]>) {
     [reservePath]: [200, { reserved: true }],
     ["POST /api/live/payment-confirmation/" + handle]: [200, { handle, chainId: 100, phase: "waiting" }],
     "GET /api/live/active": [200, { active: null }],
+    ["POST /api/live/payment-progress/" + handle + "/opened"]: [200, { recorded: true }],
+    ["POST /api/live/payment-progress/" + handle + "/sent"]: [200, { recorded: true }],
   };
   vi.stubGlobal("fetch", async (path: string, init: RequestInit = {}) => {
     const key = (init.method ?? "GET") + " " + path;
@@ -401,7 +403,6 @@ test("the payer sees the old and new allowance before choosing to change it", as
   await appears(() => ui.text().includes("Approving"), "approval notice");
   expect(sends).toEqual([ui.review.approval]);
   // The page waits for the approval by itself, also while the payer is in the wallet app.
-  allowance = total;
   await advance(60_000);
   Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
   document.dispatchEvent(new Event("visibilitychange"));
@@ -410,6 +411,7 @@ test("the payer sees the old and new allowance before choosing to change it", as
   expect(ui.count(reviewPath)).toBe(away);
   expect(ui.text()).toContain("Waiting for it to confirm.");
   expect(ui.button("Pay 6.08 xBZZ")).toBeUndefined();
+  allowance = total;
   receipt = { status: "0x1", transactionHash: "0x" + "5".repeat(64), from: payer, to: token };
   Reflect.deleteProperty(document, "visibilityState");
   document.dispatchEvent(new Event("visibilitychange"));
