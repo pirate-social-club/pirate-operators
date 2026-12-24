@@ -18,6 +18,8 @@
 //    is on its way starts a second one, and the page waits for that.
 // 11. What only decorates other pages is asked for beside an open practice page,
 //    or is never asked for once that page is closed.
+// 12. A page counts on one early answer coming before another, and fails for good
+//    when they come the other way round.
 // Every run writes its request times to <page>-<run>.json. The bodies are
 // fixtures, so this measures the page and not the server.
 import { devices, expect, test, type Locator, type Page } from "@playwright/test";
@@ -495,3 +497,43 @@ test("the wallet page never loads the code for posting", async ({ page }) => {
   await page.waitForTimeout(500);
   expect(state.files.filter((file) => file.path.includes("/composer-feature-"))).toEqual([]);
 });
+
+// Both orders of every two answers a page brings together. The later one is held
+// until the earlier one is in and the page has had time to act on it.
+const SESSION = "/api/session", COMMUNITY = "/api/public/community";
+const PAIRS: Record<string, [string, string][] | undefined> = {
+  dance: [[SESSION, COMMUNITY], [SESSION, "/api/profile/owner"]],
+  wallet: [[SESSION, COMMUNITY], [SESSION, "/api/rewards/wallet"], [SESSION, "/api/rewards/credits"],
+    ["/api/rewards/wallet", "/api/rewards/credits"]],
+  home: [[SESSION, COMMUNITY], [SESSION, "/api/media/feed"], [COMMUNITY, "/api/media/feed"]],
+};
+for (const { name, path, usable } of PAGES)
+  for (const pair of PAIRS[name] ?? [])
+    for (const [first, second] of [pair, [pair[1], pair[0]]] as const)
+      test(`${name} opens when ${first} is answered before ${second}`, async ({ page }) => {
+        const state = await serve(page), errors: string[] = [];
+        state.cold = false;
+        page.on("pageerror", (error) => errors.push(error.message));
+        let release!: () => void, asked = 0;
+        const held = new Promise<void>((done) => { release = done; });
+        await page.route((url) => url.origin === origin && url.pathname === second, async (route) => {
+          asked++;
+          await held;
+          return route.fallback();
+        });
+        const earlier = page.waitForResponse((response) => new URL(response.url()).pathname === first);
+        await page.goto(origin + path);
+        await (await earlier).finished();
+        await page.waitForTimeout(500);
+        // Both had left: neither waited to be asked for until the other was in.
+        expect(asked).toBe(1);
+        await expect(page.getByRole("alert")).toHaveCount(0);
+        release();
+        await expect(usable(page)).toBeVisible();
+        await page.waitForTimeout(500);
+        await expect(usable(page)).toBeVisible();
+        await expect(page.getByRole("alert")).toHaveCount(0);
+        await expect(page.getByText("You were signed out")).toHaveCount(0);
+        expect(state.rows.filter((row) => row.path === `GET ${second}`)).toHaveLength(1);
+        expect(errors).toEqual([]);
+      });
