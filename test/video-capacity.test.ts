@@ -182,7 +182,8 @@ test("where the host knows its disk, dances fill the disk and not a fixed number
   const f = await videos(t);
   f.ports.quota.bytesPerCommunity = 1;
   const one = f.source.length + MAX_MEDIA_BYTES; // An upload and its copy.
-  let free: number | undefined = 2 * one;
+  // Beside two uploads, the room for one more that only the owner may use.
+  let free: number | undefined = 2 * one + 2 * MAX_MEDIA_BYTES;
   f.service.ports.room = async () => free;
   await f.publish("dance_video_1", true);
   await f.publish("dance_video_2", true);
@@ -201,7 +202,7 @@ test("where the host knows its disk, dances fill the disk and not a fixed number
 
 test("the operator hears that there is no room for videos until there is again", async (t) => {
   const f = await videos(t);
-  let clock = 0, free: number | undefined = 3 * MAX_MEDIA_BYTES;
+  let clock = 0, free: number | undefined = 5 * MAX_MEDIA_BYTES;
   f.service.ports.room = async () => free;
   const jobs = new ScheduledJobs(() => clock, () => {}),
     look = async () => {
@@ -214,7 +215,7 @@ test("the operator hears that there is no room for videos until there is again",
   await assert.rejects(f.reserve({ ...upload, requestId: "no_room_left" }), /^Error: media_capacity_full$/);
   await look();
   assert.deepEqual(await look(), ["media_space"]);
-  free = 3 * MAX_MEDIA_BYTES;
+  free = 5 * MAX_MEDIA_BYTES;
   assert.deepEqual(await look(), []);
   // A host that does not say leaves the fixed limit, and that is told as well.
   free = undefined;
@@ -500,24 +501,20 @@ test("community and byte ceilings apply independently, including competing inten
   f.ports.quota.bytesPerCommunity = f.source.length;
   await assert.rejects(reserve("too_many_bytes"), /media_capacity_full/);
   f.ports.quota.bytesPerCommunity *= 4;
-  const take = await f.ready({ requestId: "private_take" });
-  f.ports.quota.perCommunity = 2;
-  const results = await Promise.allSettled([
-    reserve("compete_1"),
-    reserve("compete_2"),
-  ]);
-  assert.equal(results.filter((r) => r.status === "fulfilled").length, 1);
-  await assert.rejects(
-    f.reserve({ requestId: "overlapping_activity" }),
-    /media_capacity_full/,
-  );
-  await f.service.withdraw(take.id, actor);
+  // A finished take that is not handed in holds no place, and a reservation
+  // without a file holds none either. Of two files only one gets the last place.
+  await f.ready({ requestId: "private_take" });
   f.ports.quota.perCommunity = 1;
+  const both = await Promise.all([reserve("compete_1"), reserve("compete_2")]);
+  const results = await Promise.allSettled(both.map(({ id }) => f.service.upload(id, other, f.source)));
+  assert.equal(results.filter((r) => r.status === "fulfilled").length, 1);
+  await assert.rejects(f.reserve({ requestId: "overlapping_activity" }), /^Error: media_capacity_full_community$/);
   await assert.rejects(
     f.repository.reserve(
       {
         ...post,
         id: crypto.randomUUID(),
+        accountId: "third-learner",
         requestId: "released_copy",
         performance: { referenceId: null },
         state: "publishing",
@@ -830,7 +827,8 @@ test("a video that fails late is told to its author for thirty days, and then go
   await f.service.recover();
   assert.deepEqual(await told(), [id]);
   const status = await f.service.status(id, actor);
-  assert.deepEqual([status.state, status.canRetry], ["failed", true]);
+  // These bytes are no video, so there is nothing to try again.
+  assert.deepEqual([status.state, status.canRetry], ["failed", false]);
   f.setNow(f.now() + PUBLIC_RETENTION_MS);
   await f.service.recover();
   assert.deepEqual(await told(), []);

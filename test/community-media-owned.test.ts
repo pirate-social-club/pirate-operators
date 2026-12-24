@@ -128,8 +128,10 @@ test("a recording that is at fault itself still comes to an end", async (t) => {
   const f = await fixture(t);
   f.allowPublic();
   f.ports.processor = { render: async () => { throw new MediaError("media_video_invalid", 422); } };
-  const { id } = await f.reserve(publicVideo);
-  await f.service.upload(id, actor, f.source);
+  // It has the parts of a video, so only its author can say that it is none.
+  const source = new TextEncoder().encode("....ftypisom....moov....");
+  const { id } = await f.reserve({ ...publicVideo, bytes: source.length, recordingSha256: await sha256(source) });
+  await f.service.upload(id, actor, source);
   for (let n = 1; n <= 3; n++) {
     await f.service.process(id);
     assert.equal((await f.service.status(id, actor)).canRetry, n < 3);
