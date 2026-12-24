@@ -3,7 +3,7 @@
 // Reference: Paper "Proposed · Simple setup", flow and recovery rows.
 import { For, Show, createSignal } from "solid-js";
 import { Button, IconCheckCircle, IconGlobe, Spinner, cn } from "../design-system.ts";
-import { HandshakeLogo } from "./handshake-logo.tsx";
+import { HandshakeLogo } from "./setup-marks.tsx";
 import {
   CopyButton,
   SetupAction,

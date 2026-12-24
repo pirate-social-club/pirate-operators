@@ -2,7 +2,7 @@
 // is only shown here. The redirect line is the server's report about itself: it
 // does not prove the records or that visitors reach the name.
 import { For } from "solid-js";
-import { HandshakeLogo } from "./handshake-logo.tsx";
+import { HandshakeLogo } from "./setup-marks.tsx";
 import { RecordRow } from "./setup-pages.tsx";
 import { NameRow, SetupHeading, SetupShell } from "./setup-shell.tsx";
 
