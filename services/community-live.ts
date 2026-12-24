@@ -5,7 +5,7 @@ import { readPaidLiveBatch } from "./community-live-writer.ts";
 import {
   checkedPurchase, type LiveOrderShortfall, type LiveStartAdmission, type PurchaseBinding,
 } from "./community-live-start.ts";
-import { mediaRoom } from "../packages/community-media/room.ts";
+import { hasMediaRoom, mediaRoom } from "../packages/community-media/room.ts";
 import { publicReport } from "../packages/community/public-report.ts";
 import { captureExpired, interruptionAt, segmentTiming, LIVE_GRACE_MS, LIVE_SILENCE_MS, type HostCapture } from "./community-live-health.ts";
 import {
@@ -18,6 +18,7 @@ import { CommunityError, exact, hashJson, insist, jsonBody, object, publicId, te
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import {
   LIVE_BROADCAST_VERSION,
+  LIVE_ROOM,
   LIVE_VERSION,
   type LiveBroadcastView,
   type LiveSetupView,
@@ -48,11 +49,11 @@ interface LiveEnv extends LiveConfigEnvironment {
   LIVE_WAIT_UNTIL?: (promise: Promise<unknown>) => void;
   COMMUNITY_PIN_SERVICE?: { fetch(request: Request): Promise<Response> };
 }
-/** A broadcast is first written to this server's disk. Nobody pays for one that
- * has no room, unless the host does not say how much there is. Ask only after
+/** A broadcast is first written to this server's disk. Nobody pays for one or
+ * starts it without room for an hour, unless the host does not say how much there is. Ask only after
  * looking for a payment already made, which is always shown first. */
 async function requireLiveRoom(env: LiveEnv, origin: string, details?: { startByMs: number }) {
-  if (await mediaRoom(env.COMMUNITY_PIN_SERVICE, origin) === 0)
+  if (!await hasMediaRoom(() => mediaRoom(env.COMMUNITY_PIN_SERVICE, origin), LIVE_ROOM))
     throw new CommunityError("live_disk_full", 503, details);
 }
 interface LiveAuthorityRuntime {
@@ -1425,7 +1426,7 @@ export async function communityLiveApi(
       insist(capture && /^segment-[1-9]\d*\.m4s$/.test(path) && segmentTiming(timing), "invalid_live_media", 400);
     const length = Number(request.headers.get("content-length") ?? "0");
     insist(Number.isSafeInteger(length) && length > 0 && length <= 16 * 1024 * 1024, "invalid_live_media", 400);
-    // Without room the recording stops here. Only new segments are refused: the
+    // The page sends a refused segment again for 20 seconds. Only new segments are refused: the
     // playlist, End and the replay still fit into the reserve.
     const [body, room] = await Promise.all([
       request.arrayBuffer(),

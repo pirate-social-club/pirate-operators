@@ -13,7 +13,8 @@ import {
   type AudioEncodingConfig,
   type VideoEncodingConfig,
 } from "mediabunny";
-import { LiveUploadRejected } from "./live-client.ts";
+import { LIVE_AUDIO_BITRATE, LIVE_VIDEO_BITRATE } from "../../../../packages/community/live.ts";
+import { LIVE_DISK_FULL, LiveUploadRejected } from "./live-client.ts";
 
 export interface LiveCaptureSession {
   readonly error: Promise<void>;
@@ -75,8 +76,8 @@ async function encodingPlan(
       : pixels <= 1280 * 720
         ? "avc1.42e01f"
         : "avc1.42e028";
-  const videoBitrate = options.videoBitrate ?? 1_100_000;
-  const audioBitrate = options.audioBitrate ?? 96_000;
+  const videoBitrate = options.videoBitrate ?? LIVE_VIDEO_BITRATE;
+  const audioBitrate = options.audioBitrate ?? LIVE_AUDIO_BITRATE;
   const videoQuality = new Quality({ bitrate: videoBitrate, bitrateMode: "constant" });
   const audioQuality = new Quality({ bitrate: audioBitrate });
   const audioSettings = audio?.getSettings() ?? {};
@@ -142,6 +143,8 @@ export async function startLiveCapture(
   type Part = {
     path: string; body: ArrayBuffer; metadata: LiveUploadMetadata;
     through: number; closing: boolean; started: boolean;
+    /** The last answer was that the server has no room. */
+    full?: LiveUploadRejected;
   };
   const pending = new Set<Part>();
   const active = new Set<Part>();
@@ -171,6 +174,9 @@ export async function startLiveCapture(
   const interrupt = (error: Error) => {
     if (canceled || live.signal.aborted) return;
     clearTimeout(alarm);
+    // The server stayed full for as long as any other fault may last.
+    const full = [...pending].find(part => part.full)?.full;
+    if (full && !(error instanceof LiveUploadRejected)) error = rejectedUpload ??= full;
     // After sealing starts, a transport failure belongs to this End only.
     // A failed heartbeat would revoke the capture needed for a later retry.
     if (encoderStoppedAtMs === undefined) rejectError(error);
@@ -222,7 +228,8 @@ export async function startLiveCapture(
         if (canceled) return;
         // A sibling may already have aborted the group. Keep this definitive
         // response even then, so End cannot replay a rejected file.
-        if (error instanceof LiveUploadRejected) {
+        part.full = error instanceof LiveUploadRejected && error.status === LIVE_DISK_FULL ? error : undefined;
+        if (error instanceof LiveUploadRejected && !part.full) {
           rejectedUpload ??= error;
           throw error;
         }
@@ -643,7 +650,7 @@ export async function startLiveCapture(
       timer = setTimeout(() => {
         const error = new Error("live_upload_timeout");
         interrupt(error);
-        reject(error);
+        reject(rejectedUpload ?? error);
       }, budgetMs);
     });
     try {

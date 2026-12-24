@@ -1367,22 +1367,31 @@ test("a microphone that stops is named, and the host can leave without a questio
 });
 
 test("a server that fills up during a live says so and ends it, with nothing left to press", async () => {
-  const ui = await mountMobileLive();
-  ui.heartbeat.mockClear();
-  ui.failUpload(new LiveUploadRejected(507));
-  await advance();
-  expect(ui.host.textContent).toContain("Live ended");
-  expect(ui.host.textContent).toContain("The server has no room for more. What was sent is kept.");
-  expect(ui.endButton()).toBeUndefined();
-  expect(ui.frontVideo.readyState).toBe("ended");
-  expect(ui.cancelCapture).toHaveBeenCalledTimes(1);
-  // This is what the server ends the live from.
-  expect(ui.heartbeat.mock.calls.map(call => call[1])).toEqual([true]);
-  // Nothing is lost by leaving.
-  const link = document.body.appendChild(document.createElement("a"));
-  link.href = "#/songs";
-  expect(link.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }))).toBe(true);
-  expect(document.querySelector('[role="dialog"]')).toBeNull();
+  // It stops the upload, or End live finds it full.
+  for (const found of ["upload", "end"]) {
+    const ui = await mountMobileLive();
+    ui.heartbeat.mockClear();
+    if (found === "upload") ui.failUpload(new LiveUploadRejected(507));
+    else {
+      ui.stopCapture.mockRejectedValueOnce(new LiveUploadRejected(507));
+      await ui.end();
+    }
+    await advance();
+    expect(ui.endBroadcast).not.toHaveBeenCalled();
+    expect(ui.host.textContent).toContain("Live ended");
+    expect(ui.host.textContent).toContain("The server has no room for more. What was sent is kept.");
+    expect(ui.endButton()).toBeUndefined();
+    expect(ui.frontVideo.readyState).toBe("ended");
+    expect(ui.cancelCapture).toHaveBeenCalledTimes(1);
+    // This is what the server ends the live from.
+    expect(ui.heartbeat.mock.calls.map(call => call[1])).toEqual([true]);
+    // Nothing is lost by leaving.
+    const link = document.body.appendChild(document.createElement("a"));
+    link.href = "#/songs";
+    expect(link.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }))).toBe(true);
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    unmount();
+  }
 });
 
 test("unsent files and an end that was chosen are not dropped by leaving", async () => {

@@ -1551,8 +1551,11 @@ test("a disk that fills during a broadcast ends it, and everything that was sent
     // A server that does not say how much room it has refuses nothing.
     assert.equal((await put("init.m4s", "fixture-init")).status, 201);
     assert.equal((await put("segment-1.m4s", "fixture-first")).status, 201);
-    h.setRoom("fixture-second".length);
-    assert.equal((await put("segment-2.m4s", "fixture-second", "2.0,2026-12-13T03:00:01.231Z")).status, 201);
+    // The page sends the same segment again. A short want of room costs nothing.
+    for (const [room, status] of [[-1, 507], [0, 201]] as const) {
+      h.setRoom("fixture-second".length + room);
+      assert.equal((await put("segment-2.m4s", "fixture-second", "2.0,2026-12-13T03:00:01.231Z")).status, status);
+    }
     const objects = async () => (await h.community.media.list()).objects.length;
     const before = await objects();
     h.setRoom(0);

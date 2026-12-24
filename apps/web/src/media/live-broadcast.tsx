@@ -89,6 +89,9 @@ function resumeRefused(failure: unknown, answered: boolean): LiveEndingText {
   return { title, line: "Try again in a moment." };
 }
 
+const noRoom = (failure: unknown) =>
+  failure instanceof LiveUploadRejected && failure.status === LIVE_DISK_FULL;
+
 function lossOfControl(failure: unknown) {
   return failure instanceof Error &&
     ["live_capture_changed", "live_broadcast_ended", "live_capture_expired"].includes(failure.message);
@@ -304,7 +307,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       if (stopped || disposed || phase() === "ending") return;
       const device = [...watchedTracks].find(track => track.readyState === "ended")?.kind;
       const ending = device ? deviceStopped(device === "audio" ? "microphone" : "camera") : uploadStopped;
-      const full = !device && failure instanceof LiveUploadRejected && failure.status === LIVE_DISK_FULL;
+      const full = !device && noRoom(failure);
       stop();
       if (full) leaveCamera(serverFull);
       else setHost(state => state.phase === "broadcasting" ? { ...state, phase: "interrupted", incomplete: true, ending, cause: device ? "device" : "upload" } : state);
@@ -733,6 +736,12 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
         cameraOff();
         await sent;
       } catch (reason) {
+        if (noRoom(reason)) {
+          // Without its last files End would wait for them in vain. The server
+          // ends the live from a stopped camera, with everything it has.
+          void ports.heartbeat?.(current.id, true).catch(() => undefined);
+          return leaveCamera(serverFull);
+        }
         // Preserve deliberate End for an ordinary host with an acknowledged
         // prefix and only the closing playlist outstanding. A reserved setup
         // or resume must retain the same post even after a playlist PUT.

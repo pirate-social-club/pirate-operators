@@ -27,7 +27,8 @@ async function within<T>(ms: number, run: (signal: AbortSignal) => Promise<T>, o
   }
 }
 
-/** The server has no room for more of this recording. */
+/** The server has no room for more of this recording. It may have some again
+ * soon, so unlike any other refusal this one is tried again. */
 export const LIVE_DISK_FULL = 507;
 
 /** A definitive refusal of this PUT, even if the response body is unreadable. */
