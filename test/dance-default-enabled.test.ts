@@ -37,6 +37,7 @@ import { songKeyOf } from "../packages/protocol/records.ts";
 import { communityScheduled } from "../services/community-application.ts";
 import type { DancePrivatePolicyV2 } from "../services/dance-private-catalogue.ts";
 import { probeDanceSongAudio } from "../services/dance-song-projection.ts";
+import { createPublicResults } from "../services/public-song-feed.ts";
 import { web2FirstSongFixture } from "./fixtures/web2-first-song.ts";
 import {
   web2Controller,
@@ -592,3 +593,82 @@ test(
     assert.ok(Math.abs((await pitch(4)) - 440) < 5);
   },
 );
+
+// Ways this can fail: the page's reads prove the song again although that was
+// done a moment ago; the question before a post writes something, or stands on a
+// configuration it did not read; a withdrawn song still gets a yes; a take
+// starts on a kept proof; a song switched off stays listed.
+test("opening Dance stands on the song's proof of a moment ago, and a take does not", { timeout: 300_000 }, async (t) => {
+  const CHAIN_REPLY_MS = 100;
+  const f = await danceCommunity({ song: song48k() });
+  t.after(f.close);
+  f.install(f.policy("Stay on the beat."));
+  await f.publish(await f.login());
+  const postId = await f.posted(),
+    songKey = f.songKey(postId),
+    { env, db, fetch } = f.application,
+    learner = await f.signIn(web2Other as Signer),
+    controller = await f.signIn(web2Controller),
+    refreshes: Promise<unknown>[] = [];
+  const measured = async (request: () => Promise<Response>) => {
+    const chain = f.chain.rpcMethods.length, start = performance.now(), response = await request(), text = await response.text();
+    return { status: response.status, text, ms: Math.round(performance.now() - start), chain: f.chain.rpcMethods.length - chain };
+  };
+  const reads = {
+    list: () => learner.get(`/api/dance/catalogue?songKey=${songKey}`),
+    facts: () => learner.get(`/api/media/songs/${postId}`),
+    mayPost: () => learner.post(`/api/media/songs/${postId}/preflight`, { song_post_id: postId, dance_intent: "new_choreography" }),
+    capabilities: () => fetch("/api/capabilities"),
+  };
+  const all = async () => {
+    const answers = {} as Record<keyof typeof reads, Awaited<ReturnType<typeof measured>>>;
+    for (const name of Object.keys(reads) as (keyof typeof reads)[]) answers[name] = await measured(reads[name]);
+    return answers;
+  };
+  const plain = await all();
+  const at = Date.now();
+  env.PUBLIC_RESULTS = createPublicResults(() => at);
+  env.LIVE_WAIT_UNTIL = (work) => { refreshes.push(work); };
+  assert.equal((await fetch("/api/feed")).status, 200);
+  f.chain.delayReplies(CHAIN_REPLY_MS);
+  const first = await all(),
+    second = await all();
+  f.chain.delayReplies(0);
+  const times = (answers: typeof first) =>
+    Object.fromEntries(Object.entries(answers).map(([name, { ms, chain }]) => [name, [ms, chain]]));
+  console.log("practice-speed-server " + JSON.stringify({ chainReplyMs: CHAIN_REPLY_MS, first: times(first), second: times(second) }));
+  for (const name of ["list", "facts", "mayPost"] as const)
+    for (const answer of [plain, first, second])
+      assert.equal(answer[name].status, 200, `${name} ${answer[name].text}`);
+  assert.deepEqual([first.facts.text, second.facts.text, second.mayPost.text], [plain.facts.text, plain.facts.text, plain.mayPost.text]);
+  const choices = (text: string) => (JSON.parse(text) as { choices: unknown[] }).choices;
+  assert.deepEqual(choices(second.list.text), choices(plain.list.text));
+  assert.deepEqual([second.list.chain, second.facts.chain], [0, 0]);
+  assert.ok(second.mayPost.chain > 0, "the question before a post reads the configuration itself");
+
+  const open = JSON.parse(plain.list.text) as {
+    choices: { communityId: string; songKey: string; songRevision: number; audioSha256: string; reference: null; offerId: null }[];
+    consent: { version: string; termsHash: string; publicityPolicyHash: string };
+  };
+  const { communityId, songRevision, audioSha256, reference, offerId } = open.choices[0]!,
+    { version, termsHash, publicityPolicyHash } = open.consent;
+  const receipts = () => f.chain.rpcMethods.filter((method) => method === "eth_call").length,
+    before = receipts(),
+    take = await learner.post("/api/dance/captures", {
+      version: "pirate.dance-capture-request/2", commandId: "take-beside-a-kept-proof",
+      target: { communityId, songKey, songRevision, audioSha256, reference, offerId },
+      publication: { kind: "private" },
+      consent: { accepted: true, version, termsHash, publicityPolicyHash },
+    });
+  assert.equal(take.status, 200, await take.clone().text());
+  assert.ok(receipts() > before, "a take proves its song itself");
+
+  const change = `publicSong:${communityId}:${postId}`;
+  await db.prepare("INSERT INTO karaoke_state(key,value) VALUES(?,?)")
+    .bind(change, JSON.stringify({ withdrawnAt: Date.now() })).run();
+  assert.deepEqual([(await reads.facts()).status, (await reads.mayPost()).status], [404, 404]);
+  await db.prepare("DELETE FROM karaoke_state WHERE key=?").bind(change).run();
+  assert.equal((await controller.post(`/api/dance/songs/${postId}/switch`, { enabled: false })).status, 200);
+  assert.deepEqual(choices((await measured(reads.list)).text), []);
+  await Promise.all(refreshes);
+});
