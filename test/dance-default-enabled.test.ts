@@ -850,7 +850,8 @@ test("the question before a post asks the chain twice only when the block has ch
   const measured = async (request: () => Promise<Response>) => {
       await settle();
       const calls = f.chain.rpcMethods.length, tags = f.chain.blockTags.length,
-        response = await request(), text = await response.text();
+        response = (console.log("DIAG ---- begin"), await request()), text = await response.text();
+      console.log("DIAG ---- end", response.status, response.headers.get("server-timing"));
       return {
         status: response.status,
         text,

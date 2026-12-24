@@ -61,6 +61,7 @@ export class SameBlockReads {
           performance.now() - this.proving.get(key)! < PATIENCE_MS && performance.now() - began < PATIENCE_MS)
         await this.wait(POLL_MS);
       block = { key, number: found.number };
+      console.log("DIAG enter", about.slice(0,12), String(found.number), this.blocks.has(key));
       if (this.blocks.has(key)) return;
       block.since = performance.now();
       this.proving.set(key, block.since);
@@ -101,6 +102,7 @@ export class SameBlockReads {
           answer(nameOf("getTransactionReceipt", args), () => receipt(args)) },
       }) as PublicClient);
       if (block && fresh.size) this.keep(block.key, fresh);
+      console.log("DIAG end", String(block?.number), fresh.size, [...fresh.keys()].map((k)=>k.slice(0,90)).join(" ; "));
       return result;
     } catch (error) {
       if (reused && block) this.blocks.delete(block.key);

@@ -153,6 +153,8 @@ export async function web2SongChain(recognition: RecognitionProfile, options: {c
         let broadcast = false;
         for (const call of Array.isArray(calls) ? calls : [calls]) {
           rpcMethods.push(call.method);
+          if (call.method === "eth_getTransactionReceipt") console.log("DIAG receipt", String(call.params?.[0]).slice(0, 12), new Error().stack ? "" : "");
+          if (String(call.params?.[0]) === "safe") console.log("DIAG safe");
           if (call.method === "eth_getLogs")
             logSearches.push(BigInt((call.params?.[0] as unknown as { fromBlock: Hex }).fromBlock));
           if (call.method === "eth_getBlockByNumber" && ["safe", "latest"].includes(String(call.params?.[0])))
