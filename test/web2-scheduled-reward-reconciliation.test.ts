@@ -356,6 +356,7 @@ test("Web2 communityScheduled skips reward reconciliation when rewards is disabl
       ({
         communityId: danceOnly.config.communityId,
         privateV2: { policyHash: danceOnly.dancePolicyHash! },
+        requireSpace: async () => {},
         tick: async () => { danceTicks++; },
       }) as unknown as CommunityPrivateDance;
     await communityScheduled(
@@ -586,6 +587,7 @@ test("Web2 communityScheduled runs reward reconciliation last and isolates failu
       ({
         communityId: f.config.communityId,
         privateV2: { policyHash: f.dancePolicyHash! },
+        requireSpace: async () => {},
         tick: async () => { events.push("dance_tick"); },
       }) as unknown as CommunityPrivateDance;
 
@@ -628,6 +630,7 @@ test("Web2 communityScheduled runs reward reconciliation last and isolates failu
       ({
         communityId: f.config.communityId,
         privateV2: { policyHash: f.dancePolicyHash! },
+        requireSpace: async () => {},
         tick: async () => { throw new Error("media_tick_failed"); },
       }) as unknown as CommunityPrivateDance;
 

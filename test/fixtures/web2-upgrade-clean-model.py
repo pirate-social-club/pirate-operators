@@ -59,7 +59,7 @@ class Site:
             stage = {"back": "rolled_back", "only": "ready"}.get(name, "done")
             prior = {"2": "1", "3": "2", "4": "3", "only": "5"}.get(name, "4")
             (state / "steps.json").write_text(json.dumps({
-                "stage": stage, "attempt": 1, "release": {"sourceHead": self.commit(name)}, "receive": True, "verify": {"imageId": digest},
+                "stage": stage, "attempt": 1, "release": {"sourceHead": self.commit(name), "root": str(self.root(name))}, "receive": True, "verify": {"imageId": digest},
                 "image": {"daemonImage": "image-" + name}, "parent": "x", "place": {"root": str(self.root(name))}, "owner": {},
                 "facts": {"generation": generation - 1, "nextGeneration": generation, "priorRoot": str(self.root(prior)), "origin": "https://site",
                           "bindingDirectory": str(self.top / "plans"), "maintenanceDirectory": str(self.top / "maintenance")}}))
@@ -260,17 +260,20 @@ class CleanUp(unittest.TestCase):
         self.tidy(self.s)
 
     def test_the_release_of_the_first_setup_stays_after_the_command_ran_with_it(self):
-        """That run copied it, and then said that the site already runs it."""
-        s = self.s
-        s.state("1").mkdir(mode=0o700)
-        s.tree(s.work("1") / "inbox", {"image.tar": 9000})
-        (s.state("1") / "steps.json").write_text(json.dumps({
-            "release": {"sourceHead": s.commit("1")}, "receive": True, "image": {"daemonImage": "image-1"}, "parent": "x",
-            "place": {"root": str(s.root("1"))}, "facts": {**s.row("2")["facts"], "priorRoot": str(s.root("1"))}}))
-        for _ in (1, 2):  # The second run no longer finds the copies of version 2.
-            self.assertTrue(s.clean())
-            self.tidy(s)
-        self.assertIn("place", s.row("1"))
+        """That run said that the site already runs it, or stopped before, for example on a full disk."""
+        for stopped in (False, True):
+            with self.subTest(stopped=stopped):
+                s = self.another()
+                s.state("1").mkdir(mode=0o700)
+                s.tree(s.work("1") / "inbox", {"image.tar": 9000})
+                (s.state("1") / "steps.json").write_text(json.dumps({
+                    "release": {"sourceHead": s.commit("1"), "root": str(s.root("1"))}, "receive": True, "image": {"daemonImage": "image-1"},
+                    **({} if stopped else {"parent": "x", "place": {"root": str(s.root("1"))},
+                                           "facts": {**s.row("2")["facts"], "priorRoot": str(s.root("1"))}})}))
+                for _ in (1, 2):  # The second run no longer finds the copies of version 2.
+                    self.assertTrue(s.clean())
+                    self.tidy(s)
+                self.assertIn("image", s.row("1"))
 
     def test_before_the_second_upgrade_no_image_is_guessed(self):
         """The version before is the first one, and no record names its image."""
