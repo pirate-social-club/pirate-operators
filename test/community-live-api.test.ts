@@ -3309,6 +3309,7 @@ test("packaged Live requires all five settings, hides Go live and refuses direct
       "x-csrf-token": login.csrf,
       origin: context.origin,
       accountId: session.account_id,
+      account,
     };
   };
   const ownerAuth = await signIn(publisher);

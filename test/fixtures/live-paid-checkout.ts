@@ -13,7 +13,23 @@ import { liveOrders, type LiveOrderQuote } from "../../services/community-live-e
 import { batchCall, batchCreatedTopic, request, type Order } from "../../services/community-live-receipt.ts";
 import { publicationConfiguration, createSwarmLiveTransport } from "../../services/community-live-swarm.ts";
 
-type Login = { cookie: string; origin: string; "x-csrf-token": string; accountId: string };
+type Login = { cookie: string; origin: string; "x-csrf-token": string; accountId: string;
+  account: { address: string; signMessage(input: { message: string }): Promise<string> } };
+/** Reserving and the review take only a payer's session. So whoever goes there signs
+ * in on that link first, with the same wallet. What a caller blanked stays blank. */
+export async function onPayerLink(path: string, who: Login, send: (path: string, body: string) => Promise<Response>): Promise<Login> {
+  const [, reserve, review] = /^\/api\/live\/(?:setup\/reserve\/([a-f0-9]{64})|payment-review\/([a-f0-9]{64}))/.exec(path) ?? [];
+  if (!reserve && !review) return who;
+  const link = "/api/live/payer/" + (reserve ? "live-invite/" + reserve : "live-payment/" + review);
+  const asked = await send(link + "/challenge", JSON.stringify({ address: who.account.address }));
+  assert.equal(asked.status, 200);
+  const { id, message } = await asked.json() as { id: string; message: string };
+  const signed = await send(link + "/verify", JSON.stringify({ id, signature: await who.account.signMessage({ message }) }));
+  assert.equal(signed.status, 200);
+  const { csrf } = await signed.json() as { csrf: string };
+  return { ...who, cookie: who.cookie && signed.headers.get("set-cookie")!.split(";")[0]!,
+    "x-csrf-token": who["x-csrf-token"] && csrf };
+}
 const hash = (c: string) => ("0x" + c.repeat(64)) as `0x${string}`;
 const pricePerBlock = "209528";
 const perChunk = String(BigInt(pricePerBlock) * 138240n);
@@ -180,8 +196,11 @@ function remoteCheckout(
   }
   async function call(path: string, who: Login, method = "GET", input: CommunityEnv = remote) {
     const service = withInstalledPaidLive(path, input, { ...ports, now: clock }, () => ({} as FirstSongDriverPorts), wire);
+    const auth = await onPayerLink(path, who, (link, body) => communityFetch(new Request(who.origin + link, {
+      method: "POST", headers: { origin: who.origin, "content-type": "application/json" }, body,
+    }), input, service));
     const request = new Request(who.origin + path, { method,
-      headers: { origin: who.origin, cookie: who.cookie, "x-csrf-token": who["x-csrf-token"] } });
+      headers: { origin: who.origin, cookie: auth.cookie, "x-csrf-token": auth["x-csrf-token"] } });
     return communityFetch(request, input, service);
   }
   return {
@@ -531,9 +550,11 @@ export async function checkPaidOrders(
       expiresAtMs: expires,
     };
   };
-  function call(path: string, session?: Login, method = "GET", body?: BodyInit, terms = quote) {
+  async function call(path: string, member?: Login, method = "GET", body?: BodyInit, terms = quote): Promise<Response> {
+    const session = member && await onPayerLink(path, member, (link, sent) => call(link, undefined, "POST", sent));
     const headers = new Headers();
     if (path.endsWith("/go-live") || path.startsWith("/api/live/broadcast/")) headers.set("x-live-capture", capture);
+    if (path.startsWith("/api/live/payer/")) headers.set("origin", host.origin);
     if (session) {
       headers.set("cookie", session.cookie);
       headers.set("origin", session.origin);
