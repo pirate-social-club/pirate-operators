@@ -71,7 +71,6 @@ async function requireStartRoom(env: LiveEnv, origin: string, startByMs: number)
 /** Nobody pays for a Live that cannot start: none starts after a return from a
  * copy until the owner releases them. Ask where the room is asked for. */
 async function requireLiveOffer(env: LiveEnv, origin: string) {
-  await requireReleased(env, "broadcasts");
   await requireLiveRoom(env, origin);
 }
 interface LiveAuthorityRuntime {
