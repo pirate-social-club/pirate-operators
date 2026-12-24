@@ -181,6 +181,7 @@ import { communityLiveApi, findLiveBroadcastBySlug, isLiveHost, liveHostWallet, 
 import { cleanupExpiredLiveReplayMedia } from "./community-live-retention.ts";
 import { cleanupUnfinishedUploads } from "./unfinished-upload-cleanup.ts";
 import { deleteOldSignIns } from "./old-sign-ins.ts";
+import { logUnnamedError } from "./unnamed-error-log.ts";
 import type { LiveOrderQuote } from "./community-live-evidence.ts";
 import { withInstalledPaidLive } from "./live-paid-runtime.ts";
 import type { LiveStartAdmission } from "./community-live-start.ts";
@@ -3269,6 +3270,8 @@ async function communityFetchBusiness(
     const asset = await env.ASSETS.fetch(request);
     return applyStaticAssetHeaders(asset, url.pathname, security);
   } catch (error) {
+    if (!(error instanceof CommunityError || error instanceof StudyError))
+      logUnnamedError(request, error);
     if (error instanceof CommunityError && error.code === "public_result_busy")
       security.set("retry-after", "5");
     return reply(

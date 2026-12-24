@@ -219,14 +219,48 @@ test("changed current Directory selection refuses the original profile",async()=
   assert.equal((await f.call("/api/session",{headers})).status,409);
  }finally{await f.dispose();}
 });
-test("failed native capture rolls back the actual login transaction and preserves challenge",async()=>{
+test("failed native capture rolls back the actual login transaction and preserves challenge",async(t)=>{
+ const logged:string[]=[];t.mock.method(console,"error",(line:unknown)=>{logged.push(String(line));});
  const f=await nativeProducerFixture();try{
   const challenge=await f.challenge();await f.db.prepare("CREATE TRIGGER injected_native_capture_failure BEFORE INSERT ON native_business_bindings BEGIN SELECT RAISE(ABORT,'capture_boundary'); END").run();
    const refused=await f.post("/api/auth/verify",{id:challenge.id,signature:challenge.signature});
    assert.equal(refused.status,503);assert.equal(object(await refused.json()).error,"community_service_unavailable");
+  // The caller learns no cause, so the operator must find it in the log.
+  assert.equal(logged.length,1);
+  const line=object(JSON.parse(logged[0]!));
+  assert.equal(line.event,"unnamed_error");assert.equal(line.route,"POST /api/auth/verify");assert.equal(line.error,"Error");
+  assert.match(String(line.message),/capture_boundary.*SQLITE_CONSTRAINT/);
   assert.equal((await f.db.prepare("SELECT consumed FROM login_challenges WHERE challenge_id=?").bind(challenge.id).first<{consumed:number}>())?.consumed,0);
   for(const table of ["community_sessions","community_accounts","credential_bindings","native_business_bindings"])
     assert.equal((await f.db.prepare("SELECT * FROM "+table).all()).results.length,0);
+ }finally{await f.dispose();}
+});
+// The words of an error can quote the request, the wallet or a server. Guarded:
+// each of those in the log, a cause that is lost, and a named refusal that is logged.
+test("the log line of an unnamed error keeps its cause and nothing of the request",async(t)=>{
+ const logged:string[]=[];t.mock.method(console,"error",(line:unknown)=>{logged.push(String(line));});
+ const f=await nativeProducerFixture();try{
+  const said=async(error:Error|((c:Awaited<ReturnType<typeof f.challenge>>)=>Error))=>{
+   const c=await f.challenge();f.ports.verifyLogin=async()=>{throw typeof error==="function"?error(c):error;};logged.length=0;
+   const refused=await f.post("/api/auth/verify?secret=query-word",{id:c.id,signature:c.signature});
+   assert.equal(refused.status,503);assert.equal(logged.length,1);
+   for(const secret of [c.id,c.signature,f.wallet.address,"query-word","private-word","node.example","203.0.113.7","member@"])
+    assert.equal(logged[0]!.toLowerCase().includes(String(secret).toLowerCase()),false,logged[0]);
+   return object(JSON.parse(logged[0]!));
+  };
+  const broken=new TypeError("fetch failed",{cause:Object.assign(new Error("other side closed"),{code:"UND_ERR_SOCKET"})});
+  assert.deepEqual(await said(broken),{level:"error",event:"unnamed_error",route:"POST /api/auth/verify",error:"TypeError",
+   message:"fetch failed",cause:{error:"Error",code:"UND_ERR_SOCKET",message:"other side closed"}});
+  assert.match(String((await said(new Error("The expression evaluated to a falsy value:\n\n  assert(message?.id === id)\n"))).message),/message\?\.id === id/);
+  assert.match(String((await said(new TypeError("statement.bind is not a function"))).message),/^statement\.bind is not a function$/);
+  await said(new SyntaxError('Unexpected token }, "{"a": "private-word" }" is not valid JSON'));
+  await said(new SyntaxError('Unexpected token }, "{"a": "x\nprivate-word'));
+  await said(new SyntaxError('Unexpected token }, "private-word\n" is not valid JSON'));
+  await said(c=>new Error(`${f.wallet.address} signed ${c.signature} for member@node.example at https://node.example/private-word, 203.0.113.7:8545`));
+  await said(c=>new Error(`getaddrinfo ENOTFOUND node.example ${c.id}`));
+  logged.length=0;
+  assert.equal((await f.post("/api/auth/verify",{id:"0".repeat(64),signature:"0x00"})).status,401);
+  assert.deepEqual(logged,[]);
  }finally{await f.dispose();}
 });
 for(const kind of ["object","incoming","trigger","view"] as const)test("additive native schema refuses unknown "+kind+" atomically",async()=>{
