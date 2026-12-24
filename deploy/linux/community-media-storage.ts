@@ -11,9 +11,9 @@ import {
 import { privateDirectory, type OperationLease } from "./backend-state.ts";
 import {
   checkPinListAccess,
-  holdsPin,
   type IpfsTransport,
 } from "../../packages/community/ipfs.ts";
+import { holdsPin } from "../../packages/community/pin-missing.ts";
 import { insist } from "../../packages/community/common.ts";
 import type { createManagedKeyClient } from "./managed-key-channel.ts";
 

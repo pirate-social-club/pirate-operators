@@ -33,6 +33,16 @@ export function memberReading(request: Request) {
   return MEMBER_PATHS.has(pathname) || MEMBER_RESOURCES.some((path) => path.test(pathname));
 }
 
+const SHOWN_PATHS = new Set(["/api/capabilities", "/api/notifications"]);
+/** Whether the answer only shows something, so that what the chain said at the
+ * very safe block it names now need not be asked again. Wider than
+ * `memberReading`, because this answer is never older than a new one: it holds
+ * for that block alone, and its age is judged every time. Whatever posts, pays,
+ * signs, grants or decides is not here and asks everything. */
+export const showsOnly = (request: Request) =>
+  request.method === "GET" && !request.headers.has("X-Pirate-Setup-Nonce") &&
+  (memberReading(request) || publicPage(request) || SHOWN_PATHS.has(new URL(request.url).pathname));
+
 /** What a request does with the configuration kept for reading: it stands on it,
  * it only keeps what it has proved, or it has nothing to do with it. */
 export type KeptAuthority = "reused" | "renewed" | "untouched";

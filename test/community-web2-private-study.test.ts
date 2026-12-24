@@ -26,6 +26,43 @@ import { communityTick } from "../services/community-application.ts";
 
 /** For the times it prints: how long each answer of the chain takes. */
 const CHAIN_REPLY_MS = 100;
+/** For the row it prints: how long each answer of the database takes. */
+const DATABASE_REPLY_MS = 20;
+
+/** The database, with every answer of it `ms` later, and what was asked. The time
+ * a request takes longer with it says how many answers it waits for in a row. */
+function slowDatabase(db: D1Database, ms: number) {
+  const asked: string[] = [], native = new WeakMap<object, D1PreparedStatement>(), sqlOf = new WeakMap<object, string>();
+  const late = async <T>(sql: string, answer: () => Promise<T>) => {
+    asked.push(sql.replace(/\s+/g, " ").trim().slice(0, 90));
+    const value = await answer();
+    await new Promise((done) => setTimeout(done, ms));
+    return value;
+  };
+  const statement = (sql: string, target: D1PreparedStatement): D1PreparedStatement => {
+    const proxy = new Proxy(target, { get(t, key) {
+      if (key === "bind") return (...values: unknown[]) => statement(sql, t.bind(...values));
+      const member = Reflect.get(t, key);
+      if (["first", "all", "raw", "run"].includes(String(key)))
+        return (...args: unknown[]) => late(sql, () => Reflect.apply(member, t, args) as Promise<unknown>);
+      return typeof member === "function" ? member.bind(t) : member;
+    } });
+    native.set(proxy, target);
+    sqlOf.set(proxy, sql);
+    return proxy;
+  };
+  type Queries = Pick<D1Database, "prepare" | "batch">;
+  const wrap = (target: Queries): Queries => new Proxy(target, { get(t, key) {
+    if (key === "prepare") return (sql: string) => statement(sql, t.prepare(sql));
+    if (key === "batch") return (all: D1PreparedStatement[]) =>
+      late("BATCH " + (sqlOf.get(all.at(-1)!) ?? ""), () => t.batch(all.map((one) => native.get(one) ?? one)));
+    const member: unknown = Reflect.get(t, key);
+    if (typeof member !== "function") return member;
+    if (key === "withSession") return (...args: unknown[]) => wrap(Reflect.apply(member, t, args) as Queries);
+    return member.bind(t);
+  } });
+  return { db: wrap(db) as D1Database, asked };
+}
 
 async function ok<T>(response: Response): Promise<T> {
   const value = await response.json();
@@ -190,13 +227,51 @@ test(
         started = await measured(begin),
         more = [await measured(begin), await measured(begin)],
         session = await measured(() => get("/api/session"));
+      const database = app.env.DB, slow = slowDatabase(database, DATABASE_REPLY_MS);
       f.chain.delayReplies(0);
+      const plain = [await measured(begin), await measured(begin), await measured(begin)].map(({ ms }) => ms).sort((a, b) => a - b)[1]!;
+      app.env.DB = slow.db;
+      const rows = [];
+      for (const [name, request] of [["song", () => get(songPath)], ["lesson", () => get(latest)], ["newLesson", begin], ["session", () => get("/api/session")]] as const) {
+        slow.asked.length = 0;
+        const { ms, status } = await measured(request);
+        rows.push({ name, status, ms, asked: slow.asked.length });
+        if (name === "newLesson") console.log("practice-speed-row " + JSON.stringify(slow.asked));
+      }
+      app.env.DB = database;
+      console.log("practice-speed-database " + JSON.stringify({ databaseReplyMs: DATABASE_REPLY_MS, newLessonWithoutDelay: plain, rows }));
       console.log("practice-speed-server " + JSON.stringify({ chainReplyMs: CHAIN_REPLY_MS, study: {
         song: [opened.ms, opened.chain], lesson: [read.ms, read.chain], newLesson: [started, ...more].map(({ ms, chain }) => [ms, chain]), session: [session.ms, session.chain] } }));
       assert.deepEqual([opened.status, opened.body, opened.chain], [200, song, 0]);
       assert.deepEqual([read.status, read.body.lessonId], [200, id]);
       assert.equal(started.status, 200);
       assert.equal(read.chain, 0, "an open lesson is read on the configuration of a moment ago");
+      // Study's one request. Ways this can fail: going on with an open lesson
+      // waits for the chain; two at once, or a reload, start two lessons.
+      const lessons = () => app.db.prepare("SELECT count(*) n FROM study_lessons").first<number>("n"),
+        enter = () => measured(() => post("/api/study/lessons",
+          { requestId: crypto.randomUUID(), song, publication: { kind: "private" }, resume: true })),
+        had = (await lessons())!;
+      f.chain.delayReplies(CHAIN_REPLY_MS);
+      const kept = await enter();
+      f.chain.delayReplies(0);
+      assert.deepEqual([kept.status, kept.chain, await lessons()], [200, 0, had]);
+      const newest = await app.db.prepare("SELECT lesson_id FROM study_lessons ORDER BY started_at DESC,rowid DESC LIMIT 1").first<string>("lesson_id");
+      assert.equal(kept.body.lessonId, newest);
+      await ok(await post(`/api/study/lessons/${kept.body.lessonId}/abandon`, {}));
+      const pressed = await Promise.all([enter(), enter()]), reloaded = await enter();
+      assert.deepEqual([...pressed, reloaded].map(({ status }) => status), [200, 200, 200]);
+      assert.equal(new Set([...pressed, reloaded].map(({ body }) => body.lessonId)).size, 1);
+      assert.notEqual(reloaded.body.lessonId, kept.body.lessonId);
+      assert.equal(await lessons(), had + 1);
+      // A copy of the request is read first: giving it up must not hold the request.
+      const oversized = await Promise.race([
+        post("/api/study/lessons", { requestId: crypto.randomUUID(), song, publication: { kind: "private" }, resume: true, more: "x".repeat(200_000) }),
+        new Promise<null>((resolve) => setTimeout(resolve, 10_000, null).unref()),
+      ]);
+      assert.equal(oversized?.status, 413, "an oversized request is refused, not left without an answer");
+      assert.equal(await lessons(), had + 1);
+      console.log("practice-speed-enter " + JSON.stringify({ chainReplyMs: CHAIN_REPLY_MS, openLesson: [kept.ms, kept.chain] }));
       const before = f.chain.rpcMethods.length;
       await app.fetch("/.well-known/pirate-community.json");
       assert.ok(started.chain > f.chain.rpcMethods.length - before, "a new lesson proves the configuration and its song itself");
@@ -480,10 +555,19 @@ test(
       await db.prepare("SELECT count(*) n FROM study_lessons").first("n"),
       Number(beforeLessons) + 1,
     );
-    assert.equal(
-      budget.store.entries("studyV5PrivateBinding:").length,
-      beforeBindings + 1,
-    );
+    // The operator holds a lesson from its first Record on, and only once.
+    const bindings = () =>
+      budget.store.entries("studyV5PrivateBinding:").length;
+    assert.equal(bindings(), beforeBindings);
+    for (let press = 0; press < 2; press++) {
+      await ok(
+        await post(
+          `/api/study/lessons/${privateContinuation.lessonId}/attempts`,
+          { presentationNumber: 1, takeNumber: 1 },
+        ),
+      );
+      assert.equal(bindings(), beforeBindings + 1);
+    }
     assert.equal(speechCalls, lesson.progress.total);
     const originalPrivate = await db
       .prepare("SELECT state_json FROM study_lessons WHERE lesson_id=?")
@@ -543,7 +627,16 @@ test(
         await f.chain.rpc("anvil_mine", ["0x2", "0x0"]);
         assert.equal((await app.fetch("/.well-known/pirate-community.json")).status, 503, "the safe block is too old");
         assert.deepEqual(await statuses(), [200, 200, 200, 200]);
-        const own = await ok<StudyLesson>(await begin()),
+        const own = await ok<StudyLesson>(await begin());
+        // Study's one request goes on with it as well, by either way it is answered.
+        for (const results of [undefined, createPublicResults()]) {
+          app.env.PUBLIC_RESULTS = results;
+          const entered = await ok<StudyLesson>(await post("/api/study/lessons",
+            { requestId: crypto.randomUUID(), song, publication: { kind: "private" }, resume: true }));
+          assert.equal(entered.lessonId, own.lessonId);
+        }
+        app.env.PUBLIC_RESULTS = undefined;
+        const
           attempts = `/api/study/lessons/${own.lessonId}/attempts`,
           { attempt } = await ok<{ attempt: StudyAttempt }>(await post(attempts, {
             presentationNumber: own.current!.presentationNumber, takeNumber: own.current!.takeNumber,

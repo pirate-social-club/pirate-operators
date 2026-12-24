@@ -46,6 +46,12 @@ function fixtureStream() {
   }
   return canvas.captureStream(1);
 }
+/** With a silent microphone, which can be turned off and on. */
+function fixtureCamera() {
+  const stream = fixtureStream();
+  for (const track of new AudioContext().createMediaStreamDestination().stream.getAudioTracks()) stream.addTrack(track);
+  return stream;
+}
 const publication = (saved: boolean): LivePublicationView => ({
   mode: "swarm", playback: "direct-gateway", pendingFiles: 0, activeUploads: 0, pendingPlaylistUpdates: 0,
   confirmedFiles: saved ? 12 : 0, confirmedPlaylistUpdates: saved ? 6 : 0, confirmedBytes: saved ? 9_000_000 : 0,
@@ -53,7 +59,9 @@ const publication = (saved: boolean): LivePublicationView => ({
 });
 function ports(): LiveBroadcastPorts {
   return {
-    openPreview: async () => fixtureStream(),
+    // 12 minutes and 36 seconds into the live, as drawn.
+    now: () => createdAt + 756_000,
+    openPreview: async () => fixtureCamera(),
     createSetup: async ({ title }) => ({ ...setup, title }),
     goLive: async () => ({ setup, broadcast }),
     readBroadcast: async () => broadcast,
@@ -129,9 +137,9 @@ const goLive = async (canvasElement: HTMLElement) => {
   return canvas;
 };
 
-/** The close mark asks first. */
+/** End live asks first. */
 const endLive = async (canvas: ReturnType<typeof within>) => {
-  await userEvent.click(canvas.getByRole("button", { name: "Close live setup" }));
+  await userEvent.click(canvas.getByRole("button", { name: "End live" }));
   const dialog = within(await within(document.body).findByRole("dialog", { name: "End live?" }));
   await userEvent.click(dialog.getByRole("button", { name: "End live" }));
 };
@@ -151,6 +159,7 @@ const meta = {
     viewport: {
       options: {
         livePhone: { name: "Live phone", styles: { width: "390px", height: "844px" } },
+        liveLow: { name: "Live low window", styles: { width: "1280px", height: "480px" } },
         liveDesktop: { name: "Live desktop", styles: { width: "1280px", height: "900px" } },
       },
     },
@@ -199,9 +208,11 @@ export const MobileLive: Story = {
   globals: { viewport: { value: "livePhone" } },
   play: async ({ canvasElement }) => {
     const canvas = await goLive(canvasElement);
-    // Only the picture, the close mark, the microphone and, on a phone, the camera switch.
-    await expect(canvas.getAllByRole("button").map(button => button.getAttribute("aria-label"))
-      .filter(label => label !== "Flip camera")).toEqual(["Close live setup", "Turn microphone off"]);
+    // Only the picture, the running time, the camera switch, the microphone and End live.
+    await expect(canvas.getAllByRole("button").map(button => button.getAttribute("aria-label") ?? button.textContent))
+      .toEqual(["Flip camera", "Turn microphone off", "End live"]);
+    await expect(canvas.getByRole("timer")).toHaveTextContent("Live 12:36");
+    await expect(canvas.queryByRole("heading", { name: "Saturday studio session" })).toBeNull();
     await expect(canvas.queryByText(/post link/i)).toBeNull();
   },
 };
@@ -209,7 +220,34 @@ export const DesktopLive: Story = {
   name: "Desktop live",
   globals: { viewport: { value: "liveDesktop" } },
   play: async ({ canvasElement }) => {
-    await goLive(canvasElement);
+    const canvas = await goLive(canvasElement);
+    await expect(canvas.getByRole("heading", { name: "Saturday studio session" })).toBeVisible();
+    await expect(canvas.getByRole("timer")).toHaveTextContent("Live 12:36");
+    await expect(canvas.getAllByRole("button").map(button => button.getAttribute("aria-label") ?? button.textContent))
+      .toEqual(["Turn microphone off", "End live"]);
+  },
+};
+/** A crossed-out icon and another name, not the colour alone. */
+export const MobileMicrophoneOff: Story = {
+  name: "Mobile microphone off",
+  globals: { viewport: { value: "livePhone" } },
+  play: async ({ canvasElement }) => {
+    const canvas = await goLive(canvasElement);
+    await userEvent.click(canvas.getByRole("button", { name: "Turn microphone off" }));
+    await expect(await canvas.findByRole("button", { name: "Turn microphone on" })).toBeVisible();
+  },
+};
+export const DesktopMicrophoneOff: Story = {
+  ...MobileMicrophoneOff, name: "Desktop microphone off", globals: { viewport: { value: "liveDesktop" } },
+};
+/** The picture gives way, and End live stays on screen. */
+export const DesktopLowWindow: Story = {
+  name: "Desktop low window",
+  globals: { viewport: { value: "liveLow" } },
+  play: async ({ canvasElement }) => {
+    const canvas = await goLive(canvasElement);
+    const end = canvas.getByRole("button", { name: "End live" }).getBoundingClientRect();
+    await expect(end.bottom).toBeLessThanOrEqual(window.innerHeight);
   },
 };
 export const MobileEnded: Story = {
@@ -289,6 +327,7 @@ const switchFails = (wanted: "camera" | "microphone"): Story["play"] => async ({
   await userEvent.click(flip ?? canvas.getByRole("button", { name: "Turn microphone off" }));
   await expect(await canvas.findByText(`Couldn’t switch ${device}`)).toBeVisible();
   await expect(canvas.getByText("You are live")).toBeInTheDocument();
+  await expect(canvas.getByRole("button", { name: "End live" })).toBeEnabled();
 };
 export const SwitchFailed: Story = {
   name: "Couldn’t switch camera", globals: { viewport: { value: "livePhone" } }, args: { failure: "switch" }, play: switchFails("camera"),
@@ -306,6 +345,8 @@ export const Reconnecting: Story = {
     await userEvent.click(start);
     await expect((await canvas.findAllByText("Reconnecting"))[0]).toBeVisible();
     await expect(canvas.queryByText("You are live")).toBeNull();
+    await expect(canvas.getByRole("timer")).toHaveTextContent("Live 12:36");
+    await expect(canvas.getByRole("button", { name: "End live" })).toBeEnabled();
   },
 };
 export const ReconnectingDesktop: Story = { ...Reconnecting, name: "Reconnecting desktop", globals: { viewport: { value: "liveDesktop" } } };
@@ -314,10 +355,10 @@ export const EndConfirm: Story = {
   globals: { viewport: { value: "livePhone" } },
   play: async ({ canvasElement }) => {
     const canvas = await goLive(canvasElement);
-    await userEvent.click(canvas.getByRole("button", { name: "Close live setup" }));
+    await userEvent.click(canvas.getByRole("button", { name: "End live" }));
     const dialog = within(await within(document.body).findByRole("dialog", { name: "End live?" }));
     await expect(dialog.getByText("It stops for everyone.")).toBeVisible();
-    await expect(dialog.getByRole("button", { name: "Keep going" })).toBeEnabled();
+    await expect(dialog.getByRole("button", { name: "Cancel" })).toBeEnabled();
     await expect(dialog.getByRole("button", { name: "End live" })).toBeEnabled();
   },
 };

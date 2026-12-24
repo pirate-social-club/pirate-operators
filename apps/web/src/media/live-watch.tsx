@@ -20,7 +20,8 @@ import { shareCommunityLink } from "../shell/reference/community-more-menu.tsx";
 import { ErrorState } from "../ui/error-state.tsx";
 import type { PublicLiveBroadcastView } from "../../../../packages/community/live.ts";
 import { readPublicLiveBroadcast, readPublicLivePostBySlug } from "./live-client.ts";
-import { clock, ReplayLine, WatchMenu, type WatchMenuRow } from "./live-watch-parts.tsx";
+import { clock } from "./live-clock.ts";
+import { ReplayLine, WatchMenu, type WatchMenuRow } from "./live-watch-parts.tsx";
 
 // The drawn icons.
 const SOUND_ON =

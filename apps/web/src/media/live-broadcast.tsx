@@ -1,5 +1,5 @@
 import type { JSX } from "@solidjs/web";
-import { createEffect, createMemo, createSignal, Match, onCleanup, Show, Switch } from "solid-js";
+import { createEffect, createMemo, createSignal, Match, onCleanup, Show, Switch, untrack } from "solid-js";
 import {
   Button,
   FormNote,
@@ -13,7 +13,6 @@ import {
   ModalTitle,
   Spinner,
   toast,
-  Type,
 } from "../design-system.ts";
 import { createPhoneLayout } from "./reference/src/features/shell/composing-surface.tsx";
 import type {
@@ -24,9 +23,11 @@ import type {
 } from "../../../../packages/community/live.ts";
 import type { LiveCaptureSession, LiveUploadMetadata } from "./live-capture.ts";
 import { LIVE_DISK_FULL } from "./live-client.ts";
-import { deviceStopped, endUnfinished, LiveEnding, lossEnding, serverFull, uploadStopped, type LiveEndingText } from "./live-broadcast-ending.tsx";
-import { holdLive } from "../live/live-hold.ts";
-import { liveStatusLocale } from "../live-status-locale.ts";
+import { endUnfinished, LiveEnding, liveStopped, lossEnding, serverFull, type LiveEndingText } from "./live-broadcast-ending.tsx";
+import { holdLive, holdTab } from "../live/live-hold.ts";
+import { liveStatusLocale, liveStatusLocaleAttrs, wordsAttrs } from "../live-status-locale.ts";
+import { clock } from "./live-clock.ts";
+import { liveHostCatalog } from "./live-host-locale.ts";
 import { LiveDiskFull, LiveUploadRejected } from "./live-client.ts";
 import { noRoomToStart } from "./live-room-locale.ts";
 import { LiveTitle } from "./live-title.tsx";
@@ -102,6 +103,9 @@ export interface LivePreviewOptions {
   readonly audio?: boolean;
 }
 export interface LiveBroadcastPorts {
+  /** The time at the site, which also says when a live started. Undefined
+   * while it is not known. */
+  readonly now?: () => number | undefined;
   readonly openPreview: (options?: LivePreviewOptions) => Promise<MediaStream | null>;
   readonly createSetup: (input: { requestId: string; title: string }) => Promise<LiveSetupView>;
   readonly active?: () => Promise<ActiveLiveHost | null>;
@@ -153,13 +157,32 @@ function combineStream(videoTrack: MediaStreamTrack, audioTracks: readonly Media
   } as unknown as MediaStream;
 }
 
+/** How long the live runs, from its start at the site. A resume or another
+ * device shows the same, and a lost connection does not stop it. Without the
+ * site's time there is none, rather than a wrong one. */
+function LiveClock(props: { readonly now: () => number | undefined; readonly startedAtMs: number; readonly label: string }) {
+  const [at, setAt] = createSignal(untrack(() => props.now()));
+  const timer = setInterval(() => setAt(props.now()), 500);
+  onCleanup(() => clearInterval(timer));
+  return (
+    <div role="timer" class="inline-flex h-8 items-center gap-2 rounded-full bg-black/70 px-3 text-[15px] font-semibold leading-5 text-white">
+      <span aria-hidden="true" class="size-2 rounded-full bg-destructive" />
+      <span class={at() === undefined ? "" : "sr-only"}>{props.label} </span>
+      <Show when={at() !== undefined}>
+        <span class="tabular-nums" dir="ltr">{clock((at()! - props.startedAtMs) / 1000)}</span>
+      </Show>
+    </div>
+  );
+}
+
 /** Production host live surface: the title, then the camera, live, and ended.
  * A paid setup has its title, and LiveBroadcastMount its storage, before this. Controls float over the full-screen camera on
- * phones. Desktop uses the centered dialog. */
+ * phones. A computer has the frame of New post, the same before and during. */
 export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   // Both host mounts can supply a getter. One flow must keep one capture identity.
   const ports = props.ports;
   const phone = createPhoneLayout();
+  const locale = liveStatusLocale(), words = liveHostCatalog(locale);
   const [stream, setStream] = createSignal<MediaStream | null>(null);
   const [facingMode, setFacingMode] = createSignal<"user" | "environment">("user");
   const [title, setTitle] = createSignal(props.initialSetup?.title ?? "");
@@ -205,23 +228,14 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   }
   const [flipping, setFlipping] = createSignal(false);
   const [micOn, setMicOn] = createSignal(true);
-  let switchToast: number | undefined;
-  const clearSwitchFailure = () => {
-    if (switchToast !== undefined) toast.dismiss(switchToast);
-    switchToast = undefined;
-    setError((message) => message.startsWith("Couldn’t switch ") ? "" : message);
-  };
   /** The picture goes on, so this is one line over it until it is closed or
-   * the next try. Before the live, that place holds the title and Go live. */
-  const switchFailed = (device: "camera" | "microphone") => {
-    const message = `Couldn’t switch ${device}`;
-    if (phase() === "broadcasting") switchToast = toast.error(message, { persistent: true });
-    else setError(`${message}.`);
-  };
+   * the next try. */
+  const [switchFailure, switchFailed] = createSignal<"camera" | "microphone" | null>(null);
+  const clearSwitchFailure = () => void switchFailed(null);
   const switchMicrophone = () => {
     clearSwitchFailure();
     const current = stream();
-    if (current && !current.getAudioTracks().some((track) => track.readyState !== "ended")) return switchFailed("microphone");
+    if (current && !current.getAudioTracks().some((track) => track.readyState !== "ended")) return void switchFailed("microphone");
     setMicOn(!micOn());
   };
   /** From the first failed heartbeat until one succeeds. */
@@ -311,7 +325,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     const reportFailure = (failure?: unknown) => {
       if (stopped || disposed || phase() === "ending") return;
       const device = [...watchedTracks].find(track => track.readyState === "ended")?.kind;
-      const ending = device ? deviceStopped(device === "audio" ? "microphone" : "camera") : uploadStopped;
+      const ending = liveStopped(words, !device ? "upload" : device === "audio" ? "microphone" : "camera");
       const full = !device && noRoom(failure);
       stop();
       if (full) leaveCamera(serverFull);
@@ -319,9 +333,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       if (device && unacknowledged.size === 0) setConfirmEnd(false);
       setError("");
       cameraOff();
-      void heartbeat?.(id, true).catch(failure => {
-        if (!disposed && phase() === "interrupted" && capture() === session && lossOfControl(failure)) lostCamera(errorCode(failure));
-      });
+      if (heartbeat) void untilOver(() => heartbeat(id, true), session);
     };
     const onTrackEnded = (event: Event) => {
       if (switchingVideoTracks.has(event.currentTarget as MediaStreamTrack)) return;
@@ -364,6 +376,30 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     if ([...watchedTracks].some(track => track.readyState === "ended")) reportFailure();
     else void pulse();
   };
+  /** The server ends a stopped live by itself, or another page resumes it. A
+   * repeated word that this camera failed changes nothing there, and its answer
+   * tells, so that no question about it stays open. */
+  const untilOver = async (tell: () => Promise<void>, session: LiveCaptureSession) => {
+    const mine = () => !disposed && capture() === session;
+    // End live gets its own answer.
+    const waiting = () => {
+      const state = host();
+      return mine() && state.phase === "interrupted" ? state : undefined;
+    };
+    for (let first = true; first || mine(); first = false) {
+      try {
+        if (first || waiting()) await tell();
+      } catch (failure) {
+        const stopped = waiting(), code = errorCode(failure);
+        if (stopped && code === "live_capture_changed") return lostCamera(code);
+        if (stopped && lossOfControl(failure))
+          return leaveCamera({ title: words.ended, action: words.done, locale,
+            line: stopped.cause === "end" ? words.endedItself : stopped.ending.line });
+      }
+      await new Promise<void>(resolve => { overTimer = setTimeout(resolve, 3_000); });
+    }
+  };
+  let overTimer: ReturnType<typeof setTimeout> | undefined;
   // One request id per flow, so a retried Go live reuses the same setup.
   const setupRequestId = requestId();
 
@@ -409,25 +445,27 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       const lock = acquireScreenWakeLock();
       return () => {
         lock.release();
-        const failure = switchToast;
-        switchToast = undefined;
-        // Leaving the page also comes through here, where state may not be written.
-        if (failure !== undefined) queueMicrotask(() => toast.dismiss(failure));
       };
     },
   );
-  // Leaving would cut the live, so every way out asks "End live?" as the close
-  // mark does. While it ends there is nothing to ask, and the page stays.
+  // Leaving would cut the live, so every way out asks "End live?" as that
+  // button does. While it ends there is nothing to ask, and the page stays.
   createEffect(
     () => broadcast()?.state === "live" && phase() !== "blocked",
-    (live) => live ? holdLive(() => {
-      if (busy()) return;
-      closeTrigger = undefined;
-      setConfirmEnd(true);
-    }, asksFirst) : undefined,
+    (live) => live ? holdLive(() => askToEnd(), asksFirst) : undefined,
+  );
+  // The tab asks for as long as the server has the live open, also while it ends.
+  createEffect(
+    () => broadcast()?.state === "live" && phase() !== "blocked",
+    (open) => open ? holdTab() : undefined,
   );
   onCleanup(() => {
+    // Resume is the way on from a stopped camera, so leaving is free, but it
+    // does not end the live. State may not be written here.
+    if (untrack(() => broadcast()?.state === "live" && phase() !== "blocked"))
+      queueMicrotask(() => toast.warning(words.stillOpen, { description: words.endsItself, duration: 10_000 }));
     disposed = true;
+    clearTimeout(overTimer);
     clearTimeout(elsewhereTimer);
     stopRefreshing();
     stopPulses?.();
@@ -436,13 +474,14 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   });
 
   const postHref = (current: LiveBroadcastView) => current.postPath;
+  const askToEnd = (trigger?: HTMLButtonElement) => {
+    if (busy()) return;
+    closeTrigger = trigger;
+    setConfirmEnd(true);
+  };
   const close = (trigger: HTMLButtonElement) => {
     if (busy()) return;
-    if (broadcast()?.state === "live" && phase() !== "blocked" && asksFirst()) {
-      closeTrigger = trigger;
-      setConfirmEnd(true);
-      return;
-    }
+    if (broadcast()?.state === "live" && phase() !== "blocked" && asksFirst()) return askToEnd(trigger);
     props.onClose();
   };
   const flipCamera = async () => {
@@ -600,6 +639,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     stopRefreshing();
     setHost({ phase: "starting" });
     setError("");
+    clearSwitchFailure();
     let resumed = false;
     try {
       try {
@@ -730,6 +770,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     setEncoderStoppedAtMs(undefined);
     setStall(null);
     setError("");
+    clearSwitchFailure();
     setHost({ phase: "preview" });
     void openPreview();
     void refreshActive();
@@ -789,7 +830,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       if (disposed || phase() !== "ending") return;
       if (lossOfControl(failure)) return lostCamera(errorCode(failure));
       // Keep prior source-loss state only; a later End retries unacked files and rethrows any refused/encoder failure.
-      setHost({ ...state, phase: "interrupted", incomplete: state.incomplete, ending: endUnfinished(drainFailed), cause: "end" });
+      setHost({ ...state, phase: "interrupted", incomplete: state.incomplete, ending: endUnfinished(words, drainFailed), cause: "end" });
     } finally {
       endRequest = undefined;
     }
@@ -799,32 +840,22 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     video = element;
     element.srcObject = stream();
   };
-  const warning = (message: string) => (
-    <div role="alert" class="grid gap-2">
+  const warning = (message: string, role: "alert" | "status" = "alert") => (
+    <div role={role} class="grid gap-2" {...liveStatusLocaleAttrs("en")} {...wordsAttrs(message)}>
       <FormNote tone="warning">{message}</FormNote>
     </div>
   );
   const setupAdvisory = () =>
     phase() === "preview" && !error() && props.setupNotice ? props.setupNotice : "";
-  const closeButton = (light = false) => (
+  /** White on the picture on a phone; under it, with a border, on a computer. */
+  const micButton = (mobile: boolean) => (
     <Button
-      aria-label="Close live setup"
-      class={`rounded-full p-0 ${light ? "size-11 text-white hover:bg-white/10" : "size-10"}`}
-      disabled={busy()}
-      onClick={(event) => close(event.currentTarget)}
-      type="button"
-      variant="ghost"
-    >
-      <IconX class={light ? "size-[22px]" : "size-5"} />
-    </Button>
-  );
-  const micButton = (mobile = false) => (
-    <Button
-      aria-label={micOn() ? "Turn microphone off" : "Turn microphone on"}
-      class={`relative rounded-full p-0 text-white hover:bg-white/10 ${mobile ? "size-14" : "size-11"}`}
+      aria-label={micOn() ? words.micOff : words.micOn}
+      class={`relative p-0 ${mobile ? "size-14 rounded-full text-white hover:bg-white/10"
+        : `size-12 shrink-0 ${micOn() ? "" : "text-destructive-text"}`}`}
       onClick={switchMicrophone}
       type="button"
-      variant="ghost"
+      variant={mobile ? "ghost" : "outline"}
     >
       <IconMicrophone class={mobile ? "size-8" : "size-6"} />
       <Show when={!micOn()}>
@@ -834,7 +865,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   );
   const flipButton = () => (
     <Button
-      aria-label="Flip camera"
+      aria-label={words.flip}
       class="size-14 rounded-full p-0 text-white hover:bg-white/10"
       disabled={flipping() || busy() || !stream() || encoderStoppedAtMs() !== undefined || phase() === "ended" || phase() === "interrupted"}
       onClick={() => void flipCamera()}
@@ -844,49 +875,84 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       <IconArrowsClockwise class="size-8" />
     </Button>
   );
+  const actionClass = (mobile: boolean) => mobile ? "h-12 w-full rounded-xl" : "min-w-[120px]";
   const goLiveAction = (mobile: boolean) => (
     <Button
-      class={mobile ? "h-12 w-full rounded-xl" : "min-w-28"}
+      class={actionClass(mobile)}
       disabled={busy() || flipping() || !stream() || (!!previous() && !previous()?.interrupted)}
       loading={busy()}
       onClick={() => void goLive()}
+      size="lg"
       type="button"
     >
-      {previous() ? "Resume live" : "Go live"}
+      {previous() ? words.resume : words.goLive}
     </Button>
   );
-  /** What this camera is for, and for a live to go back to how it stands. */
-  const heading = () => (
-    <div class="grid gap-1">
-      <h2 class={`break-words font-semibold ${phone() ? "text-xl leading-7" : "text-3xl leading-9"}`}>
-        {previous()?.title ?? title()}
-      </h2>
-      <Show when={previous()}>
-        {(live) => (
-          <p role="status">{live().interrupted ? "Live stopped. Resume with this camera."
-            : elsewhere() ? "Broadcasting on another page." : "Checking your live."}</p>
-        )}
+  /** It takes the place of Go live, and the focus that went with it. */
+  const endLiveAction = (mobile: boolean) => (
+    <Button
+      ref={(button: HTMLElement) => queueMicrotask(() => {
+        if (button.isConnected && document.activeElement === document.body) button.focus({ preventScroll: true });
+      })}
+      class={actionClass(mobile)}
+      onClick={(event) => askToEnd(event.currentTarget)}
+      size="lg"
+      type="button"
+      variant="destructive"
+    >
+      {words.endLive}
+    </Button>
+  );
+  const name = () => broadcast()?.title ?? previous()?.title ?? title();
+  /** For a live to go back to, how it stands. */
+  const standing = () => (
+    <Show when={!broadcast() && previous()}>
+      {(live) => (
+        <p role="status">{live().interrupted ? words.stoppedHere : elsewhere() ? words.elsewhere : words.checking}</p>
+      )}
+    </Show>
+  );
+  const switchLine = () => (
+    <Show when={switchFailure()}>
+      {(device) => (
+        <div role="alert" class="flex items-center gap-3 rounded-xl border border-destructive/25 bg-card py-1.5 pe-1.5 ps-4 text-card-foreground">
+          <span aria-hidden="true" class="size-2 shrink-0 rounded-full bg-destructive" />
+          <p class="min-w-0 flex-1 text-base font-semibold">
+            {device() === "camera" ? words.noCameraSwitch : words.noMicrophoneSwitch}
+          </p>
+          <Button aria-label={words.close} class="size-11 shrink-0 rounded-full p-0" onClick={clearSwitchFailure} type="button" variant="ghost">
+            <IconX class="size-4" />
+          </Button>
+        </div>
+      )}
+    </Show>
+  );
+  const runningTime = () => (
+    <Show when={broadcast()}>
+      {(live) => <LiveClock label={words.surface} now={ports.now ?? (() => undefined)} startedAtMs={live().startedAtMs} />}
+    </Show>
+  );
+  const reconnectingMark = () => (
+    <div class="pointer-events-none absolute inset-0 z-10 grid place-items-center">
+      <Show when={phase() === "broadcasting" && reconnecting()}>
+        <div role="status" class="inline-flex items-center h-11 gap-2.5 rounded-full bg-black/70 px-4 text-[15px] font-semibold leading-5 text-white">
+          <Spinner class="size-5" decorative />
+          {words.reconnecting}
+        </div>
       </Show>
     </div>
   );
-  const reconnectingMark = () => (
-    <Show when={phase() === "broadcasting" && reconnecting()}>
-      <div role="status" class="inline-flex items-center h-11 gap-2.5 rounded-full bg-black/70 px-4 text-[15px] font-semibold leading-5 text-white">
-        <Spinner class="size-5" decorative />
-        Reconnecting
-      </div>
-    </Show>
-  );
-  /** The board shows only the picture. A screen reader still hears that it is on. */
+  /** A screen reader hears that the live is on. */
   const liveStatus = () => (
     <Show when={phase() === "broadcasting"}>
-      <p class="sr-only" data-live-broadcasting role="status">{reconnecting() ? "" : "You are live"}</p>
+      <p class="sr-only" data-live-broadcasting role="status">{reconnecting() ? "" : words.youAreLive}</p>
     </Show>
   );
 
   const mobileSurface = () => (
     <section
-      aria-label="Live"
+      {...liveStatusLocaleAttrs(locale)}
+      aria-label={words.surface}
       class="live-broadcast-surface relative h-dvh w-full overflow-hidden bg-black text-white"
       data-live-broadcast
       data-live-phase={phase()}
@@ -895,74 +961,85 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       <video autoplay class="absolute inset-0 h-full w-full object-cover" muted playsinline ref={setVideoElement} />
       <div class="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/70 via-black/10 to-black/20" aria-hidden="true" />
       <header class="absolute inset-x-0 top-0 z-20 flex items-start justify-between pe-1 ps-4 pt-[calc(env(safe-area-inset-top)+0.5rem)]">
-        <div class="pt-1.5">{closeButton(true)}</div>
+        <Show when={broadcast()} fallback={
+          <Button aria-label={words.closeSetup} class="mt-1.5 size-11 rounded-full p-0 text-white hover:bg-white/10"
+            disabled={busy()} onClick={(event) => close(event.currentTarget)} type="button" variant="ghost">
+            <IconX class="size-[22px]" />
+          </Button>
+        }>
+          <div class="pt-3">{runningTime()}</div>
+        </Show>
         <div class="flex flex-col items-center gap-2">
           {flipButton()}
           {micButton(true)}
         </div>
       </header>
-      <div class="pointer-events-none absolute inset-0 z-10 grid place-items-center">{reconnectingMark()}</div>
+      {reconnectingMark()}
       <Show when={error() || setupAdvisory()}>
         <div class="absolute inset-x-4 top-[calc(env(safe-area-inset-top)+8.5rem)] z-20 grid gap-2 rounded-xl bg-background px-4 py-3">
-          <Show when={setupAdvisory()}>
-            {(message) => (
-              <div role="status" class="grid gap-2">
-                <FormNote tone="warning">{message()}</FormNote>
-              </div>
-            )}
-          </Show>
+          <Show when={setupAdvisory()}>{(message) => warning(message(), "status")}</Show>
           <Show when={error()}>{(message) => warning(message())}</Show>
         </div>
       </Show>
       {liveStatus()}
-      <Show when={!broadcast()}>
-        <div class="absolute inset-x-0 bottom-0 z-20 grid gap-3 px-4 pb-[calc(env(safe-area-inset-bottom)+2rem)]">
-          {heading()}
-          {goLiveAction(true)}
-        </div>
-      </Show>
+      <div class="absolute inset-x-0 bottom-0 z-20 grid gap-4 px-4 pb-[calc(env(safe-area-inset-bottom)+2rem)]">
+        {switchLine()}
+        <Show when={broadcast()} fallback={
+          <div class="grid gap-4">
+            <div class="grid gap-1">
+              <h2 class="break-words text-xl font-semibold leading-7">{name()}</h2>
+              {standing()}
+            </div>
+            {goLiveAction(true)}
+          </div>
+        }>
+          {endLiveAction(true)}
+        </Show>
+      </div>
     </section>
   );
 
-  const desktopCamera = () => (
-    <div class="relative aspect-video overflow-hidden rounded-xl bg-neutral-900">
-      <video autoplay class="h-full w-full object-cover" muted playsinline ref={setVideoElement} />
-      <div class="absolute inset-0 grid place-items-center">{reconnectingMark()}</div>
-      <div class={`absolute right-2 ${broadcast() ? "top-2" : "bottom-2"}`}>{micButton()}</div>
-    </div>
-  );
+  /** Everything but the picture keeps its height. In a low window the picture
+   * gives way, at its own shape, so that the buttons stay on screen. */
   const desktopSurface = () => (
     <section
-      aria-label="Live"
-      // A card while it is set up. Once live only the picture is left, and it grows.
-      class={`live-broadcast-surface mx-auto grid w-full ${broadcast() ? "max-w-[760px] gap-4"
-        : "max-w-[836px] gap-6 rounded-2xl border border-border-soft p-5 md:p-9"}`}
+      {...liveStatusLocaleAttrs(locale)}
+      aria-label={words.surface}
+      class="live-broadcast-surface mx-auto flex max-h-[calc(100dvh-4rem)] w-full max-w-[760px] flex-col gap-8"
       data-live-broadcast
-      data-live-stage={broadcast() ? "" : undefined}
+      data-live-stage
       data-live-phase={phase()}
     >
-      <Show when={broadcast()} fallback={heading()}>
-        <header class="flex items-center gap-3">
-          {closeButton()}
-          <Type as="h2" class="sr-only" variant="h2">Live</Type>
-        </header>
-      </Show>
-      <Show when={setupAdvisory()}>
-        {(message) => (
-          <div role="status" class="grid gap-2">
-            <FormNote tone="warning">{message()}</FormNote>
-          </div>
-        )}
-      </Show>
-      <Show when={error()}>{(message) => warning(message())}</Show>
-      {liveStatus()}
-      {desktopCamera()}
-      <Show when={!broadcast()}>
-        <div class="flex justify-end gap-3 border-t border-border-soft pt-5">
-          <Button disabled={busy()} onClick={(event) => close(event.currentTarget)} type="button" variant="outline">Cancel</Button>
-          {goLiveAction(false)}
+      <div class="grid shrink-0 gap-1">
+        <h1 class="break-words text-3xl font-semibold leading-9 tracking-[-0.025em]">{name()}</h1>
+        {standing()}
+      </div>
+      <Show when={error() || setupAdvisory()}>
+        <div class="grid shrink-0 gap-2">
+          <Show when={setupAdvisory()}>{(message) => warning(message(), "status")}</Show>
+          <Show when={error()}>{(message) => warning(message())}</Show>
         </div>
       </Show>
+      {liveStatus()}
+      <div class="grid aspect-video min-h-32 w-full shrink place-items-center [container-type:size]">
+        <div class="relative aspect-video w-[min(100cqw,calc(100cqh*16/9))] overflow-hidden rounded-xl bg-neutral-900">
+          <video autoplay class="absolute inset-0 h-full w-full object-cover" muted playsinline ref={setVideoElement} />
+          <div class="absolute start-4 top-4">{runningTime()}</div>
+          {reconnectingMark()}
+          <div class="absolute inset-x-4 bottom-4 z-20">{switchLine()}</div>
+        </div>
+      </div>
+      <div class="flex shrink-0 items-center justify-between gap-3 border-t border-border-soft pt-5">
+        {micButton(false)}
+        <Show when={broadcast()} fallback={
+          <div class="flex gap-3">
+            <Button disabled={busy()} onClick={(event) => close(event.currentTarget)} size="lg" type="button" variant="outline">{words.cancel}</Button>
+            {goLiveAction(false)}
+          </div>
+        }>
+          {endLiveAction(false)}
+        </Show>
+      </div>
     </section>
   );
 
@@ -1002,13 +1079,16 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
         <Match when={interrupted()}>
           {(ending) => (
             <div data-live-broadcasting class="w-full">
-              <LiveEnding {...ending()} action="End live" onAction={() => void endLive()} onClose={close}
+              {/* This page can replace the camera under a finger that was on its
+                  End live, so only an end that was chosen before is not asked again. */}
+              <LiveEnding {...ending()} action={words.endLive} locale={locale} onClose={close}
+                onAction={() => cause() === "end" ? void endLive() : askToEnd()}
                 phase={phase()} phone={phone()} />
             </div>
           )}
         </Match>
         <Match when={phase() === "ending"}>
-          <LiveEnding line="Keep this page open." onClose={close} phase={phase()} phone={phone()} title="Ending live" tone="wait" />
+          <LiveEnding line={words.keepOpen} locale={locale} onClose={close} phase={phase()} phone={phone()} title={words.ending} tone="wait" />
         </Match>
         <Match when={ended()}>
           {(state) => (
@@ -1067,9 +1147,10 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       </Switch>
       <Modal open={confirmEnd()} onOpenChange={setConfirmEnd}>
         <ModalContent
-          aria-label="End live?"
+          aria-label={words.askEnd}
+          dir={liveStatusLocaleAttrs(locale).dir}
           hideCloseButton
-          class="grid gap-5 rounded-t-[var(--radius-sheet)] p-6 pb-[calc(env(safe-area-inset-bottom)+1.5rem)] sm:max-w-[440px] sm:rounded-[var(--radius-xl)]"
+          class="rounded-t-[var(--radius-sheet)] p-6 pb-[calc(env(safe-area-inset-bottom)+1.5rem)] sm:max-w-[440px] sm:rounded-[var(--radius-xl)]"
           onCloseAutoFocus={(event) => {
             if (closeTrigger?.isConnected && !closeTrigger.disabled) {
               event.preventDefault();
@@ -1077,25 +1158,27 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
             }
           }}
         >
-          <ModalHeader class="max-sm:pe-0 max-sm:text-center">
-            <ModalTitle>End live?</ModalTitle>
-            <ModalDescription>
-              {phase() === "interrupted" && unacknowledged.size > 0 ? "This sends the rest of the recording."
-                : cause() === "end" ? "The end isn’t confirmed yet."
-                : "It stops for everyone."}
-            </ModalDescription>
-          </ModalHeader>
-          {/* Keep going comes first, so opening this never puts focus on End live. */}
-          <div class="flex flex-col-reverse gap-3 sm:flex-row sm:justify-end">
-            <Button class="max-sm:h-12 max-sm:w-full" type="button" variant="outline" onClick={() => setConfirmEnd(false)}>
-              {phase() === "interrupted" ? "Cancel" : "Keep going"}
-            </Button>
-            <Button class="max-sm:h-12 max-sm:w-full" type="button" variant="destructive" disabled={busy()} onClick={() => {
-              setConfirmEnd(false);
-              void endLive();
-            }}>
-              End live
-            </Button>
+          <div class="grid gap-5" lang={locale}>
+            <ModalHeader class="max-sm:pe-0 max-sm:text-center">
+              <ModalTitle>{words.askEnd}</ModalTitle>
+              <ModalDescription>
+                {phase() === "interrupted" && unacknowledged.size > 0 ? words.sendsRest
+                  : cause() === "end" ? words.unconfirmed
+                  : words.forEveryone}
+              </ModalDescription>
+            </ModalHeader>
+            {/* Cancel comes first, so opening this never puts focus on End live. */}
+            <div class="flex flex-col-reverse gap-3 sm:flex-row sm:justify-end">
+              <Button class="max-sm:w-full" size="lg" type="button" variant="outline" onClick={() => setConfirmEnd(false)}>
+                {words.cancel}
+              </Button>
+              <Button class="max-sm:w-full sm:min-w-[120px]" size="lg" type="button" variant="destructive" disabled={busy()} onClick={() => {
+                setConfirmEnd(false);
+                void endLive();
+              }}>
+                {words.endLive}
+              </Button>
+            </div>
           </div>
         </ModalContent>
       </Modal>

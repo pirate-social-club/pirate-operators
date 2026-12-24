@@ -157,7 +157,7 @@ test("closing leaves at once before singing and asks first during it", async () 
   await vi.waitFor(() =>
     expect(dialog()?.textContent).toContain("Stop singing?"),
   );
-  button(dialog()!, "Keep singing")!.click();
+  button(dialog()!, "Cancel")!.click();
   await vi.waitFor(() => expect(dialog()).toBeNull());
   expect(onExit).toHaveBeenCalledTimes(1);
 

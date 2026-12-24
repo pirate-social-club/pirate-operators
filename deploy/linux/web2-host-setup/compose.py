@@ -69,7 +69,7 @@ class ComposeSteps(WriterSteps):
         said = []
         if hns:
             said.append(f"Point the A record of {hns['name']} at this server. " + (
-                "The copy did not have its key, so setup made a new one: publish the new TLSA record as well."
+                "The copy has no key that fits its certificate, so setup made a new one: publish the new TLSA record as well."
                 if hns["newKey"] else "Its key is the old one, so leave the TLSA record as it is."))
         if now["ens"]:
             same = ens and ens.get("publishedRootCid") == mirror["rootCid"]

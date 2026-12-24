@@ -562,9 +562,19 @@ test(
 
       // Condition 2: unsupported/unreproducible grader revision fails closed
       // with study_grader_revision_unsupported and writes no cached result.
-      // f.start(other) binds studyV5PrivateBinding:<lessonId> without spending speech budget.
+      // The first Record binds studyV5PrivateBinding:<lessonId> without spending speech budget.
       const other = await f.login(6);
       const started2 = await f.start(other);
+      assert.equal(
+        (
+          await f.post(
+            `/api/study/lessons/${started2.lesson.lessonId}/attempts`,
+            { presentationNumber: 1, takeNumber: 1 },
+            other,
+          )
+        ).status,
+        200,
+      );
       const bindingKey = "studyV5PrivateBinding:" + started2.lesson.lessonId;
       const bound2 = f.store.get<StudyPrivateV5Binding>(bindingKey);
       assert.ok(bound2);
