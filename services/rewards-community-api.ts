@@ -146,7 +146,7 @@ export async function rewardsCommunityApi(
   // A win is worth showing without its song when the songs cannot be read.
   const titled = async (credits: RewardCredit[]): Promise<RewardCredit[]> => {
     if (!credits.length) return credits;
-    const songs = await songsOf(credits.map((credit) => credit.song_key)).catch(() => []);
+    const songs = await songsOf(credits.flatMap((credit) => credit.song_key ?? [])).catch(() => []);
     return credits.map((credit) => ({
       ...credit,
       song_title: songs.find((s) => s.songKey === credit.song_key)?.title ?? null,

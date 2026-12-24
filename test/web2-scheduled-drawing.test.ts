@@ -465,6 +465,7 @@ test("a drawing runs for a song that a hundred newer ones pushed out of the list
   await f.schedule();
   assert.equal(await f.one("SELECT state AS v FROM reward_offers"), "open");
 
+  f.at(f.opensAt);
   // The song's own page shows the prize, and the operator reads its title.
   const { offers } = await f.read("/api/rewards/offers") as { offers: { postId: string | null }[] };
   assert.deepEqual(offers.map((offer) => offer.postId), [older.postId]);
