@@ -1,7 +1,7 @@
 // Every state of every post, with the network replacing its block in each.
 //
-// The posts run one after another on one site and with one publisher, so each
-// also proves that the one before it did not keep the next from posting.
+// The posts of one kind run one after another on one site and with one publisher,
+// so each also proves that the one before it did not keep the next from posting.
 //
 // Ways this can fail:
 // - a post that the network left out never comes back, comes back with other
@@ -44,7 +44,8 @@ type Video = {
 const replayOf = (operation: Operation): Replay => JSON.parse(operation.prepared_json).replay;
 
 async function site(t: TestContext) {
-  const f = await web2FirstSongFixture({ http: true, localStorage: true, authorizationVersion: 2, nativeOriginal: true, song: clipSong, allowsDerivatives: true });
+  const f = await web2FirstSongFixture({ http: true, localStorage: true, authorizationVersion: 2, nativeOriginal: true, song: clipSong, allowsDerivatives: true,
+    limits: { songs: 30, pinAdds: 300, pinBytes: String(1024 ** 3), recognitionRequests: 300, postFeeWei: "9000000000000000" } });
   t.after(f.close);
   const said: string[] = [];
   t.mock.method(console, "warn", (line: unknown) => { said.push(String(line)); });
@@ -71,7 +72,7 @@ async function site(t: TestContext) {
       if (await over()) return;
       await minutesPass();
       errors = await communityScheduled(env).then(() => [], (error: unknown) =>
-        (error instanceof AggregateError ? error.errors : [error]).map((each) => (each instanceof Error ? each.stack : String(each))?.slice(0, 500)));
+        (error instanceof AggregateError ? error.errors : [error]).map((each) => String(each instanceof Error ? each.stack : each).slice(0, 500)));
       const jobs = waiting.splice(0);
       if (!quiet) for (const job of jobs) await deliver(job);
       await mine("0x40");
@@ -108,14 +109,14 @@ async function site(t: TestContext) {
   };
   const stopped = new Error("this is the state");
   type SongState = "sent and not confirmed" | "catalogue entry not asked for" | "catalogue silent" | "stopped before the last write" | "published";
-  const song = async (state: SongState, before = mark) => {
+  const song = async (state: SongState) => {
     let id = "", snapshot: unknown;
     const run = f.publish(author, {
       stopWhenPostUnconfirmed: state === "sent and not confirmed",
       async deliver(job, work) {
         id = job;
         if (await phase(job) === "publication" && snapshot === undefined) {
-          snapshot = await before();
+          snapshot = await mark();
           if (state === "sent and not confirmed") chain.dropNextBroadcast();
         }
         if (await phase(job) === "catalog_confirm" && state === "catalogue entry not asked for") throw stopped;
@@ -217,87 +218,15 @@ async function site(t: TestContext) {
 
 const songStates = ["sent and not confirmed", "catalogue entry not asked for", "catalogue silent", "stopped before the last write", "published"] as const;
 
-test("every post that the network left out or moved comes to its end", { timeout: 900_000 }, async (t) => {
-  const s = await site(t), { chain } = s;
-  const back = async (hash: Hex) => (await s.receipt(hash))?.status === "success";
-  for (const state of songStates) {
-    const { id, hash, raw, ...first } = await s.song(state), open = state === "sent and not confirmed";
-    let { snapshot } = first;
-    const again = async () => {
-      await s.undo(snapshot);
-      assert.equal(await s.receipt(hash), null);
-      if (!open) assert.equal((await s.view(id)).phase, "publication", `${state}: its author does not read that it is posted`);
-      snapshot = await s.mark();
-    };
-    if (!open) {
-      await again();
-      await s.settle(`${state}, lost`, () => back(hash), true);
-      await again();
-      s.restart();
-      await s.settle(`${state}, lost before a restart`, () => back(hash), true);
-      await again();
-    }
-    // At last the network itself puts it into another block.
-    if (state !== "sent and not confirmed") await s.include(raw);
-    await s.mine();
-    if (state === "published") await s.settle(`${state}, moved`, async () =>
-      JSON.parse((await s.operation(id)).result_json).blockHash === (await s.receipt(hash))!.blockHash);
-    await s.settle(state, async () => await s.phase(id) === "published");
-    await s.settle(`${state}, its receipt`, async () =>
-      (await s.operation(id)).actual === String((await s.receipt(hash))!.gasUsed * (await s.receipt(hash))!.effectiveGasPrice), true);
-    await s.published(id);
-  }
-
-  for (const state of ["sent", "shown"] as const) {
-    const id = await s.unposted();
-    let snapshot = await s.mark();
-    if (state === "sent") chain.dropNextBroadcast();
-    await s.show(id);
-    const { hash } = { hash: replayOf((await s.video(id)).videoPost!.operation!).transactionHash };
-    for (const restarted of state === "sent" ? [false] : [false, true]) {
-      await s.undo(snapshot);
-      snapshot = await s.mark();
-      if (restarted) s.restart();
-      await s.settle(`a video that was ${state}`, async () => await back(hash) && (await s.video(id)).state === "ready");
-    }
-    assert.equal(await s.revision(id), 1n);
-  }
-
-  for (const [state, both, dropped] of [
-    ["its removal sent", false, true], ["its removal finished", false, false],
-    ["video and removal lost, removal sent", true, true], ["video and removal lost, removal finished", true, false],
-  ] as const)
-    for (const restarted of [false, true]) {
-      const id = await s.unposted();
-      let snapshot = await s.mark();
-      await s.show(id);
-      if (!both) snapshot = await s.mark();
-      if (dropped) chain.dropNextBroadcast();
-      await s.withdraw(id);
-      // The first sweep sends the removal, and the next one confirms it.
-      if (!dropped) await s.settle(`${state}: at first`, async () => (await s.video(id)).videoPost!.removed);
-      await s.undo(snapshot);
-      if (restarted) s.restart();
-      await s.settle(state, async () => await s.revision(id) === 2n && (await s.video(id)).videoPost!.removed);
-      assert.equal((await s.video(id)).videoPost!.hideHistory, undefined, "nothing was signed again");
-    }
-
-  for (const confirmed of [false, true]) {
-    let snapshot = await s.mark();
-    const { id, hash } = await s.dance(confirmed);
-    for (const restarted of [false, true]) {
-      await s.undo(snapshot);
-      snapshot = await s.mark();
-      if (restarted) s.restart();
-      await s.settleDance("a Dance command", async () => await back(hash) && await s.danceState(id) === "latest");
-    }
-  }
+type Site = Awaited<ReturnType<typeof site>>;
+const back = async (s: Site, hash: Hex) => (await s.receipt(hash))?.status === "success";
+/** Nothing is left behind, and nothing holds up the next post. */
+const ended = async (s: Site) => {
   await s.quiet();
   assert.equal(await s.phase((await s.song("published")).id), "published", "and the next song is posted");
-});
-
-test("every post that the contract refuses in its new block comes to its end", { timeout: 900_000 }, async (t) => {
-  const s = await site(t), { chain, client } = s;
+};
+function approvals(s: Site) {
+  const { chain, client } = s;
   let activation: Hex | undefined;
   /** The owner's next approval. The post after it is signed for it. */
   const approve = async () => {
@@ -318,8 +247,104 @@ test("every post that the contract refuses in its new block comes to its end", {
     await s.mine();
     chain.releaseSafe();
   };
+  return { approve, refuse };
+}
+
+test("a song that the network left out or moved comes to its end", { timeout: 600_000 }, async (t) => {
+  const s = await site(t), { chain } = s;
+  for (const state of songStates) {
+    const { id, hash, raw, ...first } = await s.song(state), open = state === "sent and not confirmed";
+    let { snapshot } = first;
+    const again = async () => {
+      await s.undo(snapshot);
+      assert.equal(await s.receipt(hash), null);
+      if (!open) assert.equal((await s.view(id)).phase, "publication", `${state}: its author does not read that it is posted`);
+      snapshot = await s.mark();
+    };
+    if (!open) {
+      await again();
+      await s.settle(`${state}, lost`, () => back(s, hash), true);
+      await again();
+      s.restart();
+      await s.settle(`${state}, lost before a restart`, () => back(s, hash), true);
+      await again();
+    }
+    // At last the network itself puts it into another block.
+    if (state !== "sent and not confirmed") await s.include(raw);
+    await s.mine();
+    if (state === "published") await s.settle(`${state}, moved`, async () =>
+      JSON.parse((await s.operation(id)).result_json).blockHash === (await s.receipt(hash))!.blockHash);
+    await s.settle(state, async () => await s.phase(id) === "published");
+    await s.settle(`${state}, its receipt`, async () =>
+      (await s.operation(id)).actual === String((await s.receipt(hash))!.gasUsed * (await s.receipt(hash))!.effectiveGasPrice), true);
+    await s.published(id);
+  }
+  await ended(s);
+});
+
+test("a video that the network left out comes to its end", { timeout: 600_000 }, async (t) => {
+  const s = await site(t), { chain } = s;
+  for (const state of ["sent", "shown"] as const) {
+    const id = await s.unposted();
+    let snapshot = await s.mark();
+    if (state === "sent") chain.dropNextBroadcast();
+    await s.show(id);
+    const { hash } = { hash: replayOf((await s.video(id)).videoPost!.operation!).transactionHash };
+    for (const restarted of state === "sent" ? [false] : [false, true]) {
+      await s.undo(snapshot);
+      snapshot = await s.mark();
+      if (restarted) s.restart();
+      await s.settle(`a video that was ${state}`, async () => await back(s, hash) && (await s.video(id)).state === "ready");
+    }
+    assert.equal(await s.revision(id), 1n);
+  }
+  await ended(s);
+});
+
+test("a removal that the network left out comes to its end", { timeout: 600_000 }, async (t) => {
+  const s = await site(t), { chain } = s;
+  for (const [state, both, dropped] of [
+    ["its removal sent", false, true], ["its removal finished", false, false],
+    ["video and removal lost, removal sent", true, true], ["video and removal lost, removal finished", true, false],
+  ] as const)
+    for (const restarted of [false, true]) {
+      const id = await s.unposted();
+      let snapshot = await s.mark();
+      await s.show(id);
+      if (!both) snapshot = await s.mark();
+      if (dropped) chain.dropNextBroadcast();
+      await s.withdraw(id);
+      // The first sweep sends the removal, and the next one confirms it.
+      if (!dropped) await s.settle(`${state}: at first`, async () => (await s.video(id)).videoPost!.removed);
+      await s.undo(snapshot);
+      if (restarted) s.restart();
+      await s.settle(state, async () => await s.revision(id) === 2n && (await s.video(id)).videoPost!.removed);
+      assert.equal((await s.video(id)).videoPost!.hideHistory, undefined, "nothing was signed again");
+    }
+  await ended(s);
+});
+
+test("a Dance command that the network left out comes to its end", { timeout: 600_000 }, async (t) => {
+  const s = await site(t);
+  for (const confirmed of [false, true]) {
+    let snapshot = await s.mark();
+    const { id, hash } = await s.dance(confirmed);
+    for (const restarted of [false, true]) {
+      await s.undo(snapshot);
+      snapshot = await s.mark();
+      if (restarted) s.restart();
+      await s.settleDance("a Dance command", async () => await back(s, hash) && await s.danceState(id) === "latest");
+    }
+  }
+  await ended(s);
+});
+
+test("a song that the contract refuses in its new block comes to its end", { timeout: 600_000 }, async (t) => {
+  const s = await site(t);
+  const { approve, refuse } = approvals(s);
   for (const [index, state] of songStates.entries()) {
-    const { id, snapshot, raw } = await s.song(state, approve);
+    // Before the song: one that is not signed yet ends when the approval arrives.
+    const snapshot = await approve(), { id, raw } = await s.song(state);
     await refuse(snapshot, [raw]);
     if (state !== "sent and not confirmed") assert.equal((await s.view(id)).phase, "publication", state);
     if (index % 2) s.restart();
@@ -329,7 +354,11 @@ test("every post that the contract refuses in its new block comes to its end", {
     const { status, fee, actual } = await s.operation(id), { gasUsed, effectiveGasPrice } = (await s.receipt(keccak256(raw)))!;
     assert.deepEqual([status, fee, actual], ["failed", "settled", (gasUsed * effectiveGasPrice).toString()], state);
   }
+  await ended(s);
+});
 
+test("a video that the contract refuses in its new block comes to its end", { timeout: 600_000 }, async (t) => {
+  const s = await site(t), { approve, refuse } = approvals(s);
   for (const state of ["sent", "shown", "removal sent", "removed"] as const) {
     const id = await s.unposted(), snapshot = await approve();
     if (state === "sent") chain.dropNextBroadcast();
@@ -342,7 +371,11 @@ test("every post that the contract refuses in its new block comes to its end", {
     assert.equal((await s.video(id)).state, hide ? "withdrawn" : "expired");
     assert.equal(await s.revision(id).catch(() => 0n), 0n);
   }
+  await ended(s);
+});
 
+test("a removal that the contract refuses in its new block comes to its end", { timeout: 600_000 }, async (t) => {
+  const s = await site(t), { approve, refuse } = approvals(s);
   // Only the removal is refused: the video is still there and has to go.
   for (const finished of [false, true]) {
     const id = await s.unposted();
@@ -356,7 +389,11 @@ test("every post that the contract refuses in its new block comes to its end", {
     await s.settle("a refused removal", async () => await s.revision(id) === 2n && (await s.video(id)).videoPost!.removed);
     assert.deepEqual((await s.video(id)).videoPost!.hideHistory?.map(({ reason }) => reason), ["reverted"]);
   }
+  await ended(s);
+});
 
+test("a Dance command that the contract refuses in its new block comes to its end", { timeout: 600_000 }, async (t) => {
+  const s = await site(t), { chain } = s;
   for (const confirmed of [false, true]) {
     const snapshot = await s.mark(), { id, raw } = await s.dance(confirmed);
     await s.undo(snapshot);
@@ -367,6 +404,5 @@ test("every post that the contract refuses in its new block comes to its end", {
     chain.releaseSafe();
     await s.settleDance("a refused Dance command", async () => await s.danceState(id) === "canceled");
   }
-  await s.quiet();
-  assert.equal(await s.phase((await s.song("published")).id), "published", "and the next song is posted");
+  await ended(s);
 });
