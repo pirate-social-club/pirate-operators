@@ -1539,18 +1539,39 @@ test("a live whose upload was refused for good offers Resume at once, beside End
   expect(phase()).toBe("interrupted");
 });
 
-test("a live that nobody could see yet offers only End live after its upload stopped", async () => {
-  const ui = await mountMobileLive({
-    active: async () => null, resume: unavailable,
-    startCapture: async () => ({
-      error: Promise.reject(new LiveUploadRejected(400)), uploadedPaths: () => ["init.m4s"], bytesUploaded: () => 0,
-      encoderStoppedAtMs: () => undefined, stop: async () => {}, cancel: async () => {}, replaceVideoTrack: async () => {},
-    }),
-  }, sampleSetup);
-  await advance();
+test("Resume waits until the server names the stopped live, even with its first playlist taken", async () => {
+  const active = vi.fn<NonNullable<LiveBroadcastPorts["active"]>>(async () => null);
+  // The capture's first live.m3u8 has its 201, but nothing of it is confirmed.
+  const ui = await mountMobileLive({ active, resume: unavailable }, sampleSetup);
+  ui.failUpload(new LiveUploadRejected(400));
+  await advance(5_000);
   expect(ui.host.textContent).toContain("Live stopped");
   expect(ui.host.textContent).not.toContain("Resume");
   expect(ui.endButton()).toBeTruthy();
+  active.mockResolvedValue({ id: "another", title: "Another", revision: 3, interrupted: true });
+  await advance(2_000);
+  expect(ui.host.textContent).not.toContain("Resume");
+  active.mockResolvedValue({ id: sampleBroadcast.id, title: sampleBroadcast.title, revision: 3, interrupted: true });
+  await advance(2_000);
+  expect(ui.host.textContent).toContain("Resume live");
+  expect(ui.endButton()).toBeTruthy();
+});
+
+test("a resume that comes too late never offers Go live with the same setup", async () => {
+  const active = vi.fn<NonNullable<LiveBroadcastPorts["active"]>>(async () => null);
+  const goLive = vi.fn(async () => ({ setup: sampleSetup, broadcast: sampleBroadcast }));
+  const ui = await mountMobileLive({ active, resume: unavailable, goLive }, sampleSetup);
+  const button = (label: string) => [...ui.host.querySelectorAll("button")].find(b => b.textContent?.trim() === label);
+  active.mockResolvedValue({ id: sampleBroadcast.id, title: sampleBroadcast.title, revision: 3, interrupted: true });
+  ui.failUpload(new LiveUploadRejected(400));
+  await advance();
+  active.mockResolvedValue(null);
+  button("Resume live")!.click();
+  await advance(5_000);
+  expect(button("Go live")).toBeUndefined();
+  expect(button("Resume live")?.disabled).toBe(true);
+  expect(ui.host.textContent).toContain("This live can’t be resumed.");
+  expect(goLive).toHaveBeenCalledTimes(1);
 });
 
 test("a server that fills up during a live says so and ends it, with nothing left to press", async () => {

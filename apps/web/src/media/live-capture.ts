@@ -199,12 +199,17 @@ export async function startLiveCapture(
     return wait;
   };
   let alarm: (() => void) | undefined;
-  /** Since when the server has refused every playlist. */
-  let refusedAtMs: number | undefined;
+  /** Runs while the server refuses every playlist, and counts only time the page ran. */
+  let refusal: { over: boolean; stop: () => void } | undefined;
+  const startRefusal = () => {
+    const counted = { over: false, stop: deadline(budgetMs, () => { counted.over = true; }) };
+    return counted;
+  };
   let closeOnFailure: (() => void) | undefined;
   const interrupt = (error: Error) => {
     if (canceled || live.signal.aborted) return;
     alarm?.();
+    refusal?.stop();
     // The server stayed full for as long as any other fault may last.
     const full = [...pending].find(part => part.full)?.full;
     if (full && !(error instanceof LiveUploadRejected)) error = rejectedUpload ??= full;
@@ -252,7 +257,8 @@ export async function startLiveCapture(
         if (part.path === "init.m4s") initAck = true;
         if (part.path === "live.m3u8") {
           published = part.through;
-          refusedAtMs = undefined;
+          refusal?.stop();
+          refusal = undefined;
         }
         uploaded.push(part.path);
         bytes += part.body.byteLength;
@@ -267,7 +273,7 @@ export async function startLiveCapture(
           // The next playlist names everything this one does. Go on with it, and
           // stop only when the server takes none of them for as long as any fault may last.
           if (part.path === "live.m3u8" && encoderStoppedAtMs === undefined &&
-              Date.now() - (refusedAtMs ??= Date.now()) < budgetMs) {
+              !(refusal ??= startRefusal()).over) {
             pending.delete(part);
             // Nothing is waiting any more, so no time may run out either.
             if (!pending.size && !held) {
@@ -656,6 +662,7 @@ export async function startLiveCapture(
   let sealing: Promise<void> | undefined;
   const seal = async () => {
     alarm?.();
+    refusal?.stop();
     encoderStoppedAtMs = Date.now();
     videoClosed = true;
     activeReader?.detach();
@@ -761,6 +768,7 @@ export async function startLiveCapture(
       held = undefined;
       pending.clear();
       alarm?.();
+      refusal?.stop();
       endBackoffs();
       canceling ??= (async () => {
         let timer!: ReturnType<typeof setTimeout>;
