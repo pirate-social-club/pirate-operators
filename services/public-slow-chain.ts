@@ -12,8 +12,8 @@ type DirectoryRead = Pick<
   "config" | "configurationEvidence" | "eligibility"
 >;
 
-/** For public reading, for removals and for a broadcast that already runs. The
- * whole Directory read has passed and only its safe block is older than the
+/** For public reading, for removals, for a broadcast that already runs, for
+ * signing in and for private practice. The whole Directory read has passed and only its safe block is older than the
  * limit. That is a chain that is slow to confirm, and no refusal, if its newest
  * block is young and still names the very same configuration. A stopped chain,
  * another configuration and every other reason stay the refusal they are. */
@@ -98,6 +98,73 @@ export function runningBroadcast(request: Request) {
   return BROADCAST.some(([method, path]) => request.method === method && path.test(pathname));
 }
 
+const SONG = "0x[0-9a-f]{64}";
+const PRACTICE = [
+  // Signing in reads the member's own wallet and this server's database.
+  ["POST", /^\/api\/auth\/(?:challenge|verify)$/],
+  // What a page offers. Posting and prizes stay off in it (`onlySlow`).
+  ["GET", /^\/api\/capabilities$/],
+  ["GET", /^\/api\/study\/(?:song|lessons(?:\/.+)?)$/],
+  ["POST", /^\/api\/study\/lessons(?:\/.+)?$/],
+  ["GET", new RegExp(`^/api/public/posts/${SONG}/karaoke$`)],
+  ["GET", new RegExp(`^/api/karaoke/posts/${SONG}/instrumental$`)],
+  ["GET", /^\/(?:api\/karaoke\/)?attempt$/],
+  ["POST", /^\/api\/karaoke\/(?:tickets|history)$/],
+  ["GET", /^\/api\/dance\/(?:catalogue|reference|latest)$/],
+  ["GET", new RegExp(`^/api/dance/(?:songs|reviews)/${SONG}$`)],
+  ["GET", new RegExp(`^/api/dance/captures/${SONG}/(?:access|guide)$`)],
+  ["POST", /^\/api\/dance\/(?:captures|reviews)$/],
+  ["POST", new RegExp(`^/api/dance/reviews/${SONG}/withdraw$`)],
+] as const;
+const RECORDING = /^\/api\/media\/([a-f0-9-]{36})(?:\/(?:upload|playback|retry))?$/;
+
+/** What the request for a recording says, read from a copy of it. It is read at
+ * once and never waits for the other copy: a body given up in one of two copies
+ * ends only when the other is given up too. */
+async function intentOf(copy: Request): Promise<unknown> {
+  const reader = copy.body?.getReader(),
+    decoder = new TextDecoder();
+  let text = "",
+    total = 0;
+  for (;;) {
+    const part = await reader?.read();
+    if (!part || part.done) break;
+    if ((total += part.value.byteLength) > 8192) {
+      void reader!.cancel().catch(() => {});
+      return null;
+    }
+    text += decoder.decode(part.value, { stream: true });
+  }
+  return JSON.parse(text + decoder.decode());
+}
+
+/** Whether this request signs somebody in or belongs to private practice:
+ * Study, Karaoke, and a Dance take until somebody decides on it. Not named
+ * here: verdicts, the choice to publish, the queue and the switches of the
+ * community owner, and any video for the public. Every signed-in member may post
+ * those, so what the request or its stored row says it is for decides.
+ *
+ * Made before the request is answered, because its body can be read only once. */
+export function practising(request: Request, db: D1Database, communityId: string) {
+  const { pathname } = new URL(request.url),
+    { method } = request,
+    // The setup asks whether the site is complete, posting included.
+    setup = request.headers.has("X-Pirate-Setup-Nonce"),
+    reserving = method === "POST" && pathname === "/api/media"
+      ? intentOf(request.clone()).catch(() => null)
+      : undefined;
+  let answer: Promise<boolean> | undefined;
+  const ask = async () => {
+    if (setup) return false;
+    if (reserving)
+      return ((await reserving) as { purpose?: unknown } | null)?.purpose === "private-review";
+    const recording = RECORDING.exec(pathname)?.[1];
+    if (recording) return new MediaRepository(db, communityId).isPrivateRecording(recording);
+    return PRACTICE.some(([verb, path]) => method === verb && path.test(pathname));
+  };
+  return () => (answer ??= ask());
+}
+
 const PUBLIC_PATHS = new Set([
   "/.well-known/pirate-client.json",
   "/api/capabilities/opening",
@@ -126,9 +193,7 @@ export function publicPage(request: Request) {
   return PUBLIC_PATHS.has(pathname) || PUBLIC_RESOURCES.some((path) => path.test(pathname));
 }
 
-/** Whether this request only reads what everybody may see. Anything that is
- * not named here needs a young safe block: members' own work, posting, prizes,
- * payments and everything this server signs. */
+/** Whether this request only reads what everybody may see. */
 export async function publicReading(request: Request, db: D1Database, communityId: string) {
   if (request.method !== "GET" && request.method !== "HEAD") return false;
   if (publicPage(request)) return true;

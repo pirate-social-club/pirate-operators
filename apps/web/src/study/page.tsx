@@ -23,6 +23,7 @@ import {
   type StudyEnrollmentView,
 } from "../live/study-enrollment.ts";
 import { readableError } from "../ui/readable-error.ts";
+import { CHAIN_WAIT_MS, chainWaitWords, waitsForChain } from "../live/chain-wait.ts";
 
 export interface StudyPageProps {
   postId: string;
@@ -86,6 +87,7 @@ function OwnedStudyPage(props: StudyPageProps & { account: string }) {
   const actions = untrack(() => props.onLearningActions);
   const [client, setClient] = createSignal<StudyClient>();
   const [error, setError] = createSignal("");
+  const [chainWaits, setChainWaits] = createSignal(false);
   const [auth, setAuth] = createSignal(false);
   const [authMessage, setAuthMessage] = createSignal(
     "You were signed out. Sign in again.",
@@ -169,6 +171,7 @@ function OwnedStudyPage(props: StudyPageProps & { account: string }) {
     const revision = ++generation;
     clearActions();
     setError("");
+    setChainWaits(false);
     setClient(undefined);
     try {
       const song = await request<StudySong>(
@@ -195,6 +198,12 @@ function OwnedStudyPage(props: StudyPageProps & { account: string }) {
       );
     } catch (error) {
       if (!current() || generation !== revision) return;
+      if (waitsForChain(error)) {
+        setChainWaits(true);
+        setError(chainWaitWords().page);
+        setTimeout(() => { if (generation === revision) void load(); }, CHAIN_WAIT_MS);
+        return;
+      }
       // Opening only reads, so there is nothing to confirm.
       setError(
         (error as { code?: string }).code === "learning_response_uncertain"
@@ -301,7 +310,7 @@ function OwnedStudyPage(props: StudyPageProps & { account: string }) {
             fallback={<StudyLoading onExit={props.onExit} />}
           >
             <StudyRouteLoadFailureState
-              title="Couldn’t load this lesson"
+              title={chainWaits() ? chainWaitWords().title : "Couldn’t load this lesson"}
               description={error()}
               onRetry={() => void load()}
               onGoHome={props.onExit}

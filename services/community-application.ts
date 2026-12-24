@@ -217,7 +217,7 @@ import { clipRefusal, hasClips, publicClip, publicClipFeed, type ReusedClips } f
 import { keptSongProofs, type KeptSongProofs } from "./kept-song-proof.ts";
 import { keptAuthority, memberReading, reusedAuthority, type KeptAuthority } from "./member-reading.ts";
 import { retireCommunity } from "./public-result-local.ts";
-import { publicReading, requireOnlySlow, runningBroadcast, takingAway } from "./public-slow-chain.ts";
+import { practising, publicReading, requireOnlySlow, runningBroadcast, takingAway } from "./public-slow-chain.ts";
 import { createPublicResults, publicConfiguration, publicSongFeed } from "./public-song-feed.ts";
 import { saveCheckedState } from "./public-checked-state.ts";
 import { openCheckedState } from "./public-state-opening.ts";
@@ -1342,10 +1342,11 @@ export async function communityFetch(
     // Bind the verified activation before constructing the HTTP media factory.
     // Prizes, payouts and paying for a livestream wait for the safe block.
     const { pathname } = new URL(request.url);
+    const practice = practising(request, env.DB, deployment.directoryProfile.communityId);
     const base = provided ?? dependencies(businessEnv, timing,
       /^\/api\/(?:operator\/)?rewards(?:\/|$)/.test(pathname) ||
         (paidLiveSelected(businessEnv) && livePaymentPath(request.method, pathname)) ? "settled" : "included",
-      async () => takingAway(request) || runningBroadcast(request) ||
+      async () => takingAway(request) || runningBroadcast(request) || (await practice()) ||
         publicReading(request, env.DB, deployment.directoryProfile.communityId),
       keptAuthority(request));
     let actual = base;
@@ -2796,7 +2797,10 @@ async function communityFetchBusiness(
     if (request.method === "GET" && ["/api/capabilities", openingCapabilitiesPath].includes(url.pathname)) {
       // What a page needs to open: no chain read of its own, and nothing about
       // posting or money. Those stay off here until /api/capabilities says so.
-      const forOpening = url.pathname === openingCapabilitiesPath;
+      // The same while the chain is only slow: practice goes on, and the page
+      // is told to ask again for the rest.
+      const waiting = !!ports.onlySlow?.(),
+        forOpening = waiting || url.pathname === openingCapabilitiesPath;
       let releaseReady = false;
       const checkRelease = async () => {
         try {
@@ -2909,6 +2913,7 @@ async function communityFetchBusiness(
         upload: releaseReady,
         publication: releaseReady,
         policyVersion: config.policies.admission.version,
+        ...(waiting && url.pathname !== openingCapabilitiesPath ? { waiting: true as const } : {}),
       };
       return reply(capabilities);
     }
@@ -3385,7 +3390,8 @@ async function recoverLivePublications(env: CommunityEnv) {
     transport.close();
   }
 }
-/** Study recovery and Study Rewards of a Web2 community. */
+/** Study recovery and Study Rewards of a Web2 community. What counts for prizes
+ * waits for a young safe block, so it is left out while the chain is slow. */
 async function maintainWeb2Study(
   env: CommunityEnv,
   deployment: CommunityDeploymentProfile,
@@ -3399,6 +3405,7 @@ async function maintainWeb2Study(
       client:megaethReadClient(undefined,deployment.rpcUrl),profile:publicPostsProfile(deployment),
     },now:ports.now});
     if (
+      !ports.onlySlow?.() &&
       privatePractice.activities.study.kind === "private-v5" &&
       env.STUDY_RUNTIME === "private-v5" &&
       env.STUDY_PRIVATE_V5_PROFILE &&
@@ -3765,6 +3772,41 @@ async function maintainWeb2Rewards(
     ports.now,
   );
 }
+/** What needs no young safe block: this server's own records, for which the
+ * community's identity is enough, and the lessons members have begun. `lessons`
+ * finds nothing where not even a recent block could be read, and then only they
+ * wait. `posting` is the part of the clean-up that uses the owner's
+ * permission, and is left out without it. */
+async function maintainOwnRecords(
+  env: CommunityEnv,
+  deployment: CommunityDeploymentProfile,
+  { now }: Pick<CommunityDependencies, "now">,
+  run: ScheduledJobs["run"],
+  lessons: () => Promise<{ config: CommunityConfig; ports: CommunityDependencies } | undefined>,
+  posting?: () => Promise<unknown>,
+) {
+  const { communityId } = deployment.directoryProfile;
+  return [
+    ...await run("live_posts", () => recoverLivePublications(env)),
+    ...(await Promise.all([
+      run("replay_cleanup", () => cleanupExpiredLiveReplayMedia(env.DB, env.MEDIA, communityId, now)),
+      run("upload_cleanup", async () => {
+        const [sent, uploads] = await Promise.allSettled([
+          posting?.(),
+          cleanupUnfinishedUploads(env.DB, env.MEDIA, communityId, now),
+        ]);
+        if (sent.status === "rejected") throw sent.reason;
+        if (uploads.status === "rejected") throw uploads.reason;
+      }),
+      run("sign_in_cleanup", () => deleteOldSignIns(env.DB, now)),
+      (async () => [
+        ...await run("study_history", () => deleteExpiredStudyHistory(env.DB, communityId, now)),
+        ...await lessons().then((read) =>
+          read ? run("study", () => maintainWeb2Study(env, deployment, read.ports, read.config)) : []),
+      ])(),
+    ])).flat(),
+  ];
+}
 /** Each part stands alone: what fails or waits in one holds up no other. */
 async function maintainWeb2Community(
   env: CommunityEnv,
@@ -3808,32 +3850,19 @@ async function maintainWeb2Community(
       const runtime = await web2DanceRuntime(env, deployment, ports, config, provided).catch(() => null);
       await runtime?.requireSpace();
     }, () => ({ quick: 0, longestMs: 60_000 })),
-    (async () => [
-      ...await run("posts", async () => recoverCommunityJobs(env.DB, env.JOBS, ports.now?.(), installedPermissionValid(
-        env.OWNER_GRANT_JSON, env.OWNER_AUTHORIZATION_JSON, ports.now?.() ?? Date.now()))),
-      ...await run("live_posts", () => recoverLivePublications(env)),
-      ...(await Promise.all([
-        run("replay_cleanup", () => cleanupExpiredLiveReplayMedia(env.DB, env.MEDIA, config.communityId, ports.now)),
-        run("upload_cleanup", async () => {
-          const [files, uploads, cancels] = await Promise.allSettled([
-            removeEarlyPins(env.DB, () => firstSongRuntime(env, config, freshAuthority(ports, deployment), deployment).release, ports.now?.()),
-            cleanupUnfinishedUploads(env.DB, env.MEDIA, config.communityId, ports.now),
-            cancelEndedSongs(env.DB, () => ports.releaseRuntime?.(config) ?? firstSongRuntime(env, config, freshAuthority(ports, deployment), deployment), config, ports.now?.()),
-          ]);
-          if (cancels.status === "rejected") throw cancels.reason;
-          if (uploads.status === "rejected") throw uploads.reason;
-          if (files.status === "rejected") throw files.reason;
-        }),
-        run("sign_in_cleanup", () => deleteOldSignIns(env.DB, ports.now)),
-        (async () => [
-          ...await run("study_history", () => deleteExpiredStudyHistory(env.DB, config.communityId, ports.now)),
-          ...(await Promise.all([
-            run("study", () => maintainWeb2Study(env, deployment, ports, config)),
-            run("karaoke", () => alignWeb2Karaoke(env, deployment, ports, config)),
-          ])).flat(),
-        ])(),
-      ])).flat(),
-    ])(),
+    run("posts", async () => recoverCommunityJobs(env.DB, env.JOBS, ports.now?.(), installedPermissionValid(
+      env.OWNER_GRANT_JSON, env.OWNER_AUTHORIZATION_JSON, ports.now?.() ?? Date.now()))),
+    maintainOwnRecords(env, deployment, ports, run, async () => ({ config, ports }), async () => {
+      const runtime = () => ports.releaseRuntime?.(config) ??
+        firstSongRuntime(env, config, freshAuthority(ports, deployment), deployment);
+      const [files, cancels] = await Promise.allSettled([
+        removeEarlyPins(env.DB, () => firstSongRuntime(env, config, freshAuthority(ports, deployment), deployment).release, ports.now?.()),
+        cancelEndedSongs(env.DB, runtime, config, ports.now?.()),
+      ]);
+      if (cancels.status === "rejected") throw cancels.reason;
+      if (files.status === "rejected") throw files.reason;
+    }),
+    run("karaoke", () => alignWeb2Karaoke(env, deployment, ports, config)),
   ]);
   report([
     ...parts.flat(),
@@ -3865,16 +3894,28 @@ export async function communityScheduled(
       if (errors.length) throw errors[0];
     };
     const ports = provided??dependencies(env);
-    let config: CommunityConfig | undefined;
-    // Nothing starts without fresh authority, so this one is asked for again at
-    // once and for longer, and on every tick after that.
-    const authority = await run("authority", async () => {
-      const read = await freshAuthority(ports,deployment)();
+    const readWith = async (from: CommunityDependencies) => {
+      const read = await freshAuthority(from,deployment)();
       insist(read.schema === "pirate.community-config/4" && read.communityId === deployment.directoryProfile.communityId &&
         read.app.origin === deployment.origin, "community_configuration_changed", 503);
-      config = read;
-    }, () => urgent, 0);
-    if (!config) return report(authority);
+      return read;
+    };
+    let config: CommunityConfig | undefined;
+    // Nothing that posts, pays or decides starts without fresh authority, so
+    // this one is asked for again at once and for longer, and on every tick
+    // after that.
+    const authority = await run("authority", async () => { config = await readWith(ports); }, () => urgent, 0);
+    if (!config)
+      return report([
+        ...authority,
+        ...await maintainOwnRecords(env, deployment, ports, run, async () => {
+          if (provided) return undefined;
+          const practice = dependencies(env, undefined, "settled", async () => true);
+          // Why it cannot be read is told by the job above.
+          const read = await readWith(practice).catch(() => undefined);
+          return read && { config: read, ports: practice };
+        }),
+      ]);
     await maintainWeb2Community(env, deployment, ports, config, provided, run, report);
     return;
   }
@@ -4079,17 +4120,27 @@ export async function communityQueue(
   }
   let publication: FirstSongDriverPorts | undefined;
   let privateDance: CommunityPrivateDance | undefined;
+  const recordings = new MediaRepository(env.DB, deployment.directoryProfile.communityId);
   const publishedJobs: string[] = [];
   for (const message of batch.messages) {
     try {
       const job = message.body;
+      // A member's own Dance take goes on while the chain is only slow. It has
+      // reads of its own, so that nothing else in this batch stands on them.
+      const practice = web2 && !provided && job.kind === "community-media/1" &&
+        (await recordings.isPrivateRecording(job.mediaId));
+      const reads = practice
+        ? withWeb2Dance(env, deployment, queuePractice, dependencies(env, undefined, "settled", async () => true))
+        : ports;
+      let active = config;
       if (web2) {
-        config = await freshAuthority(ports,deployment)();
-        insist(config.schema === "pirate.community-config/4" && config.communityId === deployment.directoryProfile.communityId &&
-          config.app.origin === deployment.origin, "community_configuration_changed", 503);
+        active = await freshAuthority(reads,deployment)();
+        insist(active.schema === "pirate.community-config/4" && active.communityId === deployment.directoryProfile.communityId &&
+          active.app.origin === deployment.origin, "community_configuration_changed", 503);
+        if (!practice) config = active;
         publication = undefined;
       }
-      const activeConfig = config!;
+      const activeConfig = active!;
       if (job.kind === "community-media/1") {
         const web2PrivateDance =
           web2 &&
@@ -4103,24 +4154,26 @@ export async function communityQueue(
           "feature_unavailable",
           503,
         );
-        privateDance ??= await ports.privateDance?.(activeConfig);
+        const dance = practice
+          ? await reads.privateDance?.(activeConfig)
+          : (privateDance ??= await ports.privateDance?.(activeConfig));
         if (web2PrivateDance && !env.DANCE_PRODUCTION_INPUTS) {
           const activePractice = communityPrivatePractice(env, deployment);
           insist(
-            privateDance?.privateV2 &&
+            dance?.privateV2 &&
               activePractice?.activities.dance &&
-              privateDance.privateV2.policyHash ===
+              dance.privateV2.policyHash ===
                 activePractice.activities.dance.policyHash,
             "dance_private_v2_runtime_required",
             503,
           );
         }
         insist(
-          privateDance && privateDance.communityId === activeConfig.communityId,
+          dance && dance.communityId === activeConfig.communityId,
           "media_processor_unavailable",
           503,
         );
-        await privateDance.process(job);
+        await dance.process(job);
       } else {
         publication ??=
           ports.releaseRuntime?.(activeConfig) ??

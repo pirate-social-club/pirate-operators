@@ -2,9 +2,11 @@
 // routes and a local chain whose safe block stays behind. Guarded here: public
 // pages that close with an old safe block, one that stays open past a refusal
 // or on a chain that has stopped or is ahead of the clock, a kept answer that
-// outlives a refusal another page has met, a removal that has to wait, and a
-// sign-in, an upload, a signature, a new broadcast or private media that goes
-// on without a young safe block. A broadcast that runs already goes on.
+// outlives a refusal another page has met, a removal, a sign-in or a member's
+// own private take that has to wait, and an upload, a signature, a new broadcast
+// or a video for the public that goes on without a young safe block, also under
+// the name of a private take. A broadcast that runs already goes on. A scheduled
+// job that needs no chain must not wait for one that does.
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
@@ -77,18 +79,38 @@ test("public pages stay open while the chain is only slow, and nothing else does
         headers: { origin: deployment.origin, "content-type": "application/json", cookie: owner.cookie },
         body: JSON.stringify(body),
       }),
+    reserve = (purpose: string, extra: object = {}) =>
+      owner.write("/api/media", "POST", JSON.stringify({ purpose, ...extra }), { "content-type": "application/json" }),
     /** What needs a young safe block, and the error each one answers with. */
     strict = async () => {
       const answers = {
-        "sign-in": await post("/api/auth/challenge", { address: web2Owner.address }),
-        capabilities: await f.application.fetch("/api/capabilities"),
         "community record": await f.application.fetch("/.well-known/pirate-community.json"),
-        "private clip": await f.application.fetch(`/api/media/${hidden}/playback`, { headers: { cookie: owner.cookie } }),
+        "public video": await reserve("public-feed"),
+        "public video that also names a take": await reserve("public-feed", { note: "private-review" }),
+        "a request too long to be read": await reserve("private-review", { note: "x".repeat(9_000) }),
+        "public video again": await owner.write(`/api/media/${shown}/retry`, "POST", ""),
+        "a completeness check of the setup": await f.application.fetch("/api/capabilities",
+          { headers: { "X-Pirate-Setup-Nonce": "0".repeat(64) } }),
       };
       const errors: Record<string, string | undefined> = {};
       for (const [name, response] of Object.entries(answers))
         errors[name] = ((await response.json().catch(() => ({}))) as { error?: string }).error;
       return errors;
+    },
+    /** Signing in and a member's own practice, and the status of each. */
+    practice = async () => {
+      const signIn = await post("/api/auth/challenge", { address: web2Owner.address }),
+        capabilities = await f.application.fetch("/api/capabilities"),
+        clip = `/api/media/${hidden}/playback`,
+        own = await f.application.fetch(clip, { headers: { cookie: owner.cookie } }),
+        take = (await (await reserve("private-review")).json()) as { error?: string };
+      assert.notEqual((await f.application.fetch(clip)).status, 200, "a private take stays private");
+      assert.notEqual((await f.application.fetch(clip, { headers: { cookie: controller.cookie } })).status, 200);
+      return {
+        statuses: [signIn.status, capabilities.status, own.status],
+        take: take.error,
+        offers: (await capabilities.json()) as Record<string, unknown>,
+      };
     },
     refused = (errors: Record<string, string | undefined>) => {
       for (const [name, error] of Object.entries(errors))
@@ -104,6 +126,9 @@ test("public pages stay open while the chain is only slow, and nothing else does
     await saveCheckedState({ store: env.PUBLIC_RESULTS!, db, bucket: env.MEDIA, communityId }),
     "saved",
   );
+  const before = await practice();
+  assert.deepEqual(before.statuses, [200, 200, 200]);
+  assert.deepEqual([before.offers.upload, before.offers.publication, before.offers.waiting], [true, true, undefined]);
   await f.chain.holdSafe();
 
   for (const [name, seconds] of [["700 s", 700], ["several hours", 5 * 3_600]] as const)
@@ -124,7 +149,28 @@ test("public pages stay open while the chain is only slow, and nothing else does
       await db.prepare("UPDATE public_configurations SET revision=revision-1").run();
       restart();
       refused(await strict());
+      const slow = await practice();
+      assert.deepEqual(slow.statuses, before.statuses);
+      assert.equal(slow.take, before.take, "a private take is judged as before");
+      assert.deepEqual([slow.offers.upload, slow.offers.publication, slow.offers.waiting], [false, false, true]);
+      assert.notEqual(slow.offers.publicVideoPublishing, true);
+      assert.notEqual(slow.offers.rewards, true);
     });
+
+  await t.test("somebody signs in while it is slow", async () => {
+    const again = await f.login();
+    assert.equal((await f.application.fetch("/api/session", { headers: { cookie: again.cookie } })).status, 200);
+  });
+
+  await t.test("jobs that need no chain do not wait for it", async () => {
+    // Asked for above and never signed. A used one belongs to a session.
+    const count = async () =>
+      (await db.prepare("SELECT COUNT(*) AS n FROM login_challenges WHERE consumed=0").first<{ n: number }>())!.n;
+    await db.prepare("UPDATE login_challenges SET expires_at=? WHERE consumed=0").bind(Date.now() - 2 * 86_400_000).run();
+    assert.ok((await count()) > 0);
+    await assert.rejects(communityTick(env), /community_authority_unavailable/);
+    assert.equal(await count(), 0, "old sign-ins are deleted");
+  });
 
   // The row and the files are what a start on this server's own storage leaves.
   await t.test("a broadcast that runs already goes on, and no other starts", async () => {
@@ -203,6 +249,8 @@ test("public pages stay open while the chain is only slow, and nothing else does
     assert.ok((await statuses()).every((status) => status >= 500), "nor a node that does not have it yet");
     f.chain.lagCalls(false);
     refused(await strict());
+    const closed = await practice();
+    assert.deepEqual(closed.statuses, [503, 503, 503], "nor does practice go on with the old one");
     f.chain.releaseSafe();
     await f.chain.rpc("anvil_mine", ["0x80", "0x0"]);
     renewPolicy();

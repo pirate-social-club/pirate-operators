@@ -163,6 +163,14 @@ export class MediaRepository {
       .first();
     return !!row;
   }
+  /** A member's own Dance take, which nobody else may watch. */
+  async isPrivateRecording(id: string) {
+    const row = await this.db
+      .prepare("SELECT 1 AS found FROM community_media WHERE id=? AND community_id=? AND purpose='private-review'")
+      .bind(id, this.communityId)
+      .first();
+    return !!row;
+  }
   async get(id: string): Promise<MediaRecord> {
     const row = await this.db
       .prepare("SELECT body FROM community_media WHERE id=? AND community_id=?")

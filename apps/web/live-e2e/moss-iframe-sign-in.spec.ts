@@ -52,6 +52,8 @@ interface FixtureState {
   challengeAddresses?: string[];
   verifiedChallengeIds: string[];
   publicResultsOnCalls: number;
+  /** How often a sign-in is refused because the chain has not confirmed. */
+  waits?: number;
 }
 
 async function startLiveFixture(state: FixtureState) {
@@ -117,6 +119,11 @@ async function startLiveFixture(state: FixtureState) {
         pendingConnection: null,
         publicResults: state.publicResults ?? "unavailable",
       });
+    }
+    if (p === "/api/auth/challenge" && m === "POST" && state.waits) {
+      state.waits--;
+      await readBody(req);
+      return json(res, 503, { error: "community_authority_unavailable" });
     }
     if (p === "/api/auth/challenge" && m === "POST") {
       const { address } = JSON.parse((await readBody(req)).toString("utf8")) as { address: string };
@@ -408,6 +415,47 @@ test("desktop sign-in clicking inside real MOSS iframe completes on first click 
     await srv.close();
   }
 });
+
+// Ways this can fail: the member is told that sign-in failed, has to press
+// again, or cannot leave while it waits.
+for (const [query, title] of [["", "Waiting for the network"], ["?lang=ar", "في انتظار الشبكة"]] as const)
+  test(`sign-in waits for the chain and goes on by itself ${query}`, async ({ page }) => {
+    test.setTimeout(60_000);
+    const state: FixtureState = {
+      signedIn: false, challengeIds: [], verifiedChallengeIds: [], publicResultsOnCalls: 0, waits: 1,
+    };
+    const srv = await startLiveFixture(state);
+    await routeInteractiveMoss(page);
+    try {
+      await page.goto(`${srv.origin}/${query}#/`, { waitUntil: "domcontentloaded" });
+      const signIn = page.getByRole("button", { name: "Sign in", exact: true }).first(),
+        sheet = page.locator('[data-sign-in-state="waiting"]');
+      await signIn.click();
+      await clickMossButton(page, "#moss-connect");
+      await expect(sheet).toContainText(title);
+      if (query) await expect(sheet.locator('[dir="rtl"]').first()).toBeVisible();
+      // No press on this page: the wallet's own question comes by itself.
+      await expect(sheet).toHaveCount(0, { timeout: 20_000 });
+      await clickMossButton(page, "#moss-sign");
+      await expect.poll(() => state.verifiedChallengeIds).toEqual(["challenge-1"]);
+
+      if (!query) {
+        // Somebody who does not want to wait leaves, and nothing is signed.
+        state.signedIn = false;
+        state.waits = 1;
+        await page.reload();
+        await signIn.click();
+        await clickMossButton(page, "#moss-connect");
+        await expect(sheet).toContainText(title);
+        await page.keyboard.press("Escape");
+        await expect(sheet).toHaveCount(0);
+        await expect(signIn).toBeEnabled();
+        expect(state.challengeIds).toEqual(["challenge-1"]);
+      }
+    } finally {
+      await srv.close();
+    }
+  });
 
 /** This browser signed in here before with that account. */
 const signedInBefore = (page: Page, address: string) =>

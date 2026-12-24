@@ -1,5 +1,6 @@
 // Adopted from pirate-web-solid c7cb87835a1858a1955c820b03d566365e6d42db src/features/studying/studying-route-states.tsx; imports and Learning frame ownership changed.
 import { Show } from "solid-js";
+import { wordsAttrs } from "../../live-status-locale.ts";
 import { IconMusicNote, Spinner, Type } from "../../design-system.ts";
 import { ActivityProgressHeader } from "../../ui/activity-progress-header.tsx";
 import { ActivityFooter } from "../../ui/activity-footer.tsx";
@@ -70,11 +71,11 @@ export function StudyRouteLoadFailureState(props: StudyRouteLoadFailureStateProp
     >
       <div class="flex flex-1 flex-col items-center justify-center px-5 text-center">
         <div class="flex w-full max-w-[350px] flex-col items-center text-center">
-          <Type as="h1" class="text-xl" variant="h4">
+          <Type as="h1" class="text-xl" variant="h4" {...wordsAttrs(props.title)}>
             {props.title}
           </Type>
           <Show when={props.description}>
-            <Type as="p" class="mt-3 text-muted-foreground" variant="body">
+            <Type as="p" class="mt-3 text-muted-foreground" variant="body" {...wordsAttrs(props.description)}>
               {props.description}
             </Type>
           </Show>
