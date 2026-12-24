@@ -148,8 +148,10 @@ test("empty feed, outage distinction, publication reload, audio 206 play+seek, a
     }),
   ).toBeVisible();
   await expect(page.getByText("No posts in this community yet.")).toHaveCount(0);
-  const outageFeed = harness.requests.find((r) => r.pathname === "/api/feed");
-  expect(outageFeed?.status).toBe(503);
+  // The page says so at the first of its reads that fails, which may be another.
+  const feedRead = () => harness.requests.find((r) => r.pathname === "/api/feed");
+  await expect.poll(() => feedRead()?.status).toBe(503);
+  const outageFeed = feedRead();
   expect(outageFeed?.acao).toBe("*");
   expect(outageFeed?.acac).toBeNull();
   harness.setFeedOutage(false);
