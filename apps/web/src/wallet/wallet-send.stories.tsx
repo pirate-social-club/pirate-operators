@@ -235,7 +235,6 @@ export const InWallet: Story = {
   },
 };
 export const InWalletSent = answered("hosted-sent", "Sent", ["Done"]);
-export const InWalletDeclined = answered("hosted-declined", "Not sent", ["Try again", "Cancel"]);
 export const InWalletFailed = answered("hosted-failed", "Send failed", ["Try again", "Cancel"]);
 export const InWalletUnknown = answered("hosted-unknown", "Couldn’t confirm the send", ["Open wallet history"]);
 

@@ -299,7 +299,6 @@ export type WalletSendStoryScenario =
   | "unavailable-reload"
   | "hosted-details"
   | "hosted-sent"
-  | "hosted-declined"
   | "hosted-failed"
   | "hosted-unknown";
 
@@ -402,7 +401,6 @@ function buildSendRecord(
 const hostedAnswers: Partial<Record<WalletSendStoryScenario, HostedSendOutcome>> = {
   "hosted-details": { outcome: "unknown" },
   "hosted-sent": { outcome: "approved", hash: `0x${"5a".repeat(32)}`, receipt: "success" },
-  "hosted-declined": { outcome: "cancelled" },
   "hosted-failed": { outcome: "approved", hash: `0x${"5a".repeat(32)}`, receipt: "reverted" },
   "hosted-unknown": { outcome: "unknown" },
 };

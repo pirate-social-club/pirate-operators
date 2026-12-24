@@ -9,6 +9,9 @@ import {
 import { holdWallet, WalletBusyError } from "./wallet-lock.ts";
 
 export interface HostedSendOutcome extends RewardWalletOutcome {
+  /** Never "cancelled": the wallet answers that whenever its window closes, also
+   * while it sends or after it could not confirm a transfer. */
+  outcome: Exclude<RewardWalletOutcome["outcome"], "cancelled">;
   /** The wallet ended on another account, so nobody can say which one sent. */
   accountChanged?: true;
   /** What the receipt of an approved send says. Absent when it says neither. */
@@ -112,7 +115,7 @@ export async function sendHostedReward(
       expectedAccountVerified: true,
     });
     const outcome =
-      (parsed.outcome === "cancelled" && parsed.hash) ||
+      parsed.outcome === "cancelled" ||
       (parsed.outcome === "approved" && after !== "same")
         ? "unknown"
         : parsed.outcome;

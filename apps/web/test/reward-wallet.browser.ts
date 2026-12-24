@@ -417,8 +417,37 @@ test("a wallet that never answers can be left, and Send then says it was asked",
 // Ways one screen for every answer misled:
 // 1. A sent, declined or failed send all read "check your wallet".
 // 2. An answer that proves nothing is called sent or not sent.
-// 3. After a clear no, Send warns of a send that was never made.
-test("each answer of the wallet has its own screen, and only a clear one is called sent or not sent", async ({ page }) => {
+// 3. The wallet answers "cancelled" when its window closes, also in the middle of
+//    sending. Called "not sent", with Try again, that pays twice.
+// 4. The next Send then no longer says to check the earlier one.
+test("a wallet closed in the middle of sending is not called declined, and the next Send says to check it", async ({ page }) => {
+  const errors = await fixture(page);
+  const dialog = page.getByRole("dialog", { name: "Send test USDm" });
+  const send = page.getByRole("button", { name: "Send", exact: true });
+  await page.evaluate(() => localStorage.setItem("fixture_sdk_status", "closed-while-sending"));
+  await send.click();
+  await dialog.getByRole("button", { name: "Continue in wallet", exact: true }).click();
+  await expect(dialog.getByRole("heading", { name: "Waiting for your wallet", exact: true })).toBeVisible();
+  await expect.poll(() => page.evaluate(() => "closeWallet" in window)).toBe(true);
+  await page.evaluate(() => {
+    localStorage.setItem("fixture_balance", "10000000000000000");
+    (window as unknown as { closeWallet(): void }).closeWallet();
+  });
+  await expect(dialog.getByRole("heading", { name: "Couldn’t confirm the send", exact: true })).toBeVisible();
+  await expect(dialog.getByText("Check your wallet before you send again.", { exact: true })).toBeVisible();
+  await expect(dialog.getByText(/Not sent|declined/)).toHaveCount(0);
+  await expect(dialog.getByRole("button", { name: "Try again" })).toHaveCount(0);
+  await expect(dialog.getByRole("button", { name: "Open wallet history", exact: true })).toBeEnabled();
+  await dialog.getByRole("button", { name: "Close", exact: true }).first().click();
+  // The money did leave.
+  await expect(page.getByText("$0.01", { exact: true }).first()).toBeVisible();
+  await page.reload();
+  await send.click();
+  await expect(dialog.getByText(/^You asked your wallet to send at .*\. Check there first\.$/)).toBeVisible();
+  expect(await count(page, "fixture_sends")).toBe(1);
+  expect(errors).toEqual([]);
+});
+test("each answer of the wallet has its own screen, and only a clear one is called sent or failed", async ({ page }) => {
   const errors = await fixture(page);
   const dialog = page.getByRole("dialog", { name: "Send test USDm" });
   const heading = (name: string) => dialog.getByRole("heading", { name, exact: true });
@@ -428,19 +457,20 @@ test("each answer of the wallet has its own screen, and only a clear one is call
       localStorage.setItem("fixture_sdk_status", value!);
       if (said) localStorage.setItem("fixture_receipt_status", said);
     }, [status, receipt]);
-  await answer("cancelled");
-  await page.getByRole("button", { name: "Send", exact: true }).click();
-  await button("Continue in wallet").click();
-  await expect(heading("Not sent")).toBeVisible();
-  await expect(dialog.getByText("You declined it in your wallet.")).toBeVisible();
-  await expect(dialog.getByRole("link")).toHaveCount(0);
   await answer("approved", "reverted");
-  await button("Try again").click();
+  await page.getByRole("button", { name: "Send", exact: true }).click();
   await expect(dialog.getByText(/You asked your wallet to send/)).toHaveCount(0);
   await button("Continue in wallet").click();
   await expect(heading("Send failed")).toBeVisible();
   await answer("error");
   await button("Try again").click();
+  await button("Continue in wallet").click();
+  await expect(heading("Couldn’t confirm the send")).toBeVisible();
+  await expect(button("Try again")).toHaveCount(0);
+  await button("Close").first().click();
+  // Nor is a wallet that was closed a no.
+  await answer("cancelled");
+  await page.getByRole("button", { name: "Send", exact: true }).click();
   await button("Continue in wallet").click();
   await expect(heading("Couldn’t confirm the send")).toBeVisible();
   await expect(button("Try again")).toHaveCount(0);

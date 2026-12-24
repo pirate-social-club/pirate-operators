@@ -46,6 +46,12 @@ export const mega = {
     if (status === "silent") await new Promise(() => {});
     if (status === "late")
       await new Promise<void>((resolve) => Object.assign(window, { answerSend: resolve }));
+    // The real wallet answers so whenever its window closes, also when the
+    // transfer it was making still arrives.
+    if (status === "closed-while-sending") {
+      await new Promise<void>((resolve) => Object.assign(window, { closeWallet: resolve }));
+      return { status: "cancelled" };
+    }
     if (status === "late" || status === "approved")
       return {
         status: "approved",
