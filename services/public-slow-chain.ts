@@ -63,12 +63,14 @@ export function newestIsYoung(timestamp: bigint, now: bigint, limit: bigint) {
 const REMOVALS = [
   ["GET", /^\/api\/session$/],
   ["GET", /^\/api\/media$/],
+  // Else the owner's alert that the chain cannot be read is missing just then.
+  ["GET", /^\/api\/notifications$/],
   ["DELETE", /^\/api\/media\/[a-f0-9-]{36}$/],
   ["POST", /^\/api\/media\/[a-f0-9-]{36}\/revoke$/],
   ["POST", /^\/api\/operator\/songs\/0x[0-9a-f]{64}\/withdraw$/],
 ] as const;
 /** Whether this request only takes something away from this site, or is what a
- * page asks to offer that: who is signed in, and the author's own videos. As long
+ * page asks to offer that: who is signed in, the author's own videos and notices. As long
  * as the site can be read, its author or the community owner can do that. Every
  * check of who asks stays, and the session offers nothing else (`onlySlow`). */
 export function takingAway(request: Request) {

@@ -24,6 +24,7 @@ import { returnedDatabase } from "../deploy/linux/community-return-finish.ts";
 import { createKey, openCopy } from "../harness/community-copy.ts";
 import { createBranchBInstallation } from "./fixtures/web2-branch-b-installation.ts";
 import { nobodyAnswers } from "./fixtures/returned-community.ts";
+import { siteAddresses, siteKeys } from "./fixtures/site-keys.ts";
 import { runOperatorCli } from "./fixtures/web2-upgrade-installation.ts";
 
 const run = promisify(execFile);
@@ -55,14 +56,13 @@ test("an upgraded community comes back from its copy on a new machine", { timeou
     await mkdir(from, { mode: 0o700 });
   }
   await run("chmod", ["-R", "go-rwx", lost()]);
-  for (const name of ["channel", "media", "speech", "publisher"]) await put(lost(`keys/roles/${name}.bin`), name);
+  for (const [name, key] of Object.entries(siteKeys)) await put(lost(name), key);
   await put(lost("keys/issuer/issuer-ed25519.pkcs8.der"), f.signingKey);
   await put(lost("keys/issuer/issuer-public.json"), { schema: "pirate.web2-host-issuer-public/1", trust: f.trust,
     issuerDigest: canonicalPublicKeyIdentity(f.trust) });
-  const inputs = ["operator.hex", "live-feed.hex", "upstream-ca.crt"];
+  const inputs = ["upstream-ca.crt"];
   for (const name of inputs) await put(lost("state/inputs", name), name);
-  await put(lost("setup/public/identities.json"), { hostname: f.originHost, addresses: {
-    publisher: "0x" + "01".repeat(20), operator: "0x" + "02".repeat(20), "live-feed": "0x" + "03".repeat(20) } });
+  await put(lost("setup/public/identities.json"), { hostname: f.originHost, addresses: siteAddresses });
   await put(lost("setup/public/host-0123456789abcdef/provision.json"), { dns: { serverIpv4: "127.0.0.4" }, rpcTransportUrl: f.proxyUrl });
   await put(lost("state/service/service-secrets/backend.json"), { bindingPolicy: signRecord(f.gen5PolicyBody, f.trust, f.signingKey) });
 
@@ -164,6 +164,7 @@ test("an upgraded community comes back from its copy on a new machine", { timeou
   await cp(dirs.database, join(next, "state/data/db"), { recursive: true });
   for (const name of ["keys", "setup"]) await cp(join(root, name), join(next, name), { recursive: true });
   for (const name of inputs) await put(join(next, "state/inputs", name), name);
+  for (const [name, key] of Object.entries(siteKeys)) if (name.startsWith("state/")) await put(join(next, name), key);
   await put(join(next, "state/wizard/web2-wizard-original.json"), await readFile(join(f.wizardDir, "web2-wizard-original.json")));
   await put(join(next, "setup/public/host-0123456789abcdef/provision.json"), {});
   await run("chmod", ["-R", "go-rwx", next]);

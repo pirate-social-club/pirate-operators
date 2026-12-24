@@ -8,6 +8,7 @@ import { readPrivateJSON, verifyRecord, type SignedRecord } from "./installed-re
 import { readSignedWeb2EnsMirrorAdmission } from "./web2-ens-mirror.ts";
 import { createRedirectLeaf, hostRedirect, redirectRecords } from "./web2-host-keys.ts";
 import { readWeb2HostIssuerPublic } from "./web2-host-issuer.ts";
+import { policySpeechUnits } from "./web2-maintenance-transition.ts";
 import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
 
 /** The names of the lost site, from the policy that its host signed. An upgrade can
@@ -29,12 +30,20 @@ async function orMissing<T>(reading: Promise<T>): Promise<T | undefined> {
 }
 const exists = async (path: string) => await orMissing(lstat(path)) !== undefined;
 
-export async function copiedNames(opened: string): Promise<CopiedNames> {
+/** What the host of the lost site signed last. */
+async function copiedPolicy(opened: string) {
   const { trust } = await readWeb2HostIssuerPublic(join(opened, "keys/issuer"));
   const backend = await orMissing(readPrivateJSON<{ bindingPolicy: SignedRecord<Web2RuntimeBindingPolicy> }>(
     join(opened, "state/service/service-secrets/backend.json"), 16 * 1024 ** 2));
   assert(backend, "community_return_copy_incomplete");
-  const policy = verifyRecord(backend.bindingPolicy, trust), redirect = policy.ingress?.hnsRedirect;
+  return { trust, policy: verifyRecord(backend.bindingPolicy, trust) };
+}
+
+/** The speech units that upgrades raised. Setup's own files know only the first ones. */
+export const copiedSpeechUnits = async (opened: string) => policySpeechUnits((await copiedPolicy(opened)).policy);
+
+export async function copiedNames(opened: string): Promise<CopiedNames> {
+  const { trust, policy } = await copiedPolicy(opened), redirect = policy.ingress?.hnsRedirect;
   return {
     hns: redirect ? { name: redirect.hnsHostname, folder: await leafFolder(join(opened, "keys"), redirect.allowedSpkiSha256) } : null,
     ens: await copiedEns(opened, policy, trust),
