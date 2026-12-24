@@ -112,7 +112,7 @@ export const SpeechKeyRevoked: Story = {
 };
 export const SpeechSavedNotChecked: Story = {
   name: "speech-saved-not-checked",
-  render: () => <SpeechPage error="saved-unchecked" onBack={back} onCheckSaved={back} value="" />,
+  render: () => <SpeechPage checkFirst error="saved-unchecked" onBack={back} onCheckSaved={back} value="" />,
 };
 export const ApprovalNotFinished: Story = {
   name: "approval-not-finished",

@@ -38,6 +38,10 @@ import type {
   CommunityPinExecutorInputs,
 } from "./community-publication-pins.ts";
 
+/** An add or a removal whose answer was lost can still arrive. After this it
+ * cannot. */
+export const LATE_ADD_MS = 60 * 60_000;
+
 export const videoPinSchema = `CREATE TABLE IF NOT EXISTS video_pin_removals(
   operation_id TEXT PRIMARY KEY, completed INTEGER NOT NULL DEFAULT 0
 );
@@ -49,7 +53,26 @@ CREATE TABLE IF NOT EXISTS pin_removals_unanswered(
 );
 CREATE TABLE IF NOT EXISTS pin_removals_impossible(
   operation_id TEXT PRIMARY KEY
+);
+CREATE TABLE IF NOT EXISTS video_pin_removals_unconfirmed(
+  operation_id TEXT PRIMARY KEY, since INTEGER NOT NULL
 );`;
+
+/** The highest token number whose bucket the owner has given up, or 0. The vault
+ * is in no copy, so this journal keeps it for a later return. `here`: it was given
+ * up on this server, so the site has been in no later bucket than the present one. */
+export async function bucketsGone(db: D1Database, input: Pick<CommunityPinExecutorInputs, "vault" | "now">) {
+  const here = await input.vault.goneThrough(), kept = () => db
+    .prepare("SELECT through,noted_at FROM pin_buckets_gone ORDER BY through DESC LIMIT 1").first<{ through: number; noted_at: number }>();
+  let noted = await kept();
+  if (here > (noted?.through ?? 0)) {
+    // Before the first file, so before every post, of the new bucket.
+    await db.prepare("INSERT INTO pin_buckets_gone(through,noted_at) VALUES(?,?) ON CONFLICT DO NOTHING")
+      .bind(here, (input.now ?? Date.now)()).run();
+    noted = await kept();
+  }
+  return { through: noted?.through ?? 0, notedAt: noted?.noted_at ?? 0, here: here > 0 && here === noted?.through };
+}
 
 /** Ends the removal of a file whose bucket is gone. Nobody can remove it there. */
 export const removalImpossible = (db: D1Database, id: string) =>
@@ -281,19 +304,30 @@ export function videoPins(
           .first();
         if (!shared) {
           insist(row.generation, "community_pin_generation_unknown", 409);
-          if (row.generation <= (await input.vault.goneThrough())) await removalImpossible(db, id);
+          let settled = row.state === "confirmed";
+          if (!settled) {
+            // The removal above lets no add start any more, so one that was sent
+            // is at least this old. The time of the add itself is not known: its
+            // record can be made long before it is sent.
+            const now = (input.now ?? Date.now)();
+            await db.prepare("INSERT INTO video_pin_removals_unconfirmed VALUES(?,?) ON CONFLICT DO NOTHING").bind(id, now).run();
+            const since = await db.prepare("SELECT since FROM video_pin_removals_unconfirmed WHERE operation_id=?")
+              .bind(id).first<number>("since");
+            settled = since !== null && since < now - LATE_ADD_MS;
+          }
+          if (row.generation <= (await bucketsGone(db, input)).through) await removalImpossible(db, id);
           else await input.vault.useToken(
             (token) =>
               removeRoot(
                 db,
                 id,
                 uri.slice(7),
-                row.state === "confirmed",
+                settled,
                 token,
                 send,
                 input.now,
               ),
-            row.generation,
+            await input.vault.removalGeneration(row.generation),
           );
         }
       }

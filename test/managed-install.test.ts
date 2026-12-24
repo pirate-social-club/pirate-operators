@@ -538,9 +538,10 @@ test("fresh install reconciles a lost deployment and Wizard attachment without r
   assert.equal((await f.rows()).length, 0);
   const { client, rpc } = f.chain;
   // The disposable chain is idle during packaging and interruption checks.
-  // Leave one second per confirmation so the new head stays within wall time.
+  // Leave one second per confirmation so the new head stays within wall time, and
+  // one more: the block of approval 4 below is always at least a second later.
   const tip = await client.getBlock({ blockTag: "latest" });
-  const confirmations = 64, firstTimestamp = host.now() - confirmations;
+  const confirmations = 64, firstTimestamp = host.now() - confirmations - 1;
   assert(BigInt(firstTimestamp) > tip.timestamp);
   await rpc("evm_setNextBlockTimestamp", [firstTimestamp]);
   await rpc("evm_mine");

@@ -1528,6 +1528,19 @@ for (const [screen, viewport] of Object.entries(screens)) {
       await page.screenshot({ path: test.info().outputPath(`your-songs-artist-${screen}.png`) });
     });
 
+    test("the community page names the site, and a phone has a way back to Home", async ({ page }) => {
+      await using site = await home({ capabilities: { publicVideo: true } });
+      await page.goto(`${site.origin}/#/community`);
+      const overview = page.getByRole("region", { name: "Community overview" });
+      await expect(overview.getByText(new URL(site.origin).host, { exact: true })).toBeVisible();
+      const back = page.getByRole("button", { name: "Go back", exact: true });
+      if (screen === "phone") {
+        await back.click();
+        await expect(page).toHaveURL(`${site.origin}/#/`);
+        await expect(back).toHaveCount(0);
+      } else await expect(back).toBeHidden();
+    });
+
     test("the controller's own community says Owner", async ({ page }) => {
       const wallet = `0x${"9".repeat(40)}`;
       await using site = await home({
@@ -1598,7 +1611,7 @@ for (const [screen, viewport] of Object.entries(screens)) {
       await expect(page.locator("[data-community-video]").first()).toBeVisible();
       await expect(page.getByText("Owner", { exact: true })).toHaveCount(0);
       await expect(
-        page.getByRole("button", { name: "Post options" }),
+        page.locator("[data-community-video]").getByRole("button", { name: "Post options" }),
       ).toHaveCount(0);
       expect(site.revokes).toEqual([]);
     });
@@ -1806,11 +1819,28 @@ for (const [screen, viewport] of Object.entries(screens)) {
         await pressed(() => page.getByRole("menuitem", { name: "Report" }).click()),
       ).toBe(site.origin + VIDEOS[1]!.playbackUrl);
 
+      await page.locator(`[data-community-post="${SONGS[0]!.postId}"]`)
+        .getByRole("button", { name: "Post options" })
+        .click();
+      expect(
+        await pressed(() => page.getByRole("menuitem", { name: "Report" }).click()),
+      ).toBe(`${site.origin}/#song-${SONGS[0]!.postId}`);
+
       await page.goto(`${site.origin}/#song-${SONGS[0]!.postId}`);
       await page.getByRole("button", { name: "Post options" }).filter({ visible: true }).click();
       expect(
         await pressed(() => page.getByRole("menuitem", { name: "Report" }).click()),
       ).toBe(`${site.origin}/#song-${SONGS[0]!.postId}`);
+
+      // In Arabic the word that the address was copied is Arabic too.
+      await page.goto(`${site.origin}/?lang=ar#/community`);
+      await page.locator(`[data-community-post="${SONGS[0]!.postId}"]`)
+        .getByRole("button", { name: "Post options" })
+        .click();
+      expect(
+        await pressed(() => page.getByRole("menuitem", { name: "إبلاغ" }).click()),
+      ).toBe(`${site.origin}/#song-${SONGS[0]!.postId}`);
+      await expect(page.getByText("تم نسخ الرابط")).toBeVisible();
     });
 
     test("without a page for reports no menu offers Report", async ({ page }) => {
@@ -1825,6 +1855,13 @@ for (const [screen, viewport] of Object.entries(screens)) {
         page.locator('[data-media-more-row="mute"]').filter({ visible: true }),
       ).toBeVisible();
       await expect(page.locator('[data-media-more-row^="report"]')).toHaveCount(0);
+      await page.keyboard.press("Escape");
+      // The menu of a song card is there all the same, with Share.
+      await page.goto(`${site.origin}/#/community`);
+      await page.locator(`[data-community-post="${SONGS[0]!.postId}"]`)
+        .getByRole("button", { name: "Post options" })
+        .click();
+      await expect(page.getByRole("menuitem")).toHaveText(["Share"]);
       await page.keyboard.press("Escape");
       await page.goto(`${site.origin}/#song-${SONGS[0]!.postId}`);
       await page.getByRole("button", { name: "Post options" }).filter({ visible: true }).click();

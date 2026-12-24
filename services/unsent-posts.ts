@@ -1,15 +1,43 @@
 import { TransactionNotFoundError, type Address } from "viem";
-import { canonical } from "../packages/community/common.ts";
+import { canonical, insist } from "../packages/community/common.ts";
 import { verifiedPostsHead } from "../packages/community/post-chain.ts";
+import { STORAGE_REPLACED } from "../packages/community/publication.ts";
 import type { PostingPorts } from "../packages/community/publication-posting.ts";
 import { publisherNonce } from "../packages/community/publisher-nonce.ts";
 import type { VideoOperation } from "../packages/community-media/contracts.ts";
+import type { IpfsTransport } from "../packages/community/ipfs.ts";
 import { MediaRepository } from "../packages/community-media/repository.ts";
-import { OUTDATED_SONG, postTables, receiptOf, settle, stored, type StoredPost } from "./outdated-publisher-nonce.ts";
-import { loseFiles } from "./replaced-posts.ts";
+import { OUTDATED_SONG, postTables, receiptOf, settle, stored, type StoredPost, type StoredTransaction } from "./outdated-publisher-nonce.ts";
+import { loseFiles, manifestReadable, postIdOf } from "./replaced-posts.ts";
+import { filesGone, holdToken } from "./unread-files.ts";
 
 /** Ends a song whose nonce another post took before the song was sent. */
 export const NONCE_TAKEN = "publication_nonce_taken";
+
+/** Ends a song that was never sent. Its fee hold is paid back only after that: the
+ * other way round, a stop in between would let the song go out with its fee booked
+ * as 0. Nothing is written if its own run has it again, or if its nonce is claimed. */
+async function loseUnsent(post: StoredPost, tx: StoredTransaction, ports: PostingPorts, now: number) {
+  const { db } = ports, guard = "files-lost-hold:" + post.operation_id,
+    nonce = `publisher:6343:${tx.from.toLowerCase()}:nonce:${tx.nonce}`,
+    ours = `EXISTS(SELECT 1 FROM publication_jobs WHERE job_id=? AND lease_token=? AND lease_until>? AND phase IN ('publication','uncertain'))
+      AND NOT EXISTS(SELECT 1 FROM transaction_guards WHERE guard_id>=? AND guard_id<?)`,
+    binds = [post.id, holdToken(post.id), now, nonce + ":", nonce + ";"];
+  await loseFiles(post, ports, tx.hash, tx.nonce, now, async (end) => {
+    try {
+      await db.batch([
+        db.prepare(`INSERT INTO transaction_guards(guard_id,valid) VALUES(?,CASE WHEN ${ours} THEN 1 ELSE 0 END)`).bind(guard, ...binds),
+        ...end,
+        db.prepare("DELETE FROM transaction_guards WHERE guard_id=?").bind(guard),
+      ]);
+    } catch (error) {
+      insist(await db.withSession("first-primary").prepare(`SELECT CASE WHEN ${ours} THEN 1 ELSE 0 END AS held`)
+        .bind(...binds).first<number>("held"), "publication_lease_lost", 409);
+      throw error;
+    }
+  });
+  await settle(post, tx, ports, 0n);
+}
 
 /** Two posts can be signed for one nonce, and the first to claim it keeps it.
  * The other was never sent and can never be: a song may be posted again by its
@@ -21,19 +49,23 @@ export async function endUnsentPosts(
   ports: PostingPorts,
   clock = Date.now,
   filesLost: (jobId: string) => Promise<boolean> = async () => false,
+  transport?: IpfsTransport,
 ) {
   const { client, config } = ports, { communityId, configurationRevision } = config,
     db = ports.db.withSession("first-primary"),
     posts = [...(await db
       .prepare(
-        `SELECT 'song' AS kind,e.job_id AS id,e.operation_id,e.request_hash,e.prepared_json
+        `SELECT 'song' AS kind,e.job_id AS id,e.operation_id,e.request_hash,e.prepared_json,e.request_json,
+           e.status='failed' AS ended
          FROM external_operations e JOIN publication_jobs j ON j.job_id=e.job_id
-         WHERE e.step='publication' AND e.status IN ('running','uncertain') AND j.phase IN ('publication','uncertain')
+         WHERE e.step='publication' AND (e.status IN ('running','uncertain') AND j.phase IN ('publication','uncertain')
+             OR e.status='failed' AND e.error_code='${STORAGE_REPLACED}' AND EXISTS(SELECT 1 FROM spending_reservations r
+               WHERE r.reservation_id=e.operation_id||':fee' AND r.asset='post_fee_wei' AND r.status='reserved'))
            AND json_extract(e.prepared_json,'$.replay.kind')='same_signed_transaction'
            AND json_extract(e.request_json,'$.publication.communityId')=?`,
       )
       .bind(communityId)
-      .all<StoredPost>()).results];
+      .all<StoredPost & { request_json?: string; ended?: number }>()).results];
   if ((await postTables(ports)).has("community_media"))
     posts.push(...(await db
       .prepare(
@@ -56,13 +88,20 @@ export async function endUnsentPosts(
       if (!tx.guarded) continue;
       const owner = await publisherNonce(db, tx.from as Address, tx.nonce).owner();
       if (owner === tx.hash) continue;
-      const lost = !owner && post.kind === "song" && tx.revision === BigInt(configurationRevision) && await filesLost(post.id);
+      if (post.ended) {
+        // The site stopped before its hold was paid back.
+        await settle(post, tx, ports, 0n);
+        continue;
+      }
+      const lost = !owner && post.kind === "song" && tx.revision === BigInt(configurationRevision) &&
+        await filesLost(post.id) && await filesGone(ports.db, { communityId, postId: postIdOf({ request_json: post.request_json! }), jobId: post.id },
+          await manifestReadable(ports.db, post.id, transport), clock());
       if (!owner && !lost) continue;
       if (lost) {
         // Its own run could still claim the nonce. With its lease, none does.
         const { meta } = await ports.db
-          .prepare("UPDATE publication_jobs SET lease_token=?,lease_until=? WHERE job_id=? AND lease_until<=? AND phase IN ('publication','uncertain')")
-          .bind("files-lost:" + post.operation_id, clock() + 60_000, post.id, clock()).run();
+          .prepare("UPDATE publication_jobs SET lease_token=?,lease_until=? WHERE job_id=? AND (lease_until<=? OR lease_token=?) AND phase IN ('publication','uncertain')")
+          .bind(holdToken(post.id), clock() + 60_000, post.id, clock(), holdToken(post.id)).run();
         if (meta.changes !== 1 || await publisherNonce(db, tx.from as Address, tx.nonce).owner()) continue;
       }
       const head = await verifiedPostsHead(client, ports.profile, config);
@@ -74,12 +113,12 @@ export async function endUnsentPosts(
         throw error;
       });
       if (seen) continue;
-      await settle(post, tx, ports, 0n);
-      const now = clock();
       if (lost) {
-        await loseFiles(post, ports, tx.hash, tx.nonce, now);
+        await loseUnsent(post, tx, ports, clock());
         continue;
       }
+      await settle(post, tx, ports, 0n);
+      const now = clock();
       const code = tx.revision < BigInt(configurationRevision) ? OUTDATED_SONG : NONCE_TAKEN;
       if (post.kind === "song") {
         const result = canonical({ kind: "rejected", code, providerId: tx.hash, value: { transactionHash: tx.hash, cost: "0" } });

@@ -87,9 +87,14 @@ export function AddressesPage(props: AddressesPageProps) {
       />
       <Show when={props.handshakeName}>
         {(name) => (
-          <section aria-label="Handshake name" class="rounded-2xl border border-border px-5 py-4">
-            <p class="text-base font-semibold leading-6 [overflow-wrap:anywhere]">{name()}</p>
-            <p class="text-sm leading-5 text-muted-foreground">Set on your server.</p>
+          <section
+            aria-label="Handshake name"
+            class="flex items-center gap-4 rounded-2xl border border-border px-5 py-4"
+          >
+            <span aria-hidden="true" class="flex size-10 shrink-0 items-center justify-center rounded-lg bg-secondary">
+              <IconGlobe class="size-[22px]" />
+            </span>
+            <p class="min-w-0 flex-1 text-base font-semibold leading-6 [overflow-wrap:anywhere]">{name()}</p>
           </section>
         )}
       </Show>
@@ -420,7 +425,7 @@ export const APPROVALS = {
     effect: "Lets this server publish your songs.",
   },
   activate: {
-    title: "Turn on Study, Karaoke, and Dance",
+    title: "Turn on Study, Karaoke and Dance",
     index: 4,
     effect: "Your site is open, but nobody can post yet. This turns on posting, and lets this server save Study, Karaoke and Dance results.",
   },

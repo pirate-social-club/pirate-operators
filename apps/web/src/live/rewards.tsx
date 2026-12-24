@@ -38,10 +38,7 @@ export function LiveRewardWallet(props: LiveRewardWalletProps) {
     () => (wallet.intent() || wallet.promptCreditId() ? 0 : wallet.failedRefreshes()),
     (failures) => {
       if (!failures) return;
-      const shown = toast.error(t("refreshFailed"), {
-        description: t("refreshFailedLine"),
-        persistent: true,
-      });
+      const shown = toast.error(t("refreshFailed"), { persistent: true });
       // Leaving the page also comes through here, where state may not be written.
       return () => queueMicrotask(() => toast.dismiss(shown));
     },
@@ -86,7 +83,8 @@ export function LiveRewardWallet(props: LiveRewardWalletProps) {
   return (
     <main data-learner-wallet>
       <Show when={!wallet.view()}>
-        <div class="mx-auto flex w-full max-w-[640px] flex-col gap-4">
+        {/* The page around it leaves 1.5rem, on a computer 2rem, above and below. */}
+        <div class="mx-auto flex w-full max-w-[640px] flex-col gap-4 [--state-above:calc(var(--shell-above,0rem)_+_4.5rem)] [--state-below:calc(var(--shell-below,0rem)_+_1.5rem)] md:[--state-above:5rem]">
         <Type as="h1" variant="h2">
           {location.pathname === "/verify/very"
             ? "Claim your winnings"
@@ -103,9 +101,8 @@ export function LiveRewardWallet(props: LiveRewardWalletProps) {
               lang={statusAttrs.lang}
               dir={statusAttrs.dir}
               title={t("unavailableTitle")}
-              description={t("unavailableDescription")}
               tone="failed"
-              page
+              page="whole"
               error
               primaryAction={wallet.authorityLost()
                 ? {
@@ -133,7 +130,7 @@ export function LiveRewardWallet(props: LiveRewardWalletProps) {
               assetsUnavailable={wallet.busy()}
               totalBalanceUsd={current().balance}
               showChangeWalletAction={false}
-              walletActionsPending={wallet.busy()}
+              walletActionsPending={wallet.busy() || wallet.claiming()}
               beforeOpen={props.checkSession}
               accountInDoubt={props.accountInDoubt}
               onRefresh={() => void wallet.run(wallet.refresh)}
@@ -166,6 +163,8 @@ export function LiveRewardWallet(props: LiveRewardWalletProps) {
               walletLabel={current().wallet.displayName}
               chainId={6343}
               currentCredits={wallet.credits()}
+              creditsReadAt={wallet.creditsReadAt()}
+              onLapsed={wallet.refreshAfterSend}
               drawings={wallet.view()?.drawings}
               locale={wallet.locale}
               disabled={

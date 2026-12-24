@@ -7,11 +7,7 @@ import { pinOperationId, type ReleaseRole } from "../../packages/release/artifac
 import type { OwnerBudgetGrant } from "../../packages/release/owner-grant.ts";
 import { ownerReleaseKey, ownerReleaseRoles } from "../../packages/release/owner-release.ts";
 import type { CommunityPinExecutorInputs } from "./community-publication-pins.ts";
-import { removalImpossible, removeRoot } from "./community-video-pins.ts";
-
-/** An add or a removal whose answer was lost can still arrive. After this it
- * cannot. */
-const LATE_ADD_MS = 60 * 60_000;
+import { bucketsGone, LATE_ADD_MS, removalImpossible, removeRoot } from "./community-video-pins.ts";
 
 export interface EarlyPinAuthority {
   origin: string;
@@ -33,6 +29,26 @@ export const openRemoval = async (db: D1Database, uri: string, now: number) => a
    WHERE json_extract(f.intent_json,'$.uri')=? AND (r.completed=0 OR u.sent_at>?)`,
 ).bind(uri, now - LATE_ADD_MS).first() !== null;
 
+/** The clocks of the server and of the chain may differ by this much. */
+const CLOCKS_MS = 10 * 60_000;
+
+/** Whether the manifest of a post on the chain was in a bucket that is gone. This
+ * service stores every manifest before its post is sent, so one that it never sent
+ * was stored by a lost site after the copy was made. If the site was lost once more
+ * since then, only the time of the post tells which bucket that was. One that was
+ * sent to a later bucket is not lost, however long it cannot be read. */
+async function manifestLost(db: D1Database, input: CommunityPinExecutorInputs, uri: string, postedAt: number) {
+  const { through, notedAt, here } = await bucketsGone(db, input);
+  if (!through) return false;
+  // Only a record of the first lost site can lack its token number.
+  const row = await db.prepare(
+    `SELECT count(*) AS sent,max(COALESCE(c.generation,0)) AS latest
+     FROM funded_pins f LEFT JOIN pin_credentials c ON c.operation_id=f.operation_id
+     WHERE f.state<>'prepared' AND json_extract(f.intent_json,'$.uri')=?`,
+  ).bind(uri).first<{ sent: number; latest: number | null }>();
+  return row!.sent ? row!.latest! <= through : here || postedAt * 1000 < notedAt - CLOCKS_MS;
+}
+
 /** Whether a file of this song was in a bucket that is gone. Such a song can
  * never be posted whole. Reads only this service's own records. */
 export async function songFilesLost(
@@ -43,8 +59,15 @@ export async function songFilesLost(
 ) {
   const { body } = await authorizeServiceRequest(db, await jsonBody(request), "release_files_lost",
     authority.origin, authority.pairings, authority.currentConfiguration);
+  if ("manifestUri" in body) {
+    exact(body, ["manifestUri", "postedAt"]);
+    const { postedAt } = body;
+    insist(typeof postedAt === "number" && Number.isSafeInteger(postedAt) && postedAt > 0, "invalid_request");
+    return Response.json({ lost: await manifestLost(db, input, ipfsUri(body.manifestUri), postedAt) }, { headers: { "cache-control": "no-store" } });
+  }
   exact(body, ["jobId"]);
-  const jobId = text(body.jobId, 128), gone = await input.vault.goneThrough();
+  const { through: gone } = await bucketsGone(db, input);
+  const jobId = text(body.jobId, 128);
   const lost = gone > 0 && await db.prepare(
     `SELECT 1 FROM funded_pins f JOIN pin_credentials c ON c.operation_id=f.operation_id
      WHERE f.grant_hash=? AND f.state<>'prepared' AND c.generation<=?`,
@@ -73,9 +96,9 @@ export async function removeSongPin(
   const done = await db.prepare("SELECT completed FROM video_pin_removals WHERE operation_id=?").bind(id)
     .first<number>("completed");
   const row = await db.prepare(
-    `SELECT f.state,f.created_at,json_extract(f.intent_json,'$.uri') AS uri,c.generation FROM funded_pins f
+    `SELECT f.state,json_extract(f.intent_json,'$.uri') AS uri,c.generation FROM funded_pins f
      LEFT JOIN pin_credentials c ON c.operation_id=f.operation_id WHERE f.operation_id=?`,
-  ).bind(id).first<{ state: string; created_at: number; uri: string; generation: number | null }>();
+  ).bind(id).first<{ state: string; uri: string; generation: number | null }>();
   if (!done && row && row.state !== "prepared") {
     const uri = ipfsUri(row.uri);
     // The same recording may belong to another song or video that stays.
@@ -85,9 +108,18 @@ export async function removeSongPin(
     ).bind(id, uri).first();
     if (!shared) {
       insist(row.generation, "community_pin_generation_unknown", 409);
-      const settled = row.state === "confirmed" || row.created_at < (input.now ?? Date.now)() - LATE_ADD_MS;
-      if (row.generation <= await input.vault.goneThrough()) await removalImpossible(db, id);
-      else await input.vault.useToken((token) => removeRoot(db, id, uri.slice(7), settled, token, send, input.now), row.generation);
+      let settled = row.state === "confirmed";
+      if (!settled) {
+        // Counted from here, as for videos. The file's own record can be made
+        // long before the file is sent.
+        const now = (input.now ?? Date.now)();
+        await db.prepare("INSERT INTO video_pin_removals_unconfirmed VALUES(?,?) ON CONFLICT DO NOTHING").bind(id, now).run();
+        const since = await db.prepare("SELECT since FROM video_pin_removals_unconfirmed WHERE operation_id=?").bind(id).first<number>("since");
+        settled = since !== null && since < now - LATE_ADD_MS;
+      }
+      if (row.generation <= (await bucketsGone(db, input)).through) await removalImpossible(db, id);
+      else await input.vault.useToken((token) => removeRoot(db, id, uri.slice(7), settled, token, send, input.now),
+        await input.vault.removalGeneration(row.generation));
     }
   }
   await db.prepare("UPDATE video_pin_removals SET completed=1 WHERE operation_id=?").bind(id).run();

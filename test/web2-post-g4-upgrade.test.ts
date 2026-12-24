@@ -388,7 +388,13 @@ test("post-G4 state-preserving upgrade preserves populated state and both activa
 
   // --- Execute REAL state-preserving upgrade from post-G4 gen-1 -> gen-2 ---
   assert.deepEqual(signedPurposes, []);
-  const outcome = await runUpgrade();
+  const { logFile } = await f.docker.readState(),
+    logged = (await readFile(logFile, "utf8")).length,
+    outcome = await runUpgrade(),
+    asked = [...(await readFile(logFile, "utf8")).slice(logged).matchAll(/capabilities asked with setup nonce: (.*)/g)];
+  // What the new site keeps for its pages never decides that it is complete.
+  assert.ok(asked.length > 0);
+  for (const [, nonce] of asked) assert.match(nonce!, /^[a-f0-9]{64}$/);
   assert.deepEqual(signedPurposes, ["full-release", "application-release", "host-admission", "install-plan"]);
   assert.equal(outcome.installationId, f.installationId);
   assert.equal(outcome.previousGeneration, 1);

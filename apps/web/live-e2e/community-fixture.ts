@@ -183,6 +183,8 @@ export async function serveCommunity(
     }) => Promise<{ status: number; body: unknown }> | { status: number; body: unknown };
     /** Signed in as the controller, who may retitle and withdraw a song. */
     operator?: boolean;
+    /** Signed in with the wallet that pays the prizes. */
+    rewardsOperator?: boolean;
     /** What the server's saved changes make of the catalog song; null once withdrawn. */
     catalogTitle?: () => string | null;
     /** Mounts /api/pirate-names/* with the claim service's response shapes. */
@@ -453,6 +455,7 @@ export async function serveCommunity(
             pendingConnection: null,
             publisher: releasing,
             ...(options.operator ? { operator: true } : {}),
+            ...(options.rewardsOperator ? { rewardsOperator: true } : {}),
             liveHost: options.liveHost ?? releasing,
             ...(options.liveInvitation && options.liveHost ? {livePaid: true} : {}),
             danceBootstrap: options.danceBootstrap ?? false,

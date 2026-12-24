@@ -9,7 +9,7 @@ import { CID } from "multiformats/cid";
 import { identity } from "multiformats/hashes/identity";
 import { sha256 } from "multiformats/hashes/sha2";
 import { encodeAbiParameters, encodeFunctionResult, parseAbi, type Hex } from "viem";
-import { filebasePinLs } from "../../../test/fixtures/filebase-pin-ls.ts";
+import { filebasePinLs, filebaseUnresolved } from "../../../test/fixtures/filebase-pin-ls.ts";
 import { CommunityError } from "../../../packages/community/common.ts";
 import { directoryInstanceId } from "../../../packages/community/shared-identity.ts";
 import { directoryV3Build } from "../../../packages/community/web2-directory.ts";
@@ -1904,7 +1904,7 @@ test("persists createdIpns on key/gen so retries after dag/import or name/publis
       }
       if (url.pathname === "/api/v0/name/resolve") {
         if (!pubPath) {
-          return Response.json({ Message: "could not resolve name", Type: "error" }, { status: 500 });
+          return filebaseUnresolved();
         }
         return Response.json({ Path: pubPath });
       }
@@ -2021,7 +2021,7 @@ test("a site makes its key once, and another storage never gets a second one", a
         case "/api/v0/name/resolve":
           return account.path
             ? Response.json({ Path: account.path })
-            : Response.json({ Message: "could not resolve name", Type: "error" }, { status: 500 });
+            : filebaseUnresolved();
         default:
           throw new Error(`unexpected ${url.pathname}`);
       }

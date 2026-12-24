@@ -6,14 +6,15 @@
 // that block is too old; a request that posts on what was kept for showing; the
 // publishing service's refusal kept, or its good answer kept too long; a page
 // whose requests at the same moment each make the whole proof; and an answer that
-// does not say how long the server took, or says more than names and numbers.
+// does not say how long the server took, leaves chain calls out, or says more
+// than names and numbers.
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createPublicResults } from "../services/public-song-feed.ts";
 import { publishedClips } from "./fixtures/published-clips.ts";
 import { web2Other } from "./fixtures/web2-first-song-chain.ts";
 
-const TIMING = /^total;dur=[\d.]+(?:, [a-zA-Z][a-zA-Z0-9_]*;dur=[\d.]+;desc="\d+ calls")*$/;
+const TIMING = /^total;dur=[\d.]+(?:, [a-zA-Z][a-zA-Z0-9_]*;dur=[\d.]+;desc="\d+ (?:calls|rounds)")*$/;
 
 test("the chain calls of each request that a page makes", { timeout: 300_000 }, async (t) => {
   const { f, ids, owner } = await publishedClips(2);
@@ -46,20 +47,24 @@ test("the chain calls of each request that a page makes", { timeout: 300_000 }, 
         text = await response.text();
       await Promise.allSettled(refreshes);
       refreshes = [];
-      const methods = f.chain.rpcMethods.slice(start);
+      const methods = f.chain.rpcMethods.slice(start),
+        timing = response.headers.get("server-timing") ?? "";
       return {
         status: response.status,
         text,
         calls: methods.length,
         receipts: methods.filter((method) => method === "eth_getTransactionReceipt").length,
         health: f.healthRequests.length - health,
-        timing: response.headers.get("server-timing") ?? "",
+        timing,
+        told: Number(/\bchain;dur=[\d.]+;desc="(\d+) calls"/.exec(timing)?.[1] ?? 0),
       };
     },
     get = (path: string, cookie = owner.cookie) => count(() => f.application.fetch(path, { headers: { cookie } })),
-    newBlock = () => f.chain.rpc("anvil_mine", ["0x1", "0x0"]),
-    wait = (ms: number) => new Promise((done) => setTimeout(done, ms));
+    newBlock = () => f.chain.rpc("anvil_mine", ["0x1", "0x0"]);
 
+  // The chain made a block every second until here, and one between two requests
+  // is rightly proved from the start. Now only this test makes blocks.
+  await f.chain.rpc("evm_setAutomine", [true]);
   // What one complete proof costs here, by a request that keeps nothing.
   await newBlock();
   const complete = await get("/.well-known/pirate-community.json");
@@ -88,8 +93,10 @@ test("the chain calls of each request that a page makes", { timeout: 300_000 }, 
       for (const answer of [first, second]) {
         assert.equal(answer.status, 200, `${path} ${answer.text}`);
         assert.match(answer.timing, TIMING, path);
+        assert.equal(answer.told, answer.calls, `${path} ${answer.timing}`);
       }
       assert.equal(second.text, first.text, path);
+      if (fresh) assert.ok(first.receipts > 0, path);
       assert.equal(second.receipts, 0, path);
       if (fresh) assert.ok(second.calls >= 2, `${path} looks for the chain and its safe block`);
       t.diagnostic(`${path}: ${first.calls} at a new block, ${second.calls} at the same one`);
@@ -136,6 +143,10 @@ test("the chain calls of each request that a page makes", { timeout: 300_000 }, 
     const refused = await count(() => f.reserve(owner));
     assert.notEqual(refused.status, 200, "a post is refused at once");
     assert.ok(refused.health >= 1);
+    // So is the setup's question, which decides about an activation or upgrade.
+    const setup = await count(() => f.application.fetch("/api/capabilities", { headers: { "X-Pirate-Setup-Nonce": "a".repeat(64) } }));
+    assert.deepEqual([(JSON.parse(setup.text) as { upload: boolean }).upload, setup.health], [false, 1]);
+    assert.ok(setup.receipts >= complete.receipts, "on a proof of its own");
     now += 16_000;
     assert.deepEqual(await uploads(), { upload: false, health: 1 });
     assert.deepEqual(await uploads(), { upload: false, health: 1 });
@@ -149,13 +160,19 @@ test("the chain calls of each request that a page makes", { timeout: 300_000 }, 
   });
 
   await t.test("another block of the same height is proved from the start", async () => {
-    const before = await f.chain.rpc("evm_snapshot", []);
+    const before = await f.chain.rpc("evm_snapshot", []),
+      safe = async () => (await f.chain.rpc("eth_getBlockByNumber", ["safe", false])) as { number: string; hash: string };
     await f.chain.rpc("anvil_mine", ["0x40", "0x0"]);
+    const old = await safe();
     assert.ok((await get("/api/capabilities")).receipts > 0);
     assert.equal((await get("/api/capabilities")).receipts, 0);
     await f.chain.rpc("evm_revert", [before as string]);
-    await wait(1_100);
+    // On a still chain the same blocks would come again.
+    await f.chain.rpc("anvil_setCoinbase", ["0x00000000000000000000000000000000000000aa"]);
     await f.chain.rpc("anvil_mine", ["0x40", "0x0"]);
+    const now = await safe();
+    assert.equal(now.number, old.number);
+    assert.notEqual(now.hash, old.hash);
     assert.ok((await get("/api/capabilities")).receipts > 0);
   });
 
@@ -184,7 +201,9 @@ test("the chain calls of each request that a page makes", { timeout: 300_000 }, 
       study: await get(`/api/study/song?postId=${song}`),
       rewards: await get("/api/rewards/offers"),
     };
-    for (const [name, answer] of Object.entries(answers))
+    for (const [name, answer] of Object.entries(answers)) {
       assert.match(answer.timing, TIMING, `${name} ${answer.status} ${answer.text}`);
+      assert.equal(answer.told, answer.calls, `${name} ${answer.timing}`);
+    }
   });
 });

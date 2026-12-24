@@ -257,7 +257,14 @@ export class TelegramBot {
         ? { kind: "preferences" as const, ...applied }
         : this.views.action(actor, update.token, update.messageId);
       if (action.kind === "songs")
-        return [await this.views.home(actor, action.page, action.older)];
+        return [
+          await this.views.home(
+            actor,
+            action.page,
+            action.older,
+            update.messageId,
+          ),
+        ];
       if (action.kind === "preferences") {
         if (!linking) return help();
         if (action.key !== "reminders") await grants.assert(actor);

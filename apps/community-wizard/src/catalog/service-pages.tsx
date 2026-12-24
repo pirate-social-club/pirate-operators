@@ -56,6 +56,7 @@ export function KeyPreview(props: {
       onBack={props.back}
       error={edited() || screen === "speech" ? undefined : speechErrors[screen as keyof typeof speechErrors]}
       confirming={screen === "speech-save-unconfirmed"}
+      checkFirst={screen === "speech-saved-not-checked" && !edited()}
       onCheckSaved={
         screen === "speech-key-revoked" || screen === "speech-saved-not-checked" ? next : undefined
       }

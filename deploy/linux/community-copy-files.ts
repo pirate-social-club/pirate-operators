@@ -1,8 +1,8 @@
 /** Which files a community copy takes. A file that no line here names is left out
  * and listed in the result, so a new file, or a token under a new name, can never
  * get into a copy unseen. Name each file as exactly as its writer allows. */
-import { lstat, readdir } from "node:fs/promises";
-import { join } from "node:path";
+import { access, constants, lstat, readdir } from "node:fs/promises";
+import { basename, join } from "node:path";
 import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
 
 const HEX = "(0x)?[0-9a-f]+";
@@ -121,16 +121,37 @@ const LEFT_OUT: Record<CopyRoot, [pattern: RegExp, reason: string][]> = {
 };
 export const leftOutReason = (root: CopyRoot, path: string) => LEFT_OUT[root].find(([pattern]) => pattern.test(path))?.[1];
 
+/** Folders that the installation makes. One of these that cannot be read is a fault, whoever
+ * owns it by now: what it holds would be missed without a word. */
+const OURS: Record<CopyRoot, RegExp> = {
+  state: /^(data|(admission|inputs|plans|provision|returned|service|wizard)(\/.+)?)$|^data\/(db|objects|jobs|scheduler|operator|telegram|readiness|dance-renderer)$|\/(miniflare-[\w-]+|blobs)$/,
+  keys: /^(agent|drawing|ens|gen-[\w-]+|issuer|names|redirects?|roles|signed)(\/.+)?$/,
+  setup: /^(public|requests)(\/.+)?$/,
+};
+export const NOT_OURS = "not a folder of the site";
+/** `lost+found`, which every disk of its own has, or another account's folder that the site
+ * cannot open. Nothing of the site is in it, so it stops neither uploads nor a copy. */
+export async function notOurs(root: CopyRoot, inside: string, path: string) {
+  if (basename(inside) === "lost+found") return true;
+  if (OURS[root].test(inside)) return false;
+  // If it is gone by now, the caller finds that out as before.
+  const owner = await lstat(path).then(row => row.uid, () => undefined);
+  if (owner === undefined || owner === process.getuid?.()) return false;
+  return access(path, constants.R_OK | constants.X_OK).then(() => false, (error: NodeJS.ErrnoException) => error.code === "EACCES");
+}
+
 /** Bytes of all databases with their logs: what a copy lays on the disk. The site can
- * remove a file or a folder meanwhile. */
-export async function databaseBytes(state: string) {
+ * remove a file or a folder meanwhile. `passed` hears of each folder that is not ours. */
+export async function databaseBytes(state: string, passed: (folder: string) => void = () => {}) {
   const gone = (error: unknown) => { if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw error; };
   let total = 0;
   async function visit(inside: string) {
     for (const entry of await readdir(join(state, inside), { withFileTypes: true }).catch(gone) ?? []) {
       const below = inside + entry.name;
       if (entry.isDirectory()) {
-        if (entry.name !== "blobs" && !leftOutReason("state", below)) await visit(below + "/");
+        if (entry.name === "blobs" || leftOutReason("state", below)) continue;
+        if (await notOurs("state", below, join(state, below))) passed(join(state, below));
+        else await visit(below + "/");
       } else if (entry.isFile() && DATABASES.some(pattern => pattern.test(below.replace(/-wal$/, ""))))
         total += (await lstat(join(state, below)).catch(gone))?.size ?? 0;
     }

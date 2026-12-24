@@ -57,7 +57,7 @@ def load_choices(path):
         raise Stop("choices_unreadable")
     c = closed(raw, ("schema", "hostname", "serverIpv4", "shipment", "features"),
                ("communityKey", "services", "recognition", "drawingSender", "installDocker", "serviceUser", "caddy", "ports",
-                "ensMirrorAdmissionFile", "hnsHostname", "ensName", "ensKey", "ensRpcUrl", "returning"))
+                "ensMirrorAdmissionFile", "hnsHostname", "ensName", "ensKey", "ensRpcUrl", "returning", "reportUrl"))
     require(c["schema"] == "pirate.web2-host-setup/1", "choices_schema_invalid")
     require(type(c["hostname"]) is str and len(c["hostname"]) <= 200
             and re.fullmatch(rf"{LABEL}(?:\.{LABEL})+", c["hostname"]), "choices_hostname_invalid")
@@ -112,6 +112,11 @@ def load_choices(path):
                 and type(key["ipns"]) is str and re.fullmatch("k(?:51|2k4)[0-9a-z]{40,80}", key["ipns"]), "choices_ens_key_invalid")
     if "ensRpcUrl" in c:
         https(c["ensRpcUrl"])
+    if "reportUrl" in c:
+        # The composition checks it as the site does. This stops a typing error early.
+        require(type(c["reportUrl"]) is str and len(c["reportUrl"]) <= 2048
+                and re.fullmatch(rf"https://(?:{LABEL}\.)+(?=[0-9-]*[a-z]){LABEL}(?::[0-9]{{1,5}})?(?:/[A-Za-z0-9._~/-]*)?", c["reportUrl"]),
+                "choices_report_url_invalid")
     ports = {"front": 8789, "inner": 8790, "upstream": 29443, **closed(c.get("ports", {}), (), ("front", "inner", "upstream"))}
     require(all(type(n) is int and 1024 <= n <= 65535 for n in ports.values()) and len(set(ports.values())) == 3,
             "choices_ports_invalid")

@@ -1380,6 +1380,8 @@ export async function createInstallationHarness(
   const fixtureActivation = keccak256(stringToHex("v3-config-1"));
   let practiceProposal: Awaited<ReturnType<typeof web2ActivationProposal>>["sidecar"] | undefined;
   const probes: Array<{ path: string; status: number; body: string }> = [];
+  /** How each question for the capabilities named itself. */
+  const setupNonces: Array<string | string[] | undefined> = [];
   let applicationFetch: ((request: Request) => Promise<Response>) | undefined;
   let applicationTick: (() => Promise<void>) | undefined;
   upstreamServer.removeAllListeners("request");
@@ -1441,6 +1443,7 @@ export async function createInstallationHarness(
       }
       if (req.url === "/api/capabilities") {
         if (offline) offline.capabilities++;
+        setupNonces.push(req.headers["x-pirate-setup-nonce"]);
         if (capabilityWarmupFalseRemaining > 0) {
           capabilityWarmupFalseRemaining--;
           res
@@ -1686,7 +1689,7 @@ export async function createInstallationHarness(
     root,
     planDir,
     issue,
-    probes, runtime, applicationFetch, applicationTick, ingress,
+    probes, setupNonces, runtime, applicationFetch, applicationTick, ingress,
     activationFile,
     installationId,
     selection,
@@ -3347,9 +3350,19 @@ test(
     offline.register();
     await offline.retainFirst(join(h.planDir, "wizard"));
     const publishing = await h.writeSignedActivation(1, offline.first);
-    await h.firstService.activatePublishing!(h.selection, publishing);
+    // What the site keeps for its pages never decides about an activation. No
+    // registration is confirming here, and every question is still the setup's.
+    const asksFresh = async (name: string, activate: () => Promise<unknown>) => {
+      const from = h.setupNonces.length;
+      await activate();
+      const asked = h.setupNonces.slice(from);
+      assert.ok(asked.length > 0, name);
+      for (const nonce of asked) assert.match(String(nonce), /^[a-f0-9]{64}$/, name);
+      assert.equal(new Set(h.setupNonces).size, h.setupNonces.length, name);
+    };
+    await asksFresh("publishing alone", () => h.firstService.activatePublishing!(h.selection, publishing));
     const study = await h.activatePractice();
-    await h.firstService.activatePrivatePractice!(h.selection, study);
+    await asksFresh("private practice", () => h.firstService.activatePrivatePractice!(h.selection, study));
     await h.firstService.shutdownService();
 
     const open = await h.completeUpgrade();
@@ -3392,7 +3405,8 @@ test(
     offline.setNow(BigInt(next));
     h.setNow(next * 1000);
     const renewed = await h.writeSignedActivation(2, offline.second);
-    await step("publishing renewal", () => service.activatePublishing!(active, renewed));
+    await step("publishing renewal", () => asksFresh("publishing beside private practice",
+      () => service.activatePublishing!(active, renewed)));
     assert.deepEqual(failures, []);
     assert.equal((await h.docker.readState()).running, true);
     assert.deepEqual(await readFile(file), signed);

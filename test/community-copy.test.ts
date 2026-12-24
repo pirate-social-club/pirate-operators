@@ -50,7 +50,8 @@ const NEVER_FOLDERS = {
   "setup/attended": "work of setup, with the owner's link",
   "setup/tools-k3_x9ab2": "downloaded release",
 };
-const IDENTITIES = JSON.stringify({ addresses: siteAddresses });
+const IDENTITIES = JSON.stringify({ addresses: siteAddresses, upstreamCaSha256: createHash("sha256").update("certificate").digest("hex") });
+const PROVISION = JSON.stringify({ dns: { serverIpv4: "192.0.2.1" }, rpcTransportUrl: "https://rpc.example.test" });
 const REGISTERED = JSON.stringify({ schema: "pirate.web2-wizard-original/1", revision: 1,
   enrollment: { operations: [{ kind: "registration", state: "consumed" }] } });
 const KEPT: Record<string, string | Buffer> = {
@@ -63,7 +64,7 @@ const KEPT: Record<string, string | Buffer> = {
   "keys/gen-2-0123456789abcdef-1798067670/owner-approval.json": "{}",
   "keys/custom/signing.key": "a key at a path that only the policy names",
   "setup/public/identities.json": IDENTITIES,
-  "setup/public/host-0123456789abcdef/provision.json": "{}",
+  "setup/public/host-0123456789abcdef/provision.json": PROVISION,
   "state/wizard/web2-wizard-original.json": REGISTERED,
 };
 const MARKER = "must-not-be-in-a-copy";
@@ -654,6 +655,24 @@ test("a copy names a registration record that a return cannot read", async t => 
   assert.deepEqual(await notComplete(), []);
 });
 
+// Ways to fail: a return stops at one of these in a copy that is called good, after the older
+// copies were deleted; or a whole one is named.
+test("a copy names every other record with which a return stops", async t => {
+  const { folder, notComplete } = await smallSite(t);
+  const provision = "setup/public/host-0123456789abcdef/provision.json", authority = "state/inputs/upstream-ca.crt";
+  const publishing = "state/wizard/web2-signing-sidecar.json", activation = "state/wizard/web2-activation-sidecar.json";
+  const whole = { [provision]: PROVISION, [authority]: "certificate",
+    [publishing]: JSON.stringify({ schema: "pirate.web2-signing-sidecar/1", attachment: null }),
+    [activation]: JSON.stringify({ schema: "pirate.web2-activation-sidecar/1", transactionHash: null }) };
+  await put(folder, whole);
+  assert.deepEqual(await notComplete(), []);
+  for (const [object, text] of Object.entries(whole)) for (const damaged of ["", "{}", text.slice(0, -5)]) {
+    await put(folder, { [object]: damaged });
+    assert.deepEqual(await notComplete(), [{ object, reason: "it is damaged, and a return stops with it" }], object);
+    await put(folder, { [object]: text });
+  }
+});
+
 // Ways to fail: a drawing key that a return refuses, or one of another wallet, goes into a
 // copy that is called good; a good key is refused; the refusal shows the key.
 test("no copy with a drawing key that does not open or belongs to another wallet", async t => {
@@ -802,7 +821,7 @@ test("the server's script finds the installation, takes its lock and works as th
     "state/inputs/upstream-ca.crt": "certificate",
     ...Object.fromEntries(Object.entries(issuer).map(([name, value]) => [name.replace(/^keys/, `keys/${SITE}`), value])),
     [`setup/${SITE}/public/identities.json`]: IDENTITIES,
-    [`setup/${SITE}/public/host-0123456789abcdef/provision.json`]: "{}", "state/wizard/web2-wizard-original.json": REGISTERED,
+    [`setup/${SITE}/public/host-0123456789abcdef/provision.json`]: PROVISION, "state/wizard/web2-wizard-original.json": REGISTERED,
     [`setup/${SITE}/steps.json`]: "{\"choices\":1}", [`setup/${SITE}/lock`]: "",
     [`setup/${SITE}/attended/output`]: "owner-link-marker",
     // Left by a setup that was killed. The service account cannot look into it.
@@ -818,6 +837,17 @@ test("the server's script finds the installation, takes its lock and works as th
   execFileSync("chown", ["-R", `${owner.uid}:${owner.gid}`, join(folder, "setup", SITE, "public")]);
   for (const part of ["setup", `setup/${SITE}`]) await chmod(join(folder, part), 0o755);
   await chown(join(folder, "keys"), 0, 0); await chmod(join(folder, "keys"), 0o755);
+  // A disk of its own for the media, and somebody else's folder. Only root can look into them.
+  for (const name of ["data/objects/lost+found", "data/objects/other"]) {
+    await mkdir(join(state, name), { recursive: true });
+    await chown(join(state, "data/objects"), owner.uid, owner.gid);
+    await chmod(join(state, name), 0o700);
+  }
+  const passed = () => JSON.parse(execFileSync(process.execPath, ["--input-type=module", "-e", `
+    const { databaseBytes } = await import(${JSON.stringify(new URL("../deploy/linux/community-copy-files.ts", import.meta.url).href)});
+    const passed = [];
+    const bytes = await databaseBytes(${JSON.stringify(state)}, folder => passed.push(folder)).catch(error => error.code);
+    console.log(JSON.stringify([bytes, passed.sort()]));`], { uid: owner.uid, gid: owner.gid, encoding: "utf8", stdio: ["ignore", "pipe", "inherit"] }));
   await mkdir(join(release, "toolchain/node_modules/tsx"), { recursive: true });
   await symlink(process.execPath, join(release, "toolchain/node"));
   await symlink(join(root, "apps/community-wizard/node_modules/tsx/dist"), join(release, "toolchain/node_modules/tsx/dist"));
@@ -852,10 +882,19 @@ exec unshare --mount bash -ec '
   assert.equal(await readFile(join(opened, "setup/steps.json"), "utf8"), "{\"choices\":1}");
   assert.equal(await readFile(join(opened, "setup/public/identities.json"), "utf8"), IDENTITIES);
   assert.deepEqual(Object.fromEntries(done.leftOut.map(row => [row.path, row.reason])), {
+    "state/data/objects/lost+found": "not a folder of the site", "state/data/objects/other": "not a folder of the site",
     "state/inputs/writer.txt": "token", "setup/attended": "work of setup, with the owner's link", "setup/lock": "made again",
     "setup/tools-k3_x9ab2": "downloaded release", "setup/tmpk3_x9ab2": "work of a setup that was stopped" });
   const unreadable = await stat(join(folder, "setup", SITE, "tmpk3_x9ab2"));
   assert.deepEqual([unreadable.uid, unreadable.mode & 0o777], [0, 0o700]);
+
+  // Uploads go on beside them as well. A folder of the site that nobody can read stops both.
+  const bytes = (await stat(join(state, "data/db/community.sqlite"))).size;
+  assert.deepEqual(passed(), [bytes, ["lost+found", "other"].map(name => join(state, "data/objects", name))]);
+  await mkdir(join(state, "data/jobs"), { mode: 0o700 });
+  assert.equal(passed()[0], "EACCES");
+  await assert.rejects(run(), /copy_failed/);
+  await rm(join(state, "data/jobs"), { recursive: true });
 
   await assert.rejects(run("another-example"), /site_not_found/);
   // Its boot unit ends for good if it meets the lock, so the copy keeps away, and

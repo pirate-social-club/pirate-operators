@@ -289,7 +289,7 @@ export function DanceOperatorQueueView(props: {
         <div data-dance-owner="denied">
           <DancePage title="Queue" onBack={props.onBack}>
             <ErrorState
-              page
+              page="whole"
               tone="calm"
               title="Sign in to review"
               primaryAction={{ label: "Sign in", onClick: props.onSignIn }}

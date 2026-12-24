@@ -29,6 +29,7 @@ import { promisify } from "node:util";
 import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { ensureRfc1918Peer } from "./fixtures/rfc1918-peer.ts";
+import { listenMediaRoom } from "./fixtures/media-room.ts";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -188,7 +189,7 @@ import type {
   RewardsProfile,
 } from "../packages/rewards/contracts.ts";
 import { REWARD_CLAIM_EXPIRY_MS } from "../packages/rewards/validation.ts";
-import { winningViews } from "../apps/web/src/wallet/established/winnings-model.ts";
+import { activityViews, claimCard } from "../apps/web/src/wallet/established/winnings-model.ts";
 import { rewardSummary } from "../apps/web/src/wallet/reward-status.ts";
 import {
   createSimulatedRewardExternals,
@@ -2415,6 +2416,7 @@ test(
     await writeFile(operatorKeyFile, operatorSignerKey, { mode: 0o600 });
     await writeFile(dancePublisherKeyFile, publisherKey, { mode: 0o600 });
     await writeFile(readbackKeyFile, randomBytes(32).toString("hex"), { mode: 0o600 });
+    cleanups.push(await listenMediaRoom(readbackKeyFile));
     await writeFile(
       probePlanFile,
       JSON.stringify({ schema: "pirate.handler-readback-probe/1", paths: [] }) + "\n",
@@ -5024,7 +5026,8 @@ if (cmd[0] === "info") {
     const s2WalletExpired = (await (
       await rt.call("/api/rewards/wallet", { headers: { cookie: singer2.cookie } })
     ).json()) as RewardWalletView & { accountId: string };
-    assert.deepEqual(winningViews(s2CreditsExpired.items), []);
+    assert.equal(claimCard(s2CreditsExpired.items), null);
+    assert.deepEqual(activityViews(s2CreditsExpired.items).map(({ state }) => state), ["expired"]);
     assert.deepEqual(rewardSummary(s2WalletExpired, s2CreditsExpired.items), {
       earned: "0",
       pending: "0",

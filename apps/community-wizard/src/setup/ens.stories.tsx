@@ -90,6 +90,14 @@ export const RenewalFails: Story = {
     />
   ),
 };
+export const LiveEnsConnected: Story = {
+  name: "live-ens-connected",
+  render: () => (
+    <StatusPage domain={domain} kind="live">
+      <EnsRow check="found" content={content} name={name} onOpen={act} />
+    </StatusPage>
+  ),
+};
 export const LiveEnsAttention: Story = {
   name: "live-ens-attention",
   render: () => (

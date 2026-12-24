@@ -21,12 +21,17 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { decodeFunctionData, encodeFunctionData, keccak256, parseTransaction, type Hex } from "viem";
 import { postsAbi } from "../packages/community/post-chain.ts";
+import { FILES_LOST_PATH } from "../packages/community/lost-files.ts";
 import { VIDEO_PIN_PATH } from "../packages/community-media/video-pin.ts";
 import { communityQueue, communityScheduled } from "../services/community-application.ts";
+import { withMediaRoom } from "./fixtures/media-room.ts";
 import { publishedClips } from "./fixtures/published-clips.ts";
 import { web2Other, web2Publisher } from "./fixtures/web2-first-song-chain.ts";
 
 type Clips = Awaited<ReturnType<typeof publishedClips>>;
+/** The site asks its pin service about its songs too. None was in a lost bucket. */
+const songsKept = (request: Request) =>
+  new URL(request.url).pathname === FILES_LOST_PATH ? Response.json({ lost: false }) : undefined;
 
 const errorOf = async (response: Response) => [
   response.status,
@@ -273,6 +278,8 @@ test("a removal that failed is finished by the schedule after a new revision, an
   env.COMMUNITY_PIN_SERVICE = {
     async fetch(request: Request) {
       if (down) throw new Error("fixture outage");
+      const kept = songsKept(request);
+      if (kept) return kept;
       const body = new Uint8Array(await request.arrayBuffer()),
         length = new DataView(body.buffer).getUint32(0),
         { message } = JSON.parse(new TextDecoder().decode(body.subarray(4, 4 + length)));
@@ -425,12 +432,14 @@ test("a hide is not touched while the node reports an earlier revision than it w
     { env, db } = f.application;
   t.after(f.close);
   env.COMMUNITY_PIN_SERVICE = {
-    async fetch(request: Request) {
+    fetch: withMediaRoom(async (request) => {
+      const kept = songsKept(request);
+      if (kept) return kept;
       const body = new Uint8Array(await request.arrayBuffer()),
         length = new DataView(body.buffer).getUint32(0),
         { message } = JSON.parse(new TextDecoder().decode(body.subarray(4, 4 + length)));
       return Response.json(message.action === "pin" ? { retained: message.intent } : { removed: true });
-    },
+    }),
   } as unknown as Fetcher;
   // The hide is signed and its transaction is lost on the way.
   f.chain.dropNextBroadcast();
@@ -502,6 +511,8 @@ for (const [fate, sends] of [
     t.after(f.close);
     env.COMMUNITY_PIN_SERVICE = {
       async fetch(request: Request) {
+        const kept = songsKept(request);
+        if (kept) return kept;
         const body = new Uint8Array(await request.arrayBuffer()),
           length = new DataView(body.buffer).getUint32(0),
           { message } = JSON.parse(new TextDecoder().decode(body.subarray(4, 4 + length)));
@@ -584,6 +595,8 @@ for (const fate of ["posted", "refused", "never sent"] as const)
     env.JOBS = { send: async (job: unknown) => void waiting.push(job) } as unknown as typeof env.JOBS;
     env.COMMUNITY_PIN_SERVICE = {
       async fetch(request: Request) {
+        const kept = songsKept(request);
+        if (kept) return kept;
         const body = new Uint8Array(await request.arrayBuffer()),
           length = new DataView(body.buffer).getUint32(0),
           { message } = JSON.parse(new TextDecoder().decode(body.subarray(4, 4 + length)));

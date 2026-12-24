@@ -889,7 +889,7 @@ test(
             string,
             unknown
           >;
-          if (method === "pinChatMessage") {
+          if (method === "pinChatMessage" || method === "unpinChatMessage") {
             telegramEvents.push({
               botToken: botTokenUsed,
               method,

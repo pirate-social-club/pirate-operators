@@ -1168,7 +1168,7 @@ test(
       (cutoffMs: number) => new Date(cutoffMs).toLocaleDateString(undefined, { day: "numeric", month: "short" }),
       expectedDrawing.cutoffAt,
     );
-    const expectedWinningsLine = `Rewards0Activity${expectedDrawingDate}: Still checking if you qualify.`;
+    const expectedWinningsLine = `ActivityLottery${expectedDrawingDate}Checking`;
     const walletSummaryText = (await walletHub.textContent())?.replace(/\s+/g, " ").trim() ?? "";
     const winningsText = (await winningsGroup.textContent())?.replace(/\s+/g, " ").trim() ?? "";
     assert.ok(walletSummaryText.includes("Balance"), walletSummaryText);

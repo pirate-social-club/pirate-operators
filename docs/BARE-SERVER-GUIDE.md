@@ -95,7 +95,7 @@ The server’s address is signed too. Another server means [bringing the communi
 
 ### The server
 
-The server needs Ubuntu 24.04 on x86-64, systemd, a public IPv4 address, administrator rights through SSH and nothing on ports 80 and 443. Before it changes anything, the setup program prints the free and required space of each filesystem that it will use, and stops if one is short. If they are all one filesystem, it asks for about three times the size of the shipment plus 6 GB, which is about 10 GB free for a 1.3 GB shipment. That is counted after the shipment has been copied to the server, so with the copy plan about 12 GB. Give a community a disk of 20 GB or more. Members’ videos may use all of it except the last 2.5 GiB plus three times the size of the databases, which stay free for the site, its upgrades and the daily copy. The server keeps an ordinary video for 30 days after it was posted, and a dance that others can learn for good. When the disk is that full, the site goes on and only refuses new videos and dance recordings: the member reads that there is no room, and the owner sees it under Notifications until there is room again. A larger disk ends it. If space is short, setup stops with `disk_space_insufficient`, names each filesystem and has started no step. Processor count and memory have not been measured, so there is no tested minimum. For paid Live on the same server take at least 4 processor cores, 8 GB of memory and 40 GB of disk. That is calculated from the writer’s fixed limits and has not been measured. The operator machine is a second Linux x86-64 computer.
+The server needs Ubuntu 24.04 on x86-64, systemd, a public IPv4 address, administrator rights through SSH and nothing on ports 80 and 443. Before it changes anything, the setup program prints the free and required space of each filesystem that it will use, and stops if one is short. If they are all one filesystem, it asks for about three times the size of the shipment plus 14 GB, which is about 18 GB free for a 1.3 GB shipment. That is counted after the shipment has been copied to the server, so with the copy plan about 20 GB. Give a community a disk of 40 GB or more. Members’ videos may use all of it except the last 9 GiB plus eight times the size of the databases, which stay free for the site, its next upgrade and the daily copy. The server keeps an ordinary video for 30 days after it was posted, and a dance that others can learn for good. When the disk is that full, or its free space cannot be read, the site goes on and only refuses new songs, videos and dance recordings, and sells no new Live. A Live that is paid or on air goes on. The member reads only that posting is not possible right now, and the owner reads under Notifications that the disk is nearly full and what to do, until there is room again. The owner need not wait for that: Status in the Wizard always says how much room is left for new posts, and warns once it is less than 5 GiB. A larger disk ends it. If space is short, setup stops with `disk_space_insufficient`, names each filesystem and has started no step. Processor count and memory have not been measured, so there is no tested minimum. For paid Live on the same server take at least 4 processor cores, 8 GB of memory and 40 GB of disk. The writer takes 8 GB of that disk for itself, and its installer refuses unless it leaves the site what setup then asks for, so 26 GiB must be free before it. On 40 GB about 12 GiB remain for posts after a second version is installed, and with the writer beside the site only about 4. That is enough for a quiet community. Songs and dances that others can learn stay for good, so take 80 GB or more if you expect many, or paid Lives with replays. All this is calculated and has not been measured. The operator machine is a second Linux x86-64 computer.
 
 You need no external name reader and no mirror file. Those belong to sites with a name outside public DNS.
 
@@ -401,7 +401,7 @@ Do this before the setup program, because the writer first reads the Gnosis chai
 
    ```sh
    mkdir "$HOME/writer" && cd "$HOME/writer"
-   tar -xf "$SHIPMENT/release-primary.tar" --strip-components=4 release/source/deploy/bee-writer
+   tar -xf "$SHIPMENT/release-primary.tar" --strip-components=4 release/source/deploy/bee-writer release/source/deploy/linux/web2-host-setup/room.py
    tar -xf "$SHIPMENT/release-primary.tar" --strip-components=2 release/toolchain/node
    curl --fail --location --output bee https://github.com/ethersphere/bee/releases/download/v2.8.5/bee-linux-amd64
    ```
@@ -496,6 +496,7 @@ The names page replaces the first two fields below. Use a field only if the admi
 | `ensName` | One ENS name, such as `your-name.eth`, that opens a page for listening. You need control of it in the ENS app. You can change it until setup shows the review. See [ENS name](#ens-name) |
 | `ensKey` | Only if the name already points to `ipns://<key>`. `{ "label": "<its name in Filebase>", "ipns": "<key>" }` keeps that key |
 | `ensRpcUrl` | An HTTPS address for Ethereum. The default is `https://ethereum-rpc.publicnode.com`, a public service of Allnodes. Change it if you want another provider |
+| `reportUrl` | The `https` address of a page where visitors report a post, on a domain name and without `?` or `#`. Ask the community owner for it. Without it the site shows no Report. You can change it until setup shows the review. Once the owner has signed the plan it is fixed: no upgrade can add, change or remove it. So name a page that the owner controls and can keep at that address |
 
 ### ENS name
 
@@ -526,7 +527,7 @@ The site makes its IPNS key once, in the Filebase account of the first Publish. 
 
 A site that stays gets a Filebase account of its own. Never give a test server a token of an account that holds a live name or a live site’s files, not even for another bucket. On 24 December 2026 [Filebase’s pages](https://filebase.com/docs/get-started/access-keys) said that it “currently issues one access key pair per account”, that scoped permissions are “on the roadmap”, and to consider “separate Filebase accounts for each isolated workload”. They call the RPC tokens [“bucket-specific”](https://filebase.com/docs/ipfs/rpc-api) and do not say what a token contains. The token we looked at has the shape of the account’s key pair with the name of the bucket, so treat every token as a key to the whole account. A new bucket in the same account separates nothing.
 
-The pair is changed by hand in the Filebase console, under Access Keys, with Rotate. The old one works “until you confirm rotation”. Expect that this then ends every token of the account at once, which the pages do not say. So first list everything that uses the account, give each its new token, and see that it works before you confirm.
+The pair is changed by hand in the Filebase console, under Access Keys, with Rotate. The old one works “until you confirm rotation”. Expect that this then ends every token of the account at once, which the pages do not say. So first list everything that uses the account, give each its new token, and see that it works before you confirm. Confirm only when no post is still being published: a file that was sent with the old key and is not confirmed yet stays unconfirmed for good once that key has ended.
 
 If a test server already had a token of the account with the live name, keep the name there with `ensKey`, and connect a new account under Connect storage. Before Publish, put a token of the old account in [a separate file](self-hosting/listener-publication.md#optional-ens-mirror-host-setup) on the live server, which then serves the name alone. Rotate the old account’s pair once no test server needs it.
 
@@ -1254,7 +1255,7 @@ The owner does this in the browser, except where another role is named.
 6. Once both records resolve, choose Check. Afterwards remove only the TXT record.
 7. When the check succeeds, the page returns to Domains and shows your domain. Choose Continue there. In “Connect speech”, paste the ElevenLabs key and choose Save. It needs the Speech to Text, Forced Alignment and User read permissions.
 
-   Both key checks together took 5 seconds in the recorded run. If one shows no result after 2 minutes, choose “Check again” or “Check saved key” once. Do not paste a key again before that. The storage check proves access to the pin list only. The first song proves a real upload. To replace a key once the site runs, [open the setup page again](#open-the-setup-page-again) and choose Replace on Status. Use a key of the same bucket: the running site accepts one of another bucket without a warning, and then cannot remove earlier files or renew the page of its ENS name.
+   Both key checks together took 5 seconds in the recorded run. If one shows no result after 2 minutes, choose “Check again” once. Do not paste a key again before that. The storage check proves access to the pin list only. The first song proves a real upload. To replace a key once the site runs, [open the setup page again](#open-the-setup-page-again) and choose Replace on Status. Use a key of the same bucket: the running site accepts one of another bucket without a warning, and then cannot remove earlier files or renew the page of its ENS name.
 
 8. Before Connect wallet, the administrator repeats the server checks for lifetimes, signing, enrollment, the chain and DNS. Leave the owner’s session in the paired browser. Never copy or send a session cookie.
 
@@ -1709,7 +1710,7 @@ It prints the same seal digest and `"admitted":false`. Allow a few minutes. The 
 
 The page attaches publishing by itself. On a site with songs only the application then restarts, which took about a minute, and the page goes to its last page. Any other site goes straight to the fourth approval without a restart. The site stays open, but nobody can post until the restart of approval 4.
 
-### Approval 4, “Turn on Study, Karaoke, and Dance”
+### Approval 4, “Turn on Study, Karaoke and Dance”
 
 A site with songs only skips this section and continues at [Attach and check health](#attach-and-check-health).
 
@@ -1740,7 +1741,7 @@ This approval sends a transaction, so it is more than a signature. It also names
    Record `requestDigest`. `LEARNING_ADDRESS` is the lowercase address that the first command prints. Compare the values under `compareByHand` yourself. `configurationSha256` equals the digest of the new configuration. `originSha256` equals the last line with `0x` in front. `publisher` is the server’s publisher. `operatorPayments` is the zero address. `expiresAtSeconds` is exactly `315360000` after `validFromSeconds`. `commandId` is only recorded.
 
 3. The operator runs `setup` and tells the owner to approve once. The screen does not mention Live or Rewards even when they are selected. The signing site sends the transaction and pays its fee. If the window cannot send it, stop. Never send it from another tool.
-4. The page shows “Turning on Study, Karaoke, and Dance” and checks every 5 seconds for up to 15 minutes. In this release it finishes after inclusion, normally within seconds. On `586a9e81` it waited 7:01 for a safe block. “Try again” checks the same transaction for another 15 minutes and does not send. Then the page shows “Your community is live” with “Open community”. The restart of this approval also starts publishing. The operator’s and administrator’s work is not finished at that point, so the owner leaves the server and its settings alone until [the handover](#hand-over-to-the-permanent-service) is done.
+4. The page shows “Turning on Study, Karaoke and Dance” and checks every 5 seconds for up to 15 minutes. In this release it finishes after inclusion, normally within seconds. On `586a9e81` it waited 7:01 for a safe block. “Try again” checks the same transaction for another 15 minutes and does not send. Then the page shows “Your community is live” with “Open community”. The restart of this approval also starts publishing. The operator’s and administrator’s work is not finished at that point, so the owner leaves the server and its settings alone until [the handover](#hand-over-to-the-permanent-service) is done.
 5. The administrator copies the batch again as `batch-after.json`, with the same command, and the operator checks it.
 
    ```sh
@@ -1948,7 +1949,7 @@ An order buys eight days of storage, and the site needs at least 96 hours left a
 7. The host’s own page finds the payment by itself. The host chooses “Open camera”, checks picture and sound and chooses “Go live”. Look at the post from another device.
 8. The host presses “End live”, confirms with “End live” and waits for “Live ended”. The remaining files are sent first. The time was not measured. Keep the page open, and after 5 minutes choose “End live” again. Then open the post every minute until the replay plays. After 30 minutes call the operator. The replay stays for 72 hours from the start.
 
-While a live is open, the browser asks before the tab closes or reloads. If the camera page closes, open Live again at once and choose “Resume live”. To end it instead, resume it and press “End live”, or leave it. The site ends the broadcast about 40 seconds after it last heard from the camera. Other messages are in [Live messages and limits](BARE-SERVER-REFERENCE.md#live-messages-and-limits).
+While a live is open, the browser asks before the tab closes or reloads. If the camera page closes, open Live again at once and choose “Resume live” within 30 seconds. To end it instead, resume it and press “End live”, or leave it. Viewers see a lost broadcast end after about 100 seconds. Other messages are in [Live messages and limits](BARE-SERVER-REFERENCE.md#live-messages-and-limits).
 
 ## Run Rewards
 

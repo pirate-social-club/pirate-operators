@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
-import { winningViews } from "../apps/web/src/wallet/established/winnings-model.ts";
+import { activityViews, claimCard } from "../apps/web/src/wallet/established/winnings-model.ts";
 import { hashText } from "../packages/community/common.ts";
 import type {
-  RewardChain, RewardCreditList, RewardPayment, RewardWalletView, VerificationIntent,
+  RewardChain, RewardCreditList, RewardPayment, RewardsProfile, RewardWalletView, VerificationIntent,
 } from "../packages/rewards/contracts.ts";
+import { RewardClaims } from "../packages/rewards/claims.ts";
+import { RewardStore } from "../packages/rewards/store.ts";
+import { rewardVeryProvider } from "../packages/rewards/very-provider.ts";
 import { minedPaymentGuard } from "./fixtures/quicknet-payment-guard.ts";
 import { publisherChangeJourney, type PublisherChange } from "./quicknet-publisher-change-journey.ts";
 
@@ -13,7 +16,9 @@ export async function walletJourney(input: {
   origin: string; signer: Session; learner: Session; peer: Session; offerId: string;
   cutoffAt: number; state: { now: number }; pool: RewardChain; veryUrls: string[];
   checkPending: (chain: RewardChain, nonce: string) => Promise<void>;
-  db: D1Database; send: (request: Request, chain: RewardChain, away: boolean) => Promise<Response>;
+  db: D1Database; profile: RewardsProfile; send: (request: Request, chain: RewardChain, away: boolean) => Promise<Response>;
+  /** How often the Karaoke operator was asked. */
+  probes: () => number;
   /** Set when the community changes its publisher after the claim is accepted. */
   publisherChange?: PublisherChange;
 }) {
@@ -149,6 +154,14 @@ export async function walletJourney(input: {
   assert.equal((await away<RewardWalletView>(learner, "/api/rewards/wallet")).address, learner.wallet);
   const page = await away<{ payments: RewardPayment[] }>(signer, "/api/operator/rewards");
   assert.deepEqual(page.payments, [submitted]);
+  // The list of winners never asks the operator, whether it is there or not.
+  const asked = input.probes();
+  const prizes = async (read: typeof call) => (await read<{ drawings: { winners: { id: string; state: string }[] }[] }>(
+    signer, "/api/operator/rewards/winners")).drawings.flatMap((drawing) => drawing.winners)
+    .find((winner) => winner.id === waiting.credit_id)?.state;
+  assert.equal(await prizes(call), "paying");
+  assert.equal(await prizes(away), "paying");
+  assert.equal(input.probes(), asked);
   assert.deepEqual(await away(signer, path + "/outcome", ack), submitted);
   assert.deepEqual(await away(signer, path + "/reconcile", {}), submitted);
   for (const [user, route, body] of [
@@ -161,6 +174,7 @@ export async function walletJourney(input: {
   const cancelling = await away<RewardPayment>(signer, path + "/dispatch",
     { attemptId: "attempt_group_03", action: "cancel" });
   assert.equal(cancelling.attempts.length, 2);
+  assert.equal(await prizes(away), "finish");
 
   // Only a confirmed guard receipt can turn acknowledgement into payment.
   mined = await minedPaymentGuard({
@@ -190,11 +204,9 @@ export async function walletJourney(input: {
   state.now = deadline - 1;
   const held = await credit(peer);
   assert.deepEqual(held, omitted);
-  const [view] = winningViews([held]);
-  assert.equal(view?.canClaim, true);
-  assert.equal(view?.status, "");
+  assert.deepEqual(claimCard([held])?.creditIds, [held.credit_id]);
   assert.equal(held.claim.claim_by, deadline);
-  assert.match(view?.detail ?? "", /^Claim by /);
+  assert.equal(claimCard([held], "en", deadline - 1)?.line, "Less than an hour left");
   assert.equal(await reserved(), "250");
   const pending = await call<VerificationIntent>(peer, open, {});
   assert.equal(pending.state, "pending");
@@ -208,12 +220,16 @@ export async function walletJourney(input: {
   assert.equal(retry.launch_url, null);
   const expired = await credit(peer);
   assert.equal(expired.claim.status, "expired");
-  assert.deepEqual(winningViews([expired]), []);
+  assert.equal(claimCard([expired]), null);
+  assert.deepEqual(activityViews([expired]).map(({ state }) => state), ["expired"]);
   for (const route of [claim(omitted.credit_id), open]) {
     const late = await call<{ error: string }>(peer, route, {}, 410);
     assert.equal(late.error, "reward_credit_expired");
   }
   assert.deepEqual(await acknowledge(), paid);
+  // Only the schedule returns a lapsed share; a member's request does not.
+  assert.equal(await reserved(), "250");
+  await new RewardClaims(new RewardStore(db, input.profile), rewardVeryProvider(), () => state.now).expire();
   assert.equal(await reserved(), "0");
   assert.equal(await db.prepare("SELECT paid_atomic FROM reward_inventory").first("paid_atomic"), "250");
   assert.equal((await credit(peer)).payment_id, null);

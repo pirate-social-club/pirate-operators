@@ -2199,7 +2199,7 @@ test(
             string,
             unknown
           >;
-          if (method === "pinChatMessage") {
+          if (method === "pinChatMessage" || method === "unpinChatMessage") {
             if (failPinOnceForChat && String(parsed.chat_id) === failPinOnceForChat) {
               failPinOnceForChat = null;
               pinFailuresInjected++;
@@ -3729,19 +3729,40 @@ const config :Workerd.Config=(extensions=[(modules=[
       ).status,
       200,
     );
+    // The new list comes below the result, and takes over the pin.
     await waitForCondition(
       () =>
         telegramEvents.some(
-          (e) => e.method === "editMessageText" && e.chatId === "5001",
+          (e) => e.method === "unpinChatMessage" && e.chatId === "5001",
         ),
       15_000,
       "second_songs_picker",
     );
-    const editPicker = telegramEvents.find(
-      (e) => e.method === "editMessageText" && e.chatId === "5001",
-    )!;
+    const pickers = telegramEvents.filter(
+      (e) =>
+        e.method === "sendMessage" &&
+        e.chatId === "5001" &&
+        e.text?.startsWith("Songs"),
+    );
+    assert.equal(pickers.length, 2);
+    const secondPicker = pickers[1]!;
+    assert.ok(secondPicker.messageId! > resultEvent.messageId!);
+    assert.deepEqual(
+      telegramEvents
+        .filter(
+          (e) =>
+            ["pinChatMessage", "unpinChatMessage"].includes(e.method) &&
+            e.chatId === "5001",
+        )
+        .map((e) => [e.method, e.targetMessageId]),
+      [
+        ["pinChatMessage", pickerEvent.messageId],
+        ["pinChatMessage", secondPicker.messageId],
+        ["unpinChatMessage", pickerEvent.messageId],
+      ],
+    );
     const songBtn2 = (
-      editPicker.replyMarkup as {
+      secondPicker.replyMarkup as {
         inline_keyboard: Array<Array<{ callback_data: string }>>;
       }
     ).inline_keyboard[0]![0]!.callback_data;
@@ -3757,7 +3778,7 @@ const config :Workerd.Config=(extensions=[(modules=[
             from: { id: 5001, is_bot: false },
             data: songBtn2,
             message: {
-              message_id: editPicker.messageId!,
+              message_id: secondPicker.messageId!,
               date: Math.floor(Date.now() / 1000),
               chat: { id: 5001, type: "private" },
               from: { id: Number(BOT_ID), is_bot: true },

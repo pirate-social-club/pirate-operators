@@ -114,7 +114,7 @@ test("nothing that is still open goes, however old it is", async (t) => {
   await f.bot.tick();
   assert.deepEqual(
     f.sent.slice(before).map(({ message }) => message.kind === "text" ? message.text : message.kind),
-    ["pin", "Waiting", "Notifications"],
+    ["pin", "unpin", "Waiting", "Notifications"],
   );
   assert.equal(count("update-ready:") + count("outbox-ready:"), 0);
 

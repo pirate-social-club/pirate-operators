@@ -2096,8 +2096,9 @@ test(
         };
         await walletJourney({
           ...(store === "CHANGED" ? { publisherChange } : {}),
-          origin, signer, learner, peer, db, offerId: reserve.offerId, cutoffAt, state,
+          origin, signer, learner, peer, db, profile: group, offerId: reserve.offerId, cutoffAt, state,
           pool: evidence.pool, veryUrls: palmCalls, checkPending,
+          probes: () => actor.probes(),
           send: (request, chain, away) => communityFetch(request, away ? { ...installed, ...stale } : installed, {
             ...ports, now: () => state.now, publicReads,
             rewards: { quicknetFetch: evidence.request, songs: ports.rewards.songs, chain, veryFetch: groupPalm },
@@ -2429,6 +2430,16 @@ test(
       const [otherPrize] = await notices(karaokeLearner);
       assert.notEqual(otherPrize!.id, prize.id);
       assert.deepEqual(await notices(operator), []);
+
+      // Only the wallet that pays is told so, and only while Rewards is chosen.
+      const paysPrizes = async (user: typeof studyLearner, customEnv = env) => {
+        const response = await authed(user, "/api/session", "GET", undefined, customEnv);
+        assert.equal(response.status, 200, await response.clone().text());
+        return ((await response.json()) as { rewardsOperator?: true }).rewardsOperator;
+      };
+      assert.equal(await paysPrizes(operator), true);
+      assert.equal(await paysPrizes(studyLearner), undefined);
+      assert.equal(await paysPrizes(operator, { ...env, REWARDS_PROFILE_JSON: undefined }), undefined);
       // Without Rewards there is no claim page to open, so nothing is listed.
       assert.deepEqual(
         await notices(studyLearner, { ...env, REWARDS_PROFILE_JSON: undefined }),

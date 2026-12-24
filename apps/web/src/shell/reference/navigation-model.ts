@@ -61,7 +61,7 @@ export function profileSwitch(
 
 export const primaryNavigation = [
   { id: "home", label: "For You", href: navigationPaths.home },
-  { id: "songs", label: "Your Songs", href: navigationPaths.songs },
+  { id: "songs", label: "Your songs", href: navigationPaths.songs },
   { id: "wallet", label: "Wallet", href: navigationPaths.wallet },
   {
     id: "notifications",
