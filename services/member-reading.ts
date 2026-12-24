@@ -6,6 +6,7 @@ import { publicPage } from "./public-slow-chain.ts";
 const MEMBER_PATHS = new Set([
   "/api/session",
   "/api/study/song",
+  "/api/study/lessons",
   "/api/dance/catalogue",
   "/api/rewards/offers",
   "/api/rewards/wallet",
@@ -15,14 +16,16 @@ const MEMBER_RESOURCES = [
   /^\/api\/public\/posts\/0x[0-9a-f]{64}\/karaoke$/,
   /^\/api\/karaoke\/posts\/0x[0-9a-f]{64}\/instrumental$/,
   /^\/api\/(?:dance|media)\/songs\/0x[0-9a-f]{64}$/,
+  /^\/api\/study\/lessons\/[a-zA-Z0-9_-]{16,128}$/,
 ];
 
 /** Whether this request only shows a member something, so that it may stand on
  * the configuration this process proved a moment ago. Who asks is still read
  * from the database every time. Not named here, and never to be: a request that
  * writes, signs, publishes or pays, or whose answer offers posting, as the
- * capabilities do. Two GETs write: the Karaoke attempt signs an open ticket
- * again, and a finished Study lesson sends its results. */
+ * capabilities do. The Karaoke attempt is a GET that signs an open ticket again.
+ * A Study lesson is here, and may ask the operator for a late grade or a result:
+ * before that it reads the configuration live, in `confirmAuthority`. */
 export function memberReading(request: Request) {
   // The setup asks whether what it has just changed is there.
   if (request.method !== "GET" || request.headers.has("X-Pirate-Setup-Nonce")) return false;
@@ -35,6 +38,13 @@ export function memberReading(request: Request) {
 export type KeptAuthority = "reused" | "renewed" | "untouched";
 export const keptAuthority = (request: Request): KeptAuthority =>
   memberReading(request) ? "reused" : publicPage(request) ? "renewed" : "untouched";
+
+const authorityKey = (communityId: string) => `authority:${communityId}`;
+/** The configurations kept for reading, as a guess at what a live read will say. */
+export const expectedAuthority = (store: PublicResultStore, communityId: string) => {
+  const kept = store.peek<Authority>(authorityKey(communityId));
+  return kept && structuredClone(kept.history);
+};
 
 interface Authority {
   readonly history: readonly CommunityConfig[];
@@ -52,7 +62,7 @@ export async function reusedAuthority<T extends Authority>(
   use: KeptAuthority,
   read: () => Promise<T>,
 ): Promise<T> {
-  const key = `authority:${communityId}`,
+  const key = authorityKey(communityId),
     kept = use === "reused" ? store.peek<T>(key) : undefined;
   // Several requests share it, and none may change it for another.
   if (kept) return structuredClone(kept);

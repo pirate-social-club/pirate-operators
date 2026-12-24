@@ -869,7 +869,17 @@ export function createDancePrivateCatalogue(input: {
       const known = proofs.get(id);
       if (known) return known;
       const prove = () => resources.publication(key, s),
-        proof = await (input.keptSongs?.("songdance", hashText(id), config, prove) ?? prove());
+        proof = await (input.keptSongs?.("songdance", hashText(id), config, prove, {
+          // It names the index's place, which goes back with a replaced block.
+          holds: ({ fence }) =>
+            store.assert([fence]).then(
+              () => true,
+              (error: unknown) => {
+                if (error instanceof CommunityError && error.code === "dance_fence_changed") return false;
+                throw error;
+              },
+            ),
+        }) ?? prove());
       proofs.set(id, proof);
       return proof;
     };

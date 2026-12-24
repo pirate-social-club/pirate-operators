@@ -45,7 +45,7 @@ node harness/community-return.ts --copy FILE --private-key community-copy-key \
 
 It opens the copy into `NEW_FOLDER`, sends it and removes that folder. Meanwhile the community's keys lie there in the open, so use a machine that may hold them. The private key itself is not sent.
 
-Read `notComplete` in the answer. It names media and Handshake files that were already missing when the copy was made. They stay missing. If an older copy is whole, decide now which of the two you want.
+Read `notComplete` in the answer. It names media, Handshake files and files needed for posting that were already missing when the copy was made. They stay missing. If an older copy is whole, decide now which of the two you want.
 
 ## 3. Run setup
 

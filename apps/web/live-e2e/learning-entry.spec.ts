@@ -771,6 +771,40 @@ test("private Study cannot replace the URL after exit during the final session c
   }
 });
 
+// The session was still this one when it was asked beside the lesson, and another
+// tab had signed in by the time the lesson came: only a second question tells.
+test("private Study does not show a lesson on a session answer older than the lesson", async ({ page }) => {
+  const f = await serveLearningEntry(page, "web2-private");
+  const entry = origin + "/?study=" + f.postId + "#/songs";
+  await page.goto(entry);
+  await readyStudy(page);
+  let checks = 0, asked = false, first!: () => void;
+  const answered = new Promise<void>(resolve => { first = resolve; });
+  await page.route(url => url.pathname === "/api/study/lessons", async route => {
+    asked = true;
+    await answered;
+    await new Promise(resolve => setTimeout(resolve, 300));
+    await route.fallback();
+  });
+  await page.route(sessionUrl, async route => {
+    if (!asked) return route.fallback();
+    if (++checks === 1) {
+      await route.fallback();
+      return first();
+    }
+    return route.fulfill({ json: {
+      authenticated: true, mossAddress: "0x" + "4".repeat(40), csrf: "another-session",
+      authorId: "0x" + "9".repeat(64), creator: null, pendingConnection: null,
+      publicResults: "unavailable", publisher: false,
+    } });
+  });
+  await page.goto(entry);
+  await expect(study(page).getByRole("button", { name: /sign in|connect/i })).toBeVisible();
+  await expect(page).toHaveURL(entry);
+  await expect(study(page).getByRole("button", { name: "Record", exact: true })).toHaveCount(0);
+  expect(checks).toBe(2);
+});
+
 test("private Study rechecks an unlinked active lesson before showing a replaced session", async ({ page }) => {
   const f = await serveLearningEntry(page, "web2-private");
   const entry = origin + "/?study=" + f.postId + "#/songs";
