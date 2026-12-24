@@ -35,6 +35,7 @@ const BACK: Record<CopyRoot, RegExp[]> = {
 const IDENTITIES = "public/identities.json", JOURNAL = "wizard/web2-wizard-original.json",
   SIGNING = "wizard/web2-signing-sidecar.json", ACTIVATION = "wizard/web2-activation-sidecar.json", READY = /^data\/readiness\//;
 const TOKEN = "inputs/swarm-auth.txt";
+const MANAGED = "service/service-secrets/managed-inputs.json";
 
 export const comesBack = (root: CopyRoot, path: string) =>
   !(root === "state" && READY.test(path)) && BACK[root].some((pattern) => pattern.test(path));
@@ -177,12 +178,14 @@ export async function placeCommunityReturn(input: {
     await syncDirectory(maintenance);
   } else assert(begun === mark, "community_return_server_in_use");
 
+  // A packet that nobody had approved yet names the lost machine's plan. Its request alone would refuse every later one.
+  const unapproved = (path: string) => path.startsWith(MANAGED + ".attended-") && !names.state.includes(MANAGED);
   const kept: string[] = [], written: Record<CopyRoot, string[]> = { state: [], keys: [], setup: [] };
   let count = 0;
   for (const root of ["state", "keys", "setup"] as const) for (const path of names[root]) {
     if (root === "setup" && path === IDENTITIES) continue; // Last, below.
     const from = join(opened, root, path);
-    if (!comesBack(root, path)) {
+    if (!comesBack(root, path) || root === "state" && unapproved(path)) {
       kept.push(`${root}/${path}`);
       const target = join(input.state, "returned", root, path);
       await write(target, { file: from });
