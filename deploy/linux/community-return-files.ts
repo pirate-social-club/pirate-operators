@@ -71,6 +71,23 @@ export function returnedActivation(raw: string) {
 /** Each names the Filebase token of a file by its number. */
 const PINS = { "wizard/community-pin-journal/pin-journal.sqlite": "pin_credentials",
   "wizard/web2-configuration-pins/configuration-pins.sqlite": "setup_pins" };
+/** Files that the lost site had stored, for the first token of this server to
+ * find: the newest three of each journal, without those that were removed. */
+function storedRoots(state: string, names: string[]) {
+  const roots = new Set<string>();
+  for (const [path, table, uri] of [["wizard/web2-configuration-pins/configuration-pins.sqlite", "setup_pins", "uri"],
+    ["wizard/community-pin-journal/pin-journal.sqlite", "funded_pins", "json_extract(intent_json,'$.uri')"]] as const) if (names.includes(path)) {
+    const db = new DatabaseSync(join(state, path), { readOnly: true });
+    try {
+      const has = (name: string) => !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name);
+      if (!has(table)) continue;
+      const kept = has("video_pin_removals") ? " AND operation_id NOT IN (SELECT operation_id FROM video_pin_removals)" : "";
+      for (const row of db.prepare(`SELECT ${uri} AS uri FROM ${table} WHERE state='confirmed'${kept} ORDER BY created_at DESC LIMIT 3`).all())
+        roots.add(String(row.uri).slice("ipfs://".length));
+    } finally { db.close(); }
+  }
+  return [...roots];
+}
 /** The highest token number in the copy. The tokens are not in it, and a new
  * server counts from 1 again, so an old number would name nothing or another token. */
 function lastToken(state: string, names: string[]) {
@@ -199,10 +216,11 @@ export async function placeCommunityReturn(input: {
     count++;
   }
   // With only one token ever, the first one of this server has its number already.
-  const last = lastToken(join(opened, "state"), names.state);
-  if (last > 1) {
+  const highest = lastToken(join(opened, "state"), names.state), last = highest > 1 ? highest : 0;
+  const roots = storedRoots(join(opened, "state"), names.state);
+  if (last || roots.length) {
     const target = join(input.state, "wizard/community-media-vault", RETURNED_TOKENS);
-    await write(target, { text: JSON.stringify({ schema: "pirate.community-media-returned-tokens/1", last } satisfies ReturnedTokens) });
+    await write(target, { text: JSON.stringify({ schema: "pirate.community-media-returned-tokens/1", last, roots } satisfies ReturnedTokens) });
     written.state.push(target);
   }
   // The old token is revoked and is not in the copy. The storage node gets a new one.

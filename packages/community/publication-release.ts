@@ -76,6 +76,9 @@ function validatedPin(value: unknown): RetainedPin {
     verifiedAt: integer(p.verifiedAt, 1, Math.floor(Date.now() / 1000)),
   };
 }
+/** Files of the song were in a bucket that its owner has given up. It has not
+ * been posted, and can be posted again from the start. */
+export const STORAGE_REPLACED = "publication_storage_replaced";
 const ownerBudgetRefusals = new Set([
   "funding_cap_exhausted",
   "owner_budget_window_not_current",
@@ -152,6 +155,8 @@ export async function releasePin(
       code: String(value.code),
       value: { serviceState: "refused", errorCode: value.code },
     };
+  if (value.state === "lost" && ports.ownerGrant)
+    return { kind: "rejected", providerId: id, code: STORAGE_REPLACED, value: { serviceState: "lost" } };
   if (value.state !== "confirmed") return { kind: "unknown" };
   const pin = validatedPin(value.pin);
   return { kind: "confirmed", providerId: pin.uri, value: { pin } };
@@ -330,6 +335,7 @@ export function validateRetainedPin(
 ) {
   insist(ports.ownerGrant, "invalid_release_outcome", 503);
   if (refusedByOwnerBudget(ports, result)) return;
+  if (result.kind === "rejected" && result.code === STORAGE_REPLACED) return;
   insist(result.kind === "confirmed", "invalid_release_outcome", 503);
   const pin = validatedPin(result.value.pin);
   insist(result.providerId === pin.uri, "release_pin_result_mismatch", 503);

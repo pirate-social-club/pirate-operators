@@ -690,6 +690,17 @@ export async function createWeb2ActivationSetup(
     };
   }
 
+  const pinRevision2 = (sidecar: Web2ActivationSidecar, bytes: Uint8Array) => input.pinConfiguration({
+    operationId: hashJson({
+      schema: "pirate.web2-activation-rev2-pin/1",
+      communityId: sidecar.communityId,
+      sha256: sidecar.configurationSha256,
+    }),
+    uri: sidecar.configurationUri,
+    bytes,
+    sha256: sidecar.configurationSha256,
+  });
+
   async function assertSavedMatchesProposal(
     saved: Web2ActivationSidecar,
     draft: LinuxWeb2Draft,
@@ -1467,16 +1478,7 @@ export async function createWeb2ActivationSetup(
       const { sidecar, rev2Bytes } = await web2ActivationProposal(
         draft, targets, Number(safeBlock.timestamp),
       );
-      await input.pinConfiguration({
-        operationId: hashJson({
-          schema: "pirate.web2-activation-rev2-pin/1",
-          communityId: targets.communityId,
-          sha256: sidecar.configurationSha256,
-        }),
-        uri: sidecar.configurationUri,
-        bytes: rev2Bytes,
-        sha256: sidecar.configurationSha256,
-      });
+      await pinRevision2(sidecar, rev2Bytes);
       await journal.save(sidecar);
       return;
     }
@@ -1604,9 +1606,20 @@ export async function createWeb2ActivationSetup(
     return resendActivationTransaction(directory, chain.client, saved.transactionHash);
   }
 
+  /** Pins the configuration of a prepared activation again, from the saved terms. */
+  async function pinAgain(draft: LinuxWeb2Draft) {
+    const saved = journal.value;
+    if (!host || !saved) return;
+    const targets = resolveTargets(draft);
+    await assertSavedMatchesProposal(saved, draft, targets);
+    const { sidecar, rev2Bytes } = await web2ActivationProposal(draft, targets, saved.validFromSeconds);
+    await pinRevision2(sidecar, rev2Bytes);
+  }
+
   return {
     snapshot,
     act,
+    pinAgain,
     confirmation,
     reopen,
     resend,

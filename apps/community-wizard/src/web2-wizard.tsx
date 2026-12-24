@@ -54,6 +54,7 @@ import {
   ApprovalPage,
   ConnectDomainPage,
   ConnectWalletPage,
+  StorageLeftPage,
   StoragePage,
   type DnsRecordStatus,
   type DnsRecordView,
@@ -210,7 +211,9 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   const [token, setToken] = createSignal("");
   const [addressDraft, setAddressDraft] = createSignal<CommunityAddress>();
   const [addressError, setAddressError] = createSignal<string>();
-  const [storageError, setStorageError] = createSignal<"empty" | "not-saved" | "rejected" | "unreachable">();
+  const [storageError, setStorageError] = createSignal<"empty" | "not-saved" | "rejected" | "other-bucket" | "unreachable">();
+  /** Files left in a storage that was given up, until the owner has read it. */
+  const [storageLeft, setStorageLeft] = createSignal<readonly string[]>();
   const [pending, setPending] = createSignal(pendingRequest());
   const [telegramScreen, setTelegramScreen] = createSignal<"auto" | "live" | "connect" | "bot">("auto");
   const [telegramReplacing, setTelegramReplacing] = createSignal(false);
@@ -944,6 +947,8 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
 
   // Media storage --------------------------------------------------------
   const storageDone = () => {
+    const outcome = storageOutcome();
+    if (outcome?.state === "saved" && outcome.notRemoved?.length) setStorageLeft(outcome.notRemoved);
     setToken("");
     setStorageError(undefined);
     setStorageCheckError(undefined);
@@ -994,7 +999,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
       setBusy(false);
     }
   }
-  async function saveStorage() {
+  async function saveStorage(oldStorageGone = false) {
     if (busy() || view()?.busy) return;
     setStorageError(undefined);
     const entered = token().trim();
@@ -1019,7 +1024,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     const baseGeneration = media()?.state === "saved" ? (media()?.generation ?? null) : null;
     // A lost save reply is still in progress until we have checked its id.
     let needsReconcile = false;
-    const saved = await perform(() => send("storage-save", { token: entered, requestId, baseGeneration }), {
+    const saved = await perform(() => send("storage-save", { token: entered, requestId, baseGeneration, ...(oldStorageGone ? { oldStorageGone } : {}) }), {
       transient: (error) => {
         if (stoppedFailureFromError(error).code === "web2_speech_credential_required") return false;
         needsReconcile = true;
@@ -1037,7 +1042,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     else {
       // Nothing was saved. The key stays, to correct it or to try again.
       setToken(entered);
-      setStorageError(outcome?.state === "declined" ? "rejected" : "unreachable");
+      setStorageError(outcome?.state === "declined" ? "rejected" : outcome?.state === "other-bucket" ? "other-bucket" : "unreachable");
     }
   }
   /** Settles a save whose reply was lost, by its retained request id. */
@@ -2296,6 +2301,9 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
               );
             })()}
           </Match>
+          <Match when={storageLeft()}>
+            {(files) => <StorageLeftPage files={files()} onContinue={() => setStorageLeft(undefined)} />}
+          </Match>
           <Match when={view()?.approvalBlock === "web2_signed_home_required"}>
             <StatusPage kind="stopped" code="web2_signed_home_required" detail="This server doesn’t match its signed installation. Ask the administrator." onAction={tryAgain} />
           </Match>
@@ -2315,6 +2323,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                     }
                   }}
                   onContinue={() => void saveStorage()}
+                  onOldStorageGone={() => void saveStorage(true)}
                   onInput={(value) => {
                     setToken(value);
                     setStorageError(undefined);

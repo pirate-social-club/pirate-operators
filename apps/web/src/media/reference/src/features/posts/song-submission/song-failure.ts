@@ -14,6 +14,7 @@ const NOT_NOW = "Posting wasn’t available for this song.";
 const LISTED = new Map<string, string>([
   ["publication_configuration_outdated", "The community’s settings changed."],
   ["publication_permission_renewed", "Posting was paused."],
+  ["publication_storage_replaced", "The community’s storage was replaced."],
   ["owner_budget_window_not_current", NOT_NOW],
   ["owner_budget_window_overlap", NOT_NOW],
   ["owner_budget_window_superseded", NOT_NOW],

@@ -1,5 +1,7 @@
 import { mkdir } from "node:fs/promises";
-import { resolve } from "node:path";
+import { existsSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import {
   createCommunityMediaStorage,
   type CommunityMediaStorage,
@@ -7,6 +9,18 @@ import {
 import { privateDirectory, type OperationLease } from "./backend-state.ts";
 import type { createManagedKeyClient } from "./managed-key-channel.ts";
 import type { IpfsTransport } from "../../packages/community/ipfs.ts";
+
+/** Files whose removal is still open in the pin journal, by address. */
+function openRemovals(root: string) {
+  const file = join(root, "community-pin-journal", "pin-journal.sqlite");
+  if (!existsSync(file)) return [];
+  const db = new DatabaseSync(file, { readOnly: true });
+  try {
+    if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='video_pin_removals'").get()) return [];
+    return db.prepare(`SELECT DISTINCT json_extract(f.intent_json,'$.uri') AS uri FROM video_pin_removals r
+      JOIN funded_pins f ON f.operation_id=r.operation_id WHERE r.completed=0 AND f.state<>'prepared' LIMIT 100`).all().map((row) => String(row.uri));
+  } finally { db.close(); }
+}
 
 /** Packaged construction of the community media credential vault for the
  * backend's wizard factory. The backend owns the key channel, the operation
@@ -42,6 +56,7 @@ export async function openCommunityMediaVault(input: {
     keyRef: input.keyRef,
     keyGeneration: input.keyGeneration,
     installationId: input.installationId,
+    openRemovals: () => openRemovals(root),
     ...(input.send ? { send: input.send } : {}),
   });
 }

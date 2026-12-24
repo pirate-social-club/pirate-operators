@@ -115,6 +115,8 @@ async function setup(t: TestContext, content = bytes) {
     adds: 0,
     removals: 0,
     offline: false,
+    kept: [] as string[],
+    elsewhere: "",
     loseAdd: false,
     loseRemove: false,
     list: undefined as undefined | (() => Response),
@@ -131,13 +133,17 @@ async function setup(t: TestContext, content = bytes) {
     if (url.pathname === "/api/v0/pin/ls") {
       if (url.searchParams.has("arg")) {
         provider.lookups++;
+        if (req.headers.get("authorization") === "Bearer wrong-bucket") {
+          const root = url.searchParams.get("arg")!;
+          return root === provider.elsewhere ? Response.json({ Keys: { [root]: { Type: "recursive" } } }) : missing(root);
+        }
         if (req.headers.get("authorization") !== "Bearer offline-fixture")
           return new Response(null, { status: 403 });
       }
       if (provider.offline) return new Response(null, { status: 503 });
       if (url.searchParams.has("arg") && provider.list) return provider.list();
       return Response.json({
-        Keys: provider.retained ? { [cid]: { Type: "recursive" } } : {},
+        Keys: Object.fromEntries([...(provider.retained ? [cid] : []), ...provider.kept].map((root) => [root, { Type: "recursive" }])),
       });
     }
     if (url.pathname === "/api/v0/pin/rm") {
@@ -233,46 +239,65 @@ async function setup(t: TestContext, content = bytes) {
   };
 }
 
+/** The site of `f` comes back from its copy on a new server, without its tokens. */
+async function comeBack(t: TestContext, f: Awaited<ReturnType<typeof setup>>, replaced: boolean) {
+  const root = dirname(dirname(dirname(f.journalPath))), at = (...path: string[]) => join(root, "return", ...path);
+  for (const path of ["opened/state/wizard/community-pin-journal", "opened/state/wizard/web2-configuration-pins", "opened/keys", "opened/setup/public",
+    "state/maintenance", "state/data", "state/plans", "state/wizard", "state/service", "keys", "setup/public"])
+    await mkdir(at(path), { recursive: true, mode: 0o700 });
+  const live = new DatabaseSync(f.journalPath, { readOnly: true }), journal = at("opened/state/wizard/community-pin-journal/pin-journal.sqlite");
+  await backup(live, journal);
+  live.close();
+  const [kept, gone] = await Promise.all(["kept", "gone"].map(async (name) => preparePin(new TextEncoder().encode(name), "application/json")));
+  f.provider.kept = [kept!.uri.slice(7)];
+  f.provider.elsewhere = gone!.uri.slice(7);
+  const copied = new DatabaseSync(journal);
+  copied.exec("PRAGMA journal_mode=DELETE"); // As the copy does.
+  const stored = (id: string, pin: typeof kept) => copied.prepare("INSERT INTO funded_pins VALUES(?,'r','g',?,'confirmed',NULL,NULL,1)").run(id, JSON.stringify(pin));
+  stored("gone", gone);
+  copied.exec("INSERT INTO video_pin_removals VALUES('gone',1)");
+  if (!replaced) stored("kept", kept);
+  copied.close();
+  if (replaced) {
+    const setupPins = new DatabaseSync(at("opened/state/wizard/web2-configuration-pins/configuration-pins.sqlite"));
+    setupPins.exec("CREATE TABLE setup_pins(operation_id TEXT, uri TEXT, generation INTEGER, state TEXT, created_at INTEGER)");
+    const row = setupPins.prepare("INSERT INTO setup_pins VALUES(?,?,?,?,1)");
+    row.run("prepared", gone!.uri, null, "prepared");
+    row.run("confirmed", kept!.uri, 3, "confirmed");
+    setupPins.close();
+  }
+  await writeFile(at("opened/state/wizard/web2-wizard-original.json"), JSON.stringify({ schema: "pirate.web2-wizard-original/1", revision: 1,
+    phase: "running", enrollment: { operations: [{ kind: "registration", state: "consumed" }] } }), { mode: 0o600 });
+  await writeFile(at("opened/setup/public/identities.json"), "{}", { mode: 0o600 });
+  await placeCommunityReturn({ opened: at("opened"), copySha256: "a".repeat(64), state: at("state"), keys: at("keys"), setup: at("setup") });
+
+  const { lease, channel, send } = f, stateRoot = at("state/wizard");
+  const vault = await openCommunityMediaVault({ stateRoot, lease, channel, keyRef: "community-media", keyGeneration: 1, installationId, send });
+  const pins = await openCommunityPinExecutor({ stateRoot, lease, vault, installationId, send });
+  t.after(() => pins.close());
+  const run = async (remove = false) => pins.video(await request(post, remove), config, f.grant, async () => {});
+  return { vault, pins, run, stateRoot };
+}
+const save = (vault: Awaited<ReturnType<typeof setup>>["vault"], token: string, baseGeneration: number | null, oldStorageGone?: boolean) =>
+  vault.checkAndSave({ requestId: crypto.randomUUID().replaceAll("-", ""), token, baseGeneration, ...(oldStorageGone ? { oldStorageGone } : {}) });
+
 // Ways to fail: the new server has no token of the old number, so a file that was
 // half sent and one that must go wait for ever; the old number means a later token
 // of the new server; a file is sent and paid for twice; a site that never replaced
-// its token starts at another number and loses its files.
+// its token starts at another number and loses its files; a token of another bucket
+// is saved as the first one, or found right by a file that the lost site had removed.
 for (const replaced of [true, false])
   test(`after a return ${replaced ? "the first new token stands in for the replaced ones of" : "the only token has the same number as on"} the lost server`, async (t) => {
     const f = await setup(t);
-    const save = (vault: typeof f.vault, token: string, baseGeneration: number | null) =>
-      vault.checkAndSave({ requestId: crypto.randomUUID().replaceAll("-", ""), token, baseGeneration });
     if (replaced) await save(f.vault, "offline-fixture", 1);
     f.provider.loseAdd = true;
     assert.equal((await f.run()).status, 202);
 
-    const root = dirname(dirname(dirname(f.journalPath))), at = (...path: string[]) => join(root, "return", ...path);
-    for (const path of ["opened/state/wizard/community-pin-journal", "opened/state/wizard/web2-configuration-pins", "opened/keys", "opened/setup/public",
-      "state/maintenance", "state/data", "state/plans", "state/wizard", "state/service", "keys", "setup/public"])
-      await mkdir(at(path), { recursive: true, mode: 0o700 });
-    const live = new DatabaseSync(f.journalPath, { readOnly: true }), journal = at("opened/state/wizard/community-pin-journal/pin-journal.sqlite");
-    await backup(live, journal);
-    live.close();
-    const copied = new DatabaseSync(journal);
-    copied.exec("PRAGMA journal_mode=DELETE"); // As the copy does.
-    copied.close();
-    if (replaced) {
-      const setupPins = new DatabaseSync(at("opened/state/wizard/web2-configuration-pins/configuration-pins.sqlite"));
-      setupPins.exec("CREATE TABLE setup_pins(generation INTEGER); INSERT INTO setup_pins VALUES(NULL),(3)");
-      setupPins.close();
-    }
-    await writeFile(at("opened/state/wizard/web2-wizard-original.json"), JSON.stringify({ schema: "pirate.web2-wizard-original/1", revision: 1,
-      phase: "running", enrollment: { operations: [{ kind: "registration", state: "consumed" }] } }), { mode: 0o600 });
-    await writeFile(at("opened/setup/public/identities.json"), "{}", { mode: 0o600 });
-    await placeCommunityReturn({ opened: at("opened"), copySha256: "a".repeat(64), state: at("state"), keys: at("keys"), setup: at("setup") });
-
-    const { lease, channel, send } = f, stateRoot = at("state/wizard");
-    const vault = await openCommunityMediaVault({ stateRoot, lease, channel, keyRef: "community-media", keyGeneration: 1, installationId, send });
-    const pins = await openCommunityPinExecutor({ stateRoot, lease, vault, installationId, send });
-    t.after(() => pins.close());
-    const run = async (remove = false) => pins.video(await request(post, remove), config, f.grant, async () => {});
+    const { vault, run } = await comeBack(t, f, replaced);
     const first = replaced ? 4 : 1;
     if (replaced) await assert.rejects(run(), /media_storage_credential_missing/);
+    assert.deepEqual(await save(vault, "wrong-bucket", null), { state: "other-bucket" });
+    assert.equal(await vault.activeGeneration(), null);
     assert.deepEqual(await save(vault, "offline-fixture", null), { state: "saved", generation: first, recovered: false });
     // The provider refuses this one for the files of the community.
     assert.deepEqual(await save(vault, "another-bucket", first), { state: "saved", generation: first + 1, recovered: false });
@@ -280,6 +305,46 @@ for (const replaced of [true, false])
     assert.deepEqual(await (await run(true)).json(), { removed: true });
     assert.deepEqual([f.provider.adds, f.provider.removals, f.provider.retained], [1, 1, false]);
   });
+
+// Ways to fail: the word of the owner is taken although the token sees the files; the
+// new token gets the number of an old one, so the new bucket is asked to remove an old
+// file; the removal waits for ever, or is noted as if the file were gone; the owner
+// never reads which file stays; a restart forgets the choice.
+test("an owner without the old bucket goes on with another one, and a removal there ends as impossible", async (t) => {
+  const f = await setup(t);
+  assert.equal((await f.run()).status, 200);
+  f.provider.loseRemove = true;
+  await assert.rejects(f.run(post, true));
+  const { vault, pins, run, stateRoot } = await comeBack(t, f, false);
+  assert.deepEqual(await save(vault, "wrong-bucket", null), { state: "other-bucket" });
+  assert.equal(await vault.activeGeneration(), null);
+  const requestId = "a".repeat(32), asked = { requestId, token: "wrong-bucket", baseGeneration: null, oldStorageGone: true };
+  const left = { state: "saved", generation: 2, notRemoved: [intent.uri] };
+  assert.deepEqual(await vault.checkAndSave(asked), { ...left, recovered: false });
+  assert.deepEqual(await vault.checkAndSave(asked), { ...left, recovered: true }, "the reply was lost");
+  assert.deepEqual(await vault.reconcile({ requestId }), left);
+
+  const before = [f.provider.lookups, f.provider.removals];
+  assert.deepEqual(await (await run(true)).json(), { removed: true });
+  assert.deepEqual([f.provider.lookups, f.provider.removals], before, "the new bucket is not asked");
+  const journal = new DatabaseSync(join(stateRoot, "community-pin-journal/pin-journal.sqlite"), { readOnly: true });
+  t.after(() => journal.close());
+  assert.equal(journal.prepare(`SELECT count(*) AS n FROM pin_removals_impossible i JOIN video_pin_removals r
+    ON r.operation_id=i.operation_id AND r.completed=1`).get()!.n, 1);
+  await pins.close();
+  const again = await openCommunityMediaVault({ stateRoot, lease: f.lease, channel: f.channel, keyRef: "community-media", keyGeneration: 1, installationId, send: f.send });
+  assert.equal(await again.goneThrough(), 1);
+  await assert.rejects(again.useToken(async () => {}, 1), /media_storage_bucket_gone/);
+});
+
+test("the word of the owner does not count if the token sees the files of the lost site", async (t) => {
+  const f = await setup(t);
+  assert.equal((await f.run()).status, 200);
+  const { vault, run } = await comeBack(t, f, false);
+  assert.deepEqual(await save(vault, "offline-fixture", null, true), { state: "saved", generation: 1, recovered: false });
+  assert.deepEqual(await (await run(true)).json(), { removed: true });
+  assert.equal(f.provider.removals, 1);
+});
 
 test("a prepared copy cannot keep the last dispatched root pinned", async (t) => {
   const f = await setup(t);

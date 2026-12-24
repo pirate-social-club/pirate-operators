@@ -5,6 +5,7 @@ import type { Hex } from "viem";
 import { canonical, bytes32, hashText, insist } from "../../packages/community/common.ts";
 import {
   addPin,
+  holdsPin,
   preparePin,
   reconcilePin,
   type IpfsTransport,
@@ -103,6 +104,24 @@ export async function openWeb2ConfigurationPins(input: {
         "web2_configuration_pin_original_changed",
         409,
       );
+      const gone = await input.vault.goneThrough();
+      if (gone && row.generation !== null) {
+        // The community lives, and cannot come back without this file. It was seen in the
+        // new bucket, and the key of that time may be revoked by now.
+        if (row.generation > gone && row.state === "confirmed" && row.result_json) return;
+        const active = await input.vault.activeGeneration();
+        insist(active !== null, "community_storage_access_unconfirmed", 503);
+        const found = row.generation <= gone ? "missing"
+          : await input.vault.useToken((token) => holdsPin(intent.uri.slice(7), token, send), active);
+        insist(found !== "unavailable", "community_storage_access_unconfirmed", 503);
+        if (found === "held") await db.prepare("UPDATE setup_pins SET generation=? WHERE operation_id=? AND generation=?")
+          .bind(active, value.operationId, row.generation).run();
+        // The bytes are here, so it is sent again. A second copy under the same address does no harm.
+        else await db.prepare(
+          "UPDATE setup_pins SET state='prepared',generation=NULL,provider_receipt_json=NULL,result_json=NULL WHERE operation_id=? AND generation=?",
+        ).bind(value.operationId, row.generation).run();
+        row = (await load(value.operationId))!;
+      }
       if (row.state === "confirmed" && row.result_json) {
         try {
           const generation = row.generation;
