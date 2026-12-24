@@ -166,26 +166,36 @@ export async function openCopy(input: { copy: string; privateKeyFile: string; fo
   return { status: "opened", ...result };
 }
 
-const COMMANDS: Record<string, [options: string[], run: (o: Record<string, string>) => Promise<unknown>]> = {
+/** The copy is usable and stays, but something was already missing on the server. */
+const NOT_COMPLETE = 3;
+
+type Run = (o: Record<string, string>, ssh?: string) => Promise<Record<string, unknown>>;
+const COMMANDS: Record<string, [options: string[], run: Run]> = {
   key: [["name"], o => createKey(resolve(o.name!))],
-  pull: [["server", "site", "public-key", "to"], o => pull({ server: o.server!, site: o.site!, publicKeyFile: o["public-key"]!, folder: o.to! })],
+  pull: [["server", "site", "public-key", "to"], (o, ssh) => pull({ server: o.server!, site: o.site!, publicKeyFile: o["public-key"]!, folder: o.to!, ...(ssh ? { ssh } : {}) })],
   open: [["copy", "private-key", "to"], o => openCopy({ copy: o.copy!, privateKeyFile: o["private-key"]!, folder: o.to! })],
 };
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+/** Runs one command and answers its exit code: 0 is only for one that lacks nothing. */
+export async function runCopyCommand([name = "", ...args]: string[], ssh?: string): Promise<number> {
   try {
-    const [name = "", ...args] = process.argv.slice(2);
     check(Object.hasOwn(COMMANDS, name), "copy_arguments_invalid");
     const [options, run] = COMMANDS[name]!;
     let values: Record<string, unknown>;
     try { ({ values } = parseArgs({ args, options: Object.fromEntries(options.map(option => [option, { type: "string" as const }])) })); }
     catch { throw new Refused("copy_arguments_invalid"); }
     check(options.every(option => values[option]), "copy_arguments_invalid", { needed: options.map(option => "--" + option) });
-    console.log(JSON.stringify(await run(values as Record<string, string>)));
+    const result = await run(values as Record<string, string>, ssh);
+    console.log(JSON.stringify(result));
+    if (name === "key" || Array.isArray(result.notComplete) && !result.notComplete.length) return 0;
+    console.error(JSON.stringify({ error: "copy_not_complete", notComplete: result.notComplete }));
+    return NOT_COMPLETE;
   } catch (error) {
     const { message, code } = error as NodeJS.ErrnoException;
     console.error(JSON.stringify({ error: /^[a-z][a-z0-9_]{2,96}$/.test(message) ? message : "copy_failed",
       ...(code ? { code } : {}), ...(error instanceof Refused ? error.detail : {}) }));
-    process.exitCode = 1;
+    return 1;
   }
 }
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) process.exitCode = await runCopyCommand(process.argv.slice(2));

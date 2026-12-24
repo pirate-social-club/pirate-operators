@@ -23,9 +23,17 @@ node harness/community-copy.ts pull --server ADMIN@SERVER --site SITE \
 
 It asks no questions, so a daily timer can run it. For that, the SSH key of the timer and `sudo` on the server must work without a password. Such an SSH key gives full control of the server, so protect the machine as you protect the server. The server's host key must already be known. The server needs a release that contains this command, or it answers `version_cannot_copy`.
 
-A finished copy is one file, `SITE-2026-12-24T05-40-12Z.copy`, with the time at which it began, in UTC. It gets that name only after all of it arrived, its checksum was right and its length and checksum were the ones that the server reported. Anything else is removed, and the command ends with code 1. A file that ends in `.partial` is never a copy. One can stay when you stop the command, and a run for the same site on a later day removes it. Other files in the folder are never touched. Let the timer tell you when the command fails, because a failed copy leaves only the older ones.
+A finished copy is one file, `SITE-2026-12-24T05-40-12Z.copy`, with the time at which it began, in UTC. It gets that name only after all of it arrived, its checksum was right and its length and checksum were the ones that the server reported. Anything else is removed, and the command ends with code 1. A file that ends in `.partial` is never a copy. One can stay when you stop the command, and a run for the same site on a later day removes it. Other files in the folder are never touched. Let the timer tell you when the command ends with anything but 0, because a failed copy leaves only the older ones.
 
-The command never removes an old copy. Do that yourself, and only when `notComplete` in the result of a newer copy is empty: a copy is also made when media is missing on the server, for example because its disk was not mounted. Watch the room on this machine: each copy contains all media.
+| Exit code | What it means |
+| --- | --- |
+| 0 | The copy is there and nothing is missing from it. |
+| 3 | The copy is there and can be used, but something was already missing on the server. The error is `copy_not_complete`, and `notComplete` names each thing and the reason. |
+| 1 | There is no new copy. The error says why. |
+
+With code 3, repair the server and pull again. Keep the older copies until a pull ends with 0.
+
+The command never removes an old copy. Do that yourself, and only when a newer copy ended with code 0: a copy is also made when media is missing on the server, for example because its disk was not mounted. Watch the room on this machine: each copy contains all media.
 
 ## What it needs and does on the server
 
@@ -35,7 +43,7 @@ Media goes first, while the site runs. Then all databases are copied as they are
 
 Each database gets a full check on the server before it is sent. If one is damaged, the command refuses with `copy_database_damaged` and names it. The older copies stay, so keep them until the database is repaired.
 
-If the file of a media object is gone from the server, or has another length than the site's index says, the copy is still made. The result names the object under `notComplete` with the reason. An empty list means that every object in the index has its file, whole in length, and that nothing of a Handshake name is missing. A community with a Handshake name has a key and a certificate for it. If one of them is gone from the server, the copy is still made and names it there too. Such a copy brings the community back without its Handshake address: that needs a new key, a new record at the name and a new policy. An older copy may still have the key. The copy itself holds this list and the one of what was left out, in its last file `copy-result.json`, and `open` shows both.
+If the file of a media object is gone from the server, or has another length than the site's index says, the copy is still made. The result names the object under `notComplete` with the reason. An empty list means that every object in the index has its file, whole in length, and that nothing of a Handshake name is missing. A community with a Handshake name has a key and a certificate for it. If one of them is gone from the server, the copy is still made and names it there too. Such a copy brings the community back without its Handshake address: that needs a new key, a new record at the name and a new policy. An older copy may still have the key. The copy itself holds this list and the one of what was left out, in its last file `copy-result.json`, and `open` shows both. `open` also ends with code 3 and `copy_not_complete` for such a copy, and the folder stays.
 
 A copy that could not bring the community back is not made. Without exactly one database of the community, the command refuses with `copy_community_database_not_one` and names those it found. Without a key that setup made, it refuses with `copy_key_missing` and names the key. Keep the older copies then.
 

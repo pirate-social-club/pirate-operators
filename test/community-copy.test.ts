@@ -13,7 +13,7 @@ import { clearCopyWork, writeCommunityCopy } from "../deploy/linux/community-cop
 import { policyFiles } from "../deploy/linux/community-copy-files.ts";
 import { signRecord } from "../deploy/linux/installed-records.ts";
 import type { Web2RuntimeBindingPolicy } from "../deploy/linux/web2-runtime-binding.ts";
-import { createKey, openCopy, pull } from "../harness/community-copy.ts";
+import { createKey, openCopy, pull, runCopyCommand } from "../harness/community-copy.ts";
 
 const SITE = "community-example";
 const root = join(import.meta.dirname, "..");
@@ -354,6 +354,54 @@ test("an object whose file is missing or too short on the server is named, and t
   const kept = (await media(state)).sort();
   assert.equal(kept.length, 3);
   assert.deepEqual((await media(join(opened, "state"))).sort(), kept);
+
+  // The commands themselves, as a daily timer runs them: the alarm goes off, and the copy is there.
+  const server = async (from: string) => {
+    const file = join(from, "ssh");
+    await writeFile(file, `#!/bin/bash
+cat >/dev/null
+set -- \${@: -1}
+exec "${process.execPath}" "${root}/test/fixtures/community-copy-server.ts" "${from}" "$6" "$7"
+`, { mode: 0o700 });
+    return file;
+  };
+  const output = { log: [] as string[], error: [] as string[] };
+  const told = async (from: string) => {
+    const program = await server(from);
+    output.log = []; output.error = [];
+    const { log, error } = console;
+    console.log = (text: string) => { output.log.push(text); };
+    console.error = (text: string) => { output.error.push(text); };
+    try { return await runCopyCommand(["pull", "--server", "admin@server.example", "--site", SITE,
+      "--public-key", join(folder, "copy-key.pub"), "--to", join(from, "copies")], program); } finally { console.log = log; console.error = error; }
+  };
+  assert.equal(await told(folder), 3, output.error.join());
+  const pulled = JSON.parse(output.log[0]!), names = (rows: { object: string }[]) => rows.map(row => row.object).sort();
+  assert.deepEqual(names(pulled.notComplete), [...reasons.keys()].sort());
+  const alarm = JSON.parse(output.error[0]!);
+  assert.deepEqual([alarm.error, names(alarm.notComplete)], ["copy_not_complete", names(pulled.notComplete)]);
+  assert.deepEqual(await readdir(join(folder, "copies")), [basename(pulled.copy)]);
+  const command = (copy: string, to: string) => spawnSync(process.execPath, [...process.execArgv, join(root, "harness/community-copy.ts"), "open",
+    "--copy", copy, "--private-key", join(folder, "copy-key"), "--to", join(folder, to)], { cwd: root, encoding: "utf8" });
+  const shown = command(pulled.copy, "shown");
+  assert.equal(shown.status, 3, shown.stderr);
+  assert.equal(JSON.parse(shown.stderr.trim().split("\n").at(-1)!).error, "copy_not_complete");
+  assert.deepEqual(names(JSON.parse(shown.stdout).notComplete), names(pulled.notComplete));
+  assert.deepEqual((await media(join(folder, "shown/state"))).sort(), kept);
+
+  // A site that lacks nothing gives 0, and no copy at all gives 1.
+  const healthy = join(folder, "healthy");
+  await put(healthy, KEPT);
+  const whole = site(join(healthy, "state"));
+  t.after(() => whole.dispose());
+  await call(whole, "/begin?empty");
+  await call(whole, "/media?n=1");
+  assert.equal(await told(healthy), 0, output.error.join());
+  assert.deepEqual([output.error, JSON.parse(output.log[0]!).notComplete], [[], []]);
+  assert.equal(command(JSON.parse(output.log[0]!).copy, "whole").status, 0);
+  await rm(join(healthy, "keys/custom"), { recursive: true });
+  assert.equal(await told(healthy), 1);
+  assert.deepEqual(output.log, []);
 });
 
 for (const upload of [false, true]) test(`a community without media can be copied${upload ? ", also when its first upload comes meanwhile" : ""}`, { timeout: 120_000 }, async t => {
