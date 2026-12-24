@@ -7633,18 +7633,11 @@ async function runPreSwapWeb2RestoreAbort(
     409,
   );
 
-  const manifestFile = await privateFile(
+  const manifestBytes = await backupManifestBytes(
     restoreJournal.backupManifestPath,
-    16 * 1024 ** 2,
   );
-  let manifestBytes: Buffer;
-  try {
-    manifestBytes = await manifestFile.readFile();
-  } finally {
-    await manifestFile.close();
-  }
   insist(
-    hash(manifestBytes) === restoreJournal.backupManifestSha256,
+    manifestBytes && hash(manifestBytes) === restoreJournal.backupManifestSha256,
     "web2_restore_backup_manifest_mismatch",
     409,
   );
