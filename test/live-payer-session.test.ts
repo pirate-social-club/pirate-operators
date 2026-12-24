@@ -9,9 +9,13 @@
 // 5. A payer becomes a member, or gets a profile or a notification.
 // 6. A write passes without the payer's own CSRF token or from another origin.
 // 7. The payer passes for the host, or a wallet that did not sign passes for the payer.
+// 8. A payer's session comes back to life with a restored database.
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { readdir, readFile } from "node:fs/promises";
 import test from "node:test";
+import { build } from "esbuild";
+import { Miniflare } from "miniflare";
 import { privateKeyToAccount } from "viem/accounts";
 import { verifyLoginOffline } from "../harness/login-verifier.ts";
 import { LIVE_ROOM } from "../packages/community/live.ts";
@@ -28,8 +32,8 @@ const stranger = privateKeyToAccount(`0x${"55".repeat(32)}`);
 const owner = "0x" + "2".repeat(40), origin = configuration.app.origin;
 type Auth = { cookie: string; csrf: string };
 
-async function site() {
-  const community = await communityRuntime({ profiles: true });
+async function site(runtime?: Miniflare) {
+  const community = await communityRuntime({ profiles: true, runtime });
   const { db } = community;
   const ddl = await readFile(new URL("../apps/community-wizard/infra/migrations/0031_live_paid_orders.sql", import.meta.url), "utf8");
   for (const part of ddl.replace(/--.*$/gm, "").split(";")) if (part.trim()) await db.prepare(part).run();
@@ -248,4 +252,42 @@ test("a payer signs in beside the host and can only reserve, review and confirm 
   assert.deepEqual(await s.tally(), { ...before, sessions: Number(before.sessions) - 1 });
   s.clock.now += 86_400_001;
   await s.read(await s.call("/api/live/payer/live-payment/" + handle, again), 401);
+});
+
+test("a restored database keeps no session or challenge of a payer", { timeout: 120_000 }, async t => {
+  const bundle = await build({
+    entryPoints: [new URL("../deploy/linux/cold-reconcile.worker.ts", import.meta.url).pathname],
+    bundle: true, format: "esm", write: false, external: ["cloudflare:workers"],
+  });
+  const sql = "SELECT challenge_id FROM login_challenges WHERE community_id=? AND community_origin=?";
+  const source = "a".repeat(64);
+  const runtime = new Miniflare({
+    modules: true, script: bundle.outputFiles[0]!.text, compatibilityDate: "2026-08-06",
+    d1Databases: ["DB"], r2Buckets: ["MEDIA"],
+    durableObjects: { AUDIT: { className: "RestoreAudit", useSQLite: true } },
+    bindings: { COLD_PLAN_JSON: JSON.stringify({
+      installationId: "restored", requestId: "restore-1", generation: 1, profileDigest: source, resourceId: "restored",
+      communityId: configuration.communityId, origin, owningSourceSHA256: source,
+      queries: [{ id: "challenges", sql, sha256: createHash("sha256").update(sql).digest("hex"), owningSourceSHA256: source }],
+    }) },
+  });
+  const s = await site(runtime);
+  t.after(() => s.community.dispose());
+  const hostAuth = await s.member(), invited = await s.invitation(hostAuth, "payer-setup-000001");
+  const reserving = await s.payer(invited.link);
+  await s.read(await s.post(invited.path, reserving));
+  const issued = await s.read(await s.post(`/api/live/setup/${invited.id}/payment-link`, hostAuth));
+  const paying = "live-payment/" + issued.sponsorUrl!.split("/").at(-1)!, session = await s.payer(paying);
+  // One text that nobody signed yet, and a row of another site that only begins alike.
+  await s.read(await s.post(`/api/live/payer/${paying}/challenge`, { body: { address: wallet.address } }));
+  await s.db.prepare(`INSERT INTO login_challenges(challenge_id,community_id,community_origin,subject,message,expires_at)
+    VALUES('other',?,?,'subject','message',1)`).bind(configuration.communityId, origin + ".other/#/" + paying).run();
+  await s.read(await s.call("/api/live/payer/" + paying, session));
+
+  const reply = await runtime.dispatchFetch(origin + "/reconcile", { method: "POST" });
+  const outcome = await reply.json() as { outcome: string; sessionCount: number; challengeCount: number };
+  assert.deepEqual([outcome.outcome, outcome.sessionCount, outcome.challengeCount], ["offline-reconciled", 0, 0]);
+  const { results } = await s.db.prepare("SELECT challenge_id FROM login_challenges").all();
+  assert.deepEqual(results, [{ challenge_id: "other" }]);
+  await s.read(await s.call("/api/live/payer/" + paying, session), 401);
 });
