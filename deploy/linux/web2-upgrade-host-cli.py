@@ -105,15 +105,14 @@ def arguments(argv):
 
 def make_room(site, digest, busy):
     """Old versions go before the download if there is no room for it."""
-    from base import say
-    from clean import clean
+    from clean import clean, not_removed
     from host import Host
     h = Host(site or only_site(SYSTEM), digest)
     try:
         h.open()
         return clean(h, busy)
     except Exception as error:
-        say(warning="old_versions_not_removed", reason=getattr(error, "reason", type(error).__name__))
+        not_removed(error)
         return False
     finally:
         h.unlock()
