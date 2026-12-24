@@ -228,11 +228,10 @@ test("a broadcaster finds the sponsor's reservation and sees the price without a
   title.value = "Evening session";
   title.dispatchEvent(new Event("input", { bubbles: true }));
   await advance();
-  await ui.click("Create invitation");
+  await ui.click("Continue to payment");
+  await appears(() => ui.button("Copy link"), "the invitation");
   expect(ui.button("Reserve for myself")).toBeUndefined();
-  expect(ui.root.querySelector<HTMLInputElement>("input")!.value).toContain(invite);
-  await ui.click("Check reservation");
-  await ui.click("Show payment link");
+  await advance(2_000);
   await appears(() => ui.button("Copy payment link"), "the link for the payer");
   await advance(60_000);
   expect(ui.text()).toContain("6.08 xBZZ");

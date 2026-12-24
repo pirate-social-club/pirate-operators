@@ -5,7 +5,7 @@
 import { inspectPinJournal, type PinJournalStatus } from "./web2-pin-status.ts";
 import assert from "node:assert/strict";
 import {
-  deriveMaintenanceTransition, requireMaintenanceContinuity, requireMaintenanceGraph,
+  deriveMaintenanceTransition, requireMaintenanceContinuity, requireMaintenanceGraph, type SpeechRaises,
 } from "./web2-maintenance-transition.ts";
 import {
   deriveDockerBinaryTransition, policyDockerBinary, requireDockerBinaryContinuity,
@@ -7908,8 +7908,8 @@ export function deriveWeb2SuccessorInputs(input: {
   live?: Web2LiveOptIn;
   /** Only for an installation without Telegram. Omit it to keep the policy. */
   telegram?: Web2TelegramOptIn;
-  /** The day's speech units, at least the signed amount. Omit it to keep the policy. */
-  speechDailyUnits?: number;
+  /** Raised speech units a day. Omit one to keep the policy. */
+  speechRaises?: SpeechRaises;
   /** The admission of a new ENS page. Omit it to keep the policy. */
   ensMirrorAdmissionSha256?: string;
   /** The redirect of a new Handshake name. Omit it to keep the policy. */
@@ -8037,9 +8037,7 @@ export function deriveWeb2SuccessorInputs(input: {
       ? { privatePractice: structuredClone(input.privatePractice) }
       : {}),
     ...(live ? { live } : {}),
-    ...(input.speechDailyUnits !== undefined
-      ? { speechDailyUnits: input.speechDailyUnits }
-      : {}),
+    ...input.speechRaises,
     ...(input.ensMirrorAdmissionSha256 !== undefined
       ? { ensMirrorAdmissionSha256: input.ensMirrorAdmissionSha256 }
       : {}),

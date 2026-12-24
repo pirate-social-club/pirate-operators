@@ -9,6 +9,7 @@ import { readFilesystemSpace } from "./web2-upgrade-space.ts";
 import { privateDirectory } from "./backend-state.ts";
 import { reclaimDeadSocket } from "./community-dead-socket.ts";
 import { communityPinSocket } from "./community-release-path.ts";
+import { writerDiskFull } from "./writer-ingress.ts";
 
 /** Host listener in the installed read-only-to-container authority mount.
  * Only signed release requests traverse this socket. The token stays in the vault.
@@ -20,6 +21,7 @@ export async function listenCommunityRelease(
   assertHeld?: () => Promise<void>,
   /** Folder on the disk that holds the community's media. */
   mediaFolder?: string,
+  writerRoom?: string,
 ) {
   const file = communityPinSocket(readbackKeyFile);
   await privateDirectory(dirname(file));
@@ -41,9 +43,10 @@ export async function listenCommunityRelease(
           req.url === MEDIA_ROOM_PATH
         ) {
           const { free } = await readFilesystemSpace(mediaFolder);
+          const writerFull = await writerDiskFull(origin.hostname, writerRoom);
           res
             .writeHead(200, { "content-type": "application/json", "cache-control": "no-store" })
-            .end(JSON.stringify(mediaDisk(free)));
+            .end(JSON.stringify({ ...mediaDisk(free), ...(writerFull ? { writerFull } : {}) }));
           return;
         }
         if (

@@ -556,7 +556,7 @@ export function renderWeb2ImageRecipe(input: {
     "COPY --chmod=0644 release/toolchain/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt",
     "RUN mkdir -p /etc/ssl/certs && chmod 0755 /etc/ssl /etc/ssl/certs",
     `COPY --chown=1000:1000 release/ ${path}/`,
-    `RUN chmod -R a-w ${path}`,
+    `RUN chmod a-w ${path}`,
     "USER 1000:1000",
     'ENV NODE_PATH="" NODE_OPTIONS=""',
     `ENTRYPOINT ${JSON.stringify([
@@ -601,6 +601,7 @@ type OciCommandPhase =
   | "context_tar"
   | "build"
   | "inspect"
+  | "history"
   | "smoke_create"
   | "smoke_start";
 
@@ -768,6 +769,30 @@ function buildOnlyImage(inspected: Record<string, unknown>, digest: string): Bui
   return { digest, rootFsLayers: layers, runtimeDigest: imageRuntimeDigest(inspected.Config), platform };
 }
 
+/** More than the folders and settings that the last steps write themselves. */
+const LATER_STEPS_BYTES = 1024 * 1024;
+
+/** The steps after the copy of the release must not store its files again. The
+ * input is one JSON row for each step, the newest first, from `docker history`. */
+export function refuseRepeatedReleaseFiles(history: string, installedReleasePath: string) {
+  const code = "web2_release_build_oci_history_invalid";
+  let steps: { by: string; bytes: number }[];
+  try {
+    steps = history.trim().split("\n").map((line) => {
+      const row = object(JSON.parse(line));
+      insist(typeof row.CreatedBy === "string" && /^[0-9]+$/.test(String(row.Size)), code, 409);
+      return { by: row.CreatedBy, bytes: Number(row.Size) };
+    });
+  } catch {
+    throw new CommunityError(code, 409);
+  }
+  const copies = steps.flatMap(({ by }, index) =>
+    /\bCOPY\b/.test(by) && by.includes(` ${installedReleasePath}/`) ? [index] : []);
+  insist(copies.length === 1, code, 409);
+  const later = steps.slice(0, copies[0]).reduce((sum, { bytes }) => sum + bytes, 0);
+  insist(later <= LATER_STEPS_BYTES, "web2_release_build_oci_files_repeated", 409);
+}
+
 async function runOciBuildAndSmoke(input: {
   commandRunner: Web2CommandRunner;
   dockerfilePath: string;
@@ -867,6 +892,15 @@ async function runOciBuildAndSmoke(input: {
     const buildOnly = input.externalExport
       ? buildOnlyImage(inspected, imageId)
       : undefined;
+
+    const history = await runClassifiedOciCommand("history", () =>
+      input.commandRunner(
+        PINNED_DOCKER_BINARY,
+        ["image", "history", "--no-trunc", "--human=false", "--format", "{{json .}}", imageId],
+        { env: SANITIZED_ENV, timeout: 30_000 },
+      ),
+    );
+    refuseRepeatedReleaseFiles(history.stdout, input.installedReleasePath);
 
     const createRes = await runClassifiedOciCommand("smoke_create", () =>
       input.commandRunner(

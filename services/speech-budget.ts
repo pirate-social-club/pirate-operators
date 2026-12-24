@@ -10,21 +10,31 @@ import {
 export class SpeechBudget extends DurableObject<{
   SPEECH_DAILY_LIMIT: string;
   SPEECH_ADMISSION_CONFIG?: string;
-  /** The day's total that an upgrade raised. Absent means the signed one. */
+  /** Amounts that an upgrade raised: the day's total, for one member and for
+   * all Telegram guests. Absent means the signed one. */
   SPEECH_DAILY_UNITS?: string;
+  SPEECH_MEMBER_DAILY_UNITS?: string;
+  SPEECH_GUEST_DAILY_UNITS?: string;
 }> {
   private admissionService?: CommunitySpeechAdmission;
   private admission() {
     check(this.env.SPEECH_ADMISSION_CONFIG, "speech_admission_unconfigured");
+    const { SPEECH_DAILY_UNITS, SPEECH_MEMBER_DAILY_UNITS, SPEECH_GUEST_DAILY_UNITS } = this.env;
     return (this.admissionService ??= new CommunitySpeechAdmission(
       this.ctx.storage,
       parseSpeechAdmissionPolicy(this.env.SPEECH_ADMISSION_CONFIG),
       Date.now,
       {
         allowLegacyWidening: false,
-        ...(this.env.SPEECH_DAILY_UNITS === undefined
-          ? {}
-          : { dailyUnits: Number(this.env.SPEECH_DAILY_UNITS) }),
+        raised: {
+          ...(SPEECH_DAILY_UNITS && { dailyUnits: Number(SPEECH_DAILY_UNITS) }),
+          ...(SPEECH_MEMBER_DAILY_UNITS && {
+            perAccountDailyUnits: Number(SPEECH_MEMBER_DAILY_UNITS),
+          }),
+          ...(SPEECH_GUEST_DAILY_UNITS && {
+            telegramTrialUnits: Number(SPEECH_GUEST_DAILY_UNITS),
+          }),
+        },
       },
     ));
   }

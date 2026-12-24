@@ -70,7 +70,7 @@ test("activation waits through pending reads and only retries a missing transact
     async getTransaction() {
       if (state === "missing") throw new TransactionNotFoundError({ hash });
       if (state === "unavailable") throw new Error("reader unavailable");
-      return { blockHash: state === "pending" ? null : hash };
+      return { blockHash: state === "pending" ? null : state === "early" ? "0x" + "f".repeat(64) : hash };
     },
     async sendRawTransaction({ serializedTransaction }: { serializedTransaction: string }) {
       attempts.push(serializedTransaction);
@@ -81,6 +81,8 @@ test("activation waits through pending reads and only retries a missing transact
   assert.equal(await retry(), false);
   await writeFile(file, JSON.stringify({ schema: "pirate.web2-activation-transaction/1", raw }), { mode: 0o600 });
   for (let i = 0; i < 7; i++) assert.equal(await retry(), "waiting");
+  state = "early";
+  assert.equal(await retry(), "waiting");
   state = "unavailable";
   assert.equal(await retry(), "waiting");
   state = "missing";

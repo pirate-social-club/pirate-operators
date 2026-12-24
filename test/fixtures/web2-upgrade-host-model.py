@@ -848,18 +848,19 @@ class Upgrade(unittest.TestCase):
             self.assertEqual(attempt(), h.done["candidate"]["keys"])
             # Another number of speech units is another plan. A repeat keeps it without naming it.
             before = attempt()
-            for asked in (900, None):
+            for asked in ({"speechDailyUnits": 900}, {"speechMemberDailyUnits": 80}, None):
                 units = copy.speech_units(asked)
                 h.step("candidate", lambda: copy.candidate({}, units))
                 h.step("first", copy.first)
                 self.assertEqual(h.done["candidate"]["value"]["speechDailyUnits"], 900)
                 self.assertNotEqual(h.done["candidate"]["keys"], before)
+            self.assertEqual(h.done["candidate"]["value"]["speechMemberDailyUnits"], 80)  # Beside the other one.
             # One that the release refuses is not kept, so a repeat without it goes on:
             # with the number from before, or without any on a site that has no speech.
             for kept in (900, None):
                 if kept is None:
                     h.done.pop("speechUnits")
-                units = copy.speech_units(5)
+                units = copy.speech_units({"speechDailyUnits": 5})
                 h.step("candidate", lambda: copy.candidate({}, units))
                 with mock.patch.object(copy, "pass_config", side_effect=base.Stop("speech_units_invalid")), self.assertRaises(base.Stop):
                     h.step("first", copy.first)

@@ -97,7 +97,18 @@ const until = <T,>(check: () => T) =>
     if (!value) throw new Error(`Still waiting: ${text()}`);
     return value;
   }, { timeout: 90_000, interval: 100 });
-const broadcast = () => host.querySelector("[data-live-broadcast]");
+/** Going live, from its title on. */
+const broadcast = () => host.querySelector("[data-live-title], [data-live-broadcast]");
+/** Names the live, after which its camera opens. */
+async function toCamera() {
+  const title = await until(() => host.querySelector<HTMLInputElement>('input[aria-label="Live title"]'));
+  expect(cameraAsks).toBe(0);
+  title.value = "Tonight, live";
+  title.dispatchEvent(new Event("input", { bubbles: true }));
+  await until(() => button("Continue")?.disabled === false);
+  button("Continue")!.click();
+  return await until(() => host.querySelector("[data-live-broadcast]"));
+}
 
 beforeEach(() => {
   vi.stubGlobal("fetch", answer);
@@ -127,7 +138,7 @@ test("a live host picks Live from New post, and the composer cannot take the bro
   expect(text()).toContain("New post");
   expect(broadcast()).toBeNull();
   live.click();
-  const shown = await until(broadcast);
+  const shown = await toCamera();
   expect(host.querySelector('input[aria-label="Choose a song file"]')).toBeNull();
 
   // The composer would now be refused: this member may no longer post.
@@ -149,7 +160,7 @@ async function recheck() {
 async function live() {
   await open();
   (await until(() => button("Live"))).click();
-  return await until(broadcast);
+  return await toCamera();
 }
 
 test("a session check that cannot be made keeps the host signed in and broadcasting; a 401 signs out", async () => {
@@ -180,31 +191,27 @@ test("someone who is not the live host is offered no Live", async () => {
   expect(broadcast()).toBeNull();
 });
 
-test("back from the broadcast the host is on New post, and Song returns to the draft", async () => {
+test("back from the broadcast the host is on New post, with the draft still in the form", async () => {
   await open();
   await until(() => button("Live"));
   const field = <T extends Element>(selector: string) => host.querySelector<T>(selector);
-  const press = (label: string) => field<HTMLButtonElement>(`button[aria-label="${label}"]`)!.click();
-  const picker = () => field<HTMLInputElement>('input[aria-label="Choose a song file"]');
+  const picker = () => field<HTMLInputElement>('input[aria-label="Upload audio"]');
   Object.defineProperty(picker()!, "files", { configurable: true, value: [mp3("master")] });
   picker()!.dispatchEvent(new Event("change", { bubbles: true }));
-  const title = await until(() => field<HTMLTextAreaElement>("#song-track-title"));
+  const title = await until(() => field<HTMLInputElement>("#song-track-title"));
   title.value = "Tonight";
   title.dispatchEvent(new Event("input", { bubbles: true }));
 
   // Out to the community and back to posting, then live and out again.
-  press("Close composer");
+  button("Cancel")!.click();
   await until(() => !field("#song-track-title"));
   location.hash = "#/publish";
   (await until(() => button("Live"))).click();
-  await until(broadcast);
+  await toCamera();
   (await until(() => field<HTMLButtonElement>('button[aria-label="Close live setup"]'))).click();
   await until(() => !broadcast() && button("Live"));
   expect(text()).toContain("New post");
-  expect(picker()).toBeNull();
-
-  press("Post a song");
-  await until(() => field<HTMLTextAreaElement>("#song-track-title")?.value === "Tonight");
+  await until(() => field<HTMLInputElement>("#song-track-title")?.value === "Tonight");
 });
 
 const closeLive = async () =>
@@ -212,7 +219,7 @@ const closeLive = async () =>
 
 test("a host who could not post keeps the broadcast when they can, and it still closes", async () => {
   await open({ publisher: false });
-  const shown = await until(broadcast);
+  const shown = await toCamera();
   server.publisher = true;
   await recheck();
   expect(broadcast()).toBe(shown);

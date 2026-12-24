@@ -22,6 +22,7 @@ import { publicIngressFrom } from "./public-ingress.ts";
 import type { Web2HostAgentConfig } from "./web2-host-agent.ts";
 import { hostEnsMirror, hostMirrors, type HostEnsMirror } from "./web2-host-ens-mirror.ts";
 import type { HostIdentities } from "./web2-host-keys.ts";
+import type { SpeechRaises } from "./web2-maintenance-transition.ts";
 import { TEN_YEAR_OWNER_WINDOW_MS, type Web2HostProvisionConfig } from "./web2-host-provision.ts";
 import { validateWeb2PolicyFeatures, type Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
 import { wizardManagedTelegram } from "./web2-telegram-release.ts";
@@ -61,6 +62,12 @@ export interface HostFacts {
   ensMirrorRootCid?: string;
   /** The optional Handshake name that redirects to this site. */
   redirect?: HnsRedirectTls;
+  /** The amounts that upgrades of a community that comes back had raised. */
+  speechUnits?: SpeechRaises;
+  /** This community comes back from a copy, so its publisher has paid for posts already. */
+  returning?: true;
+  /** The Swarm writer on this same server, as its own installer reported it. */
+  writer?: { writerHost: string; gatewayHost: string; paidOwner: string; siteNetwork: string };
 }
 export interface HostIssuer { issuerDigest: string; trust: { keyId: string; spki: string } }
 export interface HostFiles {
@@ -68,6 +75,10 @@ export interface HostFiles {
   lifetimes: Json; preflight: Json; applicationProfile: Json; funding: Funding;
   ensMirror?: HostEnsMirror;
 }
+/** 0.0001 test ETH, enough for a returning site to go on posting. A post cost about
+ * 378,000,000,000 wei on the test network (2026-12-23), so this is about 260 posts at
+ * that price. It also covers three posts at the most that the site ever pays for one. */
+const RETURN_PUBLISHER_WEI = 100_000_000_000_000n;
 /** Accounts that someone else must fund. Setup only reads their balances. */
 export interface Funding { rpcUrl: string; accounts: { name: string; address: string; minimumWei: string }[] }
 
@@ -265,8 +276,12 @@ export async function composeHost(input: {
 
   let live: Json | undefined;
   if (has("live")) {
-    const paid = Object.hasOwn(object(row.live), "paidOwner");
-    const selected = fields(row.live, ["hostWallet", "swarmNodeUrl", "swarmGatewayUrl",
+    const { writer } = facts;
+    // The writer on this server names itself, so the services file must not.
+    const chosen = writer ? { ...fields(row.live, ["hostWallet", "gnosisRpcUrls"]), swarmNodeUrl: "https://" + writer.writerHost,
+      swarmGatewayUrl: "https://" + writer.gatewayHost, paidOwner: writer.paidOwner } : object(row.live);
+    const paid = Object.hasOwn(chosen, "paidOwner");
+    const selected = fields(chosen, ["hostWallet", "swarmNodeUrl", "swarmGatewayUrl",
       ...(paid ? ["paidOwner", "gnosisRpcUrls"] : ["postageBatchId"])]);
     live = { schema: "pirate.web2-live-policy/1", enabled: true, ...selected,
       feedKeyFile: input_("live-feed.hex"), nodeAuthTokenFile: input_("swarm-auth.txt") };
@@ -358,6 +373,8 @@ export async function composeHost(input: {
     dataDirectory: at("ingress-data"), httpPort: 80, httpsPort: 443,
     tls: { kind: "public-acme", directory: "https://acme-v02.api.letsencrypt.org/directory" },
     ...(facts.redirect ? { hnsRedirect: facts.redirect } : {}),
+    ...(facts.writer ? { writer: { writerHost: facts.writer.writerHost, gatewayHost: facts.writer.gatewayHost,
+      siteNetwork: facts.writer.siteNetwork, siteIpv4: facts.serverIpv4 } } : {}),
   });
   const machineId = (await readFile("/etc/machine-id", "utf8")).trim();
   insist(/^[a-f0-9]{32}$/.test(machineId), "host_setup_machine_id_invalid");
@@ -388,6 +405,8 @@ export async function composeHost(input: {
     },
     target: await hostTarget(facts, bootstrap),
     ...(practice.learning || practice.dance ? { privatePracticeTemplate: practice } : {}),
+    // Beside the signed limits, as an upgrade keeps them. The speech ledger refuses changed limits.
+    ...(practice.learning ? facts.speechUnits : {}),
     ...(live ? { live } : {}),
     // The owner connects the bot in the Wizard, so the services file has no part for it.
     ...(has("telegram") ? { telegram: wizardManagedTelegram(at("data", "telegram")) } : {}),
@@ -446,13 +465,15 @@ export async function composeHost(input: {
     capturedRoots: [paths.state, release],
     systemd: { unitName: facts.units.agent, systemDirectory: paths.systemd, serviceUser: facts.serviceUser },
   } satisfies Web2HostAgentConfig;
+  const first = BigInt(services.publisherMinimumWei);
+  const publisherMinimumWei = String(facts.returning && first > RETURN_PUBLISHER_WEI ? RETURN_PUBLISHER_WEI : first);
   const lifetimes: Json = { hostProvisionConfig: provision, hostAdmission: { issuedAt, expiresAt },
     ownerPublishingGrant: services.window, ...(danceWindow ? { danceOwnerWindow: danceWindow } : {}) };
   assert(socket.length < 104 && temporary.length < 104, "host_setup_socket_path_too_long");
   return {
     provision, applicationProfile, lifetimes, ...(ensMirror ? { ensMirror } : {}),
     funding: { rpcUrl: services.rpcUrl, accounts: [
-      { name: "publisher", address: publisher, minimumWei: services.publisherMinimumWei },
+      { name: "publisher", address: publisher, minimumWei: publisherMinimumWei },
       ...(drawing ? [{ name: "drawing", address: drawing.drawingWallet, minimumWei: services.drawingMinimumWei! }] : []),
     ] },
     temporaryAgent: { ...agent, socket: temporary },

@@ -20,7 +20,7 @@ sudo community-upgrade /srv/release-folder RELEASE_DIGEST
 
 Leave the folder where it is until the command has ended with 0 or 4. A repeat needs it. After that you can delete it. A folder that the command downloaded itself goes by itself, see [below](#what-is-deleted-afterwards).
 
-Add `--names` to add a Handshake name or an ENS name, see [below](#add-a-name). Add `--speech-units N` to [raise the speech units](#raise-the-speech-units). Add `--check` to prepare and show the upgrade without stopping anything. Add `--site NAME` if the server has more than one community.
+Add `--names` to add a Handshake name or an ENS name, see [below](#add-a-name). Add `--speech-units N`, `--member-speech-units N` or `--guest-speech-units N` to [raise the speech units](#raise-the-speech-units). Add `--check` to prepare and show the upgrade without stopping anything. Add `--site NAME` if the server has more than one community.
 
 ## Download a release
 
@@ -65,10 +65,14 @@ An upgrade cannot change or remove a name that the site has.
 ## Raise the speech units
 
 ```sh
-sudo community-upgrade COMMIT RELEASE_DIGEST --speech-units 900
+sudo community-upgrade COMMIT RELEASE_DIGEST --speech-units 900 --member-speech-units 80 --guest-speech-units 300
 ```
 
-This sets how many speech units all members together may use in a UTC day. It cannot be lower than the amount that was signed when the site was set up, and it needs a new release, like a name. The owner sees the old and the new number before approving. Later upgrades keep it. If the upgrade goes back, the old version counts with its own amount again. What one unit is and costs is in [the guide](../BARE-SERVER-GUIDE.md#step-5-describe-the-services-to-the-server). The limits for one member, for Study and for Telegram guests stay as they were signed. If the site was signed without a limit for one member (`perAccountDailyUnits`), one member can use most of a raised day, and that limit cannot be added later.
+Name only what you want to change. `--speech-units` sets how many speech units all members together may use in a UTC day. It cannot be lower than the amount that was signed when the site was set up, and it needs a new release, like a name. The owner sees the old and the new number before approving. Later upgrades keep it. If the upgrade goes back, the old version counts with its own amount again. What one unit is and costs is in [the guide](../BARE-SERVER-GUIDE.md#step-5-describe-the-services-to-the-server).
+
+`--member-speech-units` sets how many one member may use, at most the total. `--guest-speech-units` sets how many all Telegram guests together may use, at most the total without the units kept for Study. An upgrade can only raise these two, because it happens in the middle of a day. The command refuses a lower number, and one that the total does not allow, before anyone signs. The units kept for Study stay as they were signed. If the site was signed without a limit for one member (`perAccountDailyUnits`), one member can use most of a raised day, and that limit cannot be added later.
+
+If the command answers `usage` to `--member-speech-units` or `--guest-speech-units`, it comes from an older release that does not know them. Run it once with `--check` and without them. That puts the command of the new release in place and stops nothing. Then run it again with them and without `--check`.
 
 ## The first time
 
@@ -166,4 +170,4 @@ If every repeat ends with `upgrade_cleanup_unfinished`, the new version may have
 
 ## What it does not do
 
-It changes only the version, and adds the names that the owner chose with `--names`, and raises the speech units with `--speech-units`. A new Docker program, a new bot or turning on paid Live need their own steps. A site that already has paid Live keeps its Live settings. An approval is good for seven days.
+It changes only the version, and adds the names that the owner chose with `--names`, and raises the speech units that the command names. A new Docker program, a new bot or turning on paid Live need their own steps. A site that already has paid Live keeps its Live settings. An approval is good for seven days.

@@ -10,7 +10,8 @@
  *   or cannot name the reason for the refusal;
  * - an upgrade cut after its receipt, whose container is then lost, can neither
  *   finish nor go back, although the service never opened over its journal;
- * - a backup from before the upgrade rewinds purchases already spent on chain. */
+ * - a backup from before the upgrade rewinds purchases already spent on chain;
+ * - a site that came back with a new writer is refused every upgrade. */
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { chmod, readFile, readdir, writeFile } from "node:fs/promises";
@@ -21,6 +22,7 @@ import { promisify } from "node:util";
 import type { Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { hash } from "../deploy/linux/backend-state.ts";
+import { settleCommunity } from "../deploy/linux/community-return-settle.ts";
 import { canonicalDigest, readPrivateJSON, signRecord, type SignedRecord } from "../deploy/linux/installed-records.ts";
 import { optionalWeb2Record, type Web2RuntimeBindingPolicy } from "../deploy/linux/web2-runtime-binding.ts";
 import type { Web2LaunchConfiguration } from "../deploy/linux/web2-launch.ts";
@@ -127,6 +129,30 @@ describe("installed paid Live upgrade", { concurrency: 2 }, () => {
     const restored = await runOperatorCli(f.cliConfigPath, "restore-backup");
     assert.notEqual(restored.exitCode, 0);
     assert.match(restored.stderr, /web2_restore_paid_live_forward_only/);
+    assert.deepEqual(history(), before);
+  });
+
+  it("upgrades a site that came back with a new writer, and keeps the old purchases", async t => {
+    const { f, live, state, history } = await installation(t);
+    state("ended");
+    let file = "";
+    for (const name of await readdir(f.dirs.database, { recursive: true })) {
+      if (!name.endsWith(".sqlite")) continue;
+      const db = new DatabaseSync(join(f.dirs.database, name), { timeout: 5_000 });
+      if (db.prepare("SELECT 1 FROM sqlite_schema WHERE name='live_paid_orders'").get()) {
+        file = join(f.dirs.database, name);
+        db.prepare("UPDATE live_paid_orders SET owner=?").run("0x" + "88".repeat(20));
+        db.exec("CREATE TABLE IF NOT EXISTS karaoke_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+      }
+      db.close();
+    }
+    const refused = await runOperatorCli(f.cliConfigPath, "upgrade");
+    assert.notEqual(refused.exitCode, 0);
+    assert.match(refused.stderr, /web2_live_paid_state_mismatch/);
+    settleCommunity(file, Date.now(), { ...live, copySha256: "a".repeat(64) });
+    const before = history();
+    const upgraded = await runOperatorCli(f.cliConfigPath, "upgrade");
+    assert.equal(upgraded.exitCode, 0, upgraded.stderr);
     assert.deepEqual(history(), before);
   });
 

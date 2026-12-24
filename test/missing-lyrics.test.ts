@@ -204,12 +204,18 @@ test("one missing lyrics file stops nothing, and the bot still knows a song behi
   assert.equal(first.buttons.length, 2);
   // The newest song is listed first.
   assert.match((await bot.press(first.list, first.buttons[1]!)).text, /^Say it back:\n/);
+  // This bot links no accounts, so it knows no rewards and names no song for them.
+  const help = "Use /songs to practise, /stop to end a lesson, or /download to save the current song.",
+    noRewards = async () => {
+      const answer = await bot.say("/rewards");
+      assert.deepEqual([answer.method, answer.text, answer.buttons], ["sendMessage", help, []]);
+    };
   const chosen = async () => {
-    const [website, download, rewards] = [await bot.say("/website"), await bot.say("/download"), await bot.say("/rewards")];
+    const [website, download] = [await bot.say("/website"), await bot.say("/download")];
     assert.equal(website.buttons[0]?.url, `${site}/#song-${older}`, website.text);
     assert.equal(download.method, "sendAudio", download.text);
     assert.ok(download.audio);
-    assert.equal(rewards.buttons[0]?.url, `${site}/#song-${older}`, rewards.text);
+    await noRewards();
   };
   await chosen();
 
@@ -289,10 +295,11 @@ test("one missing lyrics file stops nothing, and the bot still knows a song behi
       { "content-type": "application/json" });
     assert.equal(withdrawn.status, 200);
     const answers = [await bot.press(listed.list, listed.buttons[1]!)];
-    for (const command of ["/website", "/download", "/rewards"]) answers.push(await bot.say(command));
+    for (const command of ["/website", "/download"]) answers.push(await bot.say(command));
     for (const answer of answers)
       assert.deepEqual([answer.method, answer.text, answer.buttons],
         ["sendMessage", "Learning is unavailable right now. Your progress is saved.", []]);
+    await noRewards();
   });
 });
 
