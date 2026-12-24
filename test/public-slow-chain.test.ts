@@ -6,6 +6,7 @@
 // sign-in, an upload, a signature, a new broadcast or private media that goes
 // on without a young safe block. A broadcast that runs already goes on.
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { openPublicPage } from "../services/community-application.ts";
 import { saveCheckedState } from "../services/public-checked-state.ts";
@@ -270,6 +271,11 @@ test("a songs-only community never goes back to an earlier configuration", { tim
       (await db.prepare("SELECT revision FROM public_configurations ORDER BY revision").all<{ revision: number }>())
         .results.map(({ revision }) => revision);
 
+  // Every installation has the table of clips, also one that shows none.
+  const clips = await readFile(
+    new URL("../apps/community-wizard/infra/migrations/0015_community_media.sql", import.meta.url), "utf8");
+  await db.batch(clips.replace(/--[^\n]*/g, "").split(/;\s*(?=(?:CREATE|INSERT|DROP|ALTER|PRAGMA)\s|$)/)
+    .map((sql) => sql.trim()).filter(Boolean).map((sql) => db.prepare(sql)));
   // The release before this one stored no revision for such a community.
   await db.prepare("DELETE FROM public_configurations").run();
   restart();
