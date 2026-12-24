@@ -440,7 +440,8 @@ export function LiveOrder(props: {
       : { mark: "done", title: "Paid", detail: "The host can go live now.", button: done };
     // A request that is open in the wallet stays in view when the price runs out.
     if (current && !now.sent && (now.open || current.step().kind === "working")) return payScreen(current, value);
-    if (now.open) return price(value, props.signIn && { label: "Sign in to pay", press: props.signIn });
+    // The host's account cannot pay, so signing in here would lead nowhere.
+    if (now.open) return price(value, !props.share && props.signIn ? { label: "Sign in to pay", press: props.signIn } : undefined);
     if (now.failed) {
       const until = value.funding.expiresAtMs, after = until > Date.now() ? " after " + time(until, false) : "";
       return { mark: "failed", title: "Payment failed",
