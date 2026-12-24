@@ -867,6 +867,17 @@ for (const resumed of [true,false]) {
     await replay(f,recorded(all,6)+"#EXT-X-ENDLIST\n",epoch);
   });
 
+  test("paid long piece: a length that no piece can have is refused "+when+", and the live goes on",async t=>{
+    const {f,epoch,piece,play,recorded}=await withStalledPiece(t,resumed);
+    await piece(1,60);
+    for(const length of ["9".repeat(22),"9".repeat(310),"60.1","0","1.2.3","1e1",""])
+      await assert.rejects(f.put("live.m3u8",pageHeader+lines([2],segment).replace("#EXTINF:2,","#EXTINF:"+length+","),
+        f.worker(),{id:epoch}),errorCode("invalid_live_media"),length.slice(0,30));
+    await play([60]);
+    await f.drain();
+    assert.equal(f.bee.history.at(-1),recorded([60],60));
+  });
+
   test("paid long piece: a host who vanished "+when+" leaves a replay with everything that was stored",async t=>{
     const {f,piece,play,recorded}=await withStalledPiece(t,resumed);
     // As on f4: the last playlist that was taken ends before the pieces that follow it.
