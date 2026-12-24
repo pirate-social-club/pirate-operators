@@ -788,6 +788,7 @@ test(
       200,
       "re-initialization must retain the actual session",
     );
+    await filesOfOneRelease(application, env, f.draft.origin);
     const changed = {
       ...original,
       record: signRecord({ ...body, generation: 3 }, trust, privateKey),
@@ -881,3 +882,87 @@ test(
     );
   },
 );
+
+/** The page's own files, through the installed entry and the release's real file
+ * worker. An upgrade replaces the whole release, its list of files included. */
+async function filesOfOneRelease(
+  application: { fetch(request: Request, env: never): Promise<Response> },
+  installed: { DB: D1Database },
+  origin: string,
+) {
+  const { default: worker } = (await import(
+    new URL("../deploy/linux/assets.worker.mjs", import.meta.url).href
+  )) as { default: { fetch(request: Request, env: unknown): Promise<Response> } };
+  const release = (files: Record<string, string>) => {
+    const seen = { database: 0, failing: false };
+    const count = <T extends object>(target: T): T => new Proxy(target, {
+      get(from, name) {
+        const value = Reflect.get(from, name) as unknown;
+        if (typeof value !== "function") return value;
+        return (...input: unknown[]) => {
+          seen.database++;
+          return (value as (...all: unknown[]) => unknown).apply(from, input);
+        };
+      },
+    });
+    const assets = {
+      ASSET_INDEX_JSON: JSON.stringify(Object.fromEntries(Object.keys(files).map((name) => [name, {
+        sha256: "a".repeat(64),
+        contentType: name.endsWith(".html") ? "text/html; charset=utf-8" : "text/javascript; charset=utf-8",
+      }]))),
+      FILES: { fetch: async (request: Request) =>
+        new Response(request.method === "HEAD" ? null : files[new URL(request.url).pathname.slice(1)]) },
+    };
+    const env = { ...installed, DB: count(installed.DB),
+      ASSETS: { fetch: async (request: Request) => {
+        if (seen.failing) throw new Error("file service gone");
+        return worker.fetch(request, assets);
+      } } };
+    return { seen, get: (path: string, accept = "*/*", method = "GET", host = origin) =>
+      application.fetch(new Request(host + path, { method, headers: { accept } }), env as never) };
+  };
+  const names = Array.from({ length: 17 }, (_, at) => `app/assets/part-Old${String(at).padStart(5, "0")}.js`);
+  const before = release({ "index.html": "<html>old</html>", "app/assets/plain.js": "plain",
+    ...Object.fromEntries(names.map((name) => [name, "old " + name])) });
+  const page = await before.get("/", "text/html"), policy = page.headers.get("content-security-policy");
+  assert.equal(page.status, 200);
+  assert.equal(page.headers.get("cache-control"), "no-store");
+  assert.ok(before.seen.database > 0, "the page itself still checks the installation");
+  before.seen.database = 0;
+  const answers = await Promise.all(names.map((name) => before.get("/" + name)));
+  for (const [at, answer] of answers.entries()) {
+    assert.equal(answer.status, 200);
+    assert.equal(await answer.text(), "old " + names[at]);
+    assert.equal(answer.headers.get("cache-control"), "public, max-age=31536000, immutable");
+    // A worker script takes its policy from its own answer.
+    assert.equal(answer.headers.get("content-security-policy"), policy);
+    assert.equal(answer.headers.get("x-content-type-options"), "nosniff");
+  }
+  const head = await before.get("/" + names[0], "*/*", "HEAD");
+  assert.deepEqual([head.status, await head.text()], [200, ""]);
+  // A wrong name is no page, not even for a browser that opens it as one.
+  for (const accept of ["*/*", "text/html"]) {
+    const missing = await before.get("/app/assets/part-Wrong000.js", accept);
+    assert.deepEqual([missing.status, await missing.text(), missing.headers.get("cache-control")], [404, "", "no-store"]);
+  }
+  assert.equal(before.seen.database, 0, "no file asks the database");
+  // Everything whose name does not carry its digest goes the usual way.
+  assert.equal((await before.get("/app/assets/plain.js")).headers.get("cache-control"), "no-store");
+  assert.ok(before.seen.database > 0);
+  assert.equal((await before.get("/" + names[0], "*/*", "GET", "https://other.example")).status, 403);
+  assert.notEqual((await before.get("/" + names[0], "*/*", "POST")).status, 200);
+
+  // A file service that fails is this site's own 503, never the runtime's error.
+  before.seen.failing = true;
+  const failed = await before.get("/" + names[0]);
+  assert.deepEqual([failed.status, await failed.json()], [503, { error: "community_service_unavailable" }]);
+  assert.equal(failed.headers.get("cache-control"), "no-store");
+  for (const name of ["content-security-policy", "x-content-type-options", "referrer-policy", "x-frame-options", "permissions-policy"])
+    assert.equal(failed.headers.get(name), page.headers.get(name), name);
+
+  const after = release({ "index.html": "<html>new</html>", "app/assets/part-New00000.js": "new" });
+  assert.equal(await (await after.get("/", "text/html")).text(), "<html>new</html>");
+  assert.equal(await (await after.get("/app/assets/part-New00000.js")).text(), "new");
+  const old = await after.get("/" + names[0]);
+  assert.deepEqual([old.status, await old.text()], [404, ""], "an old page never gets a new file under an old name");
+}

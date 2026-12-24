@@ -55,7 +55,7 @@ import {
   type CommunityLivePosts,
   type CommunitySessionView,
 } from "./api.ts";
-import { forgetEarlyReads } from "./early-read.ts";
+import { earlyRead, forgetEarlyReads } from "./early-read.ts";
 import { openingFeed } from "./opening-feed.ts";
 import "./style.css";
 import type { CommunityHostContext } from "../media/community-contracts.ts";
@@ -1818,7 +1818,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     location.pathname === "/" && view() === "home"
   ) {
     void import("../media/home-feed.tsx").catch(() => undefined);
-    const answer = fetch("/api/media/feed", { credentials: "same-origin" });
+    const answer = earlyRead("/api/media/feed") ?? fetch("/api/media/feed", { credentials: "same-origin" });
     answer.catch(() => undefined);
     earlyVideos = { answer, at: performance.now() };
   }
@@ -1980,8 +1980,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   // chooses it from New post; one who cannot gets it straight away. Once up,
   // only closing it, leaving the page or a changed session takes it down.
   const [liveChosen, setLiveChosen] = createSignal(false);
-  /** What the host typed for a live, while they look at another kind of post. */
-  const [liveTitle, setLiveTitle] = createSignal<{ authorId: string; text: string }>();
+  /** What the host typed for a live, while they look at another kind of post.
+   * It belongs to their session: a replaced one starts empty. */
+  const [liveTitle, setLiveTitle] = createSignal<{ csrf: string; text: string }>();
   createEffect(
     () => view() === "publish",
     (publishing) => {
@@ -2273,6 +2274,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   createEffect(
     () => {
       if (view() === "publish") return "now";
+      if (walletPage || practiceOpen()) return "no";
       const mayPost = session() && (session()?.publisher || videoPublishing());
       const waiting =
         view() === "home" && boot()?.publicVideo === true && !homeShown();
@@ -2310,9 +2312,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     ownerKey: null, join: null, joining: false, joinUncertain: false, error: null,
   }, { ownedWrite: true });
   let joinIntent = 0;
-  // As with Sign in, only the community's own no takes Join away.
+  // Most sites have no Join, so a read that failed does not offer it. Sign in stays.
   const membershipSupported = () =>
-    Boolean(boot() && capabilitiesReady() && capabilities()?.membership !== false);
+    Boolean(boot() && capabilitiesReady() && capabilities() && capabilities()!.membership !== false);
   const memberIdentity = () => {
     const config = boot(), current = settling() ? null : session();
     return membershipSupported() && !walletPage && config && current ? {
@@ -2480,31 +2482,39 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       await profileIntegration.controller()?.load();
     }
   };
+  // The first answer about the session is no older than the page. Asking again
+  // before it is there would only make the page wait for the second one.
   const recheckDanceSession = () => {
-    if (!walletPage && dancing().kind !== "none" && boot() && !busy() &&
+    if (!walletPage && dancing().kind !== "none" && boot() && sessionReady() && !busy() &&
       !settling() && document.visibilityState !== "hidden") void refreshSession();
   };
   const recheckWalletSession = async () => {
     if (walletPage && session() && !busy() && !settling() &&
       document.visibilityState !== "hidden") await refreshSession();
   };
+  /** A page also says that it is shown when it was only just opened. */
+  const restored = (recheck: () => unknown) => (event: PageTransitionEvent) => {
+    if (event.persisted) void recheck();
+  };
+  const recheckRestoredDance = restored(recheckDanceSession),
+    recheckRestoredWallet = restored(recheckWalletSession);
   const recheckRestoredHost = (event: PageTransitionEvent) => {
     if (event.persisted && boot() && broadcastHost()) void refreshSession();
   };
   window.addEventListener("pageshow", recheckRestoredHost);
   window.addEventListener("focus", recheckDanceSession);
-  window.addEventListener("pageshow", recheckDanceSession);
+  window.addEventListener("pageshow", recheckRestoredDance);
   document.addEventListener("visibilitychange", recheckDanceSession);
   window.addEventListener("focus", recheckWalletSession);
-  window.addEventListener("pageshow", recheckWalletSession);
+  window.addEventListener("pageshow", recheckRestoredWallet);
   document.addEventListener("visibilitychange", recheckWalletSession);
   onCleanup(() => {
     window.removeEventListener("pageshow", recheckRestoredHost);
     window.removeEventListener("focus", recheckDanceSession);
-    window.removeEventListener("pageshow", recheckDanceSession);
+    window.removeEventListener("pageshow", recheckRestoredDance);
     document.removeEventListener("visibilitychange", recheckDanceSession);
     window.removeEventListener("focus", recheckWalletSession);
-    window.removeEventListener("pageshow", recheckWalletSession);
+    window.removeEventListener("pageshow", recheckRestoredWallet);
     document.removeEventListener("visibilitychange", recheckWalletSession);
   });
   const [chooseHandleLoaded, setChooseHandleLoaded] = createSignal(false);
@@ -2754,6 +2764,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     communityId: () => boot()?.communityId ?? "",
     authorId: () => session()?.authorId,
     open: () => !walletPage && view() === "notifications",
+    covered: practiceOpen,
   });
   /** The controller reviews this community's dances. */
   const reviewsDances = createMemo(() =>
@@ -2850,7 +2861,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         </p>
       </Show>
       <Show when={dancing().kind !== "none" && !boot() && error()}>
-        <div class="live-study-overlay">
+        <div class="live-study-overlay [--state-above:0rem] [--state-below:0rem]">
           <CouldNotLoad thing="this dance" detail={chainWaiting() ? loadError() ?? undefined : undefined} offline={offline()} busy={publicRefreshing()} onRetry={() => void refresh()} />
         </div>
       </Show>
@@ -3028,7 +3039,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         <Show when={!routeNotice()} fallback={
           <main class="mx-auto w-full max-w-[560px] px-4">
             <ErrorState
-              page
+              page="whole"
               tone="calm"
               headingLevel="h1"
               title={routeNotice()}
@@ -3108,6 +3119,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
               offers={rewardOffers()}
               onManage={reviewsDances() ? () => openDance({ kind: "queue" }) : undefined}
               manageCount={dancesToReview()}
+              onRewards={boot() && !settling() && session()?.rewardsOperator === true
+                ? () => location.assign("/operator/rewards")
+                : undefined}
               integrations={{
                 ...props.integrations,
                 version: 1,
@@ -3280,8 +3294,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                       onClose={closeBroadcast}
                       kinds={liveKinds}
                       typedTitle={{
-                        read: () => (liveTitle()?.authorId === host.authorId ? liveTitle()!.text : ""),
-                        keep: (text) => setLiveTitle({ authorId: host.authorId, text }),
+                        read: () => (liveTitle()?.csrf === host.csrf ? liveTitle()!.text : ""),
+                        keep: (text) => setLiveTitle({ csrf: host.csrf, text }),
                       }}
                       signIn={() => void startFreshSignIn()}
                       csrf={() => session()?.csrf ?? ""}

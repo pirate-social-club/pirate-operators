@@ -99,7 +99,7 @@ export const LoadFailure: Story = {
   play: async ({ canvasElement }) => {
     await expect(
       await within(canvasElement).findByRole("alert", {}, { timeout: 15_000 }),
-    ).toHaveTextContent("Couldn’t read your wallet right now.");
+    ).toHaveTextContent("Couldn’t load your wallet");
     await expect(
       within(canvasElement).getByRole("button", { name: "Try again" }),
     ).toBeEnabled();
@@ -117,8 +117,7 @@ export const UnavailableArabic: Story = {
     const alert = await canvas.findByRole("alert", {}, { timeout: 15_000 });
     await expect(alert).toHaveAttribute("lang", "ar");
     await expect(alert).toHaveAttribute("dir", "rtl");
-    await expect(alert).toHaveTextContent("المحفظة غير متاحة");
-    await expect(alert).toHaveTextContent("تعذّرت قراءة محفظتك الآن.");
+    await expect(alert).toHaveTextContent("تعذّر تحميل محفظتك");
     await expect(
       canvas.getByRole("button", { name: "حاول مرة أخرى" }),
     ).toBeEnabled();
@@ -145,25 +144,13 @@ export const MegapotShares: Story = {
     await expect(
       await canvas.findByRole("group", { name: "Pool winnings" }),
     ).toBeVisible();
-    await expect(
-      canvas.getByText(/The drawing hasn’t run\. A prize isn’t guaranteed\./),
-    ).toBeVisible();
-    await expect(
-      canvas.getByText(/Still checking if you qualify\./),
-    ).toBeVisible();
-    await expect(
-      canvas.getByText(/Lottery winnings recorded\./),
-    ).toBeVisible();
-    await expect(
-      canvas.getByText(/This drawing had no prize\./),
-    ).toBeVisible();
-    await expect(
-      canvas.getByText(/You did not qualify for this drawing\./),
-    ).toBeVisible();
+    await expect(canvas.getAllByText("Entered")).toHaveLength(2);
+    for (const word of ["Checking", "No prize", "Not entered"])
+      await expect(canvas.getByText(word)).toBeVisible();
   },
 };
 
-/** Presses Claim on the row, then on the sheet that names the wallet. */
+/** Presses Claim on the card, then on the sheet that names the wallet. */
 async function claimWin(canvasElement: HTMLElement) {
   await userEvent.click(
     await within(canvasElement).findByRole("button", { name: "Claim" }),
@@ -194,10 +181,75 @@ export const ClaimableWinnings: Story = {
     await expect(
       await canvas.findByRole("button", { name: "Claim" }),
     ).toBeEnabled();
-    await expect(canvas.getByText(/^Claim by /)).toBeVisible();
-    await expect(canvas.getByText("Claimed")).toBeVisible();
-    await expect(canvas.getByText("Paid")).toBeVisible();
-    await expect(canvas.getByText("On hold")).toBeVisible();
+    await expect(canvas.getByText("You won $5.00")).toBeVisible();
+    await expect(canvas.getByText("Not paid yet")).toBeVisible();
+    await expect(canvas.getByText("+$1.25")).toBeVisible();
+  },
+};
+
+/** Several prizes are one card, and one Claim is for all of them. */
+export const ClaimSeveral: Story = {
+  args: { scenario: "claim-several" },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await expect(await canvas.findByText("You won $7.00")).toBeVisible();
+    await expect(canvas.getByText("2 prizes")).toBeVisible();
+  },
+};
+
+export const ClaimEnding: Story = {
+  args: { scenario: "claim-ending" },
+  play: async ({ canvasElement }) => {
+    await expect(await within(canvasElement).findByText("3 days left")).toBeVisible();
+  },
+};
+
+/** The claim is on its way: the button keeps its width and holds a spinner. */
+export const Claiming: Story = {
+  args: { scenario: "claiming" },
+  play: async ({ canvasElement }) => {
+    await claimWin(canvasElement);
+    const button = await within(canvasElement).findByRole("button", { name: "Claim" });
+    await waitFor(() => expect(button).toHaveAttribute("aria-busy", "true"));
+    await expect(button).toBeDisabled();
+  },
+};
+
+export const ClaimEndingArabic: Story = {
+  args: { scenario: "claim-ending", locale: "ar" },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await expect(await canvas.findByRole("button", { name: "المطالبة" })).toBeEnabled();
+    await expect(canvas.getByText(/^بقي /)).toBeVisible();
+  },
+};
+
+/** Every state of a prize and of a drawing. */
+export const ActivityEveryState: Story = {
+  args: { scenario: "activity" },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    for (const text of ["Sending", "Not paid yet", "Not confirmed yet", "Expired", "+$5.00", "+$0.0005", "No prize"])
+      await expect(await canvas.findByText(text)).toBeVisible();
+  },
+};
+
+export const ActivityArabic: Story = {
+  args: { scenario: "activity", locale: "ar" },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    for (const text of ["جارٍ الإرسال", "لم تُدفع بعد", "+$0.0005"])
+      await expect(await canvas.findByText(text)).toBeVisible();
+  },
+};
+
+export const NotConfirmedDetail: Story = {
+  args: { scenario: "activity" },
+  play: async ({ canvasElement }) => {
+    await userEvent.click(await within(canvasElement).findByRole("button", { name: /Not confirmed yet/ }));
+    await expect(
+      await within(canvasElement.ownerDocument.body).findByText("The payment may already be on its way."),
+    ).toBeVisible();
   },
 };
 
@@ -249,7 +301,7 @@ export const ClaimFailureRetry: Story = {
     );
     await claimWin(canvasElement);
     await expect(
-      await canvas.findByText("Waiting to be paid. The community pays each prize by hand."),
+      await canvas.findByText("Not paid yet"),
     ).toBeVisible();
   },
 };
@@ -284,7 +336,8 @@ export const ClaimSubjectConflict: Story = {
     );
     await expect(sheet.getByText("It’s linked to another account.")).toBeVisible();
     await expect(sheet.queryByRole("button", { name: "New code" })).toBeNull();
-    await expect(await canvas.findByText("On hold")).toBeInTheDocument();
+    // The prize behind the sheet is as it was.
+    await expect(canvas.getByText("You won $5.00")).toBeInTheDocument();
   },
 };
 
@@ -306,7 +359,7 @@ export const ClaimOpeningRecovery: Story = {
   },
 };
 
-/** The numbers stay, and the toast says that they are from before. */
+/** The numbers stay, and the toast says that they are not new. */
 export const RefreshFailed: Story = {
   args: { scenario: "refresh-failure" },
   play: async ({ canvasElement }) => {
@@ -315,7 +368,7 @@ export const RefreshFailed: Story = {
       await canvas.findByRole("button", { name: "Refresh balances" }),
     );
     await expect(
-      await canvas.findByText("These are the numbers from before."),
+      await canvas.findByText("Couldn’t refresh"),
     ).toBeVisible();
     await expect(canvas.getByText("$12.40")).toBeVisible();
   },
@@ -328,7 +381,7 @@ export const RefreshFailedArabic: Story = {
     await userEvent.click(
       await canvas.findByRole("button", { name: "Refresh balances" }),
     );
-    await expect(await canvas.findByText(/^هذه هي الأرقام السابقة\./)).toBeVisible();
+    await expect(await canvas.findByText("تعذّر التحديث")).toBeVisible();
   },
 };
 

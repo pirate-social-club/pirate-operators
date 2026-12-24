@@ -291,7 +291,7 @@ export function YourSongsPage(props: YourSongsPageProps) {
   return (
     <main
       data-route-path="/songs"
-      class="mx-auto flex w-full max-w-[560px] flex-col gap-4 px-4 pt-2 pb-8 md:pt-12"
+      class="mx-auto flex w-full max-w-[560px] flex-col gap-4 px-4 pt-2 pb-8 md:pt-12 [--state-above:calc(var(--shell-above,0rem)_+_3.5rem)] [--state-below:calc(var(--shell-below,0rem)_+_2rem)] md:[--state-above:6rem]"
     >
       <Type
         as="h1"
@@ -315,11 +315,11 @@ export function YourSongsPage(props: YourSongsPageProps) {
           />
         </Show>
         <Show when={props.state === "not-yet-available" && !props.trending?.length}>
-          <ErrorState page tone="calm" title="No songs yet" />
+          <ErrorState page="whole" tone="calm" title="No songs yet" />
         </Show>
         <Show when={props.state === "unavailable"}>
           <ErrorState
-            page
+            page="whole"
             error
             tone="failed"
             title="Couldn’t load your songs"
@@ -331,7 +331,7 @@ export function YourSongsPage(props: YourSongsPageProps) {
             when={props.songs.length > 0}
             fallback={
               <ErrorState
-                page
+                page="whole"
                 tone="calm"
                 title="No songs yet"
               />

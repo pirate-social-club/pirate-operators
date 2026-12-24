@@ -70,7 +70,7 @@ The site always comes first:
 | Network | 5 MB a second in each direction for Bee's own traffic with Swarm. Viewers of a Live together get three quarters of the line (`lineMbit`), without those 5 MB |
 | Order | The writer starts after the site and never holds it up. If it is away, its two names answer 502 and only Live is away |
 
-The installer refuses a server with less than 8 GB of memory, or without 20 GB free before the site is installed. With the site that comes to 4 cores, 8 GB of memory and 40 GB of disk. These numbers are calculated from the limits. How much Bee really uses has not been measured.
+The installer refuses a server with less than 8 GB of memory, or without 26 GiB free before the site is installed: 8 for the writer, and what the site's setup then asks for. That number comes from setup's own file `web2-host-setup/room.py`, which the guide unpacks beside the installer. With the site that comes to 4 cores, 8 GB of memory and 40 GB of disk. These numbers are calculated from the limits. How much Bee really uses has not been measured.
 
 The node needs no xDAI and no xBZZ of its own. The payer buys the storage for it.
 

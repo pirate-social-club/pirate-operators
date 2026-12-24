@@ -1,4 +1,5 @@
 import { CommunityRequestError, get, post } from "./api.ts";
+import { earlyMemberAnswer } from "./early-read.ts";
 import type { RewardCloseReadinessV1 } from "../wallet/contracts.ts";
 import type {
   WalletSendAdapterV1,
@@ -13,6 +14,7 @@ import type {
   RewardCredit,
   RewardCreditList,
   RewardWalletView,
+  RewardWinnerView,
   ClaimOutcome,
   VerificationIntent,
   RewardOffer,
@@ -76,8 +78,9 @@ import {
 } from "../wallet/private-reward-scope.ts";
 
 const BUSY_TRIES = 5;
-/** Others were writing and nothing was saved. Both requests may be sent again:
- * a claim counts once, and an open scan is given back. */
+/** Others were writing. Both requests may be sent again: a claim was not saved,
+ * and counts once. A scan may be saved without its session at Very; it then comes
+ * back as "opening" until it runs out, 30 seconds after it was asked for. */
 async function whileBusy<T>(send: () => Promise<T>): Promise<T> {
   for (let tries = 1; ; tries++) {
     try {
@@ -98,7 +101,13 @@ export function rewardsData(csrf: string) {
   return {
     async wallet(lifetime?: RewardReadLifetime) {
       assertRewardReadCurrent(lifetime);
-      const value = await get<RewardWalletView>("/api/rewards/wallet", {
+      const early = earlyMemberAnswer<RewardWalletView>(
+        "/api/rewards/wallet", csrf,
+        (answer, member) => typeof answer.address === "string" && typeof member.mossAddress === "string" &&
+          answer.address.toLowerCase() === member.mossAddress.toLowerCase(),
+        lifetime?.signal,
+      );
+      const value = (early && (await early)) ?? await get<RewardWalletView>("/api/rewards/wallet", {
         headers: { "x-csrf-token": csrf },
         signal: lifetime?.signal,
       });
@@ -113,10 +122,14 @@ export function rewardsData(csrf: string) {
       let cursor: string | null = null;
       for (let page = 0; page < 100; page++) {
         assertRewardReadCurrent(lifetime);
-        const value: RewardCreditList & { accountId?: unknown } = await get<
+        const path: string = `/api/rewards/credits?limit=100${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`;
+        const early = earlyMemberAnswer<RewardCreditList & { accountId?: unknown }>(
+          path, csrf, (answer) => answer.accountId === accountId, lifetime?.signal,
+        );
+        const value: RewardCreditList & { accountId?: unknown } = (early && (await early)) ?? await get<
           RewardCreditList & { accountId?: unknown }
         >(
-          `/api/rewards/credits?limit=100${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`,
+          path,
           {
             signal: lifetime?.signal,
             headers: {
@@ -247,6 +260,23 @@ export const olderRewardSongs = (after: string) =>
 export const moreReadyRewards = (after: string) =>
   get<{ ready: RewardOperatorView["ready"]; next: string | null }>(
     `/api/operator/rewards/ready?after=${encodeURIComponent(after)}`,
+    { timeoutMs: 15000 },
+  );
+/** Who won, newest drawing first. A long drawing goes on in the next page. */
+export interface RewardWinnersPage {
+  token: string;
+  decimals: number;
+  drawings: {
+    offerId: string;
+    songTitle: string | null;
+    drawnAt: number;
+    winners: RewardWinnerView[];
+  }[];
+  next: string | null;
+}
+export const rewardWinners = (after?: string) =>
+  get<RewardWinnersPage>(
+    `/api/operator/rewards/winners${after ? `?after=${encodeURIComponent(after)}` : ""}`,
     { timeoutMs: 15000 },
   );
 export function drawingsData(csrf: string) {

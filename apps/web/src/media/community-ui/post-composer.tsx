@@ -13,6 +13,7 @@ import {
   IconX,
   Type,
 } from "../../design-system.ts";
+import { wordsAttrs } from "../../live-status-locale.ts";
 import { PostPage } from "../post-page.tsx";
 import { SongStep, type CommunityReleaseUI } from "./song-step.tsx";
 import {
@@ -331,7 +332,7 @@ function SongActions(props: {
         {(message) => (
           <div class="flex items-center justify-center gap-2" role="alert">
             <IconWarningCircle aria-hidden="true" class="size-4 shrink-0 text-destructive-text" />
-            <Type as="p" variant="caption">{message()}</Type>
+            <Type as="p" variant="caption" {...wordsAttrs(message())}>{message()}</Type>
           </div>
         )}
       </Show>

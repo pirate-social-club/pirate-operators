@@ -63,6 +63,7 @@ import { studyOperatorRoute } from "../../services/study-operator.ts";
 import type { StudyPrivateV5Env } from "../../services/study-v5-profile.ts";
 import { speechRepairFixture } from "../karaoke-admission-repair1-fixture.ts";
 import { MAINTENANCE_TICK_PATH } from "./disposable-web2-maintenance.ts";
+import { withMediaRoom } from "./media-room.ts";
 
 const args = process.argv.slice(2);
 const launchFile =
@@ -482,12 +483,12 @@ const env: LinuxCommunityEnv = {
     },
   },
   COMMUNITY_PIN_SERVICE: {
-    fetch: async () =>
+    fetch: withMediaRoom(async () =>
       Response.json({
         state: "ok",
         pinCount: 1,
         responseSha256: "0x" + "0".repeat(64),
-      }),
+      })),
   },
   ...(managedReleaseService
     ? { MANAGED_RELEASE_SERVICE: managedReleaseService }
@@ -525,6 +526,8 @@ readyHandler = (req, res) => {
         ...(hasBody ? { body: Buffer.concat(chunks) } : {}),
       });
       synchronizeOperatorClock();
+      if (req.url === "/api/capabilities")
+        console.log(`capabilities asked with setup nonce: ${headers.get("x-pirate-setup-nonce") ?? "none"}`);
       if (method === "POST" && req.url === MAINTENANCE_TICK_PATH) {
         await linuxApplication.scheduled(
           { scheduledTime: Date.now(), cron: "", noRetry() {} },

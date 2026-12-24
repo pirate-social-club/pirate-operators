@@ -21,13 +21,17 @@ export interface PastDrawing {
   readonly results: readonly { readonly song: string; readonly outcome: string }[];
 }
 
-export type WinnerStatus = "ready" | "paying" | "unclaimed" | "on_hold" | "paid" | "expired";
+export type WinnerStatus = "ready" | "finish" | "paying" | "unclaimed" | "paid" | "expired";
 
 export interface RewardWinner {
   readonly id: string;
   readonly name: string;
   readonly amount: string;
   readonly status: WinnerStatus;
+  /** Their shortened address, under a name that anyone could have chosen. */
+  readonly wallet?: string;
+  /** "until 28 Dec": when the time to claim ends or ended. */
+  readonly until?: string;
 }
 
 interface RewardTaskBase {

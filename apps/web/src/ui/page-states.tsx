@@ -53,7 +53,7 @@ export function CouldNotLoad(props: {
 }) {
   return (
     <ErrorState
-      page
+      page="whole"
       error
       headingLevel={props.underTitle ? "h2" : "h1"}
       tone="failed"
@@ -133,7 +133,7 @@ export function SignedOut(props: {
   };
   return (
     <ErrorState
-      page={!props.compact}
+      page={props.compact ? false : "whole"}
       centered={props.compact}
       icon={mark()}
       title={props.ended ? "You were signed out" : spec().title}
@@ -164,7 +164,17 @@ export function PageFrame(props: {
   return (
     <main
       data-route-path={props.routePath}
-      class="mx-auto flex w-full max-w-[560px] flex-col gap-2 px-4 pt-2 pb-8 text-foreground md:pt-12"
+      class={cn(
+        "mx-auto flex w-full max-w-[560px] flex-col gap-2 px-4 pt-2 pb-8 text-foreground md:pt-12",
+        "[--state-below:calc(var(--shell-below,0rem)_+_2rem)] md:[--state-above:5.5rem]",
+        props.backHref
+          ? "max-md:[--state-above:calc(env(safe-area-inset-top)_+_3.5rem)]"
+          : props.onClose
+            ? "max-md:[--state-above:3.5rem]"
+            : props.titleInHeader
+              ? "max-md:[--state-above:calc(var(--shell-above,0rem)_+_1rem)]"
+              : "max-md:[--state-above:calc(var(--shell-above,0rem)_+_3rem)]",
+      )}
     >
       <div class={cn("flex items-center", props.backHref && "max-md:mt-[env(safe-area-inset-top)]", (props.onClose || props.backHref) && "max-md:grid max-md:grid-cols-[2.5rem_1fr_2.5rem]")}>
         <Show when={props.onClose}>

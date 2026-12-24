@@ -1,5 +1,6 @@
 /** A site in the folders that setup gives it is lost, and its encrypted copy is
  * placed and permitted on a new server, with the real tools. */
+import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createSocket } from "node:dgram";
@@ -81,7 +82,8 @@ export async function returnToNewServer(site: {
     await access(lost(name)).catch(() => put(lost(name), value));
   await put(lost("keys/issuer/issuer-public.json"), { schema: "pirate.web2-host-issuer-public/1", trust: site.trust,
     issuerDigest: canonicalPublicKeyIdentity(site.trust) });
-  await put(lost("setup/public/identities.json"), { hostname: site.hostname, addresses: site.addresses });
+  await put(lost("setup/public/identities.json"), { hostname: site.hostname, addresses: site.addresses,
+    upstreamCaSha256: createHash("sha256").update(await readFile(lost("state/inputs/upstream-ca.crt"))).digest("hex") });
   await put(lost("setup/public/host-0123456789abcdef/provision.json"), { dns: { serverIpv4: "127.0.0.4" }, rpcTransportUrl: site.rpcUrl });
   await put(lost("state/service/service-secrets/backend.json"), { bindingPolicy: signRecord(policy, site.trust,
     await readFile(lost("keys/issuer/issuer-ed25519.pkcs8.der"))) });

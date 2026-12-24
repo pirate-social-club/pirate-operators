@@ -300,7 +300,7 @@ export function CommunityProfilePage(
           fallback={<CommunityAccountSettings {...props} profile />}
         >
           <main
-            class="mx-auto flex w-full max-w-[640px] flex-col gap-4 px-5 py-8"
+            class="mx-auto flex w-full max-w-[640px] flex-col gap-4 px-5 py-8 [--state-above:calc(var(--shell-above,0rem)_+_2rem)] [--state-below:calc(var(--shell-below,0rem)_+_2rem)] md:[--state-above:2rem]"
             data-persona-profile-state={view().kind}
           >
             <Show when={props.authorId}>
@@ -331,7 +331,7 @@ export function CommunityProfilePage(
                 when={!gone()}
                 fallback={
                   <ErrorState
-                    page
+                    page="whole"
                     tone="calm"
                     headingLevel="h1"
                     title="This profile is unavailable"

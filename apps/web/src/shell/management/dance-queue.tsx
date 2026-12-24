@@ -82,7 +82,7 @@ export function DanceQueue(props: DanceQueueProps) {
       </Match>
       <Match when={props.state === "failed"}>
         <ErrorState
-          page
+          page="whole"
           error
           tone="failed"
           title="Couldn’t load the queue"
@@ -90,7 +90,7 @@ export function DanceQueue(props: DanceQueueProps) {
         />
       </Match>
       <Match when={!props.dances.length && !props.onLoadMore}>
-        <ErrorState page tone="calm" title="Nothing to review" />
+        <ErrorState page="whole" tone="calm" title="Nothing to review" />
       </Match>
       <Match when={true}>
         <div class="flex flex-col gap-3">

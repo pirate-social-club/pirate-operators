@@ -63,6 +63,19 @@ export interface PaymentRow {
   guard_log_index: number | null;
   latest_attempt_id: string | null;
 }
+/** Where the payment of a prize stands, for the winner and for the wallet that pays. */
+export function payoutStatus(
+  row: Pick<CreditRow, "payment_state" | "payment_action">,
+): RewardCredit["claim"]["payout_status"] {
+  if (row.payment_state === "confirmed") return "confirmed";
+  if (row.payment_state === "submitted" && row.payment_action !== "cancel") return "sending";
+  // Opened in a wallet: it may be out, whether or not an answer came.
+  return row.payment_state === "submitted" ||
+    row.payment_state === "awaiting_signature" ||
+    row.payment_state === "review_required"
+    ? "unconfirmed"
+    : "awaiting_payment";
+}
 /** Each lost try means that somebody else's write went through. */
 const ATOMIC_TRIES = 12;
 export class RewardStore {
@@ -217,7 +230,8 @@ export class RewardStore {
       }
     }
     // Under sustained contention, report the invariant that kept failing.
-    // Otherwise nothing was written, and the page sends the request again by itself.
+    // Otherwise this build wrote nothing. An earlier write of the same request stands.
+    // The page sends a claim or a new scan again by itself.
     throw lastError ?? new CommunityError("reward_program_busy", 503);
   }
   async offer(id: string): Promise<OfferRow> {
@@ -294,17 +308,7 @@ export class RewardStore {
       won_at: row.won_at,
       claim: {
         status,
-        payout_status:
-          row.payment_state === "confirmed"
-            ? "confirmed"
-            : row.payment_state === "submitted" && row.payment_action !== "cancel"
-              ? "sending"
-              : // Opened in a wallet: it may be out, whether or not an answer came.
-                row.payment_state === "submitted" ||
-                  row.payment_state === "awaiting_signature" ||
-                  row.payment_state === "review_required"
-                ? "unconfirmed"
-                : "awaiting_payment",
+        payout_status: payoutStatus(row),
         claim_by:
           (status === "unclaimed" || status === "subject_conflict") &&
           typeof row.claim_start_at === "number"

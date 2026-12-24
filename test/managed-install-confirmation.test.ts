@@ -157,4 +157,21 @@ test("the deploy command accepts an included first registration only when the re
     clock.mock.mockImplementation(() => (safe + 3600) * 1000);
     await assert.rejects(checkCommunity(loaded), { code: "managed_canonical_unavailable" });
   });
+
+  // Setup reads the newest block. A clock that is a second behind it must not end
+  // the setup, and one that stays behind must be named, also when safe is older.
+  await t.test("during setup a clock just behind the newest block is waited for, one far behind is named", async t => {
+    const loaded = await loadManagedWeb2Package(packageDir, pkg.profileHash);
+    await f.chain.holdSafe(registered - 1n);
+    const newest = Number((await f.chain.client.getBlock({ blockTag: "latest" })).timestamp) + 100;
+    await f.chain.rpc("evm_setNextBlockTimestamp", [newest]);
+    await f.chain.rpc("evm_mine");
+    const started = performance.now();
+    const clock = t.mock.method(Date, "now", () => Math.floor((newest - 1) * 1000 + performance.now() - started));
+    await checkCommunity(loaded, "included", true);
+    clock.mock.mockImplementation(() => (newest - 30) * 1000);
+    await assert.rejects(checkCommunity(loaded, "included", true), { code: "install_clock_behind_chain" });
+    clock.mock.restore();
+    f.chain.releaseSafe();
+  });
 });

@@ -4,6 +4,7 @@
  * starts on the old plan or not at all; it needs a new registration; a member
  * loses an account, a song or a private result; a lesson that was begun before the
  * upgrade cannot be opened any more; the old machine's records work. */
+import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createWriteStream } from "node:fs";
@@ -80,7 +81,8 @@ test("an upgraded community comes back from its copy on a new machine", { timeou
     issuerDigest: canonicalPublicKeyIdentity(f.trust) });
   const inputs = ["upstream-ca.crt"];
   for (const name of inputs) await put(lost("state/inputs", name), name);
-  await put(lost("setup/public/identities.json"), { hostname: f.originHost, addresses: siteAddresses });
+  await put(lost("setup/public/identities.json"), { hostname: f.originHost, addresses: siteAddresses,
+    upstreamCaSha256: createHash("sha256").update("upstream-ca.crt").digest("hex") });
   await put(lost("setup/public/host-0123456789abcdef/provision.json"), { dns: { serverIpv4: "127.0.0.4" }, rpcTransportUrl: f.proxyUrl });
   await put(lost("state/service/service-secrets/backend.json"), { bindingPolicy: signRecord(f.gen5PolicyBody, f.trust, f.signingKey) });
 

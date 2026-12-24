@@ -1,5 +1,5 @@
 import type { VideoRole } from "../../packages/community-media/video-pin.ts";
-import { openRemoval, removeSongPin, songFilesLost, type EarlyPinAuthority } from "./community-early-pins.ts";
+import { bucketsGone, openRemoval, removeSongPin, songFilesLost, type EarlyPinAuthority } from "./community-early-pins.ts";
 import { videoPins, videoPinSchema } from "./community-video-pins.ts";
 import assert from "node:assert/strict";
 import { mkdir } from "node:fs/promises";
@@ -53,6 +53,9 @@ const SCHEMA = `
 ${videoPinSchema}
 CREATE TABLE IF NOT EXISTS pin_credentials (
   operation_id TEXT PRIMARY KEY, generation INTEGER NOT NULL CHECK(generation>0)
+);
+CREATE TABLE IF NOT EXISTS pin_buckets_gone (
+  through INTEGER PRIMARY KEY CHECK(through>0), noted_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS pin_installation (
   id INTEGER PRIMARY KEY CHECK(id=1), installation_id TEXT NOT NULL
@@ -181,6 +184,7 @@ export async function openCommunityPinExecutor(
         .first("installation_id"),
       input.installationId,
     );
+    await bucketsGone(db as unknown as D1Database, input);
   } catch (error) {
     db.close();
     throw error;
@@ -208,7 +212,7 @@ export async function openCommunityPinExecutor(
       assert(bytes.length > 0, "community_pin_bytes_required");
       // A song with a file in a bucket that is gone can never be posted whole.
       // The grant names the song, so this also finds its other files.
-      const gone = role === undefined ? await input.vault.goneThrough() : 0;
+      const gone = role === undefined ? (await bucketsGone(db as unknown as D1Database, input)).through : 0;
       if (gone && await db.prepare(`SELECT 1 FROM funded_pins f JOIN pin_credentials c ON c.operation_id=f.operation_id
         WHERE f.grant_hash=? AND f.state<>'prepared' AND c.generation<=?`).bind(grant.sha256, gone).first())
         return { state: "lost" };

@@ -4,9 +4,10 @@ import { verifiedPostsHead } from "../packages/community/post-chain.ts";
 import type { PostingPorts } from "../packages/community/publication-posting.ts";
 import { publisherNonce } from "../packages/community/publisher-nonce.ts";
 import type { VideoOperation } from "../packages/community-media/contracts.ts";
+import type { IpfsTransport } from "../packages/community/ipfs.ts";
 import { MediaRepository } from "../packages/community-media/repository.ts";
 import { OUTDATED_SONG, postTables, receiptOf, settle, stored, type StoredPost } from "./outdated-publisher-nonce.ts";
-import { loseFiles } from "./replaced-posts.ts";
+import { loseFiles, manifestReadable } from "./replaced-posts.ts";
 
 /** Ends a song whose nonce another post took before the song was sent. */
 export const NONCE_TAKEN = "publication_nonce_taken";
@@ -21,6 +22,7 @@ export async function endUnsentPosts(
   ports: PostingPorts,
   clock = Date.now,
   filesLost: (jobId: string) => Promise<boolean> = async () => false,
+  transport?: IpfsTransport,
 ) {
   const { client, config } = ports, { communityId, configurationRevision } = config,
     db = ports.db.withSession("first-primary"),
@@ -56,7 +58,8 @@ export async function endUnsentPosts(
       if (!tx.guarded) continue;
       const owner = await publisherNonce(db, tx.from as Address, tx.nonce).owner();
       if (owner === tx.hash) continue;
-      const lost = !owner && post.kind === "song" && tx.revision === BigInt(configurationRevision) && await filesLost(post.id);
+      const lost = !owner && post.kind === "song" && tx.revision === BigInt(configurationRevision) &&
+        await filesLost(post.id) && !(await manifestReadable(ports.db, post.id, transport));
       if (!owner && !lost) continue;
       if (lost) {
         // Its own run could still claim the nonce. With its lease, none does.

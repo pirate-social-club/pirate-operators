@@ -3,7 +3,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { walletPortfolioView } from "../src/wallet/wallet-portfolio-view.ts";
 import {
-  winningViews,
+  activityViews,
+  claimCard,
   claimStep,
 } from "../src/wallet/established/winnings-model.ts";
 import { buildWalletHubView } from "../src/wallet/established/wallet-hub-view-model.ts";
@@ -51,8 +52,10 @@ test("coordinator's fully paid 0.03 credit is earned, pending zero and never cla
   assert.equal(port.summary.pending, "0");
   assert.equal(port.summary.claimable, "0");
   assert.equal(port.balance, "$0.023204550198600016");
-  assert.equal(winningViews([closedCredit])[0].status, "Paid");
-  assert.equal(winningViews([closedCredit])[0].canClaim, false);
+  const paid = { ...closedCredit, song_title: "Harbor Lights", won_at: Date.UTC(2026, 9, 9, 12) };
+  const [row] = activityViews([paid]);
+  assert.deepEqual([row!.state, row!.name, row!.end], ["paid", "Harbor Lights", "+$0.03"]);
+  assert.equal(claimCard([paid]), null);
   assert.equal(port.sections.length, 1);
   assert.equal(port.sections[0].chainId, "megaeth");
   // Classified operator outgoing cost is not a learner gas charge or a balance adjustment.
@@ -89,9 +92,9 @@ test("unavailable balance stays unknown; exact sub-cent assets and source Receiv
     }).totalBalanceLabel,
     port.balance,
   );
-  assert.equal(claimStep("subject_conflict").kind, "held");
+  assert.equal(claimStep("subject_conflict").kind, "unavailable");
   assert.equal(claimStep("expired").kind, "unavailable");
-  // Expired credits drop completely from the wallet list (never rendered as Claimed or with a deadline).
+  // A prize that lapsed stays in Activity, without a plus and without a claim.
   const expiredCredit: RewardCredit = {
     ...closedCredit,
     credit_id: "credit_expired_001",
@@ -99,10 +102,11 @@ test("unavailable balance stays unknown; exact sub-cent assets and source Receiv
     payment_id: null,
     claim: { status: "expired", payout_status: "awaiting_payment" },
   };
-  assert.deepEqual(winningViews([expiredCredit]), []);
-  const mixed = winningViews([expiredCredit, closedCredit]);
-  assert.equal(mixed.length, 1);
-  assert.equal(mixed[0]!.creditId, closedCredit.credit_id);
+  assert.equal(claimCard([expiredCredit]), null);
+  assert.deepEqual(
+    activityViews([expiredCredit, closedCredit]).map(({ name, line, end }) => [name, line, end]),
+    [["Prize", "Expired", "$0.03"], ["Prize", "", "+$0.03"]],
+  );
 });
 test("hosted MOSS is disjoint token-only navigation, with no guarded quote/prepare, fabricated record or standing permission", async () => {
   const requests: unknown[] = [];
@@ -309,4 +313,60 @@ test("an aborted hosted open, changed account or production chain never dispatch
     }),
   );
   assert.equal(calls, 0);
+});
+
+// How this page can mislead about money:
+// 1. a tiny prize reads as nothing, or a sum counts what cannot be claimed now;
+// 2. a prize seems to lapse that cannot, or its last week passes in silence, or
+//    more time is named than is left;
+// 3. a payment that is not certain has a plus, or its row says it is paid;
+// 4. a drawing is missing although no prize stands for it, or is there twice.
+test("the claim card counts what can be claimed now, and names the time only when it runs out", () => {
+  const now = Date.UTC(2026, 11, 1, 12), day = 86_400_000;
+  const prize = (id: string, amount: string, claim_by: number | null, status: RewardCredit["claim"]["status"] = "unclaimed"): RewardCredit => ({
+    ...closedCredit, credit_id: id, offer_id: `offer_${id}`, song_title: "Harbor Lights", token_decimals: 6,
+    amount_atomic: amount, paid_atomic: "0", payment_id: null,
+    claim: { status, payout_status: "awaiting_payment", claim_by },
+  });
+  const card = (...credits: RewardCredit[]) => {
+    const found = claimCard(credits, "en", now);
+    return found && [found.amount, found.line, found.ending];
+  };
+  assert.deepEqual(card(prize("a", "500", null)), ["$0.0005", "Harbor Lights", false]);
+  assert.deepEqual(card(prize("a", "5000000", now + 20 * day)), ["$5.00", "Harbor Lights", false]);
+  assert.deepEqual(card(prize("a", "5000000", now + 20 * day), prize("b", "2000000", null),
+    prize("c", "9000000", now + day, "subject_conflict"), prize("d", "9000000", null, "expired")), ["$7.00", "2 prizes", false]);
+  assert.deepEqual(card(prize("a", "5000000", now + 20 * day), prize("b", "2000000", now + 3.9 * day)), ["$7.00", "3 days left", true]);
+  assert.deepEqual(card(prize("a", "1", now + 1.5 * day)), ["$0.000001", "1 day left", true]);
+  assert.deepEqual(card(prize("a", "1", now + 0.3 * day)), ["$0.000001", "7 hours left", true]);
+  assert.deepEqual(card(prize("a", "1", now + 60_000)), ["$0.000001", "Less than an hour left", true]);
+});
+test("Activity has a plus for a confirmed payment only, and each drawing once", () => {
+  const at = (day: number) => Date.UTC(2026, 9, day, 12);
+  const credit = (id: string, day: number, claim: RewardCredit["claim"]): RewardCredit => ({
+    ...closedCredit, credit_id: id, offer_id: `offer_${id}`, won_at: at(day), song_title: id, claim,
+  });
+  const drawing = (offerId: string, day: number, state: "open" | "settled" | "no_prize", qualified: boolean | null, sung?: boolean) =>
+    ({ offerId, drawingId: offerId, cutoffAt: at(day), state, qualified, ...(sung === undefined ? {} : { sung }) });
+  const rows = activityViews([
+    credit("paid", 1, { status: "accepted", payout_status: "confirmed" }),
+    credit("sending", 2, { status: "accepted", payout_status: "sending" }),
+    credit("waiting", 3, { status: "accepted", payout_status: "awaiting_payment" }),
+    credit("unconfirmed", 4, { status: "accepted", payout_status: "unconfirmed" }),
+    credit("held", 5, { status: "subject_conflict", payout_status: "awaiting_payment" }),
+    credit("open", 6, { status: "unclaimed", payout_status: "awaiting_payment" }),
+  ], [
+    // Won: the prize stands for it, also while it waits on the card.
+    drawing("offer_paid", 1, "settled", true), drawing("offer_open", 6, "settled", true),
+    drawing("settled", 7, "settled", true), drawing("none", 8, "no_prize", true),
+    drawing("missed", 9, "open", false), drawing("unknown", 10, "open", null, true),
+    drawing("not-sung", 11, "open", null, false), drawing("running", 12, "open", true),
+  ]);
+  assert.deepEqual(rows.map(({ id, state, end, more }) => [id, state, end, more ?? ""]), [
+    ["running", "entered", "Entered", ""], ["unknown", "checking", "Checking", ""], ["missed", "notEntered", "Not entered", ""],
+    ["none", "noPrize", "No prize", ""], ["settled", "entered", "Entered", ""],
+    ["unconfirmed", "notConfirmed", "$0.03", "The payment may already be on its way."],
+    ["waiting", "notPaid", "$0.03", "The community pays each prize by hand."],
+    ["sending", "sending", "$0.03", ""], ["paid", "paid", "+$0.03", ""],
+  ]);
 });

@@ -289,7 +289,7 @@ export const UploadFailedNoRoom: Story = {
   play: async ({ canvasElement }) => {
     const canvas = await post(canvasElement);
     await expect(await canvas.findByRole("heading", { name: "Couldn’t upload your song" })).toBeVisible();
-    await expect(canvas.getByText(/The server has no room for new songs/)).toBeVisible();
+    await expect(canvas.getByText(/Posting isn’t possible right now\. Nothing you added is lost/)).toBeVisible();
   },
 };
 

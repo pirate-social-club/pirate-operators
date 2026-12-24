@@ -71,7 +71,7 @@ export const nativeTelegramPresentation: TelegramPresentationPort = {
       view.drawAt && view.drawAt > view.readAt
         ? `Daily draw: ${new Date(view.drawAt).toISOString()}`
         : "",
-      yours.length ? "\nYour Songs\n" + yours.map(row).join("\n") : "",
+      yours.length ? "\nYour songs\n" + yours.map(row).join("\n") : "",
       more.length
         ? (yours.length ? "\nMore songs\n" : "\n") + more.map(row).join("\n")
         : "",

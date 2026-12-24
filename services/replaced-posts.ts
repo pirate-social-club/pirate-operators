@@ -281,7 +281,7 @@ const say = (event: string, post: StoredPost, transactionHash: Hex, nonce: numbe
 
 /** Whether the song index will be able to read the post. The song itself may be
  * slow to load, or missing for a while: that holds up only its own page. */
-async function manifestReadable(db: D1Database, jobId: string, transport: IpfsTransport = fetch) {
+export async function manifestReadable(db: D1Database, jobId: string, transport: IpfsTransport = fetch) {
   const progress = object(JSON.parse((await db.withSession("first-primary")
       .prepare("SELECT progress_json FROM publication_jobs WHERE job_id=?").bind(jobId).first<string>("progress_json"))!)),
     { uri, sha256, byteLength } = object(object(progress.pin_manifest).pin) as unknown as PinIntent;
@@ -376,9 +376,10 @@ export async function restoreReplacedPosts(
     }
     const { post, confirmed, ended } = found, refused = receipt.status === "reverted";
     // Sent before the site was lost, and not known to the copy it returned from.
-    // The index cannot read it, and stops there.
+    // The index cannot read it, and stops there. Another gateway may still have it.
     if ("song" in found && !ended && !refused && !(await indexed(found.song)) &&
-      (await stored(post, ports)).revision === BigInt(ports.config.configurationRevision) && await filesLost(post.id)) {
+      (await stored(post, ports)).revision === BigInt(ports.config.configurationRevision) && await filesLost(post.id) &&
+      !(await manifestReadable(db, post.id, transport))) {
       await loseFiles(post, ports, hash, nonce, clock());
       return false;
     }
@@ -450,9 +451,11 @@ export async function restoreReplacedPosts(
       // One of an earlier configuration is refused, so it never reaches the index.
       let ready = true;
       if (decision.kind === "send" && "song" in found && tx.revision === present && !(await marked(found.song))) {
-        if (await filesLost(found.post.id)) await loseFiles(found.post, ports, hash, open, clock());
-        else if (!(ready = await manifestReadable(db, found.post.id, transport)))
-          say("publication_files_unreadable", found.post, hash, open);
+        ready = await manifestReadable(db, found.post.id, transport);
+        if (!ready && await filesLost(found.post.id)) {
+          await loseFiles(found.post, ports, hash, open, clock());
+          ready = true; // Nobody is shown it, and it frees its nonce.
+        } else if (!ready) say("publication_files_unreadable", found.post, hash, open);
       }
       if (decision.kind === "send" && ready)
         await resendStored(found.post, tx, ports, head, clock(), decision.reason, async () => {

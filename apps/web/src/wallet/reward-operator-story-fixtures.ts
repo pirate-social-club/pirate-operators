@@ -1,10 +1,12 @@
 import type {
   RewardOffer,
   RewardPayment,
+  RewardWinnerView,
 } from "../../../../packages/rewards/contracts.ts";
 import type {
   RewardOperatorView,
   RewardsData,
+  RewardWinnersPage,
 } from "../live/rewards-data.ts";
 
 export type RewardOperatorStoryScenario = "ready" | "loading" | "failure";
@@ -83,6 +85,40 @@ const view: RewardOperatorView = {
 const unavailable = async (): Promise<never> => {
   throw Error("This action is not available in the catalog fixture.");
 };
+
+type StoryWinner = readonly [name: string | null, state: RewardWinnerView["state"]];
+const winnersPage = (winners: readonly StoryWinner[]) => async (): Promise<RewardWinnersPage> => ({
+  token,
+  decimals: 6,
+  next: null,
+  drawings: [{
+    offerId: offer.offerId,
+    songTitle: "Paper Moon",
+    drawnAt: now - 86400000,
+    winners: winners.map(([name, state], index) => ({
+      id: `credit-winner-${index}`,
+      name,
+      wallet: `0x${index}a4f…c8d${index}`,
+      amountAtomic: "30000000",
+      state,
+      claimBy: state === "unclaimed" ? now + 2592000000 : null,
+    })),
+  }],
+});
+
+/** One winner in each state. */
+export const storyWinners = winnersPage([
+  ["nightowl.pirate", "ready"], ["lanternfish.pirate", "finish"], ["wavemaker.pirate", "paying"], ["tidewatcher.pirate", "unclaimed"],
+  ["reef.pirate", "paid"], [null, "expired"],
+]);
+/** Names that need room, each beside the longest state. */
+export const storyLongNames = winnersPage([
+  ["harbourmaster.pirate", "finish"],
+  ["tidewatcher.pirate", "unclaimed"],
+  ["مغنية البحر والليل الطويل", "unclaimed"],
+  ["Somebody who chose a name much longer than two lines on a phone can hold", "unclaimed"],
+  [null, "unclaimed"],
+]);
 
 /** Mock the operator route's data port, never the panel's presentation props. */
 export function createRewardOperatorStoryData(

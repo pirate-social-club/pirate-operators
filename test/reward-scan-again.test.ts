@@ -41,6 +41,7 @@ test("a palm linked to another account is refused every time and changes no priz
     const [prize] = await prizes(f, b);
     assert.equal(prize!.claim.status, "unclaimed");
     for (let i = 0; i < 3; i++) {
+      f.setNow(f.now() + 60_000);
       assert.equal((await scan(f, b, "77")).state, "subject_conflict");
       assert.equal((await f.claims.claim(b, prize!.credit_id)).outcome, "verification_missing");
       assert.deepEqual([await prizes(f, b), await links(f), await inventory(f)], before);
@@ -164,8 +165,10 @@ test("a palm linked to this account with another wallet is refused there and kee
     const first = credits.find((row) => row.offer_id === "offer_0001")!;
     const second = credits.find((row) => row.offer_id === "offer_0002")!;
     // The account's own palm and a free one alike: one account keeps one wallet.
-    for (const palm of ["77", "88"])
+    for (const palm of ["77", "88"]) {
+      f.setNow(f.now() + 60_000);
       assert.equal((await scan(f, other, palm)).state, "subject_conflict");
+    }
     assert.deepEqual(await links(f), linked);
     await assert.rejects(f.claims.claim(other, second.credit_id), /reward_claim_wallet_changed/);
     assert.deepEqual((await prizes(f, a)).map((c) => c.claim.status), ["unclaimed", "unclaimed"]);

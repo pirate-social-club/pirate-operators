@@ -126,21 +126,18 @@ test("pending or unknown eligibility never reads as guaranteed winnings", () => 
     qualified: null,
     state: "closed",
   } as const;
-  assert.match(drawingStatus(drawing) ?? "", /Still checking if you qualify/);
-  assert.match(drawingStatus({ ...drawing, sung: true }) ?? "", /Still checking if you qualify/);
+  assert.equal(drawingStatus(drawing), "checking");
+  assert.equal(drawingStatus({ ...drawing, sung: true }), "checking");
   // Someone who never sang is told nothing.
   assert.equal(drawingStatus({ ...drawing, sung: false }), null);
-  assert.match(
-    drawingStatus({ ...drawing, qualified: true }) ?? "",
-    /isn’t guaranteed/,
-  );
+  assert.equal(drawingStatus({ ...drawing, qualified: true }), "entered");
   assert.equal(
     drawingStatus({ ...drawing, qualified: false }),
-    "You did not qualify for this drawing.",
+    "notEntered",
   );
   assert.equal(
     drawingStatus({ ...drawing, state: "no_prize" }),
-    "This drawing had no prize.",
+    "noPrize",
   );
 });
 test("Close entries waits for safe head at exact cutoff and refuses missing, stale and mismatched evidence", () => {

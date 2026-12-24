@@ -124,7 +124,7 @@ Rewards uses three separate accounts.
 
 | Account | Profile field | Purpose |
 | --- | --- | --- |
-| Program wallet | `operatorWallet` | The only account that may sign in to `/operator/rewards`. It sends nothing. No rule forbids the controller here, but nobody has tried that. |
+| Program wallet | `operatorWallet` | The only account that may sign in to `/operator/rewards`. The community page's More menu shows it Rewards, which opens that page: who has won, what is still to be paid, and the payments. It sends nothing. No rule forbids the controller here, but nobody has tried that. |
 | Payout account | `payoutWallet` | Holds the prize money and pays winners. |
 | Drawing account | `drawingWallet` | Sends the opening and seal transaction of each drawing. The site holds its key. |
 
@@ -1789,7 +1789,7 @@ The page prices the order again before each payment. If the Swarm price has rise
 
 If storage no longer covers a full replay, the page sets that order aside and asks for a new one. The earlier payment is not returned.
 
-During the broadcast, the camera page sends a file again when the connection fails or the server gives a temporary error. It keeps trying for up to 20 seconds for each file, with waits that grow from a quarter of a second to 2 seconds. If a file is still not confirmed, or the server refuses it outright, the page stops recording and says “Live stopped” Keep the page open, restore the connection and choose “End live” at once, because the site ends the broadcast about 40 seconds after it last heard from the camera. After a lost connection, “End live” sends the remaining files again. If it says “Couldn’t end live” or “Couldn’t confirm the end”, choose it once more.
+During the broadcast, the camera page sends a file again when the connection fails or the server gives a temporary error. It keeps trying for up to 20 seconds for each file, with waits that grow from a quarter of a second to 2 seconds. If a file is still not confirmed, or the server refuses it outright, the page stops recording and says “Live stopped” Keep the page open, restore the connection and choose “End live” at once, because the site accepts that for only about 30 seconds. Viewers see a lost broadcast end after about 100 seconds. After a lost connection, “End live” sends the remaining files again. If it says “Couldn’t end live” or “Couldn’t confirm the end”, choose it once more.
 
 An active broadcast is shown on the home page as well as at its post address. Viewers of the same broadcast share the public playlist reads.
 

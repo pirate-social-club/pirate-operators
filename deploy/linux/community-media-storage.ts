@@ -85,6 +85,13 @@ const counted = (check: { pinCount?: number; responseSha256?: string }) =>
   check.pinCount === undefined
     ? {}
     : { pinCount: check.pinCount, responseSha256: check.responseSha256 };
+/** The bucket that a Filebase token names. A token is the account's key pair and the
+ * bucket, joined by colons, in base64. Nothing if this one does not look so. */
+function bucketOf(token: string) {
+  const text = Buffer.from(token, "base64").toString("latin1");
+  if (Buffer.from(text, "latin1").toString("base64").replace(/=+$/, "") !== token.replace(/=+$/, "")) return undefined;
+  return /^[!-9;-~]+:[!-9;-~]+:([a-z0-9][a-z0-9.-]{1,61}[a-z0-9])$/.exec(text)?.[1];
+}
 const CREDENTIAL_ID = "filebase-ipfs-rpc";
 const fileName = (generation: number) =>
   evidenceId(CREDENTIAL_ID) + "-" + generation + ".json";
@@ -363,6 +370,18 @@ export async function createCommunityMediaStorage(
       const first = (await generations())[0];
       if (first === undefined) return 0;
       return (gone = (await load(first)).oldBucketGone ? first - 1 : 0);
+    },
+    /** The token that removes a file stored with an older one. Filebase can end that
+     * one when it is replaced, so it is the newest that names the same bucket. The
+     * answer of another bucket says nothing about the file, and may name a namesake. */
+    async removalGeneration(generation: number): Promise<number> {
+      const later = (await generations()).filter((number) => number > generation).reverse();
+      if (!later.length) return generation;
+      const bucket = async (number: number) => api.useToken(async (token) => bucketOf(token), number);
+      const own = await bucket(generation);
+      if (own !== undefined)
+        for (const number of later) if ((await bucket(number)) === own) return number;
+      return generation;
     },
     /** Resolve the active generation for local publication use only. The
      * plaintext exists inside the action callback and is zeroized after. */

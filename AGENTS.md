@@ -157,6 +157,7 @@ merging, require the complete current-base CI caller, all six suites and
 A draft pull request runs only draft.yml: every type check, plus the tests near
 the change. Its release-ready check stays red. Marking it ready for review runs
 the full suites, as does every later push to it and every push to main.
+Run named tests on a branch [with draft.yml](docs/draft-runs.md), not a new workflow.
 
 The caller, `.github/workflows/ci.yml`, owns pull request and main-push
 verification. `release-ready` needs Local, Web, Study, Karaoke, Wizard, Creator
