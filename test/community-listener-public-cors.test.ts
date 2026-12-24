@@ -176,7 +176,7 @@ test("public listener GET routes send wildcard CORS without credentials while pr
       assert.equal(response.headers.get("vary"), null, path);
     }
 
-    // Error responses on the four public GET routes preserve CORS so outages are observable.
+    // Error responses on the public GET routes preserve CORS so outages are observable.
     const badAuthors = await f.call("/api/public/authors?ids=not-a-hex-id", {
       headers: { origin: "https://jazleeuw.eth.limo" },
     });
@@ -203,6 +203,7 @@ test("public listener GET routes send wildcard CORS without credentials while pr
       ["/health"],
       ["/"],
       ["/api/feed", { method: "POST" }],
+      ["/api/public/songs", { method: "POST" }],
       [`/api/public/authors?ids=${owner.profile.authorId}`, { method: "POST" }],
       ["/api/feed", {}, "https://wrong.example"],
       [

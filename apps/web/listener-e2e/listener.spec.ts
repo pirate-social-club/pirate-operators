@@ -649,6 +649,89 @@ for (const view of ["feed", "song"] as const) {
   });
 }
 
+// The real handler answers for the song and for songs that are not there. The
+// long list is a stand-in: this chain holds one song. older-song-pages.test.ts
+// checks the real pages.
+test("a link opens a song older than the list, the list goes on at its end, and a withdrawn song says so", async ({
+  browser,
+}) => {
+  const context = await browser.newContext({ ignoreHTTPSErrors: true, viewport: { width: 390, height: 844 } });
+  const page = await context.newPage();
+  const watcher = watchBrowser(page);
+  await watcher.attachCspListener();
+  await harness.publishFixtureSong();
+  const read = async (path: string) => (await context.request.get(harness.canonicalOrigin + path)).json();
+  const real = await read(`/api/public/posts/${harness.postId}`);
+  const idOf = (n: number) => "0x" + n.toString(16).padStart(64, "0");
+  const listed = (from: number, to: number) => Array.from({ length: to - from }, (_, index) => {
+    const postId = idOf(from + index + 1);
+    return { ...real, manifest: { ...real.manifest, postId, title: `Later song ${from + index + 1}.` },
+      audioUrl: `/api/public/posts/${postId}/audio`, postUrl: `/#song-${postId}` };
+  });
+  const open = { "access-control-allow-origin": "*" };
+  const feed = await read("/api/feed");
+  await page.route("**/api/feed", (route) =>
+    route.fulfill({ headers: open, json: { ...feed, posts: listed(0, 100), older: idOf(100) } }));
+  const pages: string[] = [];
+  await page.route("**/api/public/songs?after=*", (route) => {
+    const after = new URL(route.request().url()).searchParams.get("after")!, from = Number(BigInt(after));
+    pages.push(after);
+    return route.fulfill({ headers: open, json: { schema: "pirate.community-songs/1", communityId: harness.communityId,
+      posts: from === 140 ? [real] : listed(from, from + 20), next: from === 140 ? null : idOf(from + 20) } });
+  });
+
+  // The link, and what it asked for.
+  harness.clearRequests();
+  await page.goto(`${harness.mirrorOrigin}/#song-${harness.postId}`);
+  const song = page.locator(`[data-community-post="${harness.postId}"]`);
+  await expect(song).toContainText(harness.songTitle);
+  await expect(song).toContainText(harness.authorDisplayName);
+  await expect(song).toContainText("Midnight brass across the floor");
+  await expect(song.getByRole("button", { name: `Play ${harness.songTitle}` })).toBeVisible();
+  const asked = harness.requests.filter((r) => r.pathname === `/api/public/posts/${harness.postId}`);
+  expect(asked.map((r) => [r.status, r.acao, r.acac, r.hasCookie])).toEqual([[200, "*", null, false]]);
+  expect(pages).toEqual([]);
+
+  // The list goes on by itself, each song once, and ends.
+  await page.evaluate(() => location.assign("#/"));
+  const rows = page.locator("[data-community-post]");
+  await expect(rows).toHaveCount(100);
+  await expect(async () => {
+    await page.evaluate(() => scrollTo(0, document.body.scrollHeight));
+    await expect(rows).toHaveCount(141, { timeout: 500 });
+  }).toPass();
+  expect(pages).toEqual([idOf(100), idOf(120), idOf(140)]);
+  expect(new Set(await rows.evaluateAll((all) => all.map((row) => row.getAttribute("data-community-post")))).size).toBe(141);
+  await expect(rows.last()).toContainText(harness.authorDisplayName);
+  await expect(page.locator("[data-list-end]")).toHaveCount(0);
+
+  // Still in this list, and no longer at the community.
+  const state = page.locator("[data-public-post-state]");
+  await page.evaluate((id) => location.assign(`#song-${id}`), idOf(3));
+  await expect(state).toHaveAttribute("data-public-post-state", "unavailable");
+  await expect(page.getByRole("heading", { name: "This isn’t here" })).toBeVisible();
+
+  // An older song that cannot be read just now is not called missing.
+  await page.goto("about:blank");
+  await page.goto(`${harness.mirrorOrigin}/`);
+  await expect(rows).toHaveCount(100);
+  harness.setFeedOutage(true);
+  try {
+    await page.evaluate((id) => location.assign(`#song-${id}`), harness.postId);
+    await expect(state).toHaveAttribute("data-public-post-state", "error");
+    await expect(page.getByRole("alert")).toContainText("Couldn’t load posts.");
+  } finally {
+    harness.setFeedOutage(false);
+  }
+  await page.getByRole("button", { name: "Try again" }).click();
+  await expect(song).toContainText(harness.songTitle);
+
+  const violations = await watcher.readViolations();
+  expect(violations.pageErrors).toEqual([]);
+  expect(violations.cspViolations).toEqual([]);
+  await context.close();
+});
+
 test("a phone can install the community from its own site, and the ENS page offers no install", async () => {
   // Only the full browser checks installability. The headless shell reports no errors for any page.
   const browser = await chromium.launch({ channel: "chromium" });
