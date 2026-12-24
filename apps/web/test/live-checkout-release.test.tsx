@@ -94,7 +94,8 @@ test("a released order explains itself and returns the host to a new setup", asy
   title()!.value = "Evening session";
   title()!.dispatchEvent(new InputEvent("input", { bubbles: true }));
   await page.press("Create invitation");
-  await page.press("Reserve for myself");
+  state.reserved = [...setups.values()].at(-1)!.id;
+  await page.press("Check reservation");
 
   // The purchase is on record, so the page looks by itself. A failed read keeps it.
   state.failed = true;
@@ -114,7 +115,7 @@ test("a released order explains itself and returns the host to a new setup", asy
   expect(page.host.textContent).toMatch(released);
   expect(page.host.textContent).not.toMatch(/Getting storage ready/);
   await page.press("Create invitation");
-  await page.see(() => page.button("Reserve for myself"));
+  await page.see(() => page.button("Check reservation"));
   expect(page.host.textContent).not.toMatch(released);
   expect(setups.size).toBe(2);
 });
