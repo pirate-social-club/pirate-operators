@@ -139,16 +139,19 @@ test("the last checked state outlives the process and fits only what is unchange
 
   /** A bucket whose write or removal ends only when the test says so. */
   const slow = (method: "put" | "delete" = "put") => {
-      let open!: () => void;
-      const opened = new Promise<void>((done) => { open = done; });
+      let open!: () => void,
+        reach!: () => void;
+      const opened = new Promise<void>((done) => { open = done; }),
+        reached = new Promise<void>((done) => { reach = done; });
       return {
         open,
+        reached,
         bucket: new Proxy(bucket, {
           get(real, name) {
             const value: unknown = Reflect.get(real, name);
             if (typeof value !== "function") return value;
             return name === method
-              ? async (...args: unknown[]) => { await opened; return Reflect.apply(value, real, args) as unknown; }
+              ? async (...args: unknown[]) => { reach(); await opened; return Reflect.apply(value, real, args) as unknown; }
               : value.bind(real);
           },
         }),
@@ -156,6 +159,12 @@ test("the last checked state outlives the process and fits only what is unchange
     },
     saveTo = (target: R2Bucket) =>
       saveCheckedState({ store, db, bucket: target, communityId, now: () => now, patience: 20 }),
+    /** Until the save hangs in the bucket. The tick may give it up while it still
+     * reads the database, and it takes its time from the clock only after that. */
+    hangs = async ({ bucket: hanging, reached }: ReturnType<typeof slow>) => {
+      assert.equal(await saveTo(hanging), "late");
+      await reached;
+    },
     until = async (reached: () => Promise<boolean>) => {
       for (let turn = 0; turn < 250; turn++) {
         if (await reached()) return;
@@ -179,10 +188,10 @@ test("the last checked state outlives the process and fits only what is unchange
 
   await t.test("a late write does not bring back what was refused meanwhile", async () => {
     await later(10 * 60_000);
-    const { bucket: hanging, open } = slow();
-    assert.equal(await saveTo(hanging), "late");
+    const write = slow();
+    await hangs(write);
     store.refuse(`songs:${communityId}`, now);
-    open();
+    write.open();
     await until(async () => (await load()) === undefined);
     await later(1_000);
     await until(async () => (await save()) === "saved");
@@ -191,14 +200,14 @@ test("the last checked state outlives the process and fits only what is unchange
 
   await t.test("a write given up as lost that still ends is replaced at the next tick", async () => {
     await later(10 * 60_000);
-    const { bucket: hanging, open } = slow(),
+    const write = slow(),
       old = now;
-    assert.equal(await saveTo(hanging), "late");
+    await hangs(write);
     await later(6 * 60_000);
     assert.equal(await save(), "saved");
     const newer = now;
     assert.equal((await loaded()).savedAt, newer);
-    open();
+    write.open();
     await until(async () => (await loaded()).savedAt === old);
     await until(async () => (await save()) === "saved");
     assert.equal((await loaded()).savedAt, newer);
@@ -207,11 +216,11 @@ test("the last checked state outlives the process and fits only what is unchange
   await t.test("a removal given up as lost that still ends is made up for at the next tick", async () => {
     await later(1_000);
     store.refuse(`songs:${communityId}`, now);
-    const { bucket: hanging, open } = slow("delete");
-    assert.equal(await saveTo(hanging), "late");
+    const removal = slow("delete");
+    await hangs(removal);
     await later(6 * 60_000);
     assert.equal(await save(), "saved");
-    open();
+    removal.open();
     await until(async () => (await load()) === undefined);
     await until(async () => (await save()) === "saved");
     assert.deepEqual(await fitting(), { songs: 1, clips: proved });

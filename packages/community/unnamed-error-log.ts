@@ -3,6 +3,8 @@
 // left of the cause. An error's own words can quote a request: a parser
 // quotes the body, a chain client the address and its server. Those are masked.
 
+import { CommunityError } from "./common.ts";
+
 const MASK = "[…]";
 /** Words of a route. An id or a token has digits or capitals. */
 const ROUTE_WORD = /^[a-z][a-z-]{0,31}$/;
@@ -43,7 +45,11 @@ function described(error: unknown) {
   return {
     error: typeof name === "string" && /^[A-Za-z_]{1,60}$/.test(name) ? name : "unknown",
     ...(typeof code === "string" && /^[A-Z][A-Z0-9_]{1,59}$/.test(code) ? { code } : {}),
-    message: words(message),
+    // Our own names stay readable: "dance_v2_…" would pass for a token.
+    message:
+      error instanceof CommunityError && /^[a-z][a-z0-9_]{0,79}$/.test(error.code)
+        ? error.code
+        : words(message),
   };
 }
 

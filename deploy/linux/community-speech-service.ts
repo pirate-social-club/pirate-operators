@@ -1,5 +1,7 @@
 import { SPEECH_UNSENT_HEADER } from "../../packages/alignment/speech-proxy.ts";
 import { insist } from "../../packages/community/common.ts";
+import { setTimeout as pause } from "node:timers/promises";
+import { keyServiceAway, waitForKeyService } from "./managed-key-channel.ts";
 import type {
   CommunitySpeechCredential,
   SpeechProbeTransport,
@@ -12,6 +14,11 @@ const ALLOWED_SPEECH_PATHS = new Set([
   "/v1/forced-alignment",
   "/v1/single-use-token/realtime_scribe",
 ]);
+
+/** The callers in the site give up after 20 seconds and then no longer know
+ * whether their recording was sent. So nothing is sent for the first time later
+ * than this, for example after a key service that was slow to answer. */
+const SEND_WITHIN_MS = 15_000;
 
 /** Connection failures that end before any byte of the request is sent. */
 const UNSENT_CODES = new Set([
@@ -45,6 +52,17 @@ export function communitySpeechService(input: CommunitySpeechServiceInputs) {
   ).replace(/\/$/, "");
   const send: SpeechProbeTransport =
     input.send ?? ((request) => fetch(request, { redirect: "manual" }));
+  // Callers such as the Telegram bot send one recording after the other. Once
+  // one has waited in vain, the next ones do not wait until the key service
+  // answers again; this asks it every second.
+  let away = false;
+  const watchKeyService = async () => {
+    away = true;
+    while (away) {
+      await pause(1_000, undefined, { ref: false });
+      away = await input.vault.useApiKey(async () => false).catch(keyServiceAway);
+    }
+  };
 
   return async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
@@ -83,9 +101,14 @@ export function communitySpeechService(input: CommunitySpeechServiceInputs) {
     const accept = request.headers.get("accept");
 
     let sending = false;
+    const received = performance.now();
     try {
-      const upstream = await input.vault.useApiKey(async (apiKey) => {
-        insist(apiKey.length > 0, "speech_credential_unavailable", 503);
+      const upstream = await waitForKeyService(() => input.vault.useApiKey(async (apiKey) => {
+        insist(
+          apiKey.length > 0 && performance.now() - received < SEND_WITHIN_MS,
+          "speech_credential_unavailable",
+          503,
+        );
         const headers = new Headers();
         headers.set("xi-api-key", apiKey);
         if (contentType) headers.set("content-type", contentType);
@@ -100,7 +123,7 @@ export function communitySpeechService(input: CommunitySpeechServiceInputs) {
             redirect: "manual",
           }),
         );
-      });
+      }), () => sending, () => !away);
       const responseBytes = new Uint8Array(await upstream.arrayBuffer());
       const replyHeaders = new Headers({ "cache-control": "no-store" });
       const replyType = upstream.headers.get("content-type");
@@ -110,6 +133,7 @@ export function communitySpeechService(input: CommunitySpeechServiceInputs) {
         headers: replyHeaders,
       });
     } catch (error) {
+      if (!sending && !away && keyServiceAway(error)) void watchKeyService();
       // speech_proxy_unavailable means the provider may have the request. The
       // other two mean it certainly does not, so a caller may send again.
       const unsent = !sending || neverSent(error);
