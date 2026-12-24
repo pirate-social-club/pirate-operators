@@ -1988,6 +1988,7 @@ async function communityFetchBusiness(
         /^\/api\/operator\/rewards\/payments\/[^/]+\/(?:outcome|transaction|recover|reconcile|cancel)$/.test(url.pathname));
       const sourcesOptional = url.pathname === "/api/operator/rewards" ||
         url.pathname === "/api/operator/rewards/songs" ||
+        url.pathname === "/api/operator/rewards/ready" ||
         /^\/api\/operator\/rewards\/payments\/[^/]+\/dispatch$/.test(url.pathname);
       // What paying an accepted claim needs. Only these go on after the
       // community changed its publisher.

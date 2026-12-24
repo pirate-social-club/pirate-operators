@@ -46,6 +46,7 @@ function server(state: Record<string, unknown>, extra: Record<string, unknown> =
     writes: [] as any[],
     read: null as null | (() => Reply | Promise<Reply>),
     older: (_after: string): Reply => { throw Error("Unexpected older songs"); },
+    ready: (_after: string): Reply => { throw Error("Unexpected ready claims"); },
     write: (_body: any): Reply | Promise<Reply> => ({ body: s.state }),
   };
   vi.stubGlobal("fetch", async (path: string, init: RequestInit = {}) => {
@@ -53,6 +54,7 @@ function server(state: Record<string, unknown>, extra: Record<string, unknown> =
     let reply: Reply;
     if (path === "/api/operator/rewards") reply = { body: { ...overview, ...s.extra } };
     else if (path.startsWith("/api/operator/rewards/songs?after=")) reply = s.older(path.split("=")[1]!);
+    else if (path.startsWith("/api/operator/rewards/ready?after=")) reply = s.ready(path.split("=")[1]!);
     else if (path !== "/api/operator/rewards/drawings") throw Error(`Unexpected ${path}`);
     else if (init.method === "POST") {
       expect(new Headers(init.headers).get("x-csrf-token")).toBe("csrf_1");
@@ -511,4 +513,37 @@ test("the operator can choose a song behind the newest ones, and a new song does
   await settle();
   expect(s.writes.map((body) => body.songKey)).toEqual(["song_d"]);
   expect(s.paths.filter((path) => path.includes("/songs?"))).toHaveLength(2);
+});
+
+test("the operator sees 500 ready claims at once, opens the ones behind them, and keeps them open", async () => {
+  const claim = (n: number) => ({ account_id: `singer_${n}`, wallet: `wallet_${n}`,
+    credit_id: `credit_${n}`, amount_atomic: "100000" });
+  const s = server({ phase: "idle", next: "open" }, {
+    managedDrawings: true, ready: [claim(1), claim(2)], readyNext: "singer_2.credit_2",
+    offers: [{ offerId: "offer_1", songKey: "song_a", state: "open", cutoffAt: start + 60 * minute, opensAt: start,
+      ticketIds: [], drawingId: "1", entries: null }],
+  });
+  const asked: string[] = [];
+  let answers = true;
+  s.ready = (after) => {
+    asked.push(after);
+    return answers ? { body: { ready: [claim(3)], next: null } } : { status: 503, body: { error: "unavailable" } };
+  };
+  const { host } = await page();
+  const more = () => [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Show more");
+  const wallets = () => host.textContent!.match(/wallet_\d/g);
+  expect(wallets()).toEqual(["wallet_1", "wallet_2"]);
+  expect(asked).toEqual([]);
+  more()!.click();
+  await settle();
+  expect(wallets()).toEqual(["wallet_1", "wallet_2", "wallet_3"]);
+  expect(more()).toBeUndefined();
+  // The page reads itself again every 15 seconds. A page that fails can be asked for again.
+  await settle(15100);
+  expect(wallets()).toEqual(["wallet_1", "wallet_2", "wallet_3"]);
+  answers = false;
+  await settle(15100);
+  expect(wallets()).toEqual(["wallet_1", "wallet_2"]);
+  expect(more()).toBeTruthy();
+  expect(new Set(asked)).toEqual(new Set(["singer_2.credit_2"]));
 });
