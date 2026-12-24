@@ -11,7 +11,7 @@ import { fixtureOwner } from "./account-fixture.ts";
 
 const here = (path: string) =>
   resolve(fileURLToPath(new URL(path, import.meta.url)));
-const DIST = here("../dist/live");
+let DIST = here("../dist/live");
 const CLIP = here(
   "../node_modules/@pirate/web-solid-ui/src/patterns/engagement/vertical-feed/fixtures/clip-1.mp4",
 );
@@ -1979,4 +1979,32 @@ test.describe("with a finger", () => {
         .toBe(n - 1);
     }
   });
+});
+
+test("measure the feed", async ({ browser }) => {
+  test.setTimeout(600_000);
+  for (const signedIn of [false, true]) {
+    const times: Record<string, number[]> = { before: [], after: [] }, asked: Record<string, string> = {};
+    for (let round = 0; round < 15; round++)
+      // The order alternates, so that neither always runs on a warmer machine.
+      for (const which of round % 2 ? ["after", "before"] : ["before", "after"]) {
+        DIST = `/tmp/${which}`;
+        await using site = await home({ signedIn, capabilities: { publicVideo: true, rewards: true, learningServiceMode: "internal" } });
+        const context = await browser.newContext({ viewport: { width: 390, height: 844 } }), page = await context.newPage();
+        // A real reader is some way from the server: a chain of requests costs.
+        await page.route("**/api/**", async (route) => { await new Promise((done) => setTimeout(done, 60)); await route.continue(); });
+        await page.goto(site.origin, { waitUntil: "commit" });
+        await page.waitForFunction(() => { const v = document.querySelector("video"); return !!v && !v.paused && v.currentTime > 0; }, null, { polling: 10 });
+        times[which]!.push(await page.evaluate(() => performance.now()));
+        const first = site.requests.filter((path) => path.startsWith("/api/")).sort().join(" ");
+        await page.waitForTimeout(700);
+        const all = site.requests.filter((path) => path.startsWith("/api/")).sort().join(" ");
+        if (round === 0) asked[which] = `\n  until it plays: ${first}\n  in all: ${all}`;
+        await context.close();
+      }
+    for (const which of ["before", "after"]) {
+      const sorted = [...times[which]!].sort((a, b) => a - b).map(Math.round);
+      console.log(`FEED ${signedIn ? "member" : "visitor"} ${which}: median ${sorted[7]} ms, ${sorted[0]} to ${sorted[14]}${asked[which]}`);
+    }
+  }
 });
