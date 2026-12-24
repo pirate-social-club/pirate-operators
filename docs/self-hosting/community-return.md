@@ -8,7 +8,7 @@ It works in tests with stand-in parts. It has not yet been done from start to fi
 
 The old server must be destroyed. Nothing here can prove that it is. The command and setup look for a site that still answers under the community's hostname, and for accounts of the site that still send transactions. A server that is only switched off or cut off shows neither. When it comes back, it can pay, post and stream beside the new one, with the same keys.
 
-Do not bring the same copy back on two servers. Each of them would believe that it is the only one.
+Bring one copy back on one server only. Setup looks for another server only before the first start, and can miss it. Two servers from the same copy would then both pay, post and stream with the same keys.
 
 Revoke the old Telegram, Swarm, Filebase and speech tokens at their providers, and make new ones. They are not in the copy, and setup cannot tell whether the old ones still work.
 
@@ -17,6 +17,7 @@ You need:
 - a copy, and the private key that opens it;
 - the same release as on the lost server. Bring the community back first and upgrade it afterwards;
 - the choices file of the first setup, with the new server's address;
+- the same `services.json` as on the lost server, unchanged. Setup does not compare it with the copy. With another file the community could come back with other rules or limits, and nothing would say so;
 - an empty server for the site, with room for the media twice while setup runs;
 - the community owner's wallet.
 
@@ -72,11 +73,15 @@ Everybody has to sign in again, the owner too. Telegram and Filebase are connect
 
 Live broadcasts, prize payouts and drawings stay on hold, because the old server may have done some of that after the copy was made. The owner signs in on the community's site with their wallet, opens Settings and starts each of them. Nobody else sees this or can do it. Whoever has root on the server could still go around it.
 
-Before starting payouts, compare the payout wallet's history with the date of the copy. A prize that was paid after the copy is not in the records. The site cannot enter it afterwards, and would offer to pay it again.
+Before starting payouts, compare the history of every wallet that was used to pay prizes with the date of the copy. A prize that was paid after the copy is not in the records, and the site cannot enter it afterwards.
+
+Pay prizes only from the payout wallet, before and after a return. The site looks only at transfers from that wallet. It cannot see a prize that was paid from another one, and would offer to pay it again.
+
+A prize that was paid from the payout wallet after the copy is not paid again. But the site finds a transfer that it cannot match, and then refuses every payout and every new drawing with "Check the unmatched payment first". For now there is no way out of this on the returned site. [What is planned](../deferred/prize-paid-after-copy.md) is work for after launch.
 
 While broadcasts are on hold, nobody can reserve or pay for the storage of a Live, because it could not start.
 
-Before starting drawings, read which drawings go on. The entries are shown when they are final, which is after a drawing closed. If its deadline passed in the meantime, it can no longer be completed and ends without a prize. A result that was drawn after the copy was made is not in the records either.
+Drawings cannot be started before Rewards is on again, because the site cannot say until then which of them are unfinished. Before starting them, read which drawings go on. The entries are shown when they are final, which is after a drawing closed. If its deadline passed in the meantime, it can no longer be completed and ends without a prize. A result that was drawn after the copy was made is not in the records either.
 
 ## What is lost
 

@@ -19,6 +19,8 @@ interface Returned {
     cutoffAt: number | null;
     entries: { accountId: string; wallet: string }[] | null;
   }[];
+  /** The copy had Rewards, and this server has not switched it on yet. */
+  rewardsOff?: true;
 }
 const path = "/api/operator/return";
 const words: Record<Work, { name: string; start: string; before: string }> = {
@@ -30,7 +32,7 @@ const words: Record<Work, { name: string; start: string; before: string }> = {
   payouts: {
     name: "Prize payouts",
     start: "Start payouts",
-    before: "Check your payout wallet first. A prize paid after the copy was made is not recorded here, and could be paid twice.",
+    before: "First check every wallet that was used to pay prizes. A prize paid after the copy was made is not recorded here. If it was paid from another wallet than the payout wallet, it could be paid twice.",
   },
   drawings: {
     name: "Drawings",
@@ -82,7 +84,10 @@ export function ReturnRelease(props: { csrf: string }) {
     } catch (failure) {
       if (!active) return;
       const known = failure instanceof CommunityRequestError ? failure : null;
-      if (known?.code === "community_return_drawing_changed") {
+      if (known?.code === "community_return_rewards_off") {
+        await load();
+        if (active) setAsked(null);
+      } else if (known?.code === "community_return_drawing_changed") {
         await load();
         setError("The drawings changed. Look at them again before you start them.");
       } else
@@ -118,15 +123,20 @@ export function ReturnRelease(props: { csrf: string }) {
             {(work) => (
               <div class="flex items-center justify-between gap-3">
                 <span>{words[work].name}</span>
-                <Button
-                  variant="outline"
-                  onClick={() => {
-                    setError("");
-                    setAsked(work);
-                  }}
+                <Show
+                  when={work !== "drawings" || !view()?.rewardsOff}
+                  fallback={<Type class="text-muted-foreground">Wait until Rewards is on again.</Type>}
                 >
-                  {words[work].start}
-                </Button>
+                  <Button
+                    variant="outline"
+                    onClick={() => {
+                      setError("");
+                      setAsked(work);
+                    }}
+                  >
+                    {words[work].start}
+                  </Button>
+                </Show>
               </div>
             )}
           </For>

@@ -90,10 +90,15 @@ export async function returnReleaseApi(request: Request, env: Held, ports: {
     return { held: [], drawings: [] };
   }
   const store = ports.rewards(), drawings = store ? await returnedDrawings(store) : [];
+  // After a return Rewards is off until the Wizard has found the owner's approval
+  // again. A drawing of the copy cannot be named until then.
+  const rewardsOff = !store && await env.DB.withSession("first-primary")
+    .prepare("SELECT 1 AS yes FROM reward_programs LIMIT 1").first("yes") === 1;
   if (releasing) {
     const body = await jsonBody(request, 65536), work = HELD_WORK.find((name) => name === body.work);
     insist(work, "invalid_return_release");
     exact(body, work === "drawings" ? ["work", "offerIds"] : ["work"]);
+    insist(work !== "drawings" || !rewardsOff, "community_return_rewards_off", 409);
     // Only the drawings that the owner was shown.
     const offerIds = work === "drawings" ? drawings.map((drawing) => drawing.offerId) : undefined;
     if (offerIds) insist(JSON.stringify(body.offerIds) === JSON.stringify(offerIds), "community_return_drawing_changed", 409);
@@ -110,5 +115,5 @@ export async function returnReleaseApi(request: Request, env: Held, ports: {
   }
   const held: HeldWork[] = [];
   for (const work of HELD_WORK) if (!await released(env.DB, hold, work)) held.push(work);
-  return { held, drawings: held.includes("drawings") ? drawings : [] };
+  return held.includes("drawings") ? { held, drawings, ...(rewardsOff && { rewardsOff }) } : { held, drawings: [] };
 }

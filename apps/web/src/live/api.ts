@@ -176,6 +176,10 @@ const messages: Record<string, string> = {
     "The verified payout reserve does not cover this payment yet.",
   reward_cost_matches_payment:
     "This transfer belongs to a payment. Reconcile the payment instead of recording a cost.",
+  reward_cost_is_payment:
+    "This transfer paid a prize that is still open here, so it can’t be recorded as a cost.",
+  reward_cost_drawing_unfinished:
+    "This transfer paid a prize. Wait until every drawing has ended, then try again.",
   megapot_drawing_pending: "The drawing isn’t finished.",
   megapot_collection_receipt_required:
     "Record the actual winnings collection transaction before crediting this win.",
