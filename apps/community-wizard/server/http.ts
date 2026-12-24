@@ -13,6 +13,7 @@ import type { LinuxSetup } from "./linux-setup.ts";
 import type { Web2Setup } from "./web2-setup.ts";
 import type { Web2UpgradeApprovalView } from "../../../deploy/linux/web2-upgrade-approval-view.ts";
 import type { HostNamesView } from "../../../packages/community-setup/host-names.ts";
+import { KeyServiceRefused, refusalText } from "../../../deploy/linux/key-service-refusal.ts";
 import { CommunityError } from "../../../packages/community/common.ts";
 import { STATE_WRITER_CODE, stateWriterMessage } from "../../../packages/community-setup/state-writer-conflicts.ts";
 import { LinuxInputError } from "../../../packages/community-setup/shared-linux-profile.ts";
@@ -338,7 +339,7 @@ export function createWizardServer(
               (error.code === STATE_WRITER_CODE
                 ? stateWriterMessage(error.details)
                 : web2Corrections[error.code]) ??
-              UNKNOWN_FAULT,
+              (error instanceof KeyServiceRefused ? refusalText(error.code) : UNKNOWN_FAULT),
           });
         }
       }

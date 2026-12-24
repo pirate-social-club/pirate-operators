@@ -19,7 +19,9 @@ const HEADINGS: Record<string, string> = {
   Camera: "New video",
   Recording: "New video",
   Review: "Review",
-  ChooseFileComputer: "Video",
+  ChooseFileComputer: "New post",
+  ChooseSongComputer: "New post",
+  ReviewComputer: "New post",
   Uploading: "Video",
   UploadStopped: "Video",
   NoRoom: "Video",
@@ -284,6 +286,25 @@ function twoTabs() {
   return { host, fail, mount, open, saved: () => saved?.file.name };
 }
 
+/** Opens the song step from the review of a chosen file. */
+async function changeSong(root: HTMLElement) {
+  const change = await vi.waitFor(() => {
+    const button = root.querySelector<HTMLButtonElement>('button[aria-label="Change song"]');
+    expect(button?.disabled).toBe(false);
+    return button!;
+  }, { timeout: 5_000 });
+  await userEvent.click(change);
+}
+
+/** Chooses a file once the page asks for one. */
+async function chooseFile(root: HTMLElement, fileName: string) {
+  await vi.waitFor(() => {
+    const button = [...root.querySelectorAll("button")].find((each) => each.textContent?.trim() === "Choose a video");
+    expect(button?.disabled).toBe(false);
+  }, { timeout: 5_000 });
+  await userEvent.upload(root.querySelector<HTMLInputElement>('input[type="file"]')!, new File([fileName], fileName, { type: "video/mp4" }));
+}
+
 test("a video chosen in one tab is the one sent after another tab has posted", async () => {
   const { host, open, saved } = twoTabs();
   const first = await open("first.mp4");
@@ -297,6 +318,35 @@ test("a video chosen in one tab is the one sent after another tab has posted", a
   expect(host.received).toEqual(["second.mp4", "first.mp4"]);
   expect(host.reserved).toHaveLength(2);
   expect(saved()).toBe("first.mp4");
+}, 30_000);
+
+test("on a computer the song step takes the review's place, and Next brings the same video back", async () => {
+  const { host, open } = twoTabs();
+  const { root, left, press } = await open("kept.mp4");
+  await changeSong(root);
+  const named = () => [...root.querySelectorAll("button")].map((each) => each.textContent?.trim());
+  await vi.waitFor(() => expect(named()).toContain("Next"), { timeout: 5_000 });
+  expect(root.querySelector("[data-song-choice-screen]")?.getAttribute("aria-hidden")).toBeNull();
+  expect(root.querySelectorAll("[data-video-review-frame]")).toHaveLength(1);
+  expect(named()).not.toContain("Post");
+  expect(named()).not.toContain("Choose another video");
+
+  await press("Next");
+  await press("Post");
+  await vi.waitFor(() => expect(left).toHaveBeenCalledWith(false), { timeout: 5_000 });
+  expect(host.received).toEqual(["kept.mp4"]);
+}, 30_000);
+
+test("a video replaced after changing its song is never the one posted", async () => {
+  const { host, open } = twoTabs();
+  const { root, left, press } = await open("first.mp4");
+  await changeSong(root);
+  await press("Next");
+  await press("Choose another video");
+  await chooseFile(root, "second.mp4");
+  await press("Post");
+  await vi.waitFor(() => expect(left).toHaveBeenCalledWith(false), { timeout: 5_000 });
+  expect(host.received).toEqual(["second.mp4"]);
 }, 30_000);
 
 test("another tab's unfinished video stays, and the one chosen here waits on its review page", async () => {

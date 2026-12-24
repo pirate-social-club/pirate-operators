@@ -1,3 +1,4 @@
+import {refusalOf, refused} from "./key-service-refusal.ts";
 import {verifyAttendedRole, type AttendedGate} from "./web2-attended-import.ts";
 import {keccak256, type Hex} from "viem";
 import {verifyWeb2PlanForSigning, type RegisteredPlanPolicy} from "./web2-plan-signing.ts";
@@ -207,7 +208,8 @@ export async function createManagedKeyClient(input:{socket:string; installationI
       assert(response.requestNonce===request.nonce && response.installationId===input.installationId &&
         response.expiresAt>=now() && response.expiresAt<=request.expiresAt &&
         authentic(response.mac,mac(key,{requestNonce:response.requestNonce,installationId:response.installationId,
-          expiresAt:response.expiresAt,value:response.value})),"key_agent_authentication_failed");
+          expiresAt:response.expiresAt,value:response.value,refused:response.refused})),"key_agent_authentication_failed");
+      if(response.refused!==undefined)throw refused(response.refused);
       return response.value;
     } finally {socket.destroy();}
   }
@@ -331,6 +333,27 @@ export async function startManagedKeyAgent(input:{
     for(const [nonce,expiresAt] of nonces)if(expiresAt<at)nonces.delete(nonce);
     assert(nonces.size<10000,"key_agent_session_limit");nonces.set(r.nonce,r.expiresAt);proceed();
     await createJSON(input.directory,"used-"+hash(r.nonce),{installationId:r.installationId,nonce:r.nonce,expiresAt:r.expiresAt});
+    let value:unknown,refusal:ReturnType<typeof refusalOf>;
+    try {value=await answer(r);}
+    catch(error) {
+      refusal=refusalOf(error);
+      // Never the message itself: only a code of our own, or the kind of a system error.
+      const code=refusal?.code??(/^[A-Z][A-Z0-9_]{1,31}$/.test(String((error as NodeJS.ErrnoException)?.code)) ? (error as NodeJS.ErrnoException).code : "unknown");
+      process.stderr.write(JSON.stringify({level:"error",event:"key_service_refused",action:r.action,ref:r.ref,code})+"\n");
+      // A stopping agent closes the connection, so that the caller waits for the next one.
+      proceed();await input.lease.assertHeld();
+      if(!refusal)throw error;
+    }
+    const response={requestNonce:r.nonce,installationId:input.installationId,expiresAt:r.expiresAt,value,refused:refusal};
+    proceed();socket.end(JSON.stringify({...response,mac:mac(key,response)})+"\n");
+    if(now()>=nextSweep) {
+      nextSweep=now()+USED_NUMBER_SWEEP_MS;
+      const sweep:Promise<void>=sweepUsedNumbers().catch(()=>{}).finally(()=>{requests.delete(sweep);});
+      requests.add(sweep);
+    }
+  }
+  /** What an authenticated request gets. */
+  async function answer(r:any):Promise<unknown> {
     let value:unknown;
     if(r.action==="attach") {
       // Identity only. This reads no key file and signs nothing.
@@ -452,13 +475,7 @@ export async function startManagedKeyAgent(input:{
       value={schema:"pirate.web2-signed-envelope/1",purpose:envelope.purpose,generation:envelope.generation,
         candidateDigest:envelope.candidateDigest,recordDigest:retained.digest,recordByteLength:retained.byteLength};
     }
-    const response={requestNonce:r.nonce,installationId:input.installationId,expiresAt:r.expiresAt,value};
-    proceed();socket.end(JSON.stringify({...response,mac:mac(key,response)})+"\n");
-    if(now()>=nextSweep) {
-      nextSweep=now()+USED_NUMBER_SWEEP_MS;
-      const sweep:Promise<void>=sweepUsedNumbers().catch(()=>{}).finally(()=>{requests.delete(sweep);});
-      requests.add(sweep);
-    }
+    return value;
   }
   await new Promise<void>((resolve,reject)=>{server.once("error",reject);server.listen(input.socket,resolve);});
   await chmod(input.socket,0o600);const identity=await lstat(input.socket);

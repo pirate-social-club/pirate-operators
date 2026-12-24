@@ -12,6 +12,7 @@ What could go wrong, and what each case below proves:
  8. Beside a site: the writer takes port 80 or 443, disk or memory that the site needs, or starts before it.
  9. Beside a site: a lost disk or a stop during setup ends in a second node key.
 10. Beside a site: a writer that cannot sell a Live is called ready, or a full disk is not told.
+11. Beside a site: a lost record of paid storage is not told, or a broken firewall stops the report.
 Every name, hash, owner and batch here is synthetic. Root is only root of this namespace.
 """
 import contextlib
@@ -1005,6 +1006,32 @@ class BesideSite(Case):
         self.assertEqual(stat.S_IMODE((run / "room.json").stat().st_mode), 0o644)
         host.up = False
         self.assertEqual((osv.watch(host, run)["status"], room()["full"]), ("disk_missing", True))
+
+    def test_the_report_names_a_lost_record_and_comes_before_the_firewall(self):
+        host, run = Beside(fresh()), Path("/tmp/work/run")
+        self.waits(host)
+        host.answers = {"/readiness": {"status": "ready"}, "/chainstate": {"block": 1000, "chainTip": 1005}, "/peers": {"peers": [{}]}}
+        report = lambda: json.loads((run / "room.json").read_bytes())
+        path = host.bindings / "batch-bindings.json"
+        self.assertEqual((osv.watch(host, run)["status"], report()["records"]), ("ready", True))
+
+        def write(data, mode=0o600):
+            path.write_bytes(data)
+            path.chmod(mode)
+        for change in (path.unlink, lambda: write(b"{"), lambda: write(EMPTY, 0o644)):
+            change()
+            before = picture(host.bindings)
+            self.assertEqual((osv.watch(host, run)["status"], report()["records"], report()["full"]), ("records_damaged", False, False))
+            self.assertEqual(picture(host.bindings), before)
+        write(BOUND)
+        self.assertEqual((osv.watch(host, run)["status"], report()["records"]), ("ready", True))
+
+        path.unlink()
+        host.rules = False
+        host.limit = lambda: wb.require(False, "network_limit_failed")
+        (run / "room.json").unlink()
+        self.stops("network_limit_failed", lambda: osv.watch(host, run))
+        self.assertFalse(report()["records"])
 
     def test_the_real_programs_accept_the_units_and_the_rules(self):
         host = Beside(fresh())

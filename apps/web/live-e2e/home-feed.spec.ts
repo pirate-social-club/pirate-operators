@@ -1457,7 +1457,8 @@ for (const [screen, viewport] of Object.entries(screens)) {
       await page.screenshot({ path: test.info().outputPath(`use-song-menu-${screen}.png`) });
       await use.click();
       await expect.poll(() => new URL(page.url()).hash).toBe("#/publish");
-      const start = page.getByRole("dialog", { name: "Start", exact: true });
+      // On a phone the step covers the screen; on a computer it is part of the page.
+      const start = page.getByRole(screen === "desktop" ? "group" : "dialog", { name: "Start", exact: true });
       await expect(start.getByText(song.title, { exact: true })).toBeVisible();
       await expect(start.getByRole("button", { name: "Next", exact: true })).toBeEnabled();
       await page.screenshot({ path: test.info().outputPath(`use-song-start-${screen}.png`) });

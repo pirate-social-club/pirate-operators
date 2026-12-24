@@ -4,8 +4,8 @@ import {
   erc6492SignatureValidatorByteCode, hashTypedData,
 } from "viem";
 import { dirname, join } from "node:path";
-import { readFile, readdir, rename, stat, symlink, writeFile } from "node:fs/promises";
-import { DatabaseSync } from "node:sqlite";
+import { mkdir, readFile, readdir, rename, stat, symlink, writeFile } from "node:fs/promises";
+import { backup, DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
 import { CommunityError, hashJson, hashText } from "../packages/community/common.ts";
 import { preparePin } from "../packages/community/ipfs.ts";
@@ -24,6 +24,7 @@ import {
 } from "../packages/release/owner-grant.ts";
 import { openCommunityMediaVault } from "../deploy/linux/community-media-bootstrap.ts";
 import { openCommunityPinExecutor } from "../deploy/linux/community-publication-pins.ts";
+import { placeCommunityReturn } from "../deploy/linux/community-return-files.ts";
 import { communityReleaseService } from "../deploy/linux/community-release-service.ts";
 import { communityStorageHost } from "./fixtures/community-storage-host.ts";
 import { largeBucket } from "./fixtures/large-bucket.ts";
@@ -231,6 +232,54 @@ async function setup(t: TestContext, content = bytes) {
     },
   };
 }
+
+// Ways to fail: the new server has no token of the old number, so a file that was
+// half sent and one that must go wait for ever; the old number means a later token
+// of the new server; a file is sent and paid for twice; a site that never replaced
+// its token starts at another number and loses its files.
+for (const replaced of [true, false])
+  test(`after a return ${replaced ? "the first new token stands in for the replaced ones of" : "the only token has the same number as on"} the lost server`, async (t) => {
+    const f = await setup(t);
+    const save = (vault: typeof f.vault, token: string, baseGeneration: number | null) =>
+      vault.checkAndSave({ requestId: crypto.randomUUID().replaceAll("-", ""), token, baseGeneration });
+    if (replaced) await save(f.vault, "offline-fixture", 1);
+    f.provider.loseAdd = true;
+    assert.equal((await f.run()).status, 202);
+
+    const root = dirname(dirname(dirname(f.journalPath))), at = (...path: string[]) => join(root, "return", ...path);
+    for (const path of ["opened/state/wizard/community-pin-journal", "opened/state/wizard/web2-configuration-pins", "opened/keys", "opened/setup/public",
+      "state/maintenance", "state/data", "state/plans", "state/wizard", "state/service", "keys", "setup/public"])
+      await mkdir(at(path), { recursive: true, mode: 0o700 });
+    const live = new DatabaseSync(f.journalPath, { readOnly: true }), journal = at("opened/state/wizard/community-pin-journal/pin-journal.sqlite");
+    await backup(live, journal);
+    live.close();
+    const copied = new DatabaseSync(journal);
+    copied.exec("PRAGMA journal_mode=DELETE"); // As the copy does.
+    copied.close();
+    if (replaced) {
+      const setupPins = new DatabaseSync(at("opened/state/wizard/web2-configuration-pins/configuration-pins.sqlite"));
+      setupPins.exec("CREATE TABLE setup_pins(generation INTEGER); INSERT INTO setup_pins VALUES(NULL),(3)");
+      setupPins.close();
+    }
+    await writeFile(at("opened/state/wizard/web2-wizard-original.json"), JSON.stringify({ schema: "pirate.web2-wizard-original/1", revision: 1,
+      phase: "running", enrollment: { operations: [{ kind: "registration", state: "consumed" }] } }), { mode: 0o600 });
+    await writeFile(at("opened/setup/public/identities.json"), "{}", { mode: 0o600 });
+    await placeCommunityReturn({ opened: at("opened"), copySha256: "a".repeat(64), state: at("state"), keys: at("keys"), setup: at("setup") });
+
+    const { lease, channel, send } = f, stateRoot = at("state/wizard");
+    const vault = await openCommunityMediaVault({ stateRoot, lease, channel, keyRef: "community-media", keyGeneration: 1, installationId, send });
+    const pins = await openCommunityPinExecutor({ stateRoot, lease, vault, installationId, send });
+    t.after(() => pins.close());
+    const run = async (remove = false) => pins.video(await request(post, remove), config, f.grant, async () => {});
+    const first = replaced ? 4 : 1;
+    if (replaced) await assert.rejects(run(), /media_storage_credential_missing/);
+    assert.deepEqual(await save(vault, "offline-fixture", null), { state: "saved", generation: first, recovered: false });
+    // The provider refuses this one for the files of the community.
+    assert.deepEqual(await save(vault, "another-bucket", first), { state: "saved", generation: first + 1, recovered: false });
+    assert.equal((await run()).status, 200);
+    assert.deepEqual(await (await run(true)).json(), { removed: true });
+    assert.deepEqual([f.provider.adds, f.provider.removals, f.provider.retained], [1, 1, false]);
+  });
 
 test("a prepared copy cannot keep the last dispatched root pinned", async (t) => {
   const f = await setup(t);
