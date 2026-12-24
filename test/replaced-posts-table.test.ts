@@ -21,6 +21,9 @@
 // - a video that its author withdrew before it was seen on the chain keeps its
 //   nonce, or shows on the site while its bytes go out once more;
 // - a song that was sent before the owner renewed the permission does the same;
+// - after a return with a lost bucket, a song that was signed but never reached
+//   the chain waits for its files, and its nonce with it, or its post without
+//   files makes the feed unreadable;
 // - a refused post of an earlier configuration ends while its refusal can still
 //   be replaced, and nobody looks after its nonce any more.
 //
@@ -653,6 +656,43 @@ test("a refused post of earlier settings ends only once its refusal is safe", { 
     chain.releaseSafe();
     await s.settle(`a refused ${kind}, safe`, over);
     if (kind === "removal") await s.settle("the next removal", async () => await s.revision(id) === 2n && (await s.video(id)).videoPost!.removed);
+  }
+  await ended(s);
+});
+
+test("a signed song whose files are gone fills its nonce, or leaves it to the next post", { timeout: 600_000 }, async (t) => {
+  const s = await site(t), { contents } = s.chain;
+  const feed = async () => {
+    const response = await s.f.application.fetch("/api/feed");
+    assert.equal(response.status, 200, await response.clone().text());
+    return response.text();
+  };
+  for (const claimed of [true, false]) {
+    const { id, hash } = await s.song("sent and not confirmed");
+    assert.equal(await s.receipt(hash), null);
+    if (!claimed) await s.unclaim(hash);
+    const request = (await s.db.prepare("SELECT request_json FROM external_operations WHERE job_id=? AND step='publication'").bind(id).first<string>("request_json"))!,
+      { publication: { manifestURI, postId } } = JSON.parse(request) as { publication: { manifestURI: string; postId: Hex } },
+      manifest = Buffer.from(contents.get(manifestURI.slice(7))!).toString();
+    const files = [manifestURI, ...manifest.match(/ipfs:\/\/[A-Za-z0-9]+/g)!].map((uri) => uri.slice(7));
+    assert.ok(files.length > 1 && files.every((cid) => contents.has(cid)));
+    for (const cid of files) contents.delete(cid);
+    s.restart();
+    if (claimed) {
+      await s.settle("the nonce of a song without files", () => back(s, hash));
+      await s.settle("its receipt", async () => (await s.operation(id)).status === "confirmed");
+      assert.equal((await s.operation(id)).fee, "settled");
+    }
+    const next = await s.song("published");
+    assert.equal(await s.phase(next.id), "published", "and the next song is posted");
+    if (!claimed) {
+      await s.settle("a song without files that lost its nonce", async () => await s.phase(id) === "failed");
+      assert.equal((await s.view(id)).errorCode, "publication_nonce_taken");
+      assert.equal(await s.receipt(hash), null);
+    }
+    const nextPost = (await s.view(next.id) as { postId?: string }).postId!, shown = await feed();
+    assert.ok(shown.includes(nextPost), "the feed shows the next song");
+    assert.ok(!shown.includes(postId), "and not the one without files");
   }
   await ended(s);
 });
