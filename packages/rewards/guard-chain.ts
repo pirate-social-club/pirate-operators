@@ -69,7 +69,8 @@ export function paymentGuardNonce(
 /**
  * Every Paid event of one ID and recipient, whoever paid. An answer is complete or
  * an error: a piece that is too large is split, one that fails is asked again, and
- * nothing is ever left out.
+ * nothing is ever left out. Blocks above the safe one can still be replaced, and a
+ * payment could then move between two pieces. So they are read last, all at once.
  */
 async function paidEvents(
   client: ReturnType<typeof createPublicClient>,
@@ -77,24 +78,23 @@ async function paidEvents(
   id: Hex,
   recipient: string,
   from: bigint,
-  to: bigint,
+  safe: bigint,
 ) {
+  const read = (fromBlock: bigint, toBlock: bigint) =>
+    client.getContractEvents({
+      address,
+      abi: payOnceAbi,
+      eventName: "Paid",
+      args: { id, recipient: recipient as Hex },
+      fromBlock,
+      toBlock,
+      strict: true,
+    });
   try {
-    return await scanChunkedLogs(
-      from,
-      to,
-      (fromBlock, toBlock) =>
-        client.getContractEvents({
-          address,
-          abi: payOnceAbi,
-          eventName: "Paid",
-          args: { id, recipient: recipient as Hex },
-          fromBlock,
-          toBlock,
-          strict: true,
-        }),
-      { chunkBlocks: 10_000n },
-    );
+    const found = await scanChunkedLogs(from, safe, read, { chunkBlocks: 10_000n });
+    const latest = await client.getBlockNumber({ cacheTime: 0 });
+    const next = from > safe ? from : safe + 1n;
+    return next <= latest ? [...found, ...(await read(next, latest))] : found;
   } catch {
     throw new CommunityError("reward_payment_search_failed", 503);
   }
@@ -146,7 +146,6 @@ export async function readPaymentGuard(
     // any of them. Only a real payment can match: PayOnce undoes the event unless
     // the recipient got this amount of this token. Any other copy is ignored.
     // Look past the safe block too, and wait for a payment found there.
-    const latest = await client.getBlockNumber({ cacheTime: 0 });
     const paid = (
       await paidEvents(
         client,
@@ -154,7 +153,7 @@ export async function readPaymentGuard(
         id,
         terms.recipient,
         rewardAmount(minimumBlock),
-        latest > safe.number ? latest : safe.number,
+        safe.number,
       )
     ).filter(
       (e) =>
