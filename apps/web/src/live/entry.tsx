@@ -2310,9 +2310,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     ownerKey: null, join: null, joining: false, joinUncertain: false, error: null,
   }, { ownedWrite: true });
   let joinIntent = 0;
-  // As with Sign in, only the community's own no takes Join away.
+  // Most sites have no Join, so a read that failed does not offer it. Sign in stays.
   const membershipSupported = () =>
-    Boolean(boot() && capabilitiesReady() && capabilities()?.membership !== false);
+    Boolean(boot() && capabilitiesReady() && capabilities() && capabilities()!.membership !== false);
   const memberIdentity = () => {
     const config = boot(), current = settling() ? null : session();
     return membershipSupported() && !walletPage && config && current ? {
