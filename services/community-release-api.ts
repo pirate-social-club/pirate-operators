@@ -6,7 +6,8 @@ import {
   authenticatedWrite,
   type AuthContext,
 } from "../packages/community/accounts.ts";
-import { CommunityError, exact, insist, jsonBody, text } from "../packages/community/common.ts";
+import { CommunityError, exact, insist, jsonBody, MAX_AUDIO_BYTES, text } from "../packages/community/common.ts";
+import { hasMediaRoom, mediaRoom } from "../packages/community-media/room.ts";
 import {
   type Submission,
   reserveSubmission,
@@ -54,7 +55,10 @@ interface ReleaseApiEnv {
   DB: D1Database;
   MEDIA: R2Bucket;
   JOBS: PublicationWakeQueue;
+  COMMUNITY_PIN_SERVICE?: { fetch(request: Request): Promise<Response> };
 }
+/** The recording, its two stems and the copy that is played later. */
+const SONG_ROOM = 4 * MAX_AUDIO_BYTES;
 export interface ReleaseRuntime {
   config: CommunityConfig;
   ports: FirstSongDriverPorts;
@@ -69,6 +73,7 @@ export async function communityReleaseApi(
   /** Whether jobs wait until this new community is in a safe block. */
   awaitsSafe: () => Promise<boolean> = async () => false,
 ) {
+  const room = () => mediaRoom(env.COMMUNITY_PIN_SERVICE, context.origin);
   const url = new URL(request.url),
     upload = /^\/api\/uploads\/([a-f0-9-]{36})\/(audio|artwork|seal)$/.exec(
       url.pathname,
@@ -133,6 +138,8 @@ export async function communityReleaseApi(
         id,
         slot,
         request,
+        Date.now(),
+        room,
       ),
     );
   }
@@ -234,6 +241,8 @@ export async function communityReleaseApi(
         session.account_id,
         upload[1]!,
         request,
+        Date.now(),
+        room,
       ),
     );
   }
@@ -300,6 +309,8 @@ export async function communityReleaseApi(
     );
     const body = await jsonBody(request),
       key = request.headers.get("idempotency-key") ?? "";
+    // Before anything is stored, so that a song does not stop half way.
+    insist(await hasMediaRoom(room, SONG_ROOM), "media_capacity_full", 429);
     if (ownerAuthorization) await requireAuthorizedOwner(ports.ownerAuthorization,config,session.wallet,undefined,ports.ownerVerification);
     const row = ownerAuthorization
       ? await reserveOwnerSubmission(

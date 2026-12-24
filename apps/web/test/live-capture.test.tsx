@@ -2,7 +2,7 @@ import { render } from "@solidjs/web";
 import { flush } from "solid-js";
 import { LiveBroadcastFlow } from "../src/media/live-broadcast.tsx";
 import assert from "node:assert/strict";
-import { liveClient } from "../src/media/live-client.ts";
+import { liveClient, LiveUploadRejected } from "../src/media/live-client.ts";
 import { afterEach, expect, test, vi } from "vitest";
 import { startLiveCapture, type LiveCaptureOptions } from "../src/media/live-capture.ts";
 
@@ -280,6 +280,47 @@ test("terminal headers stop the capture even when the response body stalls", asy
 
 // PUT times of one file through an outage: 250 ms doubling to 2 s, for 20 s.
 const outageTimes = [0, 250, 750, 1_750, 3_750, 5_750, 7_750, 9_750, 11_750, 13_750, 15_750, 17_750, 19_750];
+
+const noRoom = (error: unknown) => error instanceof LiveUploadRejected && error.status === 507;
+
+test("a server without room for a moment gets the same segment again and the live goes on", async () => {
+  // The last try of the 20 seconds is the one that finds room.
+  const f = await httpCapture((path, n) => path === segment && n < outageTimes.length
+    ? Response.json({ error: "live_disk_full" }, { status: 507 }) : Response.json({ received: true }));
+  await f.publish();
+  await vi.advanceTimersByTimeAsync(19_750);
+  const tries = f.sent.filter(x => x.path === segment);
+  assert.deepEqual(tries.map(x => x.at - tries[0]!.at), outageTimes);
+  assert.ok(tries.every(x => x.body === tries[0]!.body));
+  assert.deepEqual(f.session.uploadedPaths(), ["init.m4s", segment, "live.m3u8"]);
+  await vi.advanceTimersByTimeAsync(30_000);
+  assert.equal(f.failed.mock.calls.length, 0);
+  await f.session.stop();
+});
+
+test("a server that stays full stops the live after 20 seconds and is named as the reason", async () => {
+  const f = await httpCapture(path => path === segment
+    ? Response.json({ error: "live_disk_full" }, { status: 507 }) : Response.json({ received: true }));
+  await f.publish();
+  await vi.advanceTimersByTimeAsync(19_900);
+  assert.equal(f.failed.mock.calls.length, 0);
+  await vi.advanceTimersByTimeAsync(100);
+  assert.equal(f.failed.mock.calls.length, 1);
+  assert.ok(noRoom(f.failed.mock.calls[0]![0]));
+  await assert.rejects(f.session.stop(), noRoom);
+});
+
+test("End on a full server names it as well, but another fault after it keeps its own name", async () => {
+  for (const last of [507, 503]) {
+    const f = await httpCapture((path, n) => path !== segment ? Response.json({ received: true })
+      : new Response("refused", { status: n === 1 ? 507 : last }));
+    await f.publish();
+    await vi.advanceTimersByTimeAsync(0);
+    const ended = assert.rejects(f.session.stop(), (error: unknown) => noRoom(error) === (last === 507));
+    await vi.advanceTimersByTimeAsync(20_000);
+    await ended;
+  }
+});
 
 test("a fourth attempt succeeds and the live upload continues", async () => {
   const f = await httpCapture((path, n) => path === segment && n <= 3

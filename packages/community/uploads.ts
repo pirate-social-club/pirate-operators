@@ -1,4 +1,5 @@
 import { insist, token } from "./common.ts";
+import { hasMediaRoom, type MediaRoom } from "../community-media/room.ts";
 import { ownedSubmission, type Submission } from "./submissions.ts";
 
 const checksum = (hex: string) =>
@@ -55,6 +56,7 @@ export async function uploadAudio(
   id: string,
   request: Request,
   time = Date.now(),
+  room?: MediaRoom,
 ) {
   let row = await ownedSubmission(db, id, accountId);
   if (row.upload_state === "uploaded" || row.upload_state === "sealed")
@@ -73,6 +75,7 @@ export async function uploadAudio(
     }
     insist(row.upload_lease_until <= time, "upload_in_progress", 409);
   }
+  insist(await hasMediaRoom(room, row.audio_bytes), "media_capacity_full", 429);
   const lease = token(),
     key = `staging/${id}/${lease}`;
   const claimed = await db
