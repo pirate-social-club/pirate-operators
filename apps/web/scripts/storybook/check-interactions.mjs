@@ -34,6 +34,13 @@ const checks = [
   ["shell-parts-owner-videos--withdraw-failure-recovery", 1280],
   ["shell-parts-owner-videos--session-expired", 390],
   ["shell-parts-owner-videos--empty", 390],
+  ...[
+    "community-screens-home-feed--visitor", "community-screens-home-feed--visitor-arabic",
+    "components-feedback-pagestates--failed-to-load",
+    "live-screens-live-title--every-kind", "live-screens-live-title--arabic",
+    "community-flows-song-composer--upload-failed", "community-flows-song-composer--upload-failed-arabic",
+  ].flatMap((id) => [[id, 390], [id, 1280]]),
+  ["community-flows-song-composer--upload-failed-then-edited", 390],
   ["components-forms-select--interaction", 1440],
   ["components-media-scrubber--default", 1440],
   ["shell-parts-playback-controls--paused", 1440],

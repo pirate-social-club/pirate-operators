@@ -165,6 +165,7 @@ const messages: Record<string, string> = {
     "Still working. Try again in a moment.",
   karaoke_authorization_required: "Sign out, then sign in again to continue.",
   public_results_unavailable: "Not available here.",
+  reward_program_busy: "Still working. Try again in a moment.",
   reward_unmatched_outgoing:
     "Check the unmatched payment first.",
   reward_audit_catching_up:

@@ -12,6 +12,7 @@ import {
   buttonVariants,
   cn,
 } from "../../../../../../design-system.ts";
+import { wordsAttrs } from "../../../../../../live-status-locale.ts";
 import { StatusGlyph } from "../../../../../../ui/error-state.tsx";
 import { PostKindsContext, PostPageHead } from "../../../../../post-page.tsx";
 import { createPhoneLayout } from "../../shell/composing-surface.tsx";
@@ -218,20 +219,22 @@ export function SongState(props: { mark: SongMark; title: string; detail: string
         <Match when={glyph()}>{(kind) => <StatusGlyph kind={kind()} size="page" />}</Match>
       </Switch>
       <div class="flex flex-col items-center gap-1">
-        <Type as="h3" variant="h3">{props.title}</Type>
-        <Type class="text-muted-foreground" variant="body">{props.detail}</Type>
+        <Type as="h2" variant="h3" {...wordsAttrs(props.title)}>{props.title}</Type>
+        <Type class="text-muted-foreground" variant="body" {...wordsAttrs(props.detail)}>{props.detail}</Type>
       </div>
     </div>
   );
 }
 
 /** The page around a song's state. On a phone it is full screen, with its button at
- * the bottom; on a computer the mark stands at one height, with its button below. */
+ * the bottom; on a computer the mark stands at one height, with its button below.
+ * One that takes the whole page stands in its middle. */
 export function SongStateFrame(props: {
   closeLabel: string;
   onClose: () => void;
   /** Files are on their way, so no other kind of post is offered. */
   uploading?: boolean;
+  wholePage?: boolean;
   action?: JSX.Element;
   children: JSX.Element;
 }): JSX.Element {
@@ -253,7 +256,7 @@ export function SongStateFrame(props: {
             <PostPageHead kind="song" />
           </Show>
           <div class="absolute end-0 top-0">{close()}</div>
-          <div class="flex min-h-[28rem] flex-col items-center gap-6 pt-32">
+          <div class={`flex flex-col items-center gap-6 ${props.wholePage ? "min-h-[calc(100dvh-4rem)] justify-center" : "min-h-[28rem] pt-32"}`}>
             {body()}
             <Show when={action()}>
               <div class="[&>*]:w-auto [&>*]:min-w-32">{action()}</div>
@@ -265,7 +268,7 @@ export function SongStateFrame(props: {
       <div class="flex min-h-dvh flex-col">
         <header class="sticky top-0 z-20 -mx-4 grid min-h-14 grid-cols-[2.75rem_1fr_2.75rem] items-center bg-background px-3 pt-[env(safe-area-inset-top)]">
           {close()}
-          <Type as="h2" class="text-center" variant="h3">
+          <Type as="h1" class="text-center" variant="h3">
             Song
           </Type>
         </header>

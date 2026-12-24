@@ -1,5 +1,5 @@
 // Independently owned packages/solid-ui/src/patterns/navigation/mobile-footer-nav/mobile-footer-nav.tsx @ c7cb87835a1858a1955c820b03d566365e6d42db
-// Updated for Paper's five tabs (For You, Your Songs, Wallet, Notifications, Profile) and handle/person profile icon policy.
+// Updated for Paper's five tabs (For You, Your songs, Wallet, Notifications, Profile) and handle/person profile icon policy.
 import type { JSX } from "@solidjs/web";
 import { Dynamic } from "@solidjs/web";
 import { For, Show } from "solid-js";
@@ -87,7 +87,7 @@ export function MobileFooterNav(props: MobileFooterNavProps) {
   const labels = () => props.labels ?? {};
   const icons = () => props.icons ?? {};
   const home = () => labels().home ?? "For You";
-  const songs = () => labels().songs ?? "Your Songs";
+  const songs = () => labels().songs ?? "Your songs";
   const wallet = () => labels().wallet ?? "Wallet";
   const notifications = () => labels().notifications ?? "Notifications";
   const profile = () => labels().profile ?? "Profile";

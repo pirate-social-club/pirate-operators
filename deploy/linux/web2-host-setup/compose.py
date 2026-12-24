@@ -161,6 +161,8 @@ class ComposeSteps(WriterSteps):
             facts["drawing"] = self.done["identities"]["drawing"]
         if "ensMirrorAdmissionFile" in self.c:
             facts["ensMirrorAdmissionFile"] = self.c["ensMirrorAdmissionFile"]
+        if "reportUrl" in self.c:
+            facts["reportUrl"] = self.c["reportUrl"]
         if self.redirect():
             facts["redirect"] = self.redirect()["tls"]
         if "returning" in self.c:

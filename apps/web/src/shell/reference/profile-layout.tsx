@@ -36,6 +36,8 @@ export interface ProfileLayoutProps {
   readonly names?: readonly string[];
   readonly children?: JSX.Element;
   readonly settingsControl?: JSX.Element;
+  /** From md up the control stands at the right of the name, with the bio below. */
+  readonly controlBesideName?: boolean;
   readonly onBack?: () => void;
   readonly moreActions?: readonly ProfileMoreAction[];
 }
@@ -257,7 +259,7 @@ export function ProfileLayout(props: ProfileLayoutProps) {
                 <Type
                   as="p"
                   variant="body"
-                  class="basis-full whitespace-pre-wrap break-words"
+                  class="basis-full whitespace-pre-wrap break-words md:order-1"
                 >
                   {bio()}
                 </Type>
@@ -266,7 +268,7 @@ export function ProfileLayout(props: ProfileLayoutProps) {
             <Show when={props.names?.length}>
               <section
                 aria-labelledby="profile-names-heading"
-                class="flex min-w-0 basis-full flex-wrap items-center gap-x-3 gap-y-1"
+                class="flex min-w-0 basis-full flex-wrap items-center gap-x-3 gap-y-1 md:order-1"
               >
                 <Type
                   as="h2"
@@ -289,8 +291,12 @@ export function ProfileLayout(props: ProfileLayoutProps) {
                 </ul>
               </section>
             </Show>
+            <div
+              class={`mt-1 flex basis-full gap-3 empty:hidden ${props.controlBesideName ? "md:mt-0 md:shrink-0 md:basis-auto" : "md:order-1"}`}
+            >
+              {props.settingsControl}
+            </div>
           </div>
-          <div class="flex w-full gap-3 empty:hidden">{props.settingsControl}</div>
         </section>
         <div class="px-5">{props.children}</div>
       </div>

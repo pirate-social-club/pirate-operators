@@ -8,7 +8,9 @@
 // - the song is posted or shown before the catalog is ready;
 // - a song that can never be posted leaves its files public;
 // - the removal takes a file that another song of the same recording needs;
-// - a removal without an answer lands after another song has stored the file.
+// - a removal without an answer lands after another song has stored the file;
+// - a file without an answer arrives after its removal was taken as done,
+//   because its record was made long before it was sent.
 import assert from "node:assert/strict";
 import test from "node:test";
 import { communityQueue, communityScheduled } from "../services/community-application.ts";
@@ -220,4 +222,34 @@ for (const repeated of [false, true]) test(`a file is stored again only after it
   assert.equal(sent(), 2);
   assert.ok(f.chain.contents.has(cid));
   await f.assertPublicSong(again);
+});
+
+for (const arrives of [true, false]) test(`a file without an answer is looked for until an hour after its song was given up${arrives ? ", and removed if it arrives" : ""}`, { timeout: 240_000 }, async (t) => {
+  const f = await web2FirstSongFixture({ http: true, authorizationVersion: 2, localStorage: true });
+  t.after(f.close);
+  t.mock.method(console, "warn", () => {});
+  const owner = await f.login(), { jobId } = await identifiedSong(f, owner);
+  f.loseNextPinAcknowledgement("audio");
+  await deliver(f, jobId);
+  const cid = f.sentPins().find((pin) => pin.type === "audio/mpeg")!.uri.slice(7), bytes = f.chain.contents.get(cid)!;
+  assert.ok(f.chain.contents.delete(cid), "it has not arrived yet");
+  const audio = async () => (await pins(f, jobId)).find(([step]) => step === "pin_audio")![1];
+  assert.equal(await audio(), "uncertain");
+  await f.cancelRecognition(jobId);
+  assert.equal((await deliver(f, jobId)).phase, "failed");
+  const look = () => communityScheduled(f.application.env).catch(() => {});
+  // The song is given up 90 minutes after the file's record was made.
+  f.pinnerClock(90);
+  await look();
+  assert.equal(await audio(), "uncertain", "the age of the record proves nothing");
+  f.pinnerClock(149);
+  await f.restartLocalPinner!();
+  await look();
+  assert.equal(await audio(), "uncertain", "nor does an hour that is not over");
+  if (arrives) f.chain.contents.set(cid, bytes);
+  else f.pinnerClock(151);
+  await look();
+  assert.equal(await audio(), "failed");
+  assert.ok(!f.chain.contents.has(cid));
+  assert.equal(f.sentPins().filter((pin) => pin.uri === "ipfs://" + cid).length, 1);
 });

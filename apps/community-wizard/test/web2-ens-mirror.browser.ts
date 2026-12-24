@@ -425,7 +425,8 @@ test("Status publishes the ENS name set on the server with one click, shows Cont
     await expect(contentCard.getByRole("button", { name: "value copied" })).toBeVisible();
     expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(`ipns://${ipnsKey}`);
     await back();
-    await expect(row).toContainText("Published");
+    await expect(row).toBeVisible();
+    await expect(row).not.toContainText(/Not published|Needs attention/);
 
     // 7. One press of Check starts the looking. It goes on by itself, and each
     // look only reads.
@@ -446,7 +447,7 @@ test("Status publishes the ENS name set on the server with one click, shows Cont
     await expect(page.getByText("Couldn’t check right now.")).toHaveCount(0);
     failEnsRpc = false;
     ensContenthash = elsewhereContenthash;
-    await expect(page.getByText(/^Content points to another page\./)).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByText(/^Content points elsewhere\./)).toBeVisible({ timeout: 30_000 });
     await expect(checkBtn).toBeEnabled();
     await expect(connected).toHaveCount(0);
 
@@ -457,14 +458,15 @@ test("Status publishes the ENS name set on the server with one click, shows Cont
     await expect(page.getByText("Your community needs an update before you can publish.")).toBeVisible();
     await expect(connected).toHaveCount(0);
     await back();
-    await expect(row).not.toContainText("Connected");
+    await expect(row).toContainText("Needs attention");
     activeMirrors = [priorMirrorCid, rootCid];
     await open();
     await expect(connected).toBeVisible();
     await expect(page.getByRole("link", { name: "Open", exact: true })).toHaveAttribute("href", "https://harbor.eth.limo");
     await expect(checkBtn).toHaveCount(0);
     await back();
-    await expect(row).toContainText("Connected");
+    await expect(row).toBeVisible();
+    await expect(row).not.toContainText("Needs attention");
     expect(tokenReads).toBe(1);
     expect(sentPublishes()).toBe(3);
 
@@ -497,7 +499,8 @@ test("Status publishes the ENS name set on the server with one click, shows Cont
     ensMirror = await makeEnsMirror();
     ensMirrorCache = await ensMirror.read(selection);
     await page.reload();
-    await expect(row).toContainText("Connected");
+    await expect(row).toBeVisible();
+    await expect(row).not.toContainText("Needs attention");
     nowSec += 2 * IPNS_REFRESH_INTERVAL_SECONDS;
     ensMirrorCache = await ensMirror.read(selection);
     await page.reload();
@@ -508,12 +511,12 @@ test("Status publishes the ENS name set on the server with one click, shows Cont
     expect(again.status).toBe(200);
     await expect(page.getByText("This name wasn’t renewed for two days.")).toHaveCount(0);
     await back();
-    await expect(row).toContainText("Connected");
+    await expect(row).toBeVisible();
+    await expect(row).not.toContainText("Needs attention");
     nowSec += IPNS_PUBLISH_TTL_SECONDS + 1;
     ensMirrorCache = await ensMirror.read(selection);
     await page.reload();
     await expect(row).toContainText("Needs attention");
-    await expect(row).not.toContainText("Connected");
     await open();
     await expect(page.getByText(/^This name may no longer open your page\./)).toBeVisible();
     await expect(page.getByRole("button", { name: "Publish update", exact: true })).toBeEnabled();

@@ -578,7 +578,7 @@ test("Approval 4 says under Details who decides dance results, and until when", 
       status: 409, json: { code: "web2_activation_transaction_required", error: "" },
     }));
     await page.reload();
-    await expect(heading("Turn on Study, Karaoke, and Dance")).toBeVisible({ timeout: 15_000 });
+    await expect(heading("Turn on Study, Karaoke and Dance")).toBeVisible({ timeout: 15_000 });
     const details = page.locator("main details");
     await expect(details).not.toHaveAttribute("open", "");
     await expect(page.getByText("Dance results decided by")).toBeHidden();
@@ -633,7 +633,7 @@ test("Approval 4 is offered only while the chain has none, and one that took eff
     // The wallet never answers here, so only closing the window ends an approval.
     await context.route("https://account.megaeth.com/**", (route) =>
       route.fulfill({ contentType: "text/html", body: "<!doctype html>" }));
-    const approval = heading("Turn on Study, Karaoke, and Dance");
+    const approval = heading("Turn on Study, Karaoke and Dance");
     // What follows a finished approval 4.
     const next = heading("Connect Telegram");
     const approve = page.getByRole("button", { name: "Approve", exact: true });
@@ -830,7 +830,7 @@ test("Approval 4 in two tabs is asked once: a lost confirmation is sent again, a
         const remote=await connection.promise; await remote.ready();
       </script>` : "<!doctype html>" });
     });
-    const approvalName = "Turn on Study, Karaoke, and Dance";
+    const approvalName = "Turn on Study, Karaoke and Dance";
     const next = "Connect Telegram";
     const approveIn = (tab: Page) => tab.getByRole("button", { name: "Approve", exact: true });
     const headingIn = (tab: Page, name: string) => tab.getByRole("heading", { level: 1, name, exact: true });

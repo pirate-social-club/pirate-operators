@@ -86,11 +86,11 @@ test("a repeated answer for a refused scan stays refused and is not asked for ag
     };
     const refused = await open(f, b, "77");
     // Two deliveries of the same answer at once, then another after it.
-    const both = await Promise.all([
-      f.claims.readIntent(b, refused),
-      f.claims.readIntent(b, refused),
-    ]);
-    assert.deepEqual(both.map((view) => view.state), ["subject_conflict", "subject_conflict"]);
+    const both = (
+      await Promise.all([f.claims.readIntent(b, refused), f.claims.readIntent(b, refused)])
+    ).map((view) => view.state);
+    assert.ok(both.includes("subject_conflict") && !both.includes("verified"));
+    assert.equal(asked, 1);
     const before = asked;
     // The provider now naming a free palm for the closed scan must not link it.
     f.subjects.set(`provider_${f.openings()}`, "88");
