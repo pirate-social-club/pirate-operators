@@ -434,7 +434,8 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
           }
         } else
           stopFailedScoring(
-            message.code === "speech_member_daily_limit_reached"
+            message.code === "speech_member_daily_limit_reached" ||
+              message.code === "speech_budget_exhausted"
               ? "Practice is used up today. Try again tomorrow."
               : "Scoring stopped. Start again.",
           );

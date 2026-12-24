@@ -466,6 +466,53 @@ test(
 );
 
 test(
+  "when the community's day is spent, a learner hears that and not a failure",
+  { timeout: 60000 },
+  async () => {
+    const f = await privateStudyV5Fixture(19967, { dailyUnits: 6 });
+    try {
+      const auth = await f.login();
+      const { lesson } = await f.start(auth);
+      let at = lesson;
+      const failures = [];
+      for (let i = 0; i < 8; i++) {
+        const opened = await json<{ attempt: StudyAttempt }>(
+          await f.post(
+            path(lesson.lessonId) + "/attempts",
+            {
+              presentationNumber: at.current!.presentationNumber,
+              takeNumber: at.current!.takeNumber,
+            },
+            auth,
+          ),
+        );
+        f.heard(opened.attempt.line.text);
+        const result = await json<StudyLessonSubmission>(
+          await f.call(
+            path(lesson.lessonId) +
+              "/attempts/" +
+              opened.attempt.attemptId +
+              "/audio",
+            recording(auth),
+          ),
+        );
+        at = result.lesson;
+        if (result.attempt.failure) {
+          failures.push(result.attempt.failure);
+          assert.equal(at.speechRetryAfter, undefined);
+        }
+        if (!at.current) break;
+      }
+      assert(failures.length > 0);
+      assert.deepEqual([...new Set(failures)], ["speech_budget_exhausted"]);
+      assert.equal(f.calls(), 6);
+    } finally {
+      await f.dispose();
+    }
+  },
+);
+
+test(
   "a learner at the daily limit hears so every time, and the same lesson works the next UTC day",
   { timeout: 60000 },
   async () => {

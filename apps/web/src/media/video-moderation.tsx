@@ -24,42 +24,25 @@ export interface VideoModerationSession {
   readonly mossAddress: string;
   readonly csrf: string;
   readonly authorityKey: string;
+  /** The server's answer to who is signed in: this is the community's owner. */
+  readonly operator: boolean;
 }
 
 /** Display only. POST /api/media/:id/revoke checks fresh controller authority
  * and user ownership boundaries independently on the server. */
-export async function isCommunityController(
-  communityId: string,
-  wallet: string,
-  signal: AbortSignal,
-  transport: typeof fetch = fetch,
-): Promise<boolean> {
-  if (
-    typeof wallet !== "string" ||
-    !/^0x[0-9a-fA-F]{40}$/.test(wallet) ||
-    /^0x0{40}$/.test(wallet)
-  )
-    return false;
-  const response = await transport("/.well-known/pirate-community.json", {
+async function isStillOperator(wallet: string, signal: AbortSignal, transport: typeof fetch) {
+  const response = await transport("/api/session", {
     cache: "no-store",
-    credentials: "omit",
+    credentials: "same-origin",
     redirect: "error",
     signal,
   });
   if (!response.ok) return false;
-  const config = (await response.json()) as {
-    schema?: unknown;
-    communityId?: unknown;
-    app?: { origin?: unknown } | null;
-    controller?: unknown;
-  };
+  const session = (await response.json()) as { mossAddress?: unknown; operator?: unknown };
   return (
-    typeof config.schema === "string" &&
-    /^pirate\.community-config\/[1-4]$/.test(config.schema) &&
-    config.communityId === communityId &&
-    config.app?.origin === location.origin &&
-    typeof config.controller === "string" &&
-    config.controller.toLowerCase() === wallet.toLowerCase()
+    session.operator === true &&
+    typeof session.mossAddress === "string" &&
+    session.mossAddress.toLowerCase() === wallet.toLowerCase()
   );
 }
 
@@ -99,7 +82,7 @@ export function createVideoModeration(options: {
       const s = options.session();
       return s
         ? {
-            key: `${s.authorityKey}|${s.communityId}|${s.mossAddress.toLowerCase()}`,
+            key: `${s.authorityKey}|${s.communityId}|${s.mossAddress.toLowerCase()}|${s.operator}`,
             session: s,
           }
         : null;
@@ -107,16 +90,7 @@ export function createVideoModeration(options: {
     (next, prev) => {
       if (next?.key === prev?.key && prev !== undefined) return;
       resetScope();
-      const s = next?.session;
-      if (!s) return;
-      const scopeGen = generation;
-      const { signal } = activeAbort;
-      const transport = options.transport ?? fetch;
-      void isCommunityController(s.communityId, s.mossAddress, signal, transport)
-        .catch(() => false)
-        .then((ok) => {
-          if (scopeGen === generation && !signal.aborted) setAllowed(ok);
-        });
+      setAllowed(next?.session.operator === true);
     },
   );
 
@@ -166,12 +140,8 @@ export function createVideoModeration(options: {
             setError("This changed. Reload to continue.");
             return;
           }
-          const stillController = await isCommunityController(
-            s.communityId,
-            s.mossAddress,
-            signal,
-            transport,
-          ).catch(() => false);
+          const stillController = await isStillOperator(s.mossAddress, signal, transport)
+            .catch(() => false);
           if (!current()) return;
           if (!stillController) {
             setAllowed(false);

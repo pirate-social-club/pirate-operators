@@ -23,6 +23,7 @@ DOCKER, DOCKER_SOCKET = "/usr/bin/docker", "/run/docker.sock"
 PYTHON = "/usr/bin/python3"
 MAX = 16 * 1024 ** 2  # The release's own limit for a private record.
 UNSAFE = re.compile(r"""[\s"'`$%;&|<>\\*?\[\]{}()\x00-\x1f\x7f]""")  # web2-host-provision.ts
+MOUNTS = Path("/proc/self/mountinfo")
 SPACE_LEFT = 2 * 1024 ** 3  # For the running site on every disk, as in web2-upgrade-space.ts.
 TEMPORARY_LEFT = 32 * 1024 ** 2  # The same for a disk that holds only temporary files, often a part of the memory.
 SPACE_MARGIN = 512 * 1024 ** 2  # The release checks again after the stop. It must not refuse what was accepted here.
@@ -81,6 +82,23 @@ def disk(path):
             if path == path.parent:
                 raise
         path = path.parent
+
+
+def discard_mounts(folders):
+    """Where the disks of these folders are mounted with `discard`. As setup does it
+    in web2-host-setup/host.py. Only for a warning, so no answer is none."""
+    try:
+        devices = {disk(folder)[0] for folder in folders}
+        rows = [line.partition(" - ") for line in MOUNTS.read_text(errors="replace").splitlines()]
+    except OSError:
+        return []
+    wanted, found = {f"{os.major(device)}:{os.minor(device)}" for device in devices}, []
+    for left, _, right in rows:
+        fields, options = left.split(), right.split()
+        if len(fields) > 5 and len(options) > 2 and fields[2] in wanted and "discard" in f"{fields[5]},{options[2]}".split(","):
+            found.append(fields[4])
+            wanted.remove(fields[2])  # A disk can be mounted more than once.
+    return found
 
 
 def require_space(needs, margin=0, temporary=()):

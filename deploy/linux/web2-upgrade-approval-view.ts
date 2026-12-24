@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { profileDigest } from "./profile-canonical.ts";
 import type { installationPlanCommitmentTypedData } from "../../packages/community/web2-installation-commitment.ts";
 import type { Web2BootstrapRelease } from "./installed-release.ts";
+import { policySpeechUnits } from "./web2-maintenance-transition.ts";
 import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
 
 // The release approver runs a pinned copy of this file and profile-canonical.ts
@@ -319,6 +320,11 @@ export function describeUpgrade(input: {
       extra.push(...rows.main);
       details.push(...rows.details);
       if (!rows.main.length) add("Practice", `${count(rows.details.length, "technical setting")} changed, listed under Details.`);
+    } else if (key === "speechDailyUnits") {
+      // Without the field, the amount in the practice record counts.
+      const total = (policy: Policy) => policySpeechUnits(policy) ??
+        (policy.privatePractice ?? policy.privatePracticeTemplate)?.learning?.speechAdmission.dailyUnits;
+      add("Speech allowance: units per day", `${words(total(prior), key)} → ${words(total(next), key)}`);
     } else if (key === "telegram" && !prior.telegram?.enabled && same(next.telegram, {
       schema: "pirate.web2-telegram-policy/1", enabled: true, mode: "wizard-managed", stateRoot: next.target.stateRoot + "/data/telegram",
     })) {

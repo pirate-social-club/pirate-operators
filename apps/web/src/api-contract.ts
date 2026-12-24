@@ -16,7 +16,7 @@ export interface CommunityClientConfig {
 /** One thing a member can open. `at` is when it happened, in Unix milliseconds. */
 /** The parts of the site's work in the background. */
 export type MaintenanceJob =
-  | "authority" | "drawing" | "lost_posts" | "media" | "posts" | "live_posts" | "replay_cleanup"
+  | "authority" | "drawing" | "lost_posts" | "media" | "media_space" | "posts" | "live_posts" | "replay_cleanup"
   | "upload_cleanup" | "study_history" | "study" | "karaoke" | "rewards";
 export type CommunityNotification = Readonly<{ id: string; at: number }> &
   (

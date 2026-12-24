@@ -94,6 +94,14 @@ test("owner list loads on demand, cancels locally and confirms one same-origin w
   expect(document.querySelector("[data-owner-video]")).toBeNull();
 });
 
+test("a video that waits for its turn says so", async () => {
+  const waiting = { ...video, state: "processing", readyAt: null, waiting: true } as unknown as typeof video;
+  setup(vi.fn<typeof fetch>().mockResolvedValueOnce(page(null, waiting)));
+  await click("Your videos");
+  await vi.waitFor(() => expect(document.querySelector("[data-owner-video]")?.textContent).toContain("Waiting for its turn"));
+  expect(document.body.textContent).not.toContain("In progress");
+});
+
 test("failed or mismatched acknowledgement leaves the video visible", async () => {
   const http = vi
     .fn<typeof fetch>()

@@ -1,0 +1,241 @@
+// The public site while the chain confirms slowly, over the real installed
+// routes and a local chain whose safe block stays behind. Guarded here: public
+// pages that close with an old safe block, one that stays open past a refusal
+// or on a chain that has stopped or is ahead of the clock, a kept answer that
+// outlives a refusal another page has met, a removal that has to wait, and a
+// sign-in, an upload, a signature, a new broadcast or private media that goes
+// on without a young safe block. A broadcast that runs already goes on.
+import assert from "node:assert/strict";
+import test from "node:test";
+import { openPublicPage } from "../services/community-application.ts";
+import { saveCheckedState } from "../services/public-checked-state.ts";
+import { createPublicResults } from "../services/public-song-feed.ts";
+import { publishedClips } from "./fixtures/published-clips.ts";
+import { web2Owner } from "./fixtures/web2-first-song-chain.ts";
+
+test("public pages stay open while the chain is only slow, and nothing else does", { timeout: 300_000 }, async (t) => {
+  const { f, ids, owner, renewPolicy } = await publishedClips(3),
+    realNow = Date.now;
+  let late = 0;
+  t.after(async () => {
+    Date.now = realNow;
+    await f.close();
+  });
+  Date.now = () => realNow() + late;
+  const { env, db, deployment } = f.application,
+    { communityId } = f.application.configuration(),
+    limit = Number(deployment.freshness.maxSafeBlockAgeSeconds);
+  assert.ok(limit < 700);
+  // One clip its author keeps private: its playback is no public reading.
+  const [hidden, shown, revoked] = ids as [string, string, string],
+    controller = await f.login("controller");
+  await db
+    .prepare("UPDATE community_media SET purpose='private-review',body=json_set(body,'$.purpose','private-review') WHERE id=?")
+    .bind(hidden)
+    .run();
+  const { post_id: song } = (await db.prepare("SELECT post_id FROM media_submissions LIMIT 1").first<{ post_id: string }>())!,
+    pages = [
+      "/api/feed",
+      "/api/public/community",
+      "/.well-known/pirate-client.json",
+      "/api/capabilities/opening",
+      `/api/public/posts/${song}/audio`,
+      `/api/public/posts/${song}/proof`,
+      "/api/media/feed",
+      `/api/media/${shown}/playback`,
+    ];
+  let refreshes: Promise<unknown>[] = [];
+  env.LIVE_WAIT_UNTIL = (work) => { refreshes.push(work); };
+  const restart = () => { env.PUBLIC_RESULTS = createPublicResults(() => Date.now()); },
+    settled = async () => {
+      await Promise.allSettled(refreshes);
+      refreshes = [];
+    },
+    read = async () => {
+      const answers: Record<string, string> = {};
+      for (const page of pages) {
+        const response = await f.application.fetch(page);
+        answers[page] = `${response.status} ${Buffer.from(await response.arrayBuffer()).toString("base64")}`;
+      }
+      await settled();
+      return answers;
+    },
+    statuses = async () => Object.values(await read()).map((answer) => Number(answer.slice(0, 3))),
+    /** Time passes, and only the newest block follows. */
+    pass = async (seconds: number) => {
+      late += seconds * 1_000;
+      await f.chain.rpc("evm_setNextBlockTimestamp", [Math.floor(Date.now() / 1_000)]);
+      await f.chain.rpc("anvil_mine", ["0x2", "0x0"]);
+    },
+    post = (path: string, body: unknown) =>
+      f.application.fetch(path, {
+        method: "POST",
+        headers: { origin: deployment.origin, "content-type": "application/json", cookie: owner.cookie },
+        body: JSON.stringify(body),
+      }),
+    /** What needs a young safe block, and the error each one answers with. */
+    strict = async () => {
+      const answers = {
+        "sign-in": await post("/api/auth/challenge", { address: web2Owner.address }),
+        capabilities: await f.application.fetch("/api/capabilities"),
+        "community record": await f.application.fetch("/.well-known/pirate-community.json"),
+        "private clip": await f.application.fetch(`/api/media/${hidden}/playback`, { headers: { cookie: owner.cookie } }),
+      };
+      const errors: Record<string, string | undefined> = {};
+      for (const [name, response] of Object.entries(answers))
+        errors[name] = ((await response.json().catch(() => ({}))) as { error?: string }).error;
+      return errors;
+    },
+    refused = (errors: Record<string, string | undefined>) => {
+      for (const [name, error] of Object.entries(errors))
+        assert.equal(error, "community_authority_unavailable", name);
+    };
+
+  restart();
+  const plain = await read();
+  for (const [page, answer] of Object.entries(plain)) assert.ok(answer.startsWith("200 "), page);
+  for (const [name, error] of Object.entries(await strict()))
+    assert.notEqual(error, "community_authority_unavailable", name);
+  assert.equal(
+    await saveCheckedState({ store: env.PUBLIC_RESULTS!, db, bucket: env.MEDIA, communityId }),
+    "saved",
+  );
+  await f.chain.holdSafe();
+
+  for (const [name, seconds] of [["700 s", 700], ["several hours", 5 * 3_600]] as const)
+    await t.test(`a safe block of ${name} closes no public page and opens nothing else`, async () => {
+      await pass(seconds);
+      assert.deepEqual(await read(), plain, "what was kept has long run out");
+      await pass(20);
+      assert.deepEqual(await read(), plain, "kept, and checked again behind it");
+      assert.deepEqual(await read(), plain, "that check did not end it");
+      restart();
+      assert.deepEqual(await read(), plain, "a new process, with nothing kept");
+      restart();
+      assert.equal(await openPublicPage(env), "opened");
+      // The chain could be a node that lags behind what is stored here.
+      await db.prepare("UPDATE public_configurations SET revision=revision+1").run();
+      restart();
+      assert.equal(await openPublicPage(env), "nothing");
+      await db.prepare("UPDATE public_configurations SET revision=revision-1").run();
+      restart();
+      refused(await strict());
+    });
+
+  // The row and the files are what a start on this server's own storage leaves.
+  await t.test("a broadcast that runs already goes on, and no other starts", async () => {
+    const id = crypto.randomUUID(),
+      setupId = crypto.randomUUID(),
+      postId = `0x${"5".repeat(64)}`,
+      slug = "slow-chain-live",
+      at = Date.now(),
+      { account_id: accountId } = (await db.prepare("SELECT account_id FROM media_submissions LIMIT 1").first<{ account_id: string }>())!;
+    await db
+      .prepare(
+        `INSERT INTO live_broadcasts(community_id,broadcast_id,setup_id,account_id,post_id,slug,admission_state,broadcast_json,created_at_ms,updated_at_ms)
+         VALUES(?,?,?,?,?,?,'live',?,?,?)`,
+      )
+      .bind(communityId, id, setupId, accountId, postId, slug, JSON.stringify({
+        schema: "pirate.community-live-broadcast/1", id, setupId, communityId, accountId, postId, slug,
+        title: "Slow chain live", state: "live", startedAtMs: at, updatedAtMs: at, replayUntilMs: at + 86_400_000,
+        playlistPath: `/api/public/live/${postId}/live.m3u8`,
+      }), at, at)
+      .run();
+    const upload = async (name: string, text: string, as = owner) =>
+        (await as.write(`/api/live/broadcast/${id}/file/${name}`, "PUT", text, { "content-length": String(text.length) })).status,
+      watch = async (path: string) => {
+        const response = await f.application.fetch(path);
+        return [response.status, await response.text()];
+      },
+      state = async () => (JSON.parse((await watch(`/api/public/live/${postId}`))[1] as string) as { broadcast: { state: string } }).broadcast.state;
+    assert.equal(await upload("live.m3u8", "#EXTM3U\n"), 201);
+    assert.equal(await upload("segment-1.m4s", "first segment"), 201);
+    assert.notEqual(await upload("segment-2.m4s", "not the host", controller), 201);
+    assert.deepEqual(await watch(`/api/public/live/${postId}/live.m3u8`), [200, "#EXTM3U\n"]);
+    assert.deepEqual(await watch(`/api/public/live/${postId}/segment-1.m4s`), [200, "first segment"]);
+    assert.equal((await watch(`/api/public/live-post/${slug}`))[0], 200);
+    assert.equal(await state(), "live");
+    const start = await owner.write("/api/live/setup", "POST", JSON.stringify({ requestId: "slow-chain-start-1", title: "Another" }),
+      { "content-type": "application/json" });
+    assert.deepEqual([start.status, await start.json()], [503, { error: "community_authority_unavailable" }]);
+    const end = await owner.write(`/api/live/broadcast/${id}/end`, "POST", "{}", { "content-type": "application/json" });
+    assert.equal(end.status, 200, await end.clone().text());
+    assert.equal(await state(), "ended");
+    assert.deepEqual(await watch(`/api/public/live/${postId}/segment-1.m4s`), [200, "first segment"], "its replay");
+    // The feed names broadcasts too. What follows compares with the first answers.
+    await db.prepare("DELETE FROM live_broadcasts WHERE broadcast_id=?").bind(id).run();
+  });
+
+  await t.test("a chain that has stopped is not a slow one", async () => {
+    restart();
+    late += (limit + 60) * 1_000;
+    assert.ok((await statuses()).every((status) => status === 503));
+    await pass(0);
+    assert.deepEqual(await read(), plain);
+  });
+
+  await t.test("nor is one whose newest block is from the future", async () => {
+    late -= 3_600_000;
+    restart();
+    assert.ok((await statuses()).every((status) => status === 503));
+    restart();
+    assert.equal(await openPublicPage(env), "nothing");
+    late += 3_600_000;
+    restart();
+    assert.deepEqual(await read(), plain);
+  });
+
+  await t.test("a configuration changed meanwhile ends it, until the chain confirms the new one", async () => {
+    await f.chain.nextRevision();
+    await pass(20);
+    // One page serves what was kept, and the check behind it is refused.
+    assert.equal((await f.application.fetch("/api/feed")).status, 200);
+    await settled();
+    assert.ok((await statuses()).every((status) => status === 503), "that ends what every page had kept");
+    restart();
+    assert.ok((await statuses()).every((status) => status === 503), "nor does a new process open it");
+    f.chain.lagCalls(true);
+    restart();
+    assert.ok((await statuses()).every((status) => status >= 500), "nor a node that does not have it yet");
+    f.chain.lagCalls(false);
+    refused(await strict());
+    f.chain.releaseSafe();
+    await f.chain.rpc("anvil_mine", ["0x80", "0x0"]);
+    renewPolicy();
+    assert.ok((await statuses()).every((status) => status === 200));
+  });
+
+  await t.test("the author and the community owner take away while it is slow", async () => {
+    await f.chain.holdSafe();
+    await pass(700);
+    assert.ok((await statuses()).every((status) => status === 200));
+    const json = { "content-type": "application/json" },
+      title = await controller.write(`/api/operator/songs/${song}/title`, "POST", JSON.stringify({ title: "Other" }), json);
+    assert.deepEqual([title.status, await title.json()], [503, { error: "community_authority_unavailable" }]);
+    // What a page opened now asks before it offers any of this.
+    const ask = async (path: string, { cookie }: { cookie: string }) => {
+        const response = await f.application.fetch(path, { headers: { cookie } });
+        assert.equal(response.status, 200, `${path} ${await response.clone().text()}`);
+        return (await response.json()) as Record<string, unknown>;
+      },
+      session = await ask("/api/session", controller),
+      author = await ask("/api/session", owner),
+      own = (await ask("/api/media", owner)) as { items: { id: string }[] };
+    assert.deepEqual([session.operator, session.publisher, session.danceBootstrap], [true, false, false]);
+    assert.deepEqual([author.operator, author.publisher, author.danceBootstrap], [undefined, false, false]);
+    assert.ok(own.items.some(({ id }) => id === shown), "the author finds the clip");
+    assert.equal((await f.application.fetch("/api/media")).status, 401);
+    for (const [remove, page] of [
+      [() => owner.write(`/api/media/${shown}`, "DELETE", ""), `/api/media/${shown}/playback`],
+      [() => controller.write(`/api/media/${revoked}/revoke`, "POST", ""), `/api/media/${revoked}/playback`],
+      [() => controller.write(`/api/operator/songs/${song}/withdraw`, "POST", "{}", json), `/api/public/posts/${song}/audio`],
+    ] as const) {
+      assert.equal((await f.application.fetch(page)).status, 200, page);
+      const response = await remove();
+      assert.ok(response.ok, `${page} ${await response.text()}`);
+      assert.ok([404, 410].includes((await f.application.fetch(page)).status), page);
+    }
+    const { items } = (await (await f.application.fetch("/api/media/feed")).json()) as { items: unknown[] };
+    assert.deepEqual(items, []);
+  });
+});

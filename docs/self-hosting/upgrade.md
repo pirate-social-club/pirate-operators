@@ -20,7 +20,7 @@ sudo community-upgrade /srv/release-folder RELEASE_DIGEST
 
 Leave the folder where it is until the command has ended with 0 or 4. A repeat needs it. After that you can delete it.
 
-Add `--names` to add a Handshake name or an ENS name, see [below](#add-a-name). Add `--check` to prepare and show the upgrade without stopping anything. Add `--site NAME` if the server has more than one community.
+Add `--names` to add a Handshake name or an ENS name, see [below](#add-a-name). Add `--speech-units N` to [raise the speech units](#raise-the-speech-units). Add `--check` to prepare and show the upgrade without stopping anything. Add `--site NAME` if the server has more than one community.
 
 ## Download a release
 
@@ -62,6 +62,14 @@ A Handshake name needs [the low ports](../BARE-SERVER-GUIDE.md#open-the-low-port
 
 An upgrade cannot change or remove a name that the site has.
 
+## Raise the speech units
+
+```sh
+sudo community-upgrade COMMIT RELEASE_DIGEST --speech-units 900
+```
+
+This sets how many speech units all members together may use in a UTC day. It cannot be lower than the amount that was signed when the site was set up, and it needs a new release, like a name. The owner sees the old and the new number before approving. Later upgrades keep it. If the upgrade goes back, the old version counts with its own amount again. What one unit is and costs is in [the guide](../BARE-SERVER-GUIDE.md#step-5-describe-the-services-to-the-server). The limits for one member, for Study and for Telegram guests stay as they were signed.
+
 ## The first time
 
 A server has the command after its first upgrade. For that one, [download the release](#download-a-release) and take the command from it. The two checks are for a folder that came another way:
@@ -83,6 +91,8 @@ The command checks the release, the site and the free space, copies the release 
 
 Every disk that the upgrade writes to must have room. If one is too full, the command ends with 1 and `disk_space_insufficient`, names the folder and stops nothing.
 
+The warning `disk_mounted_with_discard` names disks that are mounted with `discard`. The upgrade deletes large files, and on a slow virtual disk that can stall the site or the server. The upgrade is not refused. `--check` shows the warning too, so you can [remove `discard`](../BARE-SERVER-GUIDE.md#check-for-discard-before-setup) before you upgrade.
+
 You need not install every release in turn. The command goes from an older version to the newest in one step. If it ends with 1 and the `code` is `web2_upgrade_unreviewed_migration_append_profile`, the release was built without a feature that the site could then never get. The site keeps running. Ask for a release that has every feature.
 
 The page shows the version and the release digest. Compare both with what you were given before you approve with the owner's wallet.
@@ -101,19 +111,31 @@ The restart ends the owner's session in the Wizard. `sudo community-open` gives 
 
 Before the site stops, repeat the same command. It goes on where it was. After the site has stopped, a restart of the server goes on by itself, and you can also repeat the command. It never begins an upgrade that the owner has not approved.
 
+Ctrl-C ends the command until the switch begins. It then says `interrupted`, or that it waits for the owner. Once the switch has begun, the command answers `upgrade_goes_on` and works on. After the switch it waits for the site to answer, and there Ctrl-C ends it with 5.
+
 | Exit code | Meaning |
 | --- | --- |
 | 0 | The new version runs, or `--check` passed |
-| 1 | Refused. This run stopped nothing. Read `error` and `next`. With `upgrade_already_running`, another run is at work, and the site may be down until it ends |
+| 1 | Refused. This run stopped nothing. Read `error` and `next`. With `upgrade_already_running`, another run is at work, and the site may be down until it ends. Ctrl-C before the switch ends with 1 too |
 | 3 | The command was stopped while it waited for the owner, for example with Ctrl-C. Repeat it to open the page again |
 | 4 | The old version is back. A repeat asks the owner again |
-| 5 | The site may be down. Read the message and repeat the command |
+| 5 | The site may be down, also after Ctrl-C on a repeat of an upgrade that had begun. Read the message and repeat the command |
+
+If the new key agent does not start in two tries, or its signed time has passed, the old version comes back, also after a power cut.
 
 The new version starts no work of its own before the upgrade is finished: it posts nothing, pays nothing and deletes nothing. Jobs that waited when the site stopped are done by the new version afterwards, or by the old version if the upgrade goes back.
 
 The warning `public_address_not_reached` means that the site answers on the server, but the server cannot reach it at its public address. That is normal behind some routers. Open the site from another network to be sure.
 
-After each start, the server tries at most six times to finish by itself. Then it waits for you to repeat the command.
+After a restart, the server tries to finish by itself until it succeeds, also when the network, the chain or a lock is away for hours. It waits one minute between two tries, and about ten minutes after six failures, whatever failed. You can repeat the command at any time; `upgrade_already_running` means that a try is at work.
+
+Some reasons need a person. The server cannot tell, so it keeps trying, and `systemctl --failed` does not list it. If the site stays down after a restart, read why:
+
+```sh
+sudo journalctl -n 20 -u 'community-upgrade-*'
+```
+
+`recovery_waits` gives the time of the next try, and the line above it the reason. If the reason stays the same, repeat the command and follow its `next`.
 
 If you finished the upgrade by hand, then began a restore by hand and that was cut, `community-upgrade` ends with 5 and `going_back_incomplete`, because only you may give up what members did since. Finish that restore yourself, then repeat `community-upgrade`:
 
@@ -128,4 +150,4 @@ If every repeat ends with `upgrade_cleanup_unfinished`, the new version may have
 
 ## What it does not do
 
-It changes only the version, and adds the names that the owner chose with `--names`. A new Docker program, a new bot or turning on paid Live need their own steps. A site that already has paid Live keeps its Live settings. An approval is good for seven days.
+It changes only the version, and adds the names that the owner chose with `--names`, and raises the speech units with `--speech-units`. A new Docker program, a new bot or turning on paid Live need their own steps. A site that already has paid Live keeps its Live settings. An approval is good for seven days.

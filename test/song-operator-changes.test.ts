@@ -62,6 +62,9 @@ test("only the operator corrects a published title, and the receipt keeps the or
   const changed = await send(operator, `${path}/title`, { title: "  Corrected title " });
   assert.equal(changed.status, 200, await changed.clone().text());
   assert.deepEqual(await titles(), ["Corrected title"]);
+  // A link to a song that the feed no longer lists asks for it alone.
+  const [listed] = ((await (await get("/api/feed")).json()) as { posts: unknown[] }).posts;
+  assert.deepEqual(await (await get(`/api/public/posts/${postId}`)).json(), listed);
   const receipt = (await (await get(`/api/public/posts/${postId}/proof`)).json()) as { post: { title: string } };
   assert.equal(receipt.post.title, original);
   assert.equal((await send(operator, `${path}/title`, { title: "   " })).status, 400);
@@ -83,7 +86,7 @@ test("only the operator withdraws a song, and it leaves the site at once", { tim
 
   assert.equal((await send(operator, `${path}/withdraw`, {})).status, 200);
   assert.deepEqual(await titles(), []);
-  for (const gone of [audio, `/api/public/posts/${postId}/proof`])
+  for (const gone of [audio, `/api/public/posts/${postId}`, `/api/public/posts/${postId}/proof`])
     assert.deepEqual(await refusal(await get(gone)), [404, "public_song_not_found"]);
   const stored = () => db.prepare("SELECT value FROM karaoke_state WHERE key LIKE 'publicSong:%'").first("value");
   const first = await stored();

@@ -10,6 +10,8 @@ import {
 export class SpeechBudget extends DurableObject<{
   SPEECH_DAILY_LIMIT: string;
   SPEECH_ADMISSION_CONFIG?: string;
+  /** The day's total that an upgrade raised. Absent means the signed one. */
+  SPEECH_DAILY_UNITS?: string;
 }> {
   private admissionService?: CommunitySpeechAdmission;
   private admission() {
@@ -18,7 +20,12 @@ export class SpeechBudget extends DurableObject<{
       this.ctx.storage,
       parseSpeechAdmissionPolicy(this.env.SPEECH_ADMISSION_CONFIG),
       Date.now,
-      { allowLegacyWidening: false },
+      {
+        allowLegacyWidening: false,
+        ...(this.env.SPEECH_DAILY_UNITS === undefined
+          ? {}
+          : { dailyUnits: Number(this.env.SPEECH_DAILY_UNITS) }),
+      },
     ));
   }
   async reserve(input: SpeechReservationInput) {
