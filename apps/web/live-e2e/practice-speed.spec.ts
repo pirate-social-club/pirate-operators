@@ -142,6 +142,8 @@ async function serve(page: Page) {
   };
   await page.route(`${origin}/**`, async (route) => {
     const request = route.request(), path = new URL(request.url()).pathname, named = `${request.method()} ${path}`;
+    // The video itself is never there, and never fails either.
+    if (path.endsWith("/playback")) return;
     if (path.startsWith("/api/") || path.startsWith("/.well-known/")) {
       // A read left over from the cold run stays with that run.
       const { began, rows, out } = state, from = Date.now() - began;
@@ -467,7 +469,12 @@ test("a visitor who opens the wallet signed out and signs in at once sees it", a
     state.out = false;
     return route.fulfill({ json: { authenticated: true, csrf: "fixture-csrf" } });
   });
+  // The wallet is refused before the page knows that nobody is signed in.
   const refused = page.waitForResponse(`${origin}/api/rewards/wallet`);
+  await page.route(`${origin}/api/session`, async (route) => {
+    if (state.out) await refused;
+    return route.fallback();
+  });
   await page.goto(`${origin}/wallet`);
   expect((await refused).status()).toBe(401);
   await page.getByRole("main").getByRole("button", { name: /sign in/i }).first().click();
