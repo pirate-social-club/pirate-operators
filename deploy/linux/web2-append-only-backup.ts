@@ -648,6 +648,12 @@ export async function collectObjectStorageInventory(
   const relFiles = await collectRegularFilesSorted(objectsRoot);
   const inventory: ObjectInventoryRecord[] = [];
   const coveredBlobRelPaths = new Set<string>();
+  // The first file in sorted order with this blob's name.
+  const blobPaths = new Map<string, string>();
+  for (const relPath of relFiles) {
+    const blobId = /(?:^|\/)blobs\/([^/]+)$/.exec(relPath)?.[1];
+    if (blobId && !blobPaths.has(blobId)) blobPaths.set(blobId, relPath);
+  }
 
   // Inspect Miniflare/workerd R2 metadata SQLite databases (_mf_objects) so
   // mutable R2 metadata updates from post-upgrade writes (e.g. new Dance media
@@ -680,11 +686,7 @@ export async function collectObjectStorageInventory(
     for (const row of rows) {
       if (row.blob_id) {
         const blobRelPath =
-          relFiles.find(
-            (f) =>
-              f === `blobs/${row.blob_id}` ||
-              f.endsWith(`/blobs/${row.blob_id}`),
-          ) ?? `blobs/${row.blob_id}`;
+          blobPaths.get(row.blob_id) ?? `blobs/${row.blob_id}`;
         const blobFull = join(objectsRoot, blobRelPath);
         const bytes = await readFile(blobFull);
         coveredBlobRelPaths.add(blobRelPath);
