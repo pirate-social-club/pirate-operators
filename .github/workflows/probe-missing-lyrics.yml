@@ -1,0 +1,72 @@
+name: probe-missing-lyrics
+on:
+  push:
+    branches: [probe/missing-lyrics-20261224]
+permissions:
+  contents: read
+jobs:
+  root:
+    strategy:
+      fail-fast: false
+      matrix:
+        tests:
+          - test/missing-lyrics.test.ts test/community-release-api.test.ts test/song-operator-changes.test.ts test/managed-worker-bundle-pins.test.ts
+          - test/public-*.test.ts test/community-profile*.test.ts test/community-application.test.ts test/outdated-song-page.test.ts test/posted-*.test.ts test/dance-moving-head-index-refresh.test.ts
+          - test/telegram-*.test.ts test/linux-web2-telegram-launcher.test.ts
+          - test/web2-rewards-scope1*.test.ts test/web2-scheduled-*.test.ts test/manual-rewards-quicknet.test.ts test/dance-production-host-inputs.test.ts test/dance-verdict-return.test.ts test/dance-private-submission.test.ts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            apps/web/package-lock.json
+            apps/community-wizard/package-lock.json
+      - uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.9.0
+      - run: |
+          npm ci --ignore-scripts & a=$!
+          npm ci --ignore-scripts --prefix apps/web & b=$!
+          npm ci --ignore-scripts --prefix apps/community-wizard & c=$!
+          wait $a; wait $b; wait $c
+          forge build
+          npm run build --prefix apps/community-wizard
+          harness/ci/install-caddy.sh
+          harness/ci/install-ci-deps.sh resolve-keys --profile ffmpeg
+      - run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy ffmpeg
+      - env:
+          TEST_SHARD: 1/1
+        run: |
+          sudo --preserve-env=PATH,HOME,TEST_SHARD,PIRATE_CADDY_BINARY,PIRATE_CADDY_SHA256 unshare --net bash -c '
+            set -euo pipefail
+            ip link set lo up
+            TMPDIR="$(mktemp -d)"
+            PIRATE_TEST_RUN_PARENT="$(mktemp -d /run/pirate-root-tests.XXXXXXXX)"
+            export TMPDIR PIRATE_TEST_RUN_PARENT
+            node --test --test-concurrency=2 ${{ matrix.tests }}
+          '
+  types:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - run: |
+          npm ci --ignore-scripts & a=$!
+          npm ci --ignore-scripts --prefix apps/web & b=$!
+          npm ci --ignore-scripts --prefix apps/community-wizard & c=$!
+          wait $a; wait $b; wait $c
+          npx tsc --noEmit
+          cd apps/community-wizard
+          node_modules/.bin/tsc --noEmit
+          cd ../web
+          npm run typecheck
