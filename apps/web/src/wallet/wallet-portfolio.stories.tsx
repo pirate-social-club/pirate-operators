@@ -246,7 +246,7 @@ export const ClaimFailureRetry: Story = {
     );
     await claimWin(canvasElement);
     await expect(
-      await canvas.findByText("Waiting to be paid. Payments go out daily."),
+      await canvas.findByText("Waiting to be paid. The community pays each prize by hand."),
     ).toBeVisible();
   },
 };

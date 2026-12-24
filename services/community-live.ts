@@ -9,7 +9,7 @@ import { readPaidLiveBatch } from "./community-live-writer.ts";
 import {
   checkedPurchase, type LiveOrderShortfall, type LiveStartAdmission, type PurchaseBinding,
 } from "./community-live-start.ts";
-import { mediaRoom, readMediaDisk } from "../packages/community-media/room.ts";
+import { readMediaDisk } from "../packages/community-media/room.ts";
 import { publicReport } from "../packages/community/public-report.ts";
 import { captureExpired, interruptionAt, segmentTiming, LIVE_GRACE_MS, LIVE_SILENCE_MS, type HostCapture } from "./community-live-health.ts";
 import {
@@ -62,7 +62,7 @@ async function requireLiveRoom(env: LiveEnv, origin: string) {
   const disk = await readMediaDisk(env.COMMUNITY_PIN_SERVICE, origin);
   insist(disk && !disk.writerUnknown, "live_disk_unknown", 503);
   // A writer on this server has its own disk, and a live needs room on both.
-  insist(disk.bytes >= LIVE_ROOM && !disk.writerFull, "live_disk_full", 503);
+  insist(disk.uploads >= LIVE_ROOM && !disk.writerFull, "live_disk_full", 503);
 }
 /** A paid one needs less, and starts without an answer too. A refusal says how much is missing and how long it can wait. */
 async function requireStartRoom(env: LiveEnv, origin: string, startByMs: number) {
@@ -1574,12 +1574,12 @@ export async function communityLiveApi(
     insist(Number.isSafeInteger(length) && length > 0 && length <= 16 * 1024 * 1024, "invalid_live_media", 400);
     // The page sends a refused segment again for 20 seconds. Only new segments are refused: the
     // playlist, End and the replay still fit into the reserve.
-    const [body, room] = await Promise.all([
+    const [body, disk] = await Promise.all([
       request.arrayBuffer(),
-      path.startsWith("segment-") ? mediaRoom(env.COMMUNITY_PIN_SERVICE, context.origin) : undefined,
+      path.startsWith("segment-") ? readMediaDisk(env.COMMUNITY_PIN_SERVICE, context.origin) : undefined,
     ]);
     insist(body.byteLength === length, "invalid_live_media", 400);
-    insist(room === undefined || room >= length, "live_disk_full", 507);
+    insist(disk === undefined || disk.bytes >= length, "live_disk_full", 507);
     const uploadTransport = broadcastTransport(stored, configuredTransport);
     const captureHeader = Number(request.headers.get("x-live-capture-completed-at-ms"));
     const captureCompletedAtMs = Number.isSafeInteger(captureHeader) && captureHeader > 0 ? captureHeader : undefined;

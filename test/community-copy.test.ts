@@ -17,6 +17,7 @@ import { signRecord } from "../deploy/linux/installed-records.ts";
 import { createRedirectLeaf } from "../deploy/linux/web2-host-keys.ts";
 import type { Web2RuntimeBindingPolicy } from "../deploy/linux/web2-runtime-binding.ts";
 import { createKey, openCopy, pull, runCopyCommand } from "../harness/community-copy.ts";
+import { privateKeyToAccount } from "viem/accounts";
 import { siteAddresses, siteIssuer, siteKeys } from "./fixtures/site-keys.ts";
 
 const SITE = "community-example";
@@ -637,6 +638,29 @@ test("no copy with a key that a return would refuse", async t => {
     await put(folder, { [path]: KEPT[path] ?? "a".repeat(64) });
   }
   assert.deepEqual(await notComplete(), []);
+});
+
+// Ways to fail: a drawing key that a return refuses, or one of another wallet, goes into a
+// copy that is called good; a good key is refused; the refusal shows the key.
+test("no copy with a drawing key that does not open or belongs to another wallet", async t => {
+  const { folder } = await smallSite(t);
+  const path = "keys/drawing/drawing.hex", good = siteKeys["state/inputs/operator.hex"]!, other = siteKeys["state/inputs/publisher.hex"]!;
+  const policy = policyFiles({ graph: {}, privatePracticeTemplate: { rewards: {
+    drawingKeyFile: join(folder, path), profile: { drawingWallet: privateKeyToAccount(good as `0x${string}`).address } } } } as unknown as Web2RuntimeBindingPolicy);
+  let tries = 0;
+  const attempt = async (text: string) => {
+    const place = join(folder, `drawing-${tries++}`);
+    await mkdir(place);
+    await put(folder, { [path]: text });
+    return copyAndOpen(folder, roomy, policy, place);
+  };
+  for (const text of ["", "key", good.slice(0, -1), good + "\n", "0x" + "0".repeat(64), other])
+    await assert.rejects(attempt(text), (error: Error & { detail?: unknown }) => {
+      assert.deepEqual([error.message, error.detail], ["copy_key_damaged", { path }]);
+      return true;
+    });
+  const { opened } = await attempt(good);
+  assert.equal(await readFile(join(opened, path), "utf8"), good);
 });
 
 // Ways to fail: a payment whose Live can no longer start is not told; an unpaid order,

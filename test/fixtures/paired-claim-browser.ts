@@ -113,7 +113,7 @@ export async function claimBrowserReward(input: {
     }
     async function claimed() {
       await visible("Claimed");
-      await visible("Waiting to be paid. Payments go out daily.");
+      await visible("Waiting to be paid. The community pays each prize by hand.");
       assert.equal(await button.count(), 0);
       assert.ok(page.url() === wallet && claims === 2 && intents === 1 && blocked === 0);
     }
