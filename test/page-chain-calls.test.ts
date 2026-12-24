@@ -57,9 +57,11 @@ test("the chain calls of each request that a page makes", { timeout: 300_000 }, 
       };
     },
     get = (path: string, cookie = owner.cookie) => count(() => f.application.fetch(path, { headers: { cookie } })),
-    newBlock = () => f.chain.rpc("anvil_mine", ["0x1", "0x0"]),
-    wait = (ms: number) => new Promise((done) => setTimeout(done, ms));
+    newBlock = () => f.chain.rpc("anvil_mine", ["0x1", "0x0"]);
 
+  // The chain made a block every second until here, and one between two requests
+  // is rightly proved from the start. Now only this test makes blocks.
+  await f.chain.rpc("evm_setAutomine", [true]);
   // What one complete proof costs here, by a request that keeps nothing.
   await newBlock();
   const complete = await get("/.well-known/pirate-community.json");
@@ -149,13 +151,19 @@ test("the chain calls of each request that a page makes", { timeout: 300_000 }, 
   });
 
   await t.test("another block of the same height is proved from the start", async () => {
-    const before = await f.chain.rpc("evm_snapshot", []);
+    const before = await f.chain.rpc("evm_snapshot", []),
+      safe = async () => (await f.chain.rpc("eth_getBlockByNumber", ["safe", false])) as { number: string; hash: string };
     await f.chain.rpc("anvil_mine", ["0x40", "0x0"]);
+    const old = await safe();
     assert.ok((await get("/api/capabilities")).receipts > 0);
     assert.equal((await get("/api/capabilities")).receipts, 0);
     await f.chain.rpc("evm_revert", [before as string]);
-    await wait(1_100);
+    // On a still chain the same blocks would come again.
+    await f.chain.rpc("anvil_setCoinbase", ["0x00000000000000000000000000000000000000aa"]);
     await f.chain.rpc("anvil_mine", ["0x40", "0x0"]);
+    const now = await safe();
+    assert.equal(now.number, old.number);
+    assert.notEqual(now.hash, old.hash);
     assert.ok((await get("/api/capabilities")).receipts > 0);
   });
 
