@@ -227,12 +227,14 @@ export function SongState(props: { mark: SongMark; title: string; detail: string
 }
 
 /** The page around a song's state. On a phone it is full screen, with its button at
- * the bottom; on a computer the mark stands at one height, with its button below. */
+ * the bottom; on a computer the mark stands at one height, with its button below.
+ * One that takes the whole page stands in its middle. */
 export function SongStateFrame(props: {
   closeLabel: string;
   onClose: () => void;
   /** Files are on their way, so no other kind of post is offered. */
   uploading?: boolean;
+  wholePage?: boolean;
   action?: JSX.Element;
   children: JSX.Element;
 }): JSX.Element {
@@ -254,7 +256,7 @@ export function SongStateFrame(props: {
             <PostPageHead kind="song" />
           </Show>
           <div class="absolute end-0 top-0">{close()}</div>
-          <div class="flex min-h-[28rem] flex-col items-center gap-6 pt-32">
+          <div class={`flex flex-col items-center gap-6 ${props.wholePage ? "min-h-[calc(100dvh-4rem)] justify-center" : "min-h-[28rem] pt-32"}`}>
             {body()}
             <Show when={action()}>
               <div class="[&>*]:w-auto [&>*]:min-w-32">{action()}</div>

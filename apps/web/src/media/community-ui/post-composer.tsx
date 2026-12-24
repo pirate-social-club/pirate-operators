@@ -142,6 +142,7 @@ export function CommunitySongComposer(props: CommunitySongComposerProps) {
     const words = uploadFailedCatalog(), attrs = liveStatusLocaleAttrs(liveStatusLocale());
     return (
       <SongStateFrame
+        wholePage
         closeLabel="Close composer"
         onClose={() => props.onClose?.()}
         action={

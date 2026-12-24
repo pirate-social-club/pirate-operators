@@ -249,8 +249,13 @@ export const UploadFailed: Story = {
     const canvas = await post(canvasElement);
     await expect(await canvas.findByRole("heading", { name: "Couldn’t upload your song" })).toBeVisible();
     await expect(canvas.getByText("Nothing you added is lost.")).toBeVisible();
-    await expect(await canvas.findByRole("button", { name: "Try again" })).toBeEnabled();
+    const again = await canvas.findByRole("button", { name: "Try again" });
+    await expect(again).toBeEnabled();
     await expect(canvas.queryByRole("button", { name: "Post" })).toBeNull();
+    // In the middle of the page. A phone keeps its buttons at the bottom.
+    const alert = canvas.getByRole("alert").getBoundingClientRect();
+    const end = matchMedia("(min-width: 48rem)").matches ? again.getBoundingClientRect().bottom : alert.bottom;
+    await expect(Math.abs((alert.top + end) / 2 - innerHeight / 2)).toBeLessThan(48);
   },
 };
 

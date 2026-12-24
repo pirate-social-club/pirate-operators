@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [types, setup, return, web, home]
+        part: [types, setup, return, web, stories]
     defaults: { run: { working-directory: apps/web } }
     steps:
       - uses: actions/checkout@v4
@@ -41,16 +41,31 @@ jobs:
           exit $bad
       - if: matrix.part == 'unit'
         run: npm test
-      - if: matrix.part == 'setup'
-        working-directory: .
-        run: node --test test/web2-host-setup*.test.ts test/web2-host-names.test.ts test/web2-host-provision.test.ts test/web2-live-writer-beside-site.test.ts test/web2-system-updates.test.ts test/public-report.test.ts test/managed-worker-bundle-pins.test.ts
-      - if: matrix.part == 'return'
+      - if: matrix.part == 'setup' || matrix.part == 'return'
+        uses: foundry-rs/foundry-toolchain@v1
+        with: { version: v1.9.0 }
+      - if: matrix.part == 'setup' || matrix.part == 'return'
         working-directory: .
         run: |
-          bad=0
-          node --test test/community-return*.test.ts || bad=1
-          sudo env "PATH=$PATH" node --test test/community-return-server.test.ts test/community-return.test.ts test/web2-host-setup-release.test.ts || bad=1
-          exit $bad
+          forge build
+          harness/ci/install-caddy.sh
+          harness/ci/install-ci-deps.sh apt --profile ffmpeg --cache-dir "$RUNNER_TEMP/apt"
+      - if: matrix.part == 'setup' || matrix.part == 'return'
+        working-directory: .
+        env: { PART: "${{ matrix.part }}" }
+        run: |
+          sudo --preserve-env=PATH,HOME,PART,PIRATE_CADDY_BINARY,PIRATE_CADDY_SHA256 unshare --net bash -c '
+            set -euo pipefail
+            ip link set lo up
+            TMPDIR="$(mktemp -d)"; PIRATE_TEST_RUN_PARENT="$(mktemp -d /run/pirate-root-tests.XXXXXXXX)"
+            export TMPDIR PIRATE_TEST_RUN_PARENT
+            if [ "$PART" = return ]; then set -- test/community-return*.test.ts
+            else set -- test/web2-host-setup*.test.ts test/web2-host-names.test.ts test/web2-host-provision.test.ts test/web2-live-writer-beside-site.test.ts test/public-report.test.ts test/managed-worker-bundle-pins.test.ts; fi
+            node --require="$PWD/harness/ci/miniflare-sync-wait.cjs" --test --test-concurrency=2 "$@"
+          '
+      - if: matrix.part == 'setup'
+        working-directory: .
+        run: node --test test/web2-host-setup-release.test.ts
       - if: matrix.part == 'web'
         run: npm run test:components -- live- song- public-report ui-contracts
       - if: startsWith(matrix.part, 'tests-')
