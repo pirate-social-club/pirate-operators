@@ -194,6 +194,33 @@ test("only signing out makes the next sign-in ask about the wallet's account", a
   await isAsked();
 });
 
+// A second tab can ask who is signed in just before Sign out and hear it after.
+// Way to fail: that late answer puts the address back, and nobody is asked.
+test("a session read answered after signing out does not bring the account back", async ({ page }) => {
+  const state = await serveAccounts(page);
+  const kept = (tab: Page) => tab.evaluate(() => localStorage.getItem("last-sign-in"));
+  await page.goto(new URL(state.url).origin + "/#/");
+  await signIn(page);
+  expect(await kept(page)).toBe(accounts.first);
+  state.walletStaysConnected();
+  await openSettings(page);
+
+  const tab = await state.secondTab();
+  const read = state.holdSessionReply();
+  // Asked only once the page has taken the session in.
+  const takenIn = tab.waitForRequest((request) => new URL(request.url()).pathname === "/api/profile/owner");
+  await tab.goto(new URL(state.url).origin + "/#/account");
+  await read.begun;
+  await page.getByRole("button", { name: "Sign out", exact: true }).click();
+  await expect.poll(() => kept(page)).not.toBe(accounts.first);
+  read.release();
+  await takenIn;
+
+  expect(await kept(tab)).not.toBe(accounts.first);
+  await page.getByRole("button", { name: "Sign in", exact: true }).first().click();
+  await expect(page.getByRole("dialog", { name: "Sign in" }).getByText("0xa1a1…a1a1", { exact: true })).toBeVisible();
+});
+
 test("a temporary sign-out response keeps the current lesson and its link", async ({
   page,
 }) => {
