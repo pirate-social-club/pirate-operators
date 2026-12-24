@@ -669,6 +669,43 @@ test("a stalled linked lesson can resume without starting a second lesson", asyn
   }
 });
 
+// Study's one request on a connection that hangs. Ways this can fail: the page
+// loads for ever; Try again asks for something else, so that two lessons start.
+for (const open of [true, false])
+  test(`a stalled ${open ? "return to an open lesson" : "start of a new lesson"} can be tried again, for one lesson`, async ({ page }) => {
+    test.setTimeout(50_000);
+    const fixture = await serveLearningEntry(page, "web2-private"),
+      url = `${origin}/?study=${fixture.postId}#/songs`;
+    if (open) {
+      await page.goto(url);
+      await readyStudy(page);
+      await page.goto("about:blank");
+    }
+    const asked: unknown[] = [];
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    await page.route(origin + "/api/study/lessons", async (route) => {
+      if (route.request().method() !== "POST") return route.fallback();
+      asked.push(route.request().postDataJSON());
+      if (asked.length > 1) return route.fallback();
+      await held;
+      await route.abort().catch(() => undefined);
+    });
+    try {
+      await page.goto(url);
+      const retry = page.getByRole("button", { name: /^(try again|retry)$/i });
+      await expect(retry).toBeVisible({ timeout: 33_000 });
+      expect(fixture.counts.starts).toBe(open ? 1 : 0);
+      await retry.click();
+      await readyStudy(page);
+      expect(asked).toHaveLength(2);
+      expect(asked[1]).toEqual(asked[0]);
+      expect(fixture.counts.starts).toBe(1);
+    } finally {
+      release();
+    }
+  });
+
 // After a return of the community the server can refuse a stored lesson for ever.
 // Ways this can fail: the page only offers to try again; it takes away the lesson
 // without a word; the new lesson is refused because the old one cannot be closed; a

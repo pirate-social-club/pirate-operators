@@ -437,7 +437,15 @@ test(
       assert.equal(await count(), 2);
 
       await json(await f.post(path(id) + "/abandon", {}, auth));
-      const next = await json<StudyLesson>(await enter(auth));
+      // The page repeats exactly this request when the answer does not come.
+      const original = { requestId: crypto.randomUUID(), song, resume: true },
+        repeat = async () =>
+          json<StudyLesson>(await f.post("/api/study/lessons", original, auth));
+      const [next, beside] = await Promise.all([repeat(), repeat()]);
+      assert.deepEqual(
+        [beside!.lessonId, (await repeat()).lessonId],
+        [next!.lessonId, next!.lessonId],
+      );
       assert.notEqual(next.lessonId, id);
       assert.equal(next.status, "active");
       assert.equal(await count(), 3);
