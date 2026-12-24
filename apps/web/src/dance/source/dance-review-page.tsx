@@ -647,6 +647,7 @@ export function DanceReviewPage(props: {
           <Show when={phase() === "anonymous"}>
             <div class="flex flex-1 flex-col items-center justify-center px-4 py-12">
               <ErrorState
+                centered
                 title="Sign in to view your recording."
                 primaryAction={
                   props.onSignIn
@@ -657,7 +658,7 @@ export function DanceReviewPage(props: {
             </div>
           </Show>
           <Show when={phase() === "error" || sendUnknown()}>
-            <div class="flex flex-1 flex-col items-center justify-center gap-4 px-4 py-12 text-center">
+            <div class={expired() ? "flex flex-1 flex-col items-center justify-center gap-4 px-4 py-12 text-center" : "flex flex-1 flex-col"}>
               <Show
                 when={!expired()}
                 fallback={
@@ -681,6 +682,7 @@ export function DanceReviewPage(props: {
                   </>
                 }
               >
+                <div class="flex flex-1 flex-col items-center justify-center px-4 py-12">
                 <ErrorState
                   title={sendUnknown() ? "Couldn’t confirm it was sent" : "Couldn’t check your dance"}
                   description={
@@ -692,14 +694,15 @@ export function DanceReviewPage(props: {
                   error
                   centered
                 />
-                <div class="flex w-full max-w-xs flex-col gap-2">
+                </div>
+                <div class="flex flex-col gap-3 border-t border-border-soft px-4 pb-[max(1rem,env(safe-area-inset-bottom))] pt-3 md:px-0 md:pb-0 md:pt-5">
                   <Show
                     when={!sendUnknown()}
-                    fallback={<Button onClick={() => void load(true)}>Continue</Button>}
+                    fallback={<Button class="h-12 w-full rounded-xl" onClick={() => void load(true)}>Continue</Button>}
                   >
-                    <Button variant={resumable() ? "secondary" : "default"} onClick={() => void load(false)}>Check again</Button>
-                    <Show when={resumable()}><Button onClick={() => void load(true)}>Resume submission</Button></Show>
-                    <Button variant="secondary" onClick={provided.onBack}>Back to dance</Button>
+                    <Button class="h-12 w-full rounded-xl" variant={resumable() ? "secondary" : "default"} onClick={() => void load(false)}>Check again</Button>
+                    <Show when={resumable()}><Button class="h-12 w-full rounded-xl" onClick={() => void load(true)}>Resume submission</Button></Show>
+                    <Button class="h-12 w-full rounded-xl" variant="secondary" onClick={provided.onBack}>Back to dance</Button>
                   </Show>
                 </div>
               </Show>
@@ -713,7 +716,7 @@ export function DanceReviewPage(props: {
                   return iconKind === "clock" ? (
                     <svg aria-hidden="true" width="56" height="56" viewBox="0 0 56 56" class="text-muted-foreground"><circle cx="28" cy="28" r="24" fill="none" stroke="currentColor" stroke-width="4" /><path d="M28 15V28H38" fill="none" stroke="currentColor" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" /></svg>
                   ) : (
-                    <StatusGlyph kind={iconKind} />
+                    <StatusGlyph kind={iconKind} size="page" />
                   );
                 })()}
                 <div class="flex flex-col items-center gap-1">
@@ -840,7 +843,9 @@ export function DanceReviewPage(props: {
           class={
             fullMedia()
               ? "relative z-20 mt-auto flex flex-col gap-3 px-4 pb-[max(1rem,env(safe-area-inset-bottom))] pt-3"
-              : "relative z-20 mt-auto flex flex-col gap-3 border-t border-border-soft px-4 pb-[max(1rem,env(safe-area-inset-bottom))] pt-3 md:px-0 md:pb-0 md:pt-5"
+              : !shown() && !footerNotice()
+                ? "hidden"
+                : "relative z-20 mt-auto flex flex-col gap-3 border-t border-border-soft px-4 pb-[max(1rem,env(safe-area-inset-bottom))] pt-3 md:px-0 md:pb-0 md:pt-5"
           }
         >
           <Show when={(fullMedia() || !shown() || waits()) && footerNotice()}><p role="status" class="rounded-xl bg-background/95 p-3 text-sm">{notice()}</p></Show>
@@ -859,7 +864,7 @@ export function DanceReviewPage(props: {
                   class={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full border border-border transition-colors ${showPubliclyIfPassed() ? "bg-primary" : "bg-muted"}`}
                 >
                   <span
-                    class={`inline-block size-5 rounded-full bg-background transition-transform ${showPubliclyIfPassed() ? "translate-x-6" : "translate-x-1"}`}
+                    class={`inline-block size-5 rounded-full bg-foreground transition-transform ${showPubliclyIfPassed() ? "translate-x-6" : "translate-x-1"}`}
                   />
                 </button>
               </label>
@@ -901,7 +906,7 @@ export function DanceReviewPage(props: {
                       class={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full border border-border transition-colors ${currentChoice() ? "bg-primary" : "bg-muted"}`}
                     >
                       <span
-                        class={`inline-block size-5 rounded-full bg-background transition-transform ${currentChoice() ? "translate-x-6" : "translate-x-1"}`}
+                        class={`inline-block size-5 rounded-full bg-foreground transition-transform ${currentChoice() ? "translate-x-6" : "translate-x-1"}`}
                       />
                     </button>
                   </label>
@@ -933,7 +938,7 @@ export function DanceReviewPage(props: {
                   class={
                     fullMedia() || privatePractice()
                       ? "h-12 w-full rounded-xl"
-                      : "h-12 w-full rounded-xl md:w-auto md:px-6"
+                      : "h-12 w-full rounded-xl max-md:order-first md:w-auto md:px-6"
                   }
                   variant={fullMedia() || privatePractice() ? "secondary" : "default"}
                   disabled={privatePractice() && busy()}
