@@ -347,7 +347,8 @@ test("an object whose file is missing on the server is named, and the rest is co
   assert.deepEqual(await media(join(opened, "state")), kept);
 });
 
-for (const upload of [false, true]) test(`a community without media can be copied${upload ? ", also when its first upload comes meanwhile" : ""}`, { timeout: 120_000 }, async t => {
+// Round 2 asks for the free room between its look at the folders and the moment that it holds.
+for (const upload of [0, 1, 2]) test(`a community without media can be copied${["", ", also when its first upload comes meanwhile", ", also when its first upload comes just before the site is held"][upload]}`, { timeout: 120_000 }, async t => {
   const folder = await realpath(await mkdtemp(join(tmpdir(), "community-copy-")));
   t.after(() => rm(folder, { recursive: true, force: true }));
   await put(folder, KEPT);
@@ -355,9 +356,9 @@ for (const upload of [false, true]) test(`a community without media can be copie
   t.after(() => live.dispose());
   await call(live, "/begin?empty");
   // The free room is asked for after the first look at the folders.
-  let uploads = 0;
+  let asked = 0;
   const { opened, done } = await copyAndOpen(folder, async () => {
-    if (upload && !uploads++) await call(live, "/media?n=1");
+    if (++asked === upload) await call(live, "/media?n=1");
     return { device: 1, free: 2 ** 50 };
   });
   const returned = site(join(opened, "state"));

@@ -274,6 +274,8 @@ export async function writeCommunityCopy(input: {
           }
           continue;
         }
+        // A store that the site made since the scan is not held, and nothing here would name its objects.
+        if ((await scan()).databases.some(row => !databases.some(one => one.path === row.path))) continue;
         // The one moment. What the site removes from here on stays readable.
         for (const id of wanted) {
           const blob = await openBlob(blobFolders, id);
