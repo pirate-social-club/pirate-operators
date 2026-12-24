@@ -163,7 +163,8 @@ function PaidLiveHost(props: HostProps) {
     if (!waiting) return;
     const checks = checkUntilAnswered({
       async ask() {
-        await recover();
+        await recover().catch(error => { if (sessionEnded(error)) setSignedOut(true); throw error; });
+        setSignedOut(false);
         return !!untrack(reservation) || !!untrack(capture);
       },
       justAsked: true, patienceMs: 5 * 60_000, onQuiet: () => {},
@@ -246,7 +247,8 @@ function PaidLiveHost(props: HostProps) {
       </Match>
       <Match when={invitation()}>
         {invite => <PayFrame locale={locale} onClose={props.onClose}
-          screen={{ title: words.whoPays, detail: words.invite, rows: [[words.stream, title().trim()]] }}
+          screen={{ title: words.whoPays, detail: words.invite, rows: [[words.stream, title().trim()]],
+            button: signedOut() && props.signIn ? { label: words.signIn, press: props.signIn } : undefined }}
           extra={<>
             <Show when={captureNotice()}><p class="text-center text-muted-foreground">{captureNotice()}</p></Show>
             <CopyLink route="live-invite" handle={invite()}
