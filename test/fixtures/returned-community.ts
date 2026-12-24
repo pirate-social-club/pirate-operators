@@ -14,7 +14,7 @@ import { writeCommunityCopy } from "../../deploy/linux/community-copy.ts";
 import { readPublicKey } from "../../deploy/linux/community-copy-format.ts";
 import type { ReturnMigrationPlan } from "../../deploy/linux/community-return-plan.ts";
 import { selectWeb2PrivateDance, validateWeb2SchemaPlan } from "../../deploy/linux/web2-initialization.ts";
-import { canonicalDigest, canonicalPublicKeyIdentity, type TrustAnchor } from "../../deploy/linux/installed-records.ts";
+import { canonicalDigest, canonicalPublicKeyIdentity, signRecord, type TrustAnchor } from "../../deploy/linux/installed-records.ts";
 import { permitHostReturn, placeHostReturn } from "../../deploy/linux/web2-host-return.ts";
 import type { Web2RuntimeBindingPolicy } from "../../deploy/linux/web2-runtime-binding.ts";
 import { createKey, openCopy } from "../../harness/community-copy.ts";
@@ -68,6 +68,8 @@ export async function returnToNewServer(site: {
     issuerDigest: canonicalPublicKeyIdentity(site.trust) });
   await put(lost("setup/public/identities.json"), { hostname: site.hostname, addresses: site.addresses });
   await put(lost("setup/public/host-0123456789abcdef/provision.json"), { dns: { serverIpv4: "127.0.0.4" }, rpcTransportUrl: site.rpcUrl });
+  await put(lost("state/service/service-secrets/backend.json"), { bindingPolicy: signRecord(policy, site.trust,
+    await readFile(lost("keys/issuer/issuer-ed25519.pkcs8.der"))) });
 
   const { privateKey, publicKey } = await createKey(join(root, "copy-key")), copy = join(root, "a.copy"), opened = join(root, "opened");
   const written = await writeCommunityCopy({ site: policy.installationId, publicKey: readPublicKey(await readFile(publicKey)),
