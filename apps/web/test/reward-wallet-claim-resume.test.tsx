@@ -951,7 +951,7 @@ describe("Wallet claim expiry and opening-state recovery", () => {
     }
   });
 
-  test("state === 'opening' with null launch_url from intent() or poll() says that Very didn’t open, stops polling and leaves a clean /wallet", async () => {
+  test("state === 'opening' with null launch_url from intent() or poll() says that no code came, stops polling and leaves a clean /wallet", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     let intentCalls = 0;
     let pollCalls = 0;
@@ -1024,7 +1024,7 @@ describe("Wallet claim expiry and opening-state recovery", () => {
 
     await vi.waitFor(() => {
       expect(document.body.querySelector('[role="dialog"]')?.textContent).toBe(
-        "The app didn’t openOpen Very.org appCancel",
+        "Couldn’t load the codeOpen Very.org appDownload app",
       );
     });
     expect(location.pathname + location.search).toBe("/wallet");
@@ -1063,7 +1063,7 @@ describe("Wallet claim expiry and opening-state recovery", () => {
     await vi.advanceTimersByTimeAsync(3000);
     await vi.waitFor(() => {
       expect(document.body.querySelector('[role="dialog"]')?.textContent).toBe(
-        "The app didn’t openOpen Very.org appCancel",
+        "Couldn’t load the codeOpen Very.org appDownload app",
       );
     });
     expect(location.pathname + location.search).toBe("/wallet");

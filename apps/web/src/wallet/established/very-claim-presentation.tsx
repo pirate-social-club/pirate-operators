@@ -58,7 +58,7 @@ export function safeVerifierLaunchUrl(
   }
 }
 
-/** Why the check stopped. `noCode`: no code came, so Very could not open.
+/** Why the check stopped. `noCode`: no code came to open or to show.
  * `tooSoon`: the account has to wait, and the check goes on by itself. */
 export type ScanProblem = "unchecked" | "timedOut" | "linked" | "noCode" | "tooSoon";
 
@@ -237,9 +237,7 @@ export function VeryClaimPrompt(props: GetAppProps & {
       case "unchecked":
         return { step: "unchecked", mark: "failed", title: "unchecked", action: "tryAgain" };
       case "noCode":
-        return phone
-          ? { step: "noCode", mark: "warning", title: "notOpened", action: "openVery" }
-          : { step: "noCode", mark: "warning", title: "codeUnavailable", action: "newCode" };
+        return { step: "noCode", mark: "warning", title: "codeUnavailable", action: phone ? "openVery" : "newCode" };
       case "tooSoon":
         return { step: "refused", mark: "late", title: "title" };
     }
@@ -298,7 +296,7 @@ export function VeryClaimPrompt(props: GetAppProps & {
             {t("cancel")}
           </Button>
         }>
-          <Match when={view().step === "start"}>
+          <Match when={view().step === "start" || (phone && view().step === "noCode")}>
             <StoreLink locale={locale()} onGetApp={props.onGetApp} />
           </Match>
           <Match when={view().step === "code"}>

@@ -350,7 +350,7 @@ export const ClaimOpeningRecovery: Story = {
     const phone = deviceRunsVerifierApp();
     const sheet = within(
       await within(canvasElement.ownerDocument.body).findByRole("dialog", {
-        name: phone ? "The app didn’t open" : "Couldn’t load the code",
+        name: "Couldn’t load the code",
       }),
     );
     await expect(

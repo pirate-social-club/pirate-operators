@@ -858,7 +858,7 @@ for (const [label, deviceTest, touchPoints] of [
 
 for (const [label, deviceTest, ended, again] of [
   ["desktop", test, "Couldn’t load the code", "New code"],
-  ["iPhone", iphoneTest, "The app didn’t open", "Open Very.org app"],
+  ["iPhone", iphoneTest, "Couldn’t load the code", "Open Very.org app"],
 ] as const) {
   deviceTest(`${label} code request that hangs can be cancelled, and ends after 20 seconds with ${again}`, async ({
     page,
@@ -1064,7 +1064,7 @@ iphoneTest("410 reward_credit_expired during verification stops polling, drops e
   expect(pageErrors).toEqual([]);
 });
 
-iphoneTest("opening intent with null launch_url stops polling, says that the app didn’t open, and restores /wallet with zero page errors", async ({
+iphoneTest("opening intent with null launch_url stops polling, says that the code didn’t load, and restores /wallet with zero page errors", async ({
   page,
 }) => {
   await page.setViewportSize({ width: 390, height: 844 });
@@ -1077,7 +1077,7 @@ iphoneTest("opening intent with null launch_url stops polling, says that the app
 
   await claimWin(page);
   await page.getByRole("button", { name: "Open Very.org app", exact: true }).click();
-  const sheet = page.getByRole("dialog", { name: "The app didn’t open" });
+  const sheet = page.getByRole("dialog", { name: "Couldn’t load the code" });
   await expect(sheet.getByRole("button", { name: "Open Very.org app", exact: true })).toBeEnabled();
   expect(new URL(page.url()).pathname + new URL(page.url()).search).toBe(
     "/wallet",

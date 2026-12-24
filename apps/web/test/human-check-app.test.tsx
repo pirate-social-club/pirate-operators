@@ -7,7 +7,8 @@
 //    dropped the page and loaded it again;
 // 4. the next tap opens the dead code instead of asking for a new one;
 // 5. on a computer the code of a store goes away by itself, or leads back to a dead scan;
-// 6. a state has no way out, or its cross is named in the wrong language.
+// 6. a phone that gets no code says that the app is missing, or offers no way to it;
+// 7. a state has no way out, or its cross is named in the wrong language.
 import { render } from "@solidjs/web";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { LiveRewardWallet } from "../src/live/rewards.tsx";
@@ -212,6 +213,29 @@ test("a code that ends while the member scans is still said", async () => {
   await press("Open Very.org app");
   await vi.advanceTimersByTimeAsync(CODE_LIFE + 5_000);
   await says("Scan timed out");
+});
+
+test("a phone that gets no code says so, leads to its store, and starts again", async () => {
+  clock();
+  device(ANDROID, 5);
+  const f = server();
+  let fails = true;
+  const intent = f.data.intent;
+  await claim(wallet({
+    ...f.data,
+    intent: async () => fails
+      ? { intent_id: "intent-none", state: "opening" as never, expires_at: Date.now() + CODE_LIFE, launch_url: null }
+      : intent(),
+  }));
+  await press("Open Very.org app");
+  await vi.waitFor(() => expect(sheet()?.textContent).toBe("Couldn’t load the codeOpen Very.org appDownload app"));
+  await press("Download app");
+  await says("Scan your palmYou must prove you’re a unique human.");
+  expect(followed).toEqual([GOOGLE_PLAY]);
+  fails = false;
+  await press("Open Very.org app");
+  await says("Waiting for Very.org");
+  expect(followed).toEqual([GOOGLE_PLAY, "veros://verify?sessionId=intent-code-1"]);
 });
 
 test("a computer shows the code of each store until the member comes back, then the same scan or a new one", async () => {

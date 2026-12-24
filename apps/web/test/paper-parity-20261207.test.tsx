@@ -862,7 +862,7 @@ describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2X
       try {
         const { wallet, requests, sheet } = await heldCode();
         await vi.advanceTimersByTimeAsync(18_000);
-        const ended = phone ? "The app didn’t open" : "Couldn’t load the code";
+        const ended = "Couldn’t load the code";
         expect(sheet.textContent).not.toContain(ended);
         expect(requests[0]!.signal?.aborted).toBe(false);
         await vi.advanceTimersByTimeAsync(2_000);

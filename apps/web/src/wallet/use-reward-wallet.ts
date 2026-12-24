@@ -1039,6 +1039,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     getApp(store: VerifierAppStore) {
       if (!active()) return;
       markFetchingApp(store);
+      setScanProblem(null);
       setVerifierOpened(false);
       setNotOpened(false);
       setFailedPolls(0);
