@@ -133,9 +133,12 @@ export function createStudyClient(
   async function call(path: string, init: RequestInit = {}) {
     if (active?.() === false) throw new Error("Study was closed.");
     assertOwner();
+    // Opening Study may take only so long, a new lesson too: its repeat is the
+    // same request, for which the server has one lesson.
+    const opens = !path || (init.method ?? "GET") === "GET";
     const response = await fetch("/api/study/lessons" + path, {
       ...init,
-      signal: (init.method ?? "GET") === "GET" ? practiceReadSignal(init.signal) : init.signal,
+      signal: opens ? practiceReadSignal(init.signal) : init.signal,
       credentials: "same-origin",
       headers: {
         ...init.headers,
