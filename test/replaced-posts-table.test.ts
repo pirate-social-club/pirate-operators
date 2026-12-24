@@ -55,8 +55,8 @@ type Video = {
 };
 const replayOf = (operation: Operation): Replay => JSON.parse(operation.prepared_json).replay;
 
-async function site(t: TestContext, nativeOriginal = true) {
-  const f = await web2FirstSongFixture({ http: true, localStorage: true, authorizationVersion: 2, nativeOriginal, song: clipSong, allowsDerivatives: true,
+async function site(t: TestContext, { nativeOriginal = true, ownerWindowSeconds }: { nativeOriginal?: boolean; ownerWindowSeconds?: number } = {}) {
+  const f = await web2FirstSongFixture({ http: true, localStorage: true, authorizationVersion: 2, nativeOriginal, ownerWindowSeconds, song: clipSong, allowsDerivatives: true,
     // Every row mines hundreds of blocks, and the site reads its registration again and again.
     historyLimit: 20_000,
     limits: { songs: 30, pinAdds: 300, pinBytes: String(1024 ** 3), recognitionRequests: 300, postFeeWei: "9000000000000000" } });
@@ -610,9 +610,12 @@ test("a video that its author withdrew while it was lost fills its nonce and nev
 test("a song that was lost when the owner renewed the permission comes to its end", { timeout: 600_000 }, async (t) => {
   // The fixture's installed original names the first permission, and only an
   // upgrade of the host replaces it. Without it, a renewal is enough.
-  const s = await site(t, false), { validFrom, expiresAt } = s.f.application.grant,
-    { id, hash } = await s.song("sent and not confirmed");
-  await s.f.installOwnerWindow({ validFrom: validFrom + 1, expiresAt });
+  const s = await site(t, { nativeOriginal: false, ownerWindowSeconds: 120 }), { expiresAt } = s.f.application.grant,
+    { id, hash } = await s.song("sent and not confirmed"), left = expiresAt * 1000 - Date.now();
+  assert.ok(left > 0, "SETUP TOO SLOW: the song was lost only after the end. Nothing was tested.");
+  // The next permission starts where this one ends.
+  await new Promise((resolve) => setTimeout(resolve, left + 1000));
+  await s.f.installOwnerWindow({ validFrom: expiresAt, expiresAt: expiresAt + 3600 });
   s.restart();
   await s.settle("the song of the earlier permission", () => back(s, hash));
   // Its own run refuses the new permission, so its catalogue entry stays open.

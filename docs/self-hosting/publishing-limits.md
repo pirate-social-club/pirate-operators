@@ -10,7 +10,7 @@ Storage is a cost of its own: the pinning provider bills the community for it. W
 | --- | --- | --- | --- | --- |
 | `songs` | 100000 | 1 | 100000 songs | The song is put on hold with `funding_cap_exhausted`, before anything is spent. The page says that the community has reached its posting limit |
 | `pinAdds` | 1000000 | 3: audio, lyrics and the post | 333333 songs | The same. Videos use it too |
-| `pinBytes` | 109951162777600 (100 TiB) | The size of its three files, each at most 25 MiB | 1.4 million songs at the largest size | The same. Videos use it too |
+| `pinBytes` | 109951162777600 (100 TiB) | The size of its three files: audio of at most 25 MiB, lyrics of at most 1 MiB and the small post record, so at most 27 MiB | 3.8 million songs at the largest size | The same. Videos use it too |
 | `recognitionRequests` | 1000000 | 2: its identification, and the check of its own catalog entry | 500000 songs | The song waits and is asked again. The page shows it as still being processed |
 | `postFeeWei` | 10000000000000000000 (10 ETH) | At most 0.00003 ETH is reserved. What the post did not cost is given back | 333333 songs | The song is put on hold with `funding_cap_exhausted`. Videos, and hiding a video, use it too |
 | `quotas.service`, `quotas.community`, recognition effects | 1000000 | 2: upload and check. Repeats and looks at the listing cost nothing | 500000 songs | At the community's own limit the song ends after an hour. At the service's limit it waits, and so do the songs after it |

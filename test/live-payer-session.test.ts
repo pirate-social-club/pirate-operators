@@ -24,6 +24,8 @@
 // 19. Going on from the invitation gives the payment to a wallet that did not
 //     reserve it, to a member, before a reservation, or for longer than a day.
 // 21. Whoever has paid is asked to reserve again when they open the link later.
+// 22. A payer hears for good that the host can go live, or that the storage cannot be checked.
+// 23. Another browser of the payer asks for the same payment again and says nothing.
 // 20. A page names a time from which paying works again, and it does not yet.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
@@ -213,7 +215,7 @@ test("nobody is asked to pay for another order while an earlier payment may stil
   assert.deepEqual(await s.read(await tell(handle, "opened", paying)), { recorded: true });
   // A new price would already have to wait until ten minutes after this one.
   assert.deepEqual(await s.read(await s.post("/api/live/payment-confirmation/" + handle, { payer: true, ...paying })),
-    { handle, chainId: 100, phase: "waiting", heldUntilMs: ends + 10 * minute });
+    { handle, chainId: 100, phase: "waiting", heldUntilMs: ends + 10 * minute, reported: "opened" });
 
   // The price ends with the request still open in the wallet.
   s.clock.now = ends;
@@ -243,6 +245,14 @@ test("nobody is asked to pay for another order while an earlier payment may stil
   assert.deepEqual(await s.read(await tell(quiet, "opened", other), 409), { error: "live_price_ending" });
   s.clock.now += 30_000;
   assert.deepEqual(await s.read(await third.reserve()), { reserved: true });
+  // Another browser of a payer who sent it learns so, while the price still holds.
+  const late = await link(third.id), sender = await s.payer("live-payment/" + late);
+  await s.read(await tell(late, "opened", sender));
+  const sentAt = s.clock.now;
+  await s.read(await tell(late, "sent", sender));
+  const elsewhere = { payer: true, ...await s.payer("live-payment/" + late) };
+  assert.deepEqual(await s.read(await s.post("/api/live/payment-confirmation/" + late, elsewhere)),
+    { handle: late, chainId: 100, phase: "waiting", heldUntilMs: sentAt + 30 * minute, reported: "sent" });
   // Its payer had the wallet open all the same. The new price waits for that payment.
   const next = await link(third.id), review = "/api/live/payment-review/" + next;
   const nextPayer = { payer: true, ...await s.payer("live-payment/" + next) };
@@ -554,6 +564,15 @@ test("the wallet that reserved goes on to its own payment, and nobody else does"
   await s.db.prepare(`INSERT INTO live_broadcasts(community_id,broadcast_id,setup_id,account_id,post_id,slug,admission_state,broadcast_json,created_at_ms,updated_at_ms)
     SELECT community_id,'over',setup_id,account_id,'over','over','ended','{"id":"over","state":"ended"}',1,1 FROM live_paid_orders WHERE setup_id=?`).bind(first.id).run();
   assert.equal(await status(), "preparing");
+  // The payer hears so from the site's own records, and the host's check still asks the chain.
+  const asked = async (who: object, code = 200) =>
+    s.read(await s.post("/api/live/payment-confirmation/" + link.split("/")[1]!, who), code);
+  const paying = { payer: true, ...await s.payer(link) }, used = { handle: link.split("/")[1]!, chainId: 100, tx: "0x" + "1".repeat(64) };
+  assert.deepEqual(await asked(paying), { ...used, phase: "ended" });
+  await s.db.prepare("UPDATE live_broadcasts SET admission_state='live' WHERE broadcast_id='over'").run();
+  assert.deepEqual(await asked(paying), { ...used, phase: "live" });
+  await asked({ payer: true, ...await s.payer(link, stranger) }, 404);
+  await asked(hostAuth, 503);
   // Another wallet still learns nothing.
   await s.read(await carry(first.link, await s.payer(first.link, stranger)), 404);
   s.clock.now += 86_400_000;

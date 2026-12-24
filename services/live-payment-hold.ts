@@ -70,6 +70,12 @@ export async function openedPayments(env: Env, host: HostOrders, now: number) {
   return { any: until > 0, heldUntilMs: until > now ? until : undefined };
 }
 
+/** What the payer's page said of this order: a hash, or only that the wallet was asked. */
+export async function reportedStep(env: Env, link: Link): Promise<PaymentStep | undefined> {
+  const [opened, sent] = await Promise.all([stepAt(env, link, "opened"), stepAt(env, link, "sent")]);
+  return sent !== null ? "sent" : opened !== null ? "opened" : undefined;
+}
+
 /** Until when the price after this order has to wait, also while this one still holds. */
 export async function heldAfter(env: Env, link: HostOrders & Link, now: number) {
   const row = await env.DB.prepare(`SELECT expires_ms FROM live_paid_orders WHERE ${scope} AND nonce=?`)

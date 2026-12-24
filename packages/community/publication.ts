@@ -16,7 +16,10 @@ import {
   type PublicationStep,
 } from "./publication-store.ts";
 
-import { STORAGE_REPLACED } from "./publication-release.ts";
+/** Files of the song were in a bucket that its owner has given up. It has not
+ * been posted, and can be posted again from the start. It is here because an
+ * import from publication-release.ts would add that file to both hosted Workers. */
+export const STORAGE_REPLACED = "publication_storage_replaced";
 
 export type OperationResult =
   | { kind: "confirmed"; providerId: string; value: Record<string, unknown> }
