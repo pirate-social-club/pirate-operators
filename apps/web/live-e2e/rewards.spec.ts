@@ -524,7 +524,7 @@ test("operator sees one combined payment and can cancel it before requesting a s
   await expect(page.getByText(/Unpaid learner winnings: \$0.18/)).toBeVisible();
   const winners = page.locator("[data-reward-winners]").getByRole("listitem");
   await expect(winners).toHaveText([
-    /nightowl\.pirate0x5555…5555\$0\.09Ready$/,
+    /^Nnightowl\.pirate0x5555…5555\$0\.09Ready$/,
     /0x6666…6666\$0\.09Not claimed yet · until /,
   ]);
   await page.getByRole("button", { name: "Pay winners", exact: true }).click();
