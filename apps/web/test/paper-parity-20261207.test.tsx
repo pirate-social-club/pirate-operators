@@ -576,7 +576,7 @@ describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2X
 
     expect(host.textContent).toContain("Balance");
     expect(host.textContent).not.toContain("Total balance");
-    expect(host.textContent).toContain("test USDm");
+    expect(host.textContent).toContain("You won $5.00Harbor Lights");
     expect(host.textContent).not.toContain("USDC");
 
     const claimBtn = Array.from(host.querySelectorAll("button")).find(
@@ -799,10 +799,9 @@ describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2X
       window.history.replaceState(null, "", "/wallet");
       const wallet = nativeWallet();
       await vi.waitFor(() =>
-        expect(wallet.host.textContent).toMatch(/Claim by \w+ \d+, 2026/),
+        expect(wallet.host.textContent).toContain("You won $5.00Harbor Lights"),
       );
       expect(wallet.intent).not.toHaveBeenCalled();
-      expect(wallet.host.textContent).toContain("Lottery win · Harbor Lights · ");
 
       // Cancel on the first sheet claims nothing.
       await press(wallet.host, "Claim");
@@ -907,7 +906,7 @@ describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2X
         await new Promise((done) => setTimeout(done, 50));
         expect(document.body.querySelector('[role="dialog"]')).toBeNull();
         expect(location.pathname + location.search).toBe("/wallet");
-        expect(wallet.host.textContent).toMatch(/Claim by \w+ \d+, 2026/);
+        expect(wallet.host.textContent).toContain("You won $5.00Harbor Lights");
         expect(wallet.host.textContent).not.toContain("aborted");
         expect(wallet.launched).toEqual([]);
         expect(requests).toHaveLength(1);
@@ -1018,7 +1017,7 @@ describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2X
     });
   }
 
-  test("on a computer, Claim still shows the QR code when a balance refresh is running", async () => {
+  test("on a computer, Refresh is off while a claim runs, and the QR code follows", async () => {
     stubDevice(WINDOWS_CHROME, 0);
     window.history.replaceState(null, "", "/wallet");
     const story = createWalletStoryData("verify-claim");
@@ -1037,12 +1036,14 @@ describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2X
       },
     });
     await claimWin(wallet.host);
-    // The refresh starts after Claim and never answers.
+    // A refresh now would take over the read that settles the claim.
     hold = true;
     wallet.host
       .querySelector<HTMLButtonElement>('button[aria-label="Refresh balances"]')!
       .click();
-    await vi.waitFor(() => expect(hold).toBe(false));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(hold).toBe(true);
+    hold = false;
     answerClaim();
     await qrSheet();
     expect(wallet.intent).toHaveBeenCalledTimes(1);

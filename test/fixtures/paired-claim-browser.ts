@@ -1,7 +1,7 @@
 // Mounted lab only. The learner resumes an existing session. Only the native
 // Very handoff is local. The installed wallet owns every read, poll and claim.
 import assert from "node:assert/strict";
-import { formatUnits } from "viem";
+import { dollars } from "../../apps/web/src/live/reward-wallet.ts";
 import type { RewardCredit, RewardWalletView, VerificationIntent } from "../../packages/rewards/contracts.ts";
 import { launchMountedBrowser } from "./mounted-player.ts";
 
@@ -109,11 +109,11 @@ export async function claimBrowserReward(input: {
         row.offer_id === credit.offer_id && row.amount_atomic === credit.amount_atomic);
       assert.ok(row.claim.status === (paymentId ? "accepted" : "unclaimed") && row.payment_id === (paymentId ?? null));
       assert.ok(row.claim.payout_status === "awaiting_payment" && row.paid_atomic === "0");
-      await visible(formatUnits(BigInt(credit.amount_atomic), credit.token_decimals) + " test USDm");
+      const amount = dollars(credit.amount_atomic, credit.token_decimals);
+      await visible(paymentId ? amount : "You won " + amount);
     }
     async function claimed() {
-      await visible("Claimed");
-      await visible("Waiting to be paid. The community pays each prize by hand.");
+      await visible("Not paid yet");
       assert.equal(await button.count(), 0);
       assert.ok(page.url() === wallet && claims === 2 && intents === 1 && blocked === 0);
     }
@@ -198,12 +198,12 @@ export async function claimBrowserReward(input: {
       console.log(JSON.stringify({ event: "paired-browser-dance", postId, verdict, visibility: "private" }));
     }
     await load();
-    await pool.getByText(/^Claim by /).waitFor({ state: "visible" });
+    await button.waitFor({ state: "visible" });
     console.log(JSON.stringify({ event: "paired-browser-credit", state: "unclaimed" }));
     // The sheet names the amount and the wallet before anything is claimed.
     await button.click();
     const sheet = page.getByRole("dialog", {
-      name: "Claim " + formatUnits(BigInt(credit.amount_atomic), credit.token_decimals) + " test USDm", exact: true,
+      name: "Claim " + dollars(credit.amount_atomic, credit.token_decimals), exact: true,
     });
     await sheet.getByText(/^Pays to .+’s wallet\.$/).waitFor({ state: "visible" });
     assert.ok(claims === 0 && intents === 0);

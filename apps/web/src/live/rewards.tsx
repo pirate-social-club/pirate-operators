@@ -133,7 +133,7 @@ export function LiveRewardWallet(props: LiveRewardWalletProps) {
               assetsUnavailable={wallet.busy()}
               totalBalanceUsd={current().balance}
               showChangeWalletAction={false}
-              walletActionsPending={wallet.busy()}
+              walletActionsPending={wallet.busy() || wallet.claiming()}
               beforeOpen={props.checkSession}
               accountInDoubt={props.accountInDoubt}
               onRefresh={() => void wallet.run(wallet.refresh)}
@@ -166,6 +166,7 @@ export function LiveRewardWallet(props: LiveRewardWalletProps) {
               walletLabel={current().wallet.displayName}
               chainId={6343}
               currentCredits={wallet.credits()}
+              onLapsed={wallet.refreshAfterSend}
               drawings={wallet.view()?.drawings}
               locale={wallet.locale}
               disabled={

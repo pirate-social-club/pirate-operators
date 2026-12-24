@@ -22,6 +22,10 @@ export type WalletStoryScenario =
   | "zero"
   | "megapot-shares"
   | "claimable"
+  | "claim-several"
+  | "claim-ending"
+  | "claiming"
+  | "activity"
   | "verify-claim"
   | "claim-retry"
   | "claim-expired"
@@ -104,7 +108,7 @@ const unclaimedCredit: RewardCredit = {
   token_decimals: 18,
   amount_atomic: "5000000000000000000",
   paid_atomic: "0",
-  claim: { status: "unclaimed", payout_status: "awaiting_payment", claim_by: Date.UTC(2026, 10, 8, 18, 0, 0) },
+  claim: { status: "unclaimed", payout_status: "awaiting_payment", claim_by: Date.now() + 20 * 86_400_000 },
   payment_id: null,
 };
 
@@ -121,6 +125,33 @@ const expiredCredit: RewardCredit = {
 const conflictedCredit: RewardCredit = {
   ...unclaimedCredit,
   claim: { status: "subject_conflict", payout_status: "awaiting_payment" },
+};
+
+/** Every row that Activity can have. */
+const activityCredits: RewardCredit[] = ([
+  ["Harbor Lights", "5000000000000000000", 9, { status: "accepted", payout_status: "sending" }],
+  ["Night Ferry", "2000000000000000000", 8, { status: "accepted", payout_status: "awaiting_payment" }],
+  ["Midnight Waves", "1000000000000000000", 7, { status: "accepted", payout_status: "unconfirmed" }],
+  ["Harbor Lights", "5000000000000000000", 6, { status: "subject_conflict", payout_status: "awaiting_payment" }],
+  [null, "5000000000000000000", 5, { status: "accepted", payout_status: "confirmed" }],
+  ["Midnight Waves", "500000000000000", 4, { status: "accepted", payout_status: "confirmed" }],
+  ["Harbor Lights", "5000000000000000000", 3, { status: "expired", payout_status: "awaiting_payment" }],
+] as const).map(([song_title, amount_atomic, day, claim]) => ({
+  ...unclaimedCredit,
+  credit_id: `credit-story-row-${day}`,
+  offer_id: `offer-row-${day}`,
+  song_title,
+  amount_atomic,
+  won_at: Date.UTC(2026, 9, day, 18, 0, 0),
+  claim,
+}));
+
+const secondCredit: RewardCredit = {
+  ...unclaimedCredit,
+  credit_id: "credit-story-second",
+  offer_id: "offer-second",
+  song_title: "Night Ferry",
+  amount_atomic: "2000000000000000000",
 };
 
 const claimableCredits: RewardCredit[] = [
@@ -187,6 +218,9 @@ export function createWalletStoryData(scenario: WalletStoryScenario): RewardsDat
   let currentCredit: RewardCredit = unclaimedCredit;
   const hasClaimableBalance =
     scenario === "claimable" ||
+    scenario === "claim-several" ||
+    scenario === "claim-ending" ||
+    scenario === "claiming" ||
     scenario === "verify-claim" ||
     scenario === "claim-retry" ||
     scenario === "claim-expired" ||
@@ -210,7 +244,7 @@ export function createWalletStoryData(scenario: WalletStoryScenario): RewardsDat
               ? "12400000000000000000"
               : wallet.balanceAtomic,
         drawings:
-          scenario === "megapot-shares"
+          scenario === "megapot-shares" || scenario === "activity"
             ? megapotDrawings
             : hasClaimableBalance
               ? [megapotDrawings[0]!, megapotDrawings[2]!]
@@ -219,11 +253,17 @@ export function createWalletStoryData(scenario: WalletStoryScenario): RewardsDat
     },
     async credits() {
       if (scenario === "claimable") return claimableCredits;
+      if (scenario === "activity") return activityCredits;
+      if (scenario === "claim-several") return [currentCredit, secondCredit];
+      if (scenario === "claim-ending")
+        return [{ ...currentCredit, claim: { ...currentCredit.claim, claim_by: Date.now() + 3.5 * 86_400_000 } }];
       if (hasClaimableBalance) return [currentCredit];
       return [];
     },
     claim:
-      scenario === "verify-claim" ||
+      scenario === "claiming"
+        ? () => new Promise(() => {})
+        : scenario === "verify-claim" ||
       scenario === "claim-conflict" ||
       scenario === "claim-opening"
         ? async () => ({

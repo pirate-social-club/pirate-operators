@@ -215,7 +215,7 @@ for (const width of [1440, 390])
       await expect(
         page
           .locator("[data-learner-wallet]")
-          .getByText("0.03 test USDm", { exact: true }),
+          .getByText("You won $0.03", { exact: true }),
       ).toBeVisible();
       await page.evaluate((status) => {
         window.__walletPrivacy.status = status;
