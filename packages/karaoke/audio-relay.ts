@@ -160,8 +160,13 @@ export class KaraokeAudioRelay {
     // startup or a commit is awaiting I/O. Persist before crossing that boundary.
     this.save();
     await this.ensureStarted();
-    if (this.adapter === null || this.state.terminal !== null)
+    if (this.adapter === null || this.state.terminal !== null) {
+      // The stream did not open, so nobody heard this frame. A later stream
+      // must not count it as silence.
+      if (!this.closed && this.state.terminal === null)
+        this.failRange(frame.songStartMs, frame.songEndMs, false);
       return this.save();
+    }
     await this.adapter.sendPcm16(frame);
     await this.requestCommitIfDue();
   }

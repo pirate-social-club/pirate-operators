@@ -582,7 +582,7 @@ export class TelegramTrialSpeech {
         return this.recordOutcome(
           job,
           { state: "unavailable", error: error.code },
-          error.code === "speech_rate_limited" && job.retry < 1,
+          (error.unsent || error.code === "speech_rate_limited") && job.retry < 1,
         );
       }
       if (!this.transcriber.recover) {

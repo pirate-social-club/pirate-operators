@@ -104,7 +104,6 @@ import { readConfirmedPendingPrivatePracticeActivation } from "./web2-pending-pr
 import { waitForPrivatePracticeCapabilities } from "./public-ingress.ts";
 import {
   assertNoInProgressWeb2Upgrade,
-  removeUnfinishedUpgradeRecords,
   type CompletedWeb2UpgradeReceipt,
 } from "./web2-state-preserving-upgrade.ts";
 import type { Web2LaunchConfiguration } from "./web2-launch.ts";
@@ -2345,9 +2344,6 @@ export async function createWeb2Installation(
       observation(structuredClone(selection), verificationScope),
     async resumeOriginal(verificationScope?: InstalledArtifactVerificationScope) {
       await open();
-      await removeUnfinishedUpgradeRecords(
-        selected.planDirectory, selected.target.maintenanceDirectory,
-      );
       await assertNoInProgressWeb2Upgrade(selected.planDirectory);
       const retained =
         await optionalRecord<SignedRecord<Web2InstallPlan>>(originalPath);

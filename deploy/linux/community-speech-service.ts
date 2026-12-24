@@ -1,5 +1,6 @@
 import { SPEECH_UNSENT_HEADER } from "../../packages/alignment/speech-proxy.ts";
 import { insist } from "../../packages/community/common.ts";
+import { waitForKeyService } from "./managed-key-channel.ts";
 import type {
   CommunitySpeechCredential,
   SpeechProbeTransport,
@@ -12,6 +13,11 @@ const ALLOWED_SPEECH_PATHS = new Set([
   "/v1/forced-alignment",
   "/v1/single-use-token/realtime_scribe",
 ]);
+
+/** The callers in the site give up after 20 seconds and then no longer know
+ * whether their recording was sent. So nothing is sent for the first time later
+ * than this, for example after a key service that was slow to answer. */
+const SEND_WITHIN_MS = 15_000;
 
 /** Connection failures that end before any byte of the request is sent. */
 const UNSENT_CODES = new Set([
@@ -83,9 +89,14 @@ export function communitySpeechService(input: CommunitySpeechServiceInputs) {
     const accept = request.headers.get("accept");
 
     let sending = false;
+    const received = performance.now();
     try {
-      const upstream = await input.vault.useApiKey(async (apiKey) => {
-        insist(apiKey.length > 0, "speech_credential_unavailable", 503);
+      const upstream = await waitForKeyService(() => input.vault.useApiKey(async (apiKey) => {
+        insist(
+          apiKey.length > 0 && performance.now() - received < SEND_WITHIN_MS,
+          "speech_credential_unavailable",
+          503,
+        );
         const headers = new Headers();
         headers.set("xi-api-key", apiKey);
         if (contentType) headers.set("content-type", contentType);
@@ -100,7 +111,7 @@ export function communitySpeechService(input: CommunitySpeechServiceInputs) {
             redirect: "manual",
           }),
         );
-      });
+      }), () => sending);
       const responseBytes = new Uint8Array(await upstream.arrayBuffer());
       const replyHeaders = new Headers({ "cache-control": "no-store" });
       const replyType = upstream.headers.get("content-type");

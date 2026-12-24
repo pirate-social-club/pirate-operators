@@ -15,6 +15,7 @@ import type {
 } from "../packages/study/lesson.ts";
 import type { StudyAttempt } from "../packages/study/contracts.ts";
 import { StudySpeechError } from "../packages/study/speech-transcriber.ts";
+import { SPEECH_UNSENT_HEADER } from "../packages/alignment/speech-proxy.ts";
 
 // Compile once for the local chain before timing the HTTP journeys.
 // chain() still rechecks every source and the compiler version on reuse.
@@ -779,6 +780,53 @@ test(
       );
       assert.equal(f.store.entries("studyV5PrivateBinding:").length, 0);
       assert.equal(f.calls(), 0);
+    } finally {
+      await f.dispose();
+    }
+  },
+);
+
+test(
+  "an answer that the host's speech service never sent costs no unit and does not block the lesson",
+  { timeout: 60000 },
+  async () => {
+    const f = await privateStudyV5Fixture(19996, { productionSpeech: true });
+    try {
+      const auth = await f.login(),
+        { lesson } = await f.start(auth);
+      let answer = () =>
+        Response.json({ error: "speech_credential_unavailable" }, {
+          status: 503,
+          headers: { [SPEECH_UNSENT_HEADER]: "true" },
+        });
+      Object.assign(f.operatorEnv, {
+        COMMUNITY_SPEECH_SERVICE: { fetch: async () => answer() },
+      });
+      const take = async () => {
+        const opened = await json<{ attempt: StudyAttempt }>(
+          await f.post(
+            path(lesson.lessonId) + "/attempts",
+            { presentationNumber: 1, takeNumber: 1 },
+            auth,
+          ),
+        );
+        return {
+          opened,
+          result: await json<StudyLessonSubmission>(
+            await f.call(
+              path(lesson.lessonId) + "/attempts/" + opened.attempt.attemptId + "/audio",
+              recording(auth),
+            ),
+          ),
+        };
+      };
+      const unsent = await take();
+      assert.equal(unsent.result.attempt.state, "unavailable");
+      assert.deepEqual(f.resolutions.map((r) => r.state), ["refused"]);
+      answer = () => Response.json({ text: unsent.opened.attempt.line.text, language_code: "en" });
+      const sent = await take();
+      assert.equal(sent.result.lesson.progress.firstPassCorrect, 1);
+      assert.deepEqual(f.resolutions.map((r) => r.state), ["refused", "succeeded"]);
     } finally {
       await f.dispose();
     }

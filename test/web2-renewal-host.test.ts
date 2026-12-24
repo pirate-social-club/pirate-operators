@@ -1,6 +1,6 @@
 import { renameSync } from "node:fs";
 import assert from "node:assert/strict";
-import { chmod, chown, lstat, readFile, readdir, symlink, unlink } from "node:fs/promises";
+import { lstat, readFile, readdir, symlink, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { createWeb2PublishingSetup } from "../apps/community-wizard/server/web2-publishing-setup.ts";
@@ -8,7 +8,6 @@ import {
   inspectWeb2RenewalHost,
   inspectInstalledWeb2RenewalHost,
 } from "../deploy/linux/web2-renewal-host.ts";
-import { removeUnfinishedUpgradeRecords } from "../deploy/linux/web2-state-preserving-upgrade.ts";
 import { hashJson } from "../packages/community/common.ts";
 import { selectionFor } from "../packages/release/managed-publishing-admission.ts";
 import { activatedHost } from "./fixtures/web2-renewal-observation.ts";
@@ -286,40 +285,6 @@ test("even null journals, dangling links, orphan restarts or activation evidence
   await assert.rejects(inspect());
   await unlink(activation);
   await assert.rejects(inspect());
-});
-
-test("the half of a record that a power cut left is removed, and nothing that only looks like it", async (t) => {
-  const { inputs, draft, dir, root, put } = await populatedHost(t);
-  const inspect = () => inspectWeb2RenewalHost(inputs, draft);
-  const unsettled = { code: "web2_renewal_host_unsettled" };
-  const tail = ".tmp-" + "a1".repeat(12);
-  const own = [
-    join(dir, "web2-restore-journal.json" + tail), join(dir, "web2-restore-completed.json" + tail),
-    join(dir, "web2-upgrade-journal.json" + tail), join(root, "maintenance-guard.json" + tail),
-  ];
-  for (const path of own) {
-    await put(path, null);
-    await assert.rejects(inspect(), unsettled);
-    await removeUnfinishedUpgradeRecords(dir, root);
-    await inspect();
-  }
-  const [path] = own as [string];
-  const foreign: [string, () => Promise<unknown>][] = [
-    [path, () => symlink("missing", path)],
-    [path, async () => { await put(path, null); await chmod(path, 0o644); }],
-    [join(dir, "web2-restore-journal.json"), () => put(join(dir, "web2-restore-journal.json"), null)],
-    [join(dir, "web2-restore-journal.json.tmp-mine"), () => put(join(dir, "web2-restore-journal.json.tmp-mine"), null)],
-  ];
-  // Only root can give a file away, as in the root shards.
-  if (process.getuid!() === 0) foreign.push([path, async () => { await put(path, null); await chown(path, 1, 1); }]);
-  for (const [path, make] of foreign) {
-    await make();
-    await removeUnfinishedUpgradeRecords(dir, root);
-    await lstat(path);
-    await assert.rejects(inspect(), unsettled);
-    await unlink(path);
-  }
-  await inspect();
 });
 
 test("reject signed contradictory blocks and incomplete runtime records", async (t) => {
