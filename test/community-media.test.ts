@@ -245,3 +245,20 @@ test("interval endpoints use exact integer samples", () => {
     /media_song_interval_uncovered/,
   );
 });
+
+test("an unnamed media error leaves its cause in the log, a named refusal nothing", async (t) => {
+  const f = await fixture(t),
+    logged: string[] = [];
+  t.mock.method(console, "error", (line: unknown) => logged.push(String(line)));
+  assert.equal((await f.http("/api/media", null))?.status, 401);
+  assert.deepEqual(logged, []);
+  f.service.ownerVideos = async () => {
+    throw new Error("bucket gone");
+  };
+  const failed = await f.http("/api/media");
+  assert.equal(failed?.status, 503);
+  assert.deepEqual(await failed?.json(), { error: "media_service_unavailable" });
+  assert.deepEqual(logged.map((line) => JSON.parse(line)), [
+    { level: "error", event: "unnamed_error", route: "GET /api/media", error: "Error", message: "bucket gone" },
+  ]);
+});

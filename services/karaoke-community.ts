@@ -295,7 +295,7 @@ async function releaseOtherSong(
  * `endLessons` closes the account's open Study lessons in the community when
  * a refusal reveals a withdrawal made directly on chain.
  */
-export async function karaokeTicket(
+async function reserveTicket(
   ports: KaraokePorts,
   learner: KaraokeLearner,
   value: Record<string, unknown>,
@@ -496,12 +496,23 @@ export async function boundResult(
   return signed;
 }
 
+/** The operator still settles this take: expected right after its end. Its own
+ * check answers so too, and over the internal call that has no class. */
+const settling = (error: Error): never => {
+  insist(error.message !== "karaoke_result_pending", error.message, 409);
+  throw error;
+};
+export const karaokeTicket = (...input: Parameters<typeof reserveTicket>) =>
+  reserveTicket(...input).catch(settling);
+export const karaokeAttempt = (...input: Parameters<typeof readAttempt>) =>
+  readAttempt(...input).catch(settling);
+
 /**
  * Reload recovery. The learner's open ticket for this song, so the same tab
  * can reconnect within the operator's window; or its final result, which
  * also releases the ticket so another take can begin.
  */
-export async function karaokeAttempt(
+async function readAttempt(
   ports: KaraokePorts,
   learner: KaraokeLearner,
   postId: Hex,

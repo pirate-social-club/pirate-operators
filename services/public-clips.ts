@@ -1,5 +1,6 @@
 import { canonical, CommunityError } from "../packages/community/common.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
+import { logUnnamedError } from "../packages/community/unnamed-error-log.ts";
 import { VIDEO_CONSENT, type MediaRecord } from "../packages/community-media/contracts.ts";
 import { MediaRepository } from "../packages/community-media/repository.ts";
 import { MediaError, terminal } from "../packages/community-media/validation.ts";
@@ -299,9 +300,10 @@ function refuseLocally(record: MediaRecord, active: boolean, now: number) {
     throw new MediaError("media_not_ready", 409);
 }
 /** The media API's own form for a refusal decided before it is reached. */
-export function clipRefusal(error: unknown) {
+export function clipRefusal(request: Request, error: unknown) {
   if (error instanceof CommunityError) throw error;
   const known = error instanceof MediaError ? error : undefined;
+  if (!known) logUnnamedError(request, error);
   return Response.json(
     { error: known?.code ?? "media_service_unavailable" },
     {

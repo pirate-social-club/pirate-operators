@@ -438,3 +438,23 @@ test("website unlink and notification preferences remain available when bot deli
   assert.equal(f.grants.unlink(actor, account.accountId), true);
   assert.equal(f.grants.forAccount(actor, account.accountId), null);
 });
+
+test("an unnamed Telegram error leaves its cause in the log, a named refusal nothing", async (t) => {
+  const f = await linkFixture();
+  t.after(f.dispose);
+  const logged: string[] = [];
+  t.mock.method(console, "error", (line: unknown) => logged.push(String(line)));
+  const routes = telegramBrokerRoutes(f.broker),
+    start = (origin: string) => routes(new Request(`${origin}/telegram/oidc/start?handle=private-word`));
+  assert.equal((await start("https://other.example")).status, 403);
+  assert.deepEqual(logged, []);
+  f.broker.begin = async () => {
+    throw new Error("journal closed");
+  };
+  const failed = await start(f.broker.origin);
+  assert.equal(failed.status, 503);
+  assert.deepEqual(await failed.json(), { error: "telegram_unavailable" });
+  assert.deepEqual(logged.map((line) => JSON.parse(line)), [
+    { level: "error", event: "unnamed_error", route: "GET /telegram/oidc/start", error: "Error", message: "journal closed" },
+  ]);
+});

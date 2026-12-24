@@ -13,6 +13,7 @@ import {
 } from "../packages/community-media/validation.ts";
 import type { CommunityMedia } from "./community-media.ts";
 import { CommunityError } from "../packages/community/common.ts";
+import { logUnnamedError } from "../packages/community/unnamed-error-log.ts";
 
 export interface MediaHttpAuthorization {
   /** Existing accountSession / authenticatedWrite. No new authentication system. */
@@ -208,6 +209,7 @@ export async function communityMediaApi(
       mapped instanceof MediaError || mapped instanceof CommunityError
         ? mapped
         : null;
+    if (!knownError) logUnnamedError(request, mapped);
     return Response.json(
       {
         ...(mapped instanceof CommunityError && mapped.details
