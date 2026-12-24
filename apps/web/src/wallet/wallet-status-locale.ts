@@ -24,7 +24,7 @@ const walletEn = {
   verificationCheckFailed:
     "Couldn’t check your scan. Your winnings are held. Press Check palm scan.",
   subjectConflict:
-    "This palm is linked to another account. Your winnings are held.",
+    "This palm is already linked to another account.",
   palmLinkIncomplete:
     "This palm verification link is incomplete. Press Claim to start again.",
   palmClaimNotReady:
@@ -32,6 +32,8 @@ const walletEn = {
   amountHeldSupport: "Your winnings are held.",
   codeExpired: "Code expired. Your winnings are held.",
   codeTimedOut: "Couldn’t load the code. Try again.",
+  claimBy: "Claim by {time}",
+  receiveToken: "Send {token} to this address.",
   sendChoose: "Choose who to pay and how much in your wallet.",
   sendContinue: "Continue in wallet",
   sendOpening: "Opening your wallet",
@@ -73,7 +75,7 @@ const walletAr: MessageCatalog<WalletStatusKey> = {
   verificationCheckFailed:
     "تعذّر التحقّق من المسح. مكافأتك محفوظة. اضغط على Check palm scan.",
   subjectConflict:
-    "راحة اليد هذه مرتبطة بحساب آخر. مكافأتك محفوظة.",
+    "راحة اليد هذه مرتبطة بحساب آخر.",
   palmLinkIncomplete:
     "رابط التحقّق براحة اليد غير مكتمل. اضغط على Claim للبدء من جديد.",
   palmClaimNotReady:
@@ -81,6 +83,8 @@ const walletAr: MessageCatalog<WalletStatusKey> = {
   amountHeldSupport: "مكافأتك محفوظة.",
   codeExpired: "انتهت صلاحية الرمز. مكافأتك محفوظة.",
   codeTimedOut: "تعذّر تحميل الرمز. حاول مجددًا.",
+  claimBy: "طالِب بها قبل {time}",
+  receiveToken: "أرسل {token} إلى هذا العنوان.",
   sendChoose: "اختر المستلم والمبلغ في محفظتك.",
   sendContinue: "المتابعة في المحفظة",
   sendOpening: "جارٍ فتح محفظتك",

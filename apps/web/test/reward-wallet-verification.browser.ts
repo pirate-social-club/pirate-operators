@@ -318,6 +318,26 @@ for (const fail of [false, true]) {
   });
 }
 
+// A palm that belongs to another account: closing the sheet left the reason
+// under the Wallet, and offering a new code would only repeat it.
+test("a palm linked to another account says so on the sheet and offers no other scan", async ({ page }) => {
+  const errors = await setup(page, true);
+  await scheduledPoll(page, true);
+  await page.evaluate(() => window.rewardVerificationFixture.settlePoll(0, "subject_conflict"));
+  const sheet = page.getByRole("dialog", { name: "Prove you’re human" });
+  await expect(sheet.getByRole("alert")).toHaveText("This palm is already linked to another account.");
+  await expect(sheet.getByAltText("Scan with Very to verify this claim")).toHaveCount(0);
+  await expect(sheet.getByRole("button", { name: /New code|Open Very|Cancel/ })).toHaveCount(0);
+  await page.clock.runFor(15000);
+  await expect(sheet).toBeVisible();
+  expect((await snapshot(page)).polls).toHaveLength(1);
+  await sheet.getByRole("button", { name: "Close", exact: true }).first().click();
+  await expect(sheet).toHaveCount(0);
+  await expect(page.getByText(/already linked/)).toHaveCount(0);
+  expect(new URL(page.url()).pathname).toBe("/wallet");
+  expect(errors).toEqual([]);
+});
+
 test("Cancel also fences the refresh awaited by a terminal conflict response", async ({
   page,
 }) => {
