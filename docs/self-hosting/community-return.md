@@ -86,3 +86,5 @@ Drawings cannot be started before Rewards is on again, because the site cannot s
 ## What is lost
 
 Everything after the copy: new accounts, posts that are not on the chain, lessons, results and entries. Broadcasts that were running have ended, and what was not yet stored of their recordings is gone. Telegram messages that were waiting are not sent.
+
+A Live that was reserved after the copy was made is lost too, because the new site does not know that order. If its payer still confirms the payment in a wallet window that was already open, that payment is lost with it.
