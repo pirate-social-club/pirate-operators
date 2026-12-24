@@ -32,7 +32,7 @@ import type { Env } from "../services/runtime.ts";
 import { call } from "../services/service-call.ts";
 import { D1Store } from "../services/storage.ts";
 
-import { repairKaraokeRewardResults } from "../services/karaoke-reward-repair.ts";
+import { repairKaraokeRewardResults, type RepairedKaraokeTake } from "../services/karaoke-reward-repair.ts";
 import { readPublicKaraokeResults } from "../services/learning-public-readback.ts";
 
 type Take = Signed<KaraokeResultBody>;
@@ -173,6 +173,7 @@ async function offline(t: import("node:test").TestContext, mode: Mode = "ordinar
   };
   const id = digest({ community: communityId, participant, songHash, sequence: 0 });
   const result = () => store.get<Take>("result:" + id);
+  const crowd = new Set<string>();
   memory.sqlite.prepare("INSERT INTO community_accounts(account_id,author_id,created_at) VALUES(?,?,?)")
     .run("learner_01", digest("author"), start);
   memory.sqlite.prepare("INSERT INTO credential_bindings VALUES(?,?,'moss',6343,?,?)")
@@ -191,7 +192,8 @@ async function offline(t: import("node:test").TestContext, mode: Mode = "ordinar
       assert.ok(["/quote", "/prepare", "/result", "/attempt-start"].includes(path));
       if (path === "/result") {
         state.resultReads++;
-        assert.deepEqual(JSON.parse(String(init?.body)), { ticketId: id });
+        const asked = JSON.parse(String(init?.body));
+        assert.deepEqual(asked, { ticketId: crowd.has(asked.ticketId) ? asked.ticketId : id });
       }
       if (state.fault === "prepared-only") {
         for (const key of ["ticket:" + id, "manifest:" + digest(manifest)])
@@ -287,6 +289,23 @@ async function offline(t: import("node:test").TestContext, mode: Mode = "ordinar
       return call<Take>(binding, "/result", { ticketId: id });
     },
     operatorStore: store,
+    /** Tickets of one other member, prepared at the operator and never sung. */
+    async silent(count: number) {
+      const insert = memory.sqlite.prepare("INSERT INTO karaoke_state(key,value) VALUES(?,?)");
+      for (let n = 1; n <= count; n++) {
+        const ticketId = digest({ silent: n });
+        const silent = await sign("ticket", { ...ticket.body, ticketId, participant: address(9) }, issuerSeed, 6343);
+        crowd.add(ticketId);
+        insert.run("ticket:" + ticketId, JSON.stringify(silent));
+        write("ticket:" + ticketId, silent);
+      }
+    },
+    /** The same take under another ticket, ended `seconds` later. */
+    async again(take: RepairedKaraokeTake, seconds: number): Promise<RepairedKaraokeTake> {
+      const ticketId = digest({ again: seconds }), { body } = take.result;
+      return { ...take, result: await sign("result", { ...body, ticketId, attemptId: digest(ticketId),
+        endedAt: body.endedAt + seconds }, operatorSeed, 6343) };
+    },
     async connect() {
       const proof = await session.signMessage({ message: "connect:" + id });
       const request = new Request("https://operator.invalid/attempt?ticketId=" + id + "&proof=" + proof,
@@ -312,7 +331,8 @@ async function offline(t: import("node:test").TestContext, mode: Mode = "ordinar
 
 // Exercise the real cutoff, slot, reserve, signed result and seal paths.
 // Local fixture receipts and a synthetic clock are the only chain inputs.
-async function timed(t: import("node:test").TestContext, mode: Exclude<Mode, "ordinary">) {
+async function timed(t: import("node:test").TestContext, mode: Exclude<Mode, "ordinary">,
+  more = async (take: RepairedKaraokeTake) => [take]) {
   const f = await offline(t, mode);
   const { db, config, env } = f.ports;
   const profile = {
@@ -334,7 +354,7 @@ async function timed(t: import("node:test").TestContext, mode: Exclude<Mode, "or
   }, {
     safe: async () => ({ chainId: 6343, ...block(100n + BigInt(Math.floor((now() - e.cutoffAt) / 1000))) }),
     numbered: async n => block(n), publishedAt: unavailable,
-    offchain: offer => repairKaraokeRewardResults(f.ports, offer),
+    offchain: async offer => (await Promise.all((await repairKaraokeRewardResults(f.ports, offer)).map(more))).flat(),
   });
   const offers = new RewardOffers(store, {
     mode: profile.mode, closure, qualifiers: unavailable, purchase: unavailable, winnings: unavailable,
@@ -547,4 +567,23 @@ test("6343 interrupted socket start resumes the original clock and signature", a
   const start = await verify(frames[0].attemptStart, "attempt_start", f.ticket.body.operator, 6343);
   assert.deepEqual(start, { ticketId: id, attemptId: digest(id), startedAt: original });
   assert.deepEqual(frames[1].attemptStart, frames[0].attemptStart);
+});
+
+// Reads every ticket for real, so it takes a minute or more.
+test("6343 a drawing closes with 20,001 tickets, all but one of them silent", async t => {
+  const f = await timed(t, "early");
+  f.at((f.start + 17) * 1000);
+  await f.silent(20_000);
+  const closed = await f.offers.close(f.id);
+  assert.deepEqual(closed.entries?.map(e => [e.accountId, e.completedAt]),
+    [["learner_01", (f.start + 7) * 1000]]);
+});
+
+test("6343 a drawing closes with 20,001 valid takes of one singer, and enters the earliest", async t => {
+  const f = await timed(t, "early", async take =>
+    [...Array(20_000).fill(await f.again(take, 1)), take]);
+  f.at((f.start + 17) * 1000);
+  const closed = await f.offers.close(f.id);
+  assert.deepEqual(closed.entries?.map(e => [e.accountId, e.completedAt]),
+    [["learner_01", (f.start + 7) * 1000]]);
 });
