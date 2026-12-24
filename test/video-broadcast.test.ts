@@ -2447,8 +2447,11 @@ test("a video that new community settings overtook says that it was not posted, 
   await f.service.process(id).catch(() => {});
   const { state, posted } = await f.service.status(id, actor);
   assert.deepEqual([state, posted, f.sent.length, (await f.logs()).length], ["expired", false, 0, 0]);
-  // One whose time is over after it had arrived makes no such promise.
-  const old = await f.queue("arrived_long_ago");
-  f.setNow((await f.repository.get(old)).expiresAt);
+  // One that arrived waits past its limit. An earlier release ended it there, and
+  // such a row makes no such promise.
+  const old = await f.queue("arrived_long_ago"), row = await f.repository.get(old);
+  f.setNow(row.expiresAt);
+  assert.equal((await f.service.status(old, actor)).state, "queued");
+  await f.repository.save(row, { state: "expired" });
   assert.deepEqual([(await f.service.status(old, actor)).state, (await f.service.status(old, actor)).posted], ["expired", undefined]);
 });
