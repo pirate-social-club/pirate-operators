@@ -14,12 +14,11 @@ import {
   ModalContent,
   ModalHeader,
   ModalTitle,
-  Skeleton,
+  Spinner,
   buttonVariants,
   cn,
 } from "../design-system.ts";
-import { ErrorState } from "../ui/error-state.tsx";
-import { ListSkeleton } from "../ui/list-skeleton.tsx";
+import { ErrorState, WHOLE_PAGE_HEIGHT } from "../ui/error-state.tsx";
 import { RewardGift, rewardGiftClass, rewardGiftLabel } from "./reward-gift.tsx";
 import { SongPlayer } from "./reference/song-player.tsx";
 import {
@@ -64,6 +63,7 @@ export interface SongDetailScreenProps {
   readonly language?: string;
   /** Optional relative age label override (used by stories; live derives from publishedAt). */
   readonly ageLabel?: string;
+  /** Not yet known what the link names: a song, or a broadcast with its own page. */
   readonly loading?: boolean;
   readonly error?: boolean;
   /** Everything this song offers, for everyone. */
@@ -223,14 +223,13 @@ export function SongDetailScreen(props: SongDetailScreenProps) {
         <Show
           when={!props.loading}
           fallback={
-            <div role="status" aria-label="Loading song" class="flex flex-col gap-3">
-              <h1 class="sr-only">Loading song…</h1>
-              <div aria-hidden="true" class="flex flex-col gap-3">
-                <Skeleton class="h-5 w-3/4" />
-                <Skeleton class="h-3 w-full" />
-                <Skeleton class="h-[72px] w-full rounded-lg" />
-              </div>
-              <ListSkeleton rows={3} />
+            <div
+              role="status"
+              aria-label="Loading post"
+              class={cn(WHOLE_PAGE_HEIGHT, "flex items-center justify-center")}
+            >
+              <h1 class="sr-only">Loading post…</h1>
+              <Spinner class="size-14 text-muted-foreground" decorative />
             </div>
           }
         >
