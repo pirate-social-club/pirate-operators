@@ -54,11 +54,12 @@ interface LiveEnv extends LiveConfigEnvironment, UpgradeHold {
   COMMUNITY_PIN_SERVICE?: { fetch(request: Request): Promise<Response> };
 }
 /** A broadcast is first written to this server's disk. Nobody pays for one
- * without room for an hour, or while the host does not say how much there is. Ask only
+ * without room for an hour, or while the host does not say how much there is, or
+ * whether a writer on this server can take it. Ask only
  * after looking for a payment already made, which is always shown first. */
 async function requireLiveRoom(env: LiveEnv, origin: string) {
   const disk = await readMediaDisk(env.COMMUNITY_PIN_SERVICE, origin);
-  insist(disk, "live_disk_unknown", 503);
+  insist(disk && !disk.writerUnknown, "live_disk_unknown", 503);
   // A writer on this server has its own disk, and a live needs room on both.
   insist(disk.bytes >= LIVE_ROOM && !disk.writerFull, "live_disk_full", 503);
 }
