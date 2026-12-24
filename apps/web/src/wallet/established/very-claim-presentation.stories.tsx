@@ -13,7 +13,8 @@ type Step =
   | "start"
   | "loading"
   | "code"
-  | "getApp"
+  | "apple"
+  | "google"
   | "waiting"
   | "failed"
   | "notOpened"
@@ -60,9 +61,9 @@ function HumanCheckFixture(props: {
       retrying={props.step === "failed"}
       verifierOpened={props.step === "waiting"}
       notOpened={props.step === "notOpened"}
-      gettingApp={props.step === "getApp"}
+      gettingApp={props.step === "apple" || props.step === "google" ? props.step : null}
       onGetApp={fn()}
-      onHasApp={fn()}
+      onBack={fn()}
       onOpenVerifier={fn()}
       onCheck={fn()}
       onCancel={fn()}
@@ -109,21 +110,22 @@ const onComputer = (step: Step, heading: string, button: string, locale?: Locale
   play: says(heading, button),
 });
 
-export const StartPhone = onPhone("start", "Scan your palm", "Get it on the App Store");
+export const StartPhone = onPhone("start", "Scan your palm", "Download app");
 export const WaitingPhone = onPhone("waiting", "Waiting for Very.org", "Cancel");
 export const FailedPhone = onPhone("failed", "Couldn’t check", "Try again");
-export const NotOpenedPhone = onPhone("notOpened", "The app didn’t open", "Get it on the App Store");
+export const NotOpenedPhone = onPhone("notOpened", "The app didn’t open", "Download app");
 export const StartAndroid: Story = {
   args: { device: "android", step: "start" },
   globals: phone,
-  play: says("Scan your palm", "Get it on Google Play"),
+  play: says("Scan your palm", "Download app"),
 };
 export const TimedOutPhone = onPhone("timedOut", "Scan timed out", "Try again");
 export const PalmUsedPhone = onPhone("linked", "Palm already used", "Scan again");
 export const TooSoonPhone = onPhone("tooSoon", "Prove you’re human", "Cancel");
-export const CodeComputer = onComputer("code", "Scan your palm", "Get the app");
-export const AppCodeComputer = onComputer("getApp", "Get the Very.org app", "I have the app");
-export const LoadingComputer = onComputer("loading", "Scan your palm", "Get the app");
+export const CodeComputer = onComputer("code", "Scan your palm", "Download app for iPhone");
+export const AppleCodeComputer = onComputer("apple", "Download app", "Back");
+export const GoogleCodeComputer = onComputer("google", "Download app", "Back");
+export const LoadingComputer = onComputer("loading", "Scan your palm", "Download app for iPhone");
 export const ExpiredComputer = onComputer("timedOut", "Code expired", "New code");
 export const NoCodeComputer = onComputer("noCode", "Couldn’t load the code", "New code");
 export const FailedComputer = onComputer("failed", "Couldn’t check", "Try again");
@@ -131,10 +133,10 @@ export const PalmUsedComputer = onComputer("linked", "Palm already used", "Scan 
 export const WaitingPhoneArabic = onPhone("waiting", "في انتظار Very.org", "إلغاء", "ar");
 export const FailedPhoneArabic = onPhone("failed", "تعذّر التحقّق", "حاول مرة أخرى", "ar");
 export const NotOpenedPhoneArabic = onPhone("notOpened", "لم يُفتح التطبيق", "افتح مرة أخرى", "ar");
-export const StartPhoneArabic = onPhone("start", "امسح راحة يدك", "احصل عليه من App Store", "ar");
+export const StartPhoneArabic = onPhone("start", "امسح راحة يدك", "تنزيل التطبيق", "ar");
 export const TimedOutPhoneArabic = onPhone("timedOut", "انتهى وقت المسح", "حاول مرة أخرى", "ar");
 export const PalmUsedPhoneArabic = onPhone("linked", "راحة اليد مستخدمة من قبل", "امسح مرة أخرى", "ar");
 export const TooSoonPhoneArabic = onPhone("tooSoon", "أثبت أنك إنسان", "إلغاء", "ar");
-export const CodeComputerArabic = onComputer("code", "امسح راحة يدك", "نزّل التطبيق", "ar");
-export const AppCodeComputerArabic = onComputer("getApp", "نزّل تطبيق Very.org", "لديّ التطبيق", "ar");
+export const CodeComputerArabic = onComputer("code", "امسح راحة يدك", "تنزيل التطبيق لأجهزة iPhone", "ar");
+export const AppleCodeComputerArabic = onComputer("apple", "تنزيل التطبيق", "رجوع", "ar");
 export const ExpiredComputerArabic = onComputer("timedOut", "انتهت صلاحية الرمز", "رمز جديد", "ar");

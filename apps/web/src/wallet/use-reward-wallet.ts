@@ -8,7 +8,7 @@ import {
   untrack,
 } from "solid-js";
 import QRCode from "qrcode";
-import { deviceRunsVerifierApp } from "../lib/verifier-device.ts";
+import { deviceRunsVerifierApp, type VerifierAppStore } from "../lib/verifier-device.ts";
 import { rewardsData } from "../live/rewards-data.ts";
 import {
   rewardAuthorityLost,
@@ -185,7 +185,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     [verifyingCreditId, setVerifyingCreditId] = createSignal<string | null>(null),
     [verifierOpened, setVerifierOpened] = createSignal(false),
     [notOpened, setNotOpened] = createSignal(false),
-    [gettingApp, setGettingApp] = createSignal(false),
+    [gettingApp, setGettingApp] = createSignal<VerifierAppStore | null>(null),
     [scanProblem, setScanProblem] = createSignal<ScanProblem | null>(null),
     [qr, setQr] = createSignal(""),
     [failedPolls, setFailedPolls] = createSignal(0),
@@ -213,7 +213,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     readAgain = false,
     // The member went to get the app. Until they come for the scan, a code that
     // ends is nothing to tell them.
-    fetchingApp = false,
+    fetchingApp: VerifierAppStore | null = null,
     codeEnded = false,
     readRequest: AbortController | undefined,
     codeRequest: AbortController | undefined,
@@ -243,10 +243,10 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     // Here it is the store that covers the page.
     if (intent() && !fetchingApp) setVerifierOpened(true);
   };
-  const scanState = () => (fetchingApp ? { [GETTING_APP]: true } : null);
-  function markFetchingApp(value: boolean) {
-    fetchingApp = value;
-    setGettingApp(value);
+  const scanState = () => (fetchingApp ? { [GETTING_APP]: fetchingApp } : null);
+  function markFetchingApp(store: VerifierAppStore | null) {
+    fetchingApp = store;
+    setGettingApp(store);
     if (intent()) history.replaceState(scanState(), "", location.href);
   }
   /** Whether the code on the sheet can no longer be scanned. */
@@ -356,7 +356,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
   /** The code is over. The sheet stays, and only its button asks for another. */
   function endScan(creditId: string, ended: ScanProblem) {
     let problem: ScanProblem | null = ended;
-    if (fetchingApp && ended === "linked") markFetchingApp(false);
+    if (fetchingApp && ended === "linked") markFetchingApp(null);
     else if (fetchingApp) {
       codeEnded = true;
       if (intent()) return;
@@ -1009,7 +1009,8 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
         const id = creditFromUrl();
         if (id) {
           if (location.pathname === "/verify/very") {
-            if (history.state?.[GETTING_APP] === true) markFetchingApp(true);
+            const store = history.state?.[GETTING_APP];
+            if (store === "apple" || store === "google") markFetchingApp(store);
             await verify(id);
           }
         }
@@ -1033,19 +1034,19 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     verifyingCreditId: () => (active() ? verifyingCreditId() : null),
     verifierOpened: () => active() && verifierOpened(),
     notOpened: () => active() && notOpened(),
-    gettingApp: () => active() && gettingApp(),
+    gettingApp: () => (active() ? gettingApp() : null),
     /** The store or its code is shown. The scan stays, and the sheet is at its start. */
-    getApp() {
+    getApp(store: VerifierAppStore) {
       if (!active()) return;
-      markFetchingApp(true);
+      markFetchingApp(store);
       setVerifierOpened(false);
       setNotOpened(false);
       setFailedPolls(0);
     },
-    /** Back from the code of the app to that of the scan. */
-    hasApp() {
+    /** Back from the code of a store to that of the scan. */
+    leaveStore() {
       if (!active()) return;
-      markFetchingApp(false);
+      markFetchingApp(null);
       const creditId = verifyingCreditId() ?? promptCreditId();
       if (creditId && (intent() ? codeOver() : !busy())) renewCode(creditId);
     },
@@ -1053,7 +1054,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
       if (!active() || !intent()) return;
       const creditId = verifyingCreditId();
       const renew = fetchingApp && codeOver() && creditId;
-      if (fetchingApp) markFetchingApp(false);
+      if (fetchingApp) markFetchingApp(null);
       if (renew) {
         event?.preventDefault();
         renewCode(renew);
@@ -1064,7 +1065,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     },
     startScanPalm(creditId: string) {
       if (busy() || !active()) return;
-      markFetchingApp(false);
+      markFetchingApp(null);
       const popup = openHandoff();
       void run(() =>
         verify(creditId, { handoffWindow: popup, userInitiated: true }),
@@ -1073,7 +1074,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     openClaimPrompt(creditId: string) {
       if (!active()) return;
       clearNotice();
-      markFetchingApp(false);
+      markFetchingApp(null);
       setPromptCreditId(creditId);
     },
     dismissClaimPrompt() {

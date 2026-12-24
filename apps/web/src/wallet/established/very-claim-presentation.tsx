@@ -2,7 +2,7 @@
 // - VeryClaimPrompt: before there is a code, and after one that ended.
 // - VeryClaimPresentation: while a code is open. A phone waits for Very, or offers
 //   to open it. A computer shows the QR code; app links stay on phones and tablets.
-// Both lead to the app: a phone to its store, a computer to a code of Very's page.
+// Both lead to the app: a phone to its store, a computer to a code of each store.
 // Each answer of the check has its own heading. A check that got no answer is not
 // one: the controller asks again by itself, and speaks after the fifth.
 import type { JSX } from "@solidjs/web";
@@ -20,9 +20,9 @@ import {
 } from "../../design-system.ts";
 import {
   deviceRunsVerifierApp,
-  VERIFIER_APP_DOWNLOAD_URL,
   VERIFIER_APP_STORE_URLS,
   verifierAppStore,
+  type VerifierAppStore,
 } from "../../lib/verifier-device.ts";
 import { liveStatusLocaleAttrs } from "../../live-status-locale.ts";
 import type { LocaleCode } from "../../locale.ts";
@@ -119,70 +119,93 @@ function CheckSheet(props: {
 }
 
 /** Opens outside the app, and the opened page gets no hold on this one. */
-function StoreLink(props: { locale: LocaleCode; main?: boolean; onGetApp?: () => void }) {
+function StoreLink(props: GetAppProps & { locale: LocaleCode; main?: boolean }) {
   const store = verifierAppStore();
   return (
     <a
       href={VERIFIER_APP_STORE_URLS[store]}
       target="_blank"
       rel="noopener noreferrer"
-      onClick={() => props.onGetApp?.()}
+      onClick={() => props.onGetApp?.(store)}
       class={cn(
         buttonVariants({ variant: props.main ? "default" : "outline" }),
         "inline-flex h-12 w-full items-center justify-center",
       )}
     >
       <StoreLogo store={store} />
-      {humanCheckMessage(props.locale, store === "apple" ? "getOnApple" : "getOnGoogle")}
+      {humanCheckMessage(props.locale, "downloadApp")}
     </a>
   );
 }
 
-/** Only on a computer, where the app is for another device. */
-function GetAppButton(props: { locale: LocaleCode; onGetApp?: () => void }) {
-  return (
-    <Button type="button" variant="outline" class="h-12 w-full" onClick={() => props.onGetApp?.()}>
-      <span aria-hidden="true" class="inline-flex gap-3">
-        <StoreLogo store="apple" />
-        <StoreLogo store="google" />
-      </span>
-      {humanCheckMessage(props.locale, "getApp")}
+const STORES = {
+  apple: {
+    button: "downloadForApple",
+    view: { step: "getApple", title: "downloadApp", line: "veryForApple" },
+    caption: "scanWithIphone",
+  },
+  google: {
+    button: "downloadForGoogle",
+    view: { step: "getGoogle", title: "downloadApp", line: "veryForGoogle" },
+    caption: "scanWithCamera",
+  },
+} as const satisfies Record<
+  VerifierAppStore,
+  { button: HumanCheckKey; view: View; caption: HumanCheckKey }
+>;
+
+/** Only on a computer, where the app is for another device: one for each store. */
+function StoreButtons(props: GetAppProps & { locale: LocaleCode }) {
+  const button = (store: VerifierAppStore) => (
+    <Button
+      type="button"
+      variant="outline"
+      class="h-12 w-full px-2"
+      aria-label={humanCheckMessage(props.locale, STORES[store].button)}
+      onClick={() => props.onGetApp?.(store)}
+    >
+      <StoreLogo store={store} />
+      {humanCheckMessage(props.locale, "downloadApp")}
     </Button>
+  );
+  return (
+    <div class="grid grid-cols-2 gap-2">
+      {button("apple")}
+      {button("google")}
+    </div>
   );
 }
 
 /** Only on a computer: a phone scans this one with its camera to get the app. */
-function AppCode(props: { locale: LocaleCode }) {
+function StoreCode(props: { locale: LocaleCode; store: VerifierAppStore }) {
   const [src, setSrc] = createSignal("");
   const t = (key: HumanCheckKey) => humanCheckMessage(props.locale, key);
   onSettled(() => {
-    void QRCode.toDataURL(VERIFIER_APP_DOWNLOAD_URL, { width: 672, margin: 2 }).then(setSrc);
+    void QRCode.toDataURL(VERIFIER_APP_STORE_URLS[props.store], { width: 672, margin: 2 }).then(setSrc);
   });
   return (
     <ScanCode
       src={src()}
-      alt={t("getVeryApp")}
+      alt={t(STORES[props.store].button)}
       loading={t("loadingCode")}
-      caption={t("scanWithCamera")}
+      caption={t(STORES[props.store].caption)}
     />
   );
 }
 
-function HasAppButton(props: { locale: LocaleCode; onHasApp?: () => void }) {
+function BackButton(props: GetAppProps & { locale: LocaleCode }) {
   return (
-    <Button type="button" variant="outline" class="h-12 w-full" onClick={() => props.onHasApp?.()}>
-      {humanCheckMessage(props.locale, "hasApp")}
+    <Button type="button" variant="outline" class="h-12 w-full" onClick={() => props.onBack?.()}>
+      {humanCheckMessage(props.locale, "back")}
     </Button>
   );
 }
 
-const APP_CODE: View = { step: "getApp", title: "getVeryApp", line: "forPhones" };
-
 type GetAppProps = {
-  /** The member went to get the app and has not come back for the scan. */
-  gettingApp?: boolean;
-  onGetApp?: () => void;
-  onHasApp?: () => void;
+  /** The store that the member went to, until they come back for the scan. */
+  gettingApp?: VerifierAppStore | null;
+  onGetApp?: (store: VerifierAppStore) => void;
+  onBack?: () => void;
 };
 
 export function VeryClaimPrompt(props: GetAppProps & {
@@ -200,8 +223,10 @@ export function VeryClaimPrompt(props: GetAppProps & {
   const t = (key: HumanCheckKey, values?: Record<string, string>) =>
     humanCheckMessage(locale(), key, values);
   const phone = deviceRunsVerifierApp();
+  /** The store whose code stands in place of the scan's. */
+  const appCode = () => (!phone && !props.problem ? props.gettingApp : null);
   const view = (): View => {
-    if (!phone && props.gettingApp && !props.problem) return APP_CODE;
+    if (!phone && props.gettingApp && !props.problem) return STORES[props.gettingApp].view;
     switch (props.problem) {
       case "linked":
         return { step: "linked", mark: "failed", title: "palmUsed", line: "linked", action: "scanAgain" };
@@ -247,7 +272,7 @@ export function VeryClaimPrompt(props: GetAppProps & {
             <Show when={view().step === "code" && props.busy}>
               <ScanCode alt="" loading={t("loadingCode")} caption={t("scanWithApp")} />
             </Show>
-            <Show when={view().step === "getApp"}><AppCode locale={locale()} /></Show>
+            <Show when={appCode()}>{(store) => <StoreCode locale={locale()} store={store()} />}</Show>
           </>
         }
       >
@@ -277,10 +302,10 @@ export function VeryClaimPrompt(props: GetAppProps & {
             <StoreLink locale={locale()} onGetApp={props.onGetApp} />
           </Match>
           <Match when={view().step === "code"}>
-            <GetAppButton locale={locale()} onGetApp={props.onGetApp} />
+            <StoreButtons locale={locale()} onGetApp={props.onGetApp} />
           </Match>
-          <Match when={view().step === "getApp"}>
-            <HasAppButton locale={locale()} onHasApp={props.onHasApp} />
+          <Match when={appCode()}>
+            <BackButton locale={locale()} onBack={props.onBack} />
           </Match>
         </Switch>
       </HumanCheckBody>
@@ -313,13 +338,15 @@ export function VeryClaimPresentation(props: GetAppProps & {
     if (safeLaunchUrl() && !deviceRunsVerifierApp()) return "code";
     return props.verifierOpened !== false || !safeLaunchUrl() ? "waiting" : "ready";
   };
+  /** The store whose code stands in place of the scan's. */
+  const appCode = () => (state() === "code" ? props.gettingApp : null);
   const view = (): View => {
     switch (state()) {
       case "failed":
         return { step: "failed", mark: "failed", title: "unchecked" };
       case "code":
         return props.gettingApp
-          ? APP_CODE
+          ? STORES[props.gettingApp].view
           : { step: "code", title: "scanPalm", line: "uniqueHuman" };
       case "waiting":
         return { step: "waiting", mark: "waiting", title: "waiting" };
@@ -346,7 +373,7 @@ export function VeryClaimPresentation(props: GetAppProps & {
             <Show when={view().step === "code"}>
               <ScanCode src={props.qr} alt={t("codeAlt")} loading={t("loadingCode")} caption={t("scanWithApp")} />
             </Show>
-            <Show when={view().step === "getApp"}><AppCode locale={locale()} /></Show>
+            <Show when={appCode()}>{(store) => <StoreCode locale={locale()} store={store()} />}</Show>
           </>
         }
       >
@@ -397,10 +424,10 @@ export function VeryClaimPresentation(props: GetAppProps & {
           </Match>
           <Match when={view().step === "notOpened"}>{null}</Match>
           <Match when={view().step === "code"}>
-            <GetAppButton locale={locale()} onGetApp={props.onGetApp} />
+            <StoreButtons locale={locale()} onGetApp={props.onGetApp} />
           </Match>
-          <Match when={view().step === "getApp"}>
-            <HasAppButton locale={locale()} onHasApp={props.onHasApp} />
+          <Match when={appCode()}>
+            <BackButton locale={locale()} onBack={props.onBack} />
           </Match>
         </Switch>
       </HumanCheckBody>

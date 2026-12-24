@@ -117,7 +117,7 @@ export function VerifySheet(props: VerifySheetProps) {
             </Show>
             <Show when={["scan", "unchecked", "expired"].includes(props.state.step)}>
               <Button class="w-full" size="lg" variant="outline" onClick={() => props.onBack()}>
-                {t("back")}
+                {h("back")}
               </Button>
             </Show>
             <Show when={props.state.step === "waiting"}>

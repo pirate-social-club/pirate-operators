@@ -840,8 +840,8 @@ for (const [label, deviceTest, touchPoints] of [
       page.getByRole("link", { name: "Open again", exact: true }),
     ).toBeVisible();
     // Only the store of this device, in a page of its own.
-    const store = page.getByRole("link", { name: /^Get it on/ });
-    await expect(store).toHaveText(label === "Android phone" ? "Get it on Google Play" : "Get it on the App Store");
+    const store = page.getByRole("link", { name: "Download app", exact: true });
+    await expect(store).toHaveAttribute("href", label === "Android phone" ? /^https:\/\/play\.google\.com\// : /^https:\/\/apps\.apple\.com\//);
     await expect(store).toHaveAttribute("rel", "noopener noreferrer");
     // No test reaches a real store.
     await page.context().route(/apps\.apple\.com|play\.google\.com/, (route) =>

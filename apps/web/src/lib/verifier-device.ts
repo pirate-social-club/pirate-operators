@@ -17,11 +17,9 @@ export function deviceRunsVerifierApp(): boolean {
   );
 }
 
-/** Very's own page, with both stores. A computer shows it as a code. */
-export const VERIFIER_APP_DOWNLOAD_URL = "https://very.org/download";
-
 export type VerifierAppStore = "apple" | "google";
 
+/** The links of Very's own download page. A computer shows them as codes. */
 export const VERIFIER_APP_STORE_URLS: Record<VerifierAppStore, string> = {
   apple: "https://apps.apple.com/app/id6746761869",
   google: "https://play.google.com/store/apps/details?id=xyz.veros.app",

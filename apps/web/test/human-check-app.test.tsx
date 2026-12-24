@@ -6,7 +6,7 @@
 // 3. a code that ends meanwhile says "Scan timed out", also after the phone
 //    dropped the page and loaded it again;
 // 4. the next tap opens the dead code instead of asking for a new one;
-// 5. on a computer the second code goes away by itself, or leads back to a dead one;
+// 5. on a computer the code of a store goes away by itself, or leads back to a dead scan;
 // 6. a state has no way out, or its cross is named in the wrong language.
 import { render } from "@solidjs/web";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
@@ -46,20 +46,19 @@ function device(userAgent: string, maxTouchPoints: number) {
   });
 }
 
-/** Every link that was followed. None leaves the test. */
+/** Every link that the browser would follow, after the page's own handlers. */
 let followed: string[] = [];
 const intercept = (event: MouseEvent) => {
   const link = (event.target as HTMLElement | null)?.closest?.("a");
-  if (!link) return;
+  if (!link || event.defaultPrevented) return;
   followed.push(link.href);
-  // After the page's own handlers, as the browser would.
-  link.addEventListener("click", (own) => own.preventDefault(), { once: true });
+  event.preventDefault();
 };
 beforeEach(() => {
   followed = [];
   history.replaceState(null, "", "/wallet");
   vi.spyOn(window, "open").mockReturnValue(null);
-  document.addEventListener("click", intercept, true);
+  window.addEventListener("click", intercept);
   if (typeof window.matchMedia !== "function")
     Object.defineProperty(window, "matchMedia", {
       writable: true,
@@ -69,7 +68,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   unmount();
-  document.removeEventListener("click", intercept, true);
+  window.removeEventListener("click", intercept);
   Reflect.deleteProperty(navigator, "userAgent");
   Reflect.deleteProperty(navigator, "maxTouchPoints");
   history.replaceState(null, "", "/wallet");
@@ -130,10 +129,10 @@ async function claim(host: HTMLElement) {
 }
 const clock = () => vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
 
-for (const [label, agent, touch, words, url, logo] of [
-  ["an iPhone", IPHONE, 5, "Get it on the App Store", APP_STORE, "apple"],
-  ["an iPad reporting as a Mac", MAC, 5, "Get it on the App Store", APP_STORE, "apple"],
-  ["an Android phone", ANDROID, 5, "Get it on Google Play", GOOGLE_PLAY, "google"],
+for (const [label, agent, touch, url, logo] of [
+  ["an iPhone", IPHONE, 5, APP_STORE, "apple"],
+  ["an iPad reporting as a Mac", MAC, 5, APP_STORE, "apple"],
+  ["an Android phone", ANDROID, 5, GOOGLE_PLAY, "google"],
 ] as const) {
   test(`${label} is led to its own store, and the running scan stays`, async () => {
     clock();
@@ -141,7 +140,7 @@ for (const [label, agent, touch, words, url, logo] of [
     const f = server();
     await claim(wallet(f.data));
     const onlyThisStore = () => {
-      const link = named(words) as HTMLAnchorElement;
+      const link = named("Download app") as HTMLAnchorElement;
       expect([link.href, link.target, link.rel]).toEqual([url, "_blank", "noopener noreferrer"]);
       expect([...sheet()!.querySelectorAll("[data-store-logo]")].map((one) => one.getAttribute("data-store-logo"))).toEqual([logo]);
       expect(named("Cancel")).toBeUndefined();
@@ -155,7 +154,7 @@ for (const [label, agent, touch, words, url, logo] of [
     await says("The app didn’t openDo you have the Very.org app?");
     onlyThisStore();
 
-    await press(words);
+    await press("Download app");
     await says("Scan your palm");
     // The store covers the page. That is not the app that opened.
     const visible = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
@@ -181,7 +180,7 @@ for (const reloads of [false, true]) {
     await claim(wallet(f.data));
     await press("Open Very.org app");
     await vi.advanceTimersByTimeAsync(2_500);
-    await press("Get it on the App Store");
+    await press("Download app");
     if (reloads) {
       unmount();
       vi.setSystemTime(Date.now() + CODE_LIFE + 1_000);
@@ -209,47 +208,54 @@ test("a code that ends while the member scans is still said", async () => {
   await claim(wallet(f.data));
   await press("Open Very.org app");
   await vi.advanceTimersByTimeAsync(2_500);
-  await press("Get it on the App Store");
+  await press("Download app");
   await press("Open Very.org app");
   await vi.advanceTimersByTimeAsync(CODE_LIFE + 5_000);
   await says("Scan timed out");
 });
 
-test("a computer shows the code of the app until the member has it, then the same scan or a new one", async () => {
+test("a computer shows the code of each store until the member comes back, then the same scan or a new one", async () => {
   clock();
   device(MAC, 0);
   const f = server();
   await claim(wallet(f.data));
   const scan = 'img[alt="Scan with Very.org to verify this claim"]';
-  const app = 'img[alt="Get the Very.org app"]';
   const shows = (code: string) => vi.waitFor(() => expect(sheet()?.querySelector(code)).toBeTruthy());
+  const source = (code: string) => sheet()!.querySelector<HTMLImageElement>(code)!.src;
   await shows(scan);
-  const first = sheet()!.querySelector<HTMLImageElement>(scan)!.src;
-  await press("Get the app");
-  await shows(app);
-  expect(sheet()!.textContent).toContain("Get the Very.org appFor iPhone and Android.Scan with your phone’s camera");
-  expect(sheet()!.querySelector<HTMLImageElement>(app)!.src).not.toBe(first);
-
-  await press("I have the app");
-  await shows(scan);
-  expect(sheet()!.querySelector<HTMLImageElement>(scan)!.src).toBe(first);
+  const first = source(scan);
+  const seen = new Set([first]);
+  for (const [button, words] of [
+    ["Download app for iPhone", "Download appVery.org for iPhoneScan with your iPhone’s camera"],
+    ["Download app for Android", "Download appVery.org for AndroidScan with your phone’s camera"],
+  ] as const) {
+    await press(button);
+    const store = `img[alt="${button}"]`;
+    await shows(store);
+    expect(sheet()!.textContent).toContain(words);
+    seen.add(source(store));
+    await press("Back");
+    await shows(scan);
+    expect(source(scan)).toBe(first);
+  }
+  expect(seen.size).toBe(3);
   expect(f.codes()).toBe(1);
 
-  await press("Get the app");
+  await press("Download app for Android");
   await vi.advanceTimersByTimeAsync(CODE_LIFE + 30_000);
-  expect(sheet()!.querySelector(app)).toBeTruthy();
+  expect(sheet()!.querySelector('img[alt="Download app for Android"]')).toBeTruthy();
   expect(f.codes()).toBe(1);
-  await press("I have the app");
+  await press("Back");
   await shows(scan);
   expect(f.codes()).toBe(2);
   expect(sheet()!.textContent).not.toContain("Code expired");
   expect(followed).toEqual([]);
 });
 
-type Shown = ScanProblem | "start" | "busy" | "ready" | "notOpened" | "waiting" | "failed" | "getApp";
+type Shown = ScanProblem | "start" | "busy" | "ready" | "notOpened" | "waiting" | "failed" | "apple" | "google";
 const states: Shown[] = [
   "start", "busy", "unchecked", "timedOut", "linked", "noCode", "tooSoon",
-  "ready", "notOpened", "waiting", "failed", "getApp",
+  "ready", "notOpened", "waiting", "failed", "apple", "google",
 ];
 for (const [label, agent, locale, close] of [
   ["a phone", IPHONE, "en", "Close"],
@@ -274,7 +280,7 @@ for (const [label, agent, locale, close] of [
             retrying={state === "failed"}
             verifierOpened={state === "waiting"}
             notOpened={state === "notOpened"}
-            gettingApp={state === "getApp"}
+            gettingApp={state === "apple" || state === "google" ? state : null}
             onCheck={() => {}}
             onCancel={closed}
           />

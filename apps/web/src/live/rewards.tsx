@@ -213,7 +213,7 @@ export function LiveRewardWallet(props: LiveRewardWalletProps) {
             busy={wallet.busy()}
             gettingApp={wallet.gettingApp()}
             onGetApp={wallet.getApp}
-            onHasApp={wallet.hasApp}
+            onBack={wallet.leaveStore}
             onScanPalm={() => wallet.startScanPalm(creditId())}
             onCancel={wallet.dismissClaimPrompt}
           />
@@ -231,7 +231,7 @@ export function LiveRewardWallet(props: LiveRewardWalletProps) {
             notOpened={wallet.notOpened()}
             gettingApp={wallet.gettingApp()}
             onGetApp={wallet.getApp}
-            onHasApp={wallet.hasApp}
+            onBack={wallet.leaveStore}
             onOpenVerifier={wallet.markVerifierOpened}
             onCheck={() => void wallet.run(wallet.resumeVerification)}
             onCancel={wallet.cancelVerification}
