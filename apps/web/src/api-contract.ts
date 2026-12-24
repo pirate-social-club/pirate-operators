@@ -105,6 +105,8 @@ export interface CommunityCapabilities {
     /** The song's audio cannot be used for Dance. */
     unsupported: string[];
   };
+  /** Songs that Karaoke can never be made for. One not timed yet is not here. */
+  songsWithoutKaraoke?: string[];
   rewards?: boolean;
   /** The community has chosen Rewards, so the wallet opens its rewards page, also
    * while they do not work and `rewards` is missing. Every reward action is still
@@ -157,6 +159,13 @@ export interface PublicSongView {
   postUrl: string;
   transactionHash: string;
   lyricsText?: string;
+  /** What names this song in Study and Dance, from its published manifest.
+   * `lyricRevision` is there when Study can open it. */
+  practice?: {
+    readonly chainId: number;
+    readonly postsContract: string;
+    readonly lyricRevision?: number;
+  };
 }
 export interface PublicLivePostView {
   readonly schema: "pirate.community-live-post/1";

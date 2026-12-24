@@ -52,6 +52,7 @@ export interface StudyRouteLoadFailureStateProps {
   description: string;
   onGoHome?: () => void;
   onRetry?: () => void;
+  retryLabel?: string;
   title: string;
 }
 
@@ -64,7 +65,7 @@ export function StudyRouteLoadFailureState(props: StudyRouteLoadFailureStateProp
         <ActivityFooter
           onPrimaryAction={() => props.onRetry?.()}
           onSecondaryAction={() => props.onGoHome?.()}
-          primaryLabel="Try again"
+          primaryLabel={props.retryLabel ?? "Try again"}
           secondaryLabel="Go Home"
         />
       )}

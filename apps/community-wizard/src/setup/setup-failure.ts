@@ -186,10 +186,10 @@ export function shouldPollWeb2State(input: {
   return Boolean(input.viewBusy && !input.failureKind);
 }
 
-/** How often the page checks whether publishing has been delivered. */
+/** How often the page checks an approval that another tab can give, or renews an expired one. */
 export const PUBLISHING_DELIVERY_POLL_MS = 15_000;
-/** Registration opens within a minute of approval 1, while the owner sits before the page. */
-export const REGISTRATION_OPEN_POLL_MS = 3_000;
+/** How often it looks for the operator's next step, registration or publishing. */
+export const OPERATOR_STEP_POLL_MS = 3_000;
 /** A little more than the minute for which the server keeps its last read. */
 export const POSTING_WALLET_POLL_MS = 62_000;
 

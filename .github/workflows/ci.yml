@@ -58,11 +58,15 @@ jobs:
             required=true
           else
             changed=$(git diff --name-only "$BASE_SHA" HEAD)
-            if grep -Eq '^(deploy/linux/complete-image-recipe\.ts|harness/linux-full-target/(release-tree-modes|build-complete-artifacts)\.ts|test/linux-image-runtime-ca\.test\.ts|\.github/workflows/ci\.yml)$' <<<"$changed"; then
+            if grep -Eq '^(deploy/linux/(complete-image-recipe|web2-release-build)\.ts|harness/linux-full-target/(release-tree-modes|build-complete-artifacts)\.ts|test/linux-image-runtime-ca\.test\.ts|\.github/workflows/ci\.yml)$' <<<"$changed"; then
               required=true
             fi
           fi
           printf 'required=%s\n' "$required" >> "$GITHUB_OUTPUT"
+      # The test calls the release build's own check of the image, which needs packages.
+      - name: Install dependencies
+        if: steps.scope.outputs.required == 'true'
+        run: npm ci --ignore-scripts
       - name: Run UID-1000 CA runtime probe
         if: steps.scope.outputs.required == 'true'
         run: node --test test/linux-image-runtime-ca.test.ts

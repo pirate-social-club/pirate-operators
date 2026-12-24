@@ -1,0 +1,79 @@
+import { render } from "@solidjs/web";
+import { afterEach, expect, test, vi } from "vitest";
+import type { CommunitySessionView, PublicSongView } from "../src/api-contract.ts";
+import { CommunityPages } from "../src/shell/community-pages.tsx";
+
+const postId = "0x" + "a".repeat(64);
+const author = "0x" + "b".repeat(64);
+const dispose: Array<() => void> = [];
+afterEach(() => {
+  dispose.splice(0).forEach((stop) => stop());
+  document.body.replaceChildren();
+  history.replaceState(null, "", "/");
+});
+
+const song = {
+  manifest: {
+    schema: "pirate.community-post/4",
+    postId,
+    authorId: author,
+    title: "Harbor Lights",
+    language: "en",
+    rating: "general",
+    publishedAt: 1_700_000_000_000,
+    media: [],
+  },
+  audioUrl: `/api/public/posts/${postId}/audio`,
+  postUrl: "/#song-" + postId,
+  transactionHash: "0x" + "c".repeat(64),
+} as unknown as PublicSongView;
+
+function songPage(without: string[] | undefined, viewer: string | null) {
+  const root = document.createElement("div");
+  document.body.append(root);
+  dispose.push(
+    render(
+      () => (
+        <CommunityPages
+          view="song" hash={"#song-" + postId} name="Community" communityId="community"
+          feed={{ posts: [song] } as never} settling={false} busy={false} error={false}
+          study karaoke songsWithoutKaraoke={without} publisher={false} canSignIn rewards={false}
+          offers={null}
+          session={viewer ? ({ authorId: viewer } as CommunitySessionView) : null}
+          context={() => { throw new Error("unexpected feature"); }}
+          onSignIn={vi.fn()} onSignOut={vi.fn()} onRefresh={vi.fn()}
+          onNavigate={vi.fn()} onLearningLink={vi.fn()}
+        />
+      ),
+      root,
+    ),
+  );
+  return {
+    root,
+    links: () => [...root.querySelectorAll("a")].map((a) => a.textContent?.trim()),
+  };
+}
+const notice = "Karaoke isn’t available for this song.";
+
+test("a song that can be sung offers Karaoke and says nothing", () => {
+  const page = songPage(undefined, author);
+  expect(page.links()).toContain("Karaoke");
+  expect(page.root.textContent).not.toContain(notice);
+});
+
+test("a song without Karaoke offers only Study, and only its author reads why", () => {
+  for (const viewer of [null, "0x" + "d".repeat(64), author]) {
+    const page = songPage([postId], viewer);
+    expect(page.links()).toContain("Study");
+    expect(page.links()).not.toContain("Karaoke");
+    expect(page.root.textContent?.includes(notice)).toBe(viewer === author);
+  }
+});
+
+test("the author reads it in Arabic, from right to left", () => {
+  history.replaceState(null, "", "/?lang=ar");
+  const page = songPage([postId], author);
+  const words = page.root.querySelector('p[lang="ar"]');
+  expect(words?.getAttribute("dir")).toBe("rtl");
+  expect(words?.textContent).toContain("الكاريوكي غير متاح لهذه الأغنية.");
+});

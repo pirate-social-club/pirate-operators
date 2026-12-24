@@ -78,9 +78,14 @@ export interface StudyCommunityPorts {
   db: D1Database;
   config: CommunityConfig;
   reads: PublicReadPorts;
-  /** The published song as it was proved a moment ago. Only for a request that
-   * shows it: a new lesson is bound by a signature and proves its song itself. */
+  /** The published song. A request that shows it may take what was proved a
+   * moment ago; for a new lesson, which is bound by a signature, this request
+   * has itself proved it. */
   provedSong?: (postId: string) => ReturnType<typeof publicSongs>;
+  /** Set where `config` was kept for reading. Refuses unless the chain says the
+   * same now. Awaited before anything is signed, sent to the operator or stored
+   * for a reward. */
+  confirmAuthority?: () => Promise<void>;
   now?: () => number;
 }
 interface BoundRow {

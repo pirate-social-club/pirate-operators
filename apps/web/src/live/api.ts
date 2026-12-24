@@ -12,6 +12,7 @@ import type {
   CommunityUploadView,
   CommunityJobView,
 } from "../api-contract.ts";
+import { earlyRead } from "./early-read.ts";
 import { ShownError } from "../ui/readable-error.ts";
 import { chainWaitCode, chainWaitWords } from "./chain-wait.ts";
 import {
@@ -56,7 +57,8 @@ export async function get<T>(
     signal?: AbortSignal;
   } = {},
 ): Promise<T> {
-  const response = await fetch(path, {
+  const early = options.headers || options.timeoutMs ? undefined : earlyRead(path, options.signal);
+  const response = await (early ?? fetch(path, {
     credentials: "same-origin",
     headers: { accept: "application/json", ...options.headers },
     cache: "no-store",
@@ -72,7 +74,7 @@ export async function get<T>(
             : options.signal,
         }
       : {}),
-  });
+  }));
   if (!response.ok) {
     rejectAuthentication(response);
     const error = (await response.json().catch(() => ({}))) as {
