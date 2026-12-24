@@ -80,6 +80,13 @@ const counted = (check: { pinCount?: number; responseSha256?: string }) =>
 const CREDENTIAL_ID = "filebase-ipfs-rpc";
 const fileName = (generation: number) =>
   evidenceId(CREDENTIAL_ID) + "-" + generation + ".json";
+/** Written by a return. The pin journals came back with token numbers up to
+ * `last`, and the tokens themselves did not. */
+export const RETURNED_TOKENS = "returned-tokens.json";
+export interface ReturnedTokens {
+  schema: "pirate.community-media-returned-tokens/1";
+  last: number;
+}
 const observationName = (sequence: number) =>
   evidenceId(CREDENTIAL_ID) + "-observation-" + sequence + ".json";
 
@@ -95,6 +102,20 @@ export async function createCommunityMediaStorage(
       input.keyGeneration > 0 &&
       input.installationId.length > 0,
   );
+  const returned = await readPrivateJSON<ReturnedTokens>(
+    join(input.directory, RETURNED_TOKENS),
+  ).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return undefined;
+    throw error;
+  });
+  assert(
+    !returned ||
+      (returned.schema === "pirate.community-media-returned-tokens/1" &&
+        Number.isSafeInteger(returned.last) &&
+        returned.last > 0),
+    "community_media_returned_tokens_invalid",
+  );
+  const lost = returned?.last ?? 0;
   const aad = (generation: number) =>
     Buffer.from(
       canonicalDigest({
@@ -235,7 +256,7 @@ export async function createCommunityMediaStorage(
       const outcome = await checkPinListAccess(token, send);
       if (outcome.state === "declined") return { state: "declined" };
       if (outcome.state === "unavailable") return { state: "unavailable" };
-      const generation = (list[list.length - 1] ?? 0) + 1;
+      const generation = (list[list.length - 1] ?? lost) + 1;
       const value = Buffer.from(token, "utf8");
       const iv = randomBytes(12);
       try {
@@ -303,7 +324,13 @@ export async function createCommunityMediaStorage(
     async useToken<T>(action: (token: string) => Promise<T>, generation?: number): Promise<T> {
       assert(!disposed);
       await input.lease.assertHeld();
-      const record = generation === undefined ? await active() : await load(generation);
+      // The first token of this server stands in for all that the lost one had.
+      const number =
+        generation !== undefined && generation <= lost
+          ? ((await generations())[0] ?? null)
+          : generation;
+      const record =
+        number === undefined ? await active() : number && (await load(number));
       insist(record, "media_storage_credential_missing", 409);
       return input.channel.withKey(
         input.keyRef,
