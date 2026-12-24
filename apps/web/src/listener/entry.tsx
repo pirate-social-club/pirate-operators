@@ -36,6 +36,7 @@ import {
   fetchOlderSongs,
   parseListenerConfig,
   type ListenerEntranceConfig,
+  type ListenerRows,
   type ListenerSnapshot,
   type ListenerSongs,
 } from "./model.ts";
@@ -69,7 +70,7 @@ function ListenerApp(props: { readonly config: ListenerEntranceConfig }) {
   >({ kind: "loading" });
   /** What was read behind the first list, and the authors that came with it. */
   const [older, setOlder] = createSignal<{
-    readonly songs: readonly PublicSongView[];
+    readonly rows: ListenerRows;
     readonly next: string | null;
   }>();
   const [moreAuthors, setMoreAuthors] = createSignal<
@@ -161,7 +162,7 @@ function ListenerApp(props: { readonly config: ListenerEntranceConfig }) {
       if (signal?.aborted) return false;
       keepAuthors(page);
       setOlder((last) => ({
-        songs: [...(last?.songs ?? []), ...page.posts],
+        rows: [...(last?.rows ?? []), ...page.rows],
         next: page.next,
       }));
       return page.next !== null;
@@ -216,9 +217,13 @@ function ListenerApp(props: { readonly config: ListenerEntranceConfig }) {
 
   const songs = createMemo(() => {
     // A song posted during the first read can stand on both sides of its end.
-    const seen = new Set<string>();
-    return [...(snapshot()?.feed.posts ?? []), ...(older()?.songs ?? [])].filter(
-      ({ manifest: { postId } }) => !seen.has(postId) && seen.add(postId),
+    // Of those left out, only the newest keeps its place.
+    const seen = new Set<string | undefined>();
+    return [...(snapshot()?.rows ?? []), ...(older()?.rows ?? [])].filter(
+      (song) => {
+        const id = song?.manifest.postId;
+        return !seen.has(id) && seen.add(id);
+      },
     );
   });
   const nextPage = createMemo(() => {
@@ -235,7 +240,7 @@ function ListenerApp(props: { readonly config: ListenerEntranceConfig }) {
     if (current?.state === "gone") return undefined;
     return (
       current?.song ??
-      songs().find((song) => song.manifest.postId === songPostId())
+      songs().find((song) => song?.manifest.postId === songPostId())
     );
   });
   const songState = createMemo(() => {
@@ -516,14 +521,25 @@ function ListenerApp(props: { readonly config: ListenerEntranceConfig }) {
                     fallback={
                       <Show when={!nextPage()}>
                         <Type variant="body">
-                          {snapshot()?.skippedPostCount
-                            ? "Not available here."
-                            : "No posts in this community yet."}
+                          No posts in this community yet.
                         </Type>
                       </Show>
                     }
                   >
-                    {(song) => <ListenerSong song={song} />}
+                    {(song) =>
+                      song ? (
+                        <ListenerSong song={song} />
+                      ) : (
+                        <a
+                          class="block border-b border-border-soft py-5 text-sm break-words underline underline-offset-4"
+                          data-action="open-canonical-home"
+                          href={canonicalCommunityHref(canonicalOrigin)}
+                          rel="external"
+                        >
+                          More songs on {host}
+                        </a>
+                      )
+                    }
                   </For>
                   <Show when={nextPage()}>
                     <LoadAtEnd load={loadOlder} />
