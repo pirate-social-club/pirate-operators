@@ -81,8 +81,8 @@ async function registrationPorts(f: Awaited<ReturnType<typeof hostedFixture>>, l
     inspect: async () => current,
     query: async (sql, params) => (await f.db.prepare(sql).bind(...params).all()).results,
     async change(armed, before, authorize) {
-      assert.deepEqual(before, current);
       await authorize();
+      assert.deepEqual(before, current);
       updates++;
       await worker.restart(armed ? { funder: null } : { registrar: null, funder: null });
       current = { versionId: randomUUID(), armed };
@@ -90,7 +90,7 @@ async function registrationPorts(f: Awaited<ReturnType<typeof hostedFixture>>, l
     },
   };
   return { selection, hostInstallationId, trust, sign, directory, input, ports,
-    get current() { return current; }, get updates() { return updates; } };
+    get current() { return current; }, set current(state) { current = state; }, get updates() { return updates; } };
 }
 
 // Real packaged Worker, persistent D1, signatures and Directory. Only the
@@ -270,6 +270,13 @@ test("after a pause disarmed with nothing sent, only a new journal arms again an
     assert.equal(second.phase, "disarmed");
     assert.notEqual(second.review, first.review, "the new plan needs its own review");
     await assert.rejects(runOrigin(again, input, ports, "arm-service", first.review), /origin_review_required/);
+    // Somebody deploys the service between the plan and its opening.
+    const planned = local.current;
+    local.current = { versionId: randomUUID(), armed: false };
+    await assert.rejects(runOrigin(again, input, ports, "arm-service", second.review), /enrollment_worker_changed/);
+    assert.equal(local.updates, 2, "nothing was opened");
+    await assert.rejects(readFile(join(again, "arm-intent.json")), { code: "ENOENT" });
+    local.current = planned;
     assert.equal((await runOrigin(again, input, ports, "arm-service", second.review)).phase, "armed");
     assert.equal((await f.post("/redeem", prepared.registrationAuth)).status, 200);
     await f.mine();
