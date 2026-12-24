@@ -9,6 +9,15 @@ export function setupLayoutProblems({ rail }: { rail: boolean }): string[] {
   const height = innerHeight;
   const problems: string[] = [];
   const name = (el: Element) => (el.textContent || el.getAttribute("aria-label") || el.tagName).trim().replace(/\s+/g, " ").slice(0, 60);
+  // Settings can hold more rows than a screen, so it scrolls: a row's action must
+  // fit across the view and be within what scrolling reaches.
+  const reachable = (el: Element) => {
+    const r = el.getBoundingClientRect();
+    const top = r.top + scrollY;
+    if (r.width === 0 || r.height === 0) problems.push(`action "${name(el)}" has no size`);
+    else if (r.left < -0.5 || r.right > width + 0.5 || top < -0.5 || top + r.height > page.scrollHeight + 0.5)
+      problems.push(`action "${name(el)}" cannot be scrolled into the ${width}x${height} view`);
+  };
   const inside = (el: Element, what: string) => {
     const r = el.getBoundingClientRect();
     if (r.width === 0 || r.height === 0) problems.push(`${what} "${name(el)}" has no size`);
@@ -33,7 +42,9 @@ export function setupLayoutProblems({ rail }: { rail: boolean }): string[] {
       (value.scrollWidth > value.clientWidth + 0.5 || value.scrollHeight > value.clientHeight + 1)
     )
       problems.push(`record name "${name(value)}" is cut off`);
-  for (const action of scope.querySelectorAll("main button, main a[href]")) inside(action, "action");
+  for (const action of scope.querySelectorAll("main button, main a[href]"))
+    if (action.closest(".setup-rows")) reachable(action);
+    else inside(action, "action");
   const nav = scope.querySelector('nav[aria-label="Setup steps"]');
   if (nav) {
     for (const item of nav.querySelectorAll("li")) inside(item, "step");

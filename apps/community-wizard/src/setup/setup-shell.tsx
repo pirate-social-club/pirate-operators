@@ -7,7 +7,6 @@ import { createContext, createEffect, createSignal, For, Show, useContext, type 
 import {
   Button,
   IconArrowLeft,
-  IconCaretRight,
   IconCheck,
   IconCheckCircle,
   IconCopy,
@@ -62,10 +61,8 @@ export function SetupShell(props: ParentProps<SetupShellProps>) {
       <Show
         when={props.step}
         fallback={
-          // The finish page can hold six rows. From the fifth on it is tighter,
-          // so that every action stays on a phone's first screen.
-          <main class="group/state flex flex-1 items-center justify-center px-5 py-5 lg:p-12 lg:has-[.setup-rows>:nth-child(5)]:py-5">
-            <div class="flex w-[440px] max-w-full flex-col gap-7 group-has-[.setup-rows>:nth-child(5)]/state:gap-3">{props.children}</div>
+          <main class="flex flex-1 items-center justify-center px-5 py-5 lg:p-12">
+            <div class="flex w-[440px] max-w-full flex-col gap-7">{props.children}</div>
           </main>
         }
       >
@@ -186,7 +183,7 @@ export function SetupBack(props: { onBack?: () => void }) {
           size="icon"
           variant="ghost"
         >
-          <IconArrowLeft class="size-5" />
+          <IconArrowLeft class="size-5 rtl:rotate-180" />
         </Button>
       )}
     </Show>
@@ -356,14 +353,10 @@ export interface SetupRowProps {
   onAdd?: () => void;
   /** Accessible name of Add, such as "Add Web2 domain". */
   addLabel: string;
-  /** Text of Add when it is not the first time, such as "Replace". */
-  addText?: string;
   /** Add is a plus. `addLabel` still names it. */
   addIcon?: boolean;
   /** The value does not work yet, and why: shown in place of the tick. */
   problem?: string;
-  /** Connected without a value to show: the tick joins the button. */
-  connected?: boolean;
   /** Open the connected value; it becomes a button. */
   onOpen?: () => void;
   /** Accessible name of that button. */
@@ -402,7 +395,7 @@ export function SetupRow(props: SetupRowProps) {
             size={props.addIcon ? "icon" : "sm"}
             variant="outline"
           >
-            <Show when={props.addIcon} fallback={props.addText ?? "Add"}>
+            <Show when={props.addIcon} fallback={"Add"}>
               <IconPlus class="size-5" />
             </Show>
           </Button>
@@ -415,43 +408,7 @@ export function SetupRow(props: SetupRowProps) {
           <span class="shrink-0 text-sm text-warning">{props.problem}</span>
         </Show>
       </Show>
-      <Show when={props.connected && !props.value}>
-        <IconCheckCircle aria-label="Connected" aria-hidden="false" class="size-6 shrink-0 text-success" role="img" />
-      </Show>
     </div>
-  );
-}
-
-/** A Handshake or ENS name on Status. The whole row opens it. */
-export function NameRow(props: {
-  icon: JSX.Element;
-  /** Names the row, such as "ENS name". */
-  label: string;
-  name: string;
-  /** What is wrong. Omit it when nothing is known to be. */
-  problem?: string;
-  /** Accessible name of the row's button. */
-  openLabel: string;
-  onOpen?: () => void;
-}) {
-  return (
-    <section
-      aria-label={props.label}
-      class="relative flex items-center gap-4 rounded-2xl border border-border px-5 py-4 hover:bg-muted/60"
-    >
-      <span aria-hidden="true" class="flex size-10 shrink-0 items-center justify-center rounded-lg bg-secondary">
-        {props.icon}
-      </span>
-      <p class="min-w-0 flex-1 text-base font-semibold leading-6 [overflow-wrap:anywhere]">{props.name}</p>
-      <Show when={props.problem}>{(problem) => <span class="shrink-0 text-sm text-warning">{problem()}</span>}</Show>
-      <IconCaretRight aria-hidden="true" class="size-5 shrink-0 text-muted-foreground rtl:rotate-180" />
-      <button
-        aria-label={props.openLabel}
-        class="absolute inset-0 cursor-pointer rounded-2xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-        onClick={() => props.onOpen?.()}
-        type="button"
-      />
-    </section>
   );
 }
 

@@ -4,6 +4,7 @@ import { lstat, readFile } from "node:fs/promises";
 import { hostedWizardFixture } from "../../../test/fixtures/web2-hosted-wizard.ts";
 import { setupLayoutProblems } from "./setup-layout.ts";
 import { skipTelegramStep } from "./telegram-step.ts";
+import { openSettings, settingsRow } from "./web2-live.ts";
 
 // End-to-end installed acceptance run (offline simulated providers):
 // 1. Fresh setup requires DNS control, Filebase storage, and a verified
@@ -163,11 +164,12 @@ test("installed setup requires verified speech key, then paired operator connect
     // 3. Skipping the Telegram step, the live page shows its row (disconnected).
     await skipTelegramStep(page);
     await expect(heading("Your community is live")).toBeVisible();
-    await expect(page.getByRole("button", { name: "Add Telegram", exact: true })).toBeVisible();
+    await openSettings(page);
+    await expect(settingsRow(page, "Telegram")).toContainText("Not connected");
     await checkLayout("live-telegram-add");
 
     // Open Connect Telegram: empty and declined tokens save nothing.
-    await page.getByRole("button", { name: "Add Telegram", exact: true }).click();
+    await settingsRow(page, "Telegram").click();
     await expect(heading("Connect Telegram")).toBeVisible();
     const tokenField = page.getByLabel("Bot token");
     await expect(tokenField).toHaveAttribute("type", "password");
@@ -195,8 +197,8 @@ test("installed setup requires verified speech key, then paired operator connect
     await page.getByRole("button", { name: "Check again", exact: true }).click();
 
     // Live page shows connected @harborlightsbot username.
-    await expect(heading("Your community is live")).toBeVisible();
-    await expect(page.getByRole("button", { name: "Telegram bot @harborlightsbot", exact: true })).toBeVisible();
+    await expect(heading("Settings")).toBeVisible();
+    await expect(settingsRow(page, "Telegram")).toContainText("harborlightsbot");
     await checkLayout("live-telegram-connected");
     expect((await f.state()).telegram?.username).toBe("@harborlightsbot");
     expect((await f.state()).telegram?.generation).toBe(1);
@@ -205,10 +207,11 @@ test("installed setup requires verified speech key, then paired operator connect
 
     // Reload keeps @harborlightsbot connected; opening shows the bot page with its Telegram link, Replace and Disconnect.
     await page.reload();
-    await expect(page.getByRole("button", { name: "Telegram bot @harborlightsbot", exact: true })).toBeVisible();
-    await page.getByRole("button", { name: "Telegram bot @harborlightsbot", exact: true }).click();
+    await openSettings(page);
+    await expect(settingsRow(page, "Telegram")).toContainText("harborlightsbot");
+    await settingsRow(page, "Telegram").click();
     await expect(heading("Telegram")).toBeVisible();
-    await expect(page.getByText("@harborlightsbot", { exact: true })).toBeVisible();
+    await expect(page.getByText("harborlightsbot", { exact: true })).toBeVisible();
     await expect(page.getByRole("link", { name: "Open in Telegram", exact: true })).toHaveAttribute(
       "href",
       "https://t.me/harborlightsbot",
@@ -273,33 +276,34 @@ test("installed setup requires verified speech key, then paired operator connect
     // deletes bot 1 webhook, and returns to the live page.
     f.telegram.deleteWebhookUnavailable = false;
     await page.getByRole("button", { name: "Try again", exact: true }).click();
-    await expect(heading("Your community is live")).toBeVisible();
-    await expect(page.getByRole("button", { name: "Telegram bot @harbornightsbot", exact: true })).toBeVisible();
+    await expect(heading("Settings")).toBeVisible();
+    await expect(settingsRow(page, "Telegram")).toContainText("harbornightsbot");
     expect((await f.state()).telegram?.cleanupPending).toBeUndefined();
     expect(f.telegram.webhooks.has("9121969577")).toBe(false);
     expect(f.telegram.webhooks.has("9221969588")).toBe(true);
 
     // Reload preserves replaced @harbornightsbot on the live page.
     await page.reload();
-    await expect(page.getByRole("button", { name: "Telegram bot @harbornightsbot", exact: true })).toBeVisible();
+    await openSettings(page);
+    await expect(settingsRow(page, "Telegram")).toContainText("harbornightsbot");
 
     // 5. Disconnect with transient deleteWebhook failure disables local delivery
     //    immediately (removes active secret files) while keeping private g2
     //    retry custody and error state across reload; retrying completes disconnect.
-    await page.getByRole("button", { name: "Telegram bot @harbornightsbot", exact: true }).click();
-    await expect(page.getByText("@harbornightsbot", { exact: true })).toBeVisible();
+    await settingsRow(page, "Telegram").click();
+    await expect(page.getByText("harbornightsbot", { exact: true })).toBeVisible();
     f.telegram.deleteWebhookFailOnce = true;
     await page.getByRole("button", { name: "Disconnect", exact: true }).click();
-    await expect(page.getByText("Couldn’t disconnect @harbornightsbot.", { exact: true })).toBeVisible();
+    await expect(page.getByText("Couldn’t disconnect harbornightsbot.", { exact: true })).toBeVisible();
     await expect(page.getByRole("button", { name: "Replace", exact: true })).toBeDisabled();
     await expect(page.getByRole("link", { name: "Open in Telegram" })).toHaveCount(0);
     await checkLayout("telegram-disconnect-error");
     await page.getByRole("button", { name: "Back", exact: true }).click();
-    await expect(heading("Your community is live")).toBeVisible();
-    await expect(page.getByText("Telegram off", { exact: true })).toBeVisible();
-    await expect(page.getByRole("button", { name: "Telegram bot @harbornightsbot" })).toHaveCount(0);
+    await expect(heading("Settings")).toBeVisible();
+    await expect(settingsRow(page, "Telegram")).toContainText("Needs attention");
+    await expect(settingsRow(page, "Telegram")).not.toContainText("harbornightsbot");
     await checkLayout("telegram-off");
-    await page.getByRole("button", { name: "Review Telegram disconnect" }).click();
+    await settingsRow(page, "Telegram").click();
     await expect(heading("Telegram")).toBeVisible();
     expect((await f.state()).telegram?.state).toBe("disconnecting");
     expect((await f.state()).telegram?.cleanupPending).toBe(true);
@@ -309,13 +313,13 @@ test("installed setup requires verified speech key, then paired operator connect
 
     await page.reload();
     await expect(heading("Telegram")).toBeVisible();
-    await expect(page.getByText("Couldn’t disconnect @harbornightsbot.", { exact: true })).toBeVisible();
+    await expect(page.getByText("Couldn’t disconnect harbornightsbot.", { exact: true })).toBeVisible();
     await expect(page.getByRole("button", { name: "Replace", exact: true })).toBeDisabled();
     await page.getByRole("button", { name: "Try again", exact: true }).click();
 
-    await expect(heading("Your community is live")).toBeVisible();
-    await expect(page.getByRole("button", { name: "Add Telegram", exact: true })).toBeVisible();
-    await expect(page.getByText("@harbornightsbot")).toHaveCount(0);
+    await expect(heading("Settings")).toBeVisible();
+    await expect(settingsRow(page, "Telegram")).toContainText("Not connected");
+    await expect(page.getByText("harbornightsbot")).toHaveCount(0);
     await checkLayout("live-telegram-disconnected");
     expect((await f.state()).telegram?.state).toBe("disconnected");
     expect((await f.state()).telegram?.cleanupPending).toBeUndefined();
@@ -327,10 +331,11 @@ test("installed setup requires verified speech key, then paired operator connect
 
     // Reload preserves disconnected state.
     await page.reload();
-    await expect(page.getByRole("button", { name: "Add Telegram", exact: true })).toBeVisible();
+    await openSettings(page);
+    await expect(settingsRow(page, "Telegram")).toContainText("Not connected");
 
     // 6. Ended pairing ends the session from a Telegram action.
-    await page.getByRole("button", { name: "Add Telegram", exact: true }).click();
+    await settingsRow(page, "Telegram").click();
     await page.route(
       "**/api/web2/telegram-connect",
       (route) =>

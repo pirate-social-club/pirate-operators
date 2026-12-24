@@ -4,78 +4,22 @@ import { fileURLToPath } from "node:url";
 import { hostedWizardFixture } from "../../../test/fixtures/web2-hosted-wizard.ts";
 import { createWizardServer } from "../server/http.ts";
 import { handshakeRecords, type Web2HandshakeView } from "../server/web2-handshake-records.ts";
-import type { Web2WizardView } from "../server/web2-setup.ts";
+import { liveView, openSettings, settingsRow } from "./web2-live.ts";
 
 const SPKI = "4d".repeat(32);
 const NAME = handshakeRecords({ hnsHostname: "club.hns-test", allowedSpkiSha256: [SPKI] }, "203.0.113.10");
-const ORIGIN = "https://songs.example.com";
 const NOT_RUNNING = "Not running";
 /** Only a check from outside this server could say any of these. */
 const CLAIMS = /verified|online|connected|live at club/i;
 
 const heading = (page: Page, name: string) => page.getByRole("heading", { level: 1, name, exact: true });
 
-/** A finished site, as the host reports it. */
-function liveView(handshake: Web2HandshakeView | null): Web2WizardView {
-  return {
-    schema: "pirate.web2-wizard-view/1",
-    revision: 1,
-    phase: "running",
-    busy: false,
-    walletChangeAvailable: false,
-    signingOrigin: ORIGIN,
-    serverPublisher: null,
-    publishing: { authorized: true, attached: true, live: true, pending: false, challenge: null, renewal: null } as unknown as Web2WizardView["publishing"],
-    activation: null,
-    mediaStorage: null,
-    speechCredential: null,
-    telegram: null,
-    dns: null,
-    ensMirror: null,
-    handshake,
-    communityAddress: null,
-    supportedCommunityAddresses: [],
-    notice: "Test",
-    policy: {
-      chainId: 6343,
-      serviceOrigin: ORIGIN,
-      admissionPolicy: { version: "1", sha256: "a".repeat(64) },
-      controllerInitialWei: "0",
-      publisherInitialWei: "0",
-    },
-    selection: {
-      name: "Harbor Lights",
-      origin: ORIGIN,
-      controller: "0x4444444444444444444444444444444444444444",
-      publisher: "0x5555555555555555555555555555555555555555",
-      communityId: `0x${"ab".repeat(32)}`,
-      installationId: `0x${"ef".repeat(32)}`,
-      configurationUri: "ipfs://test",
-    },
-    challenge: null,
-    enrollment: { operations: [{ kind: "registration", state: "consumed" }] } as unknown as Web2WizardView["enrollment"],
-    enrollmentStep: "registered",
-    controllerAuthorized: true,
-    approvalExpired: false,
-    registrationRetryRequired: false,
-    installationUnconfirmed: false,
-    fundingAvailable: false,
-    fundingAuthorized: false,
-    recipients: [],
-    installationAvailable: true,
-    installPlan: null,
-    installationApproved: true,
-    installationChallenge: null,
-    observation: { planId: "web2-test", planDigest: "a".repeat(64), installationId: "test", state: "running" },
-  };
-}
-
 test("Setup shows the community app's typeface from its own server", async ({ page }) => {
   const server = createWizardServer(
     undefined,
     fileURLToPath(new URL("../dist", import.meta.url)),
     { infisical: false, cloudflare: false },
-    { web2: { snapshot: () => liveView(null) } as never, authorizeWeb2: async () => {} },
+    { web2: { snapshot: () => liveView() } as never, authorizeWeb2: async () => {} },
   );
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   try {
@@ -114,7 +58,7 @@ test("Status gives both Handshake records to copy and only the server's own redi
     { infisical: false, cloudflare: false },
     {
       web2: {
-        snapshot: () => liveView(handshake),
+        snapshot: () => liveView({ handshake }),
         async send(action: string) {
           actions.push(action);
           throw new Error("the Handshake pages must not send an action");
@@ -130,12 +74,13 @@ test("Status gives both Handshake records to copy and only the server's own redi
   try {
     await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin });
     await page.goto(`${origin}/?setup=linux-web2`);
-    const row = page.getByRole("region", { name: "Handshake name" });
-    await expect(row).toContainText("club.hns-test");
+    await openSettings(page);
+    const row = settingsRow(page, "club.hns-test");
+    await expect(row).toContainText("Handshake");
     await expect(row).not.toContainText(NOT_RUNNING);
     await expect(row).not.toContainText(CLAIMS);
 
-    await row.getByRole("button", { name: "Records for club.hns-test" }).click();
+    await row.click();
     await expect(heading(page, "Handshake records")).toBeVisible();
     for (const [type, at, value] of [
       ["A", "club.hns-test", "203.0.113.10"],
@@ -157,7 +102,7 @@ test("Status gives both Handshake records to copy and only the server's own redi
     handshake = { ...NAME, redirectRunning: false };
     await page.reload();
     await expect(row).toContainText(NOT_RUNNING);
-    await row.getByRole("button", { name: "Records for club.hns-test" }).click();
+    await row.click();
     await expect(page.getByRole("region", { name: "TLSA record" })).toBeVisible();
 
     // The server gives no report while its entrance is not up: nothing redirects.
