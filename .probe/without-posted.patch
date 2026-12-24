@@ -1,0 +1,119 @@
+diff --git a/apps/web/src/media/community-composer-runtime.ts b/apps/web/src/media/community-composer-runtime.ts
+index 6b896994..10dbffa1 100644
+--- a/apps/web/src/media/community-composer-runtime.ts
++++ b/apps/web/src/media/community-composer-runtime.ts
+@@ -410,7 +410,7 @@ export function createCommunityComposerRuntime(
+      * saved copy goes, and New post opens an empty form next time. */
+     const retire = () => {
+       const id = latest?.submissionId;
+-      if (!active() || main || !id || (latest?.job?.phase !== "published" && latest?.job?.posted !== true)) return;
++      if (!active() || main || !id || latest?.job?.phase !== "published") return;
+       if (items().find((item) => item.submissionId === id)?.view.status !== "published") return;
+       observer.dismiss(id);
+       jobs.delete(id);
+diff --git a/apps/web/src/media/community-host.tsx b/apps/web/src/media/community-host.tsx
+index e65ff3a0..55dd77b5 100644
+--- a/apps/web/src/media/community-host.tsx
++++ b/apps/web/src/media/community-host.tsx
+@@ -317,18 +317,13 @@ function CommunityHostView(
+       return () => clearTimeout(timer);
+     },
+   );
+-  /** The list has the song. That can be before its job has ended. */
+-  const listed = () => {
+-    const id = r.record()?.submissionId;
+-    return !!id && r.items().find((item) => item.submissionId === id)?.view.status === "published";
+-  };
+   /** The saved copy, when the job has ended one way or the other. */
+   const finished = () => {
+     const saved = r.record();
+     return (
+       (!reconciling() || reconcileTimedOut()) &&
+       !!saved?.job &&
+-      (listed() || ["held", "failed", "published"].includes(saved.job.phase)) &&
++      ["held", "failed", "published"].includes(saved.job.phase) &&
+       !saved.pending &&
+       capability().allowed
+     );
+@@ -342,7 +337,8 @@ function CommunityHostView(
+   const awaitingList = () => {
+     const draft = r.record();
+     return (
+-      draft?.job?.posted === true && !listed()
++      draft?.job?.posted === true &&
++      r.items().find((item) => item.submissionId === draft.submissionId)?.view.status !== "published"
+     );
+   };
+   const startAgain = () => {
+@@ -355,7 +351,7 @@ function CommunityHostView(
+     if (finished() && !awaitingList())
+       return {
+         kind: "finished",
+-        published: listed() || draft.job!.phase === "published",
++        published: draft.job!.phase === "published",
+         held: draft.job!.phase === "held" ? songHoldText(draft.job!.errorCode) : null,
+         reason: songFailureSentence(draft.job!.errorCode),
+         startAgain,
+diff --git a/apps/web/src/media/community-song-controller.ts b/apps/web/src/media/community-song-controller.ts
+index 7d92e1c0..cbb3bae0 100644
+--- a/apps/web/src/media/community-song-controller.ts
++++ b/apps/web/src/media/community-song-controller.ts
+@@ -915,18 +915,9 @@ export class CommunitySongController {
+       phase: "publish" as const,
+       reasonCode: reason,
+     };
+-    // The list takes a posted song before its job has ended. Until it does, a
+-    // read of the list that fails changes nothing: the song stays posted.
+-    const early = job.phase !== "published" && reason === "publication_posted" &&
+-      RUNNING_PHASES.includes(job.phase) ? saved : null;
+-    if (job.phase === "published" || early) {
+-      const look = <T>(path: string) => {
+-        const read = this.http<T>(path, {}, signal);
+-        return early ? read.catch(() => null) : read;
+-      };
+-      const feed = await look<CommunityFeed>("/api/feed");
++    if (job.phase === "published") {
++      const feed = await this.http<CommunityFeed>("/api/feed", {}, signal);
+       this.assertActive();
+-      if (!feed) return early!;
+       const matches = feed.posts.filter(
+         (post) =>
+           post.manifest.postId === draft.postId &&
+@@ -943,12 +934,11 @@ export class CommunitySongController {
+             ...progress,
+           }
+         );
+-      const proof = await look<{
++      const proof = await this.http<{
+         schema: string;
+         post: { communityId: string; postId: string; authorId: string };
+         transactionHash: string;
+-      }>(`/api/public/posts/${draft.postId}/proof`);
+-      if (!proof) return early!;
++      }>(`/api/public/posts/${draft.postId}/proof`, {}, signal);
+       if (
+         proof.schema !== "pirate.community-publication-proof/1" ||
+         proof.post.communityId !== draft.communityId ||
+diff --git a/apps/web/src/media/community-song.fixtures.ts b/apps/web/src/media/community-song.fixtures.ts
+index 2b41b2a3..fe274b8c 100644
+--- a/apps/web/src/media/community-song.fixtures.ts
++++ b/apps/web/src/media/community-song.fixtures.ts
+@@ -90,7 +90,7 @@ export function service() {
+   const requests: string[] = [];
+   const faults = new Map<Step, Fault[]>();
+   const holds = new Map<Step, Promise<void>>();
+-  const state = { phase: "admission", errorCode: null as string | null, hideJob: false, inFeed: true, posted: false, listsPosted: false };
++  const state = { phase: "admission", errorCode: null as string | null, hideJob: false, inFeed: true, posted: false };
+   const step = (method: string, path: string): Step | null => {
+     if (path === "/api/uploads") return method === "POST" ? "reserve" : "list";
+     if (path.endsWith("/audio")) return "audio";
+@@ -152,8 +152,7 @@ export function service() {
+       });
+     }
+     // A published song reaches the feed, which is what makes it read as posted.
+-    // With `listsPosted` a posted one does too, as from a server that lists it early.
+-    const shown = () => ((state.phase === "published" || (state.posted && state.listsPosted)) && state.inFeed ? uploads.filter((row) => row.jobId) : []);
++    const shown = () => (state.phase === "published" && state.inFeed ? uploads.filter((row) => row.jobId) : []);
+     const transactionHash = "0x" + "33".repeat(32);
+     if (path === "/api/feed")
+       return Response.json({

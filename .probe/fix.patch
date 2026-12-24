@@ -1,0 +1,107 @@
+diff --git a/apps/web/src/shell/song-detail-screen.tsx b/apps/web/src/shell/song-detail-screen.tsx
+index 173b138d..d88a79e2 100644
+--- a/apps/web/src/shell/song-detail-screen.tsx
++++ b/apps/web/src/shell/song-detail-screen.tsx
+@@ -360,20 +360,22 @@ export function SongDetailScreen(props: SongDetailScreenProps) {
+                             : "grid grid-cols-2 gap-3 pt-1"
+                         }
+                       >
+-                        <For each={activities()}>
++                        {/* The page makes this list anew with every answer. Keyed,
++                            each link stays the same element and keeps its focus. */}
++                        <For each={activities()} keyed={(activity) => activity.id}>
+                           {(activity) => (
+                             <a
+                               class={buttonVariants({
+                                 variant: "secondary",
+                                 class: "min-w-0 justify-center",
+                               })}
+-                              href={activity.href}
++                              href={activity().href}
+                               onClick={(event) => {
+                                 event.preventDefault();
+-                                activity.onClick(event.currentTarget.href);
++                                activity().onClick(event.currentTarget.href);
+                               }}
+                             >
+-                              {activity.label}
++                              {activity().label}
+                             </a>
+                           )}
+                         </For>
+@@ -476,48 +478,53 @@ export function SongDetailScreen(props: SongDetailScreenProps) {
+                 aria-label="Song activities"
+                 class="flex flex-col gap-1 pt-3"
+               >
+-                <For each={earnActivities()}>
++                <For each={earnActivities()} keyed={(activity) => activity.kind}>
+                   {(activity) => (
+                     // The link covers the row. A pill with terms sits above it.
+                     <div class="relative flex w-full items-center gap-2.5 rounded-lg py-3 text-left transition-colors hover:bg-muted/40 sm:gap-3">
+                       <span class="grid size-12 shrink-0 place-items-center rounded-lg bg-card text-foreground">
+-                        <EarnActivityIcon kind={activity.kind} />
++                        <EarnActivityIcon kind={activity().kind} />
+                       </span>
+                       <span class="flex min-w-0 flex-1 flex-col">
+                         <a
+-                          href={activity.href}
++                          href={activity().href}
+                           class="text-base leading-6 font-medium text-foreground outline-none after:absolute after:inset-0 after:rounded-lg focus-visible:after:outline-2 focus-visible:after:outline-offset-2 focus-visible:after:outline-ring"
+                           onClick={(event) => {
+                             event.preventDefault();
+                             const href = event.currentTarget.href;
+                             setEarnSheet(false);
+-                            activity.onClick?.(href);
++                            activity().onClick?.(href);
+                           }}
+                         >
+-                          {activity.label}
++                          {activity().label}
+                         </a>
+-                        <Show when={activity.rewards.length}>
++                        <Show when={activity().rewards.length}>
+                           <span class="-mt-0.5 -mb-2 flex flex-nowrap items-center gap-1 overflow-x-auto py-2">
+-                            <For each={activity.rewards}>
++                            <For each={activity().rewards} keyed={(reward) => reward.label}>
+                               {(reward) => {
+-                                const pill = cn(
++                                const pill = () => cn(
+                                   "inline-flex h-7 shrink-0 items-center whitespace-nowrap rounded-full bg-card px-1.5 text-[13px] leading-5 font-semibold sm:px-2 sm:text-sm",
+-                                  rewardToneClass(reward.kind),
++                                  rewardToneClass(reward().kind),
+                                 );
+-                                return reward.terms ? (
+-                                  <button
+-                                    type="button"
+-                                    aria-label={`${reward.label} terms`}
+-                                    class={cn(
+-                                      pill,
+-                                      "relative z-10 before:absolute before:inset-x-0 before:-inset-y-2 hover:bg-muted focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring",
+-                                    )}
+-                                    onClick={() => showEarnTerms(reward.terms!)}
++                                return (
++                                  <Show
++                                    when={reward().terms}
++                                    fallback={<span class={pill()}>{reward().label}</span>}
+                                   >
+-                                    {reward.label}
+-                                  </button>
+-                                ) : (
+-                                  <span class={pill}>{reward.label}</span>
++                                    {(terms) => (
++                                      <button
++                                        type="button"
++                                        aria-label={`${reward().label} terms`}
++                                        class={cn(
++                                          pill(),
++                                          "relative z-10 before:absolute before:inset-x-0 before:-inset-y-2 hover:bg-muted focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring",
++                                        )}
++                                        onClick={() => showEarnTerms(terms())}
++                                      >
++                                        {reward().label}
++                                      </button>
++                                    )}
++                                  </Show>
+                                 );
+                               }}
+                             </For>
