@@ -128,6 +128,8 @@ export function createStudyClient(
       throw new StudyAccountChangedError();
   }
   assertOwner();
+  /** Whether the last start was answered with a lesson that was already open. */
+  let goesOn = false;
   async function call(path: string, init: RequestInit = {}) {
     if (active?.() === false) throw new Error("Study was closed.");
     assertOwner();
@@ -141,6 +143,8 @@ export function createStudyClient(
         ...(account ? { "x-study-account": account } : {}),
       },
     });
+    if (!path && init.method === "POST")
+      goesOn = response.ok && response.headers.get("x-study-lesson") === "open";
     if (response.status === 401 || response.status === 403)
       throw new StudyAuthorityLostError(
         response,
@@ -169,6 +173,8 @@ export function createStudyClient(
             ? "You were signed out. Sign in again."
             : body.error === "study_authorization_required"
               ? "Sign out, then sign in again to continue."
+              : body.error === "study_recording_unavailable"
+                ? "Recording isn’t possible right now. Your lesson is kept. Try again."
               : body.error === "study_speech_retry_later"
                 ? "Speech is busy. Not counted. Try again in a minute."
                 : body.error === "study_recording_too_short"
@@ -200,11 +206,11 @@ export function createStudyClient(
     signal: practiceReadSignal(),
     headers: { accept: "application/json" },
   });
-  /** The account is asked for beside a lesson that is only read. The server
-   * compares the session with the cookie this request came with, so a sign-in in
-   * another tab meanwhile shows only here: a good answer older than the lesson
-   * does not count, and `remember` asks again. A new lesson takes much longer
-   * than this question, which is therefore asked after it. */
+  /** The account is asked for beside the lesson. The server compares the session
+   * with the cookie and the token this request came with, so nothing begins for
+   * another account; a sign-in in another tab meanwhile shows only here. A good
+   * answer counts for a lesson that was already open and came first. After a new
+   * lesson, or a lesson that came later, `remember` asks again. */
   let asked: { readonly answer: Promise<Response>; readonly older: boolean } | undefined;
   async function beside<T>(lesson: Promise<T>) {
     asked = undefined;
@@ -214,7 +220,7 @@ export function createStudyClient(
     const done = () => { answered = true; };
     early.then(done, done);
     const value = await lesson;
-    asked = { answer: early, older: answered };
+    asked = { answer: early, older: answered || !goesOn };
     return value;
   }
   async function confirmSession(answer: Promise<Response>) {
@@ -265,7 +271,9 @@ export function createStudyClient(
     const status = (error as { status?: number }).status;
     return status !== undefined && status < 500 && status !== 408 && status !== 401 && status !== 403;
   };
-  async function start() {
+  /** With `resume` the server goes on with this member's open lesson for the
+   * song, and starts one only where none is open: one question instead of two. */
+  async function start(resume = false) {
     assertOwner();
     let original = handoff.pending;
     if (original && Object.entries(original.song).some(([key, value]) => selectedSong[key as keyof StudySong] !== value))
@@ -275,6 +283,7 @@ export function createStudyClient(
       original = { requestId: startRequestId, song: selectedSong,
         requestJson: JSON.stringify({ requestId: startRequestId, song: selectedSong,
           ...(selectedPublication ? { publication: selectedPublication } : {}),
+          ...(resume ? { resume } : {}),
         }), publication: selectedMode, attempted: false };
       handoff.pending = original;
     }
@@ -298,9 +307,10 @@ export function createStudyClient(
               if (active?.() === false) throw new Error("Study was closed.");
               assertOwner();
               pending.attempted = true;
-              const accepted = validate(await call("", { method: "POST",
+              const reply = call("", { method: "POST",
                 headers: { "content-type": "application/json" }, body: pending.requestJson,
-              }));
+              });
+              const accepted = validate(await (resume ? beside(reply) : reply));
               // Record only the exact original server acknowledgement. This
               // does not publish through the disposed original page's callbacks.
               pending.accepted = accepted;
@@ -352,11 +362,12 @@ export function createStudyClient(
       // Pending starts take precedence over an eventually-consistent latest
       // projection. A null latest cannot authorize a replacement start.
       if (handoff.pending) return start();
-      const latest: StudyLesson | null = await beside(call(
+      // Not after a closed link: this request could start a lesson unasked.
+      if (selectedPublication && !closed) return start(true);
+      const latest: StudyLesson | null = await call(
         "?song=" + encodeURIComponent(JSON.stringify(selectedSong)),
-      ));
+      );
       if (latest?.status === "active") return remember(latest);
-      asked = undefined;
       // The learner is told before a new lesson takes the place of a linked one.
       if (closed) throw closed;
       return start();

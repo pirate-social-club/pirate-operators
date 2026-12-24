@@ -149,7 +149,8 @@ export interface LiveStudy {
   publication: ReturnType<typeof studyPublicationQueue>["get"];
   syncPublication: ReturnType<typeof studyPublicationQueue>["sync"];
   song(postId: Hex): Promise<StudySong>;
-  start(requestId: string, song: unknown): Promise<StudyLesson>;
+  /** `resume` goes on with the member's open lesson for the song, if there is one. */
+  start(requestId: string, song: unknown, resume?: boolean): Promise<StudyLesson>;
   get(id: string): Promise<StudyLesson>;
   recoverSavedLesson(id: string): Promise<StudyLesson>;
   latest(song: unknown): Promise<StudyLesson | null>;

@@ -9,9 +9,10 @@ import {
   path,
   recording,
 } from "./study-private-v5-runtime-fixture.ts";
-import type {
-  StudyLesson,
-  StudyLessonSubmission,
+import {
+  STUDY_OPEN_LESSON_MAX_MS,
+  type StudyLesson,
+  type StudyLessonSubmission,
 } from "../packages/study/lesson.ts";
 import type { StudyAttempt } from "../packages/study/contracts.ts";
 import { StudySpeechError } from "../packages/study/speech-transcriber.ts";
@@ -329,7 +330,7 @@ test(
 );
 
 test(
-  "lost bind response and reloaded HTTP objects retain original private choice/source/start without upgrade",
+  "a lesson starts without the speech service, and its first Record binds the original private choice/source/start once",
   { timeout: 60000 },
   async () => {
     const f = await privateStudyV5Fixture(19973);
@@ -338,9 +339,25 @@ test(
         requestId = crypto.randomUUID(),
         song = await f.song(auth);
       f.lose("/study/v5/private/bind");
+      const begun = await f.start(auth, requestId, song);
+      assert.equal(f.store.entries("studyV5PrivateBinding:").length, 0);
+      const record = () =>
+        f.post(
+          path(begun.lesson.lessonId) + "/attempts",
+          { presentationNumber: 1, takeNumber: 1 },
+          auth,
+        );
+      // Its answer is lost on the way: nothing is reserved, and no take is spent.
+      const lost = await record();
+      assert.deepEqual(
+        [lost.status, await lost.json()],
+        [503, { error: "study_recording_unavailable" }],
+      );
       assert.equal(
-        (await f.post("/api/study/lessons", { requestId, song }, auth)).status,
-        503,
+        await f.db
+          .prepare("SELECT count(*) n FROM study_attempts")
+          .first<number>("n"),
+        0,
       );
       const first = await f.db
         .prepare(
@@ -351,6 +368,8 @@ test(
       assert.ok(first);
       const resumed = await f.start(auth, requestId, song);
       assert.equal(resumed.lesson.lessonId, first.lesson_id);
+      const recorded = await json<{ attempt: StudyAttempt }>(await record());
+      assert.equal(recorded.attempt.lesson?.takeNumber, 1);
       assert.equal(
         resumed.lesson.startedAt,
         JSON.parse(first.state_json).startedAt,
@@ -380,6 +399,95 @@ test(
       );
       assert.equal(f.store.entries("studyV5PrivateBinding:").length, 1);
       assert.equal(f.store.entries("intent:").length, 0);
+    } finally {
+      await f.dispose();
+    }
+  },
+);
+
+// Ways this can fail: two presses or a reload start two lessons; a lesson that
+// is over comes back, or stands in the way of a new one; another member's
+// lesson is given; a plain start, after leaving a lesson, gives the old one.
+test(
+  "Study goes on with the member's open lesson or starts exactly one",
+  { timeout: 60000 },
+  async () => {
+    const f = await privateStudyV5Fixture(19957);
+    try {
+      let auth = await f.login();
+      const other = await f.login(6),
+        song = await f.song(auth);
+      const enter = (as: Record<string, string>) =>
+        f.post(
+          "/api/study/lessons",
+          { requestId: crypto.randomUUID(), song, resume: true },
+          as,
+        );
+      const count = () =>
+        f.db.prepare("SELECT count(*) n FROM study_lessons").first<number>("n");
+      const pressed = await Promise.all(
+        [1, 2, 3].map(async () => json<StudyLesson>(await enter(auth))),
+      );
+      const id = pressed[0]!.lessonId;
+      assert.deepEqual(new Set(pressed.map((x) => x.lessonId)), new Set([id]));
+      assert.equal((await json<StudyLesson>(await enter(auth))).lessonId, id);
+      assert.equal(await count(), 1);
+      const theirs = await json<StudyLesson>(await enter(other));
+      assert.notEqual(theirs.lessonId, id);
+      assert.equal(await count(), 2);
+
+      await json(await f.post(path(id) + "/abandon", {}, auth));
+      const next = await json<StudyLesson>(await enter(auth));
+      assert.notEqual(next.lessonId, id);
+      assert.equal(next.status, "active");
+      assert.equal(await count(), 3);
+
+      // Still marked open when its time is over: read, closed, and replaced.
+      f.advance(STUDY_OPEN_LESSON_MAX_MS + 1000);
+      auth = await f.login();
+      const later = await json<StudyLesson>(await enter(auth));
+      assert.notEqual(later.lessonId, next.lessonId);
+      assert.equal(later.status, "active");
+      assert.equal(await count(), 4);
+      assert.equal(
+        (await f.lessonRow(next.lessonId)).state.status === "active",
+        false,
+      );
+
+      // Begun under settings this server no longer has: refused with its reason,
+      // and nothing takes its place until the member asks for a new lesson.
+      await f.db
+        .prepare(
+          "UPDATE study_lessons SET state_json=json_set(state_json,'$.privateV5.profileHash',?) WHERE lesson_id=?",
+        )
+        .bind("0".repeat(64), later.lessonId)
+        .run();
+      const refused = await enter(auth);
+      assert.equal(refused.status, 409);
+      assert.equal(
+        ((await refused.json()) as { error: string }).error,
+        "study_private_v5_entry_changed",
+      );
+      assert.equal(await count(), 4);
+      const asked = await json<StudyLesson>(
+        await f.post(
+          "/api/study/lessons",
+          { requestId: crypto.randomUUID(), song },
+          auth,
+        ),
+      );
+      assert.equal((await json<StudyLesson>(await enter(auth))).lessonId, asked.lessonId);
+      assert.equal(await count(), 5);
+      assert.equal(
+        (
+          await f.post(
+            "/api/study/lessons",
+            { requestId: crypto.randomUUID(), song, resume: "yes" },
+            auth,
+          )
+        ).status,
+        400,
+      );
     } finally {
       await f.dispose();
     }

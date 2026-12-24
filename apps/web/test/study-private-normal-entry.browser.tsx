@@ -114,7 +114,7 @@ export async function runStudyPrivateNormalEntryBrowserCase(host: HTMLElement, s
     for (const bytes of starts) {
       const body = JSON.parse(bytes);
       ensure(privateMode ? JSON.stringify(body.publication) === JSON.stringify({ kind: "private" }) : !("publication" in body), "Selected private/legacy request mode was not preserved");
-      ensure(Object.keys(body).sort().join() === (privateMode ? "publication,requestId,song" : "requestId,song"), "Start envelope contains extra authority fields");
+      ensure(Object.keys(body).sort().join() === (privateMode ? "publication,requestId,resume,song" : "requestId,song"), "Start envelope contains extra authority fields");
     }
     if (scenario === "pre-acceptance-mode-change") {
       await settle(() => receiptCalls > 0, "Normal App did not finish its original private fixture journey");
@@ -127,8 +127,8 @@ export async function runStudyPrivateNormalEntryBrowserCase(host: HTMLElement, s
         account={account} csrf="private-study-csrf" wallet={{ signConsent: async () => { signatures++; throw Error("No pending-start signature allowed"); } }}
         studyRuntime={mode()} signInPermission={false} actions={actions} onExit={() => {}} onConnect={() => { signatures++; }} onLessonOpened={() => {}} />, host);
       await settle(() => starts.length === offset + 1 && heldStarts.length === 1, "Probe did not hold its first private start before acceptance");
-      ensure(preAcceptanceLatest.length > 0 && preAcceptanceLatest.every(value => value === null) && !preAccepted,
-        "Pre-acceptance witness must have a genuinely null latest reply, not an already accepted lesson");
+      ensure(preAcceptanceLatest.every(value => value === null) && !preAccepted,
+        "Pre-acceptance witness must not have an already accepted lesson");
       const originalBytes = starts[offset]!;
       ensure(JSON.parse(originalBytes).publication?.kind === "private", "Probe's original start must be private");
       for (const replacement of [undefined, "private-v5", undefined] as const) {
