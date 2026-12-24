@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { communityDanceRendererSocket, communityPinSocket, communitySpeechSocket, communityTelegramSocket } from "./community-release-path.ts";
-import { validateMaintenanceGraph } from "./web2-maintenance-transition.ts";
+import { SPEECH_RAISES, speechRaiseKeys, validateMaintenanceGraph } from "./web2-maintenance-transition.ts";
 export interface NativeBinding {name:string;service?:string;text?:string;file?:string;durable?:{service:string;className:string};d1?:boolean;r2?:boolean}
 export interface NativeGraph {
   installationId:string;durableScope:string;releaseRoot:string;schemaPath:string;stateRoots:Record<string,string>;socket:string;
@@ -12,6 +12,8 @@ export interface NativeGraph {
   maintenancePredecessorConfiguration?: unknown;
   /** Added only by the installed policy. Only the speech ledger is given it. */
   speechDailyUnits?: number;
+  speechMemberDailyUnits?: number;
+  speechGuestDailyUnits?: number;
   directoryRuntimeBinding:string;allowedOrigins:string[];
   secretBindings:Array<{name:string;path:string}>;
   listenAddress:string;tls:{keyFile:string;certificateFile:string};
@@ -112,7 +114,7 @@ export function renderFullNativeConfig(g:NativeGraph,mode:"serve"|"initialize"|"
     if(actor.namespaces.length)services.push(disk(store,g.stateRoots[actor.role]!));
     const actorOutbound = actor.bindings.some(b=>b.service==="community-dance-renderer") && !actor.bindings.some(b=>b.name==="RENDERER_UPSTREAM_URL") ? "deny" : "egress";
     services.push(worker(actor.service,actor.module,[...actor.bindings.map(binding),
-      ...(g.speechDailyUnits!==undefined && actor.namespaces.some(x=>x.className==="SpeechBudget")?[binding({name:"SPEECH_DAILY_UNITS",text:String(g.speechDailyUnits)})]:[]),
+      ...(actor.namespaces.some(x=>x.className==="SpeechBudget")?speechRaiseKeys.filter(key=>g[key]!==undefined).map(key=>binding({name:SPEECH_RAISES[key],text:String(g[key])})):[]),
       ...(actor.namespaces.length?hold:[])].join(","),
       actor.namespaces.map(x=>ns(actor.service,x.className,x.key)).join(","),actor.namespaces.length?store:undefined,actorOutbound));
   }

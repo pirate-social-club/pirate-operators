@@ -5,6 +5,7 @@ import { createDancePostingViewport, dancePostingAllowed } from "./dance-viewpor
 import { isServer } from "@solidjs/web";
 import {
   createEffect,
+  createMemo,
   createSignal,
   flush,
   For,
@@ -16,6 +17,7 @@ import {
 import {
   Button,
   IconArrowLeft,
+  IconPlus,
   IconButton,
   IconCaretRight,
   Type,
@@ -115,6 +117,7 @@ export function DanceSongPage(props: DanceSongPageProps) {
     generation = 0,
     selection = 0,
     question = 0,
+    asking = false,
     request: AbortController | undefined,
     detailRequest: AbortController | undefined;
   let unsubscribeAccount: (() => void) | undefined;
@@ -128,6 +131,7 @@ export function DanceSongPage(props: DanceSongPageProps) {
   const clear = () => {
     releaseSelection();
     question++;
+    asking = false;
     setCanCreate(false);
     setValue(null);
     setSelected(null);
@@ -156,11 +160,18 @@ export function DanceSongPage(props: DanceSongPageProps) {
   };
   /** The last question counts, whichever answer comes first. */
   async function askToCreate(signal: AbortSignal) {
-    const asked = ++question;
-    const allowed = props.canCreateDance && props.onCreateDance
+    const asked = ++question,
+      offered = untrack(() => !!props.onCreateDance);
+    asking = true;
+    const allowed = props.canCreateDance
       ? await props.canCreateDance(props.songKey, signal).catch(() => false)
       : false;
-    if (alive && asked === question && !signal.aborted) setCanCreate(allowed);
+    if (!alive || asked !== question || signal.aborted) return;
+    asking = false;
+    setCanCreate(allowed);
+    // Posting became possible while this was asked, so a refusal may be old.
+    if (!allowed && !offered && props.canCreateDance && untrack(() => !!props.onCreateDance))
+      await askToCreate(signal);
   }
   async function load() {
     clear();
@@ -419,11 +430,21 @@ export function DanceSongPage(props: DanceSongPageProps) {
     },
   );
   // The right to post can come or go while the page is open. Before the first
-  // load there is nothing to ask again.
+  // load there is nothing to ask again. New dance also waits for onCreateDance.
+  const asks = createMemo(() => Boolean(props.canCreateDance));
   createEffect(
-    () => Boolean(props.canCreateDance && props.onCreateDance),
+    asks,
     () => {
       if (request && !request.signal.aborted) void askToCreate(request.signal);
+    },
+  );
+  // Asked again when the community can take a new dance after a refusal.
+  const offers = createMemo(() => Boolean(props.onCreateDance));
+  createEffect(
+    offers,
+    (offered) => {
+      if (offered && !asking && !untrack(canCreate) && request && !request.signal.aborted)
+        void askToCreate(request.signal);
     },
   );
   onSettled(() => {
@@ -493,7 +514,7 @@ export function DanceSongPage(props: DanceSongPageProps) {
                 fallback={<p>No dances are available for this song yet.</p>}
               >
                 <div
-                  class="grid grid-cols-2 gap-1"
+                  class="grid grid-cols-2 gap-1 md:grid-cols-4"
                   role="group"
                   aria-label="Dances for this song"
                 >
@@ -506,11 +527,12 @@ export function DanceSongPage(props: DanceSongPageProps) {
                   >
                     <button
                       type="button"
-                      class="relative flex aspect-[177/300] items-center justify-center overflow-hidden rounded-lg border border-border bg-card p-3 text-center text-sm font-medium text-foreground"
+                      class="relative flex aspect-[177/300] items-center flex-col justify-center gap-2 overflow-hidden rounded-lg border border-dashed border-input p-3 text-center font-medium text-foreground"
                       onClick={() => props.onCreateDance?.()}
                       aria-label="New dance"
                       data-dance-new
                     >
+                      <IconPlus aria-hidden="true" class="size-7" />
                       New dance
                     </button>
                   </Show>
@@ -538,9 +560,10 @@ export function DanceSongPage(props: DanceSongPageProps) {
                             Reward
                           </span>
                         </Show>
-                        <span class="absolute inset-x-0 bottom-0 bg-black/70 p-2 text-sm text-white">
-                          Dance {index() + 1} · {target.durationMs / 1000} s
-                        </span>
+                        {/* The picture tells dances apart; without one, the number does. */}
+                        <Show when={!target.posterUrl}>
+                          <span class="absolute inset-x-0 bottom-0 p-2 text-sm text-white">Dance {index() + 1}</span>
+                        </Show>
                       </button>
                     )}
                   </For>
@@ -592,7 +615,7 @@ export function DanceSongPage(props: DanceSongPageProps) {
                         variant="secondary"
                         onClick={back}
                       >
-                        <IconArrowLeft />
+                        <IconArrowLeft class="size-[22px]" />
                       </IconButton>
                       </header>
                       <div class="pointer-events-auto mx-auto flex w-full max-w-md flex-col gap-3">

@@ -19,6 +19,8 @@ import { excerptLengthMs, formatExcerptTime } from "../post-composer/song-excerp
 import { songLengthForClip } from "./clip-duration.ts";
 import { SongReviewPreview } from "./song-review-preview.tsx";
 import { UnreadableVideo } from "../../../../../unreadable-video.tsx";
+import { videoPostText } from "../../../../../video-post-locale.ts";
+import { wordsAttrs } from "../../../../../../live-status-locale.ts";
 import type { VideoComposerSurfaceProps } from "../../../../../video-flow.ts";
 import { VideoPostPage } from "../../../../../post-page.tsx";
 import { createPhoneLayout } from "../../shell/composing-surface.tsx";
@@ -136,7 +138,7 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
           class="rounded-[var(--radius-lg)] bg-black/70 px-3 py-2"
           tone="warning"
         >
-          {error()}
+          <span class="block" {...wordsAttrs(error())}>{error()}</span>
         </FormNote>
       );
     if (
@@ -189,7 +191,11 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
         </FormNote>
       </Show>
       <Show when={songSheetOpen() && error()}>
-        {(message) => <FormNote tone="warning">{message()}</FormNote>}
+        {(message) => (
+          <FormNote tone="warning">
+            <span class="block" {...wordsAttrs(message())}>{message()}</span>
+          </FormNote>
+        )}
       </Show>
       <fieldset
         class="contents"
@@ -408,14 +414,14 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
             (uploadUnconfirmed()
               ? statusText()
               : error() && record()
-                ? "Your video couldn’t upload. Try again."
+                ? videoPostText("notUploaded")
                 : error()) ||
             clipProblem() ||
             (takeMismatch()
-              ? "The song changed. Record a new video."
+              ? videoPostText("songChangedRecord")
               : undefined) ||
             (takeAlignment() === "unaligned"
-              ? "The video couldn’t play in time with the song. Record again."
+              ? videoPostText("notInTime")
               : undefined)
           }
           onPublish={() => {
@@ -539,7 +545,7 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
                   <Spinner label="Checking your video" />
                 </Show>
                 <Show when={!busy()}>
-                  <p role={record()?.rejection ? "alert" : "status"}>
+                  <p role={record()?.rejection ? "alert" : "status"} {...wordsAttrs(statusText())}>
                     {statusText()}
                   </p>
                 </Show>

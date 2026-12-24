@@ -3,9 +3,12 @@ import type { JSX } from "@solidjs/web";
 import { createMemo, lazy, Show } from "solid-js";
 import { Type } from "../design-system.ts";
 import { DeferredFeatureBoundary } from "../ui/deferred-feature-boundary.tsx";
+import { loadOnce } from "./load-once.ts";
 import { SignedOut } from "../ui/page-states.tsx";
+import { WalletSkeleton } from "../ui/wallet-skeleton.tsx";
 
-const LazyRewardWallet = lazy(() => import("./rewards.tsx"), {
+export const loadRewardWallet = loadOnce(() => import("./rewards.tsx"));
+const LazyRewardWallet = lazy(loadRewardWallet, {
   export: "LiveRewardWallet",
 });
 const LazyRewardOperator = lazy(() => import("./reward-operator.tsx"), {
@@ -51,9 +54,7 @@ function Notice(props: { children: JSX.Element }) {
 }
 const Loading = () => (
   <Notice>
-    <Type as="p" role="status">
-      Loading wallet…
-    </Type>
+    <WalletSkeleton label="Loading wallet…" />
   </Notice>
 );
 
@@ -61,12 +62,17 @@ export function WalletPage(props: WalletPageProps) {
   const operator = () => props.pathname === "/operator/rewards";
   // A host that could not say keeps its rewards wallet, which reports failure
   // itself: a member must not be told that they have none.
+  // Once the community has said that it has rewards, no later answer takes the
+  // wallet away: a Send may be open in it, and its result needs this page.
+  const said = createMemo<boolean>((before) => before === true || props.rewards === true);
   const rewards = createMemo(() =>
-    operator() || props.rewards !== null
-      ? operator() || props.rewards === true
-      : props.rewardsReady
-        ? true
-        : null,
+    operator() || said()
+      ? true
+      : props.rewards !== null
+        ? false
+        : props.rewardsReady
+          ? true
+          : null,
   );
   // A new session starts the wallet over: nothing of the old account stays.
   const csrf = createMemo(() => props.session?.csrf ?? null);

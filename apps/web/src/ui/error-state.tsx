@@ -9,6 +9,7 @@ import {
   Spinner,
   Type,
 } from "../design-system.ts";
+import { wordsAttrs } from "../live-status-locale.ts";
 
 export type StatusGlyphKind =
   | "waiting"
@@ -63,6 +64,7 @@ const PAGE_MARKS: Partial<
   calm: { tone: "text-muted-foreground", path: "M28 26 V40", dot: 18 },
   failed: { tone: "text-destructive-text", path: "M20 20 L36 36 M36 20 L20 36" },
   recoverable: { tone: "text-warning", path: "M28 16 V31", dot: 39 },
+  done: { tone: "text-success", path: "M18 29 L25 36 L38 21" },
   uncertain: {
     tone: "text-warning",
     path: "M22 23 A6 6 0 1 1 30 28.6 Q28 29.6 28 33",
@@ -358,7 +360,7 @@ export function ErrorState(props: ErrorStateProps) {
         </Type>
         <Show when={props.description}>
           {(description) => (
-            <Type id={descriptionId} class="text-muted-foreground">{description()}</Type>
+            <Type id={descriptionId} class="text-muted-foreground" {...wordsAttrs(description())}>{description()}</Type>
           )}
         </Show>
       </div>

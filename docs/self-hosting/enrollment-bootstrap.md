@@ -66,7 +66,7 @@ An ordinary request can add a [reviewed registrar revision](#reviewed-registrar-
 
 | Field | Required value |
 | --- | --- |
-| `directory` | Absolute canonical path to a new empty operator-owned directory at mode 0700. Keep the request outside it. |
+| `directory` | Absolute canonical path to a new empty operator-owned directory at mode 0700. `plan` refuses with `bootstrap_directory_missing_or_not_private` before anything begins if it is not there or open to others. Keep the request outside it. |
 | `prefix` | Fresh `pirate-` stack and Worker name. D1 uses the same name with `-hosted-db` appended. |
 | `accountId` | Reviewed account ID in lowercase hexadecimal. |
 | `projectId` | Infisical project UUID. |

@@ -21,7 +21,7 @@ export interface ActivityFooterProps {
   topSlot?: JSX.Element;
   notice?: JSX.Element;
   error?: JSX.Element;
-  /** Results: "again" and Continue side by side, Continue on the right. */
+  /** Side by side, the way on at the right: results, and a status with two answers. */
   results?: boolean;
 }
 

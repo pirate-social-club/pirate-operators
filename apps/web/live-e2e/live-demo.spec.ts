@@ -327,18 +327,30 @@ test("owner broadcasts through the local community service and the public feed l
       signIn: "signed SIWE fixture wallet",
       transportSelection: "normal community owner runtime",
     });
-    let songReads = 0;
-    viewer.on("request", (request) => {
-      if (new URL(request.url()).pathname === "/api/feed") songReads++;
-    });
+    // The broadcast has its own read. With the songs held back only that can bring the card.
+    const songs = (url: URL) => url.pathname === "/api/feed";
+    if (!realSwarm || fixtureSwarm) await viewer.route(songs, (route) => route.abort());
     await viewer.goto(origin);
+    // The page stands open before the post is public. Since private admission that takes until the
+    // first playable playlist confirms, about 15 s on the public network in November.
+    await expect.poll(async () => {
+      const answer = await guest.request.get(origin + "/api/live/posts");
+      return ((await answer.json()) as { livePosts?: unknown[] }).livePosts?.length;
+    }, {
+      message: "the live becomes public", intervals: [250],
+      timeout: Number(process.env.PIRATE_LIVE_FEED_CARD_TIMEOUT_MS ?? (realSwarm ? 90_000 : 30_000)),
+    }).toBe(1);
+    const publicAtMs = Date.now();
+    // The page asks every 3 s, so the card comes by itself soon after that, on a slow machine too.
     const card = viewer.getByRole("link", { name: "Live " + title, exact: true });
-    // Since private admission the post reaches the feed only after the first playable playlist
-    // confirms, which took about 15 s on the public network in November.
-    await expect(card).toBeVisible({ timeout: Number(process.env.PIRATE_LIVE_FEED_CARD_TIMEOUT_MS ?? (realSwarm ? 90_000 : 5_000)) });
-    // The broadcast has its own read, which does not wait for the songs.
-    if (!realSwarm || fixtureSwarm) expect(songReads).toBe(0);
-    Object.assign(artifact, { goLiveToPublicCardMs: Date.now() - goLiveAtMs });
+    await expect(card).toBeVisible({ timeout: 10_000 });
+    Object.assign(artifact, { goLiveToPublicCardMs: Date.now() - goLiveAtMs, publicToCardMs: Date.now() - publicAtMs });
+    await viewer.unroute(songs);
+    // Whoever opens the community during the live finds it there.
+    const later = await guest.newPage();
+    await later.goto(origin);
+    await expect(later.getByRole("link", { name: "Live " + title, exact: true })).toBeVisible({ timeout: 10_000 });
+    await later.close();
     expect(new URL((await card.getAttribute("href"))!, origin).href).toBe(postUrl);
     await card.click();
     const viewerRequests: string[] = [];

@@ -281,11 +281,10 @@ export function CommunityPageShell(props: CommunityPageShellProps) {
     ownedWrite: true,
   });
   const community = () => props.community;
-  /** "@handle · 1,204 members · Owner", of which only what is known is said. */
+  /** "1,204 members · Owner", of which only what is known is said. */
   const facts = () => {
-    const { handle, members, owned } = community();
+    const { members, owned } = community();
     return [
-      ...(handle ? [`@${handle.replace(/^c\//u, "").replace(/^@/u, "")}`] : []),
       ...(members !== undefined ? [`${formatCount(members)} members`] : []),
       ...(owned ? ["Owner"] : []),
     ].join(" · ");

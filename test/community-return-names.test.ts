@@ -1,0 +1,247 @@
+/** A site with both names is lost and comes back. Ways to fail: a name is gone without
+ * a word; a name gets a new key, so its published record leads nowhere; an unused
+ * certificate of the same name is taken for the published one; the page of the .eth
+ * name is never renewed, or by a second key; setup asks the owner for a name that the
+ * community has; a name that differs from the choices file is dropped in silence.
+ * Filebase, Ethereum and the packer of the page are stand-ins. The issuer's signatures,
+ * the certificates, the listener and the program of setup are real. */
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { createHash, X509Certificate } from "node:crypto";
+import { cp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import test, { type TestContext } from "node:test";
+import { promisify } from "node:util";
+import { base36 } from "multiformats/bases/base36";
+import { CID } from "multiformats/cid";
+import { identity } from "multiformats/hashes/identity";
+import { createWeb2EnsMirrorSetup } from "../apps/community-wizard/server/web2-ens-mirror.ts";
+import type { EnsListenerProvider } from "../apps/community-wizard/server/web2-ens-mirror-admission.ts";
+import { hash } from "../deploy/linux/backend-state.ts";
+import { placeCommunityReturn } from "../deploy/linux/community-return-files.ts";
+import { copiedNames, returnedRedirect } from "../deploy/linux/community-return-names.ts";
+import { signRecord } from "../deploy/linux/installed-records.ts";
+import { startPublicIngress } from "../deploy/linux/public-ingress.ts";
+import { readAdmittedCar, readSignedWeb2EnsMirrorAdmission } from "../deploy/linux/web2-ens-mirror.ts";
+import { hostEnsMirror } from "../deploy/linux/web2-host-ens-mirror.ts";
+import { hostEnsName } from "../deploy/linux/web2-host-ens-name.ts";
+import { prepareHostEns } from "../deploy/linux/web2-host-ens-setup.ts";
+import { readWeb2HostIssuerPublic, withIssuerKey } from "../deploy/linux/web2-host-issuer.ts";
+import { createRedirectLeaf, hostRedirect } from "../deploy/linux/web2-host-keys.ts";
+import { ingressFixture } from "./fixtures/linux-web2-installation.ts";
+import { communityId, ensHost, hostname, installationId, sourceHead } from "./fixtures/web2-host-ens.ts";
+
+const run = promisify(execFile), program = join(import.meta.dirname, "../deploy/linux/web2-host-setup-cli.py");
+const HNS = "club.18p", ENS = "community-test.eth", origin = "https://" + hostname, serverIpv4 = "203.0.113.10", DAY = 86_400;
+const ipnsKey = (n: number) => CID.createV1(0x72, identity.digest(Uint8Array.from([8, 1, 18, 32, ...Array(32).fill(n)]))).toString(base36);
+
+/** One Filebase account. It is not on the server, so its keys outlive the loss. */
+function filebase() {
+  const keys = new Map<string, string>(), renewed: string[] = [];
+  const provider: EnsListenerProvider = {
+    async publishEnsListener({ keyLabel, allowCreate, expectedIpns, onKeyCreated, rootCid }) {
+      if (!keys.has(keyLabel)) {
+        if (!allowCreate) throw new Error("ens_ipns_key_missing");
+        keys.set(keyLabel, ipnsKey(keys.size + 1));
+        await onKeyCreated?.(keys.get(keyLabel)!);
+      }
+      const ipns = keys.get(keyLabel)!;
+      if (expectedIpns !== undefined) assert.equal(ipns, expectedIpns);
+      return { ipns, rootCid };
+    },
+    async republishEnsListener({ keyLabel, expectedIpns, rootCid }) {
+      assert.equal(keys.get(keyLabel), expectedIpns);
+      renewed.push(expectedIpns);
+      return { ipns: expectedIpns, rootCid };
+    },
+    checkEnsContent: async () => "found",
+  };
+  return { keys, renewed, provider };
+}
+
+/** The site's own part that publishes and renews the page. */
+async function mirror(directory: string, admissionFile: string, trust: { keyId: string; spki: string }, provider: EnsListenerProvider, clock: () => number) {
+  const admission = await readSignedWeb2EnsMirrorAdmission({ admissionFile, optional: false, trust, installationId, canonicalOrigin: origin });
+  assert(admission);
+  const setup = await createWeb2EnsMirrorSetup({ directory, provider, clock, ensConfig: admission.ensConfig,
+    ipnsCredential: { isConfigured: async () => true, useIpnsToken: (use) => use("token") },
+    checkedListener: { receipt: admission.receipt, loadCar: () => readAdmittedCar(admission) },
+    mirrorAdmission: { checkAdmission: async () => ({ state: "admitted" }) } });
+  const { rootCid: expectedRootCid, carSha256: expectedCarSha256 } = admission.receipt;
+  return { setup, publish: () => setup.act("ens-publish", { confirmPublish: true, expectedEns: ENS, expectedRootCid, expectedCarSha256 }, { communityId, origin }) };
+}
+
+/** The shipped setup program after the copy is in place, up to what the reviewer sees. */
+async function setup(base: string, returned: object, change: { choices?: object; review?: object; ens?: object } = {}) {
+  const { stdout } = await run("/usr/bin/python3", ["-I", "-B", "-c", `
+import importlib.util, io, json, sys
+from contextlib import redirect_stdout
+from pathlib import Path
+s = importlib.util.spec_from_file_location("setup", sys.argv[1]); m = importlib.util.module_from_spec(s); s.loader.exec_module(m)
+returned, change = json.loads(sys.argv[3]), json.loads(sys.argv[4])
+class Checked(m.Setup):
+    def node(self, script, *args, **options): return change["ens"] if args[1] == "ens" else json.loads(Path(args[3]).read_text())
+    def write(self, path, data, *args, **options): path.parent.mkdir(parents=True, exist_ok=True); path.write_text(data)
+    def directory(self, path, *args, **options): return Path(path)
+class Machine(m.Host):
+    setup = keys = Path(sys.argv[2])
+    def low_ports_restricted(self): return False
+s = Checked(Machine(), {"hostname": "${hostname}", "serverIpv4": "${serverIpv4}", "features": [], "drawingSender": False, "serviceUser": "u",
+    "ports": {"front": 1, "inner": 2, "upstream": 3}, "shipment": {"sha256": "1"}, "returning": {"copySha256": "2"}, **change.get("choices", {})})
+s.inbox = s.root / "inbox"; s.inbox.mkdir(parents=True, exist_ok=True)
+(s.inbox / "bootstrap-body.json").write_text(json.dumps({"files": {"listener/inventory.json": "1"}}))
+s.state, s.release = Path("/s"), Path("/r")
+s.done = {"returned": {**returned, "chosen": s.c.get("hnsHostname")}}
+said = io.StringIO()
+try:
+    s.recorded()
+    s.check_names()
+    out = {"choice": s.ens_choice(), "offered": s.offered(), "redirect": s.redirect(), "identities": s.identities()}
+    if "ens" in change: s.ens()
+    if "review" in change:
+        s.saved = {"review": change["review"]}
+        with redirect_stdout(said): s.names_back()
+        out["said"] = json.loads(said.getvalue())
+except m.Stop as stop: out = stop.report
+print(json.dumps(out))`, program, base, JSON.stringify(returned), JSON.stringify(change)]);
+  return JSON.parse(stdout.trim().split("\n").at(-1)!);
+}
+
+async function lostSite(t: TestContext) {
+  const f = await ensHost(t), account = filebase(), opened = f.at("opened");
+  const put = async (path: string, value: unknown) => {
+    await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+    await writeFile(path, typeof value === "string" ? value : JSON.stringify(value), { mode: 0o600 });
+  };
+  // The names page made the published certificate. Another one was made and never used.
+  for (const name of ["redirect", "redirects"]) await mkdir(f.at("keys/" + name), { mode: 0o700 });
+  await createRedirectLeaf(f.at("keys/redirect"), HNS);
+  const leaf = await hostRedirect(f.at("keys/redirects"), HNS);
+  const page = await prepareHostEns(f.request, (request) => hostEnsName(request, async () => ({ kind: "none" })));
+  assert(page.state === "ready");
+  const begun = 1_800_000_000, running = await mirror(f.at("state/wizard/ens-mirror"), page.admissionFile, f.trust, account.provider, () => begun);
+  assert.equal((await running.publish()).state, "published");
+  const [ipns] = account.keys.values();
+
+  const issuer = await readWeb2HostIssuerPublic(f.at("keys/issuer"));
+  const policy = { installationId, origin, ingress: { hnsRedirect: leaf }, ensMirrorAdmissionSha256: hash(await readFile(page.admissionFile)) };
+  const sign = async (body: object) => {
+    await withIssuerKey(f.at("keys/issuer"), issuer, async (key) =>
+      put(f.at("state/service/service-secrets/backend.json"), { bindingPolicy: signRecord(body, issuer.trust, key) }));
+  };
+  await sign(policy);
+  await put(f.at("state/wizard/web2-wizard-original.json"), { schema: "pirate.web2-wizard-original/1", revision: 1,
+    enrollment: { operations: [{ kind: "registration", state: "consumed" }] } });
+  await put(join(opened, "setup/public/identities.json"), { hostname });
+  for (const root of ["state", "keys"]) await cp(f.at(root), join(opened, root), { recursive: true });
+  await run("chmod", ["-R", "go-rwx", opened]);
+  for (const path of ["state/maintenance", "state/data", "state/plans", "state/service", "state/wizard", "keys", "setup/public"])
+    await mkdir(f.at("new/" + path), { recursive: true, mode: 0o700 });
+  return { f, account, opened, leaf, ipns: ipns!, begun, policy, sign, page, put };
+}
+
+test("both names come back with their old keys, and both answer", { timeout: 120_000 }, async (t) => {
+  const { f, account, opened, leaf, ipns, begun, page } = await lostSite(t);
+  const names = await copiedNames(opened);
+  const label = "pirate-" + installationId;
+  assert.deepEqual(names, { hns: { name: HNS, folder: "redirects/" + HNS },
+    ens: { ensName: ENS, ensKey: { label, ipns }, ensRpcUrl: "https://ethereum-rpc.publicnode.com", publishedRootCid: f.rootCid } });
+  await placeCommunityReturn({ opened, copySha256: "a".repeat(64), state: f.at("new/state"), keys: f.at("new/keys"), setup: f.at("new/setup") });
+  const hns = await returnedRedirect(f.at("new/keys"), names.hns!, serverIpv4);
+  await rm(opened, { recursive: true });
+  assert.equal(hns.newKey, false);
+  assert.deepEqual(hns.redirect.records, [`${HNS}. A ${serverIpv4}`, `_443._tcp.${HNS}. TLSA 3 1 1 ${leaf.allowedSpkiSha256[0]}`]);
+
+  // Setup takes them without a line in the choices file and offers the owner neither.
+  const returned = { names: { hns, ens: names.ens } }, first = await setup(f.at("run"), returned);
+  assert.deepEqual([first.offered, first.redirect, "redirect" in first.identities], [[], hns.redirect, false]);
+  const { publishedRootCid: _, ...choice } = names.ens!;
+  assert.deepEqual(first.choice, choice);
+
+  // The new page is signed for the old key alone.
+  await mkdir(f.at("new/keys/ens"), { mode: 0o700 });
+  const next = await prepareHostEns({ ...f.request, ...first.choice, issuerDir: f.at("new/keys/issuer"), directory: f.at("new/keys/ens") },
+    (request) => hostEnsName(request, async () => ({ kind: "ipns", ipns })));
+  assert(next.state === "ready");
+  const admissionSha256 = hash(await readFile(next.admissionFile));
+  const ensMirror = await hostEnsMirror({ mirrors: [next.rootCid], admissionFile: next.admissionFile, admissionSha256, trust: f.trust,
+    installationId, origin, communityId, sourceHead });
+  assert.deepEqual([ensMirror!.expectedIpns, ensMirror!.keyLabel, ensMirror!.allowCreate], [ipns, label, false]);
+  const { said } = await setup(f.at("run"), returned, { review: { ensMirror } });
+  assert.deepEqual([said.hns, said.ens, said.hnsRecords], [HNS, ENS, hns.redirect.records]);
+  assert.match(said.next, /leave the TLSA record as it is.*is then renewed by itself/);
+
+  // The .eth name: nobody presses anything, and the old key renews the page a day later.
+  let now = begun + 3 * DAY;
+  const site = await mirror(f.at("new/state/wizard/ens-mirror"), next.admissionFile, f.trust, account.provider, () => now);
+  const renewal = await site.setup.renewIfDue();
+  assert.deepEqual([renewal.outcome, "ipns" in renewal && renewal.ipns], ["renewed", ipns]);
+  now += 60;
+  const again = await site.publish();
+  assert.equal("ipns" in again && again.ipns, ipns);
+  assert.deepEqual([[...account.keys], account.renewed], [[[label, ipns]], [ipns]], "Filebase still has one key");
+
+  // The Handshake name: the listener of the site answers with the key in the old TLSA record.
+  const ingress = await ingressFixture();
+  let edge: Awaited<ReturnType<typeof startPublicIngress>> | undefined;
+  try {
+    const { tls } = hns.redirect;
+    edge = await startPublicIngress({ ...ingress.ingress, hnsRedirect: tls }, ingress.lease, () => ingress.lease.assertHeld());
+    await ingress.ready();
+    let seen = "";
+    const answer = await ingress.call("/", { servername: HNS, ca: await readFile(tls.tlsCertFile), minVersion: "TLSv1.3",
+      headers: { Host: `${HNS}:${ingress.ingress.httpsPort}` },
+      checkServerIdentity(_host, peer) {
+        seen = createHash("sha256").update(new X509Certificate(peer.raw).publicKey.export({ type: "spki", format: "der" })).digest("hex");
+        return undefined;
+      } });
+    assert.deepEqual([answer.status, answer.headers.location, seen], [302, ingress.ingress.origin + "/", leaf.allowedSpkiSha256[0]]);
+  } finally {
+    try { await edge?.stop(); } finally { await ingress.close(); }
+  }
+  assert.equal(page.rootCid, next.rootCid);
+});
+
+test("a name that would be missing, or needs a new record, is said before anybody signs", async (t) => {
+  const { f, opened, leaf, ipns, policy, sign } = await lostSite(t), names = await copiedNames(opened);
+  const hns = { name: HNS, newKey: false, redirect: { tls: leaf, records: ["r"] } }, returned = { names: { hns, ens: names.ens } };
+  const admissionFile = "/k/admission.json", review = { ensMirror: { ens: ENS, rootCid: f.rootCid, admissionFile } };
+
+  // The choices file says something else.
+  const other = await setup(f.at("run"), returned, { choices: { ensName: "other-test.eth" }, review: { ensMirror: { ens: "other-test.eth", rootCid: "r" } } });
+  assert.deepEqual([other.error, other.old, other.now], ["return_name_missing", ENS, "other-test.eth"]);
+  assert.match(other.next, new RegExp(`had the \\.eth name ${ENS}, and the new site would not have it`));
+  assert.equal((await setup(f.at("run"), returned, { review: {} })).error, "return_name_missing");
+  const unknown = { names: { hns: null, ens: { ensName: null } } };
+  assert.match((await setup(f.at("run"), unknown, { review: {} })).next, /does not say which/);
+  assert.equal((await setup(f.at("run"), unknown, { choices: { ensName: ENS }, review })).said.ens, ENS);
+  // The name was published after the copy was made. Its key is not in the copy.
+  const later = await setup(f.at("run"), { names: { hns: null, ens: { ensName: ENS } } }, { ens: { state: "key_not_named", ensName: ENS, ipns } });
+  assert.deepEqual([later.error, later.ipns], ["ens_key_not_named", ipns]);
+  assert.match(later.next, new RegExp("ensKey.*pirate-" + installationId));
+
+  // A page of another release is a new one, and the renewal does not take it by itself.
+  const newer = await setup(f.at("run"), returned, { review: { ensMirror: { ...review.ensMirror, rootCid: "another" } } });
+  assert.match(newer.said.next, /publishes it once in the Wizard/);
+
+  // Without the old key the name needs a new record, and setup says so.
+  await rm(join(opened, `keys/redirects/${HNS}/leaf.key`));
+  const without = (await copiedNames(opened)).hns!;
+  assert.deepEqual(without, { name: HNS, folder: null }, "the unused certificate is not taken for it");
+  await placeCommunityReturn({ opened, copySha256: "a".repeat(64), state: f.at("new/state"), keys: f.at("new/keys"), setup: f.at("new/setup") });
+  const made = await returnedRedirect(f.at("new/keys"), without, serverIpv4);
+  assert.equal(made.newKey, true);
+  assert.notDeepEqual(made.redirect.tls.allowedSpkiSha256, leaf.allowedSpkiSha256);
+  assert.match((await setup(f.at("run"), { names: { hns: made, ens: null } }, { review: {} })).said.next, /publish the new TLSA record/);
+
+  // A site without names stays without, and only what its own host signed counts.
+  const backend = "state/service/service-secrets/backend.json";
+  await sign({ installationId, origin, ingress: {} });
+  await cp(f.at(backend), join(opened, backend));
+  assert.deepEqual(await copiedNames(opened), { hns: null, ens: null });
+  const saved = JSON.parse(await readFile(join(opened, backend), "utf8"));
+  await writeFile(join(opened, backend), JSON.stringify({ bindingPolicy: { ...saved.bindingPolicy, body: policy } }));
+  await assert.rejects(copiedNames(opened), /record_signature_invalid/);
+  await rm(join(opened, backend));
+  await assert.rejects(copiedNames(opened), /community_return_copy_incomplete/);
+});

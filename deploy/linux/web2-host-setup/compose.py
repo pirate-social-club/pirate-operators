@@ -3,13 +3,15 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import stat
 
 from web2_host_setup_base import ID, Stop, require
-from web2_host_setup_record import Record
+from web2_host_setup_writer import WriterSteps
 
 ADMISSION_LIMIT = 131072  # As the service reads it.
+SLOWEST_DISK = 4 * 1024 ** 2  # Bytes in a second that a server must manage while it places a copy.
 
 
 CONFIRM = """This community comes back from a copy. Go on only if all of this is true:
@@ -20,7 +22,7 @@ Nothing on this server can check the first two for you.
 Type the IPv4 address of the old server: """
 
 
-class ComposeSteps(Record):
+class ComposeSteps(WriterSteps):
     def returned(self):
         """Put an opened copy in place before setup makes any key of its own."""
         opened = Path(self.c["returning"]["directory"])
@@ -29,12 +31,51 @@ class ComposeSteps(Record):
         require(self.h.interactive(), "return_needs_a_terminal")  # A script must not be able to confirm this.
         typed = self.h.ask(CONFIRM)
         self.h.own(opened)
+        size = 0
         for folder, names, files in os.walk(opened):
             for name in [*names, *files]:
                 self.h.own(Path(folder) / name)
-        return self.node("web2-host-compose-cli.ts", "--action", "return-place", "--request", self.request("return-place", {
+                size += (Path(folder) / name).lstat().st_size
+        done = self.node("web2-host-compose-cli.ts", "--action", "return-place", "--request", self.request("return-place", {
             "opened": str(opened), "copySha256": self.c["returning"]["copySha256"], "state": str(self.state), "keys": str(self.keys),
-            "setup": str(self.root), "hostname": self.c["hostname"], "serverIpv4": self.c["serverIpv4"], "oldServer": typed}))
+            "setup": str(self.root), "hostname": self.c["hostname"], "serverIpv4": self.c["serverIpv4"], "oldServer": typed,
+            "migrationPlan": str(Path(self.done["tools"]) / "migration-plan.json"),
+            **({"hnsHostname": self.c["hnsHostname"]} if "hnsHostname" in self.c else {})}), seconds=900 + size // SLOWEST_DISK)
+        if "otherRelease" in done:
+            raise Stop("return_other_release", copyRelease=done["otherRelease"]["copy"] or "unknown",
+                       thisRelease=json.loads((self.inbox / "release-build-manifest.json").read_bytes())["sourceHead"],
+                       remedy="Nothing is in place yet. The opened copy, with every key of the community in the clear, is still on this server. "
+                              "Delete it with the command in deleteCopy. Then send the copy to an empty server and run setup there with the "
+                              "release that it came from. Upgrade when the community is back.",
+                       deleteCopy=f"sudo rm -rf -- {shlex.quote(str(opened))}")
+        if "otherName" in done:
+            raise Stop("return_other_name", old=done["otherName"], chosen=self.c["hnsHostname"],
+                       next="The community had another Handshake name than the choices file says. Nothing is in place yet. "
+                            "Remove hnsHostname from the choices file and run setup again. Setup takes the old name and its key from the copy.")
+        return {**done, "chosen": self.c.get("hnsHostname")}
+
+    def names_back(self):
+        """Show what the lost site was called and what will be signed, and never drop a name in silence."""
+        mirror, hns, ens = self.saved["review"].get("ensMirror", {}), self.brought("hns"), self.brought("ens")
+        # An admission of the administrator's own can leave the name to the Wizard, which has it from the copy.
+        now = {"hns": self.redirect()["tls"]["hnsHostname"] if self.redirect() else None,
+               "ens": mirror.get("ens") or (ens and "admissionFile" in mirror and ens["ensName"]) or None}
+        for kind, label, old in (("hns", "Handshake", hns and hns["name"]), ("ens", ".eth", ens and ens["ensName"])):
+            require(not old or now[kind] == old, "return_name_missing", kind=kind, old=old, now=now[kind],
+                    next=f"The community had the {label} name {old}, and the new site would not have it. Correct the choices file and run setup again.")
+        require(not ens or now["ens"], "return_name_missing", kind="ens", old=None, now=None,
+                next="The community had an .eth name, and the copy does not say which. Add ensName and ensKey to the choices file and run setup again.")
+        said = []
+        if hns:
+            said.append(f"Point the A record of {hns['name']} at this server. " + (
+                "The copy did not have its key, so setup made a new one: publish the new TLSA record as well."
+                if hns["newKey"] else "Its key is the old one, so leave the TLSA record as it is."))
+        if now["ens"]:
+            same = ens and ens.get("publishedRootCid") == mirror["rootCid"]
+            said.append(f"When the site runs, the owner connects Filebase again. The page of {now['ens']} " + (
+                "is then renewed by itself." if same else "is a new one, so the owner then also publishes it once in the Wizard."))
+        print(json.dumps({"status": "names_returned", **now, **({"hnsRecords": self.redirect()["records"]} if self.redirect() else {}),
+                          "next": " ".join(said) or "The community had no Handshake or .eth name."}), flush=True)
 
     def remove_opened(self):
         """It holds every key in the clear. What is needed of it is in place now."""
@@ -69,7 +110,7 @@ class ComposeSteps(Record):
                "hostname": self.c["hostname"], **key}
         if self.c["drawingSender"]:
             row["drawing"] = {"directory": str(self.keys / "drawing"), "stateRoots": [str(self.state), str(self.release)]}
-        if "hnsHostname" in self.c:
+        if "hnsHostname" in self.c and not self.brought("hns"):
             row["redirect"] = {"directory": str(self.keys / "redirect"), "hnsHostname": self.c["hnsHostname"], "serverIpv4": self.c["serverIpv4"]}
         return self.node("web2-host-compose-cli.ts", "--action", "identities", "--request", self.request("identities", row))
 
@@ -159,10 +200,13 @@ class ComposeSteps(Record):
             "directory": str(self.directory(self.keys / "ens"))}), installed=True)
         if made["state"] == "rpc_unavailable":
             raise Stop("ens_name_unread", ensName=made["ensName"], reason=made["reason"],
-                       next="Run setup again, or remove ensName from the choices file.")
+                       next="Run setup again, or add ensName with another address in ensRpcUrl to the choices file." if self.brought("ens")
+                       else "Run setup again, or remove ensName from the choices file.")
         if made["state"] != "ready":
             raise Stop("ens_" + made["state"], ensName=made["ensName"], ipns=made["ipns"],
-                       next="This name already uses an IPNS key. Name that key as ensKey in the choices file, or remove ensName.")
+                       next="This name uses an IPNS key that the copy does not name. Add ensName, and that key as ensKey, to the choices file. "
+                            f"A key that setup and the Wizard made has the label pirate-{self.id}." if self.brought("ens")
+                       else "This name already uses an IPNS key. Name that key as ensKey in the choices file, or remove ensName.")
         self.save("ens", {"chosen": chosen, **made})
 
     def admission_file(self):
@@ -194,8 +238,11 @@ class ComposeSteps(Record):
             facts["ensMirrorAdmissionSha256"] = self.admission()
         if "ens" in self.done:
             facts["ensMirrorRootCid"] = self.done["ens"]["rootCid"]
-        services = self.root / "requests" / "services.json"
-        self.write(services, self.services(), owned=True)
+        services, text = self.root / "requests" / "services.json", self.services()
+        self.write(services, text, owned=True)
+        writer = self.writer(text)
+        if writer:
+            facts["writer"] = writer
         pin = self.c["services"]["sha256"]
         name = hashlib.sha256((json.dumps(facts, sort_keys=True) + pin).encode()).hexdigest()[:16]
         output = self.root / "public" / ("host-" + name)

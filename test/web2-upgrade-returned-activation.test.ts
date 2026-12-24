@@ -30,7 +30,7 @@ type Receipt = { containers: Array<{ key: string; id: string; startedAt: string 
 
 test("generation 1 can be upgraded after an upgrade that went back", async (t) => {
   const f = await createDisposableInstallationFixture(t, { fixtureTransport: FIXTURE_RENDERER_TRANSPORT });
-  const site = await setupDualActivePostG4Gen1(f, { speechDailyUnits: 900 });
+  const site = await setupDualActivePostG4Gen1(f, { speechDailyUnits: 900, speechGuestDailyUnits: 300 });
   const { priorPolicy, successorPolicy, containerKey, pubAppliedPath, ppAppliedPath } = site;
   const journalPath = join(f.dirs.plan, "web2-upgrade-journal.json");
   const journal = () => readPrivateJSON<Web2UpgradeJournal>(journalPath);
@@ -65,7 +65,8 @@ test("generation 1 can be upgraded after an upgrade that went back", async (t) =
     // The signed amount stays what it was, beside any raise.
     const signed = practice.applicationBindings.find((row) => row.name === "SPEECH_ADMISSION_CONFIG")!.text!;
     assert(rendered.includes(`(name="SPEECH_ADMISSION_CONFIG",text=${JSON.stringify(signed)})`));
-    return programs[1]?.match(/^"(\d+)"/)?.[1];
+    const guests = rendered.match(/\(name="SPEECH_GUEST_DAILY_UNITS",text="(\d+)"\)/)?.[1];
+    return programs[1] && [programs[1].match(/^"(\d+)"/)?.[1], guests];
   };
   const container = async () => (await f.docker.readState()).containers[0]!;
   const follows = async (before: string) => {
@@ -104,7 +105,7 @@ test("generation 1 can be upgraded after an upgrade that went back", async (t) =
   assert.equal(await speechUnits(), undefined);
 
   assert.equal((await upgrade()).generation, 2);
-  assert.equal(await speechUnits(), "900");
+  assert.deepEqual(await speechUnits(), ["900", "300"]);
 
   // A person goes back after the upgrade was finished, and upgrades again.
   const finished = (await container()).Id;

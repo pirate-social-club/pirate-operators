@@ -95,7 +95,9 @@ export interface LiveFixtureBroadcast {
   startedAtMs: number;
   endedAtMs?: number;
   replayUntilMs: number;
+  replayPending?: boolean;
   files: Map<string, Buffer>;
+  reportUrl?: string;
 }
 export interface LiveFixtureStore {
   setups: Map<string, LiveFixtureSetup>;
@@ -132,10 +134,13 @@ function liveBroadcastView(broadcast: LiveFixtureBroadcast) {
     slug: `fixture-live-${broadcast.postId.slice(2, 10)}`,
     postPath: `/posts/fixture-live-${broadcast.postId.slice(2, 10)}/`,
     title: broadcast.title,
+    authorId: ownerAuthorId,
     state: broadcast.state,
+    ...(broadcast.reportUrl ? { reportUrl: broadcast.reportUrl } : {}),
     startedAtMs: broadcast.startedAtMs,
     ...(broadcast.endedAtMs ? { endedAtMs: broadcast.endedAtMs } : {}),
     replayUntilMs: broadcast.replayUntilMs,
+    ...(broadcast.replayPending ? { replayPending: true } : {}),
     playlistPath: "live.m3u8",
     createdAtMs: broadcast.startedAtMs,
     updatedAtMs: broadcast.endedAtMs ?? broadcast.startedAtMs,

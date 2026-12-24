@@ -57,9 +57,10 @@ interface LiveEnv extends LiveConfigEnvironment, UpgradeHold {
  * without room for an hour, or while the host does not say how much there is. Ask only
  * after looking for a payment already made, which is always shown first. */
 async function requireLiveRoom(env: LiveEnv, origin: string) {
-  const room = await mediaRoom(env.COMMUNITY_PIN_SERVICE, origin);
-  insist(room !== undefined, "live_disk_unknown", 503);
-  insist(room >= LIVE_ROOM, "live_disk_full", 503);
+  const disk = await readMediaDisk(env.COMMUNITY_PIN_SERVICE, origin);
+  insist(disk, "live_disk_unknown", 503);
+  // A writer on this server has its own disk, and a live needs room on both.
+  insist(disk.bytes >= LIVE_ROOM && !disk.writerFull, "live_disk_full", 503);
 }
 /** A paid one needs less, and starts without an answer too. A refusal says how much is missing and how long it can wait. */
 async function requireStartRoom(env: LiveEnv, origin: string, startByMs: number) {
@@ -676,7 +677,7 @@ function hostView(row: StoredLiveBroadcast) {
 function publicBroadcast(row: StoredLiveBroadcast, reportUrl?: string): PublicLiveBroadcastView {
   const { schema, communityId, postId, slug, postPath, title, state, startedAtMs, endedAtMs, replayUntilMs, playlistPath } = row;
   return { schema, communityId, postId, slug, postPath, title, state, startedAtMs, endedAtMs, replayUntilMs, playlistPath,
-    ...publicReport(reportUrl),
+    ...publicReport(reportUrl), ...(row.authorId ? { authorId: row.authorId } : {}),
     interrupted: hostView(row).interrupted, endReason: row.endReason, replayPending: row.replayPending,
     // An interrupted live has no sound for another reason.
     ...(state === "live" && row.hostCapture?.micOff && !hostView(row).interrupted ? { micOff: true as const } : {}) };

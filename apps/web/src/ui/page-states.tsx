@@ -4,7 +4,9 @@ import type { JSX } from "@solidjs/web";
 import { Show } from "solid-js";
 import {
   Button,
+  buttonVariants,
   cn,
+  IconArrowLeft,
   IconBell,
   IconButton,
   IconGearSix,
@@ -39,6 +41,8 @@ export function NotOpenYet(props: { slow: boolean; checking?: boolean; onCheck()
 export function CouldNotLoad(props: {
   /** Completes "Couldn’t load …". */
   thing: string;
+  /** The page's own title stands above. */
+  underTitle?: boolean;
   offline?: boolean;
   /** One line that says what to do, when there is something else to do. */
   detail?: string;
@@ -51,7 +55,7 @@ export function CouldNotLoad(props: {
     <ErrorState
       page
       error
-      headingLevel="h1"
+      headingLevel={props.underTitle ? "h2" : "h1"}
       tone="failed"
       title={props.offline ? "Can’t connect" : `Couldn’t load ${props.thing}`}
       description={props.offline ? "Check your connection." : props.detail}
@@ -153,6 +157,8 @@ export function PageFrame(props: {
   titleInHeader?: boolean;
   /** A page that covers the phone's header closes from here. */
   onClose?: () => void;
+  /** A page opened from another one leads back there. */
+  backHref?: string;
   children: JSX.Element;
 }) {
   return (
@@ -160,11 +166,18 @@ export function PageFrame(props: {
       data-route-path={props.routePath}
       class="mx-auto flex w-full max-w-[560px] flex-col gap-2 px-4 pt-2 pb-8 text-foreground md:pt-12"
     >
-      <div class={cn("flex items-center", props.onClose && "max-md:grid max-md:grid-cols-[2.5rem_1fr_2.5rem]")}>
+      <div class={cn("flex items-center", props.backHref && "max-md:mt-[env(safe-area-inset-top)]", (props.onClose || props.backHref) && "max-md:grid max-md:grid-cols-[2.5rem_1fr_2.5rem]")}>
         <Show when={props.onClose}>
           <IconButton aria-label="Close" variant="ghost" class="md:hidden" onClick={() => props.onClose?.()}>
             <IconX class="size-6" />
           </IconButton>
+        </Show>
+        <Show when={props.backHref}>
+          {(href) => (
+            <a aria-label="Back" class={cn(buttonVariants({ variant: "ghost", size: "icon" }), "md:hidden")} href={href()}>
+              <IconArrowLeft class="size-5 rtl:rotate-180" />
+            </a>
+          )}
         </Show>
         <Type
           as="h1"
@@ -173,6 +186,7 @@ export function PageFrame(props: {
             "text-2xl leading-8 font-semibold tracking-tight",
             props.titleInHeader && "max-md:sr-only",
             props.onClose && "max-md:text-center max-md:text-base",
+            props.backHref && "max-md:text-center max-md:text-xl max-md:leading-7",
           )}
         >
           {props.title}

@@ -211,6 +211,8 @@ export function resolveApplicationChrome(
   if (first === "settings") {
     return {
       activeItemId: "settings",
+      // The page has its own header, with the way back.
+      hideMobileHeader: true,
       mobileActiveItem: "profile",
       mobileTitle: "Settings",
       mode: "standard",

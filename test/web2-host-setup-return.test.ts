@@ -39,6 +39,7 @@ try:
     s = Checked(Machine(), m.load_choices(sys.argv[2]))
     s.recorded()
     s.state = s.root / "state"
+    s.done["tools"] = "/tools/release"  # The step before it unpacked the release there.
     (s.root / "requests").mkdir(parents=True, exist_ok=True)
     s.step("returned", s.returned)
     s.remove_opened()
@@ -57,6 +58,7 @@ except m.Stop as stop: print(json.dumps(stop.report))`, program, choices, base, 
   const done = await setup(good, { terminal: true });
   assert.equal(done.fixed, copySha256);
   assert.equal(done.sent[0][0], "return-place");
-  assert.deepEqual([done.sent[0][1].opened, done.sent[0][1].oldServer, done.sent[0][1].copySha256], [opened, "203.0.113.5", copySha256]);
+  assert.deepEqual([done.sent[0][1].opened, done.sent[0][1].oldServer, done.sent[0][1].copySha256, done.sent[0][1].migrationPlan],
+    [opened, "203.0.113.5", copySha256, "/tools/release/migration-plan.json"]);
   assert(!(await readdir(base)).includes("opened"));
 });

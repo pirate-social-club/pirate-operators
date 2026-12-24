@@ -4,7 +4,7 @@ import { copyFile, lstat, mkdir, open, readdir, readFile, rename, rm } from "nod
 import { dirname, join, relative } from "node:path";
 import type { Journal } from "../../apps/community-wizard/server/web2-journal.ts";
 import { hash, privateDirectory, syncDirectory } from "./backend-state.ts";
-import { DATABASES, type CopyRoot } from "./community-copy-files.ts";
+import { DATABASES, RENEWED, type CopyRoot } from "./community-copy-files.ts";
 import { RETURN_GUARD } from "./maintenance-guard.ts";
 import type { HostIdentities } from "./web2-host-keys.ts";
 
@@ -29,9 +29,6 @@ const BACK: Record<CopyRoot, RegExp[]> = {
   ],
   setup: [/^public\/identities\.json$/],
 };
-/** A publishing renewal changed the keys and records of these sites in ways that
- * a return does not follow yet. */
-const RENEWED = /^(wizard\/web2-renewal-[a-z0-9-]+\.json|plans\/web2-renewal-(promotion|cutover)\.json|plans\/renewal-archives\/.+|service\/service-secrets\/managed-inputs\.json\.renewal)$/;
 const IDENTITIES = "public/identities.json", JOURNAL = "wizard/web2-wizard-original.json",
   SIGNING = "wizard/web2-signing-sidecar.json", ACTIVATION = "wizard/web2-activation-sidecar.json", READY = /^data\/readiness\//;
 const TOKEN = "inputs/swarm-auth.txt";
@@ -71,6 +68,14 @@ export function returnedActivation(raw: string) {
 const CHANGED: Record<string, (raw: string) => object> = {
   [JOURNAL]: returnedJournal, [SIGNING]: returnedPublishing, [ACTIVATION]: returnedActivation,
 };
+
+/** The commit of the release that the lost server ran. Every upgrade writes this file anew. */
+export async function copiedRelease(opened: string) {
+  const text = await readOr(join(opened, "state/service/web2-local-installation.json"));
+  if (text === undefined) return null;
+  const { release } = JSON.parse(text) as { release?: { body?: { sourceHead?: unknown } } }, commit = release?.body?.sourceHead;
+  return typeof commit === "string" && /^[a-f0-9]{40}$/.test(commit) ? commit : null;
+}
 
 async function files(root: string, folder = root): Promise<string[]> {
   const found: string[] = [];

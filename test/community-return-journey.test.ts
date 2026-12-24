@@ -59,9 +59,12 @@ test("an upgraded community comes back from its copy on a new machine", { timeou
   await put(lost("keys/issuer/issuer-ed25519.pkcs8.der"), f.signingKey);
   await put(lost("keys/issuer/issuer-public.json"), { schema: "pirate.web2-host-issuer-public/1", trust: f.trust,
     issuerDigest: canonicalPublicKeyIdentity(f.trust) });
+  const inputs = ["operator.hex", "live-feed.hex", "upstream-ca.crt"];
+  for (const name of inputs) await put(lost("state/inputs", name), name);
   await put(lost("setup/public/identities.json"), { hostname: f.originHost, addresses: {
     publisher: "0x" + "01".repeat(20), operator: "0x" + "02".repeat(20), "live-feed": "0x" + "03".repeat(20) } });
   await put(lost("setup/public/host-0123456789abcdef/provision.json"), { dns: { serverIpv4: "127.0.0.4" }, rpcTransportUrl: f.proxyUrl });
+  await put(lost("state/service/service-secrets/backend.json"), { bindingPolicy: signRecord(f.gen5PolicyBody, f.trust, f.signingKey) });
 
   const { privateKey, publicKey } = await createKey(join(root, "copy-key")), copy = join(root, "a.copy"), opened = join(root, "opened");
   const written = await writeCommunityCopy({ site: f.installationId, publicKey: readPublicKey(await readFile(publicKey)),
@@ -85,8 +88,9 @@ test("an upgraded community comes back from its copy on a new machine", { timeou
   await rm(join(root, "service"), { recursive: true });
   await mkdir(join(root, "service"), { mode: 0o700 });
   await writeFile(join(opened, "copy-sha256"), sha("a") + "\n", { mode: 0o600 }); // The receiving script does it.
-  await placeHostReturn({ opened, copySha256: sha("a"), state: root, keys: join(root, "keys"), setup: join(root, "setup"),
-    hostname: f.originHost, serverIpv4: "127.0.0.9", oldServer: "127.0.0.4" });
+  assert("placed" in await placeHostReturn({ opened, copySha256: sha("a"), state: root, keys: join(root, "keys"), setup: join(root, "setup"),
+    hostname: f.originHost, serverIpv4: "127.0.0.9", oldServer: "127.0.0.4",
+    migrationPlan: f.gen5PolicyBody.graph.migrationPlanFile }));
   const gen5 = f.gen5PolicyBody, body: Web2RuntimeBindingPolicy = { ...gen5, generation: 1,
     target: { ...gen5.target, daemonId: docker.daemonId },
     hostFingerprint: canonicalDigest({ machineId: (await readFile("/etc/machine-id", "utf8")).trim(), daemonId: docker.daemonId,
@@ -159,6 +163,9 @@ test("an upgraded community comes back from its copy on a new machine", { timeou
   await mkdir(join(next, "state/data"), { recursive: true, mode: 0o700 });
   await cp(dirs.database, join(next, "state/data/db"), { recursive: true });
   for (const name of ["keys", "setup"]) await cp(join(root, name), join(next, name), { recursive: true });
+  for (const name of inputs) await put(join(next, "state/inputs", name), name);
+  await put(join(next, "state/wizard/web2-wizard-original.json"), await readFile(join(f.wizardDir, "web2-wizard-original.json")));
+  await put(join(next, "setup/public/host-0123456789abcdef/provision.json"), {});
   await run("chmod", ["-R", "go-rwx", next]);
   await writeCommunityCopy({ site: f.installationId, publicKey: readPublicKey(await readFile(publicKey)), out: createWriteStream(again),
     state: join(next, "state"), keys: join(next, "keys"), setup: join(next, "setup"), steps: Buffer.from("{}"),

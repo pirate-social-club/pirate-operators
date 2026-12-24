@@ -2,7 +2,9 @@
  * commands, in the folders that setup makes. Ways to fail: a command refuses a folder
  * for its owner or its mode; the service account cannot read what root received; what
  * is placed is open to others or belongs to root, so the service or setup's own later
- * steps cannot use it; an opened copy that was refused once cannot be used again. */
+ * steps cannot use it; an opened copy that was refused once cannot be used again; a
+ * copy of another release is placed, or the operator is not told which one it needs; the
+ * Handshake name gets a new key, or one that the service cannot read. */
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
 import { createSocket } from "node:dgram";
@@ -16,8 +18,13 @@ import test from "node:test";
 import { promisify } from "node:util";
 import { readPublicKey } from "../deploy/linux/community-copy-format.ts";
 import { writeCommunityCopy } from "../deploy/linux/community-copy.ts";
+import { signRecord } from "../deploy/linux/installed-records.ts";
+import { readWeb2HostIssuerPublic, withIssuerKey } from "../deploy/linux/web2-host-issuer.ts";
+import { hostRedirect } from "../deploy/linux/web2-host-keys.ts";
 import { createKey } from "../harness/community-copy.ts";
 import { sendReturn } from "../harness/community-return.ts";
+import { recordRelease } from "./fixtures/returned-community.ts";
+import { loadMigrationAndSchemaPlan } from "./fixtures/web2-upgrade-installation.ts";
 
 const checkout = join(import.meta.dirname, ".."), run = promisify(execFile);
 const HOSTNAME = "community.example", SITE = "community-example", SERVICE = 1000, OLD = "203.0.113.5";
@@ -90,7 +97,16 @@ exec unshare --mount bash -ec '
   db.exec("CREATE TABLE application_identity(id INTEGER); CREATE TABLE native_application_original(singleton INTEGER,original_digest TEXT,original_json TEXT)");
   db.prepare("INSERT INTO native_application_original VALUES(1,?,?)").run("d".repeat(64),
     JSON.stringify({ record: { body: { draft: { enrollment: { communityId: identities.communityId } } } } }));
+  const plan = await loadMigrationAndSchemaPlan("f".repeat(64), { privateDance: true });
+  await recordRelease(db, plan);
   db.close();
+  await put(join(old.state, "service/web2-local-installation.json"), { release: { body: { sourceHead: "4".repeat(40) } } });
+  // An upgrade added the Handshake name, so only the signed policy tells it.
+  execFileSync("chown", ["-R", "0:0", old.keys]);
+  await mkdir(join(old.keys, "redirects"), { mode: 0o700 });
+  const leaf = await hostRedirect(join(old.keys, "redirects"), "club.18p"), issuer = await readWeb2HostIssuerPublic(join(old.keys, "issuer"));
+  await withIssuerKey(join(old.keys, "issuer"), issuer, (key) => put(join(old.state, "service/service-secrets/backend.json"), {
+    bindingPolicy: signRecord({ installationId: SITE, origin: "https://" + HOSTNAME, ingress: { hnsRedirect: leaf } }, issuer.trust, key) }));
   // community-copy.test.ts copies as the service account. Here the test, as root, writes the copy.
   execFileSync("chown", ["-R", "0:0", old.state, old.keys]);
   const { privateKey, publicKey } = await createKey(join(top, "copy-key")), copy = join(top, "a.copy");
@@ -101,9 +117,22 @@ exec unshare --mount bash -ec '
   await rm(old.lib, { recursive: true });
 
   const next = await server("new");
-  const { returning } = await sendReturn({ copy, privateKeyFile: privateKey, work: join(top, "work"), server: "admin@server.example",
+  const { returning, release } = await sendReturn({ copy, privateKeyFile: privateKey, work: join(top, "work"), server: "admin@server.example",
     site: SITE, ssh: next.enter });
+  assert.equal(release, "4".repeat(40));
   const choices = { serverIpv4: "203.0.113.10", returning };
+  // The files of the release that setup unpacks before it places anything.
+  await put(join(next.root, "inbox/release-build-manifest.json"), { sourceHead: "5".repeat(40) });
+  await chmod(next.root, 0o755);
+  await writeFile(join(next.lib, "migration-plan.json"), JSON.stringify({ ...plan, migrations: plan.migrations.slice(0, -1) }));
+  const { remedy, ...other } = await next.setup(choices, OLD);
+  assert.deepEqual(other, { error: "return_other_release", copyRelease: "4".repeat(40), thisRelease: "5".repeat(40),
+    deleteCopy: `sudo rm -rf -- /var/lib/pirate-web2-return/${SITE}` });
+  assert.match(String(remedy), /every key of the community in the clear, is still on this server/);
+  assert.deepEqual([await readdir(join(next.state, "maintenance")), await readdir(join(next.root, "public")), await readdir(join(next.keys, "roles"))], [[], [], []]);
+  await writeFile(join(next.lib, "migration-plan.json"), JSON.stringify(plan));
+  const named = await next.setup({ ...choices, hnsHostname: "other.18p" }, OLD);
+  assert.deepEqual([named.error, named.old, named.chosen], ["return_other_name", "club.18p", "other.18p"]);
   assert.deepEqual(await next.setup(choices, "203.0.113.6"),
     { error: "command_failed", command: "web2-host-compose-cli.ts", exit: 1, reason: "community_return_old_server_not_confirmed" });
   assert.deepEqual(await next.setup(choices, OLD), reached, "the same opened copy, with the right address");
@@ -113,6 +142,8 @@ exec unshare --mount bash -ec '
   const steps = JSON.parse(await readFile(join(next.root, "steps.json"), "utf8"));
   assert.equal(steps.identities.identities.communityKey, identities.communityKey);
   assert.deepEqual(steps.identities.identities.addresses, identities.addresses);
+  assert(!("redirect" in steps.identities), "no second key for the name");
+  assert.deepEqual(steps.returned.names.hns.redirect.records, ["club.18p. A 203.0.113.10", "_443._tcp.club.18p. TLSA 3 1 1 " + leaf.allowedSpkiSha256[0]]);
 
   // The permit is signed in the folder of the composed files.
   const host = join(next.root, "public/host-new");

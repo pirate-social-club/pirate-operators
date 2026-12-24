@@ -1,7 +1,10 @@
 import { publicReport } from "../../../../packages/community/public-report.ts";
 import Hls from "hls.js";
-import { createEffect, createSignal, onCleanup, Show } from "solid-js";
-import { Button, cn, IconArrowLeft, IconMicrophone, Spinner, Type } from "../design-system.ts";
+import { createEffect, createMemo, createSignal, Match, onCleanup, Show, Switch } from "solid-js";
+import {
+  Avatar, Button, cn, createMediaQuery, IconArrowLeft, IconBroadcast, IconMicrophone, IconShareNetwork, Spinner,
+  toast, Toaster, Type,
+} from "../design-system.ts";
 import {
   liveStatusLocale,
   liveStatusLocaleAttrs,
@@ -11,20 +14,32 @@ import {
   type LiveWatchStatusKey,
 } from "./live-watch-locale.ts";
 import type { LocaleCode } from "../locale.ts";
-import { liveMinutes } from "../shell/live-post-card.tsx";
+import { fallbackUserName } from "../shell/fallback-name.ts";
+import { createProfileClient } from "../shell/profiles/client.ts";
+import { shareCommunityLink } from "../shell/reference/community-more-menu.tsx";
 import { ErrorState } from "../ui/error-state.tsx";
 import type { PublicLiveBroadcastView } from "../../../../packages/community/live.ts";
 import { readPublicLiveBroadcast, readPublicLivePostBySlug } from "./live-client.ts";
+import { clock, ReplayLine, WatchMenu, type WatchMenuRow } from "./live-watch-parts.tsx";
 
-// The drawn icons for sound.
+// The drawn icons.
 const SOUND_ON =
   "M155.51,24.81a8,8,0,0,0-8.42.88L77.25,80H32A16,16,0,0,0,16,96v64a16,16,0,0,0,16,16H77.25l69.84,54.31A8,8,0,0,0,160,224V32A8,8,0,0,0,155.51,24.81ZM32,96H72v64H32ZM144,207.640,88,164.09V91.91l56-43.55Zm54-106.08a40,40,0,0,1,0,52.88,8,8,0,0,1-12-10.58,24,24,0,0,0,0-31.72,8,8,0,0,1,12-10.58ZM248,128a79.9,79.9,0,0,1-20.37,53.34,8,8,0,0,1-11.92-10.67,64,64,0,0,0,0-85.33,8,8,0,1,1,11.92-10.67A79.830,79.830,0,0,1,248,128Z";
 const SOUND_OFF =
   "M155.51,24.81a8,8,0,0,0-8.42.88L77.25,80H32A16,16,0,0,0,16,96v64a16,16,0,0,0,16,16H77.25l69.84,54.31A8,8,0,0,0,160,224V32A8,8,0,0,0,155.51,24.81ZM32,96H72v64H32ZM144,207.640,88,164.09V91.91l56-43.55Zm101.66-61.3a8,8,0,0,1-11.32,11.32L216,139.31l-18.34,18.35a8,8,0,0,1-11.32-11.32L204.69,128l-18.35-18.34a8,8,0,0,1,11.32-11.32L216,116.69l18.34-18.35a8,8,0,0,1,11.32,11.32L227.31,128Z";
-/** The picture's place: the rest of a phone's screen, a 16:9 stage on a computer.
- * A phone held sideways is as wide as a small computer, so the stage also asks
- * for height: under 500 px the picture keeps the whole screen. */
-const stage = "min-h-0 md:[@media(min-height:500px)]:col-span-2 md:[@media(min-height:500px)]:row-start-2 md:[@media(min-height:500px)]:aspect-video md:[@media(min-height:500px)]:max-h-[calc(100dvh-13rem)] md:[@media(min-height:500px)]:w-full md:[@media(min-height:500px)]:overflow-hidden md:[@media(min-height:500px)]:rounded-xl md:[@media(min-height:500px)]:bg-black";
+const PLAY =
+  "M240,128a15.74,15.74,0,0,1-7.6,13.51L88.32,229.65a16,16,0,0,1-16.2.3A15.86,15.86,0,0,1,64,216.13V39.87a15.86,15.86,0,0,1,8.12-13.82,16,16,0,0,1,16.2.3L232.4,114.49A15.74,15.74,0,0,1,240,128Z";
+const PAUSE =
+  "M200,32H160a16,16,0,0,0-16,16V208a16,16,0,0,0,16,16h40a16,16,0,0,0,16-16V48A16,16,0,0,0,200,32Zm0,176H160V48h40ZM96,32H56A16,16,0,0,0,40,48V208a16,16,0,0,0,16,16H96a16,16,0,0,0,16-16V48A16,16,0,0,0,96,32Zm0,176H56V48H96Z";
+const FULL =
+  "M216,48V88a8,8,0,0,1-16,0V56H168a8,8,0,0,1,0-16h40A8,8,0,0,1,216,48ZM88,200H56V168a8,8,0,0,0-16,0v40a8,8,0,0,0,8,8H88a8,8,0,0,0,0-16Zm120-40a8,8,0,0,0-8,8v32H168a8,8,0,0,0,0,16h40a8,8,0,0,0,8-8V168A8,8,0,0,0,208,160ZM88,40H48a8,8,0,0,0-8,8V88a8,8,0,0,0,16,0V56H88a8,8,0,0,0,0-16Z";
+const EXIT_FULL =
+  "M152,96V48a8,8,0,0,1,16,0V88h40a8,8,0,0,1,0,16H160A8,8,0,0,1,152,96ZM96,152H48a8,8,0,0,0,0,16H88v40a8,8,0,0,0,16,0V160A8,8,0,0,0,96,152Zm112,0H160a8,8,0,0,0-8,8v48a8,8,0,0,0,16,0V168h40a8,8,0,0,0,0-16ZM96,40a8,8,0,0,0-8,8V88H48a8,8,0,0,0,0,16H96a8,8,0,0,0,8-8V48A8,8,0,0,0,96,40Z";
+const Drawn = (props: { readonly d: string; readonly class: string }) => (
+  <svg aria-hidden="true" class={props.class} fill="currentColor" viewBox="0 0 256 256"><path d={props.d} /></svg>
+);
+const pill = "pointer-events-auto inline-flex h-11 items-center gap-2.5 rounded-full bg-black/70 px-4 text-[15px] font-semibold leading-5 text-white";
+const roundControl = "size-[52px] rounded-full bg-black/30 p-0 text-white hover:bg-black/40";
 
 interface WatchMeasurements {
   readonly firstPictureMs?: number;
@@ -41,6 +56,8 @@ export function LiveWatchPage(props: {
   /** The same link may name a song. Until that is known it is not gone. */
   readonly song?: "reading" | "failed";
   readonly onRetry?: () => void;
+  /** How the app opens one of its own pages. Without it the link itself does. */
+  readonly onNavigate?: (href: string) => void;
   /** Opened inside the app: on a computer its sidebar stays beside the page. */
   readonly besideSidebar?: boolean;
   readonly locale?: LocaleCode;
@@ -66,7 +83,31 @@ export function LiveWatchPage(props: {
     return current !== null && (failedReads() >= 2 ||
       (playerLost() && !current.interrupted && measurements().firstPictureMs !== undefined));
   };
-  const [behindLive, setBehindLive] = createSignal(false);
+  const [farBack, setFarBack] = createSignal(false);
+  // Only a live can be behind live: a replay stands wherever its viewer left it.
+  const behindLive = () => farBack() && broadcast()?.state === "live";
+  // What the page draws in place of the browser's own controls.
+  const [soundChosen, setSoundChosen] = createSignal(false);
+  const [paused, setPaused] = createSignal(false, { ownedWrite: true });
+  const [refused, setRefused] = createSignal(false, { ownedWrite: true });
+  const [finished, setFinished] = createSignal(false, { ownedWrite: true });
+  const [buffering, setBuffering] = createSignal(false, { ownedWrite: true });
+  const [sawLive, setSawLive] = createSignal(false);
+  // This player opened on the replay, so what ends in it is the replay.
+  const [openedReplay, setOpenedReplay] = createSignal(false, { ownedWrite: true });
+  const [position, setPosition] = createSignal(0);
+  const [duration, setDuration] = createSignal(0, { ownedWrite: true });
+  const [held, setHeld] = createSignal(false, { ownedWrite: true });
+  const [ratio, setRatio] = createSignal(9 / 16);
+  const [pointed, setPointed] = createSignal(false);
+  const [full, setFull] = createSignal(false);
+  // A phone held sideways is as wide as a small computer, so this also asks for height.
+  const wide = createMediaQuery("(min-width: 768px) and (min-height: 500px)");
+  let frame: HTMLDivElement | undefined;
+  let bufferingTimer: ReturnType<typeof setTimeout> | undefined;
+  let pointedTimer: ReturnType<typeof setTimeout> | undefined;
+  let resumeAfterHold = false;
+  let seekTo = 0;
   let video: HTMLVideoElement | undefined;
   let retryButton: HTMLElement | undefined;
   let hls: Hls | undefined;
@@ -119,7 +160,9 @@ export function LiveWatchPage(props: {
         focusRetryOnUnavailable = false;
         viewerPaused = false;
         setPlayerLost(false);
+        setSawLive(false);
       }
+      if (current.state === "live") setSawLive(true);
       setBroadcast(current);
       const nextState =
         current.state === "ended" && Date.now() >= current.replayUntilMs
@@ -165,6 +208,22 @@ export function LiveWatchPage(props: {
     props.onRetry?.();
     void readBroadcast(true);
   };
+  const [host, setHost] = createSignal<{ readonly name: string; readonly avatar?: string; readonly profile?: string } | null>(null, { ownedWrite: true });
+  const authorId = createMemo(() => broadcast()?.authorId);
+  createEffect(authorId, (author) => {
+    setHost(null);
+    if (!author) return;
+    const read = new AbortController();
+    const show = (name?: string | null, avatar?: string | null) => {
+      if (!read.signal.aborted) setHost(name?.trim()
+        ? { name: name.trim(), avatar: avatar ?? undefined, profile: "/#profile-" + author }
+        : { name: fallbackUserName(author) });
+    };
+    // The name as the server has it. A read that fails names the account as elsewhere.
+    createProfileClient(broadcast()!.communityId).authors([author], read.signal)
+      .then(([profile]) => show(profile?.displayName, profile?.avatarRef), () => show());
+    return () => read.abort();
+  });
   void readBroadcast(true);
   const metadataTimer = setInterval(() => void readBroadcast(), 2_000);
 
@@ -180,6 +239,12 @@ export function LiveWatchPage(props: {
   let startupPlayback = true;
   // True once this attachment's play request was accepted. A pause after that is the viewer's.
   let playbackAccepted = false;
+  const play = () => {
+    const media = video;
+    return media?.play().catch((error: unknown) => {
+      if (!disposed && video === media && error instanceof DOMException && error.name === "NotAllowedError") setRefused(true);
+    });
+  };
   const ensurePlayback = () => {
     if (!startupPlayback || !video || video.ended) return;
     if (video.paused) {
@@ -188,7 +253,7 @@ export function LiveWatchPage(props: {
         startupPlayback = false;
         return;
       }
-      void video.play().catch(() => undefined);
+      void play();
     }
     playbackAccepted = !video.paused;
   };
@@ -233,7 +298,7 @@ export function LiveWatchPage(props: {
     const seekable = media.seekable;
     if (!seekable || seekable.length === 0) {
       media.load();
-      void media.play().catch(() => undefined);
+      void play();
       return;
     }
     const last = seekable.length - 1;
@@ -243,14 +308,14 @@ export function LiveWatchPage(props: {
   };
   // hls.js returns to the live edge by itself. The phone's own player stays
   // where the viewer paused or went back to, so there the page offers the way.
-  const noteBehindLive = () => setBehindLive(
+  const noteBehindLive = () => setFarBack(
     !hls && !!video && video.seekable?.length > 0 && !video.ended &&
     measurements().firstPictureMs !== undefined && farBehind(video));
   const backToLive = () => {
     if (!video) return;
     viewerPaused = false;
     moveTowardLive(video);
-    void video.play().catch(() => undefined);
+    void play();
     noteBehindLive();
   };
   // Timers are throttled or frozen while a page is hidden, so the broadcast may
@@ -272,10 +337,15 @@ export function LiveWatchPage(props: {
       if (performance.now() - pausedAtMs <= 1_000) viewerPaused = false;
       return;
     }
-    if (state() !== "ready" || broadcast()?.state !== "live" || viewerPaused || video.ended) return;
+    if (state() !== "ready") return;
+    if (broadcast()?.state !== "live" || viewerPaused || video.ended) {
+      // Nothing starts it again by itself, so a player the phone stopped offers Play.
+      setPaused(video.paused);
+      return;
+    }
     if (!video.paused && !farBehind(video)) return;
     // Resume where the viewer is at once, and move only after a fresh read.
-    void video.play().catch(() => undefined);
+    void play();
     void rejoinLive(video, hls);
   };
   const clearPlayer = () => {
@@ -294,6 +364,14 @@ export function LiveWatchPage(props: {
     clearTimeout(retryTimer);
     clearPlayer();
     attachAttempt += 1;
+    // This video element starts anew, unless the viewer had paused. The page asks
+    // for playback itself: a browser that refuses the attribute alone says nothing.
+    for (const reset of [setRefused, setFinished, setBuffering]) reset(false);
+    setPaused(viewerPaused);
+    setOpenedReplay(current.state === "ended");
+    startupPlayback = !viewerPaused;
+    playbackAccepted = false;
+    video.autoplay = !viewerPaused;
     document.addEventListener("visibilitychange", onVisibilityChange);
     const source = `/api/public/live/${current.postId}/${current.playlistPath}`;
     if (Hls.isSupported()) {
@@ -418,8 +496,6 @@ export function LiveWatchPage(props: {
       });
       player.loadSource(source);
       player.attachMedia(video);
-      // Loading a new source pauses the video without the viewer asking.
-      playbackAccepted = false;
       ensurePlayback();
       return;
     }
@@ -441,7 +517,7 @@ export function LiveWatchPage(props: {
         media.removeEventListener("error", onNativeError);
       };
       media.src = source;
-      void media.play().catch(() => undefined);
+      ensurePlayback();
       return;
     }
     notePlaybackFailure();
@@ -469,60 +545,170 @@ export function LiveWatchPage(props: {
       }
     },
   );
+  const onFullscreen = () => setFull(!!frame && document.fullscreenElement === frame);
+  document.addEventListener("fullscreenchange", onFullscreen);
   onCleanup(() => {
     disposed = true;
     clearTimeout(retryTimer);
+    clearTimeout(bufferingTimer);
+    clearTimeout(pointedTimer);
     clearInterval(metadataTimer);
+    document.removeEventListener("fullscreenchange", onFullscreen);
     clearPlayer();
   });
-  const waitingCopy = (current: PublicLiveBroadcastView) =>
-    current.state === "live"
-      ? t("preparingVideo")
-      : t("preparingRecording");
   const replaying = () => {
     const current = broadcast();
     return state() === "ready" && current?.state === "ended" ? current : undefined;
   };
-  /** "Replay · 42 minutes", or "Replay" while its length is not known. */
-  const replayLine = (current: PublicLiveBroadcastView) => {
-    const minutes = liveMinutes(current);
-    return minutes === undefined ? t("replay") : `${t("replay")} · ${new Intl.NumberFormat(locale, {
-      style: "unit", unit: "minute", unitDisplay: "long",
-    }).format(minutes)}`;
+  const picture = () => measurements().firstPictureMs !== undefined;
+  /** Somebody who watched it live is told that it ended, and then offered the replay. */
+  const liveEnded = () => !!replaying() && finished() && sawLive();
+  const line = () => !!replaying() && picture() && !liveEnded() && duration() > 0;
+  // Taken away under the finger, the line never hears that it was let go.
+  createEffect(line, (shownLine) => { if (!shownLine) setHeld(false); });
+  /** Nothing moves until the viewer presses Play. */
+  const stopped = () => paused() || refused();
+  // While a finger moves the line only the picture, the line and the time show.
+  const bare = () => held() && !wide();
+  const controls = () => wide() && (pointed() || stopped() || held());
+  const togglePlay = () => {
+    if (!video) return;
+    if (video.paused) {
+      setRefused(false);
+      void play();
+    } else video.pause();
   };
-  const availableUntil = (current: PublicLiveBroadcastView) => liveWatchStatusMessage(locale, "availableUntil", {
-    time: new Date(current.replayUntilMs).toLocaleString(locale === "ar" ? "ar" : [], {
-      day: "numeric", month: "short", hour: "2-digit", minute: "2-digit",
-    }),
-  });
+  const setSound = (nextMuted: boolean) => {
+    // The element first: a phone starts sound only inside the tap itself.
+    if (video) video.muted = nextMuted;
+    setMuted(nextMuted);
+    setSoundChosen(true);
+    if (!video?.paused || !replaying()) void play();
+  };
+  const seek = (seconds: number) => {
+    setPosition(seconds);
+    seekTo = seconds;
+    // One seek at a time while the line moves. Letting go always seeks.
+    if (video && !(held() && video.seeking)) video.currentTime = seconds;
+  };
+  const hold = (next: boolean) => {
+    if (next) resumeAfterHold = !!video && (!video.paused || video.ended);
+    else {
+      if (video) video.currentTime = seekTo;
+      // Playing on from the very end would start over.
+      if (resumeAfterHold && seekTo < duration() - 0.25) void play();
+    }
+    setHeld(next);
+  };
+  const watchReplay = () => {
+    setSawLive(false);
+    setFinished(false);
+    if (video) video.currentTime = 0;
+    void play();
+  };
+  const toggleFull = () => {
+    void (document.fullscreenElement ? document.exitFullscreen() : frame?.requestFullscreen())?.catch(() => undefined);
+  };
+  // The controls stand while the pointer is over the picture. Full screen it is
+  // always over it, so there, and after a touch, they leave again.
+  const point = (event: PointerEvent) => {
+    setPointed(true);
+    clearTimeout(pointedTimer);
+    if (full() || event.pointerType !== "mouse") pointedTimer = setTimeout(() => setPointed(false), 3_000);
+  };
+  const address = (current: PublicLiveBroadcastView) => new URL(current.postPath, location.origin).href;
+  const menuRows = (): WatchMenuRow[] => {
+    const current = broadcast(), href = publicReport(current?.reportUrl).reportUrl;
+    return [
+      ...(state() === "ready" ? [{ label: t(muted() ? "unmute" : "mute"), run: () => setSound(!muted()) }] : []),
+      // The page for reports knows nothing of this one, so the address goes along.
+      ...(current && href ? [{
+        label: t("report"), href, run: () => void navigator.clipboard?.writeText(address(current)).then(
+          () => toast.success(t("linkCopied")), () => toast.error(t("copyFailed"))),
+      }] : []),
+    ];
+  };
+  const openProfile = (event: MouseEvent, href: string) => {
+    if (!props.onNavigate || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    props.onNavigate(href);
+  };
   const goBack = () => (props.onBack ?? (() => history.back()))();
-  /** A phone's way out of a page with nothing to watch. */
-  const backFooter = () => (
-    <div class="w-full border-t border-border-soft px-5 pt-3 pb-[calc(1rem+env(safe-area-inset-bottom))] md:[@media(min-height:500px)]:hidden">
-      <Button class="h-12 w-full" lang={statusAttrs.lang} dir={statusAttrs.dir} onClick={goBack} type="button" variant="outline">
-        {t("backToCommunity")}
-      </Button>
-    </div>
-  );
+  const words = { lang: statusAttrs.lang, dir: statusAttrs.dir } as const;
   const reconnectingMark = () => (
-    <div
-      role="status"
-      lang={statusAttrs.lang}
-      dir={statusAttrs.dir}
-      class="inline-flex items-center gap-2.5 rounded-full bg-black/60 px-3 py-1.5 text-sm font-semibold leading-5 text-white"
-    >
-      <Spinner decorative />
+    <div role="status" {...words} class={pill}>
+      <Spinner class="size-5" decorative />
       {t("reconnecting")}
     </div>
   );
+  const heading = (key: LiveWatchStatusKey) => (
+    <Type as="h2" class="text-xl font-semibold leading-7 text-white" variant="h2">{t(key)}</Type>
+  );
+  const endedMark = () => (
+    <span aria-hidden="true" class="flex size-14 items-center justify-center rounded-full border-2 border-white/40 text-white/70">
+      <IconBroadcast class="size-[26px]" />
+    </span>
+  );
+  const waitingMark = (key: LiveWatchStatusKey) => (
+    <div role="status" {...words} class="grid justify-items-center gap-4">
+      <span class="size-10 animate-spin rounded-full border-4 border-border border-t-primary" aria-hidden="true" />
+      <Type as="p" class="text-white" variant="body">{t(key)}</Type>
+    </div>
+  );
+  /** The one thing in the middle of the picture. */
+  const middle = (current: () => PublicLiveBroadcastView) => (
+    <Switch>
+      <Match when={reconnecting()}>{reconnectingMark()}</Match>
+      <Match when={current().state === "live" && current().interrupted}>
+        <div role="status" {...words} class={pill}>{t("interrupted")}</div>
+      </Match>
+      <Match when={liveEnded()}>
+        <div role="status" {...words} class="pointer-events-auto grid justify-items-center gap-4">
+          {endedMark()}
+          {heading(openedReplay() ? "replayPlayed" : "ended")}
+          <Button class="h-12 w-[180px]" onClick={watchReplay} type="button">{t("watchReplay")}</Button>
+        </div>
+      </Match>
+      <Match when={refused() || (paused() && !held() && !behindLive())}>
+        <Button
+          aria-label={t("play")}
+          class="pointer-events-auto size-16 rounded-full bg-white/15 p-0 text-white hover:bg-white/25"
+          onClick={togglePlay}
+          type="button"
+          variant="ghost"
+        >
+          <Drawn d={PLAY} class="size-7" />
+        </Button>
+      </Match>
+      <Match when={!picture()}>{waitingMark(current().state === "live" ? "preparingVideo" : "preparingRecording")}</Match>
+      <Match when={behindLive()}>
+        <Button class={cn(pill, "hover:bg-black/80")} {...words} onClick={backToLive} type="button" variant="ghost">
+          <Drawn
+            d="M200,32a8,8,0,0,0-8,8v69.23L72.43,34.45A15.95,15.95,0,0,0,48,47.88V208.12a16,16,0,0,0,24.43,13.43L192,146.77V216a8,8,0,0,0,16,0V40A8,8,0,0,0,200,32ZM64,207.93V48.05l127.84,80Z"
+            class="size-[18px] rtl:-scale-x-100"
+          />
+          {t("backToLive")}
+        </Button>
+      </Match>
+      <Match when={buffering() && !held()}>
+        <span class="size-10 animate-spin rounded-full border-4 border-white/20 border-t-white" aria-hidden="true" />
+      </Match>
+      <Match when={muted() && !soundChosen() && !held()}>
+        <Button class={cn(pill, "h-12 px-[18px] hover:bg-black/80")} {...words} onClick={() => setSound(false)} type="button" variant="ghost">
+          <Drawn d={SOUND_OFF} class="size-5" />
+          {t("tapForSound")}
+        </Button>
+      </Match>
+    </Switch>
+  );
   return (
     <main
-      // A phone gives the picture the whole screen. On a computer it is a stage
-      // on the page, with the title and the state below it.
+      // Like the feed: a phone gives the picture the whole screen, a computer a
+      // card with its actions beside it.
       class={cn(
-        "fixed inset-0 z-50 grid grid-rows-[auto_minmax(0,1fr)] bg-black text-white",
-        "md:[@media(min-height:500px)]:grid-cols-[minmax(0,1fr)_auto] md:[@media(min-height:500px)]:grid-rows-[auto_auto_auto_auto] md:[@media(min-height:500px)]:content-start md:[@media(min-height:500px)]:gap-x-3 md:[@media(min-height:500px)]:gap-y-4 md:[@media(min-height:500px)]:overflow-y-auto md:[@media(min-height:500px)]:bg-background md:[@media(min-height:500px)]:px-8 md:[@media(min-height:500px)]:py-6",
-        props.besideSidebar && "md:[@media(min-height:500px)]:start-[15.5rem]",
+        "fixed inset-0 z-50 text-white",
+        wide() ? "flex items-center justify-center bg-background px-16" : "bg-black",
+        props.besideSidebar && wide() && "start-[15.5rem]",
       )}
       data-live-watch
       data-live-watch-state={shown()}
@@ -531,248 +717,292 @@ export function LiveWatchPage(props: {
       data-camera-delay-ms={measurements().cameraDelayMs}
       data-stall-count={measurements().stalls}
     >
-      <header class="z-10 flex h-14 items-center gap-2 bg-gradient-to-b from-black/80 to-transparent px-3 md:[@media(min-height:500px)]:contents">
-        <Button
-          aria-label="Back"
-          class="size-10 rounded-full p-0 text-white hover:bg-white/10 md:[@media(min-height:500px)]:col-start-1 md:[@media(min-height:500px)]:row-start-1"
-          onClick={goBack}
-          type="button"
-          variant="ghost"
-        >
-          <IconArrowLeft class="size-5" />
-        </Button>
-        <div class="min-w-0 flex-1 md:[@media(min-height:500px)]:col-start-1 md:[@media(min-height:500px)]:row-start-3">
-          <Show when={shown() !== "gone"}>
-            <Type as="h1" class="truncate text-white" variant="body-strong">
-              {broadcast()?.title ?? "Live"}
-            </Type>
-          </Show>
-          <Show when={state() === "ready" && !reconnecting() && broadcast()?.micOff}>
-            <p
-              role="status"
-              class="flex w-fit items-center gap-1 text-[13px] font-semibold leading-4 text-white/85"
-              lang={statusAttrs.lang}
-              dir={statusAttrs.dir}
-            >
-              <span aria-hidden="true" class="relative grid size-3.5 place-items-center">
-                <IconMicrophone class="size-3.5" />
-                <span class="absolute h-4 w-px -rotate-45 bg-current" />
-              </span>
-              {t("micOff")}
-            </p>
-          </Show>
-          <Show when={state() === "preparing"}>
-            <p class="text-[13px] font-semibold leading-4 text-white/85" lang={statusAttrs.lang} dir={statusAttrs.dir}>
-              {t("ended")}
-            </p>
-          </Show>
-          <Show when={replaying()}>
-            {(current) => (
-              <p class="truncate text-[13px] font-semibold leading-4 text-white/85" lang={statusAttrs.lang} dir={statusAttrs.dir}>
-                {replayLine(current())}
-              </p>
-            )}
-          </Show>
-        </div>
-        <Show when={shown() !== "gone" && !reconnecting() && broadcast()?.state === "live"}>
-          <div class="flex items-center gap-2 rounded-full bg-black/55 px-3 py-1 text-sm md:[@media(min-height:500px)]:col-start-2 md:[@media(min-height:500px)]:row-start-3 md:[@media(min-height:500px)]:self-center">
-            <Show
-              when={!broadcast()?.interrupted}
-              fallback={
-                <span role="status" lang={statusAttrs.lang} dir={statusAttrs.dir}>
-                  {t("interrupted")}
-                </span>
-              }
-            >
-              <span class="size-2 rounded-full bg-red-500" aria-hidden="true" /> Live
-            </Show>
-          </div>
-        </Show>
-        <Show when={publicReport(broadcast()?.reportUrl).reportUrl}>
-          {(href) => (
-            <a class="shrink-0 py-2 text-sm underline md:[@media(min-height:500px)]:col-start-2 md:[@media(min-height:500px)]:row-start-1 md:[@media(min-height:500px)]:justify-self-end" href={href()} target="_blank" rel="noopener noreferrer">
-              Report
-            </a>
-          )}
-        </Show>
-      </header>
+      <Button
+        aria-label={t("back")}
+        class={cn(
+          "absolute z-40 size-11 rounded-full p-0 text-white hover:bg-white/10",
+          wide() ? "left-4 top-4" : "left-2 top-[calc(env(safe-area-inset-top,0px)+8px)]", bare() && "invisible",
+        )}
+        onClick={goBack}
+        type="button"
+        variant="ghost"
+      >
+        <IconArrowLeft class="size-5" />
+      </Button>
       <Show
-        when={state() === "ready" && broadcast() ? broadcast() : undefined}
+        when={shown() !== "gone"}
         fallback={
-          <section class={cn("grid grid-rows-[minmax(0,1fr)_auto] text-center", stage, shown() === "gone" && "md:[@media(min-height:500px)]:bg-transparent")}>
-            <div class="grid max-w-sm place-content-center justify-items-center gap-4 place-self-center p-6">
-              <Show when={shown() === "loading"}>
-                <div
-                  role="status"
-                  lang={statusAttrs.lang}
-                  dir={statusAttrs.dir}
-                  class="grid justify-items-center gap-4"
-                >
-                  <span class="size-10 animate-spin rounded-full border-2 border-white/20 border-t-white" aria-hidden="true" />
-                  <Type as="p" class="text-white" variant="body">{t("loadingPost")}</Type>
-                </div>
-              </Show>
-              <Show when={state() === "preparing"}>
-                <div
-                  role="status"
-                  lang={statusAttrs.lang}
-                  dir={statusAttrs.dir}
-                  class="grid justify-items-center gap-4"
-                >
-                  <span class="size-14 animate-spin rounded-full border-4 border-border border-t-primary" aria-hidden="true" />
-                  <div class="grid gap-2">
-                    <Type as="h2" class="text-xl font-semibold leading-7 text-white" variant="h2">{t("preparingReplay")}</Type>
-                    <Type as="p" class="text-muted-foreground" variant="body">{t("showsWhenReady")}</Type>
-                  </div>
-                </div>
-              </Show>
-              <Show when={state() === "expired"}>
-                <div
-                  lang={statusAttrs.lang}
-                  dir={statusAttrs.dir}
-                  class="grid justify-items-center gap-2"
-                >
-                  <Type as="h2" class="text-white" variant="h2">{t("replayUnavailable")}</Type>
-                  <Type as="p" class="text-white/80" variant="caption">{t("replayEnded")}</Type>
-                </div>
-              </Show>
-              <Show when={shown() === "gone"}>
-                <ErrorState
-                  page
-                  headingLevel="h1"
-                  tone="calm"
-                  title={t("postGone")}
-                  lang={statusAttrs.lang}
-                  dir={statusAttrs.dir}
-                />
-              </Show>
-              <Show when={shown() === "unavailable"}>
-                <Show when={!reconnecting()} fallback={reconnectingMark()}>
-                  <div
-                    role="alert"
-                    lang={statusAttrs.lang}
-                    dir={statusAttrs.dir}
-                    class="grid justify-items-center gap-2"
-                  >
-                    <Type as="h2" class="text-white" variant="h2">{t("postUnavailable")}</Type>
-                    <Type as="p" class="text-white/80" variant="caption">{t("postLoadFailed")}</Type>
-                  </div>
-                </Show>
-                <Button
-                  class="border-white/30 bg-white/10 text-white hover:bg-white/20"
-                  lang={statusAttrs.lang}
-                  dir={statusAttrs.dir}
-                  onClick={retry}
-                  ref={(element) => {
-                    retryButton = element;
-                  }}
-                  type="button"
-                  variant="outline"
-                >
-                  {t("tryAgain")}
-                </Button>
-              </Show>
-            </div>
-            <Show when={state() === "preparing" || state() === "expired"}>{backFooter()}</Show>
-          </section>
+          <div class="grid size-full place-items-center p-6 text-center">
+            <ErrorState page headingLevel="h1" tone="calm" title={t("postGone")} {...words} />
+          </div>
         }
       >
-        {(current) => (
-          <section class={cn("relative", stage)} aria-label={current().state === "live" ? "Watch live" : "Watch replay"}>
-            <video
-              autoplay
-              class="h-full w-full object-contain"
-              controls
-              muted={muted()}
-              playsinline
-              ref={(element) => {
-                video = element;
-                element.addEventListener("waiting", () =>
-                  publishMeasurements({ stalls: measurements().stalls + 1 })
-                );
-                element.addEventListener("pause", () => {
-                  startupPlayback = false;
-                  if (document.visibilityState === "hidden") return;
-                  viewerPaused = true;
-                  pausedAtMs = performance.now();
-                });
-                element.addEventListener("play", () => { viewerPaused = false; });
-                element.addEventListener("playing", () => {
-                  startupPlayback = false;
-                  viewerPaused = false;
-                });
-                for (const event of ["loadeddata", "canplay", "playing", "timeupdate"])
-                  element.addEventListener(event, () => {
-                    ensurePlayback();
-                    measureFrame();
-                  });
-                for (const event of ["timeupdate", "seeked", "pause"])
-                  element.addEventListener(event, noteBehindLive);
-              }}
-            />
-            <div class="pointer-events-none absolute inset-x-0 top-0 grid place-items-center p-8">
-              <Show when={!reconnecting() && measurements().firstPictureMs === undefined}>
-                <div
-                  role="status"
-                  lang={statusAttrs.lang}
-                  dir={statusAttrs.dir}
-                  class="grid justify-items-center gap-3 rounded-2xl bg-black/55 p-5 text-center backdrop-blur"
-                >
-                  <span class="size-8 animate-spin rounded-full border-2 border-white/20 border-t-white" aria-hidden="true" />
-                  <Type as="p" class="text-white" variant="body">{waitingCopy(current())}</Type>
-                </div>
-              </Show>
-            </div>
-            <Show when={reconnecting()}>
-              <div class="pointer-events-none absolute inset-0 grid place-items-center">{reconnectingMark()}</div>
+        <div class={wide() ? "flex w-full items-center justify-center gap-5" : "absolute inset-0"}>
+          <div
+            ref={(element) => { frame = element; }}
+            class={cn(
+              "relative overflow-hidden",
+              picture() && state() === "ready" ? "bg-black" : "bg-[linear-gradient(180deg,#1F1C1A,#15100E)]",
+              wide() ? "shrink-0" : "size-full", wide() && !full() && "rounded-lg",
+            )}
+            style={wide() ? {
+              width: `min(calc(100% - 4.25rem), 860px, calc(83dvh * ${ratio()}))`, "aspect-ratio": String(ratio()),
+            } : {}}
+            onPointerMove={point}
+            onPointerDown={point}
+            onPointerLeave={() => { clearTimeout(pointedTimer); setPointed(false); }}
+            onFocusIn={() => setPointed(true)}
+            onFocusOut={(event) => {
+              if (!event.relatedTarget || !frame?.contains(event.relatedTarget as Node)) setPointed(false);
+            }}
+          >
+            <Show
+              when={state() === "ready" && broadcast() ? broadcast() : undefined}
+              fallback={
+                <section class="grid size-full place-items-center px-6 text-center">
+                  <Switch>
+                    <Match when={shown() === "loading"}>{waitingMark("loadingPost")}</Match>
+                    <Match when={state() === "preparing"}>
+                      <div role="status" {...words} class="grid justify-items-center gap-4">
+                        <span class="size-14 animate-spin rounded-full border-4 border-border border-t-primary" aria-hidden="true" />
+                        <div class="grid gap-2">
+                          {heading("preparingReplay")}
+                          <Type as="p" class="text-muted-foreground" variant="body">{t("showsWhenReady")}</Type>
+                        </div>
+                      </div>
+                    </Match>
+                    <Match when={state() === "expired"}>
+                      <div {...words} class="grid justify-items-center gap-4">{endedMark()}{heading("replayEnded")}</div>
+                    </Match>
+                    <Match when={shown() === "unavailable"}>
+                      <div class="grid justify-items-center gap-4">
+                        <Show when={!reconnecting()} fallback={reconnectingMark()}>
+                          <div role="alert" {...words} class="grid justify-items-center gap-2">
+                            {heading("postUnavailable")}
+                            <Type as="p" class="text-white/80" variant="caption">{t("postLoadFailed")}</Type>
+                          </div>
+                        </Show>
+                        <Button
+                          class="border-white/30 bg-white/10 text-white hover:bg-white/20"
+                          {...words}
+                          onClick={retry}
+                          ref={(element) => {
+                            retryButton = element;
+                          }}
+                          type="button"
+                          variant="outline"
+                        >
+                          {t("tryAgain")}
+                        </Button>
+                      </div>
+                    </Match>
+                  </Switch>
+                </section>
+              }
+            >
+              {(current) => (
+                <section class="relative size-full" aria-label={t(current().state === "live" ? "watchLive" : "watchReplay")}>
+                  <video
+                    autoplay
+                    class="size-full object-contain"
+                    muted={muted()}
+                    onClick={() => { if (!liveEnded() && (replaying() || stopped())) togglePlay(); }}
+                    playsinline
+                    ref={(element) => {
+                      video = element;
+                      element.addEventListener("waiting", () => {
+                        publishMeasurements({ stalls: measurements().stalls + 1 });
+                        clearTimeout(bufferingTimer);
+                        bufferingTimer = setTimeout(() => { if (!element.paused) setBuffering(true); }, 700);
+                      });
+                      element.addEventListener("pause", () => {
+                        // A browser also pauses a video that leaves the page.
+                        if (!element.isConnected) return;
+                        startupPlayback = false;
+                        if (document.visibilityState === "hidden") return;
+                        // Reaching the end pauses too, and that is not the viewer's.
+                        viewerPaused = !element.ended;
+                        pausedAtMs = performance.now();
+                        setPaused(true);
+                      });
+                      element.addEventListener("play", () => { viewerPaused = false; });
+                      element.addEventListener("playing", () => {
+                        startupPlayback = false;
+                        viewerPaused = false;
+                      });
+                      for (const event of ["play", "playing"])
+                        element.addEventListener(event, () => {
+                          setPaused(false);
+                          setRefused(false);
+                          setFinished(false);
+                        });
+                      element.addEventListener("ended", () => setFinished(true));
+                      for (const event of ["playing", "seeked", "pause", "timeupdate"])
+                        element.addEventListener(event, () => {
+                          clearTimeout(bufferingTimer);
+                          setBuffering(false);
+                        });
+                      for (const event of ["loadeddata", "canplay", "playing", "timeupdate"])
+                        element.addEventListener(event, () => {
+                          ensurePlayback();
+                          measureFrame();
+                        });
+                      for (const event of ["timeupdate", "seeked", "pause"])
+                        element.addEventListener(event, noteBehindLive);
+                      for (const event of ["loadeddata", "timeupdate", "seeked", "durationchange"])
+                        element.addEventListener(event, () => {
+                          setDuration(Number.isFinite(element.duration) ? element.duration : 0);
+                          if (!held() && !element.seeking) setPosition(element.currentTime);
+                        });
+                      for (const event of ["loadedmetadata", "resize"])
+                        element.addEventListener(event, () => {
+                          if (element.videoWidth && element.videoHeight) setRatio(element.videoWidth / element.videoHeight);
+                        });
+                    }}
+                  />
+                  <div class={cn("pointer-events-none absolute inset-0 z-20 grid place-items-center px-6 text-center", liveEnded() && "bg-black/65")}>
+                    {middle(current)}
+                  </div>
+                  <Show when={current().state === "live" && !current().interrupted && !reconnecting() && picture()}>
+                    <p role="status" {...words} class="sr-only">{t("live")}</p>
+                  </Show>
+                  {/* On a phone only a keyboard reaches Pause here: a tap on the picture does the same. */}
+                  <div
+                    class={cn(
+                      "absolute top-3 z-30 flex gap-2 transition-opacity focus-within:opacity-100",
+                      wide() ? "left-3" : "left-16", !controls() && "pointer-events-none opacity-0",
+                    )}
+                  >
+                    <Show when={replaying() && !liveEnded() && (wide() || !stopped())}>
+                      <Button class={roundControl} aria-label={t(stopped() ? "play" : "pause")} onClick={togglePlay} type="button" variant="ghost">
+                        <Drawn d={stopped() ? PLAY : PAUSE} class="size-7" />
+                      </Button>
+                    </Show>
+                    <Show when={wide()}>
+                      <Button class={roundControl} aria-label={t(muted() ? "unmute" : "mute")} onClick={() => setSound(!muted())} type="button" variant="ghost">
+                        <Drawn d={muted() ? SOUND_OFF : SOUND_ON} class="size-7" />
+                      </Button>
+                    </Show>
+                  </div>
+                  <Show when={wide() && document.fullscreenEnabled}>
+                    <div class={cn("absolute top-3 z-30 transition-opacity focus-within:opacity-100", full() ? "right-3" : "right-[4.5rem]", !controls() && "pointer-events-none opacity-0")}>
+                      <Button class={roundControl} aria-label={t(full() ? "exitFullScreen" : "fullScreen")} onClick={toggleFull} type="button" variant="ghost">
+                        <Drawn d={full() ? EXIT_FULL : FULL} class="size-7" />
+                      </Button>
+                    </div>
+                  </Show>
+                  <Show when={line()}>
+                    <ReplayLine
+                      label={t("position")}
+                      position={position()}
+                      duration={duration()}
+                      thick={controls() || stopped() || held()}
+                      onHold={hold}
+                      onSeek={seek}
+                    />
+                    <Show when={controls() || held()}>
+                      <p
+                        aria-hidden="true"
+                        dir="ltr"
+                        class={cn(
+                          "pointer-events-none absolute z-20 font-semibold tabular-nums",
+                          wide() ? "bottom-5 right-6 text-sm leading-[22px]"
+                            : "inset-x-0 bottom-[calc(env(safe-area-inset-bottom,0px)+40px)] text-center text-[28px] leading-9",
+                        )}
+                      >
+                        {clock(position())} <span class="text-white/60">/ {clock(duration())}</span>
+                      </p>
+                    </Show>
+                  </Show>
+                </section>
+              )}
             </Show>
-            <Show when={behindLive() && !reconnecting() && current().state === "live" && !current().interrupted}>
-              {/* Above the player's own controls, whose Play stands in the middle. */}
-              <div class="pointer-events-none absolute inset-x-0 bottom-20 grid place-items-center">
+            {/* What is written over a picture stays readable on a bright one. */}
+            <div aria-hidden="true" class={cn("pointer-events-none absolute inset-x-0 top-0 z-10 h-24 bg-gradient-to-b from-black/50 to-transparent", wide() && "hidden")} />
+            <div aria-hidden="true" class="pointer-events-none absolute inset-x-0 bottom-0 z-10 h-56 bg-gradient-to-t from-black/60 to-transparent" />
+            <Show when={broadcast()}>
+              {(current) => (
+                <div
+                  class={cn(
+                    "pointer-events-none absolute left-6 z-20 flex flex-col items-start gap-1",
+                    wide() ? "bottom-5" : "bottom-[calc(env(safe-area-inset-bottom,0px)+24px)] right-20",
+                    wide() && (line() ? "right-36" : "right-6"), bare() && "invisible",
+                  )}
+                >
+                  <Show when={state() === "ready" && !reconnecting() && current().micOff}>
+                    <p role="status" {...words} class="flex h-[26px] items-center gap-[5px] rounded-full bg-black/55 px-2.5 text-[13px] font-semibold leading-4">
+                      <span aria-hidden="true" class="relative grid size-3.5 place-items-center">
+                        <IconMicrophone class="size-3.5" />
+                        <span class="absolute h-4 w-px -rotate-45 bg-current" />
+                      </span>
+                      {t("micOff")}
+                    </p>
+                  </Show>
+                  <Show when={host()}>
+                    {(shownHost) => (
+                      <p class="max-w-full truncate text-lg font-semibold leading-7" data-live-host>
+                        <Show when={shownHost().profile} fallback={shownHost().name}>
+                          {(href) => (
+                            <a
+                              class="pointer-events-auto hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                              href={href()}
+                              onClick={(event) => openProfile(event, href())}
+                            >
+                              {shownHost().name}
+                            </a>
+                          )}
+                        </Show>
+                      </p>
+                    )}
+                  </Show>
+                  <h1 dir="auto" class="line-clamp-2 max-w-full break-words text-base leading-5 text-white/90">{current().title}</h1>
+                </div>
+              )}
+            </Show>
+            <Show when={!full() && !bare() && menuRows().length > 0}>
+              <WatchMenu label={t("more")} wide={wide()} rows={menuRows()} {...words} />
+            </Show>
+          </div>
+          <Show when={broadcast()}>
+            {(current) => (
+              <div
+                class={cn(
+                  "z-20 flex shrink-0 flex-col items-center",
+                  wide() ? "gap-6" : "absolute bottom-[calc(env(safe-area-inset-bottom,0px)+16px)] right-4 gap-2", bare() && "invisible",
+                )}
+              >
+                <Show when={host()}>
+                  {(shownHost) => {
+                    const avatar = () => <Avatar fallback={shownHost().name} src={shownHost().avatar} size="md" />;
+                    // The name beside it is the same link, so only that one is read out.
+                    return (
+                      <Show when={shownHost().profile} fallback={<span aria-hidden="true">{avatar()}</span>}>
+                        {(href) => (
+                          <a aria-hidden="true" tabindex={-1} class="rounded-full" href={href()} onClick={(event) => openProfile(event, href())}>
+                            {avatar()}
+                          </a>
+                        )}
+                      </Show>
+                    );
+                  }}
+                </Show>
                 <Button
-                  class="pointer-events-auto h-11 gap-2.5 rounded-full bg-black/70 px-4 text-[15px] font-semibold leading-5 text-white hover:bg-black/80"
-                  lang={statusAttrs.lang}
-                  dir={statusAttrs.dir}
-                  onClick={backToLive}
+                  aria-label={t("share")}
+                  class={cn("rounded-full p-0 text-white hover:bg-white/10", wide() ? "size-[52px] bg-black/30" : "size-14")}
+                  onClick={() => void shareCommunityLink(
+                    address(current()), current().title, undefined, { copied: t("linkCopied"), failed: t("copyFailed") })}
                   type="button"
                   variant="ghost"
                 >
-                  <svg aria-hidden="true" class="size-[18px] rtl:-scale-x-100" fill="currentColor" viewBox="0 0 256 256">
-                    <path d="M200,32a8,8,0,0,0-8,8v69.23L72.43,34.45A15.95,15.95,0,0,0,48,47.88V208.12a16,16,0,0,0,24.43,13.43L192,146.77V216a8,8,0,0,0,16,0V40A8,8,0,0,0,200,32ZM64,207.93V48.05l127.84,80Z" />
-                  </svg>
-                  {t("backToLive")}
+                  <IconShareNetwork class={wide() ? "size-7" : "size-8"} />
                 </Button>
               </div>
-            </Show>
-            {/* Away from the browser's own controls along the bottom. */}
-            <div class="absolute right-2 top-2">
-              <Button
-                class="size-11 rounded-full bg-black/40 p-0 text-white hover:bg-black/60"
-                onClick={() => {
-                  const nextMuted = !muted();
-                  if (video) video.muted = nextMuted;
-                  setMuted(nextMuted);
-                  void video?.play().catch(() => undefined);
-                }}
-                type="button"
-                variant="ghost"
-              >
-                <svg aria-hidden="true" class="size-6" fill="currentColor" viewBox="0 0 256 256">
-                  <path d={muted() ? SOUND_OFF : SOUND_ON} />
-                </svg>
-                <span class="sr-only">{muted() ? "Unmute" : "Mute"}</span>
-              </Button>
-            </div>
-          </section>
-        )}
+            )}
+          </Show>
+        </div>
       </Show>
-      <Show when={replaying()}>
-        {(current) => (
-          <p class="px-4 py-3 text-sm leading-5 text-white/70 md:[@media(min-height:500px)]:col-span-2 md:[@media(min-height:500px)]:row-start-4 md:[@media(min-height:500px)]:p-0" lang={statusAttrs.lang} dir={statusAttrs.dir}>
-            {availableUntil(current())}
-          </p>
-        )}
-      </Show>
+      {/* Inside the app its own frame shows what was copied. */}
+      <Show when={!props.besideSidebar}><Toaster /></Show>
     </main>
   );
 }

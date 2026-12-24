@@ -12,6 +12,7 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { SITE } from "../deploy/linux/community-copy-format.ts";
+import { copiedRelease } from "../deploy/linux/community-return-files.ts";
 import { check, openCopy, Refused, SIGNALS } from "./community-copy.ts";
 
 /** Root takes the files into a folder that only root can enter. It gets its name
@@ -67,7 +68,7 @@ export async function sendReturn(input: { copy: string; privateKeyFile: string; 
   try {
     const opened = await openCopy({ copy: input.copy, privateKeyFile: input.privateKeyFile, folder: work });
     check(opened.site === site, "return_other_site", { site: opened.site });
-    const { digest, size } = await digestOf(input.copy);
+    const { digest, size } = await digestOf(input.copy), release = await copiedRelease(work);
     const tar = spawn("tar", ["--create", "--file", "-", "--directory", work, "."], { stdio: ["ignore", "pipe", "inherit"] });
     // The script goes in the command, because the files are the standard input.
     const command = `sudo -n bash -c "$(printf %s ${Buffer.from(RECEIVE_SCRIPT).toString("base64")} | base64 -d)" -- ${site} ${digest} ${size} ${opened.files}`;
@@ -88,9 +89,9 @@ export async function sendReturn(input: { copy: string; privateKeyFile: string; 
     try { answer = JSON.parse(out) as Record<string, unknown>; } catch { /* It did not finish. */ }
     check(sent === 0 && code === 0 && answer.status === "received" && answer.copySha256 === digest, "return_incomplete",
       { server: said.trim().slice(-500) });
-    return { status: "sent", site, createdAt: opened.createdAt, notComplete: opened.notComplete, leftOut: opened.leftOut,
+    return { status: "sent", site, createdAt: opened.createdAt, release, notComplete: opened.notComplete, leftOut: opened.leftOut,
       returning: { directory: answer.directory, copySha256: digest },
-      next: "Add `returning` to the choices file of setup, with the same choices and release as before, and run setup at a terminal." };
+      next: "Add `returning` to the choices file of setup, with the same choices as before and the release of the commit in `release`, and run setup at a terminal. It takes the Handshake and .eth names from the copy, with their keys." };
   } finally {
     for (const signal of SIGNALS) process.off(signal, stopped);
     await rm(work, { recursive: true, force: true }); // It holds every key in the clear.

@@ -46,7 +46,7 @@ The setup program takes this as the `live` section of `services.json`. It create
 }
 ```
 
-For storage paid per stream, replace `postageBatchId` with these two fields.
+For storage paid per stream with [the writer on this same server](BARE-SERVER-GUIDE.md#for-live-only-install-the-storage-writer), the section holds only `hostWallet` and `gnosisRpcUrls`. Setup asks the writer for the rest, and stops with `live_writer_not_ready` and a sentence until it has read the chain. For a writer on another server, replace `postageBatchId` with these two fields.
 
 ```json
 {
@@ -55,7 +55,7 @@ For storage paid per stream, replace `postageBatchId` with these two fields.
 }
 ```
 
-The rest of this section gives the rules, and the form that a server set up by hand needs. Version 1 has nobody designated to run the Swarm writer for an outside site.
+The rest of this section gives the rules, and the form that a server set up by hand needs. Version 1 has nobody designated to run the Swarm writer for an outside site, so an operator runs one beside the site.
 
 Live publishes video to Swarm. The site needs a synchronized Swarm node that it can reach over HTTPS to write, and a public gateway that viewers can read from your site’s origin. The node must have peers and be close to the Gnosis chain tip. The node that writes must also own the storage it writes to.
 

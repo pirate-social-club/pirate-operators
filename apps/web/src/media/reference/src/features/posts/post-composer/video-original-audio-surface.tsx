@@ -18,6 +18,7 @@ import {
   Type,
   cn,
 } from "../../../../../../design-system.ts";
+import { wordsAttrs } from "../../../../../../live-status-locale.ts";
 
 import { VideoPostPage } from "../../../../../post-page.tsx";
 import { FieldLabel } from "./fields.tsx";
@@ -511,7 +512,11 @@ export function OriginalVideoReviewSurface(
         <VideoSong disabled={props.submitting} label={props.songLabel} onChange={props.onSongTap} />
         {props.details}
         <Show when={props.notice}>
-          {(message) => <FormNote tone="warning">{message()}</FormNote>}
+          {(message) => (
+            <FormNote tone="warning">
+              <span class="block" {...wordsAttrs(message())}>{message()}</span>
+            </FormNote>
+          )}
         </Show>
         <Show when={props.onAnother}>
           <Button class="justify-self-start" disabled={props.submitting} onClick={() => props.onAnother?.()} type="button" variant="secondary">
@@ -558,7 +563,7 @@ function ReviewScreen(props: OriginalVideoReviewSurfaceProps) {
       <Show when={props.notice}>
         {(message) => (
           <FormNote tone="warning" class="mx-auto w-full max-w-4xl px-4 pt-4">
-            {message()}
+            <span class="block" {...wordsAttrs(message())}>{message()}</span>
           </FormNote>
         )}
       </Show>

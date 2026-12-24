@@ -27,7 +27,7 @@ Collect everything in this table before you rent a server. Each item has a role,
 | Hostname, storage key and speech key | `community_owner` | A domain, a Filebase bucket with an IPFS RPC token, and an ElevenLabs key | Steps 3 and 7 | Your own accounts |
 | First song | `community_owner` | Three MP3 files of up to 25 MB each: the full song, the instrumental and the vocals. For Study and Telegram also the lyrics, with at least four different lines | After setup | Music you have the right to publish. One ordinary MP3 is not enough |
 | Acceptance and approvals | `reviewer` | Written acceptance of the open risks below, and a check of every digest before a signature or a send | All steps | A person other than the one who prepared the file. Nobody is named for outside teams |
-| Swarm writer and gateway, for Live only | `service_operator` | Two HTTPS addresses, and a running writer that accepts your site | Before step 5 | Nobody is named to run one. Without it, leave Live out |
+| Swarm writer and gateway, for Live only | `service_operator` | Two more DNS names that point to the server, and an HTTPS address for Gnosis | Before step 5 | [Installed on the site’s own server](#for-live-only-install-the-storage-writer). It needs no money of its own |
 | Very app ID and a test site, for Rewards only | `service_operator` | The public app ID, and a second site on which both wallets were tried | Before step 5 | Nobody is named for either. Without both, leave Rewards out |
 
 The six release files are `shipment.json`, `release-primary.tar`, `image.tar`, `release-build-manifest.json`, `bootstrap-body.json` and `web2-release-shipment-cli.py`. A shipment with a seventh file is another kind, and the setup program refuses it.
@@ -73,7 +73,7 @@ The `reviewer` accepts these open risks in writing. The command that creates the
 | Speech allowance | For example `400` units a day, `130` of them kept for Study and `30` for Telegram trials | Operator |
 | Dance texts | Rules, judging text, consent text and publicity text. Step 5 has a sample | Owner |
 
-The server needs Ubuntu 24.04 on x86-64, systemd, a public IPv4 address, administrator rights through SSH and nothing on ports 80 and 443. Before it changes anything, the setup program prints the free and required space of each filesystem that it will use, and stops if one is short. If they are all one filesystem, it asks for about three times the size of the shipment plus 6 GB, which is about 10 GB free for a 1.3 GB shipment. That is counted after the shipment has been copied to the server, so with the copy plan about 12 GB. Give a community a disk of 20 GB or more. Members’ videos may use all of it except the last 2 GB, which stay free for the site and its upgrades. The server keeps an ordinary video for 30 days after it was posted, and a dance that others can learn for good. When the disk is that full, the site goes on and only refuses new videos and dance recordings: the member reads that there is no room, and the owner sees it under Notifications until there is room again. A larger disk ends it. If space is short, setup stops with `disk_space_insufficient`, names each filesystem and has started no step. Processor count and memory have not been measured, so there is no tested minimum. The operator machine is a second Linux x86-64 computer.
+The server needs Ubuntu 24.04 on x86-64, systemd, a public IPv4 address, administrator rights through SSH and nothing on ports 80 and 443. Before it changes anything, the setup program prints the free and required space of each filesystem that it will use, and stops if one is short. If they are all one filesystem, it asks for about three times the size of the shipment plus 6 GB, which is about 10 GB free for a 1.3 GB shipment. That is counted after the shipment has been copied to the server, so with the copy plan about 12 GB. Give a community a disk of 20 GB or more. Members’ videos may use all of it except the last 2 GB, which stay free for the site and its upgrades. The server keeps an ordinary video for 30 days after it was posted, and a dance that others can learn for good. When the disk is that full, the site goes on and only refuses new videos and dance recordings: the member reads that there is no room, and the owner sees it under Notifications until there is room again. A larger disk ends it. If space is short, setup stops with `disk_space_insufficient`, names each filesystem and has started no step. Processor count and memory have not been measured, so there is no tested minimum. For paid Live on the same server take at least 4 processor cores, 8 GB of memory and 40 GB of disk. That is calculated from the writer’s fixed limits and has not been measured. The operator machine is a second Linux x86-64 computer.
 
 You need no external name reader and no mirror file. Those belong to sites with a name outside public DNS.
 
@@ -370,6 +370,64 @@ printf '%s  %s\n' "$SETUP_SHA256" web2-host-setup-cli.py | sha256sum --check -
 
 `verify` prints the image ID and exits with 0. The recorded check and unpacking on the server took under 5 seconds. A slow disk can need a minute or two. If `tar` finds no such file, the release was built without the setup program. In that case the server must be [set up by hand](BARE-SERVER-REFERENCE.md#set-up-the-server-by-hand), which is much longer.
 
+### For Live only: install the storage writer
+
+Do this before the setup program, because the writer first reads the Gnosis chain. That usually takes 3 to 10 minutes, and setup refuses paid Live until it is done. Paid Live can only be chosen in this first setup, never later.
+
+1. Point two more names to this server, one for uploads and one for viewers. If `ufw` is active, run `sudo ufw allow 1634/tcp`. If the provider has a firewall of its own, open TCP `1634` there too.
+2. Unpack the writer from the release that you just checked, and download Bee. The installer checks every program.
+
+   ```sh
+   mkdir "$HOME/writer" && cd "$HOME/writer"
+   tar -xf "$SHIPMENT/release-primary.tar" --strip-components=4 release/source/deploy/bee-writer
+   tar -xf "$SHIPMENT/release-primary.tar" --strip-components=2 release/toolchain/node
+   curl --fail --location --output bee https://github.com/ethersphere/bee/releases/download/v2.8.5/bee-linux-amd64
+   ```
+
+3. Write `writer.json` there. `site` is the hostname of the community.
+
+   ```json
+   {
+     "site": "community.example",
+     "writerHost": "swarm-writer.community.example",
+     "gatewayHost": "swarm-gateway.community.example",
+     "gnosisRpcUrl": "https://gnosis-rpc.example"
+   }
+   ```
+
+4. Install it. It ends with exit code 3 and `awaiting_site`, because the site does not exist yet.
+
+   ```sh
+   sudo /usr/bin/python3 -I -B install-writer.py writer.json "$PWD"
+   ```
+
+5. Ask how far it is, as often as you like. Go on with setup meanwhile.
+
+   ```sh
+   sudo /usr/bin/python3 -I -B /opt/pirate-writer/install-writer.py --status
+   ```
+
+6. In step 5, the `live` section of `services.json` then holds only `hostWallet` and `gnosisRpcUrls`. Setup fills in the two addresses and the owner of the storage, and gives the writer the site’s values.
+7. Once setup is done, and again after each Live, keep a copy of the writer’s key away from the server. Whoever has it owns the storage that people paid for. Run this on the operator’s machine. It asks for a new password for the copy, and nothing readable is written to a disk. Then it opens the copy once and names the key that is inside, which must be the `paidOwner` that the installer printed. If anything fails, it says so and leaves no file.
+
+   ```sh
+   (
+     set -euo pipefail
+     umask 077
+     COPY="writer-$(date -u +%FT%H-%M-%SZ).tar.gz.gpg"
+     trap 'rm -f "$COPY.part"; test -e "$COPY" || echo "NO COPY WAS MADE" >&2' EXIT
+     ssh ADMIN@SERVER sudo -n tar -C / -czf - var/lib/pirate-writer-bee/keys var/lib/pirate-writer-bindings var/lib/pirate-writer-setup etc/pirate-writer |
+       gpg --symmetric --cipher-algo AES256 --output "$COPY.part"
+     gpg --decrypt "$COPY.part" | tar -xzOf - var/lib/pirate-writer-bee/keys/swarm.key etc/pirate-writer/bee.password |
+       sed -n 's/.*"address": *"\([0-9a-fA-F]\{40\}\)".*/The copy holds the key of 0x\1/p' | grep .
+     mv "$COPY.part" "$COPY"
+   )
+   ```
+
+   If `sudo` on the server asks for a password, this cannot work from outside. Then log in to the server, run `sudo -v`, run the same block there without `ssh ADMIN@SERVER`, fetch the file with `scp` and delete it on the server.
+
+The writer never stops the site. [Its limits, and what a restart, an upgrade or a lost server does to it](../deploy/bee-writer/README.md#beside-the-site-on-one-server), are on its own page.
+
 Write `choices.json` beside the program. Set `hostname`. The owner enters a Handshake or ENS name later, on [the names page](#choose-the-names). Leave out the activities you do not want, and keep `communityKey` from step 2. Study and Karaoke need Dance: without `"dance"`, they are refused with `study_and_karaoke_require_dance`. For Live, add `"live"` to `features`. For Rewards, add `"rewards"` and also set `"drawingSender": true`. Without `"rewards"`, that flag is refused with `drawing_sender_requires_rewards`. To let the owner connect a Telegram bot in the Wizard, add `"telegram"` to `features`. It needs nothing in `services.json`. Decide before the first run. A finished site can add it only [in an upgrade](../deploy/linux/README-web2-upgrade-prepare.md).
 
 ```json
@@ -517,9 +575,9 @@ After a power cut, run `findmnt /boot`. If it prints nothing although the file h
 
 ### System updates during setup
 
-Leave Ubuntu's automatic updates on. They are security updates. A new server often updates itself in its first hour, and the update restarts services. So setup waits while an update runs and says `waiting_for_system_update`. No automatic update begins while setup works. As soon as the program ends, for whatever reason, or while it waits on the names page, updates can run again. After half an hour of waiting it ends with `system_update_running`. Run the same command again later. Do not install packages by hand while setup works.
+Leave Ubuntu's automatic updates on. They are security updates. A new server often updates itself in its first hour, and the update restarts services. So setup waits while an update runs and says `waiting_for_system_update`. No automatic update begins while setup works. As soon as the program ends, for whatever reason, or while it waits on the names page or for a typed answer, updates can run again. After half an hour of waiting it ends with `system_update_running`. Run the same command again later. Do not install packages by hand while setup works.
 
-Setup also writes `/etc/needrestart/conf.d/50-pirate-web2.conf`. With it an update does not restart the setup page, the site or an unfinished upgrade. [What that means for the site](#system-updates-on-the-permanent-site) is below.
+Setup also writes `/etc/needrestart/conf.d/50-pirate-web2-<site>.conf`. With it an update does not restart the setup page, the site or an unfinished upgrade. [What that means for the site](#system-updates-on-the-permanent-site) is below.
 
 ### Run setup for the first time
 
@@ -862,7 +920,7 @@ One registration reserves `registrationGas` times `maxFeePerGas`, plus `extraFee
 
 ### Registration service
 
-`BOOTSTRAP_REQUEST` is a private file outside `directory`. Add `registrarRevision` beside the policy only when the revision is not `9`.
+`BOOTSTRAP_REQUEST` is a private file outside `directory`. Make `directory` first, with `mkdir -m 0700`. If it is missing or open to others, `plan` answers `bootstrap_directory_missing_or_not_private` and nothing has begun. Add `registrarRevision` beside the policy only when the revision is not `9`.
 
 ```json
 {
@@ -899,7 +957,7 @@ curl --fail --silent --show-error "$SIGNING_ORIGIN/operator-signing/manifest.jso
 
 Do not copy the published value without the independent one, because then the check compares the site with itself.
 
-`speechAdmission.perAccountDailyUnits` is the most speech units one member may use in a UTC day, from 1 to `dailyUnits`. Leave it out for no member limit: then one member can use most of the day, also of a day that is raised later. Decide before the first signing, because an upgrade refuses any change to `speechAdmission`. Only the total for all members together can be raised later, with [`community-upgrade --speech-units`](self-hosting/upgrade.md#raise-the-speech-units). Only this field reaches the signed host policy. The Wizard's learning settings have a field with the same name, but they make a plan for review with its own shape (`speechDailyUnits`, `websiteReservedUnits`, `telegramDailyUnits`), and nothing copies it to a host.
+`speechAdmission.perAccountDailyUnits` is the most speech units one member may use in a UTC day, from 1 to `dailyUnits`. Leave it out for no member limit: then one member can use most of the day, also of a day that is raised later. Decide that before the first signing, because an upgrade cannot add a member limit. An upgrade can [raise](self-hosting/upgrade.md#raise-the-speech-units) `dailyUnits`, `perAccountDailyUnits` and `telegramTrialUnits`. The units kept for Study stay as signed. Only this field reaches the signed host policy. The Wizard's learning settings have a field with the same name, but they make a plan for review with its own shape (`speechDailyUnits`, `websiteReservedUnits`, `telegramDailyUnits`), and nothing copies it to a host.
 
 One unit is one recording in Study or on Telegram, one connection of a Karaoke take to the speech service, which counts again if the line drops, or one song prepared for Karaoke. With songs of up to 4 minutes, the 400 units of the example cost at most about 4.50 dollars a day at the public ElevenLabs prices of December 2026 ($0.20 an hour for recordings, $0.22 for live Karaoke). Karaoke costs by the length of the song: with 10-minute songs a full day costs about 10 dollars, and with hour-long songs far more, about 60. To raise the 400 later, upgrade with [`--speech-units`](self-hosting/upgrade.md#raise-the-speech-units). When the units are used up, members read that practice is used up today and can go on after midnight UTC.
 
@@ -1012,7 +1070,7 @@ sudo sha256sum /var/lib/pirate-web2-operator/*.json
 
 Those are two more fields of the same object in `choices.json`. Change nothing else there except the ENS fields, because setup refuses other changed choices.
 
-Setup compares the recognition key with the profile before anything is signed. A mistake there could not be corrected after registration. The operator sends the key to the server’s memory, straight from Infisical. `IDENTIFY_HOST` is the host in the binding.
+Setup compares the recognition key with the profile before anything is signed. A mistake there could not be corrected after registration. The operator sends the key to the server’s memory, straight from Infisical. Before that, the administrator logs in to the server with the account in `ADMIN_DESTINATION` and stays logged in until setup has started. Without an open login of that account, Ubuntu removes the file as soon as it has been sent. `IDENTIFY_HOST` is the host in the binding.
 
 ```sh
 (
@@ -1033,7 +1091,7 @@ Redirecting stdin from `/dev/null` makes setup stop cleanly at `awaiting_review`
 
 | It stops with | What to do |
 | --- | --- |
-| `awaiting_recognition_check` | There was no key file. Every run removes it, also one that stops. Send the key again and rerun |
+| `awaiting_recognition_check` | There was no key file. Every run removes it, also one that stops, and the server removes it when the last login of the account that sent it ends. Keep one open, send the key again and rerun |
 | `host_setup_recognition_access_key_raw_sha256`, `host_setup_recognition_access_key_mismatch` | The binding has the wrong key digest. Make the binding, the evidence, the profile and `services.json` again |
 | `preflight_refused` | Correct the listed check and rerun. The missing storage and speech keys are expected and are not listed |
 | `waiting_for_current_block` | The newest block is too old. Rerun after a minute |
@@ -1786,7 +1844,7 @@ All communities on one recognition service share a queue. A song that waits for 
 
 ### System updates on the permanent site
 
-An automatic update may restart the key agent, and the site finds it again by itself. It does not restart the site, because a live that is running would end for good. The site then uses a replaced system library only after its next start. An upgrade of the community is such a start. Once a month, and after news of a serious fault in a system library, run `sudo needrestart -r l` while nobody is live. If it lists `$WEB_UNIT`, run `sudo systemctl restart "$WEB_UNIT"`. Visitors cannot reach the site for about a minute.
+An automatic update may restart the key agent, and the site finds it again by itself. It does not restart the site, because a live that is running would end for good. The site then uses a replaced system library only after its next start. An upgrade of the community is such a start. Once a month, and after news of a serious fault in a system library, run `sudo needrestart -r l` while nobody is live. If it lists `$WEB_UNIT`, run `sudo systemctl restart "$WEB_UNIT"`. If it lists a service of the [storage writer](#for-live-only-install-the-storage-writer), restart that one in the same way. Visitors cannot reach the site for about a minute.
 
 A server that was set up by an earlier release gets these rules with its next `community-upgrade`.
 

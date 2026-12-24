@@ -74,6 +74,8 @@ export async function finishCommunityReturn(input: {
   stores: { database: string; telegram?: string; operator?: string };
   /** The original that this machine's setup wrote and signed. */
   plan: string; hostFingerprint: string;
+  /** With paid Live, as the signed release names them. */
+  live?: { paidOwner: string; hostWallet: string };
   /** Read only for a return. */
   migrationPlan(): Promise<ReturnMigrationPlan>;
   /** How many transactions the account has sent, from the chain. */
@@ -117,12 +119,12 @@ export async function finishCommunityReturn(input: {
         // The next try compares with these, again after some minutes. So this
         // ends once the old server is destroyed, and never while it still sends.
         await replacePrivate(siteFile, { ...site, accounts: counts, readAt: (input.now ?? Date.now)() });
-        throw new Error("community_return_keys_in_use");
+        assert.fail("community_return_keys_in_use");
       }
     };
     await checked();
     await input.assertApproved(await web2NativeOriginal(input.plan)); // Before the first change.
-    const community = settleCommunity(own, now);
+    const community = settleCommunity(own, now, input.live && { ...input.live, copySha256: guard.copySha256 });
     const telegram = (input.stores.telegram ? await databases(input.stores.telegram) : []).map((file) => settleTelegram(file, now));
     for (const file of input.stores.operator ? await databases(input.stores.operator) : []) settleOperator(file, site.accounts.operator.transactions);
     const botDisconnected = await disconnectBot(state, now);

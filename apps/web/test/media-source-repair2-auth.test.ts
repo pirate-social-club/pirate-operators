@@ -12,6 +12,7 @@ import {
   mediaNeedsStartOver,
 } from "../src/media/media-attempt.ts";
 import { mediaClient, mediaReason } from "../src/media/client.ts";
+import { videoPostText } from "../src/media/video-post-locale.ts";
 import { createMediaOwnerLifetime } from "../src/media/media-owner-lifetime.ts";
 // Import the actual device controller normally, before the Solid-only harness.
 import { VideoComposerMedia } from "../src/media/reference/src/features/posts/video-submission/video-composer-media.ts";
@@ -247,6 +248,7 @@ async function flowHarness(
     mediaMaySendAgain,
     mediaNeedsStartOver,
     mediaReason,
+    videoPostText,
     createMediaOwnerLifetime,
     createMemoryExcerptDraftStore,
     clipFitMessage,
