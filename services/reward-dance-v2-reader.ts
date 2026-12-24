@@ -26,6 +26,7 @@ import { songKeyOf } from "../packages/protocol/records.ts";
 import type { QualificationEntry } from "../packages/rewards/contracts.ts";
 import { offerInput } from "../packages/rewards/offers.ts";
 import { rewardTime } from "../packages/rewards/validation.ts";
+import { MAX_RESULT_BLOCKS } from "../packages/rewards/window.ts";
 import type { DancePublicationSourceV2 } from "./dance-publication-source.ts";
 import type { CategoricalRewardReader } from "./reward-sources.ts";
 
@@ -486,7 +487,7 @@ export function rewardDanceV2Reader(input: {
       insist(
         fromBlock >= pin.deploymentBlock &&
           fromBlock <= cutoff.number &&
-          cutoff.number - fromBlock <= 5_000_000n,
+          cutoff.number - fromBlock <= MAX_RESULT_BLOCKS,
         "reward_results_scan_limit",
         503,
       );

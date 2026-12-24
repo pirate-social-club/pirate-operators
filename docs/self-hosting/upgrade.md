@@ -18,9 +18,9 @@ sudo chmod -R go-w /srv/release-folder
 sudo community-upgrade /srv/release-folder RELEASE_DIGEST
 ```
 
-Leave the folder where it is until the command has ended with 0 or 4. A repeat needs it. After that you can delete it.
+Leave the folder where it is until the command has ended with 0 or 4. A repeat needs it. After that you can delete it. A folder that the command downloaded itself goes by itself, see [below](#what-is-deleted-afterwards).
 
-Add `--names` to add a Handshake name or an ENS name, see [below](#add-a-name). Add `--check` to prepare and show the upgrade without stopping anything. Add `--site NAME` if the server has more than one community.
+Add `--names` to add a Handshake name or an ENS name, see [below](#add-a-name). Add `--speech-units N` to [raise the speech units](#raise-the-speech-units). Add `--check` to prepare and show the upgrade without stopping anything. Add `--site NAME` if the server has more than one community.
 
 ## Download a release
 
@@ -62,6 +62,14 @@ A Handshake name needs [the low ports](../BARE-SERVER-GUIDE.md#open-the-low-port
 
 An upgrade cannot change or remove a name that the site has.
 
+## Raise the speech units
+
+```sh
+sudo community-upgrade COMMIT RELEASE_DIGEST --speech-units 900
+```
+
+This sets how many speech units all members together may use in a UTC day. It cannot be lower than the amount that was signed when the site was set up, and it needs a new release, like a name. The owner sees the old and the new number before approving. Later upgrades keep it. If the upgrade goes back, the old version counts with its own amount again. What one unit is and costs is in [the guide](../BARE-SERVER-GUIDE.md#step-5-describe-the-services-to-the-server). The limits for one member, for Study and for Telegram guests stay as they were signed.
+
 ## The first time
 
 A server has the command after its first upgrade. For that one, [download the release](#download-a-release) and take the command from it. The two checks are for a folder that came another way:
@@ -99,6 +107,16 @@ After the approval the command stops the site, backs up its database, starts the
 
 The restart ends the owner's session in the Wizard. `sudo community-open` gives a new link whenever the owner needs that page, see [the guide](../BARE-SERVER-GUIDE.md#open-the-setup-page-again). The upgrade installs that command.
 
+## What is deleted afterwards
+
+Once the new version answers, the command deletes what older upgrades left: their release folders, images, prepared files and database backups, and the downloads in `/srv/pirate-downloads`. It keeps the running version, the one before it and the backup of this upgrade. It deletes files in small steps while the site runs, so it can take some minutes. Docker frees each old image in one piece, so the command removes one at a time and pauses after it. On a slow disk with [`discard`](../BARE-SERVER-GUIDE.md#check-for-discard-before-setup) that piece can still stall the site for a moment. The upgrade is finished by then, and Ctrl-C ends only the clean-up. The next run removes the rest.
+
+If the next release has no room, the command does the same before it downloads or copies it, also with `--check`. If it still ends with `disk_space_insufficient`, free or add space yourself.
+
+It deletes nothing if anything is unclear, for example while an upgrade or a restore is unfinished, or after somebody brought an older version back by hand. It never deletes the files of the first installation, a folder that you brought yourself, or what a restore put aside in `restore-preserved`. If the server has more than one community, release folders, images and downloads stay, because another community may use them.
+
+`old_versions_not_removed` is only a warning. The upgrade itself has succeeded.
+
 ## If it is interrupted
 
 Before the site stops, repeat the same command. It goes on where it was. After the site has stopped, a restart of the server goes on by itself, and you can also repeat the command. It never begins an upgrade that the owner has not approved.
@@ -113,7 +131,9 @@ Ctrl-C ends the command until the switch begins. It then says `interrupted`, or 
 | 4 | The old version is back. A repeat asks the owner again |
 | 5 | The site may be down, also after Ctrl-C on a repeat of an upgrade that had begun. Read the message and repeat the command |
 
-If the new key agent does not start in two tries, or its signed time has passed, the old version comes back, also after a power cut.
+If the new key agent does not start in two tries, the old version comes back, also after a power cut.
+
+If the server was off until the signed time of the installation had passed, neither version starts, because the old one's time never ends later. The site stays down, and the command ends with 5 at the stage `back`. First check the clock with `timedatectl`: if it is wrong, correct it and repeat the command. If it is right, a repeat does not help, and no command on the server renews that time. Change and delete nothing, and ask the people who gave you the release for help.
 
 The new version starts no work of its own before the upgrade is finished: it posts nothing, pays nothing and deletes nothing. Jobs that waited when the site stopped are done by the new version afterwards, or by the old version if the upgrade goes back.
 
@@ -127,7 +147,7 @@ Some reasons need a person. The server cannot tell, so it keeps trying, and `sys
 sudo journalctl -n 20 -u 'community-upgrade-*'
 ```
 
-`recovery_waits` gives the time of the next try, and the line above it the reason. If the reason stays the same, repeat the command and follow its `next`.
+`recovery_waits` gives the time of the next try, and the line above it the reason. `recovery_ended` means that no further try comes, although the site does not answer. If the reason stays the same, repeat the command and follow its `next`.
 
 If you finished the upgrade by hand, then began a restore by hand and that was cut, `community-upgrade` ends with 5 and `going_back_incomplete`, because only you may give up what members did since. Finish that restore yourself, then repeat `community-upgrade`:
 
@@ -142,4 +162,4 @@ If every repeat ends with `upgrade_cleanup_unfinished`, the new version may have
 
 ## What it does not do
 
-It changes only the version, and adds the names that the owner chose with `--names`. A new Docker program, a new bot or turning on paid Live need their own steps. A site that already has paid Live keeps its Live settings. An approval is good for seven days.
+It changes only the version, and adds the names that the owner chose with `--names`, and raises the speech units with `--speech-units`. A new Docker program, a new bot or turning on paid Live need their own steps. A site that already has paid Live keeps its Live settings. An approval is good for seven days.

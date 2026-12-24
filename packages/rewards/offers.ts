@@ -1,7 +1,7 @@
 import { bindOpening, bindSeal, reservePair, resolveMissed } from "./group-slots.ts";
 import { backing, reserveChange } from "./group-reserve.ts";
 import { groupOutcome, groupTerms, sealCommitment } from "./quicknet.ts";
-import { bytes32, hashJson, insist, object } from "../community/common.ts";
+import { bytes32, CommunityError, hashJson, insist, object } from "../community/common.ts";
 import {
   assertRehearsalOffer,
   isRetiredRehearsal,
@@ -294,6 +294,9 @@ export class RewardOffers {
       "invalid_reward_tickets",
     );
     for (const id of input.ticketIds) rewardAmount(id);
+    const longestWindowMs = await this.source.longestWindow?.(input);
+    if (longestWindowMs !== undefined && input.cutoffAt - input.opensAt > longestWindowMs)
+      throw new CommunityError("reward_window_too_long", 400, { longestWindowMs });
     const closureVersion = this.source.closure?.requires(input) ? 1 : undefined;
     if (closureVersion === 1) await this.source.closure?.admit?.(input);
     const opening = group

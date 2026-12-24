@@ -1,0 +1,117 @@
+/** Which files a community copy takes. A file that no line here names is left out
+ * and listed in the result, so a new file, or a token under a new name, can never
+ * get into a copy unseen. Name each file as exactly as its writer allows. */
+import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
+
+const HEX = "(0x)?[0-9a-f]+";
+const each = (folder: string, names: string) => new RegExp(`^${folder}(${names})$`);
+
+export type CopyRoot = "state" | "keys" | "setup";
+
+/** SQLite databases below the state folder. Their logs belong to them. */
+export const DATABASES = [
+  /^data\/(db|objects|jobs|scheduler|operator|telegram|readiness|dance-renderer)\/([\w.-]+\/)*[\w.-]+\.sqlite$/,
+  /^wizard\/community-pin-journal\/pin-journal\.sqlite$/,
+  /^wizard\/web2-configuration-pins\/configuration-pins\.sqlite$/,
+];
+
+/** Setup makes these once, for every community. No other server can make them again. */
+export const NEEDED_KEYS = [...["channel", "media", "speech", "publisher"].map(name => `keys/roles/${name}.bin`), "keys/issuer/issuer-ed25519.pkcs8.der"];
+
+export const FILES: Record<CopyRoot, RegExp[]> = {
+  state: [
+    /^installation-owner\.json$/,
+    /^data\/readiness\/web2-initialize-receipt\.json$/,
+    // Keys that host setup makes once. swarm-auth.txt is a token.
+    each("inputs/", "(publisher|operator|live-feed|drawing)\\.hex|readback\\.key|server\\.(key|crt)|upstream-ca\\.crt|probe-plan\\.json"),
+    each("plans/", `web2-(original|original-native|launch|start-intent|binding-intent|bound-runtime|upgrade|upgrade-(completed|predecessor-${HEX}|` +
+      "staged|bound-runtime|admission|prior-admission|prior-launch)|restore-completed|" +
+      "(publishing|private-practice)-activation-(applied|restart)|renewal-(promotion|cutover))\\.json|web2-upgrade-prior-ingress\\.caddyfile"),
+    each(`plans/renewal-archives/${HEX}/`, "web2-renewal-promotion\\.json|(previous|successor)/(managed|web2-(signing-[a-z]+|renewal-[a-z0-9-]+))\\.json"),
+    each("admission/", "web2-(host-admission|publishing-activation|private-practice-activation)\\.json"),
+    each("provision/", `commitment\\.json|provision-receipt-${HEX}\\.json|bee-client-pack\\.json|` +
+      "attempts/[\\w-]+/(attempt|(request|start|end|signed)-[a-z-]+)\\.json"),
+    each("service/", "web2-(local-installation|runtime-profile)\\.json"),
+    each("service/service-secrets/", "backend\\.json|managed-inputs\\.json(\\.attended-(request|proof)|\\.renewal)?"),
+    each("wizard/", "web2-(wizard-(original|initialized)|signing-(selection|initialized|accepted|sidecar)|renewal-[a-z0-9-]+|" +
+      "activation-(sidecar|transaction)|ens-mirror-admission)\\.json"),
+    each("wizard/", "dns-journal/web2-dns-original\\.json|ens-mirror/web2-ens-mirror-original\\.json|telegram-bot/state\\.json"),
+  ],
+  keys: [
+    each("roles/", "(channel|media|speech|publisher)\\.bin|service-auth\\.txt"),
+    each("issuer/", "issuer-ed25519\\.pkcs8\\.der|issuer-public\\.json"),
+    each("drawing/", "drawing\\.hex"),
+    /^(redirect|redirects\/[\w.-]+)\/leaf\.(pem|key)$/,
+    each(`ens/${HEX}/`, "(admission|receipt)\\.json|page/car/site\\.car"),
+    each("names/", "names\\.json"),
+    each("agent/handoff/", `web2-(intent|signed|transaction)-${HEX}\\.json`),
+    each("signed/", "(bootstrap|binding-policy)\\.json"),
+    // One folder for each upgrade.
+    each("gen-[\\w-]+/", "(bootstrap|binding-policy|owner-approval|agent)\\.json"),
+  ],
+  setup: [
+    each("public/", `(identities|layout)\\.json|host-${HEX}/(provision|temporary-agent|agent|funding|lifetimes|preflight|application-profile|receipt)\\.json`),
+    each("requests/", "services\\.json"),
+  ],
+};
+
+/** Files and folders that are left out on purpose. A folder is one line in the
+ * result. Everything else that is not taken gets the reason "unknown". */
+const LEFT_OUT: Record<CopyRoot, [pattern: RegExp, reason: string][]> = {
+  state: [
+    [/^inputs\/swarm-auth\.txt$/, "token"],
+    [/^wizard\/ens-mirror\/filebase-ipns\.token$/, "token"],
+    [/^wizard\/telegram-bot\/.*\.secret(\..+)?$/, "token"],
+    [/^wizard\/community-(media|speech)-vault$/, "token"],
+    [/^copy-work-\d+$/, "a copy that did not finish"],
+    [/^maintenance\/(backups|restore-preserved|pirate-web2-inspect-[\w-]+)$/, "older database"],
+    [/^data\/\.restore-db-[\w.-]+$/, "older database"],
+    [/^(output|docker-config|native|ingress-data|control|pairing|resources|Caddyfile)$/, "made again"],
+    [/^wizard\/dance-renderer$/, "made again"],
+    [/^inputs\/ingress-ca\.pem$/, "made again"],
+    [/^plans\/web2-ingress-wait-observation\.json$/, "made again"],
+  ],
+  keys: [
+    [/^agent\/(control|socket)$/, "made again"],
+    [/^names\/owner-access\.txt$/, "owner's link"],
+  ],
+  setup: [
+    [/^(attended|upgrades)$/, "work of setup, with the owner's link"],
+    [/^(inbox|incoming)$/, "downloaded release"],
+    // Both ends are Python's mkdtemp. Setup unpacks its tools into the first and never
+    // removes it. The second stays only from a killed setup, and only root can read it.
+    [/^tools-[a-z0-9_]{8}$/, "downloaded release"],
+    [/^tmp[a-z0-9_]{8}$/, "work of a setup that was stopped"],
+    [/^(lock|timing(-parts)?\.jsonl)$/, "made again"],
+    [/^requests\/(identities|layout|ens|compose|names|redirect|credential|recognition|inspect)\.json$/, "made again"],
+  ],
+};
+export const leftOutReason = (root: CopyRoot, path: string) => LEFT_OUT[root].find(([pattern]) => pattern.test(path))?.[1];
+
+/** Keys among the policy's secret bindings. Any other binding stays unknown. */
+const KEY_BINDINGS = new Set(["COMMUNITY_PUBLISHER_PRIVATE_KEY", "DANCE_PUBLISHER_PRIVATE_KEY", "KARAOKE_SIGNER_PRIVATE_KEY", "PRIVATE_KEY"]);
+
+/** Files whose path only the signed policy knows: keys to take, and tokens that
+ * stay out even under the name of a file that is otherwise taken. */
+export function policyFiles(policy: Pick<Web2RuntimeBindingPolicy, "graph" | "live" | "telegram" | "pirateNames" | "privatePractice" | "privatePracticeTemplate">) {
+  const { graph, live, telegram, pirateNames } = policy;
+  const present = (paths: (string | undefined)[]) => [...new Set(paths.filter(path => path !== undefined))];
+  const practice = [policy.privatePractice, policy.privatePracticeTemplate];
+  return {
+    keys: present([
+      graph.readbackKeyFile, graph.tls?.keyFile, graph.tls?.certificateFile,
+      ...(graph.secretBindings ?? []).filter(row => KEY_BINDINGS.has(row.name)).map(row => row.path),
+      ...practice.flatMap(row => [row?.learning?.karaokeOperator?.signerKeyFile, row?.learning?.karaokeOperator?.operatorKeyFile,
+        row?.dance?.publisherKeyFile, row?.rewards?.drawingKeyFile]),
+      ...(live?.enabled ? [live.feedKeyFile] : []),
+      ...(pirateNames?.enabled ? [pirateNames.signingKeyFile] : []),
+    ]),
+    tokens: present([
+      ...(live?.enabled ? [live.nodeAuthTokenFile] : []),
+      ...(telegram?.enabled ? [
+        telegram.speech?.mode === "direct-endpoint" ? telegram.speech.apiKeyFile : undefined,
+        ...(telegram.mode === "wizard-managed" ? [] : [telegram.botTokenFile, telegram.webhookSecretFile]),
+      ] : []),
+    ]),
+  };
+}

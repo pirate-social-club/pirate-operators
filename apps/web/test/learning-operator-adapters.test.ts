@@ -208,16 +208,17 @@ test("refused speech and re-record have no fabricated miss, streak or reward", (
       },
     },
   );
-  assert.throws(
-    () =>
-      operatorStudyResult({
-        attempt: { ...unavailable, failure: "speech_member_daily_limit_reached" },
-        lesson: initial,
-      }),
-    {
-      message: "Practice is used up today. Try again tomorrow.",
-    },
-  );
+  for (const failure of ["speech_member_daily_limit_reached", "speech_budget_exhausted"])
+    assert.throws(
+      () =>
+        operatorStudyResult({
+          attempt: { ...unavailable, failure },
+          lesson: initial,
+        }),
+      {
+        message: "Practice is used up today. Try again tomorrow.",
+      },
+    );
   const ungraded = {
     ...attempt(initial, "assessed"),
     grade: {

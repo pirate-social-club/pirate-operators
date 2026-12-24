@@ -111,6 +111,8 @@ function amount(s: string) {
   return BigInt(s);
 }
 
+const batchOf = (q: Pick<Order, "payer" | "order">) => keccak256(abi("address,bytes32", [q.payer, q.order]));
+
 // order is the globally unique persisted bytes32 createBatch nonce.
 // Store the binding to community, setup and quote before issuing either call.
 export function request(q: Order) {
@@ -130,7 +132,7 @@ export function request(q: Order) {
     total = amount(q.total);
   check(per * 2n ** 21n === total, "amount");
   check(per === amount(q.pricePerBlock) * quotedBlocks, "quote_duration");
-  const batch = keccak256(abi("address,bytes32", [q.payer, q.order]));
+  const batch = batchOf(q);
   const call = (to: string, selector: string, args: string) => ({
     chainId: "0x64",
     from: q.payer,
@@ -286,9 +288,10 @@ export class OtherPurchase extends Error {
 // The contract keys a batch by payer and nonce, so one read answers whether this
 // order was ever paid. It records the block that created the batch. A top-up
 // keeps that block, and only the owner could change it, by raising the depth.
-export function batchCall(q: Order) {
-  const { batch, buy } = request(q);
-  return { to: buy.to, data: toFunctionSelector("batches(bytes32)") + batch.slice(2) };
+export function batchCall(q: Pick<Order, "payer" | "order">) {
+  fixed(q.payer, 40);
+  fixed(q.order, 64);
+  return { to: postage, data: toFunctionSelector("batches(bytes32)") + batchOf(q).slice(2) };
 }
 /** Null when the contract holds no such batch: never paid, or spent and removed. */
 export function storedBatch(q: Order, value: unknown) {

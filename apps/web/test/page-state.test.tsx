@@ -18,6 +18,7 @@ vi.setConfig({ testTimeout: 180_000, hookTimeout: 180_000 });
 
 const id = "0x" + "1".repeat(64);
 const postId = "0x" + "2".repeat(64);
+const olderId = "0x" + "6".repeat(64);
 const CONFIG = "/.well-known/pirate-client.json";
 
 interface Server {
@@ -29,6 +30,8 @@ interface Server {
   /** The full answer about the community never comes; the quick one does. */
   fullAnswer?: "waits";
   publisher?: boolean;
+  /** A song older than the feed lists. The link to it can also fail once. */
+  olderSong?: "there" | "fails";
 }
 
 let server: Server;
@@ -71,6 +74,10 @@ async function answer(input: RequestInfo | URL): Promise<Response> {
   if (url.pathname === "/api/capabilities")
     return Response.json({ schema: "pirate.community-capabilities/1", signIn: server.signIn, study: true,
       learningServiceMode: "internal", policyVersion: "x" });
+  if (url.pathname === "/api/public/posts/" + olderId && server.olderSong)
+    return server.olderSong === "fails" ? fail(503, "posts_not_confirmed") : Response.json({
+      manifest: { schema: "pirate.community-post/3", postId: olderId, authorId: "0x" + "5".repeat(64), title: "First Tide", language: "en", rating: "general" },
+      audioUrl: "/api/public/posts/" + olderId + "/audio", postUrl: "/#song-" + olderId, transactionHash: id });
   if (url.pathname === "/api/logout") {
     server.session = "out";
     return Response.json({});
@@ -329,4 +336,28 @@ test("a practice link to a missing song is one message with a way on", async () 
   expect(marks()).toEqual(["calm"]);
   expect(text()).not.toContain("Harbor Lights");
   expect(buttons("Browse songs")).toHaveLength(1);
+});
+
+// A community with more songs than the feed lists. Ways a link can fail there:
+// the older song reads as missing; a busy server reads as missing too; or the
+// song is asked for again and again.
+test("a practice link to a song older than the feed lists opens it", async () => {
+  await open(`/?study=${olderId}`, { olderSong: "there" });
+  await shows("First Tide");
+  expect(text()).not.toContain("This isn’t here");
+  expect(buttons("Sign in to study")).toHaveLength(1);
+  await turn(200);
+  expect(server.reads.filter((path) => path.endsWith(olderId))).toHaveLength(1);
+});
+
+test("a song page link to a song older than the feed lists shows the song", async () => {
+  await open(`/#song-${olderId}`, { olderSong: "there" });
+  await shows("First Tide");
+  expect(text()).not.toContain("This post is gone");
+});
+
+test("an older song that cannot be read now is not called missing", async () => {
+  await open(`/?sing=${olderId}`, { olderSong: "fails" });
+  await shows("Couldn’t load this song");
+  expect(text()).not.toContain("This isn’t here");
 });

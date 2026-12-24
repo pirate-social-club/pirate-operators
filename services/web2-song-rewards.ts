@@ -37,6 +37,7 @@ import {
 import { groupTerms } from "../packages/rewards/quicknet.ts";
 import { MAX_QUALIFIER_RESULTS, offerInput } from "../packages/rewards/offers.ts";
 import { rewardAddress, rewardAmount } from "../packages/rewards/validation.ts";
+import { longestResultWindow } from "../packages/rewards/window.ts";
 import type { PublicReadPorts } from "./community-public.ts";
 import {
   resolveRewardQualifiers,
@@ -1216,6 +1217,11 @@ function web2SongRewardQualifierBase(input: Web2SongRewardSourcesBaseInput) {
   return {
     profile,
     qualifyKaraoke,
+    // Only Dance is read block by block; the others come from the database.
+    longestWindow: async (offer: RewardOfferInput) =>
+      dance !== undefined && requiresClosure(offer)
+        ? longestResultWindow(dance.reads.client, dance.reader.fromBlock)
+        : undefined,
     ...(studySourceHash !== null || danceSourceHash !== null
       ? {
           resultSources: {
@@ -1343,7 +1349,7 @@ export function web2SimulatedSongRewardSources(
     503,
   );
   const prizeUsdcAtomic = rewardAmount(input.prizeUsdcAtomic).toString();
-  const { profile, resultSources, qualifiers, closure } =
+  const { profile, resultSources, qualifiers, longestWindow, closure } =
     web2SongRewardQualifierBase(input);
 
   return {
@@ -1375,6 +1381,7 @@ export function web2SimulatedSongRewardSources(
       };
     },
     qualifiers,
+    longestWindow,
     ...(closure ? { closure } : {}),
     async winnings(
       offer: RewardOfferInput,
@@ -1438,7 +1445,7 @@ export function web2LiveTestnetSongRewardSources(
     rpcUrl,
     ...(input.megapotFetch ? { fetchFn: input.megapotFetch } : {}),
   };
-  const { profile, resultSources, qualifiers, closure } =
+  const { profile, resultSources, qualifiers, longestWindow, closure } =
     web2SongRewardQualifierBase(input);
 
   return {
@@ -1468,6 +1475,7 @@ export function web2LiveTestnetSongRewardSources(
       };
     },
     qualifiers,
+    longestWindow,
     ...(closure ? { closure } : {}),
     async winnings(
       offer: RewardOfferInput,

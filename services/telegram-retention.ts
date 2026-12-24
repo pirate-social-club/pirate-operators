@@ -7,7 +7,7 @@ import {
 import type { TelegramTrialRecord } from "../packages/telegram/study-contracts.ts";
 import type { TelegramStudyWork } from "../packages/telegram/work.ts";
 import type { TelegramTrialLessons } from "./telegram-trial.ts";
-import type { TelegramOutbound } from "./telegram-outbox.ts";
+import { TelegramOutbox, type TelegramOutbound } from "./telegram-outbox.ts";
 import { hasTelegramReservationIntent } from "./telegram-speech.ts";
 import { readTelegramSpeechJob } from "./telegram-job-privacy.ts";
 import {
@@ -22,7 +22,8 @@ import {
 export { TELEGRAM_VOICE_HANDLE_MS } from "./telegram-copy-retention.ts";
 /** No raw audio bytes are persisted. File handles expire after application or
  * 24h; status recovery retains frozen context/digests. Open lessons close at
- * 30d. History is eligible completion/closure +30d, subject to recovery holds.
+ * 30d. A member whose recording expired before it was sent for grading is asked
+ * for it again. History is eligible completion/closure +30d, subject to recovery holds.
  * This cannot erase messages retained by Telegram itself. */
 export function telegramTrialRetention(
   trial: TelegramTrialLessons,
@@ -36,6 +37,11 @@ export function telegramTrialRetention(
   const grants = trial.grants,
     store = grants.store,
     now = grants.now();
+  const outbox = new TelegramOutbox(grants, {
+    async send() {
+      throw new Error("telegram_retention_sends_nothing");
+    },
+  });
   const cursorKey = `retention-cursor:${communityId}`,
     cursor = store.get<string>(cursorKey);
   const rows = store.entries<TelegramTrialRecord>("trial:", limit, cursor);
@@ -98,6 +104,13 @@ export function telegramTrialRetention(
               : {}),
           });
           if (release) store.set(`job-ready:${job.value.id}`, job.value.id);
+          // It waits here while the bot is away. Without a lesson of its own it
+          // also outlives the lesson, which may end before the bot is back.
+          if (undispatched)
+            outbox.enqueue(job.value.actor, `expired:${job.value.id}`, {
+              kind: "text",
+              text: "Your last answer waited too long and was not checked. It didn’t count. Please record the line again, or use /songs to pick a song.",
+            });
         });
         handlesErased++;
       }

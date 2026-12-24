@@ -58,6 +58,22 @@ export const SPEECH_MEMBER_LIMIT = "speech_member_daily_limit_reached";
 export const speechMemberLimitReached = (error: unknown) =>
   error instanceof Error && error.message === SPEECH_MEMBER_LIMIT;
 
+/** Refusal code when nobody can be heard again before the next UTC day: the
+ * community's units are spent, or the rest is kept for Study on the website. */
+export const SPEECH_COMMUNITY_LIMIT = "speech_budget_exhausted";
+/** The day's limit that refused this speech, or undefined for any other error. */
+export const speechDayLimit = (error: unknown) =>
+  speechMemberLimitReached(error)
+    ? SPEECH_MEMBER_LIMIT
+    : error instanceof Error &&
+        [SPEECH_COMMUNITY_LIMIT, "speech_website_capacity_reserved"].includes(
+          error.message,
+        )
+      ? SPEECH_COMMUNITY_LIMIT
+      : undefined;
+export const isSpeechDayLimit = (code: unknown) =>
+  code === SPEECH_MEMBER_LIMIT || code === SPEECH_COMMUNITY_LIMIT;
+
 /** One member across every channel of one community. The community is part of
  * the input, so the same wallet has a different digest in each community. This
  * does not hide a known public wallet: anyone who has one, a community ID and
@@ -258,14 +274,23 @@ export class CommunitySpeechAdmission {
   private storage: AdmissionStorage;
   private policy: SpeechAdmissionPolicy;
   private now: () => number;
+  private dailyUnits: number;
   constructor(
     storage: AdmissionStorage,
     policy: SpeechAdmissionPolicy,
     now = Date.now,
-    options: { allowLegacyWidening?: boolean } = {},
+    options: { allowLegacyWidening?: boolean; dailyUnits?: number } = {},
   ) {
     this.storage = storage;
     this.policy = parseSpeechAdmissionPolicy(policy);
+    // A later upgrade may raise the day's total. The policy that names this
+    // ledger and every saved lesson stays as it was first signed.
+    this.dailyUnits = options.dailyUnits ?? this.policy.dailyUnits;
+    check(
+      Number.isSafeInteger(this.dailyUnits) &&
+        this.dailyUnits >= this.policy.dailyUnits,
+      "speech_daily_units_invalid",
+    );
     this.now = now;
     const allowLegacyWidening = options.allowLegacyWidening ?? true;
     storage.transactionSync(() => {
@@ -372,7 +397,7 @@ export class CommunitySpeechAdmission {
         /^0x[0-9a-f]{64}$/.test(input.payloadDigest) &&
         Number.isSafeInteger(input.units) &&
         input.units > 0 &&
-        input.units <= this.policy.dailyUnits,
+        input.units <= this.dailyUnits,
       "speech_admission_request_invalid",
     );
     return this.storage.transactionSync(() => {
@@ -405,8 +430,8 @@ export class CommunitySpeechAdmission {
         }>(`SELECT COALESCE(SUM(units),0) total, COALESCE(SUM(CASE WHEN channel!='website-study' THEN units ELSE 0 END),0) other, COALESCE(SUM(CASE WHEN channel='telegram-trial' THEN units ELSE 0 END),0) trial, COALESCE(SUM(CASE WHEN json_extract(value,'$.memberDigest')=? THEN units ELSE 0 END),0) member FROM speech_reservations WHERE day=? AND state IN ${charged}`, member ?? "", day)
         .one();
       check(
-        usage.total + input.units <= this.policy.dailyUnits,
-        "speech_budget_exhausted",
+        usage.total + input.units <= this.dailyUnits,
+        SPEECH_COMMUNITY_LIMIT,
       );
       // Summed from the same rows as the community total, so releasing a
       // reservation returns its units to both, and a refusal costs neither.
@@ -418,7 +443,7 @@ export class CommunitySpeechAdmission {
       if (input.channel !== "website-study")
         check(
           usage.other + input.units <=
-            this.policy.dailyUnits - this.policy.websiteStudyReservedUnits,
+            this.dailyUnits - this.policy.websiteStudyReservedUnits,
           "speech_website_capacity_reserved",
         );
       if (input.channel === "telegram-trial")

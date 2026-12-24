@@ -39,6 +39,7 @@ import {
   verifiedTelegramReferenceAudio,
 } from "./telegram-selected-post-catalog.ts";
 import { telegramAlarmScheduler } from "./telegram-alarm.ts";
+import { telegramCleanup } from "./telegram-cleanup.ts";
 import { hasWaitingTelegramWork } from "./telegram-runtime.ts";
 import { telegramSignupFreeMount } from "./telegram-signup-free-mount.ts";
 import type { CommunityImages } from "../packages/community-setup/community-images.ts";
@@ -108,7 +109,7 @@ import {
   text,
 } from "../packages/community/common.ts";
 import { readConfigurationHistory } from "../packages/community/directory-reader.ts";
-import { readWeb2Community } from "../packages/community/web2-directory-reader.ts";
+import type { readWeb2Community } from "../packages/community/web2-directory-reader.ts";
 import { memoryWeb2HistoryCheckpoints } from "../packages/community/web2-directory-checkpoint.ts";
 import { readAndCacheWeb2Configuration } from "./community-web2-configuration-cache.ts";
 import {
@@ -177,6 +178,7 @@ import { communityReleaseApi } from "./community-release-api.ts";
 import { communityLiveApi, findLiveBroadcastBySlug, isLiveHost, liveHostWallet, liveFeedPosts } from "./community-live.ts";
 import { cleanupExpiredLiveReplayMedia } from "./community-live-retention.ts";
 import { cleanupUnfinishedUploads } from "./unfinished-upload-cleanup.ts";
+import { deleteOldSignIns } from "./old-sign-ins.ts";
 import type { LiveOrderQuote } from "./community-live-evidence.ts";
 import { withInstalledPaidLive } from "./live-paid-runtime.ts";
 import type { LiveStartAdmission } from "./community-live-start.ts";
@@ -198,6 +200,7 @@ import { authenticatedRegistrationBlock } from "./community-registration-block.t
 import type { PublicResultStore } from "./public-result-store.ts";
 import { watchChain } from "./public-chain-watch.ts";
 import { clipRefusal, hasClips, publicClip, publicClipFeed, type ReusedClips } from "./public-clips.ts";
+import { keptAuthority, reusedAuthority, type KeptAuthority } from "./member-reading.ts";
 import { retireCommunity } from "./public-result-local.ts";
 import { publicReading, requireOnlySlow, runningBroadcast, takingAway } from "./public-slow-chain.ts";
 import { createPublicResults, publicConfiguration, publicSongFeed } from "./public-song-feed.ts";
@@ -270,6 +273,7 @@ import {
   type CommunityQueueJob,
 } from "./community-private-dance.ts";
 import { MediaRepository } from "../packages/community-media/repository.ts";
+import { mediaRoom } from "../packages/community-media/room.ts";
 import type { CommunityMediaPorts } from "./community-media-ports.ts";
 import type { DancePrivatePolicyV2 } from "./dance-private-catalogue.ts";
 import { canonicalDanceRewardSource } from "./dance-reward-source.ts";
@@ -924,6 +928,7 @@ function web2PrivateDanceV2Factory(
       }),
       renderer: selectedInputs.renderer,
       video,
+      room: () => mediaRoom(env.COMMUNITY_PIN_SERVICE, captured.app.origin),
       song,
       songByPostId,
       currentConfiguration: freshConfig,
@@ -947,6 +952,8 @@ function dependencies(
   /** Asked only when the safe block is too old: whether this request may go on
    * while the chain is only slow to confirm. */
   slowAllowed: () => Promise<boolean> = async () => false,
+  /** Whether it may stand on a configuration this process proved just now. */
+  kept: KeptAuthority = "untouched",
 ): CommunityDependencies {
   const deployment=deploymentProfile(env);
   const privatePractice=communityPrivatePractice(env,deployment);
@@ -961,6 +968,9 @@ function dependencies(
     history: CommunityConfig[];
     /** Read above the safe block. Nothing durable may keep its block. */
     provisional?: true;
+    /** For its own request only: read while the chain was slow, or before a
+     * first installation has its activities. */
+    once?: true;
     web2Registration?: {
       profile: ReturnType<typeof parseWeb2ProfileDocument>;
       through: bigint;
@@ -976,25 +986,26 @@ function dependencies(
           now: () => BigInt(Math.floor(Date.now() / 1000)),
           maxSafeBlockAgeSeconds: BigInt(deployment.freshness.maxSafeBlockAgeSeconds),
         };
-      const read = privatePractice
-        ? await readAndCacheWeb2Configuration({
-            db: env.DB,
-            client,
-            profile,
-            policy,
-            transport,
-            cache: configurationBytes,
-            checkpoints: directoryCheckpoints,
-            origin: deployment.origin,
-            slowAllowed,
-          })
-        : await readWeb2Community(client, profile, policy, transport, configurationBytes, directoryCheckpoints);
+      // With or without activities: the stored revision is what refuses an
+      // earlier one, and with it the songs of a publisher revoked since.
+      const read = await readAndCacheWeb2Configuration({
+        db: env.DB,
+        client,
+        profile,
+        policy,
+        transport,
+        cache: configurationBytes,
+        checkpoints: directoryCheckpoints,
+        origin: deployment.origin,
+        slowAllowed,
+      });
       if (read.eligibility.status !== "available") {
         insist(await slowAllowed(), "community_authority_unavailable", 503);
         await requireOnlySlow(client, profile, read, policy);
         slow = true;
       }
       return {
+        ...(read.eligibility.status === "available" ? {} : { once: true as const }),
         history: [...read.history],
         web2Registration: {
           profile,
@@ -1057,13 +1068,17 @@ function dependencies(
       }
     }
     if (!settled) throw refusal;
-    return settled;
+    return web2 && behind ? { ...settled, once: true } : settled;
   };
+  const readOrReuse = () =>
+    isWeb2Deployment(deployment) && env.PUBLIC_RESULTS
+      ? reusedAuthority(env.PUBLIC_RESULTS, deployment.directoryProfile.communityId, kept, readHistorySnapshot)
+      : readHistorySnapshot();
   const readHistory = async (): Promise<CommunityConfig[]> =>
-    (await readHistorySnapshot()).history;
+    (await readOrReuse()).history;
   let historySnapshot: Promise<HistoryRead> | undefined;
   const loadHistorySnapshot = () =>
-    (historySnapshot ??= timing.measure("configuration", readHistorySnapshot));
+    (historySnapshot ??= timing.measure("configuration", readOrReuse));
   const configurationHistory = async (): Promise<CommunityConfig[]> =>
     (await loadHistorySnapshot()).history;
   let registrationBlockPromise: Promise<bigint | undefined> | undefined;
@@ -1296,7 +1311,8 @@ export async function communityFetch(
       /^\/api\/(?:operator\/)?rewards(?:\/|$)/.test(pathname) ||
         (paidLiveSelected(businessEnv) && livePaymentPath(request.method, pathname)) ? "settled" : "included",
       async () => takingAway(request) || runningBroadcast(request) ||
-        publicReading(request, env.DB, deployment.directoryProfile.communityId));
+        publicReading(request, env.DB, deployment.directoryProfile.communityId),
+      keptAuthority(request));
     let actual = base;
     if (isWeb2Deployment(deployment)) {
       insist(!request.headers.has("X-Pirate-Native-Request"), "web2_native_profile_unqualified", 503);
@@ -1405,7 +1421,7 @@ async function communityFetchBusiness(
         (url.pathname === "/api/public/community/avatar.jpg" ||
           url.pathname === "/api/public/community/cover.jpg")) ||
       ((request.method === "GET" || request.method === "HEAD") &&
-        /^\/api\/public\/posts\/(0x[0-9a-f]{64})\/(audio|proof|artwork)$/.test(
+        /^\/api\/public\/posts\/(0x[0-9a-f]{64})(?:\/(audio|proof|artwork))?$/.test(
           url.pathname,
         ) &&
         !url.search);
@@ -2442,6 +2458,7 @@ async function communityFetchBusiness(
       paidStart = {
         owner,
         ...(reader.confirm ? { confirm: reader.confirm.bind(reader) } : {}),
+        ...(reader.unpaid ? { unpaid: reader.unpaid.bind(reader) } : {}),
         ...(reader.canOffer ? { canOffer: reader.canOffer.bind(reader) } : {}),
         async read(binding) {
           const purchase = await reader.read(binding);
@@ -3692,6 +3709,13 @@ async function maintainWeb2Community(
   // part before reporting failures to the persistent scheduler.
   const parts = await Promise.all([
     run("media", () => maintainWeb2Media(env, deployment, ports, config, provided)),
+    // Not work of its own: it fails while uploads are refused for want of space,
+    // so the operator hears of it as of any other fault.
+    run("media_space", async () => {
+      // Why there is no runtime is told by the job above, not as a full disk.
+      const runtime = await web2DanceRuntime(env, deployment, ports, config, provided).catch(() => null);
+      await runtime?.requireSpace();
+    }, () => ({ quick: 0, longestMs: 60_000 })),
     (async () => [
       ...await run("posts", async () => recoverCommunityJobs(env.DB, env.JOBS, ports.now?.(), installedPermissionValid(
         env.OWNER_GRANT_JSON, env.OWNER_AUTHORIZATION_JSON, ports.now?.() ?? Date.now()))),
@@ -3699,6 +3723,7 @@ async function maintainWeb2Community(
       ...(await Promise.all([
         run("replay_cleanup", () => cleanupExpiredLiveReplayMedia(env.DB, env.MEDIA, config.communityId, ports.now)),
         run("upload_cleanup", () => cleanupUnfinishedUploads(env.DB, env.MEDIA, config.communityId, ports.now)),
+        run("sign_in_cleanup", () => deleteOldSignIns(env.DB, ports.now)),
         (async () => [
           ...await run("study_history", () => deleteExpiredStudyHistory(env.DB, config.communityId, ports.now)),
           ...(await Promise.all([
@@ -3797,6 +3822,11 @@ export async function communityScheduled(
       deployment.directoryProfile.communityId,
       provided?.now,
     );
+  } catch (error) {
+    failures.push(error);
+  }
+  try {
+    await deleteOldSignIns(env.DB, provided?.now);
   } catch (error) {
     failures.push(error);
   }
@@ -4445,7 +4475,8 @@ export class TelegramSignupFreeStateImplementation {
    * always leaves another alarm, later each time up to a minute. */
   async alarm() {
     try {
-      await this.work();
+      const connected = await this.work();
+      await telegramCleanup(this.ctx.storage, connected?.alarm);
       this.#failedAlarms = 0;
     } catch (error) {
       const pause = Math.min(60_000, 1000 * 2 ** this.#failedAlarms++);
@@ -4453,6 +4484,7 @@ export class TelegramSignupFreeStateImplementation {
       throw error;
     }
   }
+  /** Answers with the connected bot, if there is one. */
   private async work() {
     if (this.env.COMMUNITY_TELEGRAM_SERVICE && !this.env.TELEGRAM_BOT_TOKEN) {
       const active = await this.env.COMMUNITY_TELEGRAM_SERVICE.fetch(
@@ -4479,9 +4511,12 @@ export class TelegramSignupFreeStateImplementation {
         throw new TelegramError("telegram_active_unavailable", 503);
       }
       const entry = this.composeDynamic(body.botId, body.generation);
-      await (await entry.mount).alarm();
-      return;
+      const mount = await entry.mount;
+      await mount.alarm();
+      return mount;
     }
-    await (await this.compose()).alarm();
+    const mount = await this.compose();
+    await mount.alarm();
+    return mount;
   }
 }

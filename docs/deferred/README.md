@@ -56,7 +56,23 @@ These are testnet research and expanded-release inputs. They establish no live d
 - [Lives that an old page left open](live-without-heartbeats.md)
 - [Upgrades that cannot finish or go back by themselves](upgrade-recovery.md)
 
+A community sends at most 200 new videos a day to its owner's storage, first come, first served. One account can post 20, so ten accounts can use up a day and everybody else's videos wait. There is no share per member. This is accepted for launch.
+
 These are supporting design inputs, not deployed service commitments.
+
+## Automatic restart of the application
+
+- A `docker stop` leaves no trace if the container is already down, if the restart is already past that check, or if Docker has restarted or dropped the event since. The application is then started. For maintenance stop the web unit first.
+- An upgrade journal or maintenance guard written while a restart is past its own check, or a service stop just after the start command was sent, does not take that start back. The control lease keeps the upgrade tools from this, so only a tool or person that ignores the lease can meet it.
+
+## While the chain is slow to confirm
+
+These are left for after launch.
+
+- The community owner cannot remove a member's profile picture until the chain confirms again. Songs and clips can be removed.
+- A broadcast its host has abandoned stays live, shown as interrupted, until the chain confirms again: only then does the scheduler end it.
+- A check of the public page that began before a configuration changed can put the old answer back, for at most 90 seconds from its start.
+- The files of a clip removed meanwhile stay pinned on IPFS until the chain confirms again. This site stops showing it at once.
 
 ## Reports
 
