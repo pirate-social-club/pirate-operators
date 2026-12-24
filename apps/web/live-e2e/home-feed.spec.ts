@@ -1496,12 +1496,13 @@ for (const [screen, viewport] of Object.entries(screens)) {
       const gift = page.getByRole("link", { name: "Rewards, 1 activity" });
       await expect(gift).toHaveCount(1);
       await expect(gift).toHaveAttribute("href", `/#song-${SONGS[0]!.postId}`);
+      await gift.scrollIntoViewIfNeeded();
       await page.screenshot({ path: test.info().outputPath(`community-rewards-${screen}.png`) });
 
       await go(page, "#/songs");
       await page.getByRole("button", { name: new RegExp(SONGS[0]!.title) }).click();
-      await expect(page.getByRole("dialog").getByText("Lottery", { exact: true })).toBeVisible();
-      await page.screenshot({ path: test.info().outputPath(`your-songs-rewards-${screen}.png`) });
+      await expect(page.getByRole("dialog").getByText("Lottery", { exact: true })).toBeInViewport({ ratio: 1 });
+      await page.screenshot({ path: test.info().outputPath(`your-songs-rewards-${screen}.png`), animations: "disabled" });
     });
 
     test("the artist stands on the video, the song card and Your songs, where one is named", async ({ page }) => {
