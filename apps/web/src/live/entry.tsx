@@ -28,7 +28,7 @@ import { sameValues } from "./same-values.ts";
 import { GateState } from "./gate-state.tsx";
 import { pageGate, type PageRoute } from "./page-state.ts";
 import { forgetNotOpen, watchForOpening } from "./open-watch.ts";
-import { asksWhichAccount, forgetSignIn, rememberSignIn } from "./last-sign-in.ts";
+import { asksWhichAccount, forgetSignIn, rememberSession, rememberSignIn } from "./last-sign-in.ts";
 import { SignInSheet, type SignInSheetState } from "./sign-in-sheet.tsx";
 import { isWalletPage, WalletPage } from "./wallet-page.tsx";
 import {
@@ -1139,7 +1139,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     if (before && (before.mossAddress !== next?.mossAddress || before.csrf !== next?.csrf)) joinIntent++;
     setSession(next);
     if (next) {
-      rememberSignIn(next.mossAddress);
+      rememberSession(next.mossAddress);
       setSessionEnded(false);
     } else if (before && confirmedAnonymous) sessionLost();
     setSessionStatus(ready ? "ready" : "unavailable");
@@ -1626,6 +1626,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     await refreshSession({ keep: false });
     if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
     if (!session()) throw new Error("Couldn’t sign in. Try again.");
+    rememberSignIn(account.address);
   }
   function openPendingSignInLearning() {
     const target = pendingSignInLearning;
