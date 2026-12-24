@@ -11,21 +11,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { at: fa787cf7945d82205d49f47835f60312c2b82df6, name: head-a }
-          - { at: fa787cf7945d82205d49f47835f60312c2b82df6, name: head-b }
-          - { at: 5efdaf163e8fe2e63a2d24ad5e8cb4adfaf66c5d, name: batch-12 }
-          - { at: 4f3858cd, name: before-454 }
-          - { at: 0d0e1195, name: with-454 }
-          - { at: 576d0297, name: with-472 }
+        name: [plain-1, plain-2, plain-3, repair-1, repair-2, repair-3]
     name: ${{ matrix.name }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Take the commit and print what the 503 hides
+      - name: Print what the 503 hides
         run: |
-          git checkout -q --detach ${{ matrix.at }}
           perl -0pi -e 's/(  \} catch \(error\) \{\n)(    if \(error instanceof CommunityError && error\.code === "public_result_busy"\))/$1    if (!(error instanceof CommunityError || error instanceof StudyError)) console.error("HIDDEN503", request.method, request.url, error);\n$2/' services/community-application.ts
           grep -c HIDDEN503 services/community-application.ts
       - uses: actions/setup-node@v4
@@ -61,67 +54,9 @@ jobs:
         run: |
           node_modules/.bin/vite build --config vite.karaoke.config.ts
           node_modules/.bin/vite build --config vite.live.config.ts
-      - name: Resolve Playwright dependency cache keys
-        id: pw-cache-keys
-        timeout-minutes: 2
-        run: harness/ci/install-ci-deps.sh resolve-keys --profile playwright-chromium --app-dir apps/web
-      - name: Restore Playwright system apt cache
-        id: pw-apt-cache
-        uses: actions/cache/restore@v4
-        timeout-minutes: 3
-        with:
-          path: ${{ steps.pw-cache-keys.outputs.apt_cache_dir }}
-          key: ${{ steps.pw-cache-keys.outputs.apt_key }}
-      - name: Install Playwright system dependencies
-        id: pw-apt-install
-        # Script worst case: 7m55s cold / 10m35s warm-fallback; 12m leaves >1m margin.
-        timeout-minutes: 12
-        run: harness/ci/install-ci-deps.sh apt --profile playwright-chromium --app-dir apps/web --cache-dir "${{ steps.pw-cache-keys.outputs.apt_cache_dir }}"
-      - name: Save Playwright system apt cache
-        if: steps.pw-apt-cache.outputs.cache-hit != 'true' && steps.pw-apt-install.outputs.cache_ready == 'true'
-        uses: actions/cache/save@v4
-        continue-on-error: true
-        timeout-minutes: 3
-        with:
-          path: ${{ steps.pw-cache-keys.outputs.apt_cache_dir }}
-          key: ${{ steps.pw-cache-keys.outputs.apt_key }}
-      - name: Restore Playwright Chromium browser cache
-        id: pw-browser-cache
-        uses: actions/cache/restore@v4
-        timeout-minutes: 3
-        with:
-          path: ~/.cache/ms-playwright
-          key: ${{ steps.pw-cache-keys.outputs.browser_key }}
-      - name: Install matching Chromium
-        # Script worst case: 3 * (75s + 10s) + 15s = 4m30s; 6m leaves 1m30s margin.
-        timeout-minutes: 6
-        run: harness/ci/install-ci-deps.sh playwright-browser --app-dir apps/web
-      - name: Save Playwright Chromium browser cache
-        if: steps.pw-browser-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        continue-on-error: true
-        timeout-minutes: 3
-        with:
-          path: ~/.cache/ms-playwright
-          key: ${{ steps.pw-cache-keys.outputs.browser_key }}
-      - name: The suite once, then the failing test again and again
-        working-directory: apps/web
+      - name: Sign in for four minutes on busy processors
         run: |
-          sudo --preserve-env=PATH,HOME unshare --net bash -c '
-            ip link set lo up
-            failed=0
-            node_modules/.bin/playwright test --config playwright.karaoke.config.ts || { failed=1; echo ROUND suite FAILED; }
-            for round in 1 2 3 4 5 6; do
-              node_modules/.bin/playwright test --config playwright.karaoke.config.ts --project live --project capture -g "leaving while|microphone audio" \
-                && echo ROUND $round passed || { failed=1; echo ROUND $round FAILED; }
-            done
-            exit $failed
-          '
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: karaoke-browser-results-${{ matrix.name }}
-          path: |
-            .local/karaoke-browser-results/
-            .local/learning-browser-results/
-          include-hidden-files: true
+          for i in 1 2 3 4; do yes > /dev/null & done
+          flag=
+          case "${{ matrix.name }}" in repair-*) flag="--require=$PWD/harness/ci/miniflare-sync-wait.cjs" ;; esac
+          node harness/probe-sign-ins.mjs $flag
