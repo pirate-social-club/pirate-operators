@@ -155,6 +155,13 @@ export interface PublicSongView {
   postUrl: string;
   transactionHash: string;
   lyricsText?: string;
+  /** What names this song in Study and Dance, from its published manifest.
+   * `lyricRevision` is there when Study can open it. */
+  practice?: {
+    readonly chainId: number;
+    readonly postsContract: string;
+    readonly lyricRevision?: number;
+  };
 }
 export interface PublicLivePostView {
   readonly schema: "pirate.community-live-post/1";

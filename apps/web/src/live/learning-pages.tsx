@@ -1,5 +1,6 @@
 import { createMemo, onCleanup, Show, untrack } from "solid-js";
 import { StudyPage } from "../study/page.tsx";
+import type { StudySong } from "../../../../packages/study/lesson.ts";
 import { createStudyStartHandoff, type StudyStartHandoff } from "../study/client.ts";
 import { KaraokePage } from "../karaoke/page.tsx";
 import type { KaraokeHistoryTicket } from "../karaoke/saved-history.ts";
@@ -32,6 +33,8 @@ export interface LearningPageMountProps {
   onConnect(): void;
   /** Read the acknowledged URL again when a new owner is mounted. */
   studyLessonAtMount?(postId: string): string | undefined;
+  /** What the public answer of a moment ago says of the song, if it does. */
+  studySongAtMount?(postId: string): StudySong | undefined;
   onLessonOpened(lessonId: string, runtime?: "private-v5"): void;
   historyGeneration?: number;
   onKaraokeHistory?: (
@@ -77,12 +80,13 @@ export function LearningPageMount(props: LearningPageMountProps) {
         onCleanup(lease.release);
         // Read once here: an open Study writes its lesson into the address, and
         // that is no reason to mount it again.
-        const { lessonId, start } = untrack(() => owner.route.kind === "study"
+        const { lessonId, start, song } = untrack(() => owner.route.kind === "study"
           ? {
               lessonId: props.studyLessonAtMount?.(owner.route.postId) ?? owner.route.lessonId,
               start: studyStart(owner.route.postId),
+              song: props.studySongAtMount?.(owner.route.postId),
             }
-          : { lessonId: undefined, start: undefined });
+          : { lessonId: undefined, start: undefined, song: undefined });
         const onLessonOpened = (lessonId: string) => {
           if (!lease.current()) return;
           if (owner.studyRuntime === "private-v5") props.onLessonOpened(lessonId, owner.studyRuntime);
@@ -139,6 +143,7 @@ export function LearningPageMount(props: LearningPageMountProps) {
                 signInPermission={owner.signInPermission}
                 studyRuntime={owner.studyRuntime}
                 startHandoff={start}
+                song={song}
                 onExit={props.onExit}
                 onConnect={props.onConnect}
                 onLessonOpened={onLessonOpened}
