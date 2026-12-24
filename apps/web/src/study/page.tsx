@@ -36,6 +36,9 @@ export interface StudyPageProps {
   /** Explicit selected runtime, independent of V4 public sign-in permission. */
   studyRuntime?: "private-v5";
   startHandoff?: StudyStartHandoff;
+  /** The song from the community's public answer of a moment ago. Without it
+   * the page asks the server. */
+  song?: StudySong;
   lessonId?: string;
   onExit(): void;
   onConnect?(): void;
@@ -82,6 +85,7 @@ function OwnedStudyPage(props: StudyPageProps & { account: string }) {
     studyRuntime: props.studyRuntime,
     startHandoff: props.startHandoff,
     signInPermission: props.signInPermission,
+    song: props.studyRuntime === "private-v5" ? props.song : undefined,
   }));
   const actions = untrack(() => props.onLearningActions);
   const [client, setClient] = createSignal<StudyClient>();
@@ -171,7 +175,8 @@ function OwnedStudyPage(props: StudyPageProps & { account: string }) {
     setError("");
     setClient(undefined);
     try {
-      const song = await request<StudySong>(
+      const known = revision === 1 ? owner.song : undefined;
+      const song = known ?? await request<StudySong>(
         `/api/study/song?postId=${encodeURIComponent(props.postId)}`,
         undefined,
         true,
