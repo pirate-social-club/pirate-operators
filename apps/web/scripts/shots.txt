@@ -1,0 +1,4 @@
+community-flows-management--not-enough-money computer
+community-flows-management--collect-prize computer
+community-flows-management--open-payment-wrong-account computer
+community-flows-management--pay-winners computer

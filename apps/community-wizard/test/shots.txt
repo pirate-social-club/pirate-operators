@@ -1,0 +1,3 @@
+wizard-screens-installed-recovery--speech-saved-not-checked wide
+wizard-screens-installed-recovery--speech-key-revoked wide
+wizard-screens-installed-recovery--storage-saved-not-checked wide
