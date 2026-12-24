@@ -24,6 +24,7 @@ import {
   object,
 } from "../packages/community/common.ts";
 import { mediaCapacity } from "../packages/community-media/repository.ts";
+import { logUnnamedError } from "../packages/community/unnamed-error-log.ts";
 import { VIDEO_CONSENT } from "../packages/community-media/contracts.ts";
 import { captureNativeBusiness } from "../packages/community/native-business-binding.ts";
 import type {
@@ -2758,6 +2759,8 @@ export class DancePrivateReviewService {
         ? error.code
         : "dance_recovery_failed";
 
+    // Every verdict waits some minutes for the chain. That is no fault.
+    const VERDICT_WAITS = new Set(["dance_verdict_finality_pending", "dance_chain_time_pending"]);
     let reconciled = 0;
     let failed = 0;
     const errors: Array<{
@@ -2773,6 +2776,8 @@ export class DancePrivateReviewService {
         verdictOk = true;
       } catch (error) {
         failed++;
+        // Nobody waits for this answer, so the operator reads the reason in the log.
+        if (!VERDICT_WAITS.has(errorCodeOf(error))) logUnnamedError("dance verdict", error);
         errors.push({
           reviewId: row.review_id,
           stage: "verdict",
