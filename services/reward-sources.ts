@@ -338,6 +338,8 @@ const policyAbi = parseAbi([
 ]);
 /** Longest window whose daily policies are checked one by one. */
 export const MAX_POLICY_PERIODS = 32n;
+/** A window that starts inside a period touches one more than its days. */
+const MAX_POLICY_WINDOW_MS = Number(MAX_POLICY_PERIODS - 1n) * 86_400_000;
 /**
  * A V4 contract can schedule a new policy for a later period. Results under a
  * policy the source does not pin never qualify, so a rotation inside the
@@ -687,12 +689,15 @@ function composeRewardSources(
       return (await collect(offer)).entries;
     },
     async longestWindow(offer) {
-      const starts = pinnedFor(offer).map((hash) => {
+      const pins = pinnedFor(offer);
+      const starts = pins.map((hash) => {
         const from = categorical.get(hash)?.fromBlock ?? sources.get(hash)?.fromBlock;
         insist(from !== undefined, "reward_result_source_unavailable", 503);
         return BigInt(from);
       });
-      return longestResultWindow(reads.client, starts.reduce((a, b) => (a < b ? a : b)));
+      const readable = await longestResultWindow(reads.client, starts.reduce((a, b) => (a < b ? a : b)));
+      const daily = pins.some((hash) => sources.has(hash) && sourceVersion(sources.get(hash)!) === 4);
+      return daily ? Math.min(readable, MAX_POLICY_WINDOW_MS) : readable;
     },
     ...(categorical.size
       ? {
