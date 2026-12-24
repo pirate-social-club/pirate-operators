@@ -1,10 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { completeImageRecipe } from "../deploy/linux/complete-image-recipe.ts";
+import { refuseRepeatedReleaseFiles } from "../deploy/linux/web2-release-build.ts";
 
 const pinnedBase = "docker.io/library/node:24.18.1-bookworm-slim@sha256:" +
   "235600a8101ab264e117b1768e925532262668dc9b581ef1dd7d96ced463b8e7";
@@ -70,5 +71,44 @@ test("the runtime image lets UID 1000 traverse the CA directories and read the b
       catch { /* preserve the probe failure; cleanup is best effort */ }
     }
     if (scratch) await rm(scratch, { recursive: true, force: true });
+  }
+});
+
+// Whether a step that only touches a file stores it again depends on the kernel
+// of the build machine. The second image rewrites every file, which counts
+// everywhere, so the refusal is tested on any machine.
+test("the image holds the release files once, and one that repeats them is refused", {
+  skip: !dockerAvailable ? "Docker is required to build the image" : false,
+}, async () => {
+  const scratch = await mkdtemp(join(tmpdir(), "pirate-image-once-test."));
+  const release = join(scratch, "release"), tag = `pirate-image-once-test:${process.pid}`;
+  const images: string[] = [];
+  try {
+    await mkdir(join(release, "toolchain"), { recursive: true });
+    for (const name of ["ca-certificates.crt", "large"])
+      await writeFile(join(release, "toolchain", name), Buffer.alloc(4 * 1024 ** 2, name), { mode: 0o444 });
+    for (const folder of [join(release, "toolchain"), release]) await chmod(folder, 0o555);
+    const recipe = completeImageRecipe({ imageBase: pinnedBase, uid: 1000, gid: 1000, installedReleasePath });
+    const history = async (name: string, dockerfile: string) => {
+      await writeFile(join(scratch, name), dockerfile);
+      docker(["build", "--network=none", "--tag", tag + name, "--file", join(scratch, name), scratch], { timeout: 600_000 });
+      images.push(tag + name);
+      return docker(["image", "history", "--no-trunc", "--human=false", "--format", "{{json .}}", tag + name]);
+    };
+    refuseRepeatedReleaseFiles(await history("once", recipe), installedReleasePath);
+    const modes = docker(["run", "--rm", "--network", "none", "--entrypoint", "stat", tag + "once", "-c", "%a %u",
+      installedReleasePath, installedReleasePath + "/toolchain", installedReleasePath + "/toolchain/large"]);
+    assert.deepEqual(modes.trim().split("\n"), ["555 1000", "555 1000", "444 1000"]);
+    const twice = recipe.replace("\nUSER ", `\nRUN touch ${installedReleasePath}/toolchain/large\nUSER `);
+    const repeated = await history("twice", twice);
+    assert.throws(() => refuseRepeatedReleaseFiles(repeated, installedReleasePath),
+      { code: "web2_release_build_oci_files_repeated" });
+  } finally {
+    for (const image of images) {
+      try { docker(["image", "rm", "--force", image], { timeout: 30_000 }); }
+      catch { /* preserve the failure; cleanup is best effort */ }
+    }
+    for (const folder of [release, join(release, "toolchain")]) await chmod(folder, 0o700).catch(() => {});
+    await rm(scratch, { recursive: true, force: true });
   }
 });

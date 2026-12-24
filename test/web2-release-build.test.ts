@@ -464,6 +464,16 @@ async function createSyntheticReleaseBuildFixture() {
   };
 }
 
+/** What Docker prints for the recipe's steps, the newest first. */
+const RELEASE_HISTORY = {
+  stdout: [
+    ["CMD", 0], ["RUN /bin/sh -c chmod a-w /opt/pirate/releases/gen2 # buildkit", 20_480],
+    ["COPY --chown=1000:1000 release/ /opt/pirate/releases/gen2/ # buildkit", 512_000_000],
+    ["CMD [\"node\"]", 0],
+  ].map(([CreatedBy, Size]) => JSON.stringify({ CreatedBy, Size: String(Size) })).join("\n") + "\n",
+  stderr: "",
+};
+
 describe("Offline paired Web2 release build comparator and OCI recipe runner", () => {
   it("runs two fresh serial builds, produces identical 0600 GNU tar bytes and private manifest, and renders verified Web2 OCI recipe (recipe-only UNRUN)", async (t) => {
     const fx = await createSyntheticReleaseBuildFixture();
@@ -612,6 +622,7 @@ describe("Offline paired Web2 release build comparator and OCI recipe runner", (
           await writeFile(argv[iidIdx + 1]!, fakeImageId + "\n");
           return { stdout: "", stderr: "" };
         }
+        if (argv[0] === "image" && argv[1] === "history") return RELEASE_HISTORY;
         if (argv[0] === "image" && argv[1] === "inspect") {
           assert.equal(argv[argv.length - 1], fakeImageId);
           return {
@@ -1135,6 +1146,7 @@ describe("Offline paired Web2 release build comparator and OCI recipe runner", (
           await writeFile(argv[iidIdx + 1]!, fakeImageId + "\n");
           return { stdout: "", stderr: "" };
         }
+        if (argv[0] === "image" && argv[1] === "history") return RELEASE_HISTORY;
         if (argv[0] === "image" && argv[1] === "inspect") {
           assert.equal(options.timeout, 30_000);
           if (entry.phase === "inspect") throw entry.error!;
@@ -1464,6 +1476,7 @@ describe("Offline paired Web2 release build comparator and OCI recipe runner", (
         steps.push(argv[0] === "image" || argv[0] === "container" ? argv.slice(0, 2).join(" ") : argv[0]!);
         if (argv[0] === "info") return info;
         if (argv[0] === "build") await writeFile(argv[argv.indexOf("--iidfile") + 1]!, INDEX_DIGEST);
+        if (argv[0] === "image" && argv[1] === "history") return RELEASE_HISTORY;
         const stdout = argv[0] === "image"
           ? JSON.stringify({
               Id: INDEX_DIGEST,
@@ -1532,7 +1545,7 @@ describe("Offline paired Web2 release build comparator and OCI recipe runner", (
     it("keeps the index digest build-only until a classic export qualifies, then ships through the unchanged receiver", async (t) => {
       const s = await setup(t);
       const outcome = await s.build();
-      assert.deepEqual(s.steps, ["info", "build", "image inspect", "container create", "container start", "container rm"]);
+      assert.deepEqual(s.steps, ["info", "build", "image inspect", "image history", "container create", "container start", "container rm"]);
       assert.equal(outcome.oci.imageId, null);
       assert.equal(outcome.oci.qualification, "CLASSIC_EXPORT_REQUIRED");
       assert.equal(outcome.oci.buildOnlyImageDigest, INDEX_DIGEST);
