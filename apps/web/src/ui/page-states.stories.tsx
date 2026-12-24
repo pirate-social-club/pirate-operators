@@ -139,6 +139,24 @@ export const SignedOutProfile: Story = {
   render: () => inShell("account", <GateState gate={{ kind: "signed-out", page: "profile" }} titleInHeader onRetry={fn()} onSignIn={fn()} />),
 };
 
+const settingsHeader = async (canvasElement: HTMLElement) => {
+  const canvas = within(canvasElement);
+  await expect(canvas.getByRole("heading", { level: 1, name: "Settings" })).toBeVisible();
+  await expect(canvas.getByRole("link", { name: "Back", hidden: true })).toHaveAttribute("href", "#/account");
+};
+
+export const SettingsLoading: Story = {
+  name: "Settings loading",
+  render: () => inShell("settings", <GateState gate={{ kind: "loading" }} settings onRetry={fn()} />),
+  play: ({ canvasElement }) => settingsHeader(canvasElement),
+};
+
+export const SettingsFailed: Story = {
+  name: "Settings could not load",
+  render: () => inShell("settings", <GateState gate={{ kind: "failed", thing: "your settings" }} settings onRetry={fn()} onSignOut={fn()} />),
+  play: ({ canvasElement }) => settingsHeader(canvasElement),
+};
+
 export const SignedOutSettings: Story = {
   render: () => inShell("settings", <GateState gate={{ kind: "signed-out", page: "settings" }} onRetry={fn()} onSignIn={fn()} />),
 };
