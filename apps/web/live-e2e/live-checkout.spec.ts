@@ -154,6 +154,12 @@ function checkout(publicPhase: "review" | "expired" | "preparing" = "review") {
         return json({ handle, chainId: 100, funding: { ...terms, transactions: [], phase: "review",
           review: state.drift ? { ...review, owner: payer } : review } });
       }
+      if (path.startsWith("/api/live/payment-progress/" + handle + "/")) {
+        expect(method).toBe("POST");
+        expect(path).toMatch(/\/(?:opened|sent)$/);
+        expect(payerOf(req, "live-payment/" + handle)).toBe(payer);
+        return json({ recorded: true });
+      }
       if (path === "/api/live/payment-confirmation/" + handle) {
         expect(method).toBe("POST");
         const by = payerOf(req, "live-payment/" + handle);

@@ -1,5 +1,6 @@
 import { asPayer, livePayerApi, payerSession, payerWrite } from "./live-payer.ts";
 import { requireReleased } from "./return-hold.ts";
+import { openedPayments, recordPaymentStep, requireNoneOnItsWay, secondStorage, type PaymentStep } from "./live-payment-hold.ts";
 import type { UpgradeHold } from "./upgrade-hold.ts";
 import { payerLiveReview, reserveLiveOrder, type LiveOrderQuote, publicLivePayment, reservedPaymentLink } from "./community-live-evidence.ts";
 // Host start and private purchase binding adapted from the v26 live service.
@@ -311,6 +312,18 @@ async function latePayment(
   // that was found leads to its own broadcast, whatever the others would say.
   insist(found || !unanswered, "live_payment_unavailable", 503);
   return found;
+}
+
+/** The second paid storage beside this one, if both were charged after all. */
+async function otherPaid(
+  env: LiveEnv, link: { communityId: string; accountId: string; hostWallet: string; owner: string; order: string },
+  forHost: boolean, now: () => number, reader: LiveStartAdmission,
+) {
+  const { communityId, accountId, hostWallet, owner, order } = link;
+  const scope = [env, communityId, accountId, hostWallet, owner] as const;
+  // A late payment is recorded when it is read. Ask only if a wallet was opened.
+  if ((await openedPayments(env, link, now())).any) await latePayment(...scope, now, reader).catch(() => null);
+  return secondStorage(env, link, order, await releasedOrders(...scope), forHost, now());
 }
 
 // The authenticated binding is the only selector. A pinned purchase survives
@@ -859,10 +872,29 @@ export async function communityLiveApi(
       : releasedOrder(env.MEDIA, link.communityId, link.setupId, link.order, result.tx))
       .catch(() => { throw new CommunityError("live_payment_unavailable", 503); });
     const phase = released ? "released" : result.phase;
+    const second = phase === "ready"
+      ? await otherPaid(env, link, !asPayer(request), now, paidStart).catch(() => undefined) : undefined;
     const body = "tx" in result
-      ? { handle, chainId: 100, phase, tx: result.tx, validUntilMs: result.validUntilMs }
+      ? { handle, chainId: 100, phase, tx: result.tx, validUntilMs: result.validUntilMs, ...(second ? { second } : {}) }
       : { handle, chainId: 100, phase };
     const response = reply(body);
+    response.headers.set("cache-control", "private, no-store");
+    return response;
+  }
+  // The payer's page says that it opens the wallet, and that it got a hash.
+  const progress = /^\/api\/live\/payment-progress\/([a-f0-9]{64})\/(opened|sent)$/.exec(url.pathname);
+  if (progress) {
+    insist(request.method === "POST", "method_not_allowed", 405);
+    insist(!url.search && !request.headers.has("x-live-capture"), "invalid_request", 400);
+    const handle = progress[1]!;
+    const session = await payerWrite(request, env.DB, context, { kind: "live-payment", handle }, now());
+    await requireEmptyPost(request);
+    const host = liveHostWallet(env), owner = env.LIVE_PAID_OWNER;
+    insist(checkout && host && owner, "live_payment_unavailable", 503);
+    const link = await storedPaymentLink(env, context.communityId, host, owner, handle);
+    insist(link, "live_payment_not_found", 404);
+    await recordPaymentStep(env, link, session.wallet.toLowerCase(), progress[2] as PaymentStep, now);
+    const response = reply({ recorded: true });
     response.headers.set("cache-control", "private, no-store");
     return response;
   }
@@ -888,7 +920,9 @@ export async function communityLiveApi(
       const { ports } = await authority();
       const available = () => livePaidWriterMatches(ports.liveTransport, env, owner);
       insist(available(), "live_payment_unavailable", 503);
+      const opened = await openedPayments(env, link, now());
       if (paidStart && await latePayment(env, context.communityId, link.accountId, host, owner, now, paidStart)) return false;
+      requireNoneOnItsWay(opened);
       if (paidStart?.canOffer && !await paidStart.canOffer(binding, order)) return false;
       await requireLiveOffer(env, context.origin);
       if (!await current()) return false;
@@ -897,7 +931,8 @@ export async function communityLiveApi(
     }).catch(error => {
       // These describe public contract prices, the disk and a hold after a return. Keep every other cause private.
       if (error instanceof CommunityError &&
-          ["live_quote_settling", "live_quote_changed", "live_disk_full", "live_disk_unknown", "community_return_broadcasts_held"].includes(error.code)) throw error;
+          ["live_quote_settling", "live_quote_changed", "live_disk_full", "live_disk_unknown", "community_return_broadcasts_held",
+            "live_payment_on_its_way"].includes(error.code)) throw error;
       throw new CommunityError("live_payment_unavailable", 503);
     });
     insist(funding && now() < funding.expiresAtMs, "live_payment_not_found", 404);
@@ -933,7 +968,10 @@ export async function communityLiveApi(
       const released = await releasedOrders(...scope, paidStart);
       // The insert itself refuses beside a known order. Only an expired one needs the chain.
       if (paidStart && !await currentReservedSetup(...scope, now)) {
+        // Read before the chain, so that a payment cannot arrive between the two.
+        const opened = await openedPayments(env, { communityId: context.communityId, accountId: setup.accountId, hostWallet, owner }, now());
         insist(!await latePayment(...scope, now, paidStart), "live_reservation_unavailable", 409);
+        requireNoneOnItsWay(opened);
         await requireLiveOffer(env, context.origin);
       }
       return released;
@@ -959,7 +997,12 @@ export async function communityLiveApi(
     const current = await currentReservedSetup(env, context.communityId, session.account_id, host, owner, now, paidStart)
       .catch(() => { throw new CommunityError("live_payment_unavailable", 503); });
     const setupId = current?.setupId ?? null;
-    let payload: { setupId: string | null } | { sponsorUrl: string } = { setupId };
+    // Why the next price has to wait, and how long.
+    const heldUntilMs = setupId ? undefined : (await openedPayments(env, {
+      communityId: context.communityId, accountId: session.account_id, hostWallet: host, owner,
+    }, now()).catch(() => { throw new CommunityError("live_payment_unavailable", 503); })).heldUntilMs;
+    let payload: { setupId: string | null; heldUntilMs?: number } | { sponsorUrl: string } =
+      { setupId, ...(heldUntilMs ? { heldUntilMs } : {}) };
     if (shareRead) {
       insist(setupId && setupId === shareRead[1], "live_payment_not_found", 404);
       // Only recover a previously issued handle. Never mint a pointer on GET.

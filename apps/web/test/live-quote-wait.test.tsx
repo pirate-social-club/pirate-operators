@@ -65,6 +65,8 @@ function start(view: () => JSX.Element, script: Record<string, Reply[]>) {
     [reservePath]: [200, { reserved: true }],
     ["POST /api/live/payment-confirmation/" + handle]: [200, { handle, chainId: 100, phase: "waiting" }],
     "GET /api/live/active": [200, { active: null }],
+    ["POST /api/live/payment-progress/" + handle + "/opened"]: [200, { recorded: true }],
+    ["POST /api/live/payment-progress/" + handle + "/sent"]: [200, { recorded: true }],
   };
   vi.stubGlobal("fetch", async (path: string, init: RequestInit = {}) => {
     const key = (init.method ?? "GET") + " " + path;

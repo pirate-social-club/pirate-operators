@@ -1,3 +1,4 @@
+import { LIVE_LAST_MOMENT_MS } from "../../../../packages/community/live.ts";
 import { sponsorReview, type MountedFunding } from "./live-storage-review.ts";
 
 // Only the selected direct provider. No discovery, transport or session access.
@@ -20,6 +21,10 @@ export interface WalletOptions {
   current(): boolean;
   visible(): boolean;
   canSubmit?(): boolean;
+  /** Tells the service that a purchase is about to be asked of the wallet. */
+  opening?(signal: AbortSignal): Promise<void>;
+  /** The wallet sent the purchase, even if this page has stopped waiting for it. */
+  sent?(): void;
   signal: AbortSignal;
 }
 
@@ -29,7 +34,7 @@ type Estimate = { state: "estimate"; action: Action; feeWei: bigint; validUntilM
 type Submission = { state: "pending" | "unknown"; action: Action; hash?: string };
 type Block = "cancelled" | "hidden" | "stale" | "expired" | "changed" | "check_required" |
   "account" | "chain" | "not_eoa" | "token_balance" | "allowance" | "gas_balance" |
-  "unavailable" | "rejected" | "approval_failed" | "settling" | "price_changed" | "disk_full" | "disk_unknown" | "live_held";
+  "unavailable" | "rejected" | "approval_failed" | "approval_replaced" | "ending" | "on_its_way" | "settling" | "price_changed" | "disk_full" | "disk_unknown" | "live_held";
 
 export type WalletResult = Estimate | Submission |
   { state: "purchase_mined" | "purchase_failed"; hash: string } |
@@ -68,7 +73,35 @@ function tokenAmount(value: unknown) {
   return BigInt(value);
 }
 
+/** For how long nothing may be on its way before an approval counts as gone. */
+const GONE_MS = 30_000;
+/**
+ * An approval without a receipt may have been replaced in the wallet, by a faster
+ * one or by a cancellation. A faster one sets the allowance, which is read on its
+ * own. This tells the rest: the network does not know this approval, and nothing
+ * else of the account is on its way. Anything unclear means that it still waits.
+ */
+export function approvalGone(payer: string) {
+  let since: number | undefined;
+  return async (hash: string, read: (method: string, params: unknown[]) => Promise<unknown>) => {
+    let gone = false;
+    try {
+      const latest = quantity(await read("eth_getTransactionCount", [payer, "latest"]));
+      gone = await read("eth_getTransactionByHash", [hash]) === null &&
+        quantity(await read("eth_getTransactionCount", [payer, "pending"])) === latest;
+    } catch (error) {
+      if (error instanceof Stop && error.state !== "unavailable") throw error;
+    }
+    if (!gone) since = undefined;
+    else since ??= Date.now();
+    return since !== undefined && Date.now() - since >= GONE_MS;
+  };
+}
+
 function addressWord(address: string) { return address.slice(2).padStart(64, "0"); }
+function transactionHash(value: unknown): value is string {
+  return typeof value === "string" && /^0x(?!0{64}$)[a-f0-9]{64}$/i.test(value);
+}
 function sameAddress(value: unknown, expected: string) {
   return typeof value === "string" && value.toLowerCase() === expected;
 }
@@ -84,6 +117,7 @@ class ProviderFailure {
 export function createLiveStorageWallet(options: WalletOptions) {
   const { provider, current, visible, readCurrent } = options;
   const payer = options.payer.toLowerCase();
+  const gone = approvalGone(payer);
   const lifetime = new AbortController();
   const signal = AbortSignal.any([lifetime.signal, options.signal]);
   let pin: ReturnType<typeof project> | undefined;
@@ -106,7 +140,9 @@ export function createLiveStorageWallet(options: WalletOptions) {
     const action = intent === "check" || intent === "connect" ? undefined : intent;
     if (action && previous?.action !== action) return { state: "check_required" };
     busy = true;
-    const deadline = Math.min(expiresAtMs, action && previous ? previous.validUntilMs : Date.now() + 60000);
+    // Nothing new begins in the last moments. A request already open goes on.
+    const last = intent === "connect" ? expiresAtMs : expiresAtMs - LIVE_LAST_MOMENT_MS;
+    const deadline = Math.min(last, action && previous ? previous.validUntilMs : Date.now() + 60000);
     const timer = new AbortController();
     const active = AbortSignal.any([signal, timer.signal]);
     let timeout = setTimeout(() => timer.abort(), Math.max(0, deadline - Date.now()));
@@ -121,6 +157,7 @@ export function createLiveStorageWallet(options: WalletOptions) {
       // has the request, keep listening for its reply.
       if (action && !dispatched && options.canSubmit?.() === false) throw new Stop("check_required");
       if (Date.now() >= expiresAtMs) throw new Stop("expired");
+      if (!dispatched && Date.now() >= last) throw new Stop("ending");
       if (timer.signal.aborted || (!dispatched && Date.now() >= deadline))
         throw new Stop(action ? "check_required" : "unavailable");
     }
@@ -143,17 +180,24 @@ export function createLiveStorageWallet(options: WalletOptions) {
       }
     }
 
-    async function refresh() {
-      // Every refresh precedes a dispatch, so each refusal leaves nothing pending.
-      const fresh = await wait(() => readCurrent(active)).catch((error: unknown) => {
+    // Every question to the service precedes a dispatch, so each refusal leaves
+    // nothing pending.
+    function service<T>(ask: () => Promise<T>) {
+      return wait(ask).catch((error: unknown) => {
         const code = error && typeof error === "object" && "code" in error ? error.code : undefined;
         if (code === "live_quote_settling") throw new Stop("settling");
         if (code === "live_quote_changed") throw new Stop("price_changed");
         if (code === "live_disk_full") throw new Stop("disk_full");
         if (code === "community_return_broadcasts_held") throw new Stop("live_held");
         if (code === "live_disk_unknown") throw new Stop("disk_unknown");
+        if (code === "live_payment_on_its_way") throw new Stop("on_its_way");
+        if (code === "live_price_ending") throw new Stop("ending");
         throw error;
       });
+    }
+
+    async function refresh() {
+      const fresh = await service(() => readCurrent(active));
       try {
         if (project(fresh, payer).key !== key) throw new Stop("changed");
       } catch { throw new Stop("changed"); }
@@ -168,7 +212,13 @@ export function createLiveStorageWallet(options: WalletOptions) {
           timeout = setTimeout(() => timer.abort(), Math.max(0, expiresAtMs - Date.now()));
           dispatched = true;
         }
-        try { return await provider.request({ method, params }); }
+        try {
+          const answer = provider.request({ method, params });
+          // Also when the payer confirms after this page has stopped waiting.
+          if (dispatched && action === "buy")
+            void answer.then(hash => { if (transactionHash(hash)) options.sent?.(); }).catch(() => {});
+          return await answer;
+        }
         catch (error) { throw new ProviderFailure(error); }
       });
     }
@@ -180,13 +230,15 @@ export function createLiveStorageWallet(options: WalletOptions) {
       if (await rpc("eth_getCode", [payer, "latest"]) !== "0x") throw new Stop("not_eoa");
     }
 
+    const read = async (data: string) =>
+      tokenAmount(await rpc("eth_call", [{ to: requests.token, data }, "latest"]));
+    const allowed = () => read("0xdd62ed3e" + addressWord(payer) + addressWord(requests.postage));
+
     async function funds(): Promise<{ next: Action; replaces?: bigint }> {
-      const { token, postage, total } = requests;
-      const read = async (data: string) =>
-        tokenAmount(await rpc("eth_call", [{ to: token, data }, "latest"]));
+      const { total } = requests;
       const balance = await read("0x70a08231" + addressWord(payer));
       if (balance < BigInt(total)) throw new Stop("token_balance");
-      const allowance = await read("0xdd62ed3e" + addressWord(payer) + addressWord(postage));
+      const allowance = await allowed();
       if (allowance === BigInt(total)) return { next: "buy" };
       // An approval already sent for this order is never followed by another.
       if (approvalHash) throw new Stop("allowance");
@@ -204,11 +256,19 @@ export function createLiveStorageWallet(options: WalletOptions) {
 
       if (approvalHash) {
         const receipt = await rpc("eth_getTransactionReceipt", [approvalHash]);
-        if (receipt === null) return { state: "pending", action: "approve", hash: approvalHash };
-        const r = receipt as Record<string, unknown> | undefined;
-        if (!r || r.transactionHash !== approvalHash || !sameAddress(r.from, payer) ||
-            !sameAddress(r.to, requests.token)) throw new Stop("unavailable");
-        if (r.status !== "0x1") throw new Stop("approval_failed");
+        if (receipt === null) {
+          // A faster approval has another hash. The exact amount is what counts,
+          // and it is read again before the purchase.
+          if (await allowed() !== BigInt(requests.total)) {
+            if (await gone(approvalHash, rpc)) throw new Stop("approval_replaced");
+            return { state: "pending", action: "approve", hash: approvalHash };
+          }
+        } else {
+          const r = receipt as Record<string, unknown> | undefined;
+          if (!r || r.transactionHash !== approvalHash || !sameAddress(r.from, payer) ||
+              !sameAddress(r.to, requests.token)) throw new Stop("unavailable");
+          if (r.status !== "0x1") throw new Stop("approval_failed");
+        }
       }
 
       const { next, replaces } = await funds();
@@ -235,6 +295,7 @@ export function createLiveStorageWallet(options: WalletOptions) {
       // The displayed fee is an estimate. The click checks the current cost
       // against the balance, and the wallet asks the payer to confirm it.
       if (!previous) throw new Stop("check_required");
+      if (action === "buy" && options.opening) await service(() => options.opening!(active));
       await refresh();
       await identity();
       const latest = await funds();
@@ -243,7 +304,7 @@ export function createLiveStorageWallet(options: WalletOptions) {
 
       const hash = await rpc("eth_sendTransaction", [tx()]);
       guard();
-      if (typeof hash !== "string" || !/^0x(?!0{64}$)[a-f0-9]{64}$/i.test(hash) ||
+      if (!transactionHash(hash) ||
           hash.toLowerCase() === approvalHash) throw new Stop("unavailable");
       const pending = { state: "pending", action, hash: hash.toLowerCase() } as const;
       if (action === "approve") approvalHash = pending.hash;

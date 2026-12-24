@@ -55,8 +55,12 @@ function fixture() {
   const sends: string[] = [];
   const data: string[] = [];
   const receipts: unknown[] = [];
+  /** What the service was told, and how many requests the wallet had by then. */
+  const told: [string, number][] = [];
   const state = {
     allowance: 0n, mined: 0, batch: false as boolean | "unreadable", receipt: null as unknown, chain: "0x64", busy: false, fault: "",
+    /** What the network knows of a transaction, and the count of the final block. */
+    known: null as unknown, final: 0, refuse: "",
     onRead: () => {},
     connect: (): Promise<unknown> | unknown => [payer],
     reply: (to: string): unknown => to === token ? approval : purchase,
@@ -91,6 +95,11 @@ function fixture() {
       reviewed, payer: payer.toUpperCase(), signal: new AbortController().signal,
       visible: () => true, current: () => true,
       async readCurrent() { state.onRead(); return reviewed; },
+      async opening() {
+        if (state.refuse) throw { code: state.refuse };
+        told.push(["opened", sends.length]);
+      },
+      sent() { told.push(["sent", sends.length]); },
       provider: {
         async request({ method, params }) {
           switch (method) {
@@ -111,7 +120,9 @@ function fixture() {
             case "eth_gasPrice":
             case "eth_getBalance": return "0x1";
             // Every request counts as on its way until a test says otherwise.
+            case "eth_getTransactionByHash": return state.known;
             case "eth_getTransactionCount":
+              if (params![1] === "finalized") return "0x" + state.final.toString(16);
               return "0x" + (params![1] === "pending" ? Math.max(sends.length, state.mined) : state.mined).toString(16);
             case "eth_getTransactionReceipt":
               receipts.push(params![0]);
@@ -128,7 +139,7 @@ function fixture() {
       },
     }, browser);
   }
-  return { tab, browser, state, sends, data, receipts, locks, records };
+  return { tab, browser, state, sends, data, receipts, told, locks, records };
 }
 
 function estimate(result: WalletResult, action: string) {
@@ -176,9 +187,9 @@ test("a wallet prompt outliving its estimate can settle before the quote expires
   state.receipt = receipt;
   state.allowance = total;
   estimate(await wallet.check(), "buy");
-  t.mock.timers.tick(40_000);
+  t.mock.timers.tick(20_000);
   state.reply = () => {
-    t.mock.timers.tick(16_000);
+    t.mock.timers.tick(36_000);
     return purchase;
   };
   assert.deepEqual(await wallet.buy(), { state: "unknown", action: "buy" });
@@ -255,18 +266,18 @@ test("a new tab checks the pinned receipt, exact allowance and a separate buy cl
   await first.check();
   assert.deepEqual(await first.approve(), { state: "pending", action: "approve", hash: approval });
   assert.deepEqual([...records], [[slot, "approve:" + approval]]);
-  state.allowance = total;
   const remounted = review();
   remounted.handle = "8".repeat(64);
   const next = tab(remounted);
   assert.deepEqual(await next.check(), { state: "pending", action: "approve", hash: approval });
   assert.deepEqual(receipts, [approval]);
   state.receipt = receipt;
+  state.allowance = total;
   await next.buy();
   assert.deepEqual(sends, [token]);
   estimate(await next.check(), "buy");
-  state.receipt = null;
-  assert.equal((await next.buy()).state, "pending");
+  state.allowance = 0n;
+  assert.equal((await next.buy()).state, "allowance");
   assert.deepEqual(sends, [token]);
   state.receipt = receipt;
   estimate(await next.check(), "buy");
@@ -575,4 +586,118 @@ test("an approval confirmed after the page was left is used, not asked for again
   estimate(await next.check(), "buy");
   assert.equal((await next.buy()).state, "pending");
   assert.deepEqual(sends, [token, postage]);
+});
+
+// How a transaction that was replaced in the wallet could go wrong, written first:
+// 1. A faster approval is mined under another hash and the payer waits for good,
+//    in the same page or after a reload.
+// 2. A cancelled approval does the same, or leads to a second approval.
+// 3. An approval that only waits is called cancelled.
+// 4. A cancelled payment is waited for, or a payment that may still arrive is
+//    called failed, and somebody pays again.
+for (const reload of [false, true])
+  test("an approval made faster in the wallet goes on " + (reload ? "after a reload" : "in the same page"), async () => {
+    const { tab, state, sends } = fixture();
+    const first = tab();
+    await first.check();
+    await first.approve();
+    assert.equal((await first.check()).state, "pending");
+    // The faster one was mined. The first hash never gets a receipt.
+    state.mined = 1;
+    state.allowance = total;
+    const wallet = reload ? tab() : first;
+    estimate(await wallet.check(), "buy");
+    assert.deepEqual(await wallet.buy(), { state: "pending", action: "buy", hash: purchase });
+    assert.deepEqual(sends, [token, postage]);
+  });
+
+test("an approval cancelled in the wallet ends the wait and is never sent again", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  for (const reload of [false, true]) {
+    const { tab, state, sends } = fixture();
+    const long = review();
+    long.funding.expiresAtMs += 480_000;
+    const first = tab(long);
+    await first.check();
+    await first.approve();
+    const wallet = reload ? tab(long) : first;
+    const waits = async (label: string, ms: number) => {
+      assert.equal((await wallet.check()).state, "pending", label);
+      t.mock.timers.tick(ms);
+    };
+    state.known = { hash: approval, from: payer, nonce: "0x0" };
+    state.mined = 1;
+    await waits("the network knows it", 31_000);
+    state.known = null;
+    state.mined = 0;
+    await waits("something of the account is on its way", 31_000);
+    state.mined = 1;
+    // One reading may come from a node that has not heard of it yet.
+    await waits("nothing is on its way", 29_999);
+    await waits("not for long enough", 1);
+    assert.equal((await wallet.check()).state, "approval_replaced");
+    assert.equal((await wallet.approve()).state, "check_required");
+    assert.deepEqual(sends, [token]);
+  }
+});
+
+test("a payment replaced in the wallet has failed only once a final block shows it", async () => {
+  const { tab, state, sends, records } = fixture();
+  state.allowance = total;
+  const first = tab();
+  await first.check();
+  await first.buy();
+  // The page reads the number of the payment while the network still knows it.
+  state.known = { hash: purchase, from: payer, nonce: "0x4" };
+  const sent = { state: "pending", action: "buy", hash: purchase };
+  assert.deepEqual(await tab().check(), sent);
+  state.known = null;
+  state.mined = 5;
+  state.final = 4;
+  assert.deepEqual(await tab().check(), sent, "another took its place, but not finally");
+  state.final = 5;
+  // A faster payment of the same order bought it. The service finds that one.
+  state.batch = true;
+  assert.deepEqual(await tab().check(), sent);
+  state.batch = "unreadable";
+  assert.deepEqual(await tab().check(), sent);
+  state.batch = false;
+  assert.deepEqual(await tab().check(), { state: "purchase_failed", hash: purchase });
+  assert.equal(records.get(slot), "buy:" + purchase, "and it is never offered again here");
+  assert.deepEqual(sends, [postage]);
+
+  // Without its number nobody can say so.
+  records.delete(slot + ".number");
+  assert.deepEqual(await tab().check(), sent);
+});
+
+test("the service hears of a payment before the wallet does, and a refusal opens nothing", async () => {
+  const { tab, state, sends, told } = fixture();
+  const wallet = tab();
+  await wallet.check();
+  await wallet.approve();
+  assert.deepEqual(told, [], "an approval pays nothing");
+  state.receipt = receipt;
+  state.allowance = total;
+  for (const [refuse, expected] of [["live_price_ending", "ending"], ["live_payment_on_its_way", "on_its_way"], ["lost", "unavailable"]] as const) {
+    state.refuse = refuse;
+    await wallet.check();
+    assert.equal((await wallet.buy()).state, expected);
+  }
+  assert.deepEqual(sends, [token]);
+  state.refuse = "";
+  await wallet.check();
+  // The page stops waiting, and the payer confirms in the wallet afterwards.
+  let confirm!: (hash: string) => void;
+  let opened!: () => void;
+  const open = new Promise<void>(resolve => { opened = resolve; });
+  state.reply = () => new Promise<string>(resolve => { confirm = resolve; opened(); });
+  const buying = wallet.buy();
+  await open;
+  assert.deepEqual(told, [["opened", 1]]);
+  wallet.cancel();
+  assert.equal((await buying).state, "unknown");
+  confirm(purchase);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(told, [["opened", 1], ["sent", 2]]);
 });

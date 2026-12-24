@@ -1405,7 +1405,8 @@ function privateKaraokePath(path: string) {
 /** Everything from the invitation to the proof of payment. */
 function livePaymentPath(method: string, path: string) {
   if (path.startsWith("/api/live/payer/")) return true;
-  if (method === "POST") return path.startsWith("/api/live/setup") || path.startsWith("/api/live/payment-confirmation/");
+  if (method === "POST") return path.startsWith("/api/live/setup") || path.startsWith("/api/live/payment-confirmation/") ||
+    path.startsWith("/api/live/payment-progress/");
   return method === "GET" && (
     /^\/api\/live\/setup\/[a-f0-9-]{36}(?:\/payment-link)?$/.test(path) ||
     path === "/api/live/reserved-setup" ||

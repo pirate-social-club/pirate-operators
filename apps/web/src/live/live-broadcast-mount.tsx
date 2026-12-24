@@ -7,8 +7,9 @@ import { LiveTitle } from "../media/live-title.tsx";
 import { createPhoneLayout } from "../media/reference/src/features/shell/composing-surface.tsx";
 import { TransactionLink } from "../media/live-storage-payment.tsx";
 import { browserLivePorts } from "../media/live-host-ports.ts";
-import { CheckoutUnavailable, diskFull, diskUnknown, liveCheckout, liveHeld, networkUnconfirmed, networkWait } from "./live-checkout.ts";
+import { CheckoutUnavailable, diskFull, diskUnknown, liveCheckout, liveHeld, networkUnconfirmed, networkWait, waitOver } from "./live-checkout.ts";
 import { liveStatusLocale } from "../live-status-locale.ts";
+import { message } from "../locale.ts";
 import { livePayerCatalog } from "./live-payer-locale.ts";
 import { CopyLink, LiveOrder, PayFrame } from "./live-payment-status.tsx";
 
@@ -103,6 +104,17 @@ function PaidLiveHost(props: HostProps) {
   const [invitation, setInvitation] = createSignal<string>();
   const [reservation, setReservation] = createSignal<Reservation>();
   const [capture, setCapture] = createSignal<Capture>();
+  /** An earlier payment may still arrive, so the next price has to wait. */
+  const [heldUntil, setHeldUntil] = createSignal<number>();
+  createEffect(heldUntil, until => {
+    if (!until) return;
+    const over = setTimeout(() => setHeldUntil(undefined), Math.max(0, until - Date.now()));
+    return () => clearTimeout(over);
+  });
+  const heldNotice = () => {
+    const until = heldUntil();
+    return until ? message(words, "earlierPayment", { time: waitOver(until) }) : "";
+  };
   let creation: { title: string; requestId: string } | undefined;
   onCleanup(() => lifetime.abort());
 
@@ -134,7 +146,7 @@ function PaidLiveHost(props: HostProps) {
       setCapture({active});
       return;
     }
-    const setup = await client.reserved();
+    const setup = await client.reserved(until => setHeldUntil(until));
     if (setup) {
       const handle = await client.paymentLink(setup, false).catch((e: unknown) => {
         // A reservation can exist before its host issues the public link.
@@ -229,7 +241,7 @@ function PaidLiveHost(props: HostProps) {
       }} />;
   }
 
-  const notices = () => [releaseNotice(), captureNotice()].filter(Boolean);
+  const notices = () => [releaseNotice(), heldNotice(), captureNotice()].filter(Boolean);
   // A released order stays known until the server has been asked again.
   const unread = () => !busy() && (!loaded() || !!reservation());
   return <Show when={capture()} keyed fallback={<Show when={paying()} keyed fallback={
@@ -250,6 +262,7 @@ function PaidLiveHost(props: HostProps) {
           screen={{ title: words.whoPays, detail: words.invite, rows: [[words.stream, title().trim()]],
             button: signedOut() && props.signIn ? { label: words.signIn, press: props.signIn } : undefined }}
           extra={<>
+            <Show when={heldNotice()}><p class="text-center text-muted-foreground">{heldNotice()}</p></Show>
             <Show when={captureNotice()}><p class="text-center text-muted-foreground">{captureNotice()}</p></Show>
             <CopyLink route="live-invite" handle={invite()}
               words={{ copy: words.copyLink, copied: words.copied, field: words.inviteLink }} />

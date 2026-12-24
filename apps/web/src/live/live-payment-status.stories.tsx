@@ -158,7 +158,7 @@ function RecordedPurchase(props: { failFirstRead?: boolean; failVerification?: b
   const funding = quote("preparing");
   let attempts = 0;
   return <HostOrder client={{
-    create: unexpected, reserve: unexpected, reserved: unexpected, paymentLink: unexpected, review: unexpected,
+    create: unexpected, reserve: unexpected, reserved: unexpected, paymentLink: unexpected, review: unexpected, progress: unexpected,
     status: async () => {
       if (props.failFirstRead && attempts++ === 0) throw new Error("Order unavailable");
       return { funding, view: sponsorReview(funding).view };
@@ -175,7 +175,7 @@ function RecordedPurchase(props: { failFirstRead?: boolean; failVerification?: b
 function openOrder(): LiveCheckout {
   const funding = quote("review");
   return {
-    create: unexpected, reserve: unexpected, reserved: unexpected, paymentLink: unexpected, review: unexpected,
+    create: unexpected, reserve: unexpected, reserved: unexpected, paymentLink: unexpected, review: unexpected, progress: unexpected,
     status: async () => ({ funding, view: sponsorReview(funding).view }),
     confirm: async () => ({ phase: "waiting" }),
   };
