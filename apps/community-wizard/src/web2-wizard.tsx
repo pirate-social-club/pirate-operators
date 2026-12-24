@@ -1688,9 +1688,10 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     const registration = operations("registration")[0];
     // Installing registers at once, so neither starts unless the registrar is
     // known to be open. The page only reads state here, and goes on when it is.
+    // While it opens, the site can already be installed, and registers after it.
     // Once there is a registration, installing again does not need the registrar.
     const registrarWait: Stage | undefined =
-      registration || v.registrationService === "open"
+      registration || v.registrationService === "open" || v.registrationService === "opening"
         ? undefined
         : {
             page: "wait",

@@ -1,5 +1,6 @@
 import { test, expect, type BrowserContext } from "@playwright/test";
-import { readFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { hostedWizardFixture } from "../../../test/fixtures/web2-hosted-wizard.ts";
 import { setupLayoutProblems } from "./setup-layout.ts";
@@ -96,6 +97,19 @@ test("the page waits for a closed registrar and continues without the owner", as
     await tick();
     await expect(page.getByText("Reconnecting. Your setup is saved.", { exact: true })).toBeVisible();
     await expect(waiting).toBeVisible();
+    // The operator's program has compared and is opening: approval 2 is offered,
+    // and withdrawn again if it does not open in time.
+    const { enrollmentId } = JSON.parse(await readFile(f.journal, "utf8")).prepared;
+    const compared = (age: number) => writeFile(join(f.directory, "web2-operator-comparison.json"), JSON.stringify({
+      schema: "pirate.web2-operator-comparison/1", enrollmentId, comparedAt: Math.floor(Date.now() / 1000) - age }), { mode: 0o600 });
+    await compared(0);
+    await tick();
+    await expect(heading("Install on this server")).toBeVisible();
+    await expect(approve).toBeEnabled();
+    await compared(600);
+    await tick();
+    await expect(waiting).toBeVisible();
+    await expect(approve).toHaveCount(0);
     f.openRegistrar();
     await tick();
     await expect(heading("Install on this server")).toBeVisible();

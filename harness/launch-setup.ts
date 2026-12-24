@@ -133,6 +133,13 @@ export async function runSetup(file: string, lookFile: string, given: Ports) {
         ports.guard(at("request"), review, openedAtMs + GUARD_AFTER_MS, join(attempt, "guard.log"));
         say("Opening registration. If this program ends, a second process closes it within a few minutes, while this computer " +
           'is on and online. By hand: node harness/enrollment-origin-cli.ts disarm "' + at("request") + '" ' + review);
+        // The comparison has passed, so the owner can give approval 2 while the service opens.
+        // Nothing waits for this: without it the page offers approval 2 after the opening.
+        const { binding } = object(await read(join(journal, "preview.json")));
+        void part("compared", async () => {
+          const row = await ports.host(early, "compared", undefined, String(object(binding).enrollmentId));
+          check(row.told === true);
+        }).catch(() => say("The server did not hear that the comparison passed. The owner can give approval 2 when registration is open."));
         const opened = await part("open", () => window.origin("arm-service", held && (() => held!.arm(review))));
         check(opened.phase === "armed" && opened.review === review);
         say("Registration is open. The owner can give approval 2.");
