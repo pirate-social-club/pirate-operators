@@ -1,0 +1,97 @@
+name: probe-live-one-server
+on:
+  push:
+    branches: ["probe/live-one-server-4-20261224"]
+permissions:
+  contents: read
+jobs:
+  root:
+    strategy:
+      fail-fast: false
+      matrix:
+        tests:
+          - test/web2-live-writer-beside-site.test.ts test/web2-live-writer-key-copy.test.ts test/linux-public-ingress.test.ts test/video-capacity.test.ts test/community-socket-restart.test.ts test/community-release-drain.test.ts test/web2-live-paid-policy.test.ts test/web2-host-agent.test.ts
+          - test/web2-host-setup.test.ts test/web2-host-setup-attended.test.ts test/web2-host-setup-hns.test.ts
+          - test/web2-host-setup-ens.test.ts test/web2-host-setup-ens-name.test.ts test/web2-host-setup-owner.test.ts test/web2-host-setup-release.test.ts test/web2-host-setup-return.test.ts test/web2-host-setup-space.test.ts test/web2-host-setup-timing.test.ts test/web2-host-setup-writers.test.ts
+          - test/community-live-api.test.ts test/community-copy.test.ts test/operator-tools.test.ts test/managed-worker-bundle-pins.test.ts test/community-live-expired-orders.test.ts test/community-live-paid-order.test.ts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            apps/web/package-lock.json
+            apps/community-wizard/package-lock.json
+      - uses: foundry-rs/foundry-toolchain@v1
+        with: { version: v1.9.0 }
+      - run: |
+          npm ci --ignore-scripts & a=$!
+          npm ci --ignore-scripts --prefix apps/web & b=$!
+          npm ci --ignore-scripts --prefix apps/community-wizard & c=$!
+          wait $a; wait $b; wait $c
+          forge build
+          npm run build --prefix apps/community-wizard
+          harness/ci/install-caddy.sh
+          sudo apt-get update -q
+          sudo apt-get install -qy ffmpeg
+      - env: { TEST_SHARD: 1/1 }
+        run: |
+          sudo --preserve-env=PATH,HOME,TEST_SHARD,PIRATE_CADDY_BINARY,PIRATE_CADDY_SHA256 unshare --net bash -c '
+            set -euo pipefail
+            ip link set lo up
+            TMPDIR="$(mktemp -d)"
+            PIRATE_TEST_RUN_PARENT="$(mktemp -d /run/pirate-root-tests.XXXXXXXX)"
+            export TMPDIR PIRATE_TEST_RUN_PARENT
+            node --require=./harness/ci/miniflare-sync-wait.cjs --test --test-concurrency=2 ${{ matrix.tests }}
+          '
+  types:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: "24" }
+      - run: |
+          npm ci --ignore-scripts & a=$!
+          npm ci --ignore-scripts --prefix apps/web & b=$!
+          npm ci --ignore-scripts --prefix apps/community-wizard & c=$!
+          wait $a; wait $b; wait $c
+          npm run typecheck
+          npm run typecheck --prefix apps/web
+          cd apps/community-wizard && node_modules/.bin/tsc --noEmit
+  writer:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: "24.18.1" }
+      - run: |
+          sudo apt-get update -q && sudo apt-get install -qy bubblewrap nftables
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          harness/ci/install-caddy.sh
+          curl --fail --location --silent --output "$RUNNER_TEMP/bee" https://github.com/ethersphere/bee/releases/download/v2.8.5/bee-linux-amd64
+          chmod 755 "$RUNNER_TEMP/bee"
+          cp "$(command -v node)" "$RUNNER_TEMP/node"
+      - run: |
+          deploy/bee-writer/run-installer-offline.sh "$RUNNER_TEMP/node" "$PIRATE_CADDY_BINARY" "$RUNNER_TEMP/bee"
+          deploy/bee-writer/run-offline.sh "$RUNNER_TEMP/node"
+  updates:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: "24" }
+      - run: |
+          set -euo pipefail
+          npm ci --ignore-scripts
+          sudo apt-get update -q
+          sudo NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends needrestart
+          sudo env PIRATE_TEST_SYSTEM_UPDATES=1 "$(command -v node)" --test --test-reporter=tap test/web2-system-updates.test.ts | tee "$RUNNER_TEMP/updates.tap"
+          grep -qx '# skipped 0' "$RUNNER_TEMP/updates.tap"
