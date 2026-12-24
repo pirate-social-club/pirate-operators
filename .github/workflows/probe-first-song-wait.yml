@@ -1,0 +1,96 @@
+name: probe-first-song-wait
+on:
+  push:
+    branches: ['probe/first-song-wait-*-20261224']
+permissions:
+  contents: read
+jobs:
+  root:
+    strategy:
+      fail-fast: false
+      matrix:
+        tests:
+          - '--test-name-pattern="posted after the copy" test/feed-past-lost-posts.test.ts'
+          - '--test-name-pattern="copy knows" test/feed-past-lost-posts.test.ts'
+          - '--test-name-pattern="new bucket" test/feed-past-lost-posts.test.ts'
+          - '--test-name-pattern="second return" test/feed-past-lost-posts.test.ts'
+          - test/community-early-pins.test.ts test/community-return.test.ts test/linux-community-publication-pins.test.ts test/linux-community-release-bootstrap.test.ts
+          - '--test-name-pattern="bucket is gone ends: lost$" test/replaced-posts-table.test.ts'
+          - '--test-name-pattern="stopped before its last send" test/replaced-posts-table.test.ts'
+          - '--test-name-pattern="under an earlier permission" test/replaced-posts-table.test.ts'
+          - '--test-name-pattern="bucket is gone ends: never sent" test/replaced-posts-table.test.ts'
+          - '--test-name-pattern="on the chain already" test/replaced-posts-table.test.ts'
+          - '--test-name-pattern="sound alone" test/replaced-posts-table.test.ts'
+          - '--test-name-pattern="a signed song whose" test/replaced-posts-table.test.ts'
+          - '--test-name-pattern="a song that" test/replaced-posts-table.test.ts'
+          - '--test-name-pattern="a post whose nonce" test/replaced-posts-table.test.ts'
+          - '--test-name-pattern="a refused post of earlier" test/replaced-posts-table.test.ts'
+          - test/community-storage-replaced.test.ts test/managed-worker-bundle-pins.test.ts test/linux-community-pin-timing.test.ts
+          - test/public-*index*.test.ts test/public-song-feed-reuse.test.ts test/first-song-driver.test.ts test/web2-first-song.test.ts
+          - test/dance-*projection*.test.ts test/media-feed-read-budget.test.ts
+          - '--test-name-pattern="and then refused, comes" test/replaced-posts-table.test.ts'
+          - '--test-name-pattern="knows only a refused removal" test/replaced-posts-table.test.ts'
+          - '--test-name-pattern="a removal that the" test/replaced-posts-table.test.ts'
+          - '--test-name-pattern="not recorded when its block went" test/replaced-posts-table.test.ts'
+          - '--test-name-pattern="a video that" test/replaced-posts-table.test.ts'
+          - test/community-video-publication.test.ts test/video-*.test.ts test/community-media*.test.ts
+          - test/lost-song-across-revisions.test.ts test/outdated-posts-edges.test.ts test/public-clips-across-revisions.test.ts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            apps/web/package-lock.json
+            apps/community-wizard/package-lock.json
+      - uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.9.0
+      - run: |
+          npm ci --ignore-scripts & a=$!
+          npm ci --ignore-scripts --prefix apps/web & b=$!
+          npm ci --ignore-scripts --prefix apps/community-wizard & c=$!
+          wait $a; wait $b; wait $c
+          forge build
+          npm run build --prefix apps/community-wizard
+          harness/ci/install-caddy.sh
+          harness/ci/install-ci-deps.sh resolve-keys --profile ffmpeg
+      - run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy ffmpeg
+      - env:
+          TEST_SHARD: 1/1
+        run: |
+          sudo --preserve-env=PATH,HOME,TEST_SHARD,PIRATE_CADDY_BINARY,PIRATE_CADDY_SHA256 unshare --net bash -c '
+            set -euo pipefail
+            ip link set lo up
+            TMPDIR="$(mktemp -d)"
+            PIRATE_TEST_RUN_PARENT="$(mktemp -d /run/pirate-root-tests.XXXXXXXX)"
+            export TMPDIR PIRATE_TEST_RUN_PARENT
+            node --require=./harness/ci/miniflare-sync-wait.cjs --test --test-concurrency=2 ${{ matrix.tests }}
+          '
+  types:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - run: |
+          npm ci --ignore-scripts & a=$!
+          npm ci --ignore-scripts --prefix apps/web & b=$!
+          npm ci --ignore-scripts --prefix apps/community-wizard & c=$!
+          wait $a; wait $b; wait $c
+          npx tsc --noEmit
+          cd apps/community-wizard
+          node_modules/.bin/tsc --noEmit
+          cd ../web
+          npm run typecheck
+          node --test test/readable-error.test.ts
