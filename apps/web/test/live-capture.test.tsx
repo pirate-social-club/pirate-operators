@@ -268,9 +268,9 @@ test("conflict during finalization cannot start a recovery pass in this or the n
   assert.deepEqual(f.sent.map(x => x.path), ["init.m4s", segment, "live.m3u8", "live.m3u8"]);
 });
 
-test("terminal headers stop the capture even when the response body stalls", async () => {
+for (const status of [409, 507]) test(`a ${status} stops the capture at once, even when the response body stalls`, async () => {
   const f = await httpCapture(path => path === segment
-    ? new Response(new ReadableStream(), { status: 409 }) : Response.json({ received: true }));
+    ? new Response(new ReadableStream(), { status }) : Response.json({ received: true }));
   await f.publish();
   await vi.advanceTimersByTimeAsync(0);
   assert.equal(f.failed.mock.calls.length, 1);

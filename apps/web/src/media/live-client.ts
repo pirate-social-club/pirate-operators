@@ -27,6 +27,9 @@ async function within<T>(ms: number, run: (signal: AbortSignal) => Promise<T>, o
   }
 }
 
+/** The server has no room for more of this recording. */
+export const LIVE_DISK_FULL = 507;
+
 /** A definitive refusal of this PUT, even if the response body is unreadable. */
 export class LiveUploadRejected extends Error {
   readonly status: number;
@@ -60,7 +63,8 @@ export function liveClient(csrf: () => string, transport: typeof fetch = fetch) 
     }
     const response = await transport(path, { ...init, headers, credentials: "same-origin" });
     const { status } = response;
-    if (init.method === "PUT" && status >= 400 && status < 500 && status !== 408 && status !== 429) {
+    if (init.method === "PUT" && (status === LIVE_DISK_FULL ||
+        (status >= 400 && status < 500 && status !== 408 && status !== 429))) {
       void response.body?.cancel().catch(() => {});
       throw new LiveUploadRejected(status);
     }
