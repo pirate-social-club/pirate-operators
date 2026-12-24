@@ -2,13 +2,15 @@
 // that a hundred newer ones pushed out of the list. Both over the installed
 // routes, the mounted bot and a local chain. Guarded here: a feed, a reward
 // list or a bot that fails as a whole because of one file, a song that stays
-// without lyrics after its file is back, and a bot that forgets older songs.
+// without lyrics after its file is back, a bot that forgets older songs or
+// still serves a withdrawn one, and a list that waits for each file in turn.
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { createWalletClient, http, type Hex } from "viem";
 import { canonical, hashJson } from "../packages/community/common.ts";
 import { preparePin } from "../packages/community/ipfs.ts";
+import { createLyrics } from "../packages/community/lyric-manifest.ts";
 import { postsAbi } from "../packages/community/post-chain.ts";
 import type { PostManifest } from "../packages/community/post-manifest.ts";
 import type { RewardsProfile } from "../packages/rewards/contracts.ts";
@@ -17,7 +19,9 @@ import {
   TelegramSignupFreeStateImplementation,
   type CommunityEnv,
 } from "../services/community-application.ts";
+import { readableLyrics } from "../services/community-public.ts";
 import { publicIpfsCacheKey } from "../services/public-ipfs-cache.ts";
+import { PublicResultStore } from "../services/public-result-store.ts";
 import { createPublicResults } from "../services/public-song-feed.ts";
 import { web2FirstSongFixture } from "./fixtures/web2-first-song.ts";
 import { web2Controller, web2Publisher } from "./fixtures/web2-first-song-chain.ts";
@@ -162,7 +166,8 @@ test("one missing lyrics file stops nothing, and the bot still knows a song behi
     f = await web2FirstSongFixture({ http: true, authorizationVersion: 2, lyrics: lines.join("\n") });
   t.after(f.close);
   const { env, db, fetch: call } = f.application,
-    owner = await f.login();
+    owner = await f.login(),
+    operator = await f.login("controller");
   const published = async () => {
     const { submissionId } = await f.publish(owner);
     return (await db.prepare("SELECT post_id FROM media_submissions WHERE submission_id=?")
@@ -231,8 +236,7 @@ test("one missing lyrics file stops nothing, and the bot still knows a song behi
           .replace(/--[^\n]*/g, "").split(";").map((sql) => sql.trim()).filter(Boolean)
           .map((sql) => db.prepare(sql)),
       );
-    const operator = await f.login("controller"),
-      rewards = withRewards(f),
+    const rewards = withRewards(f),
       read = async (path: string) => {
         const response = await communityFetch(new Request(site + path, { headers: { cookie: operator.cookie } }), rewards),
           body = await response.json();
@@ -269,4 +273,58 @@ test("one missing lyrics file stops nothing, and the bot still knows a song behi
     assert.match((await bot.press(listed.list, listed.buttons[1]!)).text, /^Say it back:\n/);
     await chosen();
   });
+
+  await t.test("once it is withdrawn, neither its old button nor a command reaches it", async () => {
+    const withdrawn = await operator.write(`/api/operator/songs/${older}/withdraw`, "POST", "{}",
+      { "content-type": "application/json" });
+    assert.equal(withdrawn.status, 200);
+    const answers = [await bot.press(listed.list, listed.buttons[1]!)];
+    for (const command of ["/website", "/download", "/rewards"]) answers.push(await bot.say(command));
+    for (const answer of answers)
+      assert.deepEqual([answer.method, answer.text, answer.buttons],
+        ["sendMessage", "Learning is unavailable right now. Your progress is saved.", []]);
+  });
+});
+
+// Only the clock, the timers and the gateways are simulated.
+test("many files that no gateway answers for cost a list one short wait, and it is kept", async (t) => {
+  const copies = new Map<string, Uint8Array<ArrayBuffer>>(),
+    posts = await Promise.all(Array.from({ length: 100 }, async (_, index) => {
+      const id = {
+          chainId: 6343, postsContract: `0x${"2".repeat(40)}` as Hex,
+          communityId: hashJson("slow gateways") as Hex, postId: hashJson(["slow", index]) as Hex,
+        },
+        bytes = new TextEncoder().encode(canonical(createLyrics(id, `one\ntwo ${index}`))),
+        pin = await preparePin(bytes, "application/json");
+      copies.set(pin.uri, bytes);
+      return { ...id, media: [{ role: "lyrics", ...pin }] };
+    })),
+    // The newest ones, so a limit on reads at a time would keep the rest waiting.
+    gone = new Set(posts.slice(0, 20).map((post) => post.media[0]!.uri)),
+    ports = {
+      transport: () => new Promise<Response>(() => {}),
+      contentCache: { read: async (uri: string) => gone.has(uri) ? undefined : copies.get(uri), write: async () => {} },
+    } as unknown as Parameters<typeof readableLyrics>[1];
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_800_000_000_000 });
+  const store = new PublicResultStore({ now: Date.now, unreachable: () => false }),
+    list = async () => {
+      const started = Date.now();
+      let texts: (string | undefined)[] | undefined;
+      const work = store.renew("songs:slow", async () =>
+        (await readableLyrics(posts as never, ports)).map((lyrics) => lyrics?.sourceText))
+        .then((value) => { texts = value; });
+      while (!texts && Date.now() - started < 120_000) {
+        for (let turn = 0; turn < 200; turn++) await new Promise((done) => setImmediate(done));
+        if (!texts) t.mock.timers.tick(1000);
+      }
+      await work;
+      return { texts: texts!, seconds: (Date.now() - started) / 1000 };
+    },
+    all = posts.map((_, index) => `one\ntwo ${index}`),
+    first = await list();
+  assert.ok(first.seconds <= 6, `waited ${first.seconds} s`);
+  assert.deepEqual(first.texts, all.map((text, index) => (index < 20 ? undefined : text)));
+  assert.deepEqual(store.peek("songs:slow"), first.texts);
+  gone.clear();
+  assert.deepEqual((await list()).texts, all);
 });

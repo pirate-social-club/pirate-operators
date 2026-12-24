@@ -231,35 +231,34 @@ export async function publicLyricManifest(
   );
   return manifest;
 }
-/** Lyrics files read at a time, and how long a list waits for one of them. */
-const LYRICS_AT_ONCE = 16,
-  LYRICS_WAIT_MS = 10_000;
-/** The lyrics of these songs, in their order. A file that cannot be read now is
- * left out, so it costs its own song the lyrics and no other song anything. */
+/** How long a whole list waits for its lyrics, whatever its length. */
+const LYRICS_WAIT_MS = 5_000;
+/** The lyrics of these songs, in their order. One that cannot be read, or is
+ * not there in time, is left out until the next check asks again. All are asked
+ * for at once, so files that do not answer never keep the others from a turn. */
 export async function readableLyrics(
   posts: readonly PublicPost[],
   ports: PublicReadPorts,
 ) {
-  const read = async (post: PublicPost) => {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const late = new Promise<undefined>((done) => {
-      timer = setTimeout(done, LYRICS_WAIT_MS, undefined);
-    });
-    try {
-      return await Promise.race([
-        publicLyricManifest(post, ports.transport, ports.contentCache),
-        late,
-      ]);
-    } catch {
-      return undefined;
-    } finally {
-      clearTimeout(timer);
-    }
-  };
-  const lyrics: (LyricManifest | undefined)[] = [];
-  for (let at = 0; at < posts.length; at += LYRICS_AT_ONCE)
-    lyrics.push(...(await Promise.all(posts.slice(at, at + LYRICS_AT_ONCE).map(read))));
-  return lyrics;
+  const lyrics = new Array<LyricManifest | undefined>(posts.length).fill(undefined);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  await Promise.race([
+    Promise.all(
+      posts.map(async (post, index) => {
+        try {
+          lyrics[index] = await publicLyricManifest(post, ports.transport, ports.contentCache);
+        } catch {
+          /* Only this song is shown without them. */
+        }
+      }),
+    ),
+    new Promise<void>((done) => {
+      timer = setTimeout(done, LYRICS_WAIT_MS);
+    }),
+  ]);
+  clearTimeout(timer);
+  // A copy: a file that comes later must not change an answer already given.
+  return [...lyrics];
 }
 export async function publicSongViews(
   db: D1Database,
