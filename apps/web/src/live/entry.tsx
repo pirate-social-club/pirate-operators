@@ -266,6 +266,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   const [signInSheet, setSignInSheet] = createSignal<SignInSheetState | null>(
     null,
   );
+  /** The account the wallet remembers, while the sheet asks about it. */
+  const [knownAccount, setKnownAccount] = createSignal("");
+  let useKnownAccount: ((known: boolean) => void) | undefined;
   const signInGuard = createSignInAttemptGuard();
   function cancelSignIn() {
     if (signInSheet() === "working") return;
@@ -1523,13 +1526,39 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       setBusy(false);
     }
   }
+  /**
+   * The wallet remembers one account per site, also the one that paid a prize,
+   * and can sign with it unasked. So name it first and offer another.
+   */
+  async function accountForSignIn(mega: Awaited<ReturnType<typeof moss>>, attempt: number) {
+    const known = await signInGuard.awaitActive(attempt, Promise.resolve(mega.status()));
+    if (known.status !== "connected" || !known.address) return undefined;
+    setKnownAccount(known.address);
+    setSignInSheet("account");
+    const keep = await signInGuard.awaitActive(
+      attempt,
+      new Promise<boolean>((resolve) => { useKnownAccount = resolve; }),
+    );
+    setSignInSheet(null);
+    if (keep) return known.address;
+    const ended = await signInGuard.awaitActive(
+      attempt,
+      holdWallet("shared", () => mega.disconnect()),
+    );
+    if (ended.status !== "disconnected") throw new SignInCancelledByUser();
+    return undefined;
+  }
   async function signInOnce(
     mega: Awaited<ReturnType<typeof moss>>,
     attempt: number,
+    known?: `0x${string}`,
   ) {
     if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
     setSignInSheet(null);
-    const account = await signInGuard.awaitActive(attempt, mega.connect());
+    const account = await signInGuard.awaitActive(
+      attempt,
+      known ? mega.connect({ address: known }) : mega.connect(),
+    );
     if (account?.status === "cancelled") throw new SignInCancelledByUser();
     if (!account?.address) throw new Error("Couldn’t sign in. Try again.");
     // Plain SIWE, or the V4 sign-in: one SIWE text that is both the sign-in
@@ -1631,7 +1660,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   async function settleSignIn(attempt: number) {
     setSignInSheet(null);
     const mega = await signInGuard.awaitActive(attempt, moss());
-    await holdWallet("shared", () => signInOnce(mega, attempt));
+    const known = await accountForSignIn(mega, attempt);
+    await holdWallet("shared", () => signInOnce(mega, attempt, known));
     // Results are always public. A session still reads "off" when an old
     // withdrawal is on record, or when a slow check meant this sign-in was not
     // yet recorded as the publication permission. Either way, clear any old
@@ -1653,7 +1683,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       if (cleared) {
         setSignInSheet(null);
         try {
-          await holdWallet("shared", () => signInOnce(mega, attempt));
+          await holdWallet("shared", () => signInOnce(mega, attempt, known));
         } catch (error) {
           if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
           declined = error instanceof SignInCancelledByUser;
@@ -3073,6 +3103,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       </Show>
       <SignInSheet
         state={signInSheet()}
+        account={knownAccount()}
+        onAccount={(known) => useKnownAccount?.(known)}
         onRetry={() => void run(signIn)}
         onClose={cancelSignIn}
       />

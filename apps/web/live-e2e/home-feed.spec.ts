@@ -1041,7 +1041,7 @@ for (const [screen, viewport] of Object.entries(screens)) {
       await page.route((url) => url.pathname === wallet, (route) =>
         route.fulfill({
           contentType: "application/javascript",
-          body: `export const mega = { async initialise(){},
+          body: `export const mega = { async initialise(){}, async status(){return {status:"disconnected"}},
             async connect(){return {address:"0x${"1".repeat(40)}"}},
             async signMessage(){return {status:"success",signature:"fixture-sign-in"}} };`,
         }));

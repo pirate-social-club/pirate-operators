@@ -53,7 +53,6 @@ export class RewardWalletAccountError extends RewardWalletNotReadyError {
 export async function connectRewardWallet(
   expected: string,
   load: () => Promise<RewardMoss>,
-  hint?: `0x${string}`,
 ) {
   const moss = await load();
   await moss.initialise({
@@ -61,10 +60,9 @@ export async function connectRewardWallet(
     logging: "error",
     sponsorMode: "explicit",
   });
-  // A hint only helps the wallet offer the right account; the checks below decide.
-  const account = await (hint
-    ? moss.connect({ address: hint })
-    : moss.connect());
+  // The wallet remembers one account per site and returns it unasked. Named, it
+  // offers to switch from another one; the checks below decide.
+  const account = await moss.connect({ address: expected as `0x${string}` });
   if (account.network !== "testnet")
     throw new RewardWalletNotReadyError("Switch your wallet to the MegaETH test network.");
   if (account.address?.toLowerCase() !== expected.toLowerCase())
@@ -111,12 +109,7 @@ async function signHeldPayment(
       BigInt(options.maxGasAllowanceWei) >= 2n ** 256n)
   )
     throw Error("The quoted fee allowance is invalid.");
-  // The hint is the paying account, never the target of a call.
-  const moss = await connectRewardWallet(
-    payment.sender,
-    load,
-    payment.sender as `0x${string}`,
-  );
+  const moss = await connectRewardWallet(payment.sender, load);
   const dispatched = await beforeCall(),
     attempt = dispatched.attempts.find((a) => a.attemptId === attemptId);
   if (

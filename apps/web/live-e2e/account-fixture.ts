@@ -111,7 +111,7 @@ export async function serveAccounts(page: Page) {
       return route.fulfill({
         contentType: "application/javascript",
         body: `
-      export const mega = { async initialise(){},
+      export const mega = { async initialise(){}, async status(){return {status:"disconnected"}},
         async connect(){return (await fetch("/__fixture/wallet")).json()},
         async signMessage(){return {status:"success",signature:"fixture-sign-in"}},
         async signData(){return {status:"success",signature:"fixture-enrollment"}} };`,
