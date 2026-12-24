@@ -955,6 +955,7 @@ describe("what the form says and offers", () => {
   });
 
   for (const [code, words] of [
+    ["media_capacity_full", "The server has no room for new songs. Free some disk space or use a larger disk."],
     ["unfinished_upload_limit", "Too many unfinished songs. Try again tomorrow."],
     ["upload_in_progress", "Still finishing the last upload. Try again in a few minutes."],
   ] as const)

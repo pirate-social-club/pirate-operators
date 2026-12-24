@@ -10,6 +10,7 @@ import {
   object,
   token,
 } from "./common.ts";
+import { hasMediaRoom, type MediaRoom } from "../community-media/room.ts";
 import { ownedSubmission } from "./submissions.ts";
 import { boundedAudio } from "./uploads.ts";
 import { readMp3Probe } from "../moderation/mp3-windows.ts";
@@ -134,6 +135,7 @@ export async function uploadStem(
   slot: StemSlot,
   request: Request,
   time = Date.now(),
+  room?: MediaRoom,
 ) {
   await ownedSubmission(db, id, accountId);
   let row = (await submissionStems(db, id)).find((r) => r.slot === slot);
@@ -155,6 +157,7 @@ export async function uploadStem(
     }
     insist(row.lease_until <= time, "stem_upload_in_progress", 409);
   }
+  insist(await hasMediaRoom(room, row.byte_length), "media_capacity_full", 429);
   const lease = token(),
     key = `stems/${id}/${slot}/${lease}`;
   const claimed = await db
