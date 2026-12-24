@@ -51,15 +51,21 @@ class ApprovalSteps(Record):
                 report = json.loads(text)
             except ValueError:
                 raise Stop("preflight_failed", check=script)
-            # The owner enters the two provider keys later, in the Wizard.
-            later = [r for r in report["refusals"] if bundle == "preflight" and r["check"] in ("storage_provider", "speech_provider")
-                     and r["status"] == "REFUSE_MISSING_EVIDENCE"]
+            # The owner enters the two provider keys later, in the Wizard. A community
+            # that comes back is registered, so the service for that can be gone.
+            silent = [r for r in report["refusals"] if bundle == "preflight" and "returning" in self.c
+                      and r["check"] == "endpoint_reachability" and r["status"] in ("REFUSE_UNREACHABLE", "REFUSE_MISMATCH")]
+            later = silent + [r for r in report["refusals"] if bundle == "preflight" and r["check"] in ("storage_provider", "speech_provider")
+                              and r["status"] == "REFUSE_MISSING_EVIDENCE"]
             refused = [{"check": r.get("check", r.get("name")), "status": r["status"]} for r in report["refusals"] if r not in later]
             require(not refused, "preflight_refused", refusals=refused)
             waiting = [r["check"] for r in report.get("waiting", [])]
             if waiting:
                 raise Stop("waiting_for_current_block", 3, checks=waiting)
             require(report["ok"] or later, "preflight_refused", refusals=[])
+            if silent:
+                print(json.dumps({"status": "registration_service_silent", "next": "The registration service does not answer. This community "
+                                  "is registered and comes back without it. Check that the signing, publishing and recognition services are still there."}), flush=True)
         self.writers()  # One can have appeared since the folders were clear.
         return True
 

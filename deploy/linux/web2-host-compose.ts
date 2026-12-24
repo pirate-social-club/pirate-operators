@@ -22,6 +22,7 @@ import { publicIngressFrom } from "./public-ingress.ts";
 import type { Web2HostAgentConfig } from "./web2-host-agent.ts";
 import { hostEnsMirror, hostMirrors, type HostEnsMirror } from "./web2-host-ens-mirror.ts";
 import type { HostIdentities } from "./web2-host-keys.ts";
+import type { SpeechRaises } from "./web2-maintenance-transition.ts";
 import { TEN_YEAR_OWNER_WINDOW_MS, type Web2HostProvisionConfig } from "./web2-host-provision.ts";
 import { validateWeb2PolicyFeatures, type Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
 import { wizardManagedTelegram } from "./web2-telegram-release.ts";
@@ -61,6 +62,8 @@ export interface HostFacts {
   ensMirrorRootCid?: string;
   /** The optional Handshake name that redirects to this site. */
   redirect?: HnsRedirectTls;
+  /** The amounts that upgrades of a community that comes back had raised. */
+  speechUnits?: SpeechRaises;
   /** The Swarm writer on this same server, as its own installer reported it. */
   writer?: { writerHost: string; gatewayHost: string; paidOwner: string; siteNetwork: string };
 }
@@ -396,6 +399,8 @@ export async function composeHost(input: {
     },
     target: await hostTarget(facts, bootstrap),
     ...(practice.learning || practice.dance ? { privatePracticeTemplate: practice } : {}),
+    // Beside the signed limits, as an upgrade keeps them. The speech ledger refuses changed limits.
+    ...(practice.learning ? facts.speechUnits : {}),
     ...(live ? { live } : {}),
     // The owner connects the bot in the Wizard, so the services file has no part for it.
     ...(has("telegram") ? { telegram: wizardManagedTelegram(at("data", "telegram")) } : {}),

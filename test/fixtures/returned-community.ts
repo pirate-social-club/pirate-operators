@@ -54,16 +54,17 @@ export async function returnToNewServer(site: {
   const { root, policy } = site, lost = (...path: string[]) => join(root, "lost", ...path);
   const put = async (path: string, value: unknown) => {
     await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-    await writeFile(path, typeof value === "string" ? value : JSON.stringify(value), { mode: 0o600 });
+    await writeFile(path, typeof value === "string" || value instanceof Uint8Array ? value : JSON.stringify(value), { mode: 0o600 });
   };
   const probes = await readFile(policy.graph.probePlanFile, "utf8");
   await mkdir(lost("state"), { recursive: true, mode: 0o700 });
   for (const name of FOLDERS) await rename(join(root, name), lost("state", name));
   await rename(join(root, "keys"), lost("keys"));
   await promisify(execFile)("chmod", ["-R", "go-rwx", lost()]);
-  for (const name of [...["channel", "media", "speech", "publisher"].map((role) => `keys/roles/${role}.bin`),
-    ...["operator.hex", "live-feed.hex", "upstream-ca.crt"].map((input) => `state/inputs/${input}`)])
-    await access(lost(name)).catch(() => put(lost(name), name));
+  const publisher = Buffer.from((await readFile(lost("state/inputs/publisher.hex"), "utf8")).slice(2), "hex");
+  for (const [name, value] of [["keys/roles/channel.bin", Buffer.alloc(32, 1)], ["keys/roles/media.bin", Buffer.alloc(32, 2)],
+    ["keys/roles/publisher.bin", publisher], ["state/inputs/upstream-ca.crt", "certificate"]] as const)
+    await access(lost(name)).catch(() => put(lost(name), value));
   await put(lost("keys/issuer/issuer-public.json"), { schema: "pirate.web2-host-issuer-public/1", trust: site.trust,
     issuerDigest: canonicalPublicKeyIdentity(site.trust) });
   await put(lost("setup/public/identities.json"), { hostname: site.hostname, addresses: site.addresses });

@@ -71,7 +71,8 @@ async function returnedDrawings(store: RewardStore): Promise<ReturnedDrawing[]> 
 /** Paid Lives that this return ended, because their storage belonged to another writer. */
 async function lostLives(db: D1Database, hold: ReturnHold) {
   const { results } = await db.withSession("first-primary").prepare(`SELECT value FROM karaoke_state
-    WHERE key>=? AND key<? AND json_extract(value,'$.copySha256')=? ORDER BY key`)
+    WHERE key>=? AND key<? AND json_extract(value,'$.copySha256')=?
+      AND NOT COALESCE(json_extract(value,'$.closed'),0) ORDER BY key`)
     .bind(LOST_LIVE, LOST_LIVE.slice(0, -1) + ";", hold.copySha256).all<{ value: string }>();
   return results.map((row) => {
     const { payer, paid } = JSON.parse(row.value) as LostLive;
