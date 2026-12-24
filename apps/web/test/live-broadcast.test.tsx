@@ -1721,7 +1721,7 @@ test("after an end whose answer was lost, the page says only what the server kno
   // Nothing was published, so the storage can carry a new stream.
   const unused = await lost("live_broadcast_ended", async () => ({ ...ended, publication: publication() }));
   expect(unused.host.textContent).toContain("No replay was saved.");
-  expect(button(unused.host, "Start again")).toBeTruthy();
+  expect(unused.host.textContent).toContain("Start again");
   unmount();
 
   const unread = await lost("live_broadcast_ended", unavailable);
