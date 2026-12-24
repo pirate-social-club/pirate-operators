@@ -2,7 +2,11 @@
 // private storage, cryptography, signed bytes and queue/recovery paths are real.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { hashJson } from "../packages/community/common.ts";
+import type { Hex } from "viem";
+import { canonical, hashJson } from "../packages/community/common.ts";
+import { observePublication } from "../packages/community/post-chain.ts";
+import { reservationClient } from "../packages/recognition/reservation-client.ts";
+import type { PostingBinding } from "../packages/recognition/intent.ts";
 import { catalogObligation } from "../packages/community/catalog-outbox.ts";
 import { loadJob } from "../packages/community/publication-store.ts";
 import { CATALOG_OWNER_POLICY_VERSION } from "../packages/community/owner-policy.ts";
@@ -121,6 +125,32 @@ for(const boundary of ['loseReserveAck','loseBindAck','loseCommitAck'] as const)
       const published=(await rows(f.db,'shared_recognition_publications'))[0]!;
       assert.equal(payload.publicationSha256,hashJson(JSON.parse(String(published.publication_json))));
     }
+  }finally{await f.dispose();}
+});
+// Ways this can fail: the service refuses its own entry for ever once the network
+// has moved the post, enters it a second time, or takes the site's word for it.
+test('a committed entry is confirmed for the same signed post in another block',async()=>{
+  const f=await reservationFixture();try {
+    f.flags.loseCommitAck=true;const {app,jobId,intent}=await submit(f);
+    for(let i=0;i<45&&!(await rows(f.db,'shared_recognition_publications')).length;i++)await drive(f,jobId,0,1);
+    const db=app.f.community.db,{posting:ports}=app.f.ports,entered=await rows(f.db,'shared_recognition_publications'),
+      posting=JSON.parse((await catalogObligation(db,jobId)).posting_json!) as PostingBinding,
+      operation=(await rows(db,'external_operations')).find(r=>r.step==='publication')!,
+      client=reservationClient({profile:f.profile,publisher:ports.publisher,current:async()=>{},beforeSend:async()=>{},transport:f.fetch});
+    assert.equal(entered.length,1);assert.notEqual((await loadJob(db,jobId)).phase,'published');
+    const before=(await client.commit(intent,posting)).payload;
+    app.f.posts.replaceBlock();
+    // The site still names the old block, so nothing proves the new one yet.
+    await assert.rejects(client.status(intent),{code:'recognition_catalog_pending'});
+    const moved=await observePublication(ports.client,ports.profile,ports.config,posting.transactionHash as Hex,ports.config.publisher,
+      JSON.parse(String(operation.request_json)).publication);
+    assert.notEqual(canonical(moved),operation.result_json);
+    await db.prepare('UPDATE external_operations SET result_json=? WHERE operation_id=?').bind(canonical(moved),operation.operation_id).run();
+    f.restart();
+    for(const answer of [await client.status(intent),(await client.commit(intent,posting)).payload])
+      assert.deepEqual([answer.state,answer.recordingId,answer.publicationSha256],['committed',before.recordingId,before.publicationSha256]);
+    assert.deepEqual(await rows(f.db,'shared_recognition_publications'),entered);
+    assert.equal(f.counts.uploads,1);assert.equal(app.f.posts.broadcasts(),1);
   }finally{await f.dispose();}
 });
 for(const boundary of ['lostUpload','unknownBeforeUpload'] as const)test(`${boundary} preserves unknown upload identity without another send after restart`,async()=>{

@@ -24,6 +24,11 @@ export const STATUS_HOLD_MS = 8_000;
 const STATUS_LOOK_MS = 1_000;
 /** Recognition is still under way: the answer "not yet" permits nothing. */
 const underWay=(r:Pick<ReservationSnapshot,"state">)=>r.state==='queued'||r.state==='identification_unknown'||r.state==='enrollment_pending';
+/** The evidence names the block. The network may move a post to another one, and
+ * the post stays the same: the entry is bound to its signed transaction, which
+ * was just read from the chain again. */
+const samePublication=(a:VerifiedPublication,b:VerifiedPublication)=>
+  canonical({...a,publicationEvidenceSha256:null})===canonical({...b,publicationEvidenceSha256:null});
 
 export interface ReservationAttempt {
   readonly authority:RecognitionAuthority;
@@ -393,7 +398,7 @@ export function sharedReservationService(ports:SharedReservationPorts) {
               (fence.state==='committing'||fence.state==='committed'),"recognition_promotion_changed",409);
             freshlyPromoted=fence.state==='committing';
             writeStarted=true;
-            r=await measure('writeMs',()=>s.promote(p,posting,publication));
+            r=freshlyPromoted?await measure('writeMs',()=>s.promote(p,posting,publication)):fence;
           }
         } else if(action==='intent_cancel') {
           stage='freshness';
@@ -434,7 +439,7 @@ export function sharedReservationService(ports:SharedReservationPorts) {
           insist(r.posting_json&&r.publication_json,"recognition_chain_receipt_missing",409);
           stage='publication_verify';
           const publication=await measure('fenceMs',()=>readPublication(p,JSON.parse(r.posting_json!)));
-          insist(canonical(publication)===r.publication_json,"recognition_published_facts_changed",409);
+          insist(samePublication(publication,JSON.parse(r.publication_json)),"recognition_published_facts_changed",409);
         }
         stage='receipt_fence';
         // "Not yet" lets the community post nothing, so it needs no second proof,
