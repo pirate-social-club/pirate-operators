@@ -98,6 +98,17 @@ export class PersistentMaintenance extends DurableObject<MaintenanceEnvironment>
         if (tick.attempts === 0) requireQueue(tick.lease === null &&
           state.nextAt === tick.scheduledAt, "maintenance_state_invalid");
       }
+      // Nothing here waits longer than this. A later time was stored by a clock
+      // that ran ahead, and no tick would run until that date.
+      const longest = Math.max(this.#config.leaseMs, 1000 * Math.max(this.#config.intervalSeconds,
+        this.#config.retryDelaySeconds, predecessor === undefined ? 0 : configuration(predecessor).intervalSeconds));
+      if (state.nextAt > now + longest) {
+        state.nextAt = now;
+        // The tick after this one is counted from here.
+        state.tick.scheduledAt = Math.min(state.tick.scheduledAt, now);
+        await tx.put("state", state);
+        await tx.setAlarm(now + 1);
+      }
       if (predecessor !== undefined && existing === predecessor) {
         await tx.put("identity", expected);
         // A retry has a null lease too. Only idle ticks follow the new interval.

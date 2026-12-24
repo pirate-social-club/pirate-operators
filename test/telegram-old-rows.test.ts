@@ -40,6 +40,8 @@ async function fixture(t: TestContext) {
         fetch: async () => Response.json({ error: "telegram_not_connected" }, { status: 404 }),
       },
     } as never,
+    // The chain agrees with the clock. test/telegram-clock.test.ts has the other cases.
+    { deployment: {}, freshConfiguration: async () => ({}) } as never,
   );
   return {
     f,
@@ -187,7 +189,7 @@ test("answers that can still be graded when the bot is back are graded, however 
   f.advance(1.1 * DAY);
   t.mock.timers.setTime(f.now());
   // One tick takes fewer recordings than there are.
-  await telegramCleanup(storage as never, () => f.bot.tick(1));
+  await telegramCleanup(storage as never, async () => {}, () => f.bot.tick(1));
   await f.bot.tick();
   const waiting = f.store.entries<{ state: string; failure: string | null }>("speech-job:").map(({ value }) => value);
   assert.deepEqual(waiting.map(({ state, failure }) => [state, failure]), [["applied", null], ["applied", null]]);

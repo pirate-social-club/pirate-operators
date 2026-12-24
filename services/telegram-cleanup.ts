@@ -22,6 +22,17 @@ const DAY_MS = 86_400_000;
 /** Telegram repeats an update for a day at most. */
 const FINISHED_MS = 7 * DAY_MS;
 const PAGE = 100;
+/** Lessons that go at one alarm. Each part asks the chain about the clock anew. */
+const STEP = 20;
+const NEXT_STEP_MS = 60_000;
+const ASK_AGAIN_MS = 300_000;
+/** When the chain was last asked about the clock and has not agreed since. */
+const ASKED = "cleanup-asked";
+/** How long an alarm waits for the chain. The next member's answer is made in
+ * the next alarm, so it must not wait for a slow one. */
+const CHAIN_WAIT_MS = 1000;
+/** For how long the chain may take, and an answer that came late counts. */
+const CONFIRMED_MS = 60_000;
 const NEXT = "cleanup-at";
 
 /** Lets a member's message in between two pages. */
@@ -94,11 +105,83 @@ const gradable = (store: TelegramJournal) =>
     return job?.voice && job.nextAt <= Date.now();
   }).length;
 
+/** Answers whether `at` is less than `ms` ago. A time in the future was written
+ * by a clock that ran ahead, and says nothing. */
+const within = (at: number | undefined, ms: number) => {
+  const age = Date.now() - (at ?? Infinity);
+  return age >= 0 && age < ms;
+};
+
+/** Lets the clean-up ask the chain without holding up the bot. It throws while
+ * the clock is not confirmed. An unanswered or refused question is put again
+ * after five minutes, whatever rings before then, also in a new object. An
+ * answer that comes late rings the alarm itself. */
+export function telegramClock(
+  storage: Pick<DurableObjectStorage, "sql" | "transactionSync"> &
+    TelegramAlarmStorage,
+  ask: () => Promise<unknown>,
+  /** Keeps the object while the chain has not answered. */
+  keep: (work: Promise<unknown>) => void = () => {},
+) {
+  const store = new TelegramSqlJournal(storage);
+  let confirmedAt: number | undefined;
+  return async () => {
+    const confirmed = within(confirmedAt, CONFIRMED_MS);
+    confirmedAt = undefined; // Good for one step.
+    if (confirmed) return;
+    if (within(store.get<number>(ASKED), ASK_AGAIN_MS))
+      throw new Error("telegram_clock_unconfirmed");
+    const askedAt = Date.now();
+    store.set(ASKED, askedAt);
+    let waiting = true, timer: ReturnType<typeof setTimeout> | undefined;
+    const answer = ask().then(async () => {
+      // The clock that was confirmed is no longer this one.
+      if (!within(askedAt, CONFIRMED_MS))
+        throw new Error("telegram_clock_unconfirmed");
+      store.delete(ASKED);
+      if (waiting) return;
+      confirmedAt = Date.now();
+      await telegramAlarmScheduler(storage)(confirmedAt);
+    });
+    keep(answer.catch(() => undefined));
+    try {
+      await Promise.race([
+        answer,
+        new Promise((_, refuse) => {
+          timer = setTimeout(() => refuse(new Error("telegram_clock_unconfirmed")), CHAIN_WAIT_MS);
+        }),
+      ]);
+    } finally {
+      waiting = false;
+      clearTimeout(timer);
+    }
+  };
+}
+
+/** A clock that ran ahead leaves an alarm that rings only when that time comes.
+ * An old store can have a bot and no alarm at all.
+ * The site's minute job calls this once the chain has confirmed the clock. */
+export async function wakeTelegramCleanup(
+  storage: Pick<DurableObjectStorage, "sql" | "transactionSync"> &
+    TelegramAlarmStorage,
+) {
+  const at = await storage.getAlarm();
+  if (
+    at === null
+      ? new TelegramSqlJournal(storage).entries("bot:", 1).length
+      : at > Date.now() + DAY_MS
+  )
+    await telegramAlarmScheduler(storage)(Date.now());
+}
+
 /** Call at every alarm. It works once a day and always leaves the next alarm.
+ * What goes here cannot be brought back, so `clockConfirmed` has to hold the
+ * server's clock against the chain first. While it throws, nothing goes.
  * `work` is one round of the bot's own work, when it is connected. */
 export async function telegramCleanup(
   storage: Pick<DurableObjectStorage, "sql" | "transactionSync"> &
     TelegramAlarmStorage,
+  clockConfirmed: () => Promise<unknown>,
   work?: () => Promise<unknown>,
 ) {
   const store = new TelegramSqlJournal(storage),
@@ -106,7 +189,8 @@ export async function telegramCleanup(
     [bot] = store.entries<BotRegistration>("bot:", 1);
   if (!bot) return;
   const due = store.get<number>(NEXT) ?? 0;
-  if (Date.now() < due) return schedule(due);
+  // One more than a day ahead was set by a clock that ran ahead.
+  if (Date.now() < due && due <= Date.now() + DAY_MS) return schedule(due);
   // After a long absence more can wait than one round takes. An old recording
   // goes below, so first grade what can be graded.
   if (work)
@@ -115,6 +199,12 @@ export async function telegramCleanup(
       await work();
       left = gradable(store);
     }
+  try {
+    await clockConfirmed();
+  } catch {
+    // The site's minute job asks the same and tells the operator.
+    return schedule(Date.now() + ASK_AGAIN_MS);
+  }
   const now = Date.now();
   const unavailable = async (): Promise<never> => {
     throw new Error("telegram_cleanup_reads_nothing");
@@ -124,13 +214,17 @@ export async function telegramCleanup(
     {} as TelegramCatalogPort,
     { perUserDailySpeech: 1, maxOpenLessons: 1 },
   );
-  while (
-    telegramTrialRetention(trial, bot.value.communityId, PAGE).scanned === PAGE
-  )
+  let left = STEP;
+  for (;;) {
+    const page = telegramTrialRetention(trial, bot.value.communityId, PAGE, left);
+    left -= page.erased;
+    if (left <= 0 || page.scanned < PAGE) break;
     await pause();
-  await deleteFinished(store, now);
-  store.set(NEXT, now + DAY_MS);
-  await schedule(now + DAY_MS);
+  }
+  if (left > 0) await deleteFinished(store, now);
+  const next = now + (left > 0 ? DAY_MS : NEXT_STEP_MS);
+  store.set(NEXT, next);
+  await schedule(next);
   // An expired recording gives its reserved speech back.
   if (hasWaitingTelegramWork(storage)) await schedule(now + 1000);
 }
