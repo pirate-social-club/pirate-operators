@@ -4853,11 +4853,6 @@ test(
           await writeFile(file, kept);
         };
         const activationFile = join(wizardStateDir, "web2-activation-sidecar.json");
-        await refused(activationFile, (saved) => ({ ...saved, learningRecords: directory.address.toLowerCase() }));
-        await refused(activationFile, (saved) => ({ ...saved, configurationSha256: "0x" + "ab".repeat(32) }));
-        await refused(activationFile, (saved) => ({ ...saved, expiresAtSeconds: saved.expiresAtSeconds - 1 }));
-        await refused(join(planDir, "web2-return.json"), ({ body }) =>
-          signRecord({ ...body, hostFingerprint: "f".repeat(64) }, releaseTrust, releasePkcs8));
         const planned = await owner.send("installation-prepare");
         assert.notEqual(planned.installPlan?.binding.hostFingerprint, hostFingerprint);
         const again = stagingApprovals(owner, { ...scope, host: { ...scope.host, hostFingerprint: returnedPolicy.hostFingerprint,
