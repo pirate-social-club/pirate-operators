@@ -21,6 +21,7 @@ test("Web2 release entrypoints import without invoking the CLIs under the Wizard
   const entries = installationEntryPoints("web2-first-song/1");
   assert.deepEqual(entries.map(e => e.source).sort(), [
     "deploy/linux/docker-image-identity.ts",
+    "deploy/linux/web2-community-copy-cli.ts",
     "deploy/linux/web2-host-agent-cli.ts",
     "deploy/linux/web2-host-compose-cli.ts",
     "deploy/linux/web2-host-inspect-cli.ts",

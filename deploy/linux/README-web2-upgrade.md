@@ -270,7 +270,7 @@ Do not start generation 2 manually while a restore journal exists: `web2-service
 
 ## Backup Retention and Disk Sizing
 
-Nothing automatically prunes backup or preserved-successor archives. Every upgrade is backed up, including one that keeps the same schema, because the successor still rewrites the release lineage in the database. Before starting one, measure `stateRoots.database` and budget free disk space on the same filesystem for:
+`web2-upgrade-cli.ts` itself prunes nothing. `community-upgrade` deletes older backups after a finished upgrade and keeps the one that `web2-upgrade-completed.json` names, see [the upgrade guide](../../docs/self-hosting/upgrade.md#what-is-deleted-afterwards). Preserved-successor archives always stay. Every upgrade is backed up, including one that keeps the same schema, because the successor still rewrites the release lineage in the database. Before starting one, measure `stateRoots.database` and budget free disk space on the same filesystem for:
 
 1. The installed successor release tree (approximately 556 MB beside `b427d02b`).
 2. One quiesced SQLite backup under `<maintenance>/backups/<installationId>-gen<N>-to-gen<N+1>-<shortDigest>/` per upgrade attempt (roughly the size of `stateRoots.database`).
@@ -281,7 +281,7 @@ Before an upgrade writes its journal or stops anything, it prints the free and r
 
 Each container that the controller creates keeps at most three log files of 50 MB. A container from an earlier release keeps its old setting until an upgrade replaces it.
 
-After a completed upgrade has soaked and been verified, the operator may archive and prune superseded backup directories under `<maintenance>/backups/` and `<maintenance>/restore-preserved/` manually once no recovery record references them.
+Without `community-upgrade`, and for `restore-preserved`, the operator may, after a completed upgrade has soaked and been verified, archive and prune superseded backup directories under `<maintenance>/backups/` and `<maintenance>/restore-preserved/` manually once no recovery record references them.
 
 ## Owner approval page
 

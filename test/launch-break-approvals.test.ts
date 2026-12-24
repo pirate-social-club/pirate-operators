@@ -6,9 +6,11 @@ import { join } from "node:path";
 import { infisicalRoleStore, type RoleSdk } from "../harness/create-install-roles.ts";
 import { withBreakJournal } from "../harness/launch-break-journal.ts";
 import { ensureApprovals, recognizeDenial, machinePolicy, validateLook, freshLook } from "../harness/launch-break-approvals.ts";
+import { keptLogins } from "../harness/launch-login.ts";
+import { infisicalLab } from "./fixtures/infisical-lab.ts";
 
 for (const scenario of ["allowed", "unproven", "denied", "partial", "wrong-field", "extra", "existing",
-  "lost", "unsent", "held", "login", "writer-login", "list", "window", "paste-stop", "partial-paste", "version", "folder", "expired"]) {
+  "lost", "unsent", "held", "login", "writer-login", "list", "window", "paste-stop", "partial-paste", "version", "folder", "expired", "expired-withdrawn", "create-withdrawn"]) {
   test("machine approvals / " + scenario, async t => {
     const dir = await mkdtemp(join(tmpdir(), "break-access-"));
     t.after(() => rm(dir, { recursive: true, force: true }));
@@ -37,6 +39,7 @@ for (const scenario of ["allowed", "unproven", "denied", "partial", "wrong-field
       const key = url.split("/").at(-1)!;
       values.set(key.split("_").at(-1)!.toLowerCase(), JSON.parse(body).secretValue);
       writes++;
+      if (scenario === "create-withdrawn" && writes === 1) return { status: 401, body: "" };
       if (scenario === "partial" && writes === 2 || ["denied","wrong-field","extra"].includes(scenario)) return { status: 403, body: "" };
       if (scenario === "held") return { status: 200, body: '{"approval":{}}' };
       // The connection fails, so nothing arrives.
@@ -51,7 +54,10 @@ for (const scenario of ["allowed", "unproven", "denied", "partial", "wrong-field
     let refused = false;
     const renewed = new Set<string>();
     const guards: ((operation: string) => Promise<void>)[] = [];
-    if (scenario === "expired") t.mock.timers.enable({ apis: ["Date"], now: access.lookedAtMs });
+    // The operator's login is withdrawn before the renewal. That needs no person.
+    const lab = scenario.endsWith("-withdrawn") ? await infisicalLab(t, projectId, saved) : undefined;
+    const kept = keptLogins<Awaited<ReturnType<NonNullable<typeof lab>["login"]>>>();
+    if (scenario.startsWith("expired")) t.mock.timers.enable({ apis: ["Date"], now: access.lookedAtMs });
     const run = () => withBreakJournal(dir, "c".repeat(64), async journal => {
       const step: typeof journal = (key, policy, act, evidence, guard) =>
         journal(key, policy, async recovering => {
@@ -68,11 +74,14 @@ for (const scenario of ["allowed", "unproven", "denied", "partial", "wrong-field
         if (scenario === "login" && ++logins === 2) throw Error("login");
         return { has: store.has, read: store.read, async writer() {
           if (scenario === "writer-login" && !writers++) throw Error("login");
+          if (scenario === "create-withdrawn") return { create: (at, value) => kept.use("operator", lab!.login, () => store.create(at, value)) };
           return store;
         }, async replace(at, value) {
           if (refused) throw Error("refused");
           renewed.add(at.secretName);
-          saved.set(at.secretName, value);
+          if (!lab) return void saved.set(at.secretName, value);
+          await kept.use("operator", lab.login, sdk => sdk.secrets().updateSecret(at.secretName,
+            { projectId, environment: "staging", secretPath: at.secretPath, secretValue: value }));
         } };
       }, wait: async () => {
         assert(pastes > 0);
@@ -114,8 +123,8 @@ for (const scenario of ["allowed", "unproven", "denied", "partial", "wrong-field
     if (old) assert.equal(await readFile(join(dir, "approval-window-initial.json"), "utf8"), old);
     assert.equal(saved.size, 4);
     assert(!saved.has(policy.names[0]!));
-    assert.equal(writes, !access.canCreate ? 0 : scenario === "unsent" ? 6 : 4);
-    if (scenario === "expired") {
+    assert.equal(writes, !access.canCreate ? 0 : scenario === "unsent" ? 6 : scenario === "create-withdrawn" ? 5 : 4);
+    if (scenario.startsWith("expired")) {
       const first = new Map(saved), last = guards.slice(-2), start = Date.now();
       const end = (name: string) => JSON.parse(saved.get(name)!).validUntilMs;
       for (const [guard, operation, lifetime] of [[last[0]!, "init", policy.lifetimeMs], [last[1]!, "health", policy.finishLifetimeMs]] as const) {
@@ -127,9 +136,15 @@ for (const scenario of ["allowed", "unproven", "denied", "partial", "wrong-field
         t.mock.timers.setTime(start + lifetime - 15 * 60_000);
         refused = true;
         await assert.rejects(guard(operation));
+        const asked = pastes;
         assert.equal(saved.get(name), first.get(name));
         refused = false;
+        if (lab) {
+          await kept.get("operator", lab.login);
+          lab.withdraw();
+        }
         await guard(operation);
+        if (lab) assert.equal(pastes, asked, "nobody is asked to paste");
         assert.equal(end(name), Date.now() + lifetime);
         assert.deepEqual({ ...JSON.parse(saved.get(name)!), validUntilMs: 0 }, { ...JSON.parse(first.get(name)!), validUntilMs: 0 });
       }

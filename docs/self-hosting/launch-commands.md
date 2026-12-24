@@ -91,7 +91,7 @@ Preflight, inspection and Dance verification are operator commands. The Wizard d
 | Setup preflight | Connect your wallet | The owner connects |
 | Dance contract `verify` | Connect your wallet | The owner connects |
 | `deploy`, `recover`, `init` or `seal` | Waiting for publishing | Finish delivery. The page then shows Turn on publishing, with the limits under Details, and the owner gives Approval 3 |
-| `attach` or `health` | Turn on Study, Karaoke, and Dance | The owner gives Approval 4 |
+| `attach` or `health` | Your community is live | The administrator hands over to the permanent service |
 
 The signed host policy names both contracts, so finish Dance verification before the owner connects. The Wizard also checks the two contracts, and for a first installation that check reads the current block. It can pass while `verify` still waits, and it does not replace `verify`.
 

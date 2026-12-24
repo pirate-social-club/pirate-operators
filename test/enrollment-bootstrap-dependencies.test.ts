@@ -97,7 +97,7 @@ const transport: BootstrapTransport = {
   async origin() { return assert.fail("no readback expected"); },
 };
 const plan = () => bootstrapCommand(["plan", file], { transport });
-const actions = ["plan", "arm-service", "observe", "observe-inclusion", "disarm"];
+const actions = ["plan", "plan-and-arm", "arm-service", "observe", "observe-inclusion", "disarm"];
 
 test("enrollment uses only the dependencies its package records", async t => {
   await t.test("a missing install is refused before any chain or provider read", async () => {
@@ -119,7 +119,7 @@ test("enrollment uses only the dependencies its package records", async t => {
   await save(request, JSON.stringify({ deployment: planned.deployment, journal, selection: {},
     target: { ...ids, workerId: "b".repeat(32), databaseId: ids.projectId, packageDigest: planned.packageDigest } }));
   const commands = () => actions.map(action => {
-    const args = [join(repository, "harness/enrollment-origin-cli.ts"), action, request, ...(action === "plan" ? [] : [hashText("review")])];
+    const args = [join(repository, "harness/enrollment-origin-cli.ts"), action, request, ...(action.startsWith("plan") ? [] : [hashText("review")])];
     const result = spawnSync(process.execPath, args, { cwd: checkout, encoding: "utf8", env: { PATH: empty, HOME: home, TMPDIR: tmpdir() } });
     return [action, result.status, JSON.parse(result.stdout).error];
   });

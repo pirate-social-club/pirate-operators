@@ -3030,6 +3030,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
             onExit={() => navigateInApp("/#/community")}
           >
             <LazyLiveWatchPage
+              besideSidebar
               postId={postId()}
               song={songLookup()?.state}
               onRetry={() => songLookup() && lookUpSong(postId(), true)}

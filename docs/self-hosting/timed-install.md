@@ -217,7 +217,7 @@ The owner runs `ssh -N -L "$PORT:127.0.0.1:$PORT" <their login>`, with the port 
 
 Between approval 1 and approval 2 the program opens the registration, and the page offers approval 2 by itself. After approval 2 the program closes it, signs, deploys and delivers. The page then offers approval 3. Nobody types a command in between. If the program stops, start the same command again.
 
-It ends with “Publishing health confirmed”. Do approval 4 next, unless the site has songs only. The administrator:
+Unless the site has songs only, do approval 4 while the program waits. Its restart also starts publishing. The program then ends with “Publishing health confirmed”. The administrator:
 
 ```sh
 mark 23-approval-4 start

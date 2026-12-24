@@ -16,6 +16,9 @@ this run stopped nothing, 3 waiting for the owner, 4 the old version is back, 5 
 site may be down: read the message and repeat. Ctrl-C ends the command with one of
 these too, until the switch begins. From then on the upgrade goes on.
 
+After a finished upgrade it deletes older versions. The running one and the one before
+it stay, see web2-upgrade-host/clean.py.
+
 Any copy of this file may start. It checks the release against the digest, takes
 the upgrade program from that release into a folder of root, and starts it. So
 the program always belongs to the release that it installs.
@@ -63,6 +66,12 @@ def interrupted():
     return 5 if begun else 1
 
 
+def stop_once(*_):
+    """Ctrl-C ends the wait or the clean-up. A second one must not cut the answer."""
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    raise KeyboardInterrupt
+
+
 def goes_on(*_):
     """Ctrl-C during the switch. Not `print`, which may be at work right now."""
     try:
@@ -94,13 +103,34 @@ def arguments(argv):
     return Path(folder), rest[1], flags, site, units
 
 
-def download(commit, digest):
+def make_room(site, digest, busy):
+    """Old versions go before the download if there is no room for it."""
+    from base import say
+    from clean import clean
+    from host import Host
+    h = Host(site or only_site(SYSTEM), digest)
+    try:
+        h.open()
+        return clean(h, busy)
+    except Exception as error:
+        say(warning="old_versions_not_removed", reason=getattr(error, "reason", type(error).__name__))
+        return False
+    finally:
+        h.unlock()
+
+
+def download(commit, digest, site):
     sys.path.insert(0, str(Path(__file__).resolve().parent / "web2-upgrade-host"))
     try:
-        from download import Refused, release
+        from download import HOME, Refused, release
     except ImportError:
         refuse("download_program_missing", next="Download the release first, as the upgrade guide says, and name its folder.")
     try:
+        try:
+            return release(commit, digest)
+        except Refused as refused:
+            if refused.code != "disk_space_insufficient" or not make_room(site, digest, HOME / commit):
+                raise
         return release(commit, digest)
     except Refused as refused:
         refuse(refused.code, **refused.detail)
@@ -211,9 +241,17 @@ def only_site(system):
     return names[0]
 
 
+def armed(site):
+    return os.path.lexists(SYSTEM / f"community-upgrade-{site}.service")
+
+
 def wait_after_failure(site):
     """For every failure of the boot unit, whatever failed. A person can repeat the
     command meanwhile, because no lock is held here."""
+    if not armed(site):  # The switch is over and has removed the unit.
+        print(json.dumps({"status": "recovery_ended", "next": "The switch is over, but the site does not answer. No further try comes. "
+                          "Repeat the command to look again."}), file=sys.stderr, flush=True)
+        return
     file = RUN / f"community-upgrade-{site}.failures"
     try:
         count = int(file.read_text()) + 1 if file.exists() else 1
@@ -230,6 +268,7 @@ def wait_after_failure(site):
 def upgrade(folder, digest, flags, site, units=None):
     sys.path.insert(0, str(Path(__file__).resolve().parent / "web2-upgrade-host"))
     from base import PYTHON, Stop, say
+    from clean import clean
     from host import UNFINISHED, Host
     from owner import Approved
     from switch import Switch
@@ -239,15 +278,14 @@ def upgrade(folder, digest, flags, site, units=None):
 
     def finish(stage):
         # The switch is over, so from here on Ctrl-C ends the command again.
-        signal.signal(signal.SIGINT, signal.default_int_handler)
         try:
+            signal.signal(signal.SIGINT, stop_once)
             ok = h.site_answers()
-        except KeyboardInterrupt:
             signal.signal(signal.SIGINT, signal.SIG_IGN)
+        except KeyboardInterrupt:
             print(json.dumps({"error": "interrupted", "stage": stage, "next": f"The {'new' if stage == 'done' else 'old'} version is started, "
                               "but it has not answered yet. Repeat the command to look again."}), file=sys.stderr, flush=True)
             return 5
-        signal.signal(signal.SIGINT, signal.SIG_IGN)
         if ok and not h.reachable():
             say(warning="public_address_not_reached", next="The site answers on this server, but not at its public address from here. "
                 "Some routers never allow that. Open the site from another network.")
@@ -255,6 +293,14 @@ def upgrade(folder, digest, flags, site, units=None):
         back = "The old version is back with its data. A repeat asks the owner for a new approval."
         say(status=stage, siteOk=ok, receipts=str(h.state / "receipts.jsonl"), **({"reason": why} if why else {}),
             **({"next": " ".join(filter(None, [back, UNFINISHED.get(why)]))} if stage == "rolled_back" else {}))
+        if ok and stage == "done":
+            # The upgrade is over. From here on Ctrl-C ends only the clean-up.
+            try:
+                signal.signal(signal.SIGINT, stop_once)
+                clean(h)
+                signal.signal(signal.SIGINT, signal.SIG_IGN)
+            except KeyboardInterrupt:
+                say(status="clean_up_stopped", next="The new version runs. The next run of the command removes the rest.")
         return 5 if not ok else 0 if stage == "done" else 4
 
     try:
@@ -310,7 +356,7 @@ def main(argv):
     for lost in (signal.SIGHUP, signal.SIGPIPE):
         signal.signal(lost, signal.SIG_IGN)
     if isinstance(folder, str):
-        folder = download(folder, digest)
+        folder = download(folder, digest, site)
         # Everything after this knows only the folder, also after a restart.
         argv = [str(folder), digest, *sorted(flags), *(["--speech-units", str(units)] if units else []), *(["--site", site] if site else [])]
     if Path(__file__).resolve() != LIBRARY / digest / NAME:
