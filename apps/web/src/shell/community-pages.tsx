@@ -92,6 +92,9 @@ export interface CommunityPagesProps {
   pendingSongCount?: number;
   /** Set while this host's own broadcast is on: back to its controls. */
   hostLive?: () => void;
+  /** For the controller: the dances that wait for a review, and how many. */
+  onManage?: () => void;
+  manageCount?: string;
   onBack?: () => void;
   onSignIn: () => void;
   onSignOut: () => void;
@@ -428,6 +431,8 @@ export function CommunityPages(props: CommunityPagesProps) {
           joinLabel={membership()?.label}
           actionNotice={membership()?.notice}
           canJoin={membership() !== undefined}
+          onManage={props.onManage}
+          manageCount={props.manageCount}
           createPostBusy={props.busy}
           createPostLabel="Post"
           profileControl={

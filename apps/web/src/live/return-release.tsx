@@ -1,0 +1,208 @@
+import { createSignal, For, onCleanup, onSettled, Show } from "solid-js";
+import {
+  Button,
+  Modal,
+  ModalContent,
+  ModalDescription,
+  ModalFooter,
+  ModalHeader,
+  ModalTitle,
+  Type,
+} from "../design-system.ts";
+import { CommunityRequestError, get, post } from "./api.ts";
+
+type Work = "broadcasts" | "payouts" | "drawings";
+interface Returned {
+  held: Work[];
+  drawings: {
+    offerId: string;
+    cutoffAt: number | null;
+    entries: { accountId: string; wallet: string }[] | null;
+  }[];
+  /** The copy had Rewards, and this server has not switched it on yet. */
+  rewardsOff?: true;
+}
+const path = "/api/operator/return";
+const words: Record<Work, { name: string; start: string; before: string }> = {
+  broadcasts: {
+    name: "Live broadcasts",
+    start: "Start broadcasts",
+    before: "Members can go live again. A broadcast that was running when the old server was lost has ended.",
+  },
+  payouts: {
+    name: "Prize payouts",
+    start: "Start payouts",
+    before: "First check every wallet that was used to pay prizes. A prize paid after the copy was made is not recorded here. If it was paid from another wallet than the payout wallet, it could be paid twice.",
+  },
+  drawings: {
+    name: "Drawings",
+    start: "Start drawings",
+    before: "Drawings can be opened and finished again.",
+  },
+};
+
+/** What a community that came back from a copy holds until its owner starts it.
+ * Mounted for the owner only. The server decides who the owner is. */
+export function ReturnRelease(props: { csrf: string }) {
+  const [view, setView] = createSignal<Returned | null>(null),
+    [unread, setUnread] = createSignal(false),
+    [asked, setAsked] = createSignal<Work | null>(null),
+    [pending, setPending] = createSignal(false),
+    [error, setError] = createSignal("");
+  let active = true;
+  onCleanup(() => {
+    active = false;
+  });
+  async function load() {
+    setUnread(false);
+    try {
+      const next = await get<Returned>(path, { timeoutMs: 15000 });
+      if (active) setView(next);
+    } catch (failure) {
+      const absent = failure instanceof CommunityRequestError && failure.status === 404;
+      if (active && !absent) setUnread(true);
+    }
+  }
+  onSettled(() => {
+    void load();
+  });
+  async function release(work: Work) {
+    if (pending()) return;
+    setPending(true);
+    setError("");
+    try {
+      const next = await post<Returned>(
+        path + "/release",
+        work === "drawings" ? { work, offerIds: view()?.drawings.map((drawing) => drawing.offerId) ?? [] } : { work },
+        props.csrf,
+        undefined,
+        30000,
+      );
+      if (!active) return;
+      setView(next);
+      setAsked(null);
+    } catch (failure) {
+      if (!active) return;
+      const known = failure instanceof CommunityRequestError ? failure : null;
+      if (known?.code === "community_return_rewards_off") {
+        await load();
+        if (active) setAsked(null);
+      } else if (known?.code === "community_return_drawing_changed") {
+        await load();
+        setError("The drawings changed. Look at them again before you start them.");
+      } else
+        setError(
+          known?.status === 403
+            ? "Only the owner can start this. Reload and try again."
+            : known?.status === 401
+              ? "Sign in again, then start it."
+              : "That didn’t work. Try again.",
+        );
+    } finally {
+      if (active) setPending(false);
+    }
+  }
+  const drawings = () => (asked() === "drawings" ? (view()?.drawings ?? []) : []);
+  return (
+    <>
+      <Show when={unread()}>
+        <div class="flex items-center justify-between gap-3 py-3">
+          <Type class="text-muted-foreground">Couldn’t check what is on hold.</Type>
+          <Button variant="outline" onClick={() => void load()}>
+            Check again
+          </Button>
+        </div>
+      </Show>
+      <Show when={view()?.held.length}>
+        <section aria-label="On hold" class="flex flex-col gap-3 py-3">
+          <Type class="text-muted-foreground">
+            This community came back from a copy. These wait until you start them, because the old
+            server may have done some of it after the copy.
+          </Type>
+          <For each={view()?.held ?? []}>
+            {(work) => (
+              <div class="flex items-center justify-between gap-3">
+                <span>{words[work].name}</span>
+                <Show
+                  when={work !== "drawings" || !view()?.rewardsOff}
+                  fallback={<Type class="text-muted-foreground">Wait until Rewards is on again.</Type>}
+                >
+                  <Button
+                    variant="outline"
+                    onClick={() => {
+                      setError("");
+                      setAsked(work);
+                    }}
+                  >
+                    {words[work].start}
+                  </Button>
+                </Show>
+              </div>
+            )}
+          </For>
+        </section>
+      </Show>
+      <Show when={asked()} keyed>
+        {(work) => (
+          <Modal
+            open
+            onOpenChange={(open) => {
+              if (!open && !pending()) setAsked(null);
+            }}
+          >
+            <ModalContent closeButtonDisabled={pending()}>
+              <ModalHeader>
+                <ModalTitle>{words[work].start}</ModalTitle>
+                <ModalDescription>{words[work].before}</ModalDescription>
+              </ModalHeader>
+              <For each={drawings()}>
+                {(open) => (
+                  <div class="flex flex-col gap-2">
+                    <Type>
+                      {`An unfinished drawing goes on: ${open.offerId}. `}
+                      {open.cutoffAt === null
+                        ? ""
+                        : `Its entries end ${new Date(open.cutoffAt!).toLocaleString()}. `}
+                      A drawing that missed its deadline cannot be completed any more and ends
+                      without a prize.
+                    </Type>
+                    <Show
+                      when={open.entries}
+                      fallback={
+                        <Type class="text-muted-foreground">
+                          Its entries are not final, so they can’t be shown yet.
+                        </Type>
+                      }
+                    >
+                      {(entries) => (
+                        <>
+                          <Type>{`Entries: ${entries().length}`}</Type>
+                          <ul class="max-h-40 overflow-y-auto text-sm" aria-label="Entries">
+                            <For each={entries()}>{(entry) => <li class="break-all">{entry.wallet}</li>}</For>
+                          </ul>
+                        </>
+                      )}
+                    </Show>
+                  </div>
+                )}
+              </For>
+              <Show when={error()}>
+                <Type role="alert" class="text-destructive-text">
+                  {error()}
+                </Type>
+              </Show>
+              <ModalFooter>
+                <Button variant="outline" disabled={pending()} onClick={() => setAsked(null)}>
+                  Not yet
+                </Button>
+                <Button loading={pending()} disabled={pending()} onClick={() => void release(work)}>
+                  {words[work].start}
+                </Button>
+              </ModalFooter>
+            </ModalContent>
+          </Modal>
+        )}
+      </Show>
+    </>
+  );
+}

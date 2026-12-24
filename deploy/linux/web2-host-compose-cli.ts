@@ -17,6 +17,7 @@ import {
 } from "./web2-host-keys.ts";
 import { hostEnsMirror, type HostEnsMirror } from "./web2-host-ens-mirror.ts";
 import { prepareHostEns, type HostEnsRequest } from "./web2-host-ens-setup.ts";
+import { permitHostReturn, placeHostReturn, type PlaceReturn } from "./web2-host-return.ts";
 import { hostRecognitionCheck, type RecognitionRequest } from "./web2-host-recognition.ts";
 
 const LIMIT = 16 * 1024 ** 2;
@@ -156,6 +157,8 @@ export async function runHostCompose(action: string, requestFile: string): Promi
     const tls = await hostRedirect(redirects, hnsHostname);
     return { tls, records: redirectRecords(tls, serverIpv4) };
   }
+  if (action === "return-place") return placeHostReturn(await readPrivateJSON<PlaceReturn>(requestFile));
+  if (action === "return-permit") return permitHostReturn(await readPrivateJSON<Parameters<typeof permitHostReturn>[0]>(requestFile));
   assert(action === "credential", "host_setup_arguments_invalid");
   return createServiceCredential((await readPrivateJSON<{ file: string }>(requestFile)).file);
 }

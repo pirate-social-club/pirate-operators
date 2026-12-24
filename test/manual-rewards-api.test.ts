@@ -1,3 +1,4 @@
+import { requireReleased, returnReleaseApi } from "../services/return-hold.ts";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { hashText, CommunityError } from "../packages/community/common.ts";
@@ -37,6 +38,8 @@ test("actual account cookies, Origin and CSRF protect credits, verification inte
         )
         .run();
     let purchases = 0;
+    const held = { DB: f.db, UPGRADE_HOLD: { fetch: async () => Response.json({ schema: "pirate.community-return-hold/1",
+      copySha256: "a".repeat(64), returnId: "b".repeat(64) }) } as unknown as Fetcher };
     const ports = {
       db: f.db,
       profile: rewardTestProfile,
@@ -59,6 +62,7 @@ test("actual account cookies, Origin and CSRF protect credits, verification inte
       body: unknown = {},
       csrf = true,
       origin = context.origin,
+      using = ports,
     ) {
       const headers = new Headers();
       if (who !== undefined)
@@ -76,7 +80,7 @@ test("actual account cookies, Origin and CSRF protect credits, verification inte
             headers,
             ...(method !== "GET" ? { body: JSON.stringify(body) } : {}),
           }),
-          ports,
+          using,
           context,
           new Headers(),
         ))!;
@@ -145,7 +149,24 @@ test("actual account cookies, Origin and CSRF protect credits, verification inte
       400,
     );
     assert.equal(await state(legacy.offerId), "open");
+    // After a return, the attended routes are held as well. Nothing is read from the chain.
+    const holding = { ...ports, requireReleased: (work: "drawings" | "payouts") => requireReleased(held, work) };
+    const fresh = { offerId: "offer_held_01", drawingId: "79", songKey: rewardHash(500), opensAt: f.now() + 1000,
+      cutoffAt: f.now() + 10000, purchaseHash: rewardHash(1079), ticketIds: ["79"] };
+    const asked = purchases;
+    for (const [path, body] of [["", fresh], ["/reserve", {}], ["/resolve-missed", {}], [`/${legacy.offerId}/seal-plan`, {}],
+      [`/${legacy.offerId}/confirm-seal`, {}], [`/${legacy.offerId}/close`, {}], [`/${legacy.offerId}/settle`, {}]] as const) {
+      const refused = await call(2, offersPath + path, "POST", body, true, context.origin, holding);
+      assert.deepEqual([refused.status, await refused.json()], [409, { error: "community_return_drawings_held" }], path);
+    }
+    assert.deepEqual([purchases, await state(legacy.offerId), await state(fresh.offerId)], [asked, "open", null]);
+    // The owner sees every unfinished drawing, although this server signs none.
+    const seen = async () => (await returnReleaseApi(new Request(context.origin + "/api/operator/return",
+      { headers: { cookie: `__Host-community_session=${tokens[2]}` } }), held, { context, rewards: () => f.store, now: f.now,
+      freshController: async () => rewardTestProfile.operatorWallet }))!.drawings;
+    assert.deepEqual(await seen(), [{ offerId: legacy.offerId, songKey: legacy.songKey, cutoffAt: legacy.cutoffAt, entries: null }]);
     await f.offers.close(legacy.offerId);
+    assert.notEqual((await seen())[0]!.entries, null);
     assert.equal(
       (await call(2, legacyPath + "/settle", "POST", draw)).status,
       400,
@@ -234,6 +255,10 @@ test("actual account cookies, Origin and CSRF protect credits, verification inte
     assert.equal(won.song_title, "Fixture song");
     assert.ok(Number.isSafeInteger(won.won_at) && won.won_at > 0);
     const attempt = { action: "pay", attemptId: "attempt_001" };
+    // After a return from a copy, no payout begins until the owner releases them.
+    const refused = await call(2, base + "/dispatch", "POST", attempt, true, context.origin, holding);
+    assert.deepEqual([refused.status, await refused.json()], [409, { error: "community_return_payouts_held" }]);
+    assert.equal(await payout(), "awaiting_payment");
     assert.equal(
       (await call(0, base + "/dispatch", "POST", attempt)).status,
       403,

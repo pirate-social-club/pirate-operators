@@ -20,6 +20,8 @@ import {
 import {
   communityFetch, communityScheduled, type CommunityDependencies, type CommunityEnv,
 } from "../services/community-application.ts";
+import { RewardStore } from "../packages/rewards/store.ts";
+import { heldAfterReturn, returnReleaseApi } from "../services/return-hold.ts";
 import { ScheduledJobs } from "../services/scheduled-jobs.ts";
 import type { CommunityPrivateDance } from "../services/community-private-dance.ts";
 import { communityIpfsTransport } from "../services/community-deployment-profile.ts";
@@ -215,7 +217,8 @@ async function installation(managed = true, site?: Awaited<ReturnType<typeof web
     };
     const one = (sql: string) => db.prepare(sql).first<string | number>("v");
     return {
-      env, ports, anchors, media, payments, one, post, read, deposit,
+      env, ports, anchors, media, payments, one, post, read, deposit, profile, headers, origin: deployment.origin,
+      owner: { context: { communityId: config.communityId, origin: deployment.origin } },
       beforeMs: cutoffAt + 9 * MINUTE, cutoffAt, opensAt,
       schedule: (change: Partial<CommunityEnv> = {}, jobs?: ScheduledJobs) =>
         communityScheduled({ ...env, ...change }, ports, jobs),
@@ -251,6 +254,42 @@ test("scheduled runs attach, close and seal an opened drawing past stalled media
   f.at(f.opensAt - 30 * MINUTE);
   await f.schedule();
   assert.equal(await f.one("SELECT state AS v FROM reward_offers"), "open");
+
+  // The site came back from a copy: nothing is signed until the owner releases it.
+  const sent = f.anchors.sent.length, hold = { answer: () => Response.json({ schema: "pirate.community-return-hold/1",
+    copySha256: "a".repeat(64), returnId: "b".repeat(64) }) };
+  f.env.UPGRADE_HOLD = { fetch: async (url: string) => {
+    assert.equal(url, "http://upgrade-hold/web2-return-hold.json");
+    return hold.answer();
+  } } as unknown as Fetcher;
+  f.at(f.cutoffAt);
+  for (const answer of [hold.answer, () => new Response("{", { status: 200 }), () => new Response("", { status: 500 }),
+    () => Response.json({}), () => { throw Error("unreadable"); }]) {
+    hold.answer = answer;
+    await f.schedule();
+    await assert.rejects(f.post("/api/operator/rewards/drawings", { action: "close", offerId: "drawing_01" }),
+      /community_return_drawings_held/);
+    assert.equal(f.anchors.sent.length, sent);
+    assert.equal(await f.one("SELECT state AS v FROM reward_offers"), "open");
+  }
+  // The owner is shown this drawing, releases it by name, and it goes on below.
+  hold.answer = () => Response.json({ schema: "pirate.community-return-hold/1", copySha256: "a".repeat(64), returnId: "b".repeat(64) });
+  await f.env.DB.prepare("CREATE TABLE IF NOT EXISTS karaoke_state(key TEXT PRIMARY KEY, value TEXT NOT NULL)").run();
+  let rewardsOn = false;
+  const owned = (path: string, body?: object) => returnReleaseApi(new Request(f.origin + "/api/operator/return" + path,
+    { headers: f.headers, ...(body && { method: "POST", body: JSON.stringify(body) }) }), f.env, { ...f.owner,
+    freshController: async () => f.profile.operatorWallet, rewards: () => rewardsOn ? new RewardStore(f.env.DB, f.profile) : null, now: f.ports.now });
+  // Rewards stays off until the Wizard has found the owner's approval again.
+  await assert.rejects(owned("/release", { work: "drawings", offerIds: [] }), /community_return_rewards_off/);
+  assert.deepEqual(await owned(""), { held: ["broadcasts", "payouts", "drawings"], drawings: [], rewardsOff: true });
+  assert.equal(await heldAfterReturn(f.env, "drawings"), true);
+  rewardsOn = true;
+  assert.deepEqual(await owned(""), { held: ["broadcasts", "payouts", "drawings"],
+    drawings: [{ offerId: "drawing_01", songKey, cutoffAt: f.cutoffAt, entries: null }] });
+  for (const offerIds of [[], ["drawing_02"], ["drawing_01", "drawing_02"], "drawing_01"])
+    await assert.rejects(owned("/release", { work: "drawings", offerIds }), /community_return_drawing_changed/);
+  assert.equal(await heldAfterReturn(f.env, "drawings"), true);
+  assert.deepEqual(await owned("/release", { work: "drawings", offerIds: ["drawing_01"] }), { held: ["broadcasts", "payouts"], drawings: [] });
 
   // At the cutoff, media never returns and the payment reader is down.
   f.at(f.cutoffAt);

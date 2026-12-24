@@ -295,6 +295,14 @@ export function qualifiesRewardResult(
     score.unmeasuredCount * 10000 <= 1000 * score.linesTotal
   );
 }
+/** Whether a result comes before the one kept for the same wallet. */
+export const isEarlierResult = (
+  r: Omit<QualificationEntry, "accountId">,
+  prior: Omit<QualificationEntry, "accountId"> | undefined,
+) =>
+  !prior ||
+  r.completedAt < prior.completedAt ||
+  (r.completedAt === prior.completedAt && r.evidenceHash < prior.evidenceHash);
 /**
  * Each wallet's earliest qualifying result, resolved to accounts in batched
  * reads so repeated results cannot exhaust per-request queries.
@@ -305,14 +313,7 @@ export async function resolveRewardQualifiers(
 ): Promise<QualificationEntry[]> {
   const earliest = new Map<string, Omit<QualificationEntry, "accountId">>();
   for (const r of results) {
-    const prior = earliest.get(r.wallet);
-    if (
-      !prior ||
-      r.completedAt < prior.completedAt ||
-      (r.completedAt === prior.completedAt &&
-        r.evidenceHash < prior.evidenceHash)
-    )
-      earliest.set(r.wallet, r);
+    if (isEarlierResult(r, earliest.get(r.wallet))) earliest.set(r.wallet, r);
   }
   const wallets = [...earliest.keys()];
   const entries: QualificationEntry[] = [];

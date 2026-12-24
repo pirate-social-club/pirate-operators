@@ -121,6 +121,7 @@ import {
 import { assertStartAllowed, createMaintenanceGuard } from "./maintenance-guard.ts";
 import { assertProcessAbsent } from "./web2-service-takeover.ts";
 import {
+  inspectCommunityIngress,
   publicIngressFrom,
   renderPublicIngress,
   type PublicIngress,
@@ -974,6 +975,10 @@ interface UpstreamHttpResponse {
   body: Buffer;
 }
 
+/** The feed and the community answer carry 100 songs with up to 32,768
+ * characters of lyrics each. */
+const MAX_READBACK_BYTES = 16 * 1024 ** 2;
+
 async function fetchUpstreamHttps(
   ingress: PublicIngress,
   ca: Buffer,
@@ -1004,7 +1009,7 @@ async function fetchUpstreamHttps(
         let total = 0;
         res.on("data", (chunk: Buffer) => {
           total += chunk.length;
-          if (total > 2 * 1024 * 1024) {
+          if (total > MAX_READBACK_BYTES) {
             req.destroy(new Error("web2_upgrade_readback_response_too_large"));
             return;
           }
@@ -2406,6 +2411,9 @@ async function verifyStartedUpstreamReadback(input: {
             );
           }
         }
+        // What the web service asks before it opens the public address. A version
+        // that cannot answer it must fail here, where the upgrade can go back.
+        await inspectCommunityIngress(input.ingress, input.expectedCommunityId);
         return;
       } catch (error) {
         lastError = error;

@@ -593,7 +593,7 @@ test("subject_conflict on an active credit never resurrects an already-expired c
   }
 });
 
-test("operator overview excludes expired credits before the 5000-row liability cap while still bounding active liabilities", async () => {
+test("operator overview adds up more than 5,000 active credits, and leaves out the expired ones", async () => {
   const f = await manualRewardsFixture();
   try {
     const context = {
@@ -677,16 +677,19 @@ test("operator overview excludes expired credits before the 5000-row liability c
         .bind(f.store.program),
     ]);
 
-    // Before expiry, 5,002+ active unpaid credits must still fail closed with 409 reward_operator_page_limit.
+    // Before expiry every active unpaid credit is owed: 5,001 stale ones and two shares of the drawing.
     f.setNow(settledAt + REWARD_CLAIM_EXPIRY_MS - 1000);
-    const activeCapRes = await operatorOverview();
-    assert.equal(activeCapRes.status, 409);
-    assert.deepEqual(await activeCapRes.json(), {
-      error: "reward_operator_page_limit",
+    const activeRes = await operatorOverview();
+    assert.equal(activeRes.status, 200, await activeRes.clone().text());
+    assert.deepEqual(((await activeRes.json()) as { liabilities: unknown }).liabilities, {
+      total: "501210000",
+      unclaimed: "500655000",
+      held: "0",
+      accepted: "555000",
     });
 
-    // After 30 days from settled_at, expired unclaimed credits are filtered in SQL before LIMIT,
-    // so the operator overview succeeds and reports the 555000 accepted payable liability accurately.
+    // After 30 days from settled_at, expired unclaimed credits are left out,
+    // so the operator overview reports the 555000 accepted payable liability accurately.
     f.setNow(settledAt + REWARD_CLAIM_EXPIRY_MS);
     const expiredRes = await operatorOverview();
     assert.equal(expiredRes.status, 200, await expiredRes.clone().text());

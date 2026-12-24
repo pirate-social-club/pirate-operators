@@ -268,6 +268,22 @@ test("a full server says so before anything is reserved or paid, and can be trie
   expect(ui.button("Try again")).toBeTruthy();
 });
 
+test("a community whose owner holds Live after a return reserves nothing and offers no Pay", async () => {
+  const held: Reply = [409, { error: "community_return_broadcasts_held" }];
+  let ui = start(sponsor(invitation), { [reservePath]: [held, [200, { reserved: true }]] });
+  await ui.click("Reserve");
+  expect(ui.text()).toMatch(/Live is on hold/);
+  expect(ui.text()).toMatch(/Nothing is reserved/);
+  await ui.click("Try again");
+  expect(ui.text()).toMatch(/Ask the host for the payment link/);
+  unmount();
+  vi.useRealTimers();
+  ui = start(sponsor(payment), { [reviewPath]: [held] });
+  await appears(() => /Live is on hold/.test(ui.text()), "the refusal");
+  expect(ui.text()).toMatch(/Don’t pay yet/);
+  expect(ui.button("Pay")).toBeUndefined();
+});
+
 test("a server that cannot say whether it has room says so, and takes nothing until it can", async () => {
   const silent: Reply = [503, { error: "live_disk_unknown" }];
   let ui = start(sponsor(invitation), { [reservePath]: [silent, [200, { reserved: true }]] });

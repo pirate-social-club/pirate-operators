@@ -20,6 +20,7 @@ import {
   type RewardClosureSnapshot,
 } from "./closure.ts";
 import { MEGAPOT_CHAIN_ID } from "./megapot.ts";
+import { canReceivePrize } from "./pay-once.ts";
 import { RewardStore, type OfferRow } from "./store.ts";
 import {
   rewardAddress,
@@ -458,6 +459,8 @@ export class RewardOffers {
           "reward_evidence_outside_window",
           409,
         );
+        // A share for this wallet could never be paid, so it takes none.
+        if (!canReceivePrize(this.store.profile, wallet)) continue;
         const prior = earliest.get(entry.accountId);
         insist(
           !prior || prior.wallet === wallet,

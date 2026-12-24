@@ -55,6 +55,8 @@ export interface CommunityPageShellProps {
   /** What went wrong with the last action, said beside its button. */
   actionNotice?: string;
   onManage?: () => void;
+  /** What waits for the manager, beside Manage. */
+  manageCount?: string;
   /**
    * The viewer's profile for this community, drawn as a round button in the
    * banner beside More. The host owns what it opens.
@@ -346,6 +348,7 @@ export function CommunityPageShell(props: CommunityPageShellProps) {
           {
             id: "manage" as const,
             label: "Manage",
+            count: props.manageCount,
             run: () => props.onManage?.(),
           },
         ]

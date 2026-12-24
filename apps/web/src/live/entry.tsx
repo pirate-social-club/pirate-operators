@@ -1,5 +1,6 @@
 import { askBeforeLeaving, liveHolds } from "./live-hold.ts";
 import { createUnreadNotifications } from "./notifications-seen.ts";
+import { createDancesToReview } from "./dances-to-review.ts";
 import { FeedWithLivestream } from "../shell/your-livestream.tsx";
 import { createSavedStudyHistory } from "../study/saved-history.ts";
 import { createSavedKaraokeHistory } from "../karaoke/saved-history.ts";
@@ -129,6 +130,9 @@ const LazyLivePayerPage = lazy(() => import("./live-payer.tsx"), {
 });
 const LazyComposerHost = lazy(() => import("../media/community-host.tsx"), {
   export: "CommunityComposerHost",
+});
+const LazyReturnRelease = lazy(() => import("./return-release.tsx"), {
+  export: "ReturnRelease",
 });
 const LazyLiveBroadcastMount = lazy(() => import("./live-broadcast-mount.tsx"), {
   export: "LiveBroadcastMount",
@@ -2435,6 +2439,21 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     />
   );
   const settingsServices = {
+    get returnRelease() {
+      const current = boot() && !settling() ? session() : null;
+      return current?.operator === true
+        ? () => (
+            <DeferredFeatureBoundary
+              feature="On hold"
+              loadingFallback={<></>}
+              exitLabel="Back to community"
+              exitHref="/"
+            >
+              <LazyReturnRelease csrf={current.csrf} />
+            </DeferredFeatureBoundary>
+          )
+        : undefined;
+    },
     get privateHistory() {
       return savedKaraokeHistory.available()
         ? savedKaraokeHistory.download
@@ -2543,6 +2562,15 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     communityId: () => boot()?.communityId ?? "",
     authorId: () => session()?.authorId,
     open: () => !walletPage && view() === "notifications",
+  });
+  /** The controller reviews this community's dances. */
+  const reviewsDances = createMemo(() =>
+    boot() && !settling() && session()?.operator === true &&
+    selectedDanceCapability(shownCapabilities(), boot()!.communityId) !== null);
+  const dancesToReview = createDancesToReview({
+    reviewer: () => reviewsDances() ? session()?.csrf : undefined,
+    shown: () => !walletPage && !practiceOpen() &&
+      (view() === "community" || (view() === "home" && !fullScreenHome())),
   });
   const appShell = () => (
     <CommunityAppShell
@@ -2867,6 +2895,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
               canSignIn={signInAvailable()}
               rewards={Boolean(boot() && capabilities()?.rewards === true)}
               offers={rewardOffers()}
+              onManage={reviewsDances() ? () => openDance({ kind: "queue" }) : undefined}
+              manageCount={dancesToReview()}
               integrations={{
                 ...props.integrations,
                 version: 1,

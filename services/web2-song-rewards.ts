@@ -40,6 +40,7 @@ import { rewardAddress, rewardAmount } from "../packages/rewards/validation.ts";
 import { longestResultWindow } from "../packages/rewards/window.ts";
 import type { PublicReadPorts } from "./community-public.ts";
 import {
+  isEarlierResult,
   resolveRewardQualifiers,
   rewardCutoffBlock,
   rewardOfferBlocks,
@@ -615,7 +616,8 @@ function web2SongRewardQualifierBase(input: Web2SongRewardSourcesBaseInput) {
     const prefix = "publicKaraokeResult:";
     const upperBound = prefix + "\uffff";
     const songLower = bytes32(offer.songKey).toLowerCase();
-    const candidates: Omit<QualificationEntry, "accountId">[] = [];
+    // One wallet enters once, so only its earliest result is kept and counted.
+    const candidates = new Map<string, Omit<QualificationEntry, "accountId">>();
     let cursorKey: string | null = null;
 
     // An installed recovery reader supplies the entire authoritative
@@ -751,7 +753,7 @@ function web2SongRewardQualifierBase(input: Web2SongRewardSourcesBaseInput) {
             "reward_qualifier_wallet_changed", 409);
           owners.set(wallet, original);
         }
-        candidates.push({
+        const candidate = {
           wallet,
           completedAt,
           evidenceHash: hashJson({
@@ -763,9 +765,11 @@ function web2SongRewardQualifierBase(input: Web2SongRewardSourcesBaseInput) {
             ticketId: body.ticketId,
             signature: parsed.result.signature,
           }),
-        });
+        };
+        if (isEarlierResult(candidate, candidates.get(wallet)))
+          candidates.set(wallet, candidate);
         insist(
-          candidates.length <= MAX_QUALIFIER_RESULTS,
+          candidates.size <= MAX_QUALIFIER_RESULTS,
           "reward_entry_limit",
           409,
         );
@@ -773,8 +777,8 @@ function web2SongRewardQualifierBase(input: Web2SongRewardSourcesBaseInput) {
       if (rows.length < SCAN_BATCH_SIZE) break;
     }
 
-    const resolved = await resolveRewardQualifiers(input.db, candidates);
-    if (recovered) insist(resolved.length === new Set(candidates.map(c => c.wallet)).size &&
+    const resolved = await resolveRewardQualifiers(input.db, [...candidates.values()]);
+    if (recovered) insist(resolved.length === candidates.size &&
       resolved.every(e => owners.get(e.wallet) === e.accountId), "reward_qualifier_wallet_changed", 409);
     return resolved;
   }
