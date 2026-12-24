@@ -1283,6 +1283,12 @@ async function revertedHideFixture(t: TestContext, requestId: string) {
         )
     ).first();
 
+  /** Takes one of the member's places and gives it back. */
+  async function withdrawn(requestId: string) {
+    const item = await f.reserve({ requestId });
+    await f.service.withdraw(item.id, actor);
+  }
+
   const firstRevert = await mineReverted(raw);
   const restarted = new CommunityMedia(f.service.ports);
   return {
@@ -1296,6 +1302,7 @@ async function revertedHideFixture(t: TestContext, requestId: string) {
     restarted,
     mineReverted,
     mineSucceeded,
+    withdrawn,
     fee,
     budget,
   };
@@ -1379,7 +1386,7 @@ test("a reverted hide settles only its proven fee and retries revision two once 
   );
 });
 
-test("a second confirmed reverted hide settles actual gas twice and holds without a third send", async (t) => {
+test("after a second reverted hide the next ones wait a day, then two, and the member's place is free", async (t) => {
   const f = await revertedHideFixture(t, "second_reverted_hide");
   const { id, journal, hide, raw, restarted } = f;
   f.ports.quota.perAccount = 1;
@@ -1456,10 +1463,67 @@ test("a second confirmed reverted hide settles actual gas twice and holds withou
   await restarted.recover();
   await f.service.recover();
   await assertHeldAfterSecondRevert();
-  await assert.rejects(
-    f.queue("quota_blocked_after_second_revert"),
-    /media_capacity_full/,
+  // Nobody can do more about it here, so the member's one place is free again.
+  await f.withdrawn("place_after_second_revert");
+
+  const day = 24 * 3_600_000;
+  f.setNow(f.now() + day);
+  await restarted.recover();
+  assert.equal(f.sent.length, 4);
+  await f.withdrawn("place_during_third_attempt");
+  await f.mineReverted(f.sent[3]!);
+  f.setNow(f.now() + 3_600_000);
+  await restarted.recover();
+  f.setNow(f.now() + 2 * day - 1);
+  await restarted.recover();
+  assert.equal(f.sent.length, 4, "the second rest is twice as long");
+  f.setNow(f.now() + 1);
+  await restarted.recover();
+  assert.deepEqual(
+    f.sent.map((bytes) => parseTransaction(bytes).nonce),
+    [3, 4, 5, 6, 7],
   );
+  f.mineSucceeded();
+  await restarted.recover();
+  await restarted.recover();
+  const done = await f.repository.get(id);
+  assert.equal(done.erasePending, false);
+  assert.equal(done.videoPost!.removed, true);
+  assert.deepEqual(await heldFees(f.posting), []);
+});
+
+test("a removal that lost its ninth attempt is tried again a day later", async (t) => {
+  const f = await revertedHideFixture(t, "ninth_lost_hide");
+  const { id, hide, restarted } = f;
+  f.ports.quota.perAccount = 1;
+  f.setNow(f.now() + 3_600_000);
+  await restarted.recover();
+  assert.equal(f.sent.length, 3);
+  // Eight earlier attempts, none of them a revert under this configuration.
+  const second = await f.repository.get(id);
+  await f.repository.save(second, {
+    videoPost: {
+      ...second.videoPost!,
+      hideHistory: Array.from({ length: 8 }, () => ({
+        operation: hide,
+        reason: "publisher_changed" as const,
+      })),
+    },
+  });
+  await f.mineReverted(f.sent[2]!);
+  await assert.rejects(f.queue("place_before_ninth"), /media_capacity_full/);
+  f.setNow(f.now() + 3_600_000);
+  await restarted.recover();
+  await restarted.recover();
+  assert.equal(f.sent.length, 3);
+  await f.withdrawn("place_after_ninth");
+  f.setNow(f.now() + 24 * 3_600_000);
+  await restarted.recover();
+  assert.equal(f.sent.length, 4);
+  f.mineSucceeded();
+  await restarted.recover();
+  await restarted.recover();
+  assert.equal((await f.repository.get(id)).erasePending, false);
 });
 
 test("a reverted hide settles in grant one and retries at a fresh nonce under renewed grant two", async (t) => {

@@ -4,7 +4,6 @@ import { botFixture } from "./telegram-bot-fixture.ts";
 import { actor } from "./telegram-fixture.ts";
 import { actorKey } from "../packages/telegram/contracts.ts";
 import { TelegramBot } from "../services/telegram-bot.ts";
-import { TelegramBotViews } from "../services/telegram-bot-view.ts";
 import { keepTelegramChats } from "../services/telegram-token-change.ts";
 import { TelegramOutbox } from "../services/telegram-outbox.ts";
 import { TelegramDeliveryError } from "../packages/telegram/messages.ts";
@@ -323,25 +322,51 @@ test("a linked member at their own daily limit is told so, without another promp
   ]);
 });
 
-test("the bot without account linking offers no Rewards or Dance notices", async (t) => {
-  const f = await botFixture();
+test("the bot without account linking offers no notices and no rewards, also from an old button", async (t) => {
+  const f = await botFixture({ guestsOnly: true });
   t.after(f.dispose);
   await f.command("/start");
-  const labels = (linkingAvailable: boolean) => {
-    const message = new TelegramBotViews({
-      linking: f.linking,
-      study: f.study,
-      catalog: f.catalog,
-      linked: f.linked,
-      origin: "https://community.example",
-      linkingAvailable,
-    }).settings(actor);
-    return message.kind === "text"
-      ? message.buttons!.flat().map((button) => button.text)
-      : [];
-  };
-  assert.deepEqual(labels(false), ["Reminders: off"]);
-  assert.deepEqual(labels(true), ["Reminders: off", "Rewards: off", "Dance: off"]);
+  // A button that an earlier version sent still stands in the chat.
+  const old = f.views.button(actor, "Reminders: off", {
+    kind: "preferences",
+    key: "reminders",
+    value: true,
+  });
+  f.outbox.enqueue(actor, "old-settings", {
+    kind: "text",
+    text: "Notifications",
+    buttons: [[old]],
+  });
+  await f.outbox.drain(actor, 5);
+  const { messageId } = f.sent.at(-1)!;
+  const from = f.sent.length;
+  await f.command("/settings");
+  await f.command("/rewards");
+  await f.command("/help");
+  await f.command("/stop");
+  await f.webhook({
+    update_id: 80_000,
+    callback_query: {
+      id: "old-settings",
+      from: { id: Number(actor.userId) },
+      data: old.data,
+      message: {
+        message_id: messageId,
+        from: { id: Number(actor.botId), is_bot: true },
+        chat: { id: Number(actor.userId), type: "private" },
+      },
+    },
+  });
+  await f.bot.tick();
+  const help =
+    "Use /songs to practise, /stop to end a lesson, or /download to save the current song.";
+  assert.deepEqual(
+    f.sent.slice(from).map(({ message }) => message),
+    [help, help, help, "You have no open lesson. Use /songs to start one.", help].map(
+      (text) => ({ kind: "text", text }),
+    ),
+  );
+  assert.equal(f.grants.preferences(actor).reminders, false);
 });
 test("a song Telegram refuses is not lost in silence", async (t) => {
   const f = await botFixture();
