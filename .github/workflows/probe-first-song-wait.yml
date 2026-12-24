@@ -1,0 +1,41 @@
+name: probe-first-song-wait
+on:
+  push:
+    branches: ['probe/first-song-wait-*-20261224']
+permissions:
+  contents: read
+jobs:
+  digest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: mine
+      - uses: actions/checkout@v4
+        with:
+          path: train
+          ref: 6a731509e6b1d7202a30c4657ccbe7443f8804e0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - run: |
+          for d in mine train; do (
+            cd $d
+            npm ci --ignore-scripts >/dev/null & a=$!
+            npm ci --ignore-scripts --prefix apps/community-wizard >/dev/null & b=$!
+            wait $a; wait $b
+            cat > d.mts <<'T'
+          const root = process.cwd();
+          const { writeFileSync } = await import("node:fs");
+          const { buildManagedWeb2WorkerBundle, MANAGED_WEB2_WORKER_ENTRIES } = await import(root + "/harness/managed-package.ts");
+          const { hashText } = await import(root + "/packages/community/common.ts");
+          for (const { kind, entry } of MANAGED_WEB2_WORKER_ENTRIES) {
+            const text = (await buildManagedWeb2WorkerBundle(entry)).outputFiles[0].text;
+            console.log("DIGEST", root.split("/").pop(), kind, hashText(text), text.length, /export\s*\{([^}]*)\}/.exec(text.slice(-400))?.[1]);
+            writeFileSync(root + "/../" + root.split("/").pop() + "-" + kind + ".txt", text.replaceAll(/[;{}]/g, "$&\n"));
+          }
+          T
+            node d.mts
+          ); done
+          for k in publishing recognition; do echo "DIFF $k"; diff train-$k.txt mine-$k.txt | grep '^[<>]' | cut -c1-300 | head -40 || true; done
