@@ -2,7 +2,7 @@ import { digest } from "../packages/protocol/index.ts";
 import { studySong, type StudySong } from "../packages/study/lesson.ts";
 import { studySourceLines } from "../packages/study/public-source.ts";
 import {
-  hasOlderSongs,
+  newestSongsEnd,
   olderSongPage,
   publicSongs,
   publicLyricManifest,
@@ -211,14 +211,11 @@ export function telegramPublishedCatalog(options: {
         if (song) songs.push(song);
       }
       const drawAt = await options.nextDrawAt().catch(() => null);
-      const last = records.at(-1)?.post.postId;
       return {
         songs,
         next: older
           ? older.next
-          : last && (await hasOlderSongs(options.db, options.config.communityId, last))
-            ? last
-            : null,
+          : await newestSongsEnd(options.db, options.config.communityId),
         drawAt:
           drawAt !== null && Number.isSafeInteger(drawAt) && drawAt > now()
             ? drawAt

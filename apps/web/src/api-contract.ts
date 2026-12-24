@@ -167,8 +167,8 @@ export interface CommunityFeed {
   communityId: string;
   posts: PublicSongView[];
   livePosts?: PublicLivePostView[];
-  /** Set while more songs stand behind the last of `posts`. */
-  older?: boolean;
+  /** Set while more songs stand behind these: ask with it for the next page. */
+  older?: string;
   /** The @name of the Telegram bot, only while one is connected. */
   telegramBot?: string;
 }

@@ -335,13 +335,19 @@ export async function olderSongPage(
     page = ids.slice(0, limit);
   return { page, next: ids.length > limit ? page.at(-1)! : null };
 }
-/** Whether songs stand behind the last one that a list of the newest shows. */
-export async function hasOlderSongs(
-  db: D1Database,
-  communityId: string,
-  last: string | undefined,
-) {
-  return !!last && (await olderSongIds(db, communityId, last, 1)).length > 0;
+/** Where a list of the newest songs ends, if songs stand behind it. It is asked
+ * of the index and not of the list, because a list leaves out what it may not
+ * show, and could be empty. The number is the limit in post-index.ts. */
+export async function newestSongsEnd(db: D1Database, communityId: string) {
+  const row = await db
+    .prepare(
+      `SELECT r.post_id FROM public_post_revisions r WHERE r.community_id=?1 AND r.revision=(SELECT MAX(p.revision)
+         FROM public_post_revisions p WHERE p.community_id=?1 AND p.post_id=r.post_id)
+       ORDER BY CAST(r.block_number AS INTEGER) DESC,r.log_index DESC LIMIT 1 OFFSET 99`,
+    )
+    .bind(communityId)
+    .first<{ post_id: string }>();
+  return row && (await olderSongIds(db, communityId, row.post_id, 1)).length ? row.post_id : null;
 }
 /** For the readers above: the songs with these keys, however old. They are
  * looked up once the index is up to date, so a song just posted is found too. */

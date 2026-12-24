@@ -60,12 +60,46 @@ export interface RewardsApiPorts {
   songs?: (songKeys?: readonly string[]) => Promise<RewardSong[]>;
   /** The published songs behind this post, a page at a time. */
   olderSongs?: (after: string) => Promise<{ songs: RewardSong[]; next: string | null }>;
+  /** Where the newest ones end, if there are older ones. */
+  songsEnd?: () => Promise<string | null>;
   /** Safe-confirmed timestamp in Unix milliseconds; absence never unlocks closing. */
   confirmedCutoffTimestamp?: () => Promise<number>;
   /** Optional safe-confirmed chain timestamp in Unix milliseconds for offers
    * whose stored purchase requires on-chain closure evidence (such as Dance-
    * pinned offers on a simulated Web2 installation). */
   closureConfirmedCutoffTimestamp?: () => Promise<number>;
+}
+/** All older titles of the operator's page together. The page gives up at 15 s. */
+const OLDER_TITLES_MS = 3_000;
+/** The songs that can be read in that time: all at once, and each alone when
+ * that fails or has used half of it. */
+async function songsInTime(
+  keys: readonly string[],
+  read: (keys: readonly string[]) => Promise<RewardSong[]>,
+) {
+  if (!keys.length) return [];
+  const found = new Map<string, RewardSong>(),
+    until = performance.now() + OLDER_TITLES_MS,
+    take = async (some: readonly string[]) => {
+      try {
+        for (const song of await read(some)) found.set(song.songKey, song);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    within = async (work: Promise<unknown>, ms: number) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const late = new Promise<false>((done) => { timer = setTimeout(done, ms, false); });
+      try {
+        return await Promise.race([work, late]);
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+  if (!(await within(take(keys), OLDER_TITLES_MS / 2)))
+    await within(Promise.all(keys.map((key) => take([key]))), until - performance.now());
+  return [...found.values()];
 }
 /** The offers whose song this wallet sang in time. It reads the index of public
  * results, and only decides what the wallet page says: who enters a draw is
@@ -454,12 +488,11 @@ export async function rewardsCommunityApi(
             defaultConfirmedTimestamp,
           );
       const newest = await (ports.songs?.() ?? Promise.resolve([]));
-      // Titles of older drawings. One that cannot be read must not take the
-      // buttons for closing and paying with it: then each is asked for alone.
+      // Titles of older drawings. One that cannot be read, or only slowly, must
+      // not take the buttons for closing and paying with it.
       const older = [...new Set(offers.results.map((row) => row.song_key))]
         .filter((key) => !newest.some((song) => song.songKey === key));
-      const olderSongs = await songsOf(older).catch(async () =>
-        (await Promise.all(older.map((key) => songsOf([key]).catch(() => [])))).flat());
+      const olderSongs = await songsInTime(older, songsOf);
       return reply({
         closeReadiness,
         ...(managed ? { managedDrawings: true } : {}),
@@ -493,7 +526,7 @@ export async function rewardsCommunityApi(
         chainId: 6343,
         songs: [...newest, ...olderSongs],
         // Where /api/operator/rewards/songs goes on from.
-        songsEnd: newest.at(-1)?.postId ?? null,
+        songsEnd: await ports.songsEnd?.() ?? null,
       });
     }
     post();

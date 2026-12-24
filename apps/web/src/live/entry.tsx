@@ -765,7 +765,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   function showOlderSongs() {
     const before = feed();
     if (before) setFeed(renewFeed(before, withOlderSongs(before)));
-    return olderSongs.more();
+    return olderSongs.next() !== null;
   }
   /** After a failure nothing asks again until somebody scrolls to the end again. */
   const loadOlderSongs = () =>
@@ -821,7 +821,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     return lookup && { state: lookup.state, retry: () => lookUpSong(lookup.postId, true) };
   };
   function withOlderSongs({ older: _, ...shown }: CommunityFeed): CommunityFeed {
-    return { ...shown, posts: olderSongs.songs(), ...(olderSongs.more() ? { older: true } : {}) };
+    const next = olderSongs.next();
+    return { ...shown, posts: olderSongs.songs(), ...(next ? { older: next } : {}) };
   }
   let linkReading: string | undefined;
   /** Holds the opening state of Study or Karaoke while the song is looked up. */

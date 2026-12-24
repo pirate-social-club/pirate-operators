@@ -45,9 +45,9 @@ test("songs behind the newest hundred come page by page, each once", { timeout: 
 
   const feed = await read<CommunityFeed>("/api/feed"),
     community = await read<CommunityFeed>("/api/public/community");
-  assert.deepEqual([feed.posts.length, feed.older, community.older], [100, true, true]);
+  assert.deepEqual([feed.posts.length, feed.older, community.older], [100, feed.posts.at(-1)!.manifest.postId, feed.older]);
   const titles = feed.posts.map((song) => song.manifest.title), sizes: number[] = [];
-  for (let after: string | null = feed.posts.at(-1)!.manifest.postId; after;) {
+  for (let after: string | null = feed.older!; after;) {
     const page: CommunitySongPage = await read(`/api/public/songs?after=${after}`);
     sizes.push(page.posts.length);
     titles.push(...page.posts.map((song) => song.manifest.title));
@@ -71,7 +71,8 @@ test("songs behind the newest hundred come page by page, each once", { timeout: 
       blocks.push(block.songs.map((song) => song.title));
       next = block.next;
     } while (next);
-    assert.deepEqual(blocks.map((block) => block.length), [100, 31]);
-    assert.deepEqual(blocks.flat(), expected);
+    // The newer ones wait for their catalogue entry, and the bot does not list
+    // such a song. The hundred of them must not hide the one behind.
+    assert.deepEqual(blocks, [[], [post.title]]);
   });
 });

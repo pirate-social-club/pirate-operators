@@ -489,5 +489,13 @@ test("a drawing runs for a song that a hundred newer ones pushed out of the list
   const copy = { ...row, offer_id: "drawing_02", song_key: unreadable.key }, columns = Object.keys(copy);
   await db.prepare(`INSERT INTO reward_offers(${columns}) VALUES(${columns.map(() => "?")})`)
     .bind(...Object.values(copy)).run();
-  assert.deepEqual(await operatorPage(), { offers: [older.key, unreadable.key].sort(), older: [older.post.title] });
+  const both = { offers: [older.key, unreadable.key].sort(), older: [older.post.title] };
+  assert.deepEqual(await operatorPage(), both);
+  // The gateways hang now instead of refusing. The page itself waits 15 s at most.
+  const reads = f.ports.publicReads!, transport = reads.transport!;
+  f.ports.publicReads = { ...reads, transport: (request) =>
+    request.url.includes(file.uri.slice(7)) ? new Promise(() => {}) : transport(request) };
+  const asked = performance.now();
+  assert.deepEqual(await operatorPage(), both);
+  assert.ok(performance.now() - asked < 8_000);
 });

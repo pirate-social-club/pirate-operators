@@ -12,11 +12,10 @@ export function createOlderSongs(
   let listed: Songs = [],
     /** Songs that a link opened. They stand last until their page is there. */
     linked: Songs = [],
-    listedMore = false,
+    end: string | undefined,
     behind: { after: string; songs: Songs; next: string | null } | undefined,
     reading: Promise<boolean> | undefined,
     turn = 0;
-  const end = () => listed.at(-1) && idOf(listed.at(-1)!);
   async function ask(after: string) {
     const asked = turn,
       page = await read(after);
@@ -29,16 +28,17 @@ export function createOlderSongs(
       turn++;
       listed = linked = [];
       behind = undefined;
-      listedMore = false;
+      end = undefined;
     },
     list(feed: CommunityFeed) {
       listed = feed.posts;
-      listedMore = feed.older === true;
+      end = feed.older;
     },
     link(song: Songs[number]) {
       linked = [...linked.filter((other) => idOf(other) !== idOf(song)), song];
     },
-    more: () => (behind ? behind.next !== null : listedMore),
+    /** Where the next page starts, if there is one. */
+    next: () => (behind ? behind.next : (end ?? null)),
     songs(): Songs {
       const seen = new Set<string>();
       return [...listed, ...(behind?.songs ?? []), ...linked].filter(
@@ -46,11 +46,11 @@ export function createOlderSongs(
       );
     },
     /** Whether the end of the feed has moved away from what stands behind it. */
-    parted: () => behind !== undefined && end() !== undefined && end() !== behind.after,
+    parted: () => behind !== undefined && end !== undefined && end !== behind.after,
     /** Reads the songs between the two. Without any in common, the old ones go. */
     join: () =>
       alone(async () => {
-        const after = end();
+        const after = end;
         if (!behind || !after || after === behind.after) return false;
         const page = await ask(after);
         if (!page) return false;
@@ -67,7 +67,7 @@ export function createOlderSongs(
     /** The next page. False when there is none, or it is no longer wanted. */
     load: () =>
       alone(async () => {
-        const after = behind ? behind.next : listedMore ? end() : undefined;
+        const after = behind ? behind.next : end;
         if (!after) return false;
         const page = await ask(after);
         if (!page) return false;

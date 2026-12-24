@@ -46,7 +46,7 @@ const scroll = (near: boolean) => { for (const end of [...ends]) end.tell(near);
 async function answer(input: RequestInfo | URL): Promise<Response> {
   const url = new URL(input instanceof Request ? input.url : String(input), location.href);
   const feed = { communityId: id, name: "Harbor Collective", posts: all.slice(0, 4).map(song), livePosts: [],
-    ...(all.length > 4 ? { older: true } : {}) };
+    ...(all.length > 4 ? { older: postId(all[3]!) } : {}) };
   switch (url.pathname) {
     case "/api/session":
       return signedIn ? Response.json({ authenticated: true, authorId: author, mossAddress: "0x" + "4".repeat(40), csrf: "c",
@@ -140,7 +140,7 @@ test("a failed page waits until somebody scrolls to the end again", async () => 
 });
 
 test("a new song moves the feed on and no older one falls out", async () => {
-  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date"] });
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date", "performance"] });
   try {
     await open("/#/community");
     await soon(() => expect(ends.size).toBeGreaterThan(0));
@@ -158,7 +158,7 @@ test("a new song moves the feed on and no older one falls out", async () => {
 });
 
 test("the video picker reads on, also with a song that a link put last", async () => {
-  let feed: CommunityFeed = { schema: "pirate.community-feed/1", communityId: id, older: true,
+  let feed: CommunityFeed = { schema: "pirate.community-feed/1", communityId: id, older: "a",
     posts: [10, 9, 1].map(song) as unknown as CommunityFeed["posts"] };
   const rest = [[8, 7], [6, 5]];
   const context = (): CommunityHostContext => ({

@@ -199,7 +199,7 @@ import {
   publicSongViews,
   publicSongViewsAt,
   publicSongResource,
-  hasOlderSongs,
+  newestSongsEnd,
   olderSongPage,
   songsByKey,
   type PublicReadPorts,
@@ -2142,6 +2142,7 @@ async function communityFetchBusiness(
             const { page, next } = await olderSongPage(env.DB, config.communityId, after, 100);
             return { songs: page.length ? await rewardSongs(async () => page) : [], next };
           },
+          songsEnd: () => newestSongsEnd(env.DB, config.communityId),
         },
         context,
         security,
@@ -2951,6 +2952,7 @@ async function communityFetchBusiness(
         liveFeedPosts(env.DB, env.MEDIA, config.communityId, ports.now?.()).catch(() => undefined),
         connectedTelegramBot(env),
       ]);
+      const older = await newestSongsEnd(env.DB, config.communityId);
       return reply({
         communityId: config.communityId,
         name: env.COMMUNITY_NAME,
@@ -2963,7 +2965,7 @@ async function communityFetchBusiness(
         dir: "ltr",
         revision: 1,
         posts,
-        ...((await hasOlderSongs(env.DB, config.communityId, posts.at(-1)?.manifest.postId)) ? { older: true } : {}),
+        ...(older ? { older } : {}),
         livePosts,
       });
     }
@@ -2973,11 +2975,12 @@ async function communityFetchBusiness(
         connectedTelegramBot(env),
       ]);
       const posts = songs?.posts ?? (await publicSongViews(env.DB, config, publicReads, "posted"));
+      const older = await newestSongsEnd(env.DB, config.communityId);
       const feed: CommunityFeed = {
         schema: "pirate.community-feed/1",
         communityId: config.communityId,
         posts,
-        ...((await hasOlderSongs(env.DB, config.communityId, posts.at(-1)?.manifest.postId)) ? { older: true } : {}),
+        ...(older ? { older } : {}),
         livePosts,
         ...telegram,
       };

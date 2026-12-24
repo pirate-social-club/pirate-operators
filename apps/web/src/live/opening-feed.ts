@@ -11,7 +11,7 @@ export function openingFeed(
     schema: "pirate.community-feed/1",
     communityId,
     posts,
-    ...(source.older === true ? { older: true } : {}),
+    ...(typeof source.older === "string" ? { older: source.older } : {}),
     ...(Array.isArray(source.livePosts)
       ? { livePosts: source.livePosts as PublicLivePostView[] }
       : {}),

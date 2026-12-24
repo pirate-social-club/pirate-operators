@@ -40,6 +40,8 @@ export function createCommunityVideoPorts(options: {
   transport?: typeof fetch;
 }): { ports: VideoComposerPorts; hold: string } {
   const { owner, http } = options;
+  /** The songs that the open picker already has. */
+  const picked = new Set<string>();
   const proof = async (postId: string, signal?: AbortSignal) => {
     owner.assert();
     if (!/^0x[0-9a-f]{64}$/.test(postId))
