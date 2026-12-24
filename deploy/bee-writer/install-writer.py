@@ -384,7 +384,7 @@ if __name__ == "__main__":
             raise Stop("usage", use="install-writer.py CHOICES PAYLOAD_DIRECTORY, or --status")
         print(json.dumps(Setup(Host(), load_choices(sys.argv[1]), sys.argv[2]).main()))
     except Stop as stop:
-        print(json.dumps(stop.report), file=sys.stdout if stop.status == 3 else sys.stderr)
+        print(compact(stop.report), file=sys.stdout if stop.status == 3 else sys.stderr)
         sys.exit(stop.status)
     except OSError as error:  # A full or failing disk. The same command continues later.
         print(json.dumps({"error": "io_failed", "reason": os.strerror(error.errno or 0), "path": str(error.filename)}), file=sys.stderr)

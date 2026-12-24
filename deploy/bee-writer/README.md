@@ -86,6 +86,7 @@ What happens to the writer:
 | Restart of the server | It starts by itself after the site |
 | Upgrade of the site | It keeps running. Its names are away while the site is stopped |
 | Encrypted copy of the site | It is not in it. The site's account makes that copy and may not read Bee's key. The guide has one line that copies the key separately |
+| The site comes back from its copy on a new server | It needs a new writer with the same two names. [What that means for paid Lives](../../docs/self-hosting/community-return.md#what-is-lost) |
 | The site is removed and installed again | It stays, with its key and its storage. Setup gives it the new site's values |
 | The server is lost | There is no command yet that brings a writer back. Keep the copy: it holds the key and the record of paid batches. Never start two nodes with one key, and do not go on uploading to a batch from before, because Bee's own count of it is lost |
 

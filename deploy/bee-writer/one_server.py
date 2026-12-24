@@ -175,7 +175,7 @@ Description=The Swarm writer's own disk
 What={image}
 Where={self.h.data}
 Type=ext4
-Options=loop,nodev,nosuid,noexec,noatime
+Options=loop,nodev,nosuid,noexec,noatime,nofail
 """)
         self.put_file(self.h.etc, "network.nft", network_rules(self.bee[0]))
         if not self.h.mounted():

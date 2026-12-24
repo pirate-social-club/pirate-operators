@@ -2,7 +2,7 @@ import { accountSession, authenticatedWrite, type AuthContext } from "../package
 import { CommunityError, exact, insist, jsonBody } from "../packages/community/common.ts";
 import { current } from "../packages/rewards/group-slots.ts";
 import type { OfferRow, RewardStore } from "../packages/rewards/store.ts";
-import { RETURN_HOLD, type ReturnHold } from "./return-hold-file.ts";
+import { LOST_LIVE, RETURN_HOLD, type LostLive, type ReturnHold } from "./return-hold-file.ts";
 import type { UpgradeHold } from "./upgrade-hold.ts";
 
 /** After a return the owner releases each of these on the site. */
@@ -68,6 +68,17 @@ async function returnedDrawings(store: RewardStore): Promise<ReturnedDrawing[]> 
   return drawings.sort((a, b) => a.offerId < b.offerId ? -1 : 1);
 }
 
+/** Paid Lives that this return ended, because their storage belonged to another writer. */
+async function lostLives(db: D1Database, hold: ReturnHold) {
+  const { results } = await db.withSession("first-primary").prepare(`SELECT value FROM karaoke_state
+    WHERE key>=? AND key<? AND json_extract(value,'$.copySha256')=? ORDER BY key`)
+    .bind(LOST_LIVE, LOST_LIVE.slice(0, -1) + ";", hold.copySha256).all<{ value: string }>();
+  return results.map((row) => {
+    const { payer, paid } = JSON.parse(row.value) as LostLive;
+    return { payer, paid };
+  });
+}
+
 /** GET /api/operator/return, and POST /api/operator/return/release. */
 export async function returnReleaseApi(request: Request, env: Held, ports: {
   context: AuthContext;
@@ -115,5 +126,6 @@ export async function returnReleaseApi(request: Request, env: Held, ports: {
   }
   const held: HeldWork[] = [];
   for (const work of HELD_WORK) if (!await released(env.DB, hold, work)) held.push(work);
-  return held.includes("drawings") ? { held, drawings, ...(rewardsOff && { rewardsOff }) } : { held, drawings: [] };
+  const lives = await lostLives(env.DB, hold), lost = lives.length ? { lostLives: lives } : {};
+  return held.includes("drawings") ? { held, drawings, ...(rewardsOff && { rewardsOff }), ...lost } : { held, drawings: [], ...lost };
 }

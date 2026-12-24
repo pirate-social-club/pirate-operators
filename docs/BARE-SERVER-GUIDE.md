@@ -374,7 +374,7 @@ printf '%s  %s\n' "$SETUP_SHA256" web2-host-setup-cli.py | sha256sum --check -
 
 Do this before the setup program, because the writer first reads the Gnosis chain. That usually takes 3 to 10 minutes, and setup refuses paid Live until it is done. Paid Live can only be chosen in this first setup, never later.
 
-1. Point two more names to this server, one for uploads and one for viewers. If `ufw` is active, run `sudo ufw allow 1634/tcp`.
+1. Point two more names to this server, one for uploads and one for viewers. If `ufw` is active, run `sudo ufw allow 1634/tcp`. If the provider has a firewall of its own, open TCP `1634` there too.
 2. Unpack the writer from the release that you just checked, and download Bee. The installer checks every program.
 
    ```sh

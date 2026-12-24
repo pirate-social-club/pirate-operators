@@ -19,7 +19,8 @@ You need:
 - the choices file of the first setup, with the new server's address;
 - the same `services.json` as on the lost server, unchanged. Setup does not compare it with the copy. With another file the community could come back with other rules or limits, and nothing would say so;
 - an empty server for the site, with room for the media twice while setup runs;
-- the community owner's wallet.
+- the community owner's wallet;
+- with paid Live and the storage writer on the lost server, a new writer on the new one, [installed](../BARE-SERVER-GUIDE.md#for-live-only-install-the-storage-writer) before setup. Give it the same two names, or replays from before stop playing.
 
 This cannot bring back a site whose publishing permission was renewed. Setup then refuses with `community_return_after_renewal_unsupported`. A community that uses Study, Karaoke or Dance comes back with them. The permission for them lasts ten years from the day it was given, and cannot be renewed after a return yet.
 
@@ -86,5 +87,7 @@ Drawings cannot be started before Rewards is on again, because the site cannot s
 ## What is lost
 
 Everything after the copy: new accounts, posts that are not on the chain, lessons, results and entries. Broadcasts that were running have ended, and what was not yet stored of their recordings is gone. Telegram messages that were waiting are not sent.
+
+A new storage writer has a new key, and nobody can use what was paid to the lost one. A Live that was paid but had not begun can no longer start. The site cannot give that payment back. Its old links ask nobody to pay, and the owner sees in Settings who paid. A new Live is a new reservation with its own payment. Replays that were already stored keep playing for as long as Swarm has them.
 
 A Live that was reserved after the copy was made is lost too, because the new site does not know that order. If its payer still confirms the payment in a wallet window that was already open, that payment is lost with it.
