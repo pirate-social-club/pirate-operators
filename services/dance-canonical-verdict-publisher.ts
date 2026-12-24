@@ -15,6 +15,7 @@ import {
   type PublicClient,
 } from "viem";
 import { sendDanceCommand } from "./dance-publisher-transaction.ts";
+import { findDanceVerdictLog } from "./dance-verdict-log.ts";
 import { privateKeyToAccount, type PrivateKeyAccount } from "viem/accounts";
 import {
   bytes32,
@@ -840,10 +841,13 @@ export function createCanonicalChainVerdictPublisher(
           "dance_verdict_conflict",
           409,
         );
-        const existingLogs = await client.getLogs({
-          address: verifier,
-          fromBlock: source.pin.deploymentBlock,
-          toBlock: "latest",
+        const existingLogs = await findDanceVerdictLog({
+          client,
+          verifier,
+          deploymentBlock: source.pin.deploymentBlock,
+          submissionId: wireSubmission.submissionId,
+          commandId: commitCommandId,
+          committedAtSeconds: priorVerdict[4],
         });
         candidateLogs = existingLogs.map(toDanceLog);
       } else {
