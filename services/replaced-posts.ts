@@ -298,13 +298,17 @@ export const postIdOf = (song: Pick<ExternalOperation, "request_json">) =>
   (JSON.parse(song.request_json) as { publication: FirstPublication }).publication.postId;
 
 /** The files of this song are gone for good. Its author may post it again, and
- * its post, which can still go out or is there already, is never shown. */
-export async function loseFiles(post: StoredPost, ports: PostingPorts, transactionHash: Hex, nonce: number, now: number) {
+ * its post, which can still go out or is there already, is never shown. `write`
+ * makes this one write under a condition. */
+export async function loseFiles(
+  post: StoredPost, ports: PostingPorts, transactionHash: Hex, nonce: number, now: number,
+  write: (statements: D1PreparedStatement[]) => Promise<unknown> = (statements) => ports.db.batch(statements),
+) {
   const { db } = ports, { communityId } = ports.config, code = STORAGE_REPLACED,
     postId = await db.prepare("SELECT json_extract(request_json,'$.publication.postId') AS id FROM external_operations WHERE operation_id=?")
       .bind(post.operation_id).first<string>("id");
   insist(postId, "publication_nonce_record_missing", 503);
-  await db.batch([
+  await write([
     db.prepare("INSERT INTO transaction_guards(guard_id,valid) VALUES(?,1) ON CONFLICT DO NOTHING")
       .bind(filesLostGuard(communityId, postId)),
     db
