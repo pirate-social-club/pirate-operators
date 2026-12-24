@@ -30,12 +30,16 @@ const NEVER = {
   "keys/roles/new-provider.bin": "unknown",
   "keys/new-folder/note": "unknown",
   "setup/public/new-record.json": "unknown",
+  // Only like the folder that setup unpacks its tools into.
+  "setup/tools-note.json": "unknown",
+  "setup/tools-k3_x9ab2-old/record.json": "unknown",
 };
 const NEVER_FOLDERS = {
   "state/wizard/community-media-vault": "token",
   "state/wizard/community-speech-vault": "token",
   "state/maintenance/backups": "older database",
   "setup/attended": "work of setup, with the owner's link",
+  "setup/tools-k3_x9ab2": "downloaded release",
 };
 const KEPT = {
   "state/installation-owner.json": "{}",
@@ -315,6 +319,8 @@ test("the server's script finds the installation, takes its lock and works as th
     [`setup/${SITE}/public/identities.json`]: "{\"hostname\":1}",
     [`setup/${SITE}/steps.json`]: "{\"choices\":1}", [`setup/${SITE}/lock`]: "",
     [`setup/${SITE}/attended/output`]: "owner-link-marker",
+    [`setup/${SITE}/tools-k3_x9ab2/.pirate-stage-marker.json`]: "{}",
+    [`setup/${SITE}/tools-k3_x9ab2/release/source/package.json`]: "{}",
   });
   for (const part of ["state", `keys/${SITE}`]) execFileSync("chown", ["-R", `${owner.uid}:${owner.gid}`, join(folder, part)]);
   execFileSync("chown", ["-R", `${owner.uid}:${owner.gid}`, join(folder, "setup", SITE, "public")]);
@@ -354,7 +360,8 @@ exec unshare --mount bash -ec '
   assert.equal(await readFile(join(opened, "setup/steps.json"), "utf8"), "{\"choices\":1}");
   assert.equal(await readFile(join(opened, "setup/public/identities.json"), "utf8"), "{\"hostname\":1}");
   assert.deepEqual(Object.fromEntries(done.leftOut.map(row => [row.path, row.reason])), {
-    "state/inputs/writer.txt": "token", "setup/attended": "work of setup, with the owner's link", "setup/lock": "made again" });
+    "state/inputs/writer.txt": "token", "setup/attended": "work of setup, with the owner's link", "setup/lock": "made again",
+    "setup/tools-k3_x9ab2": "downloaded release" });
 
   await assert.rejects(run("another-example"), /site_not_found/);
   // Its boot unit ends for good if it meets the lock, so the copy keeps away, and
