@@ -12,7 +12,7 @@
 //    dependency & post-upgrade Dance media accounting, and corrupt/mismatched
 //    archive refusals.
 import test from "node:test";
-import { RETURN_HOLD } from "../services/return-hold.ts";
+import { RETURN_HOLD } from "../services/return-hold-file.ts";
 import { finishCommunityReturn } from "../deploy/linux/community-return-finish.ts";
 import { assertStartAllowed, RETURN_GUARD } from "../deploy/linux/maintenance-guard.ts";
 import { readReturnedPlan, replaceReturnedPlan, type CommunityReturn } from "../deploy/linux/community-return-plan.ts";

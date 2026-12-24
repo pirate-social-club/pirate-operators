@@ -13,7 +13,8 @@ import { chmod, cp, lstat, mkdir, readdir, readFile, rename, rm, writeFile } fro
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
-import { heldAfterReturn, RETURN_HOLD } from "../services/return-hold.ts";
+import { heldAfterReturn } from "../services/return-hold.ts";
+import { RETURN_HOLD } from "../services/return-hold-file.ts";
 import { readPublicKey } from "../deploy/linux/community-copy-format.ts";
 import { writeCommunityCopy } from "../deploy/linux/community-copy.ts";
 import { canonicalDigest, canonicalPublicKeyIdentity, signRecord } from "../deploy/linux/installed-records.ts";
@@ -118,7 +119,7 @@ test("an upgraded community comes back from its copy on a new machine", { timeou
   // The owner approves the new plan as the Wizard asks for it. No registration.
   await f.freshSafeBlock();
   const service = await f.openControlService(f.gen5Bootstrap, signRecord(body, f.trust, f.signingKey), { sign: true });
-  t.after(() => service.close());
+  t.after(() => service.close().catch(() => undefined)); // Only for a test that failed before its end.
   const { port } = service.installation;
   const store = await createWeb2Journal(f.wizardDir, f.hosted.policy, f.installationId, () => Math.floor(Date.now() / 1000));
   assert.equal(store.journal.phase, "registered");
@@ -177,4 +178,5 @@ test("an upgraded community comes back from its copy on a new machine", { timeou
   const held = (copySha256: string) => heldAfterReturn({ DB: copied as unknown as D1Database, UPGRADE_HOLD: {
     fetch: async () => Response.json({ schema: "pirate.community-return-hold/1", copySha256 }) } as unknown as Fetcher }, "payouts");
   assert.deepEqual([await held(sha("a")), await held(sha("b"))], [false, true]);
+  await service.close();
 });

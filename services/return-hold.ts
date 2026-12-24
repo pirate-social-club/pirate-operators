@@ -2,17 +2,10 @@ import { accountSession, authenticatedWrite, type AuthContext } from "../package
 import { CommunityError, exact, insist, jsonBody, text } from "../packages/community/common.ts";
 import { current } from "../packages/rewards/group-slots.ts";
 import type { OfferRow, RewardStore } from "../packages/rewards/store.ts";
+import { RETURN_HOLD, type ReturnHold } from "./return-hold-file.ts";
 import type { UpgradeHold } from "./upgrade-hold.ts";
 
-/** A community came back from a copy, and what the lost server did after that
- * copy is not known here. The owner releases each of these on the site. */
-export const RETURN_HOLD = "web2-return-hold.json";
-export interface ReturnHold {
-  schema: "pirate.community-return-hold/1";
-  /** Names this return. The releases are in the database, and so in the next
-   * copy: there they must not count for the return after this one. */
-  copySha256: string;
-}
+/** After a return the owner releases each of these on the site. */
 export const HELD_WORK = ["broadcasts", "payouts", "drawings"] as const;
 export type HeldWork = (typeof HELD_WORK)[number];
 type Held = UpgradeHold & { DB: D1Database };

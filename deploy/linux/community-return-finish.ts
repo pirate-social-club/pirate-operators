@@ -5,7 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import type { D1Database } from "@cloudflare/workers-types";
 import { web2NativeOriginal, type Web2NativeOriginal } from "../../packages/community/web2-native-business-binding.ts";
 import { createJSON, privateDirectory, syncDirectory } from "./backend-state.ts";
-import { RETURN_HOLD, type ReturnHold } from "../../services/return-hold.ts";
+import { RETURN_HOLD, type ReturnHold } from "../../services/return-hold-file.ts";
 import { otherSites, type OtherSite } from "./community-return-other-site.ts";
 import { readReturnedPlan, replaceReturnedPlan, type CommunityReturn, type ReturnMigrationPlan } from "./community-return-plan.ts";
 import { settleCommunity, settleOperator, settleTelegram } from "./community-return-settle.ts";
@@ -80,11 +80,11 @@ export async function finishCommunityReturn(input: {
   look?: Pick<OtherSite, "addresses" | "port" | "timeoutMs">;
 }) {
   const { maintenance } = input, state = dirname(maintenance), now = (input.now ?? Date.now)();
-  assert(basename(maintenance) === "maintenance", "community_return_maintenance_invalid");
   await privateDirectory(maintenance);
   const guardFile = join(maintenance, "maintenance-guard.json"), returned = join(state, "returned");
   const guard = await optional(readPrivateJSON<{ schema: string; copySha256: string }>(guardFile, 65536));
   if (guard?.schema !== RETURN_GUARD) return null; // Any other guard stops the start itself.
+  assert(basename(maintenance) === "maintenance", "community_return_maintenance_invalid");
   const placed = await optional(readPrivateJSON<{ copySha256: string }>(join(returned, "placed.json"), 16 * 1024 ** 2));
   assert(placed?.copySha256 === guard.copySha256, "community_return_not_placed");
   const permit = await readPrivateJSON<SignedRecord<CommunityReturn>>(join(input.plans, "web2-return.json"));

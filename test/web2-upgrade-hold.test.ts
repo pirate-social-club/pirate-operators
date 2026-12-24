@@ -24,7 +24,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { build } from "esbuild";
 import { renderFullNativeConfig, type NativeGraph } from "../deploy/linux/full-native-config.ts";
-import { RETURN_HOLD } from "../services/return-hold.ts";
+import { RETURN_HOLD } from "../services/return-hold-file.ts";
 import { UPGRADE_JOURNAL } from "../services/upgrade-hold.ts";
 
 const require = createRequire(import.meta.url), scope = "a".repeat(64);
