@@ -86,7 +86,7 @@ export interface SignInChallenge {
   message: string;
 }
 /** A V4 session ends no later than its sign-in can still be relayed. */
-const SIGN_IN_SESSION_S = 30 * 86400;
+export const SIGN_IN_SESSION_S = 30 * 86400;
 /**
  * Without a V4 configuration the challenge is exactly the SIWE message. With
  * one, an account whose public results are off is also given only that
