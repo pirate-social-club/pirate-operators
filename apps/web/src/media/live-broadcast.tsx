@@ -263,7 +263,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       clearTimeout(elsewhereTimer);
       elsewhereTimer = undefined;
       setElsewhere(false);
-    } else if (before?.id === current.id && before.revision !== current.revision) setElsewhere(true);
+    } else if (before?.id === current.id && before.revision && before.revision !== current.revision) setElsewhere(true);
     else elsewhereTimer ??= setTimeout(() => setElsewhere(true), UNSURE_MS);
   };
   let refreshTimer: ReturnType<typeof setTimeout> | undefined;
@@ -861,6 +861,25 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     const replay = await readReplay(id);
     if (!disposed) setHost(state => state.phase === "ended" ? { ...state, replay } : state);
   };
+  /** The upload stopped, but the server still holds the live open. */
+  const mayResume = () => cause() === "upload" && !!ports.active && !!ports.resume;
+  const resumeHere = () => {
+    const state = host();
+    if (state.phase !== "interrupted") return;
+    stopAsking?.();
+    stopPulses?.();
+    unacknowledged.clear();
+    void state.session.cancel().catch(() => undefined);
+    // Resume opens once the server has named the revision to go on from.
+    setPrevious({ id: state.broadcast.id, title: state.broadcast.title, revision: 0, interrupted: false });
+    setEncoderStoppedAtMs(undefined);
+    setStall(null);
+    setError("");
+    setHost({ phase: "preview" });
+    stopRefreshing();
+    void openPreview();
+    void refreshActive();
+  };
   /** Nothing was published, so the same storage can carry a new stream. */
   const startAgain = () => {
     setEncoderStoppedAtMs(undefined);
@@ -1174,8 +1193,10 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
             <div data-live-broadcasting class="w-full">
               {/* This page can replace the camera under a finger that was on its
                   End live, so only an end that was chosen before is not asked again. */}
-              <LiveEnding {...ending()} action={words.endLive} locale={locale} onClose={close}
-                onAction={() => cause() === "end" ? void endLive() : askToEnd()}
+              <LiveEnding {...ending()} line={ending().line + (mayResume() ? ` ${words.resumeSoon}` : "")}
+                action={mayResume() ? words.resume : words.endLive} locale={locale} onClose={close}
+                onAction={() => mayResume() ? resumeHere() : cause() === "end" ? void endLive() : askToEnd()}
+                other={mayResume() ? { action: words.endLive, onAction: () => askToEnd() } : undefined}
                 phase={phase()} phone={phone()} />
             </div>
           )}

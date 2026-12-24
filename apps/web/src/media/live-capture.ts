@@ -57,6 +57,22 @@ function segmentTiming(text: string, path: string) {
   return duration + "," + date;
 }
 
+/** Calls `run` after `ms` in which the page was running. A page that stood still, with a busy
+ * computer or in the background, sent nothing in that time and could hear no answer. */
+function deadline(ms: number, run: () => void) {
+  const step = 1_000;
+  let left = ms, timer: ReturnType<typeof setTimeout>;
+  const next = () => {
+    const wait = Math.min(step, left), at = Date.now();
+    timer = setTimeout(() => {
+      left -= Math.min(Math.max(wait, Date.now() - at), wait + step);
+      if (left > 0) next(); else run();
+    }, wait);
+  };
+  next();
+  return () => clearTimeout(timer);
+}
+
 /** A browser can report AAC and still fail to make it. The next start in this
  * page then takes Opus first, so the host is not stopped at every try. */
 let aacFailed = false;
@@ -182,11 +198,13 @@ export async function startLiveCapture(
     settle();
     return wait;
   };
-  let alarm: ReturnType<typeof setTimeout> | undefined;
+  let alarm: (() => void) | undefined;
+  /** Since when the server has refused every playlist. */
+  let refusedAtMs: number | undefined;
   let closeOnFailure: (() => void) | undefined;
   const interrupt = (error: Error) => {
     if (canceled || live.signal.aborted) return;
-    clearTimeout(alarm);
+    alarm?.();
     // The server stayed full for as long as any other fault may last.
     const full = [...pending].find(part => part.full)?.full;
     if (full && !(error instanceof LiveUploadRejected)) error = rejectedUpload ??= full;
@@ -200,12 +218,12 @@ export async function startLiveCapture(
   };
   const watch = (progress = false) => {
     if (progress) {
-      clearTimeout(alarm);
+      alarm?.();
       alarm = undefined;
     }
     if (alarm !== undefined || canceled || live.signal.aborted || encoderStoppedAtMs !== undefined) return;
     if (pending.size || held)
-      alarm = setTimeout(() => interrupt(new Error("live_upload_timeout")), budgetMs);
+      alarm = deadline(budgetMs, () => interrupt(new Error("live_upload_timeout")));
   };
   const backoffs = new Set<() => void>();
   const backoff = (ms: number, signal: AbortSignal) => new Promise<void>(resolve => {
@@ -232,7 +250,10 @@ export async function startLiveCapture(
         // Remove it before a subsequent End examines the retained suffix.
         pending.delete(part);
         if (part.path === "init.m4s") initAck = true;
-        if (part.path === "live.m3u8") published = part.through;
+        if (part.path === "live.m3u8") {
+          published = part.through;
+          refusedAtMs = undefined;
+        }
         uploaded.push(part.path);
         bytes += part.body.byteLength;
         watch(true);
@@ -243,6 +264,13 @@ export async function startLiveCapture(
         // response even then, so End cannot replay a rejected file.
         part.full = error instanceof LiveUploadRejected && error.status === LIVE_DISK_FULL ? error : undefined;
         if (error instanceof LiveUploadRejected && !part.full) {
+          // The next playlist names everything this one does. Go on with it, and
+          // stop only when the server takes none of them for as long as any fault may last.
+          if (part.path === "live.m3u8" && encoderStoppedAtMs === undefined &&
+              Date.now() - (refusedAtMs ??= Date.now()) < budgetMs) {
+            pending.delete(part);
+            return;
+          }
           rejectedUpload ??= error;
           throw error;
         }
@@ -255,11 +283,11 @@ export async function startLiveCapture(
     part.started = true;
     active.add(part);
     // Progress on a different file cannot hide a stuck request or retry.
-    const deadline = setTimeout(() => interrupt(new Error("live_upload_timeout")), budgetMs);
+    const stopWaiting = deadline(budgetMs, () => interrupt(new Error("live_upload_timeout")));
     void uploadFile(part, live.signal)
       .catch(error => interrupt(asError(error)))
       .finally(() => {
-        clearTimeout(deadline);
+        stopWaiting();
         active.delete(part);
         pump();
       });
@@ -622,7 +650,7 @@ export async function startLiveCapture(
   }
   let sealing: Promise<void> | undefined;
   const seal = async () => {
-    clearTimeout(alarm);
+    alarm?.();
     encoderStoppedAtMs = Date.now();
     videoClosed = true;
     activeReader?.detach();
@@ -647,7 +675,7 @@ export async function startLiveCapture(
     live.signal.throwIfAborted();
   } catch (error) {
     canceled = true;
-    clearTimeout(alarm);
+    alarm?.();
     live.abort();
     videoClosed = true;
     activeReader?.detach();
@@ -727,7 +755,7 @@ export async function startLiveCapture(
       activeReader = undefined;
       held = undefined;
       pending.clear();
-      clearTimeout(alarm);
+      alarm?.();
       endBackoffs();
       canceling ??= (async () => {
         let timer!: ReturnType<typeof setTimeout>;
