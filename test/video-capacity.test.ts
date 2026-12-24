@@ -188,8 +188,10 @@ test("where the host knows its disk, dances fill the disk and not a fixed number
   await f.publish("dance_video_1", true);
   await f.publish("dance_video_2", true);
   await f.publish("dance_video_3", true);
-  await f.reserve({ ...upload, requestId: "arriving_1" });
-  await f.reserve({ ...upload, requestId: "arriving_2" });
+  for (const requestId of ["arriving_1", "arriving_2"]) {
+    const { id } = await f.reserve({ ...upload, requestId });
+    await f.service.upload(id, actor, f.source);
+  }
   const next = { ...upload, requestId: "arriving_3" };
   await assert.rejects(f.reserve(next), /^Error: media_capacity_full$/);
   free = 0;
@@ -500,7 +502,7 @@ test("community and byte ceilings apply independently, including competing inten
     f.service.reserve(other, { ...f.intent, ...upload, requestId });
   f.ports.quota.bytesPerCommunity = f.source.length;
   await assert.rejects(reserve("too_many_bytes"), /media_capacity_full/);
-  f.ports.quota.bytesPerCommunity *= 4;
+  f.ports.quota.bytesPerCommunity *= 8;
   // A finished take that is not handed in holds no place, and a reservation
   // without a file holds none either. Of two files only one gets the last place.
   await f.ready({ requestId: "private_take" });

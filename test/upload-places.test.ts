@@ -95,7 +95,10 @@ test("a file that could not be deleted goes later, and is not tried again meanwh
   const id = await f.send("member", new TextEncoder().encode("this is not a video"));
   f.ports.bucket = new Proxy(bucket, {
     get(target, property) {
-      if (property === "delete") return async () => { throw Error("storage is away"); };
+      if (property === "delete") return async (keys: string | string[]) => {
+        if ([keys].flat().some((key) => key.includes("/source/"))) throw Error("storage is away");
+        return target.delete(keys);
+      };
       const value = Reflect.get(target, property);
       return typeof value === "function" ? value.bind(target) : value;
     },
