@@ -267,6 +267,16 @@ test("one missing lyrics file stops nothing, and the bot still knows a song behi
     assert.deepEqual(listed.buttons.map((button) => button.text), ["Actual Web2 first song", "Corrected title"]);
   });
 
+  await t.test("a file that comes after the answer is there at the next check", async () => {
+    await env.MEDIA.delete(copy);
+    f.chain.slowDocuments.set(cid, 3_500);
+    assert.deepEqual(await feed(), { ...whole, [older]: undefined });
+    // The feed has handed over what goes on behind its answer, and that has ended.
+    assert.ok(await env.MEDIA.head(copy));
+    f.chain.slowDocuments.clear();
+    assert.deepEqual(await feed(), whole);
+  });
+
   await t.test("the bot finds it behind a hundred newer songs", async () => {
     await postNewer(f, proof.post, 100);
     assert.equal((await feed())[older], undefined, "the feed lists the newest hundred only");

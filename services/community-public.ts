@@ -1,5 +1,5 @@
 import type { PublicClient } from "viem";
-import { canonical, hashJson, insist } from "../packages/community/common.ts";
+import { canonical, CommunityError, hashJson, insist } from "../packages/community/common.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import type { PublicSongView } from "../packages/community/application-api.ts";
 import { awaitingCatalog } from "../packages/community/confirmed-post.ts";
@@ -34,6 +34,8 @@ export interface PublicReadPorts {
   registrationBlock?: () => Promise<bigint | undefined>;
   transport?: IpfsTransport;
   contentCache?: PublicIpfsCache;
+  /** Keeps work alive after the answer, as waitUntil does. */
+  background?: (work: Promise<unknown>) => void;
   configurationHistory?: () => Promise<readonly CommunityConfig[]>;
   /** The Directory block this request's configuration was read at. */
   configurationBlock?: () => Promise<VideoHead | undefined>;
@@ -256,27 +258,99 @@ export async function publicLyricManifest(
 }
 /** How long a whole list waits for its lyrics, whatever its length. */
 const LYRICS_WAIT_MS = 5_000;
+/** Lyrics files asked for at a time, over all lists of this process. */
+const LYRICS_AT_ONCE = 16;
+/** A list that has been silent this long was ended by the runtime, which runs
+ * no cleanup then. Its files are no longer under way. */
+const LIST_LOST_MS = 3_000;
+
+interface LyricsList {
+  alive: number;
+  readonly underWay: Set<string>;
+  /** It goes on after its answer. One list at a time does. */
+  behind: boolean;
+}
+const lyricsLists = new Set<LyricsList>();
+const otherLists = (own: LyricsList) => {
+  for (const list of lyricsLists)
+    if (Date.now() - list.alive > LIST_LOST_MS) lyricsLists.delete(list);
+  own.alive = Date.now();
+  lyricsLists.add(own);
+  return [...lyricsLists].filter((list) => list !== own);
+};
+
 /** The lyrics of these songs, in their order. One that cannot be read, or is
- * not there in time, is left out until the next check asks again. All are asked
- * for at once, so files that do not answer never keep the others from a turn. */
+ * not there in time, is left out until the next check. With `background` the
+ * reading goes on behind the answer, so that check finds the copy. */
 export async function readableLyrics(
   posts: readonly PublicPost[],
   ports: PublicReadPorts,
 ) {
-  const lyrics = new Array<LyricManifest | undefined>(posts.length).fill(undefined);
-  let timer: ReturnType<typeof setTimeout> | undefined;
+  const lyrics = new Array<LyricManifest | undefined>(posts.length).fill(undefined),
+    send = ports.transport ?? ((request: Request) => fetch(request)),
+    refused = new Set<string>();
+  let late = false,
+    timer: ReturnType<typeof setTimeout> | undefined;
+  const read = async (index: number, transport: IpfsTransport) => {
+    try {
+      lyrics[index] = await publicLyricManifest(posts[index]!, transport, ports.contentCache);
+      return true;
+    } catch {
+      return false; // Only this song is shown without them.
+    }
+  };
+  const copiesOnly: IpfsTransport = async () => {
+    throw new CommunityError("public_copy_missing", 503);
+  };
+  /** A gateway that has refused is over its limit: not again in this check. */
+  const gateways: IpfsTransport = async (request) => {
+    const { origin } = new URL(request.url);
+    insist(!refused.has(origin), "public_gateway_refused", 503);
+    const response = await send(request);
+    if (response.status === 429) refused.add(origin);
+    return response;
+  };
+  const readAll = async () => {
+    // Copies first, so files that do not answer never keep these from a turn.
+    const found = await Promise.all(posts.map((_, index) => read(index, copiesOnly))),
+      missing = found.flatMap((there, index) => (there ? [] : [index]));
+    if (!missing.length) return;
+    const own: LyricsList = { alive: Date.now(), underWay: new Set(), behind: false },
+      beat = setInterval(() => otherLists(own), 1_000);
+    // It only says the list is alive, and must not keep a Node process so.
+    (beat as { unref?: () => void }).unref?.();
+    const goesOn = () =>
+      !late || (own.behind ||= !!ports.background && !otherLists(own).some((list) => list.behind));
+    const hasRoom = (file: string) => {
+      const lists = [own, ...otherLists(own)];
+      return (
+        lists.reduce((sum, list) => sum + list.underWay.size, 0) < LYRICS_AT_ONCE &&
+        !lists.some((list) => list.underWay.has(file))
+      );
+    };
+    const inTurn = async () => {
+      for (let index = missing.shift(); index !== undefined; index = missing.shift()) {
+        const file = posts[index]!.postId;
+        while (goesOn() && !hasRoom(file)) await new Promise((done) => setTimeout(done, 100));
+        if (!goesOn()) return;
+        own.underWay.add(file);
+        await read(index, gateways);
+        own.underWay.delete(file);
+      }
+    };
+    try {
+      await Promise.all(Array.from({ length: LYRICS_AT_ONCE }, inTurn));
+    } finally {
+      clearInterval(beat);
+      lyricsLists.delete(own);
+    }
+  };
+  const reading = readAll();
+  ports.background?.(reading);
   await Promise.race([
-    Promise.all(
-      posts.map(async (post, index) => {
-        try {
-          lyrics[index] = await publicLyricManifest(post, ports.transport, ports.contentCache);
-        } catch {
-          /* Only this song is shown without them. */
-        }
-      }),
-    ),
+    reading,
     new Promise<void>((done) => {
-      timer = setTimeout(done, LYRICS_WAIT_MS);
+      timer = setTimeout(() => { late = true; done(); }, LYRICS_WAIT_MS);
     }),
   ]);
   clearTimeout(timer);

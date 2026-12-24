@@ -201,7 +201,7 @@ import {
   type PublicReadPorts,
 } from "./community-public.ts";
 import { authenticatedRegistrationBlock } from "./community-registration-block.ts";
-import type { PublicResultStore } from "./public-result-store.ts";
+import { attended, type PublicResultStore } from "./public-result-store.ts";
 import { watchChain } from "./public-chain-watch.ts";
 import { clipRefusal, hasClips, publicClip, publicClipFeed, type ReusedClips } from "./public-clips.ts";
 import { keptAuthority, reusedAuthority, type KeptAuthority } from "./member-reading.ts";
@@ -1110,6 +1110,7 @@ function dependencies(
       profile: publicPostsProfile(deployment),
       registrationBlock,
       contentCache: publicIpfsCache(env.MEDIA),
+      background: attended(env.LIVE_WAIT_UNTIL),
       configurationHistory,
       configurationBlock: async () => {
         const { web2Registration: read, provisional } = await loadHistorySnapshot();
