@@ -147,7 +147,7 @@ import { readSignInMessageV4 } from "../packages/protocol/learning-results-v4.ts
 import { directoryHistoryCache } from "../packages/community/configuration-index.ts";
 import { publicResultManifest } from "../packages/records/result-manifest.ts";
 import { megaethReadClient } from "../packages/community/chain.ts";
-import { RequestTiming } from "./request-timing.ts";
+import { RequestTiming, timedDatabase } from "./request-timing.ts";
 import {
   createDancePublishedSongFactsByPostId,
   createDancePublishedSongProjection,
@@ -857,6 +857,8 @@ function web2PrivateDanceV2Factory(
   now?: () => number,
   /** `showing` when the request only shows a member something. */
   proofs?: { kept: KeptSongProofs; showing: boolean },
+  /** The same database, where the request's timing counts what it is asked. */
+  db: D1Database = env.DB,
 ) {
   return async (config: CommunityConfig, opened = false, justRead = false) => {
     const currentProfile = communityPrivatePractice(env, deployment);
@@ -895,7 +897,7 @@ function web2PrivateDanceV2Factory(
       );
     };
     const song = createDancePublishedSongProjection({
-      db: env.DB,
+      db,
       config: captured,
       reads: publicReads,
       currentConfiguration: checkedConfig,
@@ -923,7 +925,7 @@ function web2PrivateDanceV2Factory(
     };
     if (opened)
       return createPublicDanceRuntime({
-        db: env.DB,
+        db,
         bucket: env.MEDIA,
         config: captured,
         song,
@@ -949,24 +951,24 @@ function web2PrivateDanceV2Factory(
     // Only shown, and asked before a post: posting proves its song by itself.
     const songFacts = (standsOn?: (provedAt: number) => void) =>
       createDancePublishedSongFactsByPostId({
-        db: env.DB,
+        db,
         config: captured,
         reads: publicReads,
         currentConfiguration: freshConfig,
-        ...(proofs ? { provedSong: provedSong(proofs.kept, env.DB, captured, publicReads, standsOn) } : {}),
+        ...(proofs ? { provedSong: provedSong(proofs.kept, db, captured, publicReads, standsOn) } : {}),
       });
     const songByPostId: ReturnType<typeof songFacts> = (postId) =>
       proofs?.kept("songfacts", postId, captured, (standsOn) => songFacts(standsOn)(postId)) ??
       songFacts()(postId);
     return createPrivatePracticeDance({
       ...(proofs?.showing ? { keptSongs: proofs.kept } : {}),
-      db: env.DB,
+      db,
       bucket: env.MEDIA,
       config: captured,
       reads: publicReads,
       policy: selectedInputs.policy,
       referenceAccess: createCommunityMediaReferenceAccess({
-        db: env.DB,
+        db,
         origin: captured.app.origin,
         song,
         publicVideo: { reads: publicReads, currentConfiguration: freshConfig },
@@ -1017,12 +1019,12 @@ function dependencies(
   kept: KeptAuthority = "untouched",
   /** Whether it only shows something (`showsOnly`). */
   shows = false,
+  /** Whether its timing also says what Dance asks of the database. */
+  countsRows = false,
 ): CommunityDependencies {
   const deployment=deploymentProfile(env);
   const privatePractice=communityPrivatePractice(env,deployment);
-  const client = megaethReadClient((method, ms) =>
-    timing.record(`rpc_${method}`, ms),deployment.rpcUrl,true
-  );
+  const client = megaethReadClient(timing.chainCall,deployment.rpcUrl,true);
   const content=communityIpfsTransport(deployment);
   const transport = (request: Request) =>
     timing.measure("ipfs", () => content(request));
@@ -1193,7 +1195,8 @@ function dependencies(
           }
         : {}),
     };
-  const keptSongs = songProofs(env);
+  const danceDb = countsRows ? timedDatabase(env.DB, timing) : env.DB,
+    keptSongs = songProofs({ ...env, DB: danceDb });
   return {
     deployment,
     freshConfiguration:async()=> (await readHistory()).at(-1)!,
@@ -1216,6 +1219,7 @@ function dependencies(
               async () => (await readHistory()).at(-1)!,
               undefined,
               keptSongs && { kept: keptSongs, showing: kept === "reused" },
+              danceDb,
             )
           : undefined
       : communityPrivateDanceDefaults(env, {
@@ -1231,7 +1235,7 @@ function dependencies(
     settledConfiguration: async () => (await readSettledSnapshot(true)).history.at(-1)!,
     publicReads: ordinaryPublicReads,
     async verifyLogin(address, proof, signature) {
-      const client = megaethReadClient(undefined,deployment.rpcUrl);
+      const client = megaethReadClient(timing.chainCall,deployment.rpcUrl);
       insist((await client.getChainId()) === deployment.directoryProfile.chainId, "wrong_moss_network", 503);
       // The plain and the V4 sign-in are both personal-sign texts; this
       // covers EOAs and ERC-1271/6492 smart accounts such as MOSS.
@@ -1420,7 +1424,7 @@ async function answerRequest(
         (paidLiveSelected(businessEnv) && livePaymentPath(request.method, pathname)) ? "settled" : "included",
       async () => takingAway(request) || runningBroadcast(request) || (await practice()) ||
         publicReading(request, env.DB, deployment.directoryProfile.communityId),
-      keptAuthority(request), showsOnly(request));
+      keptAuthority(request), showsOnly(request), /^\/api\/(?:dance\/catalogue|media\/songs\/[^/]+\/preflight)$/.test(pathname));
     let actual = base;
     if (isWeb2Deployment(deployment)) {
       insist(!request.headers.has("X-Pirate-Native-Request"), "web2_native_profile_unqualified", 503);
@@ -1429,7 +1433,7 @@ async function answerRequest(
         danceProductionAllows(env,path), "feature_unavailable", 404);
       if (!provided && env.NATIVE_APPLICATION_ORIGINAL_JSON && paidLiveSelected(businessEnv)) {
         actual = withInstalledPaidLive(path, businessEnv, base, config =>
-          firstSongRuntime(businessEnv, config, freshAuthority(base, deployment), deployment));
+          firstSongRuntime(businessEnv, config, freshAuthority(base, deployment), deployment, timing.chainCall));
       }
     }
     return timed(await nativeBusinessResponse({request,env:businessEnv,
@@ -1642,7 +1646,7 @@ async function communityFetchBusiness(
       const held = await runningDeliveryConfiguration(request, env.DB, context.communityId);
       const config = held ? checkedConfiguration(held) : await configuration(true);
       const runtime = ports.releaseRuntime?.(config) ??
-        firstSongRuntime(env, config, () => configuration(true), deployment);
+        firstSongRuntime(env, config, () => configuration(true), deployment, timing.chainCall);
       insist(runtime.catalog, "canonical_community_unconfigured", 503);
       return communityCanonicalFetch(request, runtime.catalog, local ? "community-pinner" : "managed", config);
     }
@@ -1721,7 +1725,7 @@ async function communityFetchBusiness(
         }
       }
       const currentConfig =
-        reused?.config ?? (await configuration(privateDanceV2Route && !publicRead));
+        reused?.config ?? (await timing.measure("configuration", () => configuration(privateDanceV2Route && !publicRead)));
       if (privateDanceV2Route) {
         insist(
           canonical(communityPrivatePractice(env, deployment)) ===
@@ -1730,8 +1734,9 @@ async function communityFetchBusiness(
           409,
         );
       }
-      const runtime = await ports.privateDance(currentConfig, withoutPolicy,
-        privateDanceV2Route && !publicRead && url.pathname.startsWith("/api/media"));
+      const { privateDance } = ports,
+        runtime = await timing.measure("dance_runtime", async () => privateDance(currentConfig, withoutPolicy,
+          privateDanceV2Route && !publicRead && url.pathname.startsWith("/api/media")));
       if (privateDanceV2Route && !withoutPolicy) {
         insist(
           runtime.privateV2 &&
@@ -1741,7 +1746,8 @@ async function communityFetchBusiness(
           503,
         );
       }
-      const response = await runtime.fetch(request, context, security, reused?.reuse);
+      const response = await timing.measure("dance_answer", () => runtime.fetch(request, context, security, reused?.reuse,
+        (name, work) => timing.measure(name, work)));
       if (response && (publicRead || publicControl))
         response.headers.set("server-timing", timing.header());
       if (response) return response;
@@ -1800,7 +1806,7 @@ async function communityFetchBusiness(
         : () => Promise.resolve(config);
       const runtime =
         ports.releaseRuntime?.(config) ??
-        firstSongRuntime(env, config, currentConfig, deployment);
+        firstSongRuntime(env, config, currentConfig, deployment, timing.chainCall);
       const checks: Promise<unknown>[] = [];
       if (ownerOnly(config.policies.admission)) {
         insist(runtime.release.ownerGrant, "owner_grant_unavailable", 503);
@@ -1869,7 +1875,7 @@ async function communityFetchBusiness(
         if (ownerOnly(config.policies.admission)) {
           const runtime =
             ports.releaseRuntime?.(config) ??
-            firstSongRuntime(env, config, freshAuthority(ports,deployment),deployment);
+            firstSongRuntime(env, config, freshAuthority(ports,deployment),deployment, timing.chainCall);
           await showOwner(runtime, config, wallet);
           return true;
         }
@@ -2426,16 +2432,18 @@ async function communityFetchBusiness(
       insist(false, "not_found", 404);
     }
     if (request.method === "GET" && url.pathname === "/api/session") {
-      const session = await accountSession(request, env.DB, context),
+      const session = await timing.measure("account", () => accountSession(request, env.DB, context)),
         // None of these needs another one.
-        [creator, pendingConnection, sessionConfig] = await Promise.all([
-          env.DB.prepare(
-            "SELECT evm_address,verified_at FROM creator_bindings WHERE account_id=?",
-          )
-            .bind(session.account_id)
-            .first<{ evm_address: string; verified_at: number }>(),
-          pendingCreatorConnection(env.DB, session),
-          configuration(true).catch(() => null),
+        [[creator, pendingConnection], sessionConfig] = await Promise.all([
+          timing.measure("member_rows", () => Promise.all([
+            env.DB.prepare(
+              "SELECT evm_address,verified_at FROM creator_bindings WHERE account_id=?",
+            )
+              .bind(session.account_id)
+              .first<{ evm_address: string; verified_at: number }>(),
+            pendingCreatorConnection(env.DB, session),
+          ])),
+          timing.measure("configuration", () => configuration(true)).catch(() => null),
         ]);
       const [publisher, danceBootstrap] = ports.onlySlow?.()
         ? [false, false]
@@ -2633,7 +2641,7 @@ async function communityFetchBusiness(
       const config = await timing.measure("live_configuration", () => configuration(true));
       const runtime =
         ports.releaseRuntime?.(config) ??
-        firstSongRuntime(env, config, freshAuthority(ports,deployment),deployment);
+        firstSongRuntime(env, config, freshAuthority(ports,deployment),deployment, timing.chainCall);
       writer = runtime.liveTransport;
       return { config, ports: runtime };
     }, ports.now, paidStart, ports.liveOrderQuote);
@@ -2653,7 +2661,7 @@ async function communityFetchBusiness(
       async()=>{
         // Authenticated owned uncertain jobs may wake original reconciliation.
         // Their driver enforces live eligibility only at NEW-effect boundaries.
-        const config=await configuration(true),runtime=ports.releaseRuntime?.(config) ?? firstSongRuntime(env,config,freshAuthority(ports,deployment),deployment);
+        const config=await configuration(true),runtime=ports.releaseRuntime?.(config) ?? firstSongRuntime(env,config,freshAuthority(ports,deployment),deployment, timing.chainCall);
         if(web2) insist(canonical(await configuration(true))===canonical(config),"community_authority_changed",409);
         return {config,ports:runtime};
       },
