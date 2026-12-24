@@ -23,6 +23,10 @@
 // - a song that was sent before the owner renewed the permission does the same;
 // - a song that never reached the chain goes out although its public files are
 //   gone, and makes the feed unreadable, or never goes out once they are back;
+// - a removal that was paid for and not recorded, and that the contract then
+//   refuses in another block, keeps the first cost and can never be settled;
+// - a returned copy that knows a refused removal, and not the one after it, is
+//   done although a file of the video is still stored;
 // - a refused post of an earlier configuration ends while its refusal can still
 //   be replaced, and nobody looks after its nonce any more.
 //
@@ -623,6 +627,67 @@ test("a song that was lost when the owner renewed the permission comes to its en
   assert.equal((await s.view(id)).errorCode, "publication_outdated_posted");
   const { status, fee } = await s.operation(id);
   assert.deepEqual([status, fee], ["confirmed", "settled"]);
+  await ended(s);
+});
+
+test("a removal that was paid for and not recorded, and then refused, comes to its end", { timeout: 600_000 }, async (t) => {
+  const s = await site(t);
+  for (const restarted of [false, true]) {
+    const id = await s.unposted();
+    await s.show(id);
+    await s.mine();
+    const snapshot = await s.mark(), removable = s.unremovable();
+    await s.withdraw(id);
+    const hide = (await s.video(id)).videoPost!.hide!, paid = () => s.db.prepare("SELECT actual FROM spending_reservations WHERE reservation_id=?")
+      .bind(hide.operation_id + ":fee").first<string>("actual");
+    await s.settle("the fee of a removal", async () => await s.feeOf(hide) === "settled");
+    assert.notEqual((await s.video(id)).videoPost!.removed, true);
+    const first = await paid();
+    await refuse(s, snapshot, [replayOf(hide).signedTransaction]);
+    if (restarted) s.restart();
+    removable();
+    await s.settle("the refused removal", async () => await s.revision(id) === 2n && (await s.video(id)).videoPost!.removed);
+    const refusal = (await s.receipt(replayOf(hide).transactionHash))!, cost = (refusal.gasUsed * refusal.effectiveGasPrice).toString();
+    assert.equal(refusal.status, "reverted");
+    assert.notEqual(cost, first, "the two blocks cost something different");
+    assert.equal(await paid(), cost, "the owner's limit counts what the chain charged");
+  }
+  await ended(s);
+});
+
+test("a returned copy that knows only a refused removal is done once the files are removed", { timeout: 600_000 }, async (t) => {
+  const s = await site(t), { db } = s, id = await s.unposted();
+  await s.show(id);
+  await s.mine();
+  const snapshot = await s.mark();
+  await s.withdraw(id);
+  const refused = (await s.video(id)).videoPost!.hide!;
+  await refuse(s, snapshot, [replayOf(refused).signedTransaction]);
+  const row = (await db.prepare("SELECT * FROM community_media WHERE id=?").bind(id).first<Record<string, string | number>>())!;
+  assert.notEqual(JSON.parse(String(row.body)).videoPost.removed, true);
+  await s.settle("the next removal", async () => await s.revision(id) === 2n && (await s.video(id)).videoPost!.removed);
+  const next = (await s.video(id)).videoPost!.hide!;
+  assert.notEqual(replayOf(next).transactionHash, replayOf(refused).transactionHash);
+  // The copy is older than the second signed removal.
+  const columns = Object.entries(row).filter(([name]) => name !== "id");
+  await db.batch([
+    db.prepare(`UPDATE community_media SET ${columns.map(([name]) => `${name}=?`).join(",")} WHERE id=?`).bind(...columns.map(([, value]) => value), id),
+    db.prepare("DELETE FROM transaction_guards WHERE substr(guard_id,-66)=?").bind(replayOf(next).transactionHash),
+  ]);
+  s.restart();
+  const sent = s.effects.broadcasts, removable = s.unremovable();
+  let looks = 0;
+  await s.settle("a removal without its files", async () => {
+    assert.notEqual((await s.video(id)).videoPost!.removed, true, "a file is still stored");
+    return ++looks > 4;
+  });
+  removable();
+  await s.settle("a removal with its files", async () => {
+    const { videoPost, erasePending } = await s.video(id) as Video & { erasePending?: boolean };
+    return videoPost!.removed && erasePending === false;
+  });
+  assert.equal(s.effects.broadcasts, sent, "nothing is signed or sent again");
+  assert.equal(await s.revision(id), 2n);
   await ended(s);
 });
 
