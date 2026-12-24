@@ -75,6 +75,8 @@ export interface ShellIntegrations {
   publicFeed?: (context: ShellFeatureContext) => JSX.Element;
   /** What it read, for the feed. Undefined until it is known. */
   publicVideos?: () => readonly ShellPublicVideo[] | undefined;
+  /** Reads older ones, while there are any. Says whether there are still more. */
+  morePublicVideos?: () => (() => Promise<boolean>) | undefined;
   publicPosting?: "unresolved" | "unavailable" | "allowed";
   publicComposer?: (context: ShellFeatureContext) => JSX.Element;
   privateDance?: (context: ShellFeatureContext) => JSX.Element;

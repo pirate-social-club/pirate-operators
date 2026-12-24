@@ -1108,6 +1108,37 @@ test("a refused post after another tab's leaves nothing of that tab's video to s
   assert.ok(seen.every((record) => record === null));
 });
 
+// The account is not told that it may not post when the song or the community is why.
+test("a video that cannot be posted now is refused with the host's own reason", { timeout: 2000 }, async () => {
+  const other = await seed(null, "queued");
+  for (const [reason, code] of [
+    ["song_withdrawn", "song_withdrawn"],
+    ["media_publishing_unavailable", "media_publishing_unavailable"],
+    ["owner_decision_pending", "media_public_posting_not_permitted"],
+  ] as const) {
+    const lane = make(memory(null), async (url) => {
+      assert.ok(String(url).includes("/capability"), "Nothing may be sent");
+      return Response.json({
+        version: "pirate.community-media/1",
+        publicPosting: { allowed: false, reason },
+        privateReview: { allowed: false, reason: "fixture_policy" },
+      });
+    });
+    await assert.rejects(
+      lane.begin({
+        file: new File(["recording"], "mine.mp4", { type: "video/mp4" }),
+        rating: "general",
+        song: other.song,
+        startSample: 48000,
+        durationSamples: 480000,
+        publicConsent: true,
+      }),
+      (error: unknown) =>
+        error instanceof MediaHttpError && error.code === code && !/reconnect|didn’t work/i.test(error.message),
+    );
+  }
+});
+
 for (const obsolete of ["pause", "dispose", "account", "community"] as const)
   test(
     `late canonical ready is durable without ${obsolete} host notification`,

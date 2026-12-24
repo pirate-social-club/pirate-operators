@@ -232,11 +232,23 @@ export function CommunityPages(props: CommunityPagesProps) {
     // The videos are in the feed itself: until they are known, it is not called empty.
     return props.integrations.publicVideos?.() ? 0 : undefined;
   };
-  const songsEnd = () => (
-    <Show when={props.feed?.older && props.onSongsEnd}>
-      <LoadAtEnd load={() => props.onSongsEnd!()} />
-    </Show>
-  );
+  const songsEnd = (list: "feed" | "songs") => {
+    const songs = () => (props.feed?.older ? props.onSongsEnd : undefined);
+    const videos = () =>
+      list === "feed" ? props.integrations?.morePublicVideos?.() : undefined;
+    return (
+      <Show when={songs() || videos()}>
+        <LoadAtEnd
+          load={async () => {
+            // The songs say how far back the page goes; without older ones the
+            // videos do. Both are asked for at once, so neither waits its turn.
+            const [more, moreVideos] = await Promise.all([songs()?.(), videos()?.()]);
+            return more || (!songs() && moreVideos === true);
+          }}
+        />
+      </Show>
+    );
+  };
   const library = () =>
     props.feed
       ? songLibrary({
@@ -401,7 +413,9 @@ export function CommunityPages(props: CommunityPagesProps) {
         }
       >
         <Show when={props.view !== "publish"}>
-          {props.integrations?.publicFeed?.(props.context())}
+          <Show when={props.integrations?.publicFeed} keyed>
+            {(publicFeed) => publicFeed(props.context())}
+          </Show>
         </Show>
         <CommunityPageShell
           community={community()}
@@ -527,7 +541,7 @@ export function CommunityPages(props: CommunityPagesProps) {
           )}
         </Show>
       </Show>
-      <Show when={props.view === "songs" && props.session}>{songsEnd()}</Show>
+      <Show when={props.view === "songs" && props.session}>{songsEnd("songs")}</Show>
       <Show when={props.view === "notifications"}>
         <NotificationsPage>
           <Show when={props.session?.authorId} keyed>
