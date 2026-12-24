@@ -30,6 +30,12 @@ interface IntentRow {
 // keeping recovery short after an uncertain open failure.
 const OPENING_INTENT_TTL_MS = 30_000;
 const PENDING_INTENT_TTL_MS = 300_000;
+// Each scan writes about three times, and a closing or a payout must get its turn
+// between them. A second scan is free. From the third on, an account waits since
+// it opened its last one: 10, 20, 40, then 60 seconds, until ten minutes pass.
+const SCAN_WINDOW_MS = 600_000;
+const scanPause = (recent: number) =>
+  recent < 2 ? 0 : Math.min(60_000, 10_000 * 2 ** (recent - 2));
 // The page asks every three seconds. Anything quicker gets the last answer.
 const PROVIDER_PAUSE_MS = 2_000;
 const MAX_ASKED = 4096;
@@ -118,6 +124,28 @@ export class RewardClaims {
   private refuseIneligible(status: "expired" | "none"): never {
     insist(status !== "expired", "reward_credit_expired", 410);
     insist(false, "reward_claim_not_available", 409);
+  }
+  /** Counts the saved scans of the account, so that neither a new id, another
+   * wallet nor a restart ends the pause. */
+  private async refuseHurriedScan(accountId: string, at: number) {
+    const rows = await this.store
+      .statement(
+        "SELECT provider_id,expires_at FROM reward_verification_intents WHERE program_id=? AND account_id=? AND expires_at>?",
+        this.store.program,
+        accountId,
+        at - SCAN_WINDOW_MS,
+      )
+      .all<{ provider_id: string; expires_at: number }>();
+    // A scan runs out a fixed time after it was opened, longer once Very has it.
+    const opened = rows.results
+      .map((row) =>
+        row.expires_at - (row.provider_id ? PENDING_INTENT_TTL_MS : OPENING_INTENT_TTL_MS))
+      .filter((time) => time <= at && time > at - SCAN_WINDOW_MS);
+    insist(
+      at - Math.max(0, ...opened) >= scanPause(opened.length),
+      "reward_scan_too_soon",
+      429,
+    );
   }
   private async expireIntent(intentId: string) {
     await this.store.atomic(async () => {
@@ -236,6 +264,7 @@ export class RewardClaims {
           value: { row: open, create: false, pendingExpires: open.expires_at },
           statements: [],
         };
+      await this.refuseHurriedScan(principal.accountId, at);
       const openingExpires = at + OPENING_INTENT_TTL_MS;
       const pendingExpires = at + PENDING_INTENT_TTL_MS;
       const row: IntentRow = {

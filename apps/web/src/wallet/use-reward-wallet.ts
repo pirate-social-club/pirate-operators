@@ -79,6 +79,9 @@ function walletActionNotice(
       localized: true,
     };
   }
+  // Several scans in a row: the account has to wait before the next one.
+  if ((error as { code?: unknown } | null)?.code === "reward_scan_too_soon")
+    return { text: walletStatusMessage(locale, "scanTooSoon"), localized: true };
   if (error instanceof Error && error.message.trim()) {
     return { text: error.message, localized: false };
   }
