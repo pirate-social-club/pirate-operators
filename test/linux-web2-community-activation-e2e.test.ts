@@ -1039,7 +1039,7 @@ async function createRealProcessDockerHarness(
 
   const scriptPath = join(root, "fake-docker-real-launch.mjs");
   const script = `#!${process.execPath}
-import { openSync, readFileSync, writeFileSync } from "node:fs";
+import { openSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { hostname } from "node:os";
 
@@ -1061,7 +1061,12 @@ while (i < args.length && (args[i] === "--host" || args[i] === "--config")) i +=
 const cmd = args.slice(i);
 
 const load = () => JSON.parse(readFileSync(STATE_PATH, "utf8"));
-const save = (s) => writeFileSync(STATE_PATH, JSON.stringify(s, null, 2) + "\\n");
+// Written beside it and renamed, so nobody reads half a file.
+const save = (s) => {
+  const next = STATE_PATH + "." + process.pid;
+  writeFileSync(next, JSON.stringify(s, null, 2) + "\\n", { mode: 0o600 });
+  renameSync(next, STATE_PATH);
+};
 
 function isAlive(pid) {
   if (!pid || pid <= 0) return false;

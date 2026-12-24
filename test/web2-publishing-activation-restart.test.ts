@@ -24,6 +24,7 @@ import {
   readdir,
   readFile,
   realpath,
+  rename,
   rm,
   writeFile,
 } from "node:fs/promises";
@@ -235,7 +236,12 @@ const cmd = args.slice(i);
 appendFileSync(LOG_PATH, JSON.stringify({ cmd, at: Date.now() }) + "\\n");
 
 const load = () => JSON.parse(readFileSync(STATE_PATH, "utf8"));
-const save = (s) => writeFileSync(STATE_PATH, JSON.stringify(s, null, 2) + "\\n");
+// Written beside it and renamed, so nobody reads half a file.
+const save = (s) => {
+  const next = STATE_PATH + "." + process.pid;
+  writeFileSync(next, JSON.stringify(s, null, 2) + "\\n", { mode: 0o600 });
+  renameSync(next, STATE_PATH);
+};
 
 if (cmd[0] === "info") {
   process.stdout.write(JSON.stringify({
@@ -319,8 +325,10 @@ if (cmd[0] === "info") {
   const sha256 = hash(await readFile(resolved));
   const readState = async () =>
     JSON.parse(await readFile(statePath, "utf8")) as DockerFixtureState;
-  const writeState = async (next: DockerFixtureState) =>
-    writeFile(statePath, JSON.stringify(next, null, 2) + "\n", { mode: 0o600 });
+  const writeState = async (next: DockerFixtureState) => {
+    await writeFile(statePath + ".next", JSON.stringify(next, null, 2) + "\n", { mode: 0o600 });
+    await rename(statePath + ".next", statePath);
+  };
   const readLogs = async () =>
     (await readFile(logPath, "utf8"))
       .trim()
