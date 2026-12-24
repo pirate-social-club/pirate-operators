@@ -1,5 +1,5 @@
 // The owner enters the ENS name once, in choices.json. Ways it can get lost:
-// 1. Setup, the signature or the service drops it, so Status has no ENS row.
+// 1. Setup, the signature or the service drops it, so Settings has no ENS row.
 // 2. The row is there, but its page does not offer Publish.
 // 3. A fault in the signed ENS files hides the row without a word.
 import { test, expect } from "@playwright/test";
@@ -14,6 +14,7 @@ import { prepareHostEns } from "../../../deploy/linux/web2-host-ens-setup.ts";
 import { communityId, ensHost, hostname, installationId } from "../../../test/fixtures/web2-host-ens.ts";
 import { createWizardServer } from "../server/http.ts";
 import type { Web2WizardView } from "../server/web2-setup.ts";
+import { openSettings } from "./web2-live.ts";
 
 const program = fileURLToPath(new URL("../../../deploy/linux/web2-host-setup-cli.py", import.meta.url));
 const origin = "https://" + hostname, selection = { communityId, origin };
@@ -87,7 +88,7 @@ setup = m.Setup(m.Host(), m.load_choices(sys.argv[2])); print(json.dumps(setup.e
     await expect(page.getByRole("button", { name: "Publish", exact: true })).toBeEnabled();
     expect(actions).toEqual([]);
 
-    // A damaged admission switches only ENS off, and Status says so.
+    // A damaged admission switches only ENS off, and Settings says so.
     await writeFile(made.admissionFile, "{}", { mode: 0o600 });
     expect(await start()).toBeUndefined();
     ens = { ensMirror: null, ensMirrorDown: true };
@@ -96,6 +97,7 @@ setup = m.Setup(m.Host(), m.load_choices(sys.argv[2])); print(json.dumps(setup.e
     // An installed host whose owner never chose a name.
     ens = { ensMirror: { ...(await mirror.read(selection)), ens: null } };
     await page.reload();
+    await openSettings(page);
     await expect(page.getByText("No ENS name.", { exact: true })).toBeVisible();
     await expect(row).toHaveCount(0);
   } finally {
