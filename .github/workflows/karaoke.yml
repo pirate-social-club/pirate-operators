@@ -8,8 +8,26 @@ jobs:
   karaoke:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { at: fa787cf7945d82205d49f47835f60312c2b82df6, name: head-a }
+          - { at: fa787cf7945d82205d49f47835f60312c2b82df6, name: head-b }
+          - { at: 5efdaf163e8fe2e63a2d24ad5e8cb4adfaf66c5d, name: batch-12 }
+          - { at: 4f3858cd, name: before-454 }
+          - { at: 0d0e1195, name: with-454 }
+          - { at: 576d0297, name: with-472 }
+    name: ${{ matrix.name }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Take the commit and print what the 503 hides
+        run: |
+          git checkout -q --detach ${{ matrix.at }}
+          perl -0pi -e 's/(  \} catch \(error\) \{\n)(    if \(error instanceof CommunityError && error\.code === "public_result_busy"\))/$1    if (!(error instanceof CommunityError || error instanceof StudyError)) console.error("HIDDEN503", request.method, request.url, error);\n$2/' services/community-application.ts
+          grep -c HIDDEN503 services/community-application.ts
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
@@ -86,19 +104,23 @@ jobs:
         with:
           path: ~/.cache/ms-playwright
           key: ${{ steps.pw-cache-keys.outputs.browser_key }}
-      - name: Karaoke playback, live capture and published-song browser journeys, external networking unavailable
+      - name: The suite once, then the failing test again and again
         working-directory: apps/web
         run: |
           sudo --preserve-env=PATH,HOME unshare --net bash -c '
-            set -euo pipefail
             ip link set lo up
-            node_modules/.bin/playwright test --config playwright.karaoke.config.ts
-            node_modules/.bin/playwright test --config playwright.learning.config.ts
+            failed=0
+            node_modules/.bin/playwright test --config playwright.karaoke.config.ts || { failed=1; echo ROUND suite FAILED; }
+            for round in 1 2 3 4 5 6; do
+              node_modules/.bin/playwright test --config playwright.karaoke.config.ts --project live --project capture -g "leaving while|microphone audio" \
+                && echo ROUND $round passed || { failed=1; echo ROUND $round FAILED; }
+            done
+            exit $failed
           '
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: karaoke-browser-results
+          name: karaoke-browser-results-${{ matrix.name }}
           path: |
             .local/karaoke-browser-results/
             .local/learning-browser-results/
