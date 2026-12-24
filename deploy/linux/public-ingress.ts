@@ -1241,7 +1241,8 @@ export async function inspectCommunityCapabilities(
         let body = "";
         res.on("data", (chunk) => {
           body += String(chunk);
-          if (body.length > 65536)
+          // The answer names every song that has Dance off.
+          if (body.length > 16 * 1024 ** 2)
             req.destroy(new Error("application_readback_limit"));
         });
         res.once("error", reject);
