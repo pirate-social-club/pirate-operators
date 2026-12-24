@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { createJSON, privateDirectory } from "../deploy/linux/backend-state.ts";
 import { bytes32, CommunityError, exact, hashJson, insist, object } from "../packages/community/common.ts";
 import { closeRegistration, runBreak } from "./launch-break.ts";
-import { check, read, remember, sha, timed, type Ports } from "./launch-break-inputs.ts";
+import { check, looks, read, remember, sha, timed, type Ports } from "./launch-break-inputs.ts";
 import { endOnSignals, endTerminal, terminal } from "./launch-break-terminal.ts";
 import { noCoreDumps } from "./launch-key-custody.ts";
 import { CLOSE_AFTER_MS, GUARD_AFTER_MS, originCommands, registrationWindow } from "./launch-registration-window.ts";
@@ -77,10 +77,10 @@ export async function runSetup(file: string, lookFile: string, given: Ports) {
       insist(state.phase === "disarmed", "setup_registration_service_open");
       say("Prepared. Open the setup page now, if it is not open. Waiting for approval 1.");
       const answer = await part("approval-1", async () => {
-        for (;;) {
+        for (const next = looks(); ;) {
           const row = await ports.host(early, "approved");
           if (row.waiting !== true && row.connectionLost !== true) return row;
-          await ports.wait(3000);
+          await ports.wait(next());
         }
       });
       exact(answer, ["name", "preparation", "hostPolicy", "hostTrust", "credential"]);
