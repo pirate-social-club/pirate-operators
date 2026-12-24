@@ -1,0 +1,174 @@
+name: probe-practice-speed
+permissions:
+  contents: read
+jobs:
+  types:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+        ref: 83651d1c2444564bc6ad5bb81927c33165b88e1a
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '24'
+        cache: npm
+        cache-dependency-path: 'package-lock.json
+
+          apps/web/package-lock.json
+
+          apps/community-wizard/package-lock.json
+
+          '
+    - run: 'npm ci --ignore-scripts
+
+        npm ci --ignore-scripts --prefix apps/web
+
+        '
+    - run: harness/ci/install-ci-deps.sh apt --profile playwright-chromium --app-dir apps/web --cache-dir "$RUNNER_TEMP/pw-apt"
+    - run: harness/ci/install-ci-deps.sh playwright-browser --app-dir apps/web
+    - working-directory: apps/web
+      run: 'npx tsc --noEmit -p tsconfig.json
+
+        '
+  suite:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+        ref: 83651d1c2444564bc6ad5bb81927c33165b88e1a
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '24'
+        cache: npm
+        cache-dependency-path: 'package-lock.json
+
+          apps/web/package-lock.json
+
+          apps/community-wizard/package-lock.json
+
+          '
+    - run: 'npm ci --ignore-scripts
+
+        npm ci --ignore-scripts --prefix apps/web
+
+        '
+    - run: harness/ci/install-ci-deps.sh apt --profile playwright-chromium --app-dir apps/web --cache-dir "$RUNNER_TEMP/pw-apt"
+    - run: harness/ci/install-ci-deps.sh playwright-browser --app-dir apps/web
+    - working-directory: apps/web
+      run: 'npm run test:e2e:owner-ui
+
+        '
+  wallet:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+        ref: 83651d1c2444564bc6ad5bb81927c33165b88e1a
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '24'
+        cache: npm
+        cache-dependency-path: 'package-lock.json
+
+          apps/web/package-lock.json
+
+          apps/community-wizard/package-lock.json
+
+          '
+    - run: 'npm ci --ignore-scripts
+
+        npm ci --ignore-scripts --prefix apps/web
+
+        '
+    - run: harness/ci/install-ci-deps.sh apt --profile playwright-chromium --app-dir apps/web --cache-dir "$RUNNER_TEMP/pw-apt"
+    - run: harness/ci/install-ci-deps.sh playwright-browser --app-dir apps/web
+    - working-directory: apps/web
+      run: 'npm run test:e2e:wallet
+
+        '
+  fault-early:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+        ref: 83651d1c2444564bc6ad5bb81927c33165b88e1a
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '24'
+        cache: npm
+        cache-dependency-path: 'package-lock.json
+
+          apps/web/package-lock.json
+
+          apps/community-wizard/package-lock.json
+
+          '
+    - run: 'npm ci --ignore-scripts
+
+        npm ci --ignore-scripts --prefix apps/web
+
+        '
+    - run: harness/ci/install-ci-deps.sh apt --profile playwright-chromium --app-dir apps/web --cache-dir "$RUNNER_TEMP/pw-apt"
+    - run: harness/ci/install-ci-deps.sh playwright-browser --app-dir apps/web
+    - working-directory: apps/web
+      run: 'python3 - <<''PY''
+
+        p=''src/live/early-read.ts''; s=open(p).read(); a=''  return early.answer;\n''; assert s.count(a)==1; open(p,''w'').write(s.replace(a,"  return early.answer.then(() => new Response('''', { status: 404 }));\n"))
+
+        PY
+
+        npx vite build --config test/owner-ui.vite.config.ts > /dev/null
+
+        npx playwright test --config test/owner-ui.playwright.config.ts -g ''actual normal Study'' || true
+
+        '
+  fault-choice:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+        ref: 83651d1c2444564bc6ad5bb81927c33165b88e1a
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '24'
+        cache: npm
+        cache-dependency-path: 'package-lock.json
+
+          apps/web/package-lock.json
+
+          apps/community-wizard/package-lock.json
+
+          '
+    - run: 'npm ci --ignore-scripts
+
+        npm ci --ignore-scripts --prefix apps/web
+
+        '
+    - run: harness/ci/install-ci-deps.sh apt --profile playwright-chromium --app-dir apps/web --cache-dir "$RUNNER_TEMP/pw-apt"
+    - run: harness/ci/install-ci-deps.sh playwright-browser --app-dir apps/web
+    - working-directory: apps/web
+      run: 'python3 - <<''PY''
+
+        p=''src/study/client.ts''; s=open(p).read(); a=''          ...(selectedPublication ? { publication: selectedPublication } : {}),\n''; assert s.count(a)==1; open(p,''w'').write(s.replace(a,''''))
+
+        PY
+
+        npx vite build --config test/owner-ui.vite.config.ts > /dev/null
+
+        npx playwright test --config test/owner-ui.playwright.config.ts -g ''actual normal Study'' || true
+
+        '
+on:
+  push:
+    branches:
+    - probe/practice-speed-*-20261224
