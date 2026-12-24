@@ -320,6 +320,9 @@ export async function serveStudy(
       if (request.method() === "GET") return json(lesson);
       if (options.privateStudy) {
         expect(request.postDataJSON().publication).toEqual({ kind: "private" });
+        // The server goes on with an open lesson instead of starting another.
+        if (request.postDataJSON().resume === true && lesson?.status === "active")
+          return route.fulfill({ json: lesson, headers: { "x-study-lesson": "open" } });
       } else {
         expect(enrolled).toBe(true);
       }

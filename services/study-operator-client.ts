@@ -6,7 +6,7 @@ import {
   minimalStudyGrade,
   type StudyAssessmentPort,
 } from "../packages/study/assessment.ts";
-import { STUDY_POLICY } from "../packages/study/contracts.ts";
+import { STUDY_POLICY, StudyError } from "../packages/study/contracts.ts";
 import { privateStudySource } from "./study-private-assessment.ts";
 import { check, digest } from "../packages/protocol/index.ts";
 import {
@@ -45,6 +45,30 @@ export interface StudyOperatorPorts {
   authority: StudyOperatorAuthority;
   issuerKey: Hex;
   now?: () => number;
+}
+/** The operator, where a member is about to record. If the speech service cannot
+ * be reached, that has its own name, so that the page can say so: nothing is
+ * reserved yet and no recording has left the page. What it answers and refuses
+ * stays what it is. */
+export function reachableForRecording(
+  ports: StudyOperatorPorts,
+): StudyOperatorPorts {
+  const unavailable = () => new StudyError("study_recording_unavailable", 503);
+  return {
+    ...ports,
+    binding: {
+      fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
+        let response: Response;
+        try {
+          response = await ports.binding.fetch(input, init);
+        } catch {
+          throw unavailable();
+        }
+        if (response.status >= 500) throw unavailable();
+        return response;
+      },
+    } as Fetcher,
+  };
 }
 async function call<T>(
   ports: StudyOperatorPorts,

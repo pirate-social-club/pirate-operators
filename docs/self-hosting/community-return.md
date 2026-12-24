@@ -2,7 +2,7 @@
 
 This puts a [copy](community-copy.md) of a community on a fresh server. The community keeps its identity, accounts, songs, lessons, records and keys. It is not registered again. The owner signs one new installation plan.
 
-It works in tests with stand-in parts. It has not yet been done from start to finish on a real server.
+It has been done twice from start to finish on a test server that was emptied first, the second time on 24 December 2026 in 16.5 minutes from the empty server to the open site.
 
 ## Before you begin
 
@@ -10,13 +10,13 @@ The old server must be destroyed. That means it was deleted at its provider toge
 
 Bring one copy back on one server only. Setup looks for another server only before the first start, and can miss it. Two servers from the same copy would then both pay, post and stream with the same keys.
 
-Revoke the old Telegram, Swarm, Filebase and speech tokens at their providers, and make new ones. They are not in the copy, and setup cannot tell whether the old ones still work.
+Revoke the old Telegram, Swarm, Filebase and speech tokens at their providers, and make new ones. At Filebase that means [rotating the key pair of the account](../BARE-SERVER-GUIDE.md#a-filebase-account-for-each-site). They are not in the copy, and setup cannot tell whether the old ones still work.
 
 You need:
 
 - a copy, and the private key that opens it;
 - the same release as on the lost server. The sending command below prints its commit as `release`, or `null` if the copy does not name it. Bring the community back first and upgrade it afterwards;
-- the choices file of the first setup, with the new server's address;
+- the choices file of the first setup, with the new server's address. If it had a `reportUrl`, give it again: setup does not take it from the copy, and without it the returned site shows no Report. It must be an `https` page on a domain name, without `?` or `#`, and it is fixed once the owner signs the new plan;
 - the same `services.json` as on the lost server, unchanged. Setup does not compare it with the copy. With another file the community could come back with other rules or limits, and nothing would say so. Do not write speech units into it that an upgrade raised: setup takes those from the copy and shows them as `speechUnits` under `names_returned`. The speech limits in it must stay exactly as they were, because every Study lesson names them. With others, no lesson that was begun before can go on, and earlier Study results are not shown;
 - the services of the site as they were, at the same addresses. The signing site is asked by setup, and the owner signs the new plan there. The publishing Worker, with its database, queue and secrets, puts the permission to publish in force again. The recognition Worker, with its database, bucket, queue and the queue's subscription, checks new songs. Never remove any of them while the community exists, also not after the server is lost;
 - the registration Worker and its database. Keep them too. If the Worker is gone, setup says `registration_service_silent` and goes on, because the community is registered already;
@@ -61,7 +61,7 @@ Setup takes the Handshake name and the `.eth` name from the copy, with the keys 
 | `return_name_missing` | The new site would not have the name in `old`. Correct the choices file as `next` says. |
 | `ens_key_not_named`, `ens_key_differs` | The `.eth` name was published, or got another key, after the copy was made. Add that key as `next` says. |
 
-If the copy does not have the key of the Handshake name, setup makes a new one and says so. The name then works only after you publish the new `TLSA` record.
+If the copy does not have the key of the Handshake name, or that key does not fit its certificate, setup makes a new one and says so. The name then works only after you publish the new `TLSA` record.
 
 ## 4. The owner approves the new plan
 

@@ -198,13 +198,15 @@ async function readSecrets(plan: BootstrapPlan, ports: BootstrapPorts) {
     const { siteUrl, projectId, automationProjectId, environment, locations } = plan.secrets;
     const read = await ports.open(siteUrl);
     const values = {} as Record<SecretRole, string>;
-    for (const role of SECRET_ROLES) {
+    // Read beside each other. All have ended before one refusal is reported.
+    const reads = await Promise.allSettled(SECRET_ROLES.map(async role => {
       const shared = role === "PIRATE_WIZARD_STATE_PASSWORD" || role === "ACRCLOUD_CATALOG_TOKEN";
       const value = await read({ projectId: shared ? automationProjectId : projectId, environment, ...locations[role] });
       insist(typeof value === "string" && value.length > 0 && value.length <= 16_384 &&
         value.trim() === value && !/[\x00-\x1f]/.test(value), codes.secret);
       values[role] = value;
-    }
+    }));
+    for (const read of reads) if (read.status === "rejected") throw read.reason;
     insist(Buffer.byteLength(values.PIRATE_WIZARD_STATE_PASSWORD) >= 32, codes.secret);
     return values;
   });

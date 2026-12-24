@@ -90,6 +90,8 @@ import {
   installationReadbackTypedData,
 } from "../packages/community/web2-installation-readback.ts";
 import { includedWeb2Configuration, notYetSafe } from "./community-included-configuration.ts";
+import { postGone, restoreReplacedPosts } from "./replaced-posts.ts";
+import { endUnsentPosts } from "./unsent-posts.ts";
 import { recoverableWeb2Registration } from "../packages/community-setup/linux-web2-profile.ts";
 import type { Web2CommunityConfig } from "../packages/community/web2-config-manifest.ts";
 import {
@@ -181,7 +183,7 @@ import { configurationHealth } from "./configuration-health.ts";
 import { publicTelegram } from "../packages/community/public-telegram.ts";
 import { serveInputCapability } from "../packages/community/input-capabilities.ts";
 import { communityReleaseApi } from "./community-release-api.ts";
-import { communityLiveApi, findLiveBroadcastBySlug, isLiveHost, liveHostWallet, liveFeedPosts } from "./community-live.ts";
+import { communityLiveApi, findLiveBroadcastBySlug, isLiveHost, liveHostWallet, liveFeedPosts, requireLiveWriter } from "./community-live.ts";
 import { cleanupExpiredLiveReplayMedia } from "./community-live-retention.ts";
 import { cleanupUnfinishedUploads } from "./unfinished-upload-cleanup.ts";
 import { deleteOldSignIns } from "./old-sign-ins.ts";
@@ -194,6 +196,7 @@ import { createSwarmLiveTransport, type LiveConfigEnvironment, livePaidWriterMat
 import { adoptCuratedPublication } from "../packages/community/adopt-curated.ts";
 import {
   firstSongRuntime,
+  managedOwnerReleaseConfigured,
   publicPostsProfile,
   type FirstSongRuntimeEnv,
 } from "./first-song-runtime.ts";
@@ -217,7 +220,11 @@ import { watchChain } from "./public-chain-watch.ts";
 import { clipRefusal, hasClips, publicClip, publicClipFeed, type ReusedClips } from "./public-clips.ts";
 import { keptSongProofs, type KeptSongProofs } from "./kept-song-proof.ts";
 import { songAhead } from "./song-ahead.ts";
-import { expectedAuthority, keptAuthority, memberReading, reusedAuthority, type KeptAuthority } from "./member-reading.ts";
+import { openLessonHeader, openLessonReading } from "./open-lesson-first.ts";
+import { expectedAuthority, keptAuthority, memberReading, reusedAuthority, showsOnly, type KeptAuthority } from "./member-reading.ts";
+import { SameBlockReads } from "./same-block-reads.ts";
+import { ownerAuthorizationRecord } from "../packages/community/owner-authorization-typed-data.ts";
+import { validateOwnerGrant } from "../packages/release/owner-grant.ts";
 import { retireCommunity } from "./public-result-local.ts";
 import { practising, publicReading, requireOnlySlow, runningBroadcast, takingAway } from "./public-slow-chain.ts";
 import { createPublicResults, publicConfiguration, publicSongFeed } from "./public-song-feed.ts";
@@ -425,6 +432,9 @@ export interface CommunityDependencies {
   settledConfiguration?(): Promise<CommunityConfig>;
   verifyLogin: VerifyLogin;
   creatorHealth(): Promise<boolean>;
+  /** Only for a request that shows something: proves the owner's permission,
+   * and asks nothing twice about the very same safe block. */
+  shownPermission?<T>(prove: (client: PublicReadPorts["client"]) => Promise<T>): Promise<T>;
   creatorTransport?: CreatorConnectionService["transport"];
   /** Trusted server dependency. Never populated from a request. */
   liveStartAdmission?: LiveStartAdmission;
@@ -572,6 +582,11 @@ const configurationBytes = memoryIpfsCache({ entries: 64, bytes: 1024 * 1024 });
 const setupConfigurationBytes = memoryIpfsCache({ entries: 4, bytes: 256 * 1024 });
 /** Where this warm process last finished an authenticated Directory read. */
 const directoryCheckpoints = memoryWeb2HistoryCheckpoints();
+/** What the chain said at the present safe block, for `showsOnly` alone. */
+const sameBlockReads = new SameBlockReads();
+/** How long requests that show something share one good answer of the
+ * publishing service. Whatever posts asks that service itself. */
+const RELEASE_SERVICE_SHARED_MS = 15_000;
 
 const FIRST_SONG_READY_TTL_MS = 60_000;
 const FIRST_SONG_REFRESH_INTERVAL_MS = 30_000;
@@ -1000,6 +1015,8 @@ function dependencies(
   slowAllowed: () => Promise<boolean> = async () => false,
   /** Whether it may stand on a configuration this process proved just now. */
   kept: KeptAuthority = "untouched",
+  /** Whether it only shows something (`showsOnly`). */
+  shows = false,
 ): CommunityDependencies {
   const deployment=deploymentProfile(env);
   const privatePractice=communityPrivatePractice(env,deployment);
@@ -1025,7 +1042,12 @@ function dependencies(
     };
   }
   let slow = false;
-  const readSettledSnapshot = async (): Promise<HistoryRead> => {
+  const sameBlock = shows && isWeb2Deployment(deployment) && env.PUBLIC_RESULTS
+    ? <T>(proof: string, prove: (client: PublicReadPorts["client"]) => Promise<T>) =>
+        sameBlockReads.prove(`${proof}:${deployment.rpcUrl}`, client, prove)
+    : undefined;
+  /** `asked` when everything has to come from the chain now. */
+  const readSettledSnapshot = async (asked = false): Promise<HistoryRead> => {
     if (isWeb2Deployment(deployment)) {
       const profile = parseWeb2ProfileDocument(deployment.directoryProfile),
         policy = {
@@ -1034,7 +1056,7 @@ function dependencies(
         };
       // With or without activities: the stored revision is what refuses an
       // earlier one, and with it the songs of a publisher revoked since.
-      const read = await readAndCacheWeb2Configuration({
+      const directory = (client: PublicReadPorts["client"]) => readAndCacheWeb2Configuration({
         db: env.DB,
         client,
         profile,
@@ -1045,6 +1067,7 @@ function dependencies(
         origin: deployment.origin,
         slowAllowed,
       });
+      const read = await (sameBlock && !asked ? sameBlock("directory", directory) : directory(client));
       if (read.eligibility.status !== "available") {
         insist(await slowAllowed(), "community_authority_unavailable", 503);
         await requireOnlySlow(client, profile, read, policy);
@@ -1074,11 +1097,11 @@ function dependencies(
       ),
     };
   };
-  const readHistorySnapshot = async (): Promise<HistoryRead> => {
+  const readHistorySnapshot = async (asked = false): Promise<HistoryRead> => {
     let settled: HistoryRead | undefined, refusal: unknown;
     const startedAt = env.PUBLIC_RESULTS?.now();
     try {
-      settled = await readSettledSnapshot();
+      settled = await readSettledSnapshot(asked);
     } catch (error) {
       refusal = error;
       // Whichever request finds it, it ends the kept answers of all of them.
@@ -1118,7 +1141,7 @@ function dependencies(
   };
   const readOrReuse = () =>
     isWeb2Deployment(deployment) && env.PUBLIC_RESULTS
-      ? reusedAuthority(env.PUBLIC_RESULTS, deployment.directoryProfile.communityId, kept, readHistorySnapshot)
+      ? reusedAuthority(env.PUBLIC_RESULTS, deployment.directoryProfile.communityId, kept, () => readHistorySnapshot())
       : readHistorySnapshot();
   const readHistory = async (): Promise<CommunityConfig[]> =>
     (await readOrReuse()).history;
@@ -1174,7 +1197,9 @@ function dependencies(
   return {
     deployment,
     freshConfiguration:async()=> (await readHistory()).at(-1)!,
-    liveConfiguration: async () => (await readHistorySnapshot()).history.at(-1)!,
+    liveConfiguration: async () => (await readHistorySnapshot(true)).history.at(-1)!,
+    ...(sameBlock ? { shownPermission: <T>(prove: (client: PublicReadPorts["client"]) => Promise<T>) =>
+      timing.measure("owner_permission", () => sameBlock("permission", prove)) } : {}),
     privateDance: isWeb2Deployment(deployment)
       ? env.DANCE_PRODUCTION_INPUTS
         ? communityPrivateDanceDefaults(env, {
@@ -1203,7 +1228,7 @@ function dependencies(
     },
     awaitsSafe: async () => !!(await loadHistorySnapshot()).provisional,
     onlySlow: () => slow,
-    settledConfiguration: async () => (await readSettledSnapshot()).history.at(-1)!,
+    settledConfiguration: async () => (await readSettledSnapshot(true)).history.at(-1)!,
     publicReads: ordinaryPublicReads,
     async verifyLogin(address, proof, signature) {
       const client = megaethReadClient(undefined,deployment.rpcUrl);
@@ -1310,6 +1335,10 @@ export function applyStaticAssetHeaders(
 }
 
 type Web2InstalledOriginal = Awaited<ReturnType<typeof web2ApplicationOriginal>>;
+/** The last activation proved for an installation. Its text and the signed
+ * original, which nothing can change, decide it alone. */
+const provedActivations = new WeakMap<Web2InstalledOriginal,
+  { text: string; body: ReturnType<typeof web2PublishingActivationBody> }>();
 export async function web2PublishingActivationEnvironment(
   env: CommunityEnv,
   original: Web2InstalledOriginal,
@@ -1319,11 +1348,15 @@ export async function web2PublishingActivationEnvironment(
     insist(original.record.body.publishingAttachmentDigest === env.WEB2_PUBLISHING_ATTACHMENT_SHA256,"web2_publishing_attachment_changed",503);
     return env;
   }
-  const signed = object(JSON.parse(activationText));
-  exact(signed,["schema","keyId","body","signature"]);
-  await verifyNativeRecord(signed as unknown as import("../deploy/linux/installed-records.ts").SignedRecord<unknown>, original.trust, 503);
-  const activation = web2PublishingActivationBody(signed.body, original.record.body),
-    attachment = activation.attachment;
+  let proved = provedActivations.get(original);
+  if (proved?.text !== activationText) {
+    const signed = object(JSON.parse(activationText));
+    exact(signed,["schema","keyId","body","signature"]);
+    await verifyNativeRecord(signed as unknown as import("../deploy/linux/installed-records.ts").SignedRecord<unknown>, original.trust, 503);
+    proved = { text: activationText, body: web2PublishingActivationBody(signed.body, original.record.body) };
+    provedActivations.set(original, proved);
+  }
+  const activation = proved.body, attachment = activation.attachment;
   return { ...env,
     OWNER_GRANT_JSON: JSON.stringify(attachment.selection.grant),
     OWNER_AUTHORIZATION_JSON: JSON.stringify(attachment.authorization),
@@ -1338,14 +1371,37 @@ export async function web2PublishingActivationEnvironment(
 }
 export async function communityFetch(
   request: Request, env: CommunityEnv, provided?: CommunityDependencies,
+  /** What the server's entry has already read for this very request. */
+  entry: { timing?: RequestTiming; original?: Web2InstalledOriginal } = {},
+): Promise<Response> {
+  const timing = entry.timing ?? new RequestTiming();
+  if (env.PUBLIC_RESULTS && request.method === "POST" && new URL(request.url).pathname === "/api/study/lessons") {
+    const deployment = provided?.deployment ?? deploymentProfile(env),
+      reading = isWeb2Deployment(deployment) && await openLessonReading(request, env.DB,
+        { communityId: deployment.directoryProfile.communityId, origin: deployment.origin });
+    if (reading) {
+      const answer = await answerRequest(reading, env, provided, timing, entry.original),
+        lesson = answer.ok ? (await answer.clone().json()) as { status?: unknown } | null : null;
+      if (lesson?.status === "active") {
+        const headers = new Headers(answer.headers);
+        // Nothing began. The page may count what it asked beside this request.
+        headers.set(openLessonHeader, "open");
+        return new Response(answer.body, { status: answer.status, headers });
+      }
+    }
+  }
+  return answerRequest(request, env, provided, timing, entry.original);
+}
+async function answerRequest(
+  request: Request, env: CommunityEnv, provided: CommunityDependencies | undefined,
+  timing: RequestTiming, installed: Web2InstalledOriginal | undefined,
 ): Promise<Response> {
   try {
-    const timing = new RequestTiming();
     const deployment = provided?.deployment ?? deploymentProfile(env);
     let businessEnv = env;
     let images: CommunityImages | undefined;
     if (isWeb2Deployment(deployment) && env.NATIVE_APPLICATION_ORIGINAL_JSON) {
-      const original = await timing.measure("native_original", () => web2ApplicationOriginal(env));
+      const original = installed ?? await timing.measure("native_original", () => web2ApplicationOriginal(env));
       const draft = original.record.body.draft;
       if (draft.images) {
         insist(draft.enrollment.communityId === deployment.directoryProfile.communityId &&
@@ -1364,7 +1420,7 @@ export async function communityFetch(
         (paidLiveSelected(businessEnv) && livePaymentPath(request.method, pathname)) ? "settled" : "included",
       async () => takingAway(request) || runningBroadcast(request) || (await practice()) ||
         publicReading(request, env.DB, deployment.directoryProfile.communityId),
-      keptAuthority(request));
+      keptAuthority(request), showsOnly(request));
     let actual = base;
     if (isWeb2Deployment(deployment)) {
       insist(!request.headers.has("X-Pirate-Native-Request"), "web2_native_profile_unqualified", 503);
@@ -1376,18 +1432,26 @@ export async function communityFetch(
           firstSongRuntime(businessEnv, config, freshAuthority(base, deployment), deployment));
       }
     }
-    return await nativeBusinessResponse({request,env:businessEnv,
+    return timed(await nativeBusinessResponse({request,env:businessEnv,
       configuration:freshAuthority(actual, deployment),
       privateDance:actual.privateDance,
-      business:()=>communityFetchBusiness(request,businessEnv,actual,Boolean(provided?.privateDance),timing,images,provided)});
+      business:()=>communityFetchBusiness(request,businessEnv,actual,Boolean(provided?.privateDance),timing,images,provided)}), pathname, timing);
   } catch(error) {
-    if(error instanceof CommunityError)return Response.json({...(error.details??{}),error:error.code},{status:error.status,headers:{"cache-control":"no-store"}});
+    if(error instanceof CommunityError)return timed(Response.json({...(error.details??{}),error:error.code},{status:error.status,headers:{"cache-control":"no-store"}}),new URL(request.url).pathname,timing);
     throw error;
   }
 }
 function freshAuthority(ports: CommunityDependencies, deployment: CommunityDeploymentProfile) {
   if (isWeb2Deployment(deployment)) insist(ports.freshConfiguration, "fresh_community_authority_required", 503);
   return ports.freshConfiguration??ports.configuration;
+}
+const TIMED = /^\/api\/(?:study|dance|rewards|operator\/rewards|media\/songs)\//;
+/** Says how long the server took where the handler has not said it itself. */
+function timed(response: Response, pathname: string, timing: RequestTiming) {
+  if (response.status === 101 || !TIMED.test(pathname) || response.headers.has("server-timing")) return response;
+  const headers = new Headers(response.headers);
+  headers.set("server-timing", timing.header());
+  return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
 }
 /** The name of the bot that is connected now. The page opens without it, so a
  * slow or missing answer only leaves the link out. */
@@ -1701,6 +1765,33 @@ async function communityFetchBusiness(
         ? false
         : ports.creatorHealth();
     };
+    /** For a page only. A post proves the permission again, on its own reads. */
+    const showOwner = async (runtime: FirstSongDriverPorts, config: CommunityConfig, wallet: string) => {
+      const { ownerVerification, ownerAuthorization } = runtime,
+        prove = (verification = ownerVerification) =>
+          requireAuthorizedOwner(ownerAuthorization, config, wallet, undefined, verification);
+      if (!ports.shownPermission || !ownerVerification) return prove();
+      // Anybody else is refused by the signed text itself, without the chain.
+      insist(ownerAuthorizationRecord(ownerAuthorization).authorization.ownerWallet === wallet.toLowerCase(),
+        "owner_publication_only", 403);
+      return ports.shownPermission((client) => prove({ ...ownerVerification, client }));
+    };
+    /** Whether the publishing service holds this grant, for a page only. Asked
+     * beside the chain. Only a good answer is shared, and only for a moment. */
+    const shownReleaseService = web2 && ports.shownPermission && env.PUBLIC_RESULTS &&
+        request.method === "GET" && url.pathname === "/api/capabilities"
+      ? (async () => {
+          const store = env.PUBLIC_RESULTS!,
+            grant = validateOwnerGrant(JSON.parse(env.OWNER_GRANT_JSON!)),
+            key = `releaseservice:${hashJson([deployment.managedOrigin, grant.sha256, env.MANAGED_PROFILE_HASH ?? null,
+              env.WEB2_PUBLISHING_SELECTION_SHA256 ?? null, env.OWNER_GRANT_ADMISSION_REFERENCE ?? null])}`,
+            startedAt = store.now();
+          if (store.peek<true>(key, RELEASE_SERVICE_SHARED_MS)) return true;
+          const ready = await timing.measure("release_service", () => managedOwnerReleaseConfigured(env, grant, deployment));
+          if (ready) store.put(key, true, startedAt);
+          return ready;
+        })().catch(() => false)
+      : undefined;
     const checkReleaseReady = async (knownConfig?: CommunityConfig) => {
       const fresh = knownConfig === undefined;
       const config = fresh ? await configuration(true) : knownConfig;
@@ -1713,15 +1804,10 @@ async function communityFetchBusiness(
       const checks: Promise<unknown>[] = [];
       if (ownerOnly(config.policies.admission)) {
         insist(runtime.release.ownerGrant, "owner_grant_unavailable", 503);
-        const ownerCheck = requireAuthorizedOwner(
-          runtime.ownerAuthorization,
-          config,
-          runtime.release.ownerGrant.ownerWallet,
-          undefined,
-          runtime.ownerVerification,
-        );
-        if (fresh) await ownerCheck;
-        else checks.push(ownerCheck);
+        const { ownerWallet } = runtime.release.ownerGrant;
+        if (fresh)
+          await requireAuthorizedOwner(runtime.ownerAuthorization, config, ownerWallet, undefined, runtime.ownerVerification);
+        else checks.push(showOwner(runtime, config, ownerWallet));
       }
       if (fresh) {
         await runtime.checkServices();
@@ -1732,7 +1818,9 @@ async function communityFetchBusiness(
             409,
           );
       } else {
-        checks.push(runtime.checkServices());
+        checks.push(shownReleaseService
+          ? shownReleaseService.then((ready) => insist(ready, "release_service_unavailable", 503))
+          : runtime.checkServices());
         await Promise.all(checks);
       }
       return { config, ports: runtime };
@@ -1782,12 +1870,7 @@ async function communityFetchBusiness(
           const runtime =
             ports.releaseRuntime?.(config) ??
             firstSongRuntime(env, config, freshAuthority(ports,deployment),deployment);
-          await requireAuthorizedOwner(
-            runtime.ownerAuthorization,
-            config,
-            wallet,
-            undefined, runtime.ownerVerification,
-          );
+          await showOwner(runtime, config, wallet);
           return true;
         }
         if (ownerCurated(config.policies.admission)) {
@@ -2344,12 +2427,22 @@ async function communityFetchBusiness(
     }
     if (request.method === "GET" && url.pathname === "/api/session") {
       const session = await accountSession(request, env.DB, context),
-        creator = await env.DB.prepare(
-          "SELECT evm_address,verified_at FROM creator_bindings WHERE account_id=?",
-        )
-          .bind(session.account_id)
-          .first<{ evm_address: string; verified_at: number }>();
-      const sessionConfig = await configuration(true).catch(() => null);
+        // None of these needs another one.
+        [creator, pendingConnection, sessionConfig] = await Promise.all([
+          env.DB.prepare(
+            "SELECT evm_address,verified_at FROM creator_bindings WHERE account_id=?",
+          )
+            .bind(session.account_id)
+            .first<{ evm_address: string; verified_at: number }>(),
+          pendingCreatorConnection(env.DB, session),
+          configuration(true).catch(() => null),
+        ]);
+      const [publisher, danceBootstrap] = ports.onlySlow?.()
+        ? [false, false]
+        : await Promise.all([
+            sessionPublisher(session.account_id, session.wallet, sessionConfig),
+            sessionDanceBootstrap(session.wallet, sessionConfig),
+          ]);
       const hostAvailable = () => {
         if (!livePaymentSelected(env, ports)) return isLiveHost(env, session.wallet);
         const owner = env.LIVE_PAID_OWNER;
@@ -2375,7 +2468,7 @@ async function communityFetchBusiness(
         creator: creator
           ? { evmAddress: creator.evm_address, verifiedAt: creator.verified_at }
           : null,
-        pendingConnection: await pendingCreatorConnection(env.DB, session),
+        pendingConnection,
         // Only a V4 community has public results by sign-in; no RPC
         // otherwise. With V4 configured, a failed configuration read is
         // "pending", never "unavailable", which would offer V3 enrollment.
@@ -2390,20 +2483,13 @@ async function communityFetchBusiness(
                 ),
               () => "pending" as const,
             ),
-        publisher: !ports.onlySlow?.() && await sessionPublisher(
-          session.account_id,
-          session.wallet,
-          sessionConfig,
-        ),
+        publisher,
         liveHost,
         ...(liveHost && paidLiveSelected(env) ? { livePaid: true } : {}),
         ...(sessionConfig?.controller.toLowerCase() === session.wallet.toLowerCase()
           ? { operator: true }
           : {}),
-        danceBootstrap: !ports.onlySlow?.() && await sessionDanceBootstrap(
-          session.wallet,
-          sessionConfig,
-        ),
+        danceBootstrap,
       };
       return reply(view);
     }
@@ -2572,6 +2658,7 @@ async function communityFetchBusiness(
         return {config,ports:runtime};
       },
       async () => !!(await ports.awaitsSafe?.()),
+      async (post) => !!ports.publicReads && postGone(env.DB, ports.publicReads.client, post),
     );
     if (release) return release;
     // A loopback challenge can prove that a just restarted process loaded
@@ -2768,6 +2855,13 @@ async function communityFetchBusiness(
     const expected = web2 && env.PUBLIC_RESULTS && request.method === "POST" && url.pathname === "/api/study/lessons"
       ? expectedAuthority(env.PUBLIC_RESULTS, context.communityId) : undefined;
     const lessonSong = expected && songAhead({ request, db: env.DB, context, reads: publicReads, expected });
+    // What the page shows beside its songs, and needs no chain.
+    const aside = kept && url.pathname === "/api/public/community"
+      ? Promise.all([
+          liveFeedPosts(env.DB, env.MEDIA, context.communityId, ports.now?.()).catch(() => undefined),
+          connectedTelegramBot(env),
+        ])
+      : undefined;
     if (kept && (url.pathname === "/api/feed" || url.pathname === "/api/public/community"))
       songs = await publicSongFeed({ ...kept, db: env.DB });
     config =
@@ -2844,9 +2938,11 @@ async function communityFetchBusiness(
         publicVideo = runtime.hasPublicPosting;
         publicVideoPublishing = !forOpening && publicVideo && runtime.media.publishingAvailable();
         try {
+          const exceptions = runtime.privateV2?.songExceptions();
+          exceptions?.catch(() => {});
           const candidate = await runtime.danceCapability(false);
           if (candidate) danceCapability = candidate;
-          const songs = await runtime.privateV2?.songExceptions();
+          const songs = await exceptions;
           if (songs?.off.length || songs?.unsupported.length) danceSongs = songs;
         } catch {
           /* Fail closed when Dance inputs do not verify. */
@@ -3027,11 +3123,13 @@ async function communityFetchBusiness(
       return reply(older);
     }
     if (request.method === "GET" && url.pathname === "/api/public/community") {
-      const [posts, livePosts, telegram] = await Promise.all([
+      const [posts, [livePosts, telegram]] = await Promise.all([
         songs?.posts ?? publicSongViews(env.DB, config, publicReads, "posted"),
         // The page opens without it, and its next read of the feed has it.
-        liveFeedPosts(env.DB, env.MEDIA, config.communityId, ports.now?.()).catch(() => undefined),
-        connectedTelegramBot(env),
+        aside ?? Promise.all([
+          liveFeedPosts(env.DB, env.MEDIA, config.communityId, ports.now?.()).catch(() => undefined),
+          connectedTelegramBot(env),
+        ]),
       ]);
       const older = songs ? songs.older : await newestSongsEnd(env.DB, config.communityId);
       return reply({
@@ -3856,17 +3954,23 @@ async function maintainWeb2Community(
   // holds up nothing else.
   const nonces =
     env.OWNER_GRANT_JSON && env.OWNER_AUTHORIZATION_JSON
-      ? await run("lost_posts", async () =>
-          freeOutdatedNonce(
-            firstSongRuntime(env, config, freshAuthority(ports, deployment), deployment).posting,
-            {
-              clock: env.CLOCK_NOW ?? ports.now,
-              history: ports.publicReads?.configurationHistory,
-              danceVerifier: env.DANCE_PRIVATE_V2_SOURCE_JSON
-                ? parseCanonicalDanceSourceV2(env.DANCE_PRIVATE_V2_SOURCE_JSON).source.domain.verifier
-                : undefined,
-            },
-          ))
+      ? await run("lost_posts", async () => {
+          const { posting } = firstSongRuntime(env, config, freshAuthority(ports, deployment), deployment),
+            clock = env.CLOCK_NOW ?? ports.now,
+            history = ports.publicReads?.configurationHistory,
+            danceVerifier = env.DANCE_PRIVATE_V2_SOURCE_JSON
+              ? parseCanonicalDanceSourceV2(env.DANCE_PRIVATE_V2_SOURCE_JSON).source.domain.verifier
+              : undefined;
+          const errors: unknown[] = [];
+          for (const work of [
+            () => restoreReplacedPosts(posting, { clock, history, danceVerifier, transport: ports.publicReads?.transport }),
+            () => endUnsentPosts(posting, clock),
+            () => freeOutdatedNonce(posting, { clock, history, danceVerifier }),
+          ])
+            await work().catch((error: unknown) => errors.push(error));
+          if (errors.length > 1) throw new AggregateError(errors, "lost_posts_failed");
+          if (errors.length) throw errors[0];
+        })
       : [];
   // Start media only after checking fresh community authority. Await every
   // part before reporting failures to the persistent scheduler.
@@ -3879,6 +3983,7 @@ async function maintainWeb2Community(
       const runtime = await web2DanceRuntime(env, deployment, ports, config, provided).catch(() => null);
       await runtime?.requireSpace();
     }, () => ({ quick: 0, longestMs: 60_000 })),
+    run("live_storage", () => requireLiveWriter(env, deployment.origin), () => ({ quick: 0, longestMs: 60_000 })),
     (async () => [
       ...await run("posts", async () => recoverCommunityJobs(env.DB, env.JOBS, ports.now?.(), installedPermissionValid(
         env.OWNER_GRANT_JSON, env.OWNER_AUTHORIZATION_JSON, ports.now?.() ?? Date.now()))),

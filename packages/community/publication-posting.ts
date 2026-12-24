@@ -185,6 +185,13 @@ export async function preparePosting(
     });
     exists = ports.videoRevision !== 2;
     if (ports.videoRevision === 2) {
+      // After a return from a copy: only this publisher writes a second
+      // revision of a video, and that one is always its removal.
+      insist(
+        !(row.revision >= 2n && row.kind === 1 && row.authorId === publication.authorId),
+        "video_already_hidden",
+        409,
+      );
       const source = ports.hideSource;
       insist(
         source &&
@@ -427,11 +434,8 @@ async function reserveVideoFee(
       );
       const distinct = `NOT EXISTS(SELECT 1 FROM spending_reservations
         WHERE reservation_id=? AND asset='post_fee_wei' AND (scope<>? OR period<>?))`;
-      const live =
-        ports.videoRevision === 2
-          ? distinct +
-            " AND NOT EXISTS(SELECT 1 FROM transaction_guards WHERE guard_id=?)"
-          : distinct;
+      const live = distinct +
+        " AND NOT EXISTS(SELECT 1 FROM transaction_guards WHERE guard_id=?)";
       return {
         clause: extra ? `(${extra.clause}) AND ${live}` : live,
         binds: [
@@ -439,7 +443,7 @@ async function reserveVideoFee(
           id,
           key.scope,
           key.period,
-          ...(ports.videoRevision === 2 ? [retiredHideId(operation)] : []),
+          retiredHideId(operation),
         ],
         code: extra?.code ?? "video_fee_reservation_conflict",
       };
@@ -568,16 +572,16 @@ async function requireUnseenHash(ports: PostingPorts, hash: Hex) {
   }
 }
 
-// Retry only a hide known to have lost the send race. Counts and absence
+// Retry only a create or hide known to have lost the send race. Counts and absence
 // alone cannot establish this. For a claimed attempt, the permanent owner
 // must be a different hash. A null marker means the media CAS never won.
-export async function unsentHideNonce(
+export async function unsentVideoNonce(
   operation: ExternalOperation,
   ports: PostingPorts,
   retryAt: number | null | undefined,
 ) {
   insist(
-    ports.videoRevision === 2 &&
+    ports.videoRevision &&
       ports.ownerGrant &&
       preparedOperation(operation).payload.nonceGuard === true,
     "video_hide_unproven",
@@ -607,12 +611,12 @@ const retiredHideId = (operation: ExternalOperation) =>
 // Only after the media CAS archives the unsent operation. Fence a worker
 // paused inside fee admission before reading and zero-settling its hold.
 // On restart both writes can be repeated without releasing a nonce guard.
-export async function retireUnsentHideFee(
+export async function retireUnsentVideoFee(
   operation: ExternalOperation,
   ports: PostingPorts,
 ) {
   insist(
-    ports.videoRevision === 2 && ports.ownerGrant,
+    ports.videoRevision && ports.ownerGrant,
     "video_publisher_unavailable",
     503,
   );

@@ -5,6 +5,7 @@ import { Button } from "../design-system.ts";
 import { LiveBroadcastFlow, LiveStorageCheckFailed } from "../media/live-broadcast.tsx";
 import { LiveEnding } from "../media/live-broadcast-ending.tsx";
 import { LiveTitle } from "../media/live-title.tsx";
+import { PostKindsContext, type PostKinds } from "../media/post-page.tsx";
 import { createPhoneLayout } from "../media/reference/src/features/shell/composing-surface.tsx";
 import { TransactionLink } from "../media/live-storage-payment.tsx";
 import { browserLivePorts } from "../media/live-host-ports.ts";
@@ -18,13 +19,20 @@ interface HostProps {
   csrf: () => string;
   host: { mossAddress: string; livePaid?: true };
   onClose: () => void;
+  /** The row of kinds above the title. */
+  kinds?: PostKinds;
+  /** The title typed so far, which outlives a look at another kind of post. */
+  typedTitle?: { read: () => string; keep: (title: string) => void };
   /** For a session that ended while this page was open. */
   signIn?: () => void;
 }
 
 export function LiveBroadcastMount(props: HostProps) {
-  if (props.host.livePaid === true) return <PaidLiveHost {...props} />;
-  return <UnpaidLiveHost {...props} />;
+  return (
+    <PostKindsContext value={props.kinds ?? null}>
+      {props.host.livePaid === true ? <PaidLiveHost {...props} /> : <UnpaidLiveHost {...props} />}
+    </PostKindsContext>
+  );
 }
 
 function UnpaidLiveHost(props: HostProps) {
@@ -41,6 +49,7 @@ function UnpaidLiveHost(props: HostProps) {
       onClose={props.onClose}
       ports={browserLivePorts(props.csrf)}
       setupNotice={captureNotice()}
+      typedTitle={props.typedTitle}
     />
   );
 }
@@ -95,7 +104,7 @@ function PaidLiveHost(props: HostProps) {
   };
   const client = liveCheckout(currentToken, lifetime.signal);
   const ports = browserLivePorts(currentToken);
-  const [title, setTitle] = createSignal("");
+  const [title, setTitle] = createSignal(untrack(() => props.typedTitle?.read() ?? ""));
   const [busy, setBusy] = createSignal(true);
   const [problem, setProblem] = createSignal("");
   const [signedOut, setSignedOut] = createSignal(false);
@@ -133,7 +142,7 @@ function PaidLiveHost(props: HostProps) {
       if (!lifetime.signal.aborted) setProblem(networkUnconfirmed(error) ? networkWait
         : diskFull(error) ? "The server has no room for a live. Nothing was reserved. Make room, then try again."
         : liveHeld(error) ? "Live is on hold. Nothing was reserved. The owner can start it again in Settings."
-        : diskUnknown(error) ? "Couldn’t check the server for room right now. Nothing was reserved. Try again in a moment."
+        : diskUnknown(error) ? "Storage isn’t ready. Nothing was reserved. Try again in a few minutes."
         : "Couldn’t check live storage. Try again before starting.");
     } finally {
       if (!lifetime.signal.aborted) setBusy(false);
@@ -261,7 +270,7 @@ function PaidLiveHost(props: HostProps) {
   return <Show when={capture()} keyed fallback={<Show when={paying()} keyed fallback={
     <Switch fallback={
       <LiveTitle busy={busy()} error={problem()} next="toPayment" notices={notices()} onClose={props.onClose}
-        onContinue={() => void perform(create)} onTitle={setTitle} phone={phone()} title={title()}
+        onContinue={() => void perform(create)} onTitle={text => { setTitle(text); props.typedTitle?.keep(text); }} phone={phone()} title={title()}
         waiting={!loaded() || !!reservation()} />
     }>
       <Match when={unread()}>

@@ -68,7 +68,7 @@ const problems = {
   price_changed: fix("This price changed", "Ask the host for a new link.", "Done"),
   disk_full: fix("No room for a live", "Don’t pay yet. Ask the host to make room.", "Try again"),
   live_held: fix("Live is on hold", "Don’t pay yet. The owner has to start it again.", "Try again"),
-  disk_unknown: fix("Couldn’t check for room", "Don’t pay yet. Try again in a moment.", "Try again"),
+  disk_unknown: fix("Storage isn’t ready", "Don’t pay yet. Try again in a few minutes.", "Try again"),
   no_wallet: fix("Connect a wallet", "You pay from a Gnosis wallet.", "Connect wallet"),
   /** A request went out and its answer was lost. */
   unknown: { ...unsure("Couldn’t find your payment", "Don’t pay again."), sent: true },

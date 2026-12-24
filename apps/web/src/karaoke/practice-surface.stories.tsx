@@ -324,6 +324,7 @@ export const PlaybackRefused: Story = {
     await expect(canvas.getByRole("alert")).toHaveTextContent(
       "Couldn’t play audio",
     );
+    await expect(canvasElement.querySelector("[data-status-glyph=failed]")!.getBoundingClientRect().width).toBe(56);
     await expect(canvas.queryByText("Meet me by the old harbor")).toBeNull();
   },
 };
@@ -344,7 +345,7 @@ export const StopSinging: Story = {
     const body = within(canvasElement.ownerDocument.body);
     const close = canvasElement.querySelector<HTMLElement>("[data-exit-icon]")!;
     await userEvent.click(close);
-    await userEvent.click(await body.findByRole("button", { name: "Keep singing" }));
+    await userEvent.click(await body.findByRole("button", { name: "Cancel" }));
     await waitFor(() => expect(body.queryByRole("dialog")).toBeNull());
     await userEvent.click(close);
     await expect(await body.findByRole("dialog", { name: "Stop singing?" })).toBeVisible();

@@ -224,8 +224,20 @@ test("a name that would be missing, or needs a new record, is said before anybod
   const newer = await setup(f.at("run"), returned, { review: { ensMirror: { ...review.ensMirror, rootCid: "another" } } });
   assert.match(newer.said.next, /publishes it once in the Wizard/);
 
-  // Without the old key the name needs a new record, and setup says so.
-  await rm(join(opened, `keys/redirects/${HNS}/leaf.key`));
+  // Without the old key, or with one that does not fit, the name needs a new record, and setup says so.
+  const pair = (file: string) => join(opened, `keys/redirects/${HNS}`, file), key = await readFile(pair("leaf.key")), pem = await readFile(pair("leaf.pem"));
+  await mkdir(f.at("other-leaf"), { mode: 0o700 });
+  await createRedirectLeaf(f.at("other-leaf"), HNS);
+  for (const [file, whole, texts] of [["leaf.key", key, [await readFile(f.at("other-leaf/leaf.key")), key.subarray(0, 90), ""]],
+    ["leaf.pem", pem, [pem.subarray(0, 90)]]] as const) {
+    for (const text of texts) {
+      await writeFile(pair(file), text);
+      assert.deepEqual((await copiedNames(opened)).hns, { name: HNS, folder: null }, file);
+    }
+    await writeFile(pair(file), whole);
+  }
+  assert.deepEqual((await copiedNames(opened)).hns, names.hns);
+  await writeFile(pair("leaf.key"), key.subarray(0, 90));
   const without = (await copiedNames(opened)).hns!;
   assert.deepEqual(without, { name: HNS, folder: null }, "the unused certificate is not taken for it");
   await placeCommunityReturn({ opened, copySha256: "a".repeat(64), state: f.at("new/state"), keys: f.at("new/keys"), setup: f.at("new/setup") });

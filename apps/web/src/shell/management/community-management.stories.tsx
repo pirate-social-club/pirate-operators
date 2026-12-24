@@ -296,6 +296,10 @@ export const PayWinners: Story = {
     await userEvent.click(await page.findByRole("button", { name: "Review $60" }));
     await userEvent.click(await page.findByRole("button", { name: "Approve in wallet" }));
     await expect(await page.findByText("$60 sent to 2 people.")).toBeVisible();
+    // The outcome is focused so that it is read out, with no box round the word.
+    const outcome = page.getByRole("heading", { name: "Paid" }).firstElementChild!;
+    await expect(outcome).toHaveFocus();
+    await expect(getComputedStyle(outcome).outlineStyle).toBe("none");
     await expect(args.onPay).toHaveBeenCalledOnce();
   },
 };

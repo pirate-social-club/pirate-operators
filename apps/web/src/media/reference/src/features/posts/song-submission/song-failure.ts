@@ -1,3 +1,5 @@
+import { liveStatusLocale } from "../../../../../../live-status-locale.ts";
+import type { LocaleCode, MessageCatalog } from "../../../../../../locale.ts";
 import type { SongSubmissionView } from "../media-submission/projection.ts";
 
 const AUDIO_MATCHED = "It matches an existing recording.";
@@ -13,6 +15,7 @@ const NOT_NOW = "Posting wasn’t available for this song.";
  */
 const LISTED = new Map<string, string>([
   ["publication_configuration_outdated", "The community’s settings changed."],
+  ["publication_nonce_taken", "Another post went out first."],
   ["publication_permission_renewed", "Posting was paused."],
   ["publication_storage_replaced", "The community’s storage was replaced."],
   ["owner_budget_window_not_current", NOT_NOW],
@@ -74,6 +77,25 @@ export const RUNNING_PHASES = [
   "catalog_reserve", "admission", "pin_audio", "pin_lyrics", "registration",
   "pin_manifest", "publication", "catalog_confirm", "uncertain",
 ];
+
+/** What the composer says of an upload that failed for no known reason. */
+export const SONG_NOT_UPLOADED = "Couldn’t upload your song.";
+export const SONG_NOT_POSTED = "Couldn’t post your song.";
+const uploadFailedEn = {
+  title: "Couldn’t upload your song",
+  kept: "Nothing you added is lost.",
+  retry: "Try again",
+  edit: "Edit song",
+} as const;
+type UploadFailedKey = keyof typeof uploadFailedEn;
+const uploadFailedAr: MessageCatalog<UploadFailedKey> = {
+  title: "تعذّر رفع أغنيتك",
+  kept: "لم يُفقد شيء مما أضفته.",
+  retry: "أعد المحاولة",
+  edit: "تعديل الأغنية",
+};
+export const uploadFailedCatalog = (locale: LocaleCode = liveStatusLocale()): MessageCatalog<UploadFailedKey> =>
+  locale === "ar" ? uploadFailedAr : uploadFailedEn;
 
 /** Why the job's answer says that its song is on the chain and not listed, or
  * null when it does not. The outdated code is looked at first: it has its own

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
+import { filebasePinLs } from "./fixtures/filebase-pin-ls.ts";
 import { communityStorageHost } from "./fixtures/community-storage-host.ts";
 import { randomBytes } from "node:crypto";
 import { largeBucket } from "./fixtures/large-bucket.ts";
@@ -50,10 +51,7 @@ test(
           const wanted = url.searchParams.get("arg");
           if (large && (!wanted || large === "always the whole list"))
             return largeBucket([...pins.keys()]);
-          const keys: Record<string, { Type: string }> = {};
-          for (const [cid] of pins)
-            if (!wanted || wanted === cid) keys[cid] = { Type: "recursive" };
-          return Response.json({ Keys: keys });
+          return filebasePinLs(url, pins.keys());
         }
         if (url.pathname === "/api/v0/add") {
           const form = await request.formData();

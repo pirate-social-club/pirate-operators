@@ -6,8 +6,10 @@ import {
   Card,
   CardContent,
   CardHeader,
+  IconArrowCounterClockwise,
   IconArrowDown,
   IconArrowUp,
+  IconButton,
   IconWallet,
   toast,
   Type,
@@ -162,17 +164,17 @@ export function WalletHub(props: WalletHubProps) {
             </span>
           </Show>
           <Show when={props.onRefresh}>
-            <Button
-              size="sm"
+            <IconButton
               variant="ghost"
-              class="px-0 text-sm font-medium text-primary-text hover:bg-transparent"
+              class="-me-2 text-muted-foreground"
               aria-label="Refresh balances"
-              aria-busy={props.walletActionsPending ? "true" : "false"}
-              disabled={props.walletActionsPending || !props.walletAddress}
+              loading={props.walletActionsPending}
+              disabled={!props.walletAddress}
               onClick={() => props.onRefresh?.()}
             >
-              {props.walletActionsPending ? "Refreshing…" : "Refresh"}
-            </Button>
+              {/* Turned around, so that the arrow runs clockwise. */}
+              <IconArrowCounterClockwise class="size-5 -scale-x-100" />
+            </IconButton>
           </Show>
           <Show when={props.showChangeWalletAction !== false}>
             <Button

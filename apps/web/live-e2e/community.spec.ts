@@ -245,7 +245,7 @@ test("owner broadcasts, signed-out viewer watches live, and the same post become
   );
   await expect(viewer.getByRole("button", { name: "Sign in", exact: true })).toHaveCount(0);
 
-  await page.getByRole("button", { name: "Close live setup" }).click();
+  await page.getByRole("button", { name: "End live", exact: true }).click();
   await page.getByRole("dialog", { name: "End live?" }).getByRole("button", { name: "End live", exact: true }).click();
   await expect(page.locator("[data-live-ended]")).toBeVisible({ timeout: 15_000 });
   expect(broadcast.state).toBe("ended");
@@ -764,7 +764,7 @@ test("desktop uses reference sidebar and community-owned chrome; profile/setting
   await expect(nav).toBeVisible();
   for (const label of [
     "For You",
-    "Your Songs",
+    "Your songs",
     "Wallet",
     "Notifications",
     "Profile",
@@ -794,7 +794,7 @@ test("desktop uses reference sidebar and community-owned chrome; profile/setting
   ).toBeVisible();
   await tabs.getByRole("button", { name: "Songs", exact: true }).click();
   await expect(page.locator("[data-community-post]")).toHaveCount(1);
-  await nav.getByRole("link", { name: "Your Songs", exact: true }).click();
+  await nav.getByRole("link", { name: "Your songs", exact: true }).click();
   await expect(
     page.getByRole("heading", { name: "Your songs", exact: true }),
   ).toBeVisible();
@@ -985,7 +985,7 @@ test("mobile community, library, post and composer use the accepted route chrome
     await expect(footer).toBeVisible();
     for (const label of [
       "For You",
-      "Your Songs",
+      "Your songs",
       "Wallet",
       "Notifications",
       "Profile",
@@ -998,7 +998,7 @@ test("mobile community, library, post and composer use the accepted route chrome
       page.getByRole("navigation", { name: "Main navigation", exact: true }),
     ).toBeHidden();
     await footer
-      .getByRole("button", { name: "Your Songs", exact: true })
+      .getByRole("button", { name: "Your songs", exact: true })
       .click();
     await expect(
       page.getByRole("button", { name: "Open navigation", exact: true }),
@@ -1019,7 +1019,7 @@ test("mobile community, library, post and composer use the accepted route chrome
     await expect(
       page
         .getByRole("navigation", { name: "Community navigation" })
-        .getByRole("link", { name: "Your Songs", exact: true }),
+        .getByRole("link", { name: "Your songs", exact: true }),
     ).toHaveCount(0);
     await page.keyboard.press("Escape");
     await expect(
@@ -1561,7 +1561,7 @@ for (const policy of ["same-origin", "strict-origin"]) {
 }
 
 for (const width of [390, 1280]) {
-  test(`Close live setup asks before ending at width ${width}`, async ({ page }) => {
+  test(`End live asks before ending at width ${width}`, async ({ page }) => {
     test.setTimeout(60_000);
     await page.setViewportSize({ width, height: 844 });
     const liveStore = createLiveFixtureStore();
@@ -1581,12 +1581,14 @@ for (const width of [390, 1280]) {
     await page.getByRole("button", { name: "Post", exact: true }).click();
     await page.getByRole("button", { name: "Live", exact: true }).click();
     const close = page.getByRole("button", { name: "Close live setup" });
+    const end = page.getByRole("button", { name: "End live", exact: true });
     await page.getByLabel("Live title").fill("Community session");
     await page.getByRole("button", { name: "Continue", exact: true }).click();
     const preview = page.locator("[data-live-broadcast] video");
     await expect.poll(() => preview.evaluate((v: HTMLVideoElement) =>
       (v.srcObject as MediaStream | null)?.getTracks().filter(track => track.readyState === "live").length,
     )).toBe(2);
+    const before = await preview.boundingBox();
     if (width === 390) {
       let release!: () => void;
       const gate = new Promise<void>(resolve => { release = resolve; });
@@ -1607,23 +1609,36 @@ for (const width of [390, 1280]) {
     }
     const broadcasting = page.locator("[data-live-broadcasting]");
     await expect(broadcasting).toBeVisible({ timeout: 15_000 });
+    await expect(close).toHaveCount(0);
+    await expect(end).toBeInViewport({ ratio: 1 });
+    // The focus of Go live goes to what took its place.
+    await expect(end).toBeFocused();
     if (width === 1280) {
-      // The card is gone and the whole picture has the page to itself.
+      // The frame is the same before and during the live.
       const box = (await preview.boundingBox())!;
-      expect(box.width).toBeGreaterThan(720);
+      expect(box).toEqual(before);
+      expect(box.width).toBeCloseTo(760, 0);
       expect(Math.abs(box.width / box.height - 16 / 9)).toBeLessThan(0.02);
       await expect(page.getByRole("complementary", { name: "Community information" })).toBeHidden();
+      // A low window takes its room from the picture, at the same shape.
+      await page.setViewportSize({ width, height: 480 });
+      await expect(end).toBeInViewport({ ratio: 1 });
+      const low = (await preview.boundingBox())!;
+      expect(low.width).toBeLessThan(box.width);
+      expect(Math.abs(low.width / low.height - 16 / 9)).toBeLessThan(0.03);
+      await page.screenshot({ path: test.info().outputPath("live-in-a-low-window.png") });
+      await page.setViewportSize({ width, height: 844 });
       const path = test.info().outputPath("live-on-a-computer.png");
       await page.screenshot({ path });
       await test.info().attach("live-on-a-computer", { path, contentType: "image/png" });
     }
     const broadcast = [...liveStore.broadcasts.values()][0]!;
     const dialog = page.getByRole("dialog", { name: "End live?" });
-    const keep = dialog.getByRole("button", { name: "Keep going" });
-    // Back and the sidebar ask as the close mark does, and the live goes on.
+    const keep = dialog.getByRole("button", { name: "Cancel" });
+    // Back and the sidebar ask as End live does, and the live goes on.
     const leave = [() => page.evaluate(() => history.back()),
       ...(width === 1280 ? [
-        () => page.getByRole("link", { name: "Your Songs", exact: true }).click(),
+        () => page.getByRole("link", { name: "Your songs", exact: true }).click(),
         () => page.getByRole("link", { name: "Wallet", exact: true }).click(),
       ] : [])];
     for (const out of [...leave, leave[0]!]) {
@@ -1635,7 +1650,14 @@ for (const width of [390, 1280]) {
       await expect(broadcasting).toBeVisible();
     }
     expect(broadcast.state).toBe("live");
-    await close.click();
+    // The browser asks before a reload, and staying keeps the live on.
+    const asked = page.waitForEvent("dialog");
+    await page.evaluate(() => { setTimeout(() => location.reload()); });
+    const question = await asked;
+    expect(question.type()).toBe("beforeunload");
+    await question.dismiss();
+    await expect(broadcasting).toBeVisible();
+    await end.click();
     await expect(dialog).toBeVisible();
     await expect(keep).toBeInViewport();
     if (width === 390) await keep.click();
@@ -1649,7 +1671,7 @@ for (const width of [390, 1280]) {
     expect(beats.every(id => id === capture)).toBe(true);
     expect(broadcast.state).toBe("live");
     expect(ends).toBe(0);
-    await close.click();
+    await end.click();
     await dialog.getByRole("button", { name: "End live", exact: true }).click();
     await expect(page.locator("[data-live-ended]")).toBeVisible({ timeout: 20_000 });
     const stoppedAt = beats.length;
@@ -1658,6 +1680,10 @@ for (const width of [390, 1280]) {
     expect(ends).toBe(1);
     expect(broadcast.state).toBe("ended");
     expect(broadcast.files.get("live.m3u8")?.toString()).toContain("#EXT-X-ENDLIST");
+    const questions: string[] = [];
+    page.on("dialog", (dialog) => { questions.push(dialog.type()); void dialog.accept(); });
+    await page.reload();
+    expect(questions).toEqual([]);
   });
 }
 

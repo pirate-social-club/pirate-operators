@@ -3,7 +3,7 @@
 // server checks the name and the exact page again.
 import { createSignal, Match, Show, Switch } from "solid-js";
 import type { EnsCheckOutcome, EnsPublishOutageCode } from "../../server/web2-ens-mirror.ts";
-import { Button, buttonVariants, cn, IconCheckCircle, IconGlobe, Spinner } from "../design-system.ts";
+import { Button, buttonVariants, cn, IconCheckCircle, Spinner } from "../design-system.ts";
 import {
   ENS_BLOCKED,
   ENS_BLOCKED_FIX,
@@ -13,7 +13,7 @@ import {
   type EnsFix,
 } from "./ens-mirror-model.ts";
 import { RecordRow } from "./setup-pages.tsx";
-import { SetupAction, SetupBack, SetupHeading, SetupShell, type SetupLinkLine } from "./setup-shell.tsx";
+import { NameRow, SetupAction, SetupBack, SetupHeading, SetupShell, type SetupLinkLine } from "./setup-shell.tsx";
 import { StateText } from "./setup-states.tsx";
 
 export type EnsPublishState =
@@ -32,24 +32,25 @@ export interface EnsNameProps {
   attention?: boolean;
 }
 
-const statusText = (props: EnsNameProps) =>
-  !props.content ? "Not published" : props.attention ? "Needs attention" : props.check === "found" ? "Connected" : "Published";
+/** A published name still opens nothing, or another page, while its record is
+ * known to be wrong or something blocks the page. */
+const rowProblem = (props: EnsNameProps & { blocked?: EnsBlocked }) =>
+  !props.content
+    ? "Not published"
+    : props.attention || props.blocked || props.check === "elsewhere" || props.check === "missing"
+      ? "Needs attention"
+      : undefined;
 
 /** One row on Status that opens the page. */
-export function EnsRow(props: EnsNameProps & { onOpen?: () => void }) {
+export function EnsRow(props: EnsNameProps & { blocked?: EnsBlocked; onOpen?: () => void }) {
   return (
-    <section aria-label="ENS name" class="flex items-center gap-4 rounded-2xl border border-border px-5 py-4">
-      <span aria-hidden="true" class="flex size-10 shrink-0 items-center justify-center rounded-lg bg-secondary">
-        <IconGlobe class="size-[22px]" />
-      </span>
-      <div class="min-w-0 flex-1">
-        <p class="text-base font-semibold leading-6 [overflow-wrap:anywhere]">{props.name}</p>
-        <p class="text-sm leading-5 text-muted-foreground">{statusText(props)}</p>
-      </div>
-      <Button aria-label={`Open ${props.name}`} onClick={props.onOpen} size="sm" variant="outline">
-        Open
-      </Button>
-    </section>
+    <NameRow
+      label="ENS name"
+      name={props.name}
+      onOpen={props.onOpen}
+      openLabel={`Open ${props.name}`}
+      problem={rowProblem(props)}
+    />
   );
 }
 
@@ -110,10 +111,12 @@ export function EnsPage(
     const text = problem();
     if (text) return text;
     if (!props.content || props.waiting) return undefined;
-    if (props.check === "elsewhere") return inEnsApp("Content points to another page. Set it to this value in the ");
+    if (props.check === "elsewhere") return inEnsApp("Content points elsewhere. Set it in the ");
     if (props.check === "missing") return inEnsApp("Not found yet. Set Content to this value in the ");
     return props.check === "unavailable" ? "Couldn’t check right now." : undefined;
   };
+  /** The page says that the record is wrong. */
+  const elsewhere = () => props.check === "elsewhere" && !props.waiting && !problem();
   const line = () =>
     !props.content
       ? "Publish your community’s page for this name."
@@ -141,7 +144,13 @@ export function EnsPage(
           </div>
           <Show when={props.check !== "found" && props.content}>
             {(content) => (
-              <section aria-label="Content record" class="flex flex-col rounded-lg border border-border px-3 py-1">
+              <section
+                aria-label="Content record"
+                class={cn(
+                  "flex flex-col rounded-lg border px-3 py-1",
+                  elsewhere() ? "border-destructive" : "border-border",
+                )}
+              >
                 <RecordRow label="Type" value="Content" />
                 <RecordRow copy label="Value" last value={content()} />
               </section>

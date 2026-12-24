@@ -11,6 +11,7 @@ import {
   hashTypedData,
   type PublicClient,
 } from "viem";
+import { filebasePinLs } from "./fixtures/filebase-pin-ls.ts";
 import {
   CommunityError,
   hashJson,
@@ -113,11 +114,7 @@ async function communityPinHarness(options?: {
         if (options?.pinLsDelayMs) {
           await new Promise((resolve) => setTimeout(resolve, options.pinLsDelayMs));
         }
-        const wanted = u.searchParams.get("arg");
-        const Keys: Record<string, { Type: string }> = {};
-        for (const k of pins.keys())
-          if (!wanted || wanted === k) Keys[k] = { Type: "recursive" };
-        return Response.json({ Keys });
+        return filebasePinLs(u, pins.keys());
       }
       if (u.pathname === "/api/v0/add") {
         const file = (await req.formData()).get("file") as File;

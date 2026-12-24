@@ -11,6 +11,7 @@ import {
   type PublishEnsListenerInput,
   type RepublishEnsListenerInput,
 } from "../apps/community-wizard/server/ens-listener.ts";
+import { filebaseMissing, filebaseUnresolved } from "./fixtures/filebase-pin-ls.ts";
 import { largeBucket } from "./fixtures/large-bucket.ts";
 
 function makeKey(seedByte: number) {
@@ -149,7 +150,7 @@ test("publishEnsListener canonicalizes 12D3 peer IDs, snapshots CAR bytes, verif
       assert.equal(url.search, `?arg=${encodeURIComponent(ROOT_CID)}`);
       assert.equal(url.searchParams.has("type"), false);
       if (!pinned) {
-        return json({ Message: `path '${ROOT_CID}' is not pinned`, Code: 0, Type: "error" }, 500);
+        return filebaseMissing(ROOT_CID);
       }
       return json({ Keys: { [ROOT_CID]: { Type: "recursive" } } });
     }
@@ -261,7 +262,7 @@ test("publishEnsListener gates key creation on allowCreate and recovers lost rep
         if (url.pathname === "/api/v0/pin/ls") {
           return pinned
             ? json({ Keys: { [ROOT_CID]: { Type: "recursive" } } })
-            : json({ Message: `path '${ROOT_CID}' is not pinned`, Code: 0, Type: "error" }, 500);
+            : filebaseMissing(ROOT_CID);
         }
         if (url.pathname === "/api/v0/dag/import") {
           counts.import += 1;
@@ -317,7 +318,7 @@ test("publishEnsListener skips dag/import when already pinned and rejects mismat
           fetcher: async (input) => {
             const path = new URL(reqUrl(input)).pathname;
             if (path === "/api/v0/key/list") return json({ Keys: [{ Name: "pirate-ens", Id: KEY_A.ipns }] });
-            if (path === "/api/v0/pin/ls") return json({ Message: "is not pinned" }, 500);
+            if (path === "/api/v0/pin/ls") return filebaseMissing(ROOT_CID);
             if (path === "/api/v0/dag/import") return filebaseImportNdjson(OTHER_CID, CAR_BYTES.byteLength);
             throw new Error(`unexpected ${path}`);
           },
@@ -423,7 +424,7 @@ test("setup and renewal of the .eth page go on when one file is answered with a 
     const { pathname } = new URL(reqUrl(input));
     if (pathname === "/api/v0/key/list") return json({ Keys: [{ Name: "pirate-ens", Id: KEY_A.ipns }] });
     if (pathname === "/api/v0/pin/ls")
-      return pinned ? list() : json({ Message: `path '${ROOT_CID}' is not pinned`, Code: 0, Type: "error" }, 500);
+      return pinned ? list() : filebaseMissing(ROOT_CID);
     if (pathname === "/api/v0/dag/import") {
       pinned = true;
       return filebaseImportNdjson(ROOT_CID, CAR_BYTES.byteLength);
@@ -533,7 +534,7 @@ test("publishEnsListener rejects dag/import streamed error even after root", asy
             if (path === "/api/v0/pin/ls") {
               pinChecks += 1;
               if (pinChecks === 1) {
-                return json({ Message: `path '${ROOT_CID}' is not pinned`, Code: 0, Type: "error" }, 500);
+                return filebaseMissing(ROOT_CID);
               }
               return json({ Keys: { [ROOT_CID]: { Type: "recursive" } } });
             }
@@ -675,7 +676,7 @@ test("republishEnsListener allows catch-up republish when IPNS record expired, b
         }
         if (url.pathname === "/api/v0/name/resolve") {
           if (!published) {
-            return json({ Message: "could not resolve name", Code: 0, Type: "error" }, 500);
+            return filebaseUnresolved();
           }
           return json({ Path: `/ipfs/${ROOT_CID}` });
         }
@@ -715,7 +716,7 @@ test("republishEnsListener allows catch-up republish when IPNS record expired, b
     {
       name: "missing pin",
       keys: [{ Name: "pirate-ens", Id: KEY_A.ipns }],
-      pinResponse: json({ Message: `path '${ROOT_CID}' is not pinned`, Code: 0, Type: "error" }, 500),
+      pinResponse: filebaseMissing(ROOT_CID),
       pattern: /ens_pin_not_retained/,
     },
     {
@@ -834,7 +835,7 @@ test("publishEnsListener awaits onKeyCreated after key/gen or lost-reply recover
       events.push("pin/ls");
       return pinned
         ? json({ Keys: { [ROOT_CID]: { Type: "recursive" } } })
-        : json({ Message: `path '${ROOT_CID}' is not pinned`, Code: 0, Type: "error" }, 500);
+        : filebaseMissing(ROOT_CID);
     }
     if (url.pathname === "/api/v0/dag/import") {
       events.push("dag/import");
@@ -925,7 +926,7 @@ test("publishEnsListener awaits onKeyCreated after key/gen or lost-reply recover
               return new Response("gateway timeout", { status: 504 });
             }
             if (url.pathname === "/api/v0/name/resolve") {
-              return json({ Message: "could not resolve name", Type: "error" }, 500);
+              return filebaseUnresolved();
             }
             throw new Error(`unexpected ${url.pathname}`);
           },
@@ -988,12 +989,9 @@ test("publishEnsListener awaits onKeyCreated after key/gen or lost-reply recover
   assert.equal(afterKeyCalls, 0);
 });
 
-test("publishEnsListener accepts exact HTTP 400 missing-pin shapes, rejects arbitrary 400 and 401/403, and fails fast on HTTP 400 IPNS quota", async () => {
-  // 1. Exact HTTP 400 missing-pin shapes (bare CID and /ipfs/<cid>) proceed to dag/import.
-  for (const missingMessage of [
-    `path '${ROOT_CID}' is not pinned`,
-    `path '/ipfs/${ROOT_CID}' is not pinned`,
-  ]) {
+test("publishEnsListener accepts only the real answer for a missing file, rejects arbitrary 400 and 401/403, and fails fast on HTTP 400 IPNS quota", async () => {
+  // 1. The real answer for a missing file proceeds to dag/import.
+  {
     let pinned = false;
     let importCalls = 0;
 
@@ -1007,7 +1005,7 @@ test("publishEnsListener accepts exact HTTP 400 missing-pin shapes, rejects arbi
           }
           if (url.pathname === "/api/v0/pin/ls") {
             if (!pinned) {
-              return json({ Message: missingMessage, Code: 0, Type: "error" }, 400);
+              return filebaseMissing(ROOT_CID);
             }
             return json({ Keys: { [ROOT_CID]: { Type: "recursive" } } });
           }
@@ -1034,13 +1032,15 @@ test("publishEnsListener accepts exact HTTP 400 missing-pin shapes, rejects arbi
   // 2. Arbitrary HTTP 400 responses on pin/ls fail closed as ens_filebase_unavailable without uploading.
   let badImportCalls = 0;
   const bad400Responses: Array<() => Response> = [
-    () => json({ Message: `path '${OTHER_CID}' is not pinned`, Code: 0, Type: "error" }, 400),
-    () => json({ Message: "not pinned", Code: 0, Type: "error" }, 400),
-    () => json({ Message: `path '${ROOT_CID}' is not pinned`, Code: 1, Type: "error" }, 400),
-    () => json({ Message: `path '${ROOT_CID}' is not pinned`, Code: 0, Type: "warning" }, 400),
+    () => filebaseMissing(OTHER_CID),
+    () => json({ Message: "not pinned", Code: 1, Type: "error" }, 400),
+    () => json({ Message: `invalid path "${ROOT_CID}"`, Code: 1, Type: "error" }, 400),
+    () => json({ Message: `path '${ROOT_CID}' is not pinned`, Code: 0, Type: "error" }, 400),
+    () => json({ Message: `path '${ROOT_CID}' is not pinned`, Code: 1, Type: "error" }, 500),
+    () => json({ Message: `path '${ROOT_CID}' is not pinned`, Code: 1, Type: "warning" }, 400),
     () =>
       json(
-        { Message: `path '${ROOT_CID}' is not pinned`, Code: 0, Type: "error", Extra: true },
+        { Message: `path '${ROOT_CID}' is not pinned`, Code: 1, Type: "error", Extra: true },
         400,
       ),
     () => new Response("bad request", { status: 400 }),
@@ -1086,7 +1086,7 @@ test("publishEnsListener accepts exact HTTP 400 missing-pin shapes, rejects arbi
                 return json({ Keys: [{ Name: "pirate-ens", Id: KEY_A.ipns }] });
               }
               if (path === "/api/v0/pin/ls") {
-                return json({ Message: `path '${ROOT_CID}' is not pinned`, Code: 0, Type: "error" }, status);
+                return json({ Message: `path '${ROOT_CID}' is not pinned`, Code: 1, Type: "error" }, status);
               }
               throw new Error(`unexpected ${path}`);
             },

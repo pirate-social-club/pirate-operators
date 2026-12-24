@@ -30,18 +30,38 @@ interface IntentRow {
 // keeping recovery short after an uncertain open failure.
 const OPENING_INTENT_TTL_MS = 30_000;
 const PENDING_INTENT_TTL_MS = 300_000;
+// The page asks every three seconds. Anything quicker gets the last answer.
+const PROVIDER_PAUSE_MS = 2_000;
+const MAX_ASKED = 4096;
+/** When Very was last asked about each open scan, in this process only. */
+const askedAt = new Map<string, number>();
 export class RewardClaims {
   readonly store: RewardStore;
   readonly provider: RewardVerificationProvider;
   readonly now: () => number;
+  readonly asked: Map<string, number>;
   constructor(
     store: RewardStore,
     provider: RewardVerificationProvider,
     now: () => number = Date.now,
+    asked: Map<string, number> = askedAt,
   ) {
     this.store = store;
     this.provider = provider;
     this.now = now;
+    this.asked = asked;
+  }
+  /** False while the last question about this scan is too recent to repeat. */
+  private mayAsk(intentId: string) {
+    const at = this.now(),
+      last = this.asked.get(intentId);
+    if (last !== undefined && at >= last && at - last < PROVIDER_PAUSE_MS)
+      return false;
+    this.asked.delete(intentId);
+    if (this.asked.size >= MAX_ASKED)
+      this.asked.delete(this.asked.keys().next().value!);
+    this.asked.set(intentId, at);
+    return true;
   }
   private async owned(principal: RewardPrincipal, id: string) {
     const row = await this.store
@@ -100,16 +120,27 @@ export class RewardClaims {
     insist(false, "reward_claim_not_available", 409);
   }
   private async expireIntent(intentId: string) {
-    await this.store.atomic(async () => ({
-      value: null,
-      statements: [
-        this.store.statement(
-          "UPDATE reward_verification_intents SET state='expired',key_hex='',launch_url='' WHERE intent_id=? AND program_id=? AND state IN ('opening','pending')",
+    await this.store.atomic(async () => {
+      const open = await this.store
+        .statement(
+          "SELECT 1 AS yes FROM reward_verification_intents WHERE intent_id=? AND program_id=? AND state IN ('opening','pending')",
           intentId,
           this.store.program,
-        ),
-      ],
-    }));
+        )
+        .first();
+      return {
+        value: null,
+        statements: open
+          ? [
+              this.store.statement(
+                "UPDATE reward_verification_intents SET state='expired',key_hex='',launch_url='' WHERE intent_id=? AND program_id=? AND state IN ('opening','pending')",
+                intentId,
+                this.store.program,
+              ),
+            ]
+          : [],
+      };
+    });
   }
   async claim(principal: RewardPrincipal, id: string) {
     const outcome = await this.store.atomic(async () => {
@@ -183,7 +214,6 @@ export class RewardClaims {
     };
   }
   async intent(principal: RewardPrincipal): Promise<VerificationIntent> {
-    await this.expire();
     const intentId = crypto.randomUUID(),
       key = token(),
       challenge = BigInt(`0x${token().slice(0, 32)}`).toString();
@@ -223,6 +253,7 @@ export class RewardClaims {
       return {
         value: { row, create: true, pendingExpires },
         statements: [
+          this.lapse(at),
           this.store.statement(
             `INSERT INTO reward_verification_intents(intent_id,program_id,account_id,wallet,challenge,key_hex,provider_id,launch_url,state,expires_at)
              SELECT ?,?,?,?,?,?,'','','opening',?
@@ -295,19 +326,34 @@ export class RewardClaims {
     }
     return this.readIntent(principal, selected.row.intent_id, false);
   }
+  private lapse(at: number) {
+    return this.store.statement(
+      "UPDATE reward_verification_intents SET state='expired',key_hex='',launch_url='' WHERE program_id=? AND state IN ('opening','pending') AND expires_at<=?",
+      this.store.program,
+      at,
+    );
+  }
+  /** Closes lapsed scans and returns lapsed shares to the reserve. Run by the
+   * schedule, never by a member's request; it writes only if something lapsed. */
   async expire() {
-    await this.store.atomic(async () => ({
-      value: null,
-      statements: [
-        ...(this.store.profile.mode === "quicknet-6343"
-          ? await releaseExpired(this.store, this.now()) : []),
-        this.store.statement(
-          "UPDATE reward_verification_intents SET state='expired',key_hex='',launch_url='' WHERE program_id=? AND state IN ('opening','pending') AND expires_at<=?",
+    await this.store.atomic(async () => {
+      const at = this.now();
+      const lapsed = await this.store
+        .statement(
+          "SELECT 1 AS yes FROM reward_verification_intents WHERE program_id=? AND state IN ('opening','pending') AND expires_at<=? LIMIT 1",
           this.store.program,
-          this.now(),
-        ),
-      ],
-    }));
+          at,
+        )
+        .first();
+      return {
+        value: null,
+        statements: [
+          ...(this.store.profile.mode === "quicknet-6343"
+            ? await releaseExpired(this.store, at) : []),
+          ...(lapsed ? [this.lapse(at)] : []),
+        ],
+      };
+    });
   }
   async readIntent(
     principal: RewardPrincipal,
@@ -340,7 +386,7 @@ export class RewardClaims {
         this.refuseIneligible(status);
       }
     }
-    if (poll && row.state === "pending") {
+    if (poll && row.state === "pending" && this.mayAsk(id)) {
       const { scope, externalNullifier } = rewardProgramScope(
         this.store.program,
       );
@@ -421,6 +467,8 @@ export class RewardClaims {
               b.subject_hash !== subjectHash ||
               b.wallet !== principal.wallet,
           );
+          // A refused scan closes only itself: it links nothing and the prizes stay
+          // unclaimed until their last day, so the winner can scan again.
           const state = conflict
             ? ("subject_conflict" as const)
             : ("verified" as const);
@@ -447,24 +495,6 @@ export class RewardClaims {
                 state,
                 id,
               ),
-              ...(conflict
-                ? [
-                    this.store.statement(
-                      `UPDATE reward_credits SET claim_state='subject_conflict'
-                       WHERE program_id=? AND account_id=? AND claim_state='unclaimed'
-                         AND EXISTS (
-                           SELECT 1 FROM reward_offers o
-                           WHERE o.program_id=reward_credits.program_id
-                             AND o.offer_id=reward_credits.offer_id
-                             AND (o.${this.store.claimStartColumn} IS NULL OR o.${this.store.claimStartColumn} + ? > ?)
-                         )`,
-                      this.store.program,
-                      principal.accountId,
-                      REWARD_CLAIM_EXPIRY_MS,
-                      at,
-                    ),
-                  ]
-                : []),
             ],
           };
         });

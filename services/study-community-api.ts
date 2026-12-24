@@ -24,7 +24,8 @@ export async function studyCommunityApi(
   if (!url.pathname.startsWith("/api/study/")) return null;
   // Writes refuse a foreign Origin before reading the session.
   if (request.method !== "GET") requestOrigin(request, context.origin);
-  const current = await accountSession(request, ports.db, context);
+  const db = ports.privateV5?.near ?? ports.db,
+    current = await accountSession(request, db, context);
   // The page names the account whose lesson it shows. If the session cookie now
   // belongs to another account, refuse before CSRF, whose token also changed,
   // so the page learns why and clears instead of reporting a failed save.
@@ -37,7 +38,7 @@ export async function studyCommunityApi(
   const session =
     request.method === "GET"
       ? current
-      : await authenticatedWrite(request, ports.db, context);
+      : await authenticatedWrite(request, db, context);
   const reply = (value: unknown) => Response.json(value, { headers });
   const history =
     /^\/api\/study\/lessons\/([a-zA-Z0-9_-]{16,128})\/history$/.exec(
@@ -70,7 +71,13 @@ export async function studyCommunityApi(
     }
     insist(request.method === "POST", "method_not_allowed", 405);
     const body = await jsonBody(request);
-    return reply(await study.start(text(body.requestId, 128), body.song));
+    return reply(
+      await study.start(
+        text(body.requestId, 128),
+        body.song,
+        body.resume === true,
+      ),
+    );
   }
   const parts = url.pathname.slice("/api/study/lessons/".length).split("/");
   if (!url.pathname.startsWith("/api/study/lessons/") || !studyId(parts[0]))

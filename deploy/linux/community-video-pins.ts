@@ -18,6 +18,7 @@ import {
   type IpfsTransport,
 } from "../../packages/community/ipfs.ts";
 import { pinEntries } from "../../packages/community/pin-list.ts";
+import { pinMissing } from "../../packages/community/pin-missing.ts";
 import { ipfsUri } from "../../packages/community/manifest-core.ts";
 import {
   VIDEO_PIN_LIMIT,
@@ -37,6 +38,10 @@ import type {
   CommunityPinExecutorInputs,
 } from "./community-publication-pins.ts";
 
+/** An add or a removal whose answer was lost can still arrive. After this it
+ * cannot. */
+export const LATE_ADD_MS = 60 * 60_000;
+
 export const videoPinSchema = `CREATE TABLE IF NOT EXISTS video_pin_removals(
   operation_id TEXT PRIMARY KEY, completed INTEGER NOT NULL DEFAULT 0
 );
@@ -48,6 +53,9 @@ CREATE TABLE IF NOT EXISTS pin_removals_unanswered(
 );
 CREATE TABLE IF NOT EXISTS pin_removals_impossible(
   operation_id TEXT PRIMARY KEY
+);
+CREATE TABLE IF NOT EXISTS video_pin_removals_unconfirmed(
+  operation_id TEXT PRIMARY KEY, since INTEGER NOT NULL
 );`;
 
 /** Ends the removal of a file whose bucket is gone. Nobody can remove it there. */
@@ -83,18 +91,7 @@ export async function removeRoot(
     const body = object(
       JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(raw)),
     );
-    // Only a structured, root-specific lookup error is negative evidence.
-    // A removal error still needs a separate readback.
-    if (
-      (response.status === 500 || response.status === 400) &&
-      body.Type === "error" &&
-      body.Code === 0 &&
-      Object.keys(body).length === 3 &&
-      (body.Message === `path '/ipfs/${cid}' is not pinned` ||
-        body.Message === `path '${cid}' is not pinned` ||
-        (verb === "rm" && body.Message === "not pinned or pinned indirectly"))
-    )
-      return null;
+    if (pinMissing(response.status, body, cid)) return null;
     insist(
       response.status === 200 &&
         verb === "rm" &&
@@ -109,29 +106,20 @@ export async function removeRoot(
     .prepare("SELECT 1 FROM video_pin_removal_attempts WHERE operation_id=?")
     .bind(id)
     .first();
-  const isRetained = async (afterAttempt: boolean) => {
+  const isRetained = async () => {
     const response = await ask("ls");
     if (response.status !== 200) return (await answer("ls", response)) !== null;
     insist(response.body, "ipfs_unavailable", 503);
-    // A filtered lookup returning only unrelated roots is ambiguous on
-    // its own. Some providers return a bucket listing even with arg set.
-    let retained = false, others = 0, unknown = false;
+    let retained = false;
     for await (const [root, pin] of pinEntries(response.body, true)) {
-      const type = object(pin).Type;
-      if (root === cid) {
-        insist(type === "recursive", "video_unpin_pending", 503);
-        retained = true;
-        continue;
-      }
-      others++;
-      ipfsUri("ipfs://" + root);
-      unknown ||= type !== "recursive" && type !== "direct" && type !== "indirect";
+      if (root !== cid) continue;
+      insist(object(pin).Type === "recursive", "video_unpin_pending", 503);
+      retained = true;
     }
-    if (retained) return true;
-    insist(!others || (afterAttempt && !unknown), "video_unpin_pending", 503);
-    return false;
+    insist(retained, "video_unpin_pending", 503);
+    return true;
   };
-  if (!(await isRetained(!!attempted))) {
+  if (!(await isRetained())) {
     // An unobserved add can still land after a negative lookup.
     insist(
       confirmed || attempted,
@@ -167,7 +155,31 @@ export async function removeRoot(
     "video_unpin_pending",
     503,
   );
-  insist(!(await isRetained(true)), "video_unpin_pending", 503);
+  insist(!(await isRetained()), "video_unpin_pending", 503);
+}
+
+/** A removal's page names the community's settings. When they change before the
+ * removal is on the chain, it needs another page, which is kept beside the
+ * first one under a name and a budget of its own. */
+async function isLaterPage(
+  db: D1Database,
+  first: string,
+  page: { scope: unknown; intent: unknown },
+  bytes: Uint8Array,
+  config: CommunityConfig,
+) {
+  // Reserved before anything else of the first page is written.
+  const held = await db
+    .prepare("SELECT request_hash FROM spending_reservations WHERE reservation_id=? LIMIT 1")
+    .bind(first + ":adds")
+    .first<string>("request_hash");
+  if (!held || held === hashJson(page)) return false;
+  try {
+    const { configurationRevision } = JSON.parse(new TextDecoder().decode(bytes)) as { configurationRevision?: unknown };
+    return configurationRevision === config.configurationRevision;
+  } catch {
+    return false;
+  }
 }
 
 /** The local executor serializes video pin and removal requests under its
@@ -223,8 +235,10 @@ export function videoPins(
       "video_pin_unauthorized",
       403,
     );
-    const id = hashJson(scope),
-      bytes = wire.subarray(size + 4);
+    const bytes = wire.subarray(size + 4),
+      first = hashJson(scope),
+      later = message.action === "pin" && role === "hidden" && (await isLaterPage(db, first, { scope, intent }, bytes, config)),
+      id = later ? hashJson({ scope, intent }) : first;
     const removed = async () =>
       db
         .prepare(
@@ -274,6 +288,17 @@ export function videoPins(
           .first();
         if (!shared) {
           insist(row.generation, "community_pin_generation_unknown", 409);
+          let settled = row.state === "confirmed";
+          if (!settled) {
+            // The removal above lets no add start any more, so one that was sent
+            // is at least this old. The time of the add itself is not known: its
+            // record can be made long before it is sent.
+            const now = (input.now ?? Date.now)();
+            await db.prepare("INSERT INTO video_pin_removals_unconfirmed VALUES(?,?) ON CONFLICT DO NOTHING").bind(id, now).run();
+            const since = await db.prepare("SELECT since FROM video_pin_removals_unconfirmed WHERE operation_id=?")
+              .bind(id).first<number>("since");
+            settled = since !== null && since < now - LATE_ADD_MS;
+          }
           if (row.generation <= (await input.vault.goneThrough())) await removalImpossible(db, id);
           else await input.vault.useToken(
             (token) =>
@@ -281,7 +306,7 @@ export function videoPins(
                 db,
                 id,
                 uri.slice(7),
-                row.state === "confirmed",
+                settled,
                 token,
                 send,
                 input.now,
@@ -316,7 +341,7 @@ export function videoPins(
     const reservation = hashJson({ scope, intent });
     const owner = ownerBudgetKey(grant, "pin_adds");
     const pinGrant = {
-      sha256: hashJson({ ...scope, role: "video-post" }),
+      sha256: hashJson({ ...scope, role: "video-post", ...(later ? { intent } : {}) }),
       period: owner.period,
       maximumAdds: 3,
     };

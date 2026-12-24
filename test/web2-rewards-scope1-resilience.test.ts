@@ -838,11 +838,6 @@ async function createScope1PilotHarness(db: D1Database) {
   const veryPollQueue: Array<"processing" | "completed" | "error_503"> = [];
   const verySessions = new Map<string, string>();
   const veryCalls = { open: 0, poll: 0, verify: 0 };
-  let veryVerifyBarrier: {
-    needed: number;
-    arrived: number;
-    gate: ReturnType<typeof deferred<void>>;
-  } | null = null;
 
   const veryFetch: typeof fetch = async (input, init) => {
     const url =
@@ -907,15 +902,6 @@ async function createScope1PilotHarness(db: D1Database) {
     }
     if (url === "https://verify.very.org/api/v1/verify") {
       veryCalls.verify += 1;
-      if (veryVerifyBarrier) {
-        const barrier = veryVerifyBarrier;
-        barrier.arrived += 1;
-        if (barrier.arrived >= barrier.needed) {
-          veryVerifyBarrier = null;
-          barrier.gate.resolve();
-        }
-        await barrier.gate.promise;
-      }
       if (veryFailVerifyNext > 0) {
         veryFailVerifyNext -= 1;
         return new Response("verifier unavailable", { status: 503 });
@@ -1564,9 +1550,6 @@ async function createScope1PilotHarness(db: D1Database) {
     },
     pushVeryPollMode: (...modes: Array<"processing" | "completed" | "error_503">) => {
       veryPollQueue.push(...modes);
-    },
-    armVeryVerifyBarrier: (needed: number) => {
-      veryVerifyBarrier = { needed, arrived: 0, gate: deferred<void>() };
     },
     incomingTransfers,
     guardProofs,
@@ -2494,6 +2477,7 @@ test(
         "pending",
       );
 
+      h.setNow(h.getNow() + 2_000);
       const bridge503Res = await h.authed(
         learner1,
         `/api/rewards/verification-intents/${intent1.intent_id}/complete`,
@@ -2502,6 +2486,7 @@ test(
       );
       assert.ok(bridge503Res.status >= 500);
 
+      h.setNow(h.getNow() + 2_000);
       h.setVeryFailVerifyNext(1);
       const verifier503Res = await h.authed(
         learner1,
@@ -2515,8 +2500,9 @@ test(
         0,
       );
 
-      // Concurrent duplicate Very callback delivery (both pass verifier barrier before commit) -> verified once!
-      h.armVeryVerifyBarrier(2);
+      // Concurrent duplicate Very callback delivery: Very is asked once, and one delivery links the palm.
+      h.setNow(h.getNow() + 2_000);
+      const askedBefore = { ...h.veryCalls };
       const [cb1, cb2] = await Promise.all([
         h.authed(
           learner1,
@@ -2533,8 +2519,10 @@ test(
       ]);
       assert.equal(cb1.status, 200, await cb1.clone().text());
       assert.equal(cb2.status, 200, await cb2.clone().text());
-      assert.equal(((await cb1.json()) as { state: string }).state, "verified");
-      assert.equal(((await cb2.json()) as { state: string }).state, "verified");
+      const delivered = [cb1, cb2].map(async (r) => ((await r.json()) as { state: string }).state);
+      assert.ok((await Promise.all(delivered)).includes("verified"));
+      assert.equal(h.veryCalls.poll, askedBefore.poll + 1);
+      assert.equal(h.veryCalls.verify, askedBefore.verify + 1);
       assert.equal(
         (await h.db.prepare("SELECT COUNT(*) AS n FROM reward_subjects").first<{ n: number }>())?.n,
         1,
@@ -2575,7 +2563,7 @@ test(
         "accepted",
       );
 
-      // Sybil / duplicate Very palm subject on Learner 2 -> subject_conflict, credit held, never payable.
+      // Sybil / duplicate Very palm subject on Learner 2 -> scan refused, credit unclaimed, never payable.
       h.setVeryNextSubject("555551"); // identical subject nullifier as learner1
       const open2 = await h.authed(
         learner2,
@@ -2629,7 +2617,7 @@ test(
       assert.equal(sybilClaim.status, 200);
       assert.equal(
         ((await sybilClaim.json()) as { outcome: string }).outcome,
-        "subject_conflict",
+        "verification_missing",
       );
       const sybilPay = await h.authed(
         h.operator,
@@ -2643,10 +2631,11 @@ test(
       const dash = (await (
         await h.authed(h.operator, "/api/operator/rewards")
       ).json()) as {
-        liabilities: { accepted: string; held: string; total: string };
+        liabilities: { accepted: string; unclaimed: string; held: string; total: string };
       };
       assert.equal(dash.liabilities.accepted, "5000000");
-      assert.equal(dash.liabilities.held, "5000000");
+      assert.equal(dash.liabilities.unclaimed, "5000000");
+      assert.equal(dash.liabilities.held, "0");
       assert.equal(dash.liabilities.total, "10000000");
       await h.assertBookkeepingInvariants(h.operator);
     }),

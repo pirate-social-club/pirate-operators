@@ -1,3 +1,4 @@
+import { RequestTiming } from "./request-timing.ts";
 import { nativeApplicationOriginal, web2ApplicationOriginal } from "./application-native-readback.ts";
 import {
   communityFetch, communityQueue, communityTick, keptPublicAnswers, openPublicPage,
@@ -17,9 +18,11 @@ import { warmAfterFirstAnswer, warmBesideOpening, warmPublicResults } from "./pu
 export interface LinuxCommunityEnv extends CommunityEnv, UpgradeHold {
   COMMUNITY_DEPLOYMENT_PROFILE_JSON: string;
 }
-async function installedOriginal(env:LinuxCommunityEnv,deployment:CommunityDeploymentProfile){
+type Web2Original=Awaited<ReturnType<typeof web2ApplicationOriginal>>;
+async function installedOriginal(env:LinuxCommunityEnv,deployment:CommunityDeploymentProfile,
+  read:()=>Promise<Web2Original>=()=>web2ApplicationOriginal(env)){
   if(isWeb2Deployment(deployment)){
-    const original=await web2ApplicationOriginal(env);
+    const original=await read();
     insist(canonical(original.record.body.draft.deployment)===canonical(deployment),"web2_native_deployment_changed",503);
     const activated=await web2PublishingActivationEnvironment(env,original),
       digest=nativeDigest(original),communityId=deployment.directoryProfile.communityId,origin=deployment.origin;
@@ -53,10 +56,13 @@ export default {
       });
     }
     try {
-      const bound=await installedOriginal(env,deployment);
+      const timing=new RequestTiming();
+      let original:Web2Original|undefined;
+      const bound=await installedOriginal(env,deployment,async()=>
+        (original=await timing.measure("native_original",()=>web2ApplicationOriginal(env))));
       const requestEnv={...bound,PUBLIC_RESULTS:keptPublicAnswers,
         ...(ctx?{LIVE_WAIT_UNTIL:(promise:Promise<unknown>)=>ctx.waitUntil(promise)}:{})};
-      const answer=await communityFetch(request, requestEnv);
+      const answer=await communityFetch(request, requestEnv, undefined, {timing,original});
       if(isWeb2Deployment(deployment)){
         const origin=deployment.origin;
         // Beside each other: a request waits a moment for the opening by itself,

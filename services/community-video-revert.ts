@@ -11,13 +11,14 @@ import {
   CanonicalTransactionError,
   canonicalReceiptTransaction,
 } from "../packages/community/canonical-transaction.ts";
-import { verifiedPostsHead } from "../packages/community/post-chain.ts";
+import { safeBlockHas, verifiedPostsHead } from "../packages/community/post-chain.ts";
 import {
   reconcilePosting,
   settleVideoFee,
   signedVideoPosting,
   type PostingPorts,
 } from "../packages/community/publication-posting.ts";
+import { createId } from "./community-video-create.ts";
 import type { ExternalOperation } from "../packages/community/publication-store.ts";
 import type { MediaRecord } from "../packages/community-media/contracts.ts";
 
@@ -57,7 +58,7 @@ export async function reconcileWithdrawnVideoCreate(
       !journal.hide &&
       operation.job_id === record.id &&
       operation.operation_id ===
-        hashJson({ postId: journal.postId, revision: 1 }) &&
+        createId(journal) &&
       operation.request_json === canonical(request) &&
       operation.request_hash === hashJson(request) &&
       journal.configurationRevision === config.configurationRevision &&
@@ -100,6 +101,8 @@ async function settleRevertedPosting(
   const original = parseTransaction(signed.raw);
   const hash = bytes32(signed.hash);
   const receipt = await client.getTransactionReceipt({ hash });
+  // Archived before that, it could still succeed in another block unseen.
+  insist(await safeBlockHas(client, receipt.blockNumber), "video_transaction_pending", 503);
   const head = await verifiedPostsHead(client, profile, config);
   const {
     blockNumber,

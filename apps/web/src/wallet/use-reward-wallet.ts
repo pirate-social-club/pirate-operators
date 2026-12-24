@@ -20,6 +20,7 @@ import { rewardWalletIdentity } from "./hosted-send.ts";
 import {
   isNativeVerifierScheme,
   safeVerifierLaunchUrl,
+  type ScanProblem,
 } from "./established/very-claim-presentation.tsx";
 import type {
   ClaimOutcome,
@@ -44,6 +45,10 @@ const TERMINAL_CLAIM_ERROR_CODES = new Set([
 /** Longer than the 15 seconds the server gives Very, so its own answer comes first. */
 const CODE_REQUEST_LIMIT_MS = 20_000;
 const CODE_TIMEOUT_NOTICE = "The code took too long to load.";
+/** An app that opens covers the page well before this. */
+const APP_OPEN_LIMIT_MS = 2_500;
+/** Checks without an answer, three seconds apart, before the sheet says so. */
+const MISSED_CHECKS = 5;
 
 function isBrowserNetworkError(error: unknown): boolean {
   if (error instanceof TypeError) return true;
@@ -66,23 +71,14 @@ function isBrowserNetworkError(error: unknown): boolean {
 
 function walletActionNotice(
   error: unknown,
-  isRefresh: boolean,
   locale: LocaleCode,
 ): { text: string; localized: boolean } {
   if (isBrowserNetworkError(error)) {
     return {
-      text: walletStatusMessage(
-        locale,
-        isRefresh ? "networkRefresh" : "networkAction",
-      ),
+      text: walletStatusMessage(locale, "networkAction"),
       localized: true,
     };
   }
-  if (error instanceof Error && error.message === CODE_TIMEOUT_NOTICE)
-    return {
-      text: walletStatusMessage(locale, "codeTimedOut"),
-      localized: true,
-    };
   if (error instanceof Error && error.message.trim()) {
     return { text: error.message, localized: false };
   }
@@ -108,6 +104,15 @@ function isExpiredCodeError(error: unknown): boolean {
     "code" in error &&
     error.code === "reward_verification_expired"
   );
+}
+
+/** The server answered, and its answer is no. Asking again gives the same. */
+function isRefusedCheck(error: unknown): boolean {
+  const status =
+    !!error && typeof error === "object" && "status" in error
+      ? Number(error.status)
+      : 0;
+  return status >= 400 && status < 500 && ![408, 425, 429].includes(status);
 }
 
 /** The address holds a scan that another wallet started. */
@@ -138,13 +143,17 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     [promptCreditId, setPromptCreditId] = createSignal<string | null>(null),
     [verifyingCreditId, setVerifyingCreditId] = createSignal<string | null>(null),
     [verifierOpened, setVerifierOpened] = createSignal(false),
+    [notOpened, setNotOpened] = createSignal(false),
+    [scanProblem, setScanProblem] = createSignal<ScanProblem | null>(null),
     [qr, setQr] = createSignal(""),
     [failedPolls, setFailedPolls] = createSignal(0),
-    [refreshFailed, setRefreshFailed] = createSignal(false),
+    // Counted, so that a second failure is said again. Zero: the numbers are current.
+    [failedRefreshes, setFailedRefreshes] = createSignal(0),
     [authorityLost, setAuthorityLost] = createSignal(false);
   const clearNotice = () => {
     setNoticeText("");
     setNoticeLocalized(false);
+    setScanProblem(null);
   };
   const setNotice = (text: string, localized = false) => {
     setNoticeText(text);
@@ -154,6 +163,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     setNotice(t(key), true);
   };
   let refreshSerial = 0,
+    refreshFailures = 0,
     verificationSerial = 0,
     busySerial = 0,
     reloadingAccount = false,
@@ -162,7 +172,11 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     readRequest: AbortController | undefined,
     codeRequest: AbortController | undefined,
     pendingPopup: Window | null = null,
+    openTimer: ReturnType<typeof setTimeout> | undefined,
     timer: ReturnType<typeof setTimeout> | undefined;
+  const refreshed = () => void setFailedRefreshes(0);
+  /** The numbers stay, and the page says that they are from before. */
+  const refreshFailed = () => void setFailedRefreshes(++refreshFailures);
   function closePopup(target?: Window | null) {
     if (!target) return;
     try {
@@ -176,11 +190,20 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     active() && view() ? rewardSummary(view()!, credits()) : null,
   );
   // An app that opens covers this page. When the page stays in view, the app
-  // did not open, and the sheet keeps offering it.
+  // did not open, and the sheet says so and keeps offering it.
   const covered = () => {
-    if (document.visibilityState === "hidden" && intent() && deviceRunsVerifierApp())
-      setVerifierOpened(true);
+    if (document.visibilityState !== "hidden" || !deviceRunsVerifierApp()) return;
+    clearTimeout(openTimer);
+    if (intent()) setVerifierOpened(true);
   };
+  function askedForApp() {
+    clearTimeout(openTimer);
+    setVerifierOpened(true);
+    openTimer = setTimeout(() => {
+      setVerifierOpened(false);
+      setNotOpened(true);
+    }, APP_OPEN_LIMIT_MS);
+  }
   onCleanup(() => {
     stopped = true;
     invalidateVerification();
@@ -212,7 +235,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     setVerifierOpened(false);
     setQr("");
     setFailedPolls(0);
-    setRefreshFailed(false);
+    refreshed();
     setView(null);
     setCredits([]);
     setLoadState("failed");
@@ -236,11 +259,13 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     readRequest?.abort();
     codeRequest?.abort();
     closePopup(pendingPopup);
+    clearTimeout(openTimer);
     clearTimeout(timer);
     timer = undefined;
     return verificationSerial;
   }
   function clearClaimVerificationUi() {
+    setScanProblem(null);
     clearTimeout(timer);
     timer = undefined;
     closePopup(pendingPopup);
@@ -270,20 +295,22 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     if (options?.showNotice !== false)
       setLocalizedNotice("rewardUnavailable");
   }
-  function handleExpiredCode(creditId: string) {
+  /** The code is over. The sheet stays, and only its button asks for another. */
+  function endScan(creditId: string, problem: ScanProblem) {
     history.replaceState(null, "", "/wallet");
     setIntent(null);
     setVerifyingCreditId(null);
     setVerifierOpened(false);
     setQr("");
-    // Stay on the sheet. Only its button asks the server for another code.
-    setLocalizedNotice("codeExpired");
+    setScanProblem(problem);
     setPromptCreditId(creditId);
   }
-  function handleOpeningIntentRecovery(serial: number) {
-    if (!currentVerification(serial)) return;
-    clearClaimVerificationUi();
-    setLocalizedNotice("openingRecovery");
+  /** The server calls a refused scan expired too, but then before its time. */
+  const endedBy = (next: VerificationIntent): ScanProblem =>
+    next.expires_at > Date.now() ? "unchecked" : "timedOut";
+  async function showCode(url: string, serial: number) {
+    const image = await QRCode.toDataURL(url, { width: 672, margin: 2 });
+    if (currentVerification(serial)) setQr(image);
   }
   async function refreshWallet(current = active, keepNotice = false) {
     if (!current()) return;
@@ -300,7 +327,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     } catch (error) {
       if (superseded() && !rewardAuthorityLost(error)) return;
       if (belongs() && !rewardAuthorityLost(error)) {
-        if (view()) setRefreshFailed(true);
+        if (view()) refreshFailed();
         else setLoadState("failed");
       }
       throw error;
@@ -323,7 +350,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     } catch (error) {
       if (superseded() && !rewardAuthorityLost(error)) return;
       if (belongs() && !rewardAuthorityLost(error)) {
-        if (view()) setRefreshFailed(true);
+        if (view()) refreshFailed();
         else setLoadState("failed");
       }
       throw error;
@@ -345,7 +372,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
       setVerifyingCreditId(null);
       setQr("");
       setFailedPolls(0);
-      setRefreshFailed(false);
+      refreshed();
       setView(null);
       setCredits([]);
       setLoadState("reloading");
@@ -354,12 +381,15 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
       else location.replace("/wallet");
       return;
     }
-    setView(wallet);
+    // The server could not read this balance. The last one it read stays.
+    const kept = wallet.balanceAtomic === null ? (previous?.balanceAtomic ?? null) : null;
+    setView(kept === null ? wallet : { ...wallet, balanceAtomic: kept });
     setCredits(rows);
     setLoadState("ready");
     // A read that nobody asked for leaves the words of a claim alone.
-    if (!keepNotice || refreshFailed()) clearNotice();
-    setRefreshFailed(false);
+    if (!keepNotice) clearNotice();
+    if (kept === null) refreshed();
+    else refreshFailed();
   }
   async function refresh() {
     const serial = verificationSerial;
@@ -372,6 +402,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
   async function perform(action: () => Promise<void>, current = active) {
     if (!current()) return;
     const serial = ++busySerial;
+    const failures = refreshFailures;
     const ownsBusy = () => current() && serial === busySerial;
     setBusy(true);
     try {
@@ -380,13 +411,10 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
       if (ownsBusy() && rewardAuthorityLost(error)) loseAuthority();
       else if (ownsBusy()) {
         if (!view()) setLoadState("failed");
-        const next = walletActionNotice(
-          error,
-          // Only balances still on screen can be out of date.
-          (action === refresh || action === readBalance) && view() !== null,
-          locale,
-        );
-        setNotice(next.text, next.localized);
+        if (refreshFailures === failures) {
+          const next = walletActionNotice(error, locale);
+          setNotice(next.text, next.localized);
+        }
       }
     } finally {
       if (ownsBusy()) {
@@ -436,7 +464,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
         currentVerification(serial) &&
         isExpiredCodeError(error)
       ) {
-        handleExpiredCode(creditId);
+        endScan(creditId, "timedOut");
         return;
       }
       if (
@@ -447,20 +475,21 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
         return;
       }
       if (currentVerification(serial)) {
-        const failures = failedPolls() + 1;
-        setFailedPolls(failures);
-        setLocalizedNotice("verificationPending");
-        if (failures >= 5) {
-          setLocalizedNotice("verificationCheckFailed");
+        if (isRefusedCheck(error)) {
+          endScan(creditId, "unchecked");
           return;
         }
+        // No answer says nothing about the scan, so the sheet stays as it is.
+        const failures = failedPolls() + 1;
+        setFailedPolls(failures);
+        if (failures >= MISSED_CHECKS) return;
         timer = setTimeout(() => void poll(id, creditId, serial), 3000);
       }
       return;
     }
     if (!currentVerification(serial)) return;
     if (next.state === "opening") {
-      handleOpeningIntentRecovery(serial);
+      endScan(creditId, "noCode");
       return;
     }
     setFailedPolls(0);
@@ -488,15 +517,8 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
       return;
     }
     if (next.state === "subject_conflict") {
-      history.replaceState(null, "", "/wallet");
-      setIntent(null);
-      setVerifyingCreditId(null);
-      setVerifierOpened(false);
-      setQr("");
-      // The sheet stays and says so; another scan of this palm changes nothing.
-      setRefreshFailed(false);
-      setLocalizedNotice("subjectConflict");
-      setPromptCreditId(creditId);
+      // Only this scan was refused. The prize can still be claimed with another palm.
+      endScan(creditId, "linked");
       try {
         await refreshWallet(() => currentVerification(serial), true);
       } catch (error) {
@@ -506,9 +528,11 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
       return;
     }
     if (next.state === "expired") {
-      handleExpiredCode(creditId);
+      endScan(creditId, endedBy(next));
       return;
     }
+    const url = safeVerifierLaunchUrl(next.launch_url);
+    if (url && !qr()) void showCode(url, serial);
     if (currentVerification(serial))
       timer = setTimeout(() => void poll(id, creditId, serial), 3000);
   }
@@ -565,6 +589,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     setIntent(null);
     setVerifyingCreditId(creditId);
     setVerifierOpened(false);
+    setNotOpened(false);
     setQr("");
     clearNotice();
     // Verification owns a fresh busy ticket, including when started inside run().
@@ -595,7 +620,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
               currentVerification(serial) &&
               isExpiredCodeError(error)
             ) {
-              handleExpiredCode(creditId);
+              endScan(creditId, "timedOut");
               return;
             }
             if (
@@ -612,16 +637,35 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
               setLocalizedNotice("palmLinkIncomplete");
               return;
             }
-            throw error;
+            if (!currentVerification(serial) || rewardAuthorityLost(error))
+              throw error;
+            if (!existing) {
+              if (!(error instanceof Error && error.message === CODE_TIMEOUT_NOTICE))
+                throw error;
+              endScan(creditId, "noCode");
+              return;
+            }
+            if (isRefusedCheck(error)) {
+              endScan(creditId, "unchecked");
+              return;
+            }
+            // Back from Very, and this check got no answer. That says nothing
+            // about the scan, so it goes on; the next answer brings the rest.
+            next = {
+              intent_id: existing,
+              state: "pending",
+              expires_at: Date.now(),
+              launch_url: null,
+            };
           }
           if (!currentVerification(serial)) return;
           if (next.state === "opening") {
             closePopup(handoffWindow);
-            handleOpeningIntentRecovery(serial);
+            endScan(creditId, "noCode");
             return;
           }
           if (next.state === "expired") {
-            handleExpiredCode(creditId);
+            endScan(creditId, endedBy(next));
             return;
           }
           const safeUrl = safeVerifierLaunchUrl(next.launch_url);
@@ -630,8 +674,10 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
               // Never leave an empty about:blank tab open for custom URI schemes
               // when an ordinary browser has no registered native handler.
               closePopup(handoffWindow);
-              if (userInitiated) launchNativeVerifierUri(safeUrl);
-              setVerifierOpened(false);
+              if (userInitiated) {
+                launchNativeVerifierUri(safeUrl);
+                askedForApp();
+              } else setVerifierOpened(false);
             } else if (handoffWindow && !handoffWindow.closed) {
               try {
                 handoffWindow.opener = null;
@@ -646,10 +692,12 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
               } catch {
                 closePopup(handoffWindow);
                 setVerifierOpened(false);
+                setNotOpened(true);
               }
             } else {
               closePopup(handoffWindow);
               setVerifierOpened(false);
+              setNotOpened(userInitiated);
             }
           } else {
             closePopup(handoffWindow);
@@ -664,12 +712,8 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
             `/verify/very?purpose=reward_claim&return_to=${encodeURIComponent(returnTo)}&intent=${encodeURIComponent(next.intent_id)}`,
           );
           if (safeUrl) {
-            const image = await QRCode.toDataURL(safeUrl, {
-              width: 672,
-              margin: 2,
-            });
+            await showCode(safeUrl, serial);
             if (!currentVerification(serial)) return;
-            setQr(image);
           }
           await poll(next.intent_id, creditId, serial);
         },
@@ -760,14 +804,16 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
       authorityLost() || props.csrf !== capturedSession || !capturedSession,
     notice,
     noticeLocalized,
-    codeTimedOut: () => active() && notice() === t("codeTimedOut"),
-    palmLinked: () => active() && notice() === t("subjectConflict"),
+    scanProblem: () => (active() ? scanProblem() : null),
     intent: () => (active() ? intent() : null),
     promptCreditId: () => (active() ? promptCreditId() : null),
     verifyingCreditId: () => (active() ? verifyingCreditId() : null),
     verifierOpened: () => active() && verifierOpened(),
-    markVerifierOpened() {
-      if (active() && intent()) setVerifierOpened(true);
+    notOpened: () => active() && notOpened(),
+    markVerifierOpened(native: boolean) {
+      if (!active() || !intent()) return;
+      if (native) askedForApp();
+      else setVerifierOpened(true);
     },
     startScanPalm(creditId: string) {
       if (busy() || !active()) return;
@@ -787,7 +833,6 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     },
     openClaimPrompt(creditId: string) {
       if (!active()) return;
-      setRefreshFailed(false);
       clearNotice();
       setPromptCreditId(creditId);
     },
@@ -807,7 +852,8 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     },
     qr: () => (active() ? qr() : ""),
     failedPolls,
-    refreshFailed: () => active() && refreshFailed(),
+    checksMissed: () => active() && failedPolls() >= MISSED_CHECKS,
+    failedRefreshes: () => (active() ? failedRefreshes() : 0),
     summary: () => (active() ? summary() : null),
     refresh,
     refreshAfterSend,
@@ -852,6 +898,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
         }
       }
       if (currentVerification(serial)) {
+        const failures = refreshFailures;
         try {
           await refreshWallet(() => currentVerification(serial));
         } catch (error) {
@@ -860,7 +907,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
           }
           // The claim itself succeeded and passed owner checks; only the
           // post-claim refresh failed. Retain the returned credit locally and
-          // surface a retryable refresh error instead of claiming failure.
+          // say that the numbers are old instead of claiming failure.
           const current = credits();
           const nextCredits = current.some(
             (item) => item.credit_id === result.credit.credit_id,
@@ -873,9 +920,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
             : [...current, result.credit];
           if (view()) rewardSummary(view()!, nextCredits);
           setCredits(nextCredits);
-          setRefreshFailed(true);
-          const next = walletActionNotice(error, true, locale);
-          setNotice(next.text, next.localized);
+          if (refreshFailures === failures) refreshFailed();
         }
       }
       if (!currentVerification(serial))

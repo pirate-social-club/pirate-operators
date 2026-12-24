@@ -127,6 +127,11 @@ export async function verifiedPostsHead(
   await checkPostsDeployment(client, profile, config, blockNumber);
   return blockNumber;
 }
+/** Whether the network can no longer replace this block. */
+export async function safeBlockHas(client: PublicClient, blockNumber: bigint) {
+  const { number } = await client.getBlock({ blockTag: "safe" });
+  return typeof number === "bigint" && number >= blockNumber;
+}
 export function publicationEvent(
   args: Record<string, unknown>,
   profile: PostsProfile,

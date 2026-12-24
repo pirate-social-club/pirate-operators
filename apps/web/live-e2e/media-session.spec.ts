@@ -275,7 +275,7 @@ for (const width of [1440, 390])
         }
         await expect.poll(() => reservations.length).toBe(1);
         if (status === "invalid reservation") {
-          await expect(page.getByText("Couldn’t upload your song.")).toBeVisible();
+          await expect(page.getByRole("heading", { name: "Couldn’t upload your song", exact: true })).toBeVisible();
           await expect(page.locator("body")).not.toContainText("Reservation reply identity");
           expect((await retained(page, accountId)).accountId).toBe(accountId);
           expect(errors).toEqual([]);
