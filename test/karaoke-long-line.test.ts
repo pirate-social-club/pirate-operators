@@ -176,6 +176,31 @@ test("a line that is really long is divided at its pause, and its parts prove th
       }),
       false,
     );
+    // Words that are not the part's text: a number, others, or a cut word.
+    const incomplete = await changed((l) => {
+      l.splice(at + 1, 1);
+      (l[at] as { text: unknown }).text = 5;
+    });
+    assert.equal(incomplete, false);
+    assert.equal(
+      await changed((l) => {
+        (l[at] as { text: unknown }).text = [l[at]!.text];
+      }),
+      false,
+    );
+    assert.equal(
+      await changed((l) => {
+        l[at]!.words[0]!.text = "Four";
+      }),
+      false,
+    );
+    assert.equal(
+      await changed((l) => {
+        l[at]!.words[0]!.text += l[at]!.words[1]!.text;
+        l[at]!.words[1]!.text = "";
+      }),
+      false,
+    );
   } finally {
     await live.dispose();
   }

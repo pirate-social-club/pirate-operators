@@ -105,6 +105,19 @@ export function singableLines(line: TimedLine, maxMs: number): TimedLine[] {
   });
 }
 
+/** Whether a part's words, without the spaces between them, are its text. */
+function wordsMakeText(part: ManifestLine) {
+  return (
+    typeof part.text === "string" &&
+    part.text.length > 0 &&
+    Array.isArray(part.words) &&
+    part.words.length > 0 &&
+    part.words.every((word) => typeof word?.text === "string" && word.text) &&
+    part.words.map((word) => word.text).join("") ===
+      part.text.replace(/\s+/gu, "")
+  );
+}
+
 /** Whether scored lines are exactly these published lines, in order, each
  * whole or completely divided as above. */
 export function linesOfPublished(
@@ -127,9 +140,8 @@ export function linesOfPublished(
       const part = scored[next++];
       while (/\s/u.test(text[cursor] ?? "")) cursor++;
       if (
-        !part?.text ||
-        !Array.isArray(part.words) ||
-        !part.words.length ||
+        !part ||
+        !wordsMakeText(part) ||
         part.lineVersion !== line.lineVersion ||
         part.lineId !== linePartId(line, firstWord, part.words.length) ||
         !text.startsWith(part.text, cursor)
