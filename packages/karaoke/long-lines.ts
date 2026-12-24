@@ -119,21 +119,38 @@ function wordsMakeText(part: ManifestLine) {
   );
 }
 
-/** Whether scored lines are exactly these published lines, in order, each
- * whole or completely divided as above. */
+/** Whether a song can be sung without the lines that its alignment gives no
+ * length: three quarters of its published sung lines must remain. One rule for
+ * making a song's manifest and for proving a result of it. */
+export const enoughLines = (kept: number, published: number) =>
+  kept > 0 && kept * 4 >= published * 3;
+
+/** Whether scored lines are these published lines, in order, each whole or
+ * completely divided as above, or left out while enough remain. */
 export function linesOfPublished(
   published: readonly (LineIdentity & { text: string })[],
   scored: readonly ManifestLine[],
 ) {
-  let next = 0;
+  let next = 0,
+    kept = 0;
   for (const line of published) {
     const whole = scored[next];
-    if (!whole || whole.lineVersion !== line.lineVersion) return false;
+    if (!whole) break;
     if (whole.lineId === line.lineId) {
-      if (whole.text !== line.text) return false;
+      if (whole.lineVersion !== line.lineVersion || whole.text !== line.text)
+        return false;
       next++;
+      kept++;
       continue;
     }
+    // Neither the line nor its first part: left out. A line that is not
+    // published here, or not in this place, then stays over at the end.
+    if (
+      !Array.isArray(whole.words) ||
+      whole.lineId !== linePartId(line, 0, whole.words.length)
+    )
+      continue;
+    kept++;
     const text = line.text.trim();
     let cursor = 0,
       firstWord = 0;
@@ -152,5 +169,5 @@ export function linesOfPublished(
       firstWord += part.words.length;
     }
   }
-  return next === scored.length;
+  return next === scored.length && enoughLines(kept, published.length);
 }

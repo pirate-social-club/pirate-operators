@@ -15,7 +15,7 @@ import { songChangeKey } from "./song-changes.ts";
 
 /** Raise this when publishedKaraokeManifest accepts other songs than before:
  * every song is then judged again. */
-const RULES = 1;
+const RULES = 2;
 /** Songs judged in one tick, so that it stays short. */
 const SONGS_PER_TICK = 20;
 const verdictKey = `'karaokeVerdict:${RULES}:'||a.operation_id`;
