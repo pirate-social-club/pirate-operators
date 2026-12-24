@@ -7,7 +7,8 @@ import type { VideoOperation } from "../packages/community-media/contracts.ts";
 import type { IpfsTransport } from "../packages/community/ipfs.ts";
 import { MediaRepository } from "../packages/community-media/repository.ts";
 import { OUTDATED_SONG, postTables, receiptOf, settle, stored, type StoredPost } from "./outdated-publisher-nonce.ts";
-import { loseFiles, manifestReadable } from "./replaced-posts.ts";
+import { loseFiles, manifestReadable, postIdOf } from "./replaced-posts.ts";
+import { filesGone, holdToken } from "./unread-files.ts";
 
 /** Ends a song whose nonce another post took before the song was sent. */
 export const NONCE_TAKEN = "publication_nonce_taken";
@@ -28,14 +29,14 @@ export async function endUnsentPosts(
     db = ports.db.withSession("first-primary"),
     posts = [...(await db
       .prepare(
-        `SELECT 'song' AS kind,e.job_id AS id,e.operation_id,e.request_hash,e.prepared_json
+        `SELECT 'song' AS kind,e.job_id AS id,e.operation_id,e.request_hash,e.prepared_json,e.request_json
          FROM external_operations e JOIN publication_jobs j ON j.job_id=e.job_id
          WHERE e.step='publication' AND e.status IN ('running','uncertain') AND j.phase IN ('publication','uncertain')
            AND json_extract(e.prepared_json,'$.replay.kind')='same_signed_transaction'
            AND json_extract(e.request_json,'$.publication.communityId')=?`,
       )
       .bind(communityId)
-      .all<StoredPost>()).results];
+      .all<StoredPost & { request_json?: string }>()).results];
   if ((await postTables(ports)).has("community_media"))
     posts.push(...(await db
       .prepare(
@@ -59,13 +60,14 @@ export async function endUnsentPosts(
       const owner = await publisherNonce(db, tx.from as Address, tx.nonce).owner();
       if (owner === tx.hash) continue;
       const lost = !owner && post.kind === "song" && tx.revision === BigInt(configurationRevision) &&
-        await filesLost(post.id) && !(await manifestReadable(ports.db, post.id, transport));
+        await filesLost(post.id) && await filesGone(ports.db, { communityId, postId: postIdOf({ request_json: post.request_json! }), jobId: post.id },
+          await manifestReadable(ports.db, post.id, transport), clock());
       if (!owner && !lost) continue;
       if (lost) {
         // Its own run could still claim the nonce. With its lease, none does.
         const { meta } = await ports.db
-          .prepare("UPDATE publication_jobs SET lease_token=?,lease_until=? WHERE job_id=? AND lease_until<=? AND phase IN ('publication','uncertain')")
-          .bind("files-lost:" + post.operation_id, clock() + 60_000, post.id, clock()).run();
+          .prepare("UPDATE publication_jobs SET lease_token=?,lease_until=? WHERE job_id=? AND (lease_until<=? OR lease_token=?) AND phase IN ('publication','uncertain')")
+          .bind(holdToken(post.id), clock() + 60_000, post.id, clock(), holdToken(post.id)).run();
         if (meta.changes !== 1 || await publisherNonce(db, tx.from as Address, tx.nonce).owner()) continue;
       }
       const head = await verifiedPostsHead(client, ports.profile, config);

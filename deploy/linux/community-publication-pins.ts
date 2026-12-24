@@ -1,6 +1,6 @@
 import type { VideoRole } from "../../packages/community-media/video-pin.ts";
-import { bucketsGone, openRemoval, removeSongPin, songFilesLost, type EarlyPinAuthority } from "./community-early-pins.ts";
-import { videoPins, videoPinSchema } from "./community-video-pins.ts";
+import { openRemoval, removeSongPin, songFilesLost, type EarlyPinAuthority } from "./community-early-pins.ts";
+import { bucketsGone, videoPins, videoPinSchema } from "./community-video-pins.ts";
 import assert from "node:assert/strict";
 import { mkdir } from "node:fs/promises";
 import { join, resolve } from "node:path";
