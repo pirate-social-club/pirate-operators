@@ -69,6 +69,9 @@ function start(view: () => JSX.Element, script: Record<string, Reply[]>) {
   vi.stubGlobal("fetch", async (path: string, init: RequestInit = {}) => {
     const key = (init.method ?? "GET") + " " + path;
     calls.push(key);
+    // Both take only the payer's session, which the payer's page names. A member gets 401.
+    if (/\/(?:reserve|payment-review)\//.test(path) && new Headers(init.headers).get("x-live-payer") !== "1")
+      return Response.json({ error: "session_required" }, { status: 401 });
     const queue = script[key];
     const reply = queue ? queue.length > 1 ? queue.shift()! : queue[0]! : standard[key];
     if (!reply) throw new Error("unexpected request " + key);
@@ -209,7 +212,6 @@ test("a broadcaster finds the sponsor's reservation and sees the price without a
     ["GET /api/live/setup/" + setupId]: [[200, { setup }]],
     ["GET " + link]: [[404, {}]],
     ["POST " + link]: [[200, { sponsorUrl: "/api/public/live-payment/" + handle }]],
-    [reviewPath]: [[404, {}]],
   });
   await advance();
   const title = ui.root.querySelector<HTMLInputElement>("input")!;
@@ -225,7 +227,9 @@ test("a broadcaster finds the sponsor's reservation and sees the price without a
   await advance(60_000);
   expect(ui.text()).toContain("6.08 xBZZ");
   expect(ui.button("Pay")).toBeUndefined();
+  expect(ui.text()).toContain("Price held until");
   expect(ui.count(reservePath)).toBe(0);
+  expect(ui.count(reviewPath)).toBe(0);
   expect(ui.count("POST /api/live/setup")).toBe(1);
   // The browser wallet beside the host's account is not even read.
   expect(provider.request).not.toHaveBeenCalled();

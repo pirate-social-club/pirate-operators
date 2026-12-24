@@ -107,6 +107,9 @@ function mountView(view: () => JSX.Element, script: Record<string, Reply[]> = {}
   vi.stubGlobal("fetch", async (path: string, init: RequestInit = {}) => {
     const key = (init.method ?? "GET") + " " + path;
     calls.push(key);
+    // Both take only the payer's session, which the payer's page names. A member gets 401.
+    if (/\/(?:reserve|payment-review)\//.test(path) && new Headers(init.headers).get("x-live-payer") !== "1")
+      return Response.json({ error: "session_required" }, { status: 401 });
     const queue = script[key];
     const reply = queue ? (queue.length > 1 ? queue.shift()! : queue[0]!) : standard[key];
     if (!reply) throw new Error("unexpected request " + key);
@@ -277,7 +280,7 @@ test("a reverted payment is not called failed while the order may have been boug
   expect(wallet.sends).toEqual([]);
 });
 
-test("a mined receipt on the host's page does not open the camera until the service says ready", async () => {
+test("the host's page reads no wallet, and only the service's answer opens the camera", async () => {
   localStorage.setItem(await storageSlot(order, payer), "buy:" + purchaseHash);
   const wallet = stubWallet(() => receiptOf("0x1"));
   const setup = { id: setupId, communityId: community, title: "Studio stream", createdAtMs: 1 };
@@ -291,16 +294,17 @@ test("a mined receipt on the host's page does not open the camera until the serv
       [confirmPath]: confirmations,
     },
   );
-  await appears(() => wallet.methods.includes("eth_getTransactionReceipt"), "receipt read");
-  await appears(() => ui.line() === checking, "still checking");
+  await appears(() => ui.button("Copy payment link"), "the link");
+  await advance(20_000);
   expect(ui.button("Open camera")).toBeUndefined();
-  expect(ui.button("Copy payment link")).toBeUndefined();
   expectNothingToPay(ui.button);
 
   confirmations[0] = reply("ready");
   await advance(20_000);
   await appears(() => ui.button("Open camera"), "open camera after the service's answer");
   expect(ui.line()).toBe("Paid / You can go live now.");
+  expect(ui.button("Copy payment link")).toBeUndefined();
+  expect(wallet.methods).toEqual([]);
   expect(wallet.sends).toEqual([]);
 });
 
@@ -898,15 +902,15 @@ test("a host whose sponsor reserved can only send the link", async () => {
       "GET /api/live/reserved-setup": [[200, { setupId }]],
       ["GET /api/live/setup/" + setupId]: [[200, { setup }]],
       ["GET /api/live/setup/" + setupId + "/payment-link"]: [[200, { sponsorUrl: "/api/public/live-payment/" + handle }]],
-      [reviewPath]: [[404, {}]],
     },
   );
-  await appears(() => ui.calls.includes(reviewPath), "order read");
   await appears(() => ui.button("Copy payment link") && !ui.button("Pay"), "only the link");
   expect(ui.text()).toContain("6.08 xBZZ");
   expect(ui.text()).toContain("Studio stream");
   await advance(30_000);
+  expect(ui.text()).toContain("Price held until");
   expectNothingToPay(ui.button);
+  expect(ui.calls).not.toContain(reviewPath);
   expect(wallet.methods).toEqual([]);
 });
 

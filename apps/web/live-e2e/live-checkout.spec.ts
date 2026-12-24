@@ -37,10 +37,15 @@ async function expectPaymentLink(page: Page) {
   await page.context().grantPermissions(["clipboard-read", "clipboard-write"], { origin });
   await button(page, "Copy payment link").click();
   await expect(button(page, "Copied")).toBeVisible();
+  // Beside the link the host sees what it costs and until when.
+  await expect(card(page).getByText(price, { exact: true })).toBeVisible();
+  await expect(card(page).getByText("Price held until")).toBeVisible();
   expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(payment);
 }
 const invitation = origin + "/#/live-invite/" + invite;
 const payment = origin + "/#/live-payment/" + handle;
+
+const stranger = "0x" + "9".repeat(40);
 
 function checkout(publicPhase: "review" | "expired" | "preparing" = "review") {
   const store = createLiveFixtureStore();
@@ -51,10 +56,13 @@ function checkout(publicPhase: "review" | "expired" | "preparing" = "review") {
   const setup = () => [...store.setups.values()][0]!;
   /** The wallet that signed in on each link, as the server's second cookie holds it. */
   const payers = new Map<string, string>(), challenges = new Map<string, string>();
-  const asWallet = (req: Request) =>
-    req.headers()["x-live-payer"] === "1" && payers.get("live-payment/" + handle) === payer;
+  let reservedBy = "";
   async function visit(page: Page, role: "host" | "publisher" | "payer" | "other" | "guest", target: string) {
     const host = role === "host" || role === "publisher";
+    // "other" is signed in as payer too, with a wallet that did not reserve.
+    const signedIn = (link: string) => role === "payer" ? payer : role === "other" ? stranger : payers.get(link);
+    /** Who asks as the payer. A member's session is nobody here, so the server answers 401. */
+    const payerOf = (req: Request, link: string) => req.headers()["x-live-payer"] === "1" ? signedIn(link) : undefined;
     await page.exposeFunction("openedCamera", () => state.camera++);
     await page.addInitScript(() => {
       const notify = (window as unknown as {openedCamera(): void}).openedCamera;
@@ -99,16 +107,19 @@ function checkout(publicPhase: "review" | "expired" | "preparing" = "review") {
       if (/\/(?:reserve|payment-review)\//.test(path) && !host) expect(req.headers()["x-live-payer"]).toBe("1");
       if (path === "/api/live/setup/reserve/" + invite) {
         expect(method).toBe("POST");
-        if (state.reserved) return json({}, 409);
+        const by = payerOf(req, "live-invite/" + invite);
+        if (!by) return json({ error: "session_required" }, 401);
+        if (state.reserved && reservedBy !== by) return json({ error: "live_reservation_unavailable" }, 409);
         state.reserved = true;
+        reservedBy = by;
         return json({ reserved: true });
       }
       if (path.startsWith("/api/live/payer/")) {
         const [, link, action] = /^\/api\/live\/payer\/(live-(?:invite|payment)\/[a-f0-9]{64})(?:\/(\w+(?:-\w+)?))?$/.exec(path)!;
         const body = () => req.postDataJSON() as Record<string, string>;
         if (!action) {
-          const signedIn = role === "payer" || role === "other" ? payer : payers.get(link!);
-          return signedIn ? json({ payer: signedIn, csrf: "fixture-csrf", title: "Evening session" }) : json({ error: "session_required" }, 401);
+          const by = signedIn(link!);
+          return by ? json({ payer: by, csrf: "fixture-csrf", title: "Evening session" }) : json({ error: "session_required" }, 401);
         }
         if (action === "challenge") {
           challenges.set(link!, body().address!.toLowerCase());
@@ -130,13 +141,17 @@ function checkout(publicPhase: "review" | "expired" | "preparing" = "review") {
       }
       if (path === "/api/live/payment-review/" + handle) {
         expect(method).toBe("GET");
-        if (role !== "payer" && !asWallet(req)) return json({}, 404);
+        const by = payerOf(req, "live-payment/" + handle);
+        if (!by) return json({ error: "session_required" }, 401);
+        if (by !== payer) return json({ error: "live_payment_not_found" }, 404);
         return json({ handle, chainId: 100, funding: { ...terms, transactions: [], phase: "review",
           review: state.drift ? { ...review, owner: payer } : review } });
       }
       if (path === "/api/live/payment-confirmation/" + handle) {
         expect(method).toBe("POST");
-        if (!host && role !== "payer" && !asWallet(req)) return json({}, 404);
+        const by = payerOf(req, "live-payment/" + handle);
+        if (!host && !by) return json({ error: "session_required" }, 401);
+        if (!host && by !== payer) return json({ error: "live_payment_not_found" }, 404);
         if (state.expired) return json({ handle, chainId: 100, phase: "expired" });
         if (!state.paid && !state.ready) return json({ handle, chainId: 100, phase: "waiting" });
         return json({ handle, chainId: 100, phase: state.ready ? "ready" : "preparing",
@@ -798,7 +813,8 @@ test("a MOSS host invites, and an ordinary wallet in the same browser signs in, 
   await expect(page.getByText("You can go live now.")).toBeVisible({timeout: 15_000});
   await expect(button(page, "Open camera")).toBeVisible();
   expect(hostCsrf).toBe("fixture-csrf");
-  expect(asked.filter(call => call.startsWith("host") && /reserve\//.test(call))).toEqual([]);
+  // The host's page reserves nothing and asks for no order to sign.
+  expect(asked.filter(call => call.startsWith("host") && /\/(?:reserve|payment-review)\//.test(call))).toEqual([]);
 });
 
 test("a payer without a wallet, and one who declines, are told so in English and Arabic", async ({page}) => {

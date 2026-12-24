@@ -46,7 +46,7 @@ async function order(...phases: Phase[]) {
       contractAddress: postage, expiresAtMs, phase: "review", transactions: [],
     } });
     // The order is read once before Pay is offered. It is not a payment check.
-    if (path.startsWith("/api/live/payment-review/")) return Response.json({
+    if (path.startsWith("/api/live/payment-review/") && new Headers(init?.headers).get("x-live-payer") === "1") return Response.json({
       handle: path.split("/").at(-1), chainId: 100, funding: {
         method: "contract", network: "Gnosis", community, amountDisplay: "6.0744323762749440 xBZZ",
         contractAddress: postage, expiresAtMs, phase: "review", transactions: [], review: { ...review, payer: who() },
@@ -71,7 +71,7 @@ async function order(...phases: Phase[]) {
   const [who, setWho] = createSignal(payer), [link, setLink] = createSignal(handle);
   const lifetime = new AbortController(), ready = vi.fn(), released = vi.fn();
   const host = document.body.appendChild(document.createElement("div"));
-  const client = liveCheckout(current, lifetime.signal);
+  const client = liveCheckout(current, lifetime.signal, true);
   dispose = render(() => <LiveOrder handle={link()} community={community} client={client}
     payer={who()} current={current} ready={ready} released={released} leave={() => {}} />, host);
   const button = (label: string) => [...host.querySelectorAll("button")].find(b => b.textContent?.trim() === label);

@@ -237,12 +237,13 @@ export function LiveOrder(props: {
   }
   onSettled(() => { void read(); });
 
-  // One payer for one order and account, whatever its status becomes.
+  // One payer for one order and account, whatever its status becomes. The host's
+  // page pays nothing: it asks for no order to sign and reads no wallet.
   const terms = createMemo(() => loaded()?.value);
   const account = createMemo(() => props.payer?.toLowerCase());
   const payer = createMemo<StoragePayer | undefined>(() => {
     const value = terms(), address = account();
-    if (!value || !address || replaced()) return;
+    if (!value || !address || replaced() || props.share) return;
     return untrack(() => createStoragePayer({
       handle: props.handle, terms: value.funding, client: props.client, payer: address, current: props.current,
       canPay: () => !!view()?.canPay,
@@ -386,7 +387,7 @@ export function LiveOrder(props: {
     switch (step.kind) {
       case "looking": return step.again ? { mark: "waiting", title: "Checking your payment", detail: youCanLeave } : price(value, { label: "Pay" });
       case "ready": return price(value, { label: "Pay", press: () => void current.pay() });
-      case "elsewhere": return props.share ? price(value) : notFound({ label: "Check again", press: current.again });
+      case "elsewhere": return notFound({ label: "Check again", press: current.again });
       case "working":
         if (step.on === "payment") return { mark: "waiting", title: "Checking your payment", detail: youCanLeave };
         if (step.on === "price") return { mark: "waiting", title: "Getting the price", detail: step.asked ? undefined : "Nothing was sent." };
@@ -460,11 +461,7 @@ export function LiveOrder(props: {
     return view()?.tx ?? (view()?.open && step?.kind === "approval" ? step.hash : undefined);
   };
   /** The link can still be sent while nobody has begun to pay. */
-  const shares = () => {
-    const step = payer()?.step();
-    return !!props.share && !!view()?.open && step?.kind !== "working" && step?.kind !== "approval" &&
-      !(step?.kind === "problem" && step.about.sent);
-  };
+  const shares = () => !!props.share && !!view()?.open;
   /** This wallet cannot pay the order, and nothing was sent from it. */
   const wrongWallet = () => {
     const step = payer()?.step(), now = view();
