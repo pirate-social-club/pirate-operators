@@ -26,7 +26,9 @@
  * 9. a stop by hand within the same second is taken for a crash;
  * 10. a service that is stopped while the chain stalls keeps its lease until
  *    systemd kills it, and an upgrade then refuses;
- * 11. after a stop by hand and a start by hand nobody watches it any more. */
+ * 11. a start on a chain that stays too old ends with 0, so systemd does not
+ *    start the service again;
+ * 12. after a stop by hand and a start by hand nobody watches it any more. */
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
@@ -267,8 +269,9 @@ test("a service and key agent killed with SIGKILL start again", {
     publisherKeyFile: join(f.dirs.secrets, "publisher.key"),
   });
   const { socket: keySocket, web2SigningDirectory } = agent.configuration;
-  // The chain, which can accept a question and never answer it.
-  let stalled = false;
+  // The chain, which can accept a question and never answer it, or answer with
+  // a safe block from an hour ago.
+  let stalled = false, stale = false, staleAnswers = 0;
   const unanswered: ServerResponse[] = [];
   const chain = createHttpServer(async (request, response) => {
     const chunks: Buffer[] = [];
@@ -278,7 +281,16 @@ test("a service and key agent killed with SIGKILL start again", {
       const answer = await fetch(backend.rpcTransportUrl, {
         method: "POST", headers: { "content-type": "application/json" }, body: Buffer.concat(chunks),
       });
-      response.writeHead(answer.status, { "content-type": "application/json" }).end(await answer.text());
+      let text = await answer.text();
+      if (stale) {
+        const body = JSON.parse(text);
+        if (body.result?.timestamp) {
+          body.result.timestamp = "0x" + (Number(body.result.timestamp) - 3600).toString(16);
+          staleAnswers++;
+          text = JSON.stringify(body);
+        }
+      }
+      response.writeHead(answer.status, { "content-type": "application/json" }).end(text);
     } catch {
       response.destroy();
     }
@@ -640,6 +652,36 @@ test("a service and key agent killed with SIGKILL start again", {
       await staysStopped(before.starts);
       await rm(guard);
       await startedAgain(before);
+      await assertServing(serving);
+    });
+    await t.test("a start on a chain that stays too old ends with an error, and the next one serves", async () => {
+      assert(serving);
+      serving.kill("SIGTERM");
+      assert(await exited(serving, STOP_BUDGET_MS));
+      stale = true;
+      // The wait takes ten minutes. The loader moves the service's clock on when told to.
+      const refused = spawn(process.execPath, ["--import", LOADER, SERVICE, f.serviceConfigurationFile], {
+        env: { HOME: process.env.HOME, PATH: process.env.PATH ?? "/usr/bin:/bin", TZ: "UTC" },
+        stdio: ["ignore", "ignore", "pipe"],
+      });
+      started.push(refused);
+      let stderr = "";
+      refused.stderr.setEncoding("utf8").on("data", (text: string) => { stderr += text; });
+      const deadline = Date.now() + START_BUDGET_MS;
+      while (staleAnswers === 0) {
+        assert(running(refused) && Date.now() < deadline, "the service did not read the chain\n" + stderr.slice(-3000));
+        await delay(50);
+      }
+      while (running(refused)) {
+        assert(Date.now() < deadline, "the service still waits\n" + stderr.slice(-3000));
+        refused.kill("SIGUSR2");
+        await delay(3000);
+      }
+      assert.match(stderr, /Waiting for network confirmation; service will retry startup\.\n/);
+      assert.equal(refused.exitCode, 1);
+      await assert.rejects(lstat(lockFile), { code: "ENOENT" });
+      stale = false;
+      serving = await startService(f, started);
       await assertServing(serving);
     });
     for (const server of servers) server.close();
