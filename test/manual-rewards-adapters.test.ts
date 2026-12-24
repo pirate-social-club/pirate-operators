@@ -112,7 +112,8 @@ test("a cancelled or rejected scan frees a new code at once, but a silent provid
       // Finished, but not readable as a proof for this request.
       { status: "completed", response: encrypt("{}", Buffer.alloc(32, 1)) },
     ]) {
-      f.setNow(f.now() + 2_000);
+      // A minute apart, as an account that scans again and again has to wait.
+      f.setNow(f.now() + 60_000);
       answer = () => Response.json(ended);
       const view = await claims.readIntent(singer, intent.intent_id);
       assert.equal(view.state, "expired");
