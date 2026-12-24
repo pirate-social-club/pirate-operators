@@ -6,6 +6,7 @@ import { publisherNonce } from "../packages/community/publisher-nonce.ts";
 import type { VideoOperation } from "../packages/community-media/contracts.ts";
 import { MediaRepository } from "../packages/community-media/repository.ts";
 import { OUTDATED_SONG, postTables, receiptOf, settle, stored, type StoredPost } from "./outdated-publisher-nonce.ts";
+import { loseFiles } from "./replaced-posts.ts";
 
 /** Ends a song whose nonce another post took before the song was sent. */
 export const NONCE_TAKEN = "publication_nonce_taken";
@@ -13,8 +14,14 @@ export const NONCE_TAKEN = "publication_nonce_taken";
 /** Two posts can be signed for one nonce, and the first to claim it keeps it.
  * The other was never sent and can never be: a song may be posted again by its
  * author, and a video of an earlier configuration ends. A video of the present
- * one is signed again in its own run. Reads only the database unless there is one. */
-export async function endUnsentPosts(ports: PostingPorts, clock = Date.now) {
+ * one is signed again in its own run. A song that has claimed no nonce yet, and
+ * whose files are gone for good, ends as well: it is never sent. Reads only the
+ * database unless there is one. */
+export async function endUnsentPosts(
+  ports: PostingPorts,
+  clock = Date.now,
+  filesLost: (jobId: string) => Promise<boolean> = async () => false,
+) {
   const { client, config } = ports, { communityId, configurationRevision } = config,
     db = ports.db.withSession("first-primary"),
     posts = [...(await db
@@ -48,9 +55,18 @@ export async function endUnsentPosts(ports: PostingPorts, clock = Date.now) {
       // Only a guarded post claims its nonce before it is sent.
       if (!tx.guarded) continue;
       const owner = await publisherNonce(db, tx.from as Address, tx.nonce).owner();
-      if (!owner || owner === tx.hash) continue;
+      if (owner === tx.hash) continue;
+      const lost = !owner && post.kind === "song" && tx.revision === BigInt(configurationRevision) && await filesLost(post.id);
+      if (!owner && !lost) continue;
+      if (lost) {
+        // Its own run could still claim the nonce. With its lease, none does.
+        const { meta } = await ports.db
+          .prepare("UPDATE publication_jobs SET lease_token=?,lease_until=? WHERE job_id=? AND lease_until<=? AND phase IN ('publication','uncertain')")
+          .bind("files-lost:" + post.operation_id, clock() + 60_000, post.id, clock()).run();
+        if (meta.changes !== 1 || await publisherNonce(db, tx.from as Address, tx.nonce).owner()) continue;
+      }
       const head = await verifiedPostsHead(client, ports.profile, config);
-      if ((await client.getTransactionCount({ address: tx.from, blockNumber: head })) <= tx.nonce) continue;
+      if (!lost && (await client.getTransactionCount({ address: tx.from, blockNumber: head })) <= tx.nonce) continue;
       // Any sight of it would contradict the claim.
       if (await receiptOf(ports, tx.hash)) continue;
       const seen = await client.getTransaction({ hash: tx.hash }).then(() => true, (error: unknown) => {
@@ -59,7 +75,12 @@ export async function endUnsentPosts(ports: PostingPorts, clock = Date.now) {
       });
       if (seen) continue;
       await settle(post, tx, ports, 0n);
-      const now = clock(), code = tx.revision < BigInt(configurationRevision) ? OUTDATED_SONG : NONCE_TAKEN;
+      const now = clock();
+      if (lost) {
+        await loseFiles(post, ports, tx.hash, tx.nonce, now);
+        continue;
+      }
+      const code = tx.revision < BigInt(configurationRevision) ? OUTDATED_SONG : NONCE_TAKEN;
       if (post.kind === "song") {
         const result = canonical({ kind: "rejected", code, providerId: tx.hash, value: { transactionHash: tx.hash, cost: "0" } });
         await ports.db.batch([

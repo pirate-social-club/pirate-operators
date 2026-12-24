@@ -305,6 +305,8 @@ import {
 } from "../packages/community/owner-policy.ts";
 import { requireAuthorizedOwner } from "../packages/community/owner-authorization.ts";
 import { installedPermissionValid } from "../packages/community/publication-permission.ts";
+import { publicationInput } from "../packages/community/publication-input.ts";
+import { releasePin } from "../packages/community/publication-release.ts";
 import { confirmedRewardTimestamp } from "./reward-close-clock.ts";
 import { requireCuratedOwner } from "../packages/community/curated-amendment.ts";
 import {
@@ -3860,7 +3862,10 @@ async function maintainWeb2Community(
   const nonces =
     env.OWNER_GRANT_JSON && env.OWNER_AUTHORIZATION_JSON
       ? await run("lost_posts", async () => {
-          const { posting } = firstSongRuntime(env, config, freshAuthority(ports, deployment), deployment),
+          const { posting, release } = firstSongRuntime(env, config, freshAuthority(ports, deployment), deployment),
+            // Without an answer nothing is decided, and the next tick asks again.
+            filesLost = async (jobId: string) => !!release.communityStorage && !!release.ownerGrant &&
+              (await releasePin(await publicationInput(env.DB, env.MEDIA, jobId, config), release, "audio", "reconcile")).kind === "rejected",
             clock = env.CLOCK_NOW ?? ports.now,
             history = ports.publicReads?.configurationHistory,
             danceVerifier = env.DANCE_PRIVATE_V2_SOURCE_JSON
@@ -3868,8 +3873,8 @@ async function maintainWeb2Community(
               : undefined;
           const errors: unknown[] = [];
           for (const work of [
-            () => restoreReplacedPosts(posting, { clock, history, danceVerifier, transport: ports.publicReads?.transport }),
-            () => endUnsentPosts(posting, clock),
+            () => restoreReplacedPosts(posting, { clock, history, danceVerifier, filesLost, transport: ports.publicReads?.transport }),
+            () => endUnsentPosts(posting, clock, filesLost),
             () => freeOutdatedNonce(posting, { clock, history, danceVerifier }),
           ])
             await work().catch((error: unknown) => errors.push(error));
