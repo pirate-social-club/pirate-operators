@@ -329,7 +329,7 @@ export async function acquireWeb2ServiceControl(
         proof = await assertDeadServiceLock({ directory, installationId, lock: prior, holder,
           ownerKind: bootOwner!, bootId: bootId! });
         if (reclaimService.maintenanceDirectory !== null)
-          await assertStartAllowed(reclaimService.maintenanceDirectory);
+          await assertStartAllowed(reclaimService.maintenanceDirectory, { returning: true });
       } else {
         assert(
           prior.schema === "pirate.web2-service-control/1" &&

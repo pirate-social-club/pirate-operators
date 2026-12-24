@@ -1,15 +1,18 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { placeCommunityReturn } from "../deploy/linux/community-return-files.ts";
+import { assertStartAllowed } from "../deploy/linux/maintenance-guard.ts";
 import { settleCommunity, settleOperator, settleTelegram } from "../deploy/linux/community-return-settle.ts";
 
 const NOW = 1_800_000_000_000;
 const migration = (name: string) => readFile(`apps/community-wizard/infra/migrations/${name}`, "utf8");
 async function folder(t: { after(done: () => Promise<void>): void }) {
-  const path = await mkdtemp(join(tmpdir(), "community-return-"));
+  const path = await mkdtemp(join(await realpath(tmpdir()), "community-return-"));
   t.after(() => rm(path, { recursive: true, force: true }));
   return path;
 }
@@ -112,4 +115,83 @@ test("the operator's next transaction number never goes back", async (t) => {
   assert.equal(settleOperator(file, 7), false); assert.equal(next(), "9");
   assert.equal(settleOperator(file, 12), true); assert.equal(next(), "12");
   assert.throws(() => settleOperator(file, -1), /community_return_nonce_invalid/);
+});
+
+// Ways to fail: records of the old machine are taken for current ones; a site can
+// start half placed; a cut run cannot go on; another copy or a used server gets in;
+// the owner cannot open the Wizard after a power cut; the old storage token stays.
+test("a copy is put on a fresh server, blocked until it is finished, with a new storage token", async (t) => {
+  const top = await folder(t), at = (...path: string[]) => join(top, ...path);
+  const put = async (path: string, text: string) => {
+    await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+    await writeFile(path, text, { mode: 0o600 });
+  };
+  const journal = { schema: "pirate.web2-wizard-original/1", revision: 4, phase: "running", pending: "install", request: { name: "x" },
+    enrollment: { operations: [{ kind: "registration", state: "consumed" }] }, installDraft: {}, installPlan: {},
+    installationCommitment: {}, observation: {}, installationReselection: null };
+  const back = {
+    "state/data/db/x/community.sqlite": "database", "state/data/objects/media/blobs/0a1b": "song", "state/inputs/publisher.hex": "publisher",
+    "state/wizard/telegram-bot/state.json": "{}", "keys/issuer/issuer-ed25519.pkcs8.der": "issuer", "keys/roles/channel.bin": "channel",
+  };
+  const old = {
+    "state/plans/web2-original.json": "{}", "state/plans/web2-start-intent.json": "{}", "state/admission/web2-host-admission.json": "{}",
+    "state/service/web2-local-installation.json": "{}", "state/service/service-secrets/backend.json": "{}",
+    "state/data/readiness/web2-initialize-receipt.json": "{}", "keys/signed/bootstrap.json": "{}", "setup/public/layout.json": "{}",
+  };
+  const saved = { schema: "pirate.web2-host-identities/1", hostname: "community.example", swarmTokenSha256: "0".repeat(64) };
+  for (const [path, text] of Object.entries({ ...back, ...old, "state/wizard/web2-wizard-original.json": JSON.stringify(journal),
+    "setup/public/identities.json": JSON.stringify(saved) })) await put(at("opened", path), text);
+  const fresh = async (name: string) => {
+    for (const path of ["state/maintenance", "state/data/db", "state/plans", "state/wizard", "state/service", "state/inputs", "keys", "setup/public"])
+      await mkdir(at(name, path), { recursive: true, mode: 0o700 });
+    return { opened: at("opened"), copySha256: "a".repeat(64), state: at(name, "state"), keys: at(name, "keys"), setup: at(name, "setup") };
+  };
+  const target = await fresh("new"), text = (path: string) => readFile(at("new", path), "utf8");
+
+  const used = await fresh("used");
+  await put(at("used/state/plans/web2-original.json"), "another site");
+  await assert.rejects(placeCommunityReturn(used), /community_return_server_in_use/);
+  await assert.rejects(readFile(at("used/state/maintenance/maintenance-guard.json")), { code: "ENOENT" });
+
+  // Cut in the middle: a folder stands where a key must go.
+  await mkdir(at("new/keys/roles/channel.bin"), { recursive: true, mode: 0o700 });
+  await assert.rejects(placeCommunityReturn(target), { code: "EISDIR" });
+  await assert.rejects(text("setup/public/identities.json"), { code: "ENOENT" });
+  const blocked = async () => {
+    await assert.rejects(assertStartAllowed(at("new/state/maintenance")), /deployment_in_maintenance/);
+    await assertStartAllowed(at("new/state/maintenance"), { returning: true });
+  };
+  await blocked();
+  await assert.rejects(placeCommunityReturn({ ...target, copySha256: "b".repeat(64) }), /community_return_server_in_use/);
+  await rm(at("new/keys/roles/channel.bin"), { recursive: true });
+  const token = await text("state/inputs/swarm-auth.txt").catch(() => undefined);
+
+  const result = await placeCommunityReturn(target);
+  for (const [path, value] of Object.entries(back)) {
+    assert.equal(await text(path), value);
+    assert.equal((await stat(at("new", path))).mode & 0o777, 0o600);
+  }
+  assert.deepEqual(result.kept, Object.keys(old).sort((a, b) =>
+    ["state", "keys", "setup"].indexOf(a.split("/")[0]!) - ["state", "keys", "setup"].indexOf(b.split("/")[0]!) || (a < b ? -1 : 1)));
+  for (const path of Object.keys(old)) {
+    await assert.rejects(text(path), { code: "ENOENT" }, path);
+    assert.equal(await text("state/returned/" + path), "{}");
+  }
+  assert.deepEqual(JSON.parse(await text("state/wizard/web2-wizard-original.json")), { ...journal, revision: 5, phase: "registered",
+    pending: null, installDraft: null, installPlan: null, installationCommitment: null, observation: null });
+  const made = await text("state/inputs/swarm-auth.txt");
+  assert.match(made, /^[a-f0-9]{64}$/);
+  if (token !== undefined) assert.equal(made, token);
+  assert.deepEqual(JSON.parse(await text("setup/public/identities.json")),
+    { ...saved, swarmTokenSha256: createHash("sha256").update(made).digest("hex") });
+  await blocked();
+
+  // Again, after the site changed what was placed: nothing is put back.
+  await put(at("new/state/data/db/x/community.sqlite"), "newer");
+  assert.deepEqual(await placeCommunityReturn(target), result);
+  assert.equal(await text("state/data/db/x/community.sqlite"), "newer");
+  await assert.rejects(placeCommunityReturn({ ...target, copySha256: "b".repeat(64) }), /community_return_other_copy/);
+
+  await put(at("opened/state/plans/web2-renewal-promotion.json"), "{}");
+  await assert.rejects(placeCommunityReturn(await fresh("renewed")), /community_return_after_renewal_unsupported/);
 });
