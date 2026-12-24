@@ -1,0 +1,19 @@
+name: probe-live-start
+on:
+  push:
+    branches: ["probe/live-start-*"]
+permissions:
+  contents: read
+jobs:
+  roottypes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npm ci --ignore-scripts --prefix apps/web
+      - run: npm run typecheck
