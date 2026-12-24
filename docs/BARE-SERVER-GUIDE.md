@@ -1254,7 +1254,7 @@ The owner does this in the browser, except where another role is named.
 6. Once both records resolve, choose Check. Afterwards remove only the TXT record.
 7. When the check succeeds, the page returns to Domains and shows your domain. Choose Continue there. In “Connect speech”, paste the ElevenLabs key and choose Save. It needs the Speech to Text, Forced Alignment and User read permissions.
 
-   Both key checks together took 5 seconds in the recorded run. If one shows no result after 2 minutes, choose “Check again” or “Check saved key” once. Do not paste a key again before that. The storage check proves access to the pin list only. The first song proves a real upload. To replace a key once the site runs, [open the setup page again](#open-the-setup-page-again) and choose Replace on Status. Use a key of the same bucket: the running site accepts one of another bucket without a warning, and then cannot remove earlier files or renew the page of its ENS name.
+   Both key checks together took 5 seconds in the recorded run. If one shows no result after 2 minutes, choose “Check again” once. Do not paste a key again before that. The storage check proves access to the pin list only. The first song proves a real upload. To replace a key once the site runs, [open the setup page again](#open-the-setup-page-again) and choose Replace on Status. Use a key of the same bucket: the running site accepts one of another bucket without a warning, and then cannot remove earlier files or renew the page of its ENS name.
 
 8. Before Connect wallet, the administrator repeats the server checks for lifetimes, signing, enrollment, the chain and DNS. Leave the owner’s session in the paired browser. Never copy or send a session cookie.
 
@@ -1709,7 +1709,7 @@ It prints the same seal digest and `"admitted":false`. Allow a few minutes. The 
 
 The page attaches publishing by itself. On a site with songs only the application then restarts, which took about a minute, and the page goes to its last page. Any other site goes straight to the fourth approval without a restart. The site stays open, but nobody can post until the restart of approval 4.
 
-### Approval 4, “Turn on Study, Karaoke, and Dance”
+### Approval 4, “Turn on Study, Karaoke and Dance”
 
 A site with songs only skips this section and continues at [Attach and check health](#attach-and-check-health).
 

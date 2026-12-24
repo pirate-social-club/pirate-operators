@@ -7,9 +7,12 @@ import { createContext, createEffect, createSignal, For, Show, useContext, type 
 import {
   Button,
   IconArrowLeft,
+  IconCaretRight,
   IconCheck,
   IconCheckCircle,
   IconCopy,
+  IconGlobe,
+  IconPlus,
   PirateBrandMark,
   TextField,
   TextFieldErrorMessage,
@@ -356,6 +359,8 @@ export interface SetupRowProps {
   addLabel: string;
   /** Text of Add when it is not the first time, such as "Replace". */
   addText?: string;
+  /** Add is a plus. `addLabel` still names it. */
+  addIcon?: boolean;
   /** The value does not work yet, and why: shown in place of the tick. */
   problem?: string;
   /** Connected without a value to show: the tick joins the button. */
@@ -391,8 +396,16 @@ export function SetupRow(props: SetupRowProps) {
       <Show
         when={props.value}
         fallback={
-          <Button aria-label={props.addLabel} onClick={props.onAdd} size="sm" variant="outline">
-            {props.addText ?? "Add"}
+          <Button
+            aria-label={props.addLabel}
+            class={props.addIcon ? "shrink-0" : undefined}
+            onClick={props.onAdd}
+            size={props.addIcon ? "icon" : "sm"}
+            variant="outline"
+          >
+            <Show when={props.addIcon} fallback={props.addText ?? "Add"}>
+              <IconPlus class="size-5" />
+            </Show>
           </Button>
         }
       >
@@ -407,6 +420,38 @@ export function SetupRow(props: SetupRowProps) {
         <IconCheckCircle aria-label="Connected" aria-hidden="false" class="size-6 shrink-0 text-success" role="img" />
       </Show>
     </div>
+  );
+}
+
+/** A Handshake or ENS name on Status. The whole row opens it. */
+export function NameRow(props: {
+  /** Names the row, such as "ENS name". */
+  label: string;
+  name: string;
+  /** What is wrong. Omit it when nothing is known to be. */
+  problem?: string;
+  /** Accessible name of the row's button. */
+  openLabel: string;
+  onOpen?: () => void;
+}) {
+  return (
+    <section
+      aria-label={props.label}
+      class="relative flex items-center gap-4 rounded-2xl border border-border px-5 py-4 hover:bg-muted/60"
+    >
+      <span aria-hidden="true" class="flex size-10 shrink-0 items-center justify-center rounded-lg bg-secondary">
+        <IconGlobe class="size-[22px]" />
+      </span>
+      <p class="min-w-0 flex-1 text-base font-semibold leading-6 [overflow-wrap:anywhere]">{props.name}</p>
+      <Show when={props.problem}>{(problem) => <span class="shrink-0 text-sm text-warning">{problem()}</span>}</Show>
+      <IconCaretRight aria-hidden="true" class="size-5 shrink-0 text-muted-foreground rtl:rotate-180" />
+      <button
+        aria-label={props.openLabel}
+        class="absolute inset-0 cursor-pointer rounded-2xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        onClick={() => props.onOpen?.()}
+        type="button"
+      />
+    </section>
   );
 }
 

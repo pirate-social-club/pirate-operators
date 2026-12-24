@@ -36,8 +36,10 @@ for (const issue of ["storage", "speech", "home", "resume"] as const)
       if (issue === "home")
         await expect(page.getByText(/This server doesn’t match its signed installation/)).toBeVisible();
       else {
-        const check = button(issue === "speech" ? "Check saved key" : "Check again");
+        const check = button("Check again");
         await expect(check).toBeVisible();
+        // The saved key was not refused, so checking it is the only press until a new one is typed.
+        if (issue === "speech") await expect(button("Save")).toHaveCount(0);
         await expect(button("Approve")).toHaveCount(0);
         await check.click();
         await expect(page.getByRole("heading", { name: "Register your community" })).toBeVisible();

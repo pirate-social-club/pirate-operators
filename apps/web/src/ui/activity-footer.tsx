@@ -42,7 +42,7 @@ export function ActivityFooter(props: ActivityFooterProps) {
         <Show when={props.primaryLabel}>
         <div class={cn("mx-auto grid w-full max-w-[640px] gap-3", props.secondaryLabel && (props.results ? "grid-cols-2" : "sm:grid-cols-2"))}>
           <Show when={props.results && props.secondaryLabel}>
-            <Button class="h-13 w-full" disabled={props.secondaryDisabled} leadingIcon={props.secondaryIcon} loading={props.secondaryLoading} onClick={props.onSecondaryAction} size="lg" variant="secondary">
+            <Button class="h-13 w-full" disabled={props.secondaryDisabled} leadingIcon={props.secondaryIcon} loading={props.secondaryLoading} onClick={props.onSecondaryAction} size="lg" variant="outline">
               {props.secondaryLabel}
             </Button>
           </Show>
@@ -68,7 +68,7 @@ export function ActivityFooter(props: ActivityFooterProps) {
               loading={props.secondaryLoading}
               onClick={props.onSecondaryAction}
               size="lg"
-              variant="secondary"
+              variant="outline"
             >
               {props.secondaryLabel}
             </Button>

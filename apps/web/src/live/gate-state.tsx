@@ -10,7 +10,7 @@ const HEADINGS: Record<PersonalPage, { title: string; path: string; inHeader?: b
   profile: { title: "Profile", path: "/me", inHeader: true },
   settings: { title: "Settings", path: "/settings", back: "#/account" },
   notifications: { title: "Notifications", path: "/notifications" },
-  post: { title: "Post a song", path: "/publish" },
+  post: { title: "New post", path: "/publish" },
 };
 
 export function GateState(props: {
