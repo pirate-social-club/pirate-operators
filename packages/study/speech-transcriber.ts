@@ -1,4 +1,5 @@
 // Adapted from pinned api-next study-spoken-audio.ts; see source handoff.
+import { SPEECH_UNSENT_HEADER } from "../alignment/speech-proxy.ts";
 import {
   readElevenLabsRefusal,
   type ElevenLabsRefusal,
@@ -42,12 +43,16 @@ export class StudySpeechError extends Error {
   readonly outcome: "known_failed" | "unknown";
   /** What ElevenLabs answered, for operators. Members see only `code`. */
   readonly provider?: ElevenLabsRefusal;
+  /** The host's speech service said that nothing reached ElevenLabs. */
+  readonly unsent: boolean;
   constructor(
     code: string,
     outcome: "known_failed" | "unknown" = "unknown",
     provider?: ElevenLabsRefusal,
+    unsent = false,
   ) {
     super(code);
+    this.unsent = unsent;
     this.code = code;
     this.outcome = outcome;
     if (provider) this.provider = provider;
@@ -85,7 +90,13 @@ export function makeStudySpeechServiceTranscriber(
     async (input, init) => {
       const headers = new Headers(init?.headers);
       headers.delete("xi-api-key");
-      return service.fetch(input, { ...init, headers });
+      const response = await service.fetch(input, { ...init, headers });
+      // Only this private service may say so. It costs no speech unit.
+      if (!response.ok && response.headers.get(SPEECH_UNSENT_HEADER) === "true") {
+        await response.body?.cancel().catch(() => {});
+        throw new StudySpeechError("speech_unavailable", "known_failed", undefined, true);
+      }
+      return response;
     },
     timeoutMs,
   );

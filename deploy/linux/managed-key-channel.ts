@@ -4,7 +4,8 @@ import {verifyWeb2PlanForSigning, type RegisteredPlanPolicy} from "./web2-plan-s
 import assert from "node:assert/strict";
 import {createHmac, randomBytes, timingSafeEqual} from "node:crypto";
 import {connect, createServer, type Socket} from "node:net";
-import {lstat, chmod} from "node:fs/promises";
+import {lstat, chmod, readdir, unlink} from "node:fs/promises";
+import {setTimeout as pause} from "node:timers/promises";
 import {dirname, join} from "node:path";
 import {privateFile, privateDirectory, createJSON, hash, writePrivateFileOnce, type OperationLease} from "./backend-state.ts";
 import {canonicalDigest, canonicalPublicKeyIdentity, readPrivateJSON, signRecord, verifyRecord, type SignedRecord, type TrustAnchor} from "./installed-records.ts";
@@ -25,6 +26,29 @@ export const MANAGED_KEY_CHANNEL_TIMEOUT_MS = 60_000;
  * aborts them and waits for a write that has already begun. The sum stays well
  * under the 90 seconds after which systemd kills the unit. */
 export const MANAGED_KEY_AGENT_STOP_MS = { finish: 30_000, abort: 10_000 } as const;
+/** The used- file of a request number is kept this much longer than the number
+ * is valid, so a clock that is set back by less brings no number back. */
+const USED_NUMBER_KEPT_MS = 24*60*60_000, USED_NUMBER_SWEEP_MS = 60*60_000;
+/** How long a caller that has sent nothing yet waits for the key service, for
+ * example while its unit restarts. Speech callers give up after 20 seconds. */
+export const KEY_SERVICE_WAIT_MS = 10_000;
+/** The key service is away or closed the connection. It gave no key. */
+export const keyServiceAway=(error:unknown)=>
+  ["ENOENT","ECONNREFUSED","ECONNRESET","EPIPE"].includes(String((error as NodeJS.ErrnoException)?.code)) ||
+  ["key_channel_incomplete","key_agent_changed"].includes((error as Error)?.message);
+/** Repeat `attempt` for a short time while the key service is away. `began`
+ * says whether the attempt had its key: what follows is never repeated. While
+ * `patient` says no, the attempt is made once and not repeated. */
+export async function waitForKeyService<T>(attempt:()=>Promise<T>,began:()=>boolean,patient=()=>true):Promise<T> {
+  const until=performance.now()+KEY_SERVICE_WAIT_MS;
+  for(let wait=100;;wait=Math.min(2*wait,1_000)) {
+    try {return await attempt();}
+    catch(error) {
+      if(began() || !patient() || !keyServiceAway(error) || performance.now()+wait>until)throw error;
+    }
+    await pause(wait);
+  }
+}
 export interface ManagedKeyChannelClock {
   now?: () => number;
   setTimeout?: (callback: () => void, ms: number) => unknown;
@@ -268,7 +292,9 @@ export async function startManagedKeyAgent(input:{
       }
     }
   }
-  const key=Buffer.from(input.authenticationKey),nonces=new Set<string>();
+  const key=Buffer.from(input.authenticationKey);
+  /** Used request numbers and when each request expires. */
+  const nonces=new Map<string,number>();
   const stop=new AbortController(),connections=new Set<Socket>(),arriving=new Set<Socket>(),requests=new Set<Promise<void>>();
   let closing=false;
   /** Checked right before each key read, signature, write and answer. */
@@ -283,12 +309,27 @@ export async function startManagedKeyAgent(input:{
       requests.add(request);
     }).catch(()=>socket.destroy());
   });
+  let nextSweep=0;
+  /** Delete the files of numbers that expired long ago. It never refuses a request. */
+  async function sweepUsedNumbers() {
+    const before=now()-MANAGED_KEY_CHANNEL_TIMEOUT_MS-USED_NUMBER_KEPT_MS;
+    for(const name of await readdir(input.directory)) {
+      if(closing)return;
+      if(!/^used-[0-9a-f]{64}\.json$/.test(name))continue;
+      const path=join(input.directory,name);
+      // The file is written when its request arrives.
+      if((await lstat(path)).mtimeMs<before)await unlink(path);
+    }
+  }
   async function serve(socket:Socket,packet:any) {
-    await input.lease.assertHeld();const r=packet.request;
+    await input.lease.assertHeld();const r=packet.request,at=now();
     assert(authentic(packet.mac,mac(key,r)) && r.installationId===input.installationId &&
-      r.expiresAt>=now() && r.expiresAt<=now()+MANAGED_KEY_CHANNEL_TIMEOUT_MS && /^[a-f0-9]{48}$/.test(r.nonce) &&
+      r.expiresAt>=at && r.expiresAt<=at+MANAGED_KEY_CHANNEL_TIMEOUT_MS && /^[a-f0-9]{48}$/.test(r.nonce) &&
       !nonces.has(r.nonce),"key_agent_request_denied");
-    assert(nonces.size<10000,"key_agent_session_limit");nonces.add(r.nonce);proceed();
+    // An expired number is refused by its time above, and by its used- file if
+    // the clock is set back by less than a day. So only numbers that are still valid count.
+    for(const [nonce,expiresAt] of nonces)if(expiresAt<at)nonces.delete(nonce);
+    assert(nonces.size<10000,"key_agent_session_limit");nonces.set(r.nonce,r.expiresAt);proceed();
     await createJSON(input.directory,"used-"+hash(r.nonce),{installationId:r.installationId,nonce:r.nonce,expiresAt:r.expiresAt});
     let value:unknown;
     if(r.action==="attach") {
@@ -413,6 +454,11 @@ export async function startManagedKeyAgent(input:{
     }
     const response={requestNonce:r.nonce,installationId:input.installationId,expiresAt:r.expiresAt,value};
     proceed();socket.end(JSON.stringify({...response,mac:mac(key,response)})+"\n");
+    if(now()>=nextSweep) {
+      nextSweep=now()+USED_NUMBER_SWEEP_MS;
+      const sweep:Promise<void>=sweepUsedNumbers().catch(()=>{}).finally(()=>{requests.delete(sweep);});
+      requests.add(sweep);
+    }
   }
   await new Promise<void>((resolve,reject)=>{server.once("error",reject);server.listen(input.socket,resolve);});
   await chmod(input.socket,0o600);const identity=await lstat(input.socket);

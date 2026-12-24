@@ -13,6 +13,7 @@ import {
   type KaraokeSpeechDispatch,
 } from "../services/karaoke-speech-adapter.ts";
 import { digest } from "../packages/protocol/index.ts";
+import { SPEECH_UNSENT_HEADER } from "../packages/alignment/speech-proxy.ts";
 import { speechRepairFixture } from "./karaoke-admission-repair1-fixture.ts";
 
 class SimulatedSocket implements KaraokeSttSocket {
@@ -347,6 +348,48 @@ test("upgrade uncertainty and post-stream provider loss remain charged", async (
       await adapter.close();
       f.close();
     }
+  }
+});
+
+test("a stream that the host never asked for costs no unit, and its sound is unmeasured, not silent", async () => {
+  const f = speechRepairFixture();
+  let unsent = true;
+  const relay = new KaraokeAudioRelay({
+    sessionId: "ticket-repair1",
+    attemptId: "attempt-repair1",
+    lines: [
+      { lineId: "lost", startMs: 0, endMs: 900 },
+      { lineId: "later", startMs: 1100, endMs: 1900 },
+    ],
+    createAdapter: () =>
+      admittedKaraokeAdapter({
+        env: f.env,
+        store: f.store,
+        ticketId: "unsent",
+        learnerGeneration: 1,
+        admissionRequired: true,
+        speechService: {
+          fetch: async () =>
+            new Response(null, {
+              status: 503,
+              headers: unsent ? { [SPEECH_UNSENT_HEADER]: "true" } : {},
+            }),
+        },
+      }),
+  });
+  const state = (ordinal: number) =>
+    f.admission.get(`karaoke:unsent:stream:${ordinal}`)?.state;
+  try {
+    await relay.audio(audio(1));
+    assert.equal(state(1), "refused");
+    assert.deepEqual(relay.drain().failedLineIds, ["lost"]);
+    // Without that word from the host the provider may have been asked.
+    unsent = false;
+    await relay.audio(audio(2));
+    assert.equal(state(2), "unknown");
+  } finally {
+    await relay.close();
+    f.close();
   }
 });
 

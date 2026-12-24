@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import { createHmac, generateKeyPairSync, randomBytes } from "node:crypto";
-import { access, chmod, link, lstat, mkdir, mkdtemp, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { access, chmod, link, lstat, mkdir, mkdtemp, readdir, rename, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { connect, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,6 +11,8 @@ import {
   processIdentity,
   type OperationLease,
 } from "../deploy/linux/backend-state.ts";
+import { communitySpeechService } from "../deploy/linux/community-speech-service.ts";
+import { SPEECH_UNSENT_HEADER } from "../packages/alignment/speech-proxy.ts";
 import { verifyRecord, type SignedRecord } from "../deploy/linux/installed-records.ts";
 import {
   createManagedKeyClient,
@@ -342,6 +344,58 @@ test(
 );
 
 test(
+  "the agent keeps answering after 10,000 requests, and no number that is still valid works twice",
+  { timeout: 300_000 },
+  async (t) => {
+    const virtual = createVirtualClock();
+    const fixture = await createChannelFixture({ clock: virtual.clock });
+    t.after(() => fixture.close());
+    const request = () => signPacket(fixture.authenticationKey, {
+      installationId: fixture.installationId,
+      action: "key",
+      ref: "master",
+      generation: 1,
+      body: null,
+      nonce: randomBytes(24).toString("hex"),
+      expiresAt: virtual.clock.now() + MANAGED_KEY_CHANNEL_TIMEOUT_MS,
+    });
+    const served = async (packet: ReturnType<typeof request>) =>
+      (await sendRawPacket(fixture.socket, packet))?.requestNonce === packet.request.nonce;
+    const serveMany = async (count: number) => {
+      const packets = Array.from({ length: count }, request);
+      for (let from = 0; from < count; from += 50) {
+        const answers = await Promise.all(packets.slice(from, from + 50).map(served));
+        assert(answers.every(Boolean), `a request after ${from} was refused`);
+      }
+      return packets;
+    };
+
+    const early = await serveMany(5_000);
+    virtual.advanceBy(MANAGED_KEY_CHANNEL_TIMEOUT_MS / 2);
+    const late = await serveMany(5_000);
+
+    // The early numbers are valid up to and including this moment, so all
+    // 10,000 still count.
+    virtual.advanceBy(MANAGED_KEY_CHANNEL_TIMEOUT_MS / 2);
+    assert.equal(await served(request()), false);
+    assert.equal(await served(early[0]!), false);
+
+    // One moment later the early ones have expired and make room.
+    virtual.advanceBy(1);
+    assert.equal(await served(request()), true);
+    await serveMany(100);
+    for (const packet of [early[0]!, early.at(-1)!, late[0]!, late.at(-1)!])
+      assert.equal(await served(packet), false);
+
+    await fixture.restartAgent();
+    assert(Number(late[0]!.request.expiresAt) > virtual.clock.now());
+    for (const packet of [early[0]!, late[0]!, late.at(-1)!])
+      assert.equal(await served(packet), false);
+    assert.equal(await served(request()), true);
+  },
+);
+
+test(
   "request with expiresAt beyond the agent bound or already expired is refused",
   { timeout: 20_000 },
   async (t) => {
@@ -430,6 +484,76 @@ test("a running client reattaches to each restarted agent after one shared proof
   }
   f.client.dispose();
   await assert.rejects(f.read());
+});
+
+test("a recording waits for a key service that restarts, and is sent once", { timeout: 60_000 }, async (t) => {
+  const f = await reattachFixture(t);
+  let sent = 0, answer = async () => Response.json({ text: "heard" });
+  const speech = communitySpeechService({
+    vault: { useApiKey: (use) => f.client.withKey("master", 1, async () => use("fixture-key")) },
+    send: async () => { sent++; return answer(); },
+  });
+  const ask = () => speech(new Request("https://api.elevenlabs.io/v1/speech-to-text", { method: "POST", body: "sound" }));
+
+  await f.stopAgent();
+  const waiting = ask();
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.equal(sent, 0);
+  await rm(f.socket, { force: true });
+  await f.startAgent();
+  assert.deepEqual(await (await waiting).json(), { text: "heard" });
+  assert.equal(sent, 1);
+
+  // The same error after the recording went out: the provider may have it.
+  answer = async () => { throw Object.assign(new Error("reset"), { code: "ECONNRESET" }); };
+  const lost = await ask();
+  assert.equal(sent, 2);
+  assert.equal(lost.status, 503);
+  assert.equal(lost.headers.get(SPEECH_UNSENT_HEADER), null);
+
+  // The wait ends, and the answer says that nothing was sent.
+  await f.stopAgent();
+  const given = await ask();
+  assert.equal(given.headers.get(SPEECH_UNSENT_HEADER), "true");
+  assert.equal(sent, 2);
+
+  // The next ones do not wait in turn while the key service stays away.
+  const began = performance.now();
+  for (let i = 0; i < 3; i++) assert.equal((await ask()).headers.get(SPEECH_UNSENT_HEADER), "true");
+  assert(performance.now() - began < 3_000, "a later recording waited again");
+  assert.equal(sent, 2);
+
+  // It answers again, unseen by any recording. The next restart is waited for.
+  answer = async () => Response.json({ text: "heard" });
+  await rm(f.socket, { force: true });
+  await f.startAgent();
+  await new Promise((resolve) => setTimeout(resolve, 2_500));
+  await f.stopAgent();
+  const again = ask();
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  await rm(f.socket, { force: true });
+  await f.startAgent();
+  assert.deepEqual(await (await again).json(), { text: "heard" });
+  assert.equal(sent, 3);
+});
+
+test("files of long expired numbers are removed, and nothing else", { timeout: 20_000 }, async (t) => {
+  const f = await reattachFixture(t);
+  await f.stopAgent();
+  await rm(f.socket, { force: true });
+  const file = (text: string) => join(f.agentDirectory, text), old = "used-" + hash("old") + ".json",
+    recent = "used-" + hash("recent") + ".json", other = "kept.json";
+  for (const [name, hours] of [[old, 25], [recent, 23], [other, 1_000]] as const) {
+    await writeFile(file(name), "{}", { mode: 0o600 });
+    const time = Date.now() / 1000 - hours * 3600;
+    await utimes(file(name), time, time);
+  }
+  const before = await readdir(f.agentDirectory);
+  await f.startAgent();
+  assert.equal(await f.read(), f.expected);
+  await f.stopAgent();
+  const after = await readdir(f.agentDirectory);
+  assert.deepEqual(before.filter((name) => !after.includes(name)), [old]);
 });
 
 test("a client without reattachment still refuses a replaced socket", { timeout: 20_000 }, async (t) => {
