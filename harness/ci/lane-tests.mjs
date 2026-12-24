@@ -149,10 +149,33 @@ function start(args, { cwd, env = {} }) {
   });
 }
 
+// The cases of one TAP report that ran, each with the names that lead to it. As in
+// Node's own filter, a step inside a case is not a case.
+function ranCases(tap) {
+  const open = [];
+  const seen = [];
+  for (const line of tap.split("\n")) {
+    const [, indent, name] = /^( *)# Subtest: (.*)$/.exec(line) ?? [];
+    if (name !== undefined) {
+      open.length = indent.length / 4;
+      open.push({ name: name.replace(/\\([\\#])/g, "$1") });
+      continue;
+    }
+    const [, end, skipped] = /^( *)(?:not )?ok \d+ - .*?( # SKIP.*)?$/.exec(line) ?? [];
+    if (end !== undefined) seen.push({ path: open.slice(0, end.length / 4 + 1), skipped: Boolean(skipped) });
+    else if (/^ *type: 'suite'$/.test(line) && seen.length > 0) seen.at(-1).path.at(-1).suite = true;
+  }
+  return seen
+    .filter(({ path, skipped }) => !skipped && !path.at(-1).suite && path.slice(0, -1).every(({ suite }) => suite))
+    .map(({ path }) => path.map(({ name }) => name));
+}
+const matches = (pattern, path) => path.some((name, at) =>
+  pattern.test(name) || pattern.test(path.slice(0, at + 1).join(" ")));
+
 // Each runner returns the number of cases that really ran in each file, and which
 // files failed. A filter that matches nothing exits 0 in Node and in Vitest.
 const RUNNERS = {
-  async node({ cwd, args = [] }, [{ file, only }]) {
+  async node({ cwd, args = [] }, [{ file, only, expects = [] }]) {
     const path = relative(cwd, file);
     const report = join(tmpdir(), `lane-${process.pid}-${reports++}.tap`);
     const { code, output } = await start([
@@ -166,7 +189,13 @@ const RUNNERS = {
     // Node reports a file without a matching case as one passed test with its path as name.
     const empty = tap.split("\n").some((line) => /^ok \d+ - /.test(line) && line.replace(/^ok \d+ - /, "") === path);
     const cases = empty ? 0 : count("pass") + count("fail") + count("cancelled");
-    return { output, results: [{ file, cases, failed: code !== 0 }] };
+    // Cases that somebody named in a file that runs whole.
+    const names = expects.length > 0 && !empty ? ranCases(tap) : [];
+    const missing = expects.filter((text) => !names.some((path) => matches(new RegExp(text), path)));
+    return { output, results: [
+      { file, cases, failed: code !== 0 },
+      ...missing.map((text) => ({ file, only: text, named: true, cases: 0, failed: false })),
+    ] };
   },
   async vitest({ cwd }, entries, repeat) {
     const report = join(tmpdir(), `lane-${process.pid}-${reports++}.json`);
@@ -252,17 +281,19 @@ export async function runTests(entries, { repeat = 1, memory } = {}) {
       const { output, results } = await RUNNERS[batch.runner](KINDS[batch.kind], batch.entries, repeat);
       const seconds = Math.round((Date.now() - began) / 1000);
       const { only, named } = batch.entries[0];
-      const good = ({ failed, cases }) => !failed && (cases > 0 || !named);
+      const good = (result) => !result.failed && (result.cases > 0 || !(result.named ?? named));
       const bad = !results.every(good);
       const title = batch.entries.map(({ file }) => file).join(" ") + (only ? ` :: ${only}` : "");
       console.log(`${bad ? "" : "::group::"}${bad ? "FAILED" : "passed"} ${title} (${seconds} s)`);
       console.log(output);
       if (!bad) console.log("::endgroup::");
-      for (const { file, cases, failed } of results) {
+      for (const result of results) {
+        const { file, cases, failed } = result;
+        const filter = result.only ?? only;
         const verdict = failed ? "failed" : cases > 0 ? "passed" : "no case ran";
-        const ok = good({ failed, cases });
-        if (!ok) console.log(`FAILED ${file}: ${verdict}`);
-        rows.push({ file, only, cases, seconds, verdict, ok });
+        const ok = good(result);
+        if (!ok) console.log(`FAILED ${file}${filter ? ` :: ${filter}` : ""}: ${verdict}`);
+        rows.push({ file, only: filter, cases, seconds, verdict, ok });
       }
       if (memory) {
         const failed = rows.filter(({ ok }) => !ok).map(({ file }) => file);

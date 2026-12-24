@@ -92,7 +92,11 @@ function select() {
     files.push(test.file);
   }
   const whole = named.filter(({ only }) => !only).map(({ file }) => file);
+  // A file that runs whole keeps all its cases; the run then looks for the named ones.
   const filtered = named.filter(({ file, only }) => only && !files.includes(file));
+  const expected = {};
+  for (const { file, only } of named)
+    if (only && files.includes(file)) (expected[file] ??= []).push(only);
   const touches = (pattern) => changed.some((file) => pattern.test(file));
   const outputs = {
     root: files.length + filtered.length > 0,
@@ -102,7 +106,7 @@ function select() {
     creator: touches(/^apps\/creator-spike\//),
   };
   mkdirSync(".local", { recursive: true });
-  writeFileSync(PLAN, JSON.stringify({ changed, files, whole, filtered, left, outputs }, null, 2) + "\n");
+  writeFileSync(PLAN, JSON.stringify({ changed, files, whole, expected, filtered, left, outputs }, null, 2) + "\n");
   console.log(`${changed.length} changed files, ${files.length} root tests, ~${Math.round(total)} test seconds`);
   for (const file of files) console.log(`  run  ${file}`);
   for (const { file, only } of filtered) console.log(`  run  ${file} :: ${only}`);
@@ -122,8 +126,11 @@ function select() {
 }
 
 async function run() {
-  const { files, whole, filtered } = JSON.parse(readFileSync(PLAN, "utf8"));
-  const entries = [...files.map((file) => ({ kind: "root", file, named: whole.includes(file) })), ...filtered];
+  const { files, whole, expected, filtered } = JSON.parse(readFileSync(PLAN, "utf8"));
+  const entries = [
+    ...files.map((file) => ({ kind: "root", file, named: whole.includes(file), expects: expected[file] })),
+    ...filtered,
+  ];
   if (entries.length === 0) throw new Error("No root test was selected");
   if (!(await runTests(entries))) process.exitCode = 1;
 }
