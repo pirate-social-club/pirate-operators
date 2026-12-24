@@ -714,9 +714,10 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
         installationId: scope.hostInstallationId, send });
       let vault = await openVault();
       assert.equal((await vault.checkAndSave({requestId:crypto.randomUUID().replaceAll("-",""), token, baseGeneration:null})).state, "saved");
-      // The site came back without its token, and the bucket is gone with all its files.
+      // The site came back without its token, and the bucket is gone with the songs' files.
+      // Setup stores the community's own configuration again, so that one stays.
       replaceStorage = async () => {
-        c.contents.clear();
+        for (const { uri } of sentPins) c.contents.delete(uri.slice(7));
         const directory = host.root + "/community-media-vault";
         await rename(directory, directory + "-lost");
         await mkdir(directory, { mode: 0o700 });

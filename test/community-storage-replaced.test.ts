@@ -37,14 +37,15 @@ for (const [where, loses, wanted] of [
     }
     await run();
   } }), Reached);
-  assert.ok(f.effects.pinAdds > 0, "files were stored in the old bucket");
+  const adds = f.effects.pinAdds;
+  assert.ok(adds > 0, "files were stored in the old bucket");
   losing = false;
   await f.replaceStorage();
   for (let i = 0; i < 5 && (await read(jobId)).phase !== "failed"; i++)
     await communityQueue({ messages: [{ body: { jobId }, ack() {}, retry() {} } as Message<{ jobId: string }>] }, env).catch(() => {});
   const ended = await read(jobId);
   assert.deepEqual([ended.phase, ended.error_code], ["failed", "publication_storage_replaced"]);
-  assert.equal(f.chain.contents.size, 0, "nothing was stored for it in the new bucket");
+  assert.equal(f.effects.pinAdds, adds, "nothing was stored for it in the new bucket");
 
   const again = await f.publish(owner);
   assert.equal(again.job.phase, "published");
