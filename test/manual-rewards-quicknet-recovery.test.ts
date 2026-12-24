@@ -97,7 +97,7 @@ test("6343 settling a cancelled payment that a third account paid releases only 
   }
 });
 
-test("6343 a share held for a palm conflict returns to the reserve once, 30 days after the cutoff", async () => {
+test("6343 a refused scan leaves the reserve and the last day alone; the share returns once, 30 days after the cutoff", async () => {
   const { f, deadline } = await settledPair();
   try {
     const [a, b] = f.principals;
@@ -108,22 +108,46 @@ test("6343 a share held for a palm conflict returns to the reserve once, 30 days
       f.subjects.set("provider_" + (i + 1), "77");
       assert.equal((await f.claims.readIntent(p, intent.intent_id)).state,
         i === 0 ? "verified" : "subject_conflict");
+      assert.equal(await reserved(), "500");
     }
     assert.equal((await f.claims.claim(a, "credit_000")).outcome, "accepted");
-    const [held] = await f.store.credits(b.accountId);
+    const [open] = await f.store.credits(b.accountId);
+    assert.equal(f.store.creditView(open, f.now()).claim.claim_by, deadline);
     f.setNow(deadline - 1);
     await f.claims.expire();
     assert.equal(await reserved(), "500");
-    assert.equal(f.store.creditView(held, f.now()).claim.status, "subject_conflict");
-    assert.equal((await f.claims.claim(b, held.credit_id)).outcome, "subject_conflict");
+    assert.equal(f.store.creditView(open, f.now()).claim.status, "unclaimed");
+    assert.equal((await f.claims.claim(b, open.credit_id)).outcome, "verification_missing");
     f.setNow(deadline);
     await f.claims.expire();
     await f.claims.expire();
     // Only the accepted share is still owed.
     assert.equal(await reserved(), "250");
-    assert.equal(f.store.creditView(held, f.now()).claim.status, "expired");
-    await assert.rejects(f.claims.claim(b, held.credit_id), /reward_credit_expired/);
+    assert.equal(f.store.creditView(open, f.now()).claim.status, "expired");
+    await assert.rejects(f.claims.claim(b, open.credit_id), /reward_credit_expired/);
+    await assert.rejects(f.claims.intent(b), /reward_credit_expired/);
     assert.equal((await f.claims.claim(a, "credit_000")).outcome, "accepted");
+  } finally {
+    await f.dispose();
+  }
+});
+
+test("6343 a share an older release marked for a palm conflict stays held and still returns to the reserve", async () => {
+  const { f, deadline } = await settledPair();
+  try {
+    const [, b] = f.principals;
+    const reserved = () => f.db.prepare("SELECT reserved_atomic FROM reward_inventory")
+      .first<string>("reserved_atomic");
+    await f.store.statement(
+      "UPDATE reward_credits SET claim_state='subject_conflict' WHERE credit_id='credit_001'").run();
+    assert.equal((await f.claims.claim(b, "credit_001")).outcome, "subject_conflict");
+    await assert.rejects(f.claims.intent(b), /reward_claim_not_available/);
+    f.setNow(deadline);
+    await f.claims.expire();
+    await f.claims.expire();
+    // Neither share was accepted, so both return.
+    assert.equal(await reserved(), "0");
+    await assert.rejects(f.claims.claim(b, "credit_001"), /reward_credit_expired/);
   } finally {
     await f.dispose();
   }
