@@ -119,7 +119,7 @@ If the next release has no room, the command does the same before it downloads o
 
 It deletes nothing if anything is unclear, for example while an upgrade or a restore is unfinished, or after somebody brought an older version back by hand. It never deletes the files of the first installation, a folder that you brought yourself, or what a restore put aside in `restore-preserved`. If the server has more than one community, release folders, images and downloads stay, because another community may use them.
 
-`old_versions_not_removed` is only a warning. The upgrade itself has succeeded.
+`old_versions_not_removed` is only a warning. The upgrade itself has succeeded. `reason` says why, and `path` names the folder if there is one. With `download_folder_unsafe`, that folder must belong to root and nobody else may be able to write to it. Correct that, and the next run removes the rest.
 
 ## If it is interrupted
 
