@@ -4,7 +4,7 @@ import { copyFile, lstat, mkdir, open, readdir, readFile, rename, rm } from "nod
 import { dirname, join, relative } from "node:path";
 import type { Journal } from "../../apps/community-wizard/server/web2-journal.ts";
 import { hash, privateDirectory, syncDirectory } from "./backend-state.ts";
-import { DATABASES, type CopyRoot } from "./community-copy-files.ts";
+import { DATABASES, RENEWED, type CopyRoot } from "./community-copy-files.ts";
 import { RETURN_GUARD } from "./maintenance-guard.ts";
 import type { HostIdentities } from "./web2-host-keys.ts";
 
@@ -29,9 +29,6 @@ const BACK: Record<CopyRoot, RegExp[]> = {
   ],
   setup: [/^public\/identities\.json$/],
 };
-/** A publishing renewal changed the keys and records of these sites in ways that
- * a return does not follow yet. */
-const RENEWED = /^(wizard\/web2-renewal-[a-z0-9-]+\.json|plans\/web2-renewal-(promotion|cutover)\.json|plans\/renewal-archives\/.+|service\/service-secrets\/managed-inputs\.json\.renewal)$/;
 const IDENTITIES = "public/identities.json", JOURNAL = "wizard/web2-wizard-original.json",
   SIGNING = "wizard/web2-signing-sidecar.json", ACTIVATION = "wizard/web2-activation-sidecar.json", READY = /^data\/readiness\//;
 const TOKEN = "inputs/swarm-auth.txt";
