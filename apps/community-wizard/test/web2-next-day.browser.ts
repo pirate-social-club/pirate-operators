@@ -73,7 +73,7 @@ test("the original paired browser can check yesterday's TXT record once after re
     await page.getByLabel("Community name").fill("Sound club");
     await button("Continue").click();
     await button("Save").click();
-    await button("Add domain").click();
+    await button("Add Web2 domain").click();
     await page.getByLabel("Domain").fill("audio.example");
     await button("Continue").click();
     const txt = page.getByRole("region", { name: "TXT record" });

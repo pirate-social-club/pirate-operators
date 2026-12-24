@@ -650,7 +650,8 @@ test("Approval 4 is offered only while the chain has none, and one that took eff
     await expect(approve).toBeEnabled();
     expect(asked).toEqual(["activation-prepare", "activation-reconcile"]);
 
-    // The window closes early and nothing was sent: it can be given again.
+    // The window closes early and nothing was sent: setup looks for a while,
+    // then it can be given again.
     const closeEarly = async () => {
       const opening = page.waitForEvent("popup");
       await approve.click();
@@ -660,24 +661,44 @@ test("Approval 4 is offered only while the chain has none, and one that took eff
       await expect(popup.getByText("Confirm in MOSS…", { exact: true })).toBeVisible();
       await popup.close();
     };
+    const checking = page.getByText("Checking whether it was sent.", { exact: true });
     await closeEarly();
-    await expect(page.getByText("Approval didn’t finish.", { exact: true })).toBeVisible({ timeout: 15_000 });
+    await expect(checking).toBeVisible({ timeout: 15_000 });
+    await expect(approve).toHaveCount(0);
+    await expect(page.getByText("Approval didn’t finish.", { exact: true })).toBeVisible({ timeout: 45_000 });
     await expect(approve).toBeEnabled();
-    expect(asked).toHaveLength(3);
+    expect(asked.length).toBeGreaterThan(4);
+
+    // It was still on its way when the window closed, so the first looks find
+    // nothing: it is not offered again, and setup finishes with it.
+    const before = asked.length;
+    await closeEarly();
+    await expect.poll(() => asked.length, { timeout: 20_000 }).toBeGreaterThan(before + 1);
+    await expect(checking).toBeVisible();
+    await expect(approve).toHaveCount(0);
+    active = true;
+    await expect(next).toBeVisible({ timeout: 15_000 });
+
+    // The approval is offered once more for the next case.
+    active = false;
+    finished = false;
+    await page.reload();
+    await expect(approve).toBeEnabled({ timeout: 15_000 });
+    const looks = asked.length;
 
     // It closes early although the approval was sent: setup finishes with it.
     active = true;
     await closeEarly();
     await expect(next).toBeVisible({ timeout: 15_000 });
     await expect(approve).toHaveCount(0);
-    expect(asked).toHaveLength(4);
+    expect(asked).toHaveLength(looks + 1);
 
     // The same when the page is opened again before setup knew of it.
     finished = false;
     await page.reload();
     await expect(next).toBeVisible({ timeout: 15_000 });
     expect(asked.slice(1).every((action) => action === "activation-reconcile")).toBe(true);
-    expect(asked).toHaveLength(5);
+    expect(asked).toHaveLength(looks + 2);
     expect(context.pages()).toHaveLength(1);
     await skipTelegramStep(page);
     await expect(heading("Your community is live")).toBeVisible({ timeout: 15_000 });

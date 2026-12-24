@@ -28,7 +28,7 @@ const LABELS: Record<RailStep, string> = {
   usernames: "Usernames",
   telegram: "Telegram",
   name: "Name",
-  addresses: "Addresses",
+  addresses: "Domains",
   storage: "Storage",
   speech: "Speech",
   approve: "Approve",
@@ -343,10 +343,12 @@ export interface SetupRowProps {
   /** The connected value, such as a domain or a bot's username. */
   value?: string;
   onAdd?: () => void;
-  /** Accessible name of Add, such as "Add domain". */
+  /** Accessible name of Add, such as "Add Web2 domain". */
   addLabel: string;
   /** Text of Add when it is not the first time, such as "Replace". */
   addText?: string;
+  /** The value does not work yet, and why: shown in place of the tick. */
+  problem?: string;
   /** Connected without a value to show: the tick joins the button. */
   connected?: boolean;
   /** Open the connected value; it becomes a button. */
@@ -385,7 +387,12 @@ export function SetupRow(props: SetupRowProps) {
           </Button>
         }
       >
-        <IconCheckCircle aria-label="Connected" aria-hidden="false" class="size-6 text-success" role="img" />
+        <Show
+          when={props.problem}
+          fallback={<IconCheckCircle aria-label="Connected" aria-hidden="false" class="size-6 text-success" role="img" />}
+        >
+          <span class="shrink-0 text-sm text-warning">{props.problem}</span>
+        </Show>
       </Show>
       <Show when={props.connected && !props.value}>
         <IconCheckCircle aria-label="Connected" aria-hidden="false" class="size-6 shrink-0 text-success" role="img" />

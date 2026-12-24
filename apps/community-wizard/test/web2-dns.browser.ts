@@ -78,8 +78,8 @@ test("operator saves storage with lost-reply recovery, then proves DNS control b
       return { generation: state.mediaStorage?.generation, busy: state.busy };
     }).toEqual({ generation: 1, busy: false });
     await page.reload();
-    await expect(heading("Addresses")).toBeVisible();
-    await page.getByRole("button", { name: "Add domain", exact: true }).click();
+    await expect(heading("Domains")).toBeVisible();
+    await page.getByRole("button", { name: "Add Web2 domain", exact: true }).click();
     await page.getByLabel("Domain").fill("songs.example.com");
     await page.getByRole("button", { name: "Continue", exact: true }).click();
 
@@ -118,7 +118,7 @@ test("operator saves storage with lost-reply recovery, then proves DNS control b
     await expect(heading("Connect your domain")).toBeVisible();
     expect((await f.state()).dns?.control).toBe("mismatch");
 
-    // Correcting the record verifies the proof and returns to Addresses with
+    // Correcting the record verifies the proof and returns to Domains with
     // a tick, but not while the domain leads to another server.
     f.dnsAnswers.txt.set(first.txtName, [first.value]);
     f.dnsAnswers.a.set("songs.example.com", ["203.0.113.99"]);
@@ -128,7 +128,7 @@ test("operator saves storage with lost-reply recovery, then proves DNS control b
     await expect(page.getByText("Your domain doesn’t lead to this server yet.", { exact: true })).toBeVisible();
     f.dnsAnswers.a.set("songs.example.com", ["203.0.113.10"]);
     await page.getByRole("button", { name: "Check", exact: true }).click();
-    await expect(heading("Addresses")).toBeVisible();
+    await expect(heading("Domains")).toBeVisible();
     await expect(page.getByRole("img", { name: "Connected" })).toBeVisible();
     expect((await f.state()).dns?.control).toBe("verified");
 
@@ -156,7 +156,7 @@ test("operator saves storage with lost-reply recovery, then proves DNS control b
     // A record that is still on its way holds nobody up.
     await expect(aCard).toContainText("Not found yet");
     await page.getByRole("button", { name: "Continue anyway", exact: true }).click();
-    await expect(heading("Addresses")).toBeVisible();
+    await expect(heading("Domains")).toBeVisible();
     await expect(page.getByText("listen.music.example.com", { exact: true })).toBeVisible();
 
     // Storage and the domain do not reach the wallet: the required Speech step
@@ -164,12 +164,18 @@ test("operator saves storage with lost-reply recovery, then proves DNS control b
     await page.getByRole("button", { name: "Continue", exact: true }).click();
     await expect(heading("Connect speech")).toBeVisible();
     const steps = page.getByRole("navigation", { name: "Setup steps" });
-    await expect(steps.getByRole("listitem")).toHaveText([/^Name$/, /^Storage$/, /^Addresses$/, /^4Speech$/, /^5Approve$/]);
-    // The DNS proof survives a refresh unchanged, read back on Addresses.
+    await expect(steps.getByRole("listitem")).toHaveText([/^Name$/, /^Storage$/, /^Domains$/, /^4Speech$/, /^5Approve$/]);
+    // The DNS proof survives a refresh unchanged, read back on Domains.
     await page.reload();
     await expect(heading("Connect speech")).toBeVisible();
-    await page.getByRole("button", { name: "Addresses", exact: true }).click();
-    await expect(page.getByText("listen.music.example.com", { exact: true })).toBeVisible();
+    await page.getByRole("button", { name: "Domains", exact: true }).click();
+    // Not connected while its A record is missing. The row leads back to the records.
+    await expect(page.getByText("Not found yet", { exact: true })).toBeVisible();
+    await expect(page.getByRole("img", { name: "Connected" })).toHaveCount(0);
+    await page.getByRole("button", { name: "Check domain listen.music.example.com", exact: true }).click();
+    f.dnsAnswers.a.set("listen.music.example.com", ["203.0.113.10"]);
+    await page.getByRole("button", { name: "Check", exact: true }).click();
+    await expect(heading("Domains")).toBeVisible();
     await expect(page.getByRole("img", { name: "Connected" })).toBeVisible();
     // One provider probe across the entire run: recovery reconciled the
     // original request instead of probing again.
@@ -201,7 +207,7 @@ test("a server set up for one hostname offers it and refuses any other before DN
     f.filebase.accepted.set("token-alpha", 3);
     await page.getByLabel("Filebase key").fill("token-alpha");
     await button("Save").click();
-    await button("Add domain").click();
+    await button("Add Web2 domain").click();
     const domain = page.getByLabel("Domain");
     await expect(domain).toHaveValue("songs.example.com");
     await domain.fill("music.example.com");

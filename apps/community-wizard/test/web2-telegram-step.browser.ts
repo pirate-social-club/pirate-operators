@@ -254,6 +254,7 @@ test.describe("Telegram step", () => {
       // The token is still in its field.
       await button("Try again").click();
       await w.expectStillConnecting("The service refused this address.");
+      await expect(page.getByLabel("Bot token")).toHaveValue(bot.token);
       await expect(page.locator('[data-error-code="origin_not_admitted"]')).toBeVisible();
       await w.checkLayout("telegram-step-refused", (name) => info.outputPath(name));
 
@@ -275,6 +276,7 @@ test.describe("Telegram step", () => {
       // A wrong replacement token is not reported as that saved token.
       await w.save(wrongToken);
       await w.expectStillConnecting("That token didn’t work. Copy it again.");
+      await expect(page.getByLabel("Bot token")).toHaveValue(wrongToken);
       await expect(button("Check again")).toHaveCount(0);
       await w.expectNoTokenShown();
 
