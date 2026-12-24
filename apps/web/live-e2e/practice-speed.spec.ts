@@ -3,7 +3,8 @@
 // Ways it can fail:
 // 1. A page waits for the full answer about the community, which asks the chain.
 // 2. Reads that need nothing from each other wait in a row.
-// 3. New dance is offered before the full answer allows posting.
+// 3. New dance is offered before the server has allowed this member to post, or
+//    stays when the full answer then says that nobody may.
 // 4. The wallet shows an amount that its own read has not brought.
 // 5. The two answers disagree: the later one takes an opened wallet away, also
 //    in the middle of a Send, whose result then has no place.
@@ -25,24 +26,28 @@ const communityId = hex("2"), postId = hex("3"), songKey = hex("d"), authorId = 
 const accountId = "11111111-1111-4111-8111-111111111111", address = hex("7", 40);
 const song = { chainId: 6343, postsContract: hex("1", 40), communityId, postId, lyricRevision: 1 };
 
-/** Milliseconds. Unnamed reads take 200. The preflight was not measured: it does
- * the work of the capability read, so it counts as that one. */
+/** Milliseconds, measured on the installation. Unnamed reads take 200. Three are
+ * estimates: the measured time, less the share the server tests save on it (the
+ * song, the list opened again, and the preflight, which was never
+ * measured itself and counted as the capability read before). */
 const TIMES: Record<string, number> = {
   "/.well-known/pirate-client.json": 480,
   "/api/public/community": 480,
   "/api/session": 640,
   "/api/capabilities": 2800,
   "/api/capabilities/opening": 500,
-  "/api/study/song": 1000,
+  "/api/study/song": 280,
   "GET /api/study/lessons": 650,
   "POST /api/study/lessons": 2000,
   "/api/profile/owner": 370,
   "/api/dance/catalogue": 1180,
   [`/api/media/songs/${postId}`]: 1160,
   "/api/media/capability": 2700,
-  [`/api/media/songs/${postId}/preflight`]: 2700,
+  [`/api/media/songs/${postId}/preflight`]: 1100,
   "/api/rewards/wallet": 460,
 };
+/** Opened again within 90 s. */
+const AGAIN: Record<string, number> = { "/api/dance/catalogue": 290 };
 /** One file of the application over the measured line, in a new browser. */
 const COLD_FILE = 250;
 
@@ -119,7 +124,7 @@ async function serve(page: Page) {
     if (path.startsWith("/api/") || path.startsWith("/.well-known/")) {
       // A read left over from the cold run stays with that run.
       const { began, rows } = state, from = Date.now() - began;
-      await new Promise((done) => setTimeout(done, TIMES[named] ?? TIMES[path] ?? 200));
+      await new Promise((done) => setTimeout(done, (state.cold ? undefined : AGAIN[path]) ?? TIMES[named] ?? TIMES[path] ?? 200));
       rows.push({ path: named, from, to: Date.now() - began });
       const body = bodies[named] ?? bodies[path];
       return route.fulfill(body ? { json: body() } : { status: 404, json: { error: "not_found" } }).catch(() => undefined);
@@ -153,8 +158,8 @@ for (const { name, path, usable } of PAGES)
       if (name === "dance") {
         await page.getByRole("button", { name: "New dance" }).waitFor();
         newDanceMs = Date.now() - state.began;
-        // Offering to post waits for the full answer.
-        expect(state.rows.map((row) => row.path)).toContain("GET /api/capabilities");
+        // Offering to post waits for the server's own check of this member and song.
+        expect(state.rows.map((row) => row.path)).toContain(`POST /api/media/songs/${postId}/preflight`);
       }
       const measured = { page: name, run, usableMs, newDanceMs, requests: [...state.rows].sort((a, b) => a.from - b.from) };
       console.log("practice-speed " + JSON.stringify(measured));
@@ -236,4 +241,15 @@ test("New dance is asked about again when posting becomes possible after a refus
   await answer();
   await expect(button).toBeVisible();
   expect(asked).toBe(2);
+});
+
+test("New dance goes again when the full answer says that nobody may post", async ({ page }) => {
+  const state = await serve(page);
+  state.cold = false;
+  const answer = await holdFullAnswer(page, origin, () => ({ json: { ...full, publicVideoPublishing: false } }));
+  await page.goto(`${origin}/dance/${communityId}/posts/${postId}`);
+  const button = page.getByRole("button", { name: "New dance" });
+  await expect(button).toBeVisible();
+  await answer();
+  await expect(button).toHaveCount(0);
 });

@@ -123,7 +123,7 @@ export function createVideoModeration(options: {
       if (!current()) return;
       setTarget(null);
       setError("");
-      toast.success("Video removed from this community.");
+      toast.success("Video removed");
       options.onRevoked(item.id);
       options.onRefresh();
     } catch (cause) {
@@ -132,7 +132,7 @@ export function createVideoModeration(options: {
         if (cause.status === 401) {
           setAllowed(false);
           setTarget(null);
-          toast.error("You were signed out. Sign in again to remove videos.");
+          toast.error("You were signed out");
           return;
         }
         if (cause.status === 403) {

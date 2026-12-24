@@ -228,6 +228,10 @@ ExecStart=/usr/bin/python3 -I -B {self.h.library / 'install-writer.py'} --watch
         self.h.systemctl("daemon-reload")
         self.h.systemctl("enable", "--now", WATCH + ".timer")
 
+    def viewers(self):
+        """All viewers together. A quarter of the line stays for the site, and Bee's own rate is not theirs either."""
+        return {"viewerMbit": self.c["lineMbit"] * 3 // 4 - RATE * 8} if "site" in self.c else {}
+
     def known_sites(self):
         """The site's entry, as the site's setup handed it over."""
         path = self.h.etc / SITES

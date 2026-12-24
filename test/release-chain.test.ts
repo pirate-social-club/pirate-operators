@@ -53,6 +53,7 @@ test("ROOT registration calls the parent-free workflow and reconciles only the e
       transactionHash: hash,
       blockNumber: 100n,
       blockHash,
+      transactionIndex: 0,
       logs: registrationLogs(hash, blockHash, recipient, uri),
     }),
     getTransaction: async () => ({
@@ -64,6 +65,7 @@ test("ROOT registration calls the parent-free workflow and reconciles only the e
       input: changed ? "0x" : data,
       blockNumber: 100n,
       blockHash,
+      transactionIndex: 0,
     }),
     readContract: async ({ functionName }: { functionName: string }) =>
       functionName === "ipId"
@@ -71,7 +73,7 @@ test("ROOT registration calls the parent-free workflow and reconciles only the e
         : functionName === "ownerOf"
           ? recipient
           : uri,
-    getBlock: async () => ({ hash: blockHash }),
+    getBlock: async () => ({ hash: blockHash, transactions: [hash] }),
   } as unknown as PublicClient;
   const receipt = await observeRootRegistration(client, hash, signer, input);
   assert.equal(receipt!.assetId, asset);

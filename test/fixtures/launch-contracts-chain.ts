@@ -239,12 +239,13 @@ export async function launchFixture() {
     },
   };
   const blockHash = (n: bigint) => (n === 0n ? chain.genesisHash : word(`block ${n}`));
+  const minedIn = (n: bigint) => [...chain.mined].filter(([, row]) => row.block === n).map(([hash]) => hash);
   const block = (n: bigint) => ({
     number: quantity(n),
     hash: blockHash(n),
     timestamp: quantity(Math.floor(chain.now / 1000) - chain.safeAge),
     baseFeePerGas: quantity(chain.baseFee),
-    transactions: [],
+    transactions: minedIn(n),
   });
   /** Only the safe block, named by its hash, is a valid place for a state read. */
   const atSafe = (where: any) => {
@@ -313,7 +314,7 @@ export async function launchFixture() {
             ? {
                 transactionHash: first, from: sender, to: CANONICAL_CREATE2_FACTORY, status: quantity(row.status),
                 blockNumber: quantity(row.block), blockHash: blockHash(row.block),
-                gasUsed: quantity(4_000_000), effectiveGasPrice: quantity(row.price),
+                transactionIndex: quantity(minedIn(row.block).indexOf(first)), gasUsed: quantity(4_000_000), effectiveGasPrice: quantity(row.price),
               }
             : null;
         }
@@ -326,6 +327,7 @@ export async function launchFixture() {
             chainId: quantity(tx.chainId!), type: "0x2", gas: quantity(tx.gas!), maxFeePerGas: quantity(tx.maxFeePerGas!),
             maxPriorityFeePerGas: quantity(tx.maxPriorityFeePerGas ?? 0n),
             blockHash: row ? blockHash(row.block) : null, blockNumber: row ? quantity(row.block) : null,
+            transactionIndex: row ? quantity(minedIn(row.block).indexOf(first)) : null,
           };
         }
         default: throw new Error("unexpected simulated method");

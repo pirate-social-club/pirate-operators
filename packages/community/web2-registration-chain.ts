@@ -15,7 +15,7 @@ import {
   type TransactionSerializedEIP1559,
 } from "viem";
 import { canonical, hashText, insist } from "./common.ts";
-import { canonicalReceiptTransaction } from "./canonical-transaction.ts";
+import { canonicalReceiptTransaction, isBlockHash, isEarlyReceipt } from "./canonical-transaction.ts";
 import { address, ipfsUri } from "./manifest-core.ts";
 import {
   web2Binding,
@@ -247,6 +247,7 @@ export async function observeWeb2Registration(
       return { status: "pending" as const, original: operation };
     throw error;
   }
+  if (isEarlyReceipt(receipt)) return { status: "pending" as const, original: operation };
   // Only setup opts into inclusion. A failed safe read never changes the selected tag.
   const [safe, block, code] = await Promise.all([
     client.getBlock({ blockTag }),
@@ -259,6 +260,8 @@ export async function observeWeb2Registration(
       typeof safe.hash === "string",
     "directory_safe_block_unavailable",
   );
+  if (!isBlockHash(safe.hash) || !isBlockHash(block.hash))
+    return { status: "pending" as const, original: operation };
   const safeNumber = safe.number,
     safeHash = sharedBytes32(safe.hash);
   insist(

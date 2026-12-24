@@ -66,13 +66,17 @@ async function secret(path: string, size: number) {
   }
 }
 
-/** Read a key exactly as the runtime embeds it: 0x, 64 lowercase hex, no newline. */
+/** The address of a key in exactly the form that the runtime embeds: 0x, 64 lowercase hex, no newline. */
+export function accountAddress(bytes: Buffer) {
+  const text = bytes.toString("latin1");
+  assert(/^0x[0-9a-f]{64}$/.test(text) && text.length === 66, "host_setup_key_file_invalid");
+  return privateKeyToAccount(text as Hex).address.toLowerCase();
+}
+
 async function keyAddress(path: string) {
   const bytes = await secret(path, 66);
   try {
-    const text = bytes.toString("latin1");
-    assert(/^0x[0-9a-f]{64}$/.test(text) && text.length === 66, "host_setup_key_file_invalid");
-    return privateKeyToAccount(text as Hex).address.toLowerCase();
+    return accountAddress(bytes);
   } finally {
     bytes.fill(0);
   }

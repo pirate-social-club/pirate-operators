@@ -72,6 +72,8 @@ Name only what you want to change. `--speech-units` sets how many speech units a
 
 `--member-speech-units` sets how many one member may use, at most the total. `--guest-speech-units` sets how many all Telegram guests together may use, at most the total without the units kept for Study. An upgrade can only raise these two, because it happens in the middle of a day. The command refuses a lower number, and one that the total does not allow, before anyone signs. The units kept for Study stay as they were signed. If the site was signed without a limit for one member (`perAccountDailyUnits`), one member can use most of a raised day, and that limit cannot be added later.
 
+If the command answers `usage` to `--member-speech-units` or `--guest-speech-units`, it comes from an older release that does not know them. Run it once with `--check` and without them. That puts the command of the new release in place and stops nothing. Then run it again with them and without `--check`.
+
 ## The first time
 
 A server has the command after its first upgrade. For that one, [download the release](#download-a-release) and take the command from it. The two checks are for a folder that came another way:

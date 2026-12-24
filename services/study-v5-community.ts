@@ -89,12 +89,8 @@ export function livePrivateStudyV5(
     );
   }
   async function source(postId: Hex) {
-    const records = await publicSongs(
-      ports.db,
-      ports.config,
-      ports.reads,
-      postId,
-    );
+    const records = await (ports.provedSong?.(postId) ??
+      publicSongs(ports.db, ports.config, ports.reads, postId));
     await check();
     studyCheck(records.length === 1, "public_song_not_found", 404);
     const record = records[0];

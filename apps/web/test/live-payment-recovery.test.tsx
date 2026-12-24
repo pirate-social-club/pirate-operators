@@ -517,9 +517,11 @@ test("a paid host moves past checking for an existing stream on initial mount an
   const ui = mountView(
     () => <LiveBroadcastMount csrf={() => "csrf"} host={{ mossAddress: payer, livePaid: true }} onClose={() => {}} />,
   );
-  expect(ui.text()).toContain("Checking for an existing stream…");
-  await appears(() => ui.button("Create invitation"), "host reaches setup form");
-  expect(ui.text()).not.toContain("Checking for an existing stream…");
+  // Whether an order waits is not known yet, so no title is asked for.
+  expect(ui.root.querySelector('[role="status"][aria-label="Loading"]')).toBeTruthy();
+  expect(ui.root.querySelector("input")).toBeNull();
+  await appears(() => ui.button("Continue to payment"), "host reaches setup form");
+  expect(ui.root.querySelector('[role="status"][aria-label="Loading"]')).toBeNull();
   expect(ui.root.querySelector<HTMLInputElement>("input")?.placeholder).toBe("Give your live a title");
   expect(ui.calls).toContain("GET /api/live/active");
   expect(ui.calls).toContain("GET /api/live/reserved-setup");
@@ -532,10 +534,8 @@ test("a paid host moves past checking for an existing stream on initial mount an
     { "GET /api/live/active": [[503, {}], [200, { active: null }]] },
   );
   await appears(() => retryUi.button("Try again"), "retry button after initial check fails");
-  expect(retryUi.text()).not.toContain("Checking for an existing stream…");
   await retryUi.click("Try again");
-  await appears(() => retryUi.button("Create invitation"), "host reaches setup form after retry");
-  expect(retryUi.text()).not.toContain("Checking for an existing stream…");
+  await appears(() => retryUi.button("Continue to payment"), "host reaches setup form after retry");
 });
 
 test("a released order shows the released message on load and after a check without starting a refresh timer", async () => {
@@ -619,12 +619,12 @@ test("a released order on the paid host preserves the browser streaming warning 
   input.value = "Next stream";
   input.dispatchEvent(new InputEvent("input", { bubbles: true }));
   flush();
-  await ui.click("Create invitation");
+  await ui.click("Continue to payment");
   await appears(() => ui.root.querySelector('[role="alert"]'), "the invitation failed");
   expect(ui.text()).toContain(releaseCopy);
   expect(ui.text()).toContain(captureWarning);
-  await ui.click("Create invitation");
-  await appears(() => ui.button("Check reservation"), "new invitation created");
+  await ui.click("Continue to payment");
+  await appears(() => ui.button("Copy link"), "new invitation created");
   expect(ui.text()).not.toContain(releaseCopy);
   expect(ui.text()).toContain(captureWarning);
 });
@@ -896,21 +896,26 @@ test("another account or network is named before Pay can be pressed, and a chang
 
 test("a host whose sponsor reserved can only send the link", async () => {
   const wallet = stubWallet(() => null);
+  const signIn = vi.fn();
   const setup = { id: setupId, communityId: community, title: "Studio stream", createdAtMs: 1 };
   const ui = mountView(
-    () => <LiveBroadcastMount csrf={() => "csrf"} host={{ mossAddress: payer, livePaid: true }} onClose={() => {}} />,
+    () => <LiveBroadcastMount csrf={() => "csrf"} host={{ mossAddress: payer, livePaid: true }} onClose={() => {}} signIn={signIn} />,
     {
       "GET /api/live/reserved-setup": [[200, { setupId }]],
       ["GET /api/live/setup/" + setupId]: [[200, { setup }]],
       ["GET /api/live/setup/" + setupId + "/payment-link"]: [[200, { sponsorUrl: "/api/public/live-payment/" + handle }]],
     },
   );
-  await appears(() => ui.button("Copy payment link") && !ui.button("Pay"), "only the link");
+  await appears(() => ui.button("Copy payment link"), "the link");
+  const offered = () => [...ui.root.ownerDocument.querySelectorAll("button")].map(row => row.textContent?.trim()).filter(Boolean);
+  expect(offered().filter(label => /pay|sign in/i.test(label!))).toEqual(["Copy payment link"]);
   expect(ui.text()).toContain("6.08 xBZZ");
   expect(ui.text()).toContain("Studio stream");
   await advance(30_000);
   expect(ui.text()).toContain("Price held until");
   expectNothingToPay(ui.button);
+  expect(offered().filter(label => /pay|sign in/i.test(label!))).toEqual(["Copy payment link"]);
+  expect(signIn).not.toHaveBeenCalled();
   expect(ui.calls).not.toContain(reviewPath);
   expect(wallet.methods).toEqual([]);
 });
@@ -962,6 +967,27 @@ test("nothing offers to pay after a purchase was seen or recorded, whatever the 
   expectNothingToPay(recordedUi.button);
 });
 
+test("a host whose session ends keeps the price, how long it holds and the link, with the sign-in beside them", async () => {
+  const setup = { id: setupId, communityId: community, title: "Studio stream", createdAtMs: 1 };
+  const signIn = vi.fn();
+  const ui = mountView(
+    () => <LiveBroadcastMount csrf={() => "csrf"} host={{ mossAddress: payer, livePaid: true }} onClose={() => {}} signIn={signIn} />,
+    {
+      "GET /api/live/reserved-setup": [[200, { setupId }]],
+      ["GET /api/live/setup/" + setupId]: [[200, { setup }]],
+      ["GET /api/live/setup/" + setupId + "/payment-link"]: [[200, { sponsorUrl: "/api/public/live-payment/" + handle }]],
+      [confirmPath]: [[401, { error: "session_required" }]],
+    },
+  );
+  await appears(() => ui.button("Sign in"), "the sign-in");
+  expect(ui.text()).toContain("6.08 xBZZ");
+  expect(ui.text()).toContain("Price held until");
+  expect(ui.button("Copy payment link")).toBeTruthy();
+  expectNothingToPay(ui.button);
+  await ui.click("Sign in");
+  expect(signIn).toHaveBeenCalledTimes(1);
+});
+
 // The server refuses every payment route by this name until a new community's
 // registration is final. Each page names the wait and offers no way to pay.
 test("a new community's payment pages say what they wait for and open afterwards", async () => {
@@ -1003,8 +1029,8 @@ test("a new community's payment pages say what they wait for and open afterwards
     { "GET /api/live/reserved-setup": [refused, [200, { setupId: null }]] },
   );
   await appears(() => host.text().includes(hostWait), "the host's page names the wait");
-  expect(host.button("Create invitation")).toBeUndefined();
+  expect(host.button("Continue to payment")).toBeUndefined();
   await host.click("Try again");
-  await appears(() => host.button("Create invitation"), "the host can start afterwards");
+  await appears(() => host.button("Continue to payment"), "the host can start afterwards");
   expect(host.text()).not.toContain(hostWait);
 });

@@ -469,6 +469,13 @@ test("recovery requires safe inclusion and retains exact original for pending/re
     (await observeWeb2Registration(f.client, operation)).status,
     "consumed",
   );
+  // A receipt or block from before the block was closed waits as well.
+  const unclosed = { hash: `0x${"f".repeat(64)}` as Hex, blockHash: `0x${"f".repeat(64)}` as Hex };
+  for (const method of ["getTransactionReceipt", "getBlock"] as const) {
+    const read = f.client[method] as (input: unknown) => Promise<object>;
+    const client = { ...f.client, [method]: async (input: unknown) => ({ ...await read(input), ...unclosed }) };
+    assert.equal((await observeWeb2Registration(client as unknown as typeof f.client, operation)).status, "pending");
+  }
   f.state.receiptStatus = "0x0";
   assert.equal(
     (await observeWeb2Registration(f.client, operation)).status,

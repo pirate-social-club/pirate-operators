@@ -36,19 +36,23 @@ export function ShareLink(props: {label: string; route: "live-payment" | "live-i
   </label>;
 }
 
-function CopyPaymentLink(props: { handle: string }) {
+export function CopyLink(props: {
+  route: "live-payment" | "live-invite"; handle: string; variant?: "secondary";
+  words?: { copy: string; copied: string; field: string };
+}) {
+  const words = () => props.words ?? { copy: "Copy payment link", copied: "Copied", field: "Payment link" };
   const [state, setState] = createSignal<"ready" | "copied" | "select">("ready");
   const copy = async () => {
     try {
-      await navigator.clipboard.writeText(location.origin + "/#/live-payment/" + props.handle);
+      await navigator.clipboard.writeText(location.origin + "/#/" + props.route + "/" + props.handle);
       setState("copied");
     } catch { setState("select"); }
   };
   return <Show when={state() !== "select"} fallback={
-    <ShareLink label="Payment link" route="live-payment" handle={props.handle} />
+    <ShareLink label={words().field} route={props.route} handle={props.handle} />
   }>
-    <Button class="w-full" size="lg" variant="secondary" onClick={() => void copy()}>
-      {state() === "copied" ? "Copied" : "Copy payment link"}
+    <Button class="w-full" size="lg" variant={props.variant} onClick={() => void copy()}>
+      {state() === "copied" ? words().copied : words().copy}
     </Button>
   </Show>;
 }
@@ -366,11 +370,11 @@ export function LiveOrder(props: {
   const done = { label: "Done", press: () => props.leave() };
 
   /** The amount, with what it costs and until when. */
-  function price(value: Public, button?: Screen["button"], fee = "Paid in xDAI", step?: string): Screen {
+  function price(value: Public, button?: Screen["button"], fee = "Paid in xDAI", step?: string, detail?: string): Screen {
     return {
       amount: true, title: storagePrice(value.funding.amountDisplay) + " xBZZ",
       // Only here can someone still pay, so the warning goes before the usual line.
-      detail: props.share?.warning || "For this live stream and its replay",
+      detail: detail || props.share?.warning || "For this live stream and its replay",
       rows: [
         ...streamRow(props.share?.title ?? props.title),
         ...(step ? [["Step", step] as const] : []),
@@ -422,6 +426,10 @@ export function LiveOrder(props: {
     const now = view()!, current = payer();
     const said: Screen = now.message;
     if (now.refused === "not_found") return notFound(again);
+    // The host's price and link still hold. Only whether it is paid cannot be read.
+    if (now.refused === "sign_in" && props.share && now.open)
+      return price(value, props.signIn ? { label: "Sign in", press: props.signIn } : again, undefined, undefined,
+        "Sign in again to see when it’s paid.");
     if (now.refused === "sign_in") return { mark: "recoverable", title: "Sign in again",
       detail: "Then this payment can be checked.", button: props.signIn ? { label: "Sign in", press: props.signIn } : again };
     if (now.refused === "unchecked")
@@ -432,7 +440,8 @@ export function LiveOrder(props: {
       : { mark: "done", title: "Paid", detail: "The host can go live now.", button: done };
     // A request that is open in the wallet stays in view when the price runs out.
     if (current && !now.sent && (now.open || current.step().kind === "working")) return payScreen(current, value);
-    if (now.open) return price(value, props.signIn && { label: "Sign in to pay", press: props.signIn });
+    // The host's account cannot pay, so signing in here would lead nowhere.
+    if (now.open) return price(value, !props.share && props.signIn ? { label: "Sign in to pay", press: props.signIn } : undefined);
     if (now.failed) {
       const until = value.funding.expiresAtMs, after = until > Date.now() ? " after " + time(until, false) : "";
       return { mark: "failed", title: "Payment failed",
@@ -480,7 +489,7 @@ export function LiveOrder(props: {
     {value => <PayFrame onClose={props.leave} held={held()} screen={screen(value)} tx={tx()} extra={<>
       <Show when={shares()}>
         <Show when={props.share?.warning && !screen(value).amount}><p class="text-center text-muted-foreground">{props.share?.warning}</p></Show>
-        <CopyPaymentLink handle={props.handle} />
+        <CopyLink route="live-payment" handle={props.handle} variant="secondary" />
       </Show>
       <Show when={wrongWallet() && props.otherWallet}>
         {press => <OtherWallet press={press()} />}

@@ -81,6 +81,8 @@ export interface DanceSongPageProps {
     signal: AbortSignal,
   ) => Promise<boolean>;
   readonly onCreateDance?: () => void;
+  /** False while nobody has confirmed yet that members may post here. */
+  readonly postingConfirmed?: boolean;
   readonly onOpenQueue?: () => void;
   /** Opens this dance once the list is read; null is the song's own dance. */
   readonly openDanceId?: string | null;
@@ -98,6 +100,7 @@ type Ready = {
 export function DanceSongPage(props: DanceSongPageProps) {
   const viewportAllowsPosting = createDancePostingViewport();
   const postingAllowed = () => !props.browseOnly && viewportAllowsPosting();
+  const confirmed = () => !!props.onCreateDance && props.postingConfirmed !== false;
   const [phase, setPhase] = createSignal<
     "loading" | "anonymous" | "error" | "ready"
   >("loading");
@@ -161,7 +164,7 @@ export function DanceSongPage(props: DanceSongPageProps) {
   /** The last question counts, whichever answer comes first. */
   async function askToCreate(signal: AbortSignal) {
     const asked = ++question,
-      offered = untrack(() => !!props.onCreateDance);
+      before = untrack(confirmed);
     asking = true;
     const allowed = props.canCreateDance
       ? await props.canCreateDance(props.songKey, signal).catch(() => false)
@@ -170,7 +173,7 @@ export function DanceSongPage(props: DanceSongPageProps) {
     asking = false;
     setCanCreate(allowed);
     // Posting became possible while this was asked, so a refusal may be old.
-    if (!allowed && !offered && props.canCreateDance && untrack(() => !!props.onCreateDance))
+    if (!allowed && !before && untrack(confirmed))
       await askToCreate(signal);
   }
   async function load() {
@@ -439,11 +442,11 @@ export function DanceSongPage(props: DanceSongPageProps) {
     },
   );
   // Asked again when the community can take a new dance after a refusal.
-  const offers = createMemo(() => Boolean(props.onCreateDance));
+  const mayPost = createMemo(confirmed);
   createEffect(
-    offers,
-    (offered) => {
-      if (offered && !asking && !untrack(canCreate) && request && !request.signal.aborted)
+    mayPost,
+    (possible) => {
+      if (possible && !asking && !untrack(canCreate) && request && !request.signal.aborted)
         void askToCreate(request.signal);
     },
   );

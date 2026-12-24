@@ -249,6 +249,8 @@ The registration service sends the publisher no gas, because `publisherInitialWe
 
 The address is known at `awaiting_services`, so fund it while the contracts are being verified. Setup reads the balance before it opens the Wizard. Below `publisherMinimumWei` it stops at `awaiting_funding` and prints the address, chain and balance. Send test ETH on chain 6343 from an account that you choose, then run the command again.
 
+A community that [comes back from a copy](community-return.md) needs less, and setup waits for the money.
+
 A drawing sender is shown in the same list but does not stop setup. Fund it before the first drawing.
 
 ## 8. Open the Wizard

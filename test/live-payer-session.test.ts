@@ -216,6 +216,10 @@ test("a site that returns with a new writer can be upgraded and takes a new paid
   }
   // Every installed site has the Rewards tables, and the owner's view reads one.
   copy.exec(await readFile(new URL("../apps/community-wizard/infra/migrations/0011_manual_rewards.sql", import.meta.url), "utf8"));
+  // Paid, and closed by the old server because its storage was too short for a replay.
+  const closed = ["0x" + "c".repeat(64)];
+  copy.prepare(`INSERT INTO live_paid_orders SELECT community_id,'short',account_id,host_wallet,owner,payer,?,price_per_block,per_chunk,
+    first_block,last_block,expires_ms,?,height,block_hash,log_index FROM live_paid_orders WHERE setup_id=?`).run(closed[0]!, "0x" + "4".repeat(64), open.id);
   copy.close();
   const newOwner = "0x" + "7".repeat(40), now = s.clock.now;
   let checks = 0;
@@ -242,7 +246,8 @@ test("a site that returns with a new writer can be upgraded and takes a new paid
   await assert.rejects(upgrade(firstOwner), /web2_live_paid_purchase_outstanding/);
   await assert.rejects(upgrade(), /web2_live_paid_state_mismatch/);
   for (let run = 0; run < 2; run++)
-    assert.deepEqual(settleCommunity(file, now + run, { paidOwner: newOwner, hostWallet: host.address, copySha256: "a".repeat(64) }).paidWithoutBroadcast, [open.id]);
+    assert.deepEqual(settleCommunity(file, now + run, { paidOwner: newOwner, hostWallet: host.address, copySha256: "a".repeat(64), closed }).paidWithoutBroadcast,
+      [open.id, "short"].sort());
   await upgrade();
 
   const db = openSqliteD1(file);
@@ -255,7 +260,7 @@ test("a site that returns with a new writer can be upgraded and takes a new paid
     await back.read(await back.post(`/api/live/payer/${path}/challenge`, { body: { address: wallet.address } }), 404);
   await back.read(await back.call("/api/public/live-payment/" + link), 404);
   await back.read(await back.post(`/api/live/setup/${open.id}/payment-link`, hostBack), 404);
-  // The owner reads who paid for a Live that cannot come any more.
+  // The owner reads who paid for a Live that cannot come any more, and nothing of the one closed before.
   const view = async () => (await returnReleaseApi(new Request(origin + "/api/operator/return", { headers: { cookie: hostBack.cookie } }), back.env, {
     context: { communityId: configuration.communityId, origin }, freshController: async () => host.address, rewards: () => null }) as { lostLives?: object[] }).lostLives;
   back.hold.on = true;
@@ -272,7 +277,7 @@ test("a site that returns with a new writer can be upgraded and takes a new paid
   await paid(back, next.id, "3");
   await assert.rejects(upgrade(newOwner, now + 700_000), /web2_live_paid_purchase_outstanding/);
   assert.deepEqual((await back.db.prepare("SELECT setup_id AS id,owner FROM live_paid_orders ORDER BY nonce").all<{ id: string; owner: string }>()).results
-    .map(row => [row.id, row.owner]).sort(), [[over.id, firstOwner], [late.id, firstOwner], [open.id, firstOwner], [next.id, newOwner]].sort());
+    .map(row => [row.id, row.owner]).sort(), [[over.id, firstOwner], [late.id, firstOwner], [open.id, firstOwner], ["short", firstOwner], [next.id, newOwner]].sort());
 });
 
 test("a payer signs in beside the host and can only reserve, review and confirm one Live", { timeout: 180_000 }, async t => {
