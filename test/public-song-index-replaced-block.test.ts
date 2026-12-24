@@ -12,7 +12,8 @@ import { web2Owner } from "./fixtures/web2-first-song-chain.ts";
 import { web2FirstSongFixture } from "./fixtures/web2-first-song.ts";
 
 test("the feed recovers by itself when the chain replaces the index's saved block", { timeout: 300_000 }, async (t) => {
-  const f = await web2FirstSongFixture({ http: true, authorizationVersion: 2 });
+  // The last part mines more blocks than Anvil keeps the state of by itself.
+  const f = await web2FirstSongFixture({ http: true, authorizationVersion: 2, historyLimit: 20_000 });
   t.after(f.close);
   const { env, db } = f.application,
     { communityId, postsContract } = f.application.configuration(),
