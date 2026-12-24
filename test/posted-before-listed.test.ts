@@ -1,16 +1,16 @@
-// "Posted" as soon as the chain has the post, from the server's own answers.
+// "Posted" and shown as soon as the chain has the post, from the server's own answers.
 //
 // Ways this can fail:
 // - the author reads it before the receipt is confirmed;
 // - it goes away again while the catalogue entry is open or has failed once;
-// - it is taken for "listed" although the community does not show the song yet.
+// - the community does not show the song until its catalogue entry is closed.
 import assert from "node:assert/strict";
 import test from "node:test";
 import { web2FirstSongFixture } from "./fixtures/web2-first-song.ts";
 
 interface Answer { phase: string; posted?: unknown; errorCode: string | null; resumable: boolean }
 
-test("a song reads as posted from its confirmed receipt on, and is listed only later", { timeout: 240_000 }, async (t) => {
+test("a song reads as posted and is shown from its confirmed receipt on", { timeout: 240_000 }, async (t) => {
   const f = await web2FirstSongFixture({ http: true, authorizationVersion: 2 });
   t.after(f.close);
   t.mock.method(console, "warn", () => {});
@@ -36,17 +36,18 @@ test("a song reads as posted from its confirmed receipt on, and is listed only l
       if (!(await confirmed(id))) {
         seen.before++;
         assert.equal("posted" in now, false, `${now.phase}: absent before the receipt`);
+        assert.equal(await listed(id), false, `${now.phase}: not shown before the receipt`);
         return run();
       }
       assert.equal(now.posted, true, `${now.phase}: stays posted`);
       if (now.phase !== "catalog_confirm" || seen.failedOnce) return run();
       seen.open++;
-      assert.equal(await listed(id), false, "not shown yet");
+      assert.equal(await listed(id), true, "shown while its catalogue entry is open");
       env.CATALOG_TRANSPORT = async () => { throw new Error("connection lost"); };
       await run().finally(() => { env.CATALOG_TRANSPORT = transport; });
       const after = await answer(id);
       assert.deepEqual([after.phase, after.posted, after.errorCode], ["uncertain", true, "catalog_pending"]);
-      assert.equal(await listed(id), false, "still not shown");
+      assert.equal(await listed(id), true, "still shown after a failure");
       seen.failedOnce++;
     },
   });

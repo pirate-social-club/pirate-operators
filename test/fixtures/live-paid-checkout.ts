@@ -329,7 +329,7 @@ function remoteCheckout(
         globalThis.fetch = original;
       }
     },
-    async review(host: Login, sponsor: Login) {
+    async review(host: Login, sponsor: Login, room: (bytes?: number) => void) {
       const session = async (input: CommunityEnv) => (await (await call("/api/session", host, "GET", input))
         .json() as { livePaid?: boolean; liveHost?: boolean });
       for (const changed of [{ LIVE_PAID_RPC_B: a }, { LIVE_PAID_RPC_A: site },
@@ -393,7 +393,12 @@ function remoteCheckout(
       }
       settle();
       assert.equal((await call(review, sponsor)).status, 200, "the unchanged order is offered again");
+      room(0);
+      assert.deepEqual(await reply(), [503, { error: "live_disk_full" }]);
+      // The payment is found on a full disk too, and never offered again.
       mined = true;
+      assert.equal((await call(review, sponsor)).status, 404);
+      room();
       assert.equal((await call(review, sponsor)).status, 404);
       // A mined payment outranks a wait or a new price. Never suggest that the
       // payer should come back and pay for the same order.
@@ -426,8 +431,14 @@ function remoteCheckout(
 }
 
 // Use the actual community sessions, D1, R2 and writer. Only provider responses and time are local.
+//
+// How a full disk could still cost somebody money, written before the change:
+// 1. An order is reserved, offered or started although the disk takes no more.
+// 2. A host that does not say how much room there is stops Live.
+// 3. The refusal hides a payment already made, or a broadcast already started.
+// 4. A refused start uses up the payment, or a refused reservation leaves one.
 export async function checkPaidOrders(
-  env: CommunityEnv,
+  installed: CommunityEnv,
   ports: CommunityDependencies,
   host: Login,
   sponsor: Login,
@@ -436,6 +447,15 @@ export async function checkPaidOrders(
   community: string,
   waitFor: (condition: () => Promise<boolean>, message: string) => Promise<void>,
 ) {
+  // What the host says about its disk. Without a number it does not say.
+  let bytes: number | undefined;
+  const room = (value?: number) => { bytes = value; };
+  const env = { ...installed, COMMUNITY_PIN_SERVICE: { fetch: async (request: Request) => {
+    assert.equal(new URL(request.url).pathname, "/v1/media-room");
+    return bytes === undefined ? new Response(null, { status: 503 }) : Response.json({ bytes });
+  } } } as unknown as CommunityEnv;
+  const full = async (response: Response) =>
+    assert.deepEqual([response.status, await response.json()], [503, { error: "live_disk_full" }]);
   const db = env.DB;
   const owner = env.LIVE_PAID_OWNER!;
   const config = publicationConfiguration(env);
@@ -551,6 +571,11 @@ export async function checkPaidOrders(
       const result = await post(invite, sponsor, undefined, async (b) => ({ ...(await quote(b)), ...change }));
       assert.equal(result.status, 503);
     }
+    const asked = quotes;
+    room(0);
+    await full(await post(invite, sponsor));
+    assert.equal(quotes, asked);
+    room();
     assert.deepEqual(await rows(), []);
     const opening = remoteCheckout(env, ports, () => now, id, payer, community, "", "");
     await opening.reserve(invite, sponsor, rows);
@@ -577,7 +602,9 @@ export async function checkPaidOrders(
     assert.equal(first[0]!.nonce, hash("5"));
     assert.equal(first[0]!.account_id, host.accountId);
     const before = quotes;
+    room(0);
     assert.equal((await post(invite, sponsor, new Uint8Array())).status, 200);
+    room();
     assert.equal((await post(invite, host)).status, 409);
     assert.equal(quotes, before);
     assert.deepEqual(await rows(), first);
@@ -652,8 +679,8 @@ export async function checkPaidOrders(
     assert.equal((await post(confirm, unrelated)).status, 404);
     assert.equal((await post(confirm, sponsor, JSON.stringify({ tx }))).status, 400);
     assert.deepEqual(observed, []);
-    const installed = remoteCheckout(env, ports, () => now, id, payer, community, review, confirm);
-    await installed.review(host, sponsor);
+    const checkout = remoteCheckout(env, ports, () => now, id, payer, community, review, confirm);
+    await checkout.review(host, sponsor, room);
     assert.equal((await rows())[0]!.tx, null);
     const go = setup + "/" + id + "/go-live";
     const check = async (who: Login, phase: string) => {
@@ -679,12 +706,14 @@ export async function checkPaidOrders(
     reader = mount().admission;
     syncedBlock = 30;
     now = expires + 1;
-    await installed.paid(host);
+    await checkout.paid(host);
     await check(sponsor, "ready");
+    room(0);
     await check(host, "ready");
     assert.equal(observed.at(-1), tx);
     // Reaching the original quote deadline cannot release a paid order.
     await checkExclusive();
+    room();
     local = false;
     assert.equal((await post(confirm, sponsor)).status, 503);
     local = true;
@@ -702,6 +731,11 @@ export async function checkPaidOrders(
       (await db.prepare("SELECT COUNT(*) AS n FROM live_broadcasts WHERE setup_id=?").bind(id).first())?.n;
     assert.equal(await count(), 0);
     finalized = 20;
+    room(0);
+    await full(await post(go, host));
+    assert.equal(await count(), 0);
+    await check(host, "ready");
+    room(1);
     // A start that fails before viewers see it does not use up the storage.
     const failed = await post(go, host);
     assert.equal(failed.status, 201);
@@ -729,7 +763,9 @@ export async function checkPaidOrders(
     }
     // Lose the start reply and reconstruct the reader from persisted state.
     reader = mount().admission;
+    room(0);
     const retryStart = await post(go, host);
+    room();
     assert.equal(retryStart.status, 200);
     assert.equal(((await retryStart.json()) as typeof result).broadcast.id, result.broadcast.id);
     assert.equal(await count(), 1);
@@ -761,12 +797,12 @@ export async function checkPaidOrders(
     }
     await waitFor(async () => (await call("/api/public/live/" + broadcast.postId)).status === 200,
       "paid stream was not admitted");
-    await installed.playback(host.origin, broadcast.postId, false);
+    await checkout.playback(host.origin, broadcast.postId, false);
     const closing = await call(path + "/file/live.m3u8", host, "PUT", playlist + "#EXT-X-ENDLIST\n");
     assert.equal(closing.status, 201, await closing.text());
     const end = await post(path + "/end", host, "{}");
     assert.equal(end.status, 200, await end.text());
-    await installed.playback(host.origin, broadcast.postId, true);
+    await checkout.playback(host.origin, broadcast.postId, true);
 
     // A transfer included in the first window may finalize only after another
     // sponsor has reserved a newer setup. Recover the paid one without rotation.
@@ -827,7 +863,7 @@ export async function checkPaidOrders(
     assert.equal((await call(freshReview, host)).status, 404);
     finalized = 20;
     assert.equal((await post(confirmLate, sponsor)).status, 200);
-    await installed.superseded(freshReview, host);
+    await checkout.superseded(freshReview, host);
     const superseded = await call(freshReview, host);
     assert.deepEqual([closed.status, superseded.status], [503, 404]);
     assert.deepEqual(await closed.json(), { error: "live_payment_unavailable" });

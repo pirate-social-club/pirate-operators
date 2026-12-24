@@ -20,6 +20,8 @@ import type {
   Web2PublishingAttachment,
   ManagedOwnerGrantPort,
 } from "./web2-operator-inputs.ts";
+import { OWNER_PIN_REMOVE_PATH } from "../../packages/release/artifacts.ts";
+import type { ManagedPairing } from "../../packages/moderation/pairing.ts";
 import type { Web2CommunityDeploymentProfile } from "../../services/community-deployment-profile.ts";
 import type { CommunityPinExecutor } from "./community-publication-pins.ts";
 
@@ -88,7 +90,8 @@ export function communityReleaseService(input: CommunityReleaseInputs) {
       };
       try {
         input.onTiming?.(event);
-        console.info(JSON.stringify(event));
+        // The host service's unit keeps standard error only.
+        console.error(JSON.stringify(event));
       } catch {
         /* Diagnostics never alter release outcomes. */
       }
@@ -103,6 +106,7 @@ export function communityReleaseService(input: CommunityReleaseInputs) {
             VIDEO_PIN_PATH,
             "/v1/owner-releases/pin",
             "/v1/owner-releases/pin/status",
+            OWNER_PIN_REMOVE_PATH,
           ].includes(url.pathname),
         "not_found",
         404,
@@ -229,6 +233,32 @@ export function communityReleaseService(input: CommunityReleaseInputs) {
           await checkClosingConfiguration();
         return response;
       }
+      const pairings: ManagedPairing[] = [
+        {
+          schema: "pirate.managed-pairing/2",
+          enabled: true,
+          chainId: 6343,
+          communityId: scope.communityId,
+          communityKey: d.directoryProfile.communityKey,
+          installationId: scope.installationId,
+          directory: d.directoryProfile.directory,
+          controller: scope.controller,
+          communityOrigin: d.origin,
+          serviceOrigin: d.origin,
+          budgetPeriod: String(grant.validFrom),
+          requestCap: grant.limits.pinAdds,
+        },
+      ];
+      if (url.pathname === OWNER_PIN_REMOVE_PATH) {
+        const response = await input.pins.remove(request, {
+          origin: d.origin,
+          ownerGrant: grant,
+          pairings,
+          currentConfiguration: scopedConfiguration,
+        });
+        await checkClosingConfiguration();
+        return response;
+      }
       const baseTransport = input.source.transport;
       const timedCanonicalTransport = async (canonicalRequest: Request) => {
         const t0 = Date.now();
@@ -258,22 +288,7 @@ export function communityReleaseService(input: CommunityReleaseInputs) {
           origin: d.origin,
           ownerGrant: grant,
           currentConfiguration: serviceCurrentConfiguration,
-          pairings: [
-            {
-              schema: "pirate.managed-pairing/2",
-              enabled: true,
-              chainId: 6343,
-              communityId: scope.communityId,
-              communityKey: d.directoryProfile.communityKey,
-              installationId: scope.installationId,
-              directory: d.directoryProfile.directory,
-              controller: scope.controller,
-              communityOrigin: d.origin,
-              serviceOrigin: d.origin,
-              budgetPeriod: String(grant.validFrom),
-              requestCap: grant.limits.pinAdds,
-            },
-          ],
+          pairings,
           catalog: {
             canonical: async () => source,
             recognition: async () => source,

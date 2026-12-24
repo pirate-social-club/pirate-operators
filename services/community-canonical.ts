@@ -106,7 +106,8 @@ export async function communityCanonicalFetch(
       now: ports.now,
       current,
       beforeSend: fence,
-    }).readyEvidence(p, wire.payload.nonce);
+      // The site's own pinner may store a song once it is identified.
+    }).readyEvidence(p, wire.payload.nonce, sourceRole === "community-pinner");
     await source.source(p);
     return { request: result.request, receipt: result.receipt };
   };

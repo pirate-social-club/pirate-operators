@@ -1,4 +1,5 @@
 import { canonical } from "../packages/community/common.ts";
+import { awaitingCatalog } from "../packages/community/confirmed-post.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import type { PublicResultStore } from "./public-result-store.ts";
 import { songChangeKey } from "./song-changes.ts";
@@ -6,10 +7,12 @@ import { songChangeKey } from "./song-changes.ts";
 /** Everything the community's own database says about which songs are public.
  * A first publication writes no song row: a proof adds it later. So the songs
  * whose posting has ended as published are named too, from the same write that
- * tells their author. Two reads in one request, neither of them a scan of all posts. */
+ * tells their author, and so are those that only wait for the catalogue, marked as
+ * open: the feed shows them, and other answers change once they are published.
+ * Three reads in one request, none of them a scan of all posts. */
 export async function localSongs(db: D1Database, communityId: string) {
   const session = db.withSession("first-primary"),
-    [{ results: rows }, { results: published }] = await session.batch([
+    [{ results: rows }, { results: published }, { results: open }] = await session.batch([
       session
         .prepare(
           `SELECT p.post_id,p.revision,p.quarantined,p.manifest_sha256,p.transaction_hash,p.block_hash,
@@ -28,8 +31,16 @@ export async function localSongs(db: D1Database, communityId: string) {
            WHERE j.phase='published' ORDER BY s.post_id,o.reservation_id`,
         )
         .bind(communityId),
+      session
+        .prepare(
+          `SELECT s.post_id,o.reservation_id,o.intent_sha256,1 AS open FROM publication_jobs j
+           JOIN media_submissions s ON s.submission_id=j.submission_id
+           JOIN publication_catalog_obligations o ON o.job_id=j.job_id
+           WHERE ${awaitingCatalog("j", "o")} AND json_extract(o.intent_json,'$.communityId')=? ORDER BY s.post_id`,
+        )
+        .bind(communityId),
     ]);
-  return JSON.stringify([rows, published]);
+  return JSON.stringify([rows, [...published, ...open]]);
 }
 
 /** Proves something against song rows that did not change meanwhile. The proof

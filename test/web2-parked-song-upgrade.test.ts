@@ -845,6 +845,7 @@ async function createParkedFirstSongHarness(
         { validFrom: f.ownerGrant.validFrom, expiresAt: f.ownerGrant.expiresAt },
       ],
     ]),
+    statusHoldMs: 0,
     quotas: { service: 100, community: 60 },
     journal,
     queue: {
@@ -853,9 +854,6 @@ async function createParkedFirstSongHarness(
       },
     },
     providerTransport: acrProvider,
-    cancellation: async () => {
-      throw new Error("unexpected_cancellation");
-    },
     withdrawal: async () => {
       throw new Error("unexpected_withdrawal");
     },

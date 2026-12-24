@@ -418,9 +418,41 @@ test("installed CLI retries first Live opt-in at generation 3 with a 300 to 60 s
   await runInstalledTwoHopUpgrade(t, "lost-start", 60, "live");
 });
 
+test("installed CLI upgrades twice, continues and restores with more than 60,000 stored objects", async (t) => {
+  await runInstalledTwoHopUpgrade(t, "many-objects");
+});
+
+/** Runs a command and says for how many seconds the site did not answer. */
+async function whileWatchingSite<T>(
+  f: Awaited<ReturnType<typeof createDisposableInstallationFixture>>,
+  run: () => Promise<T>,
+) {
+  let running = true, stopped = 0;
+  const watch = (async () => {
+    let last = performance.now();
+    while (running) {
+      const answered = await httpsCall({
+        port: f.upstreamPort, ca: f.upstreamCa, serverName: f.upstreamServerName,
+        host: f.originHost, path: "/.well-known/pirate-client.json",
+      }).then((reply) => reply.status === 200, () => false);
+      const now = performance.now();
+      if (!answered) stopped += now - last;
+      last = now;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+  })();
+  try {
+    const result = await run();
+    return { result, seconds: (stopped / 1000).toFixed(1) };
+  } finally {
+    running = false;
+    await watch;
+  }
+}
+
 async function runInstalledTwoHopUpgrade(
   t: TestContext,
-  mode: "clean" | "lost-start" | "restore-backup" | "stopped-predecessor",
+  mode: "clean" | "lost-start" | "restore-backup" | "stopped-predecessor" | "many-objects",
   maintenanceIntervalSeconds?: 60,
   optIn?: "live",
 ) {
@@ -430,7 +462,15 @@ async function runInstalledTwoHopUpgrade(
       new URL("../deploy/linux/community-speech-bootstrap.ts", import.meta.url), "utf8",
     ),
   };
+  // Named like the pieces of a broadcast, which reach this number first.
+  const storedObjects = mode === "many-objects" ? Object.fromEntries(
+    Array.from({ length: 60_500 }, (_, i) => [
+      `live/${"c".repeat(64)}/broadcast/${"b".repeat(64)}/media/segment-${String(i).padStart(8, "0")}.m4s`,
+      `piece ${i}`,
+    ]),
+  ) : {};
   const f = await createDisposableInstallationFixture(t, {
+    seedObjects: storedObjects,
     gen2ExtraFiles: {
       ...speechModule,
       ...(optIn === "live" ? { "source/deploy/linux/web2-ens-mirror.ts": "// packaged\n" } : {}),
@@ -584,7 +624,10 @@ async function runInstalledTwoHopUpgrade(
         ...agentConfig, serviceConfigurationFile: boot.serviceConfigPath, serviceSpeech, readback,
         ...(clock ? { priorPolicy: f.priorPolicy, successorPolicy: f.successorPolicy } : {}),
       }, join(f.root, "two-hop-gen2.json"));
-      return runOperatorCli(config, "upgrade");
+      const { result, seconds } = await whileWatchingSite(f, () => runOperatorCli(config, "upgrade"));
+      if (mode === "many-objects")
+        t.diagnostic(`first upgrade: the site was stopped for ${seconds} s`);
+      return result;
     },
   );
   assert.equal(first.exitCode, 0, first.stderr);
@@ -911,7 +954,14 @@ async function runInstalledTwoHopUpgrade(
         await failStart();
       }
 
-      const interrupted = mode === "lost-start" ? await loseStartReply() : undefined;
+      let interrupted: Awaited<ReturnType<typeof loseStartReply>> | undefined;
+      if (mode === "lost-start") interrupted = await loseStartReply();
+      if (mode === "many-objects") {
+        // This cut also makes the next run read the backup's manifest again.
+        const { result, seconds } = await whileWatchingSite(f, loseStartReply);
+        interrupted = result;
+        t.diagnostic(`second upgrade: the site was stopped for ${seconds} s`);
+      }
       const second = await runGen3();
       assert.equal(second.exitCode, 0, second.stderr);
       const outcome = JSON.parse(second.stdout) as Web2StatePreservingUpgradeOutcome;
@@ -971,6 +1021,12 @@ async function runInstalledTwoHopUpgrade(
           assert.deepEqual(record.appendedMigrations, [{ name, sha256 }]);
         }
       }
+      if (mode === "many-objects") {
+        const inventory = new Map(manifest.objectInventory.map((row) => [row.relativePath, row.sha256]));
+        for (const [key, body] of Object.entries(storedObjects))
+          assert.equal(inventory.get("r2:" + key), hash(body), key);
+        t.diagnostic(`${inventory.size} stored objects, listed in ${bytes.length} bytes`);
+      }
       for (const { key, path, sha256 } of gen2Files) {
         const saved = manifest.preservedControlFiles.find((file) => file.key === key);
         assert(saved, key);
@@ -1026,7 +1082,20 @@ async function runInstalledTwoHopUpgrade(
         assert.deepEqual(await snapshot(), before);
       }
 
-      if (mode === "restore-backup") {
+      if (mode === "many-objects") {
+        // A cut restore leaves its journal, from which the status reads the manifest.
+        await f.docker.writeState({ ...await f.docker.readState(), injectRefusalNoEffect: "start" });
+        const cut = await runOperatorCli(config, "restore-backup", [
+          "--expected-manifest-sha256", backupManifestSha256,
+        ]);
+        assert.notEqual(cut.exitCode, 0);
+        assert.equal((await f.docker.readState()).injectRefusalNoEffect, null, cut.stderr);
+        const status = await runOperatorCli(config, "status");
+        assert.equal(status.exitCode, 0, status.stderr);
+        assert.equal(JSON.parse(status.stdout).state, "restoring");
+      }
+
+      if (mode === "restore-backup" || mode === "many-objects") {
         const restore = await runOperatorCli(config, "restore-backup", [
           "--expected-manifest-sha256", backupManifestSha256,
         ]);

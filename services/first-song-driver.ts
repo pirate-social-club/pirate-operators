@@ -1,3 +1,4 @@
+import { ORIGINAL_UNRESOLVED } from "../packages/recognition/reservation-receipt.ts";
 import { requireAuthorizedOwner, requireOwnerIdentity, type OwnerAuthorization } from "../packages/community/owner-authorization.ts";
 import type { ReservationCondition } from "../packages/community/budgets.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
@@ -382,6 +383,16 @@ export function firstSongDriver(
    * status, or the reply to the commit it sent itself. The key is the answer
    * itself: a result read back from the journal is never here. */
   const justAnswered = new WeakMap<object, string>();
+  /** Files an identified song may store while its catalog entry is still open.
+   * Only a community's own pinner takes them so early, on its own proof. */
+  const unstoredFiles = async (jobId: string): Promise<PublicationStep[]> => {
+    if (!ports.release.communityStorage || !ports.release.ownerGrant) return [];
+    const { results } = await ports.db.withSession("first-primary")
+      .prepare("SELECT step FROM external_operations WHERE job_id=? AND status IN ('confirmed','failed')")
+      .bind(jobId).all<{ step: string }>();
+    return (["pin_audio", "pin_lyrics", "pin_manifest"] as const)
+      .filter((step) => !results.some((row) => row.step === step));
+  };
   const askedUnder = (operation: ExternalOperation, job: PublicationJob | undefined) =>
     job?.lease_token ? `${job.lease_token}:${operation.operation_id}` : null;
   return {
@@ -521,7 +532,9 @@ export function firstSongDriver(
       if (operation.step === "catalog_reserve" || operation.step === "catalog_confirm") {
         const c=await catalogStep(operation,job);
         if (operation.step === "catalog_confirm") return c.commit("reconcile");
-        const answer = await c.reserve("reconcile"), under = askedUnder(operation, job);
+        const open = await unstoredFiles(operation.job_id),
+          { identified, ...answer } = await c.reserve("reconcile", open.length > 0), under = askedUnder(operation, job);
+        if (answer.kind === "unknown" && identified && open.length) return { ...answer, meanwhile: open };
         if (answer.kind === "confirmed" && under) justAnswered.set(answer, under);
         return answer;
       }
@@ -566,6 +579,8 @@ export function firstSongDriver(
           const charge = await ports.db.withSession("first-primary").prepare(
             "SELECT request_hash,amount FROM spending_reservations WHERE reservation_id=? AND scope=? AND period=? AND asset=?",
           ).bind(id, key.scope, key.period, key.asset).first<{request_hash: string; amount: string}>();
+          // A song that was cancelled before its lookup was never charged.
+          if (!charge && fresh.kind === "rejected" && fresh.code === ORIGINAL_UNRESOLVED) return;
           insist(charge?.request_hash === fresh.value.intentSha256 && charge?.amount === "1", "reservation_conflict", 409);
           await settleOwnerBudget(ports.db, grant, "recognition_requests", id, "1");
         }

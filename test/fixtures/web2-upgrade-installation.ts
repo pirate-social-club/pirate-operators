@@ -2675,7 +2675,9 @@ export async function createDisposableInstallationFixture(
           transactionHash: publishTxHash,
           now: hosted.state.clock,
         });
-        for (const [key, body] of Object.entries(options.seedObjects ?? {})) await media.put(key, body);
+        const seedObjects = Object.entries(options.seedObjects ?? {});
+        while (seedObjects.length > 0)
+          await Promise.all(seedObjects.splice(-64).map(([key, body]) => media.put(key, body)));
       } finally {
         await seedMf.dispose();
       }

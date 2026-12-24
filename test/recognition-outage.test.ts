@@ -17,6 +17,8 @@
 // 15. a song that an earlier version left at the gate stays there after the update
 // 16. a song whose queue message was dropped is not woken when its lookup is due
 // 17. a late answer revives an ended song, or its creator cannot start again
+// 18. a community that goes away after its song's lookup was answered, or after
+//     its recording is ready, keeps the gate for ever, or its song is lost
 import assert from "node:assert/strict";
 import test from "node:test";
 import { canonical, hashJson, hashText } from "../packages/community/common.ts";
@@ -95,20 +97,28 @@ test("a song that gets no usable answer for a day ends, and nothing more is sent
   } finally { await s.f.dispose(); }
 });
 
-test("a lookup whose answer was lost does not stop the other songs, and is never sent again", { timeout: 120_000 }, async () => {
+test("a lookup whose answer was lost is asked again after ten minutes under its charge", { timeout: 120_000 }, async () => {
   const s = await stallFixture({ second: true });
   try {
     s.identify.push(new Error("simulated lost connection"));
     const lost = await s.song(0), other = await s.song(1, "distinct");
     await s.f.runShared(lost.id);
     assert.equal((await s.call(lost.id))!.state, "unknown");
-    s.clock.offset += minutes(11);
+    const charges = await s.read("quota_charges");
+    s.clock.offset += minutes(9);
     await s.f.runShared(lost.id);
-    assert.equal(s.sent.identifies, 1);
-    await s.f.runShared(other.id);
-    assert.equal((await s.reservation(other.id)).state, "enrollment_pending");
+    assert.equal(s.sent.identifies, 1, "a reply may still come");
+    // Changed: it used to end. It changes nothing at the provider, so it goes on.
+    s.identify.push(new Error("simulated lost connection"));
+    s.clock.offset += minutes(2);
+    await s.f.runShared(lost.id);
     assert.equal(s.sent.identifies, 2);
-    await creatorIsTold(s, lost);
+    s.clock.offset += minutes(11);
+    s.f.communities.delete(lost.intent.communityId);
+    await s.f.runShared(lost.id).catch(() => {});
+    assert.deepEqual([await s.gate(), s.sent.identifies, await s.read("quota_charges")], [null, 2, charges]);
+    assert.equal((await s.reservation(lost.id)).state, "identification_unknown");
+    assert.equal((await drive(s.f, other.jobId, 1)).phase, "published");
   } finally { await s.f.dispose(); }
 });
 
@@ -191,7 +201,37 @@ test("only one lookup is at the provider at a time", { timeout: 120_000 }, async
   } finally { await s.f.dispose(); }
 });
 
-test("a lost lookup ends without its community, and only while the history can record it", { timeout: 120_000 }, async () => {
+for (const ready of [false, true]) test(`a community that goes away ${ready ? "once its recording is ready" : "after the answer to its lookup"} stops nobody, and its song goes on when it is back`, { timeout: 300_000 }, async () => {
+  const s = await stallFixture({ second: true, windowSeconds: DAYS });
+  try {
+    const song = await s.song(), other = await s.song(1, "distinct"), community = song.intent.communityId, ports = s.f.communities.get(community)!;
+    const leave = () => { s.f.communities.delete(community); };
+    if (!ready) s.identify.push(() => { leave(); return Response.json({ status: { code: 1001 } }); });
+    await s.f.runShared(song.id).catch(() => {});
+    if (ready) {
+      const id = String((await s.read("recordings"))[0]!.recording_id);
+      for (let n = 0; n < 4 && (await s.read("recordings"))[0]!.state !== "ready"; n++) await s.f.runRecording(id);
+      assert.deepEqual([(await s.read("recordings"))[0]!.state, await s.gate()], ["ready", song.id]);
+      leave();
+    } else {
+      assert.deepEqual([(await s.reservation(song.id)).state, await s.gate()], ["identification_unknown", song.id]);
+      s.clock.offset += minutes(59);
+      await s.f.runShared(song.id).catch(() => {});
+      assert.equal(await s.gate(), song.id, "it may come back within the hour");
+      s.clock.offset += minutes(1);
+    }
+    await s.f.runShared(song.id).catch(() => {});
+    assert.equal(await s.gate(), null);
+    assert.equal((await drive(s.f, other.jobId, 1)).phase, "published");
+    assert.notEqual((await s.reservation(song.id)).state, "held", "the song itself has not ended");
+    s.f.communities.set(community, ports);
+    assert.equal((await drive(s.f, song.jobId, 0)).phase, "published");
+    assert.equal(s.sent.uploads, 2, "one for each song");
+  } finally { await s.f.dispose(); }
+});
+
+// Changed: it used to end after ten minutes. It now waits without the gate.
+test("a lost lookup of a community that stays away ends after a week, and only while the history can record it", { timeout: 120_000 }, async () => {
   const s = await stallFixture();
   try {
     let reply!: (response: Response) => void, arrived!: () => void;
@@ -204,19 +244,20 @@ test("a lost lookup ends without its community, and only while the history can r
     await s.f.runShared(song.id);
     assert.equal((await s.reservation(song.id)).state, "identification_unknown", "a reply may still come");
     s.clock.offset += minutes(1);
+    await s.f.runShared(song.id);
+    assert.deepEqual([(await s.reservation(song.id)).state, await s.gate()], ["identification_unknown", null]);
+    const waiting = await s.saved();
+    reply(Response.json({ status: { code: 1001 } }));
+    await worker;
+    assert.deepEqual(await s.saved(), waiting, "a reply after that decides nothing");
+    s.clock.offset += minutes(7 * 24 * 60);
     await s.f.db.prepare("ALTER TABLE shared_recognition_gate_events RENAME TO moved").run();
     await s.f.runShared(song.id);
     assert.equal((await s.reservation(song.id)).state, "identification_unknown");
     await s.f.db.prepare("ALTER TABLE moved RENAME TO shared_recognition_gate_events").run();
     await s.f.runShared(song.id);
     assert.deepEqual([(await s.reservation(song.id)).state, await s.gate()], ["held", null]);
-    const ended = await s.saved();
-    reply(Response.json({ status: { code: 1001 } }));
-    await worker;
-    assert.deepEqual(await s.saved(), ended);
-    assert.deepEqual((await s.read("gate_events")).map(e => [e.kind, e.actor_role, e.reason]),
-      [["resolved", "service", "identification_unanswered"], ["late_answer", "service", "identification"]]);
-    assert.deepEqual(s.alerts.map(a => [a.status, a.reason, a.reservationId]), [["refused", "identification_unanswered", song.id]]);
+    assert.deepEqual((await s.read("gate_events")).map(e => [e.kind, e.actor_role, e.reason]), [["resolved", "service", "identification_unavailable"]]);
   } finally { await s.f.dispose(); }
 });
 
@@ -312,7 +353,7 @@ for (const [name, answer, status, state] of [
 
 for (const [name, answer, before, after, sent, state] of [
   ["whose lookup is due", () => html(503), 40_000, 30_000, 2, "enrollment_pending"],
-  ["whose answer was lost", new Error("simulated lost connection"), minutes(9), minutes(2), 1, "held"],
+  ["whose answer was lost", new Error("simulated lost connection"), minutes(9), minutes(2), 2, "enrollment_pending"],
 ] as const) test(`a song ${name} goes on from the minute recovery alone, without its old message`, { timeout: 120_000 }, async () => {
   const s = await stallFixture();
   try {

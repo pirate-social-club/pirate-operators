@@ -410,7 +410,7 @@ export function createCommunityComposerRuntime(
      * saved copy goes, and New post opens an empty form next time. */
     const retire = () => {
       const id = latest?.submissionId;
-      if (!active() || main || !id || latest?.job?.phase !== "published") return;
+      if (!active() || main || !id || (latest?.job?.phase !== "published" && latest?.job?.posted !== true)) return;
       if (items().find((item) => item.submissionId === id)?.view.status !== "published") return;
       observer.dismiss(id);
       jobs.delete(id);

@@ -22,7 +22,7 @@ export const recognitionFailureStages = [
   "recording_run", "preflight",
   // Reservation requests.
   "request_authorization", "intent_read", "reservation_write", "reservation_read",
-  "posting_verify", "publication_verify", "cancellation_verify", "receipt_signing", "receipt_fence",
+  "posting_verify", "publication_verify", "receipt_signing", "receipt_fence",
   "unattributed",
 ] as const;
 export type RecognitionFailureStage = (typeof recognitionFailureStages)[number];

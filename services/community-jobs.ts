@@ -221,6 +221,9 @@ const besideAudio = ["pin_lyrics", "pin_manifest"] as const;
 type BesideAudio = (typeof besideAudio)[number];
 const isBesideAudio = (step: string): step is BesideAudio =>
   (besideAudio as readonly string[]).includes(step);
+/** The files after `step` whose answers are asked for together with its own. */
+const looksBeside = (step: string): readonly BesideAudio[] =>
+  step === "pin_audio" ? besideAudio : step === "pin_lyrics" ? ["pin_manifest"] : [];
 async function stillConfirmed(db: D1Database, jobId: string, step: BesideAudio, pin: ValidatedPin) {
   return !!(await db
     .withSession("first-primary")
@@ -436,6 +439,8 @@ async function runLeasedJob(
     job?: PublicationJob,
   ) {
     if (!pinStatusOnly) return;
+    // A later file that is only looked at beside this one has its own record.
+    if (job && operation.step !== job.phase && looksBeside(job.phase).includes(operation.step as BesideAudio)) return;
     insist(
       pinBinding !== undefined &&
         job !== undefined &&
@@ -515,6 +520,8 @@ async function runLeasedJob(
       if (pinStatusOnly) return [];
       return baseDriver.companions?.(step) ?? [];
     },
+    // Only a delivery that can move past several files at once gains by it.
+    looks: (step) => (opening ? looksBeside(step) : []),
     request(job, step) {
       leasedJob = job;
       run.job ??= job;
@@ -645,7 +652,7 @@ async function runLeasedJob(
       if (
         opening &&
         isBesideAudio(operation.step) &&
-        job?.phase === "pin_audio" &&
+        operation.step !== job?.phase &&
         result.kind === "confirmed"
       ) {
         validatedBeside.set(operation.step, {
@@ -717,13 +724,13 @@ async function runLeasedJob(
     if (waits !== null) return waits;
   }
   for (const step of besideAudio) {
+    if (phase !== step) continue;
     const priorJob = leasedJob as PublicationJob | null;
     const pin = validatedBeside.get(step);
     if (
       !priorJob ||
       !pin ||
       !committedTransition ||
-      phase !== step ||
       (ports.clock?.now() ?? Date.now()) >= priorJob.lease_until ||
       !(await stillConfirmed(ports.db, id, step, pin).catch(() => false))
     )

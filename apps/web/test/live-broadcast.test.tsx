@@ -377,6 +377,19 @@ test("a recorder load failure is retryable and the check follows the selected ca
   expect(ui.startCapture).toHaveBeenCalledTimes(1);
 });
 
+test("a full server says that the payment is kept, and the same setup starts once there is room", async () => {
+  const goLive = vi.fn(async (_id: string) => ({ setup: sampleSetup, broadcast: sampleBroadcast }))
+    .mockRejectedValueOnce(new Error("live_disk_full"));
+  const ui = await mountMobileLive({ goLive }, sampleSetup);
+  expect(ui.host.textContent).toContain("No room for a live");
+  expect(ui.host.textContent).toContain("Your payment is kept.");
+  expect(ui.startCapture).not.toHaveBeenCalled();
+  [...ui.host.querySelectorAll("button")].find(b => b.textContent?.trim() === "Try again")!.click();
+  await advance();
+  expect(goLive.mock.calls).toEqual([[sampleSetup.id], [sampleSetup.id]]);
+  expect(ui.startCapture).toHaveBeenCalledTimes(1);
+});
+
 test("leaving during a recorder check cannot start a stream", async () => {
   let finish!: () => void;
   const goLive = vi.fn(unavailable);

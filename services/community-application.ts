@@ -54,6 +54,8 @@ import { canonicalPath, communityPinSourcePath } from "../packages/recognition/c
 import { withKaraokeRequestSession } from "./karaoke-request-session.ts";
 import { communityInstallFile } from "./community-install-files.ts";
 import { communityNotificationsApi } from "./community-notifications.ts";
+import { removeEarlyPins } from "./early-pin-removal.ts";
+import { cancelEndedSongs } from "./ended-song-cancel.ts";
 import { ScheduledJobs, urgent, usual } from "./scheduled-jobs.ts";
 import { communityProfilesApi } from "./community-profiles.ts";
 import { songChangeApi } from "./song-changes.ts";
@@ -2917,7 +2919,7 @@ async function communityFetchBusiness(
     }
     if (request.method === "GET" && url.pathname === "/api/public/community") {
       const [posts, livePosts, telegram] = await Promise.all([
-        songs?.posts ?? publicSongViews(env.DB, config, publicReads),
+        songs?.posts ?? publicSongViews(env.DB, config, publicReads, "posted"),
         // The page opens without it, and its next read of the feed has it.
         liveFeedPosts(env.DB, env.MEDIA, config.communityId, ports.now?.()).catch(() => undefined),
         connectedTelegramBot(env),
@@ -2945,7 +2947,7 @@ async function communityFetchBusiness(
       const feed: CommunityFeed = {
         schema: "pirate.community-feed/1",
         communityId: config.communityId,
-        posts: songs?.posts ?? (await publicSongViews(env.DB, config, publicReads)),
+        posts: songs?.posts ?? (await publicSongViews(env.DB, config, publicReads, "posted")),
         livePosts,
         ...telegram,
       };
@@ -3722,7 +3724,16 @@ async function maintainWeb2Community(
       ...await run("live_posts", () => recoverLivePublications(env)),
       ...(await Promise.all([
         run("replay_cleanup", () => cleanupExpiredLiveReplayMedia(env.DB, env.MEDIA, config.communityId, ports.now)),
-        run("upload_cleanup", () => cleanupUnfinishedUploads(env.DB, env.MEDIA, config.communityId, ports.now)),
+        run("upload_cleanup", async () => {
+          const [files, uploads, cancels] = await Promise.allSettled([
+            removeEarlyPins(env.DB, () => firstSongRuntime(env, config, freshAuthority(ports, deployment), deployment).release, ports.now?.()),
+            cleanupUnfinishedUploads(env.DB, env.MEDIA, config.communityId, ports.now),
+            cancelEndedSongs(env.DB, () => ports.releaseRuntime?.(config) ?? firstSongRuntime(env, config, freshAuthority(ports, deployment), deployment), config, ports.now?.()),
+          ]);
+          if (cancels.status === "rejected") throw cancels.reason;
+          if (uploads.status === "rejected") throw uploads.reason;
+          if (files.status === "rejected") throw files.reason;
+        }),
         run("sign_in_cleanup", () => deleteOldSignIns(env.DB, ports.now)),
         (async () => [
           ...await run("study_history", () => deleteExpiredStudyHistory(env.DB, config.communityId, ports.now)),
