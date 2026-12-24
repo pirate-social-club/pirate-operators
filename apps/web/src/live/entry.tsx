@@ -631,11 +631,16 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   }
   const videoPublishing = () =>
     capabilities()?.publicVideo === true && capabilities()?.publicVideoPublishing !== false;
+  /** New dance has an answer of its own: the server checks the song, the account
+   * and the posting itself. So it waits for the full answer only to hear no. */
+  const newDanceOffered = () =>
+    capabilitiesReady() ? videoPublishing() : shownCapabilities()?.publicVideo === true;
   const openNewDanceComposer = (postId: string) => openVideoComposer(postId, "new_choreography");
   /** Post a video with this song: the composer opens past its song step. */
   function openVideoComposer(postId: string, danceIntent?: "new_choreography") {
     const config = boot();
-    if (!config || !session() || settling() || walletPage || !videoPublishing()) return;
+    if (!config || !session() || settling() || walletPage ||
+      !(danceIntent ? newDanceOffered() : videoPublishing())) return;
     clearPendingLearning();
     setComposerInitialVideo({
       song: { postId, communityId: config.communityId },
@@ -2773,10 +2778,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                 boot()?.communityId ?? "",
               )}
               loading={!boot() || (!canShow() && !activityCapabilities()) || sessionStatus() === "pending"}
-              postsVideos={shownCapabilities()?.publicVideo === true}
-              onCreateDance={
-                videoPublishing() ? openNewDanceComposer : undefined
-              }
+              postingConfirmed={videoPublishing()}
+              onCreateDance={newDanceOffered() ? openNewDanceComposer : undefined}
               onOpenQueue={() => openDance({ kind: "queue" })}
               onBack={closeDance}
               onSignIn={() => void startFreshSignIn()}

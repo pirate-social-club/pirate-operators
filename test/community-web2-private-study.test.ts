@@ -21,6 +21,10 @@ import type {
   StudyLessonSubmission,
 } from "../packages/study/lesson.ts";
 import type { StudyAttempt } from "../packages/study/contracts.ts";
+import { createPublicResults } from "../services/public-song-feed.ts";
+
+/** For the times it prints: how long each answer of the chain takes. */
+const CHAIN_REPLY_MS = 100;
 
 async function ok<T>(response: Response): Promise<T> {
   const value = await response.json();
@@ -160,6 +164,54 @@ test(
     );
     const id = lesson.lessonId,
       base = "/api/study/lessons/" + id;
+    // Ways this can fail: the song is proved again although the feed just did; a
+    // withdrawn song can still be opened or started from the kept proof; a lesson
+    // starts on a kept proof; a page whose session was replaced
+    // gets the lesson, which Study's page now asks for beside its session check.
+    await t.test("a song proved a moment ago opens Study, and a replaced session does not", async () => {
+      const latest = "/api/study/lessons?song=" + encodeURIComponent(JSON.stringify(song)),
+        songPath = "/api/study/song?postId=" + postId,
+        refreshes: Promise<unknown>[] = [];
+      const measured = async (request: () => Promise<Response>) => {
+        const chain = f.chain.rpcMethods.length, start = performance.now(), response = await request(),
+          body = (await response.json()) as { error?: string; lessonId?: string };
+        return { status: response.status, body, ms: Math.round(performance.now() - start), chain: f.chain.rpcMethods.length - chain };
+      };
+      const begin = () => post("/api/study/lessons", { requestId: crypto.randomUUID(), song, publication: { kind: "private" } });
+      const at = Date.now();
+      app.env.PUBLIC_RESULTS = createPublicResults(() => at);
+      app.env.LIVE_WAIT_UNTIL = (work) => { refreshes.push(work); };
+      await ok(await app.fetch("/api/feed"));
+      f.chain.delayReplies(CHAIN_REPLY_MS);
+      const opened = await measured(() => get(songPath)),
+        read = await measured(() => get(latest)),
+        started = await measured(begin),
+        more = [await measured(begin), await measured(begin)];
+      f.chain.delayReplies(0);
+      console.log("practice-speed-server " + JSON.stringify({ chainReplyMs: CHAIN_REPLY_MS, study: {
+        song: [opened.ms, opened.chain], lesson: [read.ms, read.chain], newLesson: [started, ...more].map(({ ms, chain }) => [ms, chain]) } }));
+      assert.deepEqual([opened.status, opened.body, opened.chain], [200, song, 0]);
+      assert.deepEqual([read.status, read.body.lessonId], [200, id]);
+      assert.equal(started.status, 200);
+      // Reading a lesson proves the configuration only.
+      assert.ok(started.chain > read.chain, "a new lesson proves the configuration and its song itself");
+
+      const again = await f.login(),
+        replaced = await measured(() => app.fetch(latest, { headers: {
+          cookie: again.cookie, "x-csrf-token": owner.session.csrf, "x-study-account": owner.session.mossAddress,
+        } }));
+      assert.deepEqual([replaced.status, replaced.body], [403, { error: "csrf_required" }]);
+
+      const change = [`publicSong:${config.communityId}:${postId}`] as const;
+      await app.db.prepare("INSERT INTO karaoke_state(key,value) VALUES(?,?)")
+        .bind(...change, JSON.stringify({ withdrawnAt: Date.now() })).run();
+      assert.deepEqual([(await get(songPath)).status, (await begin()).status], [404, 404]);
+      await app.db.prepare("DELETE FROM karaoke_state WHERE key=?").bind(...change).run();
+      assert.equal((await get(songPath)).status, 200);
+      await Promise.all(refreshes);
+      app.env.PUBLIC_RESULTS = undefined;
+      app.env.LIVE_WAIT_UNTIL = undefined;
+    });
     assert.equal(
       (
         await ok<StudyLesson>(

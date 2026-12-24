@@ -12,6 +12,7 @@ import type { DancePrivateActor } from "./dance-private-session.ts";
 import { projectReadyMediaRoutineSelection } from "./dance-reference-selection.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import type { PublicReadPorts } from "./community-public.ts";
+import type { KeptSongProofs } from "./kept-song-proof.ts";
 import { DanceSource3Bindings as Source3 } from "./dance-source3-bindings.ts";
 import type { DanceReferenceAccess } from "./dance-selected-catalogue.ts";
 import {
@@ -532,7 +533,7 @@ export function createPublicDanceRuntime(input: {
 /** Explicit fresh private profile. Same media service, tables, queue protocol,
  * processor and R2 objects; no V4 placeholder or second recorder pipeline. */
 export function createPrivatePracticeDance(input:{db:D1Database;bucket:R2Bucket;config:CommunityConfig;reads:PublicReadPorts;
-  policy:DancePrivatePolicyV2;referenceAccess?:DanceReferenceAccess;renderer:Pick<Fetcher,"fetch">;
+  policy:DancePrivatePolicyV2;referenceAccess?:DanceReferenceAccess;keptSongs?:KeptSongProofs;renderer:Pick<Fetcher,"fetch">;
   song?:CommunityMediaPorts["song"];songByPostId?:CommunityMediaPorts["songByPostId"];
   video?:CommunityMediaPorts["video"];room?:CommunityMediaPorts["room"];
   publicPosting?:CommunityMediaPorts["publicPosting"];currentConfiguration?:()=>Promise<CommunityConfig>;

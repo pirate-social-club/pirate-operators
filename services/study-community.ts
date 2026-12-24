@@ -31,7 +31,7 @@ import {
 } from "../packages/study/public-source.ts";
 import type { LyricManifest } from "../packages/community/lyric-manifest.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
-import type { PublicReadPorts } from "./community-public.ts";
+import type { PublicReadPorts, publicSongs } from "./community-public.ts";
 import type { KaraokeEnv } from "./karaoke-community.ts";
 import { publishedLyrics } from "./karaoke-song.ts";
 import { makeStudyLessonService } from "./study-lessons.ts";
@@ -78,6 +78,9 @@ export interface StudyCommunityPorts {
   db: D1Database;
   config: CommunityConfig;
   reads: PublicReadPorts;
+  /** The published song as it was proved a moment ago. Only for a request that
+   * shows it: a new lesson is bound by a signature and proves its song itself. */
+  provedSong?: (postId: string) => ReturnType<typeof publicSongs>;
   now?: () => number;
 }
 interface BoundRow {
