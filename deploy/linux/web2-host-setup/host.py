@@ -102,7 +102,6 @@ class Host:
 
     def hold_updates(self):
         """Until this process ends, or until it waits for the owner."""
-        self.updates.write_rules()
         def waiting():
             print(json.dumps({"status": "waiting_for_system_update",
                               "next": "The server is updating itself. Setup goes on by itself afterwards."}), flush=True)
@@ -201,4 +200,5 @@ class Host:
         return sys.stdin.isatty() and sys.stdout.isatty()
 
     def ask(self, prompt):
-        return input(prompt).strip()
+        with self.updates.on(self.hold_updates):  # A person can take days.
+            return input(prompt).strip()

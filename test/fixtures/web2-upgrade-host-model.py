@@ -57,7 +57,7 @@ class Cut(BaseException):
 
 class Server:
     updates = updates.Updates(SYSTEM_ROOT)
-    hold_updates = host.Host.hold_updates
+    hold_updates, id = host.Host.hold_updates, "site"
 
     def __init__(self, phases=BEFORE, fail_at=None, always=False, cut=None, after=False):
         self.files, self.loaded, self.running = dict(WHOLE[0]), dict(WHOLE[0]), dict(WHOLE[0])
