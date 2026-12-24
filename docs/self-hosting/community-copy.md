@@ -47,6 +47,8 @@ If the file of a media object is gone from the server, or has another length tha
 
 A copy that could not bring the community back is not made. Without exactly one database of the community, the command refuses with `copy_community_database_not_one` and names those it found. Without a key that setup made, it refuses with `copy_key_missing` and names the key. If such a key has the wrong length, or an account's key does not give the address in the identities, or the issuer's key does not fit its public record, it refuses with `copy_key_damaged` and names it. If the identities or the issuer's public record cannot be read, it refuses with `copy_record_damaged`. Without the identities, the host file, the issuer's public record or the private certificate of setup, or the Wizard's record of the registration, it refuses with `copy_record_missing` and names the file. Keep the older copies then.
 
+Once the publishing permission is approved, the site needs the credential of the publishing service and the two files of the approval, `managed-inputs.json.attended-request` and `managed-inputs.json.attended-proof`. If one is gone from the server, nobody can post there. The copy is still made, names the file under `notComplete` and ends with code 3. An older copy may still have it. Before the approval, and on a site that was installed by hand, nothing is named.
+
 A site whose publishing permission was renewed cannot be brought back yet. Each copy of such a site is still made, names `publishing permission` under `notComplete` and ends with code 3. It holds the community's data and keys, but setup refuses it. Whether a copy from before the renewal still comes back has not been tried.
 
 Three limits are accepted:

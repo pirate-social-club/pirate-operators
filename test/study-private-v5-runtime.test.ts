@@ -453,6 +453,31 @@ test(
         (await f.lessonRow(next.lessonId)).state.status === "active",
         false,
       );
+
+      // Begun under settings this server no longer has: refused with its reason,
+      // and nothing takes its place until the member asks for a new lesson.
+      await f.db
+        .prepare(
+          "UPDATE study_lessons SET state_json=json_set(state_json,'$.privateV5.profileHash',?) WHERE lesson_id=?",
+        )
+        .bind("0".repeat(64), later.lessonId)
+        .run();
+      const refused = await enter(auth);
+      assert.equal(refused.status, 409);
+      assert.equal(
+        ((await refused.json()) as { error: string }).error,
+        "study_private_v5_entry_changed",
+      );
+      assert.equal(await count(), 4);
+      const asked = await json<StudyLesson>(
+        await f.post(
+          "/api/study/lessons",
+          { requestId: crypto.randomUUID(), song },
+          auth,
+        ),
+      );
+      assert.equal((await json<StudyLesson>(await enter(auth))).lessonId, asked.lessonId);
+      assert.equal(await count(), 5);
       assert.equal(
         (
           await f.post(

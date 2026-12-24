@@ -25,6 +25,7 @@ import {
   type StudyingLessonPayload,
   type StudyingRecorder,
 } from "./studying-route-model";
+import { closedLessonWords, lessonIsClosed } from "./closed-lesson.ts";
 import { StudyingSurface } from "./presentation/studying-surface.tsx";
 import { ActivityStatusShell } from "../ui/activity-status-shell.tsx";
 import {
@@ -691,6 +692,8 @@ export function StudyingRouteView(props: StudyingRouteViewProps) {
   const [loadError, setLoadError] =
     createSignal<StudyingAttemptRejection | null>(null);
   const [loading, setLoading] = createSignal(true);
+  /** Only a new lesson goes on from here, also after a failed start of one. */
+  const [lessonClosed, setLessonClosed] = createSignal(false);
   const [authRequired, setAuthRequired] = createSignal(false);
   const restartError = () =>
     loadError() && !loading()
@@ -750,7 +753,9 @@ export function StudyingRouteView(props: StudyingRouteViewProps) {
         : props.client.loadLesson(props.postId)
     )
       .then((next) => {
-        if (active && revision === generation) setPayload(next);
+        if (!active || revision !== generation) return;
+        setLessonClosed(false);
+        setPayload(next);
       })
       .catch((rejection: StudyingAttemptRejection) => {
         if (!active || revision !== generation) return;
@@ -758,6 +763,7 @@ export function StudyingRouteView(props: StudyingRouteViewProps) {
           holdForAuth(rejection);
           return;
         }
+        if (lessonIsClosed(rejection)) setLessonClosed(true);
         setLoadError(rejection);
       })
       .finally(() => {
@@ -800,15 +806,24 @@ export function StudyingRouteView(props: StudyingRouteViewProps) {
             }
           >
             <StudyRouteLoadFailureState
-              description={errorMessage(
-                loadError(),
-                (loadError() as unknown) instanceof TypeError
-                  ? "Check your connection."
-                  : "",
-              )}
+              description={
+                lessonIsClosed(loadError())
+                  ? closedLessonWords().page
+                  : errorMessage(
+                      loadError(),
+                      (loadError() as unknown) instanceof TypeError
+                        ? "Check your connection."
+                        : "",
+                    )
+              }
               onGoHome={props.onExit}
-              onRetry={() => load()}
-              title="Couldn’t load this lesson"
+              onRetry={() => load(lessonClosed())}
+              retryLabel={lessonClosed() ? closedLessonWords().action : undefined}
+              title={
+                lessonIsClosed(loadError())
+                  ? closedLessonWords().title
+                  : "Couldn’t load this lesson"
+              }
             />
           </Show>
         }

@@ -39,8 +39,10 @@ APT = Path("/etc/apt/apt.conf.d/99-updates-test")
 PROGRAM = """
 import { appendFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
-if (process.argv[1].includes("agent")) execFileSync("systemd-notify", ["--ready"]);
-appendFileSync("%s/started", (process.argv[1].includes("agent") ? "agent" : "web") + "\\n");
+const agent = process.argv[1].includes("agent");
+if (agent) await new Promise((done) => setTimeout(done, 1000));  // The real one checks its release first.
+appendFileSync("%s/started", (agent ? "agent" : "web") + "\\n");
+if (agent) execFileSync("systemd-notify", ["--ready"]);
 setInterval(() => {}, 1000);
 """ % ROOT
 # The real setup program in its own process, as an administrator starts it.
@@ -181,9 +183,11 @@ class Updates(unittest.TestCase):
         updates.Updates().write_rules(SITE)
         WRITER_RULES.write_text(one_server.RULES)
         self.assertEqual(update(), ({AGENT}, ["agent"]))
-        # An administrator, or an update without the rules, restarts both at once.
+        # An administrator, or an update without the rules, restarts both at once. systemctl
+        # asks for one after the other. With the site first, this stand-in, which stops at once,
+        # can be back on the old agent before the agent is asked to stop, and nothing is wrong.
         (ROOT / "started").write_text("")
-        run("systemctl", "restart", WEB, AGENT)
+        run("systemctl", "restart", AGENT, WEB)
         wait(lambda: len((ROOT / "started").read_text().split()) == 2)
         self.assertEqual((ROOT / "started").read_text().split(), ["agent", "web"])
 

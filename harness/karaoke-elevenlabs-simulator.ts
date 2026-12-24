@@ -192,6 +192,8 @@ export interface SimulatedAlignment {
   charMs: number;
   spaceMs: number;
   lineGapMs: number;
+  /** Characters, by their place in the text, that last this long instead. */
+  lasting?: Record<number, number>;
 }
 export const DEFAULT_ALIGNMENT: SimulatedAlignment = {
   mode: "words",
@@ -209,13 +211,14 @@ export interface SimulatedAlignmentLog {
 export function simulatedAlignment(text: string, script: SimulatedAlignment) {
   const characters: { text: string; start: number; end: number }[] = [];
   let t = script.startMs;
-  for (const character of Array.from(text)) {
+  for (const [place, character] of Array.from(text).entries()) {
     const duration =
-      character === "\n" || character === "\r"
+      script.lasting?.[place] ??
+      (character === "\n" || character === "\r"
         ? script.lineGapMs
         : /\s/u.test(character)
           ? script.spaceMs
-          : script.charMs;
+          : script.charMs);
     characters.push({
       text: character,
       start: t / 1000,
