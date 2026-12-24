@@ -12,6 +12,7 @@
 //   that the provider already has.
 import assert from "node:assert/strict";
 import test from "node:test";
+import type { Hex } from "viem";
 import { hashText } from "../packages/community/common.ts";
 import { managedServicesFixture } from "./fixtures/managed-first-song-services.ts";
 import { web2Other } from "./fixtures/web2-first-song-chain.ts";
@@ -72,7 +73,7 @@ test("an authority withdrawn in the newest block enters nothing", { timeout: 240
   assert.equal((await f.prepare()).status, 200);
   assert.equal((await f.attach()).status, 200);
   const intent = await f.acceptCanonicalIntent();
-  await f.chain.nextRevision({ publisher: web2Other.address.toLowerCase() });
+  await f.chain.nextRevision({ publisher: web2Other.address.toLowerCase() as Hex });
   await assert.rejects(f.recognitionClient().reserve(intent));
   assert.deepEqual(f.providerEffects(), { uploads: 0, identifies: 0, deletes: 0 });
 });
