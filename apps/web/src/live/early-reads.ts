@@ -1,7 +1,8 @@
 // Runs before the application, as a file of its own. What every page asks
-// first leaves while the application's code is still on the way. Nothing here
-// reads an answer: the page takes each one in place of its own request, and
-// shows a member's only once the session is known.
+// first leaves while the application's code is still on the way. The page takes
+// each answer in place of its own request, and shows a member's only once the
+// session is known. Here only the community's settings are looked at: a
+// community without rewards is not asked for them.
 import type { EarlyReads } from "./early-read.ts";
 
 /** Fetches the code of the page this address names beside the application's own,
@@ -22,29 +23,36 @@ const page = globalThis as { pirateEarlyReads?: EarlyReads };
 // The application was quicker, and has asked for itself.
 if (!page.pirateEarlyReads) {
   const reads: EarlyReads = (page.pirateEarlyReads = new Map());
-  const ask = (path: string) => {
+  const ask = (path: string, when?: Promise<unknown>) => {
     const stop = new AbortController();
-    const answer = fetch(path, {
+    const send = () => fetch(path, {
       credentials: "same-origin",
       headers: { accept: "application/json" },
       cache: "no-store",
       signal: stop.signal,
     });
+    const answer = when ? when.then(send) : send();
     answer.catch(() => undefined);
     reads.set(path, { answer, stop, at: performance.now() });
+    return answer;
   };
   ask("/api/session");
   ask("/.well-known/pirate-client.json");
   ask("/api/public/community");
-  ask("/api/capabilities/opening");
+  const settings = ask("/api/capabilities/opening");
   const { pathname, search, hash } = location;
   // A dance page names its member by the private account of the profile.
   if (pathname.startsWith("/dance/")) {
     ask("/api/profile/owner");
     fetchCode("dance");
   } else if (pathname === "/wallet") {
-    ask("/api/rewards/wallet");
-    ask("/api/rewards/credits?limit=100");
+    // Fails where there are none, and then the page decides for itself.
+    const rewards = settings.then(async (response) => {
+      const said = (await response.clone().json()) as { rewardsPage?: unknown } | null;
+      if (!response.ok || said?.rewardsPage !== true) throw new Error("no_rewards");
+    });
+    ask("/api/rewards/wallet", rewards);
+    ask("/api/rewards/credits?limit=100", rewards);
     fetchCode("wallet");
   } else if (pathname === "/" && !search && (!hash || hash === "#/" || hash.startsWith("#video-"))) {
     ask("/api/media/feed");

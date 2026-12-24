@@ -16,8 +16,8 @@
 // 9. The code of the page waits until the application has run.
 // 10. A window that comes to the front while the first answer about the session
 //    is on its way starts a second one, and the page waits for that.
-// 11. What only decorates other pages is asked for beside an open practice page,
-//    or is never asked for once that page is closed.
+// 11. Notifications are asked for beside an open practice page, which does not
+//    show them, or are never asked for once that page is closed.
 // 12. A page counts on one early answer coming before another, and fails for good
 //    when they come the other way round.
 // Every run writes its request times to <page>-<run>.json. The bodies are
@@ -188,11 +188,10 @@ const PAGES = [
   { name: "song", path: `/#song-${postId}`, usable: (page: Page) => page.getByRole("link", { name: "Study", exact: true }).first() },
 ] as const;
 
-/** What each page asks for beside the session, and the file that is its own. */
+/** What each page asks for beside the session. */
 const EARLY: Record<string, string[] | undefined> = {
   wallet: ["/api/rewards/wallet", "/api/rewards/credits"], home: ["/api/media/feed"],
 };
-const CODE: Record<string, string | undefined> = { dance: "/dance-pages-", wallet: "/rewards-", home: "/home-feed-" };
 
 for (const { name, path, usable } of PAGES)
   test(name === "study" ? "study opens with a measured time" : `${name} can be used before the full answer about the community`, async ({ page }, info) => {
@@ -218,15 +217,7 @@ for (const { name, path, usable } of PAGES)
       // Nothing of these waits for the session, and nothing is asked for twice.
       for (const read of EARLY[name] ?? []) {
         expect(reads(read), read).toHaveLength(1);
-        expect(reads(read)[0]!.from, read).toBeLessThan(reads("/api/session")[0]!.to);
-      }
-      // The page's own code leaves before the application's has arrived.
-      const code = CODE[name];
-      if (code && run === "cold") {
-        const own = state.files.filter((file) => file.path.includes(code) && file.path.endsWith(".js"));
-        const main = state.files.filter((file) => /\/index-[^/]*\.js$/.test(file.path));
-        expect(own, code).toHaveLength(1);
-        expect(own[0]!.from, code).toBeLessThan(Math.max(...main.map((file) => file.to)));
+        expect(reads(read)[0]!.from, read).toBeLessThan(reads("/api/session")[0]?.to ?? Infinity);
       }
       // Study does not wait for that answer either, but its own reads take longer:
       // after a new lesson the session is asked for again.
@@ -422,18 +413,17 @@ test("a window that comes to the front does not ask for the session again before
   await expect(dance).toHaveCount(0);
 });
 
-test("notifications and draws are asked for once a dance page is closed", async ({ page }) => {
+test("notifications are asked for once a dance page is closed", async ({ page }) => {
   const state = await serve(page);
   state.cold = false;
   const reads = (path: string) => state.rows.filter((row) => row.path === `GET ${path}`).length;
-  const others = ["/api/notifications", "/api/rewards/offers"];
   await page.goto(`${origin}/dance/${communityId}/posts/${postId}`);
   await expect(page.getByRole("button", { name: /^Open Dance 1/ })).toBeVisible();
   await expect.poll(() => reads("/api/capabilities")).toBe(1);
   await page.waitForTimeout(1000);
-  expect(others.map(reads)).toEqual([0, 0]);
-  await page.getByRole("button", { name: "Back to song", exact: true }).first().click();
-  await expect.poll(() => others.map(reads)).toEqual([1, 1]);
+  expect(reads("/api/notifications")).toBe(0);
+  await page.getByRole("button", { name: "Back", exact: true }).first().click();
+  await expect.poll(() => reads("/api/notifications")).toBe(1);
 });
 
 const otherWallet = {
@@ -486,6 +476,33 @@ test("a visitor who opens the wallet signed out and signs in at once sees it", a
   await expect(page.getByRole("link", { name: "Sign in again" })).toHaveCount(0);
 });
 
+for (const { name, path, usable } of PAGES) {
+  const own = ({ dance: /\/dance-pages-[\w-]{8}\.js$/, wallet: /\/rewards-[\w-]{8}\.js$/, home: /\/home-feed-[\w-]{8}\.js$/ } as Record<string, RegExp>)[name];
+  if (own) test(`${name} fetches its code before the application is there`, async ({ page }) => {
+    await serve(page);
+    // The application's main file comes only once the page's own was asked for.
+    const asked = page.waitForRequest((request) => own.test(new URL(request.url()).pathname));
+    await page.route(/\/app\/assets\/index-[^/]*\.js$/, async (route) => {
+      await asked;
+      return route.fallback();
+    });
+    await page.goto(origin + path, { waitUntil: "commit" });
+    await expect(usable(page)).toBeVisible();
+  });
+}
+
+test("a community without rewards is not asked for them by the wallet page", async ({ page }) => {
+  const state = await serve(page);
+  state.cold = false;
+  const { rewards: _none, ...without } = full;
+  await page.route(`${origin}/api/capabilities`, (route) => route.fulfill({ json: without }));
+  await page.route(`${origin}/api/capabilities/opening`, (route) => route.fulfill({ json: openingAnswer(without) }));
+  await page.goto(`${origin}/wallet`);
+  await expect(page.locator("[data-member-wallet]")).toBeVisible();
+  await page.waitForTimeout(500);
+  expect(state.rows.filter((row) => row.path.includes("/api/rewards/"))).toEqual([]);
+});
+
 test("the wallet page never loads the code for posting", async ({ page }) => {
   const state = await serve(page);
   state.cold = false;
@@ -503,7 +520,7 @@ test("the wallet page never loads the code for posting", async ({ page }) => {
 const SESSION = "/api/session", COMMUNITY = "/api/public/community";
 const PAIRS: Record<string, [string, string][] | undefined> = {
   dance: [[SESSION, COMMUNITY], [SESSION, "/api/profile/owner"]],
-  wallet: [[SESSION, COMMUNITY], [SESSION, "/api/rewards/wallet"], [SESSION, "/api/rewards/credits"],
+  wallet: [[SESSION, COMMUNITY], [SESSION, "/api/capabilities/opening"], [SESSION, "/api/rewards/wallet"], [SESSION, "/api/rewards/credits"],
     ["/api/rewards/wallet", "/api/rewards/credits"]],
   home: [[SESSION, COMMUNITY], [SESSION, "/api/media/feed"], [COMMUNITY, "/api/media/feed"]],
 };

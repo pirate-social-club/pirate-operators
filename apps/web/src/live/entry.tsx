@@ -1166,7 +1166,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     } else if (before && confirmedAnonymous) sessionLost();
     setSessionStatus(ready ? "ready" : "unavailable");
     membership.sync();
-    if (next && capabilities()?.rewards && !walletPage) wantRewardOffers();
+    if (next && capabilities()?.rewards && !walletPage) void loadRewardOffers();
     else if (!next) {
       offersRequest++;
       setRewardOffers(null);
@@ -1355,7 +1355,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     // The videos are read without this answer, so it is no reason to read
     // them again under whoever is watching.
     membership.sync();
-    if (session() && caps?.rewards && !walletPage) wantRewardOffers();
+    if (session() && caps?.rewards && !walletPage) void loadRewardOffers();
     else {
       offersRequest++;
       setRewardOffers(null);
@@ -1594,15 +1594,6 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     // A failed read keeps the draws already shown; each ends at its own time.
     if (current === offersRequest && offers) setRewardOffers(offers);
   }
-  let offersLeft = false;
-  /** No practice page shows the draws, so they are read once it is closed. */
-  function wantRewardOffers() {
-    offersLeft = practiceOpen();
-    if (!offersLeft) void loadRewardOffers();
-  }
-  createEffect(practiceOpen, (open) => {
-    if (!open && offersLeft && session() && capabilities()?.rewards) wantRewardOffers();
-  });
   /** A song page was opened: new draws may have come since the last read. */
   function refreshRewardOffers() {
     if (session() && capabilities()?.rewards && !walletPage && Date.now() - offersReadAt >= 60_000)
