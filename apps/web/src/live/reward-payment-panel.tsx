@@ -1,4 +1,4 @@
-import { createSignal, For, Show } from "solid-js";
+import { For, Show } from "solid-js";
 import { Button, Card, CardContent, CardHeader, Spinner, Type } from "../design-system.ts";
 import {
   dollars,
@@ -29,7 +29,6 @@ export function RewardPaymentPanel(props: {
   run: (work: () => Promise<void>) => Promise<void>;
   sign?: typeof signRewardPayment;
 }) {
-  const [notice, setNotice] = createSignal("");
   async function sign() {
     const selected = props.selected;
     if (!selected) return;
@@ -54,11 +53,6 @@ export function RewardPaymentPanel(props: {
         attemptId,
         ...result,
       });
-      setNotice(
-        result.outcome === "cancelled"
-          ? "You declined in your wallet. Review to try again."
-          : "",
-      );
     } catch (error) {
       keepReview = error instanceof RewardWalletAccountError;
       if (dispatched) props.onReplyLost();
@@ -69,19 +63,14 @@ export function RewardPaymentPanel(props: {
   }
   const active = (p: RewardPayment) =>
     !["confirmed", "cancelled"].includes(p.state);
-  /** It may be out: some wallet attempt did not end in a refusal. */
+  /** It may be out, whatever the wallet answered: a window closed while it
+   * sends answers the same as a refusal. Only the chain settles it. */
   const checking = (p: RewardPayment) =>
     active(p) &&
     p.everDispatched &&
-    !isOldPaymentId(p.guardNonce) &&
-    !(p.attempts.length && p.attempts.every((attempt) => attempt.outcome === "cancelled"));
+    !isOldPaymentId(p.guardNonce);
   return (
     <>
-      <Show when={notice()}>
-        <Type as="p" role="status">
-          {notice()}
-        </Type>
-      </Show>
       <Show when={props.selected}>
         {(selected) => (
           <Card>
@@ -254,7 +243,7 @@ export function RewardPaymentPanel(props: {
                       {(attempt) => (
                         <div class="pt-2">
                           <Type as="p">
-                            {attempt.action} · {attempt.outcome}
+                            {attempt.action} · {attempt.outcome === "cancelled" ? "unconfirmed" : attempt.outcome}
                           </Type>
                           <Type as="p" class="break-all">
                             {attempt.transactionHash ??

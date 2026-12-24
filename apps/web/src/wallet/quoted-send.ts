@@ -80,8 +80,9 @@ export function validateSendIntent(
   checkRewardPayment(p, "pay");
   return intent;
 }
-/** The wallet was opened for this send, and not every request in it was
- * declined without a transaction. It may have been sent. */
+/** The wallet was opened for this send and some request in it has no answer, or
+ * one with a transaction. The same payment may be asked for again only when
+ * every request was answered "cancelled"; it pays once, however often asked. */
 export function sendUnsettled(p: WalletSendIntentV1["payment"]) {
   return p.everDispatched &&
     !(p.transactionHash === null && p.attempts.length > 0 &&
