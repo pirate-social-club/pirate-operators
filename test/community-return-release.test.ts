@@ -1,7 +1,8 @@
 /** The owner lets a community that came back begin its work again. Ways to fail:
  * a member releases it; the operator's wallet or an old session is enough; an
  * unreadable hold, database or chain counts as free; one release frees all; a
- * release that came in a copy frees the next return. */
+ * release that came in a copy frees the next return; drawings are released
+ * unseen while Rewards is still off. */
 import assert from "node:assert/strict";
 import test from "node:test";
 import { HELD_WORK, heldAfterReturn, returnReleaseApi } from "../services/return-hold.ts";
@@ -48,6 +49,12 @@ test("only the owner releases held work, each by itself, and only for this retur
   assert.equal(await held(), "101");
   // This is not the drawing that the owner was shown, because there is none.
   assert.deepEqual(await release(owner, { work: "drawings", offerIds: ["drawing_01"] }), [409, { error: "community_return_drawing_changed" }]);
+  // The copy had Rewards, and this site has not switched it on yet: nobody can say what is unfinished.
+  await db.prepare("INSERT INTO reward_programs(program_id,profile_hash) VALUES('program','hash')").run();
+  assert.deepEqual(await read(owner.cookie), [200, { held: ["broadcasts", "drawings"], drawings: [], rewardsOff: true }]);
+  assert.deepEqual(await release(owner, { work: "drawings", offerIds: [] }), [409, { error: "community_return_rewards_off" }]);
+  assert.equal(await held(), "101");
+  await db.prepare("DELETE FROM reward_programs").run();
   assert.equal((await release(owner, { work: "drawings", offerIds: [] }))[0], 200);
   assert.equal((await release(owner, { work: "broadcasts" }))[0], 200);
   const saved = () => db.prepare("SELECT key,value FROM karaoke_state WHERE key LIKE 'communityReturn:%' ORDER BY key").all();

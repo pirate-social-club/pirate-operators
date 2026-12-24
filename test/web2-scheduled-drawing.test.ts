@@ -275,9 +275,15 @@ test("scheduled runs attach, close and seal an opened drawing past stalled media
   // The owner is shown this drawing, releases it by name, and it goes on below.
   hold.answer = () => Response.json({ schema: "pirate.community-return-hold/1", copySha256: "a".repeat(64), returnId: "b".repeat(64) });
   await f.env.DB.prepare("CREATE TABLE IF NOT EXISTS karaoke_state(key TEXT PRIMARY KEY, value TEXT NOT NULL)").run();
+  let rewardsOn = false;
   const owned = (path: string, body?: object) => returnReleaseApi(new Request(f.origin + "/api/operator/return" + path,
     { headers: f.headers, ...(body && { method: "POST", body: JSON.stringify(body) }) }), f.env, { ...f.owner,
-    freshController: async () => f.profile.operatorWallet, rewards: () => new RewardStore(f.env.DB, f.profile), now: f.ports.now });
+    freshController: async () => f.profile.operatorWallet, rewards: () => rewardsOn ? new RewardStore(f.env.DB, f.profile) : null, now: f.ports.now });
+  // Rewards stays off until the Wizard has found the owner's approval again.
+  assert.deepEqual(await owned(""), { held: ["broadcasts", "payouts", "drawings"], drawings: [], rewardsOff: true });
+  await assert.rejects(owned("/release", { work: "drawings", offerIds: [] }), /community_return_rewards_off/);
+  assert.equal(await heldAfterReturn(f.env, "drawings"), true);
+  rewardsOn = true;
   assert.deepEqual(await owned(""), { held: ["broadcasts", "payouts", "drawings"],
     drawings: [{ offerId: "drawing_01", songKey, cutoffAt: f.cutoffAt, entries: null }] });
   for (const offerIds of [[], ["drawing_02"], ["drawing_01", "drawing_02"], "drawing_01"])
