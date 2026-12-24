@@ -206,12 +206,12 @@ export function LiveRewardWallet(props: LiveRewardWalletProps) {
       <Show when={!wallet.intent() ? wallet.promptCreditId() : null}>
         {(creditId) => (
           <VeryClaimPrompt
+            problem={wallet.scanProblem()}
             notice={wallet.notice()}
             noticeLang={noticeAttrs().lang}
             noticeDir={noticeAttrs().dir}
+            locale={wallet.locale}
             busy={wallet.busy()}
-            timedOut={wallet.codeTimedOut()}
-            linked={wallet.palmLinked()}
             onScanPalm={() => wallet.startScanPalm(creditId())}
             onCancel={wallet.dismissClaimPrompt}
           />
@@ -222,12 +222,11 @@ export function LiveRewardWallet(props: LiveRewardWalletProps) {
           <VeryClaimPresentation
             intent={intent()}
             qr={wallet.qr()}
-            notice={wallet.notice()}
-            noticeLang={noticeAttrs().lang}
-            noticeDir={noticeAttrs().dir}
+            locale={wallet.locale}
             busy={wallet.busy()}
-            retrying={wallet.failedPolls() >= 5}
+            retrying={wallet.checksMissed()}
             verifierOpened={wallet.verifierOpened()}
+            notOpened={wallet.notOpened()}
             onOpenVerifier={wallet.markVerifierOpened}
             onCheck={() => void wallet.run(wallet.resumeVerification)}
             onCancel={wallet.cancelVerification}

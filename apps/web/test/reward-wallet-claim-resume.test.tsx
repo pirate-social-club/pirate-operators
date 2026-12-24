@@ -218,14 +218,14 @@ describe("Wallet claim-resume verified poll / refreshWallet abort race", () => {
     expect(pollCalls).toBe(2);
     expect(location.pathname + location.search).toBe("/wallet");
     expect(host.textContent).toContain("Waiting to be paid. The community pays each prize by hand.");
-    expect(host.textContent).not.toContain("Still checking. Your winnings are held.");
+    expect(host.textContent).not.toContain("Couldn’t check");
 
     // Advancing well past multiple poll intervals must NOT schedule another poll or restore ?claim=.
     await vi.advanceTimersByTimeAsync(12_000);
     expect(pollCalls).toBe(2);
     expect(claimCalls).toBe(2);
     expect(location.pathname + location.search).toBe("/wallet");
-    expect(host.textContent).not.toContain("Still checking. Your winnings are held.");
+    expect(host.textContent).not.toContain("Couldn’t check");
 
     // Full reload at the current URL must keep claim count at 2 (zero extra claim POST).
     while (disposers.length) disposers.pop()!();
@@ -287,7 +287,7 @@ describe("Wallet claim-resume verified poll / refreshWallet abort race", () => {
       },
     });
 
-    // 1. Genuine data.poll() failure keeps 5-failure retry budget and Check palm scan button.
+    // 1. Genuine data.poll() failure says nothing until the fifth, then offers Try again.
     const host1 = mount(() => (
       <LiveRewardWallet csrf="csrf-1" onExit={() => {}} data={makeData()} />
     ));
@@ -303,11 +303,15 @@ describe("Wallet claim-resume verified poll / refreshWallet abort race", () => {
     await vi.waitFor(() => {
       expect(pollCalls).toBe(1);
     });
-    for (let i = 0; i < 5; i++) {
+    const checkSheet = () => document.body.querySelector('[role="dialog"]')!.textContent;
+    const quiet = checkSheet();
+    for (let i = 0; i < 4; i++) {
       await vi.advanceTimersByTimeAsync(3000);
+      expect(checkSheet()).toBe(quiet);
     }
+    await vi.advanceTimersByTimeAsync(3000);
     expect(pollCalls).toBe(6);
-    expect(document.body.textContent).toContain("Check palm scan");
+    expect(checkSheet()).toBe("Couldn’t checkTry againCancel");
 
     // 2. Post-verify 401 on refreshWallet masks wallet via loseAuthority().
     while (disposers.length) disposers.pop()!();
@@ -649,8 +653,7 @@ describe("Wallet claim expiry and opening-state recovery", () => {
     expect(location.pathname + location.search).toBe("/wallet");
     expect(host.textContent).not.toContain("0.18 test USDm");
     expect(host.textContent).not.toContain("$0.18");
-    expect(host.textContent).not.toContain("Still checking. Your winnings are held.");
-    expect(host.textContent).not.toContain("Check palm scan");
+    expect(host.textContent).not.toContain("Couldn’t check");
 
     // Advance past multiple poll intervals: zero retry requests may be scheduled.
     await vi.advanceTimersByTimeAsync(18_000);
@@ -691,11 +694,48 @@ describe("Wallet claim expiry and opening-state recovery", () => {
     await vi.advanceTimersByTimeAsync(0);
     const dialog = () => document.body.querySelector('[role="dialog"]');
     press(dialog()!, "Open Very");
-    await vi.waitFor(() => expect(dialog()?.textContent).toContain("Code expired. Your winnings are held."));
+    await vi.waitFor(() => expect(dialog()?.textContent).toContain("Scan timed out"));
     expect(document.body.textContent).not.toContain("can no longer be claimed");
-    press(dialog()!, "Open Very");
+    press(dialog()!, "Try again");
     await vi.waitFor(() => expect([intents, polls]).toEqual([2, 2]));
-    expect(dialog()?.textContent).not.toContain("expired");
+    expect(dialog()?.textContent).not.toContain("timed out");
+  });
+
+  // How a refusal can pass for a missed check, or for time running out:
+  // 1. the server calls a refused scan expired, long before its time;
+  // 2. the check itself is answered with a refusal, which asking again repeats.
+  test.each<[string, () => Promise<VerificationIntent>]>([
+    ["a scan that ended before its time", async () => ({
+      intent_id: "intent_0001", state: "expired", expires_at: Date.now() + 200_000, launch_url: null,
+    })],
+    ["a check that is refused", async () => { throw new CommunityRequestError("Not this one.", 422, "refused"); }],
+  ])("%s is said at once, and nothing more is asked", async (_label, refuse) => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    let polls = 0;
+    const pending: VerificationIntent = {
+      intent_id: "intent_0001", state: "pending", expires_at: Date.now() + 300_000, launch_url: "https://verify.example/palm",
+    };
+    const host = mount(() => <LiveRewardWallet csrf="csrf-refused" onExit={() => {}} data={{
+      wallet: async () => makeView(),
+      credits: async () => [makeCredit(false)],
+      claim: async () => ({ outcome: "verification_missing", credit: makeCredit(false) }),
+      intent: async () => pending,
+      poll: async () => (++polls === 1 ? pending : refuse()),
+    } as unknown as RewardsData} />);
+    await vi.advanceTimersByTimeAsync(0);
+    const press = (root: ParentNode, name: string) =>
+      Array.from(root.querySelectorAll("button")).find((b) => b.textContent?.trim() === name)!.click();
+    press(host, "Claim");
+    await confirmClaim();
+    await vi.advanceTimersByTimeAsync(0);
+    const dialog = () => document.body.querySelector('[role="dialog"]');
+    press(dialog()!, "Open Very");
+    await vi.waitFor(() => expect(polls).toBe(1));
+    await vi.advanceTimersByTimeAsync(3_000);
+    await vi.waitFor(() => expect(dialog()?.textContent).toBe("Couldn’t checkTry againCancel"));
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(polls).toBe(2);
+    expect(host.textContent).toContain("0.18 test USDm");
   });
 
   // Closing Send asks for the balance again. A read that began before the send
@@ -758,7 +798,7 @@ describe("Wallet claim expiry and opening-state recovery", () => {
     expect(wallet.notice()).toBe(message);
   });
 
-  test("state === 'opening' with null launch_url from intent() or poll() stops polling with zero infinite requests and clean /wallet", async () => {
+  test("state === 'opening' with null launch_url from intent() or poll() says that Very didn’t open, stops polling and leaves a clean /wallet", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     let intentCalls = 0;
     let pollCalls = 0;
@@ -830,11 +870,10 @@ describe("Wallet claim expiry and opening-state recovery", () => {
       .click();
 
     await vi.waitFor(() => {
-      expect(host1.textContent).toContain(
-        "Didn’t open. Press Claim again.",
+      expect(document.body.querySelector('[role="dialog"]')?.textContent).toBe(
+        "Very didn’t openOpen VeryCancel",
       );
     });
-    expect(document.body.querySelector('[role="dialog"]')).toBeNull();
     expect(location.pathname + location.search).toBe("/wallet");
     expect(intentCalls).toBe(1);
     expect(pollCalls).toBe(0);
@@ -870,11 +909,10 @@ describe("Wallet claim expiry and opening-state recovery", () => {
 
     await vi.advanceTimersByTimeAsync(3000);
     await vi.waitFor(() => {
-      expect(host2.textContent).toContain(
-        "Didn’t open. Press Claim again.",
+      expect(document.body.querySelector('[role="dialog"]')?.textContent).toBe(
+        "Very didn’t openOpen VeryCancel",
       );
     });
-    expect(document.body.querySelector('[role="dialog"]')).toBeNull();
     expect(location.pathname + location.search).toBe("/wallet");
     expect(intentCalls).toBe(1);
     expect(pollCalls).toBe(2);

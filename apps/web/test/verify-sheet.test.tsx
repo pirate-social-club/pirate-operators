@@ -1,5 +1,5 @@
 // The "Prove you're human" sheet is display only, so its test covers what a
-// person can notice: the dialog's name, the announced line, the offered actions
+// person can notice: the dialog's name, what is announced, the line, the offered actions
 // on each device, where focus goes, Escape, and Arabic.
 import { render } from "@solidjs/web";
 import { createSignal, flush } from "solid-js";
@@ -59,32 +59,37 @@ async function open(device: VerifyDevice, initial: VerifyState = { step: "start"
 
 const startLine = "You need this to withdraw, vote or comment.";
 const choices = ["Scan your palm", "Scan your passport or ID"];
-const waitingFor = (app: string) => `Waiting for ${app}. Come back here when you're done.`;
+const human = "Prove you’re human";
 const palmCode = "QR code for the Very app";
 const idCode = "QR code to scan your passport or ID";
 
-test.each<[VerifyDevice, string, VerifyState, string, string[], string | null]>([
-  ["desktop", "start", { step: "start" }, startLine, [...choices, "Close"], null],
-  ["iphone", "start", { step: "start" }, startLine, choices, null],
-  ["android", "start", { step: "start" }, startLine, choices, null],
-  ["desktop", "palm", { step: "scan", method: "palm" }, "Use the Very app.", ["Back", "Close"], palmCode],
-  ["iphone", "palm", { step: "scan", method: "palm" }, "Use the Very app.", ["Open Very", "Back"], null],
-  ["android", "palm", { step: "scan", method: "palm" }, "Use the Very app.", ["Open Very", "Back"], null],
-  ["desktop", "passport or ID", { step: "scan", method: "id" }, "Scan with your phone. Have your passport or ID ready.", ["Back", "Close"], idCode],
-  ["iphone", "passport or ID", { step: "scan", method: "id" }, "Have your passport or ID ready.", ["Continue", "Back"], null],
-  ["android", "passport or ID", { step: "scan", method: "id" }, "Have your passport or ID ready.", ["Open ZKPassport", "Back"], null],
-  ["iphone", "waiting for Very", { step: "waiting", method: "palm" }, waitingFor("Very"), ["Cancel"], null],
-  ["desktop", "waiting for ZKPassport", { step: "waiting", method: "id" }, waitingFor("ZKPassport"), ["Cancel", "Close"], null],
-  ["iphone", "could not check", { step: "unchecked" }, "Couldn't check.", ["Try again", "Back"], null],
-  ["iphone", "expired", { step: "expired" }, "That expired.", ["Try again", "Back"], null],
-  ["iphone", "palm linked", { step: "linked", method: "palm" }, "This palm is already linked to another account.", ["Back", "Close"], null],
-  ["iphone", "ID linked", { step: "linked", method: "id" }, "This ID is already linked to another account.", ["Back", "Close"], null],
-  // One Close on a computer: the X.
-  ["desktop", "palm linked", { step: "linked", method: "palm" }, "This palm is already linked to another account.", ["Back", "Close"], null],
-])("%s %s names the dialog, announces its line and offers its actions", async (device, _label, state, line, actions, qr) => {
+const linked = "It’s linked to another account.";
+
+test.each<[VerifyDevice, string, VerifyState, string, string, string[], string | null]>([
+  ["desktop", "start", { step: "start" }, human, startLine, [...choices, "Close"], null],
+  ["iphone", "start", { step: "start" }, human, startLine, choices, null],
+  ["android", "start", { step: "start" }, human, startLine, choices, null],
+  ["desktop", "palm", { step: "scan", method: "palm" }, human, "Scan with the Very app on your phone.", ["Back", "Close"], palmCode],
+  ["iphone", "palm", { step: "scan", method: "palm" }, human, "Use the Very app.", ["Open Very", "Back"], null],
+  ["android", "palm", { step: "scan", method: "palm" }, human, "Use the Very app.", ["Open Very", "Back"], null],
+  ["desktop", "passport or ID", { step: "scan", method: "id" }, human, "Scan with your phone. Have your passport or ID ready.", ["Back", "Close"], idCode],
+  ["iphone", "passport or ID", { step: "scan", method: "id" }, human, "Have your passport or ID ready.", ["Continue", "Back"], null],
+  ["android", "passport or ID", { step: "scan", method: "id" }, human, "Have your passport or ID ready.", ["Open ZKPassport", "Back"], null],
+  ["iphone", "waiting for Very", { step: "waiting", method: "palm" }, "Waiting for Very", "", ["Cancel"], null],
+  ["desktop", "waiting for ZKPassport", { step: "waiting", method: "id" }, "Waiting for ZKPassport", "", ["Cancel", "Close"], null],
+  ["iphone", "could not check", { step: "unchecked" }, "Couldn’t check", "", ["Try again", "Back"], null],
+  ["iphone", "timed out", { step: "expired" }, "Scan timed out", "", ["Try again", "Back"], null],
+  ["desktop", "expired", { step: "expired" }, "Code expired", "", ["Try again", "Back", "Close"], null],
+  ["iphone", "palm linked", { step: "linked", method: "palm" }, "Palm already used", linked, ["Close"], null],
+  ["iphone", "ID linked", { step: "linked", method: "id" }, "ID already used", linked, ["Close"], null],
+  // The button, and the X of every computer dialog.
+  ["desktop", "palm linked", { step: "linked", method: "palm" }, "Palm already used", linked, ["Close", "Close"], null],
+])("%s %s names the dialog, announces it, says at most one line and offers its actions", async (device, _label, state, heading, line, actions, qr) => {
   await open(device, state);
-  expect(title()).toBe("Prove you're human");
-  expect(announced().textContent).toBe(line);
+  expect(title()).toBe(heading);
+  expect(announced().textContent).toBe(heading);
+  const described = sheet().getAttribute("aria-describedby");
+  expect((described && document.getElementById(described)?.textContent) || "").toBe(line);
   expect(names()).toEqual(actions);
   expect(code()).toBe(qr);
 });
@@ -129,13 +134,13 @@ test.each<VerifyDevice>(["desktop", "iphone"])("focus stays in the sheet as step
   expect(document.activeElement).toBe(button("Try again"));
   // A failure is an alert, heard once: the status region goes quiet.
   expect(announced().getAttribute("role")).toBe("alert");
-  expect(announced().textContent).toBe("Couldn't check.");
+  expect(announced().textContent).toBe("Couldn’t check");
   expect(status().textContent).toBe("");
   // The same status region carries every other line, so each change is announced.
   await ui.show({ step: "start" });
   expect(status()).toBe(line);
   expect(announced()).toBe(line);
-  expect(line.textContent).toBe(startLine);
+  expect(line.textContent).toBe(human);
 });
 
 test("Arabic reads right to left in Arabic", async () => {
@@ -145,5 +150,5 @@ test("Arabic reads right to left in Arabic", async () => {
   expect(sheet().getAttribute("dir")).toBe("rtl");
   expect(names()).toEqual(["امسح راحة يدك", "امسح جواز سفرك أو هويتك", "إغلاق"]);
   await ui.show({ step: "waiting", method: "palm" });
-  expect(announced().textContent).toBe("في انتظار Very. عُد إلى هنا عند الانتهاء.");
+  expect(announced().textContent).toBe("في انتظار Very");
 });

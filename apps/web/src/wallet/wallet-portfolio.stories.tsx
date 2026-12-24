@@ -214,7 +214,7 @@ export const VerifyToClaim: Story = {
       await body.findByAltText("Scan with Very to verify this claim"),
     ).toBeVisible();
     await expect(
-      body.getByText("Use the Very app."),
+      body.getByText(deviceRunsVerifierApp() ? "Use the Very app." : "Scan with the Very app on your phone."),
     ).toBeVisible();
     await expect(
       body.getByRole("button", { name: "Cancel" }),
@@ -280,11 +280,9 @@ export const ClaimSubjectConflict: Story = {
     await claimWin(canvasElement);
     await tapOpenVeryOnPhone(canvasElement);
     const sheet = within(
-      await within(canvasElement.ownerDocument.body).findByRole("dialog", { name: "Prove you’re human" }),
+      await within(canvasElement.ownerDocument.body).findByRole("dialog", { name: "Palm already used" }),
     );
-    await expect(await sheet.findByRole("alert")).toHaveTextContent(
-      "This palm is already linked to another account.",
-    );
+    await expect(sheet.getByText("It’s linked to another account.")).toBeVisible();
     await expect(sheet.queryByRole("button", { name: "New code" })).toBeNull();
     await expect(await canvas.findByText("On hold")).toBeInTheDocument();
   },
@@ -296,10 +294,15 @@ export const ClaimOpeningRecovery: Story = {
     const canvas = within(canvasElement);
     await claimWin(canvasElement);
     await tapOpenVeryOnPhone(canvasElement);
-    await expect(await canvas.findByRole("alert")).toHaveTextContent(
-      "Didn’t open. Press Claim again.",
+    const phone = deviceRunsVerifierApp();
+    const sheet = within(
+      await within(canvasElement.ownerDocument.body).findByRole("dialog", {
+        name: phone ? "Very didn’t open" : "Couldn’t load the code",
+      }),
     );
-    await expect(canvas.getByRole("button", { name: "Claim" })).toBeEnabled();
+    await expect(
+      sheet.getByRole("button", { name: phone ? "Open Very" : "New code" }),
+    ).toBeEnabled();
   },
 };
 

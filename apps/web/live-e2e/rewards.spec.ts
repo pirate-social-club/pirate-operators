@@ -649,7 +649,7 @@ iphoneTest("phone Open Very hands off to the verifier on the first click and nev
     page.locator('[data-claim-sheet-state="waiting"]'),
   ).toBeVisible();
   await expect(
-    page.getByText("Waiting for Very. Come back here when you’re done."),
+    page.getByRole("heading", { name: "Waiting for Very", exact: true }),
   ).toBeVisible();
   await expect(phoneCheck(page)).toBeVisible();
   expect(f.intents()).toBe(1);
@@ -734,7 +734,7 @@ for (const [label, width, qrWidth] of [
     await expect(
       sheet.getByRole("heading", { name: "Prove you’re human", exact: true }),
     ).toBeVisible();
-    await expect(sheet.getByText("Use the Very app.", { exact: true })).toBeVisible();
+    await expect(sheet.getByText("Scan with the Very app on your phone.", { exact: true })).toBeVisible();
     await expect(
       sheet.getByRole("button", { name: "Cancel", exact: true }),
     ).toBeEnabled();
@@ -756,7 +756,7 @@ for (const [label, width, qrWidth] of [
     const renew = sheet.getByRole("button", { name: "New code", exact: true });
     await expect(renew).toBeEnabled();
     await expect(
-      sheet.getByText("Code expired. Your winnings are held.", {
+      sheet.getByText("Code expired", {
         exact: true,
       }),
     ).toBeVisible();
@@ -811,11 +811,11 @@ for (const [label, deviceTest, touchPoints] of [
   });
 }
 
-for (const [label, deviceTest, loading] of [
-  ["desktop", test, "Loading QR code…"],
-  ["iPhone", iphoneTest, "Opening Very…"],
+for (const [label, deviceTest, ended, again] of [
+  ["desktop", test, "Couldn’t load the code", "New code"],
+  ["iPhone", iphoneTest, "Very didn’t open", "Open Very"],
 ] as const) {
-  deviceTest(`${label} code request that hangs can be cancelled, and ends after 20 seconds with New code`, async ({
+  deviceTest(`${label} code request that hangs can be cancelled, and ends after 20 seconds with ${again}`, async ({
     page,
   }) => {
     await page.clock.install();
@@ -827,8 +827,10 @@ for (const [label, deviceTest, loading] of [
       if (deviceTest === iphoneTest)
         await sheet.getByRole("button", { name: "Open Very", exact: true }).click();
       await expect(
-        sheet.getByRole("button", { name: loading, exact: true }),
-      ).toBeDisabled();
+        deviceTest === iphoneTest
+          ? sheet.getByRole("heading", { name: "Waiting for Very", exact: true })
+          : sheet.getByRole("status", { name: "Loading QR code", exact: true }),
+      ).toBeVisible();
     };
 
     const answerCancelled = f.holdNextCode();
@@ -842,10 +844,10 @@ for (const [label, deviceTest, loading] of [
     expect(f.intents()).toBe(2);
     await page.clock.runFor(20_000);
     await expect(
-      sheet.getByText("Couldn’t load the code. Try again.", { exact: true }),
+      sheet.getByText(ended, { exact: true }),
     ).toBeVisible();
     answerLate();
-    const renew = sheet.getByRole("button", { name: "New code", exact: true });
+    const renew = sheet.getByRole("button", { name: again, exact: true });
     await expect(renew).toBeEnabled();
     await expect(
       page.getByAltText("Scan with Very to verify this claim"),
@@ -853,9 +855,7 @@ for (const [label, deviceTest, loading] of [
     expect(f.intents()).toBe(2);
 
     await renew.click();
-    await expect(
-      page.locator('[data-claim-sheet-state="ready"]'),
-    ).toBeVisible();
+    await expect(phoneCheck(page)).toBeVisible();
     expect(f.intents()).toBe(3);
   });
 }
@@ -886,7 +886,7 @@ iphoneTest("ordinary browser without a veros:// handler leaves no about:blank ta
   expect(f.intents()).toBe(1);
 
   await expect(
-    page.getByText("Use the Very app.", { exact: true }),
+    page.getByText("Very didn’t open", { exact: true }),
   ).toBeVisible();
   await expect(phoneCheck(page)).toBeVisible();
   const openLink = page.getByRole("link", { name: "Open Very", exact: true });
@@ -959,7 +959,7 @@ iphoneTest("delayed post-verify credits read aborted by claim refresh keeps /wal
   expect(new URL(page.url()).pathname + new URL(page.url()).search).toBe(
     "/wallet",
   );
-  await expect(page.getByText(/Still checking\. Your winnings are held/)).toHaveCount(0);
+  await expect(page.getByText(/Couldn’t check/)).toHaveCount(0);
 
   // Wait past the 3s verification poll interval; no extra poll or restored ?claim= URL may occur.
   await page.waitForTimeout(4200);
@@ -968,7 +968,7 @@ iphoneTest("delayed post-verify credits read aborted by claim refresh keeps /wal
   expect(new URL(page.url()).pathname + new URL(page.url()).search).toBe(
     "/wallet",
   );
-  await expect(page.getByText(/Still checking\. Your winnings are held/)).toHaveCount(0);
+  await expect(page.getByText(/Couldn’t check/)).toHaveCount(0);
 
   // Full reload must keep claim count at 2 (initial + 1 accepted, zero extra claim POST).
   await page.reload();
@@ -1017,7 +1017,7 @@ iphoneTest("410 reward_credit_expired during verification stops polling, drops e
   expect(pageErrors).toEqual([]);
 });
 
-iphoneTest("opening intent with null launch_url stops polling, clears modal, and restores /wallet with honest notice and zero page errors", async ({
+iphoneTest("opening intent with null launch_url stops polling, says that Very didn’t open, and restores /wallet with zero page errors", async ({
   page,
 }) => {
   await page.setViewportSize({ width: 390, height: 844 });
@@ -1030,13 +1030,8 @@ iphoneTest("opening intent with null launch_url stops polling, clears modal, and
 
   await claimWin(page);
   await page.getByRole("button", { name: "Open Very", exact: true }).click();
-  await expect(
-    page.getByText(
-      "Didn’t open. Press Claim again.",
-      { exact: true },
-    ),
-  ).toBeVisible();
-  await expect(page.locator('[role="dialog"]')).toHaveCount(0);
+  const sheet = page.getByRole("dialog", { name: "Very didn’t open" });
+  await expect(sheet.getByRole("button", { name: "Open Very", exact: true })).toBeEnabled();
   expect(new URL(page.url()).pathname + new URL(page.url()).search).toBe(
     "/wallet",
   );

@@ -96,7 +96,7 @@ for (const [label, width, result] of [
     expect(new URL(page.url()).searchParams.has("claim")).toBe(false);
     await expect(
       page.getByText(
-        /fixture-private|Still checking\. Your winnings|[Cc]ontact support/,
+        /fixture-private|Couldn’t check|[Cc]ontact support/,
       ),
     ).toHaveCount(0);
     expect(errors).toEqual([]);
@@ -324,16 +324,16 @@ test("a palm linked to another account says so on the sheet and offers no other 
   const errors = await setup(page, true);
   await scheduledPoll(page, true);
   await page.evaluate(() => window.rewardVerificationFixture.settlePoll(0, "subject_conflict"));
-  const sheet = page.getByRole("dialog", { name: "Prove you’re human" });
-  await expect(sheet.getByRole("alert")).toHaveText("This palm is already linked to another account.");
+  const sheet = page.getByRole("dialog", { name: "Palm already used" });
+  await expect(sheet.getByText("It’s linked to another account.", { exact: true })).toBeVisible();
   await expect(sheet.getByAltText("Scan with Very to verify this claim")).toHaveCount(0);
-  await expect(sheet.getByRole("button", { name: /New code|Open Very|Cancel/ })).toHaveCount(0);
+  await expect(sheet.getByRole("button", { name: /New code|Try again|Open Very|Cancel/ })).toHaveCount(0);
   await page.clock.runFor(15000);
   await expect(sheet).toBeVisible();
   expect((await snapshot(page)).polls).toHaveLength(1);
   await sheet.getByRole("button", { name: "Close", exact: true }).first().click();
   await expect(sheet).toHaveCount(0);
-  await expect(page.getByText(/already linked/)).toHaveCount(0);
+  await expect(page.getByText(/already used|another account/)).toHaveCount(0);
   expect(new URL(page.url()).pathname).toBe("/wallet");
   expect(errors).toEqual([]);
 });
@@ -363,7 +363,7 @@ test("Cancel also fences the refresh awaited by a terminal conflict response", a
   expect(errors).toEqual([]);
 });
 
-test("current poll failure budget still exposes Check palm scan and resumes the same intent", async ({
+test("current poll failure budget is silent until the fifth, then offers Try again and resumes the same intent", async ({
   page,
 }) => {
   const errors = await setup(page, true);
@@ -374,6 +374,8 @@ test("current poll failure budget still exposes Check palm scan and resumes the 
       index,
     );
     if (index < 4) {
+      await expect(page.getByAltText("Scan with Very to verify this claim")).toBeVisible();
+      await expect(page.getByText("Couldn’t check")).toHaveCount(0);
       await page.clock.runFor(3000);
       await expect
         .poll(async () => (await snapshot(page)).polls.length)
@@ -381,12 +383,12 @@ test("current poll failure budget still exposes Check palm scan and resumes the 
     }
   }
   await expect(
-    page.getByRole("button", { name: "Check palm scan", exact: true }),
+    page.getByRole("button", { name: "Try again", exact: true }),
   ).toBeVisible();
   await page.clock.runFor(15000);
   expect((await snapshot(page)).polls).toHaveLength(5);
   await page
-    .getByRole("button", { name: "Check palm scan", exact: true })
+    .getByRole("button", { name: "Try again", exact: true })
     .click();
   await expect.poll(async () => (await snapshot(page)).polls.length).toBe(6);
   await page.evaluate(() => window.rewardVerificationFixture.settlePoll(5));
@@ -394,7 +396,7 @@ test("current poll failure budget still exposes Check palm scan and resumes the 
     page.getByRole("button", { name: "Cancel", exact: true }),
   ).toBeEnabled();
   await expect(
-    page.getByRole("button", { name: "Check palm scan", exact: true }),
+    page.getByRole("button", { name: "Try again", exact: true }),
   ).toHaveCount(0);
   expect((await snapshot(page)).records).toHaveLength(1);
   expect(
