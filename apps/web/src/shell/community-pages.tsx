@@ -67,6 +67,8 @@ export interface CommunityPagesProps {
   session: CommunitySessionView | null;
   /** True until the first session read settles; `session` is not yet known. */
   sessionPending?: boolean;
+  /** The visitor was signed in a moment ago. */
+  sessionEnded?: boolean;
   accountHandle?: string | null;
   accountAvatarSrc?: string | null;
   settling: boolean;
@@ -242,6 +244,7 @@ export function CommunityPages(props: CommunityPagesProps) {
       ? songLibrary({
           feed: props.feed,
           communityId: props.communityId,
+          communityName: props.name,
           account: props.session?.mossAddress,
           progress: props.integrations?.songProgress,
           currentUrl: new URL(location.href),
@@ -518,6 +521,7 @@ export function CommunityPages(props: CommunityPagesProps) {
                     ? "loading"
                     : "signed-out"
               }
+              sessionEnded={props.sessionEnded}
               trending={collection().remaining}
               trendingState="ready"
               navigate={navigateFromSongs}

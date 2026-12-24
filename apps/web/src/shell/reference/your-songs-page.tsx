@@ -41,7 +41,7 @@ export interface LibrarySong {
   id: string;
   title: string;
   artist?: string;
-  /** Community handle/domain shown under the title (e.g. `tide.pirate`). */
+  /** The community's name or handle, shown under the title. */
   community?: string;
   artwork?: string;
   songPath?: string;
@@ -69,6 +69,8 @@ export interface YourSongsPageProps {
     | "unavailable"
     | "signed-out"
     | "not-yet-available";
+  /** With `signed-out`: the visitor was signed in a moment ago. */
+  sessionEnded?: boolean;
   navigate: (href: string) => void;
   onSignIn?: () => void;
   onRetry?: () => void;
@@ -76,7 +78,7 @@ export interface YourSongsPageProps {
   loadingMore?: boolean;
   loadMoreFailed?: boolean;
   trending?: readonly LibrarySong[];
-  trendingState?: "ready" | "loading" | "unavailable" | "not-yet-available";
+  trendingState?: "ready" | "loading" | "unavailable";
   onTrendingRetry?: () => void;
   /** Optional initial song ID to open in the song sheet/dialog (used by stories). */
   initialSelectedId?: string;
@@ -249,7 +251,7 @@ export function YourSongsPage(props: YourSongsPageProps) {
   const ready = () => (props.state ?? "ready") === "ready";
   const songs = createMemo(() =>
     props.songs.filter((song) =>
-      `${song.title} ${song.community ?? ""} ${song.artist ?? ""}`
+      `${song.title} ${song.artist ?? ""}`
         .toLocaleLowerCase()
         .includes(query().trim().toLocaleLowerCase()),
     ),
@@ -285,10 +287,6 @@ export function YourSongsPage(props: YourSongsPageProps) {
     (props.trending?.length ?? 0) > 0 && !hasLearningActions()
       ? "Community songs"
       : "Songs to learn";
-  const discoverySubtitle = () =>
-    (props.trending?.length ?? 0) > 0 && !hasLearningActions()
-      ? "Songs released in this community."
-      : "Find something new to study or sing.";
 
   return (
     <main
@@ -311,6 +309,7 @@ export function YourSongsPage(props: YourSongsPageProps) {
           {/* Compact, so the community's songs below stay in view. */}
           <SignedOut
             page="songs"
+            ended={props.sessionEnded}
             compact={Boolean(props.trending?.length)}
             onSignIn={props.onSignIn ? () => props.onSignIn?.() : undefined}
           />
@@ -375,22 +374,9 @@ export function YourSongsPage(props: YourSongsPageProps) {
           aria-labelledby="songs-to-learn-heading"
           class="flex flex-col gap-4 pt-2"
         >
-          <div class="space-y-1">
-            <Type as="h2" variant="h3" id="songs-to-learn-heading">
-              {discoveryHeading()}
-            </Type>
-            <Type class="text-sm text-muted-foreground">
-              {discoverySubtitle()}
-            </Type>
-          </div>
-          <Show when={props.trendingState === "not-yet-available"}>
-            <Type>
-              For now, find a song post in For You and choose Study or Karaoke.
-            </Type>
-            <Button variant="outline" onClick={() => props.navigate("/")}>
-              Browse For You
-            </Button>
-          </Show>
+          <Type as="h2" variant="h3" id="songs-to-learn-heading">
+            {discoveryHeading()}
+          </Type>
           <Show when={props.trendingState === "loading"}>
             <ListSkeleton label="Loading songs" rows={3} />
           </Show>

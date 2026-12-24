@@ -28,6 +28,8 @@ export interface StudyPageProps {
   postId: string;
   title: string;
   account: string | null;
+  /** The visitor was signed in a moment ago. */
+  sessionEnded?: boolean;
   csrf: string;
   wallet?: KaraokeWallet;
   signInPermission?: boolean;
@@ -57,7 +59,7 @@ export function StudyPage(props: StudyPageProps) {
       keyed
       fallback={
         <StudyAuthRequiredState
-          title="Sign in to study"
+          title={props.sessionEnded ? "You were signed out" : "Sign in to study"}
           onConnect={props.onConnect}
           onExit={props.onExit}
         />

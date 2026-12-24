@@ -399,6 +399,9 @@ export function CommunityPageShell(props: CommunityPageShellProps) {
   };
   // Ordering is the authoritative community feed order; no invented score/time.
   const sortedPosts = createMemo(feedPosts);
+  /** Nothing to list so far, and the lead has not said what it holds. */
+  const videosPending = () =>
+    props.feedLead !== undefined && props.feedLeadCount === undefined;
   const songs = createMemo(() =>
     sortedPosts().filter((post) => post.kind === "song"),
   );
@@ -762,10 +765,14 @@ export function CommunityPageShell(props: CommunityPageShellProps) {
                         when={
                           sortedPosts().length > 0 ||
                           hasAgeLocks() ||
-                          (props.feedLead !== undefined && props.feedLeadCount !== 0)
+                          (props.feedLeadCount ?? 0) > 0
                         }
                         fallback={
-                          <ErrorState page tone="calm" title="No songs yet" />
+                          <Show when={videosPending()} fallback={
+                            <ErrorState page tone="calm" title="No songs yet" />
+                          }>
+                            <FeedPending />
+                          </Show>
                         }
                       >
                         <div
