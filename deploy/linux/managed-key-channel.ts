@@ -33,17 +33,18 @@ const USED_NUMBER_KEPT_MS = 24*60*60_000, USED_NUMBER_SWEEP_MS = 60*60_000;
  * example while its unit restarts. Speech callers give up after 20 seconds. */
 export const KEY_SERVICE_WAIT_MS = 10_000;
 /** The key service is away or closed the connection. It gave no key. */
-const keyServiceAway=(error:unknown)=>
+export const keyServiceAway=(error:unknown)=>
   ["ENOENT","ECONNREFUSED","ECONNRESET","EPIPE"].includes(String((error as NodeJS.ErrnoException)?.code)) ||
   ["key_channel_incomplete","key_agent_changed"].includes((error as Error)?.message);
 /** Repeat `attempt` for a short time while the key service is away. `began`
- * says whether the attempt had its key: what follows is never repeated. */
-export async function waitForKeyService<T>(attempt:()=>Promise<T>,began:()=>boolean):Promise<T> {
+ * says whether the attempt had its key: what follows is never repeated. While
+ * `patient` says no, the attempt is made once and not repeated. */
+export async function waitForKeyService<T>(attempt:()=>Promise<T>,began:()=>boolean,patient=()=>true):Promise<T> {
   const until=performance.now()+KEY_SERVICE_WAIT_MS;
   for(let wait=100;;wait=Math.min(2*wait,1_000)) {
     try {return await attempt();}
     catch(error) {
-      if(began() || !keyServiceAway(error) || performance.now()+wait>until)throw error;
+      if(began() || !patient() || !keyServiceAway(error) || performance.now()+wait>until)throw error;
     }
     await pause(wait);
   }

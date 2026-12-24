@@ -486,7 +486,7 @@ test("a running client reattaches to each restarted agent after one shared proof
   await assert.rejects(f.read());
 });
 
-test("a recording waits for a key service that restarts, and is sent once", { timeout: 40_000 }, async (t) => {
+test("a recording waits for a key service that restarts, and is sent once", { timeout: 60_000 }, async (t) => {
   const f = await reattachFixture(t);
   let sent = 0, answer = async () => Response.json({ text: "heard" });
   const speech = communitySpeechService({
@@ -516,6 +516,25 @@ test("a recording waits for a key service that restarts, and is sent once", { ti
   const given = await ask();
   assert.equal(given.headers.get(SPEECH_UNSENT_HEADER), "true");
   assert.equal(sent, 2);
+
+  // The next ones do not wait in turn while the key service stays away.
+  const began = performance.now();
+  for (let i = 0; i < 3; i++) assert.equal((await ask()).headers.get(SPEECH_UNSENT_HEADER), "true");
+  assert(performance.now() - began < 3_000, "a later recording waited again");
+  assert.equal(sent, 2);
+
+  // It answers again, unseen by any recording. The next restart is waited for.
+  answer = async () => Response.json({ text: "heard" });
+  await rm(f.socket, { force: true });
+  await f.startAgent();
+  await new Promise((resolve) => setTimeout(resolve, 2_500));
+  await f.stopAgent();
+  const again = ask();
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  await rm(f.socket, { force: true });
+  await f.startAgent();
+  assert.deepEqual(await (await again).json(), { text: "heard" });
+  assert.equal(sent, 3);
 });
 
 test("files of long expired numbers are removed, and nothing else", { timeout: 20_000 }, async (t) => {

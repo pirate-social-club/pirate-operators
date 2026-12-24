@@ -1,6 +1,7 @@
 import { SPEECH_UNSENT_HEADER } from "../../packages/alignment/speech-proxy.ts";
 import { insist } from "../../packages/community/common.ts";
-import { waitForKeyService } from "./managed-key-channel.ts";
+import { setTimeout as pause } from "node:timers/promises";
+import { keyServiceAway, waitForKeyService } from "./managed-key-channel.ts";
 import type {
   CommunitySpeechCredential,
   SpeechProbeTransport,
@@ -51,6 +52,17 @@ export function communitySpeechService(input: CommunitySpeechServiceInputs) {
   ).replace(/\/$/, "");
   const send: SpeechProbeTransport =
     input.send ?? ((request) => fetch(request, { redirect: "manual" }));
+  // Callers such as the Telegram bot send one recording after the other. Once
+  // one has waited in vain, the next ones do not wait until the key service
+  // answers again; this asks it every second.
+  let away = false;
+  const watchKeyService = async () => {
+    away = true;
+    while (away) {
+      await pause(1_000, undefined, { ref: false });
+      away = await input.vault.useApiKey(async () => false).catch(keyServiceAway);
+    }
+  };
 
   return async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
@@ -111,7 +123,7 @@ export function communitySpeechService(input: CommunitySpeechServiceInputs) {
             redirect: "manual",
           }),
         );
-      }), () => sending);
+      }), () => sending, () => !away);
       const responseBytes = new Uint8Array(await upstream.arrayBuffer());
       const replyHeaders = new Headers({ "cache-control": "no-store" });
       const replyType = upstream.headers.get("content-type");
@@ -121,6 +133,7 @@ export function communitySpeechService(input: CommunitySpeechServiceInputs) {
         headers: replyHeaders,
       });
     } catch (error) {
+      if (!sending && !away && keyServiceAway(error)) void watchKeyService();
       // speech_proxy_unavailable means the provider may have the request. The
       // other two mean it certainly does not, so a caller may send again.
       const unsent = !sending || neverSent(error);
