@@ -72,6 +72,7 @@ const sign = async (body) => (await fetch("/__fixture/sign", {
   body: JSON.stringify({ learner, ...body }) })).json();
 export const mega = {
   async initialise() {},
+  async status() { return { status: "disconnected" }; },
   async connect() { return { address: (await sign({ kind: "address" })).address }; },
   async signMessage(message) { return { status: "success", signature: (await sign({ kind: "message", message })).signature }; },
   async signData({ data }) { return { status: "success", signature: (await sign({ kind: "typed", data })).signature }; },

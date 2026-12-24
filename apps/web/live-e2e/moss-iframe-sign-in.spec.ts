@@ -409,6 +409,48 @@ test("desktop sign-in clicking inside real MOSS iframe completes on first click 
   }
 });
 
+/** This browser signed in here before with that account. */
+const signedInBefore = (page: Page, address: string) =>
+  page.addInitScript((value) => {
+    if (localStorage.getItem("last-sign-in") === null) localStorage.setItem("last-sign-in", value);
+  }, address);
+
+// Someone new here must get no extra press, also when the wallet is connected
+// already. And the owner who has been signed in since before the page kept any
+// address must still be asked once the wallet remembers the payout account.
+for (const width of [390, 1280])
+  test(`someone new here is asked nothing, a member with a session is protected (${width})`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 844 });
+    const state: FixtureState = {
+      signedIn: false, challengeIds: [], challengeAddresses: [], verifiedChallengeIds: [], publicResultsOnCalls: 0,
+    };
+    const srv = await startLiveFixture(state);
+    await routeInteractiveMoss(page, WALLET_ADDRESS);
+    const signIn = page.getByRole("button", { name: "Sign in", exact: true }).first();
+    try {
+      await page.goto(`${srv.origin}/#/`, { waitUntil: "domcontentloaded" });
+      expect(await page.evaluate(() => localStorage.getItem("last-sign-in"))).toBeNull();
+      await signIn.click();
+      await clickMossButton(page, "#moss-sign");
+      await expect(page.getByRole("status").filter({ hasText: "Signed in." })).toBeVisible();
+      expect(state.challengeAddresses).toEqual([WALLET_ADDRESS]);
+
+      // Signed in already, with no address kept.
+      await page.evaluate(() => localStorage.removeItem("last-sign-in"));
+      await page.reload({ waitUntil: "domcontentloaded" });
+      await expect.poll(() => page.evaluate(() => localStorage.getItem("last-sign-in"))).toBe(WALLET_ADDRESS);
+      state.signedIn = false;
+      await page.unrouteAll();
+      await routeInteractiveMoss(page, PAYOUT_ADDRESS);
+      await page.reload({ waitUntil: "domcontentloaded" });
+      await signIn.click();
+      await expect(page.getByRole("dialog", { name: "Sign in" }).getByText("0x4444…4444", { exact: true })).toBeVisible();
+      expect(state.challengeAddresses).toEqual([WALLET_ADDRESS]);
+    } finally {
+      await srv.close();
+    }
+  });
+
 // A browser that paid a prize remembers the payout account, and the wallet can
 // sign with it without showing anything. So the page says which account it is.
 for (const width of [390, 1280])
@@ -419,6 +461,7 @@ for (const width of [390, 1280])
     };
     const srv = await startLiveFixture(state);
     await routeInteractiveMoss(page, PAYOUT_ADDRESS);
+    await signedInBefore(page, WALLET_ADDRESS);
     try {
       await page.goto(`${srv.origin}/#/`, { waitUntil: "domcontentloaded" });
       const signIn = page.getByRole("button", { name: "Sign in", exact: true }).first();
@@ -512,6 +555,7 @@ test("Continue signs in with the remembered account that was shown", async ({ pa
   };
   const srv = await startLiveFixture(state);
   await routeInteractiveMoss(page, WALLET_ADDRESS);
+  await signedInBefore(page, PAYOUT_ADDRESS);
   try {
     await page.goto(`${srv.origin}/#/`, { waitUntil: "domcontentloaded" });
     await page.getByRole("button", { name: "Sign in", exact: true }).first().click();
@@ -565,10 +609,9 @@ test("cancelling inside MOSS frees the Sign in button with no error sheet and al
     await expect(page.locator("[data-sign-in-state]")).toHaveCount(0);
     expect(state.verifiedChallengeIds).toEqual([]);
 
-    // Subsequent attempt completes cleanly. The wallet stayed connected, so the
-    // page names that account instead of MOSS asking to connect again.
+    // Subsequent attempt completes cleanly. The wallet stayed connected, and
+    // someone who never signed in here is not asked about it.
     await signInButton.click();
-    await page.getByRole("dialog", { name: "Sign in" }).getByRole("button", { name: "Continue", exact: true }).click();
     await clickMossButton(page, "#moss-sign");
     await expect(
       page
@@ -620,7 +663,6 @@ test("verify succeeding with no session shows failed sheet, and retry closes she
     await page.getByRole("button", { name: "Try again", exact: true }).click();
 
     // The wallet stayed connected. No sheet may be open when MOSS asks to sign.
-    await page.getByRole("dialog", { name: "Sign in" }).getByRole("button", { name: "Continue", exact: true }).click();
     await clickMossButton(page, "#moss-sign");
 
     await expect(
