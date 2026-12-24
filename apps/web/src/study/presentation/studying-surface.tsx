@@ -190,7 +190,8 @@ function MultipleChoiceState(props: {
   state: Extract<StudyingSurfaceState, { kind: "multiple_choice" }>;
 }) {
   return (
-    <div class="mx-auto flex w-full max-w-[640px] flex-1 flex-col gap-6 px-4 pb-10 pt-7 md:pt-[25dvh]">
+    // A lower window starts higher, so that four answers and the result stay above the footer.
+    <div class="mx-auto flex w-full max-w-[640px] flex-1 flex-col gap-6 px-4 pb-10 pt-7 md:pt-[clamp(1.75rem,100dvh-42rem,25dvh)]">
       <StudyPrompt
         instruction={props.state.exercise.question}
         prompt={props.state.exercise.prompt}
