@@ -85,8 +85,9 @@ export async function* pinEntries(
     }
     insist(ended && listed, "pin_list_invalid", 503);
   } finally {
-    // Also when the reader of this list has seen enough.
-    if (!ended) await reader.cancel().catch(() => {});
+    // Also when the reader of this list has seen enough. A stream may confirm
+    // its cancellation late or never, so nothing waits for that.
+    if (!ended) void reader.cancel().catch(() => {});
     reader.releaseLock();
   }
 }

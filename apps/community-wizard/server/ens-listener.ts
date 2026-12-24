@@ -20,6 +20,8 @@ import {
   validateRpcUrl,
   verifyCarSha256,
 } from "./ens-contenthash.ts";
+import { CommunityError } from "../../../packages/community/common.ts";
+import { pinEntries } from "../../../packages/community/pin-list.ts";
 
 export interface PublishEnsListenerInput {
   token: string;
@@ -132,16 +134,16 @@ interface FilebaseRpcResponse {
   text: string;
 }
 
-async function filebaseRpc(
+async function filebaseSend(
   token: string,
   path: string,
   fetcher: typeof fetch,
-  options?: { body?: BodyInit; maxBytes?: number },
-): Promise<FilebaseRpcResponse> {
+  body?: BodyInit,
+): Promise<Response> {
   const request = new Request(`${FILEBASE_RPC_ORIGIN}/api/v0/${path}`, {
     method: "POST",
     headers: { authorization: `Bearer ${token}` },
-    body: options?.body,
+    body,
     redirect: "manual",
     signal: AbortSignal.timeout(FILEBASE_TIMEOUT_MS),
   });
@@ -160,12 +162,42 @@ async function filebaseRpc(
   if (response.status === 401 || response.status === 403) {
     throw new Error("ens_filebase_auth_failed");
   }
-  const text = await readBoundedText(
-    response,
-    options?.maxBytes ?? MAX_SMALL_JSON_BYTES,
-    "ens_filebase_unavailable",
-  );
+  return response;
+}
+
+async function filebaseText(
+  response: Response,
+  maxBytes = MAX_SMALL_JSON_BYTES,
+): Promise<FilebaseRpcResponse> {
+  const text = await readBoundedText(response, maxBytes, "ens_filebase_unavailable");
   return { status: response.status, ok: response.ok, text };
+}
+
+async function filebaseRpc(
+  token: string,
+  path: string,
+  fetcher: typeof fetch,
+  options?: { body?: BodyInit; maxBytes?: number },
+): Promise<FilebaseRpcResponse> {
+  return filebaseText(
+    await filebaseSend(token, path, fetcher, options?.body),
+    options?.maxBytes,
+  );
+}
+
+/** The entry of one root in a pin/ls answer, which may be the list of the whole
+ * bucket. A list without this root is no proof that it is not pinned. */
+async function pinEntry(response: Response, rootCid: string): Promise<unknown> {
+  try {
+    if (response.body)
+      for await (const [root, pin] of pinEntries(response.body))
+        if (root === rootCid) return pin;
+  } catch (error) {
+    // Anything else is a broken connection or the end of the time limit.
+    if (!(error instanceof CommunityError || error instanceof SyntaxError))
+      throw new Error("ens_filebase_unavailable");
+  }
+  throw new Error("ens_filebase_invalid_response");
 }
 
 function isFatalAuthOrRedirect(error: unknown): boolean {
@@ -350,17 +382,13 @@ async function isRootPinned(
   rootCid: string,
   fetcher: typeof fetch,
 ): Promise<boolean> {
-  const res = await filebaseRpc(
+  const response = await filebaseSend(
     token,
     `pin/ls?arg=${encodeURIComponent(rootCid)}`,
     fetcher,
   );
-  if (res.ok) {
-    const parsed = parseJsonObject(res.text, "ens_filebase_invalid_response");
-    if (!isRecord(parsed.Keys) || !Object.prototype.hasOwnProperty.call(parsed.Keys, rootCid)) {
-      throw new Error("ens_filebase_invalid_response");
-    }
-    const entry = parsed.Keys[rootCid];
+  if (response.ok) {
+    const entry = await pinEntry(response, rootCid);
     if (!isRecord(entry) || typeof entry.Type !== "string" || entry.Type.length === 0) {
       throw new Error("ens_filebase_invalid_response");
     }
@@ -376,7 +404,7 @@ async function isRootPinned(
     }
     throw new Error("ens_filebase_invalid_response");
   }
-  if (isExplicitNotPinnedResponse(res, rootCid)) {
+  if (isExplicitNotPinnedResponse(await filebaseText(response), rootCid)) {
     return false;
   }
   throw new Error("ens_filebase_unavailable");
