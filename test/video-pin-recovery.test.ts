@@ -369,6 +369,21 @@ test("a removal goes through the key that replaced an ended one, and never throu
   assert.deepEqual([f.provider.removals, f.provider.retained], [1, false]);
 });
 
+// Ways to fail: only the newest key is compared, so the one between it and the ended key,
+// which still opens the bucket, is passed over.
+test("a removal uses the newest key of its own bucket, also when a later key names another", async (t) => {
+  const key = (pair: string, bucket: string) => Buffer.from(`${pair}:secret-of-${pair}:${bucket}`).toString("base64");
+  const old = key("FIRST", "community-files"), next = key("SECOND", "community-files"), other = key("THIRD", "other-files");
+  const f = await setup(t, bytes, old);
+  assert.equal((await f.run()).status, 200);
+  await save(f.vault, next, 1);
+  await save(f.vault, other, 2);
+  f.provider.asked = [];
+  Object.assign(f.provider, { accepted: next, retained: true });
+  assert.deepEqual(await (await f.run(post, true)).json(), { removed: true });
+  assert.deepEqual([new Set(f.provider.asked), f.provider.removals], [new Set([next]), 1]);
+});
+
 test("a prepared copy cannot keep the last dispatched root pinned", async (t) => {
   const f = await setup(t);
   assert.equal((await f.run()).status, 200);

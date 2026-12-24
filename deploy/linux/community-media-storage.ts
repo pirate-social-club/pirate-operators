@@ -372,14 +372,16 @@ export async function createCommunityMediaStorage(
       return (gone = (await load(first)).oldBucketGone ? first - 1 : 0);
     },
     /** The token that removes a file stored with an older one. Filebase can end that
-     * one when it is replaced, so it is the newest if both name the same bucket. The
+     * one when it is replaced, so it is the newest that names the same bucket. The
      * answer of another bucket says nothing about the file, and may name a namesake. */
     async removalGeneration(generation: number): Promise<number> {
-      const newest = (await generations()).at(-1);
-      if (newest === undefined || newest === generation) return generation;
+      const later = (await generations()).filter((number) => number > generation).reverse();
+      if (!later.length) return generation;
       const bucket = async (number: number) => api.useToken(async (token) => bucketOf(token), number);
       const own = await bucket(generation);
-      return own !== undefined && own === (await bucket(newest)) ? newest : generation;
+      if (own !== undefined)
+        for (const number of later) if ((await bucket(number)) === own) return number;
+      return generation;
     },
     /** Resolve the active generation for local publication use only. The
      * plaintext exists inside the action callback and is zeroized after. */
