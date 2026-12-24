@@ -14,6 +14,7 @@ import type {
   RewardCredit,
   RewardCreditList,
   RewardWalletView,
+  RewardWinnerView,
   ClaimOutcome,
   VerificationIntent,
   RewardOffer,
@@ -269,7 +270,7 @@ export interface RewardWinnersPage {
     offerId: string;
     songTitle: string | null;
     drawnAt: number;
-    winners: import("../../../../packages/rewards/winners.ts").RewardWinnerView[];
+    winners: RewardWinnerView[];
   }[];
   next: string | null;
 }

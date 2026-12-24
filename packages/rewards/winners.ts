@@ -1,19 +1,9 @@
+import type { RewardWinnerView } from "./contracts.ts";
 import type { PaymentRow, RewardStore } from "./store.ts";
 import { isRewardCreditExpired, REWARD_CLAIM_EXPIRY_MS } from "./validation.ts";
 
 export const WINNERS_PAGE = 100;
 
-export interface RewardWinnerView {
-  id: string;
-  /** The name of their profile, or null. */
-  name: string | null;
-  /** Their own address, shortened: enough to find their ready claim. */
-  wallet: string;
-  amountAtomic: string;
-  state: "unclaimed" | "ready" | "paying" | "paid" | "expired";
-  /** When the time to claim ends or ended, while nothing was claimed. */
-  claimBy: number | null;
-}
 export interface DrawingWinners {
   offerId: string;
   songKey: string;
