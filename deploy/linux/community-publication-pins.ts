@@ -1,5 +1,5 @@
 import type { VideoRole } from "../../packages/community-media/video-pin.ts";
-import { openRemoval, removeSongPin, type EarlyPinAuthority } from "./community-early-pins.ts";
+import { openRemoval, removeSongPin, songFilesLost, type EarlyPinAuthority } from "./community-early-pins.ts";
 import { videoPins, videoPinSchema } from "./community-video-pins.ts";
 import assert from "node:assert/strict";
 import { mkdir } from "node:fs/promises";
@@ -141,6 +141,8 @@ export interface CommunityPinExecutor {
   ): Promise<Response>;
   /** Takes back one file of a song that ended before it could be posted. */
   remove(request: Request, authority: EarlyPinAuthority): Promise<Response>;
+  /** Whether a file of a song was in a bucket that is gone. */
+  lost(request: Request, authority: EarlyPinAuthority): Promise<Response>;
   /** Non-secret journal observation for evidence and service readback. */
   journal(operationId: string): Promise<CommunityPinJournalView | null>;
   close(): Promise<void>;
@@ -372,6 +374,10 @@ export async function openCommunityPinExecutor(
       } finally {
         removing = undefined;
       }
+    },
+    async lost(request, authority) {
+      await input.lease.assertHeld();
+      return songFilesLost(db as unknown as D1Database, input, request, authority);
     },
     async journal(operationId) {
       await input.lease.assertHeld();

@@ -1,3 +1,4 @@
+import { FILES_LOST_PATH } from "../../packages/community/lost-files.ts";
 import { OWNER_PIN_REMOVE_PATH } from "../../packages/release/artifacts.ts";
 import { VIDEO_PIN_PATH, VIDEO_PIN_LIMIT } from "../../packages/community-media/video-pin.ts";
 import assert from "node:assert/strict";
@@ -58,7 +59,7 @@ export async function listenCommunityRelease(
         if (
           req.method !== "POST" ||
           req.headers.host !== origin.host ||
-          ![VIDEO_PIN_PATH, "/v1/owner-releases/pin", "/v1/owner-releases/pin/status", OWNER_PIN_REMOVE_PATH].includes(
+          ![VIDEO_PIN_PATH, "/v1/owner-releases/pin", "/v1/owner-releases/pin/status", OWNER_PIN_REMOVE_PATH, FILES_LOST_PATH].includes(
             req.url ?? "",
           )
         ) {

@@ -12,8 +12,8 @@
 // A song whose manifest cannot be read waits instead, and its nonce with it: the
 // song index stops at a post it cannot read, and the feed with it. If its files
 // were in a bucket that is recorded as lost, it would wait for ever. Then the
-// song ends, the index passes over its post, and the post goes out to use up the
-// nonce.
+// song ends, the site keeps its post from the index, and the post goes out to
+// use up the nonce.
 import {
   parseTransaction,
   recoverTransactionAddress,
@@ -306,9 +306,6 @@ export async function loseFiles(post: StoredPost, ports: PostingPorts, transacti
   await db.batch([
     db.prepare("INSERT INTO transaction_guards(guard_id,valid) VALUES(?,1) ON CONFLICT DO NOTHING")
       .bind(filesLostGuard(communityId, postId)),
-    // The index may have read it before this site was returned.
-    db.prepare("UPDATE public_post_revisions SET quarantined=1 WHERE community_id=? AND post_id=?")
-      .bind(communityId, postId),
     db
       .prepare(
         `UPDATE external_operations SET status='failed',error_code=?,result_json=?,provider_id=?,completed_at=?
@@ -328,6 +325,7 @@ export async function loseFiles(post: StoredPost, ports: PostingPorts, transacti
          WHERE job_id=? AND phase<>'failed'`,
       )
       .bind(code, now, post.id),
+    db.prepare("DELETE FROM transaction_guards WHERE guard_id=?").bind(outdatedPosted(post.operation_id)),
   ]);
   say("publication_files_lost", post, transactionHash, nonce);
 }
@@ -354,7 +352,10 @@ export async function restoreReplacedPosts(
     owner = (nonce: number) => publisherNonce(db.withSession("first-primary"), address, nonce).owner(),
     errors: unknown[] = [],
     marked = async (song: ExternalOperation) =>
-      (await postsWithoutFiles(db, ports.config.communityId)).has(postIdOf(song));
+      (await postsWithoutFiles(db, ports.config.communityId)).has(postIdOf(song)),
+    indexed = async (song: ExternalOperation) =>
+      await db.prepare("SELECT 1 FROM public_post_revisions WHERE community_id=? AND post_id=?")
+        .bind(ports.config.communityId, postIdOf(song)).first() !== null;
 
   /** The chain has used this nonce. Writes what became of its post, and is true
    * once nothing about it is open. It is final below the safe nonce. */
@@ -375,7 +376,8 @@ export async function restoreReplacedPosts(
     }
     const { post, confirmed, ended } = found, refused = receipt.status === "reverted";
     // Sent before the site was lost, and not known to the copy it returned from.
-    if ("song" in found && !confirmed && !ended && !refused &&
+    // The index cannot read it, and stops there.
+    if ("song" in found && !ended && !refused && !(await indexed(found.song)) &&
       (await stored(post, ports)).revision === BigInt(ports.config.configurationRevision) && await filesLost(post.id)) {
       await loseFiles(post, ports, hash, nonce, clock());
       return false;

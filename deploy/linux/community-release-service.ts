@@ -20,6 +20,7 @@ import type {
   Web2PublishingAttachment,
   ManagedOwnerGrantPort,
 } from "./web2-operator-inputs.ts";
+import { FILES_LOST_PATH } from "../../packages/community/lost-files.ts";
 import { OWNER_PIN_REMOVE_PATH } from "../../packages/release/artifacts.ts";
 import type { ManagedPairing } from "../../packages/moderation/pairing.ts";
 import type { Web2CommunityDeploymentProfile } from "../../services/community-deployment-profile.ts";
@@ -107,6 +108,7 @@ export function communityReleaseService(input: CommunityReleaseInputs) {
             "/v1/owner-releases/pin",
             "/v1/owner-releases/pin/status",
             OWNER_PIN_REMOVE_PATH,
+            FILES_LOST_PATH,
           ].includes(url.pathname),
         "not_found",
         404,
@@ -249,8 +251,8 @@ export function communityReleaseService(input: CommunityReleaseInputs) {
           requestCap: grant.limits.pinAdds,
         },
       ];
-      if (url.pathname === OWNER_PIN_REMOVE_PATH) {
-        const response = await input.pins.remove(request, {
+      if (url.pathname === OWNER_PIN_REMOVE_PATH || url.pathname === FILES_LOST_PATH) {
+        const response = await input.pins[url.pathname === FILES_LOST_PATH ? "lost" : "remove"](request, {
           origin: d.origin,
           ownerGrant: grant,
           pairings,

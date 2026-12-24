@@ -17,6 +17,7 @@ import {
   syncPublicPosts,
   indexedPublicPosts,
 } from "../packages/community/post-index.ts";
+import { postsWithoutFiles } from "../packages/community/lost-files.ts";
 import { proofsAtOnce } from "../packages/community/chain.ts";
 import { together, type PostsProfile } from "../packages/community/post-chain.ts";
 import type { VideoHead } from "../packages/community-media/video-post.ts";
@@ -52,6 +53,19 @@ export interface PublicReadPorts {
       { bytes: Uint8Array<ArrayBuffer>; contentType: string; digest: string } | undefined
     >;
   };
+}
+/** The song index stops at a post whose manifest it cannot read. One that is
+ * marked as lost is never shown, so the index does not hear of it. */
+function withoutLostPosts(client: PublicClient, db: D1Database, communityId: string): PublicClient {
+  const getLogs = async (...args: Parameters<PublicClient["getLogs"]>) => {
+    const logs = await client.getLogs(...args),
+      // The mark is written before the post is sent, so it is there by now.
+      lost = logs.length ? await postsWithoutFiles(db, communityId) : undefined;
+    return lost?.size
+      ? logs.filter((log) => !lost.has((log as { args?: { postId?: string } }).args?.postId?.toLowerCase() ?? ""))
+      : logs;
+  };
+  return Object.create(client, { getLogs: { value: getLogs, enumerable: true } }) as PublicClient;
 }
 /** Brings the saved index of published posts up to the confirmed chain. */
 export async function syncPublicSongs(
@@ -89,7 +103,7 @@ export async function syncPublicSongs(
     }
     return syncPublicPosts(
       db,
-      ports.client,
+      withoutLostPosts(ports.client, db, config.communityId),
       indexProfile,
       history,
       config,

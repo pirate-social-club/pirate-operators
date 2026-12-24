@@ -1,6 +1,10 @@
+/** Where the site asks its own pin service whether a song had a file in a bucket
+ * that is recorded as gone. */
+export const FILES_LOST_PATH = "/v1/owner-releases/lost";
+
 /** Posts of songs whose files are gone for good. Such a post goes on the chain
  * only to use up its nonce, and nobody can read it there. The mark is written
- * before it is sent, so the song index passes over it and shows the rest. */
+ * before it is sent, so the site keeps it from the song index, which would stop at it. */
 const MARK = "files-lost:";
 const prefix = (communityId: string) => `${MARK}${communityId}:`;
 export const filesLostGuard = (communityId: string, postId: string) => prefix(communityId) + postId;

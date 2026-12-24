@@ -3,7 +3,6 @@ import { canonical, insist, token } from "./common.ts";
 import { proofsAtOnce } from "./chain.ts";
 import type { CommunityConfig } from "./config-manifest.ts";
 import { fetchPublicIpfs, type IpfsTransport } from "./ipfs.ts";
-import { postsWithoutFiles } from "./lost-files.ts";
 import {
   checkPostsDeployment,
   confirmedPostsHeight,
@@ -247,7 +246,6 @@ export async function syncPublicPosts(
         )
         .bind(current.communityId, from.toString(), to.toString()),
     );
-    const withoutFiles = songs.length ? await postsWithoutFiles(db, current.communityId) : undefined;
     for (const log of songs) {
       const publication = publicationEvent(log.args, profile),
         config = history.find(
@@ -256,13 +254,12 @@ export async function syncPublicPosts(
       insist(config, "publication_configuration_missing", 503);
       const block = await client.getBlock({ blockNumber: log.blockNumber });
       insist(block.hash === log.blockHash, "public_post_block_changed", 503);
-      // Neither is ever shown, so its manifest is not needed.
       const revoked = quarantined(
         publication,
         log.blockNumber,
         history,
         current,
-      ) || !!withoutFiles?.has(publication.postId);
+      );
       let manifest = "null";
       if (!revoked) {
         const { bytes } = await fetchPublicIpfs(
@@ -387,8 +384,7 @@ export async function indexedPublicPosts(
       .all<IndexedPost>();
   const prove = async (row: IndexedPost) => {
     const event = eventFor(row, profile);
-    // A hidden row keeps no manifest.
-    if (row.quarantined || quarantined(event, BigInt(row.block_number), history, current))
+    if (quarantined(event, BigInt(row.block_number), history, current))
       return [];
     const [onchain, block, receipt] = await Promise.all([
       client.readContract({

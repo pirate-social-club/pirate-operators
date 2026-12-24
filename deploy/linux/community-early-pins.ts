@@ -20,6 +20,10 @@ export interface EarlyPinAuthority {
   currentConfiguration(): Promise<CommunityConfig>;
 }
 
+const releaseKeyOf = async (db: D1Database, grant: OwnerBudgetGrant, jobId: string) =>
+  await db.prepare("SELECT release_key FROM owner_releases WHERE job_id=?").bind(jobId).first<string>("release_key") ??
+    ownerReleaseKey(grant, jobId);
+
 /** Whether a removal of this root was sent and is not known to be over: it has
  * not succeeded yet, or one of its requests got no answer within the last hour.
  * The record is saved before the send, so it also holds after a restart. */
@@ -28,6 +32,25 @@ export const openRemoval = async (db: D1Database, uri: string, now: number) => a
    JOIN funded_pins f ON f.operation_id=a.operation_id LEFT JOIN pin_removals_unanswered u ON u.operation_id=a.operation_id
    WHERE json_extract(f.intent_json,'$.uri')=? AND (r.completed=0 OR u.sent_at>?)`,
 ).bind(uri, now - LATE_ADD_MS).first() !== null;
+
+/** Whether a file of this song was in a bucket that is gone. Such a song can
+ * never be posted whole. Reads only this service's own records. */
+export async function songFilesLost(
+  db: D1Database,
+  input: CommunityPinExecutorInputs,
+  request: Request,
+  authority: EarlyPinAuthority,
+) {
+  const { body } = await authorizeServiceRequest(db, await jsonBody(request), "release_files_lost",
+    authority.origin, authority.pairings, authority.currentConfiguration);
+  exact(body, ["jobId"]);
+  const jobId = text(body.jobId, 128), gone = await input.vault.goneThrough();
+  const lost = gone > 0 && await db.prepare(
+    `SELECT 1 FROM funded_pins f JOIN pin_credentials c ON c.operation_id=f.operation_id
+     WHERE f.grant_hash=? AND f.state<>'prepared' AND c.generation<=?`,
+  ).bind(await releaseKeyOf(db, authority.ownerGrant, jobId), gone).first() !== null;
+  return Response.json({ lost }, { headers: { "cache-control": "no-store" } });
+}
 
 /** Takes back one file of a song that ended before it could be posted. The
  * site's publisher asks for it by job and role. The caller lets no add run at
@@ -44,9 +67,7 @@ export async function removeSongPin(
   exact(body, ["jobId", "role"]);
   const jobId = text(body.jobId, 128), role = text(body.role, 32) as ReleaseRole;
   insist((ownerReleaseRoles as readonly string[]).includes(role), "unsupported_release_artifact", 400);
-  const released = await db.prepare("SELECT release_key FROM owner_releases WHERE job_id=?").bind(jobId)
-    .first<string>("release_key");
-  const id = pinOperationId(released ?? ownerReleaseKey(authority.ownerGrant, jobId), role);
+  const id = pinOperationId(await releaseKeyOf(db, authority.ownerGrant, jobId), role);
   // From here on a delayed request can no longer send this file.
   await db.prepare("INSERT INTO video_pin_removals(operation_id) VALUES(?) ON CONFLICT DO NOTHING").bind(id).run();
   const done = await db.prepare("SELECT completed FROM video_pin_removals WHERE operation_id=?").bind(id)

@@ -44,6 +44,7 @@ export interface ServiceAuthorization {
     | "release_register"
     | "release_pin_status"
     | "release_pin_remove"
+    | "release_files_lost"
     | "release_register_status";
   communityId: Hex;
   communityOrigin: string;
