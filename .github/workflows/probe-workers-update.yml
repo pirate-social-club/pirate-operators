@@ -1,0 +1,42 @@
+name: probe-workers-update
+on:
+  push:
+    branches: ["probe/workers-update-*"]
+permissions:
+  contents: read
+jobs:
+  part:
+    name: ${{ matrix.part }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [types]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            apps/web/package-lock.json
+            apps/community-wizard/package-lock.json
+      - run: |
+          npm ci --ignore-scripts & a=$!
+          npm ci --ignore-scripts --prefix apps/community-wizard & b=$!
+          npm ci --ignore-scripts --prefix apps/web && wait $a && wait $b
+      - if: matrix.part == 'types'
+        run: npm run typecheck
+      - if: matrix.part == 'updater'
+        run: |
+          failed=0
+          for f in managed-worker-update managed-worker-update-package managed-worker-update-callers managed-install-cloud-receipt managed-machine-worker-update; do
+            echo "== $f"; node harness/$f.test.mjs || failed=1; done
+          exit $failed
+      - if: matrix.part != 'types' && matrix.part != 'updater'
+        run: |
+          sudo --preserve-env=PATH,HOME unshare --net bash -c '
+            ip link set lo up; export TMPDIR="$(mktemp -d)" PIRATE_TEST_RUN_PARENT="$(mktemp -d /run/pirate-root-tests.XXXXXXXX)"
+            node --require=./harness/ci/miniflare-sync-wait.cjs --test test/${{ matrix.part }}.test.ts'
