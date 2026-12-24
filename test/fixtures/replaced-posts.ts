@@ -88,8 +88,12 @@ export async function site(t: TestContext, { nativeOriginal = true, ownerWindowS
   /** The pauses before anything is sent or looked at again are over. */
   const minutesPass = () => db.batch([
     db.prepare("DELETE FROM transaction_guards WHERE guard_id LIKE 'outdated-resend:%'"),
-    // A run that failed keeps its lease for three minutes.
-    db.prepare("UPDATE publication_jobs SET due_at=0,lease_until=0 WHERE phase NOT IN ('published','failed')"),
+    // Between the two looks at the files of a lost bucket.
+    db.prepare(`UPDATE transaction_guards SET guard_id=substr(guard_id,1,length(guard_id)-13)||(CAST(substr(guard_id,-13) AS INTEGER)-300000)
+      WHERE guard_id LIKE 'files-unread:%'`),
+    // A run that failed keeps its lease for three minutes. The tick holds a song
+    // of a lost bucket for longer than its two looks take.
+    db.prepare("UPDATE publication_jobs SET due_at=0,lease_until=0 WHERE phase NOT IN ('published','failed') AND COALESCE(lease_token,'') NOT LIKE 'files-lost:%'"),
     ...["operation", "hide"].map((key) => db.prepare(
       `UPDATE community_media SET body=json_replace(body,'$.videoPost.${key}.retryAt',1) WHERE json_type(body,'$.videoPost.${key}.retryAt')='integer'`)),
   ]);
@@ -290,7 +294,7 @@ export async function site(t: TestContext, { nativeOriginal = true, ownerWindowS
     await restoreReplacedPosts(posting(), { danceVerifier: verifier });
     assert.equal(chain.rpcMethods.length, before, "a settled site asks the chain nothing");
   };
-  return { f, chain, effects, client, db, settle, settleDance, restart, receipt, deliver, mark, undo, include, mine, song, phase, view, published,
+  return { f, chain, effects, client, db, minutesPass, settle, settleDance, restart, receipt, deliver, mark, undo, include, mine, song, phase, view, published,
     operation, unposted, installPolicy, unclaim, fees, unreadable, unremovable, feeOf, seen, author, communityId, video, show, withdraw, revision, dance, danceState, quiet };
 }
 

@@ -10,7 +10,8 @@
 // - the removal takes a file that another song of the same recording needs;
 // - a removal without an answer lands after another song has stored the file;
 // - a file without an answer arrives after its removal was taken as done,
-//   because its record was made long before it was sent.
+//   because its record was made long before it was sent;
+// - a file of a bucket that the owner has given up is asked of a later one.
 import assert from "node:assert/strict";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import test from "node:test";
@@ -140,6 +141,29 @@ test("a song that ends before its catalog entry takes its files back, and leaves
   await f.restartLocalPinner!();
   await communityScheduled(f.application.env).catch(() => {});
   assert.ok(f.chain.contents.has(audio.slice(7)));
+});
+
+// Ways to fail: the second bucket is asked for files of the first, and its "not
+// there" is noted as removed; or the ended song asks for ever.
+test("after a second return the files of a song from the first bucket are asked of no other", { timeout: 240_000 }, async (t) => {
+  const f = await web2FirstSongFixture({ http: true, authorizationVersion: 2, localStorage: true });
+  t.after(f.close);
+  t.mock.method(console, "warn", () => {});
+  const owner = await f.login(), { jobId, recordingId } = await identifiedSong(f, owner);
+  await deliver(f, jobId);
+  assert.deepEqual(await pins(f, jobId), steps.map((step) => [step, "confirmed"]));
+  await f.replaceStorage();
+  for (let n = 0; n < 12 && (await loadJob(f.application.db, jobId)).phase !== "failed"; n++) {
+    if ((await f.recognitionSnapshot(jobId)).recording.state !== "ready") await f.deliverPendingRecording(recordingId);
+    await deliver(f, jobId);
+  }
+  assert.equal((await loadJob(f.application.db, jobId)).phase, "failed");
+  await f.replaceStorage({ last: 2 });
+  for (let n = 0; n < 4; n++) await communityScheduled(f.application.env).catch(() => {});
+  assert.deepEqual(await pins(f, jobId), steps.map((step) => [step, "failed"]));
+  assert.deepEqual(f.pinJournal((journal) => ({ ...journal.prepare(
+    `SELECT count(*) AS removed,count(i.operation_id) AS impossible FROM video_pin_removals r
+     LEFT JOIN pin_removals_impossible i ON i.operation_id=r.operation_id WHERE r.completed=1`).get() })), { removed: 3, impossible: 3 });
 });
 
 test("a song the recognition service gives up ends on the site and takes its early files back", { timeout: 240_000 }, async (t) => {
