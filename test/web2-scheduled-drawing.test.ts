@@ -280,8 +280,8 @@ test("scheduled runs attach, close and seal an opened drawing past stalled media
     { headers: f.headers, ...(body && { method: "POST", body: JSON.stringify(body) }) }), f.env, { ...f.owner,
     freshController: async () => f.profile.operatorWallet, rewards: () => rewardsOn ? new RewardStore(f.env.DB, f.profile) : null, now: f.ports.now });
   // Rewards stays off until the Wizard has found the owner's approval again.
-  assert.deepEqual(await owned(""), { held: ["broadcasts", "payouts", "drawings"], drawings: [], rewardsOff: true });
   await assert.rejects(owned("/release", { work: "drawings", offerIds: [] }), /community_return_rewards_off/);
+  assert.deepEqual(await owned(""), { held: ["broadcasts", "payouts", "drawings"], drawings: [], rewardsOff: true });
   assert.equal(await heldAfterReturn(f.env, "drawings"), true);
   rewardsOn = true;
   assert.deepEqual(await owned(""), { held: ["broadcasts", "payouts", "drawings"],

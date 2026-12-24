@@ -717,6 +717,11 @@ test("a prize transfer is no expense while a drawing is being opened", async () 
     // The copy knows the reserved pair. The chain had not confirmed the opening yet.
     const offers = new RewardOffers(f.store, { ...f.sources,
       resultSources: { accepted: [p.resultSourceHash], current: p.resultSourceHash },
+      closure: {
+        requires: () => true,
+        scan: async () => assert.fail("no close"),
+        verify: async () => assert.fail("no verification"),
+      },
       quicknet: {
         chain: { ...f.chain, balanceAt: async () => "1000" },
         nextNonce: async () => "7",

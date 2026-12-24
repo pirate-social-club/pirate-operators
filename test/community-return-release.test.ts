@@ -51,8 +51,8 @@ test("only the owner releases held work, each by itself, and only for this retur
   assert.deepEqual(await release(owner, { work: "drawings", offerIds: ["drawing_01"] }), [409, { error: "community_return_drawing_changed" }]);
   // The copy had Rewards, and this site has not switched it on yet: nobody can say what is unfinished.
   await db.prepare("INSERT INTO reward_programs(program_id,profile_hash) VALUES('program','hash')").run();
-  assert.deepEqual(await read(owner.cookie), [200, { held: ["broadcasts", "drawings"], drawings: [], rewardsOff: true }]);
   assert.deepEqual(await release(owner, { work: "drawings", offerIds: [] }), [409, { error: "community_return_rewards_off" }]);
+  assert.deepEqual(await read(owner.cookie), [200, { held: ["broadcasts", "drawings"], drawings: [], rewardsOff: true }]);
   assert.equal(await held(), "101");
   await db.prepare("DELETE FROM reward_programs").run();
   assert.equal((await release(owner, { work: "drawings", offerIds: [] }))[0], 200);
