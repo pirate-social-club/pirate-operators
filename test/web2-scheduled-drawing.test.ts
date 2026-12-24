@@ -460,6 +460,10 @@ test("a drawing runs for a song that a hundred newer ones pushed out of the list
   await assert.rejects(f.open(withdrawn.key), /reward_song_not_published/);
   await assert.rejects(f.open(hashText("no such song")), /reward_song_not_published/);
   assert.equal(f.anchors.sent.length, 0);
+  // The operator finds it behind the newest hundred. The withdrawn one is not there.
+  const { songsEnd } = await f.read("/api/operator/rewards") as { songsEnd: string };
+  const behind = await f.read(`/api/operator/rewards/songs?after=${songsEnd}`) as { songs: { songKey: string }[]; next: null };
+  assert.deepEqual([behind.songs.map((song) => song.songKey), behind.next], [[unreadable.key, older.key], null]);
   await f.open(older.key);
   f.at(f.opensAt - 30 * MINUTE);
   await f.schedule();
