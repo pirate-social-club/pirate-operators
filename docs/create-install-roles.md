@@ -1,6 +1,6 @@
 # Create the four operator roles for a new installation
 
-Creation and version 1 readback of all four roles have one live staging record. Refusal of a duplicate name by the provider is UNQUALIFIED. Do not use this command for a real installation until the recorded probe described below passes the create, the duplicate refusal and both version 1 readbacks. [Live evidence](#live-evidence) lists what is proven and what is not.
+Creation and version 1 readback of all four roles have one live staging record. The provider's refusal of a duplicate name was proven on 24 December 2026, once, on `https://app.infisical.com` in `staging`. For another Infisical site, do the probe described below before a real installation. [Live evidence](#live-evidence) lists what is proven and what is not.
 
 Run `harness/create-install-roles.ts` once on the operator machine before preparing the installation plan and recognition profile. Assign a single operator to this run. The command creates four keys and stores them directly in Infisical. Only public identities, digests and per-role results go into local files. It cannot update or delete a secret.
 
@@ -17,7 +17,7 @@ Use a reviewed checkout with the root and Wizard dependencies available from the
 
 The [Infisical Create reference](https://infisical.com/docs/api-reference/endpoints/secrets/create) documents `POST /api/v4/secrets/{secretName}`. It takes `projectId`, `environment`, `secretPath`, `type` and `secretValue`. A successful creation returns HTTP 200 with `secret.secretKey` and a numeric `secret.version`. The [v4 response schema](https://github.com/Infisical/infisical/blob/e8e46f64f1e4303546ece90dc64a781667319040/backend/src/server/routes/v4/secret-router.ts#L492-L552) also allows an approval response. The command refuses that response. It requires the requested name and version 1, then independently checks the stored value and version through the SDK.
 
-The SDK's create action uses a different route and can retry. This command uses the SDK for login and reads and sends one HTTPS request per create without following redirects. The [provider's shared-name check](https://github.com/Infisical/infisical/blob/e8e46f64f1e4303546ece90dc64a781667319040/backend/src/services/secret-v2-bridge/secret-v2-bridge-service.ts#L362-L370) refuses a shared name that already exists. This check does not establish the outcome of simultaneous requests. Live use stays on hold until you verify the refusal of an existing name on the configured site with a separately reviewed, public dummy value in an isolated project. Require a successful first create, a duplicate-name refusal on the second request, and the original value at version 1 on both SDK reads. Stop if any result is missing. The API reference shows the US regional hostname. The live check must use the command’s configured hostname, without a redirect. A loopback test cannot establish the refusal. The staging run below shows that the configured site accepts the create request. It never sent a second request for an existing name.
+The SDK's create action uses a different route and can retry. This command uses the SDK for login and reads and sends one HTTPS request per create without following redirects. The [provider's shared-name check](https://github.com/Infisical/infisical/blob/e8e46f64f1e4303546ece90dc64a781667319040/backend/src/services/secret-v2-bridge/secret-v2-bridge-service.ts#L362-L370) refuses a shared name that already exists. This check does not establish the outcome of simultaneous requests. That refusal is proven for `https://app.infisical.com`, as [Live evidence](#live-evidence) says. On another site, live use stays on hold until you verify it there with a separately reviewed, public dummy value in an isolated project. Require a successful first create, a duplicate-name refusal on the second request, and the original value at version 1 on both SDK reads. Stop if any result is missing. The API reference shows the US regional hostname. The live check must use the command’s configured hostname, without a redirect. A loopback test cannot establish the refusal. The staging run below shows that `https://app.infisical.com` accepts the create request.
 
 The role command does not supply a helper for decoding signing keys. Before creating roles, confirm the reviewed procedure for one-use local key files described below.
 
@@ -125,9 +125,10 @@ Record every orphan or pending request by role, project, path, name, public iden
 
 On 21 December 2026 (UTC) one staging installation, `pirate-v1-46f3b0c1c2f7`, ran this command once on `https://app.infisical.com`. The outcome is `verified` for `managedInputs`, `serviceIssuer`, `moderationSigner` and `recognitionSigner`. The command records `verified` only after a create that returns version 1 and an SDK read that returns the same value at version 1. The installation later used the keys, and its signed registration and recognition records authenticate against the `serviceIssuer` public key.
 
+On 24 December 2026, at 16:41 UTC, the refusal of an existing name was tried once on the same site, in `staging`, in an empty project of its own and with dummy values. The first create was accepted. The second, with the same name and another value, was answered with HTTP 400. Both reads, before and after it, gave the first value at version 1. The answer did not name the reason, but the two requests differed only in the value.
+
 These paths still lack live evidence.
 
-- refusal by the provider of a create for an existing name, and the original value at version 1 after it
 - the command's own refusal when a name already exists
 - simultaneous creates of one name
 - an approval response held by a project policy
