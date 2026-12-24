@@ -57,8 +57,8 @@ test("a complete set of settings and files passes, also without learning", async
   // Terms for two songs are accepted, and the owner is told what they mean.
   assert(notices.some(line => /^Warning\. pins\.terms: songs is enough for about 2 songs/.test(line)), notices.join("\n"));
   notices.length = 0;
-  const large = { songs: 100_000, pinAdds: 1_000_000, pinBytes: "109951162777600", recognitionRequests: 1_000_000, postFeeWei: "10000000000000000000" };
-  assert.deepEqual(await check(await prepared(t, c => { Object.assign(c.files.terms, { limits: large, quotas: { service: 1_000_000, community: 1_000_000 } }); })), []);
+  const large = { songs: 10_000_000, pinAdds: 30_000_000, pinBytes: "219902325555200", recognitionRequests: 20_000_000, postFeeWei: "10000000000000000000" };
+  assert.deepEqual(await check(await prepared(t, c => { Object.assign(c.files.terms, { limits: large, quotas: { service: 20_000_000, community: 20_000_000 } }); })), []);
   assert.deepEqual(notices, []);
   assert.deepEqual(await check(await prepared(t, c => { delete c.files.services.learning; })), []);
 });

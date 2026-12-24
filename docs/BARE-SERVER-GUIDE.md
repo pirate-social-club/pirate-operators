@@ -85,7 +85,7 @@ Decide these before step 2. They are signed or stored once, and no upgrade, page
 | Activities | Only Telegram can be added later | All that the community may ever want |
 | Paid Live: the host account (`hostWallet`), the two names of the storage writer and the two Gnosis addresses | Only the host account may broadcast. If it is lost, or one of the Gnosis addresses disappears, Live ends for good | A host account with a passkey that will not be lost, never a spare or test account, names under the community’s own domain, and two established providers |
 | Rewards: program wallet, payout account, drawing account, token, chance, prize, times and Very app ID | Every drawing has the same prize and chance. The upgrade’s approval page has labels for these fields, but the program refuses a changed value. With a wrong Very app ID no prize can be claimed | Accounts, a prize and an app ID that were tried on another site first. Once this site is funded, no other site may pay from its payout account, because a transfer that this site does not know stops all payouts and new drawings |
-| Publishing limits | 100,000 songs are 27 a day for ten years. A song also uses 3 of the 1,000,000 `pinAdds`, and a video uses 2, or 3 once it is hidden. That is enough for 333,333 songs or 500,000 videos. At the daily most of 200 videos it ends after less than 7 years, and then songs stop too | The largest numbers, as in [the example](#publishing-terms) |
+| Publishing limits | The largest numbers last for ten years at 1000 posts a day, which is 3,650,000 posts. A song uses 1 of the 10,000,000 `songs` and 3 of the 30,000,000 `pinAdds`. A video uses 2 `pinAdds`, or 3 once it is hidden. When a smaller number is used up, songs and videos stop | The largest numbers, as in [the example](#publishing-terms) |
 | Publishing period | Publishing ends after ten years. New terms can begin then, but a site with renewed terms [cannot come back from a copy](self-hosting/community-copy.md) yet. The permission for Study, Karaoke and Dance also lasts ten years | Ten years, the only length that is accepted |
 | Speech units kept for Study, and whether one member has a limit | The other speech numbers can be raised, never lowered below the signed ones | A limit for one member, because it cannot be added later |
 | Dance rules, judging text and consent | An upgrade refuses other texts | Texts that the owner has read and accepts for ten years |
@@ -1069,19 +1069,19 @@ Where the example shows a text for `policy`, `recognition` or `source`, put the 
 
 ### Publishing terms
 
-Every site needs these, for step 9. Write them now, as `TERMS`, and have the owner and reviewer accept them. The limits and quotas shown are the largest that are accepted. Signed terms cannot be changed later, so a small number stops the site one day. The small balance of the publisher wallet protects network fees. Storage is billed by the pinning provider: every signed-in account can post up to 20 videos of 32 MiB a day. A video is stored only while the wallet can pay for its post, so the balance also limits how many are stored before the next refill. Over the whole life of the site `pinAdds` and `pinBytes` are the only totals. Decide on `pinBytes` with that in mind. [The table above](#what-can-never-be-changed) says what the numbers mean in songs, videos and years. The dates are examples. The command warns when a limit is enough for fewer than 1000 songs. [Publishing limits](self-hosting/publishing-limits.md) says what each one counts and what happens at its end.
+Every site needs these, for step 9. Write them now, as `TERMS`, and have the owner and reviewer accept them. The limits and quotas shown are the largest that are accepted. Signed terms cannot be changed later, so a small number stops the site one day. The small balance of the publisher wallet protects network fees. Storage is billed by the pinning provider: every signed-in account can post up to 20 videos of 32 MiB a day. A video is stored only while the wallet can pay for its post, so the balance also limits how many are stored before the next refill. Over the whole life of the site `pinAdds` and `pinBytes` are the only totals. Decide on `pinBytes` with that in mind. [The table above](#what-can-never-be-changed) says what the numbers mean in songs, videos and years. The dates are examples. The command warns when a count is enough for fewer than 1000 songs a day until the period ends, and when `postFeeWei` is enough for fewer than 1000 songs. [Publishing limits](self-hosting/publishing-limits.md) says what each one counts and what happens at its end.
 
 ```json
 {
   "schema": "pirate.managed-launch-terms/1",
   "limits": {
-    "songs": 100000, "pinAdds": 1000000, "pinBytes": "109951162777600",
-    "recognitionRequests": 1000000, "postFeeWei": "10000000000000000000"
+    "songs": 10000000, "pinAdds": 30000000, "pinBytes": "219902325555200",
+    "recognitionRequests": 20000000, "postFeeWei": "10000000000000000000"
   },
   "validFrom": 1797900000,
   "expiresAt": 2113260000,
   "requestCap": 25,
-  "quotas": { "service": 1000000, "community": 1000000 }
+  "quotas": { "service": 20000000, "community": 20000000 }
 }
 ```
 
@@ -1090,7 +1090,7 @@ Every site needs these, for step 9. Write them now, as `TERMS`, and have the own
 | `songs`, `pinAdds`, `pinBytes`, `recognitionRequests` | The most songs, storage additions, stored bytes and song checks for the whole period. At any of these limits publishing stops. `pinAdds` normally ends first, because videos use it too |
 | `postFeeWei` | The most that network fees may cost for the whole period, in wei. Hiding a video also uses it. When it is used up, publishing stops with `funding_cap_exhausted`. A post reserves at most 0.00003 ETH and gets back what it did not cost |
 | `requestCap` | Moderation requests, from `1` to `100` |
-| `quotas.service`, `quotas.community` | Recognition limits for the whole service and for this community, up to `1000000`. The second cannot be above the first |
+| `quotas.service`, `quotas.community` | Recognition limits for the whole service and for this community, up to `20000000`. The second cannot be above the first |
 
 ```sh
 node harness/launch-terms.ts record --terms "$TERMS" --terms-sha256 "$TERMS_SHA256"
