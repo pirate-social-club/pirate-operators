@@ -121,10 +121,10 @@ const PRACTICE = [
 ] as const;
 const RECORDING = /^\/api\/media\/([a-f0-9-]{36})(?:\/(?:upload|playback|retry))?$/;
 
-/** What the request for a recording says, read from a copy of it. It is read at
- * once and never waits for the other copy: a body given up in one of two copies
+/** What a small JSON request says, read from a copy of it. It is read at once
+ * and never waits for the other copy: a body given up in one of two copies
  * ends only when the other is given up too. */
-async function intentOf(copy: ReadableStream<Uint8Array> | null): Promise<unknown> {
+export async function intentOf(copy: ReadableStream<Uint8Array> | null): Promise<unknown> {
   const reader = copy?.getReader(),
     decoder = new TextDecoder();
   let text = "",

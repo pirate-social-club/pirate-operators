@@ -264,6 +264,13 @@ test(
       assert.equal(new Set([...pressed, reloaded].map(({ body }) => body.lessonId)).size, 1);
       assert.notEqual(reloaded.body.lessonId, kept.body.lessonId);
       assert.equal(await lessons(), had + 1);
+      // A copy of the request is read first: giving it up must not hold the request.
+      const oversized = await Promise.race([
+        post("/api/study/lessons", { requestId: crypto.randomUUID(), song, publication: { kind: "private" }, resume: true, more: "x".repeat(200_000) }),
+        new Promise<null>((resolve) => setTimeout(resolve, 10_000, null).unref()),
+      ]);
+      assert.equal(oversized?.status, 413, "an oversized request is refused, not left without an answer");
+      assert.equal(await lessons(), had + 1);
       console.log("practice-speed-enter " + JSON.stringify({ chainReplyMs: CHAIN_REPLY_MS, openLesson: [kept.ms, kept.chain] }));
       const before = f.chain.rpcMethods.length;
       await app.fetch("/.well-known/pirate-community.json");
@@ -620,7 +627,16 @@ test(
         await f.chain.rpc("anvil_mine", ["0x2", "0x0"]);
         assert.equal((await app.fetch("/.well-known/pirate-community.json")).status, 503, "the safe block is too old");
         assert.deepEqual(await statuses(), [200, 200, 200, 200]);
-        const own = await ok<StudyLesson>(await begin()),
+        const own = await ok<StudyLesson>(await begin());
+        // Study's one request goes on with it as well, by either way it is answered.
+        for (const results of [undefined, createPublicResults()]) {
+          app.env.PUBLIC_RESULTS = results;
+          const entered = await ok<StudyLesson>(await post("/api/study/lessons",
+            { requestId: crypto.randomUUID(), song, publication: { kind: "private" }, resume: true }));
+          assert.equal(entered.lessonId, own.lessonId);
+        }
+        app.env.PUBLIC_RESULTS = undefined;
+        const
           attempts = `/api/study/lessons/${own.lessonId}/attempts`,
           { attempt } = await ok<{ attempt: StudyAttempt }>(await post(attempts, {
             presentationNumber: own.current!.presentationNumber, takeNumber: own.current!.takeNumber,

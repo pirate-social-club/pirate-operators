@@ -1,7 +1,8 @@
 import { accountSession, type AuthContext } from "../packages/community/accounts.ts";
-import { jsonBody, requestOrigin } from "../packages/community/common.ts";
+import { requestOrigin } from "../packages/community/common.ts";
 import { studySong } from "../packages/study/lesson.ts";
 import { StudyLessonStore } from "../packages/study/lesson-store.ts";
+import { intentOf } from "./public-slow-chain.ts";
 
 /** Set on an answer that goes on with an open lesson. */
 export const openLessonHeader = "x-study-lesson";
@@ -18,9 +19,10 @@ export async function openLessonReading(
 ): Promise<Request | null> {
   try {
     requestOrigin(request, context.origin);
+    if (request.headers.get("content-type")?.split(";")[0] !== "application/json") return null;
     const session = await accountSession(request, db, context),
-      body = (await jsonBody(request.clone())) as { resume?: unknown; song?: unknown };
-    if (body.resume !== true) return null;
+      body = (await intentOf(request.clone().body)) as { resume?: unknown; song?: unknown } | null;
+    if (body?.resume !== true) return null;
     const store = new StudyLessonStore(db),
       song = studySong(body.song),
       row = await store.latest(
