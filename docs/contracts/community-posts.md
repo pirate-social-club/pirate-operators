@@ -166,6 +166,11 @@ inferring visibility or rolling back the on-chain counter.
 
 ## Publisher compromise and recovery
 
+The present release cannot replace a publisher: the hosted services and the site
+refuse another one and there is no way back, so follow
+[the guide](../BARE-SERVER-GUIDE.md#if-somebody-else-may-have-the-publishers-key)
+until a release accepts it.
+
 This procedure assumes the community controller remains trusted and usable.
 It requires no new ABI: the controller's `configure` transaction both replaces
 the publisher and commits a JCS config manifest containing the cumulative
