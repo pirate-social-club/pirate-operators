@@ -22,7 +22,7 @@ export function KaraokeRouteLoadingState(props: KaraokeRouteLoadingStateProps) {
       header={props.onExit ? <ActivityProgressHeader exitIcon="close" exitLabel="Exit karaoke" onExit={props.onExit} /> : undefined}
     >
       <Spinner class="size-6" decorative />
-      <Type as="h1" class="mt-3" variant="body">{props.label ?? "Loading"}</Type>
+      <h1 class="sr-only">{props.label ?? "Loading"}</h1>
     </LearningActivityFrame>
   );
 }

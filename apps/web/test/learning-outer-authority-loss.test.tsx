@@ -745,7 +745,7 @@ test("ordinary Karaoke503 retains the actual result and later explicit status us
   api.fail("attempt", json({ error: "temporary_outage" }, 503));
   await press(app.node, "Check again");
   await vi.waitFor(() =>
-    expect(app.node.textContent).toContain("Couldn’t load your result."),
+    expect(app.node.textContent).toContain("Couldn’t check right now."),
   );
   expect(app.node.textContent).toContain("Great work!");
   expect(app.action()).not.toBeNull();
@@ -753,7 +753,7 @@ test("ordinary Karaoke503 retains the actual result and later explicit status us
   await press(app.node, "Check again");
   await vi.waitFor(() =>
     expect(app.node.textContent).not.toContain(
-      "Couldn’t load your result.",
+      "Couldn’t check right now.",
     ),
   );
   expect(app.node.textContent).toContain("Great work!");

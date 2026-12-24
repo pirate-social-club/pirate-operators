@@ -203,7 +203,7 @@ export const CouldntStart: Story = {
 export const StartUnconfirmed: Story = {
   render: () => (
     <ActivityStatusShell
-      title="Couldn’t confirm it"
+      title="Couldn’t check if Karaoke started"
       tone="uncertain"
       error
       asMain
@@ -218,10 +218,10 @@ export const StartUnconfirmed: Story = {
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
     await expect(
-      canvas.getByRole("heading", { name: "Couldn’t confirm it" }),
+      canvas.getByRole("heading", { name: "Couldn’t check if Karaoke started" }),
     ).toBeVisible();
     await expect(canvas.getByRole("alert")).toHaveTextContent(
-      "Couldn’t confirm it",
+      "Couldn’t check if Karaoke started",
     );
     await expect(canvas.queryByText("Meet me by the old harbor")).toBeNull();
   },
@@ -239,7 +239,7 @@ export const StartUnconfirmedRecovery: Story = {
     await expect(
       await canvas.findByRole(
         "heading",
-        { name: "Couldn’t confirm it" },
+        { name: "Couldn’t check if Karaoke started" },
         { timeout: 15_000 },
       ),
     ).toBeVisible();
@@ -251,7 +251,7 @@ export const StartUnconfirmedRecovery: Story = {
     await expect(
       await canvas.findByRole(
         "heading",
-        { name: "Couldn’t confirm it" },
+        { name: "Couldn’t check if Karaoke started" },
         { timeout: 15_000 },
       ),
     ).toBeVisible();
@@ -265,7 +265,7 @@ export const RecoveredOpenTake: Story = {
       await canvas.findByRole("button", { name: /^Resume$/ }),
     );
     await expect(
-      await canvas.findByRole("button", { name: "Start singing" }),
+      await canvas.findByRole("button", { name: /^Resume$/ }),
     ).toBeDisabled();
   },
 };

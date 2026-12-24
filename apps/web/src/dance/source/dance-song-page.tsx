@@ -16,6 +16,7 @@ import {
 import {
   Button,
   IconArrowLeft,
+  IconPlus,
   IconButton,
   IconCaretRight,
   Type,
@@ -493,7 +494,7 @@ export function DanceSongPage(props: DanceSongPageProps) {
                 fallback={<p>No dances are available for this song yet.</p>}
               >
                 <div
-                  class="grid grid-cols-2 gap-1"
+                  class="grid grid-cols-2 gap-1 md:grid-cols-4"
                   role="group"
                   aria-label="Dances for this song"
                 >
@@ -506,11 +507,12 @@ export function DanceSongPage(props: DanceSongPageProps) {
                   >
                     <button
                       type="button"
-                      class="relative flex aspect-[177/300] items-center justify-center overflow-hidden rounded-lg border border-border bg-card p-3 text-center text-sm font-medium text-foreground"
+                      class="relative flex aspect-[177/300] items-center flex-col justify-center gap-2 overflow-hidden rounded-lg border border-dashed border-input p-3 text-center font-medium text-foreground"
                       onClick={() => props.onCreateDance?.()}
                       aria-label="New dance"
                       data-dance-new
                     >
+                      <IconPlus aria-hidden="true" class="size-7" />
                       New dance
                     </button>
                   </Show>
@@ -538,9 +540,10 @@ export function DanceSongPage(props: DanceSongPageProps) {
                             Reward
                           </span>
                         </Show>
-                        <span class="absolute inset-x-0 bottom-0 bg-black/70 p-2 text-sm text-white">
-                          Dance {index() + 1} · {target.durationMs / 1000} s
-                        </span>
+                        {/* The picture tells dances apart; without one, the number does. */}
+                        <Show when={!target.posterUrl}>
+                          <span class="absolute inset-x-0 bottom-0 p-2 text-sm text-white">Dance {index() + 1}</span>
+                        </Show>
                       </button>
                     )}
                   </For>
@@ -592,7 +595,7 @@ export function DanceSongPage(props: DanceSongPageProps) {
                         variant="secondary"
                         onClick={back}
                       >
-                        <IconArrowLeft />
+                        <IconArrowLeft class="size-[22px]" />
                       </IconButton>
                       </header>
                       <div class="pointer-events-auto mx-auto flex w-full max-w-md flex-col gap-3">
