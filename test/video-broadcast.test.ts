@@ -1634,6 +1634,13 @@ test("a confirmed reverted create spends its exact fee once and releases only me
   await f.pendingErasure("unconfirmed");
   await assert.rejects(f.queue("await_confirmation"), /media_capacity_full/);
   f.rpc.head++;
+  // The node keeps its answer from before the block was closed for ever. While
+  // the receipt says no more either, the video waits.
+  const early = ("0x" + "f".repeat(64)) as Hex, { receipt } = f.rpc;
+  f.rpc.tx = { ...f.rpc.tx, blockHash: early };
+  f.rpc.receipt = { ...receipt, blockHash: early };
+  await f.pendingErasure("early receipt");
+  f.rpc.receipt = receipt;
   await f.restarted.recover();
   const row = await f.repository.get(f.id);
   assert.equal(row.erasePending, false);
@@ -1707,7 +1714,8 @@ test("withdrawal retains the fee and quota on inconsistent revert evidence", asy
   rpc.receipt = original.receipt;
   for (const patch of [
     { hash: other },
-    { blockHash: null },
+    { blockHash: other },
+    { blockHash: "0x" + "f".repeat(64), blockNumber: 1n },
     { nonce: 4 },
     { input: "0x" },
     { chainId: 1 },

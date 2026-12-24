@@ -71,6 +71,12 @@ export function LiveNotifications(props: {
       return { ...shared, tone: "problem", text: "The server has no room for new videos. Free some disk space or use a larger disk." };
     if (item.kind === "site_job_failing")
       return { ...shared, tone: "problem", text: `${jobNames[item.job] ?? "Background work"} isn’t working. The site keeps trying.` };
+    if (item.kind === "removal_unfinished")
+      return {
+        ...shared,
+        tone: "problem",
+        text: "A removed video is gone from this site, but not yet from storage or the public record. The site keeps trying.",
+      };
     if (item.kind === "video_failed")
       return {
         ...shared,

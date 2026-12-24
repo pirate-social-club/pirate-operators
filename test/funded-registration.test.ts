@@ -100,6 +100,7 @@ test("a lost root-mint response reuses its captured hash, creator, nonce and bou
           transactionHash: hash,
           blockNumber: 100n,
           blockHash,
+          transactionIndex: 0,
           gasUsed: 500000n,
           effectiveGasPrice: 1000000000n,
           logs: registrationLogs(hash, blockHash, recipient, uri),
@@ -114,8 +115,9 @@ test("a lost root-mint response reuses its captured hash, creator, nonce and bou
         input: rootRegistrationData(input),
         blockNumber: 100n,
         blockHash,
+        transactionIndex: 0,
       }),
-      getBlock: async () => ({ hash: blockHash }),
+      getBlock: async () => ({ hash: blockHash, transactions: [keccak256(raw!)] }),
       readContract: async () => {
         throw Error("historical state is unavailable");
       },

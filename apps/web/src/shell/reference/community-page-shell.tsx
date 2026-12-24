@@ -445,7 +445,7 @@ export function CommunityPageShell(props: CommunityPageShellProps) {
 
   return (
     <div
-      class="mx-auto w-full max-w-6xl bg-background"
+      class="group/page mx-auto w-full max-w-6xl bg-background"
       data-community-page
       data-composing={props.composer ? "true" : undefined}
     >
@@ -478,11 +478,10 @@ export function CommunityPageShell(props: CommunityPageShellProps) {
           </main>
         }
       >
-        {/* On a phone, writing is the whole screen: the banner and the community
-            header give way to the composer's own action bar. Desktop keeps them
-            beside the form, as accepted on 2026-10-07. */}
+        {/* Writing has the page to itself: the banner and the community header
+            give way to it. Only a live keeps them, on a computer. */}
         <div
-          class={props.composer ? "max-md:hidden" : "contents"}
+          class={props.composer ? "hidden md:group-has-[.live-broadcast-surface]/page:block" : "contents"}
           data-community-chrome
         >
         <CommunityBanner
@@ -710,7 +709,7 @@ export function CommunityPageShell(props: CommunityPageShellProps) {
       <div
         class={
           props.composer
-            ? "group/composer grid gap-8 px-4 pb-6 max-md:has-[.live-broadcast-surface]:px-0 max-md:has-[.live-broadcast-surface]:pb-0 lg:grid-cols-[minmax(0,1fr)_20rem] lg:has-[[data-live-stage]]:grid-cols-1 md:p-8"
+            ? "group/composer grid gap-8 px-4 pb-6 max-md:has-[.live-broadcast-surface]:px-0 max-md:has-[.live-broadcast-surface]:pb-0 lg:grid-cols-[minmax(0,1fr)_20rem] lg:has-[[data-live-stage]]:grid-cols-1 lg:has-[[data-post-page]]:grid-cols-1 md:p-8"
             : tab() === "about"
               ? "grid gap-8 px-5 pb-8 pt-5 lg:grid-cols-[minmax(0,1fr)_20rem] md:p-8"
               : "grid gap-8 p-5 lg:grid-cols-[minmax(0,1fr)_20rem] md:p-8"
@@ -823,8 +822,8 @@ export function CommunityPageShell(props: CommunityPageShellProps) {
           class={
             !props.composer && tab() === "about"
               ? "flex flex-col gap-4 lg:col-span-2 lg:max-w-3xl"
-              // A live has the page to itself.
-              : "max-lg:contents lg:flex lg:min-w-0 lg:flex-col lg:gap-4 lg:group-has-[[data-live-stage]]/composer:hidden"
+              // A live and a post have the page to themselves.
+              : "max-lg:contents lg:flex lg:min-w-0 lg:flex-col lg:gap-4 lg:group-has-[[data-live-stage]]/composer:hidden lg:group-has-[[data-post-page]]/composer:hidden"
           }
         >
           <div

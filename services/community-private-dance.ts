@@ -114,6 +114,7 @@ export class CommunityPrivateDance {
     publicPosting?: CommunityMediaPorts["publicPosting"];
     onRoutineReady?: CommunityMediaPorts["onRoutineReady"];
     enqueue(job: PrivateMediaJob, options?: { delaySeconds: number }): Promise<void>;
+    background?: CommunityMediaPorts["background"];
     now?: () => number;
     verdictPublisher?: DancePrivateVerdictPublisher;
     /** Local-verification-only opt-in for simulated verdict publication; never set in production wiring. */
@@ -176,6 +177,7 @@ export class CommunityPrivateDance {
       privateReviewPolicy: DANCE_PRIVATE_MEDIA_POLICY,
       onRoutineReady: input.onRoutineReady,
       processor: new BoundMediaProcessor(input.renderer),
+      background: input.background,
       enqueue: (mediaId, delaySeconds) =>
         input.enqueue(
           {
@@ -353,7 +355,10 @@ export class CommunityPrivateDance {
         }
       },
     });
-    if (!reuse) await this.current?.();
+    // A removal is saved by now. A chain that fails or moves on after that must
+    // not make the answer late or say that it did not happen.
+    const removal = request.method === "DELETE" || new URL(request.url).pathname.endsWith("/revoke");
+    if (!reuse && !(removal && response?.ok)) await this.current?.();
     return response;
   }
 
@@ -499,12 +504,13 @@ export function createPublicDanceRuntime(input: {
   config: CommunityConfig;
   song: CommunityMediaPorts["song"];
   video: NonNullable<CommunityMediaPorts["video"]>;
-  /** Reads the chain, also when the rest of the request need not. */
+  /** Read from the chain for this very request, never a kept answer. */
   freshConfiguration: () => Promise<CommunityConfig>;
   current: () => Promise<void>;
+  background?: CommunityMediaPorts["background"];
   now?: () => number;
 }) {
-  const { db, bucket, song, video, freshConfiguration, current, now } = input,
+  const { db, bucket, song, video, freshConfiguration, current, background, now } = input,
     config = structuredClone(input.config);
   const refuse = async (): Promise<never> => {
     throw new CommunityError("dance_runtime_unavailable", 503);
@@ -522,6 +528,7 @@ export function createPublicDanceRuntime(input: {
     video: { ...video, publishingAvailable: () => false },
     publicPosting: async () => SIGNED_IN_ACCOUNT_PUBLIC_POSTING,
     current,
+    background,
     now,
     renderer: { fetch: refuse },
     reservation: refuse,

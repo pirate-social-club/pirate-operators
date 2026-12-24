@@ -12,6 +12,7 @@ import {
   integer,
   object,
 } from "../community/common.ts";
+import { isBlockHash, isEarlyReceipt } from "../community/canonical-transaction.ts";
 import type { CommunityConfig } from "../community/config-manifest.ts";
 import { fetchPublicIpfs } from "../community/ipfs.ts";
 import { ipfsUri } from "../community/manifest-core.ts";
@@ -428,10 +429,14 @@ async function readRevision(
       postRead = journal && readPost(config.communityId, journal.postId);
     await Promise.allSettled([canonicalRead, receiptRead, postRead]);
     const canonicalHash = await canonicalRead;
+    // An answer from before the block was closed is not a removal.
+    const early = { kind: "retry", reason: "posts_not_confirmed" } as const;
+    if (!isBlockHash(canonicalHash) || !isBlockHash(log.blockHash)) return early;
     if (canonicalHash !== log.blockHash)
       return { kind: "removed", canonicalHash };
     if (log.removed) return { kind: "ignore" };
     const receipt = await receiptRead;
+    if (isEarlyReceipt(receipt)) return early;
     const matches = receipt.logs.filter((x) => x.logIndex === log.logIndex);
     const source = matches[0];
     if (

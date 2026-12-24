@@ -398,7 +398,7 @@ test("desktop sign-in clicking inside real MOSS iframe completes on first click 
     await expect(
       page
         .getByRole("status")
-        .filter({ hasText: "Signed in. Choose a song to study or sing." }),
+        .filter({ hasText: "Signed in" }),
     ).toBeVisible({ timeout: 5000 });
     expect(state.verifiedChallengeIds).toEqual(["challenge-1"]);
     await expect(
@@ -432,7 +432,7 @@ for (const width of [390, 1280])
       expect(await page.evaluate(() => localStorage.getItem("last-sign-in"))).toBeNull();
       await signIn.click();
       await clickMossButton(page, "#moss-sign");
-      await expect(page.getByRole("status").filter({ hasText: "Signed in." })).toBeVisible();
+      await expect(page.getByRole("status").filter({ hasText: "Signed in" })).toBeVisible();
       expect(state.challengeAddresses).toEqual([WALLET_ADDRESS]);
 
       // Signed in already, with no address kept.
@@ -487,7 +487,7 @@ for (const width of [390, 1280])
       await clickMossButton(page, "#moss-disconnect");
       await clickMossButton(page, "#moss-connect");
       await clickMossButton(page, "#moss-sign");
-      await expect(page.getByRole("status").filter({ hasText: "Signed in." })).toBeVisible();
+      await expect(page.getByRole("status").filter({ hasText: "Signed in" })).toBeVisible();
       expect(state.challengeAddresses).toEqual([WALLET_ADDRESS]);
     } finally {
       await srv.close();
@@ -504,7 +504,7 @@ for (const width of [390, 1280])
     };
     const srv = await startLiveFixture(state);
     const signIn = page.getByRole("button", { name: "Sign in", exact: true }).first();
-    const signedIn = page.getByRole("status").filter({ hasText: "Signed in." });
+    const signedIn = page.getByRole("status").filter({ hasText: "Signed in" });
     const visit = async (remembered?: string) => {
       state.signedIn = false;
       await page.unrouteAll();
@@ -563,7 +563,7 @@ test("Continue signs in with the remembered account that was shown", async ({ pa
     await expect(sheet.getByText("0x3333…3333", { exact: true })).toBeVisible();
     await sheet.getByRole("button", { name: "Continue", exact: true }).click();
     await clickMossButton(page, "#moss-sign");
-    await expect(page.getByRole("status").filter({ hasText: "Signed in." })).toBeVisible();
+    await expect(page.getByRole("status").filter({ hasText: "Signed in" })).toBeVisible();
     expect(state.challengeAddresses).toEqual([WALLET_ADDRESS]);
   } finally {
     await srv.close();
@@ -616,7 +616,7 @@ test("cancelling inside MOSS frees the Sign in button with no error sheet and al
     await expect(
       page
         .getByRole("status")
-        .filter({ hasText: "Signed in. Choose a song to study or sing." }),
+        .filter({ hasText: "Signed in" }),
     ).toBeVisible({ timeout: 5000 });
     expect(state.verifiedChallengeIds).toEqual(["challenge-2"]);
   } finally {
@@ -668,7 +668,7 @@ test("verify succeeding with no session shows failed sheet, and retry closes she
     await expect(
       page
         .getByRole("status")
-        .filter({ hasText: "Signed in. Choose a song to study or sing." }),
+        .filter({ hasText: "Signed in" }),
     ).toBeVisible({ timeout: 5000 });
     expect(state.verifiedChallengeIds).toEqual(["challenge-1", "challenge-2"]);
   } finally {
@@ -710,7 +710,7 @@ test("second signInOnce prompt in settleSignIn closes working sheet before MOSS 
     await expect(
       page
         .getByRole("status")
-        .filter({ hasText: "Signed in. Choose a song to study or sing." }),
+        .filter({ hasText: "Signed in" }),
     ).toBeVisible({ timeout: 5000 });
     expect(state.publicResultsOnCalls).toBe(1);
     expect(state.verifiedChallengeIds).toEqual(["challenge-1", "challenge-2"]);
@@ -756,7 +756,7 @@ test("sign-in works while /api/capabilities is still pending without showing una
     await expect(
       page
         .getByRole("status")
-        .filter({ hasText: "Signed in. Choose a song to study or sing." }),
+        .filter({ hasText: "Signed in" }),
     ).toBeVisible({ timeout: 5000 });
     expect(state.verifiedChallengeIds).toEqual(["challenge-1"]);
   } finally {
@@ -802,7 +802,7 @@ test.describe("phone", () => {
       await expect(
         page
           .getByRole("status")
-          .filter({ hasText: "Signed in. Choose a song to study or sing." }),
+          .filter({ hasText: "Signed in" }),
       ).toBeVisible({ timeout: 5000 });
       expect(state.verifiedChallengeIds).toEqual(["challenge-1"]);
       await expect(page.locator("[data-sign-in-state]")).toHaveCount(0);
