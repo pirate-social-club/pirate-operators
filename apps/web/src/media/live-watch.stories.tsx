@@ -181,7 +181,8 @@ export const PreparingReplay: Story = {
   beforeEach: replay("preparing"),
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
-    await expect(await canvas.findByText("The replay is not ready yet.")).toBeVisible();
+    await expect(await canvas.findByText("Preparing the replay")).toBeVisible();
+    await expect(canvas.getByText("It shows here when it’s ready.")).toBeVisible();
     await expect(canvas.getByRole("heading", { name: "Saturday studio session" })).toBeVisible();
   },
 };
@@ -230,7 +231,7 @@ export const UnavailableRecovery: Story = {
     const canvas = within(canvasElement);
     await expect(await canvas.findByRole("alert")).toHaveTextContent("Live post unavailable");
     await userEvent.click(canvas.getByRole("button", { name: "Try again" }));
-    await expect(await canvas.findByText("The replay is not ready yet.")).toBeVisible();
+    await expect(await canvas.findByText("Preparing the replay")).toBeVisible();
   },
 };
 

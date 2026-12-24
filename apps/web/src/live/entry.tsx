@@ -2929,6 +2929,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
             onExit={() => navigateInApp("/#/community")}
           >
             <LazyLiveWatchPage
+              besideSidebar
               postId={postId()}
               onBack={() => navigateInApp("/#/community")}
             />
