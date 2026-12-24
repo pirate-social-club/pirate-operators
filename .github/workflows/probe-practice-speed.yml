@@ -1,0 +1,95 @@
+name: probe-practice-speed
+permissions:
+  contents: read
+jobs:
+  train-before:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+        ref: 9a194e29fb89a2b193ebc692dc8a934bbcf68700
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '24'
+        cache: npm
+        cache-dependency-path: 'package-lock.json
+
+          apps/web/package-lock.json
+
+          apps/community-wizard/package-lock.json
+
+          '
+    - run: 'npm ci --ignore-scripts & a=$!
+
+        npm ci --ignore-scripts --prefix apps/web & b=$!
+
+        npm ci --ignore-scripts --prefix apps/community-wizard & c=$!
+
+        wait $a; wait $b; wait $c
+
+        '
+    - run: node --test test/managed-worker-bundle-pins.test.ts
+  train-joined:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+        ref: 6a731509e6b1d7202a30c4657ccbe7443f8804e0
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '24'
+        cache: npm
+        cache-dependency-path: 'package-lock.json
+
+          apps/web/package-lock.json
+
+          apps/community-wizard/package-lock.json
+
+          '
+    - run: 'npm ci --ignore-scripts & a=$!
+
+        npm ci --ignore-scripts --prefix apps/web & b=$!
+
+        npm ci --ignore-scripts --prefix apps/community-wizard & c=$!
+
+        wait $a; wait $b; wait $c
+
+        '
+    - run: node --test test/managed-worker-bundle-pins.test.ts
+  train-now:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+        ref: 082cf3647fce6c6db713a6d3ae8ef904416041ad
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '24'
+        cache: npm
+        cache-dependency-path: 'package-lock.json
+
+          apps/web/package-lock.json
+
+          apps/community-wizard/package-lock.json
+
+          '
+    - run: 'npm ci --ignore-scripts & a=$!
+
+        npm ci --ignore-scripts --prefix apps/web & b=$!
+
+        npm ci --ignore-scripts --prefix apps/community-wizard & c=$!
+
+        wait $a; wait $b; wait $c
+
+        '
+    - run: node --test test/managed-worker-bundle-pins.test.ts
+on:
+  push:
+    branches:
+    - probe/practice-speed-*-20261224
