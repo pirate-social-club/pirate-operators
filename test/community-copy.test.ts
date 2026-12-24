@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash, generateKeyPairSync } from "node:crypto";
 import { createWriteStream } from "node:fs";
-import { chmod, chown, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
+import { chmod, chown, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, truncate, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import { basename, join } from "node:path";
@@ -10,8 +10,10 @@ import { test } from "node:test";
 import { Miniflare } from "miniflare";
 import { copyWriter, readPublicKey } from "../deploy/linux/community-copy-format.ts";
 import { clearCopyWork, writeCommunityCopy } from "../deploy/linux/community-copy.ts";
+import { policyFiles } from "../deploy/linux/community-copy-files.ts";
 import { signRecord } from "../deploy/linux/installed-records.ts";
-import { createKey, openCopy, pull } from "../harness/community-copy.ts";
+import type { Web2RuntimeBindingPolicy } from "../deploy/linux/web2-runtime-binding.ts";
+import { createKey, openCopy, pull, runCopyCommand } from "../harness/community-copy.ts";
 
 const SITE = "community-example";
 const root = join(import.meta.dirname, "..");
@@ -270,11 +272,11 @@ ${line}
 });
 
 /** Copies the folders in this process, and opens the copy. */
-async function copyAndOpen(folder: string, readSpace: () => Promise<{ device: number; free: number }>) {
-  const { privateKey, publicKey } = await createKey(join(folder, "copy-key")), copy = join(folder, "a.copy"), opened = join(folder, "opened");
+async function copyAndOpen(folder: string, readSpace: () => Promise<{ device: number; free: number }>, policy: ReturnType<typeof policyFiles> = { keys: [], tokens: [] }, place = folder) {
+  const { privateKey, publicKey } = await createKey(join(place, "copy-key")), copy = join(place, "a.copy"), opened = join(place, "opened");
   const done = await writeCommunityCopy({ site: SITE, publicKey: readPublicKey(await readFile(publicKey)), out: createWriteStream(copy),
     state: join(folder, "state"), keys: join(folder, "keys"), setup: join(folder, "setup"), steps: Buffer.from("{}"),
-    policy: { keys: [], tokens: [] }, readSpace });
+    policy, readSpace });
   const { notComplete, leftOut } = await openCopy({ copy, privateKeyFile: privateKey, folder: opened });
   assert.deepEqual({ notComplete, leftOut }, { notComplete: done.notComplete, leftOut: done.leftOut });
   return { opened, done };
@@ -322,7 +324,7 @@ test("a damaged database is named, on the server and when a copy is opened, and 
   assert.equal(await readFile(join(opened, "keys/after"), "utf8"), "key");
 });
 
-test("an object whose file is missing on the server is named, and the rest is copied", { timeout: 120_000 }, async t => {
+test("an object whose file is missing or too short on the server is named, and the rest is copied", { timeout: 120_000 }, async t => {
   const folder = await realpath(await mkdtemp(join(tmpdir(), "community-copy-")));
   t.after(() => rm(folder, { recursive: true, force: true }));
   await put(folder, KEPT);
@@ -335,12 +337,71 @@ test("an object whose file is missing on the server is named, and the rest is co
   assert(gone && !others.length);
   await call(live, "/media?n=2");
   await rm(join(state, "data/objects", gone));
+  const cut = (await media(state)).at(-1)!;
+  await call(live, "/media?n=3");
+  await call(live, "/media?n=4");
+  const empty = (await media(state)).filter(path => path !== cut);
+  await truncate(join(state, "data/objects", cut), 100);
+  await truncate(join(state, "data/objects", empty[0]!), 0);
   const { opened, done } = await copyAndOpen(folder, roomy);
-  assert.deepEqual(done.notComplete, [{ object: "song-1", reason: "its file is missing on the server" }]);
-  assert.equal(done.objects, 1);
-  const kept = await media(state);
-  assert.equal(kept.length, 1);
-  assert.deepEqual(await media(join(opened, "state")), kept);
+  const reasons = new Map(done.notComplete.map(row => [row.object, row.reason]));
+  assert.equal(reasons.get("song-1"), "its file is missing on the server");
+  assert.equal(reasons.get("song-2"), "its file has another length than the index says");
+  // One of these two is empty and the other is whole.
+  assert.equal(["song-3", "song-4"].filter(name => reasons.get(name) === "its file has another length than the index says").length, 1);
+  assert.equal(reasons.size, 3);
+  assert.equal(done.objects, 3);
+  const kept = (await media(state)).sort();
+  assert.equal(kept.length, 3);
+  assert.deepEqual((await media(join(opened, "state"))).sort(), kept);
+
+  // The commands themselves, as a daily timer runs them: the alarm goes off, and the copy is there.
+  const server = async (from: string) => {
+    const file = join(from, "ssh");
+    await writeFile(file, `#!/bin/bash
+cat >/dev/null
+set -- \${@: -1}
+exec "${process.execPath}" "${root}/test/fixtures/community-copy-server.ts" "${from}" "$6" "$7"
+`, { mode: 0o700 });
+    return file;
+  };
+  const output = { log: [] as string[], error: [] as string[] };
+  const told = async (from: string) => {
+    const program = await server(from);
+    output.log = []; output.error = [];
+    const { log, error } = console;
+    console.log = (text: string) => { output.log.push(text); };
+    console.error = (text: string) => { output.error.push(text); };
+    try { return await runCopyCommand(["pull", "--server", "admin@server.example", "--site", SITE,
+      "--public-key", join(folder, "copy-key.pub"), "--to", join(from, "copies")], program); } finally { console.log = log; console.error = error; }
+  };
+  assert.equal(await told(folder), 3, output.error.join());
+  const pulled = JSON.parse(output.log[0]!), names = (rows: { object: string }[]) => rows.map(row => row.object).sort();
+  assert.deepEqual(names(pulled.notComplete), [...reasons.keys()].sort());
+  const alarm = JSON.parse(output.error[0]!);
+  assert.deepEqual([alarm.error, names(alarm.notComplete)], ["copy_not_complete", names(pulled.notComplete)]);
+  assert.deepEqual(await readdir(join(folder, "copies")), [basename(pulled.copy)]);
+  const command = (copy: string, to: string) => spawnSync(process.execPath, [...process.execArgv, join(root, "harness/community-copy.ts"), "open",
+    "--copy", copy, "--private-key", join(folder, "copy-key"), "--to", join(folder, to)], { cwd: root, encoding: "utf8" });
+  const shown = command(pulled.copy, "shown");
+  assert.equal(shown.status, 3, shown.stderr);
+  assert.equal(JSON.parse(shown.stderr.trim().split("\n").at(-1)!).error, "copy_not_complete");
+  assert.deepEqual(names(JSON.parse(shown.stdout).notComplete), names(pulled.notComplete));
+  assert.deepEqual((await media(join(folder, "shown/state"))).sort(), kept);
+
+  // A site that lacks nothing gives 0, and no copy at all gives 1.
+  const healthy = join(folder, "healthy");
+  await put(healthy, KEPT);
+  const whole = site(join(healthy, "state"));
+  t.after(() => whole.dispose());
+  await call(whole, "/begin?empty");
+  await call(whole, "/media?n=1");
+  assert.equal(await told(healthy), 0, output.error.join());
+  assert.deepEqual([output.error, JSON.parse(output.log[0]!).notComplete], [[], []]);
+  assert.equal(command(JSON.parse(output.log[0]!).copy, "whole").status, 0);
+  await rm(join(healthy, "keys/custom"), { recursive: true });
+  assert.equal(await told(healthy), 1);
+  assert.deepEqual(output.log, []);
 });
 
 for (const upload of [false, true]) test(`a community without media can be copied${upload ? ", also when its first upload comes meanwhile" : ""}`, { timeout: 120_000 }, async t => {
@@ -362,6 +423,36 @@ for (const upload of [false, true]) test(`a community without media can be copie
   assert.equal(found.credits, 8000);
   assert.deepEqual(done.notComplete, []);
   assert.deepEqual(found.objects.map(row => [row.key, row.right]), upload ? [["song-1", true]] : []);
+});
+
+// Ways to fail: a lost key is not told, also when it goes while the copy runs; it
+// refuses the whole copy; a site that has everything, or no such name, is accused.
+test("a copy without the key or certificate of a Handshake name says so and keeps the rest", { timeout: 120_000 }, async t => {
+  const folder = await realpath(await mkdtemp(join(tmpdir(), "community-copy-")));
+  t.after(() => rm(folder, { recursive: true, force: true }));
+  await put(folder, KEPT);
+  const live = site(join(folder, "state"));
+  t.after(() => live.dispose());
+  await call(live, "/begin?empty");
+  const redirect = join(folder, "keys/redirects/example");
+  const policy = (hnsRedirect?: object) => policyFiles({ graph: {}, ingress: { hnsRedirect } } as unknown as Web2RuntimeBindingPolicy);
+  const named = policy({ hnsHostname: "example", tlsKeyFile: join(redirect, "leaf.key"), tlsCertFile: join(redirect, "leaf.pem") });
+  const missing = async (chosen: ReturnType<typeof policy>, readSpace = roomy) => {
+    await rm(join(folder, "a"), { recursive: true, force: true });
+    await mkdir(join(folder, "a"));
+    const { done } = await copyAndOpen(folder, readSpace, chosen, join(folder, "a"));
+    return done.notComplete;
+  };
+  const gone = (what: string, file: string) => ({ object: `keys/redirects/example/${file}`, reason: `the ${what} of the Handshake name example is missing on the server` });
+  await put(folder, { "keys/redirects/example/leaf.key": "key", "keys/redirects/example/leaf.pem": "certificate" });
+  assert.deepEqual(await missing(named), []);
+  // The room is asked for again after the last look at the folders, so this one was seen there.
+  let looks = 0;
+  assert.deepEqual(await missing(named, async () => { if (++looks === 2) await rm(join(redirect, "leaf.key")); return roomy(); }), [gone("key", "leaf.key")]);
+  assert.equal(looks, 2);
+  await rm(redirect, { recursive: true });
+  assert.deepEqual(await missing(named), [gone("key", "leaf.key"), gone("certificate", "leaf.pem")]);
+  assert.deepEqual(await missing(policy()), []);
 });
 
 // Ways to fail: the copy looks whole and cannot bring the community back, or a

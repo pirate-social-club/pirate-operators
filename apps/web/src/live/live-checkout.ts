@@ -15,7 +15,7 @@ type Settling = keyof typeof settling;
 
 export class CheckoutUnavailable extends Error {
   constructor(readonly status = 0,
-    readonly code?: "live_quote_settling" | "live_quote_changed" | "live_disk_full" | "community_registration_confirming",
+    readonly code?: "live_quote_settling" | "live_quote_changed" | "live_disk_full" | "community_return_broadcasts_held" | "community_registration_confirming",
     readonly waitingFor?: Settling) {
     super("live_checkout_unavailable");
   }
@@ -25,7 +25,7 @@ export class CheckoutUnavailable extends Error {
 async function refusal(response: Response) {
   const body: unknown = await response.json().catch(() => null);
   const { error, waitingFor } = (body && typeof body === "object" ? body : {}) as Record<string, unknown>;
-  if (response.status === 409 && error === "live_quote_changed") return new CheckoutUnavailable(409, error);
+  if (response.status === 409 && (error === "live_quote_changed" || error === "community_return_broadcasts_held")) return new CheckoutUnavailable(409, error);
   if (response.status === 503 && error === "live_quote_settling" &&
       typeof waitingFor === "string" && Object.hasOwn(settling, waitingFor))
     return new CheckoutUnavailable(503, error, waitingFor as Settling);
@@ -65,6 +65,9 @@ export const stillSettling = (error: unknown) =>
 /** The server has no room for a broadcast, so nobody should pay for one. */
 export const diskFull = (error: unknown) =>
   error instanceof CheckoutUnavailable && error.code === "live_disk_full";
+/** The community came back from a copy and its owner has not started Live again. */
+export const liveHeld = (error: unknown) =>
+  error instanceof CheckoutUnavailable && error.code === "community_return_broadcasts_held";
 /** A new community takes no payment before its registration is final. */
 export const networkUnconfirmed = (error: unknown) =>
   error instanceof CheckoutUnavailable && error.code === "community_registration_confirming";

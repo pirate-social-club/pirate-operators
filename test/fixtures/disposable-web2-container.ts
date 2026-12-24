@@ -470,6 +470,17 @@ const env: LinuxCommunityEnv = {
         headers: { "content-type": "text/html; charset=utf-8" },
       }),
   },
+  // The launcher gives the site this folder to read. Here too: no file is 404.
+  UPGRADE_HOLD: {
+    fetch: async (url: string) => {
+      const file = join(configRoot, new URL(url).pathname.slice(1));
+      try {
+        return new Response(await readFile(file, "utf8"));
+      } catch (error) {
+        return new Response(null, { status: (error as NodeJS.ErrnoException).code === "ENOENT" ? 404 : 500 });
+      }
+    },
+  },
   COMMUNITY_PIN_SERVICE: {
     fetch: async () =>
       Response.json({

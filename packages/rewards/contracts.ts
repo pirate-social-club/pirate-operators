@@ -165,6 +165,8 @@ export interface ConfirmedTransfer {
   recipient: string;
   token: string;
   amountAtomic: string;
+  /** Set when PayOnce made this transfer: it is a prize payment, whoever still knows it. */
+  payOnce?: true;
 }
 export interface RewardOfferInput {
   offerId: string;

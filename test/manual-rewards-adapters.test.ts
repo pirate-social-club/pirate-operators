@@ -374,6 +374,31 @@ test("an audit across a payment that also approves lists only its transfer, and 
       "1000",
     );
 
+    // This real transfer was made by PayOnce. A database that came back from a copy
+    // can have lost the payment and still owe its recipient the prize. Booked as an
+    // expense, the prize would be paid again. Once nothing is owed, it is booked.
+    logs = [...receipt.logs, extra(103, {})];
+    const prize = (await chain.outgoing(f.store.profile, String(block), String(block))).find((e) => e.logIndex === 103)!;
+    assert.equal(prize.payOnce, true);
+    await f.store.statement(
+      "INSERT INTO reward_outgoing(program_id,transaction_hash,log_index,receipt_json) VALUES(?,?,?,?)",
+      f.store.program, prize.transactionHash, prize.logIndex, JSON.stringify(prize),
+    ).run();
+    await f.store.statement(
+      `INSERT INTO reward_offers(program_id,offer_id,drawing_id,song_key,cutoff_at,opens_at,purchase_hash,ticket_ids_json,input_hash,purchase_evidence,state)
+       VALUES(?,'offer_001','1',?,2,1,?,'[]',?,'{}','settled')`,
+      f.store.program, rewardHash(500), rewardHash(300), rewardHash(301),
+    ).run();
+    await f.store.statement(
+      "INSERT INTO reward_credits(credit_id,program_id,offer_id,account_id,wallet,amount_atomic) VALUES('credit_001',?,'offer_001','learner_01',?,'500')",
+      f.store.program, recipient,
+    ).run();
+    await assert.rejects(treasury.cost("cost_0003", hash, 103), { code: "reward_cost_is_payment", status: 409 });
+    assert.deepEqual((await treasury.unmatched()).map((row) => row.log_index), [103]);
+    await f.store.statement("UPDATE reward_credits SET paid_atomic=amount_atomic WHERE credit_id='credit_001'").run();
+    await treasury.cost("cost_0003", hash, 103);
+    assert.deepEqual(await treasury.unmatched(), []);
+
     // An approval alone moves nothing, so it is neither a payment nor a deposit.
     logs = receipt.logs.filter((log: Log) => log.logIndex === "0x4c");
     assert.equal(logs.length, 1);
