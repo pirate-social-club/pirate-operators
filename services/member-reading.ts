@@ -43,6 +43,13 @@ export const showsOnly = (request: Request) =>
   request.method === "GET" && !request.headers.has("X-Pirate-Setup-Nonce") &&
   (memberReading(request) || publicPage(request) || SHOWN_PATHS.has(new URL(request.url).pathname));
 
+/** Whether a member asks if a video would be taken for this song. It proves the
+ * configuration itself, and again at its end, and shares nothing with another
+ * request. The post that may follow makes all its own checks. */
+export const asksBeforePost = (request: Request) =>
+  request.method === "POST" && !request.headers.has("X-Pirate-Setup-Nonce") &&
+  /^\/api\/media\/songs\/0x[0-9a-f]{64}\/preflight$/.test(new URL(request.url).pathname);
+
 /** What a request does with the configuration kept for reading: it stands on it,
  * it only keeps what it has proved, or it has nothing to do with it. */
 export type KeptAuthority = "reused" | "renewed" | "untouched";
