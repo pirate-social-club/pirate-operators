@@ -366,7 +366,7 @@ function CommunityHostView(
     // The server has it: the song's own screen says where it is.
     if (draft.jobId) return undefined;
     if (draft.pending === "seal") return { kind: "unconfirmed" };
-    return { kind: "unposted", startAgain };
+    return { kind: "unposted", failed: r.postFailed(), startAgain };
   };
   const port: SongComposerPort = {
     owner: r.observer,

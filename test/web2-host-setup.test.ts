@@ -308,6 +308,20 @@ test("the composed policy has Wizard-managed Telegram only when it was chosen", 
 });
 
 // Ways this check can fail:
+// 1. The address is chosen but does not reach the site, so nobody sees Report.
+// 2. A site that chose none gets a row, and so a line that leads nowhere.
+// 3. An address that the site would hide is accepted without a word.
+test("the composed policy carries the address for reports only when it was chosen", async t => {
+  const { compose } = await composed(t, []);
+  const row = async (facts: Partial<HostFacts>) => (await compose({}, facts)).provision.bindingPolicyBody.graph.applicationBindings
+    .filter(binding => binding.name === "PUBLIC_REPORT_URL");
+  assert.deepEqual(await row({}), []);
+  assert.deepEqual(await row({ reportUrl: "https://club.example/report" }), [{ name: "PUBLIC_REPORT_URL", text: "https://club.example/report" }]);
+  for (const reportUrl of ["", "http://club.example/report", "https://203.0.113.10/report", "https://club.example/report?to=owner", "mailto:owner@club.example"])
+    await assert.rejects(row({ reportUrl }), /host_setup_report_url_invalid/, reportUrl);
+});
+
+// Ways this check can fail:
 // 1. A misspelt name is signed, and the community has no member limit.
 // 2. An impossible value is signed, and activation refuses it when it is too late.
 // 3. A good policy is changed on its way into the file to be signed.
