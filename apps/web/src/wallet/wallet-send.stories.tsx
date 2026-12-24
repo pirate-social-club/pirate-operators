@@ -182,7 +182,7 @@ const recorded = (
 });
 
 export const Sending = recorded("sending", "Sending", "5 test USDm to 0x9f2c…3a1c", []);
-export const Declined = recorded("declined", "Not sent", "You declined it in your wallet.", ["Try again", "Cancel"]);
+export const Declined = recorded("declined", "Couldn’t confirm the send", "Check your wallet before you send again.", ["Try again", "Cancel"]);
 const failed = recorded("failed", "Send failed", "Your 5 test USDm didn’t move.", ["Try again"]);
 export const Failed: Story = {
   ...failed,

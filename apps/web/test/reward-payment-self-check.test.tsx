@@ -185,15 +185,38 @@ test("one failed look changes nothing; failing again and again says it couldn’
   expect(page.text()).not.toContain("offline");
 });
 
-test("a payment refused in the wallet is not shown as being checked", async () => {
+// The wallet answers "cancelled" also when it is closed in the middle of paying.
+test("a payment whose wallet was closed is looked for, and is never called declined", async () => {
   const page = await mount({
     state: "review_required",
     attempts: [
       { attemptId: "attempt-1", action: "pay", outcome: "cancelled", transactionHash: null, createdAt: 1 },
     ],
   });
-  expect(page.checking()).toBe(false);
+  expect(page.checking()).toBe(true);
+  expect(page.text()).not.toMatch(/declined|cancelled/i);
   expect(page.text()).toContain("Review retry");
+  page.now("confirmed");
+  await pass(10_000);
+  expect(page.text()).toContain("Confirmed transaction:");
+  expect(page.checking()).toBe(false);
+});
+
+test("closing the wallet while it pays leaves the payment being checked", async () => {
+  const page = await mount({ state: "prepared", everDispatched: false, attempts: [] });
+  page.sign.mockImplementation(async (_payment, _action, _attempt, dispatch: () => Promise<unknown>) => {
+    await dispatch();
+    return { outcome: "cancelled" };
+  });
+  await page.press("Review payment");
+  await page.press("Approve in wallet");
+  await pass(2_000);
+  expect(page.checking()).toBe(true);
+  expect(page.text()).not.toMatch(/declined/i);
+  page.now("confirmed");
+  await pass(10_000);
+  expect(page.text()).toContain("Confirmed transaction:");
+  expect(page.sign).toHaveBeenCalledTimes(1);
 });
 
 test("a payment never opened in a wallet is not looked for", async () => {

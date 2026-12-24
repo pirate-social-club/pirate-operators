@@ -220,6 +220,30 @@ test("Send names the wrong account or network, and sends once it is right", asyn
   await expect.poll(() => count(page, "fixture_sends")).toBe(1);
   expect(errors).toEqual([]);
 });
+// A browser that paid a prize remembers the payout account. Asked without a name,
+// the wallet returns that one and offers no way to switch.
+test("Send and the wallet history let the wallet switch from the account it remembers", async ({ page }) => {
+  const errors = await fixture(page);
+  const dialog = page.getByRole("dialog", { name: "Send test USDm" });
+  const payout = "0x" + "44".repeat(20), own = "0x" + "11".repeat(20);
+  const remember = () => page.evaluate((account) => {
+    localStorage.setItem("fixture_wallet_account", account);
+    localStorage.setItem("fixture_switch_accepted", "true");
+  }, payout);
+  const account = () => page.evaluate(() => localStorage.getItem("fixture_wallet_account"));
+  await remember();
+  await page.getByRole("button", { name: "Send", exact: true }).click();
+  await dialog.getByRole("button", { name: "Open wallet history" }).click();
+  await expect.poll(() => count(page, "fixture_history")).toBe(1);
+  expect(await account()).toBe(own);
+  await remember();
+  await dialog.getByRole("button", { name: "Continue in wallet", exact: true }).click();
+  await expect.poll(() => count(page, "fixture_sends")).toBe(1);
+  expect(await account()).toBe(own);
+  await expect(dialog.getByText(/Open account/)).toHaveCount(0);
+  expect(await count(page, "fixture_switch_offers")).toBe(2);
+  expect(errors).toEqual([]);
+});
 test("a send whose answer is lost reads the balance again and offers no second send", async ({ page }) => {
   const errors = await fixture(page);
   await page.evaluate(() => localStorage.setItem("fixture_balance_after_send", "10000000000000000"));
@@ -676,7 +700,7 @@ test("lost prepare response recovers the server intent before any fresh details 
   await expect(dialog.getByLabel("To", { exact: true })).toHaveValue("");
   expect(await count(page, "fixture_guard_calls")).toBe(0);
 });
-test("after a declined send, trying again and cancelling both use the same payment ID", async ({
+test("after the wallet closes on a send, trying again and cancelling both use the same payment ID", async ({
   page,
 }) => {
   await fixture(page, "quoted");
@@ -686,7 +710,7 @@ test("after a declined send, trying again and cancelling both use the same payme
     .getByRole("button", { name: "Send 0.028 test USDm", exact: true })
     .click();
   await expect(
-    dialog.getByRole("heading", { name: "Not sent", exact: true }),
+    dialog.getByRole("heading", { name: "Couldn’t confirm the send", exact: true }),
   ).toBeVisible();
   const before = await page.evaluate(
     () =>
