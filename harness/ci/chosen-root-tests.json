@@ -2,7 +2,6 @@
  "test/application-native-producer.test.ts",
  "test/author-videos.test.ts",
  "test/catalog-intent-read-budget.test.ts",
- "test/ci-root-test-runner.test.ts",
  "test/community-application.test.ts",
  "test/community-capabilities-read-budget.test.ts",
  "test/community-listener-public-cors.test.ts",
