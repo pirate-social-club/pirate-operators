@@ -141,9 +141,12 @@ export class RewardClaims {
       .map((row) =>
         row.expires_at - (row.provider_id ? PENDING_INTENT_TTL_MS : OPENING_INTENT_TTL_MS))
       .filter((time) => time <= at && time > at - SCAN_WINDOW_MS);
-    if (at - Math.max(0, ...opened) >= scanPause(opened.length)) return;
+    const left = Math.max(0, ...opened) + scanPause(opened.length) - at;
     // The pause must never cost a prize whose last minutes are running.
-    insist(await this.prizeEndsSoon(accountId, at), "reward_scan_too_soon", 429);
+    if (left <= 0 || (await this.prizeEndsSoon(accountId, at))) return;
+    throw new CommunityError("reward_scan_too_soon", 429, {
+      retryAfterSeconds: Math.ceil(left / 1000),
+    });
   }
   /** Any wallet of the account counts, as it does for the pause. */
   private async prizeEndsSoon(accountId: string, at: number) {

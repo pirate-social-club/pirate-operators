@@ -43,9 +43,10 @@ test("a second scan is free; from the third the account waits longer each time, 
     await openAndEnd(f, a);
     for (const seconds of [10, 20, 40, 60, 60]) {
       const last = f.now();
+      await assert.rejects(member(f).intent(a), { ...TOO_SOON, details: { retryAfterSeconds: seconds } });
       f.setNow(last + seconds * 1000 - 1);
       for (const who of [a, otherWallet])
-        await assert.rejects(member(f).intent(who), TOO_SOON);
+        await assert.rejects(member(f).intent(who), { ...TOO_SOON, details: { retryAfterSeconds: 1 } });
       f.setNow(last + seconds * 1000);
       await openAndEnd(f, a);
     }
