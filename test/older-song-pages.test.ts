@@ -37,7 +37,7 @@ test("songs behind the newest hundred come page by page, each once", { timeout: 
     { schema: "pirate.community-songs/1", communityId: f.application.configuration().communityId, posts: [], next: null });
 
   const { post } = await read<{ post: PostManifest }>(`/api/public/posts/${first}/proof`);
-  await postNewer(f, post, 130);
+  await postNewer(f, post, 130, db);
   const controller = await f.login("controller");
   assert.equal((await controller.write(`/api/operator/songs/${withdrawn}/withdraw`, "POST", "{}",
     { "content-type": "application/json" })).status, 200);
@@ -71,8 +71,7 @@ test("songs behind the newest hundred come page by page, each once", { timeout: 
       blocks.push(block.songs.map((song) => song.title));
       next = block.next;
     } while (next);
-    // The newer ones wait for their catalogue entry, and the bot does not list
-    // such a song. The hundred of them must not hide the one behind.
-    assert.deepEqual(blocks, [[], [post.title]]);
+    assert.deepEqual(blocks.map((block) => block.length), [100, 31]);
+    assert.deepEqual(blocks.flat(), expected);
   });
 });
