@@ -10,8 +10,8 @@ import { setTimeout as pause } from "node:timers/promises";
 import type { KeyObject } from "node:crypto";
 import type { Writable } from "node:stream";
 import { backup, DatabaseSync } from "node:sqlite";
-import { DATABASES, FILES, leftOutReason, type CopyRoot } from "./community-copy-files.ts";
-import { copyWriter, databaseWhole } from "./community-copy-format.ts";
+import { DATABASES, FILES, leftOutReason, NEEDED_KEYS, type CopyRoot } from "./community-copy-files.ts";
+import { copyWriter, databaseWhole, REPORT } from "./community-copy-format.ts";
 import { privateDirectory } from "./backend-state.ts";
 import { readFilesystemSpace, UPGRADE_SPACE_RESERVE, type ReadFilesystemSpace } from "./web2-upgrade-space.ts";
 
@@ -105,6 +105,9 @@ function finishSnapshot(name: string, target: string) {
     // One file, without a log beside it.
     db.exec("PRAGMA journal_mode=DELETE");
     dropSessions(db);
+    // As for the backup of an upgrade: only the application's database has both.
+    return ["native_application_original", "application_identity"].every(table =>
+      db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(table) !== undefined);
   } finally { db.close(); }
 }
 
@@ -196,6 +199,7 @@ export async function writeCommunityCopy(input: {
     await visit("setup", setup);
     // Without it the copy would look whole and could not bring the community back.
     for (const path of wantedKeys) throw new CopyRefused("copy_key_outside_folders", { path });
+    for (const path of NEEDED_KEYS) if (!files.some(row => row.name === path)) throw new CopyRefused("copy_key_missing", { path });
     return { databases, files, blobFolders, leftOut };
   }
 
@@ -225,6 +229,7 @@ export async function writeCommunityCopy(input: {
           return Buffer.concat(parts);
         });
       } catch (error) {
+        if (absent(error) && NEEDED_KEYS.includes(name)) throw new CopyRefused("copy_key_missing", { path: name });
         if (absent(error)) { removed.push({ path: name, reason: REMOVED }); return; }
         if (attempt === 5 || (error as Error).message !== "copy_source_changed") throw error;
         continue;
@@ -277,7 +282,8 @@ export async function writeCommunityCopy(input: {
         if (late.length < wanted.filter(id => !lost(id)).length) { await closeLate(); continue; }
         for (const [number, { db }] of held.entries()) await snapshotDatabase(db, join(work, String(number)));
       } finally { release(); }
-      for (const [number, row] of databases.entries()) finishSnapshot(row.name, join(work, String(number)));
+      const application = [...databases.entries()].filter(([number, row]) => finishSnapshot(row.name, join(work, String(number)))).map(([, row]) => row.name);
+      if (application.length !== 1) throw new CopyRefused("copy_community_database_not_one", { found: application });
 
       await writer.file(STEPS, input.steps.length, [input.steps]); count++;
       for (const row of files) await addFile(row.name, row.path);
@@ -290,7 +296,10 @@ export async function writeCommunityCopy(input: {
       await refuseUnfinished(state); // One can have begun without the lock of setup.
       const notComplete = [...new Set([...named].filter(([id]) => lost(id)).map(([, key]) => key))]
         .map(object => ({ object, reason: "its file is missing on the server" }));
-      return await writer.finish({ files: count, databases: databases.length, objects: copied.size, notComplete, leftOut: [...leftOut, ...removed] });
+      // Also in the copy itself, because nobody may have read the answer of this run.
+      const report = { notComplete, leftOut: [...leftOut, ...removed] }, text = Buffer.from(JSON.stringify(report));
+      await writer.file(REPORT, text.length, [text]); count++;
+      return await writer.finish({ files: count, databases: databases.length, objects: copied.size, ...report });
     }
   } finally {
     await closeLate();
