@@ -39,7 +39,7 @@ function mount(view: () => JSX.Element) {
 
 // Only HTTP replies are simulated. The page, its checks and its client are real.
 function server(phase: string) {
-  const state = { phase, reserved: null as string | null, failed: false };
+  const state = { phase, reserved: null as string | null, used: false, failed: false };
   const setups = new Map<string, { id: string; title: string }>();
   const funding = () => ({
     method: "contract", network: "Gnosis", community, amountDisplay: "6.0744323762749440 xBZZ",
@@ -50,11 +50,16 @@ function server(phase: string) {
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const path = new URL(String(input), location.origin).pathname;
     if (path === "/api/live/active") return Response.json({ active: null });
-    if (path === "/api/live/reserved-setup") return Response.json({ setupId: state.reserved });
+    if (path === "/api/live/reserved-setup") {
+      const open = state.used ? undefined : [...setups.values()].at(-1);
+      return Response.json({ setupId: state.reserved, ...(open && !state.reserved
+        ? { invitation: { title: open.title, reservationPath: "/api/live/setup/reserve/" + "1".repeat(64) } } : {}) });
+    }
     if (path === "/api/live/setup") {
       const { requestId, title } = JSON.parse(String(init?.body)) as { requestId: string; title: string };
       const setup = setups.get(requestId) ?? { id: crypto.randomUUID(), title };
       setups.set(requestId, setup);
+      state.used = false;
       return Response.json({ setup, reservationPath: "/api/live/setup/reserve/" + "1".repeat(64) });
     }
     if (path.endsWith("/payment-link")) return Response.json({ sponsorUrl: "/api/public/live-payment/" + handle });
@@ -65,7 +70,7 @@ function server(phase: string) {
     if (path === "/api/public/live-payment/" + handle) return Response.json({ funding: funding() });
     if (path === "/api/live/payment-confirmation/" + handle) {
       if (state.failed) return Response.json({}, { status: 503 });
-      if (state.phase === "released") state.reserved = null;
+      if (state.phase === "released") { state.reserved = null; state.used = true; }
       return Response.json({ handle, chainId: 100, phase: state.phase, tx: purchase, validUntilMs: Date.now() + 60_000 });
     }
     throw new Error("unexpected request " + path);
@@ -116,6 +121,46 @@ test("a released order explains itself and returns the host to a new setup", asy
   await page.see(() => page.button("Copy link"));
   expect(page.host.textContent).not.toMatch(released);
   expect(setups.size).toBe(2);
+});
+
+test("an invitation survives a reload with its title, can be left for another, and ends with its price", async () => {
+  const { state, setups } = server("preparing");
+  const open = () => mount(() => <LiveBroadcastMount csrf={() => "fixture-csrf"}
+    host={{ mossAddress: payer, livePaid: true }} onClose={() => {}} />);
+  let page = open();
+  const title = () => page.host.querySelector<HTMLInputElement>("input[maxlength]");
+  const name = (value: string) => {
+    title()!.value = value;
+    title()!.dispatchEvent(new InputEvent("input", { bubbles: true }));
+  };
+  await page.see(title);
+  name("Evening session");
+  await page.press("Continue to payment");
+  await page.see(() => page.button("Copy link"));
+  dispose!();
+
+  page = open();
+  await page.see(() => page.button("Copy link"));
+  expect(page.host.textContent).toContain("Evening session");
+  expect(setups.size).toBe(1);
+  await page.press("Change title");
+  await page.see(title);
+  expect(title()!.value).toBe("Evening session");
+  name("Night session");
+  await page.press("Continue to payment");
+  await page.see(() => page.button("Copy link"));
+  expect(page.host.textContent).toContain("Night session");
+  expect(setups.size).toBe(2);
+
+  // Reserved while this page was out of sight, and never paid.
+  state.used = true;
+  await showAgain();
+  await page.see(title);
+  expect(title()!.value).toBe("Night session");
+  expect(page.host.querySelector('[role="alert"]')).toBeTruthy();
+  await page.press("Continue to payment");
+  await page.see(() => page.button("Copy link"));
+  expect(setups.size).toBe(3);
 });
 
 test("a sponsor sees why a released purchase cannot be used and is not asked to pay", async () => {

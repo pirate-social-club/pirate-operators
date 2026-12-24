@@ -122,7 +122,13 @@ async function community(t: TestContext, count = EXPIRED, providersOnline?: { ur
     Object.assign(providers, { asked: [], paid: "", answer: () => true }, change);
   return {
     expired, providers, fresh,
-    goLive: () => call("/api/live/reserved-setup", musician),
+    invitation: { title: "Evening broadcast", reservationPath: created.reservationPath },
+    comeBack: () => call("/api/live/reserved-setup", musician),
+    /** Only the order that waits for the host, if there is one. */
+    goLive: async () => {
+      const [found, { invitation: _, ...order }] = await call("/api/live/reserved-setup", musician);
+      return [found, order] as [number, Record<string, unknown>];
+    },
     // The payer signs in on the invitation with the wallet, and that session reserves.
     pay: async () => {
       const path = created.reservationPath as string, { origin, cookie, "x-csrf-token": csrf } = payer.headers;
@@ -136,14 +142,19 @@ async function community(t: TestContext, count = EXPIRED, providersOnline?: { ur
 const unavailable = [503, { error: "live_payment_unavailable" }];
 
 test("many expired orders and a lost answer do not stop Live", { timeout: 60_000 }, async (t) => {
-  const { expired, providers, fresh, goLive, pay, orders } = await community(t);
-  assert.deepEqual(await goLive(), [200, { setupId: null }]);
+  const { expired, providers, fresh, goLive, comeBack, pay, orders, invitation } = await community(t);
+  // The host comes back, on any device, to the invitation nobody has used yet.
+  assert.deepEqual(await comeBack(), [200, { setupId: null, invitation }]);
   assert.deepEqual([...providers.asked].sort(), expired.map(({ order }) => order).sort(), "each order is asked about once");
   fresh({ answer: (order, time) => order !== expired[4]!.order || time > 1 });
   assert.deepEqual(await goLive(), [200, { setupId: null }]);
   fresh({ answer: (order, time) => order !== expired[0]!.order || time > 1 });
   assert.deepEqual(await pay(), [200, { reserved: true }]);
   assert.equal(await orders(), EXPIRED + 1);
+  const [found, order] = await comeBack();
+  assert.equal(found, 200);
+  assert.deepEqual(Object.keys(order), ["setupId"], "a reserved invitation is not offered again");
+  assert.ok(order.setupId);
 });
 
 test("nobody is asked to pay again while an answer is missing", { timeout: 60_000 }, async (t) => {
