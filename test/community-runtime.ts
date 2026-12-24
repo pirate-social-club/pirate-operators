@@ -1,4 +1,7 @@
-import { readFile } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { readdir, readFile } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { Miniflare } from "miniflare";
 
 const migrationCache = new Map<string, Promise<string[]>>();
@@ -63,9 +66,11 @@ const STUDY_GRADER_MIGRATION = "0028_study_grader_v5.sql";
  * The community D1 and R2. Migration 0013 is the V4 sign-in authorization
  * schema, applied only for a V4 community, as a release applies it only when
  * V4 is selected; a V3 community runs with none of its tables or columns.
+ * With `installed` it is the complete database of a Web2 site that has every
+ * activity on, with all its triggers. The other options then change nothing.
  */
 export async function communityRuntime(
-  options: { v4?: boolean; profiles?: boolean; runtime?: Miniflare } = {},
+  options: { v4?: boolean; profiles?: boolean; installed?: boolean; runtime?: Miniflare } = {},
 ) {
   // Semantic D1/R2 qualification with the pinned local engine, not live
   // acceptance of the deployed November compatibility date.
@@ -81,6 +86,10 @@ export async function communityRuntime(
       // Miniflare's RPC proxy types erase native Date internals. The runtime
       // object exposes the real R2 API exercised below, not a storage mock.
       media = (await runtime.getR2Bucket("MEDIA")) as unknown as R2Bucket;
+    if (options.installed) {
+      await applyInstalledSchema(db);
+      return { db, media, applyV4: async () => {}, dispose: () => runtime.dispose() };
+    }
     const names: string[] = [...BASE_MIGRATIONS];
     if (options.v4) names.push("0013_learning_authorization.sql");
     if (options.profiles) names.push("0019_community_profiles.sql");
@@ -101,6 +110,31 @@ export async function communityRuntime(
     await runtime.dispose();
     throw error;
   }
+}
+
+/** What a new Web2 site with every activity runs: the release's own selection of
+ * migrations, its splitter and its initializer. A later migration that the
+ * selection takes is here without a change. */
+async function applyInstalledSchema(db: D1Database) {
+  const [{ communityMigrations }, { web2PrivatePracticeMigrations }, { initializeWeb2Schema }] = await Promise.all([
+    import("../harness/package-migrations.ts"),
+    import("../deploy/linux/web2-private-practice-release.ts"),
+    import("../deploy/linux/web2-initialization.ts"),
+  ]);
+  const root = fileURLToPath(new URL("..", import.meta.url)), migrations = root + "apps/community-wizard/infra/migrations";
+  type Source = { name: string; sha256: string; sql: string; statements: string[] };
+  const split = async (directory: string, names: string[], ...profile: string[]) => JSON.parse((await promisify(execFile)(
+    "/usr/bin/python3", ["-B", root + "deploy/linux/split-migrations.py", directory, JSON.stringify(names), ...profile],
+    { maxBuffer: 4 * 1024 ** 2 },
+  )).stdout) as Source[];
+  const numbered = await split(migrations, communityMigrations(await readdir(migrations), {
+    ...web2PrivatePracticeMigrations({ study: true, karaoke: true, dance: true, rewards: true }),
+    quicknet: true, drawingSender: true, liveSwarm: true, livePaid: true,
+  }));
+  await runRetainedBatch(db, numbered.flatMap(({ statements }) => statements.map((statement) => db.prepare(statement))));
+  const overlays = await split(root, ["packages/community/catalog-phase-rebuild.sql",
+    "packages/community/catalog-obligation.sql", "packages/community/native-business.sql"], "web2-first-song/1");
+  await initializeWeb2Schema(db, { schema: "pirate.linux-web2-schema/1", overlays }, "ab".repeat(32), { privateDance: true });
 }
 
 /** Every installed database has this table too. The public song list reads it. */
