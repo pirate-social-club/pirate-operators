@@ -23,7 +23,11 @@ import type { TelegramStudyWork } from "../packages/telegram/work.ts";
 import type { TelegramTrialRecord } from "../packages/telegram/study-contracts.ts";
 import type { TelegramOutbound } from "../services/telegram-outbox.ts";
 import { trialDebitKey } from "../services/telegram-trial-quota.ts";
-import { makeStudyTranscriber } from "../packages/study/speech-transcriber.ts";
+import {
+  makeStudySpeechServiceTranscriber,
+  makeStudyTranscriber,
+} from "../packages/study/speech-transcriber.ts";
+import { SPEECH_UNSENT_HEADER } from "../packages/alignment/speech-proxy.ts";
 
 const pinned = new URL(
   "../.local/telegram-repair3-lane5/services/study-speech-admission.ts",
@@ -629,6 +633,30 @@ test(
         evidence: digest({ failure: "speech_rate_limited" }),
       })),
     );
+  },
+);
+
+test(
+  "an answer that the host never sent is kept, sent again and costs no unit",
+  withLane5,
+  async (t) => {
+    const f = await fixture(t),
+      transcribe = f.speech.transcriber.transcribe;
+    f.speech.transcriber.transcribe = makeStudySpeechServiceTranscriber({
+      fetch: async () =>
+        new Response(null, {
+          status: 503,
+          headers: { [SPEECH_UNSENT_HEADER]: "true" },
+        }),
+    }).transcribe;
+    await f.bot.tick();
+    assert.equal(f.current()?.state, "retry_wait");
+    assert.equal(f.actual().get(f.id)?.state, "refused");
+    f.speech.transcriber.transcribe = transcribe;
+    f.advance(1000);
+    await f.bot.tick();
+    assert.equal(f.speechCalls(), 1);
+    assert.equal(f.study.session(actor).view.progress.resolved, 1);
   },
 );
 

@@ -254,6 +254,63 @@ test("setup pin lost reply reconciles original generation and never adds twice",
   }
 });
 
+test("a setup file that never left is sent by the repeat, and by the same call after a short pause of the key service", { timeout: 30000 }, async (t) => {
+  const fixture = await custodyFixture();
+  t.after(() => fixture.close());
+  const stored = new Map<string, Uint8Array>();
+  let adds = 0;
+  const send = async (request: Request) => {
+    const url = new URL(request.url);
+    if (url.pathname === "/api/v0/pin/ls")
+      return Response.json({ Keys: Object.fromEntries([...stored.keys()].map((cid) => [cid, { Type: "recursive" }])) });
+    if (url.pathname === "/api/v0/add") {
+      adds++;
+      const bytes = new Uint8Array(await ((await request.formData()).get("file") as File).arrayBuffer());
+      const cid = (await preparePin(bytes, "application/json")).uri.slice(7);
+      stored.set(cid, bytes);
+      return Response.json({ Hash: cid });
+    }
+    const bytes = stored.get(url.pathname.slice(6));
+    return bytes ? new Response(bytes.slice()) : new Response("missing", { status: 404 });
+  };
+  const directory = join(fixture.root, "wizard");
+  const vault = await openCommunityMediaVault({ stateRoot: directory, lease: fixture.lease, channel: fixture.key,
+    keyRef: "community-media", keyGeneration: 1, installationId: fixture.installationId, send });
+  t.after(() => vault.dispose());
+  await vault.checkAndSave({ requestId: "aa".repeat(16), token: "token-generation-1", baseGeneration: null });
+  // What the key client reports while the key service is away.
+  const failures: Error[] = [];
+  const useToken: typeof vault.useToken = async (...use) => {
+    const failure = failures.shift();
+    if (failure) throw failure;
+    return vault.useToken(...use);
+  };
+  const pins = await openWeb2ConfigurationPins({ stateRoot: directory, vault: { ...vault, useToken }, lease: fixture.lease,
+    installationId: fixture.installationId, send });
+  t.after(() => pins.close());
+  const file = async (name: string) => {
+    const bytes = new TextEncoder().encode(canonical({ schema: "disposable-configuration", name })), prepared = await preparePin(bytes, "application/json");
+    return { operationId: hashText(name) as `0x${string}`, uri: prepared.uri, bytes, sha256: prepared.sha256 };
+  };
+
+  const first = await file("first");
+  failures.push(new Error("key service away for longer"));
+  await assert.rejects(pins.pin(first), /away for longer/);
+  assert.equal((await pins.journal(first.operationId))?.state, "prepared");
+  assert.equal(adds, 0);
+  await pins.pin(first);
+  assert.equal((await pins.journal(first.operationId))?.state, "confirmed");
+  assert.equal(adds, 1);
+
+  const second = await file("second");
+  failures.push(Object.assign(new Error("refused"), { code: "ECONNREFUSED" }), new Error("key_channel_incomplete"));
+  await pins.pin(second);
+  assert.equal((await pins.journal(second.operationId))?.state, "confirmed");
+  assert.equal(adds, 2);
+  await pins.pin(second);
+  assert.equal(adds, 2);
+});
+
 test("managed key channel signs the two install authorities and authenticates rediscovery", { timeout: 120000 }, async t => {
   const { installationAuthorityFixture } = await import("./fixtures/linux-web2-installation.ts");
   const { web2Controller } = await import("./fixtures/web2-first-song-chain.ts");
