@@ -55,6 +55,7 @@ const encode = (value: unknown) => new TextEncoder().encode(canonical(value));
 
 async function current(service: CommunityMedia, record: MediaRecord) {
   const song = await service.usable(record);
+  requireMedia(!song.withdrawn, "song_withdrawn", 410);
   requireMedia(
     record.purpose === "public-feed" &&
       record.publicConsent &&

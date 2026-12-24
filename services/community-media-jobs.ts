@@ -1,8 +1,10 @@
 import type { CommunityMedia } from "./community-media.ts";
 import {
   digest,
+  failedLimit,
   isRetryableMediaRenderError,
   MediaError,
+  outOfTime,
   publicSongBinding,
   requireMedia,
   sha256,
@@ -34,6 +36,19 @@ async function pendingPublication(
 ) {
   const { repository } = service.ports;
   if (saved.state !== "publishing") return null;
+  // The operator withdrew its song for good, so its turn never comes. One that is
+  // signed may be out already and is not judged here.
+  if (code === "song_withdrawn" && !saved.videoPost?.operation) {
+    await repository
+      .save(saved, {
+        ...failedLimit(saved, service.ports.now()),
+        state: "failed",
+        waitingSince: undefined,
+        error: code,
+      })
+      .catch(() => {}); // Another delivery moved it on, or the next sweep will.
+    return null;
+  }
   // One that waits for its turn is woken by the sweep when that comes.
   const pinning = code === "video_pin_pending" && !saved.videoPost?.operation &&
     saved.waitingSince === undefined;
@@ -160,7 +175,7 @@ export async function processCommunityMedia(
         }
         const now = service.ports.now();
         requireMedia(
-          now < record.leaseUntil! && now < record.expiresAt,
+          now < record.leaseUntil! && !outOfTime(record, now),
           "media_processing_lease_expired",
           409,
         );

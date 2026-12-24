@@ -39,6 +39,8 @@ const videoAdvice = (reason?: string) => {
       return "It was shorter than your part of the song. Post a longer one.";
     case "media_video_invalid":
       return "Post an MP4, MOV or WebM video.";
+    case "song_withdrawn":
+      return "This song is no longer available.";
     default:
       return "Post it again.";
   }

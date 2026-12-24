@@ -11,7 +11,9 @@ import {
 } from "../packages/community-media/contracts.ts";
 import {
   MAX_ATTEMPTS,
+  failedLimit,
   MediaError,
+  outOfTime,
   PUBLIC_RETENTION_MS,
   returnedTry,
   terminal,
@@ -198,7 +200,7 @@ export async function recoverCommunityMedia(
     if (await awaitsOutdatedReceipt(service, record)) continue;
     if (
       !terminal(record) &&
-      (service.ports.now() >= record.expiresAt ||
+      (outOfTime(record, service.ports.now()) ||
         (["uploading", "receiving"].includes(record.state) &&
           service.ports.now() >= record.uploadExpiresAt))
     ) {
@@ -249,14 +251,16 @@ export async function recoverCommunityMedia(
         record.state === "processing"
           ? returnedTry(record, "media_worker_interrupted")
           : {};
+      const state =
+        record.state === "receiving"
+          ? "uploading"
+          : (returned.attempts ?? record.attempts) < MAX_ATTEMPTS
+            ? "queued"
+            : "failed";
       const saved = await saveRecovery(service, record, {
         ...returned,
-        state:
-          record.state === "receiving"
-            ? "uploading"
-            : (returned.attempts ?? record.attempts) < MAX_ATTEMPTS
-              ? "queued"
-              : "failed",
+        ...(state === "failed" ? failedLimit(record, service.ports.now()) : {}),
+        state,
         claim: undefined,
         leaseUntil: undefined,
         error: "media_worker_interrupted",
