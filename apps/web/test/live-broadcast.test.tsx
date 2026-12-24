@@ -1507,6 +1507,9 @@ test("a live whose upload was refused for good offers Resume at once, beside End
   const { startCapture } = ui;
   const first = await startCapture.mock.results[0]!.value;
   startCapture.mockResolvedValueOnce({ ...first, error: new Promise<void>((_, reject) => { failSecond = reject; }) });
+  // The page switched the first camera off, and a browser then opens a new one.
+  const camera = new FakeTrack("video", "again"), mic = new FakeTrack("audio", "mic again");
+  ui.openPreview.mockResolvedValueOnce(fakeStream([camera, mic]));
   const phase = () => ui.host.querySelector("[data-live-phase]")?.getAttribute("data-live-phase");
   const button = (label: string) => [...ui.host.querySelectorAll("button")].find(b => b.textContent?.trim() === label);
   active.mockResolvedValue({ id: sampleBroadcast.id, title: sampleBroadcast.title, revision: 9, interrupted: true });
@@ -1528,6 +1531,7 @@ test("a live whose upload was refused for good offers Resume at once, beside End
   cancelFails(new Error("live_upload_timeout"));
   await advance(5_000);
   expect(phase()).toBe("broadcasting");
+  expect([ui.frontVideo.stopped, camera.stopped, mic.stopped]).toEqual([true, false, false]);
   expect(ui.endBroadcast).not.toHaveBeenCalled();
   // A failure of the new capture still counts.
   failSecond(new LiveUploadRejected(400));
