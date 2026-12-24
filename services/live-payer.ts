@@ -25,7 +25,8 @@ const sessionScope = (context: AuthContext, link: PayerLink) => "payer-session:"
 const payerCookie = (value: string, maxAge: number) =>
   `${COOKIE}=${value}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=${maxAge}`;
 
-/** The page of a payer says so. Without this the member's session is read, and never both. */
+/** Only the confirmation serves the host too, so there the payer's page says whose it is.
+ * Reserving and the review read the payer's session whatever the page says. */
 export const asPayer = (request: Request) => request.headers.get("x-live-payer") === "1";
 
 export async function payerSession(
@@ -57,7 +58,8 @@ export async function livePayerApi(
   request: Request, db: D1Database, context: AuthContext,
   reply: (body: unknown, status?: number) => Response,
   now: () => number,
-  exists: (link: PayerLink) => Promise<boolean>,
+  /** The title of the stream behind a link, or null where there is none. */
+  titleOf: (link: PayerLink) => Promise<string | null>,
 ) {
   const url = new URL(request.url);
   if (!url.pathname.startsWith("/api/live/payer/")) return null;
@@ -71,9 +73,14 @@ export async function livePayerApi(
     if (setCookie) response.headers.set("set-cookie", setCookie);
     return response;
   };
+  // The title is all that a payer learns of the host's stream. It never holds up a session.
+  const signedIn = async (payer: string, csrf: string) => {
+    const title = await titleOf(link).catch(() => null);
+    return { payer, csrf, ...(title === null ? {} : { title }) };
+  };
   if (!action) {
     const session = await payerSession(request, db, context, link, now());
-    return answer({ payer: session.wallet, csrf: session.csrf });
+    return answer(await signedIn(session.wallet, session.csrf));
   }
   if (action === "sign-out") {
     const session = await payerWrite(request, db, context, link, now());
@@ -86,7 +93,7 @@ export async function livePayerApi(
   if (action === "challenge") {
     const { address } = body;
     insist(typeof address === "string" && isAddress(address, { strict: false }), "invalid_wallet");
-    insist(await exists(link), "live_payment_not_found", 404);
+    insist(await titleOf(link) !== null, "live_payment_not_found", 404);
     const at = now(), id = token();
     const message = createSiweMessage({
       address: getAddress(address),
@@ -124,5 +131,5 @@ export async function livePayerApi(
   ]);
   if (opened!.meta.changes !== 1 || used!.meta.changes !== 1)
     throw new CommunityError("expired_or_replayed_challenge", 401);
-  return answer({ payer: row.subject, csrf }, payerCookie(value, SESSION_S));
+  return answer(await signedIn(row.subject, csrf), payerCookie(value, SESSION_S));
 }

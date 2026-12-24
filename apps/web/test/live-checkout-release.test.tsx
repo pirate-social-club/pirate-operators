@@ -57,10 +57,6 @@ function server(phase: string) {
       setups.set(requestId, setup);
       return Response.json({ setup, reservationPath: "/api/live/setup/reserve/" + "1".repeat(64) });
     }
-    if (path.startsWith("/api/live/setup/reserve/")) {
-      state.reserved = [...setups.values()].at(-1)!.id;
-      return Response.json({ reserved: true });
-    }
     if (path.endsWith("/payment-link")) return Response.json({ sponsorUrl: "/api/public/live-payment/" + handle });
     if (path.startsWith("/api/live/setup/")) {
       const setup = [...setups.values()].find(row => path.endsWith(row.id))!;

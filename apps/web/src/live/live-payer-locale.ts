@@ -18,6 +18,9 @@ const en = {
   notFoundDetail: "Ask the host for a new link.",
   tryAgain: "Try again",
   otherWallet: "Use another wallet",
+  choose: "Choose the account",
+  chooseDetail: "Switch to it in your wallet, then sign in.",
+  signIn: "Sign in",
 } as const;
 type Key = keyof typeof en;
 
@@ -37,6 +40,9 @@ const ar: MessageCatalog<Key> = {
   notFoundDetail: "اطلب رابطًا جديدًا من المضيف.",
   tryAgain: "حاول مرة أخرى",
   otherWallet: "استخدام محفظة أخرى",
+  choose: "اختر الحساب",
+  chooseDetail: "انتقل إليه في محفظتك، ثم سجّل الدخول.",
+  signIn: "تسجيل الدخول",
 };
 
 export const livePayerCatalog = (locale: LocaleCode): MessageCatalog<Key> => locale === "ar" ? ar : en;
