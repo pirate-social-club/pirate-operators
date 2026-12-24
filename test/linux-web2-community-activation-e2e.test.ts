@@ -4881,9 +4881,15 @@ test(
 
         // The member and the results are the same ones. Nobody is still signed in.
         assert.equal((await callIngress("/api/session", { headers: { cookie: learner.cookie } })).status, 401);
-        assert.equal((await signIn(learnerAccount)).accountId, learner.accountId);
+        const returnedLearner = await signIn(learnerAccount);
+        assert.equal(returnedLearner.accountId, learner.accountId);
         const page = async (path: string) => JSON.stringify(await (await callIngress(`/api/public/${path}?wallet=${learner.wallet}`)).json());
-        assert.ok((await page("study/results")).includes(startedLesson.lessonId));
+        // The unfinished lesson came back with its answer, for its learner alone.
+        const lesson = await callIngress(`/api/study/lessons/${startedLesson.lessonId}`, { headers: {
+          origin: communityOrigin, cookie: returnedLearner.cookie, "x-csrf-token": returnedLearner.csrf, "x-study-account": learner.wallet } });
+        assert.equal(lesson.status, 200, await lesson.clone().text());
+        assert.equal((await lesson.json() as StudyLesson).progress.firstPassCorrect, 1);
+        assert.ok(!(await page("study/results")).includes(startedLesson.lessonId));
         assert.ok((await page("karaoke/results")).includes(ticketId));
         assert.ok((await page("dance/verdicts")).includes(danceCapture.captureId));
 
