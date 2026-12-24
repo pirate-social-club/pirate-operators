@@ -11,7 +11,7 @@ import {
   text,
 } from "./common.ts";
 import { ipfsUri } from "./manifest-core.ts";
-import { pinEntries, type ByteStream } from "./pin-list.ts";
+import { pinEntries, pinMissing, type ByteStream } from "./pin-list.ts";
 
 export interface PinIntent {
   uri: string;
@@ -304,8 +304,7 @@ export async function checkPinListAccess(
     return { state: "unavailable", status: response.status };
   }
 }
-/** Whether the bucket of this token holds a file. An answer about the file
- * itself, also an error, is an answer; anything else is not. */
+/** Whether the bucket of this token holds a file. */
 export async function holdsPin(
   root: string,
   token: string,
@@ -315,13 +314,13 @@ export async function holdsPin(
     const response = await send(rpc(token, `/api/v0/pin/ls?arg=${root}`));
     if (!response.ok) {
       const raw = await readBounded(response, 65536, false);
-      const body = object(JSON.parse(new TextDecoder().decode(raw)));
-      return body.Type === "error" ? "missing" : "unavailable";
+      const body: unknown = JSON.parse(new TextDecoder().decode(raw));
+      return pinMissing(response.status, body, root) ? "missing" : "unavailable";
     }
     insist(response.body, "ipfs_unavailable", 503);
     for await (const [found] of pinEntries(response.body))
       if (found === root) return "held";
-    return "missing";
+    return "unavailable";
   } catch {
     return "unavailable";
   }

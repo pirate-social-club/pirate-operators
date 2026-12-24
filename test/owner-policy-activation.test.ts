@@ -13,6 +13,7 @@ import {
   type Hex,
   type PublicClient,
 } from "viem";
+import { filebasePinLs } from "./fixtures/filebase-pin-ls.ts";
 import { directoryAbi } from "../packages/community/directory-wire.ts";
 import { privateKeyToAccount } from "viem/accounts";
 import { canonical, hashJson, hashText } from "../packages/community/common.ts";
@@ -362,11 +363,7 @@ async function fixture() {
         return Response.json({ Hash: p.pin.uri.slice(7) });
       }
       if (url.pathname === "/api/v0/pin/ls")
-        return Response.json({
-          Keys: state.pinRetained
-            ? { [p.pin.uri.slice(7)]: { Type: "recursive" } }
-            : {},
-        });
+        return filebasePinLs(url, state.pinRetained ? [p.pin.uri.slice(7)] : []);
       throw Error("unexpected provider path");
     }
     const cid = url.pathname.slice("/ipfs/".length),

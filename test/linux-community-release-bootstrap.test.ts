@@ -7,6 +7,7 @@ import test from "node:test";
 import { Miniflare } from "miniflare";
 import { sha256, type Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
+import { filebasePinLs } from "./fixtures/filebase-pin-ls.ts";
 import { acquireOperation, processIdentity } from "../deploy/linux/backend-state.ts";
 import { openInstalledCommunityStorage } from "../deploy/linux/community-release-bootstrap.ts";
 import { communityPinSocket } from "../deploy/linux/community-release-path.ts";
@@ -475,12 +476,7 @@ test(
       if (url.origin === "https://rpc.filebase.io") {
         assert.equal(request.headers.get("authorization"), "Bearer " + filebaseToken);
         if (url.pathname === "/api/v0/pin/ls") {
-          const wanted = url.searchParams.get("arg");
-          const keys: Record<string, { Type: string }> = {};
-          for (const cid of pinnedObjects.keys()) {
-            if (!wanted || wanted === cid) keys[cid] = { Type: "recursive" };
-          }
-          return Response.json({ Keys: keys });
+          return filebasePinLs(url, pinnedObjects.keys());
         }
         if (url.pathname === "/api/v0/add") {
           const form = await request.formData();

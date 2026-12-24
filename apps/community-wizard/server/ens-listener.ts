@@ -21,7 +21,7 @@ import {
   verifyCarSha256,
 } from "./ens-contenthash.ts";
 import { CommunityError } from "../../../packages/community/common.ts";
-import { pinEntries } from "../../../packages/community/pin-list.ts";
+import { pinEntries, pinMissing } from "../../../packages/community/pin-list.ts";
 
 export interface PublishEnsListenerInput {
   token: string;
@@ -346,35 +346,12 @@ function isExplicitIpnsQuotaResponse(res: FilebaseRpcResponse): boolean {
   );
 }
 
-function isExplicitNotPinnedResponse(
-  res: FilebaseRpcResponse,
-  rootCid: string,
-): boolean {
-  if (res.status !== 400 && res.status !== 404 && res.status !== 500) {
-    return false;
-  }
-  let parsed: Record<string, unknown>;
+function saysNotPinned(res: FilebaseRpcResponse, rootCid: string): boolean {
   try {
-    parsed = parseJsonObject(res.text, "ens_filebase_unavailable");
+    return pinMissing(res.status, JSON.parse(res.text), rootCid);
   } catch {
     return false;
   }
-  if (res.status === 400) {
-    return (
-      parsed.Type === "error" &&
-      parsed.Code === 0 &&
-      Object.keys(parsed).length === 3 &&
-      (parsed.Message === `path '${rootCid}' is not pinned` ||
-        parsed.Message === `path '/ipfs/${rootCid}' is not pinned`)
-    );
-  }
-  if (parsed.Type !== undefined && parsed.Type !== "error") {
-    return false;
-  }
-  return (
-    typeof parsed.Message === "string" &&
-    parsed.Message.toLowerCase().includes("not pinned")
-  );
 }
 
 async function isRootPinned(
@@ -404,7 +381,7 @@ async function isRootPinned(
     }
     throw new Error("ens_filebase_invalid_response");
   }
-  if (isExplicitNotPinnedResponse(await filebaseText(response), rootCid)) {
+  if (saysNotPinned(await filebaseText(response), rootCid)) {
     return false;
   }
   throw new Error("ens_filebase_unavailable");

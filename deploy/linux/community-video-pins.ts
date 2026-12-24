@@ -17,7 +17,7 @@ import {
   readBounded,
   type IpfsTransport,
 } from "../../packages/community/ipfs.ts";
-import { pinEntries } from "../../packages/community/pin-list.ts";
+import { pinEntries, pinMissing } from "../../packages/community/pin-list.ts";
 import { ipfsUri } from "../../packages/community/manifest-core.ts";
 import {
   VIDEO_PIN_LIMIT,
@@ -83,18 +83,7 @@ export async function removeRoot(
     const body = object(
       JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(raw)),
     );
-    // Only a structured, root-specific lookup error is negative evidence.
-    // A removal error still needs a separate readback.
-    if (
-      (response.status === 500 || response.status === 400) &&
-      body.Type === "error" &&
-      body.Code === 0 &&
-      Object.keys(body).length === 3 &&
-      (body.Message === `path '/ipfs/${cid}' is not pinned` ||
-        body.Message === `path '${cid}' is not pinned` ||
-        (verb === "rm" && body.Message === "not pinned or pinned indirectly"))
-    )
-      return null;
+    if (pinMissing(response.status, body, cid)) return null;
     insist(
       response.status === 200 &&
         verb === "rm" &&
@@ -109,29 +98,20 @@ export async function removeRoot(
     .prepare("SELECT 1 FROM video_pin_removal_attempts WHERE operation_id=?")
     .bind(id)
     .first();
-  const isRetained = async (afterAttempt: boolean) => {
+  const isRetained = async () => {
     const response = await ask("ls");
     if (response.status !== 200) return (await answer("ls", response)) !== null;
     insist(response.body, "ipfs_unavailable", 503);
-    // A filtered lookup returning only unrelated roots is ambiguous on
-    // its own. Some providers return a bucket listing even with arg set.
-    let retained = false, others = 0, unknown = false;
+    let retained = false;
     for await (const [root, pin] of pinEntries(response.body, true)) {
-      const type = object(pin).Type;
-      if (root === cid) {
-        insist(type === "recursive", "video_unpin_pending", 503);
-        retained = true;
-        continue;
-      }
-      others++;
-      ipfsUri("ipfs://" + root);
-      unknown ||= type !== "recursive" && type !== "direct" && type !== "indirect";
+      if (root !== cid) continue;
+      insist(object(pin).Type === "recursive", "video_unpin_pending", 503);
+      retained = true;
     }
-    if (retained) return true;
-    insist(!others || (afterAttempt && !unknown), "video_unpin_pending", 503);
-    return false;
+    insist(retained, "video_unpin_pending", 503);
+    return true;
   };
-  if (!(await isRetained(!!attempted))) {
+  if (!(await isRetained())) {
     // An unobserved add can still land after a negative lookup.
     insist(
       confirmed || attempted,
@@ -167,7 +147,7 @@ export async function removeRoot(
     "video_unpin_pending",
     503,
   );
-  insist(!(await isRetained(true)), "video_unpin_pending", 503);
+  insist(!(await isRetained()), "video_unpin_pending", 503);
 }
 
 /** The local executor serializes video pin and removal requests under its

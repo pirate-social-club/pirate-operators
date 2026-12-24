@@ -9,6 +9,15 @@ export interface ByteStream {
     releaseLock(): void;
   };
 }
+/** Whether Filebase says that it does not have this very file. This is its whole
+ * answer to pin/ls for one, read from the service on 2026-12-24. Everything else,
+ * also a list without the file, leaves open whether it is there. */
+export const pinMissing = (status: number, answer: unknown, root: string) => {
+  if (status !== 400 || typeof answer !== "object" || answer === null) return false;
+  const { Message, Code, Type } = answer as Record<string, unknown>;
+  return Object.keys(answer).length === 3 && Type === "error" && Code === 1 &&
+    Message === `path '${root}' is not pinned`;
+};
 /** Far more than one root and its type. */
 const MAX_ENTRY = 65536;
 
