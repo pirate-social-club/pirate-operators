@@ -14,7 +14,10 @@ const liveWatchEn = {
   ended: "Live ended",
   preparingReplay: "Preparing the replay",
   showsWhenReady: "It shows here when it’s ready.",
+  // Its time is over, and it cannot be watched any more.
   replayEnded: "This replay has ended",
+  // Played to its end, and it can be watched again.
+  replayPlayed: "This replay has ended",
   postGone: "This post is gone",
   postUnavailable: "Live post unavailable",
   postLoadFailed: "This post could not be loaded here.",
@@ -52,6 +55,7 @@ const liveWatchAr: MessageCatalog<LiveWatchStatusKey> = {
   preparingReplay: "جارٍ تجهيز إعادة البث",
   showsWhenReady: "ستظهر هنا عندما تصبح جاهزة.",
   replayEnded: "انتهت مدة إعادة البث",
+  replayPlayed: "انتهت إعادة البث",
   postGone: "هذا المنشور لم يعد موجودًا",
   postUnavailable: "منشور البث المباشر غير متاح",
   postLoadFailed: "تعذّر تحميل هذا المنشور هنا.",

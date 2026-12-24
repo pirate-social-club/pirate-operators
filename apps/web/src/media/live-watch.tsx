@@ -665,7 +665,7 @@ export function LiveWatchPage(props: {
       <Match when={liveEnded()}>
         <div role="status" {...words} class="pointer-events-auto grid justify-items-center gap-4">
           {endedMark()}
-          {heading(openedReplay() ? "replayEnded" : "ended")}
+          {heading(openedReplay() ? "replayPlayed" : "ended")}
           <Button class="h-12 w-[180px]" onClick={watchReplay} type="button">{t("watchReplay")}</Button>
         </div>
       </Match>
