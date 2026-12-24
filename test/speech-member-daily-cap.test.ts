@@ -470,8 +470,8 @@ test(
       // The way back counts with the signed limits, and still knows today's units.
       await budget.restart(config);
       assert.deepEqual([await one(), await guest(), await budget.send("two", TWO)], [member, guests, "sent"]);
-      for (const more of [{ SPEECH_MEMBER_DAILY_UNITS: "9" }, { SPEECH_GUEST_DAILY_UNITS: "7" }]) {
-        await budget.restart(config, undefined, more);
+      for (const [name, units] of [["SPEECH_MEMBER_DAILY_UNITS", "9"], ["SPEECH_GUEST_DAILY_UNITS", "7"]] as const) {
+        await budget.restart(config, undefined, { [name]: units });
         assert.equal(await one(), "speech_admission_policy_invalid");
       }
     } finally {
