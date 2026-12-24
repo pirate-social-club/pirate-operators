@@ -144,7 +144,7 @@ export function SavedNamesPage(props: {
           <section aria-label="ENS name" class="flex flex-col gap-3">
             <Type as="h2" class="text-lg leading-6 [overflow-wrap:anywhere]" variant="h2">{name()}</Type>
             <p class="text-base leading-6">
-              {props.view.upgrade ? "After the upgrade" : "Once your community is online"}, publish this name from Status. You then get the Content value to set in the ENS app.
+              {props.view.upgrade ? "After the upgrade" : "Once your community is online"}, publish this name from Settings in this setup. You then get the Content value to set in the ENS app.
             </p>
           </section>
         )}

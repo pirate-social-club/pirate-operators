@@ -1,9 +1,8 @@
 import { publicReport } from "../../../../packages/community/public-report.ts";
 import { publicTelegram } from "../../../../packages/community/public-telegram.ts";
 import { danceRoute, fragmentNavigationHref } from "./routing.ts";
-import { createSignal, For, lazy, onCleanup, Show } from "solid-js";
+import { createSignal, For, onCleanup, Show } from "solid-js";
 import type { JSX } from "@solidjs/web";
-import { DeferredFeatureBoundary } from "../ui/deferred-feature-boundary.tsx";
 import type { CommunityFeed, CommunitySessionView } from "../api-contract.ts";
 import type { RewardAvailableOffers } from "../../../../packages/rewards/contracts.ts";
 import {
@@ -48,11 +47,6 @@ import { createOpenDraws, LOTTERY } from "./open-draws.ts";
 import { wordsAttrs } from "../live-status-locale.ts";
 import { songPageText } from "./song-page-locale.ts";
 import { RewardGift, rewardGiftClass, rewardGiftLabel } from "./reward-gift.tsx";
-
-const LazyTelegramGuestTrialRoute = lazy(
-  () => import("../telegram/guest-trial-route.tsx"),
-  { export: "TelegramGuestTrialRoute" },
-);
 
 export interface CommunityPagesProps {
   view: AppView;
@@ -439,17 +433,6 @@ export function CommunityPages(props: CommunityPagesProps) {
   );
   return (
     <SongPlaybackProvider scopeKey={props.communityId || "anonymous"}>
-      <Show when={props.view === "telegram"}>
-        <DeferredFeatureBoundary
-          feature="Telegram preview"
-          asMain
-          loadingLabel="Loading preview…"
-          exitLabel="Back to community"
-          onExit={() => props.onNavigate("/#/community")}
-        >
-          <LazyTelegramGuestTrialRoute />
-        </DeferredFeatureBoundary>
-      </Show>
       <Show when={props.view === "home" && props.home}>{props.home?.()}</Show>
       <Show
         when={

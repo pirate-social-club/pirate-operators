@@ -25,6 +25,7 @@ import {
   type Web2EnsMirrorView,
 } from "../server/web2-ens-mirror.ts";
 import type { Web2ActionView, Web2WizardView } from "../server/web2-setup.ts";
+import { openSettings, settingsRow } from "./web2-live.ts";
 
 const COMMUNITY_KEY: Hex = `0x${"ab".repeat(32)}`;
 const COMMUNITY_ID: Hex = directoryInstanceId(6343, COMMUNITY_KEY);
@@ -317,15 +318,15 @@ test("Status publishes the ENS name set on the server with one click, shows Cont
     await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin });
     await page.goto(`${origin}/?setup=linux-web2`);
 
-    const row = page.getByRole("region", { name: "ENS name" });
+    const row = settingsRow(page, "harbor.eth");
     const publishButton = page.getByRole("button", { name: "Publish", exact: true });
     const back = () => page.getByRole("button", { name: "Back", exact: true }).click();
-    const open = () => row.getByRole("button", { name: "Open harbor.eth" }).click();
+    const open = () => row.click();
     const sentPublishes = () => received.filter((path) => path.endsWith("/ens-publish")).length;
 
     // 1. The name comes from the server, and nothing here can change it.
-    await expect(page.getByText("songs.example.com")).toBeVisible();
-    await expect(row).toContainText("harbor.eth");
+    await expect(page.getByRole("heading", { level: 1, name: "Settings", exact: true })).toBeVisible();
+    await expect(row).toContainText("ENS");
     await expect(row).toContainText("Not published");
 
     // 2. The site does not list the page yet, so it cannot be published.
@@ -402,7 +403,7 @@ test("Status publishes the ENS name set on the server with one click, shows Cont
     await back();
     await writeFile(tokenFile + ".next", projected, { mode: 0o600 });
     await rename(tokenFile + ".next", tokenFile);
-    const refreshReply = await clickAndRead("ens-refresh", row.getByRole("button", { name: "Open harbor.eth" }));
+    const refreshReply = await clickAndRead("ens-refresh", row);
     expect(refreshReply.status).toBe(200);
     await expect(publishButton).toBeEnabled();
     expect(await readFile(journal, "utf8")).toBe(saved);
@@ -499,6 +500,7 @@ test("Status publishes the ENS name set on the server with one click, shows Cont
     ensMirror = await makeEnsMirror();
     ensMirrorCache = await ensMirror.read(selection);
     await page.reload();
+    await openSettings(page);
     await expect(row).toBeVisible();
     await expect(row).not.toContainText("Needs attention");
     nowSec += 2 * IPNS_REFRESH_INTERVAL_SECONDS;

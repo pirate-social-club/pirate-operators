@@ -405,9 +405,10 @@ export async function karaokeRoute(
         })),
       "history_not_found",
     );
-    expireLearnerHistory(store);
-    const history = store.get<Record<string, unknown>>(`history:${ticketId}`);
-    check(history, "history_not_found");
+    // Only refused here. The site's minute job deletes, once it has held the
+    // server's clock against the chain.
+    const history = store.get<Record<string, unknown> & { expiresAt: number }>(`history:${ticketId}`);
+    check(history && history.expiresAt > store.now(), "history_not_found");
     return Response.json({
       ...history,
       diagnostics: learnerHistoryDiagnostics(store, ticketId),

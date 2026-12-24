@@ -47,7 +47,7 @@ import type { Web2StorageOutcome } from "../server/web2-storage-setup.ts";
 import type { Web2TelegramOutcome } from "../server/web2-telegram-setup.ts";
 import type { EnsCheckOutcome, Web2EnsMirrorOutcome } from "../server/web2-ens-mirror.ts";
 import { ENS_BLOCKED, ensMirrorIsConnected, ensPageState, ensRefusal, type EnsBlocked } from "./setup/ens-mirror-model.ts";
-import { EnsPage, EnsRow, type EnsPublishState } from "./setup/ens-pages.tsx";
+import { EnsPage, type EnsPublishState } from "./setup/ens-pages.tsx";
 import {
   AddDomainPage,
   AddressesPage,
@@ -62,7 +62,7 @@ import {
 } from "./setup/setup-pages.tsx";
 import { DifferentWalletPage, RegisterApprovalPage } from "./setup/wallet-pages.tsx";
 import { CommunityNameStep } from "./web2-identity.tsx";
-import { SpeechPage, SpeechRow } from "./setup/speech-pages.tsx";
+import { SpeechPage } from "./setup/speech-pages.tsx";
 import { saveRefusal, type SaveRefusal } from "./setup/save-refusal.ts";
 import { askedActivationUntil, keepAskedActivation, keepSentActivation, sentActivation, type SentActivation } from "./setup/sent-activation.ts";
 import { SetupHeading, SetupNav, SetupShell, type SetupStep } from "./setup/setup-shell.tsx";
@@ -91,16 +91,18 @@ import {
   shouldExpireSessionLocally,
   type SessionCountdownAnchor,
 } from "./setup/session-status.ts";
+import { ownerNeeds, type OwnerNeed } from "./setup/owner-needs.ts";
+import { SettingsGroup, SettingsPage, SettingsRow } from "./setup/settings-page.tsx";
+import { ensValue, handshakeValue, roomValue, speechValue, storageValue, telegramValue, walletValue } from "./setup/settings-values.ts";
 import { PublishingWaitPage, StatusPage, WaitPage } from "./setup/setup-states.tsx";
-import { HandshakePage, HandshakeRow } from "./setup/handshake-pages.tsx";
+import { HandshakePage } from "./setup/handshake-pages.tsx";
 import { afterStorage, openingScreen } from "./setup/setup-order.ts";
-import { PostingWalletRow } from "./setup/posting-wallet-row.tsx";
-import { PostRoomRow } from "./setup/post-room-row.tsx";
-import { StorageRow } from "./setup/storage-row.tsx";
+import { PostingWalletPage } from "./setup/posting-wallet-page.tsx";
+import { PostRoomPage } from "./setup/post-room-page.tsx";
+import { StorageStatusPage } from "./setup/storage-status-page.tsx";
 import {
   ConnectTelegramPage,
   TelegramBotPage,
-  TelegramRow,
 } from "./setup/telegram-pages.tsx";
 import {
   confirmsTelegramSave,
@@ -216,6 +218,11 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   /** Files left in a storage that was given up, until the owner has read it. */
   const [storageLeft, setStorageLeft] = createSignal<readonly string[]>();
   const [pending, setPending] = createSignal(pendingRequest());
+  const [settingsOpen, setSettingsOpen] = createSignal(false);
+  /** What waited for the owner when they left Settings. It does not open Settings again. */
+  const [needsLeft, setNeedsLeft] = createSignal<readonly OwnerNeed[]>([]);
+  /** The page open above Settings, for the rows that have no other state of their own. */
+  const [settingsDetail, setSettingsDetail] = createSignal<"storage" | "wallet" | "room">();
   const [telegramScreen, setTelegramScreen] = createSignal<"auto" | "live" | "connect" | "bot">("auto");
   const [telegramReplacing, setTelegramReplacing] = createSignal(false);
   const [telegramToken, setTelegramToken] = createSignal("");
@@ -303,13 +310,15 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   const speechKey = createSpeechKey({
     saved: speech,
     busy: speechBusy,
-    live: () => continuation() && stage().page === "live",
+    live: () => isLive(),
     act: speechAct,
     onDone: () => {
       if (continuation()) {
         resetAttempts();
         setFailure(null);
         setSpeechDetour(false);
+        // Also after a reload, which opens an unanswered save's page by itself.
+        if (isLive()) setSettingsOpen(true);
       } else {
         go("wallet");
       }
@@ -334,6 +343,39 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   };
   // A retained reservation owns the next step even before an origin is issued.
   const continuation = () => Boolean(view()?.selection || view()?.communityAddress);
+  const isLive = () => continuation() && stage().page === "live";
+  // Something new that waits for the owner opens Settings, so that it is never
+  // hidden behind the finished page's button. It stays open once that is settled.
+  createEffect(
+    () => ({
+      known: Boolean(snapshot()),
+      live: isLive(),
+      needs: ownerNeeds(view()),
+      left: needsLeft(),
+    }),
+    ({ known, live, needs, left }) => {
+      if (!known) return;
+      if (!live) {
+        // Setup finishes on this page with the good news. Publishing the .eth
+        // name is the owner's next step then, not a fault.
+        if (!left.length) setNeedsLeft(["ens-publish"]);
+        return;
+      }
+      if (needs.some((need) => !left.includes(need))) setSettingsOpen(true);
+      const still = left.filter((need) => need === "ens-publish" || needs.includes(need));
+      if (still.length !== left.length) setNeedsLeft(still);
+    },
+  );
+  const settingsShown = () => settingsOpen() || ownerNeeds(view()).some((need) => !needsLeft().includes(need));
+  function leaveDetail() {
+    setSettingsDetail(undefined);
+    setSettingsOpen(true);
+  }
+  function closeSettings() {
+    setNeedsLeft(ownerNeeds(view()));
+    setSettingsOpen(false);
+    window.scrollTo(0, 0);
+  }
   const installRunning = () => view()?.observation?.state === "running";
   const operations = (kind: "registration" | "topup") =>
     view()?.enrollment?.operations.filter((op) => op.kind === kind) ?? [];
@@ -1291,6 +1333,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     leaveTelegram();
   }
   async function retryTelegramCleanup() {
+    setSettingsOpen(true);
     setTelegramError(undefined);
     await telegramAct("telegram-check", {});
   }
@@ -1337,6 +1380,8 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     const tg = telegram();
     const pendingId = pendingTelegram();
     const confirming = confirmsTelegramSave(telegramSave());
+    // The optional step ends on the finished page, any other save in Settings.
+    if (!telegramStep()) setSettingsOpen(true);
     setTelegramError(undefined);
     // Only an answer leaves this page, whatever a fresh state says.
     setTelegramScreen("connect");
@@ -1422,6 +1467,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
       setTelegramError(undefined);
       setTelegramDisconnectFailed(false);
       setTelegramScreen("live");
+      setSettingsOpen(true);
     }
   }
   // Saves made on this page settle in saveStorage instead.
@@ -2573,78 +2619,114 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
             {(s) => (
               <Switch
                 fallback={
-                  <StatusPage domain={new URL(s().origin).host} href={s().origin} kind="live">
-                    <Show when={media()}>
-                      {(storage) => (
-                        <StorageRow
-                          busy={busy() || Boolean(view()?.busy)}
-                          checking={checkingStorage()}
-                          error={storageCheckError()}
-                          media={storage()}
-                          onCheck={() => void checkLiveStorage()}
-                          onReplace={openStorageDetour}
-                        />
-                      )}
-                    </Show>
-                    <Show when={speech()}>
-                      <SpeechRow connected={speechKey.accepted()} onReplace={speechKey.replace} />
-                    </Show>
-                    <Show when={view()?.postingWallet}>{(wallet) => <PostingWalletRow wallet={wallet()} />}</Show>
-                    {/* Up here only while it needs the owner. Otherwise it is last, below everything that can be pressed. */}
-                    <Show when={view()?.postRoom?.low && view()?.postRoom}>{(room) => <PostRoomRow room={room()} />}</Show>
-                    <Show when={telegram()}>
-                      {(tg) => (
-                        <TelegramRow
-                          deliveryOff={tg().state === "disconnecting"}
-                          pending={telegramPending()}
-                          cleanupPending={tg().cleanupPending}
-                          onAdd={() => {
-                            setTelegramToken("");
-                            setTelegramError(undefined);
-                            setTelegramReplacing(false);
-                            setTelegramScreen("connect");
-                          }}
-                          onOpen={() => {
-                            setTelegramToken("");
-                            setTelegramError(undefined);
-                            setTelegramReplacing(false);
-                            setTelegramScreen("bot");
-                          }}
-                          username={tg().state === "connected" ? tg().username : undefined}
-                        />
-                      )}
-                    </Show>
-                    <Show when={handshake()}>
-                      {(name) => (
-                        <HandshakeRow
-                          name={name().hostname}
-                          onOpen={() => setHandshakeOpen(true)}
-                          redirectRunning={name().redirectRunning}
-                        />
-                      )}
-                    </Show>
-                    <Show when={view()?.ensMirror && !ensPage()}>
-                      <p class="text-sm leading-5 text-muted-foreground">No ENS name.</p>
-                    </Show>
-                    <Show when={view()?.ensMirrorDown}>
-                      <p class="text-sm leading-5 text-muted-foreground">{ENS_BLOCKED["not-set-up"]}</p>
-                    </Show>
-                    <Show when={ensPage()}>
-                      {(ens) => (
-                        <EnsRow
-                          attention={ens().attention}
-                          blocked={ens().blocked}
-                          check={ens().check}
-                          content={ens().content}
-                          name={ens().name}
-                          onOpen={openEns}
-                        />
-                      )}
-                    </Show>
-                    <Show when={!view()?.postRoom?.low && view()?.postRoom}>{(room) => <PostRoomRow room={room()} />}</Show>
-                  </StatusPage>
+                  <Show
+                    when={settingsShown()}
+                    fallback={
+                      <StatusPage
+                        domain={new URL(s().origin).host}
+                        href={s().origin}
+                        kind="live"
+                        onSettings={() => setSettingsOpen(true)}
+                      />
+                    }
+                  >
+                    <SettingsPage onBack={closeSettings}>
+                      <Show when={handshake() || view()?.ensMirror || view()?.ensMirrorDown}>
+                        <SettingsGroup label="Addresses">
+                          <Show when={handshake()}>
+                            {(name) => (
+                              <SettingsRow
+                                kind="Handshake"
+                                name={name().hostname}
+                                onOpen={() => setHandshakeOpen(true)}
+                                value={handshakeValue(name())}
+                              />
+                            )}
+                          </Show>
+                          <Show when={view()?.ensMirror && !ensPage()}>
+                            <p class="px-4 py-3 text-sm leading-5 text-muted-foreground">No ENS name.</p>
+                          </Show>
+                          <Show when={view()?.ensMirrorDown}>
+                            <p class="px-4 py-3 text-sm leading-5 text-muted-foreground">{ENS_BLOCKED["not-set-up"]}</p>
+                          </Show>
+                          <Show when={ensPage()}>
+                            {(ens) => <SettingsRow kind="ENS" name={ens().name} onOpen={openEns} value={ensValue(ens())} />}
+                          </Show>
+                        </SettingsGroup>
+                      </Show>
+                      <Show when={speech() || media() || telegram()}>
+                        <SettingsGroup label="Connections">
+                          <Show when={speech()}>
+                            {(key) => (
+                              <SettingsRow
+                                name="ElevenLabs"
+                                onOpen={speechKey.replace}
+                                value={speechValue(key().state, speechKey.accepted())}
+                              />
+                            )}
+                          </Show>
+                          <Show when={media()}>
+                            {(storage) => (
+                              <SettingsRow
+                                name="Storage"
+                                onOpen={() => setSettingsDetail("storage")}
+                                value={storageValue(storage())}
+                              />
+                            )}
+                          </Show>
+                          <Show when={telegram()}>
+                            {(tg) => (
+                              <SettingsRow
+                                name="Telegram"
+                                onOpen={() => {
+                                  setTelegramToken("");
+                                  setTelegramError(undefined);
+                                  setTelegramReplacing(false);
+                                  setTelegramScreen(tg().state === "connected" || tg().state === "disconnecting" ? "bot" : "connect");
+                                }}
+                                value={telegramValue(tg())}
+                              />
+                            )}
+                          </Show>
+                        </SettingsGroup>
+                      </Show>
+                      <Show when={view()?.postingWallet || view()?.postRoom}>
+                        <SettingsGroup label="Server">
+                          <Show when={view()?.postingWallet}>
+                            {(paying) => (
+                              <SettingsRow name="Posting wallet" onOpen={() => setSettingsDetail("wallet")} value={walletValue(paying())} />
+                            )}
+                          </Show>
+                          <Show when={view()?.postRoom}>
+                            {(room) => (
+                              <SettingsRow name="Room for new posts" onOpen={() => setSettingsDetail("room")} value={roomValue(room())} />
+                            )}
+                          </Show>
+                        </SettingsGroup>
+                      </Show>
+                    </SettingsPage>
+                  </Show>
                 }
               >
+                <Match when={settingsDetail() === "storage" && media()}>
+                  {(storage) => (
+                    <StorageStatusPage
+                      busy={busy() || Boolean(view()?.busy)}
+                      checking={checkingStorage()}
+                      error={storageCheckError()}
+                      media={storage()}
+                      onBack={leaveDetail}
+                      onCheck={() => void checkLiveStorage()}
+                      onReplace={openStorageDetour}
+                    />
+                  )}
+                </Match>
+                <Match when={settingsDetail() === "wallet" && view()?.postingWallet}>
+                  {(paying) => <PostingWalletPage onBack={leaveDetail} wallet={paying()} />}
+                </Match>
+                <Match when={settingsDetail() === "room" && view()?.postRoom}>
+                  {(room) => <PostRoomPage onBack={leaveDetail} room={room()} />}
+                </Match>
                 <Match when={handshakeOpen() && handshake()}>
                   {(name) => (
                     <HandshakePage
@@ -2683,7 +2765,10 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                     confirming={recoveringSpeechSave() || speechKey.confirming()}
                     checkFirst={speechKey.checkFirst()}
                     error={recoveringSpeechSave() ? "unconfirmed" : speechKey.error()}
-                    onBack={speechKey.leave}
+                    onBack={() => {
+                      speechKey.leave();
+                      setSettingsOpen(true);
+                    }}
                     onCheckSaved={
                       speech()?.state === "saved" && !speechKey.pending()
                         ? () => void speechKey.checkSaved()
@@ -2707,6 +2792,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                         : () => {
                             const replacing = telegramReplacing() && telegram()?.state === "connected";
                             leaveTelegram();
+                            setSettingsOpen(true);
                             setTelegramReplacing(false);
                             if (replacing) setTelegramScreen("bot");
                           }
@@ -2739,6 +2825,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                         setTelegramReplacing(false);
                         setTelegramDisconnectFailed(false);
                         setTelegramScreen("live");
+                        setSettingsOpen(true);
                       }}
                       onDisconnect={() => void disconnectTelegram()}
                       onReplace={() => {

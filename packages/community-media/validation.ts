@@ -47,14 +47,29 @@ const RECORDING_FAULTS: ReadonlySet<string> = new Set([
   "media_video_too_short",
   "media_source_too_short",
 ]);
+/** Whether these bytes can hold a video at all. The converter reads MP4 and MOV,
+ * which need a "moov" or "moof" part, and Matroska and WebM, which begin with an
+ * EBML mark. Its own verdict is no proof, because it can be at fault itself. */
+export function mayBeVideo(bytes: Uint8Array) {
+  const text = new TextDecoder("latin1").decode(bytes);
+  return ["moov", "moof", "\u001aE\u00df\u00a3"].some((mark) => text.includes(mark));
+}
+/** The reason a failed one gives once its file is gone. The page then sends its
+ * own copy anew, which is of no use for a recording or a song at fault. */
+export const droppedReason = (record: Pick<MediaRecord, "purpose" | "error" | "attempts" | "videoPost">) =>
+  mayRetry(record) && !RECORDING_FAULTS.has(record.error ?? "") && record.error !== "song_withdrawn"
+    ? "media_source_missing"
+    : record.error;
 /** A failed public video that nothing is wrong with: its author can start a new
  * round of tries. A private recording is retried by its page without a press, so
  * it keeps its bound. */
 export const startsAfresh = (record: Pick<MediaRecord, "purpose" | "error">) =>
   record.purpose === "public-feed" && !RECORDING_FAULTS.has(record.error ?? "");
 /** One whose post was signed has used up its one post, so it goes up anew instead. */
-export const mayRetry = (record: Pick<MediaRecord, "purpose" | "error" | "attempts" | "videoPost">) =>
-  !record.videoPost?.operation && (record.attempts < MAX_ATTEMPTS || startsAfresh(record));
+export const mayRetry = (
+  record: Pick<MediaRecord, "purpose" | "error" | "attempts" | "videoPost" | "filesDropped">,
+) =>
+  !record.filesDropped && !record.videoPost?.operation && (record.attempts < MAX_ATTEMPTS || startsAfresh(record));
 export function isRetryableMediaRenderError(code: string): boolean {
   return RETRYABLE_MEDIA_RENDER_ERRORS.has(code);
 }

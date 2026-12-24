@@ -1790,13 +1790,43 @@ export function createSwarmLiveTransport(
         broadcast.replayUntilMs > 8_640_000_000_000_000) throw new CommunityError(invalidDeadline, 503);
     return broadcast;
   }
+  // A paid writer works only while a request keeps it alive, so pieces that were
+  // accepted just before the host's page was lost can still wait to be stored. Try
+  // them once more, within one request's time. Playlists without a slot are settled
+  // as the close does it: the closing playlist names every piece that is stored.
+  async function storeLastMedia(broadcast: Recoverable, capture: HostCapture) {
+    const now = Date.now();
+    await db.prepare(
+      `UPDATE live_swarm_publication_events SET attempts=0,
+         status=CASE kind WHEN 'media' THEN 'pending' ELSE 'skipped' END,
+         error=CASE kind WHEN 'media' THEN NULL ELSE 'live_grace_expired' END
+       WHERE community_id=? AND broadcast_id=?
+         AND ((kind='media' AND status='failed')
+           OR (kind='playlist' AND feed_index IS NULL AND status IN ('pending','uploading','failed')))
+         AND EXISTS (SELECT 1 FROM live_swarm_publications p WHERE p.community_id=? AND p.broadcast_id=?
+           AND p.final_sequence IS NULL AND p.lease_expires_at_ms<=?)
+         AND EXISTS (SELECT 1 FROM live_broadcasts b WHERE b.community_id=? AND b.broadcast_id=?
+           AND b.admission_state='live' AND json_extract(b.broadcast_json,'$.hostCapture.id')=?)`,
+    ).bind(broadcast.communityId, broadcast.id, broadcast.communityId, broadcast.id, now,
+      broadcast.communityId, broadcast.id, capture.id).run();
+    // Whatever this turn leaves behind, the Live is closed after it.
+    await pump(broadcast, runtimeFor(broadcast), undefined, now + DISPATCH_MS).catch(() => undefined);
+  }
   // Record the immutable replay boundary before any recovery write. The one
   // active slot is freed by this commit, even when the gateway is unavailable.
   async function expireCapture(broadcast: Recoverable, revision: number, admitted: boolean) {
     const capture = broadcast.hostCapture;
     if (!capture || !captureExpired(capture, Date.now())) return false;
-    const state = await publication(broadcast);
-    const rows = await events(broadcast);
+    let state = await publication(broadcast);
+    let rows = await events(broadcast);
+    if (admitted && "paidOwner" in config && state.leaseExpiresAtMs <= Date.now() &&
+        rows.some(row => row.kind === "media" && row.status !== "confirmed" && row.status !== "skipped")) {
+      await storeLastMedia(broadcast, capture);
+      // A process that is stopping leaves the try and the close to the next one.
+      if (closed) return true;
+      state = await publication(broadcast);
+      rows = await events(broadcast);
+    }
     // A newer playlist without a receipt cannot be a replay source. If it holds
     // a feed slot, recordingBoundary still refuses to write past it.
     const latest = rows.findLast(row => row.kind === "playlist" && row.status === "confirmed");
@@ -2186,7 +2216,7 @@ export function createSwarmLiveTransport(
       }
       return;
     }
-    const { state, prior, original, rewritten, alreadyClosed, suffix, later } = snapshot;
+    const { state, prior, original, rewritten, alreadyClosed, suffix, later, offset } = snapshot;
     const close = (text: string, extra: string) =>
       // Only the appended pieces count: a close saved by an older release keeps its bytes.
       alreadyClosed ? text : coverPieces(text.trimEnd() + "\n" + extra + "#EXT-X-ENDLIST\n", extra);
@@ -2250,6 +2280,10 @@ export function createSwarmLiveTransport(
     const actual = await downloadPlaylist(broadcast);
     if (!actual || new TextDecoder().decode(actual) !== expected) return;
     const now = Date.now();
+    // Accepted pieces that the replay does not hold: one was never stored, and
+    // those after it cannot follow a gap.
+    const lost = snapshot.rows.filter(row => row.kind === "media" &&
+      Number(/^segment-(\d+)\.m4s$/.exec(row.path)?.[1]) > offset).length;
     const journal = db.prepare(
       `INSERT INTO live_swarm_publication_events
        (community_id,broadcast_id,sequence,path,kind,status,byte_length,received_at_ms,confirmed_at_ms,attempts,
@@ -2257,7 +2291,7 @@ export function createSwarmLiveTransport(
        SELECT ?,?,?,'live.m3u8','playlist','confirmed',?,?,?,1,?,?,?
        WHERE EXISTS (SELECT 1 FROM live_broadcasts WHERE community_id=? AND broadcast_id=? AND revision=?)`,
     ).bind(...args, sequence, body.byteLength, broadcast.endedAtMs!, now, digest, intent.index, intent.hash, ...args, revision);
-    await db.batch([
+    const settled = await db.batch([
       ...(alreadyClosed ? [] : [journal]),
       db.prepare(
         `UPDATE live_swarm_publications SET final_sequence=?, final_feed_index=?, final_payload_sha256=?,
@@ -2272,6 +2306,9 @@ export function createSwarmLiveTransport(
            AND final_sequence=? AND final_feed_index=? AND final_payload_sha256=?)`,
       ).bind(now, ...args, revision, ...args, sequence, intent.index, intent.hash),
     ]);
+    if (lost && settled.at(-1)!.meta.changes) console.error(JSON.stringify({
+      level: "error", event: "live_replay_ends_at_gap", broadcastId: broadcast.id, segments: offset, lost,
+    }));
   }
 
   // Recovery mutates ordering and can remove completed replays. Seek by the

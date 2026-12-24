@@ -24,7 +24,7 @@ export type CommunityNotification = Readonly<{ id: string; at: number }> &
     | Readonly<{ kind: "dance_reviewed"; verdict: "pass" | "not_passed" }>
     /** `reason` is the host's own code, when it gave one. */
     | Readonly<{ kind: "video_failed"; reason?: string }>
-    | Readonly<{ kind: "site_job_failing"; job: MaintenanceJob }>
+    | Readonly<{ kind: "site_job_failing"; job: MaintenanceJob; reason?: string }>
     /** Only for the operator: gone here, not yet from storage or the chain. */
     | Readonly<{ kind: "removal_unfinished" }>
   );

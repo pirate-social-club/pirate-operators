@@ -1,8 +1,5 @@
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
-import { StatusPage } from "./setup-states.tsx";
-import { domain } from "./setup-story-fixtures.ts";
-import { SpeechPage, SpeechRow } from "./speech-pages.tsx";
-import { TelegramRow } from "./telegram-pages.tsx";
+import { SpeechPage } from "./speech-pages.tsx";
 
 // Replacing the ElevenLabs key once the community is live.
 const meta = {
@@ -15,24 +12,6 @@ type Story = StoryObj<typeof meta>;
 const back = () => {};
 const key = "SPEECHFIXTURE016";
 
-export const LiveSpeech: Story = {
-  name: "live-speech",
-  render: () => (
-    <StatusPage domain={domain} kind="live">
-      <SpeechRow connected onReplace={back} />
-      <TelegramRow onOpen={back} username="@harborlightsbot" />
-    </StatusPage>
-  ),
-};
-export const LiveSpeechDeclined: Story = {
-  name: "live-speech-declined",
-  render: () => (
-    <StatusPage domain={domain} kind="live">
-      <SpeechRow onReplace={back} />
-      <TelegramRow />
-    </StatusPage>
-  ),
-};
 export const ReplaceKey: Story = {
   name: "replace-key",
   render: () => <SpeechPage onBack={back} onCheckSaved={back} replacing value={key} />,

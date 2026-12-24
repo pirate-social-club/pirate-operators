@@ -81,7 +81,8 @@ const SONG_CHANGED = new Set(["media_song_revision_changed", "dance_song_revisio
  * before a reservation is answered, so nothing can have been posted. */
 const settles = (command: MediaCommand, code: string) =>
   NOT_ALLOWED.has(code) ||
-  (command === "reserve" && noRoom(code)) ||
+  // At an upload or a retry it looks whether it has the file before it says so.
+  (command !== "withdraw" && noRoom(code)) ||
   // Bytes go only after the host has said that it waits for them.
   (command === "upload" && SONG_CHANGED.has(code));
 /** Signed out, or signed in as another account. It says nothing about the video. */
@@ -130,7 +131,9 @@ interface OperationFence {
 export function mediaMaySendAgain(record: MediaAttempt | null): boolean {
   return Boolean(
     record?.rejection && mayPass(record.rejection) && !record.pending &&
-      (!record.status || record.status.canRetry),
+      (!record.status || record.status.canRetry ||
+        // The host refused the file for want of a place, and still waits for it.
+        (record.status.state === "uploading" && noRoom(record.rejection))),
   );
 }
 /** The host never had this recording, lost it, or could not post it before the

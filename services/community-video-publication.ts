@@ -376,7 +376,7 @@ async function publishInTurn(
   // it keeps its place here and goes later, oldest first.
   const turn = journal?.operation || record.storedAt !== undefined
     ? undefined
-    : repository.storageTurn(record, service.ports.now(), service.ports.quota);
+    : repository.storageTurn(record, service.ports.now(), await service.places());
   place.turn = turn;
   if (turn && !(await repository.allowed(turn))) {
     if (record.waitingSince === undefined)

@@ -1,9 +1,8 @@
 // The community's ElevenLabs key: a setup step after storage, and later a row
-// on the finish page that replaces it. The server checks a key with
+// in Settings that opens it to replace the key. The server checks a key with
 // ElevenLabs before it keeps it, so a key is either saved and accepted or not
 // saved. Only a lost reply leaves that unknown.
-import { IconMicrophone } from "../design-system.ts";
-import { SetupKeyForm, SetupRow, SetupShell } from "./setup-shell.tsx";
+import { SetupKeyForm, SetupShell } from "./setup-shell.tsx";
 import { speechErrorText, type SpeechPageError } from "./speech-step.ts";
 
 export interface SpeechPageProps {
@@ -54,25 +53,5 @@ export function SpeechPage(props: SpeechPageProps) {
         value={props.value}
       />
     </SetupShell>
-  );
-}
-
-export interface SpeechRowProps {
-  /** ElevenLabs accepted the saved key when it was last checked. */
-  connected?: boolean;
-  onReplace?: () => void;
-}
-
-/** The ElevenLabs row under the live address. */
-export function SpeechRow(props: SpeechRowProps) {
-  return (
-    <SetupRow
-      addLabel="Replace ElevenLabs key"
-      addText="Replace"
-      connected={props.connected}
-      icon={<IconMicrophone class="size-[22px]" />}
-      label="ElevenLabs"
-      onAdd={props.onReplace}
-    />
   );
 }

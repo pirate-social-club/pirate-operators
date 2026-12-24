@@ -60,6 +60,8 @@ export interface CommunityMediaPorts {
   quota?: MediaQuota;
   /** Bytes the disk can still take; nothing where that is not known. */
   room?(): Promise<number | undefined>;
+  /** The account of the community's owner, once there is one. */
+  owner?(): Promise<string | undefined>;
   /** Frozen by community/Dance admission, never selected by the browser. */
   privateReviewPolicy?: MediaDurationPolicy;
   /** Invoked when a public-feed record with danceIntent === "new_choreography" becomes ready. */

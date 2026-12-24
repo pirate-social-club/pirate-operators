@@ -22,7 +22,7 @@ export function storageRowStatus(media: Web2MediaStorageView): StorageRowStatus 
     return {
       connected: false,
       warning: true,
-      detail: "Key declined by Filebase. Replace token.",
+      detail: "Filebase refused the key.",
       canCheck: true,
     };
   }
@@ -34,16 +34,10 @@ export function storageRowStatus(media: Web2MediaStorageView): StorageRowStatus 
       canCheck: true,
     };
   }
-  // A bucket with very many files is not counted. An older count would be wrong.
-  const pins = media.observation ? media.observation.pinCount : media.pinCount;
-  const detail =
-    typeof pins === "number"
-      ? `Connected · ${pins} ${pins === 1 ? "pin" : "pins"}`
-      : "Connected";
   return {
     connected: true,
     warning: false,
-    detail,
+    detail: "Connected",
     canCheck: true,
   };
 }
