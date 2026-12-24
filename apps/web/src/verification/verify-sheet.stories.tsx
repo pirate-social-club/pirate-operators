@@ -45,4 +45,5 @@ export const CouldNotCheck: Story = { name: "Couldn't check", args: { device: "i
 export const Expired: Story = { args: { device: "iphone", state: { step: "expired" } }, globals: phone };
 export const PalmLinked: Story = { args: { device: "iphone", state: { step: "linked", method: "palm" } }, globals: phone };
 export const IdLinked: Story = { name: "ID linked", args: { device: "iphone", state: { step: "linked", method: "id" } }, globals: phone };
+export const ExpiredComputer: Story = { name: "Expired, computer", args: { device: "desktop", state: { step: "expired" } } };
 export const Arabic: Story = { args: { device: "iphone", state: { step: "start" }, locale: "ar" }, globals: phone };

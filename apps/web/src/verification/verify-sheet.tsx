@@ -1,17 +1,16 @@
-import { createEffect, Show } from "solid-js";
+import { Show } from "solid-js";
 import {
   Button,
   IconButton,
   IconX,
   Modal,
   ModalContent,
-  ModalDescription,
-  ModalHeader,
-  ModalTitle,
   cn,
 } from "../design-system.ts";
 import { liveStatusLocaleAttrs } from "../live-status-locale.ts";
 import type { LocaleCode } from "../locale.ts";
+import { HumanCheckBody, ScanCode, type HumanCheckMark } from "./human-check.tsx";
+import { humanCheckMessage, type HumanCheckKey } from "./human-check-locale.ts";
 import { verifyMessage, type VerifyKey } from "./verify-sheet-locale.ts";
 
 export type VerifyDevice = "desktop" | "iphone" | "android";
@@ -48,32 +47,23 @@ export function VerifySheet(props: VerifySheetProps) {
   const attrs = () => liveStatusLocaleAttrs(locale());
   const t = (key: VerifyKey, values?: Record<string, string>) => verifyMessage(locale(), key, values);
   const method = () => ("method" in props.state ? props.state.method : undefined);
-  const failed = () => ["unchecked", "expired", "linked"].includes(props.state.step);
-  const line = () => {
+  const h = (key: HumanCheckKey, values?: Record<string, string>) => humanCheckMessage(locale(), key, values);
+  const palm = () => method() === "palm";
+  const view = (): { mark?: HumanCheckMark; title: string; line?: string } => {
     switch (props.state.step) {
-      case "start": return t("start");
+      case "start": return { mark: "scan", title: h("title"), line: t("start") };
       case "scan":
-        return method() === "palm" ? t("usePalmApp") : t(phone() ? "haveId" : "scanWithPhoneHaveId");
-      case "waiting": return t("waiting", { app: method() === "palm" ? "Very" : "ZKPassport" });
-      case "unchecked": return t("unchecked");
-      case "expired": return t("expired");
-      case "linked": return t(method() === "palm" ? "palmLinked" : "idLinked");
+        return phone()
+          ? { mark: "scan", title: h("title"), line: palm() ? h("usePalmApp") : t("haveId") }
+          : { title: h("title"), line: palm() ? h("scanWithPhone") : t("scanWithPhoneHaveId") };
+      case "waiting": return { mark: "waiting", title: h("waiting", { app: palm() ? "Very" : "ZKPassport" }) };
+      case "unchecked": return { mark: "failed", title: h("unchecked") };
+      case "expired": return { mark: "late", title: h(phone() ? "timedOut" : "codeExpired") };
+      case "linked": return { mark: "failed", title: h(palm() ? "palmUsed" : "idUsed"), line: h("linked") };
     }
   };
-  const openLabel = () => method() === "palm" ? t("openVery")
+  const openLabel = () => palm() ? h("openVery")
     : t(props.device === "iphone" ? "continue" : "openZkPassport");
-
-  // The button just used leaves with its step. Keep the keyboard in the sheet.
-  let footer: HTMLDivElement | undefined;
-  let shown: string | undefined;
-  createEffect(
-    () => `${props.state.step}:${method() ?? ""}`,
-    (step) => {
-      const changed = shown !== undefined && shown !== step;
-      shown = step;
-      if (changed) queueMicrotask(() => footer?.querySelector("button")?.focus());
-    },
-  );
 
   return (
     <Modal open forceMobile={phone()} onOpenChange={(open) => { if (!open) props.onClose(); }}>
@@ -89,34 +79,20 @@ export function VerifySheet(props: VerifySheetProps) {
             : "w-[min(100%-2rem,27rem)] max-w-[27rem] p-5",
         )}
       >
-        <div lang={attrs().lang}>
+        <div lang={attrs().lang} class="flex flex-col gap-4">
           <Show when={phone()}>
-            <div aria-hidden="true" class="mx-auto mb-3 h-1.5 w-12 rounded-full bg-border" />
+            <div aria-hidden="true" class="mx-auto h-1.5 w-12 rounded-full bg-border" />
           </Show>
-          <ModalHeader class={cn("space-y-0 text-start", phone() ? "gap-2 pe-0" : "gap-1.5 pe-10")}>
-            <ModalTitle variant="h2" class={phone() ? "text-[22px] leading-7" : "text-[26px] leading-8"}>
-              {t("title")}
-            </ModalTitle>
-            <ModalDescription class={cn("text-[15px] leading-[22px]", failed() && "text-destructive-text")}>
-              {/* A failure interrupts. The quieter region stays, so later lines are still announced. */}
-              <span role="status">{failed() ? "" : line()}</span>
-              <Show when={failed()}>
-                <span role="alert">{line()}</span>
+          <HumanCheckBody
+            step={`${props.state.step}:${method() ?? ""}`}
+            mark={view().mark}
+            title={view().title}
+            line={view().line}
+            code={
+              <Show when={!phone() && props.state.step === "scan"}>
+                <ScanCode src={props.qrSrc} alt={t(palm() ? "palmCode" : "idCode")} loading={h("loadingCode")} />
               </Show>
-            </ModalDescription>
-          </ModalHeader>
-          <Show when={!phone() && props.state.step === "scan" && props.qrSrc}>
-            <img
-              src={props.qrSrc}
-              width="116"
-              height="116"
-              alt={t(method() === "palm" ? "palmCode" : "idCode")}
-              class="mx-auto my-3.5 block size-[116px] rounded-lg bg-white"
-            />
-          </Show>
-          <div
-            ref={(element) => { footer = element; }}
-            class="mt-4 flex flex-col gap-2 border-t border-border-soft pt-3"
+            }
           >
             <Show when={props.state.step === "start"}>
               <Button class="w-full" size="lg" variant="outline" onClick={() => props.onChoose("palm")}>
@@ -132,29 +108,28 @@ export function VerifySheet(props: VerifySheetProps) {
               </Button>
             </Show>
             <Show when={props.state.step === "unchecked" || props.state.step === "expired"}>
-              <Button class="w-full" size="lg" onClick={() => props.onRetry()}>{t("tryAgain")}</Button>
+              <Button class="w-full" size="lg" onClick={() => props.onRetry()}>{h("tryAgain")}</Button>
             </Show>
-            <Show when={props.state.step !== "start" && props.state.step !== "waiting"}>
+            <Show when={["scan", "unchecked", "expired"].includes(props.state.step)}>
               <Button class="w-full" size="lg" variant="outline" onClick={() => props.onBack()}>
                 {t("back")}
               </Button>
             </Show>
             <Show when={props.state.step === "waiting"}>
               <Button class="w-full" size="lg" variant="outline" onClick={() => props.onCancel()}>
-                {t("cancel")}
+                {h("cancel")}
               </Button>
             </Show>
-            {/* A computer closes with the X alone. */}
-            <Show when={props.state.step === "linked" && phone()}>
+            <Show when={props.state.step === "linked"}>
               <Button class="w-full" size="lg" variant="outline" onClick={() => props.onClose()}>
-                {t("close")}
+                {h("close")}
               </Button>
             </Show>
-          </div>
+          </HumanCheckBody>
           {/* Last in the order, so focus starts on the first choice. */}
           <Show when={!phone()}>
             <IconButton
-              aria-label={t("close")}
+              aria-label={h("close")}
               class="absolute end-3.5 top-3.5"
               onClick={() => props.onClose()}
               variant="ghost"
