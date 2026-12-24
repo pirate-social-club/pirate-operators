@@ -42,6 +42,7 @@ import { telegramAlarmScheduler } from "./telegram-alarm.ts";
 import { telegramCleanup } from "./telegram-cleanup.ts";
 import { hasWaitingTelegramWork } from "./telegram-runtime.ts";
 import { telegramSignupFreeMount } from "./telegram-signup-free-mount.ts";
+import { TELEGRAM_GUEST_LIMITS } from "./telegram-trial.ts";
 import type { CommunityImages } from "../packages/community-setup/community-images.ts";
 import { web2ApplicationOriginal } from "./application-native-readback.ts";
 import { verifyNativeRecord } from "../packages/community/native-business-binding.ts";
@@ -4349,7 +4350,7 @@ export class TelegramSignupFreeStateImplementation {
               env.TELEGRAM_SPEECH_ENDPOINT || undefined,
             ),
       },
-      trialLimits: { perUserDailySpeech: 30, maxOpenLessons: 1 },
+      trialLimits: TELEGRAM_GUEST_LIMITS,
       files: api,
       delivery: api,
       now,

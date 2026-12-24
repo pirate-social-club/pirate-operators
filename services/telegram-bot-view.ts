@@ -17,6 +17,7 @@ import {
 } from "../packages/telegram/presentation.ts";
 import type {
   TelegramCatalogPort,
+  TelegramEndedLesson,
   TelegramLessonView,
   TelegramLinkedStudyPort,
 } from "../packages/telegram/study-contracts.ts";
@@ -200,6 +201,23 @@ export class TelegramBotViews {
         : []),
     ];
   }
+  /** The next line of a lesson, or word that the lesson is over. */
+  async resumed(view: TelegramLessonView): Promise<TelegramNativeMessage[]> {
+    return view.prompt
+      ? this.prompt(view)
+      : [
+          {
+            kind: "text",
+            text: "This lesson has ended. Use /songs to start another.",
+          },
+        ];
+  }
+  replaced(ended: TelegramEndedLesson): TelegramNativeMessage {
+    return {
+      kind: "text",
+      text: `Your other lesson has ended.${ended.answerWaiting ? " Your last answer there will not be graded." : ""} If you pick that song again, it starts over.`,
+    };
+  }
   async selected(actor: ChatActor) {
     const key = this.linking.grants.store.get<string>(
       `active-song:${actorKey(actor)}`,
@@ -247,7 +265,10 @@ export class TelegramBotViews {
         return [
           {
             kind: "text",
-            text: "The daily speech practice limit is reached. Try again tomorrow.",
+            text:
+              job.mode === "trial"
+                ? "Today’s free practice is taken. Try again tomorrow."
+                : "The daily speech practice limit is reached. Try again tomorrow.",
           },
         ];
       return [
