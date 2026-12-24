@@ -411,6 +411,9 @@ test("HTTP server maps coded AssertionError to 409/503 JSON, withholds raw asser
     | "generated-assertion"
     | "community-409"
     | "key-service-lasting"
+    | "key-service-plan"
+    | "key-service-return"
+    | "key-service-expired"
     | "key-service-other" = "known-assertion";
 
   const fakeWeb2 = {
@@ -470,6 +473,9 @@ test("HTTP server maps coded AssertionError to 409/503 JSON, withholds raw asser
         assert.equal(1, 2);
       }
       if (mode === "key-service-lasting") throw new KeyServiceRefused("install_handover_required", 409);
+      if (mode === "key-service-plan") throw new KeyServiceRefused("web2_plan_policy_changed", 409);
+      if (mode === "key-service-return") throw new KeyServiceRefused("web2_plan_return_not_permitted", 409);
+      if (mode === "key-service-expired") throw new KeyServiceRefused("web2_plan_evidence_expired", 409);
       if (mode === "key-service-other") throw new KeyServiceRefused("web2_custom_refusal", 409);
       throw new CommunityError("web2_private_practice_activation_plan_missing", 409);
     },
@@ -542,6 +548,9 @@ test("HTTP server maps coded AssertionError to 409/503 JSON, withholds raw asser
 
   // A refusal of the key service names its code to the owner, and says whether trying again can help.
   for (const [next, code, text] of [["key-service-lasting", "install_handover_required", /Trying again won’t help\./],
+    ["key-service-plan", "web2_plan_policy_changed", /Trying again won’t help\. Give the administrator/],
+    ["key-service-return", "web2_plan_return_not_permitted", /Trying again won’t help\. Ask the administrator to run setup on this server again/],
+    ["key-service-expired", "web2_plan_evidence_expired", /Try again\. If this message returns/],
     ["key-service-other", "web2_custom_refusal", /Try again\. If this message returns/]] as const) {
     mode = next;
     const refusal = stoppedFailureFromError(await client.send("activation-reconcile", {}, snap).then(() => null, (e: unknown) => e));
