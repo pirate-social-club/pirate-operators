@@ -119,7 +119,7 @@ if [[ $mode == tools ]]; then
   offline OPERATOR_TOOLS_ARCHIVE=/artifacts/pack/operator-tools.tar.gz node --experimental-transform-types --test \
     --test-reporter=tap test/operator-tools-smoke.test.ts >/artifacts/smoke.tap || { tail -40 /artifacts/smoke.tap; exit 1; }
   # A skipped test also exits 0.
-  grep -qx '# pass 3' /artifacts/smoke.tap
+  grep -qx '# pass 4' /artifacts/smoke.tap
   grep -qx '# skipped 0' /artifacts/smoke.tap
   mkdir /artifacts/offer
   mv /artifacts/pack/operator-tools.json /artifacts/pack/operator-tools.tar.gz /artifacts/offer/

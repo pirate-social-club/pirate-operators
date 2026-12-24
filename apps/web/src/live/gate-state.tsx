@@ -4,10 +4,10 @@ import { CouldNotLoad, PageFrame, SignedOut } from "../ui/page-states.tsx";
 import { ListSkeleton } from "../ui/list-skeleton.tsx";
 import type { PageGate, PersonalPage } from "./page-state.ts";
 
-const HEADINGS: Record<PersonalPage, { title: string; path: string; inHeader?: boolean }> = {
-  wallet: { title: "Wallet", path: "/wallet", inHeader: true },
+const HEADINGS: Record<PersonalPage, { title: string; path: string; inHeader?: boolean; back?: string }> = {
+  wallet: { title: "Wallet", path: "/wallet" },
   profile: { title: "Profile", path: "/me", inHeader: true },
-  settings: { title: "Settings", path: "/settings" },
+  settings: { title: "Settings", path: "/settings", back: "#/account" },
   notifications: { title: "Notifications", path: "/notifications" },
   post: { title: "Post a song", path: "/publish" },
 };
@@ -59,6 +59,7 @@ export function GateState(props: {
             title={HEADINGS[state().page].title}
             routePath={HEADINGS[state().page].path}
             titleInHeader={props.titleInHeader && HEADINGS[state().page].inHeader}
+            backHref={HEADINGS[state().page].back}
             onClose={state().page === "post" ? props.onClose : undefined}
           >
             <SignedOut page={state().page} ended={props.ended} busy={props.busy} onSignIn={props.onSignIn}

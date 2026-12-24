@@ -15,13 +15,13 @@ Revoke the old Telegram, Swarm, Filebase and speech tokens at their providers, a
 You need:
 
 - a copy, and the private key that opens it;
-- the same release as on the lost server. Bring the community back first and upgrade it afterwards;
+- the same release as on the lost server. The sending command below prints its commit as `release`, or `null` if the copy does not name it. Bring the community back first and upgrade it afterwards;
 - the choices file of the first setup, with the new server's address;
 - the same `services.json` as on the lost server, unchanged. Setup does not compare it with the copy. With another file the community could come back with other rules or limits, and nothing would say so;
 - an empty server for the site, with room for the media twice while setup runs;
 - the community owner's wallet.
 
-This cannot bring back a site whose publishing permission was renewed. Setup then refuses with `community_return_after_renewal_unsupported`. A community that uses Study, Karaoke or Dance comes back with them. The permission for them lasts ten years from the day it was given, and cannot be renewed after a return yet.
+This cannot bring back a site whose publishing permission was renewed. The copy says so itself, under `notComplete`, and setup refuses it with `community_return_after_renewal_unsupported`. A community that uses Study, Karaoke or Dance comes back with them. The permission for them lasts ten years from the day it was given, and cannot be renewed after a return yet.
 
 A copy that says `copy_report_missing` when it is opened is from an older version of the copy command and cannot be used here.
 
@@ -46,7 +46,7 @@ Read `notComplete` in the answer. It names media and Handshake files that were a
 
 Add the `returning` part of that answer to the choices file, in the place of one from an earlier return. Setup refuses with `community_return_other_copy` if it does not name the copy that was sent. Then run [setup](host-setup.md) at a terminal as for a new server. It cannot be confirmed by a script.
 
-Setup asks for the address of the old server. By typing it you confirm that the old server is destroyed, that no other server is bringing this community back and that the old tokens are revoked. Setup compares the address with the one in the copy. It puts everything in place, removes the opened copy and goes on to the Wizard. The site cannot start yet, also not after a restart of the server.
+Setup asks for the address of the old server. By typing it you confirm that the old server is destroyed, that no other server is bringing this community back and that the old tokens are revoked. Setup compares the address with the one in the copy. It also compares the tables of the copy with those of its own release, before it puts anything in place or anybody signs. If they differ it stops with `return_other_release` and names both commits: `copyRelease`, which is the one you need, and `thisRelease`. That server is already set up for the wrong release, so use an empty one. The opened copy, with every key of the community in the clear, is still on it. Delete it there with the command in `deleteCopy`, and do not give that server away before you have wiped its disk. Setup then puts everything in place, removes the opened copy and goes on to the Wizard. The site cannot start yet, also not after a restart of the server.
 
 ## 4. The owner approves the new plan
 

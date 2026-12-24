@@ -167,6 +167,7 @@ export const PhoneTurned = failed("take_turned", ["Record"]);
 export const LeftThePage = failed("take_left", ["Record"]);
 export const UnusableRecording = failed("take_unusable", ["Record"]);
 export const OutOfSpace = failed("storage_full", ["Record"]);
+export const TooManyUnfinished = failed("take_refused", ["Record"]);
 export const ConnectionLost = failed("offline", ["Record"], "Connection lost");
 export const SubmissionUnconfirmed = {
   render: render("unknown"),
