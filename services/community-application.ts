@@ -39,7 +39,7 @@ import {
   verifiedTelegramReferenceAudio,
 } from "./telegram-selected-post-catalog.ts";
 import { telegramAlarmScheduler } from "./telegram-alarm.ts";
-import { telegramCleanup } from "./telegram-cleanup.ts";
+import { telegramCleanup, telegramClock, wakeTelegramCleanup } from "./telegram-cleanup.ts";
 import { hasWaitingTelegramWork } from "./telegram-runtime.ts";
 import { telegramSignupFreeMount } from "./telegram-signup-free-mount.ts";
 import { TELEGRAM_GUEST_LIMITS } from "./telegram-trial.ts";
@@ -4006,7 +4006,13 @@ async function cleanOwnRecords(
     run("sign_in_cleanup", () => deleteOldSignIns(env.DB, now)),
     ...(proven ? [
       run("practice_cleanup", async () => {
-        if (env.KARAOKE_OPERATOR) await call(env.KARAOKE_OPERATOR, "/practice-cleanup", {});
+        const [practice, telegram] = await Promise.allSettled([
+          env.KARAOKE_OPERATOR && call(env.KARAOKE_OPERATOR, "/practice-cleanup", {}),
+          // The bot's object cleans up by itself. This only puts its alarm right.
+          env.TELEGRAM_SIGNUP_FREE && call(env.TELEGRAM_SIGNUP_FREE.getByName(communityId), TELEGRAM_WAKE, {}),
+        ]);
+        if (practice.status === "rejected") throw practice.reason;
+        if (telegram.status === "rejected") throw telegram.reason;
       }, () => ({ quick: 0, longestMs: 60_000 })),
       (async () => [
         ...await run("study_history", () => deleteExpiredStudyHistory(env.DB, communityId, now)),
@@ -4495,6 +4501,7 @@ export default {
   },
 } satisfies ExportedHandler<CommunityEnv, CommunityQueueJob>;
 
+const TELEGRAM_WAKE = "/wake-cleanup";
 /** Per-community SQLite Durable Object owning the signup-free Telegram journal,
  * speech admission budget, and alarm scheduler. Deliberately absent unless the
  * deployment binds TELEGRAM_SIGNUP_FREE. */
@@ -4507,9 +4514,12 @@ export class TelegramSignupFreeStateImplementation {
   };
   private readonly ctx: DurableObjectState;
   private readonly env: CommunityEnv;
-  constructor(ctx: DurableObjectState, env: CommunityEnv) {
+  private readonly provided?: CommunityDependencies;
+  #clock?: ReturnType<typeof telegramClock>;
+  constructor(ctx: DurableObjectState, env: CommunityEnv, provided?: CommunityDependencies) {
     this.ctx = ctx;
     this.env = env;
+    this.provided = provided;
   }
   private async composeWith(input: {
     botId: string;
@@ -4771,6 +4781,11 @@ export class TelegramSignupFreeStateImplementation {
   }
   async fetch(request: Request) {
     try {
+      // From the minute job. The site passes nothing but webhooks on to here.
+      if (new URL(request.url).pathname === TELEGRAM_WAKE) {
+        await wakeTelegramCleanup(this.ctx.storage);
+        return Response.json({});
+      }
       if (this.env.COMMUNITY_TELEGRAM_SERVICE && !this.env.TELEGRAM_BOT_TOKEN) {
         const url = new URL(request.url);
         if (
@@ -4847,7 +4862,12 @@ export class TelegramSignupFreeStateImplementation {
   async alarm() {
     try {
       const connected = await this.work();
-      await telegramCleanup(this.ctx.storage, connected?.alarm);
+      // The minute job's own question, also while no bot is connected.
+      this.#clock ??= telegramClock(this.ctx.storage, async () => {
+        const ports = this.provided ?? dependencies(this.env);
+        await freshAuthority(ports, ports.deployment ?? deploymentProfile(this.env))();
+      }, (work) => this.ctx.waitUntil?.(work));
+      await telegramCleanup(this.ctx.storage, this.#clock, connected?.alarm);
       this.#failedAlarms = 0;
     } catch (error) {
       const pause = Math.min(60_000, 1000 * 2 ** this.#failedAlarms++);

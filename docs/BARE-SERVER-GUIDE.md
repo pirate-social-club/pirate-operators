@@ -1895,6 +1895,8 @@ All communities on one recognition service share a queue. A song that waits for 
 
 An automatic update may restart the key agent, and the site finds it again by itself. It does not restart the site, because a live that is running would end for good. The site then uses a replaced system library only after its next start. An upgrade of the community is such a start. Once a month, and after news of a serious fault in a system library, run `sudo needrestart -r l` while nobody is live. If it lists `$WEB_UNIT`, run `sudo systemctl restart "$WEB_UNIT"`. If it lists a service of the [storage writer](#for-live-only-install-the-storage-writer), restart that one in the same way. Visitors cannot reach the site for about a minute.
 
+If the server's clock was ahead and has been corrected, run `sudo systemctl restart "$WEB_UNIT"` while nobody is live. Until then the site's minute job can wait for the wrong date, and nothing is posted, paid out or cleaned up by itself.
+
 A server that was set up by an earlier release gets these rules with its next `community-upgrade`.
 
 ### Check a reboot
