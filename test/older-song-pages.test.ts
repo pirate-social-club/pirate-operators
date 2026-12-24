@@ -9,6 +9,7 @@
 //     to it. That page cannot be replaced, so what it needs is written out here
 //     and not taken from its present source.
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import test from "node:test";
 import type { PostManifest } from "../packages/community/post-manifest.ts";
 import type { CommunityFeed, CommunitySongPage } from "../packages/community/application-api.ts";
@@ -24,6 +25,9 @@ test("songs behind the newest hundred come page by page, each once", { timeout: 
     lyrics: "The first line\nThe second line\nThe third line\nThe fourth line" });
   t.after(f.close);
   const owner = await f.login(), { db, env, deployment, fetch: call } = f.application;
+  // The profile tables, which an installation has and this fixture leaves out.
+  const profiles = await readFile(new URL("../apps/community-wizard/infra/migrations/0019_community_profiles.sql", import.meta.url), "utf8");
+  await db.batch(profiles.replace(/--[^\n]*/g, "").split(";").map((sql) => sql.trim()).filter(Boolean).map((sql) => db.prepare(sql)));
   const publish = async () => {
     const { submissionId } = await f.publish(owner);
     return (await db.prepare("SELECT post_id FROM media_submissions WHERE submission_id=?")
