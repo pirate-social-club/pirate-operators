@@ -14,9 +14,9 @@ import {
 } from "../packages/community/lyric-manifest.ts";
 import {
   syncPublicPosts,
-  indexedAuthorPosts,
   indexedPublicPosts,
 } from "../packages/community/post-index.ts";
+import { proofsAtOnce } from "../packages/community/chain.ts";
 import { together, type PostsProfile } from "../packages/community/post-chain.ts";
 import type { VideoHead } from "../packages/community-media/video-post.ts";
 import { songChanges } from "./song-changes.ts";
@@ -152,6 +152,17 @@ async function publicSongsAt(
       503,
     );
   }
+  const indexed = (id?: string) =>
+    indexedPublicPosts(db, ports.client, ports.profile, history, config, head, id);
+  // One lookup for each song. A list in post-index.ts would change the bytes of
+  // a hosted Worker, which managed-configuration-delivery.ts pins.
+  const chosen = async (ids: readonly string[]) => {
+    const found: Awaited<ReturnType<typeof indexed>> = [],
+      atOnce = proofsAtOnce(ports.client, 16);
+    for (let at = 0; at < ids.length; at += atOnce)
+      found.push(...(await together(ids.slice(at, at + atOnce).map((id) => indexed(id)))).flat());
+    return found;
+  };
   const only = typeof postId === "function" ? await postId(head) : postId;
   const sameSnapshot = async () => {
     if (!snapshot) return;
@@ -164,15 +175,7 @@ async function publicSongsAt(
   // Asked together. A replaced block is still the first reason to refuse.
   const [, records] = await together([
     sameSnapshot(),
-    indexedPublicPosts(
-      db,
-      ports.client,
-      ports.profile,
-      history,
-      config,
-      head,
-      only,
-    ),
+    typeof only === "object" ? chosen(only) : indexed(only),
   ]);
   const visible:typeof records=[];
   for(const record of records) {
@@ -274,6 +277,24 @@ export async function publicSongViewsAt(
     });
   }
   return { views, block };
+}
+/** Every song of one author at this height, newest first, not yet proved. */
+async function indexedAuthorPosts(
+  db: D1Database,
+  communityId: string,
+  authorId: string,
+  head: bigint,
+) {
+  const { results } = await db
+    .prepare(
+      `SELECT r.post_id,r.transaction_hash FROM public_post_revisions r WHERE r.community_id=? AND r.author_id=? AND r.quarantined=0 AND CAST(r.block_number AS INTEGER)<=CAST(? AS INTEGER) AND r.revision=(SELECT MAX(p.revision) FROM public_post_revisions p WHERE p.community_id=r.community_id AND p.post_id=r.post_id AND CAST(p.block_number AS INTEGER)<=CAST(? AS INTEGER)) ORDER BY CAST(r.block_number AS INTEGER) DESC,r.log_index DESC`,
+    )
+    .bind(communityId, authorId, head.toString(), head.toString())
+    .all<{ post_id: string; transaction_hash: string }>();
+  return results.map((row) => ({
+    postId: row.post_id,
+    transactionHash: row.transaction_hash,
+  }));
 }
 /** One author's songs, however old. `page` gets all of them that are shown here,
  * newest first, and picks the ones to prove. */
