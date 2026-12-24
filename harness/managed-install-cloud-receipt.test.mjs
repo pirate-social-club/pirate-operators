@@ -1,7 +1,7 @@
 // Runs the real inspect() of managed-install-cloud.ts against the invented Cloudflare, with real receipts from managed-worker-update.mjs.
 // Replaced by stand-ins: the encrypted Alchemy state, the community read, and small helpers of the repository that this file may not load.
 import assert from "node:assert/strict"
-import { chmodSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { registerHooks } from "node:module"
 import { join } from "node:path"
 import * as m from "./managed-worker-update.mjs"
@@ -18,7 +18,7 @@ const STAND_INS = {
   "../deploy/linux/backend-state.ts": `import { createHash } from "node:crypto"; export const hash = x => createHash("sha256").update(x).digest("hex")`,
   "../packages/release/managed-publishing-admission.ts": `export const managedDigest = x => x, managedPrivatePracticeTarget = () => null`,
   "../services/shared-recognition-configuration.ts": `export const readPinnedManagedCommunity = async () => ({ configurationRevision: 1, policies: { recognition: {} } })`,
-  "./managed-install-stack.ts": `export const required = k => { if (!process.env[k]) throw Error("missing " + k); return process.env[k] }; export const stack = async () => structuredClone(globalThis.installedStack), preflightStack = async () => {}`,
+  "./managed-install-stack.ts": `export const required = k => { if (!process.env[k]) throw Error("missing " + k); return process.env[k] }; export const stack = async (...all) => globalThis.deploying ? globalThis.deploying(all[3]) : structuredClone(globalThis.installedStack), preflightStack = async () => {}`,
   "./managed-web2-operations.ts": `export const recognitionMigrations = () => [{ name: "0001_recognition.sql" }]`,
 }
 const url = x => "data:text/javascript," + encodeURIComponent(x)
@@ -51,6 +51,21 @@ async function updated(o) { const w = world(o); await w.plan(); const r = await 
 /** Changes the receipt file; `sign` also selects the changed file by its new digest, as a mistaken reviewer would. */
 function edit(x, change, sign) { const f = join(x.w.state, "applied-1.json"), r = JSON.parse(readFileSync(f)); change(r); writeFileSync(f, JSON.stringify(r)); return sign ? { ...x.use, receipt: m.sha(readFileSync(f)) } : x.use }
 
+await t("creation is marked directly before it, and not when the plan fails or the time is over", async () => {
+  const stateDir = mkdtempSync(join(root, "marker-")), mark = () => existsSync(join(stateDir, "creation-began.json")), id = config.bootstrapTokenId, full = { ...config, stateDir }
+  for (const k of Object.keys(process.env)) if (k.startsWith("PIRATE_")) delete process.env[k]
+  Object.assign(process.env, { CLOUDFLARE_ACCOUNT_ID: A, CLOUDFLARE_API_TOKEN: TOKEN, ACRCLOUD_CATALOG_TOKEN: "catalog", PIRATE_BOOTSTRAP_TOKEN_ID: id, PIRATE_BOOTSTRAP_PLAN_DIGEST: "plan", PIRATE_BOOTSTRAP_COMMITMENT: hashJson(full), PIRATE_BOOTSTRAP_DEADLINE_MS: String(Date.now() + 600000) })
+  const empty = u => { const r = catalog(u); if (u.includes("/buckets/")) Object.assign(r.data, { num: 0, size: 0 }); return r }
+  globalThis.fetch = async u => ({ status: 200, redirected: false, arrayBuffer: async () => new TextEncoder().encode(JSON.stringify(u.endsWith("/tokens/verify") ? { success: true, errors: [], result: { id, status: "active", expires_on: new Date(Date.now() + 7200000).toISOString() } } : empty(u))).buffer })
+  const real = Date.now
+  try {
+    const c = cloud(full, "deploy"); await c.preflight(loaded, "plan")
+    globalThis.deploying = () => { throw Error("plan failed") }; await assert.rejects(c.deploy(loaded, {}), /plan failed/); assert.equal(mark(), false)
+    globalThis.deploying = b => b.active(); Date.now = () => real() + 900000; await assert.rejects(c.deploy(loaded, {})); assert.equal(mark(), false); Date.now = real
+    let before; globalThis.deploying = b => { before = mark(); b.active(); assert.equal(mark(), true) }; await c.deploy(loaded, {}); assert.equal(before, false)
+    await assert.rejects(c.deploy(loaded, {}), { code: "EEXIST" })
+  } finally { Date.now = real; delete globalThis.deploying; globalThis.fetch = () => { throw Error("network_used") }; for (const k of Object.keys(process.env)) if (k.startsWith("PIRATE_")) delete process.env[k] }
+})
 await t("an installed community that was never updated passes as before", async () => { const r = await inspect(world()); assert.equal(r.publishingWorker.versionId, uuid(1)); assert.equal(r.publishingWorker.bundleSha256, OLD.p.bundles[0].sha256) })
 await t("(a) an updated version without a receipt is refused", async () => { const { w } = await updated(); await refuses(() => inspect(w)) })
 await t("(a) a version nobody recorded is refused, with and without the receipt", async () => { const { w, use } = await updated(), v = clone(w.versionOf(P)); v.id = uuid(77); v.number = w.number++; w.workers[P].versions[v.id] = v; w.push(P, v.id); await refuses(() => inspect(w)); await refuses(() => inspect(w, use), "new_version_unexpected") })

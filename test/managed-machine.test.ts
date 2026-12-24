@@ -169,6 +169,11 @@ test("a reviewed existing deployment binds one bounded machine handoff to its ac
   const unknown = sanitized("machine_outcome_unknown");
   await assert.rejects(launchManagedMachine(args, { ...ports, dispatch: async () =>
     JSON.stringify({ action: "health", commitment, sealDigest }) }), unknown);
+  // Only the refusal that waiting clears passes under its own name, and only where nothing was changed yet.
+  const unsettled = { error: "managed_registration_not_safe" };
+  await assert.rejects(launchManagedMachine(args, { ...ports, dispatch: async () => JSON.stringify(unsettled) }), sanitized(unsettled.error));
+  for (const other of [{ ...unsettled, detail: "fixture-sensitive" }, { error: "managed_canonical_scope_changed" }])
+    await assert.rejects(launchManagedMachine(args, { ...ports, dispatch: async () => JSON.stringify(other) }), unknown);
   reviewKey = "MANAGED_ACCESS_APPROVAL_SEAL";
   review = JSON.stringify({ ...grant, targetDigest: sealTarget });
   let attempts = 0;
@@ -200,7 +205,7 @@ test("a reviewed existing deployment binds one bounded machine handoff to its ac
   // operation. One of them, or one approval used for both, starts nothing.
   const partTarget = (part: string) => hashJson({ ...target, operation: part });
   const both = { INIT: partTarget("init"), SEAL: partTarget("seal") };
-  const together = (digests: Record<string, string>) => launchManagedMachine({ ...sealArgs, operation: "init-seal" }, {
+  const together = (digests: Record<string, string>, operation = "init-seal", said?: object) => launchManagedMachine({ ...(operation === "init-seal" ? sealArgs : args), operation }, {
     ...ports,
     async login() {
       return { check() {}, async read({ secretName }) {
@@ -210,9 +215,9 @@ test("a reviewed existing deployment binds one bounded machine handoff to its ac
     },
     async dispatch(_, env) {
       attempts++;
-      assert.equal(env.PIRATE_M4_OPERATION, "init-seal");
-      assert.equal(env.PIRATE_M4_TARGET_DIGEST, partTarget("init-seal"));
-      return JSON.stringify({ ...child, action: "init-seal" });
+      assert.equal(env.PIRATE_M4_OPERATION, operation);
+      assert.equal(env.PIRATE_M4_TARGET_DIGEST, partTarget(operation));
+      return JSON.stringify(said ?? (operation === "init-seal" ? { ...child, action: operation } : { action: operation, commitment }));
     },
   });
   attempts = 0;
@@ -222,6 +227,15 @@ test("a reviewed existing deployment binds one bounded machine handoff to its ac
   assert.equal(attempts, 0);
   assert.deepEqual(await together(both), { action: "init-seal", commitment, targetDigest: partTarget("init-seal"), sealDigest });
   await assert.rejects(launchManagedMachine({ ...args, operation: "init-seal" }, ports), sanitized("machine_target_changed"));
+
+  // The same for attach and health.
+  attempts = 0;
+  const finish = { ATTACH: partTarget("attach"), HEALTH: partTarget("health") };
+  for (const wrong of [{ ...finish, ATTACH: finish.HEALTH }, { ...finish, HEALTH: finish.ATTACH }])
+    await assert.rejects(together(wrong, "attach-health"), sanitized("machine_approval_required"));
+  assert.equal(attempts, 0);
+  assert.deepEqual(await together(finish, "attach-health"), { action: "attach-health", commitment, targetDigest: partTarget("attach-health") });
+  await assert.rejects(together(finish, "attach-health", unsettled), sanitized(unsettled.error));
 });
 
 // Ways the song recovery actions could go wrong, written before them:

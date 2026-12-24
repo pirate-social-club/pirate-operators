@@ -178,7 +178,8 @@ export function createInstalledArtifactVerificationScope():InstalledArtifactVeri
   verifiedArtifactScopes.set(scope,{verified:new Map(),handed:new Map()});
   return scope;
 }
-/** Only for the process that this one starts next, inside the same start. */
+/** For the process that this one starts next, inside the same start, and for
+ * later reads of this one that only observe. The receiver compares every path. */
 export const handOverVerifiedArtifacts=(scope:InstalledArtifactVerificationScope)=>JSON.stringify([...scopeOf(scope).verified]);
 export function acceptVerifiedArtifacts(scope:InstalledArtifactVerificationScope,text:string) {
   const rows:unknown=JSON.parse(text);

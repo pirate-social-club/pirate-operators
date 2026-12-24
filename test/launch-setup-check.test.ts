@@ -6,7 +6,7 @@
 // 5. It refuses settings that the setup accepts.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmod, link, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, link, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -152,4 +152,20 @@ test("the command names the problems and ends without asking a server", async t 
   assert.equal(result.status, 1, seen);
   assert(seen.includes("accountId must be the 32 hex digits") && seen.includes('{"error":"setup_inputs_refused"}'), seen);
   assert(!seen.includes(token) && !seen.includes(c.dir), seen);
+});
+
+// The programs keep logins in memory. A crash must not write them to disk, also
+// not when the shell that started them allows core dumps.
+for (const program of ["launch-setup.ts", "launch-break.ts"]) test(program + " leaves no core dump", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "launch-dumps-")), seen = join(dir, "seen");
+  t.after(() => rm(dir, { recursive: true }));
+  await writeFile(join(dir, "look.mjs"), `import { readFileSync, writeFileSync } from "node:fs";
+    process.on("exit", () => writeFileSync(${JSON.stringify(seen)}, readFileSync("/proc/self/limits", "utf8") + readFileSync("/proc/self/coredump_filter", "utf8")));`);
+  const missing = join(dir, "missing"), pins = program === "launch-setup.ts" ? [missing, missing] : [missing, "0", missing, "0"];
+  const result = spawnSync("/bin/bash", ["-c", 'ulimit -Sc "$(ulimit -Hc)"; exec "$@"', "bash", process.execPath, "--import", join(dir, "look.mjs"),
+    join(import.meta.dirname, "../harness", program), "--check", ...pins], { env: { PATH: "/usr/bin:/bin" }, encoding: "utf8" });
+  assert.equal(result.status, 1, result.stderr);
+  const state = await readFile(seen, "utf8");
+  assert.match(state, /^Max core file size +0 +0 /m);
+  assert.match(state, /^0+$/m);
 });

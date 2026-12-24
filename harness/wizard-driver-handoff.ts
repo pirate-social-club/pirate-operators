@@ -162,6 +162,7 @@ export function driverHandoffs(options: RunWizardDriverFlowOptions) {
   let armed: Row | undefined;
   let registered: ReturnType<typeof consumed> | undefined;
   let scope: Row | undefined;
+  let activating = false;
   let healthy = false;
   let publishingIdentity: string | undefined;
   let admission: string | undefined;
@@ -246,8 +247,8 @@ export function driverHandoffs(options: RunWizardDriverFlowOptions) {
           v.observation !== null || v.enrollment !== null || v.enrollmentStep !== "install")) return false;
       if (publishingIdentity && !v.publishing) return false;
       if (v.publishing) verifyPublishing(v);
-      if (!healthy && !activationIdle(v)) return false;
-      if (healthy && !(v.publishing?.attached === true && v.publishing.authorized === true &&
+      if (!activating && !activationIdle(v)) return false;
+      if ((activating || healthy) && !(v.publishing?.attached === true && v.publishing.authorized === true &&
         v.publishing.pending === false && v.publishing.grantAttached === true)) return false;
       return true;
     } catch { return false; }
@@ -277,6 +278,7 @@ export function driverHandoffs(options: RunWizardDriverFlowOptions) {
 
   return {
     get installed() { return !!armed || !!registered; },
+    get activating() { return activating; },
     get healthy() { return healthy; },
     verifies,
     async preflight() {
@@ -372,11 +374,19 @@ export function driverHandoffs(options: RunWizardDriverFlowOptions) {
       assert(current());
       browser.allowMutations("publish", verifies);
     },
+    async activate(v: Row) {
+      verifyPublishing(v);
+      assert(scope && v.activation && activationIdle(v) && v.publishing.authorized === true &&
+        v.publishing.attached === true && v.publishing.grantAttached === true && v.publishing.pending === false);
+      await unchanged(v);
+      activating = true;
+      browser.allowMutations("activate", verifies);
+    },
     async health(v: Row) {
       verifyPublishing(v);
       assert(scope && v.publishing.authorized === true && v.publishing.attached === true &&
         v.publishing.grantAttached === true && v.publishing.pending === false);
-      assert(activationIdle(v));
+      assert(!v.activation || (activating && v.activation.live === true && v.activation.confirmedOnChain === true));
       const commitment = input.commitment;
       const result = await ready("health", await hold("health", { scope, commitment, delivery: input.checkpoint }));
       matches(result.attach, { action: "attach", commitment });

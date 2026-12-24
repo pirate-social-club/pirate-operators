@@ -13,7 +13,7 @@ export const GUARD_AFTER_MS = 13 * 60_000;
 
 /** The network or another command was in the way. Asking again is safe. */
 export const unanswered = ["origin_unconfirmed_preserve_journal", "disarm_outcome_unknown", "enrollment_readback_failed",
-  "worker_transition_pending", "enrollment_service_lock_unavailable"] as const;
+  "worker_transition_pending", "enrollment_service_lock_unavailable", "opening_not_confirmed"] as const;
 /** The service holds no key, because opening never took effect. */
 export const unopened = ["missing_arm_intent", "arm_outcome_unknown_do_not_retry"] as const;
 const among = (codes: readonly string[], error: unknown) => typeof error === "string" && codes.includes(error);
@@ -22,12 +22,13 @@ type Row = Record<string, unknown>;
 type Io = Pick<Ports, "command" | "wait" | "notice">;
 
 /** One command at a time. A lost network is waited for: up to 10 minutes, and up
- * to 2 hours for a removal, because giving up would leave the key. */
+ * to 2 hours for a removal, because giving up would leave the key. `first` takes
+ * the place of the first try. */
 export function originCommands(io: Io) {
   let turn: Promise<unknown> = Promise.resolve();
-  return async (...args: string[]): Promise<Row> => {
+  return async (args: string[], first?: () => Promise<Row>): Promise<Row> => {
     for (let n = 0; ; n++) {
-      const next = turn.then(() => io.command("enrollment-origin-cli", args));
+      const next = turn.then(() => n === 0 && first ? first() : io.command("enrollment-origin-cli", args));
       turn = next.catch(() => {});
       const row = await next;
       const removal = args[0] === "disarm";
@@ -43,7 +44,7 @@ export type RegistrationWindow = Awaited<ReturnType<typeof registrationWindow>>;
 export async function registrationWindow({ io, dir, request, review, help, closeAtMs = Infinity }:
   { io: Io; dir: string; request: string; review: string; help: string; closeAtMs?: number }) {
   await mkdir(dir, { mode: 0o700, recursive: true });
-  const send = originCommands(io), origin = (action: string) => send(action, request, review);
+  const send = originCommands(io), origin = (action: string, first?: () => Promise<Row>) => send([action, request, review], first);
   const file = join(dir, "closed.json");
   const closed = async () => await lstat(file).catch(e => { if (e.code !== "ENOENT") throw e; }) !== undefined;
   let closing: Promise<void> | undefined, failed = false;

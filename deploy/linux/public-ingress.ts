@@ -655,7 +655,8 @@ export const PUBLISHING_CAPABILITY_PROBE_BUDGET_MS = 60_000;
 export async function waitForCommunityIngress(
   ingress: PublicIngress,
   expectedCommunityId: string,
-  assertCurrent: () => Promise<unknown>,
+  /** Called before each question, and with true once the application answered. */
+  assertCurrent: (answered: boolean) => Promise<unknown>,
   installation?: CommunityIngressInstallationProbe,
   diagnostic: CommunityIngressWaitDiagnostic = {},
 ) {
@@ -724,11 +725,11 @@ export async function waitForCommunityIngress(
     observation.elapsedMs = Math.max(0, Date.now() - started);
     diagnostic.observe?.(structuredClone(observation));
   };
-  const checkCurrent = async () => {
+  const checkCurrent = async (answered: boolean) => {
     const checkStarted = Date.now();
     observation.timing.assertCurrentCalls++;
     try {
-      await assertCurrent();
+      await assertCurrent(answered);
     } finally {
       const checkMs = Math.max(0, Date.now() - checkStarted);
       observation.timing.assertCurrentMs += checkMs;
@@ -793,7 +794,7 @@ export async function waitForCommunityIngress(
       failExpired();
     }
     try {
-      await checkCurrent();
+      await checkCurrent(false);
     } catch (error) {
       if (!isTransientStaleSafeIngressError(error)) {
         finish(remainingMs() <= 0 ? "deadline_exceeded" : "error");
@@ -865,7 +866,7 @@ export async function waitForCommunityIngress(
     recordProbeTiming(probeStarted, attempt);
     observation.last = { class: "ready", tlsEstablished: attempt.tlsEstablished, httpStatus: attempt.httpStatus, socketTimeoutObserved: attempt.socketTimeoutObserved };
     try {
-      await checkCurrent();
+      await checkCurrent(true);
     } catch (error) {
       if (!isTransientStaleSafeIngressError(error)) {
         finish(remainingMs() <= 0 ? "deadline_exceeded" : "error");

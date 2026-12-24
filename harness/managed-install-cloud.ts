@@ -1,5 +1,6 @@
 // Adapted from the staging coordinator's D1 transport. Only the SQL subset
 // used by the product provisioners is supported. Never split or repeat a batch.
+import { closeSync, fsyncSync, openSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { readFile } from "node:fs/promises";
 import { hash } from "../deploy/linux/backend-state.ts";
@@ -101,6 +102,14 @@ async function catalog(loaded: LoadedManagedWeb2Package, empty: boolean) {
 }
 
 type CloudRead = (path: string, body?: unknown) => Promise<any>;
+
+/** Durable before the first creation. Without this file nothing was created. */
+function creationBegins(stateDir: string) {
+  const file = openSync(join(stateDir, "creation-began.json"), "wx", 0o600);
+  try { writeSync(file, "{}\n"); fsyncSync(file); } finally { closeSync(file); }
+  const directory = openSync(stateDir, "r");
+  try { fsyncSync(directory); } finally { closeSync(directory); }
+}
 
 interface WorkerUpdate { state: string; receipt: string }
 interface Served { version: string; sha256: string }
@@ -270,7 +279,10 @@ export function cloud(config: InstallConfig, action: string, reviewed?: { reserv
     },
     async deploy(loaded, plan) {
       insist(bootstrap, "install_bootstrap_required", 409);
-      await stack(config, loaded, bootstrap, {plan, active});
+      await stack(config, loaded, bootstrap, {plan, active() {
+        active();
+        creationBegins(config.stateDir);
+      }});
     },
     async inspect(loaded, confirmation) {
       const auth = bootstrap ?? await login(loaded);

@@ -200,10 +200,12 @@ async function budgets(db: D1Database, loaded: LoadedManagedWeb2Package) {
 export async function runInstallation(action: string, config: InstallConfig, expected: Hex | undefined,
   ports: InstallPorts, signer?: string): Promise<{action: string; commitment: Hex; sealDigest?: Hex; planDigest?: Hex; replayed?: true}> {
   const { packageDir, stateDir, profileHash } = config, commitment = hashJson(config);
-  insist(["intent", "deploy", "recover", "init", "seal", "init-seal", "attach", "health"].includes(action) &&
+  insist(["intent", "deploy", "recover", "init", "seal", "init-seal", "attach", "health", "attach-health"].includes(action) &&
     (action === "intent" || expected === commitment), "install_intent_changed", 409);
   // "init-seal" does both in one process, with one readback of the deployment.
   const both = action === "init-seal", sealing = both || action === "seal";
+  // "attach-health" does the same for the last two.
+  const finishing = action === "attach-health";
   const path = (key: string) => join(stateDir, key + ".json");
   return withInstallationState(stateDir, async journal => {
     const loaded = await loadManagedWeb2Package(packageDir, managedDigest(profileHash));
@@ -303,10 +305,8 @@ export async function runInstallation(action: string, config: InstallConfig, exp
     const selection = selectionFor(r);
     const observed = await new ManagedPublishingJournal(publishingDb, loaded.publishing).observation(r, selection.selectionDigest);
     insist(observed.state === "attached", "install_approval_three_pending", 409);
-    if (action === "attach") {
-      await remember(path("attached"), evidence);
-      return result;
-    }
+    if (action === "attach" || finishing) await remember(path("attached"), evidence);
+    if (action === "attach") return result;
     insist(canonical(await readPrivateJSON(path("attached"))) === canonical(evidence), "install_attachment_changed", 409);
     await journal.health({ loaded, stateDir, expectedServiceProfileHash: profileHash,
       communityId: r.scope.communityId, grantSha256: r.grant.sha256, expectedSelectionDigest: selection.selectionDigest,
