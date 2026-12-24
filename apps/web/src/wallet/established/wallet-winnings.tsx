@@ -93,7 +93,7 @@ function RowIcon(props: { kind: ActivityView["kind"]; muted?: boolean }) {
   return (
     <span
       class={cn(
-        "grid size-10 shrink-0 place-items-center rounded-full bg-muted",
+        "grid size-10 shrink-0 place-items-center rounded-full bg-secondary",
         props.kind === "prize" && !props.muted ? "text-warning" : "text-muted-foreground",
       )}
     >

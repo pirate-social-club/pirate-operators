@@ -22,7 +22,6 @@ const walletEn = {
     "This palm verification link is incomplete. Press Claim to start again.",
   palmClaimNotReady:
     "Couldn’t claim with this scan. Scan again.",
-  amountHeldSupport: "Your winnings are held.",
   claim: "Claim",
   cancel: "Cancel",
   close: "Close",
@@ -88,15 +87,15 @@ const walletAr: MessageCatalog<WalletStatusKey> = {
     "رابط التحقّق براحة اليد غير مكتمل. اضغط على «المطالبة» للبدء من جديد.",
   palmClaimNotReady:
     "تعذّرت المطالبة بهذا المسح. امسح مجدداً.",
-  amountHeldSupport: "مكافأتك محفوظة.",
   claim: "المطالبة",
   cancel: "إلغاء",
   close: "إغلاق",
-  claimTitle: "المطالبة بمبلغ {amount}",
+  claimTitle: "المطالبة بمبلغ \u2068{amount}\u2069",
   claimPaysTo: "يُدفع إلى محفظة {name}.",
   claimUnconfirmed: "تعذّر تأكيد المطالبة. حاول مرة أخرى.",
   winningsUnavailable: "تعذّر تحميل أرباحك.",
-  youWon: "ربحت {amount}",
+  // The amount is kept apart, so that its dollar sign stays in front.
+  youWon: "ربحت \u2068{amount}\u2069",
   prizes: "عدد الجوائز: {count}",
   timeLeft: "بقي {time}",
   lastHour: "بقي أقل من ساعة",

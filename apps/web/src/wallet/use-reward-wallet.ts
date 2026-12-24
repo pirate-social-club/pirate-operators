@@ -777,7 +777,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     await refreshWallet(() => currentVerification(serial));
     if (!currentVerification(serial)) return;
     if (outcome.outcome === "subject_conflict")
-      setLocalizedNotice("amountHeldSupport");
+      setLocalizedNotice("cannotClaimLine");
     else if (outcome.outcome === "expired")
       setLocalizedNotice("rewardUnavailable");
   }
