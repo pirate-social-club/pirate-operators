@@ -9,7 +9,7 @@ import {
   publicationEvent,
   type PostsProfile,
 } from "../packages/community/post-chain.ts";
-import { songLogRanges } from "../packages/community/post-index.ts";
+import { songLogRanges } from "../packages/community/song-log-ranges.ts";
 import { validatePostForEvent } from "../packages/community/post-manifest.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import type {
