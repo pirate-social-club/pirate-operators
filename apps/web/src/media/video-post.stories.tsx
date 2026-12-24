@@ -341,7 +341,7 @@ export const ReviewComputer: Story = {
       new File([new Uint8Array(8)], "take.mp4", { type: "video/mp4" }),
     );
     await button(canvasElement, "Post");
-    await expect(within(canvasElement).getByText(SONGS[0]!.title, { selector: "p" })).toBeInTheDocument();
+    await button(canvasElement, "Change song");
   },
 };
 
