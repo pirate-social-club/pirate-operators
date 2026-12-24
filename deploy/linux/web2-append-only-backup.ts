@@ -235,7 +235,9 @@ async function collectRegularFilesSorted(
     const st = await lstat(full);
     insist(!st.isSymbolicLink(), "web2_backup_symlink_refused", 409);
     if (st.isDirectory()) {
-      results.push(...(await collectRegularFilesSorted(rootDir, full)));
+      // Not one push with all of them: a call takes only about 120,000 arguments.
+      for (const path of await collectRegularFilesSorted(rootDir, full))
+        results.push(path);
     } else if (st.isFile()) {
       results.push(relative(rootDir, full).replace(/\\/g, "/"));
     } else {

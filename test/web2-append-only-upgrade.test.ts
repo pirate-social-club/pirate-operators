@@ -15,7 +15,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { readdirSync, readFileSync } from "node:fs";
+import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import {
   chmod,
   copyFile,
@@ -41,6 +41,7 @@ import {
 } from "../deploy/linux/web2-append-only-migrations.ts";
 import {
   cleanupStaleBackupStagingDirectories,
+  collectObjectStorageInventory,
   createAndVerifyPreMigrationBackup,
   inspectQueueStateForRestore,
   readQueueStateSummary,
@@ -1422,6 +1423,25 @@ test("atomic D1 upgradeWeb2Schema applies 0022+0023 over populated b427d02b stat
   } finally {
     await mf.dispose();
     await hosted.close();
+    await rm(workDir, { recursive: true, force: true });
+  }
+});
+
+test("the backup lists 140,000 stored files", async () => {
+  const workDir = await mkdtemp(join(tmpdir(), "pw2-many-files-"));
+  try {
+    const blobs = join(workDir, "objects-site/blobs");
+    await mkdir(blobs, { recursive: true, mode: 0o700 });
+    for (let i = 0; i < 140_000; i++) writeFileSync(join(blobs, String(i)), String(i));
+    const inventory = await collectObjectStorageInventory(workDir);
+    assert.equal(inventory.length, 140_000);
+    const found = new Map(inventory.map((row) => [row.relativePath, row]));
+    for (const i of ["0", "139999"])
+      assert.deepEqual(found.get("objects-site/blobs/" + i), {
+        relativePath: "objects-site/blobs/" + i, size: i.length,
+        sha256: createHash("sha256").update(i).digest("hex"),
+      });
+  } finally {
     await rm(workDir, { recursive: true, force: true });
   }
 });
