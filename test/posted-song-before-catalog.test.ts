@@ -8,6 +8,8 @@
 // - Karaoke, Study or Dance can already build on it;
 // - it stays in the feed after its job was ended, or after the configuration
 //   moved on so that no worker can finish the entry;
+// - the link of an ended song asks to try again for ever, or the link of a song
+//   that can still be finished says that it is gone;
 // - a kept feed answer hides the song, or outlives its removal;
 // - finishing the entry posts it twice or shows it twice.
 //
@@ -88,13 +90,15 @@ test("a posted song shows and plays while its catalogue entry is open, and nothi
     later = { ...reads, configurationHistory: async () => [configuration, next] };
   assert.equal((await publicSongs(db, configuration, reads, undefined, undefined, "posted")).length, 1);
   assert.deepEqual(await publicSongs(db, next, later, undefined, undefined, "posted"), []);
+  await assert.rejects(publicSongs(db, next, later, intent.postId, undefined, "posted"), /catalog_pending/);
 
-  // Ended for good: it leaves at once, also from the kept answer.
+  // Ended for good: it leaves at once, also from the kept answer, and its link
+  // says gone, as for a withdrawn song.
   const phase = (value: string) =>
     db.prepare("UPDATE publication_jobs SET phase=? WHERE job_id=?").bind(value, jobId).run();
   await phase("failed");
   assert.deepEqual(await listed(), []);
-  assert.deepEqual([await status(""), await status("audio")], [503, 503]);
+  assert.deepEqual([await status(""), await status("audio"), await status("proof")], [404, 404, 404]);
   await phase("uncertain");
   await shown();
 
