@@ -25,7 +25,7 @@ const server = createServer(async (req, res) => {
 await new Promise((r) => server.once("listening", r));
 const origin = "http://127.0.0.1:" + server.address().port;
 const index = Object.values(JSON.parse(await readFile(S + "/storybook/index.json", "utf8")).entries);
-const story = (name) => { const e = index.filter((x) => x.name === name && x.title.startsWith("Wizard/")); if (e.length !== 1) throw new Error(name + " " + e.map((x) => x.id)); return "/stories/iframe.html?viewMode=story&id=" + e[0].id; };
+const story = (name) => { const e = index.filter((x) => x.name === name && !x.title.includes("prototype")); if (e.length !== 1) throw new Error(name + " " + e.map((x) => x.id)); return "/stories/iframe.html?viewMode=story&id=" + e[0].id; };
 const shots = [
   ["code", "a1CB8", "/code"], ["code-wrong", "a1A4P", "/wrong"], ["code-locked", "a1A44", "/locked"], ["code-expired", "a1A3J", "/expired"],
   ["code-required", null, "/required"], ["code-foreign-link", null, "/foreign"],
