@@ -10,7 +10,7 @@ The old server must be destroyed. That means it was deleted at its provider toge
 
 Bring one copy back on one server only. Setup looks for another server only before the first start, and can miss it. Two servers from the same copy would then both pay, post and stream with the same keys.
 
-Revoke the old Telegram, Swarm, Filebase and speech tokens at their providers, and make new ones. They are not in the copy, and setup cannot tell whether the old ones still work.
+Revoke the old Telegram, Swarm, Filebase and speech tokens at their providers, and make new ones. At Filebase that means [rotating the key pair of the account](../BARE-SERVER-GUIDE.md#a-filebase-account-for-each-site). They are not in the copy, and setup cannot tell whether the old ones still work.
 
 You need:
 
