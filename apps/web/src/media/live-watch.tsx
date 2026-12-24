@@ -1,7 +1,7 @@
 import { publicReport } from "../../../../packages/community/public-report.ts";
 import Hls from "hls.js";
 import { createEffect, createSignal, onCleanup, Show } from "solid-js";
-import { Button, IconArrowLeft, IconMicrophone, Spinner, Type } from "../design-system.ts";
+import { Button, cn, IconArrowLeft, IconMicrophone, Spinner, Type } from "../design-system.ts";
 import {
   liveStatusLocale,
   liveStatusLocaleAttrs,
@@ -16,6 +16,14 @@ import { ErrorState } from "../ui/error-state.tsx";
 import type { PublicLiveBroadcastView } from "../../../../packages/community/live.ts";
 import { readPublicLiveBroadcast, readPublicLivePostBySlug } from "./live-client.ts";
 
+// The drawn icons for sound.
+const SOUND_ON =
+  "M155.51,24.81a8,8,0,0,0-8.42.88L77.25,80H32A16,16,0,0,0,16,96v64a16,16,0,0,0,16,16H77.25l69.84,54.31A8,8,0,0,0,160,224V32A8,8,0,0,0,155.51,24.81ZM32,96H72v64H32ZM144,207.640,88,164.09V91.91l56-43.55Zm54-106.08a40,40,0,0,1,0,52.88,8,8,0,0,1-12-10.58,24,24,0,0,0,0-31.72,8,8,0,0,1,12-10.58ZM248,128a79.9,79.9,0,0,1-20.37,53.34,8,8,0,0,1-11.92-10.67,64,64,0,0,0,0-85.33,8,8,0,1,1,11.92-10.67A79.830,79.830,0,0,1,248,128Z";
+const SOUND_OFF =
+  "M155.51,24.81a8,8,0,0,0-8.42.88L77.25,80H32A16,16,0,0,0,16,96v64a16,16,0,0,0,16,16H77.25l69.84,54.31A8,8,0,0,0,160,224V32A8,8,0,0,0,155.51,24.81ZM32,96H72v64H32ZM144,207.640,88,164.09V91.91l56-43.55Zm101.66-61.3a8,8,0,0,1-11.32,11.32L216,139.31l-18.34,18.35a8,8,0,0,1-11.32-11.32L204.69,128l-18.35-18.34a8,8,0,0,1,11.32-11.32L216,116.69l18.34-18.35a8,8,0,0,1,11.32,11.32L227.31,128Z";
+/** The picture's place: the rest of a phone's screen, a 16:9 stage on a computer. */
+const stage = "min-h-0 md:col-span-2 md:row-start-2 md:aspect-video md:max-h-[calc(100dvh-13rem)] md:w-full md:overflow-hidden md:rounded-xl md:bg-black";
+
 interface WatchMeasurements {
   readonly firstPictureMs?: number;
   readonly cameraDelayMs?: number;
@@ -28,6 +36,8 @@ export function LiveWatchPage(props: {
   readonly postId?: string;
   readonly slug?: string;
   readonly onBack?: () => void;
+  /** Opened inside the app: on a computer its sidebar stays beside the page. */
+  readonly besideSidebar?: boolean;
   readonly locale?: LocaleCode;
 }) {
   const locale = props.locale ?? liveStatusLocale();
@@ -476,6 +486,15 @@ export function LiveWatchPage(props: {
       day: "numeric", month: "short", hour: "2-digit", minute: "2-digit",
     }),
   });
+  const goBack = () => (props.onBack ?? (() => history.back()))();
+  /** A phone's way out of a page with nothing to watch. */
+  const backFooter = () => (
+    <div class="w-full border-t border-border-soft px-5 pt-3 pb-[calc(1rem+env(safe-area-inset-bottom))] md:hidden">
+      <Button class="h-12 w-full" lang={statusAttrs.lang} dir={statusAttrs.dir} onClick={goBack} type="button" variant="outline">
+        {t("backToCommunity")}
+      </Button>
+    </div>
+  );
   const reconnectingMark = () => (
     <div
       role="status"
@@ -489,7 +508,13 @@ export function LiveWatchPage(props: {
   );
   return (
     <main
-      class="fixed inset-0 z-50 grid grid-rows-[auto_minmax(0,1fr)] bg-black text-white"
+      // A phone gives the picture the whole screen. On a computer it is a stage
+      // on the page, with the title and the state below it.
+      class={cn(
+        "fixed inset-0 z-50 grid grid-rows-[auto_minmax(0,1fr)] bg-black text-white",
+        "md:grid-cols-[minmax(0,1fr)_auto] md:grid-rows-[auto_auto_auto_auto] md:content-start md:gap-x-3 md:gap-y-4 md:overflow-y-auto md:bg-background md:px-8 md:py-6",
+        props.besideSidebar && "md:start-[15.5rem]",
+      )}
       data-live-watch
       data-live-watch-state={state()}
       data-live-broadcast-state={broadcast()?.state ?? "loading"}
@@ -497,17 +522,17 @@ export function LiveWatchPage(props: {
       data-camera-delay-ms={measurements().cameraDelayMs}
       data-stall-count={measurements().stalls}
     >
-      <header class="z-10 flex h-14 items-center gap-2 bg-gradient-to-b from-black/80 to-transparent px-3">
+      <header class="z-10 flex h-14 items-center gap-2 bg-gradient-to-b from-black/80 to-transparent px-3 md:contents">
         <Button
           aria-label="Back"
-          class="size-10 rounded-full p-0 text-white hover:bg-white/10"
-          onClick={props.onBack ?? (() => history.back())}
+          class="size-10 rounded-full p-0 text-white hover:bg-white/10 md:col-start-1 md:row-start-1"
+          onClick={goBack}
           type="button"
           variant="ghost"
         >
           <IconArrowLeft class="size-5" />
         </Button>
-        <div class="min-w-0 flex-1">
+        <div class="min-w-0 flex-1 md:col-start-1 md:row-start-3">
           <Show when={state() !== "gone"}>
             <Type as="h1" class="truncate text-white" variant="body-strong">
               {broadcast()?.title ?? "Live"}
@@ -527,6 +552,11 @@ export function LiveWatchPage(props: {
               {t("micOff")}
             </p>
           </Show>
+          <Show when={state() === "preparing"}>
+            <p class="text-[13px] font-semibold leading-4 text-white/85" lang={statusAttrs.lang} dir={statusAttrs.dir}>
+              {t("ended")}
+            </p>
+          </Show>
           <Show when={replaying()}>
             {(current) => (
               <p class="truncate text-[13px] font-semibold leading-4 text-white/85" lang={statusAttrs.lang} dir={statusAttrs.dir}>
@@ -536,7 +566,7 @@ export function LiveWatchPage(props: {
           </Show>
         </div>
         <Show when={state() !== "gone" && !reconnecting() && broadcast()?.state === "live"}>
-          <div class="flex items-center gap-2 rounded-full bg-black/55 px-3 py-1 text-sm">
+          <div class="flex items-center gap-2 rounded-full bg-black/55 px-3 py-1 text-sm md:col-start-2 md:row-start-3 md:self-center">
             <Show
               when={!broadcast()?.interrupted}
               fallback={
@@ -551,7 +581,7 @@ export function LiveWatchPage(props: {
         </Show>
         <Show when={publicReport(broadcast()?.reportUrl).reportUrl}>
           {(href) => (
-            <a class="shrink-0 py-2 text-sm underline" href={href()} target="_blank" rel="noopener noreferrer">
+            <a class="shrink-0 py-2 text-sm underline md:col-start-2 md:row-start-1 md:justify-self-end" href={href()} target="_blank" rel="noopener noreferrer">
               Report
             </a>
           )}
@@ -560,8 +590,8 @@ export function LiveWatchPage(props: {
       <Show
         when={state() === "ready" && broadcast() ? broadcast() : undefined}
         fallback={
-          <section class="grid place-items-center p-6 text-center">
-            <div class="grid max-w-sm justify-items-center gap-4">
+          <section class={cn("grid grid-rows-[minmax(0,1fr)_auto] text-center", stage, state() === "gone" && "md:bg-transparent")}>
+            <div class="grid max-w-sm place-content-center justify-items-center gap-4 place-self-center p-6">
               <Show when={state() === "loading"}>
                 <div
                   role="status"
@@ -580,8 +610,11 @@ export function LiveWatchPage(props: {
                   dir={statusAttrs.dir}
                   class="grid justify-items-center gap-4"
                 >
-                  <Type as="h2" class="text-white" variant="h2">{t("ended")}</Type>
-                  <Type as="p" class="text-white" variant="body">{t("replayNotReady")}</Type>
+                  <span class="size-14 animate-spin rounded-full border-4 border-border border-t-primary" aria-hidden="true" />
+                  <div class="grid gap-2">
+                    <Type as="h2" class="text-xl font-semibold leading-7 text-white" variant="h2">{t("preparingReplay")}</Type>
+                    <Type as="p" class="text-muted-foreground" variant="body">{t("showsWhenReady")}</Type>
+                  </div>
                 </div>
               </Show>
               <Show when={state() === "expired"}>
@@ -631,11 +664,12 @@ export function LiveWatchPage(props: {
                 </Button>
               </Show>
             </div>
+            <Show when={state() === "preparing" || state() === "expired"}>{backFooter()}</Show>
           </section>
         }
       >
         {(current) => (
-          <section class="relative min-h-0" aria-label={current().state === "live" ? "Watch live" : "Watch replay"}>
+          <section class={cn("relative", stage)} aria-label={current().state === "live" ? "Watch live" : "Watch replay"}>
             <video
               autoplay
               class="h-full w-full object-contain"
@@ -701,9 +735,10 @@ export function LiveWatchPage(props: {
                 </Button>
               </div>
             </Show>
-            <div class="absolute bottom-4 right-4 flex gap-2">
+            {/* Away from the browser's own controls along the bottom. */}
+            <div class="absolute right-2 top-2">
               <Button
-                class="rounded-full bg-black/60 text-white hover:bg-black/80"
+                class="size-11 rounded-full bg-black/40 p-0 text-white hover:bg-black/60"
                 onClick={() => {
                   const nextMuted = !muted();
                   if (video) video.muted = nextMuted;
@@ -713,7 +748,10 @@ export function LiveWatchPage(props: {
                 type="button"
                 variant="ghost"
               >
-                {muted() ? "Unmute" : "Mute"}
+                <svg aria-hidden="true" class="size-6" fill="currentColor" viewBox="0 0 256 256">
+                  <path d={muted() ? SOUND_OFF : SOUND_ON} />
+                </svg>
+                <span class="sr-only">{muted() ? "Unmute" : "Mute"}</span>
               </Button>
             </div>
           </section>
@@ -721,7 +759,7 @@ export function LiveWatchPage(props: {
       </Show>
       <Show when={replaying()}>
         {(current) => (
-          <p class="px-4 py-3 text-sm leading-5 text-white/70" lang={statusAttrs.lang} dir={statusAttrs.dir}>
+          <p class="px-4 py-3 text-sm leading-5 text-white/70 md:col-span-2 md:row-start-4 md:p-0" lang={statusAttrs.lang} dir={statusAttrs.dir}>
             {availableUntil(current())}
           </p>
         )}

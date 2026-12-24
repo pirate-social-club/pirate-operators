@@ -11,15 +11,19 @@ function phonePlayer(position = 60, edge = 72) {
   const video = HTMLMediaElement.prototype;
   const ranges = { length: 1, start: () => 0, end: () => edge };
   let currentTime = position;
+  let paused = true;
   const stand: Record<string, PropertyDescriptor> = {
     canPlayType: { value: () => "maybe" },
     src: { get: () => "", set: () => undefined },
     readyState: { get: () => 4 },
     seekable: { get: () => ranges },
     currentTime: { get: () => currentTime, set: (at: number) => { currentTime = at; } },
+    paused: { get: () => paused },
     play: {
       value(this: HTMLMediaElement) {
-        queueMicrotask(() => this.dispatchEvent(new Event("loadeddata")));
+        // The page plays again on "loadeddata" while the player is paused.
+        if (paused) queueMicrotask(() => this.dispatchEvent(new Event("loadeddata")));
+        paused = false;
         return Promise.resolve();
       },
     },
@@ -177,7 +181,8 @@ export const PreparingReplay: Story = {
   beforeEach: replay("preparing"),
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
-    await expect(await canvas.findByText("The replay is not ready yet.")).toBeVisible();
+    await expect(await canvas.findByText("Preparing the replay")).toBeVisible();
+    await expect(canvas.getByText("It shows here when it’s ready.")).toBeVisible();
     await expect(canvas.getByRole("heading", { name: "Saturday studio session" })).toBeVisible();
   },
 };
@@ -226,7 +231,7 @@ export const UnavailableRecovery: Story = {
     const canvas = within(canvasElement);
     await expect(await canvas.findByRole("alert")).toHaveTextContent("Live post unavailable");
     await userEvent.click(canvas.getByRole("button", { name: "Try again" }));
-    await expect(await canvas.findByText("The replay is not ready yet.")).toBeVisible();
+    await expect(await canvas.findByText("Preparing the replay")).toBeVisible();
   },
 };
 
