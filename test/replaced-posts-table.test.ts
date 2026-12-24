@@ -663,7 +663,8 @@ test("a returned copy that knows only a refused removal is done once the files a
   await s.withdraw(id);
   const refused = (await s.video(id)).videoPost!.hide!;
   await refuse(s, snapshot, [replayOf(refused).signedTransaction]);
-  const row = (await db.prepare("SELECT * FROM community_media WHERE id=?").bind(id).first<Record<string, string | number>>())!;
+  const row = (await db.prepare("SELECT * FROM community_media WHERE id=?").bind(id).first<Record<string, string | number>>())!,
+    { results: settled } = await db.prepare("SELECT guard_id FROM transaction_guards WHERE guard_id LIKE 'settled-posts:%'").all<{ guard_id: string }>();
   assert.notEqual(JSON.parse(String(row.body)).videoPost.removed, true);
   await s.settle("the next removal", async () => await s.revision(id) === 2n && (await s.video(id)).videoPost!.removed);
   const next = (await s.video(id)).videoPost!.hide!;
@@ -673,6 +674,8 @@ test("a returned copy that knows only a refused removal is done once the files a
   await db.batch([
     db.prepare(`UPDATE community_media SET ${columns.map(([name]) => `${name}=?`).join(",")} WHERE id=?`).bind(...columns.map(([, value]) => value), id),
     db.prepare("DELETE FROM transaction_guards WHERE substr(guard_id,-66)=?").bind(replayOf(next).transactionHash),
+    db.prepare("DELETE FROM transaction_guards WHERE guard_id LIKE 'settled-posts:%'"),
+    ...settled.map(({ guard_id }) => db.prepare("INSERT INTO transaction_guards(guard_id,valid) VALUES(?,1)").bind(guard_id)),
   ]);
   s.restart();
   const sent = s.effects.broadcasts, removable = s.unremovable();
