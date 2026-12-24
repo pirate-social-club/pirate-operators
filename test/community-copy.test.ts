@@ -86,6 +86,9 @@ const site = (state: string) => new Miniflare({
         await env.DB.batch(["CREATE TABLE native_application_original(singleton INTEGER)", "CREATE TABLE application_identity(id INTEGER)",
           "CREATE TABLE credits(id INTEGER PRIMARY KEY AUTOINCREMENT, filler BLOB)",
           "CREATE TABLE media(key TEXT PRIMARY KEY, sha TEXT)",
+          "CREATE TABLE media_submissions(object_key TEXT, upload_state TEXT)",
+          "CREATE TRIGGER song_in AFTER INSERT ON media BEGIN INSERT INTO media_submissions VALUES(new.key,'sealed'); END",
+          "CREATE TRIGGER song_out AFTER DELETE ON media BEGIN DELETE FROM media_submissions WHERE object_key=old.key; END",
           "CREATE TABLE debits(id INTEGER PRIMARY KEY AUTOINCREMENT, credit INTEGER)"].map(sql => env.DB.prepare(sql)));
         for (let i = 0; i < 16; i++) await env.DB.batch([
           env.DB.prepare("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<500) INSERT INTO credits(filler) SELECT randomblob(4096) FROM n"),
@@ -96,6 +99,7 @@ const site = (state: string) => new Miniflare({
         if (url.searchParams.has("empty")) return new Response("done");
         const upload = await env.MEDIA.createMultipartUpload("large"), part = new Uint8Array(5 * 1024 ** 2).fill(7);
         await upload.complete([await upload.uploadPart(1, part), await upload.uploadPart(2, new Uint8Array(1000).fill(8))]);
+        await env.DB.prepare("INSERT INTO media_submissions VALUES('large','sealed')").run();
       }
       if (url.pathname === "/write") await env.DB.batch([
         env.DB.prepare("INSERT INTO credits(filler) VALUES(randomblob(4096))"),
@@ -512,36 +516,57 @@ test("no copy without the community's own database, a key that setup made or a r
     await refused("copy_record_missing", { path: named ?? path });
     await put(folder, { [path]: "{}" });
   }
-  // Ways to fail: all media is gone and the copy says nothing, also when the store made a
-  // new, empty index; a healthy site whose old media was removed is called not complete.
+  // Ways to fail: media is gone and the copy says nothing, also when the site has made and
+  // filled a new index; a healthy site whose old media was removed is called not complete;
+  // a Live of thousands of files fills the answer.
   assert.deepEqual((await attempt()).notComplete, []);
-  const gone = [{ object: "state/data/objects", reason: "the index of all media is missing or empty on the server" }];
+  const noIndex = { object: "state/data/objects", reason: "the index of all media is missing on the server" };
   const main = "state/data/db/main/one.sqlite", old = Date.now() - 400 * 86_400_000, later = Date.now() + 86_400_000;
-  const live = (until: number) => `INSERT INTO live_broadcasts VALUES('ended','${JSON.stringify({ replayUntilMs: until })}')`;
-  await database(main, `CREATE TABLE media_submissions(upload_state TEXT);
+  await database(main, `CREATE TABLE media_submissions(object_key TEXT,upload_state TEXT);
+    CREATE TABLE media_stems(object_key TEXT,state TEXT);
     CREATE TABLE community_media(state TEXT,purpose TEXT,expires_at INTEGER,ready_at INTEGER,body TEXT);
-    CREATE TABLE live_broadcasts(admission_state TEXT,broadcast_json TEXT)`);
-  const removed = `INSERT INTO media_submissions VALUES('uploading'); ${live(old)};
-    INSERT INTO community_media VALUES('expired','public-feed',${old},${old},'{}'),('ready','public-feed',9e15,${old},'{}')`;
-  await database(main, removed);
-  const rows = ["INSERT INTO media_submissions VALUES('sealed')", live(later),
-    `INSERT INTO community_media VALUES('ready','public-feed',9e15,${Date.now()},'{}')`,
-    `INSERT INTO community_media VALUES('ready','public-feed',9e15,${old},'{"danceIntent":"new_choreography"}')`];
-  const check = async (label: string) => {
-    assert.deepEqual((await attempt()).notComplete, [], label);
-    for (const row of rows) {
-      await database(main, row);
-      assert.deepEqual((await attempt()).notComplete, gone, `${label}: ${row}`);
-      await database(main, `DELETE FROM media_submissions; DELETE FROM community_media; DELETE FROM live_broadcasts; ${removed}`);
-    }
-  };
-  await check("no index");
+    CREATE TABLE live_broadcasts(community_id TEXT,broadcast_id TEXT,admission_state TEXT,broadcast_json TEXT);
+    CREATE TABLE live_swarm_publication_events(community_id TEXT,broadcast_id TEXT,sequence INTEGER,path TEXT)`);
+  const video = (state: string, ready: number, body: object, purpose = "public-feed", expires = 9e15) =>
+    `INSERT INTO community_media VALUES('${state}','${purpose}',${expires},${ready},'${JSON.stringify(body)}');`;
+  const live = (id: string, state: string, body: object) => `INSERT INTO live_broadcasts VALUES('c','${id}','${state}','${JSON.stringify(body)}');
+    INSERT INTO live_swarm_publication_events VALUES('c','${id}',1,'init.m4s'),('c','${id}',2,'live.m3u8');`;
+  // Nothing of these has to be there.
+  await database(main, `INSERT INTO media_submissions VALUES('staging/open','uploading'); INSERT INTO media_stems VALUES(NULL,'reserved');
+    ${video("expired", old, {}, "public-feed", old)} ${video("ready", old, { renditionKey: "video/old" })}
+    ${video("ready", Date.now(), { renditionKey: "video/review-over" }, "private-review", old)}
+    ${video("publishing", 0, { sourceKey: "video/just-removed" })}
+    ${live("over", "ended", { replayUntilMs: old })} ${live("lost", "ended", { replayUntilMs: later, replayLostAtMs: 1 })}
+    ${live("unseen", "preparing", { replayUntilMs: later })}`);
+  assert.deepEqual((await attempt()).notComplete, [], "no index, and nothing that needs one");
   await put(folder, { "state/data/objects/media/blobs/0a": "song" });
-  assert.deepEqual((await attempt()).notComplete, gone, "files that nothing names");
+  assert.deepEqual((await attempt()).notComplete, [noIndex], "files that nothing names");
   await rm(join(folder, "state/data/objects"), { recursive: true });
+
+  await database(main, `INSERT INTO media_submissions VALUES('song/a','sealed'),('song/b','sealed'); INSERT INTO media_stems VALUES('stem/a','sealed');
+    ${video("queued", 0, { sourceKey: "video/queued" })} ${video("publishing", 0, { sourceKey: "video/source", renditionKey: "video/publishing" })}
+    ${video("ready", Date.now(), { renditionKey: "video/new" })} ${video("ready", old, { renditionKey: "video/dance", danceIntent: "new_choreography" })}
+    ${video("ready", old, { renditionKey: "video/review" }, "private-review")}
+    ${live("replay", "ended", { replayUntilMs: later })} ${live("now", "live", { replayUntilMs: later })}`);
+  const keys = ["song/a", "song/b", "stem/a", "video/queued", "video/publishing", "video/new", "video/dance", "video/review"];
+  const lives = ["live/c/broadcast/replay", "live/c/broadcast/now"], all = [...keys, ...lives].sort();
+  const missing = async () => {
+    const { notComplete } = await attempt();
+    assert(notComplete.every(row => row.object === noIndex.object || row.reason === "the site's index of media does not name it"));
+    return notComplete.map(row => row.object).sort();
+  };
+  assert.deepEqual(await missing(), [...all, noIndex.object].sort(), "no index");
+  // What the site writes into a new index by itself, soon after a start.
   const index = "state/data/objects/miniflare-R2BucketObject/index.sqlite";
-  await database(index, "CREATE TABLE _mf_objects(blob_id TEXT,key TEXT,size INTEGER)");
-  await check("a new, empty index");
+  const store = (key: string) => `INSERT INTO _mf_objects VALUES(NULL,'${key}',0);`;
+  await database(index, `CREATE TABLE _mf_objects(blob_id TEXT,key TEXT,size INTEGER); ${store("public-checked-state/v1/c.json")} ${store("public-ipfs/one")}`);
+  assert.deepEqual(await missing(), all, "a new index that the site has filled");
+  await database(index, store("song/b"));
+  assert.deepEqual(await missing(), all.filter(key => key !== "song/b"), "a song that was uploaded since");
+  await database(index, [...keys.filter(key => key !== "song/b"), ...lives.map(folder => `${folder}/swarm-version/00000001/init.m4s`)].map(store).join(""));
+  assert.deepEqual(await missing(), [...lives].sort(), "a Live without all its files");
+  await database(index, lives.map(folder => store(`${folder}/swarm-version/00000002/live.m3u8`)).join(""));
+  assert.deepEqual(await missing(), [], "all of it is there");
   assert.deepEqual((await readdir(join(folder, "state"))).filter(name => name.startsWith("copy-work")), []);
 });
 
