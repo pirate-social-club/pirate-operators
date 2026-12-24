@@ -7,6 +7,7 @@ import { dirname, join } from "node:path";
 import { canonical, hashText } from "../packages/community/common.ts";
 import { preparePin } from "../packages/community/ipfs.ts";
 import { acquireOperation, processIdentity, privateDirectory } from "../deploy/linux/backend-state.ts";
+import { KeyServiceRefused } from "../deploy/linux/key-service-refusal.ts";
 import { createManagedKeyClient, startManagedKeyAgent } from "../deploy/linux/managed-key-channel.ts";
 import { canonicalDigest, signRecord, verifyRecord, type SignedRecord, type TrustAnchor } from "../deploy/linux/installed-records.ts";
 import type { Web2BootstrapRelease, FullRelease } from "../deploy/linux/installed-release.ts";
@@ -346,7 +347,8 @@ test("managed key channel signs the two install authorities and authenticates re
   async function denied(body: unknown, witness?: `0x${string}`) {
     const signed = async () => (await readdir(join(custody.root, "handoff"))).filter(name => name.startsWith("web2-signed-")).sort();
     const before = await signed();
-    await assert.rejects(submit(body, witness), /key_channel_incomplete/);
+    // With the code of the refusal, or without an answer if it has none of ours.
+    await assert.rejects(submit(body, witness), (error: Error) => error instanceof KeyServiceRefused || error.message === "key_channel_incomplete");
     assert.deepEqual(await signed(), before);
   }
   const authorize = async (draft: typeof base) => {

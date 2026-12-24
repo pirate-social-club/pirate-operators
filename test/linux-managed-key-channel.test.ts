@@ -704,8 +704,11 @@ test("the attachment request reveals no key and accepts no other form", { timeou
     schema: "pirate.managed-key-attachment/1", installationId: f.installationId,
     issuerDigest: hash(Buffer.from(f.trust.spki, "base64")),
   });
-  for (const changes of [{ ref: "master" }, { generation: 2 }, { body: {} }])
-    assert.equal(await sendRawPacket(f.socket, request(changes)), null);
+  for (const changes of [{ ref: "master" }, { generation: 2 }, { body: {} }]) {
+    const other = await sendRawPacket(f.socket, request(changes));
+    assert.deepEqual(other?.refused, { code: "key_agent_request_denied", status: 409 });
+    assert.equal(other?.value, undefined);
+  }
 });
 
 // Ways a stop could go wrong, each covered below or in web2-host-agent.test.ts:
