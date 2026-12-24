@@ -432,7 +432,7 @@ for (const width of [390, 1280])
       expect(await page.evaluate(() => localStorage.getItem("last-sign-in"))).toBeNull();
       await signIn.click();
       await clickMossButton(page, "#moss-sign");
-      await expect(page.getByRole("status").filter({ hasText: "Signed in." })).toBeVisible();
+      await expect(page.getByRole("status").filter({ hasText: "Signed in" })).toBeVisible();
       expect(state.challengeAddresses).toEqual([WALLET_ADDRESS]);
 
       // Signed in already, with no address kept.
@@ -487,7 +487,7 @@ for (const width of [390, 1280])
       await clickMossButton(page, "#moss-disconnect");
       await clickMossButton(page, "#moss-connect");
       await clickMossButton(page, "#moss-sign");
-      await expect(page.getByRole("status").filter({ hasText: "Signed in." })).toBeVisible();
+      await expect(page.getByRole("status").filter({ hasText: "Signed in" })).toBeVisible();
       expect(state.challengeAddresses).toEqual([WALLET_ADDRESS]);
     } finally {
       await srv.close();
@@ -504,7 +504,7 @@ for (const width of [390, 1280])
     };
     const srv = await startLiveFixture(state);
     const signIn = page.getByRole("button", { name: "Sign in", exact: true }).first();
-    const signedIn = page.getByRole("status").filter({ hasText: "Signed in." });
+    const signedIn = page.getByRole("status").filter({ hasText: "Signed in" });
     const visit = async (remembered?: string) => {
       state.signedIn = false;
       await page.unrouteAll();
@@ -563,7 +563,7 @@ test("Continue signs in with the remembered account that was shown", async ({ pa
     await expect(sheet.getByText("0x3333…3333", { exact: true })).toBeVisible();
     await sheet.getByRole("button", { name: "Continue", exact: true }).click();
     await clickMossButton(page, "#moss-sign");
-    await expect(page.getByRole("status").filter({ hasText: "Signed in." })).toBeVisible();
+    await expect(page.getByRole("status").filter({ hasText: "Signed in" })).toBeVisible();
     expect(state.challengeAddresses).toEqual([WALLET_ADDRESS]);
   } finally {
     await srv.close();

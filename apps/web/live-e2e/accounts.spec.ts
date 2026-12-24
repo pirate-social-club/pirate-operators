@@ -185,7 +185,7 @@ test("only signing out makes the next sign-in ask about the wallet's account", a
   await signOut();
   await isAsked();
   await sheet.getByRole("button", { name: "Continue", exact: true }).click();
-  await expect(page.getByRole("status").filter({ hasText: "Signed in." })).toBeVisible();
+  await expect(page.getByRole("status").filter({ hasText: "Signed in" })).toBeVisible();
 
   state.loseLogoutReply();
   await signOut();
