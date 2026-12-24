@@ -36,12 +36,12 @@ async function preview(
   active: NonNullable<LiveBroadcastPorts["active"]>,
   resume: NonNullable<LiveBroadcastPorts["resume"]> = unavailable,
   checkCapture?: LiveBroadcastPorts["checkCapture"],
+  openPreview: LiveBroadcastPorts["openPreview"] = async () => ({ getTracks: () => [], getAudioTracks: () => [] }) as unknown as MediaStream,
 ) {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   const host = document.body.appendChild(document.createElement("div"));
   const ports: LiveBroadcastPorts = {
-    active, resume, checkCapture,
-    openPreview: async () => ({ getTracks: () => [], getAudioTracks: () => [] }) as unknown as MediaStream,
+    active, resume, checkCapture, openPreview,
     createSetup: unavailable, goLive: unavailable, readBroadcast: unavailable,
     endBroadcast: unavailable, uploadFile: unavailable, startCapture: unavailable,
   };
@@ -75,6 +75,10 @@ test("expiry during a rejected resume restores a usable Go live form", async () 
   const title = ui.title()!;
   title.value = "Next session";
   title.dispatchEvent(new Event("input", { bubbles: true }));
+  await advance();
+  // The camera of the live that ended is off until this one has a title.
+  expect(ui.host.querySelector("video")).toBeNull();
+  ui.button("Continue")!.click();
   await advance();
   expect(ui.button("Go live")?.disabled).toBe(false);
   await advance(6_000);
@@ -164,22 +168,55 @@ test("a rejected resume replaces a scheduled poll with one fresh check", async (
   expect(active).toHaveBeenCalledTimes(3);
 });
 
-test("a failed new start discovers an existing host despite a late empty first read", async () => {
+test("a failed new start discovers an existing host despite a late empty read", async () => {
   let finish!: (value: null) => void;
-  const initial = new Promise<null>(resolve => { finish = resolve; });
+  const second = new Promise<null>(resolve => { finish = resolve; });
   const active = vi.fn<() => Promise<ActiveLiveHost | null>>()
-    .mockReturnValueOnce(initial).mockResolvedValue(interrupted);
+    .mockRejectedValueOnce(new Error("offline")).mockReturnValueOnce(second).mockResolvedValue(interrupted);
   const ui = await preview(active);
   const title = ui.title()!;
   title.value = "Next session";
   title.dispatchEvent(new Event("input", { bubbles: true }));
   await advance();
+  ui.button("Continue")!.click();
+  await advance(2_000);
   ui.button("Go live")!.click();
   await advance();
   expect(ui.button("Resume live")?.disabled).toBe(false);
   finish(null);
   await advance();
   expect(ui.button("Resume live")?.disabled).toBe(false);
+});
+
+test("the title comes before the camera, and a live to go back to needs neither", async () => {
+  let answer!: (value: ActiveLiveHost | null) => void;
+  const openPreview = vi.fn<LiveBroadcastPorts["openPreview"]>(async () =>
+    fakeStream([new FakeTrack("video", "front"), new FakeTrack("audio", "mic")]));
+  const open = async () => preview(() => new Promise(resolve => { answer = resolve; }), unavailable, undefined, openPreview);
+  const ui = await open();
+  // Whether there is a live to go back to is not known yet.
+  expect(ui.title()).toBeNull();
+  answer(null);
+  await advance();
+  expect(ui.button("Continue")?.disabled).toBe(true);
+  const title = ui.title()!;
+  title.value = "Next session";
+  title.dispatchEvent(new Event("input", { bubbles: true }));
+  await advance();
+  expect(openPreview).not.toHaveBeenCalled();
+  ui.button("Continue")!.click();
+  await advance();
+  expect(openPreview).toHaveBeenCalledTimes(1);
+  expect(ui.title()).toBeNull();
+  expect(ui.host.textContent).toContain("Next session");
+  unmount();
+
+  const back = await open();
+  answer(interrupted);
+  await advance();
+  expect(back.title()).toBeNull();
+  expect(openPreview).toHaveBeenCalledTimes(2);
+  expect(back.button("Resume live")?.disabled).toBe(false);
 });
 
 class FakeTrack extends EventTarget {
@@ -303,10 +340,14 @@ async function mountMobileLive(overrides: Partial<LiveBroadcastPorts> = {}, init
   dispose = render(() => <><LiveBroadcastFlow initialSetup={initialSetup} ports={ports} onClose={() => {}} /><Toaster /></>, host);
   await advance();
 
-  const title = host.querySelector<HTMLInputElement>('input[aria-label="Live title"]')!;
-  title.value = "Mobile live";
-  title.dispatchEvent(new Event("input", { bubbles: true }));
-  await advance();
+  if (!initialSetup) {
+    const title = host.querySelector<HTMLInputElement>('input[aria-label="Live title"]')!;
+    title.value = "Mobile live";
+    title.dispatchEvent(new Event("input", { bubbles: true }));
+    await advance();
+    [...host.querySelectorAll("button")].find(b => b.textContent?.trim() === "Continue")!.click();
+    await advance();
+  }
   await beforeStart?.(host);
   const goLiveButton = [...host.querySelectorAll("button")].find(b => b.textContent?.trim() === "Go live")!;
   goLiveButton.click();
@@ -1059,6 +1100,8 @@ test("only closing live.m3u8 unacknowledged ends with incomplete notice for ordi
       const title = host.querySelector<HTMLInputElement>('input[aria-label="Live title"]')!;
       title.value = sampleSetup.title;
       title.dispatchEvent(new Event("input", { bubbles: true }));
+      await advance();
+      [...host.querySelectorAll("button")].find(b => b.textContent?.trim() === "Continue")!.click();
       await advance();
     }
     const startLabel = mode === "resumeHost" ? "Resume live" : "Go live";
