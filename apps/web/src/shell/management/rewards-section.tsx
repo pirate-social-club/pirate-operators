@@ -192,7 +192,6 @@ const winnerStatus: Record<WinnerStatus, { label: string; class: string }> = {
   ready: { label: "Ready", class: "text-primary" },
   paying: { label: "Paying", class: "text-muted-foreground" },
   unclaimed: { label: "Not claimed yet", class: "text-muted-foreground" },
-  on_hold: { label: "Can’t claim", class: "text-warning" },
   paid: { label: "Paid", class: "text-success" },
   expired: { label: "Expired", class: "text-muted-foreground" },
 };
@@ -260,11 +259,6 @@ export function RewardWinners(props: {
       </ul>
       <Show when={props.blocked}>
         <p class="text-sm text-muted-foreground">Finish the other payment first.</p>
-      </Show>
-      <Show when={props.task.winners.some((winner) => winner.status === "on_hold")}>
-        <p class="text-sm text-muted-foreground">
-          Can’t claim: their palm is linked to another account.
-        </p>
       </Show>
       <Show when={!props.task.oneAtATime && (payable() || paying())}>
         <PageActions>

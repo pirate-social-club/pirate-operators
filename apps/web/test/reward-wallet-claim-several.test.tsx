@@ -29,7 +29,7 @@ import { LiveRewardWallet } from "../src/live/rewards.tsx";
 const accountId = "11111111-1111-4111-8111-111111111111";
 const token = `0x${"33".repeat(20)}`;
 const songs = ["Harbor Lights", "Night Ferry", "Midnight Waves"];
-type Answer = "accepted" | "lapsed" | "other-wallet" | "refused" | "lost" | "lost-but-arrived" | "hangs" | "hangs-but-arrived" | "scan" | "conflict";
+type Answer = "accepted" | "lapsed" | "other-wallet" | "refused" | "lost" | "lost-but-arrived" | "hangs" | "hangs-but-arrived" | "scan";
 
 let dispose: (() => void) | undefined;
 beforeEach(() => history.replaceState(null, "", "/wallet"));
@@ -87,10 +87,6 @@ function community(answers: Answer[], claimBy: number | null = null) {
         if (answer === "hangs-but-arrived") status[index] = "accepted";
         return new Promise(() => {});
       }
-      if (answer === "conflict") {
-        status.fill("subject_conflict");
-        return { outcome: "subject_conflict", credit: credit(index) };
-      }
       if (answer !== "lost") status[index] = "accepted";
       if (answer.startsWith("lost")) throw new TypeError("Failed to fetch");
       return { outcome: "accepted", credit: credit(index) };
@@ -144,8 +140,6 @@ test.each<[string, Answer[], number[], ReturnType<typeof page>]>([
   // The account scanned with its first wallet: nothing here can be claimed.
   ["two, and the account's wallet has changed", ["other-wallet", "other-wallet"], [0],
     { card: "$3.00", rows: [], says: "This account’s prizes belong to its first wallet." }],
-  ["two on a palm that is used elsewhere", ["conflict", "accepted"], [0],
-    { card: null, rows: ["Harbor LightsCan’t claim$1.00", "Night FerryCan’t claim$2.00"], says: null }],
 ])("%s: each is asked for once, and the page says what is known", async (_label, answers, asked, shown) => {
   const server = community(answers);
   const host = await open(server.data);

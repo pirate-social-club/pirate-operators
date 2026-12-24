@@ -122,17 +122,11 @@ const expiredCredit: RewardCredit = {
   claim: { status: "expired", payout_status: "awaiting_payment" },
 };
 
-const conflictedCredit: RewardCredit = {
-  ...unclaimedCredit,
-  claim: { status: "subject_conflict", payout_status: "awaiting_payment" },
-};
-
 /** Every row that Activity can have. */
 const activityCredits: RewardCredit[] = ([
   ["Harbor Lights", "5000000000000000000", 9, { status: "accepted", payout_status: "sending" }],
   ["Night Ferry", "2000000000000000000", 8, { status: "accepted", payout_status: "awaiting_payment" }],
   ["Midnight Waves", "1000000000000000000", 7, { status: "accepted", payout_status: "unconfirmed" }],
-  ["Harbor Lights", "5000000000000000000", 6, { status: "subject_conflict", payout_status: "awaiting_payment" }],
   [null, "5000000000000000000", 5, { status: "accepted", payout_status: "confirmed" }],
   ["Midnight Waves", "500000000000000", 4, { status: "accepted", payout_status: "confirmed" }],
   ["Harbor Lights", "5000000000000000000", 3, { status: "expired", payout_status: "awaiting_payment" }],
@@ -183,20 +177,6 @@ const claimableCredits: RewardCredit[] = [
     paid_atomic: "1250000000000000000",
     claim: { status: "accepted", payout_status: "confirmed" },
     payment_id: "pay-story-1",
-  },
-  {
-    credit_id: "credit-story-conflict",
-    offer_id: "offer-settled-4",
-    song_title: "Night Ferry",
-    won_at: Date.UTC(2026, 9, 7, 18, 0, 0),
-    account_id: accountId,
-    chain_id: 6343,
-    token_address: token,
-    token_decimals: 18,
-    amount_atomic: "1000000000000000000",
-    paid_atomic: "0",
-    claim: { status: "subject_conflict", payout_status: "awaiting_payment" },
-    payment_id: null,
   },
 ];
 
@@ -310,15 +290,12 @@ export function createWalletStoryData(scenario: WalletStoryScenario): RewardsDat
       scenario === "verify-claim"
         ? async () => pendingVerificationIntent
         : scenario === "claim-conflict"
-          ? async () => {
-              currentCredit = conflictedCredit;
-              return {
-                intent_id: pendingVerificationIntent.intent_id,
-                state: "subject_conflict" as const,
-                expires_at: pendingVerificationIntent.expires_at,
-                launch_url: null,
-              };
-            }
+          ? async () => ({
+              intent_id: pendingVerificationIntent.intent_id,
+              state: "subject_conflict" as const,
+              expires_at: pendingVerificationIntent.expires_at,
+              launch_url: null,
+            })
           : unavailable,
     operator: unavailable,
     operation: unavailable,

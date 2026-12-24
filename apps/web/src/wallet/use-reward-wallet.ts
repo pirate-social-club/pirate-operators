@@ -838,9 +838,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     history.replaceState(null, "", "/wallet");
     await refreshWallet(() => currentVerification(serial));
     if (!currentVerification(serial)) return;
-    if (outcome.outcome === "subject_conflict")
-      setLocalizedNotice("cannotClaimLine");
-    else if (outcome.outcome === "expired")
+    if (outcome.outcome === "subject_conflict" || outcome.outcome === "expired")
       setLocalizedNotice("rewardUnavailable");
   }
   /** Claims one prize. Its state is read again before anything is said about it. */
