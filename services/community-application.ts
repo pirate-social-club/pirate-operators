@@ -2456,6 +2456,7 @@ async function communityFetchBusiness(
       paidStart = {
         owner,
         ...(reader.confirm ? { confirm: reader.confirm.bind(reader) } : {}),
+        ...(reader.unpaid ? { unpaid: reader.unpaid.bind(reader) } : {}),
         ...(reader.canOffer ? { canOffer: reader.canOffer.bind(reader) } : {}),
         async read(binding) {
           const purchase = await reader.read(binding);
