@@ -71,6 +71,8 @@ export async function learningRequest<T>(
     csrf: string;
     body?: unknown;
     signal?: AbortSignal;
+    /** A page's own first read, sent without asking for the session around it. */
+    opening?: boolean;
   },
 ): Promise<T> {
   if (!path.startsWith("/api/") || path.startsWith("//"))
@@ -123,8 +125,11 @@ export async function learningRequest<T>(
   // Existing MOSS session, never central auth. The post-read check prevents a
   // response from another account being installed after a cross-tab sign-in.
   // The server still owns authorization; this is a presentation lifetime fence.
+  // The first read of a page needs neither: the page was opened for the account
+  // the app has just read, and the server refuses a changed one by itself.
+  const opening = options.opening === true && method === "GET";
   try {
-    await requireCurrentAccount();
+    if (!opening) await requireCurrentAccount();
   } catch (error) {
     throw uncertain(error, "before_dispatch");
   }
@@ -195,7 +200,7 @@ export async function learningRequest<T>(
     });
   }
   try {
-    await requireCurrentAccount();
+    if (!opening) await requireCurrentAccount();
   } catch (error) {
     // A successful endpoint response followed by a 401/409 session check is
     // post-dispatch uncertainty, never evidence that the endpoint refused work.

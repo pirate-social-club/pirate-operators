@@ -42,6 +42,9 @@ export type LiveConfirmation =
 export interface LiveStartAdmission {
   canOffer?(binding: Readonly<Binding>, order: Readonly<Order>): Promise<boolean>;
   confirm?(binding: Readonly<Binding>, order: string, actor: string, accountId: string): Promise<LiveConfirmation | null>;
+  /** Which of these orders both providers know to be unpaid, asked all at once.
+   * An order that is missing from the answer is unknown and needs confirm. */
+  unpaid?(orders: readonly Pick<Order, "order" | "payer">[]): Promise<ReadonlySet<string>>;
   readonly owner: string;
   read(binding: Readonly<Binding>): Promise<Purchase | null>;
 }
