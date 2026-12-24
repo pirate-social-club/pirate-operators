@@ -1,0 +1,87 @@
+name: probe-audit-small-3
+on:
+  push:
+    branches: ["probe/audit-small-3-*"]
+permissions:
+  contents: read
+jobs:
+  root:
+    strategy:
+      fail-fast: false
+      matrix:
+        tests:
+          - test/community-copy.test.ts test/community-return-names.test.ts
+          - test/community-return.test.ts test/community-return-posting.test.ts test/community-return-server.test.ts
+          - test/web2-host-setup*.test.ts
+          - test/web2-live-writer-beside-site.test.ts test/managed-worker-bundle-pins.test.ts test/video-capacity.test.ts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - uses: actions/setup-node@v4
+        with: { node-version: "24" }
+      - uses: foundry-rs/foundry-toolchain@v1
+        with: { version: v1.9.0 }
+      - run: |
+          npm ci --ignore-scripts & a=$!
+          npm ci --ignore-scripts --prefix apps/web & b=$!
+          npm ci --ignore-scripts --prefix apps/community-wizard & c=$!
+          wait $a; wait $b; wait $c
+          forge build & a=$!
+          npm run build --prefix apps/community-wizard & b=$!
+          wait $a; wait $b
+          harness/ci/install-caddy.sh
+          sudo apt-get update -q
+          sudo apt-get install -qy ffmpeg
+      - env:
+          TEST_SHARD: 1/1
+        run: |
+          sudo --preserve-env=PATH,HOME,TEST_SHARD,PIRATE_CADDY_BINARY,PIRATE_CADDY_SHA256 unshare --net bash -c '
+            set -euo pipefail
+            ip link set lo up
+            TMPDIR="$(mktemp -d)"
+            PIRATE_TEST_RUN_PARENT="$(mktemp -d /run/pirate-root-tests.XXXXXXXX)"
+            export TMPDIR PIRATE_TEST_RUN_PARENT
+            node --require=./harness/ci/miniflare-sync-wait.cjs --test --test-concurrency=2 ${{ matrix.tests }}
+          '
+  writer:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get update -q
+          sudo NEEDRESTART_SUSPEND=1 apt-get install -qy bubblewrap nftables
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          harness/ci/install-caddy.sh
+          mkdir "$RUNNER_TEMP/tools"
+          curl -fsSL https://nodejs.org/dist/v24.18.1/node-v24.18.1-linux-x64.tar.xz | tar -xJ -C "$RUNNER_TEMP/tools" --strip-components=2 node-v24.18.1-linux-x64/bin/node
+          curl -fsSL -o "$RUNNER_TEMP/tools/bee" https://github.com/ethersphere/bee/releases/download/v2.8.5/bee-linux-amd64
+          chmod +x "$RUNNER_TEMP/tools/bee"
+      - run: deploy/bee-writer/run-installer-offline.sh "$RUNNER_TEMP/tools/node" "$PIRATE_CADDY_BINARY" "$RUNNER_TEMP/tools/bee"
+  notifications:
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: ["", "82f3cbde911eb3a609d8b5c26a91ede2aaa27e4e"]
+        part: [1, 2]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: "${{ matrix.ref }}" }
+      - uses: actions/setup-node@v4
+        with: { node-version: "24" }
+      - run: |
+          npm ci --ignore-scripts & a=$!
+          npm ci --ignore-scripts --prefix apps/web & b=$!
+          wait $a; wait $b
+      - working-directory: apps/web
+        run: |
+          npx playwright install --with-deps chromium
+          npm run build:live
+      - working-directory: apps/web
+        run: npx playwright test --config playwright.live.config.ts notifications -g "new rows are marked" --repeat-each=60 --retries=0 --reporter=line
+      - if: failure()
+        run: find apps/web/test-results -name error-context.md | head -3 | xargs -r tail -n +1
