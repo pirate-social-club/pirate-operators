@@ -29,14 +29,14 @@ test("setup requires a verified community speech key, recovers a lost reply acro
     await expect(heading("Name your community")).toBeVisible();
     await page.getByLabel("Community name").fill(f.communityName);
     await page.getByRole("button", { name: "Continue", exact: true }).click();
-    // Storage has no embedded speech section; saving Filebase advances to Addresses.
+    // Storage has no embedded speech section; saving Filebase advances to Domains.
     await expect(heading("Connect storage")).toBeVisible();
     await expect(page.getByLabel("ElevenLabs key")).toHaveCount(0);
     f.filebase.accepted.set("token-alpha", 3);
     await page.getByLabel("Filebase key").fill("token-alpha");
     await page.getByRole("button", { name: "Save", exact: true }).click();
 
-    await page.getByRole("button", { name: "Add domain", exact: true }).click();
+    await page.getByRole("button", { name: "Add Web2 domain", exact: true }).click();
     await page.getByLabel("Domain").fill(f.communityHostname);
     await page.getByRole("button", { name: "Continue", exact: true }).click();
     await expect(heading("Connect your domain")).toBeVisible();
@@ -44,13 +44,13 @@ test("setup requires a verified community speech key, recovers a lost reply acro
     f.dnsAnswers.txt.set(challenge.txtName, [challenge.value]);
     f.dnsAnswers.a.set(f.communityHostname, ["203.0.113.10"]);
     await page.getByRole("button", { name: "Check", exact: true }).click();
-    await expect(heading("Addresses")).toBeVisible();
+    await expect(heading("Domains")).toBeVisible();
     await page.getByRole("button", { name: "Continue", exact: true }).click();
 
     // Required Speech step: five steps in nav, Speech is current, masked required input.
     await expect(heading("Connect speech")).toBeVisible();
     const steps = page.getByRole("navigation", { name: "Setup steps" });
-    await expect(steps.getByRole("listitem")).toHaveText([/^Name$/, /^Storage$/, /^Addresses$/, /^4Speech$/, /^5Approve$/]);
+    await expect(steps.getByRole("listitem")).toHaveText([/^Name$/, /^Storage$/, /^Domains$/, /^4Speech$/, /^5Approve$/]);
     const key = page.getByLabel("ElevenLabs key");
     await expect(key).toHaveAttribute("type", "password");
     await expect(key).toHaveAttribute("required", "");
@@ -85,7 +85,7 @@ test("setup requires a verified community speech key, recovers a lost reply acro
       await expect(page.getByText("That doesn’t look like an ElevenLabs key. Copy it again.", { exact: true })).toBeVisible();
       await expect(page.locator('[data-error-code="speech_credential_key_invalid"]')).toBeVisible();
       await expect(save).toBeDisabled();
-      await expect(key).toHaveValue("");
+      await expect(key).toHaveValue("invalid fixture");
       expect(await page.evaluate(() => sessionStorage.getItem("pirate.web2-speech-save-request"))).toBeNull();
       expect((await page.content()).includes("invalid fixture")).toBe(false);
     } finally {
@@ -119,7 +119,8 @@ test("setup requires a verified community speech key, recovers a lost reply acro
     f.elevenlabs.refusals.set("sk_fixture_speech_restricted", (path) =>
       path.startsWith("/v1/speech-to-text") ? elevenLabsRefusal(401, "quota_exceeded") : undefined,
     );
-    await key.fill("sk_fixture_speech_restricted");
+    // The same key is saved again after its permissions are turned on.
+    await expect(key).toHaveValue("sk_fixture_speech_restricted");
     await page.getByRole("button", { name: "Save", exact: true }).click();
     await expect(page.getByText("Your ElevenLabs account is out of credits.", { exact: true })).toBeVisible();
     expect((await f.state()).speechCredential).toEqual({ state: "empty" });
@@ -194,7 +195,7 @@ test("setup requires a verified community speech key, recovers a lost reply acro
     // Navigating back and returning drops any abandoned draft.
     await page.getByLabel("ElevenLabs key").fill("sk_fixture_speech_abandoned");
     await page.getByRole("button", { name: "Back", exact: true }).click();
-    await expect(heading("Addresses")).toBeVisible();
+    await expect(heading("Domains")).toBeVisible();
     await page.getByRole("button", { name: "Continue", exact: true }).click();
     await expect(heading("Connect your wallet")).toBeVisible();
     await steps.getByRole("button", { name: "Speech", exact: true }).click();

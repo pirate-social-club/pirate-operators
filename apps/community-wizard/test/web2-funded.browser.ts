@@ -287,7 +287,7 @@ test("funded enrollment observes registration and top-up to completion without a
     await replyWith("topup", (ops) => ops.slice(0, -1));
     await page.reload();
     await expect(heading("Setup stopped")).toBeVisible();
-    await expect(page.locator("[data-reason]")).toHaveAttribute("data-reason", "Funding did not reach every recipient.");
+    await expect(page.locator("[data-reason]")).toHaveAttribute("data-reason", "Network fees didn’t arrive.");
     expect(posts("topup")).toBe(topupPosts + 1);
     await quietFor(4000);
     await page.getByRole("button", { name: "Try again", exact: true }).click();

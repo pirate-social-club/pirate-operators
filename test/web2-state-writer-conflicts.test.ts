@@ -212,7 +212,7 @@ test("a failed container read stops with its own reason, and two pages can check
     act = await browser(t, wizard.setup);
   assert.deepEqual(await act("signing-preflight", opener), {
     code: "web2_state_writer_check_unavailable",
-    detail: "Couldn’t check the other containers on this server. Try again.",
+    detail: "Couldn’t check what else runs on this server. Try again.",
     beforeWallet: true,
   });
   fail = false;

@@ -61,6 +61,8 @@ export function NamePage(props: FieldPageProps & { error?: "empty" }) {
 export interface AddressesPageProps {
   /** The connected domain. Omit until one is connected. */
   domain?: string;
+  /** Why the domain does not lead here yet. */
+  domainStatus?: DomainStatus;
   /** The Handshake name chosen in host setup, if there is one. */
   handshakeName?: string;
   onAdd?: () => void;
@@ -72,14 +74,15 @@ export interface AddressesPageProps {
 export function AddressesPage(props: AddressesPageProps) {
   return (
     <SetupShell step="addresses">
-      <SetupHeading title="Addresses" />
+      <SetupHeading title="Domains" />
       <SetupRow
-        addLabel="Add domain"
+        addLabel="Add Web2 domain"
         icon={<IconGlobe class="size-[22px]" />}
-        label="Domain"
+        label="Web2 domain"
         onAdd={props.onAdd}
         onOpen={props.onEdit}
-        openLabel={`Change domain ${props.domain}`}
+        openLabel={`${props.domainStatus ? "Check" : "Change"} domain ${props.domain}`}
+        problem={props.domainStatus && DOMAIN_STATUSES[props.domainStatus]}
         value={props.domain}
       />
       <Show when={props.handshakeName}>
@@ -134,6 +137,9 @@ const RECORD_STATUSES: Record<DnsRecordStatus, string> = {
   changed: "Value changed",
   "points-elsewhere": "Points elsewhere",
 };
+/** What a verified domain's A record can still be. */
+export type DomainStatus = "not-found" | "points-elsewhere";
+export const DOMAIN_STATUSES: Record<DomainStatus, string> = RECORD_STATUSES;
 /** Read by RecordRow too, so a record and its card agree. */
 const recordStatusClass = (status: string) =>
   status === RECORD_STATUSES.found

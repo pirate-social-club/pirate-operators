@@ -34,7 +34,7 @@ for (const issue of ["storage", "speech", "home", "resume"] as const)
       await page.goto(f.origin + "/?setup=linux-web2");
       const button = (name: string) => page.getByRole("button", { name, exact: true });
       if (issue === "home")
-        await expect(page.getByText(/administrator to check the service home directory/)).toBeVisible();
+        await expect(page.getByText(/This server doesn’t match its signed installation/)).toBeVisible();
       else {
         const check = button(issue === "speech" ? "Check saved key" : "Check again");
         await expect(check).toBeVisible();

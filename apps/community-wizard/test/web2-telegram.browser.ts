@@ -108,7 +108,7 @@ test("installed setup requires verified speech key, then paired operator connect
     await page.getByLabel("Filebase key").fill("token-alpha");
     await page.getByRole("button", { name: "Save", exact: true }).click();
 
-    await page.getByRole("button", { name: "Add domain", exact: true }).click();
+    await page.getByRole("button", { name: "Add Web2 domain", exact: true }).click();
     await page.getByLabel("Domain").fill(f.communityHostname);
     await page.getByRole("button", { name: "Continue", exact: true }).click();
     await expect(heading("Connect your domain")).toBeVisible();
@@ -116,7 +116,7 @@ test("installed setup requires verified speech key, then paired operator connect
     f.dnsAnswers.txt.set(challenge.txtName, [challenge.value]);
     f.dnsAnswers.a.set(f.communityHostname, ["203.0.113.10"]);
     await page.getByRole("button", { name: "Check", exact: true }).click();
-    await expect(heading("Addresses")).toBeVisible();
+    await expect(heading("Domains")).toBeVisible();
     await page.getByRole("button", { name: "Continue", exact: true }).click();
 
     // Setup requires a verified community speech key before Connect your wallet.

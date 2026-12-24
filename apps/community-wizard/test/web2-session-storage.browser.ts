@@ -350,7 +350,7 @@ test.describe("Wizard session timer, expiry and live Filebase storage row", () =
       const heading = (name: string) => page.getByRole("heading", { level: 1, name, exact: true });
       await page.goto(f.origin + "/?setup=linux-web2");
       await expect(heading("Registering your community")).toBeVisible({ timeout: 15_000 });
-      await expect(page.getByText("Checking your original registration status.", { exact: true })).toBeVisible();
+      await expect(page.getByText("Checking your registration.", { exact: true })).toBeVisible();
       expect(posts.filter((a) => a === "redeem")).toHaveLength(0);
 
       releaseStatus();

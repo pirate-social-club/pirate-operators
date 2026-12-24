@@ -1107,7 +1107,7 @@ The owner does this in the browser, except where another role is named.
 
 1. On “Name your community”, enter the public name and choose Continue. An avatar and a cover are optional.
 2. In “Connect storage”, paste the Filebase token into “Filebase key” and choose Save. In Filebase it is under Access Keys, for the IPFS RPC API and this one bucket. S3 keys fail, and copying one again does not help.
-3. In Addresses, choose “Add domain”. The page shows the hostname from `choices.json` and refuses any other. Choose Continue.
+3. In Domains, choose “Add” beside “Web2 domain”. The page shows the hostname from `choices.json` and refuses any other. Choose Continue.
 4. On “Connect your domain”, copy the type, name and value of each record into your DNS provider. The A record is there from step 3. Add the TXT record exactly. Some providers add the domain to the name for you, so do not add it twice.
 5. After the TXT record is saved, and not before, the administrator checks it on the server. An early miss can be cached, so wait a minute between tries.
 
@@ -1119,7 +1119,7 @@ The owner does this in the browser, except where another role is named.
    In the recorded run it resolved in 5 seconds. Other providers can need as long as the record’s time to live, which is often 5 to 60 minutes. After 30 minutes, compare the record at the provider with the page.
 
 6. Once both records resolve, choose Check. Afterwards remove only the TXT record.
-7. When the check succeeds, the page returns to Addresses and shows your domain. Choose Continue there. In “Connect speech”, paste the ElevenLabs key and choose Save. It needs the Speech to Text, Forced Alignment and User read permissions.
+7. When the check succeeds, the page returns to Domains and shows your domain. Choose Continue there. In “Connect speech”, paste the ElevenLabs key and choose Save. It needs the Speech to Text, Forced Alignment and User read permissions.
 
    Both key checks together took 5 seconds in the recorded run. If one shows no result after 2 minutes, choose “Check again” or “Check saved key” once. Do not paste a key again before that. The storage check proves access to the pin list only. The first song proves a real upload. To replace a key once the site runs, [open the setup page again](#open-the-setup-page-again) and choose Replace on Status.
 
@@ -1834,7 +1834,7 @@ When a reply is lost, keep the original operation and look up its state. Do not 
 | “That code didn’t work” | Copy the code again from the last line of the file. Ten wrong tries lock the page for 30 minutes |
 | “Code expired” or “Too many tries” | During setup, wait for the next code as in “Open the Wizard”. Once the permanent site runs, the administrator runs [`sudo community-open`](#open-the-setup-page-again) |
 | “Setup stopped” with your progress saved | The page no longer checks. The operator runs `setup` and `prompt`. Then choose “Try again” |
-| “The network replaced a block that this installation was checked against.” | Choose “Try again” once. Then stop, keep all records and call the reviewer |
+| “The network changed while this step was checked.” | Choose “Try again” once. Then stop, keep all records and call the reviewer |
 | “The registration service needs an update” | The registration service is too old to say whether it is open. Tell the operator, who has the person who runs that service update it. Leave the page open. It continues by itself afterwards |
 | “This server is set up for a different wallet.” | Nothing was approved. Choose “Use another wallet” and connect the one under “Wallet to use” |
 | “Lost connection to your server” | Check that the tunnel is open, then choose Reload |
@@ -1851,6 +1851,7 @@ When a reply is lost, keep the original operation and look up its state. Do not 
 | The setup service ended unexpectedly, or a service does not start because something exists or is in use | Delete nothing. The permanent unit repairs an ordinary crash by itself. Read [After an unclean exit](BARE-SERVER-REFERENCE.md#after-an-unclean-exit) |
 | `recognition_provider_binding_changed` | Stop and keep the records. Do not change the binding or the profile |
 | `bootstrap_inventory_incomplete` | The list of Workers or databases was not complete, or changed while it was read. `plan` created nothing. Run it once more, and give a second refusal to the reviewer |
+| “This server doesn’t match its signed installation.” | The administrator compares `HOME` of the service with the signed value and corrects the unit, not the policy. Then choose “Try again” |
 | `web2_service_home_mismatch` | `HOME` differs from the signed value. Correct the unit, not the policy |
 | A setup command stops with a code that is not on this page | Nothing was approved by that. Give the code and the last step’s name to the reviewer |
 
