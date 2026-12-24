@@ -545,16 +545,8 @@ export function CommunityPageShell(props: CommunityPageShellProps) {
                     </Type>
                   </Show>
                   <Type class="mt-1 block truncate text-sm" variant="caption">
-                    <Show when={community().handle}>
-                      {(handle) => (
-                        <>{`@${handle().replace(/^c\//u, "").replace(/^@/u, "")}`}</>
-                      )}
-                    </Show>
                     <Show when={community().members !== undefined}>
-                      <span>
-                        {" "}
-                        · {formatCount(community().members!)} members
-                      </span>
+                      <span>{formatCount(community().members!)} members</span>
                     </Show>
                   </Type>
                 </div>
