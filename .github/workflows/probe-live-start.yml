@@ -1,0 +1,77 @@
+name: probe-live-start
+on:
+  push:
+    branches: ["probe/live-start-*"]
+permissions:
+  contents: read
+jobs:
+  run:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [types]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            apps/web/package-lock.json
+      - run: |
+          npm ci --ignore-scripts & a=$!
+          npm ci --ignore-scripts --prefix apps/web & b=$!
+          wait $a; wait $b
+      - if: matrix.part == 'server'
+        uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.9.0
+      - if: matrix.part == 'types'
+        run: |
+          bad=0
+          for c in typecheck check:ui:tokens check:ui:stories check:storybook:boards; do
+            if npm run $c; then echo "RESULT $c pass"; else echo "RESULT $c FAIL"; bad=1; fi
+          done
+          exit $bad
+        working-directory: apps/web
+      - if: matrix.part == 'tests'
+        run: npx vitest run --config test/components.vitest.config.ts $(ls test/live-*.test.tsx | grep -v live-entry) test/home-live.test.tsx
+        working-directory: apps/web
+      - if: matrix.part == 'entry'
+        run: npx vitest run --config test/components.vitest.config.ts test/live-entry.test.tsx
+        working-directory: apps/web
+      - if: matrix.part == 'stories'
+        run: |
+          (npm run build-storybook -- --output-dir "$RUNNER_TEMP/sb") & a=$!
+          npx playwright install --with-deps chromium; wait $a
+          node scripts/probe-shoot.mjs "$RUNNER_TEMP/sb" pics
+          npm run check:storybook:interactions -- "$RUNNER_TEMP/sb"
+        working-directory: apps/web
+      - if: matrix.part == 'checkout'
+        run: npm run build:live && npx playwright install --with-deps chromium && npx playwright test --config playwright.live.config.ts --no-deps live-e2e/live-checkout.spec.ts
+        working-directory: apps/web
+      - if: matrix.part == 'community'
+        run: npm run build:live && npx playwright install --with-deps chromium && npx playwright test --config playwright.live.config.ts --no-deps live-e2e/community.spec.ts -g "[Ll]ive|host|broadcast"
+        working-directory: apps/web
+      - if: matrix.part == 'demo'
+        run: |
+          (sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg) && npm run build:live && npx playwright install --with-deps chromium
+          npx playwright test --config playwright.live.config.ts --no-deps --project live-demo
+        working-directory: apps/web
+      - if: matrix.part == 'server'
+        run: |
+          forge build & a=$!
+          (npm ci --ignore-scripts --prefix apps/community-wizard && npm run build --prefix apps/community-wizard) & b=$!
+          wait $a; wait $b
+          node --test test/community-live-expired-orders.test.ts test/live-payer-session.test.ts test/community-live-paid-order.test.ts test/web2-first-minutes-live-payment.test.ts
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ${{ matrix.part }}
+          path: |
+            apps/web/pics
+            apps/web/test-results
+          if-no-files-found: ignore
