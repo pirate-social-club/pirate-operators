@@ -1238,7 +1238,7 @@ Plan and arm only now, when the owner is present for approval 2. The owner may t
    node harness/enrollment-origin-cli.ts arm-service "$REQUEST" "$REVIEW"
    ```
 
-   It took up to 142 seconds. The owner’s page shows “Waiting for registration to open” and offers approval 2 by itself within 15 seconds of arming. If there is no answer after 10 minutes, repeat the same command with the same values. It does not arm twice.
+   It took up to 142 seconds. The owner’s page shows “Waiting for registration to open” and offers approval 2 by itself within a few seconds of arming. If there is no answer after 10 minutes, repeat the same command with the same values. It does not arm twice.
 
 4. The operator observes once. `prepared` is the right answer and permits approval 2, because nothing has been sent yet.
 

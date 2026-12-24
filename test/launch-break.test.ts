@@ -57,7 +57,7 @@ const forbidden: Record<string, string> = {
 for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", "before", "after", "paste-next-day",
   "evidence-beside", "evidence-refused", "evidence-old", "evidence-added", "evidence-redeployed", "account-changed",
   "deploy-unbegun", "deploy-killed", "deploy-planless", "deploy-late", "deploy-running", "close-slow", "close-lost", "setup", "setup-interrupted", "setup-late", "setup-changed",
-  "setup-outage", "setup-offline", "setup-cut", "setup-sent", "setup-unsettled", "setup-lost-opening", "setup-no-opening", "setup-busy", "setup-given-up", "setup-planned", "setup-plan-unanswered",
+  "setup-outage", "setup-offline", "setup-cut", "setup-sent", "setup-sent-soon", "setup-unsettled", "setup-lost-opening", "setup-no-opening", "setup-busy", "setup-given-up", "setup-planned", "setup-plan-unanswered",
   "lost-preparation", "lost-registration", "lost-recognition", "lost-seal", "seal-tomorrow", "sealed-tomorrow", "paste-tomorrow", "left-key", "left-key-late", "left-key-unknown",
   "absent-registration", "absent-recognition", "absent-seal", "safe-behind", "lost-attach",
   ...Object.keys(forbidden)]) test("attended handoff / " + scenario, async t => {
@@ -266,6 +266,8 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
         if (scenario === "setup-failed") throw Error("stopped");
         if (scenario === "setup-outage" && polls < 40) return { connectionLost: true };
         if ((scenario === "setup-offline" || scenario === "setup-cut") && late && Date.now() - now < 40 * 60_000) return { connectionLost: true };
+        // The server knows the signature a few seconds before the block.
+        if (scenario === "setup-sent-soon" && polls < 15) return { state: "waiting", sent: true };
         // The owner closes the page after sending and comes back an hour later.
         if (sent && Date.now() - now < 60 * 60_000)
           return { state: "waiting", ...(scenario === "setup-sent" ? { sent: true } : {}) };
@@ -427,6 +429,8 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
           looks++;
           return { ok: true, names: { workers: workers.map(row => row.name), queues: ["jobs"], databases: [], buckets: [] }, deployed: workers };
         }
+        // The real command refuses a digest of zeros, also from the early capture.
+        if (action === "inventory") bytes32((await read(get("custody"))).profileHash);
         if (action === "inventory" && ++captures === 1) {
           if (scenario === "evidence-beside") await signatures;
           if (scenario === "evidence-refused") throw Error("refused");
@@ -631,7 +635,8 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
   }
   if (setup) assert(opened > 0 && !armed && guards.length === events.filter(x => x === "arm-service").length + (scenario === "setup-interrupted" ? 1 : 0));
   if (scenario === "close-slow") assert(events.indexOf("deploy") < events.indexOf("closed"));
-  if (scenario === "close-slow" || scenario === "close-lost" || setup && !["setup", "setup-changed", "setup-outage"].includes(scenario)) return;
+  if (scenario === "close-slow" || scenario === "close-lost" || setup && !["setup", "setup-changed", "setup-outage", "setup-sent-soon"].includes(scenario)) return;
+  // Also when it was already sent: the inclusion is read first, so closing runs beside the next steps.
   assert.deepEqual(events.filter(x => ["disarm", "observe-inclusion", "registration", "recognition", "deploy",
     "recover", "seal", "stage", "receipt", "activation", "attach-health"].includes(x)),
     ["registration", "observe-inclusion", "disarm", "observe-inclusion", "registration", ...(scenario === "absent-registration" ? ["registration"] : []),

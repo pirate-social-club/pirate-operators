@@ -219,12 +219,16 @@ export async function ensureApprovals(req: Request) {
     }
   }
   await step("approval-read-" + group, "repeat", settle, undefined, guard);
-  return async (operation: string) => {
-    const i = operations.indexOf(operation);
-    check(keys.includes(i));
+  /** One look for all operations that the next command does. */
+  return async (...wanted: string[]) => {
+    const asked = wanted.map(operation => operations.indexOf(operation));
+    check(asked.length && asked.every(i => keys.includes(i)));
     await settle();
-    const row = await (await store()).read(at(i));
-    ours(i, row);
-    check(row.value === value(i));
+    const session = await store();
+    for (const i of asked) {
+      const row = await session.read(at(i));
+      ours(i, row);
+      check(row.value === value(i));
+    }
   };
 }

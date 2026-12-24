@@ -68,6 +68,7 @@ import {
   ACTIVATION_OBSERVE_MS,
   ACTIVATION_SAFE_BLOCK_BUDGET_MS,
   POSTING_WALLET_POLL_MS,
+  OPERATOR_STEP_POLL_MS,
   PUBLISHING_DELIVERY_POLL_MS,
   classifyObserveFailure,
   isActivationPendingError,
@@ -2034,7 +2035,8 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     };
     const timer = window.setInterval(() => {
       if (!reading) void read();
-    }, waiting === "posting-wallet" ? POSTING_WALLET_POLL_MS : PUBLISHING_DELIVERY_POLL_MS);
+    }, waiting === "posting-wallet" ? POSTING_WALLET_POLL_MS :
+      waiting === "approval" ? PUBLISHING_DELIVERY_POLL_MS : OPERATOR_STEP_POLL_MS);
     // A read from before the computer slept may never answer, so do not wait for it.
     const onVisible = () => {
       if (document.visibilityState === "visible") void read();

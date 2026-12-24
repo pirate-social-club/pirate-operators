@@ -362,7 +362,7 @@ export async function createWeb2BootstrapInstallation(
           "original_web2_runtime_unavailable",
           503,
         );
-        const scope = createInstalledArtifactVerificationScope();
+        const scope = observingScope();
         insist(
           await binder.retained(undefined, undefined, scope),
           "original_web2_runtime_unavailable",
@@ -404,7 +404,7 @@ export async function createWeb2BootstrapInstallation(
           "original_web2_runtime_unavailable",
           503,
         );
-        const scope = createInstalledArtifactVerificationScope();
+        const scope = observingScope();
         insist(
           await binder.retained(
             undefined,

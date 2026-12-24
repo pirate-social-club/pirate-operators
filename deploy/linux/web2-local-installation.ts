@@ -2285,7 +2285,9 @@ export async function createWeb2Installation(
             "web2_activation_companion_changed",
             409,
           );
-        const after = await current();
+        // The host only: observation() below makes the full check once more
+        // before anything is recorded.
+        const after = await here();
         for (const row of after.resources) {
           insist(
             row.actual !== null &&

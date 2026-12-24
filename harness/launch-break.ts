@@ -28,6 +28,9 @@ const sections: Record<string, string> = {
   "attach-health": "Attach and check health",
 };
 
+/** How long a signed registration may take to its block before the service is closed without it. */
+const SENT_MS = 20_000;
+
 export async function runBreak(file: string, pin: string, ports: Ports, lookFile: string, lookPin: string,
   { checkOnly = false, rightsPin = pin, opened }: { checkOnly?: boolean; rightsPin?: string; opened?: RegistrationWindow } = {}) {
   let folder: string | undefined, window: RegistrationWindow | undefined = opened;
@@ -115,7 +118,7 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
     let early: ReturnType<typeof earlyEvidence> = Promise.resolve(null);
     try {
     await step("registration", "repeat", async () => {
-      for (let n = 0, answered = false; ; n++) {
+      for (let n = 0, answered = false, sentAtMs = 0; ; n++) {
         if (n % 60 === 0 && !answered) io.notice("Registration may be open. " + closeRegistration);
         const current = await io.host(plan, "registration");
         if (current.state === "consumed") {
@@ -124,15 +127,19 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
           return;
         }
         check(current.state === "waiting");
-        // A signed registration needs no key any more, so close now and keep
-        // waiting for its result. The same after the deadline, if one was sent.
-        if (!answered && (current.sent === true || service.due() || await service.closed())) {
+        // A signed registration needs no key any more. It is in a block within
+        // seconds, and the inclusion is then read while the service is still
+        // open, so that closing runs beside the next steps. If the block takes
+        // longer, close now and keep waiting for the result. The same after the
+        // deadline, if one was sent.
+        if (current.sent === true) sentAtMs ||= Date.now();
+        if (!answered && (sentAtMs && Date.now() - sentAtMs >= SENT_MS || service.due() || await service.closed())) {
           await close();
           if (!await service.sent()) throw new CommunityError("setup_window_elapsed", 409);
           answered = true;
           io.notice("The registration was sent. Waiting for its result. The owner keeps the setup page open, or opens it again.");
         }
-        await io.wait(3000);
+        await io.wait(sentAtMs && !answered ? 1000 : 3000);
       }
     }, evidence(path("transaction")));
     // From here every way out closes the service first.
@@ -264,9 +271,11 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
       const compared = await io.command("launch-terms", ["recognition", ...termsArgs, "--configuration", body,
         "--configuration-sha256", await sha(body)]);
       check(compared.ok === true && compared.termsDigest === hashJson(terms));
-      for (const [index, file] of [trust, signed, pins.binding.path, body].entries()) {
-        const digest = await io.command("launch-digest", ["record", "--file", file, "--sha256", await sha(file)]);
-        check(digest.ok === true && digest.canonicalDigest === Object.values(proof)[index]);
+      const digests = await Promise.allSettled([trust, signed, pins.binding.path, body].map(async file =>
+        io.command("launch-digest", ["record", "--file", file, "--sha256", await sha(file)])));
+      for (const [index, digest] of digests.entries()) {
+        if (digest.status === "rejected") throw digest.reason;
+        check(digest.value.ok === true && digest.value.canonicalDigest === Object.values(proof)[index]);
       }
       io.notice("Sign the recognition settings. Verified digests " + JSON.stringify(proof));
       if (!await exists("signed-recognition"))

@@ -26,17 +26,17 @@ const custodyOf = ({ plan: p }: Context, profileHash: unknown, binding: Row) => 
   writer: p.prefix + "-recognition", httpWriters: [], scheduledWriters: [], queueWriters: [], externalWriters: [] });
 
 /** The empty catalog and all Workers of the account, read while the program
- * exports, signs and packages. The package has no digest yet, so zeros stand in
- * for it. The files do not name it, and they are checked against the real one
- * later. Null when a capture was refused: it is then made again in its place. */
+ * exports, signs and packages. The package has no digest yet, so another one
+ * stands in for it: a digest of zeros is refused. The files do not name it, and
+ * they are checked against the real one later. Null when a capture was refused: it is then made again in its place. */
 export async function earlyEvidence(ctx: Context): Promise<Early | null> {
   const { plan: p, dir, source } = ctx, folder = join(dir, "early-" + fresh()), at = (name: string) => join(folder, name + ".json");
   try {
-    const binding = await source("binding"), zero = "0x" + "0".repeat(64), custody = custodyOf(ctx, zero, binding);
+    const binding = await source("binding"), standIn = hashJson("no package yet"), custody = custodyOf(ctx, standIn, binding);
     await mkdir(folder, { mode: 0o700 });
     await createJSON(folder, "candidate", custody);
-    await createJSON(folder, "initial", { profileHash: zero, stateDir: join(dir, "state"), accountId: p.accountId, installationId: p.site,
-      custody: { bindingDigest: hashJson(binding), writers: [custody.writer], inventoryDigest: zero } });
+    await createJSON(folder, "initial", { profileHash: standIn, stateDir: join(dir, "state"), accountId: p.accountId, installationId: p.site,
+      custody: { bindingDigest: hashJson(binding), writers: [custody.writer], inventoryDigest: standIn } });
     const stamp = Date.now();
     const results = await Promise.allSettled([
       capture(ctx, ["catalog", "--binding", p.pins.binding.path, "--output", at("empty")]),
