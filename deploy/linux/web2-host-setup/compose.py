@@ -75,6 +75,7 @@ class ComposeSteps(WriterSteps):
             said.append(f"When the site runs, the owner connects Filebase again. The page of {now['ens']} " + (
                 "is then renewed by itself." if same else "is a new one, so the owner then also publishes it once in the Wizard."))
         print(json.dumps({"status": "names_returned", **now, **({"hnsRecords": self.redirect()["records"]} if self.redirect() else {}),
+                          **({"speechUnits": self.done["returned"]["speechUnits"]} if self.done["returned"].get("speechUnits") else {}),
                           "next": " ".join(said) or "The community had no Handshake or .eth name."}), flush=True)
 
     def remove_opened(self):
@@ -161,6 +162,8 @@ class ComposeSteps(WriterSteps):
             facts["ensMirrorAdmissionFile"] = self.c["ensMirrorAdmissionFile"]
         if self.redirect():
             facts["redirect"] = self.redirect()["tls"]
+        if self.done.get("returned", {}).get("speechUnits"):
+            facts["speechUnits"] = self.done["returned"]["speechUnits"]
         return facts
 
     def layout(self):

@@ -188,9 +188,8 @@ export function DanceProductionPage(props: {
   route: DanceProductionRoute;
   fetcher?: typeof fetch;
   resolveSongPostId?(songKey: string): string | null;
-  /** The community has public videos, so whether this member may post one is
-   * asked at once. The button also needs onCreateDance. */
-  postsVideos?: boolean;
+  /** False while only the quick answer says that members post videos here. */
+  postingConfirmed?: boolean;
   onCreateDance?(postId: string): void;
   onOpenQueue?(): void;
   onBack(): void;
@@ -307,7 +306,8 @@ export function DanceProductionPage(props: {
       openDanceId={route.kind === "song" ? route.danceId : undefined}
       account={props.producer.account} catalogue={props.producer.catalogue} playback={props.producer.playback}
       source={props.producer.source}
-      canCreateDance={props.postsVideos || props.onCreateDance ? canCreateDance : undefined}
+      canCreateDance={props.onCreateDance ? canCreateDance : undefined}
+      postingConfirmed={props.postingConfirmed}
       onCreateDance={props.onCreateDance ? () => {
         const postId = postIdForSong();
         if (postId) props.onCreateDance!(postId);
@@ -333,7 +333,7 @@ export function DanceProductionMount(props: {
   maximumBytes: number;
   profile?: "private-v2";
   resolveSongPostId?(songKey: string): string | null;
-  postsVideos?: boolean;
+  postingConfirmed?: boolean;
   onCreateDance?(postId: string): void;
   onOpenQueue?(): void;
   onBack(): void;
@@ -355,7 +355,7 @@ export function DanceProductionMount(props: {
     const producer = createProductionDanceProducer({ session: props.session, maximumBytes: owner.maximumBytes, profile: owner.profile });
     onCleanup(producer.dispose);
     return <DanceProductionPage producer={producer} communityId={owner.communityId} route={owner.route}
-      resolveSongPostId={props.resolveSongPostId} postsVideos={props.postsVideos} onCreateDance={props.onCreateDance}
+      resolveSongPostId={props.resolveSongPostId} postingConfirmed={props.postingConfirmed} onCreateDance={props.onCreateDance}
       onOpenQueue={props.onOpenQueue}
       onBack={props.onBack} onSignIn={props.onSignIn} onReview={props.onReview}
       onManage={props.onManage} onTryAgain={props.onTryAgain} onAccessLost={props.onAccessLost} />;

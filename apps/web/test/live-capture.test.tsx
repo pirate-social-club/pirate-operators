@@ -1154,6 +1154,8 @@ test.each(["outage", "timeout", "source loss", "expired", "heartbeat sees End", 
         title.value = setup.title;
         title.dispatchEvent(new Event("input", { bubbles: true }));
         await advance();
+        click("Continue");
+        await advance();
       }
       click(resumed ? "Resume live" : "Go live");
       await advance();

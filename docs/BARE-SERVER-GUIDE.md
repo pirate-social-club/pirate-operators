@@ -23,7 +23,7 @@ Collect everything in this table before you rent a server. Each item has a role,
 | Two computers | `service_operator` | The server, with Ubuntu 24.04 on x86-64, and a separate Linux x86-64 computer for the operator | Steps 1 and 3 | Your own. [Below](#choose-these-values-first) are the server’s requirements |
 | Song recognition | `service_operator` | An ACRCloud account in which you can create one project and one bucket | Step 4 | See the limit at the end of step 4 |
 | Test ETH | `service_operator` | About 0.02 test ETH on chain `6343` | Steps 2 and 6 | From the public MegaETH testnet faucet at `https://testnet.megaeth.com` (at the time of writing) |
-| Karaoke test token, not for songs only | `community_owner` | A token address on chain `6343` and its decimals | Step 5 | Nobody is named to supply one. The recorded installation used `0xc5321666f425812d1c12f44da7bfe08ceb00044b`. Get its issuer’s agreement and read its decimals before you use it |
+| Karaoke test token, not for songs only | `community_owner` | A token address on chain `6343` and its decimals | Step 5 | Nobody is named to supply one. The recorded installation used `0xc5321666f425812d1c12f44da7bfe08ceb00044b`. Get its issuer’s agreement and read its decimals before you use it. The site calls the token of `rewards.token` “test USDm” in notices and in the wallet, whatever its real name is |
 | Hostname, storage key and speech key | `community_owner` | A domain, a Filebase bucket with an IPFS RPC token, and an ElevenLabs key | Steps 3 and 7 | Your own accounts |
 | First song | `community_owner` | Three MP3 files of up to 25 MB each: the full song, the instrumental and the vocals. For Study and Telegram also the lyrics, with at least four different lines | After setup | Music you have the right to publish. One ordinary MP3 is not enough |
 | Acceptance and approvals | `reviewer` | Written acceptance of the open risks below, and a check of every digest before a signature or a send | All steps | A person other than the one who prepared the file. Nobody is named for outside teams |
@@ -384,14 +384,15 @@ Do this before the setup program, because the writer first reads the Gnosis chai
    curl --fail --location --output bee https://github.com/ethersphere/bee/releases/download/v2.8.5/bee-linux-amd64
    ```
 
-3. Write `writer.json` there. `site` is the hostname of the community.
+3. Write `writer.json` there. `site` is the hostname of the community. `lineMbit` is how fast this server can send, in Mbit/s, at least 100. Take it from the provider’s offer, and the smaller number if there are two. It decides [how many people can watch](#how-many-people-can-watch).
 
    ```json
    {
      "site": "community.example",
      "writerHost": "swarm-writer.community.example",
      "gatewayHost": "swarm-gateway.community.example",
-     "gnosisRpcUrl": "https://gnosis-rpc.example"
+     "gnosisRpcUrl": "https://gnosis-rpc.example",
+     "lineMbit": 500
    }
    ```
 
@@ -425,6 +426,21 @@ Do this before the setup program, because the writer first reads the Gnosis chai
    ```
 
    If `sudo` on the server asks for a password, this cannot work from outside. Then log in to the server, run `sudo -v`, run the same block there without `ssh ADMIN@SERVER`, fetch the file with `scp` and delete it on the server.
+
+#### How many people can watch
+
+A viewer needs 1.2 Mbit/s. All viewers together get three quarters of the line, less 40 Mbit/s that the storage writer may use itself, so the site always keeps a quarter.
+
+| `lineMbit` | People at the same time, about |
+| --- | --- |
+| 100 | 20 |
+| 250 | 90 |
+| 500 | 200 |
+| 1000 | 400 |
+
+All Lives and replays on this server count together. The table keeps a fifth in reserve for people who open the page at the same moment. When all places are taken, a player waits and asks again, so the picture can stop for some. The proxy was tested with 200 viewers and a stand-in for the storage. The rest is calculated, and nothing was measured on a real server yet.
+
+To change `lineMbit` later, correct `writer.json` and run the command of step 4 again, but not during a Live.
 
 The writer never stops the site. [Its limits, and what a restart, an upgrade or a lost server does to it](../deploy/bee-writer/README.md#beside-the-site-on-one-server), are on its own page.
 

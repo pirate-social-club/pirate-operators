@@ -1348,7 +1348,7 @@ export async function createWeb2Installation(
     const finished = await finishCommunityReturn({
       ...(paidOwner && hostWallet ? { live: { paidOwner, hostWallet } } : {}),
       maintenance: selected.target.maintenanceDirectory, plans: selected.planDirectory, hostFingerprint: selected.hostFingerprint,
-      stores: { database: release.graph.stateRoots.database!, telegram: release.graph.stateRoots.telegram,
+      stores: { database: release.graph.stateRoots.database!, objects: release.graph.stateRoots.objects, telegram: release.graph.stateRoots.telegram,
         // The signed release names no store of a practice that is switched on later.
         operator: release.graph.stateRoots.operator ?? selected.privatePracticeTemplate?.learning?.karaokeOperator?.stateRoot },
       plan: nativeCanonical({ schema: "pirate.web2-native-application-original/1", record,
