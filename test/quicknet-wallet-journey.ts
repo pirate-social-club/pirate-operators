@@ -194,7 +194,7 @@ export async function walletJourney(input: {
   assert.equal(view?.canClaim, true);
   assert.equal(view?.status, "");
   assert.equal(held.claim.claim_by, deadline);
-  assert.match(view?.detail ?? "", /^Claim within 30 days, by /);
+  assert.match(view?.detail ?? "", /^Claim by /);
   assert.equal(await reserved(), "250");
   const pending = await call<VerificationIntent>(peer, open, {});
   assert.equal(pending.state, "pending");

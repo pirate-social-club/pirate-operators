@@ -360,6 +360,7 @@ export function CommunityAppShell(props: {
                       <Show
                         when={
                           policy().mobileTitle &&
+                          !props.walletPage &&
                           props.view !== "songs" &&
                           props.view !== "notifications" &&
                           props.view !== "settings"

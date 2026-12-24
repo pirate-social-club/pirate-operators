@@ -36,7 +36,7 @@ for (const [width, height] of [[390, 844], [1280, 900]] as const)
     await expect(sheet.getByText(address, { exact: true })).toBeAttached();
     await expect(sheet.getByRole("img", { name: "Receive address QR code" })).toBeVisible();
     await page.screenshot({ path: test.info().outputPath(`wallet-receive-${width}.png`) });
-    await sheet.getByRole("button", { name: "Done", exact: true }).click();
+    await sheet.getByRole("button", { name: "Close", exact: true }).click();
     await expect(sheet).toHaveCount(0);
 
     // The settings row leads here too.
@@ -96,7 +96,7 @@ for (const how of ["coming back to the tab", "pressing Receive"] as const)
     // A read that fails changes nothing.
     await receive.click();
     await expect(dialog.getByText(address, { exact: true })).toBeAttached();
-    await dialog.getByRole("button", { name: "Done", exact: true }).click();
+    await dialog.getByRole("button", { name: "Close", exact: true }).click();
     await expect(dialog).toHaveCount(0);
     expect(reads).toBeGreaterThan(0);
     answer = "other";

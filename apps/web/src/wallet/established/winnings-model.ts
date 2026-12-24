@@ -4,6 +4,8 @@ import type {
   ClaimOutcome as RewardClaimOutcome,
   RewardCredit,
 } from "../../../../../packages/rewards/contracts.ts";
+import type { LocaleCode } from "../../locale.ts";
+import { walletStatusMessage } from "../wallet-status-locale.ts";
 
 export type WinningView = Readonly<{
   creditId: string;
@@ -19,10 +21,8 @@ export type WinningView = Readonly<{
 }>;
 
 /** With the hour, because a prize lapses in the middle of its last day. */
-const until = (at: number | null | undefined, word: string) =>
-  typeof at === "number"
-    ? word + new Date(at).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })
-    : "";
+const moment = (at: number, locale: LocaleCode) =>
+  new Date(at).toLocaleString(locale === "ar" ? "ar" : undefined, { dateStyle: "medium", timeStyle: "short" });
 
 /**
  * Spec 015 §5.2a. Only participant pool winnings carry a claim; other credits
@@ -31,6 +31,7 @@ const until = (at: number | null | undefined, word: string) =>
  */
 export function winningViews(
   credits: readonly RewardCredit[],
+  locale: LocaleCode = "en",
 ): readonly WinningView[] {
   return credits.flatMap((credit): WinningView[] => {
     const claim = credit.claim;
@@ -53,7 +54,9 @@ export function winningViews(
         {
           ...base,
           status: "",
-          detail: `Claim within 30 days${until(claim.claim_by, ", by ")}.`,
+          detail: typeof claim.claim_by === "number"
+            ? walletStatusMessage(locale, "claimBy", { time: moment(claim.claim_by, locale) })
+            : "Claim within 30 days.",
           canClaim: BigInt(credit.amount_atomic) > BigInt(credit.paid_atomic),
         },
       ];
@@ -64,7 +67,7 @@ export function winningViews(
           ...base,
           status: "On hold",
           detail:
-            `This palm is linked to another account. Your winnings are held${until(claim.claim_by, " until ")}.`,
+            `This palm is linked to another account. Your winnings are held${typeof claim.claim_by === "number" ? ` until ${moment(claim.claim_by, "en")}` : ""}.`,
           canClaim: false,
         },
       ];

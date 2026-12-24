@@ -198,7 +198,7 @@ export async function claimBrowserReward(input: {
       console.log(JSON.stringify({ event: "paired-browser-dance", postId, verdict, visibility: "private" }));
     }
     await load();
-    await pool.getByText(/^Claim within 30 days/).waitFor({ state: "visible" });
+    await pool.getByText(/^Claim by /).waitFor({ state: "visible" });
     console.log(JSON.stringify({ event: "paired-browser-credit", state: "unclaimed" }));
     // The sheet names the amount and the wallet before anything is claimed.
     await button.click();

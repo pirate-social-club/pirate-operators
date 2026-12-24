@@ -7,10 +7,7 @@ import { rewardWalletIdentity } from "./hosted-send.ts";
 import { rewardSummary } from "./reward-status.ts";
 import { formatWalletAddressLabel } from "./established/wallet-hub-view-model.ts";
 import type { PersonaWallet } from "./established/wallet-portfolio-model.ts";
-import type {
-  WalletHubChainSection,
-  WalletHubRewardsSummary,
-} from "./established/wallet-hub.types.ts";
+import type { WalletHubChainSection } from "./established/wallet-hub.types.ts";
 
 /** Optional real session metadata. No persona API, guessed display name, or new profile authority. */
 export interface WalletIdentityPresentation {
@@ -59,15 +56,5 @@ export function walletPortfolioView(
       ],
     },
   ];
-  // One that is on its way, or that nobody can confirm, says so in its own row.
-  const waiting = credits.some(
-    ({ claim }) => claim.status === "accepted" && claim.payout_status === "awaiting_payment",
-  );
-  const rewards: WalletHubRewardsSummary = {
-    amountLabel: dollars(summary.pending, view.decimals),
-    assetLabel: "test USDm",
-    actionLabel: "Claim",
-    supportingLabel: `Pending rewards: ${dollars(summary.pending, view.decimals)}${summary.claimable !== "0" ? "" : summary.held !== "0" ? ". Your winnings are held." : waiting ? ". Waiting to be paid." : ""}`,
-  };
-  return { wallet, selectedId, sections, balance, rewards, summary };
+  return { wallet, selectedId, sections, balance, summary };
 }

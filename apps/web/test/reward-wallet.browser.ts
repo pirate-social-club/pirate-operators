@@ -43,7 +43,7 @@ for (const [name, width, height] of [
     await expect(
       page.getByRole("button", { name: "Refresh balances" }),
     ).toBeVisible();
-    await expect(page.getByText(/Pending rewards: \$0.03/)).toBeVisible();
+    await expect(page.getByRole("button", { name: "Claim", exact: true })).toBeVisible();
     await expect(
       page.getByRole("heading", { name: "Lottery winnings" }),
     ).toHaveCount(0);
@@ -55,7 +55,7 @@ for (const [name, width, height] of [
     const dialog = page.getByRole("dialog", { name: "Receive", exact: true });
     await expect(dialog.locator(".font-mono")).toHaveText("0x111111…111111");
     await expect(
-      dialog.getByText("MegaETH testnet address", { exact: true }),
+      dialog.getByText("Send test USDm to this address.", { exact: true }),
     ).toBeVisible();
     await expect(
       dialog.getByRole("button", { name: "Copy address" }),
@@ -80,7 +80,7 @@ for (const [name, width, height] of [
       path: test.info().outputPath(`receive-${name}.png`),
       fullPage: true,
     });
-    await dialog.getByRole("button", { name: "Done", exact: true }).click();
+    await dialog.getByRole("button", { name: "Close", exact: true }).click();
     await expect(dialog).toHaveCount(0);
     expect(
       await page.evaluate(
@@ -139,7 +139,7 @@ test("confirmed payout is separate from balance, pending zero and no extra claim
     page.getByText("Paid", { exact: true }),
   ).toBeVisible();
   await expect(
-    page.getByText("Pending rewards: $0.00", { exact: true }),
+    page.getByText("Rewards", { exact: true }).locator("..").getByText("0", { exact: true }),
   ).toBeVisible();
   await expect(
     page.getByRole("button", { name: "Claim", exact: true }),
@@ -241,7 +241,7 @@ test("a prize says by when to claim it, and an unconfirmed payment says it is un
   const at = Date.UTC(2027, 0, 12, 14, 5);
   await page.addInitScript((value) => localStorage.setItem("fixture_claim_by", String(value)), at);
   const errors = await fixture(page);
-  await expect(page.getByText(/^Claim within 30 days, by .*2027/)).toBeVisible();
+  await expect(page.getByText(/^Claim by .*2027/)).toBeVisible();
   await expect(page.getByText(/palm scan/)).toHaveCount(0);
   await page.evaluate(() => {
     localStorage.setItem("fixture_claimed", "true");
@@ -249,7 +249,7 @@ test("a prize says by when to claim it, and an unconfirmed payment says it is un
   });
   await page.getByRole("button", { name: "Refresh balances" }).click();
   await expect(page.getByText("The payment isn’t confirmed yet.", { exact: true })).toBeVisible();
-  await expect(page.getByText(/Waiting to be paid|Claim within/)).toHaveCount(0);
+  await expect(page.getByText(/Waiting to be paid|Claim (by|within)/)).toHaveCount(0);
   expect(errors).toEqual([]);
 });
 test("changed account closes old Receive and reloads before showing the next identity", async ({
@@ -262,7 +262,7 @@ test("changed account closes old Receive and reloads before showing the next ide
     localStorage.setItem("fixture_account", "0x" + "22".repeat(20));
     history.replaceState(null, "", "/wallet?claim=credit_0001");
   });
-  await page.getByRole("button", { name: "Done", exact: true }).click();
+  await page.getByRole("button", { name: "Close", exact: true }).click();
   await page
     .getByRole("button", { name: "Refresh balances", exact: true })
     .click();

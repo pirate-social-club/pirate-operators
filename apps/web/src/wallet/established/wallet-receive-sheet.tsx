@@ -9,7 +9,6 @@ import {
   IconCopy,
   Modal,
   ModalContent,
-  ModalFooter,
   ModalHeader,
   ModalTitle,
   Type,
@@ -18,6 +17,8 @@ import {
   buildWalletReceiveSheetView,
   resolveReceiveChainId,
 } from "./wallet-receive-sheet-view-model.ts";
+import { liveStatusLocale, liveStatusLocaleAttrs } from "../../live-status-locale.ts";
+import { walletStatusMessage } from "../wallet-status-locale.ts";
 import type { WalletReceiveSheetProps } from "./wallet-receive-sheet.types";
 import type { WalletHubChainId } from "./wallet-hub.types";
 import { ChainIcon } from "./wallet-visuals.tsx";
@@ -27,6 +28,7 @@ export function WalletReceiveSheet(props: WalletReceiveSheetProps) {
     WalletHubChainId | undefined
   >(untrack(() => resolveReceiveChainId(props)));
   const [copied, setCopied] = createSignal(false);
+  const locale = liveStatusLocale();
 
   let wasOpen = false;
   // Initial snapshots only; the effect below resynchronizes on open and address change.
@@ -167,7 +169,16 @@ export function WalletReceiveSheet(props: WalletReceiveSheetProps) {
                 />
               )}
             </Show>
-            <Type variant="overline">{view().selectedTitle} address</Type>
+            <Show
+              when={view().tokenSymbol}
+              fallback={<Type variant="caption">{view().selectedTitle} address</Type>}
+            >
+              {(token) => (
+                <Type variant="caption" {...liveStatusLocaleAttrs(locale)}>
+                  {walletStatusMessage(locale, "receiveToken", { token: token() })}
+                </Type>
+              )}
+            </Show>
             <div class="flex w-full items-center gap-2">
               <Type
                 variant="body"
@@ -195,16 +206,6 @@ export function WalletReceiveSheet(props: WalletReceiveSheetProps) {
           </div>
         </Show>
 
-        <ModalFooter>
-          <Button
-            class="w-full"
-            size="lg"
-            variant="secondary"
-            onClick={() => props.onOpenChange(false)}
-          >
-            Done
-          </Button>
-        </ModalFooter>
         <Show when={copied()}>
           <Type aria-live="polite" class="sr-only" variant="caption">
             Address copied
