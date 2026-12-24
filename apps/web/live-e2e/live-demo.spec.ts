@@ -1141,61 +1141,57 @@ test("a second End click after an outage re-uploads the closing playlist and fin
 });
 
 /** Chromium on Linux cannot make AAC. This stands in for the encoder that Chrome
- * has on Windows, macOS and Android, and Safari has: real AAC-LC packets, but silent. */
+ * has on Windows, macOS and Android, and Safari has: real AAC-LC packets, but silent.
+ * It runs inside the page, so it uses no class fields: they compile to outside helpers. */
 const silentAacEncoder = () => {
   const Native = globalThis.AudioEncoder;
+  const nativeSupport = Native.isConfigSupported.bind(Native);
   const isAac = (config: AudioEncoderConfig) => config.codec === "mp4a.40.2";
-  class SilentAac {
-    state = "unconfigured";
-    encodeQueueSize = 0;
-    #init: AudioEncoderInit;
-    #config!: AudioEncoderConfig;
-    #start: number | undefined;
-    #samples = 0;
-    #packets = 0;
-    constructor(init: AudioEncoderInit) { this.#init = init; }
-    addEventListener() {}
-    removeEventListener() {}
-    configure(config: AudioEncoderConfig) { this.#config = config; this.state = "configured"; }
-    encode(data: AudioData) {
-      this.#start ??= data.timestamp;
-      this.#samples += data.numberOfFrames;
-      this.#emit(Math.floor(this.#samples / 1024));
-    }
-    #emit(until: number) {
-      const { sampleRate, numberOfChannels } = this.#config;
-      const rate = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000].indexOf(sampleRate);
-      const data = numberOfChannels === 1
-        ? Uint8Array.of(0x00, 0xc8, 0x00, 0x80, 0x23, 0x80)
-        : Uint8Array.of(0x21, 0x00, 0x49, 0x90, 0x02, 0x19, 0x00, 0x23, 0x80);
-      const description = Uint8Array.of(0x10 | rate >> 1, (rate & 1) << 7 | numberOfChannels << 3);
-      for (; this.#packets < until; this.#packets++)
-        this.#init.output(new EncodedAudioChunk({
+  const silentAac = (init: AudioEncoderInit, config: AudioEncoderConfig) => {
+    const { sampleRate, numberOfChannels } = config;
+    const rate = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000].indexOf(sampleRate);
+    const data = numberOfChannels === 1
+      ? Uint8Array.of(0x00, 0xc8, 0x00, 0x80, 0x23, 0x80)
+      : Uint8Array.of(0x21, 0x00, 0x49, 0x90, 0x02, 0x19, 0x00, 0x23, 0x80);
+    const description = Uint8Array.of(0x10 | rate >> 1, (rate & 1) << 7 | numberOfChannels << 3);
+    let start: number | undefined, samples = 0, packets = 0;
+    const emit = (until: number) => {
+      for (; packets < until; packets++)
+        init.output(new EncodedAudioChunk({
           type: "key", data,
-          timestamp: this.#start! + Math.round(this.#packets * 1024e6 / sampleRate),
+          timestamp: start! + Math.round(packets * 1024e6 / sampleRate),
           duration: Math.round(1024e6 / sampleRate),
         }), { decoderConfig: { codec: "mp4a.40.2", sampleRate, numberOfChannels, description } });
-    }
-    async flush() { this.#emit(Math.ceil(this.#samples / 1024)); }
-    reset() { this.state = "unconfigured"; }
-    close() { this.state = "closed"; }
-  }
-  const opusOnly = Native.isConfigSupported.bind(Native);
+    };
+    const encoder = {
+      state: "configured", encodeQueueSize: 0, addEventListener() {}, removeEventListener() {},
+      encode(sound: AudioData) {
+        start ??= sound.timestamp;
+        samples += sound.numberOfFrames;
+        emit(Math.floor(samples / 1024));
+      },
+      async flush() { emit(Math.ceil(samples / 1024)); },
+      close() { encoder.state = "closed"; },
+    };
+    return encoder;
+  };
   globalThis.AudioEncoder = new Proxy(Native, {
+    // The codec is known only at configure().
     construct: (_, [init]) => {
-      // The codec is known only at configure().
-      let encoder: SilentAac | AudioEncoder = new SilentAac(init as AudioEncoderInit);
+      let encoder: object = new Native(init as AudioEncoderInit);
       return new Proxy({}, {
-        get: (_, key) => key === "configure"
-          ? (config: AudioEncoderConfig) => {
-              if (!isAac(config)) encoder = new Native(init as AudioEncoderInit);
-              encoder.configure(config);
-            }
-          : (value => typeof value === "function" ? value.bind(encoder) : value)(Reflect.get(encoder, key, encoder)),
+        get: (_, key) => {
+          if (key === "configure") return (config: AudioEncoderConfig) => {
+            if (isAac(config)) encoder = silentAac(init as AudioEncoderInit, config);
+            else (encoder as AudioEncoder).configure(config);
+          };
+          const value = Reflect.get(encoder, key, encoder);
+          return typeof value === "function" ? value.bind(encoder) : value;
+        },
       });
     },
     get: (target, key) => key === "isConfigSupported"
-      ? async (config: AudioEncoderConfig) => isAac(config) ? { supported: true, config } : opusOnly(config)
+      ? async (config: AudioEncoderConfig) => isAac(config) ? { supported: true, config } : nativeSupport(config)
       : Reflect.get(target, key),
   });
 };
