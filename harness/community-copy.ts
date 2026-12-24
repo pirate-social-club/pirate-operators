@@ -9,11 +9,11 @@
 import { spawn } from "node:child_process";
 import { generateKeyPairSync } from "node:crypto";
 import { constants, rmSync } from "node:fs";
-import { link, mkdir, open, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { link, lstat, mkdir, open, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
-import { copyFiles, databaseWhole, publicKeyArgument, readPublicKey, recipientOf, SITE, wholeCopy, type CopyHeader } from "../deploy/linux/community-copy-format.ts";
+import { copyFiles, databaseWhole, publicKeyArgument, readPublicKey, recipientOf, REPORT, SITE, wholeCopy, type CopyHeader } from "../deploy/linux/community-copy-format.ts";
 
 class Refused extends Error {
   readonly detail: Record<string, unknown>;
@@ -72,16 +72,20 @@ export async function createKey(file: string) {
 }
 
 const SIGNALS = ["SIGHUP", "SIGINT", "SIGTERM"] as const;
-const PARTIAL = /^\..+\.partial$/;
 
 export async function pull(input: { server: string; site: string; publicKeyFile: string; folder: string; ssh?: string }): Promise<Record<string, unknown>> {
   const { server, site } = input, folder = resolve(input.folder);
   check(SITE.test(site) && /^[A-Za-z0-9._@:-]+$/.test(server) && !server.startsWith("-"), "copy_arguments_invalid");
   const publicKey = readPublicKey(await readFile(input.publicKeyFile));
   await mkdir(folder, { recursive: true, mode: 0o700 });
-  // From a run that was killed. A copy that still arrives was written to today.
-  for (const name of await readdir(folder)) if (PARTIAL.test(name) &&
-    Date.now() - (await stat(join(folder, name))).mtimeMs > 86_400_000) await rm(join(folder, name), { force: true });
+  // From a run for this site that was killed: exactly the name given below. A copy
+  // that still arrives was written to today.
+  const partials = new RegExp(`^\\.${site}-\\d+-\\d+\\.partial$`);
+  for (const name of await readdir(folder)) {
+    if (!partials.test(name)) continue;
+    const found = await lstat(join(folder, name)).catch(() => undefined); // Another run can have removed it.
+    if (found?.isFile() && Date.now() - found.mtimeMs > 86_400_000) await rm(join(folder, name), { force: true });
+  }
 
   const partial = join(folder, `.${site}-${process.pid}-${Date.now()}.partial`);
   const file = await open(partial, "wx", 0o600);
@@ -152,8 +156,13 @@ export async function openCopy(input: { copy: string; privateKeyFile: string; fo
     key.fill(0);
     for (const signal of SIGNALS) process.off(signal, stopped);
   }
-  const result = { site: header!.site, createdAt: header!.createdAt, folder, files, databases };
+  const about = { site: header!.site, createdAt: header!.createdAt, folder, files, databases };
+  const report = await readFile(join(folder, REPORT), "utf8").catch((error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return "{}"; throw error; });
+  const { notComplete, leftOut } = JSON.parse(report) as { notComplete?: unknown; leftOut?: unknown };
+  const result = { ...about, notComplete, leftOut };
   check(!damaged.length, "copy_database_damaged", { ...result, damaged });
+  // Without it nobody can tell whether media is missing. The folder stays.
+  check(Array.isArray(notComplete) && Array.isArray(leftOut), "copy_report_missing", about);
   return { status: "opened", ...result };
 }
 

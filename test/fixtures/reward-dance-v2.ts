@@ -328,6 +328,8 @@ export function rewardDanceV2Fixture() {
             const b = blocks.get(
               params?.[0] === "safe"
                 ? state.safeNumber
+                : params?.[0] === "latest"
+                ? 16n
                 : BigInt(String(params?.[0])),
             );
             assert.ok(b, "every requested canonical fixture block must exist");
