@@ -21,6 +21,8 @@ interface Returned {
   }[];
   /** The copy had Rewards, and this server has not switched it on yet. */
   rewardsOff?: true;
+  /** Reserved with a storage writer that was lost with the old server. */
+  lostLives?: { payer: string; paid: boolean }[];
 }
 const path = "/api/operator/return";
 const words: Record<Work, { name: string; start: string; before: string }> = {
@@ -138,6 +140,15 @@ export function ReturnRelease(props: { csrf: string }) {
                   </Button>
                 </Show>
               </div>
+            )}
+          </For>
+          <For each={view()?.lostLives ?? []}>
+            {(live) => (
+              <Type class="text-muted-foreground break-words">
+                {live.paid
+                  ? `A Live that ${live.payer} paid for can’t start any more. Its storage belonged to the old server, and this site can’t give the payment back. Its old links ask nobody to pay again. A new Live is a new reservation with its own payment.`
+                  : `A Live that ${live.payer} reserved can’t start any more. Its storage would have belonged to the old server. Its old links ask nobody to pay.`}
+              </Type>
             )}
           </For>
         </section>

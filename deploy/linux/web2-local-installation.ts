@@ -1343,7 +1343,10 @@ export async function createWeb2Installation(
   let approved: { planDigest: string; again(): Promise<void> } | undefined;
   /** Only for a community that comes back from a copy, and only once. */
   async function finishReturn(record: SignedRecord<Web2InstallPlan>, body: Web2InstallPlan, current: () => Promise<HostCheck>) {
+    const bound = (name: string) => release.graph.applicationBindings.find((row) => row.name === name)?.text;
+    const paidOwner = bound("LIVE_PAID_OWNER"), hostWallet = bound("LIVE_HOST_WALLET");
     const finished = await finishCommunityReturn({
+      ...(paidOwner && hostWallet ? { live: { paidOwner, hostWallet } } : {}),
       maintenance: selected.target.maintenanceDirectory, plans: selected.planDirectory, hostFingerprint: selected.hostFingerprint,
       stores: { database: release.graph.stateRoots.database!, telegram: release.graph.stateRoots.telegram,
         // The signed release names no store of a practice that is switched on later.

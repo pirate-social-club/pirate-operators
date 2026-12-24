@@ -21,6 +21,8 @@ LINUX, NODE = Path(__file__).resolve().parents[2] / "deploy/linux", sys.argv.pop
 sys.path.insert(0, str(LINUX / "web2-upgrade-host"))
 import updates  # noqa: E402
 from units import agent_unit, web_unit  # noqa: E402
+sys.path.insert(0, str(LINUX.parent / "bee-writer"))
+import one_server  # noqa: E402
 
 ROOT, SYSTEM = Path("/opt/pirate-updates-test"), Path("/etc/systemd/system")
 SITE = "agent-site-1"  # As for agent.site.1: its own unit looks like the key agent of another site.
@@ -28,6 +30,8 @@ AGENT, WEB = f"pirate-web2-agent-{SITE}.service", f"pirate-web2-{SITE}.service"
 ATTENDED, UPGRADE = "pirate-web2-attended.service", f"community-upgrade-{SITE}.service"
 DAILY = "apt-daily-upgrade.service"
 RULES = updates.Updates().rules / f"50-pirate-web2-{SITE}.conf"
+WRITER = ("pirate-writer-bee.service", "pirate-writer-proxy.service")
+WRITER_RULES = RULES.with_name(one_server.RULES_FILE)
 # needrestart takes the first rule that fits, in no fixed order. This one fits nothing
 # of ours, and keeps the test away from the other services of this machine.
 OTHERS = RULES.with_name("10-only-this-test.conf")
@@ -148,13 +152,14 @@ class Updates(unittest.TestCase):
             self.addCleanup(run, "systemctl", "stop", unit)
         run("systemctl", "daemon-reload")
         run("systemctl", "start", WEB)  # It brings the agent.
-        for unit in (ATTENDED, UPGRADE):
+        for unit in (ATTENDED, UPGRADE, *WRITER):
             run("systemd-run", "--unit=" + unit, ROOT / "toolchain/node", "-e", "setInterval(() => {}, 1000)")
             self.addCleanup(run, "systemctl", "stop", unit)
-        units = (AGENT, WEB, ATTENDED, UPGRADE)
-        OTHERS.write_text('$nrconf{override_rc}->{qr(^(?!pirate-web2-|community-upgrade-))} = 0;\n')
+        units = (AGENT, WEB, ATTENDED, UPGRADE, *WRITER)
+        OTHERS.write_text('$nrconf{override_rc}->{qr(^(?!pirate-web2-|pirate-writer-|community-upgrade-))} = 0;\n')
         self.addCleanup(OTHERS.unlink)
         self.addCleanup(RULES.unlink, missing_ok=True)
+        self.addCleanup(WRITER_RULES.unlink, missing_ok=True)
 
         def update():
             """The services that needrestart restarted, and what started in which order."""
@@ -167,19 +172,37 @@ class Updates(unittest.TestCase):
             self.assertEqual([show(unit, "NRestarts") for unit in (AGENT, WEB)], ["0", "0"])
             return {unit for unit in units if show(unit, "MainPID") != before[unit]}, (ROOT / "started").read_text().split()
 
-        # Without the rules it takes all four. That is the fault, and shows that this test would see it.
+        # Without the rules it takes them all. That is the fault, and shows that this test would see it.
         RULES.unlink(missing_ok=True)
         restarted, order = update()
         self.assertEqual(restarted, set(units))
         self.assertEqual(order[-1], "web")
         self.assertIn("agent", order)
         updates.Updates().write_rules(SITE)
+        WRITER_RULES.write_text(one_server.RULES)
         self.assertEqual(update(), ({AGENT}, ["agent"]))
         # An administrator, or an update without the rules, restarts both at once.
         (ROOT / "started").write_text("")
         run("systemctl", "restart", WEB, AGENT)
         wait(lambda: len((ROOT / "started").read_text().split()) == 2)
         self.assertEqual((ROOT / "started").read_text().split(), ["agent", "web"])
+
+    def test_the_writer_gets_the_small_share_where_it_competes_with_the_site(self):
+        """Weights count only between neighbours. The site and Docker run in system.slice."""
+        file, site = SYSTEM / one_server.SLICE, "pirate-web2-share-test.service"
+        file.write_text(one_server.SLICE_UNIT)
+        self.addCleanup(run, "systemctl", "daemon-reload")
+        self.addCleanup(file.unlink)
+        self.addCleanup(run, "systemctl", "stop", one_server.SLICE)
+        run("systemctl", "daemon-reload")
+        for unit, limits in ((site, ""), (WRITER[0], one_server.LIMITS)):
+            run("systemd-run", "--unit=" + unit, *("--property=" + row for row in limits.splitlines()), "/usr/bin/sleep", "600")
+            self.addCleanup(run, "systemctl", "stop", unit)
+        ours, theirs = (Path(show(unit, "ControlGroup")).parts for unit in (site, WRITER[0]))
+        level = next(i for i, (a, b) in enumerate(zip(ours, theirs)) if a != b)
+        share = lambda parts, name: int(Path("/sys/fs/cgroup", *parts[1:level + 1], name).read_text().split()[-1])
+        for name in ("cpu.weight", "io.weight"):
+            self.assertEqual((share(ours, name), share(theirs, name)), (100, 20), name)
 
     def test_the_server_starts_without_the_boot_mounts_as_the_guide_writes_them(self):
         """What systemd makes of /etc/fstab at each start."""
