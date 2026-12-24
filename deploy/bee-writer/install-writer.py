@@ -31,7 +31,7 @@ PROGRAMS = {
     "caddy": "a563843e11cbce39c557bd429ebb787d56f49d51d9bbb3292cd9b36b37a60cdf",  # 2.11.9
     "node": "f3432a45b03b2da0d270095fdd8813dc34cbea73f5fc8b18c7a384b7cf9b333a",  # 24.18.1
     "bee-proxy.mjs": "e15dc31ba509baa2f27dddf996e0637358bba5fd33c1a70c8085ea34870ad7db",
-    "viewer-pieces.mjs": "b9d1885a2605044e210fd215e2b7481b0851012add997c7f4d0182b1392552de",
+    "viewer-pieces.mjs": "1ae604e9c962d7a78094fac5b9b54400a3b5fb71db242af02bd2cfbfda8011c7",
 }
 BEE, TLS, PROXY = "pirate-writer-bee", "pirate-writer-tls", "pirate-writer-proxy"
 PORTS = {BEE: 1633, TLS: 443, PROXY: 17633}
@@ -342,12 +342,13 @@ RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
 """)
 
     def proxy_unit(self, sites):
-        # Each site can hold 16 uploads of 16 MiB in memory. The viewers' pieces take 64 MiB.
+        # Each site can hold 16 uploads of 16 MiB in memory. The rest, with the
+        # viewers' 64 MiB of pieces, peaked at 270 MiB. Beside a site, Bee's 2450 and this fit into the slice.
         unit = self.unit("Swarm writer proxy", "", f"""User={PROXY}
 Group={PROXY}
 ReadWritePaths={self.h.bindings}
 ExecStart={self.h.library / 'node'} {self.h.library / 'bee-proxy.mjs'} {self.h.etc / 'public.json'}
-MemoryMax={256 + 256 * sites}M
+MemoryMax={360 + 256 * sites}M
 CapabilityBoundingSet=
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 """)

@@ -8,10 +8,13 @@
 // 6. A failure of Bee is kept and answered to everybody who comes later.
 // 7. The kept pieces fill the memory, or a full memory stops playback.
 // 8. A part of a piece is cut at the wrong place.
+// 9. A piece that made room is out of the count and still in memory, so many viewers of
+//    replays at different places end the proxy, and the host's uploads with it.
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { Agent, createServer, request, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -160,4 +163,51 @@ test("old pieces make room, and a part of a piece is exact", { timeout: 60_000 }
   }
   const beyond = await w.watch(url, { range: `bytes=${PIECE}-` });
   assert.deepEqual([beyond.status, beyond.range, beyond.body.length], [416, `bytes */${PIECE}`, 0]);
+});
+
+test("two hundred viewers of replays at different places do not fill the proxy's memory", { timeout: 90_000 }, async t => {
+  const body = Buffer.alloc(PIECE, "replay"), asked = new Set<string>();
+  const bee = createServer((req, res) => {
+    asked.add(req.url!);
+    res.writeHead(200, { "content-type": "video/mp4", "content-length": PIECE }).end(body);
+  });
+  bee.listen(0, "127.0.0.1");
+  await once(bee, "listening");
+  // A process of its own, as on a server, so its memory is only the proxy's.
+  const settings = { writerHost: "writer.test", gatewayHost, deniedBatches: [], batchBindingsFile: "/proc/none/batches.json",
+    sites: [{ id: "site", serviceIP: "203.0.113.10", serviceHash: "1".repeat(64), feedOwner: "a".repeat(40), allowedOrigins: [origin] }] };
+  const proxy = spawn(process.execPath, ["--input-type=module", "-e", `
+    const { startProxy } = await import(${JSON.stringify(new URL("../deploy/bee-writer/bee-proxy.mjs", import.meta.url).href)});
+    const server = startProxy(${JSON.stringify(settings)}, { beePort: ${(bee.address() as AddressInfo).port}, listenPort: 0 });
+    server.on("listening", () => console.log(server.address().port));`], { stdio: ["ignore", "pipe", "inherit"] });
+  const agent = new Agent({ keepAlive: true });
+  t.after(() => { agent.destroy(); proxy.kill(); bee.closeAllConnections(); bee.close(); });
+  const port = Number(String((await once(proxy.stdout!, "data"))[0]));
+  const watch = (path: string) => new Promise<[number, number]>((resolve, reject) => {
+    request({ host: "127.0.0.1", port, path, agent, headers: { host: gatewayHost, "x-real-ip": "192.0.2.19", origin } }, async res => {
+      try {
+        let bytes = 0;
+        for await (const part of res) bytes += part.length;
+        resolve([res.statusCode!, bytes]);
+      } catch (error) { reject(error); }
+    }).on("error", reject).end();
+  });
+  // 2.4 GB of different pieces, as much as a line of 500 Mbit/s carries in the minute that a piece is kept.
+  let asks = 0;
+  await Promise.all(Array.from({ length: 200 }, async (_, viewer) => {
+    for (let at = 0; at < 40; at++) {
+      const path = `/bzz/${(viewer * 1000 + at + 1).toString(16).padStart(64, "0")}/`;
+      for (;; asks++) {
+        const [status, bytes] = await watch(path);
+        if (status === 200) { assert.equal(bytes, PIECE); break; }
+        assert.equal(status, 503);
+        await new Promise(resolve => setTimeout(resolve, 100)); // The player asks again, and more slowly.
+      }
+    }
+  }));
+  assert.equal(asked.size, 8000);
+  const peak = Number(/VmHWM:\s+(\d+) kB/.exec(await readFile(`/proc/${proxy.pid}/status`, "utf8"))![1]) / 1024;
+  t.diagnostic(`peak memory of the proxy: ${Math.round(peak)} MiB, asked again after 503: ${asks} times`);
+  // The service of one site may use 616 MiB, and 16 uploads of 16 MiB must still fit.
+  assert.ok(peak < 360, `${Math.round(peak)} MiB`);
 });

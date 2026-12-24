@@ -37,8 +37,10 @@ export function pieceStore(fetchPiece, { budget = 64 * 1024 * 1024, keepMs = 60_
 
   function drop(url, piece) {
     if (pieces.get(url) === piece) pieces.delete(url)
+    clearTimeout(piece.timer)
     held -= piece.size
     piece.size = 0
+    piece.body = undefined // Out of the count means out of memory, whoever still knows the piece.
   }
   function grow(piece, bytes) {
     if (piece.size + bytes > maxPiece) throw refusal(502)
@@ -63,18 +65,31 @@ export function pieceStore(fetchPiece, { budget = 64 * 1024 * 1024, keepMs = 60_
       if ((h['content-encoding'] ?? 'identity') !== 'identity' || reply.headersDistinct['content-type']?.length !== 1 ||
           !/^video\/mp4(?:;|$)/i.test(h['content-type']) ||
           (length !== undefined && (!Number.isSafeInteger(length) || length > maxPiece))) throw refusal(502)
+      // Straight into its place when Bee names the size, so no piece is in memory twice.
       const parts = []
-      for await (const part of reply) {
-        grow(piece, part.length)
-        parts.push(part)
+      let body, at = 0
+      if (length !== undefined) {
+        grow(piece, length)
+        body = Buffer.allocUnsafeSlow(length)
       }
-      if (length !== undefined && length !== piece.size) throw refusal(502)
+      for await (const part of reply) {
+        if (body) {
+          if (at + part.length > length) throw refusal(502)
+          part.copy(body, at)
+        } else {
+          grow(piece, part.length)
+          parts.push(part)
+        }
+        at += part.length
+      }
+      if (at !== piece.size) throw refusal(502)
       piece.etag = h.etag
-      piece.body = Buffer.concat(parts)
-      setTimeout(() => {
+      piece.body = body ?? Buffer.concat(parts)
+      piece.timer = setTimeout(() => {
         piece.old = true
         if (!piece.readers && piece.size) drop(url, piece)
-      }, keepMs).unref()
+      }, keepMs)
+      piece.timer.unref()
     } catch (error) {
       drop(url, piece)
       throw error.status ? error : refusal(signal.aborted ? 504 : 502)
