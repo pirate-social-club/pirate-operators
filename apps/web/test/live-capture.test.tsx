@@ -380,6 +380,28 @@ test("a server that refuses every playlist stops the live after 20 seconds", asy
   assert.equal((f.failed.mock.calls[0]![0] as LiveUploadRejected).status, 400);
 });
 
+test("a changed clock neither shortens nor lengthens the 20 seconds of refusals", async () => {
+  for (const jump of [60_000, -300_000]) {
+    const f = await httpCapture(path => path === "live.m3u8"
+      ? Response.json({ error: "invalid_live_media" }, { status: 400 }) : Response.json({ received: true }));
+    await f.publish();
+    await vi.advanceTimersByTimeAsync(2_000);
+    vi.setSystemTime(Date.now() + jump);
+    for (let n = 2; n <= 9; n++) {
+      await f.emit(`segment-${n}.m4s`, "more");
+      await f.emit("live.m3u8", later(n));
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(f.failed, `${jump} ms, playlist ${n}`).not.toHaveBeenCalled();
+    }
+    await vi.advanceTimersByTimeAsync(3_000);
+    await f.emit("segment-10.m4s", "more");
+    await f.emit("live.m3u8", later(10));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.failed, `${jump} ms`).toHaveBeenCalledTimes(1);
+    await f.session.cancel();
+  }
+});
+
 test("a page that stood still for 20 s sends its file again and the live goes on", { timeout: 60_000 }, async () => {
   let tries = 0;
   const client = liveClient(() => "fixture", async (url, init) => String(url).endsWith(segment) && ++tries === 1
