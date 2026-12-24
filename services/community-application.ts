@@ -1429,6 +1429,7 @@ async function communityFetchBusiness(
       (request.method === "GET" &&
         (url.pathname === "/.well-known/pirate-client.json" ||
           url.pathname === "/api/public/community" ||
+          url.pathname === "/api/public/songs" ||
           url.pathname === "/api/live/posts" ||
           url.pathname === "/api/feed")) ||
       ((request.method === "GET" || request.method === "HEAD") &&
