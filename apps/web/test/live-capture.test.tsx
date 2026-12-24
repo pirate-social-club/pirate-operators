@@ -1199,7 +1199,9 @@ test.each(["outage", "timeout", "source loss", "expired", "heartbeat sees End", 
       if (mode === "source loss") {
         video.fail(new Error("source lost"));
         await advance(6_000);
-        expect(pulses).toEqual([false, true]);
+        // It goes on asking, so that it learns when the server ends the live.
+        expect(pulses.slice(0, 2)).toEqual([false, true]);
+        expect(pulses.slice(1)).not.toContain(false);
         expect(ends).toBe(0);
         return;
       }

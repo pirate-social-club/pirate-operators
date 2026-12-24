@@ -22,6 +22,17 @@ function onLink(event: MouseEvent) {
   askBeforeLeaving();
 }
 
+/** Closing or reloading the tab cannot be stopped, but the browser can ask in
+ * its own words. Returns what lets go again. */
+export function holdTab(): () => void {
+  const ask = (event: BeforeUnloadEvent) => {
+    event.preventDefault();
+    event.returnValue = true;
+  };
+  window.addEventListener("beforeunload", ask);
+  return () => window.removeEventListener("beforeunload", ask);
+}
+
 /** Returns what lets go again. `needed` is read at each way out. */
 export function holdLive(ask: () => void, needed: () => boolean): () => void {
   const mine = { ask, needed };
