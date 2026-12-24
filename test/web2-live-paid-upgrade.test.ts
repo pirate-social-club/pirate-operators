@@ -453,6 +453,10 @@ test("a replay that nothing has begun to close does not keep out the release tha
   f.broadcast("written", "ended", stuck, null);
   playlist("written", 2, "failed", "0000000000000001");
   await refuses("written");
+  // An older release gave such a write up at the end. It may still be public.
+  f.broadcast("given-up", "ended", stuck, null);
+  playlist("given-up", 2, "skipped", "0000000000000001");
+  await refuses("given-up");
   f.broadcast("storing", "ended", stuck, null);
   f.event("storing", "uploading");
   await refuses("storing");

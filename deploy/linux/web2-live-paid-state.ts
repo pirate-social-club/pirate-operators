@@ -64,7 +64,7 @@ function inspect(db: DatabaseSync, live: Web2PaidLive, feedOwner: string, now: n
         AND json_type(broadcast_json,'$.recovery.intent') IS NULL AND ${validUntil}
         AND NOT EXISTS (SELECT 1 FROM live_swarm_publication_events e
           WHERE e.community_id=b.community_id AND e.broadcast_id=b.broadcast_id AND e.kind='playlist'
-            AND e.feed_index IS NOT NULL AND e.status NOT IN ('confirmed','skipped')))`).all().map(row => row.until);
+            AND e.feed_index IS NOT NULL AND e.status<>'confirmed'))`).all().map(row => row.until);
   if (replays.length) {
     // Never repeat a stored value that is not a valid time.
     const valid = replays.every((until): until is number =>
