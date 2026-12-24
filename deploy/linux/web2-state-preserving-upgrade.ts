@@ -6273,9 +6273,23 @@ async function runWeb2BackupRestore(
   }
   const priorPolicyDigest = canonicalDigest(inputs.priorPolicy);
   const planDirectory = priorPolicy.bindingDirectory;
-  const inspectQueue = () =>
+  // The upgrade removed the predecessor's containers, so one that has run was
+  // started by this restore. After a cut the jobs that wait are then its own.
+  const predecessorRan = async () => {
+    if (restoreJournal?.phase !== "starting_predecessor") return false;
+    const controller = await createLocalController(priorPolicy.target, lease);
+    try {
+      const states = await controller.inspectRollbackSafety(
+        signal ?? AbortSignal.timeout(45_000),
+      );
+      return states.some(({ actual }) => actual !== null && actual.State.Status !== "created");
+    } finally {
+      await controller.dispose();
+    }
+  };
+  const inspectQueue = async () =>
     inspectQueueStateForRestore(
-      priorPolicy.graph.stateRoots.jobs!, neverOpened() || startWasCut,
+      priorPolicy.graph.stateRoots.jobs!, neverOpened() || await predecessorRan(),
     );
   const originalPath = join(planDirectory, "web2-original.json");
   const originalNativePath = join(planDirectory, "web2-original-native.json");
@@ -6327,9 +6341,6 @@ async function runWeb2BackupRestore(
     await optionalWeb2RestoreRecord<Web2RestoreJournal>(restoreJournalPath);
   const existingRestoreCompleted =
     await optionalWeb2RestoreRecord<Web2RestoreCompletedReceipt>(restoreCompletedPath);
-  // This phase is saved with a checked queue and every writer stopped. After a cut
-  // the predecessor may have run, so the jobs that wait now are its own.
-  const startWasCut = restoreJournal?.phase === "starting_predecessor";
   // The service refuses to open the site while the journal exists. A person who
   // finished the upgrade and opened it has removed that journal. It is also gone
   // when only the cleanup of a finished restore is left. A receipt beside a
