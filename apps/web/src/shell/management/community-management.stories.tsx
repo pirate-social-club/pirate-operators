@@ -551,6 +551,7 @@ export const ManageFromMore: Story = {
     <CommunityPageShell
       community={{ id: "harbor-collective", name: "Harbor Collective", posts: [] }}
       onManage={fn()}
+      manageCount="3"
     />
   ),
   play: async ({ canvasElement }) => {
