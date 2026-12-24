@@ -15,7 +15,8 @@ const BACK: Record<CopyRoot, RegExp[]> = {
     ...DATABASES,
     /^data\/objects\/([\w.-]+\/)*[\w.-]+$/,
     /^inputs\/((publisher|operator|live-feed|drawing)\.hex|readback\.key|server\.(key|crt)|upstream-ca\.crt)$/,
-    /^service\/service-secrets\/managed-inputs\.json$/,
+    // The key agent gives out the publishing credential only with the approval of these inputs beside them.
+    /^service\/service-secrets\/managed-inputs\.json(\.attended-(request|proof))?$/,
     /^wizard\/web2-(wizard-(original|initialized)|signing-(selection|initialized|accepted|sidecar)|activation-sidecar)\.json$/,
     /^wizard\/ens-mirror\/web2-ens-mirror-original\.json$/,
     /^wizard\/telegram-bot\/state\.json$/,
