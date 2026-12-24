@@ -112,16 +112,13 @@ export async function inspectVideoFile(
       : /\.mp4$/iu.test(file.name)
         ? "video/mp4"
         : "");
-  if (
-    (type !== "video/mp4" && type !== "video/quicktime") ||
-    file.size < 1 ||
-    file.size > MAX_SOURCE_BYTES
-  ) {
+  if ((type !== "video/mp4" && type !== "video/quicktime") || file.size < 1)
+    throw new VideoCaptureError("invalid_media", "Choose an MP4 or MOV video.");
+  if (file.size > MAX_SOURCE_BYTES)
     throw new VideoCaptureError(
       "invalid_media",
-      "Choose an MP4 or MOV no larger than 32 MiB",
+      "That video is too large. Choose one up to 32 MB.",
     );
-  }
   const maxDuration =
     options.maxDurationSeconds ?? DEFAULT_MAX_DURATION_SECONDS;
   const input = new Input({

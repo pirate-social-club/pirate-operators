@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { videoAdmissionProblem as danceProblem } from "../src/dance/source/platform/capture-failure.ts";
 import { videoAdmissionProblem as postProblem } from "../src/media/reference/src/features/posts/video-submission/capture-failure.ts";
+import { inspectVideoFile } from "../src/media/reference/src/features/posts/video-submission/capture.ts";
 
 const validFacts = {
   container: "video/quicktime",
@@ -40,4 +41,12 @@ test("post video: a screen that cannot record does not offer it", () => {
     postProblem({ ...validFacts, videoCodec: "hevc", canRecord: false }),
     "This video’s format isn’t supported. Choose another.",
   );
+});
+
+test("post video: a file that is too large is not called the wrong kind, and the other way round", async () => {
+  const file = (type: string, size: number) =>
+    Object.defineProperty(new File(["x"], "clip", { type }), "size", { value: size });
+  const MB = 1024 * 1024;
+  await assert.rejects(inspectVideoFile(file("video/mp4", 33 * MB)), /too large.*32 MB/);
+  await assert.rejects(inspectVideoFile(file("image/png", 1)), /Choose an MP4 or MOV video\.$/);
 });

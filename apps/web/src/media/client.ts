@@ -48,6 +48,9 @@ const messages: Record<string, string> = {
     "This song’s owner doesn’t allow videos to be posted to it.",
   media_public_posting_not_permitted:
     "Public video posting is not enabled for this account.",
+  song_withdrawn: "This song is no longer available.",
+  media_publishing_unavailable:
+    "Video posts aren’t available right now. Try later.",
   media_processor_unavailable:
     "Your recording is saved. Try again later.",
   media_processing_failed:
@@ -70,7 +73,7 @@ const messages: Record<string, string> = {
     "Reconnect your community account before continuing.",
   media_upload_expired:
     "The upload expired. Start again with the same recording.",
-  media_too_large: "Choose a video smaller than 32 MiB.",
+  media_too_large: "That video is too large. Choose one up to 32 MB.",
   media_retry_unavailable:
     "That video didn’t work. Choose another.",
   media_capacity_full:
@@ -82,6 +85,12 @@ const messages: Record<string, string> = {
   media_capacity_full_today:
     "You’ve posted the most videos for one day. Try tomorrow.",
 };
+/** Why no video may be posted to this song now. Without a reason of its own, it
+ * is the account that may not. */
+export const postingRefusal = (reason: string) =>
+  ["derivative_video_blocked", "song_withdrawn", "media_publishing_unavailable"].includes(reason)
+    ? reason
+    : "media_public_posting_not_permitted";
 export function mediaErrorText(code: string) {
   return messages[code] ?? "That didn’t work. Try again.";
 }

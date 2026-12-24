@@ -1485,6 +1485,25 @@ for (const [screen, viewport] of Object.entries(screens)) {
       await expect(posts).toHaveCount(2);
     });
 
+    test("the community goes on past the first page of videos, each at its time", async ({ page }, info) => {
+      const hour = 3_600_000, now = Date.now(), authorId = `0x${"c".repeat(64)}`;
+      await using site = await home({
+        capabilities: { publicVideo: true },
+        songTimes: [2, 4].map((ago) => Math.floor((now - ago * hour) / 1000)),
+        // One video on a page, so that none of the later ones is there at first.
+        pages: [1, 3, 5, 6, 7, 8].map((ago, index) => [{ ...VIDEOS[index]!, readyAt: now - ago * hour, authorId }]),
+      });
+      await page.goto(`${site.origin}/#/community`);
+      const posts = page.getByRole("main", { name: "Community feed" }).getByRole("article");
+      await expect(posts.first()).toBeVisible();
+      await page.screenshot({ path: info.outputPath("community-top.png"), animations: "disabled" });
+      await expect(async () => {
+        await posts.last().scrollIntoViewIfNeeded();
+        await expect(posts).toHaveCount(8, { timeout: 500 });
+      }).toPass();
+      await expect(posts.locator("time")).toHaveText(["1h", "2h", "3h", "4h", "5h", "6h", "7h", "8h"]);
+    });
+
     test("a profile lists a person's songs and videos together, and only then says there are none", async ({
       page,
     }) => {

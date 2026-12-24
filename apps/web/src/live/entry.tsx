@@ -210,6 +210,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       createSignal<CommunityCapabilities | null>(null),
     [feed, setFeed] = createSignal<CommunityFeed | null>(null),
     [videoFeedVersion, setVideoFeedVersion] = createSignal(0),
+    [morePublicVideos, setMorePublicVideos] = createSignal<{ read: () => Promise<boolean> } | undefined>(
+      undefined, { ownedWrite: true }),
     [publicVideos, setPublicVideos] = createSignal<readonly ShellPublicVideo[] | undefined>(
       undefined,
       // Leaving the page takes them back, from its cleanup.
@@ -775,6 +777,14 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   /** A failure is tried again by the end of the list that asks. */
   const loadOlderSongs = () =>
     olderSongs.load().then((read) => read && showOlderSongs(), () => false);
+  /** How far back the songs on show go. One without a time is an old one. */
+  const songsShown = () => {
+    const shown = feed(), last = shown?.posts.at(-1);
+    return last && {
+      last: last.manifest.publishedAt ? last.manifest.publishedAt * 1000 : -Infinity,
+      older: shown!.older !== undefined,
+    };
+  };
   const notSongs = new Set<string>();
   const mayBeOlderSong = (postId: string) =>
     /^0x[0-9a-f]{64}$/.test(postId) && !notSongs.has(postId);
@@ -2561,6 +2571,28 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       art: undefined,
     };
   });
+  /** One function for as long as the app runs: the page mounts it once, so that
+   * the videos keep their place while the songs around them change. */
+  const publicFeed = () => (
+    <DeferredFeatureBoundary
+      feature="Community videos"
+      loadingFallback={null}
+      // It says so itself; the feed then waits for no videos.
+      onError={() => queueMicrotask(() => setPublicVideos([]))}
+    >
+      <LazyPublicVideoFeedSection
+        refreshKey={videoFeedVersion()}
+        moderation={videoModeration()}
+        onRevoked={onVideoRemoved}
+        songs={songsShown()}
+        onVideos={(videos, more) => {
+          setPublicVideos(videos);
+          setMorePublicVideos(more && { read: more });
+        }}
+        reportUrl={reportUrl()}
+      />
+    </DeferredFeatureBoundary>
+  );
   /** One Sign in per page: where the page asks, or offers Try again, the shell stays quiet. */
   const pageAsksToSignIn = () =>
     gate().kind === "signed-out" || practiceSignIn() !== null ||
@@ -2923,23 +2955,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                 ...(capabilities()?.publicVideo &&
                 props.integrations?.publicFeed === undefined
                   ? {
-                      publicFeed: () => (
-                        <DeferredFeatureBoundary
-                          feature="Community videos"
-                          loadingFallback={null}
-                          // It says so itself; the feed then waits for no videos.
-                          onError={() => queueMicrotask(() => setPublicVideos([]))}
-                        >
-                          <LazyPublicVideoFeedSection
-                            refreshKey={videoFeedVersion()}
-                            moderation={videoModeration()}
-                            onRevoked={onVideoRemoved}
-                            onVideos={setPublicVideos}
-                            reportUrl={reportUrl()}
-                          />
-                        </DeferredFeatureBoundary>
-                      ),
+                      publicFeed,
                       publicVideos,
+                      morePublicVideos: () => morePublicVideos()?.read,
                     }
                   : {}),
               }}
