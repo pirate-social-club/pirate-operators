@@ -4,6 +4,7 @@ import { createHash, generateKeyPairSync } from "node:crypto";
 import { createWriteStream } from "node:fs";
 import { chmod, chown, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { DatabaseSync } from "node:sqlite";
 import { basename, join } from "node:path";
 import { test } from "node:test";
 import { Miniflare } from "miniflare";
@@ -33,6 +34,7 @@ const NEVER = {
   // Only like the folder that setup unpacks its tools into.
   "setup/tools-note.json": "unknown",
   "setup/tools-k3_x9ab2-old/record.json": "unknown",
+  "setup/tmp-note.json": "unknown",
 };
 const NEVER_FOLDERS = {
   "state/wizard/community-media-vault": "token",
@@ -148,7 +150,8 @@ ${line}
   for (let i = 0; i < 3; i++) writers.push((async () => { while (writing) await call(live, `/media?n=${media++}`); })());
   while (written < 20 || media < 60) await new Promise(done => setTimeout(done, 20));
   const before = written;
-  const done = await run(await ssh("ssh-good", "copy")) as { copy: string; objects: number; leftOut: { path: string; reason: string }[] };
+  const done = await run(await ssh("ssh-good", "copy")) as { copy: string; objects: number; notComplete: unknown[]; leftOut: { path: string; reason: string }[] };
+  assert.deepEqual(done.notComplete, [], "what the site removes meanwhile is not missing");
   const during = written - before;
   writing = false;
   await Promise.all(writers);
@@ -251,12 +254,75 @@ ${line}
 /** Copies the folders in this process, and opens the copy. */
 async function copyAndOpen(folder: string, readSpace: () => Promise<{ device: number; free: number }>) {
   const { privateKey, publicKey } = await createKey(join(folder, "copy-key")), copy = join(folder, "a.copy"), opened = join(folder, "opened");
-  await writeCommunityCopy({ site: SITE, publicKey: readPublicKey(await readFile(publicKey)), out: createWriteStream(copy),
+  const done = await writeCommunityCopy({ site: SITE, publicKey: readPublicKey(await readFile(publicKey)), out: createWriteStream(copy),
     state: join(folder, "state"), keys: join(folder, "keys"), setup: join(folder, "setup"), steps: Buffer.from("{}"),
     policy: { keys: [], tokens: [] }, readSpace });
   await openCopy({ copy, privateKeyFile: privateKey, folder: opened });
-  return opened;
+  return { opened, done };
 }
+const roomy = async () => ({ device: 1, free: 2 ** 50 });
+
+/** One row is missing from its index. Only the full check of SQLite sees that. */
+async function damagedDatabase(file: string) {
+  await mkdir(join(file, ".."), { recursive: true, mode: 0o700 });
+  const db = new DatabaseSync(file);
+  db.exec("CREATE TABLE jobs(n INTEGER); CREATE INDEX jobs_n ON jobs(n) WHERE n<200");
+  db.exec("WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c WHERE n<300) INSERT INTO jobs SELECT n FROM c");
+  db.close();
+  const bytes = await readFile(file);
+  bytes.write("n<999", bytes.indexOf("n<200"));
+  await writeFile(file, bytes);
+  const found = new DatabaseSync(file, { readOnly: true });
+  try { assert.equal(found.prepare("PRAGMA quick_check(1)").get()!.quick_check, "ok"); } finally { found.close(); }
+}
+
+test("a damaged database is named, on the server and when a copy is opened, and opening keeps the rest", async t => {
+  const folder = await realpath(await mkdtemp(join(tmpdir(), "community-copy-")));
+  t.after(() => rm(folder, { recursive: true, force: true }));
+  const name = "state/data/jobs/queue.sqlite", file = join(folder, name);
+  await put(folder, KEPT);
+  await damagedDatabase(file);
+  await assert.rejects(copyAndOpen(folder, roomy), (error: Error & { detail?: unknown }) => {
+    assert.equal(error.message, "copy_database_damaged");
+    assert.deepEqual(error.detail, { path: name });
+    return true;
+  });
+  assert.deepEqual((await readdir(join(folder, "state"))).filter(entry => entry.startsWith("copy-work")), []);
+
+  const { privateKey, publicKey } = await createKey(join(folder, "key")), copy = join(folder, "b.copy"), opened = join(folder, "kept");
+  const writer = copyWriter(createWriteStream(copy), SITE, readPublicKey(await readFile(publicKey))), bytes = await readFile(file);
+  await writer.file(name, bytes.length, [bytes]);
+  await writer.file("keys/after", 3, [Buffer.from("key")]);
+  await writer.finish({});
+  await assert.rejects(openCopy({ copy, privateKeyFile: privateKey, folder: opened }), (error: Error & { detail?: { damaged?: string[]; folder?: string } }) => {
+    assert.equal(error.message, "copy_database_damaged");
+    assert.deepEqual([error.detail?.damaged, error.detail?.folder], [[name], opened]);
+    return true;
+  });
+  assert(bytes.equals(await readFile(join(opened, name))));
+  assert.equal(await readFile(join(opened, "keys/after"), "utf8"), "key");
+});
+
+test("an object whose file is missing on the server is named, and the rest is copied", { timeout: 120_000 }, async t => {
+  const folder = await realpath(await mkdtemp(join(tmpdir(), "community-copy-")));
+  t.after(() => rm(folder, { recursive: true, force: true }));
+  await put(folder, KEPT);
+  const media = async (state: string) => (await readdir(join(state, "data/objects"), { recursive: true })).filter(path => /\/blobs\/[0-9a-f]+$/.test(path));
+  const state = join(folder, "state"), live = site(state);
+  t.after(() => live.dispose());
+  await call(live, "/begin?empty");
+  await call(live, "/media?n=1");
+  const [gone, ...others] = await media(state);
+  assert(gone && !others.length);
+  await call(live, "/media?n=2");
+  await rm(join(state, "data/objects", gone));
+  const { opened, done } = await copyAndOpen(folder, roomy);
+  assert.deepEqual(done.notComplete, [{ object: "song-1", reason: "its file is missing on the server" }]);
+  assert.equal(done.objects, 1);
+  const kept = await media(state);
+  assert.equal(kept.length, 1);
+  assert.deepEqual(await media(join(opened, "state")), kept);
+});
 
 for (const upload of [false, true]) test(`a community without media can be copied${upload ? ", also when its first upload comes meanwhile" : ""}`, { timeout: 120_000 }, async t => {
   const folder = await realpath(await mkdtemp(join(tmpdir(), "community-copy-")));
@@ -267,7 +333,7 @@ for (const upload of [false, true]) test(`a community without media can be copie
   await call(live, "/begin?empty");
   // The free room is asked for after the first look at the folders.
   let uploads = 0;
-  const opened = await copyAndOpen(folder, async () => {
+  const { opened, done } = await copyAndOpen(folder, async () => {
     if (upload && !uploads++) await call(live, "/media?n=1");
     return { device: 1, free: 2 ** 50 };
   });
@@ -275,6 +341,7 @@ for (const upload of [false, true]) test(`a community without media can be copie
   t.after(() => returned.dispose());
   const found = JSON.parse(await call(returned, "/check")) as { objects: { key: string; right: boolean }[]; credits: number };
   assert.equal(found.credits, 8000);
+  assert.deepEqual(done.notComplete, []);
   assert.deepEqual(found.objects.map(row => [row.key, row.right]), upload ? [["song-1", true]] : []);
 });
 
@@ -319,6 +386,8 @@ test("the server's script finds the installation, takes its lock and works as th
     [`setup/${SITE}/public/identities.json`]: "{\"hostname\":1}",
     [`setup/${SITE}/steps.json`]: "{\"choices\":1}", [`setup/${SITE}/lock`]: "",
     [`setup/${SITE}/attended/output`]: "owner-link-marker",
+    // Left by a setup that was killed. The service account cannot look into it.
+    [`setup/${SITE}/tmpk3_x9ab2/caddy`]: "{}",
     [`setup/${SITE}/tools-k3_x9ab2/.pirate-stage-marker.json`]: "{}",
     [`setup/${SITE}/tools-k3_x9ab2/release/source/package.json`]: "{}",
   });
@@ -361,7 +430,9 @@ exec unshare --mount bash -ec '
   assert.equal(await readFile(join(opened, "setup/public/identities.json"), "utf8"), "{\"hostname\":1}");
   assert.deepEqual(Object.fromEntries(done.leftOut.map(row => [row.path, row.reason])), {
     "state/inputs/writer.txt": "token", "setup/attended": "work of setup, with the owner's link", "setup/lock": "made again",
-    "setup/tools-k3_x9ab2": "downloaded release" });
+    "setup/tools-k3_x9ab2": "downloaded release", "setup/tmpk3_x9ab2": "work of a setup that was stopped" });
+  const unreadable = await stat(join(folder, "setup", SITE, "tmpk3_x9ab2"));
+  assert.deepEqual([unreadable.uid, unreadable.mode & 0o777], [0, 0o700]);
 
   await assert.rejects(run("another-example"), /site_not_found/);
   // Its boot unit ends for good if it meets the lock, so the copy keeps away, and

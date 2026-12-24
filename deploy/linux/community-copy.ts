@@ -11,7 +11,7 @@ import type { KeyObject } from "node:crypto";
 import type { Writable } from "node:stream";
 import { backup, DatabaseSync } from "node:sqlite";
 import { DATABASES, FILES, leftOutReason, type CopyRoot } from "./community-copy-files.ts";
-import { copyWriter } from "./community-copy-format.ts";
+import { copyWriter, databaseWhole } from "./community-copy-format.ts";
 import { privateDirectory } from "./backend-state.ts";
 import { readFilesystemSpace, UPGRADE_SPACE_RESERVE, type ReadFilesystemSpace } from "./web2-upgrade-space.ts";
 
@@ -22,6 +22,9 @@ export const copyWork = () => `copy-work-${process.pid}`;
 const ROUNDS = 20;
 /** So few new media files are opened at the moment itself and sent after it. */
 const FEW = 64;
+/** A file's bytes are there before its row and go after it. So one that is absent in
+ * so many rounds, and still named, is lost on the server and not just removed. */
+const LOST = 3;
 const CUT = 64 * 1024 ** 2;
 
 export class CopyRefused extends Error {
@@ -91,11 +94,14 @@ function holdMoment(rows: { path: string; name: string }[]) {
 
 /** SQLite's own online backup, in one step, so none of the site's transactions is
  * copied in part. */
-async function snapshotDatabase(from: DatabaseSync, target: string) {
-  await backup(from, target, { rate: 0x7fff_ffff });
+const snapshotDatabase = (from: DatabaseSync, target: string) => backup(from, target, { rate: 0x7fff_ffff });
+
+/** The full check that `open` makes too, so that a copy which is called good also
+ * opens. It takes longer than the backup, so the site's stores are free by then. */
+function finishSnapshot(name: string, target: string) {
+  if (!databaseWhole(target)) throw new CopyRefused("copy_database_damaged", { path: name });
   const db = new DatabaseSync(target);
   try {
-    assert((db.prepare("PRAGMA quick_check(1)").get() as { quick_check?: string }).quick_check === "ok", "copy_database_damaged");
     // One file, without a log beside it.
     db.exec("PRAGMA journal_mode=DELETE");
     dropSessions(db);
@@ -131,13 +137,16 @@ async function reading<T>(file: FileHandle, use: (size: number, content: AsyncGe
   } finally { await file.close(); }
 }
 
-/** The files whose bytes the object store's index names, also unfinished uploads. */
-function blobIds(db: DatabaseSync) {
+/** The files whose bytes the object store's index names, each with its object's
+ * name. Also those of unfinished uploads. */
+function blobs(db: DatabaseSync) {
   const has = (table: string) => db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(table) !== undefined;
-  const ids = ["_mf_objects", "_mf_multipart_parts"].filter(has).flatMap(table =>
-    db.prepare(`SELECT blob_id FROM ${table} WHERE blob_id IS NOT NULL`).all().map(row => String(row.blob_id)));
-  assert(ids.every(id => /^[0-9a-f]{1,128}$/.test(id)), "copy_object_index_invalid");
-  return ids;
+  const rows = [
+    ...has("_mf_objects") ? db.prepare("SELECT blob_id AS id, key FROM _mf_objects WHERE blob_id IS NOT NULL").all() : [],
+    ...has("_mf_multipart_parts") ? db.prepare("SELECT blob_id AS id, coalesce(key, upload_id) AS key FROM _mf_multipart_parts LEFT JOIN _mf_multipart_uploads USING(upload_id)").all() : [],
+  ].map(row => [String(row.id), String(row.key)] as const);
+  assert(rows.every(([id]) => /^[0-9a-f]{1,128}$/.test(id)), "copy_object_index_invalid");
+  return rows;
 }
 
 interface Source { path: string; name: string }
@@ -239,6 +248,8 @@ export async function writeCommunityCopy(input: {
   // The store writes an object's bytes before its row, removes them after it and
   // never changes them. So media can go first, in rounds, while the site runs.
   const copied = new Set<string>(), late: { id: string; name: string; file: FileHandle }[] = [];
+  const absences = new Map<string, number>(), lost = (id: string) => (absences.get(id) ?? 0) >= LOST;
+  const missed = (id: string) => { absences.set(id, (absences.get(id) ?? 0) + 1); };
   const closeLate = async () => { for (const { file } of late.splice(0)) await file.close(); };
   try {
     for (let round = 1; ; round++) {
@@ -246,26 +257,27 @@ export async function writeCommunityCopy(input: {
       const { databases, files, blobFolders, leftOut } = await scan();
       if (round > 1) await room(databases);
       const { held, release } = holdMoment(databases);
+      let named: Map<string, string>;
       try {
-        const named = held.filter(row => row.name.startsWith(`state/${OBJECTS}/`)).flatMap(row => blobIds(row.db));
-        const wanted = [...new Set(named)].filter(id => !copied.has(id));
+        named = new Map(held.filter(row => row.name.startsWith(`state/${OBJECTS}/`)).flatMap(row => blobs(row.db)));
+        const wanted = [...named.keys()].filter(id => !copied.has(id) && !lost(id));
         if (round === 1 || wanted.length > FEW) {
           release();
           for (const id of wanted) {
             const blob = await openBlob(blobFolders, id);
-            if (blob) { await add(blob.name, blob.file); copied.add(id); }
+            if (blob) { await add(blob.name, blob.file); copied.add(id); } else missed(id);
           }
           continue;
         }
         // The one moment. What the site removes from here on stays readable.
         for (const id of wanted) {
           const blob = await openBlob(blobFolders, id);
-          if (!blob) break;
-          late.push({ id, ...blob });
+          if (blob) late.push({ id, ...blob }); else missed(id);
         }
-        if (late.length < wanted.length) { await closeLate(); continue; }
+        if (late.length < wanted.filter(id => !lost(id)).length) { await closeLate(); continue; }
         for (const [number, { db }] of held.entries()) await snapshotDatabase(db, join(work, String(number)));
       } finally { release(); }
+      for (const [number, row] of databases.entries()) finishSnapshot(row.name, join(work, String(number)));
 
       await writer.file(STEPS, input.steps.length, [input.steps]); count++;
       for (const row of files) await addFile(row.name, row.path);
@@ -276,7 +288,9 @@ export async function writeCommunityCopy(input: {
       }
       for (let blob; (blob = late.shift());) { await add(blob.name, blob.file); copied.add(blob.id); }
       await refuseUnfinished(state); // One can have begun without the lock of setup.
-      return await writer.finish({ files: count, databases: databases.length, objects: copied.size, leftOut: [...leftOut, ...removed] });
+      const notComplete = [...new Set([...named].filter(([id]) => lost(id)).map(([, key]) => key))]
+        .map(object => ({ object, reason: "its file is missing on the server" }));
+      return await writer.finish({ files: count, databases: databases.length, objects: copied.size, notComplete, leftOut: [...leftOut, ...removed] });
     }
   } finally {
     await closeLate();

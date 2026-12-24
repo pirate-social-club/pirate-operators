@@ -75,8 +75,10 @@ const LEFT_OUT: Record<CopyRoot, [pattern: RegExp, reason: string][]> = {
   setup: [
     [/^(attended|upgrades)$/, "work of setup, with the owner's link"],
     [/^(inbox|incoming)$/, "downloaded release"],
-    // Unpacked by setup, which never removes it. The end is Python's mkdtemp.
+    // Both ends are Python's mkdtemp. Setup unpacks its tools into the first and never
+    // removes it. The second stays only from a killed setup, and only root can read it.
     [/^tools-[a-z0-9_]{8}$/, "downloaded release"],
+    [/^tmp[a-z0-9_]{8}$/, "work of a setup that was stopped"],
     [/^(lock|timing(-parts)?\.jsonl)$/, "made again"],
     [/^requests\/(identities|layout|ens|compose|names|redirect|credential|recognition|inspect)\.json$/, "made again"],
   ],

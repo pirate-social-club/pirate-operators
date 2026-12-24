@@ -11,10 +11,9 @@ import { generateKeyPairSync } from "node:crypto";
 import { constants, rmSync } from "node:fs";
 import { link, mkdir, open, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
-import { copyFiles, publicKeyArgument, readPublicKey, recipientOf, SITE, wholeCopy, type CopyHeader } from "../deploy/linux/community-copy-format.ts";
+import { copyFiles, databaseWhole, publicKeyArgument, readPublicKey, recipientOf, SITE, wholeCopy, type CopyHeader } from "../deploy/linux/community-copy-format.ts";
 
 class Refused extends Error {
   readonly detail: Record<string, unknown>;
@@ -124,13 +123,15 @@ export async function pull(input: { server: string; site: string; publicKeyFile:
   }
 }
 
-/** Decrypts a copy into a new folder and checks each database in it. The folder
- * stays only if all of the copy was right. */
+/** Decrypts a copy into a new folder and checks each database in it. The folder goes
+ * if the copy was changed or cut. It stays if only a database in it is damaged,
+ * because that can be all there is of the community. */
 export async function openCopy(input: { copy: string; privateKeyFile: string; folder: string }) {
   const folder = resolve(input.folder), key = await readFile(input.privateKeyFile);
   await mkdir(folder, { mode: 0o700 });
   const stopped = () => { rmSync(folder, { recursive: true, force: true }); process.exit(1); };
   for (const signal of SIGNALS) process.once(signal, stopped);
+  const damaged: string[] = [];
   let files = 0, databases = 0, header: CopyHeader | undefined;
   try {
     for await (const { path, content } of copyFiles(input.copy, key, value => { header = value; })) {
@@ -141,9 +142,7 @@ export async function openCopy(input: { copy: string; privateKeyFile: string; fo
       try { for await (const part of content) await file.writeFile(part); await file.sync(); } finally { await file.close(); }
       files++;
       if (!/\.(sqlite3?|db)$/.test(path)) continue;
-      const db = new DatabaseSync(target, { readOnly: true });
-      try { check((db.prepare("PRAGMA integrity_check(1)").get() as { integrity_check?: string }).integrity_check === "ok", "copy_database_damaged", { path }); }
-      finally { db.close(); }
+      if (!databaseWhole(target)) damaged.push(path);
       databases++;
     }
   } catch (error) {
@@ -153,7 +152,9 @@ export async function openCopy(input: { copy: string; privateKeyFile: string; fo
     key.fill(0);
     for (const signal of SIGNALS) process.off(signal, stopped);
   }
-  return { status: "opened", site: header!.site, createdAt: header!.createdAt, folder, files, databases };
+  const result = { site: header!.site, createdAt: header!.createdAt, folder, files, databases };
+  check(!damaged.length, "copy_database_damaged", { ...result, damaged });
+  return { status: "opened", ...result };
 }
 
 const COMMANDS: Record<string, [options: string[], run: (o: Record<string, string>) => Promise<unknown>]> = {

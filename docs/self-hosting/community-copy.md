@@ -33,6 +33,10 @@ The databases are copied to the server's disk first, one file each, then sent an
 
 Media goes first, while the site runs. Then all databases are copied as they are at one moment, with the media that was added since, so a record and its media belong together. The date in the name is when the command began, so with much media the databases are newer than it.
 
+Each database gets a full check on the server before it is sent. If one is damaged, the command refuses with `copy_database_damaged` and names it. The older copies stay, so keep them until the database is repaired.
+
+If the site's index names a media object whose file is gone from the server, the copy is still made. The result names the object under `notComplete`. An empty list means that nothing is missing.
+
 Three limits are accepted:
 
 - A copy has no signature of its sender. Whoever can write to the folder with the copies, and has the `.pub` file, can put a false copy in its place.
@@ -59,4 +63,4 @@ Do this once with the first copy, and again now and then, on a machine that may 
 node harness/community-copy.ts open --copy FILE --private-key community-copy-key --to NEW_FOLDER
 ```
 
-It shows the site and the date of the copy, decrypts everything, checks each database and the checksum, and refuses a copy that was changed or cut. If it fails, it removes `NEW_FOLDER`. Otherwise delete that folder yourself afterwards.
+It shows the site and the date of the copy, decrypts everything, checks each database and the checksum, and refuses a copy that was changed or cut. In that case it removes `NEW_FOLDER`. If only a database in the copy is damaged, it ends with `copy_database_damaged`, names the database under `damaged` and keeps the folder with everything in it. Delete the folder yourself afterwards.

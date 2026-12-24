@@ -14,6 +14,7 @@ import {
 } from "node:crypto";
 import { createReadStream } from "node:fs";
 import type { Writable } from "node:stream";
+import { DatabaseSync } from "node:sqlite";
 
 export const COPY_SCHEMA = "pirate.community-copy/1";
 const FRAME = 1024 ** 2, TAG = 16, DIGEST = 32, MAX_LINE = 16 * 1024;
@@ -44,6 +45,20 @@ const u32 = (value: number) => {
   bytes.writeUInt32BE(value);
   return bytes;
 };
+
+/** The full check, which also compares each index with its table. The server and
+ * `open` both use this one. */
+export function databaseWhole(file: string) {
+  try {
+    const db = new DatabaseSync(file, { readOnly: true });
+    try { return (db.prepare("PRAGMA integrity_check(1)").get() as { integrity_check?: string }).integrity_check === "ok"; }
+    finally { db.close(); }
+  } catch (error) {
+    // SQLITE_CORRUPT and SQLITE_NOTADB: too damaged to be read. A full disk is not damage.
+    if ([11, 26].includes(((error as { errcode?: number }).errcode ?? 0) & 0xff)) return false;
+    throw error;
+  }
+}
 
 /** Writes files into `out`. Only `finish` makes the stream complete. */
 export function copyWriter(out: Writable, site: string, publicKey: KeyObject, now = new Date()) {
@@ -99,7 +114,7 @@ export function copyWriter(out: Writable, site: string, publicKey: KeyObject, no
       }
       assert(seen === size, "copy_source_changed");
     },
-    async finish(summary: Record<string, unknown>) {
+    async finish<T extends object>(summary: T) {
       await put(record({ end: true }));
       await frame(Buffer.concat(pending), true);
       key.fill(0);
