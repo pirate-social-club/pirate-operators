@@ -14,6 +14,7 @@ import type { Web2BootstrapRelease, FullRelease } from "../deploy/linux/installe
 import { web2ApplicationReleaseBody } from "../packages/community/web2-native-business-binding.ts";
 import { openCommunityMediaVault } from "../deploy/linux/community-media-bootstrap.ts";
 import { openWeb2ConfigurationPins } from "../deploy/linux/web2-configuration-pins.ts";
+import { filebaseBuckets } from "./fixtures/filebase-buckets.ts";
 
 const digestBytes = async (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 async function makeLargeBootstrap(root: string, trust: TrustAnchor, issuer: Uint8Array) {
@@ -313,60 +314,71 @@ test("a setup file that never left is sent by the repeat, and by the same call a
 });
 
 // Ways to fail: the site that came back looks for its setup file in the lost bucket for
-// ever and cannot be activated; the file is sent again on every repeat.
-test("a setup file of a bucket that is gone is stored once in the new one", { timeout: 30000 }, async (t) => {
+// ever and cannot be activated; the file is sent again on every repeat; one error of
+// Filebase ends it for good; a file that arrived is sent twice; a key that was replaced
+// and revoked is still needed.
+test("a setup file of a bucket that is gone is stored in the new one, also after an error or a change of the key", { timeout: 30000 }, async (t) => {
   const fixture = await custodyFixture();
   t.after(() => fixture.close());
-  const buckets = new Map<string, Map<string, Uint8Array>>(), directory = join(fixture.root, "wizard");
-  let adds = 0;
-  const send = async (request: Request) => {
-    const url = new URL(request.url), token = request.headers.get("authorization") ?? "";
-    if (url.pathname.startsWith("/ipfs/")) {
-      const bytes = [...buckets.values()].map((bucket) => bucket.get(url.pathname.slice(6))).find(Boolean);
-      return bytes ? new Response(bytes.slice()) : new Response("missing", { status: 404 });
-    }
-    const bucket = buckets.get(token) ?? new Map<string, Uint8Array>();
-    buckets.set(token, bucket);
-    if (url.pathname === "/api/v0/add") {
-      adds++;
-      const bytes = new Uint8Array(await ((await request.formData()).get("file") as File).arrayBuffer());
-      const cid = (await preparePin(bytes, "application/json")).uri.slice(7);
-      bucket.set(cid, bytes);
-      return Response.json({ Hash: cid });
-    }
-    const asked = url.searchParams.get("arg");
-    return Response.json({ Keys: Object.fromEntries([...bucket.keys()].filter((cid) => !asked || cid === asked).map((cid) => [cid, { Type: "recursive" }])) });
+  const published = new Map<string, Uint8Array>(), filebase = filebaseBuckets(published), directory = join(fixture.root, "wizard"), { send } = filebase;
+  const file = async (name: string) => {
+    const bytes = new TextEncoder().encode(canonical({ schema: "disposable-configuration", name })), prepared = await preparePin(bytes, "application/json");
+    return { operationId: hashText(name) as `0x${string}`, uri: prepared.uri, bytes, sha256: prepared.sha256 };
   };
-  const bytes = new TextEncoder().encode(canonical({ schema: "disposable-configuration" })), prepared = await preparePin(bytes, "application/json");
-  const file = { operationId: hashText("setup file") as `0x${string}`, uri: prepared.uri, bytes, sha256: prepared.sha256 };
+  const [first, second, third] = await Promise.all([file("first"), file("second"), file("third")]);
   const open = async () => {
     const vault = await openCommunityMediaVault({ stateRoot: directory, lease: fixture.lease, channel: fixture.key,
       keyRef: "community-media", keyGeneration: 1, installationId: fixture.installationId, send });
     const pins = await openWeb2ConfigurationPins({ stateRoot: directory, vault, lease: fixture.lease, installationId: fixture.installationId, send });
     return { vault, pins };
   };
+  filebase.key("token-old-bucket");
   const lost = await open();
   await lost.vault.checkAndSave({ requestId: "aa".repeat(16), token: "token-old-bucket", baseGeneration: null });
-  await lost.pins.pin(file);
+  for (const one of [first, second, third]) await lost.pins.pin(one);
   await lost.pins.close();
   lost.vault.dispose();
 
-  buckets.clear();
+  published.clear();
+  filebase.revoke("token-old-bucket");
   const tokens = join(directory, "community-media-vault");
   await rename(tokens, tokens + "-lost");
   await mkdir(tokens, { mode: 0o700 });
   await writeFile(join(tokens, "returned-tokens.json"), JSON.stringify({ schema: "pirate.community-media-returned-tokens/1", last: 0,
-    roots: [file.uri.slice(7)] }), { mode: 0o600 });
-  const back = await open();
-  t.after(() => back.vault.dispose());
-  t.after(() => back.pins.close());
+    roots: [first.uri.slice(7)] }), { mode: 0o600 });
+  const { vault, pins } = await open();
+  t.after(() => vault.dispose());
+  t.after(() => pins.close());
+  const state = async (one: typeof first) => {
+    const row = await pins.journal(one.operationId);
+    return [row?.state, row?.generation, filebase.adds];
+  };
+  filebase.key("token-new-bucket");
   const save = { requestId: "bb".repeat(16), token: "token-new-bucket", baseGeneration: null };
-  assert.deepEqual(await back.vault.checkAndSave(save), { state: "other-bucket" });
-  assert.deepEqual(await back.vault.checkAndSave({ ...save, oldStorageGone: true }), { state: "saved", generation: 2, recovered: false });
-  await back.pins.pin(file);
-  await back.pins.pin(file);
-  const stored = await back.pins.journal(file.operationId);
-  assert.deepEqual([stored?.state, stored?.generation, adds], ["confirmed", 2, 2]);
+  assert.deepEqual(await vault.checkAndSave(save), { state: "other-bucket" });
+  assert.deepEqual(await vault.checkAndSave({ ...save, oldStorageGone: true }), { state: "saved", generation: 2, recovered: false });
+  await pins.pin(first);
+  await pins.pin(first);
+  assert.deepEqual(await state(first), ["confirmed", 2, 4]);
+
+  // An error answer: Filebase does not have it, so it is sent again.
+  filebase.failNextAdd("refused");
+  await assert.rejects(pins.pin(second), /pin_provider_unavailable/);
+  assert.deepEqual(await state(second), ["uncertain", 2, 5]);
+  await pins.pin(second);
+  assert.deepEqual(await state(second), ["confirmed", 2, 6]);
+
+  // The file arrived without an answer, and its key was replaced and revoked since.
+  filebase.failNextAdd("lost");
+  await assert.rejects(pins.pin(third), /answer was lost/);
+  filebase.key("token-new-bucket-2", "token-new-bucket");
+  assert.deepEqual(await vault.checkAndSave({ requestId: "cc".repeat(16), token: "token-new-bucket-2", baseGeneration: 2 }),
+    { state: "saved", generation: 3, recovered: false });
+  filebase.revoke("token-new-bucket");
+  await pins.pin(third);
+  assert.deepEqual(await state(third), ["confirmed", 3, 7], "it is not sent twice");
+  for (const one of [first, second]) await pins.pin(one);
+  assert.equal(filebase.adds, 7);
 });
 
 test("managed key channel signs the two install authorities and authenticates rediscovery", { timeout: 120000 }, async t => {
