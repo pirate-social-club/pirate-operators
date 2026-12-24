@@ -653,10 +653,51 @@ test(
     assert.equal(f.current()?.state, "retry_wait");
     assert.equal(f.actual().get(f.id)?.state, "refused");
     f.speech.transcriber.transcribe = transcribe;
-    f.advance(1000);
+    f.advance(30_000);
     await f.bot.tick();
     assert.equal(f.speechCalls(), 1);
     assert.equal(f.study.session(actor).view.progress.resolved, 1);
+  },
+);
+
+test(
+  "an unsent answer that expires before its refusal is settled is asked for again, once",
+  withLane5,
+  async (t) => {
+    const f = await fixture(t),
+      resolve = f.ports.resolve,
+      before = f.sent.length;
+    f.speech.transcriber.transcribe = makeStudySpeechServiceTranscriber({
+      fetch: async () =>
+        new Response(null, {
+          status: 503,
+          headers: { [SPEECH_UNSENT_HEADER]: "true" },
+        }),
+    }).transcribe;
+    f.ports.resolve = async () => {
+      throw new Error("fixture_budget_away");
+    };
+    await f.bot.tick();
+    assert.equal(f.current()?.state, "settling");
+    f.advance(25 * 3600_000);
+    telegramTrialRetention(f.trial, actor.communityId);
+    f.ports.resolve = resolve;
+    for (let i = 0; i < 4; i++) {
+      await f.bot.tick();
+      f.advance(300_000);
+    }
+    const said = f.sent
+      .slice(before)
+      .flatMap(({ message }) => (message.kind === "text" ? [message.text] : []));
+    assert.equal(
+      said.filter((text) => /unavailable|record the line again/.test(text)).length,
+      1,
+      JSON.stringify(said),
+    );
+    assert.equal(
+      f.store.entries<number>("trial-quota:").reduce((n, row) => n + row.value, 0),
+      0,
+    );
   },
 );
 
