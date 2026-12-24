@@ -32,6 +32,8 @@ import { accountId, accountInventory, communityConfig, completeFile, preparation
 // a short time or past the limit; the opening may lose its answer or never take
 // effect; the registration may be sent and never settle, or fail; closing may
 // get no answer at first; and the program may stop at any point.
+// The server hears that the comparison passed while the service opens. It must never
+// hear so after a refused one, and a server that does not answer must not stop setup.
 // Preparing and sealing is one command. It may stop before the preparation is
 // recorded or before the seal is saved, where it must be repeated, or after it,
 // where it must never be. The empty catalog and the Workers are read while the
@@ -64,7 +66,7 @@ const forbidden: Record<string, string> = {
 for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", "before", "after", "paste-next-day",
   "evidence-beside", "evidence-refused", "evidence-old", "evidence-added", "evidence-redeployed", "account-changed",
   "deploy-unbegun", "deploy-killed", "deploy-planless", "deploy-late", "deploy-running", "close-slow", "close-lost", "close-redeploys", "setup", "setup-interrupted", "setup-late", "setup-changed",
-  "setup-outage", "setup-offline", "setup-cut", "setup-sent", "setup-sent-soon", "setup-unsettled", "setup-lost-opening", "setup-no-opening", "setup-busy", "setup-given-up", "setup-planned", "setup-plan-unanswered",
+  "setup-outage", "setup-offline", "setup-cut", "setup-sent", "setup-sent-soon", "setup-unsettled", "setup-lost-opening", "setup-no-opening", "setup-busy", "setup-given-up", "setup-planned", "setup-plan-unanswered", "setup-untold",
   "lost-preparation", "lost-registration", "lost-recognition", "lost-seal", "seal-tomorrow", "sealed-tomorrow", "paste-tomorrow", "left-key", "left-key-late", "left-key-unknown",
   "absent-registration", "absent-recognition", "absent-seal", "safe-behind", "lost-attach", "login-once", "login-refused",
   ...Object.keys(forbidden)]) test("attended handoff / " + scenario, async t => {
@@ -280,7 +282,13 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
       writer: async () => ({ create: async (at, value) => { if (/ATTACH|HEALTH/.test(at.secretName)) assert(activated);
         assert(!grants.has(at.secretName)); grants.set(at.secretName, value); } }),
     }),
-    host: async (_, action, data) => {
+    host: async (_, action, data, enrollment) => {
+      if (action === "compared") {
+        assert.equal(enrollment, id);
+        if (scenario === "setup-untold") throw Error("no answer");
+        events.push(action);
+        return { told: true };
+      }
       if (action === "registration" && losses-- > 0) return { connectionLost: true };
       if (scenario === "sent-refused") {
         assert.equal(action, "registration");
@@ -522,6 +530,7 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
       assert(notices.some(line => line.includes("COULD NOT BE CLOSED")));
     }
     if (setup && scenario !== "setup-open") assert.equal(armed, false);
+    if (["setup-wallet", "setup-community", "setup-credential"].includes(scenario)) assert(!events.includes("compared"));
     // Named, and before the server or the registration service is asked anything.
     if (scenario === "setup-manifest") {
       assert(notices.includes("pins.tools is of another release than pins.release."), notices.join("\n"));
@@ -679,6 +688,8 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
     await lstat(join(work, "attempt-2", "opened.json"));
   }
   if (setup) assert(opened > 0 && !armed && guards.length === events.filter(x => x === "arm-service").length + (scenario === "setup-interrupted" ? 1 : 0));
+  if (scenario === "setup") assert.equal(events.filter(x => x === "compared").length, 1);
+  if (scenario === "setup-untold") assert(notices.some(line => line.startsWith("The server did not hear that the comparison passed")));
   if (scenario === "close-slow") assert(events.indexOf("deploy") < events.indexOf("closed"));
   if (scenario === "close-redeploys") assert.deepEqual([captures, looks, events.filter(x => x === "deploy").length], [1, 2, 1]);
   if (scenario === "close-slow" || scenario === "close-lost" || scenario === "close-redeploys" || setup && !["setup", "setup-changed", "setup-outage", "setup-sent-soon"].includes(scenario)) return;

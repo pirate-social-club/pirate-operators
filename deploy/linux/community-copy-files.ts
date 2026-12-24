@@ -101,6 +101,7 @@ const LEFT_OUT: Record<CopyRoot, [pattern: RegExp, reason: string][]> = {
     [/^data\/\.restore-db-[\w.-]+$/, "older database"],
     [/^(output|docker-config|native|ingress-data|control|pairing|resources|Caddyfile)$/, "made again"],
     [/^wizard\/dance-renderer$/, "made again"],
+    [/^wizard\/web2-operator-comparison\.json$/, "made again"],
     [/^inputs\/ingress-ca\.pem$/, "made again"],
     [/^plans\/web2-ingress-wait-observation\.json$/, "made again"],
   ],

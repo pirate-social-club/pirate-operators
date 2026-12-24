@@ -1,5 +1,5 @@
 // What the program runs on the server over SSH: one fixed script for each action.
-import { hashJson, insist } from "../packages/community/common.ts";
+import { bytes32, hashJson, insist } from "../packages/community/common.ts";
 import { fresh, type BreakPlan, type Ports } from "./launch-break-inputs.ts";
 
 // All remote programs are fixed. The alias must already have a trusted host
@@ -45,7 +45,8 @@ fi`;
 
 export const quote = (s: string) => "'" + s.replaceAll("'", "'\\''") + "'";
 
-export function serverScript(plan: BreakPlan, action: Parameters<Ports["host"]>[1], data?: Parameters<Ports["host"]>[2]) {
+export function serverScript(plan: BreakPlan, action: Parameters<Ports["host"]>[1], data?: Parameters<Ports["host"]>[2],
+  enrollment?: string) {
   let command: string;
   if (action === "registration") command = registration;
   else if (action === "approved") command = approved;
@@ -57,6 +58,12 @@ else
   sudo -n test ! -e "$STATE/wizard/web2-signing-accepted.json"
   echo '{"pending":true}'
 fi`;
+  // The Wizard offers approval 2 on this word for a few minutes, by the server's clock.
+  else if (action === "compared") command = `as_service /bin/bash -c 'set -eu; umask 077
+  printf "%s%s}\\n" "$2" "$(date +%s)" > "$1.new"
+  mv -fT "$1.new" "$1"' bash "$STATE/wizard/web2-operator-comparison.json" ${
+    quote(`{"schema":"pirate.web2-operator-comparison/1","enrollmentId":"${bytes32(enrollment)}","comparedAt":`)}
+echo '{"told":true}'`;
   else {
     insist(data, "break_packet_required");
     const handback = hashJson(data.receiver), seal = hashJson(data.packet);
