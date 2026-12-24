@@ -2673,7 +2673,7 @@ async function communityFetchBusiness(
     // A broadcast that runs waits for no chain read. What starts one, or decides
     // about money, always makes its own.
     const running = web2 && runningBroadcast(request);
-    const liveConfiguration = async () => {
+    const runningOrFresh = async () => {
       const store = web2 ? env.PUBLIC_RESULTS : undefined;
       if (!store || (running && !env.LIVE_WAIT_UNTIL)) return configuration(true);
       if (running) return checkedConfiguration(await runningLiveConfiguration(
@@ -2688,7 +2688,7 @@ async function communityFetchBusiness(
       : undefined;
     const live = await communityLiveApi(request, env, context, reply, async () => {
       if (endWriter) return { ports: { liveTransport: endWriter() } };
-      const config = await timing.measure("live_configuration", liveConfiguration);
+      const config = await timing.measure("live_configuration", runningOrFresh);
       const runtime =
         ports.releaseRuntime?.(config) ??
         firstSongRuntime(env, config, freshAuthority(ports,deployment),deployment, timing.chainCall);

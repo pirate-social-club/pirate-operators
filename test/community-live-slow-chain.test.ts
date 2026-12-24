@@ -155,7 +155,7 @@ test("a running Live keeps up with a slow and with a failing chain", { timeout: 
     if (second > 5 && second % 2 === 0) ask(second, "viewer", watch);
   }
   // A piece adds its playlist to the list while this waits.
-  const results = [];
+  const results: Awaited<(typeof answers)[number]>[] = [];
   for (let index = 0; index < answers.length; index++) results.push(await answers[index]!);
   const during = readings,
     slowest = (kind: string) => Math.max(...results.filter((result) => result.kind === kind).map(({ ms }) => ms)),
