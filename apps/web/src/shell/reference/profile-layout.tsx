@@ -27,6 +27,7 @@ export interface ProfileMoreAction {
 export interface ProfileLayoutProps {
   readonly name: string;
   readonly handle?: string | null;
+  readonly communityName?: string;
   readonly personaId?: string;
   readonly avatarRef?: string | null;
   readonly coverRef?: string | null;
@@ -164,9 +165,7 @@ export function profileMediaUrl(
  * the identity block, the viewer's action and the posts feed.
  *
  * The label is the handle when there is one, otherwise the name, matching the
- * post card's author label. The sheet's community line under the label is
- * not drawn: no profile read projects the community's name, and it is not
- * derived from handle grants.
+ * post card's author label. The community under it is the one being visited.
  */
 export function ProfileLayout(props: ProfileLayoutProps) {
   const servingOrigin = () => {
@@ -245,6 +244,13 @@ export function ProfileLayout(props: ProfileLayoutProps) {
               >
                 {label()}
               </Type>
+              <Show when={props.communityName?.trim()}>
+                {(community) => (
+                  <Type variant="caption" class="truncate text-sm">
+                    {community()}
+                  </Type>
+                )}
+              </Show>
             </div>
             <Show when={props.bio}>
               {(bio) => (

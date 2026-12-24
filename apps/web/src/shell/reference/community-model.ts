@@ -32,6 +32,8 @@ export interface CommunityData {
   readonly avatarSrc?: string;
   readonly bannerSrc?: string;
   readonly members?: number;
+  /** The viewer runs this community. */
+  readonly owned?: boolean;
   readonly followers?: number;
   readonly posts: readonly CommunityPost[];
   readonly rules?: readonly { title: string; body: string; position: number }[];

@@ -55,6 +55,8 @@ export interface CommunityAccountProps {
   signIn: () => Promise<void>;
   logout: () => Promise<void>;
   canSignIn: boolean;
+  /** Drawn under the person's name. */
+  communityName?: string;
   /** The community posts videos, so a person's posts include theirs. */
   publicVideo?: boolean;
   /** Existing authenticated session can log out while profile/config reads fail. */
@@ -417,6 +419,7 @@ export function CommunityProfilePage(
           >
             <ProfileLayout
               name={value().displayName ?? fallbackUserName(value().authorId)}
+              communityName={props.communityName}
               avatarRef={value().avatarRef}
               coverRef={value().coverRef}
               bio={value().bio}

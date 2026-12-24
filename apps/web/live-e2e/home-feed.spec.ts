@@ -252,6 +252,16 @@ async function home(options: Home = {}) {
   };
 }
 
+/** A WAV of so many silent seconds, 8 kHz mono. */
+const silence = (seconds: number) => {
+  const size = seconds * 16_000, wav = Buffer.alloc(44 + size);
+  wav.write("RIFF", 0); wav.writeUInt32LE(36 + size, 4); wav.write("WAVEfmt ", 8);
+  wav.writeUInt32LE(16, 16); wav.writeUInt16LE(1, 20); wav.writeUInt16LE(1, 22);
+  wav.writeUInt32LE(8_000, 24); wav.writeUInt32LE(16_000, 28); wav.writeUInt16LE(2, 32); wav.writeUInt16LE(16, 34);
+  wav.write("data", 36); wav.writeUInt32LE(size, 40);
+  return wav;
+};
+
 const post = (page: Page, n: number) =>
   page.locator(`[data-media-post="${VIDEOS[n - 1]!.id}"]`);
 const playing = (video: Locator) =>
@@ -1388,6 +1398,58 @@ for (const [screen, viewport] of Object.entries(screens)) {
       ).toHaveCount(0);
     });
 
+    test("Use this song opens the video composer past its song step, for who may post a video", async ({
+      page,
+    }) => {
+      const song = SONGS[0]!;
+      await page.route(`**/api/public/posts/${song.postId}/*`, (route) =>
+        route.request().url().endsWith("/proof")
+          ? route.fulfill({
+              json: {
+                schema: "pirate.community-publication-proof/1",
+                transactionHash: `0x${"e".repeat(64)}`,
+                post: {
+                  communityId: COMMUNITY, postId: song.postId, authorId: `0x${"c".repeat(64)}`, revision: 1,
+                  media: [{ role: "audio", sha256: `0x${"5".repeat(64)}`, byteLength: 320_044 }],
+                },
+              },
+            })
+          : route.fulfill({ contentType: "audio/wav", body: silence(20) }),
+      );
+      const menu = page.getByRole("button", { name: "Post options" });
+      const use = page.getByRole("menuitem", { name: "Use this song" });
+      {
+        await using site = await home({ capabilities: { publicVideo: true, publicVideoPublishing: true } });
+        await page.goto(`${site.origin}/#song-${song.postId}`);
+        await menu.click();
+        await expect(page.getByRole("menuitem", { name: "Publication receipt" })).toBeVisible();
+        await expect(use).toHaveCount(0);
+      }
+      await using site = await home({
+        signedIn: true,
+        capabilities: { publicVideo: true, publicVideoPublishing: true },
+      });
+      await page.goto(`${site.origin}/#song-${song.postId}`);
+      await menu.click();
+      await expect(use).toBeVisible();
+      await page.screenshot({ path: test.info().outputPath(`use-song-menu-${screen}.png`) });
+      await use.click();
+      await expect.poll(() => new URL(page.url()).hash).toBe("#/publish");
+      const start = page.getByRole("dialog", { name: "Start", exact: true });
+      await expect(start.getByText(song.title, { exact: true })).toBeVisible();
+      await page.screenshot({ path: test.info().outputPath(`use-song-start-${screen}.png`) });
+    });
+
+    test("the controller's own community says Owner", async ({ page }) => {
+      const wallet = `0x${"9".repeat(40)}`;
+      await using site = await home({
+        signedIn: true, sessionWallet: wallet, controller: wallet, capabilities: { publicVideo: true },
+      });
+      await page.goto(`${site.origin}/#/community`);
+      await expect(page.getByRole("region", { name: "Community overview" }).getByText("Owner", { exact: true })).toBeVisible();
+      await page.screenshot({ path: test.info().outputPath(`community-owner-${screen}.png`) });
+    });
+
     test("a wallet that may not post songs is told which one can", async ({ page }) => {
       await using site = await home({
         signedIn: true,
@@ -1446,6 +1508,7 @@ for (const [screen, viewport] of Object.entries(screens)) {
 
       await page.goto(`${site.origin}/#/community`);
       await expect(page.locator("[data-community-video]").first()).toBeVisible();
+      await expect(page.getByText("Owner", { exact: true })).toHaveCount(0);
       await expect(
         page.getByRole("button", { name: "Post options" }),
       ).toHaveCount(0);
@@ -1536,6 +1599,8 @@ for (const [screen, viewport] of Object.entries(screens)) {
 
       await page.goto(`${site.origin}/#profile-${authorId}`);
       const posts = page.locator("[data-profile-activity]").getByRole("article");
+      // The community stands under the person's name.
+      await expect(page.getByRole("region", { name: "Profile", exact: true }).getByText("Harbor Sound", { exact: true })).toBeVisible();
       // Videos that cannot be read leave the songs, and can be asked for again.
       await expect(posts.locator("time")).toHaveText(["2h", "5h"]);
       // The end of the list has asked again by itself by then, and says nothing.
@@ -1553,6 +1618,7 @@ for (const [screen, viewport] of Object.entries(screens)) {
       await expect(posts.nth(0).getByRole("button", { name: `Play ${VIDEOS[0]!.title}` })).toBeVisible();
       await expect(page.getByRole("button", { name: "Load more" })).toHaveCount(0);
       expect(asked.slice(-3)).toEqual(["singer:first", "singer:two", "singer:three"]);
+      await page.screenshot({ path: test.info().outputPath(`profile-${screen}.png`) });
 
       // Slow ones do not hold the songs back, and join them when they come.
       let answer!: () => void;

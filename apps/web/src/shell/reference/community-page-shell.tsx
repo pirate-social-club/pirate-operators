@@ -279,6 +279,15 @@ export function CommunityPageShell(props: CommunityPageShellProps) {
     ownedWrite: true,
   });
   const community = () => props.community;
+  /** "@handle · 1,204 members · Owner", of which only what is known is said. */
+  const facts = () => {
+    const { handle, members, owned } = community();
+    return [
+      ...(handle ? [`@${handle.replace(/^c\//u, "").replace(/^@/u, "")}`] : []),
+      ...(members !== undefined ? [`${formatCount(members)} members`] : []),
+      ...(owned ? ["Owner"] : []),
+    ].join(" · ");
+  };
   const hasAbout = () =>
     !!(
       community().description ||
@@ -545,17 +554,7 @@ export function CommunityPageShell(props: CommunityPageShellProps) {
                     </Type>
                   </Show>
                   <Type class="mt-1 block truncate text-sm" variant="caption">
-                    <Show when={community().handle}>
-                      {(handle) => (
-                        <>{`@${handle().replace(/^c\//u, "").replace(/^@/u, "")}`}</>
-                      )}
-                    </Show>
-                    <Show when={community().members !== undefined}>
-                      <span>
-                        {" "}
-                        · {formatCount(community().members!)} members
-                      </span>
-                    </Show>
+                    {facts()}
                   </Type>
                 </div>
               </div>

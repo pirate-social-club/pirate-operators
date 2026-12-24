@@ -219,7 +219,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     [feedMisses, setFeedMisses] = createSignal(0),
     [composerInitialVideo, setComposerInitialVideo] = createSignal<{
       readonly song: { readonly postId: string; readonly communityId: string };
-      readonly danceIntent: "new_choreography";
+      readonly danceIntent?: "new_choreography";
     } | undefined>(),
     [rewardOffers, setRewardOffers] =
       createSignal<RewardAvailableOffers | null>(null),
@@ -620,13 +620,15 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   }
   const videoPublishing = () =>
     capabilities()?.publicVideo === true && capabilities()?.publicVideoPublishing !== false;
-  function openNewDanceComposer(postId: string) {
+  const openNewDanceComposer = (postId: string) => openVideoComposer(postId, "new_choreography");
+  /** Post a video with this song: the composer opens past its song step. */
+  function openVideoComposer(postId: string, danceIntent?: "new_choreography") {
     const config = boot();
     if (!config || !session() || settling() || walletPage || !videoPublishing()) return;
     clearPendingLearning();
     setComposerInitialVideo({
       song: { postId, communityId: config.communityId },
-      danceIntent: "new_choreography",
+      danceIntent,
     });
     setDancing({ kind: "none" });
     actionOwner.clear();
@@ -2834,6 +2836,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           view={view()}
           hash={fragment()}
           communityId={boot()?.communityId ?? ""}
+          communityName={name()}
           authorityKey={
             authorProfileRefresh() > 0
               ? `${session()?.csrf ?? "anonymous"}:${authorProfileRefresh()}`
@@ -2904,6 +2907,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                 danceNavigation: danceNavigation(),
                 danceSongSwitch: danceSongSwitch(),
                 songOperator: songOperator(),
+                useSong: videoPublishing() ? (postId) => openVideoComposer(postId) : undefined,
                 communityMembership: shellMembership(),
                 ...(videoPublishing() &&
                 props.integrations?.publicPosting === undefined

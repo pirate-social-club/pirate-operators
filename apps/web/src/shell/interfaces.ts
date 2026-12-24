@@ -71,6 +71,8 @@ export interface ShellIntegrations {
   danceSongSwitch?: ShellDanceSongSwitch;
   /** Controller-only POST /api/operator/songs/:postId/title and /withdraw. */
   songOperator?: ShellSongOperator;
+  /** Opens the video composer with this song. Absent where nobody may post a video. */
+  useSong?: (postId: string) => void;
   /** Reads the public videos and asks before one is removed. It shows none. */
   publicFeed?: (context: ShellFeatureContext) => JSX.Element;
   /** What it read, for the feed. Undefined until it is known. */

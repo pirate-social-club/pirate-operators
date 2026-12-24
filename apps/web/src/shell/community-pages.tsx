@@ -186,6 +186,7 @@ export function CommunityPages(props: CommunityPagesProps) {
     bannerSrc: props.bannerSrc,
     description: props.description?.trim() || undefined,
     posts: posts(),
+    owned: !props.settling && props.session?.operator === true,
   });
   const post = () =>
     props.feed?.posts.find(
@@ -210,6 +211,7 @@ export function CommunityPages(props: CommunityPagesProps) {
       props.liveHost === true ||
       (props.integrations?.publicPosting === "allowed" &&
         props.integrations.publicComposer !== undefined));
+  const mayPost = () => canPost() && (!membership() || membership()!.joined);
   const profile = () => {
     const value = props.integrations?.profile;
     return value &&
@@ -420,7 +422,7 @@ export function CommunityPages(props: CommunityPagesProps) {
           feedErrorDescription={props.feedErrorMessage ?? undefined}
           onRetry={props.onRefresh}
           onCreatePost={
-            canPost() && (!membership() || membership()!.joined)
+            mayPost()
               ? () => props.onNavigate("/#/publish") : undefined
           }
           onJoin={membership()?.join}
@@ -562,6 +564,9 @@ export function CommunityPages(props: CommunityPagesProps) {
           menuActions={
             cardPost()
               ? [
+                  ...(mayPost() && props.integrations?.useSong
+                    ? [{ label: "Use this song", run: () => props.integrations!.useSong!(cardPost()!.id) }]
+                    : []),
                   {
                     label: "Publication receipt",
                     run: () => {
