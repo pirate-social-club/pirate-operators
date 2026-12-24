@@ -391,7 +391,7 @@ export const RefreshFailedArabic: Story = {
     await userEvent.click(
       await canvas.findByRole("button", { name: "Refresh balances" }),
     );
-    await expect(await canvas.findByText("هذه هي الأرقام السابقة.")).toBeVisible();
+    await expect(await canvas.findByText(/^هذه هي الأرقام السابقة\./)).toBeVisible();
   },
 };
 
