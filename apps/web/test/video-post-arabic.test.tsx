@@ -28,6 +28,7 @@ afterEach(() => {
 
 test.each([
   ["NoRoom", "alert", "لا توجد مساحة لفيديو آخر. أزل واحدًا من Settings، أو حاول لاحقًا."],
+  ["TooManyUnfinished", "alert", "هناك الكثير من الفيديوهات أو الرقصات غير المكتملة. اسحب فيديو من Settings، ضمن Your videos. تُزال الرقصات غير المكتملة بعد يومين."],
   ["UploadStopped", "status", "توقّف الرفع. الفيديو محفوظ هنا."],
 ] as const)("%s", async (name, role, words) => {
   await mediaErrorsLoaded;

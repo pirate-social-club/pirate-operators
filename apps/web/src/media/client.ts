@@ -87,8 +87,10 @@ const messages = {
     "Too many videos are being posted here. Try later.",
   media_capacity_full_today:
     "You’ve posted the most videos for one day. Try tomorrow.",
-};
-export type MediaMessageKey = keyof typeof messages;
+} as const;
+const unknownMessage = "That didn’t work. Try again.";
+type MediaMessageKey = keyof typeof messages;
+export type MediaMessages = typeof messages & { unknown: typeof unknownMessage };
 const known = (code: string): code is MediaMessageKey => Object.hasOwn(messages, code);
 let arabic: typeof import("./media-error-locale.ts").mediaErrorsAr | undefined;
 /** This file opens with the app, so only a page in Arabic loads the Arabic.
@@ -96,7 +98,7 @@ let arabic: typeof import("./media-error-locale.ts").mediaErrorsAr | undefined;
 export const mediaErrorsLoaded: Promise<void> = liveStatusLocale() === "ar"
   ? import("./media-error-locale.ts").then((loaded) => { arabic = loaded.mediaErrorsAr; }, () => {})
   : Promise.resolve();
-const words = (key: MediaMessageKey) => arabic?.[key] ?? messages[key];
+const words = (key: MediaMessageKey) => arabic?.[key][1] ?? messages[key];
 /** Why no video may be posted to this song now. Without a reason of its own, it
  * is the account that may not. */
 export const postingRefusal = (reason: string) =>
@@ -105,7 +107,7 @@ export const postingRefusal = (reason: string) =>
     : "media_public_posting_not_permitted";
 export function mediaErrorText(code: string) {
   if (known(code)) return words(code);
-  return arabic?.unknown ?? "That didn’t work. Try again.";
+  return arabic?.unknown[1] ?? unknownMessage;
 }
 /** Why a video was refused or failed, or nothing when the code gives no reason. */
 export function mediaReason(code?: string): string | undefined {
