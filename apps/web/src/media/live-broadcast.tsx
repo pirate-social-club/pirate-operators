@@ -425,7 +425,9 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       askNow?.();
     };
     const listening = new AbortController();
-    stopAsking = () => listening.abort();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    stopAsking?.();
+    stopAsking = () => { listening.abort(); clearTimeout(timer); };
     window.addEventListener("online", back, { signal: listening.signal });
     document.addEventListener("visibilitychange", back, { signal: listening.signal });
     for (let first = true; first || (!disposed && capture() === session); first = false) {
@@ -442,14 +444,13 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       // Slower and slower while there is no answer, up to every 30 seconds, but
       // at once when the tab or the connection comes back.
       const pause = Math.min(3_000 * 2 ** Math.max(0, failures - 1), 30_000);
-      await new Promise<void>(resolve => { askNow = resolve; overTimer = setTimeout(resolve, pause); });
+      await new Promise<void>(resolve => { askNow = resolve; timer = setTimeout(resolve, pause); });
       askNow = undefined;
-      clearTimeout(overTimer);
+      clearTimeout(timer);
     }
     listening.abort();
   };
   let stopAsking: (() => void) | undefined;
-  let overTimer: ReturnType<typeof setTimeout> | undefined;
   // One request id per flow, so a retried Go live reuses the same setup.
   const setupRequestId = requestId();
 
@@ -526,7 +527,6 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     if (left?.state === "live") void sayStillOpen(left.id);
     disposed = true;
     stopAsking?.();
-    clearTimeout(overTimer);
     clearTimeout(elsewhereTimer);
     stopRefreshing();
     stopPulses?.();
