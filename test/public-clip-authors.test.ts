@@ -57,7 +57,10 @@ test("a warm page asks once about its authors and hides a blocked one at once", 
   await Promise.all(refreshes);
   assert.deepEqual(await feed(), { ids, chainReads: 0 });
 
-  await t.test("with at most 7 queries, one of them about the authors", async () => {
+  // The clips' rows (one) and the state of the songs (three, in one batch) are read
+  // before and after the kept page is taken, and the authors once. None of these
+  // depends on how many clips or authors there are.
+  await t.test("with at most 9 queries, one of them about the authors", async () => {
     const queries: string[] = [];
     const counted = <T extends object>(target: T): T =>
       new Proxy(target, {
@@ -78,7 +81,7 @@ test("a warm page asks once about its authors and hides a blocked one at once", 
       env.DB = db;
     }
     assert.equal(queries.filter((sql) => sql.includes("credential_bindings")).length, 1);
-    assert.ok(queries.length <= 7, queries.join("\n"));
+    assert.ok(queries.length <= 9, queries.join("\n"));
   });
 
   await t.test("a blocked author is gone at the very next request, and only that one", async () => {
