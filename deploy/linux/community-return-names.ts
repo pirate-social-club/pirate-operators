@@ -36,17 +36,17 @@ async function copiedPolicy(opened: string) {
   const backend = await orMissing(readPrivateJSON<{ bindingPolicy: SignedRecord<Web2RuntimeBindingPolicy>; ensMirrorAdmissionFile?: string }>(
     join(opened, "state/service/service-secrets/backend.json"), 16 * 1024 ** 2));
   assert(backend, "community_return_copy_incomplete");
-  return { trust, policy: verifyRecord(backend.bindingPolicy, trust) };
+  return { trust, policy: verifyRecord(backend.bindingPolicy, trust), ensAdmissionFile: backend.ensMirrorAdmissionFile };
 }
 
 /** The speech units that upgrades raised. Setup's own files know only the first ones. */
 export const copiedSpeechUnits = async (opened: string) => policySpeechUnits((await copiedPolicy(opened)).policy);
 
 export async function copiedNames(opened: string): Promise<CopiedNames> {
-  const { trust, policy } = await copiedPolicy(opened), redirect = policy.ingress?.hnsRedirect;
+  const { trust, policy, ensAdmissionFile } = await copiedPolicy(opened), redirect = policy.ingress?.hnsRedirect;
   return {
     hns: redirect ? { name: redirect.hnsHostname, folder: await leafFolder(join(opened, "keys"), redirect.allowedSpkiSha256) } : null,
-    ens: await copiedEns(opened, policy, trust, backend.ensMirrorAdmissionFile),
+    ens: await copiedEns(opened, policy, trust, ensAdmissionFile),
   };
 }
 
