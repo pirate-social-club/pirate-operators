@@ -513,8 +513,11 @@ export async function authenticateWeb2Enrollment(
   // to start the normal history reader, which rechecks the checkpoint block,
   // all receipts, the overlapping log range and the current configuration.
   const activation = authority.activationTransaction;
-  const included = authority.initialSetup || Boolean(activation &&
+  // Asked in the first setup too: a replaced block then says pending, which a
+  // start waits for, and not that another transaction is there.
+  const activationPending = Boolean(activation &&
     await pendingWeb2Activation(authority.client, activation));
+  const included = authority.initialSetup || activationPending;
   const history = included ? undefined : historyFor(authority.client);
   const { blockNumber, blockHash } = observed.receipt;
   if (history && !history.load(p)) {

@@ -1951,10 +1951,8 @@ for (const scenario of [3, 4, "recovery", "launch", "unreported"] as const) test
         const { service: found } = await h.openService(wizard);
         t.after(() => found.shutdownService().catch(() => {}));
         assert.equal((await found.resumeOriginal())?.state, "running");
-        // The start signs nothing. The page then finishes the approval.
-        assert.equal(existsSync(join(h.planDir, "web2-private-practice-activation-applied.json")), false);
-        const activation = await h.activatePractice({ uri: args.uri, sha256: args.sha256Digest, transactionHash, sidecar });
-        assert.equal((await found.activatePrivatePractice!(h.selection, activation)).state, "running");
+        // The start signs nothing. That stays with the page, which is open now.
+        assert.equal(existsSync(join(dirname(h.activationFile), "web2-private-practice-activation.json")), false);
         return;
       }
       await writeFile(join(wizard, "web2-activation-sidecar.json"), canonical({ ...sidecar, transactionHash,
@@ -1973,7 +1971,7 @@ for (const scenario of [3, 4, "recovery", "launch", "unreported"] as const) test
       }
       const activation = await h.activatePractice({ uri: args.uri, sha256: args.sha256Digest, transactionHash, sidecar });
       await checkProbe();
-      if (launch) {
+      {
         // Its block is replaced after the signature. A start waits, as the
         // launcher does, until the same transactions are included again.
         await unsigned.shutdownService();
@@ -1991,7 +1989,7 @@ for (const scenario of [3, 4, "recovery", "launch", "unreported"] as const) test
         assert.deepEqual(codes, ["web2_activation_transaction_pending"]);
         await waiting.shutdownService();
       }
-      const { service: approved } = launch ? await h.openService(wizard) : { service: unsigned };
+      const { service: approved } = await h.openService(wizard);
       t.after(() => approved.shutdownService().catch(() => {}));
       const result = await approved.activatePrivatePractice!(h.selection, activation);
       assert.equal(result.state, "running");
