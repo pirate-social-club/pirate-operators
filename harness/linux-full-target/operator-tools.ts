@@ -25,7 +25,7 @@ export const operatorCommands=["launch-setup","launch-break","launch-contracts",
  "launch-key-custody","launch-digest","launch-terms","launch-safe-block","launch-registration-export",
  "launch-recognition-check","launch-approval4","launch-deploy","launch-managed-login","managed-machine",
  "managed-install-cli","managed-registration-cli","managed-recognition-signer-cli","recognition-recovery-cli",
- "enrollment-bootstrap","enrollment-origin-cli","community-copy","community-return"].map(name=>"harness/"+name+".ts");
+ "enrollment-bootstrap","enrollment-origin-cli","community-copy","community-return","workers-update"].map(name=>"harness/"+name+".ts");
 /** Commands bundle these three Workers by path on the operator's machine, so no import shows them. */
 export const workerEntries=["managed-publishing-worker","shared-recognition-worker","hosted-community-worker"].map(name=>"services/"+name+".ts");
 /** Modules that the guide's inline scripts import. */
