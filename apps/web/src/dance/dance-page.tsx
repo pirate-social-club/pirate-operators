@@ -11,7 +11,7 @@ import {
 import { ListSkeleton } from "../ui/list-skeleton.tsx";
 
 export const DANCE_PAGE =
-  "mx-auto flex min-h-dvh w-full max-w-[640px] flex-col gap-5 bg-background px-5 pb-5 text-foreground md:px-0 md:py-8";
+  "mx-auto flex min-h-dvh w-full max-w-[640px] flex-col gap-5 bg-background px-5 pb-5 text-foreground md:px-0 md:py-8 [--state-above:calc(env(safe-area-inset-top)_+_4.75rem)] [--state-below:1.25rem] md:[--state-above:5.75rem]";
 
 export function DancePageHeader(props: {
   readonly title: string;

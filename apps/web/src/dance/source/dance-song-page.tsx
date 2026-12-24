@@ -481,7 +481,7 @@ export function DanceSongPage(props: DanceSongPageProps) {
       </Show>
       <Show when={phase() === "anonymous"}>
         <ErrorState
-          page
+          page="whole"
           tone="calm"
           title="Sign in to do this dance"
           primaryAction={{ label: "Sign in", onClick: props.onSignIn }}
@@ -489,7 +489,7 @@ export function DanceSongPage(props: DanceSongPageProps) {
       </Show>
       <Show when={phase() === "error"}>
         <ErrorState
-          page
+          page="whole"
           error
           tone="failed"
           title={chainWaits() ? chainWaitWords().title : "Couldn’t load dances"}

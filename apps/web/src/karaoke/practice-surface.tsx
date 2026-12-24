@@ -16,7 +16,7 @@ import { ActivityProgressHeader } from "../ui/activity-progress-header.tsx";
 import { ActivityResults } from "./activity-results.tsx";
 import { ActivityFooter } from "../ui/activity-footer.tsx";
 import { LearningActivityFrame } from "../ui/learning-activity-frame.tsx";
-import { ErrorState, StatusGlyph, type ErrorStateTone } from "../ui/error-state.tsx";
+import { ErrorState, type ErrorStateTone } from "../ui/error-state.tsx";
 import { karaokeResultsView, type KaraokeResultsSummary } from "./results-model.ts";
 import { getLyricDurationMs } from "../../../../packages/karaoke/karaoke-timing.ts";
 import { KaraokeLyricStage } from "./lyric-stage.tsx";
@@ -218,12 +218,7 @@ export function KaraokePracticeSurface(props: KaraokePracticeSurfaceProps) {
         error: false,
       };
     if (playbackIssue() && !props.playbackInterrupted && props.singingStatus === "active")
-      return {
-        title: "Couldn’t play audio",
-        tone: "failed",
-        error: true,
-        icon: <StatusGlyph kind="failed" size="page" />,
-      };
+      return { title: "Couldn’t play audio", tone: "failed", error: true };
     if (
       props.startError &&
       (props.singingStatus === undefined || props.singingStatus === "idle" || props.singingStatus === "error")
@@ -355,7 +350,7 @@ export function KaraokePracticeSurface(props: KaraokePracticeSurfaceProps) {
             );
           }}
         </Show>
-        <Show when={!ended() && (!isLoading() || Boolean(centeredStatus()))} fallback={<Show when={!ended()}><div class="grid flex-1 place-items-center"><Spinner class="size-8" /></div></Show>}>
+        <Show when={!ended() && (!isLoading() || Boolean(centeredStatus()))} fallback={<Show when={!ended()}><div class="grid flex-1 place-items-center"><Spinner class="size-14" /></div></Show>}>
           <Show
             when={centeredStatus()}
             fallback={
@@ -378,7 +373,7 @@ export function KaraokePracticeSurface(props: KaraokePracticeSurfaceProps) {
                   when={status().loading}
                   fallback={
                     <ErrorState
-                      centered
+                      page
                       error={status().error}
                       headingLevel="h2"
                       icon={status().icon}
@@ -388,7 +383,7 @@ export function KaraokePracticeSurface(props: KaraokePracticeSurfaceProps) {
                   }
                 >
                   <div role="status">
-                    <Spinner class="size-6" decorative />
+                    <Spinner class="size-14" decorative />
                     <h2 class="sr-only">{status().title}</h2>
                   </div>
                 </Show>

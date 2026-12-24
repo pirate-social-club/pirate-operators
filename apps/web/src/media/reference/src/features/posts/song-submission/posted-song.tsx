@@ -13,7 +13,7 @@ import {
   cn,
 } from "../../../../../../design-system.ts";
 import { wordsAttrs } from "../../../../../../live-status-locale.ts";
-import { StatusGlyph } from "../../../../../../ui/error-state.tsx";
+import { StatusGlyph, WHOLE_PAGE_HEIGHT } from "../../../../../../ui/error-state.tsx";
 import { PostKindsContext, PostPageHead } from "../../../../../post-page.tsx";
 import { createPhoneLayout } from "../../shell/composing-surface.tsx";
 import {
@@ -256,7 +256,7 @@ export function SongStateFrame(props: {
             <PostPageHead kind="song" />
           </Show>
           <div class="absolute end-0 top-0">{close()}</div>
-          <div class={`flex flex-col items-center gap-6 ${props.wholePage ? "min-h-[calc(100dvh-4rem)] justify-center" : "min-h-[28rem] pt-32"}`}>
+          <div class={cn("flex flex-col items-center gap-6", props.wholePage ? `[--state-above:2rem] ${WHOLE_PAGE_HEIGHT} justify-center` : "min-h-[28rem] pt-32")}>
             {body()}
             <Show when={action()}>
               <div class="[&>*]:w-auto [&>*]:min-w-32">{action()}</div>

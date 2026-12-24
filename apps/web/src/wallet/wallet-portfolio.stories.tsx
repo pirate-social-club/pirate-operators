@@ -99,7 +99,7 @@ export const LoadFailure: Story = {
   play: async ({ canvasElement }) => {
     await expect(
       await within(canvasElement).findByRole("alert", {}, { timeout: 15_000 }),
-    ).toHaveTextContent("Couldn’t read your wallet right now.");
+    ).toHaveTextContent("Couldn’t load your wallet");
     await expect(
       within(canvasElement).getByRole("button", { name: "Try again" }),
     ).toBeEnabled();
@@ -117,8 +117,7 @@ export const UnavailableArabic: Story = {
     const alert = await canvas.findByRole("alert", {}, { timeout: 15_000 });
     await expect(alert).toHaveAttribute("lang", "ar");
     await expect(alert).toHaveAttribute("dir", "rtl");
-    await expect(alert).toHaveTextContent("المحفظة غير متاحة");
-    await expect(alert).toHaveTextContent("تعذّرت قراءة محفظتك الآن.");
+    await expect(alert).toHaveTextContent("تعذّر تحميل محفظتك");
     await expect(
       canvas.getByRole("button", { name: "حاول مرة أخرى" }),
     ).toBeEnabled();
@@ -360,7 +359,7 @@ export const ClaimOpeningRecovery: Story = {
   },
 };
 
-/** The numbers stay, and the toast says that they are from before. */
+/** The numbers stay, and the toast says that they are not new. */
 export const RefreshFailed: Story = {
   args: { scenario: "refresh-failure" },
   play: async ({ canvasElement }) => {
@@ -369,7 +368,7 @@ export const RefreshFailed: Story = {
       await canvas.findByRole("button", { name: "Refresh balances" }),
     );
     await expect(
-      await canvas.findByText("These are the numbers from before."),
+      await canvas.findByText("Couldn’t refresh"),
     ).toBeVisible();
     await expect(canvas.getByText("$12.40")).toBeVisible();
   },
@@ -382,7 +381,7 @@ export const RefreshFailedArabic: Story = {
     await userEvent.click(
       await canvas.findByRole("button", { name: "Refresh balances" }),
     );
-    await expect(await canvas.findByText(/^هذه هي الأرقام السابقة\./)).toBeVisible();
+    await expect(await canvas.findByText("تعذّر التحديث")).toBeVisible();
   },
 };
 

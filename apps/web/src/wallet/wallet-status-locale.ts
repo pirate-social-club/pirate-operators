@@ -8,13 +8,11 @@ import {
 
 const walletEn = {
   tryAgain: "Try again",
-  unavailableTitle: "Wallet unavailable",
-  unavailableDescription: "Couldn’t read your wallet right now.",
+  unavailableTitle: "Couldn’t load your wallet",
   signInAgain: "Sign in again",
   signInAgainNotice: "Sign in again to view your wallet.",
   rewardUnavailable: "This reward can no longer be claimed.",
   refreshFailed: "Couldn’t refresh",
-  refreshFailedLine: "These are the numbers from before.",
   networkAction:
     "Could not reach the community. Check your connection and try again.",
   scanTooSoon: "Try again in a minute.",
@@ -74,13 +72,11 @@ export type WalletStatusKey = keyof typeof walletEn;
 // is still English.
 const walletAr: MessageCatalog<WalletStatusKey> = {
   tryAgain: "حاول مرة أخرى",
-  unavailableTitle: "المحفظة غير متاحة",
-  unavailableDescription: "تعذّرت قراءة محفظتك الآن.",
+  unavailableTitle: "تعذّر تحميل محفظتك",
   signInAgain: "سجّل الدخول مرة أخرى",
   signInAgainNotice: "سجّل الدخول مرة أخرى لعرض محفظتك.",
   rewardUnavailable: "لم يعد بالإمكان المطالبة بهذه المكافأة.",
   refreshFailed: "تعذّر التحديث",
-  refreshFailedLine: "هذه هي الأرقام السابقة.\u200f",
   networkAction:
     "تعذّر الوصول إلى المجتمع. تحقّق من اتصالك وحاول مرة أخرى.",
   scanTooSoon: "حاول مرة أخرى بعد دقيقة.",

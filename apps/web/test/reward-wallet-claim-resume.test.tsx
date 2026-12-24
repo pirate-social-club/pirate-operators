@@ -1139,7 +1139,7 @@ describe("Wallet claimFromRow post-claim refresh failure vs actual claim failure
     expect(host.textContent).not.toContain("Failed to fetch");
     await vi.waitFor(() =>
       expect(document.body.textContent).toContain(
-        "Couldn’t refreshThese are the numbers from before.",
+        "Couldn’t refresh",
       ),
     );
 
