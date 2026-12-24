@@ -1190,11 +1190,15 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
           dir={liveStatusLocaleAttrs(locale).dir}
           hideCloseButton
           class="rounded-t-[var(--radius-sheet)] p-6 pb-[calc(env(safe-area-inset-bottom)+1.5rem)] sm:max-w-[440px] sm:rounded-[var(--radius-xl)]"
+          // Both come two frames late. By then the live may have ended, and the
+          // page that says so has the focus.
+          onOpenAutoFocus={(event) => { if (!confirmEnd()) event.preventDefault(); }}
           onCloseAutoFocus={(event) => {
+            const at = document.activeElement;
             if (closeTrigger?.isConnected && !closeTrigger.disabled) {
               event.preventDefault();
               closeTrigger.focus({ preventScroll: true });
-            }
+            } else if (at && at !== document.body && !(event.currentTarget as HTMLElement).contains(at)) event.preventDefault();
           }}
         >
           <div class="grid gap-5" lang={locale}>

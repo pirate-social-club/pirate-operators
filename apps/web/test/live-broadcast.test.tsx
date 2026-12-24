@@ -1739,6 +1739,42 @@ test("after an end whose answer was lost, the page says only what the server kno
   expect(late.host.textContent).toContain("It ended by itself.");
 });
 
+test("the ended page keeps the focus when the live ends while its question closes", async () => {
+  const frames = async () => {
+    for (let frame = 0; frame < 4; frame++) await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+    flush();
+  };
+  const focused = () => document.activeElement?.textContent?.trim();
+  // The question has only just opened, and has not taken the focus yet.
+  const quick = await mountMobileLive();
+  quick.heartbeat.mockRejectedValue(new Error("live_capture_expired"));
+  await advance(2_999);
+  quick.endButton()!.click();
+  await advance(1);
+  await frames();
+  expect(quick.host.textContent).toContain("Live ended");
+  expect(focused()).toBe("Done");
+  unmount();
+
+  // A link beside the page opened the question, and is still there.
+  const ui = await mountMobileLive();
+  const link = document.body.appendChild(document.createElement("a"));
+  link.href = "#/songs";
+  link.textContent = "Your Songs";
+  link.focus();
+  link.click();
+  await advance();
+  await frames();
+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain("End live?");
+  expect(focused()).toBe("Cancel");
+  ui.heartbeat.mockRejectedValue(new Error("live_capture_expired"));
+  await advance(3_000);
+  await frames();
+  await advance();
+  expect(ui.host.textContent).toContain("Live ended");
+  expect(focused()).toBe("Done");
+});
+
 test("a stopped live asks more and more slowly while the server does not answer", async () => {
   const ui = await mountMobileLive();
   ui.heartbeat.mockRejectedValue(new TypeError("Failed to fetch"));
