@@ -568,7 +568,8 @@ export const fetchOlderSongs = (
     signal,
   );
 
-/** One song, however old. Null when the community does not have it (any more). */
+/** One song, however old. Null when the community does not have it (any more),
+ * and no song when this page does not know its format. */
 export async function fetchLinkedSong(
   snapshot: ListenerSnapshot,
   postId: string,
@@ -585,7 +586,7 @@ export async function fetchLinkedSong(
       fetcher,
       signal,
     );
-    if (found.posts[0]?.manifest.postId !== postId)
+    if (found.posts.some((song) => song.manifest.postId !== postId))
       throw new Error("invalid_public_song");
     return found;
   } catch (error) {

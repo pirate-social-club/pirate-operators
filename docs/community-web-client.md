@@ -110,8 +110,11 @@ sponsorship or wallet authority by itself.
   `HEAD` song resources (`/api/public/posts/<postId>` and its `/audio`, `/proof`
   and `/artwork`) send `Access-Control-Allow-Origin: *`. A published `.eth` page
   cannot be replaced yet and relies on six of them: the first four, one song by
-  its link and the next page of the list. Keep their addresses and the fields it
-  reads as they are. `test/older-song-pages.test.ts` holds them. Routes `/api/session`, `/api/capabilities`,
+  its link and the next page of the list. It also needs the song's audio at
+  exactly `/api/public/posts/<postId>/audio`, and leaves out a song that names
+  another address. Keep these addresses and the fields it reads as they are.
+  `test/older-song-pages.test.ts` holds them. It shows `/artwork` and the two
+  community pictures too, and links to `/proof`. Routes `/api/session`, `/api/capabilities`,
   `/api/profile/*`, `/api/notifications` and unsafe methods send no CORS header. Guest Study retains
   its separate exact-origin bearer policy.
 - No credential is kept in browser storage: no session value, token or wallet
