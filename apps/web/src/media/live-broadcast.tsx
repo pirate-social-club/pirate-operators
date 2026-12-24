@@ -690,7 +690,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
         : prior
           ? resumeRefused(failure, resumed)
           : failure instanceof LiveDiskFull
-          ? noRoomToStart(liveStatusLocale(), failure.startByMs)
+          ? noRoomToStart(liveStatusLocale(), failure)
           : { title: "Couldn’t go live", tone: "failed", line: "Try again in a moment." });
       if (!broadcast()) void refreshActive();
     }
