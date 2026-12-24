@@ -8,6 +8,14 @@
   }
 }
 
+/* The kit's dark --sidebar-accent is darker than the menu, so the current page
+ * did not show in it. */
+@layer base {
+  :root:not(.light) {
+    --sidebar-accent: oklch(20.5% 0 0);
+  }
+}
+
 /* The backdrop that stands in for a broadcast's picture. */
 @layer base {
   :root {

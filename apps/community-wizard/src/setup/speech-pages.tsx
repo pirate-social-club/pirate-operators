@@ -20,15 +20,18 @@ export interface SpeechPageProps {
   onBack?: () => void;
   /** Ask ElevenLabs about the saved key again, such as after changing it. */
   onCheckSaved?: () => void;
+  /** Only the check of the saved key failed, so checking comes before a new key. */
+  checkFirst?: boolean;
   elevenLabsUrl?: string;
 }
 
 export function SpeechPage(props: SpeechPageProps) {
+  const checkFirst = () => Boolean(props.checkFirst && props.onCheckSaved && !props.confirming);
   const error = () => props.error && speechErrorText(props.error);
   return (
     <SetupShell step={props.replacing ? undefined : "speech"}>
       <SetupKeyForm
-        action={props.confirming ? "Check again" : "Save"}
+        action={props.confirming || checkFirst() ? "Check again" : "Save"}
         busy={props.busy}
         code={error()?.code}
         error={error()?.inField ? error()!.message : undefined}
@@ -39,11 +42,13 @@ export function SpeechPage(props: SpeechPageProps) {
           after: " with Speech to Text, Forced Alignment and User read.",
         }}
         note={error()?.inField ? undefined : error()?.message}
-        onAction={props.onContinue}
+        onAction={checkFirst() ? props.onCheckSaved : props.onContinue}
         onBack={props.onBack}
         onInput={props.onInput}
         secondaryAction={
-          props.onCheckSaved ? { label: "Check saved key", onClick: props.onCheckSaved } : undefined
+          props.onCheckSaved && !props.confirming && !checkFirst()
+            ? { label: "Check again", onClick: props.onCheckSaved }
+            : undefined
         }
         title={props.replacing ? "Replace ElevenLabs key" : "Connect speech"}
         value={props.value}

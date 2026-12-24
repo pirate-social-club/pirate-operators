@@ -136,7 +136,7 @@ export function ManagementShell(props: ManagementShellProps) {
                     aria-current={item.id === props.active ? "page" : undefined}
                     class={cn(
                       "flex h-10 w-full items-center gap-3 rounded-xl px-3 text-start focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                      item.id === props.active ? "bg-muted font-medium" : "hover:bg-muted/60",
+                      item.id === props.active ? "bg-sidebar-accent font-medium" : "hover:bg-muted/60",
                     )}
                     onClick={() => props.onSection(item.id)}
                   >

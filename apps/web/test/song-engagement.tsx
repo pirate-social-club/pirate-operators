@@ -4,7 +4,7 @@ import { createSignal, For, Show } from "solid-js";
 import {
   Button, CommentPill, CommunityAvatar, IconArrowUp, IconCaretRight, IconChatCircle,
   IconChatCircleDots, IconMicrophoneStage, IconVideoCamera, Input, Modal, ModalContent,
-  ModalDescription, ModalHeader, ModalTitle, RewardPill, VotePill, cn,
+  ModalHeader, ModalTitle, RewardPill, VotePill, cn,
 } from "../src/design-system.ts";
 import { SongDetailScreen, type SongDetailScreenProps } from "../src/shell/song-detail-screen.tsx";
 import type {
@@ -84,9 +84,6 @@ function Rewards(props: { earnActivities: readonly SongEarnActivity[] }) {
               <ModalTitle class="text-2xl leading-[30px] font-semibold tracking-tight text-foreground md:text-3xl md:leading-[37px]">
                 Rewards
               </ModalTitle>
-              <ModalDescription class="text-base leading-7 text-muted-foreground">
-                Each activity pays its own rewards.
-              </ModalDescription>
             </ModalHeader>
             <Show when={props.earnActivities?.length}>
               <div class="flex flex-col gap-1 pt-3">

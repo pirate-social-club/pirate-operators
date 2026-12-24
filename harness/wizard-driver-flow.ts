@@ -569,7 +569,7 @@ export async function runWizardDriverFlow(
       view.activation.prepared && !view.activation.pending && !view.activation.confirmedOnChain &&
       view.activation.requestDigest && view.activation.batch &&
       !view.activation.transactionHash &&
-      heading === "Turn on Study, Karaoke, and Dance"
+      heading === "Turn on Study, Karaoke and Dance"
     ) {
       markProgress("approve_activate");
       const gateErr = await waitNativeGate(

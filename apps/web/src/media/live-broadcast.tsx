@@ -135,6 +135,8 @@ export interface LiveBroadcastFlowProps {
   readonly resumeHost?: ActiveLiveHost;
   /** Setup-time advisory shown before Go live, such as browser streaming support. */
   readonly setupNotice?: string;
+  /** The title typed so far, which outlives a look at another kind of post. */
+  readonly typedTitle?: { readonly read: () => string; readonly keep: (title: string) => void };
 }
 
 function requestId() {
@@ -185,7 +187,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   const locale = liveStatusLocale(), words = liveHostCatalog(locale);
   const [stream, setStream] = createSignal<MediaStream | null>(null);
   const [facingMode, setFacingMode] = createSignal<"user" | "environment">("user");
-  const [title, setTitle] = createSignal(props.initialSetup?.title ?? "");
+  const [title, setTitle] = createSignal(untrack(() => props.initialSetup?.title ?? props.typedTitle?.read() ?? ""));
   const [setup, setSetup] = createSignal<LiveSetupView | null>(props.initialSetup ?? null);
   const [host, setHost] = createSignal<HostPhase>({ phase: "preview" });
   const phase = () => host().phase;
@@ -315,7 +317,10 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
           await endRequest.catch(() => undefined);
         // A transient connection failure gets another tick inside the resume window.
         if (stopped) return;
-        if (lossOfControl(error)) lostCamera(errorCode(error));
+        const code = errorCode(error);
+        // An End live whose answer was lost, or is still to come.
+        if (code === "live_broadcast_ended" && phase() !== "broadcasting") await over(code, session);
+        else if (lossOfControl(error)) lostCamera(code);
         else setReconnecting(true);
       } finally {
         pending = false;
@@ -376,30 +381,76 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     if ([...watchedTracks].some(track => track.readyState === "ended")) reportFailure();
     else void pulse();
   };
+  /** The page without its picture, before End live has an answer. */
+  const waiting = (session: LiveCaptureSession) => {
+    const state = host();
+    return !disposed && capture() === session && state.phase === "interrupted" ? state : undefined;
+  };
+  /** Shows how a live ended that was waiting for that. False while it is not known. */
+  const over = async (code: string | undefined, session: LiveCaptureSession) => {
+    const stopped = waiting(session);
+    if (!stopped) return false;
+    const byItself = () => {
+      leaveCamera({ title: words.ended, action: words.done, locale,
+        line: stopped.cause === "end" ? words.endedItself : stopped.ending.line });
+      return true;
+    };
+    if (code === "live_capture_changed") {
+      lostCamera(code);
+      return true;
+    }
+    // Its time is up. An End live whose answer was lost may still be what ended it.
+    if (code === "live_capture_expired" && stopped.cause !== "end") return byItself();
+    const read = await ports.readBroadcast(stopped.broadcast.id).catch(() => undefined);
+    if (!waiting(session)) return false;
+    if (read?.endReason === "grace_expired") return byItself();
+    const known = read?.state === "ended" ? read : undefined;
+    if (!known && code === "live_capture_expired") return false;
+    stopPulses?.();
+    setConfirmEnd(false);
+    setHost({ phase: "ended", broadcast: known ?? { ...stopped.broadcast, state: "ended" }, incomplete: stopped.incomplete,
+      replay: known ? replayOf(known, session.uploadedPaths()) : "unknown" });
+    void session.cancel().catch(() => undefined);
+    return true;
+  };
   /** The server ends a stopped live by itself, or another page resumes it. A
    * repeated word that this camera failed changes nothing there, and its answer
    * tells, so that no question about it stays open. */
   const untilOver = async (tell: () => Promise<void>, session: LiveCaptureSession) => {
-    const mine = () => !disposed && capture() === session;
-    // End live gets its own answer.
-    const waiting = () => {
-      const state = host();
-      return mine() && state.phase === "interrupted" ? state : undefined;
+    let failures = 0;
+    let askNow: (() => void) | undefined;
+    const back = (event: Event) => {
+      if (event.type === "visibilitychange" && document.visibilityState === "hidden") return;
+      failures = 0;
+      askNow?.();
     };
-    for (let first = true; first || mine(); first = false) {
+    const listening = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    stopAsking?.();
+    stopAsking = () => { listening.abort(); clearTimeout(timer); };
+    window.addEventListener("online", back, { signal: listening.signal });
+    document.addEventListener("visibilitychange", back, { signal: listening.signal });
+    for (let first = true; first || (!disposed && capture() === session); first = false) {
       try {
-        if (first || waiting()) await tell();
+        // End live gets its own answer.
+        if (first || waiting(session)) {
+          await tell();
+          failures = 0;
+        }
       } catch (failure) {
-        const stopped = waiting(), code = errorCode(failure);
-        if (stopped && code === "live_capture_changed") return lostCamera(code);
-        if (stopped && lossOfControl(failure))
-          return leaveCamera({ title: words.ended, action: words.done, locale,
-            line: stopped.cause === "end" ? words.endedItself : stopped.ending.line });
+        if (lossOfControl(failure) && await over(errorCode(failure), session)) break;
+        failures++;
       }
-      await new Promise<void>(resolve => { overTimer = setTimeout(resolve, 3_000); });
+      // Slower and slower while there is no answer, up to every 30 seconds, but
+      // at once when the tab or the connection comes back.
+      const pause = Math.min(3_000 * 2 ** Math.max(0, failures - 1), 30_000);
+      await new Promise<void>(resolve => { askNow = resolve; timer = setTimeout(resolve, pause); });
+      askNow = undefined;
+      clearTimeout(timer);
     }
+    listening.abort();
   };
-  let overTimer: ReturnType<typeof setTimeout> | undefined;
+  let stopAsking: (() => void) | undefined;
   // One request id per flow, so a retried Go live reuses the same setup.
   const setupRequestId = requestId();
 
@@ -454,6 +505,16 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     () => broadcast()?.state === "live" && phase() !== "blocked",
     (live) => live ? holdLive(() => askToEnd(), asksFirst) : undefined,
   );
+  /** Only a live that viewers could already see can be resumed. */
+  const sayStillOpen = async (id: string) => {
+    const [read, active] = await Promise.all([
+      ports.readBroadcast(id).catch(() => undefined), ports.active?.().catch(() => undefined),
+    ]);
+    if (read?.state === "ended") return;
+    const resumable = active?.id === id;
+    toast.warning(read || resumable ? words.stillOpen : words.maybeOpen,
+      { description: resumable ? words.resumeSoon : words.endsAlone, duration: 10_000 });
+  };
   // The tab asks for as long as the server has the live open, also while it ends.
   createEffect(
     () => broadcast()?.state === "live" && phase() !== "blocked",
@@ -462,10 +523,10 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   onCleanup(() => {
     // Resume is the way on from a stopped camera, so leaving is free, but it
     // does not end the live. State may not be written here.
-    if (untrack(() => broadcast()?.state === "live" && phase() !== "blocked"))
-      queueMicrotask(() => toast.warning(words.stillOpen, { description: words.endsItself, duration: 10_000 }));
+    const left = untrack(() => phase() === "blocked" ? undefined : broadcast());
+    if (left?.state === "live") void sayStillOpen(left.id);
     disposed = true;
-    clearTimeout(overTimer);
+    stopAsking?.();
     clearTimeout(elsewhereTimer);
     stopRefreshing();
     stopPulses?.();
@@ -1135,7 +1196,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
         </Match>
         <Match when={naming()}>
           <LiveTitle busy={busy()} error={error()} next="toCamera" notices={props.setupNotice ? [props.setupNotice] : []}
-            onClose={props.onClose} onContinue={() => { setError(""); setTitled(true); }} onTitle={setTitle}
+            onClose={props.onClose} onContinue={() => { setError(""); setTitled(true); }} onTitle={(text) => { setTitle(text); props.typedTitle?.keep(text); }}
             phone={phone()} title={title()} waiting={!asked()} />
         </Match>
         <Match when={stalled()}>

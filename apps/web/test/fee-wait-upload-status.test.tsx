@@ -87,8 +87,8 @@ test("PendingSongs and PostedSong render the exact fee-wait and funds-wait sente
     vi.waitFor(() => {
       const posted = root.querySelector('[data-surface="posted"]');
       expect(root.querySelector('[data-surface="pending"] [role="status"]')?.textContent).toBe(status);
-      expect(posted?.querySelector("h3")?.textContent).toBe("Posting your song");
-      expect(posted?.querySelector("h3 + *")?.textContent).toBe(line);
+      expect(posted?.querySelector("h2")?.textContent).toBe("Posting your song");
+      expect(posted?.querySelector("h2 + *")?.textContent).toBe(line);
     });
   await shows("Waiting for lower fees.", "Waiting for lower fees.");
   setItem(normalProcessingItem);

@@ -1504,11 +1504,12 @@ The guide builds these files with commands. The tables say what each field means
 | `caddy`, `ports` | A local copy of Caddy, and `front`, `inner` and `upstream` |
 | `hnsHostname` | One Handshake name of two labels that redirects to `hostname`. Leave it out if the owner enters it on [the names page](BARE-SERVER-GUIDE.md#choose-the-names). Needs `net.ipv4.ip_unprivileged_port_start` at 80 or lower, see [the low ports](BARE-SERVER-GUIDE.md#open-the-low-ports-for-a-handshake-name) |
 | `ensName`, `ensKey`, `ensRpcUrl` | The ENS name of the site. Setup makes and signs its page. Not together with `ensMirrorAdmissionFile`. See [ENS name](BARE-SERVER-GUIDE.md#ens-name) |
+| `reportUrl` | The `https` address of a page where visitors report a post, on a domain name and without `?` or `#`. Ask the community owner for it. Without it the site shows no Report. You can change it until setup shows the review. Once the owner has signed the plan it is fixed: no upgrade can add, change or remove it. So name a page that the owner controls and can keep at that address |
 | `ensMirrorAdmissionFile` | Path of the host-signed ENS mirror admission, a private file of the service account. Needs `mirrors` in `services.json`, 1 to 16 CIDs with the `rootCid` of the admission |
 
 The commitment covers the exact bytes of the admission. A fault in the redirect or in the admission at a later start switches off only that name. The journal says `hns_redirect_disabled` or `ens_mirror_disabled` with a reason, the host inspection shows the same under `names`, and the site itself still starts. `ingress_port_in_use` in the journal means that another program holds port 80 or 443.
 
-After the first run, only `services`, `recognition`, `caddy` and, until the review, `ensName`, `ensKey`, `ensRpcUrl` and `ensMirrorAdmissionFile` may change. Any other change stops with `choices_changed`.
+After the first run, only `services`, `recognition`, `caddy` and, until the review, `ensName`, `ensKey`, `ensRpcUrl`, `ensMirrorAdmissionFile` and `reportUrl` may change. Any other change stops with `choices_changed`.
 
 | Setup code | Meaning |
 | --- | --- |
@@ -1788,7 +1789,7 @@ The page prices the order again before each payment. If the Swarm price has rise
 
 If storage no longer covers a full replay, the page sets that order aside and asks for a new one. The earlier payment is not returned.
 
-During the broadcast, the camera page sends a file again when the connection fails or the server gives a temporary error. It keeps trying for up to 20 seconds for each file, with waits that grow from a quarter of a second to 2 seconds. If a file is still not confirmed, or the server refuses it outright, the page stops recording and says “Live stopped” Keep the page open, restore the connection and choose “End live” at once, because the site ends the broadcast about 40 seconds after it last heard from the camera. After a lost connection, “End live” sends the remaining files again. If it says “Couldn’t end live” or “Couldn’t confirm the end”, choose it once more.
+During the broadcast, the camera page sends a file again when the connection fails or the server gives a temporary error. It keeps trying for up to 20 seconds for each file, with waits that grow from a quarter of a second to 2 seconds. If a file is still not confirmed, or the server refuses it outright, the page stops recording and says “Live stopped” Keep the page open, restore the connection and choose “End live” at once, because the site accepts that for only about 30 seconds. Viewers see a lost broadcast end after about 100 seconds. After a lost connection, “End live” sends the remaining files again. If it says “Couldn’t end live” or “Couldn’t confirm the end”, choose it once more.
 
 An active broadcast is shown on the home page as well as at its post address. Viewers of the same broadcast share the public playlist reads.
 
