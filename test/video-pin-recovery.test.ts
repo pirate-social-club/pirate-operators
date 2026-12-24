@@ -7,7 +7,7 @@ import { dirname, join } from "node:path";
 import { mkdir, readFile, readdir, rename, stat, symlink, writeFile } from "node:fs/promises";
 import { backup, DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
-import { CommunityError, hashJson, hashText } from "../packages/community/common.ts";
+import { canonical, CommunityError, hashJson, hashText } from "../packages/community/common.ts";
 import { preparePin } from "../packages/community/ipfs.ts";
 import {
   CATALOG_OWNER_POLICY_HASH,
@@ -571,6 +571,35 @@ test("an unclaimed hidden manifest resumes once under an authorized successor", 
   await f.restart();
   assert.equal((await f.hidden(successor)).status, 200);
   checkPurchase(f, successor);
+});
+
+// Ways this can fail: the page of later settings is refused for good, because the
+// first one was reserved and never stored; it takes the first one's record or
+// budget; a retry buys it twice; or any other page gets in the same way.
+test("a removal's page of later settings is stored beside an unfinished first one", async (t) => {
+  const page = (configurationRevision: number) =>
+    new TextEncoder().encode(canonical({ configurationRevision, revision: 2, visibility: "hidden" }));
+  const present = config.configurationRevision, later = { ...config, configurationRevision: present + 1 },
+    f = await setup(t, page(present + 1));
+  const store = async (bytes: Uint8Array) =>
+    f.pins.video(await videoPinRequest(later, publisher, post, "hidden", await preparePin(bytes, "application/json"), bytes),
+      later, f.grant, async () => {});
+  f.provider.offline = true;
+  await assert.rejects(f.hidden(f.grant, undefined, page(present)), /community_storage_access_unconfirmed/);
+  const first = await f.pins.journal(hiddenId), held = f.reservations();
+  assert.equal(first?.state, "prepared");
+  f.provider.offline = false;
+  await f.restart();
+  for (const other of [page(present + 2), hidden])
+    await assert.rejects(store(other), /funded_pin_intent_changed/);
+  assert.deepEqual(f.reservations(), held, "another page reserves nothing");
+  assert.equal(f.provider.adds, 0);
+  assert.equal((await store(page(present + 1))).status, 200);
+  await f.restart();
+  assert.equal((await store(page(present + 1))).status, 200);
+  assert.equal(f.provider.adds, 1);
+  assert.deepEqual(await f.pins.journal(hiddenId), first);
+  assert.deepEqual(f.reservations().filter((r) => r.status === "settled").map((r) => r.asset).sort(), ["ipfs_add_attempts", "pin_adds", "pin_bytes"]);
 });
 
 test("a partial reservation binds the hidden bytes and owner across expired budgets", async (t) => {

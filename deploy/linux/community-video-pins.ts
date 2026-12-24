@@ -170,6 +170,30 @@ export async function removeRoot(
   insist(!(await isRetained(true)), "video_unpin_pending", 503);
 }
 
+/** A removal's page names the community's settings. When they change before the
+ * removal is on the chain, it needs another page, which is kept beside the
+ * first one under a name and a budget of its own. */
+async function isLaterPage(
+  db: D1Database,
+  first: string,
+  page: { scope: unknown; intent: unknown },
+  bytes: Uint8Array,
+  config: CommunityConfig,
+) {
+  // Reserved before anything else of the first page is written.
+  const held = await db
+    .prepare("SELECT request_hash FROM spending_reservations WHERE reservation_id=? LIMIT 1")
+    .bind(first + ":adds")
+    .first<string>("request_hash");
+  if (!held || held === hashJson(page)) return false;
+  try {
+    const { configurationRevision } = JSON.parse(new TextDecoder().decode(bytes)) as { configurationRevision?: unknown };
+    return configurationRevision === config.configurationRevision;
+  } catch {
+    return false;
+  }
+}
+
 /** The local executor serializes video pin and removal requests under its
  * installation lease. Tombstones also fence a delayed, signed add. */
 export function videoPins(
@@ -223,8 +247,10 @@ export function videoPins(
       "video_pin_unauthorized",
       403,
     );
-    const id = hashJson(scope),
-      bytes = wire.subarray(size + 4);
+    const bytes = wire.subarray(size + 4),
+      first = hashJson(scope),
+      later = message.action === "pin" && role === "hidden" && (await isLaterPage(db, first, { scope, intent }, bytes, config)),
+      id = later ? hashJson({ scope, intent }) : first;
     const removed = async () =>
       db
         .prepare(
@@ -316,7 +342,7 @@ export function videoPins(
     const reservation = hashJson({ scope, intent });
     const owner = ownerBudgetKey(grant, "pin_adds");
     const pinGrant = {
-      sha256: hashJson({ ...scope, role: "video-post" }),
+      sha256: hashJson({ ...scope, role: "video-post", ...(later ? { intent } : {}) }),
       period: owner.period,
       maximumAdds: 3,
     };
