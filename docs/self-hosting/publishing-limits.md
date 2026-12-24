@@ -2,7 +2,7 @@
 
 The publishing terms hold these numbers for the whole life of a community. They are counted from the first day of the period to its last day and never start again at zero. Signed terms cannot be raised today, so a site should start with the largest numbers, as the example in the [bare server guide](../BARE-SERVER-GUIDE.md#publishing-terms) does.
 
-The largest counts last for ten years at 1000 posts a day. That is 3,650,000 posts, songs and videos together, with every video hidden again later. The largest `pinBytes` holds that many videos of the largest size, and more than half as many again.
+The largest counts are enough for ten years at 1000 posts a day. That is 3,650,000 posts, songs and videos together, with every video hidden again later. How fast the recognition database is at that size was not measured. The largest `pinBytes` holds that many videos of the largest size, and more than half as many again.
 
 The publisher wallet protects network fees: it can spend no more than its balance, so keep little in it.
 

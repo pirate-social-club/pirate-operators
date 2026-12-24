@@ -921,7 +921,7 @@ class BesideSite(Case):
     def test_the_site_keeps_its_ports_and_the_writer_waits_behind_it(self):
         host = Beside(fresh())
         report = self.waits(host)
-        self.assertIn("3 to 10 minutes", report["say"])
+        self.assertIn("can take 20 minutes", report["say"])
         self.assertFalse((host.system / "pirate-writer-tls.service").exists())
         self.assertFalse((host.library / "caddy").exists())
         self.assertEqual(self.joined(host)["public"], report["public"])

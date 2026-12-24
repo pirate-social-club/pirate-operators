@@ -18,7 +18,7 @@ Text under a heading that ends in “for the earlier release” was written for 
 
 ## What the release commit contains
 
-Build from `0647af563dd4e337c753479025033e070cea4c1a` or a later commit that contains it. The guide relies on these parts. A release from `586a9e81` or from `fcafa935` alone does not have them.
+Build from `e5454a19c41fd0e71038403be0e03e968a166fd1` or a later commit that contains it. The guide relies on these parts. A release from `586a9e81` or from `fcafa935` alone does not have them.
 
 | Commit | What it adds |
 | --- | --- |
@@ -29,6 +29,7 @@ Build from `0647af563dd4e337c753479025033e070cea4c1a` or a later commit that con
 | `2e37d503` | Takeover of a dead lease and dead sockets by the service and the key agent, `RuntimeDirectory=` and start after Docker in the permanent unit, renewal of unused pairing codes, and the faster import |
 | `dadd10f3` | The recognition actions in `managed-machine.ts`, other Infisical sites and environments, `--login-project`, and the token permission page |
 | `bedeea01` | What staging has exercised and what is still unqualified |
+| `e5454a19` | The larger publishing limits that the guide shows. An earlier release refuses them with `invalid_integer` |
 
 The import needs Linux 5.8 or newer. Ubuntu 24.04 has that. If the import reports a failed sync, no receipt is written, so do not treat the release as installed.
 

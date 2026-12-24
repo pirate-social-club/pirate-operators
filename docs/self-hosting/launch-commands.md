@@ -188,7 +188,7 @@ Write one private terms record when the owner and reviewer have accepted the val
 node harness/launch-terms.ts record --terms "$TERMS" --terms-sha256 "$TERMS_SHA256"
 ```
 
-The limits and quotas above are the largest that are accepted. The report has a `warnings` list, with a line for each count that is enough for fewer than 1000 songs a day until the period ends, and for a `postFeeWei` that is enough for fewer than 1000 songs. [Publishing limits](publishing-limits.md) explains them.
+The limits and quotas above are the largest that are accepted. A release from before `e5454a19` refuses them with `invalid_integer`. The report has a `warnings` list, with a line for each count that is enough for fewer than 1000 songs a day until the period ends, and for a `postFeeWei` that is enough for fewer than 1000 songs. [Publishing limits](publishing-limits.md) explains them.
 
 Read the printed terms back to the reviewer and record `termsDigest`. The command checks the form of the record. It does not apply the product's maximums, which the registration command enforces when it signs.
 
