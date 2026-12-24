@@ -23,7 +23,7 @@ node harness/community-copy.ts pull --server ADMIN@SERVER --site SITE \
 
 It asks no questions, so a daily timer can run it. For that, the SSH key of the timer and `sudo` on the server must work without a password. Such an SSH key gives full control of the server, so protect the machine as you protect the server. The server's host key must already be known. The server needs a release that contains this command, or it answers `version_cannot_copy`.
 
-A finished copy is one file, `SITE-2026-12-24T05-40-12Z.copy`, with the time at which it began, in UTC. It gets that name only after all of it arrived, its checksum was right and its length and checksum were the ones that the server reported. Anything else is removed, and the command ends with code 1. A file that ends in `.partial` is never a copy. One can stay when you stop the command, and a run on a later day removes it. Let the timer tell you when the command fails, because a failed copy leaves only the older ones.
+A finished copy is one file, `SITE-2026-12-24T05-40-12Z.copy`, with the time at which it began, in UTC. It gets that name only after all of it arrived, its checksum was right and its length and checksum were the ones that the server reported. Anything else is removed, and the command ends with code 1. A file that ends in `.partial` is never a copy. One can stay when you stop the command, and a run for the same site on a later day removes it. Other files in the folder are never touched. Let the timer tell you when the command fails, because a failed copy leaves only the older ones.
 
 The command never removes an old copy. Do that yourself, and watch the room on this machine: each copy contains all media.
 
@@ -35,7 +35,9 @@ Media goes first, while the site runs. Then all databases are copied as they are
 
 Each database gets a full check on the server before it is sent. If one is damaged, the command refuses with `copy_database_damaged` and names it. The older copies stay, so keep them until the database is repaired.
 
-If the site's index names a media object whose file is gone from the server, the copy is still made. The result names the object under `notComplete`. An empty list means that nothing is missing.
+If the site's index names a media object whose file is gone from the server, the copy is still made. The result names the object under `notComplete`. An empty list means that no media is missing. The copy itself holds this list and the one of what was left out, in its last file `copy-result.json`, and `open` shows both.
+
+A copy that could not bring the community back is not made. Without exactly one database of the community, the command refuses with `copy_community_database_not_one` and names those it found. Without a key that setup made, it refuses with `copy_key_missing` and names the key. Keep the older copies then.
 
 Three limits are accepted:
 
@@ -63,4 +65,4 @@ Do this once with the first copy, and again now and then, on a machine that may 
 node harness/community-copy.ts open --copy FILE --private-key community-copy-key --to NEW_FOLDER
 ```
 
-It shows the site and the date of the copy, decrypts everything, checks each database and the checksum, and refuses a copy that was changed or cut. In that case it removes `NEW_FOLDER`. If only a database in the copy is damaged, it ends with `copy_database_damaged`, names the database under `damaged` and keeps the folder with everything in it. Delete the folder yourself afterwards.
+It shows the site and the date of the copy, what is missing from it and what was left out, decrypts everything, checks each database and the checksum, and refuses a copy that was changed or cut. In that case it removes `NEW_FOLDER`. If only a database in the copy is damaged, it ends with `copy_database_damaged`, names the database under `damaged` and keeps the folder with everything in it. It keeps the folder also if the copy does not say what is missing, and ends with `copy_report_missing`. Delete the folder yourself afterwards.

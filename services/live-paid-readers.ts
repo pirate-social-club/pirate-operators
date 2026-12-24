@@ -4,6 +4,7 @@ import {
   batchCall, conservativeFundingEnd, OtherPurchase, quotedBlocks, storedBatch, validate, verifyCreated, type Observation, type Order,
 } from "./community-live-receipt.ts";
 import type { ReadRpc } from "./live-chain-read.ts";
+import { findEmptyBatches } from "./live-empty-batches.ts";
 import { liveOrderQuote, LiveQuoteSettling, type QuoteRpc } from "./live-order-quote.ts";
 import { readLiveReceiptPair } from "./live-receipt-pair.ts";
 
@@ -51,11 +52,11 @@ function targets(input: LivePaidReaderOptions["endpoints"]) {
 
 // One budget for a whole pair or quote, including streaming and both providers.
 // Also bound the wait for a local callback that cannot take an AbortSignal.
-async function bounded<T>(read: (signal: AbortSignal) => Promise<T>, code = unavailable): Promise<T> {
+async function bounded<T>(read: (signal: AbortSignal) => Promise<T>, code = unavailable, ms = 12_000): Promise<T> {
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error(code)), 12_000);
+    timer = setTimeout(() => reject(new Error(code)), ms);
   });
   try {
     return await Promise.race([read(controller.signal), timeout]);
@@ -211,6 +212,14 @@ export function livePaidReaders({
   }
 
   const source: EvidenceSource = {
+    async unpaid(orders) {
+      // Short, because every order it leaves out is still read on its own and
+      // the page waits for both.
+      const found = new Set<string>();
+      await bounded((signal) => findEmptyBatches(pair(signal), orders, found), unavailable, 4_000).catch(() => {});
+      return new Set(found);
+    },
+
     async observe(order, pinnedTx) {
       try {
         const q = { ...order };

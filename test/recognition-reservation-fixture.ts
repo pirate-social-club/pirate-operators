@@ -40,13 +40,17 @@ function loadRecognitionSchema(): Promise<string[]> {
 export async function reservationFixture(options:{secondCommunity?:boolean;secondCreator?:typeof recognitionOwner;serviceDatabase?:(db:D1Database)=>D1Database;
   providerTimer?:ProviderDeadlineTimer;diagnostics?:(event:RecognitionFailureEvent)=>void;timingDiagnostics?:RecognitionTimingSink;
   reservationTimingDiagnostics?:RecognitionReservationTimingSink;reservationRequestBudgetMs?:number;
+  /** How long a status question is held; answered at once unless set. */
+  statusHoldMs?:number;
   gateAlerts?:(alert:RecognitionGateAlert)=>void;
   enrollmentLeaseMs?:number;wrapProvider?:(provider:ProviderTransport)=>ProviderTransport;
   /** The recognition service's clock in milliseconds; the communities keep real time unless clientNow is set. */
   serviceNow?:()=>number;
   clientNow?:()=>number;
   /** How long the grants and the owner's authorization last; one hour unless set. */
-  windowSeconds?:number}={}) {
+  windowSeconds?:number;
+  /** The deployed number of new songs a day; read again when the service restarts. */
+  dailySongs?:()=>number|undefined}={}) {
   const window=options.windowSeconds===undefined?{}:{grantSeconds:options.windowSeconds,ownerSeconds:options.windowSeconds};
   const hasSecond = options.secondCommunity ?? Boolean(options.secondCreator);
   const mf = new Miniflare({
@@ -162,13 +166,9 @@ export async function reservationFixture(options:{secondCommunity?:boolean;secon
   };
   const build=()=>{
     return sharedRecognitionRuntime({db:options.serviceDatabase?.(db)??db,profile,binding,credentials,catalogToken:'explicit-fixture-token',signer,communities:liveCommunities,grants,now:options.serviceNow,
-    quotas:{service:100,community:60},journal,queue:{send:async(message,options)=>{if(flags.queueOutage)throw Error('simulated queue outage');wakes.push(message);sends.push({wake:message,delaySeconds:options?.delaySeconds??0});}},providerTransport:options.wrapProvider?.(provider)??provider,
+    quotas:{service:100,community:60},dailySongs:options.dailySongs?.(),journal,queue:{send:async(message,options)=>{if(flags.queueOutage)throw Error('simulated queue outage');wakes.push(message);sends.push({wake:message,delaySeconds:options?.delaySeconds??0});}},providerTransport:options.wrapProvider?.(provider)??provider,
     providerTimer:options.providerTimer,diagnostics:options.diagnostics,gateAlerts:options.gateAlerts,timingDiagnostics:options.timingDiagnostics,
-    reservationTimingDiagnostics:options.reservationTimingDiagnostics,reservationRequestBudgetMs:options.reservationRequestBudgetMs,enrollmentLeaseMs:options.enrollmentLeaseMs,
-    cancellation:async(ports,p)=>{
-      const operation=await ports.db.withSession('first-primary').prepare("SELECT operation_id FROM external_operations WHERE job_id=? AND step='publication' AND prepared_json IS NOT NULL").bind(p.jobId).first();
-      assert.equal(operation,null,'no signed posting may remain cancellable');return hashJson({cancelled:p.jobId,input:p.inputHash});
-    },
+    reservationTimingDiagnostics:options.reservationTimingDiagnostics,reservationRequestBudgetMs:options.reservationRequestBudgetMs,statusHoldMs:options.statusHoldMs??0,enrollmentLeaseMs:options.enrollmentLeaseMs,
     withdrawal:async(_ports,p)=>{
       assert.ok(withdrawn.has(p.communityId+":"+p.postId),"explicit simulated canonical chain withdrawal required");
       return hashJson({withdrawn:p.postId,revision:p.publicationRevision});

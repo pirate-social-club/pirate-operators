@@ -6,6 +6,7 @@ import { flush } from "solid-js";
 import { afterEach, expect, test, vi } from "vitest";
 import { LiveBroadcastFlow, type LiveBroadcastPorts } from "../src/media/live-broadcast.tsx";
 import { Toaster } from "../src/design-system.ts";
+import { liveClient } from "../src/media/live-client.ts";
 import { browserLivePorts } from "../src/media/live-host-ports.ts";
 import type { LiveCaptureSession } from "../src/media/live-capture.ts";
 import type { ActiveLiveHost, LiveBroadcastView, LiveSetupView } from "../../../packages/community/live.ts";
@@ -375,6 +376,45 @@ test("a recorder load failure is retryable and the check follows the selected ca
   expect(checkCapture.mock.calls[1]![0]!.getVideoTracks()[0]).toBe(rear);
   expect(goLive).toHaveBeenCalledTimes(1);
   expect(ui.startCapture).toHaveBeenCalledTimes(1);
+});
+
+test("a full server says until when the payment is kept, and the same setup starts once there is room", async () => {
+  const startByMs = Date.now() + 3 * 86_400_000;
+  const time = (locale: string | []) => new Date(startByMs).toLocaleString(locale, {
+    day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+  // The server may not name a time, or it may have passed.
+  for (const [lang, named, title, line, again] of [
+    ["", startByMs, "No room for a live", `Your payment is kept until about ${time([])}.`, "Try again"],
+    ["", undefined, "No room for a live", "Your payment is kept. Make room", "Try again"],
+    ["", Date.now() - 1, "No room for a live", "Your payment is kept. Make room", "Try again"],
+    ["?lang=ar", startByMs, "لا توجد مساحة للبث المباشر", `دفعتك محفوظة حتى ${time("ar")} تقريبًا.`, "حاول مرة أخرى"],
+  ] as const) {
+    history.replaceState(null, "", "/" + lang);
+    try {
+      let full = true;
+      const starts: string[] = [];
+      const client = liveClient(() => "csrf", async (path) => {
+        starts.push(String(path));
+        return full ? Response.json({ error: "live_disk_full", startByMs: named }, { status: 503 })
+          : Response.json({ setup: sampleSetup, broadcast: sampleBroadcast }, { status: 201 });
+      });
+      const ui = await mountMobileLive({ goLive: client.goLive }, sampleSetup);
+      expect(ui.host.textContent).toContain(title);
+      expect(ui.host.textContent).toContain(line);
+      const words = [...ui.host.querySelectorAll("h2")].find(h => h.textContent === title)!;
+      expect(words.closest("[dir]")?.getAttribute("dir")).toBe(lang ? "rtl" : "ltr");
+      expect(ui.startCapture).not.toHaveBeenCalled();
+      full = false;
+      [...ui.host.querySelectorAll("button")].find(b => b.textContent?.trim() === again)!.click();
+      await advance();
+      expect(starts).toHaveLength(2);
+      expect(new Set(starts).size).toBe(1);
+      expect(ui.startCapture).toHaveBeenCalledTimes(1);
+    } finally {
+      unmount();
+      history.replaceState(null, "", "/");
+    }
+  }
 });
 
 test("leaving during a recorder check cannot start a stream", async () => {

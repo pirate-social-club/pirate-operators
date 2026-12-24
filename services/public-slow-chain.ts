@@ -114,13 +114,21 @@ const PUBLIC_RESOURCES = [
   /^\/api\/public\/authors(?:\/|$)/,
 ];
 
+/** Whether this address shows only what everybody may see. That of a clip does
+ * not say so: the clip may be private. */
+export function publicPage(request: Request) {
+  if (request.method !== "GET" && request.method !== "HEAD") return false;
+  const { pathname } = new URL(request.url);
+  return PUBLIC_PATHS.has(pathname) || PUBLIC_RESOURCES.some((path) => path.test(pathname));
+}
+
 /** Whether this request only reads what everybody may see. Anything that is
  * not named here needs a young safe block: members' own work, posting, prizes,
  * payments and everything this server signs. */
 export async function publicReading(request: Request, db: D1Database, communityId: string) {
   if (request.method !== "GET" && request.method !== "HEAD") return false;
+  if (publicPage(request)) return true;
   const { pathname } = new URL(request.url);
-  if (PUBLIC_PATHS.has(pathname) || PUBLIC_RESOURCES.some((path) => path.test(pathname))) return true;
   const clip = /^\/api\/media\/([a-f0-9-]{36})\/playback$/.exec(pathname)?.[1];
   return clip !== undefined && (await new MediaRepository(db, communityId).isPublicClip(clip));
 }

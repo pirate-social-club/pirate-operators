@@ -14,7 +14,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { generateKeyPairSync } from "node:crypto";
-import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import {
   createWalletClient,
@@ -1518,6 +1518,15 @@ test("upgraded generation-2 host with both activations passes normal installed r
     const inspectRestored = () => inspectInstalledWeb2RenewalHost(
       gen2Inputs, draft, restored.controller,
     );
+    assert.deepEqual(await inspectRestored(), gen2Settled);
+    // A community that stored many files after the upgrade has a receipt above 16 MiB.
+    await writeCanonicalPrivate(path("restore-completed"), {
+      ...done, postUpgradeAddedObjects: Array.from({ length: 48_000 }, (_, i) => ({
+        relativePath: `r2:live/${"c".repeat(64)}/broadcast/${"b".repeat(64)}/media/segment-${i}.m4s`,
+        blobRelPath: `objects-site/blobs/${"d".repeat(80)}`, size: 1, sha256: "e".repeat(64),
+      })),
+    });
+    assert((await lstat(path("restore-completed"))).size > 16 * 1024 ** 2);
     assert.deepEqual(await inspectRestored(), gen2Settled);
     await writeCanonicalPrivate(path("restore-completed"), {
       ...done, restoredReceiptDigest: canonicalDigest(completedReceipt),

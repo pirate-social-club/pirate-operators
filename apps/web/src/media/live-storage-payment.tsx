@@ -1,6 +1,6 @@
 import { createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import { checkUntilAnswered, type Checking } from "../../../../packages/page/check-until-answered.ts";
-import { CheckoutUnavailable, stillSettling, whileSettling, type LiveCheckout } from "../live/live-checkout.ts";
+import { CheckoutUnavailable, diskFull, stillSettling, whileSettling, type LiveCheckout } from "../live/live-checkout.ts";
 import { sponsorReview, type MountedFunding } from "./live-storage-review.ts";
 import { askedBefore, createRecoveryWallet, pendingStoragePurchase } from "./live-storage-recovery.ts";
 import type { EIP1193Provider, WalletOrder, WalletResult } from "./live-storage-wallet.ts";
@@ -60,6 +60,7 @@ const problems = {
   changed,
   settling: fix("Couldn’t get the price", "Try again in a few minutes.", "Try again"),
   price_changed: fix("This price changed", "Ask the host for a new link.", "Done"),
+  disk_full: fix("No room for a live", "Don’t pay yet. Ask the host to make room.", "Try again"),
   no_wallet: fix("Connect a wallet", "You pay from a Gnosis wallet.", "Connect wallet"),
   /** A request went out and its answer was lost. */
   unknown: { ...unsure("Couldn’t find your payment", "Don’t pay again."), sent: true },
@@ -218,10 +219,11 @@ export function createStoragePayer(props: PayProps) {
     show(await wallet.check());
   });
 
-  /** The service will not let this account or this price be paid. */
+  /** The service will not let this account, this price or a full server be paid. */
   function refused(error: unknown) {
     if (!(error instanceof CheckoutUnavailable)) return false;
     if (error.code === "live_quote_changed") problem(problems.price_changed);
+    else if (diskFull(error)) problem(problems.disk_full);
     else if (error.status === 404) settled({ kind: "elsewhere" });
     else return false;
     return true;
@@ -255,6 +257,13 @@ export function createStoragePayer(props: PayProps) {
     if (over()) return;
     try {
       // Another tab may have asked the wallet since, so the mark is read each time.
+      if (reviewed) {
+        if (await known(reviewed) || over()) return;
+        // The server may have run out of room, or the price may have moved, since
+        // this page read the order. Without an answer Pay stays: it asks again.
+        try { reviewed = await load(lifetime.signal); }
+        catch (error) { if (over() || refused(error)) return; }
+      }
       const order = reviewed ?? await whileSettling(() => load(lifetime.signal), lifetime.signal,
         message => { if (message && !over()) setStep({ kind: "looking", again: true }); });
       if (over() || await known(order)) return;

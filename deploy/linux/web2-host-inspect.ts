@@ -41,6 +41,7 @@ import {
   type TrustAnchor,
 } from "./installed-records.ts";
 import { installedExecutionPaths, type Web2BootstrapRelease } from "./installed-release.ts";
+import { inspectAppRestarts, isAppRecordPhase } from "./web2-app-watch.ts";
 import { inspectOptionalNames, isNameRecordPhase, recordedProcess, type BootNameRecords } from "./web2-host-inspect-names.ts";
 import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
 import type { Web2LocalInstallationConfiguration } from "./web2-service.ts";
@@ -622,7 +623,7 @@ async function inspectLeasesAndProcesses(
     const opRaw = await readOptionalPrivateJson<Record<string, unknown>>(
       join(bootDir, "active-operation.json"), "leases", "active-operation.json",
     );
-    const names: BootNameRecords = { service: "stopped", ingress: [], names: [] };
+    const names: BootNameRecords = { service: "stopped", ingress: [], names: [], app: [] };
     nameRecords.push(names);
     if (opRaw) {
       const holder = await inspectLifetime(opRaw.holder);
@@ -653,12 +654,14 @@ async function inspectLeasesAndProcesses(
         publicIngressProcesses.push({ phase: "public-ingress-process" as const, holder });
       } else if (isNameRecordPhase(evRaw?.phase)) {
         names.names.push({ phase: evRaw.phase, sequence: evRaw.sequence, facts: evRaw.facts });
+      } else if (isAppRecordPhase(evRaw?.phase)) {
+        names.app.push({ phase: evRaw.phase, sequence: evRaw.sequence, at: evRaw.at, facts: evRaw.facts });
       }
     }
   }
   // The lock is written before the boot folder, so a start can be this early.
   if (!lockMatched && await lockState(controlLockRaw?.holder, controlHolder?.lifetime) !== "stopped") {
-    nameRecords.push({ service: "unverified", ingress: [], names: [] });
+    nameRecords.push({ service: "unverified", ingress: [], names: [], app: [] });
   }
 
   const nativeProcesses = [];
@@ -728,6 +731,7 @@ async function inspectHostJournals(
   );
   const restoreJournal = await readOptionalPrivateJson<Record<string, unknown>>(
     join(policy.bindingDirectory, "web2-restore-journal.json"), "journals", "web2-restore-journal.json",
+    Number.POSITIVE_INFINITY, // It lists every object stored since the upgrade.
   );
   const upgradeCompleted = await readOptionalPrivateJson<Record<string, unknown>>(
     join(policy.bindingDirectory, "web2-upgrade-completed.json"), "journals", "web2-upgrade-completed.json",
@@ -1477,6 +1481,11 @@ export async function inspectWeb2Host(options: InspectWeb2HostOptions) {
   );
   const { nameRecords, ...leases } = await inspectLeasesAndProcesses(backend.controlDirectory!, runtime.installationId, policy, explanations);
   const names = inspectOptionalNames(policy, backend.ensMirrorAdmissionFile, nameRecords, explanations);
+  // The service looks at the same two files before it starts a stopped application.
+  let activationUnfinished = false;
+  for (const name of ["web2-publishing-activation-restart.json", "web2-private-practice-activation-restart.json"])
+    if (await readOptionalPrivateJson(join(policy.bindingDirectory, name), "application", name)) activationUnfinished = true;
+  const application = inspectAppRestarts(nameRecords, activationUnfinished, explanations);
   const hostJournals = await inspectHostJournals(policy, runtime.wizardDirectory, explanations);
   const { pinJournal, pinWindows, fundedPinStates } = await inspectPinJournal(
     runtime.wizardDirectory, runtime.installationId, nowSec, explanations, options.afterSnapshotCopyHook,
@@ -1611,6 +1620,7 @@ export async function inspectWeb2Host(options: InspectWeb2HostOptions) {
     },
     leases,
     names,
+    application,
     journals: { ...hostJournals, pinJournal },
     ownerWindow: {
       activationGrant: {

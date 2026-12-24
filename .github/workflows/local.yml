@@ -182,17 +182,69 @@ jobs:
           grep -qx '# pass 1' "$RUNNER_TEMP/fresh-setup.tap"
           grep -qx '# skipped 0' "$RUNNER_TEMP/fresh-setup.tap"
 
+  real-docker-upgrade:
+    # The root shards have neither an ordinary account nor Docker's own network.
+    name: Upgrade with a real Docker daemon
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            apps/community-wizard/package-lock.json
+      - uses: foundry-rs/foundry-toolchain@v1
+        id: foundry
+        continue-on-error: true
+        with:
+          version: v1.9.0
+      - name: Retry pinned Foundry installation
+        if: steps.foundry.outcome == 'failure'
+        uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.9.0
+      - name: Bootstrap dependencies and Solidity compiler
+        run: |
+          npm ci --ignore-scripts
+          npm ci --ignore-scripts --prefix apps/community-wizard
+          forge build
+      # A server that Docker was updated on keeps the classic image store. A fresh
+      # Docker 29 has the containerd store.
+      - name: Upgrade a running site in real containers, on both image stores
+        timeout-minutes: 8
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          image=$(grep -oE 'node@sha256:[0-9a-f]{64}' test/web2-upgrade-real-docker.test.ts)
+          settings=/etc/docker/daemon.json
+          sudo test -s "$settings" || echo '{}' | sudo tee "$settings" >/dev/null
+          for store in classic containerd-snapshotter; do
+            containerd=$([[ "$store" == classic ]] && echo false || echo true)
+            sudo jq --argjson on "$containerd" '.features["containerd-snapshotter"] = $on' "$settings" > "$RUNNER_TEMP/daemon.json"
+            sudo cp "$RUNNER_TEMP/daemon.json" "$settings"
+            sudo systemctl restart docker
+            docker pull --quiet "$image"
+            # The test fails if Docker has another store than this.
+            PIRATE_TEST_DOCKER_STORE="$store" node --test test/web2-upgrade-real-docker.test.ts
+          done
+
   local:
     if: always()
-    needs: [root-tests, offline-acceptance, fresh-setup]
+    needs: [root-tests, offline-acceptance, fresh-setup, real-docker-upgrade]
     runs-on: ubuntu-24.04
     steps:
-      - name: Require every root shard, offline acceptance and the fresh setup
+      - name: Require every root shard, offline acceptance, the fresh setup and the real upgrade
         env:
           ROOT_TESTS_RESULT: ${{ needs.root-tests.result }}
           ACCEPTANCE_RESULT: ${{ needs.offline-acceptance.result }}
           FRESH_SETUP_RESULT: ${{ needs.fresh-setup.result }}
+          REAL_DOCKER_RESULT: ${{ needs.real-docker-upgrade.result }}
         run: |
           test "$ROOT_TESTS_RESULT" = success
           test "$ACCEPTANCE_RESULT" = success
           test "$FRESH_SETUP_RESULT" = success
+          test "$REAL_DOCKER_RESULT" = success

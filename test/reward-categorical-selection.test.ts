@@ -379,7 +379,7 @@ test("actual historical absent-pin offer stays open and byte-identical when only
     };
     delete input.resultSources;
     const source = categoricalRewardSources({ ...f.input, profile });
-    const { resultSources: _pins, closure: _closure, ...historical } = source;
+    const { resultSources: _pins, closure: _closure, longestWindow: _rule, ...historical } = source;
     db.setNow(input.opensAt - 1000);
     await new RewardOffers(db.store, historical, db.now).attach(input);
     const before = await db.store.offer(input.offerId);

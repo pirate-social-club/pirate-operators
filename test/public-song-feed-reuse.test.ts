@@ -224,7 +224,7 @@ test("a site's first song is in the very next feed once its job is published", {
     assert.deepEqual((await feed()).posts, [second, song]);
   });
 
-  await t.test("an unchanged feed still costs no chain read, and two reads of the database by index", async () => {
+  await t.test("an unchanged feed still costs no chain read, and three reads of the database by index", async () => {
     await Promise.all(refreshes);
     const kept = await feed();
     assert.deepEqual(await feed(), { posts: kept.posts, chainReads: 0 });
@@ -234,8 +234,10 @@ test("a site's first song is in the very next feed once its job is published", {
         : () => ({ prepare: (sql: string) => { asked.push(sql); return target.prepare(sql); },
           batch: (statements: D1PreparedStatement[]) => target.batch(statements) }),
     }), communityId);
-    assert.equal(asked.length, 2);
-    const { results: plan } = await db.prepare("EXPLAIN QUERY PLAN " + asked[1]).bind(communityId).all<{ detail: string }>();
-    assert.ok(plan.every(({ detail }) => !detail.startsWith("SCAN")), JSON.stringify(plan));
+    assert.equal(asked.length, 3);
+    for (const sql of asked.slice(1)) {
+      const { results: plan } = await db.prepare("EXPLAIN QUERY PLAN " + sql).bind(communityId).all<{ detail: string }>();
+      assert.ok(plan.every(({ detail }) => !detail.startsWith("SCAN")), JSON.stringify(plan));
+    }
   });
 });

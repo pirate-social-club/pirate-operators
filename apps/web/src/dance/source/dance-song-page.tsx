@@ -184,13 +184,12 @@ export function DanceSongPage(props: DanceSongPageProps) {
       }
       if (!account.accountId || !account.sessionKey || !account.profileLabel)
         throw Error("dance_owner_account_required");
-      const [options] = await Promise.all([
-        props.catalogue.options(
-          { communityId: community, songKey: song, accountId: account.accountId },
-          pending.signal,
-        ),
-        askToCreate(pending.signal),
-      ]);
+      // The dances do not wait for it. New dance joins them when it is allowed.
+      void askToCreate(pending.signal);
+      const options = await props.catalogue.options(
+        { communityId: community, songKey: song, accountId: account.accountId },
+        pending.signal,
+      );
       if (!owns()) return;
       const fresh = props.account.current();
       if (

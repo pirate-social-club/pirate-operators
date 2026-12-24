@@ -175,14 +175,15 @@ for (const viewport of [
       await page.goto(url.href);
       let main = await failureMain(page);
       expect(songReads).toEqual([songPath]);
-      expect(attemptReads).toEqual([]);
+      // Each opening asks once, beside its song.
+      await expect.poll(() => attemptReads.length).toBe(1);
       await expectAccount(page, accounts.first, state.privateIds.first);
 
       await retryByKeyboard(page, main);
       await expect.poll(() => songReads.length).toBe(2);
       main = await failureMain(page);
       expect(songReads).toEqual([songPath, songPath]);
-      expect(attemptReads).toEqual([]);
+      await expect.poll(() => attemptReads.length).toBe(2);
 
       // Real failure control invokes App.closeStudy and disposes the source
       // page/port; no fake onExit or alternate App entry is injected.
@@ -220,7 +221,7 @@ for (const viewport of [
       await expectInsideLearningActivityColumn(practice, startAction);
       await expect(lyric).toMatchAriaSnapshot("- paragraph: Fixture timing");
       await expect(startAction).toBeEnabled();
-      expect(attemptReads).toEqual([`${origin}/api/karaoke/attempt?postId=${postId}`]);
+      expect(attemptReads).toEqual(Array(4).fill(`${origin}/api/karaoke/attempt?postId=${postId}`));
       expect(new URL(page.url()).searchParams.get("sing")).toBe(postId);
       await expectAccount(page, accounts.first, state.privateIds.first);
 
@@ -443,6 +444,8 @@ for (const outcome of ["member", "visitor", "session 503", "session unreachable"
     await expect(study).toBeVisible();
     await expect(rewards).toHaveCount(0);
     const before = (await study.boundingBox())!;
+    // A link that is built again loses its focus, and a tap on it is lost.
+    await study.focus();
     const settled = outcome === "session unreachable"
       ? page.waitForEvent("requestfailed", (request) => request.url() === origin + "/api/session")
       : page.waitForResponse(origin + "/api/session");
@@ -450,6 +453,9 @@ for (const outcome of ["member", "visitor", "session 503", "session unreachable"
     await settled;
     if (member) await expect(rewards).toBeVisible();
     else await expect(rewards).toHaveCount(0);
+    // The authors' profiles are read again for the session and renew the song.
+    if (member) await expect(page.getByRole("link", { name: "Fixture first account" })).toBeVisible();
+    await expect(study).toBeFocused();
     expect(await study.boundingBox()).toEqual(before);
   } finally {
     release();

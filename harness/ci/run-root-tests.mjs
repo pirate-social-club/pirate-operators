@@ -59,7 +59,7 @@ async function main() {
     }
   }
 
-  // The container runtime probe has its own CI job so root shards stay offline.
+  // Two tests need Docker and have their own CI jobs, so root shards stay offline.
   // Include test/abi/*.test.ts explicitly so compiled ABI contract checks run in CI.
   const inventory = [
     ...globSync("test/*.test.ts"),
@@ -67,7 +67,9 @@ async function main() {
   ]
     .map((file) => file.replaceAll("\\", "/"))
     .sort()
-    .filter((file) => file !== "test/linux-image-runtime-ca.test.ts");
+    .filter((file) =>
+      file !== "test/linux-image-runtime-ca.test.ts" &&
+      file !== "test/web2-upgrade-real-docker.test.ts");
   if (
     inventory.length === 0 ||
     new Set(inventory).size !== inventory.length ||

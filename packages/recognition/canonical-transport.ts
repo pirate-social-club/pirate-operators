@@ -32,10 +32,8 @@ import { recognitionRequestTypes } from "./authorization.ts";
 import type { ReleaseContext } from "../release/authority.ts";
 import { acceptedIntent, reservationId } from "./intent.ts";
 import { recognitionWindow } from "./canonical-intent.ts";
-import {
-  verifyReservation,
-  type ReservationReceipt,
-} from "./reservation-receipt.ts";
+import { identified, verifyReservation,
+  type ReservationReceipt } from "./reservation-receipt.ts";
 import {
   canonicalPostingBinding,
   canonicalPostingInput,
@@ -467,8 +465,9 @@ export function canonicalCommunityClient(
             r.configurationRevision === p.configurationRevision &&
             r.profileSha256 === p.profileSha256 &&
             r.namespace === p.namespace &&
-            ["ready", "committing", "committed"].includes(r.state) &&
-            r.recordingState === "ready" &&
+            ((["ready", "committing", "committed"].includes(r.state) &&
+              r.recordingState === "ready") ||
+              (inputs.source === "community-pinner" && identified(r))) &&
             r.recordingId &&
             r.expiresAt > Math.floor(Date.now() / 1000),
           "catalog_pending",

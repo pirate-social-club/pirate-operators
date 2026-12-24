@@ -14,6 +14,7 @@ import {
   type RecognitionCatalog,
   type Recording,
 } from "./model.ts";
+import { uploadOutcome } from "./provider-answers.ts";
 
 export interface CatalogProviderOptions {
   namespace: string;
@@ -46,6 +47,8 @@ export function acrCatalog(
     "recognition_catalog_unconfigured",
     503,
   );
+  /** Files that earlier songs left share the title, so there can be several. */
+  const PER_PAGE = 20;
   const base = `${origin.origin}/api/buckets/${options.bucketId}/files`,
     title = (r: Recording) => `pirate-${r.recording_id.slice(2)}`;
   const send = async (
@@ -107,12 +110,12 @@ export function acrCatalog(
     };
   };
   return {
-    async find(r, signal, beforeSend): Promise<CatalogLookup> {
+    async find(r, signal, beforeSend, enrollment): Promise<CatalogLookup> {
       const url = new URL(base);
       url.search = new URLSearchParams({
         search: title(r),
         page: "1",
-        per_page: "3",
+        per_page: String(PER_PAGE),
         sort: "id",
         order: "asc",
       }).toString();
@@ -127,24 +130,42 @@ export function acrCatalog(
       if (response.status === 429 || response.status >= 500)
         return { outcome: "retryable" };
       const data = providerJson(response),
-        rows = data.data;
-      insist(Array.isArray(rows), "recognition_catalog_listing_invalid", 503);
+        listed = data.data;
+      insist(Array.isArray(listed), "recognition_catalog_listing_invalid", 503);
       const meta = data.meta === undefined ? null : object(data.meta),
-        links = data.links === undefined ? null : object(data.links);
+        links = data.links === undefined ? null : object(data.links),
+        // Other rows can share the title. Only the full marker proves a file ours.
+        marked = listed.flatMap((row) => {
+          try {
+            return [{ row, file: decode(r, row), enrollment: String(object(row.user_defined).enrollment ?? 0) }];
+          } catch {
+            return [];
+          }
+        }),
+        known = marked.find(({ file }) => file.fileId === r.provider_file_id);
+      if (known) return { outcome: "exact", file: known.file };
+      // As text: the provider may give the number back as a string.
+      const current = String(enrollment),
+        earlier = new Set(marked.filter((m) => m.enrollment !== current).map((m) => m.row)),
+        rows = listed.filter((row) => !earlier.has(row)),
+        own = marked.filter((m) => m.enrollment === current).map((m) => m.file);
       if (
-        rows.length >= 3 ||
+        listed.length >= PER_PAGE ||
         data.next_page_url ||
         links?.next ||
         (typeof meta?.last_page === "number" && meta.last_page > 1) ||
         (typeof data.last_page === "number" && data.last_page > 1)
       )
-        return { outcome: "ambiguous" };
+        return { outcome: "ambiguous", files: own };
       const exact = rows.filter((v) => object(v).title === title(r));
       if (exact.length === 0) return { outcome: "none" };
-      if (exact.length !== 1) return { outcome: "ambiguous" };
-      return { outcome: "exact", file: decode(r, exact[0]) };
+      if (exact.length !== 1)
+        return own.length === 1
+          ? { outcome: "exact", file: own[0]! }
+          : { outcome: "ambiguous", files: own };
+      return own.length === 1 ? { outcome: "exact", file: own[0]! } : { outcome: "none", unproven: true };
     },
-    async upload(r, audio, signal, dispatch) {
+    async upload(r, audio, signal, dispatch, enrollment) {
       insist(r.namespace === namespace, "recognition_namespace_mismatch", 403);
       insist(
         audio.byteLength === r.audio_bytes && sha256(audio) === r.audio_sha256,
@@ -160,6 +181,7 @@ export function acrCatalog(
           namespace,
           recording_id: r.recording_id,
           audio_sha256: r.audio_sha256,
+          enrollment,
         }),
       );
       body.set(
@@ -186,14 +208,8 @@ export function acrCatalog(
         undefined,
         { deadlineMs: 30000, ...dispatch, signal, timer: options.timer },
       );
-      if (
-        response.status >= 400 &&
-        response.status < 500 &&
-        ![408, 429].includes(response.status)
-      )
-        return { outcome: "rejected" };
-      if (response.status < 200 || response.status >= 300)
-        return { outcome: "unknown" };
+      const outcome = uploadOutcome(response);
+      if (outcome !== "accepted") return { outcome };
       return {
         outcome: "accepted",
         file: decode(r, providerJson(response).data),
