@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [types, unit, tests-1, tests-2, tests-3, live-1, wallet]
+        part: [types, unit, tests-1, tests-2, tests-3, stories, live-1, wallet]
     defaults: { run: { working-directory: apps/web } }
     steps:
       - uses: actions/checkout@v4
