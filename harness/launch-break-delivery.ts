@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { bytes32, exact, hashJson, object } from "../packages/community/common.ts";
 import { createJSON } from "../deploy/linux/backend-state.ts";
 import { check, evidence, looks, read, remember, type Context } from "./launch-break-inputs.ts";
-import { ensureApprovals } from "./launch-break-approvals.ts";
+import { ensureApprovals, machinePolicy } from "./launch-break-approvals.ts";
 import { bindings, comparisons, windowOpen } from "./launch-break-rules.ts";
 import { dispatch, type Records } from "./launch-break-dispatch.ts";
 
@@ -15,7 +15,11 @@ export async function deliver(ctx: Context, records: Records) {
 
   const { profileHash, bundles } = await read(path("profile"));
   const inputsTrust = await source("inputsTrust"), cfg = path("config");
-  const { commitment, planDigest, recovering } = await dispatch(ctx, records);
+  // The program logs in to the approvals beside the deployment. The answer is not
+  // used: whether one is there is asked again afterwards, and a failure shows then.
+  const { secretPath, names } = machinePolicy(prefix);
+  const login = io.approvals(p).then(store => store.has({ secretPath, secretName: names[0]! })).catch(() => {});
+  const { commitment, planDigest, recovering } = await dispatch(ctx, records).finally(() => login);
   const packageDir = join(dir, "package", "deployment");
   const target = { accountId, prefix, profileHash: bytes32(profileHash), packageDir, bindingDigest: proof.binding };
   const approvals = (group: "initial" | "recover" | "finish") => ensureApprovals({
