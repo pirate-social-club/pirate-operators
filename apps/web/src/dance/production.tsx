@@ -36,7 +36,7 @@ export function createProductionDanceProducer(input: {
   profile?: "private-v2";
   songNames?: DanceSongNames;
 }) {
-  const owner = createProductionDanceAccount({ session: input.session, fetcher: input.fetcher ?? ownerTransport });
+  const owner = createProductionDanceAccount({ session: input.session, fetcher: input.fetcher ?? ownerTransport(input.session.current) });
   const api = createProductionDanceApi({ owner, fetcher: input.fetcher });
   const active = new Set<DanceSourcePorts>();
   let disposed = false;

@@ -4,6 +4,17 @@ export type EarlyReads = Map<
   { readonly answer: Promise<Response>; readonly stop: AbortController; readonly at: number }
 >;
 const page = globalThis as { pirateEarlyReads?: EarlyReads };
+const OWNER = "/api/profile/owner";
+/** The session that the early answer about it names, once the page has taken it. */
+let named: Promise<{ csrf?: unknown; authorId?: unknown } | null> | undefined;
+
+/** Ends every early answer that nobody has taken: somebody is about to sign in,
+ * or nobody is signed in any more, and the answers were given to who was. */
+export function forgetEarlyReads() {
+  named = undefined;
+  for (const early of page.pirateEarlyReads?.values() ?? []) early.stop.abort();
+  page.pirateEarlyReads?.clear();
+}
 
 /** The answer already on its way for this address: once, and only soon after
  * the page began. Every later read, and every retry, asks the server again. */
@@ -17,11 +28,27 @@ export function earlyRead(path: string, signal?: AbortSignal | null): Promise<Re
     return undefined;
   }
   signal?.addEventListener("abort", () => early.stop.abort(signal.reason), { once: true });
+  if (path === "/api/session")
+    named = early.answer.then((response) => (response.ok ? response.clone().json() : null)).catch(() => null);
   return early.answer;
 }
 
-/** The profile's owner, which a dance page asked for at once. */
-export const ownerTransport: typeof fetch = (input, init) =>
-  (input === "/api/profile/owner" && (init?.method ?? "GET") === "GET"
-    ? earlyRead(input, init?.signal)
-    : undefined) ?? fetch(input, init);
+/** Asks for the profile's owner as `fetch` does. A dance page has asked for it
+ * beside the session, so that answer counts only for exactly the session that
+ * was named beside it, and only if it is this member's. Anything else, also a
+ * refusal, says nothing about the member who is here now. */
+export const ownerTransport =
+  (current: () => { readonly csrf: string; readonly authorId: string } | null): typeof fetch =>
+  async (input, init) => {
+    if (input === OWNER && (init?.method ?? "GET") === "GET") {
+      const member = current(), beside = await named;
+      if (member && beside?.csrf === member.csrf && beside.authorId === member.authorId) {
+        const answer = await earlyRead(OWNER, init?.signal)?.catch(() => undefined);
+        const owner = answer?.ok
+          ? ((await answer.clone().json().catch(() => null)) as { profile?: { authorId?: unknown } } | null)
+          : null;
+        if (owner?.profile?.authorId === member.authorId) return answer!;
+      }
+    }
+    return fetch(input, init);
+  };

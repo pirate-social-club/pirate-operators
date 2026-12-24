@@ -55,6 +55,7 @@ import {
   type CommunityLivePosts,
   type CommunitySessionView,
 } from "./api.ts";
+import { forgetEarlyReads } from "./early-read.ts";
 import { openingFeed } from "./opening-feed.ts";
 import "./style.css";
 import type { CommunityHostContext } from "../media/community-contracts.ts";
@@ -684,6 +685,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   }
   /** A personal page or an activity says so itself; elsewhere it is a toast. */
   function sessionLost() {
+    forgetEarlyReads();
     setSessionEnded(true);
     queueMicrotask(() => {
       if (gate().kind !== "signed-out" && gateRoute() !== "songs" && !practiceOpen()) toast.info("You were signed out");
@@ -1154,6 +1156,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     }
     if (before && (before.mossAddress !== next?.mossAddress || before.csrf !== next?.csrf)) joinIntent++;
     setSession(next);
+    if (!next) forgetEarlyReads();
     if (next) {
       rememberSession(next.mossAddress);
       setSessionEnded(false);
@@ -1682,6 +1685,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       }
     }
     sessionRead++;
+    forgetEarlyReads();
     invalidateDance();
     composerRuntime.invalidate();
     toast.clear();
@@ -2387,6 +2391,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       toast.clear();
       // Before the answer: it can be lost although the server signed out.
       forgetSignIn();
+      forgetEarlyReads();
       await post("/api/logout", {}, current.csrf);
       setSession(null);
       setSessionEnded(false);
@@ -3059,6 +3064,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                   savedKaraokeHistory.clear();
                   toast.clear();
                   forgetSignIn();
+                  forgetEarlyReads();
                   await post("/api/logout", {}, current.csrf);
                   setSession(null);
                   actionOwner.clear();
