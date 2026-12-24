@@ -191,20 +191,19 @@ test("someone who is not the live host is offered no Live", async () => {
   expect(broadcast()).toBeNull();
 });
 
-test("back from the broadcast the host is on New post, and Song returns to the draft", async () => {
+test("back from the broadcast the host is on New post, with the draft still in the form", async () => {
   await open();
   await until(() => button("Live"));
   const field = <T extends Element>(selector: string) => host.querySelector<T>(selector);
-  const press = (label: string) => field<HTMLButtonElement>(`button[aria-label="${label}"]`)!.click();
-  const picker = () => field<HTMLInputElement>('input[aria-label="Choose a song file"]');
+  const picker = () => field<HTMLInputElement>('input[aria-label="Upload audio"]');
   Object.defineProperty(picker()!, "files", { configurable: true, value: [mp3("master")] });
   picker()!.dispatchEvent(new Event("change", { bubbles: true }));
-  const title = await until(() => field<HTMLTextAreaElement>("#song-track-title"));
+  const title = await until(() => field<HTMLInputElement>("#song-track-title"));
   title.value = "Tonight";
   title.dispatchEvent(new Event("input", { bubbles: true }));
 
   // Out to the community and back to posting, then live and out again.
-  press("Close composer");
+  button("Cancel")!.click();
   await until(() => !field("#song-track-title"));
   location.hash = "#/publish";
   (await until(() => button("Live"))).click();
@@ -212,10 +211,7 @@ test("back from the broadcast the host is on New post, and Song returns to the d
   (await until(() => field<HTMLButtonElement>('button[aria-label="Close live setup"]'))).click();
   await until(() => !broadcast() && button("Live"));
   expect(text()).toContain("New post");
-  expect(picker()).toBeNull();
-
-  press("Post a song");
-  await until(() => field<HTMLTextAreaElement>("#song-track-title")?.value === "Tonight");
+  await until(() => field<HTMLInputElement>("#song-track-title")?.value === "Tonight");
 });
 
 const closeLive = async () =>
