@@ -1,6 +1,6 @@
-// The one log line for an error that the application answers without a name.
-// The caller only reads "community_service_unavailable", so this line is all
-// that is left of the cause. An error's own words can quote a request: a parser
+// The one log line for an error that is answered without a name. The caller only
+// reads "community_service_unavailable" or its like, so this line is all that is
+// left of the cause. An error's own words can quote a request: a parser
 // quotes the body, a chain client the address and its server. Those are masked.
 
 const MASK = "[…]";
@@ -9,7 +9,7 @@ const ROUTE_WORD = /^[a-z][a-z-]{0,31}$/;
 
 function route(request: Request) {
   const words = new URL(request.url).pathname.split("/").slice(1);
-  if (words[0] !== "api") return `${request.method} page`;
+  if (words[0] !== "api" && words[0] !== "telegram") return `${request.method} page`;
   return `${request.method} /${words.map((word) => (ROUTE_WORD.test(word) ? word : MASK)).join("/")}`;
 }
 
@@ -47,16 +47,33 @@ function described(error: unknown) {
   };
 }
 
-export function logUnnamedError(request: Request, error: unknown) {
+const MINUTE_MS = 60_000;
+/** Lines written in the last minute, oldest first, and how often each came again. */
+const recent = new Map<string, { at: number; repeated: number }>();
+const REMEMBERED = 500;
+
+/** `where` is the request, or the name of work that has none. The same line is
+ * written at most once a minute; the next one says how many were left out. */
+export function logUnnamedError(where: Request | string, error: unknown) {
   // "fetch failed" says nothing without its cause.
   const cause = error instanceof Error ? error.cause : undefined;
-  console.error(
-    JSON.stringify({
-      level: "error",
-      event: "unnamed_error",
-      route: route(request),
-      ...described(error),
-      ...(cause === undefined ? {} : { cause: described(cause) }),
-    }),
-  );
+  const line = {
+    level: "error",
+    event: "unnamed_error",
+    route: typeof where === "string" ? where : route(where),
+    ...described(error),
+    ...(cause === undefined ? {} : { cause: described(cause) }),
+  };
+  const key = JSON.stringify(line),
+    before = recent.get(key),
+    now = Date.now();
+  // A clock that went back must not silence anything.
+  if (before && now >= before.at && now - before.at < MINUTE_MS) {
+    before.repeated++;
+    return;
+  }
+  recent.delete(key);
+  recent.set(key, { at: now, repeated: 0 });
+  if (recent.size > REMEMBERED) recent.delete(recent.keys().next().value!);
+  console.error(JSON.stringify(before?.repeated ? { ...line, repeated: before.repeated } : line));
 }

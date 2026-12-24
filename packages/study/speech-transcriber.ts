@@ -3,6 +3,7 @@ import {
   readElevenLabsRefusal,
   type ElevenLabsRefusal,
 } from "../speech/elevenlabs-refusal.ts";
+import { logUnnamedError } from "../community/unnamed-error-log.ts";
 
 export const STUDY_SPEECH_ENDPOINT =
   "https://api.elevenlabs.io/v1/speech-to-text?enable_logging=true";
@@ -209,9 +210,9 @@ export function makeStudyTranscriber(
       } catch (error) {
         if (controller.signal.aborted)
           throw new StudySpeechError("speech_timeout");
-        throw error instanceof StudySpeechError
-          ? error
-          : new StudySpeechError("speech_unavailable");
+        if (error instanceof StudySpeechError) throw error;
+        logUnnamedError("speech provider", error);
+        throw new StudySpeechError("speech_unavailable");
       } finally {
         clearTimeout(timer);
         controller.signal.removeEventListener("abort", cancel);

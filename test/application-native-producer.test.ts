@@ -236,12 +236,14 @@ test("failed native capture rolls back the actual login transaction and preserve
  }finally{await f.dispose();}
 });
 // The words of an error can quote the request, the wallet or a server. Guarded:
-// each of those in the log, a cause that is lost, and a named refusal that is logged.
+// each of those in the log, a cause that is lost, a named refusal that is logged,
+// and a broken provider that fills the log.
 test("the log line of an unnamed error keeps its cause and nothing of the request",async(t)=>{
  const logged:string[]=[];t.mock.method(console,"error",(line:unknown)=>{logged.push(String(line));});
  const f=await nativeProducerFixture();try{
+  let later=0;const real=Date.now;t.mock.method(Date,"now",()=>real()+later);
   const said=async(error:Error|((c:Awaited<ReturnType<typeof f.challenge>>)=>Error))=>{
-   const c=await f.challenge();f.ports.verifyLogin=async()=>{throw typeof error==="function"?error(c):error;};logged.length=0;
+   const c=await f.challenge();f.ports.verifyLogin=async()=>{throw typeof error==="function"?error(c):error;};logged.length=0;later+=60_000;
    const refused=await f.post("/api/auth/verify?secret=query-word",{id:c.id,signature:c.signature});
    assert.equal(refused.status,503);assert.equal(logged.length,1);
    for(const secret of [c.id,c.signature,f.wallet.address,"query-word","private-word","node.example","203.0.113.7","member@"])
@@ -258,6 +260,11 @@ test("the log line of an unnamed error keeps its cause and nothing of the reques
   await said(new SyntaxError('Unexpected token }, "private-word\n" is not valid JSON'));
   await said(c=>new Error(`${f.wallet.address} signed ${c.signature} for member@node.example at https://node.example/private-word, 203.0.113.7:8545`));
   await said(c=>new Error(`getaddrinfo ENOTFOUND node.example ${c.id}`));
+  logged.length=0;f.ports.verifyLogin=async()=>{throw new Error("provider is down");};
+  const fail=async()=>{const c=await f.challenge();assert.equal((await f.post("/api/auth/verify",{id:c.id,signature:c.signature})).status,503);};
+  await fail();await fail();await fail();assert.equal(logged.length,1);
+  later+=60_000;await fail();assert.equal(logged.length,2);
+  assert.equal(object(JSON.parse(logged[0]!)).repeated,undefined);assert.equal(object(JSON.parse(logged[1]!)).repeated,2);
   logged.length=0;
   assert.equal((await f.post("/api/auth/verify",{id:"0".repeat(64),signature:"0x00"})).status,401);
   assert.deepEqual(logged,[]);
