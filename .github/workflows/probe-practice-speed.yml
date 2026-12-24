@@ -1,0 +1,163 @@
+name: probe-practice-speed
+permissions:
+  contents: read
+jobs:
+  suite:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '24'
+        cache: npm
+        cache-dependency-path: 'package-lock.json
+
+          apps/web/package-lock.json
+
+          apps/community-wizard/package-lock.json
+
+          '
+    - run: 'npm ci --ignore-scripts
+
+        npm ci --ignore-scripts --prefix apps/web
+
+        '
+    - run: harness/ci/install-ci-deps.sh apt --profile playwright-chromium --app-dir apps/web --cache-dir "$RUNNER_TEMP/pw-apt"
+    - run: harness/ci/install-ci-deps.sh playwright-browser --app-dir apps/web
+    - working-directory: apps/web
+      run: 'npm run test:e2e:owner-ui
+
+        '
+  listener:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '24'
+        cache: npm
+        cache-dependency-path: 'package-lock.json
+
+          apps/web/package-lock.json
+
+          apps/community-wizard/package-lock.json
+
+          '
+    - run: 'npm ci --ignore-scripts
+
+        npm ci --ignore-scripts --prefix apps/web
+
+        '
+    - run: harness/ci/install-ci-deps.sh apt --profile playwright-chromium --app-dir apps/web --cache-dir "$RUNNER_TEMP/pw-apt"
+    - run: harness/ci/install-ci-deps.sh playwright-browser --app-dir apps/web
+    - working-directory: apps/web
+      run: 'npm run build && npm run build:live
+
+        '
+    - name: Resolve ffmpeg dependency cache key
+      id: ffmpeg-cache-key
+      working-directory: .
+      timeout-minutes: 2
+      run: harness/ci/install-ci-deps.sh resolve-keys --profile ffmpeg
+    - name: Restore ffmpeg apt cache
+      uses: actions/cache/restore@v4
+      timeout-minutes: 3
+      with:
+        path: ${{ steps.ffmpeg-cache-key.outputs.apt_cache_dir }}
+        key: ${{ steps.ffmpeg-cache-key.outputs.apt_key }}
+    - name: Install ffmpeg for the listener fixture song
+      working-directory: .
+      timeout-minutes: 12
+      run: harness/ci/install-ci-deps.sh apt --profile ffmpeg --cache-dir "${{ steps.ffmpeg-cache-key.outputs.apt_cache_dir }}"
+    - name: Pull the pinned IPFS gateway
+      timeout-minutes: 3
+      run: 'set -euo pipefail
+
+        image=$(grep -oE ''ipfs/kubo@sha256:[0-9a-f]{64}'' listener-e2e/harness.ts)
+
+        docker pull --quiet "$image"
+
+        '
+      working-directory: apps/web
+    - name: Listener page under an owner's ENS name
+      timeout-minutes: 6
+      run: npm run test:e2e:listener
+      working-directory: apps/web
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '24'
+        cache: npm
+        cache-dependency-path: 'package-lock.json
+
+          apps/web/package-lock.json
+
+          apps/community-wizard/package-lock.json
+
+          '
+    - run: 'npm ci --ignore-scripts
+
+        npm ci --ignore-scripts --prefix apps/web
+
+        '
+    - run: harness/ci/install-ci-deps.sh apt --profile playwright-chromium --app-dir apps/web --cache-dir "$RUNNER_TEMP/pw-apt"
+    - run: harness/ci/install-ci-deps.sh playwright-browser --app-dir apps/web
+    - working-directory: apps/web
+      run: 'set -euo pipefail
+
+        mkdir -p ../../.local
+
+        node scripts/reproducible.ts "$GITHUB_SHA" | tee ../../.local/web-reproducibility.json
+
+        '
+  fault-hidden:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '24'
+        cache: npm
+        cache-dependency-path: 'package-lock.json
+
+          apps/web/package-lock.json
+
+          apps/community-wizard/package-lock.json
+
+          '
+    - run: 'npm ci --ignore-scripts
+
+        npm ci --ignore-scripts --prefix apps/web
+
+        '
+    - run: harness/ci/install-ci-deps.sh apt --profile playwright-chromium --app-dir apps/web --cache-dir "$RUNNER_TEMP/pw-apt"
+    - run: harness/ci/install-ci-deps.sh playwright-browser --app-dir apps/web
+    - working-directory: apps/web
+      run: 'python3 - <<''PY''
+
+        p=''test/owner-ui.fixture.tsx''; s=open(p).read(); a=''function Fixture() {\n''; assert s.count(a)==1; open(p,''w'').write(s.replace(a, a+''  void fetch("/api/session").catch(() => undefined);\n''))
+
+        PY
+
+        npm run test:e2e:owner-ui || true
+
+        '
+on:
+  push:
+    branches:
+    - probe/practice-speed-*-20261224
