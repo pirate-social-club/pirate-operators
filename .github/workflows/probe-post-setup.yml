@@ -1,0 +1,34 @@
+name: probe-design-post-setup
+# Probe branch only, never to be merged.
+on:
+  push:
+    branches: ["probe/design-post-setup-*"]
+permissions:
+  contents: read
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: apps/web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            apps/web/package-lock.json
+      - run: |
+          npm ci --ignore-scripts --prefix ../.. & a=$!
+          npm ci --ignore-scripts & b=$!
+          wait $a; wait $b
+      - run: npm run typecheck
+      - if: always()
+        run: npm run test:components
+      - if: always()
+        run: npm run check:ui:tokens && npm run check:ui:stories && npm run check:storybook:boards
+  web:
+    uses: ./.github/workflows/web.yml
