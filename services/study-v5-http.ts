@@ -82,8 +82,10 @@ export async function studyV5PrivateHttp(
   };
   // The session has just been checked, at the end of `open`.
   runtime();
+  let asked = request;
   if (request.method === "POST" && lessons) {
-    const body = await jsonBody(request.clone());
+    // Not from a copy: refusing one that is too large would wait for the other.
+    const body = await jsonBody(request);
     await check();
     studyCheck(
       body.publication === undefined ||
@@ -98,9 +100,14 @@ export async function studyV5PrivateHttp(
         (body.resume === undefined || body.resume === true),
       "invalid_study_request",
     );
+    asked = new Request(request.url, {
+      method: "POST",
+      headers: request.headers,
+      body: JSON.stringify(body),
+    });
   }
   const response = await studyCommunityApi(
-    request,
+    asked,
     {
       ...ports,
       db,
