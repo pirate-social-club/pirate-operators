@@ -73,7 +73,9 @@ export async function finishCommunityReturn(input: {
   /** The folders of the stores, as the signed release names them. */
   stores: { database: string; telegram?: string; operator?: string };
   /** The original that this machine's setup wrote and signed. */
-  plan: string; migrationPlan: ReturnMigrationPlan; hostFingerprint: string;
+  plan: string; hostFingerprint: string;
+  /** Read only for a return. */
+  migrationPlan(): Promise<ReturnMigrationPlan>;
   /** How many transactions the account has sent, from the chain. */
   transactions(address: string): Promise<number>;
   assertStopped(): Promise<void>;
@@ -97,6 +99,7 @@ export async function finishCommunityReturn(input: {
     site.own.length > 0 && site.old.length > 0 && site.accounts.operator, "community_return_site_invalid");
   assert(now - site.readAt >= APART, "community_return_too_early");
   await input.assertStopped();
+  const migrationPlan = await input.migrationPlan();
 
   const own = await returnedDatabase(input.stores.database), db = openSqliteD1(own);
   try {
@@ -123,7 +126,7 @@ export async function finishCommunityReturn(input: {
     const telegram = (input.stores.telegram ? await databases(input.stores.telegram) : []).map((file) => settleTelegram(file, now));
     for (const file of input.stores.operator ? await databases(input.stores.operator) : []) settleOperator(file, site.accounts.operator.transactions);
     const botDisconnected = await disconnectBot(state, now);
-    const { replaced } = await replaceReturnedPlan({ db: d1, permit, plan: input.plan, migrationPlan: input.migrationPlan,
+    const { replaced } = await replaceReturnedPlan({ db: d1, permit, plan: input.plan, migrationPlan,
       hostFingerprint: input.hostFingerprint, kept, assertStopped: input.assertStopped,
       assertApproved: async (plan) => { await input.assertApproved(plan); await checked(); } });
     const hold: ReturnHold = { schema: "pirate.community-return-hold/1", copySha256: guard.copySha256,

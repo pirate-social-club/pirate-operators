@@ -20,7 +20,16 @@ function externalWalletFocusDouble() {
 }
 export const mega = {
   async initialise() {},
-  async connect() {
+  // As the real wallet: the remembered account comes back unasked. Only a named
+  // other account makes it offer a switch, which the member may decline.
+  async connect(request?: { address?: string }) {
+    const remembered = localStorage.getItem("fixture_wallet_account") ?? address;
+    if (request?.address && request.address.toLowerCase() !== remembered.toLowerCase()) {
+      increment("fixture_switch_offers");
+      if (!localStorage.getItem("fixture_switch_accepted"))
+        return { status: "cancelled", network: localStorage.getItem("fixture_wallet_network") ?? "testnet" };
+      localStorage.setItem("fixture_wallet_account", request.address);
+    }
     return {
       address: localStorage.getItem("fixture_wallet_account") ?? address,
       network: localStorage.getItem("fixture_wallet_network") ?? "testnet",

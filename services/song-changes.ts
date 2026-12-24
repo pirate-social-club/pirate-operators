@@ -1,5 +1,6 @@
 /** What the community controller changed about a published song on this site:
- * its shown title, or that it is withdrawn.
+ * its shown title, its artist, or that it is withdrawn. The artist can also
+ * come with the upload; the manifest has no place for one.
  *
  * The signed manifest and the chain never change, so every reader applies this
  * after a song is proved. Only changed songs have a row. The rows share
@@ -9,14 +10,17 @@ import {
   exact,
   insist,
   jsonBody,
+  object,
   text,
 } from "../packages/community/common.ts";
+import { ownedSubmission } from "../packages/community/submissions.ts";
 import type { DanceFence } from "../packages/dance/contracts.ts";
 import type { CommunityProfilePorts } from "./community-profiles.ts";
 
 export interface SongChange {
   title?: string;
   titledAt?: number;
+  artist?: string | null;
   withdrawnAt?: number;
 }
 
@@ -54,6 +58,32 @@ export async function songChange(
   return row ? (JSON.parse(row.value) as SongChange) : {};
 }
 
+/** Keeps the artist of a song that its poster has not sent yet; empty takes it
+ * away. Afterwards only the operator changes it, with the title. */
+export async function saveUploadArtist(
+  db: D1Database,
+  communityId: string,
+  accountId: string,
+  submissionId: string,
+  input: unknown,
+) {
+  const body = object(input);
+  exact(body, ["artist"]);
+  const artist = text(body.artist, 200).trim(),
+    { post_id: postId } = await ownedSubmission(db, submissionId, accountId),
+    { meta } = await db
+      .prepare(
+        `INSERT INTO karaoke_state(key,value) SELECT ?,?
+         WHERE EXISTS (SELECT 1 FROM media_submissions
+           WHERE submission_id=? AND account_id=? AND upload_state!='sealed')
+         ON CONFLICT(key) DO UPDATE SET value=json_patch(karaoke_state.value,excluded.value)`,
+      )
+      .bind(prefix(communityId) + postId, JSON.stringify({ artist: artist || null }), submissionId, accountId)
+      .run();
+  insist(meta.changes, "artist_already_final", 409);
+  return { artist };
+}
+
 /** Holds while this song is not withdrawn. */
 export function songShownFence(communityId: string, postId: string): DanceFence {
   return {
@@ -82,10 +112,11 @@ export async function songChangeApi(
     body = await jsonBody(request, 4096),
     postId = match[1]!,
     renaming = match[2] === "title";
-  exact(body, renaming ? ["title"] : []);
+  exact(body, renaming ? ["title", ...("artist" in body ? ["artist"] : [])] : []);
   // The same limit as a title that is posted.
   const title = renaming ? text(body.title, 200).trim() : undefined;
   insist(title !== "", "invalid_post_text");
+  const artist = "artist" in body ? text(body.artist, 200).trim() : undefined;
 
   insist(freshController, "fresh_community_authority_required", 503);
   const controller = (await freshController()).toLowerCase();
@@ -99,7 +130,7 @@ export async function songChangeApi(
   // keeps what the other one stored, and the first withdrawal keeps its time.
   const at = now(),
     change: SongChange = renaming
-      ? { title, titledAt: at }
+      ? { title, titledAt: at, ...(artist === undefined ? {} : { artist: artist || null }) }
       : { withdrawnAt: at },
     result = await db
       .prepare(

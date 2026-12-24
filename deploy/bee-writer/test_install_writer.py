@@ -298,6 +298,12 @@ class Case(unittest.TestCase):
         self.assertEqual(caught.exception.report.get("error"), code)
         return caught.exception.report
 
+    def left_alone_by_updates(self, host):
+        """test/web2-system-updates.test.ts shows what the real needrestart makes of the rule."""
+        rule = host.needrestart / "conf.d" / osv.RULES_FILE
+        self.assertEqual((rule.read_text(), stat.S_IMODE(rule.stat().st_mode)), (osv.RULES, 0o644))
+        self.assertEqual(stat.S_IMODE(rule.parent.stat().st_mode), 0o755)
+
     def finished(self, root, binding=EMPTY):
         host = iw.Host(root)
         self.assertEqual((host.state / "binding-file.json").read_bytes(), marker("created"))
@@ -815,6 +821,7 @@ class WholeInstallation(Case):
             text = (host.system / f"{name}.service").read_text()
             done = subprocess.run(["/usr/bin/systemd-analyze", "verify", "--man=no", host.system / f"{name}.service"], capture_output=True, text=True)
             self.assertEqual((done.returncode, done.stderr), (0, ""), text)
+        self.left_alone_by_updates(host)
 
 
 class Beside(StandIn):
@@ -999,6 +1006,7 @@ class BesideSite(Case):
             subprocess.run(["/usr/sbin/nft", "-f", host.etc / "network.nft"], check=True)
         shown = subprocess.run(["/usr/sbin/nft", "list", "ruleset"], check=True, capture_output=True, text=True).stdout
         self.assertEqual(shown.count("limit rate over 5 mbytes/second"), 2)
+        self.left_alone_by_updates(host)
 
 
 if __name__ == "__main__":

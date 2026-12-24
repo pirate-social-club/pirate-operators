@@ -1,6 +1,7 @@
 import { askBeforeLeaving, liveHolds } from "./live-hold.ts";
 import { createUnreadNotifications } from "./notifications-seen.ts";
 import { createDancesToReview } from "./dances-to-review.ts";
+import { createOpenDraws, LOTTERY } from "../shell/open-draws.ts";
 import { FeedWithLivestream } from "../shell/your-livestream.tsx";
 import { createSavedStudyHistory } from "../study/saved-history.ts";
 import { createSavedKaraokeHistory } from "../karaoke/saved-history.ts";
@@ -27,6 +28,7 @@ import { sameValues } from "./same-values.ts";
 import { GateState } from "./gate-state.tsx";
 import { pageGate, type PageRoute } from "./page-state.ts";
 import { forgetNotOpen, watchForOpening } from "./open-watch.ts";
+import { asksWhichAccount, forgetSignIn, rememberSession, rememberSignIn } from "./last-sign-in.ts";
 import { SignInSheet, type SignInSheetState } from "./sign-in-sheet.tsx";
 import { isWalletPage, WalletPage } from "./wallet-page.tsx";
 import {
@@ -221,7 +223,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     [feedMisses, setFeedMisses] = createSignal(0),
     [composerInitialVideo, setComposerInitialVideo] = createSignal<{
       readonly song: { readonly postId: string; readonly communityId: string };
-      readonly danceIntent: "new_choreography";
+      readonly danceIntent?: "new_choreography";
     } | undefined>(),
     [rewardOffers, setRewardOffers] =
       createSignal<RewardAvailableOffers | null>(null),
@@ -272,6 +274,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   const [signInSheet, setSignInSheet] = createSignal<SignInSheetState | null>(
     null,
   );
+  /** The account the wallet remembers, while the sheet asks about it. */
+  const [knownAccount, setKnownAccount] = createSignal("");
+  let useKnownAccount: ((known: boolean) => void) | undefined;
   const signInGuard = createSignInAttemptGuard();
   function cancelSignIn() {
     if (signInSheet() === "working") return;
@@ -580,7 +585,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   const songOperator = () =>
     boot() && !settling() && session()?.operator === true
       ? {
-          retitle: (postId: string, title: string) => changeSong(postId, "title", { title }),
+          retitle: (postId: string, title: string, artist?: string) =>
+            changeSong(postId, "title", { title, ...(artist === undefined ? {} : { artist }) }),
           withdraw: (postId: string) => changeSong(postId, "withdraw", {}),
         }
       : undefined;
@@ -622,13 +628,15 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   }
   const videoPublishing = () =>
     capabilities()?.publicVideo === true && capabilities()?.publicVideoPublishing !== false;
-  function openNewDanceComposer(postId: string) {
+  const openNewDanceComposer = (postId: string) => openVideoComposer(postId, "new_choreography");
+  /** Post a video with this song: the composer opens past its song step. */
+  function openVideoComposer(postId: string, danceIntent?: "new_choreography") {
     const config = boot();
     if (!config || !session() || settling() || walletPage || !videoPublishing()) return;
     clearPendingLearning();
     setComposerInitialVideo({
       song: { postId, communityId: config.communityId },
-      danceIntent: "new_choreography",
+      danceIntent,
     });
     setDancing({ kind: "none" });
     actionOwner.clear();
@@ -1130,8 +1138,10 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     }
     if (before && (before.mossAddress !== next?.mossAddress || before.csrf !== next?.csrf)) joinIntent++;
     setSession(next);
-    if (next) setSessionEnded(false);
-    else if (before && confirmedAnonymous) sessionLost();
+    if (next) {
+      rememberSession(next.mossAddress);
+      setSessionEnded(false);
+    } else if (before && confirmedAnonymous) sessionLost();
     setSessionStatus(ready ? "ready" : "unavailable");
     membership.sync();
     if (next && capabilities()?.rewards && !walletPage) void loadRewardOffers();
@@ -1177,7 +1187,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           typeof (item as { audioUrl?: unknown }).audioUrl === "string" &&
           ["string", "undefined"].includes(
             typeof (item as { artworkUrl?: unknown }).artworkUrl,
-          ),
+          ) &&
+          ["string", "undefined"].includes(typeof (item as { artist?: unknown }).artist),
       )
     );
   }
@@ -1546,13 +1557,42 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       setBusy(false);
     }
   }
+  /**
+   * The wallet remembers one account per site, also the one that paid a prize,
+   * and can sign with it unasked. So when it is not the account that signed in
+   * here last, or someone signed out, name it first and offer another.
+   * Otherwise, and for anyone new here, nothing is asked.
+   */
+  async function accountForSignIn(mega: Awaited<ReturnType<typeof moss>>, attempt: number) {
+    const known = await signInGuard.awaitActive(attempt, Promise.resolve(mega.status()));
+    if (known.status !== "connected" || !known.address) return undefined;
+    if (!asksWhichAccount(known.address)) return known.address;
+    setKnownAccount(known.address);
+    setSignInSheet("account");
+    const keep = await signInGuard.awaitActive(
+      attempt,
+      new Promise<boolean>((resolve) => { useKnownAccount = resolve; }),
+    );
+    setSignInSheet(null);
+    if (keep) return known.address;
+    const ended = await signInGuard.awaitActive(
+      attempt,
+      holdWallet("shared", () => mega.disconnect()),
+    );
+    if (ended.status !== "disconnected") throw new SignInCancelledByUser();
+    return undefined;
+  }
   async function signInOnce(
     mega: Awaited<ReturnType<typeof moss>>,
     attempt: number,
+    known?: `0x${string}`,
   ) {
     if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
     setSignInSheet(null);
-    const account = await signInGuard.awaitActive(attempt, mega.connect());
+    const account = await signInGuard.awaitActive(
+      attempt,
+      known ? mega.connect({ address: known }) : mega.connect(),
+    );
     if (account?.status === "cancelled") throw new SignInCancelledByUser();
     if (!account?.address) throw new Error("Couldn’t sign in. Try again.");
     // Plain SIWE, or the V4 sign-in: one SIWE text that is both the sign-in
@@ -1586,6 +1626,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     await refreshSession({ keep: false });
     if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
     if (!session()) throw new Error("Couldn’t sign in. Try again.");
+    rememberSignIn(account.address);
   }
   function openPendingSignInLearning() {
     const target = pendingSignInLearning;
@@ -1654,7 +1695,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   async function settleSignIn(attempt: number) {
     setSignInSheet(null);
     const mega = await signInGuard.awaitActive(attempt, moss());
-    await holdWallet("shared", () => signInOnce(mega, attempt));
+    const known = await accountForSignIn(mega, attempt);
+    await holdWallet("shared", () => signInOnce(mega, attempt, known));
     // Results are always public. A session still reads "off" when an old
     // withdrawal is on record, or when a slow check meant this sign-in was not
     // yet recorded as the publication permission. Either way, clear any old
@@ -1676,7 +1718,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       if (cleared) {
         setSignInSheet(null);
         try {
-          await holdWallet("shared", () => signInOnce(mega, attempt));
+          await holdWallet("shared", () => signInOnce(mega, attempt, known));
         } catch (error) {
           if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
           declined = error instanceof SignInCancelledByUser;
@@ -2318,6 +2360,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     savedKaraokeHistory.clear();
     try {
       toast.clear();
+      // Before the answer: it can be lost although the server signed out.
+      forgetSignIn();
       await post("/api/logout", {}, current.csrf);
       setSession(null);
       setSessionEnded(false);
@@ -2488,6 +2532,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       return showOwnerVideos() ? ownerVideos : undefined;
     },
   };
+  const openDraws = createOpenDraws(() => (session() && capabilities()?.rewards ? rewardOffers() : null));
   const feedActivities = (postId: string): readonly FeedActivity[] => {
     const dance = danceNavigation();
     return [
@@ -2495,7 +2540,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         ? [{ id: "study" as const, label: "Study", open: () => navigateLearning(`/?study=${postId}`) }]
         : []),
       ...(karaokeAvailable(shownCapabilities())
-        ? [{ id: "karaoke" as const, label: "Karaoke", open: () => navigateLearning(`/?sing=${postId}`) }]
+        ? [{ id: "karaoke" as const, label: "Karaoke", open: () => navigateLearning(`/?sing=${postId}`), rewards: openDraws(postId) && [LOTTERY] }]
         : []),
       ...(dance && dance.available(postId)
         ? [{ id: "dance" as const, label: "Dance", open: () => dance.open(dance.postHref(postId)) }]
@@ -2874,6 +2919,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           view={view()}
           hash={fragment()}
           communityId={boot()?.communityId ?? ""}
+          communityName={name()}
           authorityKey={
             authorProfileRefresh() > 0
               ? `${session()?.csrf ?? "anonymous"}:${authorProfileRefresh()}`
@@ -2944,6 +2990,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                 danceNavigation: danceNavigation(),
                 danceSongSwitch: danceSongSwitch(),
                 songOperator: songOperator(),
+                useSong: videoPublishing() ? (postId) => openVideoComposer(postId) : undefined,
                 communityMembership: shellMembership(),
                 ...(videoPublishing() &&
                 props.integrations?.publicPosting === undefined
@@ -2979,6 +3026,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                   setRewardOffers(null);
                   savedKaraokeHistory.clear();
                   toast.clear();
+                  forgetSignIn();
                   await post("/api/logout", {}, current.csrf);
                   setSession(null);
                   actionOwner.clear();
@@ -3133,6 +3181,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       </Show>
       <SignInSheet
         state={signInSheet()}
+        account={knownAccount()}
+        onAccount={(known) => useKnownAccount?.(known)}
         onRetry={() => void run(signIn)}
         onClose={cancelSignIn}
       />

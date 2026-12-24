@@ -293,6 +293,15 @@ export class RewardPaymentLifecycle {
       let held = rewardAmount(row.amount_atomic),
         released = !paid && group ? 0n : held;
       if (reopen) {
+        // A payment prepared meanwhile holds one of its credits. While this one
+        // stays cancelled, dispatch finds it and does not open the newer one.
+        const taken = await this.store
+          .statement(
+            "SELECT 1 FROM reward_payment_items i JOIN reward_credits c ON c.credit_id=i.credit_id WHERE i.payment_id=? AND c.payment_id<>i.payment_id AND c.paid_atomic='0' LIMIT 1",
+            id,
+          )
+          .first();
+        insist(!taken, "reward_payout_account_busy", 409);
         // Its cancellation freed the credits, and outside a group draw their
         // reserve too. Credits that a later payment settled stay with that one.
         const free = await this.store

@@ -58,6 +58,8 @@ async function checkBrowserStreamingSupport(): Promise<boolean> {
       { codec: "avc1.42e028", width: 1920, height: 1080, bitrate: 1_100_000, bitrateMode: "constant", latencyMode: "realtime" },
     ];
     const audioConfigs: AudioEncoderConfig[] = [
+      { codec: "mp4a.40.2", numberOfChannels: 1, sampleRate: 48_000, bitrate: 96_000 },
+      { codec: "mp4a.40.2", numberOfChannels: 2, sampleRate: 48_000, bitrate: 96_000 },
       { codec: "opus", numberOfChannels: 1, sampleRate: 48_000, bitrate: 96_000 },
       { codec: "opus", numberOfChannels: 2, sampleRate: 48_000, bitrate: 96_000 },
     ];

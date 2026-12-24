@@ -1,7 +1,7 @@
 import { fallbackUserName } from "./fallback-name.ts";
 import { createSignal } from "solid-js";
 import type { CommunityFeed } from "../api-contract.ts";
-import type { LibrarySong } from "./reference/your-songs-page.tsx";
+import type { LibrarySong, SongActivityReward } from "./reference/your-songs-page.tsx";
 import type { CommunityPost } from "./reference/community-model.ts";
 import type { ShellIntegrations, ShellPostAuthors, ShellPublicVideo } from "./interfaces.ts";
 import { publicPlaybackAccess } from "./playback-access.ts";
@@ -133,6 +133,7 @@ export function projectSongPosts(
       kind: "song",
       title: song.manifest.title,
       mediaTitle: song.manifest.title,
+      mediaArtist: song.artist,
       mediaSrc: songArtworkSrc(song),
       body: "",
       technicalAuthorId: song.manifest.authorId,
@@ -218,6 +219,7 @@ export function createPostProjector(): (
         kind: "song",
         title: song.manifest.title,
         mediaTitle: song.manifest.title,
+        mediaArtist: song.artist,
         mediaSrc: songArtworkSrc(song),
         body: "",
         technicalAuthorId: song.manifest.authorId,
@@ -247,6 +249,8 @@ export function songLibrary(input: {
   study: boolean;
   karaoke?: boolean;
   danceHref?: (postId: string) => string | undefined;
+  /** What Karaoke on this song can win now. */
+  karaokeRewards?: (postId: string) => readonly SongActivityReward[] | undefined;
 }): {
   state: "ready" | "not-yet-available";
   active: LibrarySong[];
@@ -268,9 +272,12 @@ export function songLibrary(input: {
     ) &&
     input.feed.posts.every((song) => rows.has(song.manifest.postId));
   const karaokeEnabled = input.karaoke !== false;
-  const songs: LibrarySong[] = input.feed.posts.map((song) => ({
+  const songs: LibrarySong[] = input.feed.posts.map((song) => {
+    const rewards = input.karaokeRewards?.(song.manifest.postId);
+    return {
     id: song.manifest.postId,
     title: song.manifest.title,
+    artist: song.artist,
     community: input.communityName,
     artwork: songArtworkSrc(song),
     songPath: `/#song-${song.manifest.postId}`,
@@ -281,13 +288,15 @@ export function songLibrary(input: {
       ? activityUrl(input.currentUrl, "sing", song.manifest.postId).href
       : undefined,
     dancePath: input.danceHref?.(song.manifest.postId),
+    ...(rewards ? { activityRewards: { karaoke: rewards } } : {}),
     currentStreak: valid ? rows.get(song.manifest.postId) : undefined,
     activities: [
       ...(input.study ? (["study"] as const) : []),
       ...(karaokeEnabled ? (["karaoke"] as const) : []),
       ...(input.danceHref?.(song.manifest.postId) ? (["dance"] as const) : []),
     ],
-  }));
+    };
+  });
   return {
     state: valid ? "ready" : "not-yet-available",
     active: valid

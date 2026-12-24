@@ -6,9 +6,9 @@ import { CheckoutUnavailable, networkUnconfirmed } from "./live-checkout.ts";
 import { livePayerCatalog } from "./live-payer-locale.ts";
 import { LivePaymentPage, PayFrame, type Screen, unconfirmed } from "./live-payment-status.tsx";
 
-type Payer = { mossAddress: string; csrf: string };
+type Payer = { mossAddress: string; csrf: string; title?: string };
 type Step =
-  | { kind: "opening" | "signing" | "no-wallet" | "declined" | "failed" | "unconfirmed" | "not-found" | "unread" }
+  | { kind: "opening" | "signing" | "no-wallet" | "declined" | "failed" | "unconfirmed" | "not-found" | "unread" | "choose" }
   | { kind: "page"; payer: Payer | null };
 
 /**
@@ -37,10 +37,10 @@ export function LivePayerPage(props: { route: string; community: string; leave: 
       answer.error === "community_registration_confirming" ? answer.error : undefined);
     return answer;
   }
-  function signedIn({ payer, csrf }: Record<string, unknown>): Step {
+  function signedIn({ payer, csrf, title }: Record<string, unknown>): Step {
     if (typeof payer !== "string" || !/^0x[0-9a-f]{40}$/.test(payer) || typeof csrf !== "string" || !csrf)
       throw new CheckoutUnavailable();
-    return { kind: "page", payer: { mossAddress: payer, csrf } };
+    return { kind: "page", payer: { mossAddress: payer, csrf, title: typeof title === "string" ? title : undefined } };
   }
   const refusal = (error: unknown, otherwise: "failed" | "unread"): Step => ({
     kind: networkUnconfirmed(error) ? "unconfirmed"
@@ -79,9 +79,9 @@ export function LivePayerPage(props: { route: string; community: string; leave: 
     show({ kind: "opening" });
     try {
       await ask("/sign-out", {}, payer.csrf);
-      show({ kind: "page", payer: null });
+      show({ kind: "choose" });
     } catch (error) {
-      show(error instanceof CheckoutUnavailable && error.status === 401 ? { kind: "page", payer: null } : { kind: "unread" });
+      show({ kind: error instanceof CheckoutUnavailable && error.status === 401 ? "choose" : "unread" });
     }
   }
 
@@ -93,6 +93,8 @@ export function LivePayerPage(props: { route: string; community: string; leave: 
       case "no-wallet": return { mark: "recoverable", title: text.noWallet, detail: text.noWalletDetail, button: again };
       case "declined": return { mark: "recoverable", title: text.declined, detail: text.declinedDetail, button: again };
       case "failed": return { mark: "recoverable", title: text.failed, detail: text.failedDetail, button: again };
+      // The wallet hands over the account that is chosen there, so say where to change it.
+      case "choose": return { title: text.choose, detail: text.chooseDetail, button: { ...again, label: text.signIn } };
       case "unread": return { mark: "recoverable", title: text.failed, button: reopen };
       case "not-found": return { mark: "uncertain", title: text.notFound, detail: text.notFoundDetail, button: reopen };
       case "unconfirmed": return { ...unconfirmed, button: reopen };
@@ -107,7 +109,7 @@ export function LivePayerPage(props: { route: string; community: string; leave: 
     <PayFrame locale={step().kind === "unconfirmed" ? undefined : locale} screen={screen()} onClose={props.leave}
       held={step().kind === "signing"} />
   }>
-    {({ payer }) => <LivePaymentPage route={props.route} community={props.community} session={payer} leave={props.leave}
+    {({ payer }) => <LivePaymentPage route={props.route} community={props.community} session={payer} title={payer?.title} leave={props.leave}
       signIn={() => void signIn()} otherWallet={payer ? () => void otherWallet(payer) : undefined} />}
   </Show>;
 }

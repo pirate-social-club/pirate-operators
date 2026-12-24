@@ -57,6 +57,10 @@ function segmentTiming(text: string, path: string) {
   return duration + "," + date;
 }
 
+/** A browser can report AAC and still fail to make it. The next start in this
+ * page then takes Opus first, so the host is not stopped at every try. */
+let aacFailed = false;
+
 // Before a host shares an invitation there are no media tracks. Use the
 // requested preview settings, then check the actual tracks before admission.
 async function encodingPlan(
@@ -81,6 +85,19 @@ async function encodingPlan(
   const videoQuality = new Quality({ bitrate: videoBitrate, bitrateMode: "constant" });
   const audioQuality = new Quality({ bitrate: audioBitrate });
   const audioSettings = audio?.getSettings() ?? {};
+  // Apple lists AAC for HLS and not Opus, so Opus is only for a browser that
+  // cannot make AAC. The init segment names the one that was used.
+  let audioCodec: "aac" | "opus" | undefined;
+  for (const codec of aacFailed ? ["opus", "aac"] as const : ["aac", "opus"] as const) {
+    if (await canEncodeAudio(codec, {
+      numberOfChannels: audioSettings.channelCount ?? 1,
+      sampleRate: audioSettings.sampleRate ?? 48_000,
+      quality: audioQuality,
+    })) {
+      audioCodec = codec;
+      break;
+    }
+  }
   if (
     !globalThis.isSecureContext ||
     !(await canEncodeVideo("avc", {
@@ -90,14 +107,10 @@ async function encodingPlan(
       fullCodecString: profile,
       latencyMode: "realtime",
     })) ||
-    !(await canEncodeAudio("opus", {
-      numberOfChannels: audioSettings.channelCount ?? 1,
-      sampleRate: audioSettings.sampleRate ?? 48_000,
-      quality: audioQuality,
-    }))
+    !audioCodec
   )
     throw new Error("live_capture_capability_unavailable");
-  return { videoQuality, audioQuality, profile };
+  return { videoQuality, audioQuality, audioCodec, profile };
 }
 
 export async function checkLiveCapture(stream?: MediaStream): Promise<void> {
@@ -113,7 +126,7 @@ export async function startLiveCapture(
   const video = options.stream.getVideoTracks()[0];
   const audio = options.stream.getAudioTracks()[0];
   if (!video || !audio) throw new Error("live_capture_requires_camera_and_microphone");
-  const { videoQuality, audioQuality, profile } = await encodingPlan(options);
+  const { videoQuality, audioQuality, audioCodec, profile } = await encodingPlan(options);
 
   const uploaded: string[] = [];
   let bytes = 0;
@@ -254,7 +267,7 @@ export async function startLiveCapture(
   function pump() {
     if (canceled || live.signal.aborted) return settle();
     // Keep the muxer's final flush private until we know whether its last
-    // file is just a few Opus packets. In-flight PUTs still own their bytes.
+    // file is just a few sound packets. In-flight PUTs still own their bytes.
     if (options.singleRendition && encoderStoppedAtMs !== undefined && !finalized) return;
     if (!initAck) {
       const init = [...pending].find(p => p.path === "init.m4s");
@@ -436,14 +449,18 @@ export async function startLiveCapture(
     sizeChangeBehavior: "cover",
   };
   const audioConfig: AudioEncodingConfig = {
-    codec: "opus",
+    codec: audioCodec,
     quality: audioQuality,
   };
   const videoSource = new VideoSampleSource(videoConfig);
   const audioSource = new MediaStreamAudioTrackSource(audio, audioConfig, {
     timestampBase: "unix",
   });
-  audioSource.errorPromise.catch(sourceFailed);
+  audioSource.errorPromise.catch(error => {
+    // A failed upload or a closing source also ends here, and says nothing of the encoder.
+    if (audioCodec === "aac" && !captureFailure && !canceled && encoderStoppedAtMs === undefined) aacFailed = true;
+    sourceFailed(error);
+  });
   output.addVideoTrack(videoSource, { isRelativeToUnixEpoch: true });
   output.addAudioTrack(audioSource, { isRelativeToUnixEpoch: true });
   await output.start();

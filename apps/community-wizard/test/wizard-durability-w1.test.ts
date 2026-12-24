@@ -386,7 +386,7 @@ test("Web2TransportError is tolerated only for audited read-only observations, r
     (err: unknown) => {
       assert.equal(isWeb2TransportError(err), false);
       assert.equal((err as { status?: number }).status, 200);
-      assert.equal(err instanceof Error && err.message, "The runner reply is incomplete. Reconcile the original request.");
+      assert.equal(err instanceof Error && err.message, "The server’s answer was incomplete. Try again.");
       assert.equal(
         classifyObserveFailure({ key: "register-host", error: err, temporaryCount: 0, temporaryLimit: 5 }).tolerate,
         false,
@@ -519,7 +519,7 @@ test("HTTP server maps coded AssertionError to 409/503 JSON, withholds raw asser
   assert.ok(err2 instanceof Error);
   assert.equal((err2 as { status?: number }).status, 409);
   assert.equal((err2 as { code?: string }).code, "web2_custom_invariant_failed");
-  assert.equal(err2.message, "This step didn’t finish. Try again.");
+  assert.equal(err2.message, "This step didn’t finish. Try again. If this message returns, ask the administrator.");
 
   // 3. Snake-case *_unavailable AssertionError -> coded 503.
   mode = "unavailable-assertion";

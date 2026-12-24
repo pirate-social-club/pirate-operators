@@ -13,6 +13,9 @@ import sys
 import threading
 
 from web2_host_setup_base import ID, Stop, require
+from web2_host_setup_updates import Updates
+
+UPDATE_SECONDS = 1800  # The first update of a new server can bring hundreds of packages.
 
 
 class Host:
@@ -26,6 +29,7 @@ class Host:
     library = Path("/usr/local/lib/pirate-web2")
     commands = Path("/usr/local/sbin")
     writer = Path("/opt/pirate-writer/install-writer.py")
+    updates = Updates()
     docker = "/usr/bin/docker"
     socket = "/run/docker.sock"
     docker_data, containerd_data = "/var/lib/docker", "/var/lib/containerd"
@@ -96,6 +100,15 @@ class Host:
             return ", ".join(states)
         except (OSError, Stop, subprocess.TimeoutExpired, UnicodeError):
             return "unknown"
+
+    def hold_updates(self):
+        """Until this process ends, or until it waits for the owner."""
+        self.updates.write_rules()
+        def waiting():
+            print(json.dumps({"status": "waiting_for_system_update",
+                              "next": "The server is updating itself. Setup goes on by itself afterwards."}), flush=True)
+        require(self.updates.hold(UPDATE_SECONDS, waiting), "system_update_running",
+                next="The server is still updating itself. Run the same command again later.")
 
     def own(self, path):
         os.chown(path, ID, ID, follow_symlinks=False)

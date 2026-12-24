@@ -147,7 +147,7 @@ export async function serveStudy(
       return route.fulfill({
         contentType: "application/javascript",
         body: `
-      export const mega = { async initialise(){}, async connect(){
+      export const mega = { async initialise(){}, async status(){return {status:"disconnected"}}, async connect(){
         ${options.connectWallet ? 'const response = await fetch("/__fixture/connect", { method: "POST" }); if ((await response.json()).status === "cancelled") return { status: "cancelled" };' : ""}
         return {address:"0x${"7".repeat(40)}"}},
         async signMessage(){return {status:"success",signature:"fixture-sign-in"}},

@@ -36,7 +36,8 @@ class NamesSteps(Record):
                           "next": "The file holds the link for the owner and exists once the page is open. This command waits until the owner has finished."}), flush=True)
         waiting = Stop("awaiting_names", 3, next="Run the same command again to open the page again.")
         try:
-            status, _ = self.node("web2-host-names-cli.ts", "--action", "serve", "--request", request, installed=True, allow=(0, 2), seconds=SECONDS)
+            with self.h.updates.on(self.h.hold_updates):
+                status, _ = self.node("web2-host-names-cli.ts", "--action", "serve", "--request", request, installed=True, allow=(0, 2), seconds=SECONDS)
         except KeyboardInterrupt:
             raise waiting from None
         if status == 2:  # Closed before the owner finished.

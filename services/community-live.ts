@@ -825,8 +825,9 @@ export async function communityLiveApi(
   const payer = await livePayerApi(request, env.DB, context, reply, now, async ({ kind, handle }) => {
     const host = liveHostWallet(env), owner = env.LIVE_PAID_OWNER;
     insist(checkout && host && owner, "live_payment_unavailable", 503);
-    return !!(kind === "live-invite" ? await invitedSetup(env, context.communityId, host, owner, handle)
-      : await storedPaymentLink(env, context.communityId, host, owner, handle));
+    if (kind === "live-invite") return (await invitedSetup(env, context.communityId, host, owner, handle))?.title ?? null;
+    const link = await storedPaymentLink(env, context.communityId, host, owner, handle);
+    return link && (validSetup(await readJson<StoredLiveSetup>(env.MEDIA, key(context.communityId, link.setupId)))?.title ?? null);
   });
   if (payer) return payer;
   if (url.pathname.startsWith("/api/live/payment-confirmation/")) {
@@ -869,9 +870,7 @@ export async function communityLiveApi(
     insist(request.method === "GET", "method_not_allowed", 405);
     insist(!url.search && request.body === null && !request.headers.has("x-live-capture"), "invalid_request", 400);
     const handle = /^\/api\/live\/payment-review\/([a-f0-9]{64})$/.exec(url.pathname)?.[1];
-    const session = asPayer(request)
-      ? await payerSession(request, env.DB, context, { kind: "live-payment", handle: handle ?? "" }, now())
-      : await accountSession(request, env.DB, context);
+    const session = await payerSession(request, env.DB, context, { kind: "live-payment", handle: handle ?? "" }, now());
     const host = liveHostWallet(env), owner = env.LIVE_PAID_OWNER;
     const address = /^0x(?!0{40}$)[0-9a-f]{40}$/;
     insist(handle && checkout &&
@@ -911,9 +910,9 @@ export async function communityLiveApi(
     insist(request.method === "POST", "method_not_allowed", 405);
     insist(!url.search, "invalid_request", 400);
     const handle = reservation[1]!;
-    const session = asPayer(request)
-      ? await payerWrite(request, env.DB, context, { kind: "live-invite", handle }, now())
-      : await authenticatedWrite(request, env.DB, context);
+    // Never a member's session, also for a page opened before the payer had one:
+    // a member's address cannot pay on Gnosis.
+    const session = await payerWrite(request, env.DB, context, { kind: "live-invite", handle }, now());
     await requireEmptyPost(request);
     const owner = env.LIVE_PAID_OWNER, hostWallet = liveHostWallet(env);
     insist(orderQuote && checkout &&

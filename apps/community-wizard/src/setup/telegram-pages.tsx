@@ -42,7 +42,7 @@ export function TelegramRow(props: TelegramRowProps) {
         <Button onClick={props.onAdd} size="sm" variant="outline">Resume Telegram setup</Button>
       </Show>
       <Show when={props.username && !props.deliveryOff && props.cleanupPending}>
-        <p class="text-sm text-muted-foreground">Open the bot to finish removing the previous webhook.</p>
+        <p class="text-sm text-muted-foreground">The previous bot is still connected. Open this one to disconnect it.</p>
       </Show>
     </div>
   );

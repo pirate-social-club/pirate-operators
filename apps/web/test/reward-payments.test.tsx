@@ -106,12 +106,12 @@ describe("one payment at a time", () => {
     const calls = await mount([winnersTask({ oneAtATime: true })], { onPay: "cancelled" });
     await press(/Pay winners/);
     await payNightowl();
-    expect(text()).toContain("You declined. Nothing was sent.");
+    expect(text()).toContain("Couldn’t confirm the payment. Check your wallet before you pay again.");
     await close();
     expect(button("Pay wavemaker.pirate")!.disabled).toBe(true);
     expect(button("Pay nightowl.pirate")).toBeNull();
     await press("Finish");
-    expect(text()).toContain("You declined. Nothing was sent.");
+    expect(text()).toContain("Couldn’t confirm the payment. Check your wallet before you pay again.");
     await press("Cancel");
     expect(calls.onCancel).toHaveBeenCalledTimes(1);
     expect(button("Pay wavemaker.pirate")!.disabled).toBe(false);
@@ -165,7 +165,7 @@ describe("one payment at a time", () => {
 
 describe("a declined payment", () => {
   const expectDeclined = () => {
-    expect(text()).toContain("You declined. Nothing was sent.");
+    expect(text()).toContain("Couldn’t confirm the payment. Check your wallet before you pay again.");
     expect(button("Approve in wallet")).not.toBeNull();
     expect(button("Cancel")).not.toBeNull();
   };
@@ -188,7 +188,7 @@ describe("a declined payment", () => {
     expectDeclined();
     await press("Cancel");
     expect(text()).toContain("Couldn’t cancel. Try again.");
-    expect(text()).not.toContain("You declined");
+    expect(text()).not.toContain("Check your wallet");
     await press("Cancel");
     expect(calls.onCancel).toHaveBeenCalledTimes(2);
     expect(button(/Finish a payment/)).toBeNull();
@@ -279,11 +279,11 @@ describe("a payment that may be out is looked for by itself", () => {
     const calls = await mount(checking());
     await press(/Pay winners.*Checking payment/);
     await calls.look("cancelled");
-    expect(text()).toContain("You declined. Nothing was sent.");
+    expect(text()).toContain("Couldn’t confirm the payment. Check your wallet before you pay again.");
     expect(button("Cancel")).not.toBeNull();
     await close();
     await press(/Finish a payment/);
-    expect(text()).toContain("You declined. Nothing was sent.");
+    expect(text()).toContain("Couldn’t confirm the payment. Check your wallet before you pay again.");
   });
 });
 

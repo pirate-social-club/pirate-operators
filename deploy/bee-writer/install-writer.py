@@ -74,7 +74,7 @@ class Host(OneServerHost):
         self.bindings = root / "var/lib/pirate-writer-bindings"
         self.data = root / "var/lib/pirate-writer-bee"
         self.etc, self.library = root / "etc/pirate-writer", root / "opt/pirate-writer"
-        self.system = root / "etc/systemd/system"
+        self.system, self.needrestart = root / "etc/systemd/system", root / "etc/needrestart"
 
     def check(self):
         require(os.geteuid() == 0, "root_required")
@@ -151,6 +151,7 @@ class Setup(OneServer, BindingFile):
             node, proxy = str(self.h.library / "node"), str(self.h.library / "bee-proxy.mjs")
             self.h.check_settings([node, "--input-type=module", "-e", CHECK, proxy, str(self.h.etc / "public.json.next")], self.proxy)
         address = self.node()
+        self.keep_running()
         self.put_unit(BEE, self.bee_unit())
         if beside:
             self.start(BEE, "bee", "bee.env", "network.nft")

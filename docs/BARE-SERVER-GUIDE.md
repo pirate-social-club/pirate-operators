@@ -542,6 +542,31 @@ reports no new errors. Repeat the checks after reboot.
 Weekly `fstrim` sends the same requests in a batch, so check the schedule with `systemctl list-timers --all fstrim.timer`
 and plan for a quiet time. An unknown status means setup could not verify it.
 
+### Let the server start without its boot partition
+
+Ubuntu's cloud images mount `/boot` and `/boot/efi` as disks that the server cannot start without. After a power cut such a disk can be late or damaged. The server then stops before anybody can log in, and the site stays down until somebody uses the provider's console. Look before setup.
+
+```sh
+grep -E '^[^#]+[[:space:]]/boot(/efi)?/?[[:space:]]' /etc/fstab
+```
+
+No output means that there is nothing to do. Otherwise each line needs `nofail` and a short limit in its fourth field. Setup and `community-upgrade` name the lines that lack them in a warning and go on. They never change `/etc/fstab`. Keep a copy of the file, then add `,nofail,x-systemd.device-timeout=10s` to the options that are there, for example:
+
+```text
+LABEL=BOOT  /boot      ext4  defaults,nofail,x-systemd.device-timeout=10s    0 2
+LABEL=UEFI  /boot/efi  vfat  umask=0077,nofail,x-systemd.device-timeout=10s  0 1
+```
+
+Leave the line of `/` as it is. Then run `sudo systemctl daemon-reload` and `sudo findmnt --verify`, which must report no new errors. The next start uses it.
+
+After a power cut, run `findmnt /boot`. If it prints nothing although the file has a line for it, run `sudo mount /boot` and, if there is a line for it, `sudo mount /boot/efi` before the next system update. Otherwise a new kernel is written to the wrong disk.
+
+### System updates during setup
+
+Leave Ubuntu's automatic updates on. They are security updates. A new server often updates itself in its first hour, and the update restarts services. So setup waits while an update runs and says `waiting_for_system_update`. No automatic update begins while setup works. As soon as the program ends, for whatever reason, or while it waits on the names page, updates can run again. After half an hour of waiting it ends with `system_update_running`. Run the same command again later. Do not install packages by hand while setup works.
+
+Setup also writes `/etc/needrestart/conf.d/50-pirate-web2.conf`. With it an update does not restart the setup page, the site or an unfinished upgrade. [What that means for the site](#system-updates-on-the-permanent-site) is below.
+
 ### Run setup for the first time
 
 Every site needs this step, with or without a Handshake name. The administrator runs it in the home folder, where `choices.json` is.
@@ -1153,7 +1178,7 @@ The owner does this in the browser, except where another role is named.
 
 1. On “Name your community”, enter the public name and choose Continue. An avatar and a cover are optional.
 2. In “Connect storage”, paste the Filebase token into “Filebase key” and choose Save. In Filebase it is under Access Keys, for the IPFS RPC API and this one bucket. S3 keys fail, and copying one again does not help.
-3. In Addresses, choose “Add domain”. The page shows the hostname from `choices.json` and refuses any other. Choose Continue.
+3. In Domains, choose “Add” beside “Web2 domain”. The page shows the hostname from `choices.json` and refuses any other. Choose Continue.
 4. On “Connect your domain”, copy the type, name and value of each record into your DNS provider. The A record is there from step 3. Add the TXT record exactly. Some providers add the domain to the name for you, so do not add it twice.
 5. After the TXT record is saved, and not before, the administrator checks it on the server. An early miss can be cached, so wait a minute between tries.
 
@@ -1165,7 +1190,7 @@ The owner does this in the browser, except where another role is named.
    In the recorded run it resolved in 5 seconds. Other providers can need as long as the record’s time to live, which is often 5 to 60 minutes. After 30 minutes, compare the record at the provider with the page.
 
 6. Once both records resolve, choose Check. Afterwards remove only the TXT record.
-7. When the check succeeds, the page returns to Addresses and shows your domain. Choose Continue there. In “Connect speech”, paste the ElevenLabs key and choose Save. It needs the Speech to Text, Forced Alignment and User read permissions.
+7. When the check succeeds, the page returns to Domains and shows your domain. Choose Continue there. In “Connect speech”, paste the ElevenLabs key and choose Save. It needs the Speech to Text, Forced Alignment and User read permissions.
 
    Both key checks together took 5 seconds in the recorded run. If one shows no result after 2 minutes, choose “Check again” or “Check saved key” once. Do not paste a key again before that. The storage check proves access to the pin list only. The first song proves a real upload. To replace a key once the site runs, [open the setup page again](#open-the-setup-page-again) and choose Replace on Status.
 
@@ -1805,6 +1830,12 @@ If a song says “Waiting for funds to post.”, the operator sends the publishe
 
 All communities on one recognition service share a queue. A song that waits for its next check lets the others pass, but a song that needs the operator holds up new songs for all of them. Songs that are already public keep playing. The operator clears it as described in [Clear a stalled song check](BARE-SERVER-REFERENCE.md#clear-a-stalled-song-check). Its last action, `recognition-adopt`, can cost one paid recognition check each time it is run by hand.
 
+### System updates on the permanent site
+
+An automatic update may restart the key agent, and the site finds it again by itself. It does not restart the site, because a live that is running would end for good. The site then uses a replaced system library only after its next start. An upgrade of the community is such a start. Once a month, and after news of a serious fault in a system library, run `sudo needrestart -r l` while nobody is live. If it lists `$WEB_UNIT`, run `sudo systemctl restart "$WEB_UNIT"`. If it lists a service of the [storage writer](#for-live-only-install-the-storage-writer), restart that one in the same way. Visitors cannot reach the site for about a minute.
+
+A server that was set up by an earlier release gets these rules with its next `community-upgrade`.
+
 ### Check a reboot
 
 Both units start by themselves after a reboot. Prove it once while nobody is live and no song is being published, because the public site is down meanwhile. The administrator records the current boot first.
@@ -1880,7 +1911,7 @@ When a reply is lost, keep the original operation and look up its state. Do not 
 | “That code didn’t work” | Copy the code again from the last line of the file. Ten wrong tries lock the page for 30 minutes |
 | “Code expired” or “Too many tries” | During setup, wait for the next code as in “Open the Wizard”. Once the permanent site runs, the administrator runs [`sudo community-open`](#open-the-setup-page-again) |
 | “Setup stopped” with your progress saved | The page no longer checks. The operator runs `setup` and `prompt`. Then choose “Try again” |
-| “The network replaced a block that this installation was checked against.” | Choose “Try again” once. Then stop, keep all records and call the reviewer |
+| “The network changed while this step was checked.” | Choose “Try again” once. Then stop, keep all records and call the reviewer |
 | “The registration service needs an update” | The registration service is too old to say whether it is open. Tell the operator, who has the person who runs that service update it. Leave the page open. It continues by itself afterwards |
 | “This server is set up for a different wallet.” | Nothing was approved. Choose “Use another wallet” and connect the one under “Wallet to use” |
 | “Lost connection to your server” | Check that the tunnel is open, then choose Reload |
@@ -1897,6 +1928,7 @@ When a reply is lost, keep the original operation and look up its state. Do not 
 | The setup service ended unexpectedly, or a service does not start because something exists or is in use | Delete nothing. The permanent unit repairs an ordinary crash by itself. Read [After an unclean exit](BARE-SERVER-REFERENCE.md#after-an-unclean-exit) |
 | `recognition_provider_binding_changed` | Stop and keep the records. Do not change the binding or the profile |
 | `bootstrap_inventory_incomplete` | The list of Workers or databases was not complete, or changed while it was read. `plan` created nothing. Run it once more, and give a second refusal to the reviewer |
+| “This server doesn’t match its signed installation.” | The administrator compares `HOME` of the service with the signed value and corrects the unit, not the policy. Then choose “Try again” |
 | `web2_service_home_mismatch` | `HOME` differs from the signed value. Correct the unit, not the policy |
 | A setup command stops with a code that is not on this page | Nothing was approved by that. Give the code and the last step’s name to the reviewer |
 

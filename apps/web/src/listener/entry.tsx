@@ -36,6 +36,7 @@ import {
   fetchOlderSongs,
   parseListenerConfig,
   type ListenerEntranceConfig,
+  type ListenerRows,
   type ListenerSnapshot,
   type ListenerSongs,
 } from "./model.ts";
@@ -69,7 +70,7 @@ function ListenerApp(props: { readonly config: ListenerEntranceConfig }) {
   >({ kind: "loading" });
   /** What was read behind the first list, and the authors that came with it. */
   const [older, setOlder] = createSignal<{
-    readonly songs: readonly PublicSongView[];
+    readonly rows: ListenerRows;
     readonly next: string | null;
   }>();
   const [moreAuthors, setMoreAuthors] = createSignal<
@@ -79,7 +80,7 @@ function ListenerApp(props: { readonly config: ListenerEntranceConfig }) {
    * or not reach back to it. */
   const [link, setLink] = createSignal<{
     readonly postId: string;
-    readonly state: "reading" | "failed" | "gone" | "found";
+    readonly state: "reading" | "failed" | "gone" | "elsewhere" | "found";
     readonly song?: PublicSongView;
   }>();
   const [avatarSrc, setAvatarSrc] = createSignal<string>();
@@ -137,11 +138,12 @@ function ListenerApp(props: { readonly config: ListenerEntranceConfig }) {
       (found) => {
         if (signal.aborted) return;
         if (found) keepAuthors(found);
-        setLink(
-          found
-            ? { postId, state: "found", song: found.posts[0] }
-            : { postId, state: "gone" },
-        );
+        const song = found?.posts[0];
+        setLink({
+          postId,
+          state: song ? "found" : found ? "elsewhere" : "gone",
+          song,
+        });
       },
       () => {
         if (!signal.aborted) setLink({ postId, state: "failed" });
@@ -160,7 +162,7 @@ function ListenerApp(props: { readonly config: ListenerEntranceConfig }) {
       if (signal?.aborted) return false;
       keepAuthors(page);
       setOlder((last) => ({
-        songs: [...(last?.songs ?? []), ...page.posts],
+        rows: [...(last?.rows ?? []), ...page.rows],
         next: page.next,
       }));
       return page.next !== null;
@@ -215,9 +217,13 @@ function ListenerApp(props: { readonly config: ListenerEntranceConfig }) {
 
   const songs = createMemo(() => {
     // A song posted during the first read can stand on both sides of its end.
-    const seen = new Set<string>();
-    return [...(snapshot()?.feed.posts ?? []), ...(older()?.songs ?? [])].filter(
-      ({ manifest: { postId } }) => !seen.has(postId) && seen.add(postId),
+    // Of those left out, only the newest keeps its place.
+    const seen = new Set<string | undefined>();
+    return [...(snapshot()?.rows ?? []), ...(older()?.rows ?? [])].filter(
+      (song) => {
+        const id = song?.manifest.postId;
+        return !seen.has(id) && seen.add(id);
+      },
     );
   });
   const nextPage = createMemo(() => {
@@ -234,7 +240,7 @@ function ListenerApp(props: { readonly config: ListenerEntranceConfig }) {
     if (current?.state === "gone") return undefined;
     return (
       current?.song ??
-      songs().find((song) => song.manifest.postId === songPostId())
+      songs().find((song) => song?.manifest.postId === songPostId())
     );
   });
   const songState = createMemo(() => {
@@ -246,7 +252,9 @@ function ListenerApp(props: { readonly config: ListenerEntranceConfig }) {
       ? "loading"
       : read === "failed"
         ? "error"
-        : "unavailable";
+        : read === "elsewhere"
+          ? read
+          : "unavailable";
   });
   const readAgain = () => {
     const current = snapshot();
@@ -513,14 +521,25 @@ function ListenerApp(props: { readonly config: ListenerEntranceConfig }) {
                     fallback={
                       <Show when={!nextPage()}>
                         <Type variant="body">
-                          {snapshot()?.skippedPostCount
-                            ? "Not available here."
-                            : "No posts in this community yet."}
+                          No posts in this community yet.
                         </Type>
                       </Show>
                     }
                   >
-                    {(song) => <ListenerSong song={song} />}
+                    {(song) =>
+                      song ? (
+                        <ListenerSong song={song} />
+                      ) : (
+                        <a
+                          class="block border-b border-border-soft py-5 text-sm break-words underline underline-offset-4"
+                          data-action="open-canonical-home"
+                          href={canonicalCommunityHref(canonicalOrigin)}
+                          rel="external"
+                        >
+                          More songs on {host}
+                        </a>
+                      )
+                    }
                   </For>
                   <Show when={nextPage()}>
                     <LoadAtEnd load={loadOlder} />
@@ -578,15 +597,34 @@ function ListenerApp(props: { readonly config: ListenerEntranceConfig }) {
                 fallback={
                   <Card>
                     <CardContent class="flex flex-col gap-3 p-6">
-                      <Type as="h1" variant="h2">
-                        This isn’t here
-                      </Type>
-                      <a
-                        class={buttonVariants({ variant: "secondary" })}
-                        href="#/"
+                      <Show
+                        when={songState() === "elsewhere"}
+                        fallback={
+                          <>
+                            <Type as="h1" variant="h2">
+                              This isn’t here
+                            </Type>
+                            <a
+                              class={buttonVariants({ variant: "secondary" })}
+                              href="#/"
+                            >
+                              Go home
+                            </a>
+                          </>
+                        }
                       >
-                        Go home
-                      </a>
+                        <Type as="h1" variant="h2">
+                          Not available here
+                        </Type>
+                        <a
+                          class={buttonVariants({ variant: "secondary" })}
+                          data-action="open-canonical-song"
+                          href={signInHref()}
+                          rel="external"
+                        >
+                          <span class="truncate">Open on {host}</span>
+                        </a>
+                      </Show>
                     </CardContent>
                   </Card>
                 }

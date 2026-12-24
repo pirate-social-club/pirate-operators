@@ -27,6 +27,13 @@ OWN_FILES = ("install-writer.py", "writer_binding.py", "one_server.py")
 SITE_KEYS = ("site", "serviceIP", "serviceHash", "feedOwner", "origin")
 LONG = "The first synchronization usually takes 3 to 10 minutes."
 
+# needrestart restarts every service that uses a library which an update replaced.
+RULES_FILE, RULES = "51-pirate-writer.conf", """\
+# Written by the installer of the Swarm writer on this server.
+# A restart would cut off a live that is running, so an update leaves the writer alone.
+$nrconf{override_rc}->{qr(^pirate-writer-.+\\.service$)} = 0;
+"""
+
 SLICE_UNIT = f"""[Unit]
 Description=Everything of the Swarm writer, behind the site
 
@@ -173,6 +180,12 @@ Options=loop,nodev,nosuid,noexec,noatime
             self.h.systemctl("daemon-reload")
             self.h.systemctl("start", mount)
             require(self.h.mounted(), "writer_disk_not_mounted")
+
+    def keep_running(self):
+        """Also on a writer's own server. The site's setup writes a file of its own."""
+        for folder in (self.h.needrestart, self.h.needrestart / "conf.d"):
+            os.close(self.directory(folder, self.root, 0o755))
+        self.put_file(folder, RULES_FILE, RULES)
 
     def put_file(self, folder, name, text, mode=0o644):
         at = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)

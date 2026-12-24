@@ -47,6 +47,7 @@ const previewFeed: CommunityFeed = {
 function SignInPreview(props: {
   initialState: SignInSheetState;
   onReload?: () => void;
+  onAccount?: (known: boolean) => void;
 }) {
   const [state, setState] = createSignal<SignInSheetState | null>(props.initialState);
 
@@ -94,6 +95,8 @@ function SignInPreview(props: {
       />
       <SignInSheet
         state={state()}
+        account={"0x" + "4".repeat(40)}
+        onAccount={props.onAccount}
         onRetry={() => setState("working")}
         onClose={() => setState(null)}
         onReload={props.onReload}
@@ -144,5 +147,22 @@ export const Unavailable: Story = {
     await expect(within(dialog).getAllByRole("button")).toHaveLength(1);
     await userEvent.click(within(dialog).getByRole("button", { name: "Reload" }));
     await expect(reload).toHaveBeenCalledOnce();
+  },
+};
+
+const account = fn();
+/** The wallet remembers another account than the last one here, as after a payout. */
+export const RememberedAccount: Story = {
+  render: () => <SignInPreview initialState="account" onAccount={account} />,
+  play: async ({ canvasElement }) => {
+    account.mockClear();
+    const dialog = await within(canvasElement.ownerDocument.body).findByRole("dialog");
+    await expect(within(dialog).getByText("0x4444…4444")).toBeVisible();
+    await expect(dialog.offsetHeight).toBe(220);
+    const [keep, another] = within(dialog).getAllByRole("button");
+    await userEvent.click(another!);
+    await expect(account).toHaveBeenLastCalledWith(false);
+    await userEvent.click(keep!);
+    await expect(account).toHaveBeenLastCalledWith(true);
   },
 };

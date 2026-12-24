@@ -29,12 +29,13 @@ FOLDER = "web2-host-setup"
 PARTS = {
     "base": "acb14b3a131d5a824a61c727ad0237039ab8ce89aff431a26cbd415bc211a302",
     "download": "81b9e3a8c546c00c100797a4308d127c5c5017317e5b78160c57dacb312be6d8",
+    "updates": "61a5a0890a980163412badd8035338cc29d4cb8318fc455694b5c1b3894963c9",
     "choices": "103aabdbd5a1fe4fdfd260f073c2ea43280e08294385d000f72ce199b114dc51",
-    "host": "2edeb3224f803ea5d8d577b0701cd4860cd8bb52dc6365993e22dfd98c9779be",
+    "host": "4c74169e07d8b148b35f1803714c3441071039b0255eb73cae025992734a2f7c",
     "record": "2b59bbf77ff84138577f067a57f6d28ab8a242eba949c14478871e3be18f5d58",
-    "space": "56b45e57a8768a3e4a5c35246fe5d27493ab7b331829377a6743e78f29184cae",
+    "space": "4b57a9f2fa3045b666151fd2b5809ae91bd5049d5fc52488e37e27fe133b9799",
     "release": "c87fce6d7e1e9eb04866d89c721530af11678289dd4a67ba80c2cc323d3c2653",
-    "names": "394dd909febb6d97782f3ecb14fe1732d1b300254324c6e543551e645b87b4e1",
+    "names": "2686f5097ffe2cbb8a9c5a81ca7dbc7e282249cd106937aff5222449d53cecf6",
     "writer": "d7367c7e318d14f3064b47677e973b83a44b8d1bf8e4da8484f29bedff31d091",
     "compose": "597949cd5fc8acff126c3ce3213e37dadb7caf277b3b786f1fa205aa68824a70",
     "approval": "c8fd7bb028dbbe3ecfc0ad4e3f3bf5ad99f3c734c6478cdaf7091fa2dd2862cd",
@@ -96,9 +97,14 @@ class Setup(ReleaseSteps, ComposeSteps, NamesSteps, ApprovalSteps, AttendedSteps
             raise Stop("setup_already_running")
         try:
             self.recorded(adopt=not stop_attended)
-            self.stop_attended() if stop_attended else self.steps()
+            if stop_attended:
+                self.stop_attended()
+            else:
+                self.h.hold_updates()
+                self.steps()
         finally:
             self.end_session()
+            self.h.updates.release()
             os.close(lock)
 
     def recorded(self, adopt=True):

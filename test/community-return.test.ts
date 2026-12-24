@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, open, readdir, readFile, readlink, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, open, readdir, readFile, readlink, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -196,6 +196,7 @@ test("a copy is put on a fresh server, blocked until it is finished, with a new 
   const fresh = async (name: string) => {
     for (const path of ["state/maintenance", "state/data/db", "state/plans", "state/wizard", "state/service", "state/inputs", "keys", "setup/public"])
       await mkdir(at(name, path), { recursive: true, mode: 0o700 });
+    await chmod(at(name, "setup"), 0o755); // As setup makes it.
     return { opened: at("opened"), copySha256: "a".repeat(64), state: at(name, "state"), keys: at(name, "keys"), setup: at(name, "setup") };
   };
   const target = await fresh("new"), text = (path: string) => readFile(at("new", path), "utf8");
@@ -320,6 +321,7 @@ test("setup reads the accounts once, needs the old server's address, and permits
   db.close();
   for (const path of ["state/maintenance", "state/data", "state/plans", "state/wizard", "state/service", "keys", "setup/public"])
     await mkdir(at(path), { recursive: true, mode: 0o700 });
+  await chmod(at("setup"), 0o755); // As setup makes it.
   const input = { opened: at("opened"), copySha256: "a".repeat(64), state: at("state"), keys: at("keys"), setup: at("setup"),
     hostname, serverIpv4: "127.0.0.9", oldServer: "127.0.0.4" };
   const place = (changed: Partial<typeof input> = {}) =>

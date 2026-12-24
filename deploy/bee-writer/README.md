@@ -77,6 +77,8 @@ The node needs no xDAI and no xBZZ of its own. The payer buys the storage for it
 
 The site's container calls the writer by its public name but arrives from its Docker address. The site's Caddy gives only that one network, and only on the writer's name, the address that the proxy knows for the site. The token is still required. Caddy replaces any address that a caller claims in a header.
 
+The installer installs no packages, so it does not wait for Ubuntu's own updates. It writes `/etc/needrestart/conf.d/51-pirate-writer.conf`, on a server of its own as well, so an update does not restart a service of the writer during a Live.
+
 What happens to the writer:
 
 | Event | Result |
