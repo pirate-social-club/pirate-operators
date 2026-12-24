@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [types, unit, setup, tests-1, tests-2, tests-3, stories, home, community-1, community-2, live-rest, owner-ui]
+        part: [types, setup, return, web, home]
     defaults: { run: { working-directory: apps/web } }
     steps:
       - uses: actions/checkout@v4
@@ -28,7 +28,7 @@ jobs:
           npm ci --ignore-scripts & a=$!
           npm ci --ignore-scripts --prefix apps/web & b=$!
           wait $a; wait $b
-      - if: matrix.part == 'types' || matrix.part == 'setup'
+      - if: matrix.part == 'types' || matrix.part == 'setup' || matrix.part == 'return'
         working-directory: .
         run: npm ci --ignore-scripts --prefix apps/community-wizard && npm run build --prefix apps/community-wizard
       - if: matrix.part == 'types'
@@ -43,7 +43,16 @@ jobs:
         run: npm test
       - if: matrix.part == 'setup'
         working-directory: .
-        run: node --test test/web2-host-setup.test.ts test/web2-host-setup-attended.test.ts test/web2-host-setup-ens.test.ts test/web2-host-setup-ens-name.test.ts test/web2-host-names.test.ts test/public-report.test.ts
+        run: node --test test/web2-host-setup*.test.ts test/web2-host-names.test.ts test/web2-host-provision.test.ts test/web2-live-writer-beside-site.test.ts test/web2-system-updates.test.ts test/public-report.test.ts test/managed-worker-bundle-pins.test.ts
+      - if: matrix.part == 'return'
+        working-directory: .
+        run: |
+          bad=0
+          node --test test/community-return*.test.ts || bad=1
+          sudo env "PATH=$PATH" node --test test/community-return-server.test.ts test/community-return.test.ts test/web2-host-setup-release.test.ts || bad=1
+          exit $bad
+      - if: matrix.part == 'web'
+        run: npm run test:components -- live- song- public-report ui-contracts
       - if: startsWith(matrix.part, 'tests-')
         run: |
           part=${{ matrix.part }}

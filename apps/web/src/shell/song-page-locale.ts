@@ -1,4 +1,4 @@
-// A song's menu, and what an author reads on the page of their own song (English and Arabic).
+// A song's menu, what copying a link says, and what an author reads on the page of their own song (English and Arabic).
 import { liveStatusLocale } from "../live-status-locale.ts";
 import type { LocaleCode, MessageCatalog } from "../locale.ts";
 
@@ -6,6 +6,8 @@ const en = {
   noKaraoke: "Karaoke isn’t available for this song. Its words couldn’t be matched to the singing.",
   share: "Share",
   report: "Report",
+  linkCopied: "Link copied",
+  copyFailed: "Couldn’t copy the link.",
 } as const;
 type Key = keyof typeof en;
 
@@ -13,6 +15,8 @@ const ar: MessageCatalog<Key> = {
   noKaraoke: "الكاريوكي غير متاح لهذه الأغنية. تعذّرت مطابقة كلماتها مع الغناء.",
   share: "مشاركة",
   report: "إبلاغ",
+  linkCopied: "تم نسخ الرابط",
+  copyFailed: "تعذّر نسخ الرابط.\u200f",
 };
 
 export const songPageCatalog = (locale: LocaleCode): MessageCatalog<Key> =>

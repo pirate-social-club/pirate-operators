@@ -624,7 +624,7 @@ export function LivePaymentPage(props: {
         button: { label: "Try again", press } };
       case "earlier": return { mark: "recoverable", title: "An earlier payment may still arrive",
         detail: "Nothing is reserved. " + tryAfter(earlierUntil()), button: { label: "Try again", press } };
-      case "unknown": return { mark: "recoverable", title: "Couldn’t check for room", detail: "Nothing is reserved. Try again in a moment.",
+      case "unknown": return { mark: "recoverable", title: "Storage isn’t ready", detail: "Nothing is reserved. Try again in a few minutes.",
         button: { label: "Try again", press } };
       case "failed": return { mark: "uncertain", title: "Couldn’t reserve", detail: "Ask the host before trying again.",
         button: { label: "Try again", press } };

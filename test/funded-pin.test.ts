@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { Miniflare } from "miniflare";
+import { filebasePinLs } from "./fixtures/filebase-pin-ls.ts";
 import { preparePin } from "../packages/community/ipfs.ts";
 import { fundedPin } from "../packages/release/pin-operations.ts";
 
@@ -52,9 +53,7 @@ test("a lost pin-add response reconciles by the fixed root without another purch
         throw new Error("fixture lost response after add");
       }
       if (url.pathname === "/api/v0/pin/ls")
-        return Response.json({
-          Keys: retained ? { [cid]: { Type: "recursive" } } : {},
-        });
+        return filebasePinLs(url, retained ? [cid] : []);
       return available
         ? new Response(bytes)
         : new Response("unavailable", { status: 503 });

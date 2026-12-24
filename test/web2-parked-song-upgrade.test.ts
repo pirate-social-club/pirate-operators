@@ -52,6 +52,7 @@ import {
 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { foundry } from "viem/chains";
+import { filebasePinLs } from "./fixtures/filebase-pin-ls.ts";
 import {
   readPrivateJSON,
   signRecord,
@@ -705,12 +706,7 @@ async function createParkedFirstSongHarness(
       f.hosted.pins.set(intent.uri, bytes);
       return new Response(JSON.stringify({ Hash: intent.uri.slice(7) }));
     }
-    if (url.pathname === "/api/v0/pin/ls") {
-      const cid = url.searchParams.get("arg")!;
-      return Response.json({
-        Keys: pinRetained.has(cid) ? { [cid]: { Type: "recursive" } } : {},
-      });
-    }
+    if (url.pathname === "/api/v0/pin/ls") return filebasePinLs(url, pinRetained.keys());
     const cid = url.pathname.slice("/ipfs/".length);
     const bytes = pinRetained.get(cid) ?? f.hosted.pins.get(`ipfs://${cid}`);
     return bytes

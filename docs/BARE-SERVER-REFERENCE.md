@@ -124,7 +124,7 @@ Rewards uses three separate accounts.
 
 | Account | Profile field | Purpose |
 | --- | --- | --- |
-| Program wallet | `operatorWallet` | The only account that may sign in to `/operator/rewards`. It sends nothing. |
+| Program wallet | `operatorWallet` | The only account that may sign in to `/operator/rewards`. It sends nothing. No rule forbids the controller here, but nobody has tried that. |
 | Payout account | `payoutWallet` | Holds the prize money and pays winners. |
 | Drawing account | `drawingWallet` | Sends the opening and seal transaction of each drawing. The site holds its key. |
 
@@ -1504,7 +1504,7 @@ The guide builds these files with commands. The tables say what each field means
 | `caddy`, `ports` | A local copy of Caddy, and `front`, `inner` and `upstream` |
 | `hnsHostname` | One Handshake name of two labels that redirects to `hostname`. Leave it out if the owner enters it on [the names page](BARE-SERVER-GUIDE.md#choose-the-names). Needs `net.ipv4.ip_unprivileged_port_start` at 80 or lower, see [the low ports](BARE-SERVER-GUIDE.md#open-the-low-ports-for-a-handshake-name) |
 | `ensName`, `ensKey`, `ensRpcUrl` | The ENS name of the site. Setup makes and signs its page. Not together with `ensMirrorAdmissionFile`. See [ENS name](BARE-SERVER-GUIDE.md#ens-name) |
-| `reportUrl` | The `https` address of a page where visitors report a post, on a domain name and without `?` or `#`. Ask the community owner for it. Without it the site shows no Report. You can change it until setup shows the review. It is for new installations: an upgrade cannot add or change it yet |
+| `reportUrl` | The `https` address of a page where visitors report a post, on a domain name and without `?` or `#`. Ask the community owner for it. Without it the site shows no Report. You can change it until setup shows the review. Once the owner has signed the plan it is fixed: no upgrade can add, change or remove it. So name a page that the owner controls and can keep at that address |
 | `ensMirrorAdmissionFile` | Path of the host-signed ENS mirror admission, a private file of the service account. Needs `mirrors` in `services.json`, 1 to 16 CIDs with the `rootCid` of the admission |
 
 The commitment covers the exact bytes of the admission. A fault in the redirect or in the admission at a later start switches off only that name. The journal says `hns_redirect_disabled` or `ens_mirror_disabled` with a reason, the host inspection shows the same under `names`, and the site itself still starts. `ingress_port_in_use` in the journal means that another program holds port 80 or 443.

@@ -299,6 +299,8 @@ export async function serveAccounts(page: Page) {
       if (path === "/api/study/lessons") {
         if (request.method() === "GET")
           return json(mine.at(-1)?.lesson ?? null);
+        if (request.postDataJSON()?.resume === true && mine.at(-1)?.lesson.status === "active")
+          return json(mine.at(-1)!.lesson);
         counts.starts++;
         const lesson = lessonAt("Hold me close", 0);
         owned.set(lesson.lessonId, { owner: cookie, lesson });

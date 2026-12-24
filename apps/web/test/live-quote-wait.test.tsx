@@ -359,14 +359,14 @@ test("a server that cannot say whether it has room says so, and takes nothing un
   const silent: Reply = [503, { error: "live_disk_unknown" }];
   let ui = start(sponsor(invitation), { [reservePath]: [silent, [200, { reserved: true }]] });
   await ui.click("Reserve");
-  expect(ui.text()).toMatch(/Couldn’t check for room.*Nothing is reserved\. Try again in a moment/);
+  expect(ui.text()).toMatch(/Storage isn’t ready.*Nothing is reserved\. Try again in a few minutes/);
   await ui.click("Try again");
   await appears(() => location.hash === payment, "the page goes on to the price");
   unmount();
   vi.useRealTimers();
   const script: Record<string, Reply[]> = { [reviewPath]: [silent] };
   ui = start(sponsor(payment), script);
-  await appears(() => /Couldn’t check for room/.test(ui.text()), "the refusal");
+  await appears(() => /Storage isn’t ready/.test(ui.text()), "the refusal");
   expect(ui.text()).toMatch(/Don’t pay yet/);
   expect(ui.button("Pay")).toBeUndefined();
   expect(ui.button("Try again")).toBeTruthy();

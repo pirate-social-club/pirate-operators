@@ -1,6 +1,6 @@
 # Timed install with one start
 
-The commands for one measured install, from an empty server to the open site. The [bare server guide](../BARE-SERVER-GUIDE.md) explains each step, its file formats and what to do when it stops. The release must contain `harness/launch-setup.ts`. This page has not been run on a server yet. The numbers in the marks are those of the table of the recorded install, so the two can be compared.
+The commands for one measured install, from an empty server to the open site. The [bare server guide](../BARE-SERVER-GUIDE.md) explains each step, its file formats and what to do when it stops. The release must contain `harness/launch-setup.ts`. Its commands have completed two installs on a test server. Whether the page was followed word for word is not recorded. The numbers in the marks are those of the table of the recorded install, so the two can be compared.
 
 There are two shells, the operator’s and the administrator’s. The owner uses one browser tab. A mark is set before and after each step. A step that stops gets no `end` mark. Write down why, and mark it again when it passes.
 
@@ -81,9 +81,11 @@ mark 08-registration-service end
 
 This part can run beside the operator’s contracts. Copy the six release files, `choices.json`, `services.json` and `recognition-binding.json` to the server. `SHIPMENT_FILES` is the folder with the release files.
 
+Set `HALF_UPLOAD_KBPS` to about half of your upload speed in KB per second, so that the copy does not slow the chain requests.
+
 ```sh
 mark 05-copy start   # in the operator shell
-rsync --partial -rp --chmod=D700,F600 "$SHIPMENT_FILES/" "$ADMIN:shipment/"
+rsync --partial --compress --bwlimit="$HALF_UPLOAD_KBPS" -rp --chmod=D700,F600 "$SHIPMENT_FILES/" "$ADMIN:shipment/"
 rsync -p --chmod=F600 choices.json services.json recognition-binding.json "$ADMIN:"
 mark 05-copy end
 ```

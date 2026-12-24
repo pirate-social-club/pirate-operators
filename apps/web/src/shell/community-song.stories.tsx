@@ -317,7 +317,7 @@ export const Visitor: Story = {
     const dialog = await within(document.body).findByRole("dialog", { name: "Signing in…" });
     await expect(dialog).toBeVisible();
     // Joining goes on to the check, which can be left.
-    await within(document.body).findByText("Prove you're human", {}, { timeout: 5000 });
+    await within(document.body).findByText("Prove you’re human", {}, { timeout: 5000 });
     await userEvent.keyboard("{Escape}");
     await waitFor(() => expect(within(document.body).queryByRole("dialog")).toBeNull());
   },
@@ -329,7 +329,7 @@ export const JoinCheck: Story = {
   play: async ({ canvasElement }) => {
     await userEvent.click(within(canvasElement).getByRole("button", { name: "Join to comment" }));
     const dialog = await within(document.body).findByRole("dialog");
-    await expect(within(dialog).getByText("Prove you're human")).toBeVisible();
+    await expect(within(dialog).getByText("Prove you’re human")).toBeVisible();
   },
 };
 

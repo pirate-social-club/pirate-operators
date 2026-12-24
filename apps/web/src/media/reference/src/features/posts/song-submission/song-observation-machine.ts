@@ -28,6 +28,8 @@ export interface SongObservationContext {
   readonly view: SongSubmissionView;
   /** Consecutive reads that did not return a state. */
   readonly failures: number;
+  /** Asked to read while a read was running. If that one goes unanswered, the next follows at once. */
+  readonly again: boolean;
   readonly startHeld: boolean;
   readonly originalLink: string;
   readonly originalRetry: boolean;
@@ -138,6 +140,7 @@ export function createSongObservationMachine(
     context: ({ input }) => ({
       view: input.view,
       failures: 0,
+      again: false,
       startHeld: input.held === true,
       originalLink: "",
       originalRetry: false,
@@ -195,14 +198,8 @@ export function createSongObservationMachine(
         },
       },
       reading: {
-        after: {
-          requestTimeout: {
-            target: "waiting",
-            actions: assign({
-              failures: ({ context }) => context.failures + 1,
-            }),
-          },
-        },
+        entry: assign({ again: false }),
+        after: { requestTimeout: { target: "unanswered" } },
         invoke: {
           src: "read",
           onDone: [
@@ -214,21 +211,13 @@ export function createSongObservationMachine(
                 failures: 0,
               }),
             },
-            {
-              target: "waiting",
-              actions: assign({
-                failures: ({ context }) => context.failures + 1,
-              }),
-            },
+            { target: "unanswered" },
           ],
-          onError: {
-            target: "waiting",
-            actions: assign({
-              failures: ({ context }) => context.failures + 1,
-            }),
-          },
+          onError: { target: "unanswered" },
         },
         on: {
+          // The connection can come back while a read from before is still failing.
+          CHECK: { actions: assign({ again: true }) },
           PAUSE: { target: "held" },
           RETRY_ORIGINAL: {
             guard: () =>
@@ -256,6 +245,13 @@ export function createSongObservationMachine(
             target: "rerunning",
           },
         },
+      },
+      unanswered: {
+        entry: assign({ failures: ({ context }) => context.failures + 1 }),
+        always: [
+          { guard: ({ context }) => context.again, target: "reading" },
+          { target: "waiting" },
+        ],
       },
       waitingForAuthor: {
         // Nothing moves until the author acts, but the server can still end

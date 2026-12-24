@@ -1980,10 +1980,14 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   // chooses it from New post; one who cannot gets it straight away. Once up,
   // only closing it, leaving the page or a changed session takes it down.
   const [liveChosen, setLiveChosen] = createSignal(false);
+  /** What the host typed for a live, while they look at another kind of post. */
+  const [liveTitle, setLiveTitle] = createSignal<{ authorId: string; text: string }>();
   createEffect(
     () => view() === "publish",
     (publishing) => {
-      if (!publishing) setLiveChosen(false);
+      if (publishing) return;
+      setLiveChosen(false);
+      setLiveTitle(undefined);
     },
   );
   const broadcast = createMemo<{ host: HostSession; chosen: boolean } | null>((prior) => {
@@ -2048,6 +2052,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     setLiveChosen(true);
   };
   const closeBroadcast = () => {
+    setLiveTitle(undefined);
     // Back to New post for a host who came from it and can still post there.
     if (broadcast()?.chosen && canOpenComposer()) setLiveChosen(false);
     else navigateInApp("/#/community");
@@ -3274,6 +3279,10 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                       host={host}
                       onClose={closeBroadcast}
                       kinds={liveKinds}
+                      typedTitle={{
+                        read: () => (liveTitle()?.authorId === host.authorId ? liveTitle()!.text : ""),
+                        keep: (text) => setLiveTitle({ authorId: host.authorId, text }),
+                      }}
                       signIn={() => void startFreshSignIn()}
                       csrf={() => session()?.csrf ?? ""}
                     />

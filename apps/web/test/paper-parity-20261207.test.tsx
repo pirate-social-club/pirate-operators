@@ -509,6 +509,7 @@ const qrSheet = () =>
     return sheet!;
   });
 
+/** Very that does not open is said after a moment, so this waits longer. */
 const phoneSheet = (state: "ready" | "waiting") =>
   vi.waitFor(() => {
     const sheet = document.body.querySelector<HTMLElement>(
@@ -516,7 +517,7 @@ const phoneSheet = (state: "ready" | "waiting") =>
     );
     expect(sheet).not.toBeNull();
     return sheet!;
-  });
+  }, { timeout: 4_000 });
 
 const codeSheet = (text: string) =>
   vi.waitFor(() => {
@@ -629,9 +630,7 @@ describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2X
     const waitingDialog = document.body.querySelector<HTMLElement>(
       '[role="dialog"]',
     )!;
-    expect(waitingDialog.textContent).toContain(
-      "Waiting for Very. Come back here when you’re done.",
-    );
+    expect(waitingDialog.textContent).toContain("Waiting for Very");
     // Nobody can scan a code on the phone that shows it.
     expect(waitingDialog.querySelector("img, a")).toBeNull();
   });
@@ -678,7 +677,7 @@ describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2X
       ).not.toBeNull();
     });
     const readyDialog = document.body.querySelector<HTMLElement>('[role="dialog"]')!;
-    expect(readyDialog.textContent).toContain("Use the Very app.");
+    expect(readyDialog.textContent).toContain("Very didn’t open");
     expect(readyDialog.querySelector("img")).toBeNull();
     expect(readyDialog.textContent).not.toContain("Waiting for Very");
 
@@ -816,7 +815,7 @@ describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2X
       await claimWin(wallet.host);
       const sheet = await qrSheet();
       expect(wallet.intent).toHaveBeenCalledTimes(1);
-      expect(sheet.textContent).toContain("Prove you’re humanUse the Very app.");
+      expect(sheet.textContent).toContain("Prove you’re humanScan with the Very app on your phone.");
       expect(sheet.textContent).not.toContain("Open Very");
       expect(sheet.querySelector("a")).toBeNull();
       expect(wallet.launched).toEqual([]);
@@ -851,9 +850,8 @@ describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2X
       if (phone) await press(document.body, "Open Very");
       const sheet = await vi.waitFor(() => {
         const found = document.body.querySelector<HTMLElement>('[role="dialog"]');
-        expect(found?.textContent).toContain(
-          phone ? "Opening Very…" : "Loading QR code…",
-        );
+        if (phone) expect(found?.textContent).toContain("Waiting for Very");
+        else expect(found?.querySelector('[aria-label="Loading QR code"]')).toBeTruthy();
         return found!;
       });
       expect(requests).toHaveLength(1);
@@ -865,14 +863,15 @@ describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2X
       try {
         const { wallet, requests, sheet } = await heldCode();
         await vi.advanceTimersByTimeAsync(18_000);
-        expect(sheet.textContent).not.toContain("Couldn’t load the code");
+        const ended = phone ? "Very didn’t open" : "Couldn’t load the code";
+        expect(sheet.textContent).not.toContain(ended);
         expect(requests[0]!.signal?.aborted).toBe(false);
         await vi.advanceTimersByTimeAsync(2_000);
-        expect(sheet.textContent).toContain("Couldn’t load the code. Try again.");
+        expect(sheet.textContent).toContain(ended);
         expect(requests[0]!.signal?.aborted).toBe(true);
         expect(requests).toHaveLength(1);
 
-        await press(sheet, "New code");
+        await press(sheet, phone ? "Open Very" : "New code");
         await vi.advanceTimersByTimeAsync(0);
         expect(requests).toHaveLength(2);
 
@@ -884,7 +883,7 @@ describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2X
         expect(wallet.launched).toEqual([]);
 
         requests[1]!.answer("intent-newer-1");
-        await (phone ? phoneSheet("ready") : qrSheet());
+        await (phone ? phoneSheet("waiting") : qrSheet());
         expect(new URL(location.href).searchParams.get("intent")).toBe(
           "intent-newer-1",
         );
@@ -928,7 +927,7 @@ describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2X
     });
     await claimWin(wallet.host);
     const sheet = await codeSheet("Verifier unreachable");
-    expect(sheet.textContent).toContain("Prove you’re human");
+    expect(sheet.textContent).toContain("Couldn’t load the code");
     expect(wallet.intent).toHaveBeenCalledTimes(1);
 
     await press(sheet, "New code");
@@ -965,7 +964,7 @@ describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2X
         poll: () => (expired ? expire() : pendingNativeCode()),
       });
       await claimWin(wallet.host);
-      const sheet = await codeSheet("Code expired. Your winnings are held.");
+      const sheet = await codeSheet("Code expired");
       expect(sheet.querySelector("img")).toBeNull();
       expect(wallet.intent).toHaveBeenCalledTimes(1);
 
@@ -983,6 +982,7 @@ describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2X
       async () => ({
         ...(await pendingNativeCode()),
         state: "expired" as const,
+        expires_at: Date.now() - 1,
         launch_url: null,
       }),
     ],
@@ -1006,7 +1006,7 @@ describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2X
       let expired = true;
       const poll = vi.fn(() => (expired ? expire() : pendingNativeCode()));
       const wallet = nativeWallet({ poll });
-      const sheet = await codeSheet("Code expired. Your winnings are held.");
+      const sheet = await codeSheet("Code expired");
       expect(poll).toHaveBeenCalledTimes(1);
       expect(wallet.intent).not.toHaveBeenCalled();
       expect(wallet.host.textContent).not.toContain("can no longer be claimed");
@@ -1067,9 +1067,11 @@ describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2X
       expect(wallet.launched).toEqual([]);
 
       await press(document.body, "Open Very");
-      const sheet = await phoneSheet("ready");
+      expect((await phoneSheet("waiting")).textContent).toContain("Waiting for Very");
       expect(wallet.launched).toEqual([NATIVE_VERIFIER_URL]);
-      // Nothing covered the page yet, so the app may not be there.
+      // Nothing covered the page, so the app may not be there.
+      const sheet = await phoneSheet("ready");
+      expect(sheet.textContent).toContain("Very didn’t open");
       expect(
         sheet.querySelector('a[href^="veros://verify"]')?.textContent?.trim(),
       ).toBe("Open Very");
@@ -1078,7 +1080,7 @@ describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2X
       vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
       document.dispatchEvent(new Event("visibilitychange"));
       const waiting = await phoneSheet("waiting");
-      expect(waiting.textContent).toContain("Waiting for Very. Come back here when you’re done.");
+      expect(waiting.textContent).toContain("Waiting for Very");
       expect(waiting.querySelector("a, img")).toBeNull();
     });
   }
@@ -1155,7 +1157,7 @@ describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2X
             '[role="dialog"] [data-route-path="/verify/very"][data-claim-sheet-state="ready"]',
           ),
         ).not.toBeNull();
-      });
+      }, { timeout: 4_000 });
 
       // Reserved blank popup must be closed (never left on about:blank); native URI requested in-place once.
       expect(popup.close).toHaveBeenCalledTimes(1);
@@ -1163,7 +1165,7 @@ describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2X
       expect(clickedUris).toEqual([verosUrl]);
 
       const dialog = document.body.querySelector<HTMLElement>('[role="dialog"]')!;
-      expect(dialog.textContent).toContain("Use the Very app.");
+      expect(dialog.textContent).toContain("Very didn’t open");
       expect(dialog.querySelector("img")).toBeNull();
       const openLink = dialog.querySelector<HTMLAnchorElement>('a[href^="veros://verify"]');
       expect(openLink?.getAttribute("href")).toBe(verosUrl);

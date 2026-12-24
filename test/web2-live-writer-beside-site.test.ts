@@ -10,6 +10,7 @@
 // 8. A full writer disk is not told, or another site's or an old report counts.
 // 9. A payment is taken while the writer beside the site is silent or cannot take an upload.
 // 10. A site without a writer on its server is refused for want of a report.
+// 11. The operator never hears that nobody can pay for a Live, or hears for ever.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -24,6 +25,8 @@ import { promisify } from "node:util";
 import { publicIngressFrom, renderPublicIngress, startPublicIngress } from "../deploy/linux/public-ingress.ts";
 import { communityPinSocket } from "../deploy/linux/community-release-path.ts";
 import { listenCommunityRelease } from "../deploy/linux/community-release-socket.ts";
+import { requireLiveWriter } from "../services/community-live.ts";
+import { ScheduledJobs } from "../services/scheduled-jobs.ts";
 import { WRITER_PORT } from "../deploy/linux/writer-ingress.ts";
 import { readMediaDisk } from "../packages/community-media/room.ts";
 import { socketFetch } from "./fixtures/community-pin-socket.ts";
@@ -206,8 +209,19 @@ test("the writer beside the site must say that it can take a Live, and one that 
     const key = join(await folder(t), "readback");
     const listener = await listenCommunityRelease(key, origin, async () => new Response(null, { status: 503 }), undefined, base, beside, file);
     t.after(() => listener.close());
+    const host = { fetch: (request: Request) => socketFetch(communityPinSocket(key), request) };
+    let clock = 0;
+    const jobs = new ScheduledJobs(() => clock, () => {});
+    const heard = async () => {
+      for (let minute = 0; minute < 2; minute++) {
+        clock += 60_000;
+        await jobs.run("live_storage", () => requireLiveWriter({ COMMUNITY_PIN_SERVICE: host }, origin), () => ({ quick: 0, longestMs: 60_000 }));
+      }
+      return jobs.failing().length > 0;
+    };
     return async () => {
-      const disk = await readMediaDisk({ fetch: request => socketFetch(communityPinSocket(key), request) }, origin);
+      const disk = await readMediaDisk(host, origin);
+      assert.equal(await heard(), disk?.writerUnknown === true);
       // The room of the site's own disk is told whatever the writer says. The start of a paid Live needs it.
       assert.equal(typeof disk?.bytes, "number");
       return disk?.writerFull ? "full" : disk?.writerUnknown ? "unknown" : "room";

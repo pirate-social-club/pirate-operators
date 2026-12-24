@@ -105,7 +105,6 @@ describe("Item 2 Paper and copy parity fixes", () => {
         }}
         verifierOpened={false}
         qr=""
-        notice=""
         busy={false}
         retrying={false}
         onCheck={() => {}}

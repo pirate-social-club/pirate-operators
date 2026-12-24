@@ -66,13 +66,14 @@ const summarizeDelay = (samples: ViewerSample[], endAtMs?: number) => {
       && trendMsPerMinute !== null && trendCovered >= passBar.trendWindowMs * 0.9 && trendMsPerMinute <= passBar.maxTrendMsPerMinute,
   };
 };
-/** While live, the close mark asks first. After a failed End, the button is on the page. */
+/** End live asks first, except to try again an end that was chosen before. */
 const endLive = async (page: Page) => {
   const end = page.getByRole("button", { name: "End live", exact: true });
-  const close = page.getByRole("button", { name: "Close live setup" });
-  await expect(close).toBeEnabled();
-  if (!(await end.count())) await close.click();
+  // While an end is under way there is none, and then the heading says how it went.
+  await expect(end).toBeVisible();
+  const again = await page.getByRole("heading", { name: /^Couldn’t (end live|confirm the end)$/ }).count();
   await end.click();
+  if (!again) await page.getByRole("dialog", { name: "End live?" }).getByRole("button", { name: "End live", exact: true }).click();
 };
 const writeReceipt = async (path: string, receipt: Record<string, unknown>) => {
   try {
@@ -1305,7 +1306,7 @@ test("after the browser's AAC encoder fails, the next live in the same page uses
     await page.goto(origin);
     await goLive(page, "No sound comes out");
     await expect(page.getByRole("heading", { name: "Live stopped" })).toBeVisible({ timeout: 15_000 });
-    await page.getByRole("button", { name: "End live", exact: true }).click();
+    await endLive(page);
     await expect(page.getByRole("heading", { name: "Live ended" })).toBeVisible({ timeout: 25_000 });
     await page.getByRole("button", { name: "Close", exact: true }).click();
     await page.goto(origin + "/#/community");

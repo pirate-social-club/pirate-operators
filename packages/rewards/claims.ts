@@ -421,6 +421,8 @@ export class RewardClaims {
               b.subject_hash !== subjectHash ||
               b.wallet !== principal.wallet,
           );
+          // A refused scan closes only itself: it links nothing and the prizes stay
+          // unclaimed until their last day, so the winner can scan again.
           const state = conflict
             ? ("subject_conflict" as const)
             : ("verified" as const);
@@ -447,24 +449,6 @@ export class RewardClaims {
                 state,
                 id,
               ),
-              ...(conflict
-                ? [
-                    this.store.statement(
-                      `UPDATE reward_credits SET claim_state='subject_conflict'
-                       WHERE program_id=? AND account_id=? AND claim_state='unclaimed'
-                         AND EXISTS (
-                           SELECT 1 FROM reward_offers o
-                           WHERE o.program_id=reward_credits.program_id
-                             AND o.offer_id=reward_credits.offer_id
-                             AND (o.${this.store.claimStartColumn} IS NULL OR o.${this.store.claimStartColumn} + ? > ?)
-                         )`,
-                      this.store.program,
-                      principal.accountId,
-                      REWARD_CLAIM_EXPIRY_MS,
-                      at,
-                    ),
-                  ]
-                : []),
             ],
           };
         });
