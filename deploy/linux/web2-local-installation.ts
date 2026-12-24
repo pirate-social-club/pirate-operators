@@ -4,7 +4,7 @@ import { connect } from "node:net";
 import { recordedLifetime } from "./container-lifetime.ts";
 import { checkRegisteredInstallApproval } from "./web2-installation-reselection.ts";
 import { finishCommunityReturn } from "./community-return-finish.ts";
-import type { ReturnMigrationPlan } from "./community-return-plan.ts";
+import { returnPermitted, type ReturnMigrationPlan } from "./community-return-plan.ts";
 import { dirname, join } from "node:path";
 import { open, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
@@ -891,8 +891,11 @@ export async function createWeb2Installation(
     const initialSetup = chain.initialSetup === true && first &&
       await untilStopped(pendingWeb2Setup(chain.client, originalPlan ?? null));
     if (selected.privatePracticeTemplate) {
-      if (originalPlan) {
-        const signedPrivatePractice =
+      if (originalPlan || await returnPermitted(selected.planDirectory, selected.trust, {
+        installationId: release.graph.installationId, durableScope: release.graph.durableScope,
+        communityId: draft.enrollment.communityId, hostFingerprint: selected.hostFingerprint,
+      })) {
+        const signedPrivatePractice = originalPlan &&
           await readSignedPrivatePracticeActivation(originalPlan);
         if (signedPrivatePractice) {
           effectiveChain = ownWeb2ChainAuthority({
@@ -1342,7 +1345,9 @@ export async function createWeb2Installation(
   async function finishReturn(record: SignedRecord<Web2InstallPlan>, body: Web2InstallPlan, current: () => Promise<HostCheck>) {
     const finished = await finishCommunityReturn({
       maintenance: selected.target.maintenanceDirectory, plans: selected.planDirectory, hostFingerprint: selected.hostFingerprint,
-      stores: { database: release.graph.stateRoots.database!, telegram: release.graph.stateRoots.telegram, operator: release.graph.stateRoots.operator },
+      stores: { database: release.graph.stateRoots.database!, telegram: release.graph.stateRoots.telegram,
+        // The signed release names no store of a practice that is switched on later.
+        operator: release.graph.stateRoots.operator ?? selected.privatePracticeTemplate?.learning?.karaokeOperator?.stateRoot },
       plan: nativeCanonical({ schema: "pirate.web2-native-application-original/1", record,
         release: selected.applicationRelease, trust: selected.trust, durableScope: release.graph.durableScope }),
       // verifyInstalledRelease compared this file with the signed release.

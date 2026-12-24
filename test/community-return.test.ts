@@ -184,7 +184,12 @@ test("a copy is put on a fresh server, blocked until it is finished, with a new 
     "state/data/readiness/web2-initialize-receipt.json": "{}", "keys/signed/bootstrap.json": "{}", "setup/public/layout.json": "{}",
   };
   const saved = { schema: "pirate.web2-host-identities/1", hostname: "community.example", swarmTokenSha256: "0".repeat(64) };
-  for (const [path, text] of Object.entries({ ...back, ...old, "state/wizard/web2-wizard-original.json": JSON.stringify(journal),
+  // Study, Karaoke and Dance were on. The signed activation names the lost machine's plan.
+  const activation = { schema: "pirate.web2-activation-sidecar/1", learningRecords: "0x1", transactionHash: "0x2" };
+  Object.assign(old, { "state/admission/web2-private-practice-activation.json": "{}" });
+  for (const [path, text] of Object.entries({ ...back, ...old,
+    "state/wizard/web2-activation-sidecar.json": JSON.stringify({ ...activation, confirmedOnChain: true, activationPending: false, live: true }),
+    "state/wizard/web2-wizard-original.json": JSON.stringify(journal),
     "setup/public/identities.json": JSON.stringify(saved) })) await put(at("opened", path), text);
   const fresh = async (name: string) => {
     for (const path of ["state/maintenance", "state/data/db", "state/plans", "state/wizard", "state/service", "state/inputs", "keys", "setup/public"])
@@ -234,6 +239,8 @@ test("a copy is put on a fresh server, blocked until it is finished, with a new 
   }
   assert.deepEqual(JSON.parse(await text("state/wizard/web2-wizard-original.json")), { ...journal, revision: 5, phase: "registered",
     pending: null, installDraft: null, installPlan: null, installationCommitment: null, observation: null });
+  assert.deepEqual(JSON.parse(await text("state/wizard/web2-activation-sidecar.json")),
+    { ...activation, confirmedOnChain: false, activationPending: true, live: false });
   const made = await text("state/inputs/swarm-auth.txt");
   assert.match(made, /^[a-f0-9]{64}$/);
   if (token !== undefined) assert.equal(made, token);

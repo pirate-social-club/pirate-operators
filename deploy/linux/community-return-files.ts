@@ -16,7 +16,7 @@ const BACK: Record<CopyRoot, RegExp[]> = {
     /^data\/objects\/([\w.-]+\/)*[\w.-]+$/,
     /^inputs\/((publisher|operator|live-feed|drawing)\.hex|readback\.key|server\.(key|crt)|upstream-ca\.crt)$/,
     /^service\/service-secrets\/managed-inputs\.json$/,
-    /^wizard\/web2-(wizard-(original|initialized)|signing-(selection|initialized|accepted|sidecar))\.json$/,
+    /^wizard\/web2-(wizard-(original|initialized)|signing-(selection|initialized|accepted|sidecar)|activation-sidecar)\.json$/,
     /^wizard\/ens-mirror\/web2-ens-mirror-original\.json$/,
     /^wizard\/telegram-bot\/state\.json$/,
   ],
@@ -32,7 +32,8 @@ const BACK: Record<CopyRoot, RegExp[]> = {
 /** A publishing renewal changed the keys and records of these sites in ways that
  * a return does not follow yet. */
 const RENEWED = /^(wizard\/web2-renewal-[a-z0-9-]+\.json|plans\/web2-renewal-(promotion|cutover)\.json|plans\/renewal-archives\/.+|service\/service-secrets\/managed-inputs\.json\.renewal)$/;
-const IDENTITIES = "public/identities.json", JOURNAL = "wizard/web2-wizard-original.json", READY = /^data\/readiness\//;
+const IDENTITIES = "public/identities.json", JOURNAL = "wizard/web2-wizard-original.json",
+  ACTIVATION = "wizard/web2-activation-sidecar.json", READY = /^data\/readiness\//;
 const TOKEN = "inputs/swarm-auth.txt";
 
 export const comesBack = (root: CopyRoot, path: string) =>
@@ -47,6 +48,14 @@ export function returnedJournal(raw: string): Journal {
   "community_return_not_registered");
   return { ...journal, revision: journal.revision + 1, phase: "registered", pending: null, installDraft: null,
     installPlan: null, installationCommitment: null, observation: null, installationReselection: null };
+}
+
+/** What the owner approved for Study, Karaoke and Dance. The host signed it for
+ * the lost machine's plan, so the Wizard confirms it on the chain again. */
+export function returnedActivation(raw: string) {
+  const saved = JSON.parse(raw) as { schema: string; transactionHash: string | null };
+  assert(saved.schema === "pirate.web2-activation-sidecar/1", "community_return_activation_invalid");
+  return { ...saved, live: false, ...(saved.transactionHash === null ? {} : { confirmedOnChain: false, activationPending: true }) };
 }
 
 async function files(root: string, folder = root): Promise<string[]> {
@@ -139,7 +148,9 @@ export async function placeCommunityReturn(input: {
       continue;
     }
     const target = join(input[root], path);
-    await write(target, root === "state" && path === JOURNAL ? { text: JSON.stringify(journal) } : { file: from });
+    await write(target, root === "state" && path === JOURNAL ? { text: JSON.stringify(journal) }
+      : root === "state" && path === ACTIVATION ? { text: JSON.stringify(returnedActivation(await readFile(from, "utf8"))) }
+      : { file: from });
     written[root].push(target);
     count++;
   }

@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import type { D1Database } from "@cloudflare/workers-types";
 import { nativeCanonical, nativeDigest } from "../../packages/community/native-business-binding.ts";
 import { web2NativeOriginal, type Web2NativeOriginal } from "../../packages/community/web2-native-business-binding.ts";
-import { canonicalPublicKeyIdentity, verifyRecord, type SignedRecord } from "./installed-records.ts";
+import { join } from "node:path";
+import { canonicalPublicKeyIdentity, readPrivateJSON, verifyRecord, type SignedRecord, type TrustAnchor } from "./installed-records.ts";
 import { selectWeb2PrivateDance, validateWeb2SchemaPlan, type Web2SchemaPlan } from "./web2-initialization.ts";
 
 /** Allows one copy to come back on one machine. The community issuer signs it.
@@ -18,6 +19,20 @@ export interface CommunityReturn {
   originalDigest: string;
   /** The new machine. The record is worth nothing on another one. */
   hostFingerprint: string;
+}
+/** Whether this machine is the one that takes this community back. Such a site
+ * can have Study, Karaoke and Dance on the chain before its first plan. Throws
+ * on a record that the community's issuer did not sign. */
+export async function returnPermitted(plans: string, trust: TrustAnchor,
+  site: Pick<CommunityReturn, "installationId" | "durableScope" | "communityId" | "hostFingerprint">) {
+  const permit = await readPrivateJSON<SignedRecord<CommunityReturn>>(join(plans, "web2-return.json")).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return undefined;
+    throw error;
+  });
+  if (!permit) return false;
+  const body = verifyRecord(permit, trust);
+  return body.schema === "pirate.web2-community-return/1" && body.installationId === site.installationId &&
+    body.durableScope === site.durableScope && body.communityId === site.communityId && body.hostFingerprint === site.hostFingerprint;
 }
 export interface ReturnMigrationPlan {
   releaseSha256: string;
