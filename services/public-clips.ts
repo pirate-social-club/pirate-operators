@@ -65,8 +65,13 @@ const keys = (communityId: string) => ({
 });
 const firstRows = (repository: MediaRepository, limit: number, author?: string) =>
   author ? repository.authorFeed(author, limit) : repository.feed(limit);
+/** The clip's row without the note that its local copy is deleted. The note says
+ * nothing about the video, so what was proved or saved before it still fits. */
+export function withoutTrimNote({ renditionTrimmed: _, ...record }: MediaRecord) {
+  return record;
+}
 const same = (known: Refused | undefined, record: MediaRecord, songs: string) =>
-  known !== undefined && known.songs === songs && known.record === canonical(record);
+  known !== undefined && known.songs === songs && known.record === canonical(withoutTrimNote(record));
 
 /** Of these rows, the ones the chain has proved exactly as they are now, with
  * the proofs that may still be served. */
@@ -96,7 +101,7 @@ export function openClips(
   const key = keys(config.communityId),
     verifiedAt = at - OPENED_AGE_MS;
   for (const { record, proof } of clips) {
-    const known: Refused = { config, record: canonical(record), songs, opened: true };
+    const known: Refused = { config, record: canonical(withoutTrimNote(record)), songs, opened: true };
     if (proof) store.put(key.clip(record.id), { ...known, ...proof }, verifiedAt);
     else store.put(key.refused(record.id), known, verifiedAt);
   }
@@ -202,7 +207,7 @@ async function provePage(
       // than that one lasts, and this page is not kept without it.
       if (!settled || answers.some((answer) => answer.refused === false)) check.incomplete();
       for (const { record, clip, refused } of answers) {
-        const known: Refused = { config, record: canonical(record), songs };
+        const known: Refused = { config, record: canonical(withoutTrimNote(record)), songs };
         if (clip) {
           own.set(record.id, { ...known, ...clip });
           if (settled) store.put(key.clip(record.id), { ...known, ...clip }, check.startedAt);
@@ -241,7 +246,7 @@ export async function publicClip(
           );
           return () => {
             if (!settled) check.incomplete();
-            return { config, record: canonical(value.record), songs, ...value.clip };
+            return { config, record: canonical(withoutTrimNote(value.record)), songs, ...value.clip };
           };
         }),
       input.background,

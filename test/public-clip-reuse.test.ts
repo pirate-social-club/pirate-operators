@@ -5,9 +5,13 @@
 // kept list does not show at once, and private media reaching the shared store.
 import assert from "node:assert/strict";
 import test from "node:test";
+import { MediaRepository } from "../packages/community-media/repository.ts";
+import { PUBLIC_RETENTION_MS } from "../packages/community-media/validation.ts";
+import { CommunityMedia, type CommunityMediaPorts } from "../services/community-media.ts";
 import { chainUnreachable } from "../services/public-chain-watch.ts";
 import { PublicResultStore } from "../services/public-result-store.ts";
 import { publishedClips } from "./fixtures/published-clips.ts";
+import { web2Publisher } from "./fixtures/web2-first-song-chain.ts";
 
 /** Says which keys a request looked at or filled. */
 class RecordingStore extends PublicResultStore {
@@ -178,6 +182,85 @@ test("public clips are reused, refreshed and withdrawn as agreed", { timeout: 24
     assert.notEqual((await play(second)).status, 200);
     assert.deepEqual(listed((await feed()).text), []);
   });
+});
+
+// Ways to fail: the note that the local copy is deleted makes the clip another one,
+// so a play under way is refused, or the next feed leaves the clip out or asks the
+// chain again.
+test("a play under way and the next feed outlast the deletion of the local copy", { timeout: 240_000 }, async (t) => {
+  const { f, ids } = await publishedClips(1);
+  t.after(f.close);
+  const { env, db } = f.application,
+    config = f.application.configuration(),
+    id = ids[0]!,
+    repository = new MediaRepository(db, config.communityId),
+    media = env.MEDIA;
+  await db
+    .prepare("UPDATE community_media SET body=json_set(body,'$.readyAt',?) WHERE id=?")
+    .bind(Date.now() - PUBLIC_RETENTION_MS, id)
+    .run();
+  const { renditionKey, videoPost } = await repository.get(id),
+    file = new Uint8Array(await (await media.get(renditionKey!))!.arrayBuffer());
+  f.chain.contents.set(videoPost!.video.uri.slice(7), file);
+  const ask = async (path: string, headers: Record<string, string> = {}) => {
+    const start = f.chain.rpcMethods.length,
+      response = await f.application.fetch(path, { headers }),
+      text = await response.text();
+    return { status: response.status, text, chainReads: f.chain.rpcMethods.length - start };
+  };
+  assert.equal((await ask("/api/media/feed")).status, 200); // Bring the song index up to the chain first.
+  const refreshes: Promise<unknown>[] = [];
+  env.PUBLIC_RESULTS = new PublicResultStore({ now: Date.now, unreachable: chainUnreachable, places: { playback: 8, clips: 2 } });
+  env.LIVE_WAIT_UNTIL = (work) => { refreshes.push(work); };
+  await ask("/api/media/feed");
+  await Promise.all(refreshes);
+  const listed = await ask("/api/media/feed");
+  assert.deepEqual([listed.status, listed.chainReads], [200, 0]);
+
+  // The play has read its bytes and is held before it checks the clip again.
+  const reached = Promise.withResolvers<void>(),
+    go = Promise.withResolvers<void>();
+  env.MEDIA = new Proxy(media, {
+    get(real, name) {
+      const value: unknown = Reflect.get(real, name);
+      if (typeof value !== "function") return value;
+      if (name !== "get") return value.bind(real);
+      return async (key: string) => {
+        const object = await real.get(key);
+        if (key !== renditionKey || !object) return object;
+        const body = new Response(await object.arrayBuffer()).body;
+        reached.resolve();
+        await go.promise;
+        return { body };
+      };
+    },
+  });
+  const playing = ask(`/api/media/${id}/playback`, { range: "bytes=2-5" });
+  try {
+    await Promise.race([reached.promise, playing.then(() => assert.fail("the play did not read the local copy"))]);
+    // The scheduler's own sweep. Only the storage and the gateway are simulated.
+    await new CommunityMedia({
+      repository,
+      bucket: media,
+      now: Date.now,
+      enqueue: async () => {},
+      video: {
+        posting: () => ({ config, publisher: web2Publisher }),
+        pin: async () => Response.json({ storage: "held" }),
+        reads: { transport: async () => new Response(file) },
+      },
+    } as unknown as CommunityMediaPorts).recover();
+    assert.equal(await media.head(renditionKey!), null);
+    assert.equal((await repository.get(id)).renditionTrimmed, true);
+  } finally {
+    go.resolve();
+  }
+  const played = await playing;
+  assert.deepEqual([played.status, played.text], [206, new TextDecoder().decode(file.slice(2, 6))]);
+  env.MEDIA = media;
+  assert.deepEqual(await ask("/api/media/feed"), listed);
+  const again = await ask(`/api/media/${id}/playback`);
+  assert.deepEqual([again.status, again.chainReads], [200, 0], "from the storage");
 });
 
 test("a clip removed by its author or the community owner leaves the kept answers at once", { timeout: 240_000 }, async (t) => {
