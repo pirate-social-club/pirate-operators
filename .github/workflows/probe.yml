@@ -1,0 +1,99 @@
+name: probe-page-speed
+permissions:
+  contents: read
+jobs:
+  types:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '24'
+        cache: npm
+        cache-dependency-path: 'package-lock.json
+
+          apps/web/package-lock.json
+
+          apps/community-wizard/package-lock.json
+
+          '
+    - run: 'npm ci --ignore-scripts & a=$!
+
+        npm ci --ignore-scripts --prefix apps/web & b=$!
+
+        npm ci --ignore-scripts --prefix apps/community-wizard & c=$!
+
+        wait $a; wait $b; wait $c
+
+        '
+    - run: npx tsc --noEmit
+    - run: npm run typecheck
+      if: always()
+      working-directory: apps/web
+  root:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - name: preflight
+          before: ''
+          tests: test/dance-default-enabled.test.ts test/page-chain-calls.test.ts test/member-reading-reuse.test.ts
+        - name: dance
+          before: ''
+          tests: test/dance-web2-public-media-selection.test.ts test/dance-private-submission.test.ts test/dance-private-session.test.ts test/dance-reference-selection.test.ts
+        - name: rest
+          before: ''
+          tests: test/managed-worker-bundle-pins.test.ts test/community-web2-configuration-bytes.test.ts test/public-slow-chain.test.ts test/community-capabilities-read-budget.test.ts test/posting-rpc-budget.test.ts
+        - name: setup
+          before: ''
+          tests: test/web2-publishing-activation-restart.test.ts test/web2-upgrade-expired-publishing.test.ts test/web2-slow-docker-start.test.ts test/web2-post-g4-upgrade.test.ts
+        - name: activation-before
+          before: '25dfb446b'
+          tests: test/web2-publishing-activation-restart.test.ts
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '24'
+        cache: npm
+        cache-dependency-path: 'package-lock.json
+
+          apps/web/package-lock.json
+
+          apps/community-wizard/package-lock.json
+
+          '
+    - uses: foundry-rs/foundry-toolchain@v1
+      with:
+        version: v1.9.0
+    - run: 'npm ci --ignore-scripts & a=$!
+
+        npm ci --ignore-scripts --prefix apps/web & b=$!
+
+        npm ci --ignore-scripts --prefix apps/community-wizard & c=$!
+
+        wait $a; wait $b; wait $c
+
+        '
+    - if: matrix.before != ''
+      run: git checkout ${{ matrix.before }} -- services packages deploy
+    - run: forge build
+    - run: npm run build --prefix apps/community-wizard
+    - run: 'sudo apt-get update -q
+
+        sudo apt-get install -qy ffmpeg
+
+        '
+    - env:
+        TEST_SHARD: 1/1
+        TESTS: ${{ matrix.tests }}
+      run: "sudo --preserve-env=PATH,HOME,TEST_SHARD,TESTS unshare --net bash -c '\n  set -euo pipefail\n  ip link set lo up\n  TMPDIR=\"$(mktemp -d)\"\n  PIRATE_TEST_RUN_PARENT=\"$(mktemp -d /run/pirate-root-tests.XXXXXXXX)\"\n  export TMPDIR PIRATE_TEST_RUN_PARENT\n  node --require=./harness/ci/miniflare-sync-wait.cjs --test --test-concurrency=2 $TESTS\n'\n"
+on:
+  push:
+    branches:
+    - probe/page-speed-*-20261224
