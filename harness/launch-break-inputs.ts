@@ -22,6 +22,9 @@ export interface BreakPlan {
 }
 export interface Ports {
   command(name: string, args: string[], capture?: BreakPlan): Promise<Row>;
+  /** Plans a registration in a process that keeps its login and its lock. `arm`
+   * opens it there, and `drop` ends the process without opening. */
+  opening(request: string): { planned: Promise<Row>; arm(review: string): Promise<Row>; drop(): void };
   host(plan: BreakPlan, action: "approved" | "registration" | "records" | "stage" | "receipt" | "before-approval" | "activation",
     data?: { receiver: Row; packet: Row }): Promise<Row>;
   wait(ms: number): Promise<void>;

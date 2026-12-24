@@ -22,6 +22,8 @@ export async function readAndCacheWeb2Configuration(input: {
   cache?: PublicIpfsCache;
   checkpoints?: Web2HistoryCheckpoints;
   origin: string;
+  /** Whether the caller judges a safe block that is too old by itself. */
+  slowAllowed?: () => Promise<boolean>;
 }) {
   const origin = input.origin;
   const read = await readWeb2Community(
@@ -32,8 +34,9 @@ export async function readAndCacheWeb2Configuration(input: {
     input.cache,
     input.checkpoints,
   );
+  const young = read.eligibility.status === "available";
   insist(
-    read.eligibility.status === "available",
+    young || (await input.slowAllowed?.()),
     "community_authority_unavailable",
     503,
   );
@@ -43,6 +46,23 @@ export async function readAndCacheWeb2Configuration(input: {
     503,
   );
   const { document, log } = read.configurationEvidence;
+  // Members' work stands on the configuration row, so an old safe block never
+  // writes that one. It is refused if this server has already stored a later
+  // revision, another document of this one, or another community.
+  if (!young) {
+    const { communityId, configurationRevision: revision } = read.config,
+      other = await input.db
+        .prepare(
+          `SELECT 1 FROM public_configurations
+           WHERE community_id=? AND (revision>? OR (revision=? AND manifest_sha256<>?))
+           UNION ALL SELECT 1 FROM application_identity
+           WHERE id=1 AND (community_id<>? OR community_origin<>?) LIMIT 1`,
+        )
+        .bind(communityId, revision, revision, log.args.sha256Digest, communityId, origin)
+        .first();
+    insist(!other, "web2_configuration_cache_changed", 503);
+    return read;
+  }
   const row = {
     community_id: read.config.communityId,
     revision: read.config.configurationRevision,

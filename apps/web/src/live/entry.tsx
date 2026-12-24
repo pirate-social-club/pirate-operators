@@ -2285,6 +2285,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           mossAddress: current.mossAddress,
           csrf: current.csrf,
           authorityKey: `${communityId}:${current.authorId}:${current.csrf}`,
+          operator: current.operator === true,
         }
       : null;
   });
@@ -2928,6 +2929,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
             onExit={() => navigateInApp("/#/community")}
           >
             <LazyLiveWatchPage
+              besideSidebar
               postId={postId()}
               onBack={() => navigateInApp("/#/community")}
             />

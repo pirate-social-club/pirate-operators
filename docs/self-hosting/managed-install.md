@@ -153,7 +153,7 @@ node "$CLI" --action attach --config "$CONFIG" --commitment "$COMMITMENT"
 node "$CLI" --action health --config "$CONFIG" --commitment "$COMMITMENT"
 ```
 
-Require success before Approval 4. That is enough to open the permanent site. A later check is optional. Every check after the first success needs a fresh safe block, including with `confirmation` set to `included`. Scoped health verifies the community, grant, profile, selection, admission and community pin custody. Recognition enrollment and playback still need a real song.
+On a site with Study, Karaoke or Dance the applied record exists only after Approval 4, whose restart also starts publishing. Attach and health can be repeated without a new approval. Require success before the handover. That is enough to open the permanent site. A later check is optional. Every check after the first success needs a fresh safe block, including with `confirmation` set to `included`. Scoped health verifies the community, grant, profile, selection, admission and community pin custody. Recognition enrollment and playback still need a real song.
 
 ## Interruption and resumption
 

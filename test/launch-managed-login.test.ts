@@ -116,7 +116,7 @@ function checkRoute(route: string, scratch: boolean, name = route === "rehearsal
   ]);
 }
 
-for (const route of ["init", "attach", "health", "recover", "rehearsal-seal", "seal", "init-seal"]) {
+for (const route of ["init", "attach", "health", "attach-health", "recover", "rehearsal-seal", "seal", "init-seal"]) {
   test(route + " reads the two fixed names once and preserves PID, arguments, streams and status",
     () => checkRoute(route, false));
 }

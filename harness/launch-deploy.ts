@@ -337,16 +337,18 @@ export async function openInfisicalCli(siteUrl: string, env: NodeJS.ProcessEnv) 
   const sdk = await preflightManagedInfisicalGate({
     env: { ...env, INFISICAL_AUTH_MODE: "cli", INFISICAL_SITE_URL: siteUrl },
   });
-  return async (at: SecretLocator) => {
-    const item = await sdk.secrets().getSecret({
-      ...at, includeImports: false, expandSecretReferences: false, viewSecretValue: true,
-    }) as unknown as Record<string, unknown>;
-    const projects = ["workspaceId", "workspace"].filter((key) => key in item);
-    insist(item.secretKey === at.secretName && item.environment === at.environment && item.secretPath === at.secretPath &&
-      item.type === "shared" && projects.length > 0 && projects.every((key) => item[key] === at.projectId) &&
-      !item.secretValueHidden && typeof item.secretValue === "string", codes.secret);
-    return item.secretValue;
-  };
+  return (at: SecretLocator) => readSecret(sdk, at);
+}
+
+export async function readSecret(sdk: Awaited<ReturnType<typeof preflightManagedInfisicalGate>>, at: SecretLocator) {
+  const item = await sdk.secrets().getSecret({
+    ...at, includeImports: false, expandSecretReferences: false, viewSecretValue: true,
+  }) as unknown as Record<string, unknown>;
+  const projects = ["workspaceId", "workspace"].filter((key) => key in item);
+  insist(item.secretKey === at.secretName && item.environment === at.environment && item.secretPath === at.secretPath &&
+    item.type === "shared" && projects.length > 0 && projects.every((key) => item[key] === at.projectId) &&
+    !item.secretValueHidden && typeof item.secretValue === "string", codes.secret);
+  return item.secretValue;
 }
 
 async function main() {

@@ -20,6 +20,7 @@ HNS is optional later attachment work. It is not required for Web2 registration,
 
 - [Raising signed publishing limits](raising-publishing-limits.md)
 - [When a recognition quota is used up](recognition-quota-end.md)
+- [Stops and limits of the setup command](setup-stops.md)
 
 New sites start with the largest limits. The early replacement of a signed grant is the way to raise them later, and is not finished.
 
@@ -57,6 +58,7 @@ These are testnet research and expanded-release inputs. They establish no live d
 - [Early listing and early pins: accepted limits](early-listing-limits.md)
 - [Files left in the recognition catalog](left-catalog-files.md)
 - [Recognition: answers that are not told apart](recognition-answer-gaps.md)
+- [Upgrades that cannot finish or go back by themselves](upgrade-recovery.md)
 
 These are supporting design inputs, not deployed service commitments.
 

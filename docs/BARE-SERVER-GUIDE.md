@@ -1177,7 +1177,7 @@ If the page says “This server is set up for a different wallet.”, nothing wa
 
 ### Approval 1, “Register your community”
 
-The operator runs `setup`. Then the owner reviews and approves. Until then “Use another wallet” on this page changes the wallet. The recorded approval took 4 seconds. Registration stays closed until this is done.
+The operator runs `setup`. Then the owner reviews and approves. Until then “Use another wallet” on this page changes the wallet. Once the plan is ready, the server requests the certificate for the public address, so that it can arrive before approval 2. Until the installation the address answers with an error. The recorded approval took 4 seconds. Registration stays closed until this is done.
 
 ### Approval 2, “Install on this server”
 
@@ -1466,7 +1466,7 @@ The recorded deployment took 59 seconds. The command gives up after at most 25 m
 
 ### Initialize and seal
 
-For the [attended handoff](self-hosting/launch-break.md), use its two groups and short lifetimes. Do not mix its commands with the manual path below. Its second health check after approval 4 uses the same health approval. Stop with less than 16 minutes left, including when the owner returns a day later.
+For the [attended handoff](self-hosting/launch-break.md), use its two groups and short lifetimes. Do not mix its commands with the manual path below. Its health check follows approval 4 and uses the health approval. Stop with less than 16 minutes left, including when the owner returns a day later.
 
 These actions go through a launcher that signs in as the machine identity from step 4. Each action needs its own approval, saved in Infisical. The operator and reviewer both print the values. `VALID_HOURS` is 720 here, 30 days, so that one set of approvals serves this step and step 10, also when the owner returns another day. They are deleted at the end of step 10.
 
@@ -1572,34 +1572,11 @@ It prints the same seal digest and `"admitted":false`. Allow a few minutes. The 
 
    `install_receipt_unavailable` means that the packet is not admitted yet. Check that the owner pressed Approve, wait a minute and try again. On success, `handbackDigest` equals `RECEIVER_COMMITMENT`, and `sealDigest` and `commitment` match. The operator saves the file as `delivery.json`, mode `0600`, in `STATE_DIR`. This is one of three records that belong there.
 
-The page attaches publishing by itself. This took 104 seconds, and the application can restart meanwhile. Then the page shows the fourth approval, and the owner waits again. A site with songs only has no fourth approval and goes to its last page.
-
-### Attach and check health
-
-The administrator sends the two activation records.
-
-```sh
-. "$HOME/server.env"
-sudo cat "$STATE/admission/web2-publishing-activation.json" > "$OUT/web2-publishing-activation.json"
-sudo cat "$STATE/plans/web2-publishing-activation-applied.json" > "$OUT/web2-publishing-activation-applied.json"
-```
-
-The operator puts both in `STATE_DIR` under the same names, mode `0600`, and runs these.
-
-```sh
-(
-set -eu; umask 077; set -o noclobber
-case "$(realpath -e "$RUN_OUT")/" in "$(realpath -e "$STATE_DIR")"/*) echo run_out_inside_state_dir; exit 1;; esac
-node harness/managed-machine.ts --action attach "${MACHINE_ARGS[@]}" > "$RUN_OUT/attach-1.json"
-node harness/managed-machine.ts --action health "${MACHINE_ARGS[@]}" > "$RUN_OUT/health-1.json"
-)
-```
-
-Each took about 35 seconds and is given 15 minutes. `machine_outcome_unknown` from `attach` can mean that the page has not finished. Wait until it shows the fourth approval, or on a site with songs only its last page, then run `attach` again with a new output name. Both must pass before approval 4. Tell the owner to expect about 10 minutes.
+The page attaches publishing by itself. On a site with songs only the application then restarts, which took about a minute, and the page goes to its last page. Any other site goes straight to the fourth approval without a restart. The site stays open, but nobody can post until the restart of approval 4.
 
 ### Approval 4, “Turn on Study, Karaoke, and Dance”
 
-A site with songs only skips this section and continues at [Hand over to the permanent service](#hand-over-to-the-permanent-service).
+A site with songs only skips this section and continues at [Attach and check health](#attach-and-check-health).
 
 This approval sends a transaction, so it is more than a signature. It also names the owner’s wallet as the one that decides Dance results, for ten years. The page says so under “Details”.
 
@@ -1628,7 +1605,7 @@ This approval sends a transaction, so it is more than a signature. It also names
    Record `requestDigest`. `LEARNING_ADDRESS` is the lowercase address that the first command prints. Compare the values under `compareByHand` yourself. `configurationSha256` equals the digest of the new configuration. `originSha256` equals the last line with `0x` in front. `publisher` is the server’s publisher. `operatorPayments` is the zero address. `expiresAtSeconds` is exactly `315360000` after `validFromSeconds`. `commandId` is only recorded.
 
 3. The operator runs `setup` and tells the owner to approve once. The screen does not mention Live or Rewards even when they are selected. The signing site sends the transaction and pays its fee. If the window cannot send it, stop. Never send it from another tool.
-4. The page shows “Turning on Study, Karaoke, and Dance” and checks every 5 seconds for up to 15 minutes. In this release it finishes after inclusion, normally within seconds. On `586a9e81` it waited 7:01 for a safe block. “Try again” checks the same transaction for another 15 minutes and does not send. Then the page shows “Your community is live” with “Open community”. The operator’s and administrator’s work is not finished at that point, so the owner leaves the server and its settings alone until [the handover](#hand-over-to-the-permanent-service) is done.
+4. The page shows “Turning on Study, Karaoke, and Dance” and checks every 5 seconds for up to 15 minutes. In this release it finishes after inclusion, normally within seconds. On `586a9e81` it waited 7:01 for a safe block. “Try again” checks the same transaction for another 15 minutes and does not send. Then the page shows “Your community is live” with “Open community”. The restart of this approval also starts publishing. The operator’s and administrator’s work is not finished at that point, so the owner leaves the server and its settings alone until [the handover](#hand-over-to-the-permanent-service) is done.
 5. The administrator copies the batch again as `batch-after.json`, with the same command, and the operator checks it.
 
    ```sh
@@ -1668,9 +1645,32 @@ If the log says `publication_nonce_fee_too_low`, the network fee is above what t
 
 With Rewards, a new publisher address ends the current prize program. Before you change it, finish every open drawing and let the winners claim: no drawing can be opened, closed or settled afterwards, and no further prize can be claimed. Claims that were accepted before the change are still paid at `/operator/rewards`. Keep the signed Rewards profile as it is in the next release, or those claims cannot be paid. While the operator address or the learning contract differs from before, paying them is refused too, but they are not lost: they can be paid once both are the same as before.
 
+### Attach and check health
+
+Do this when the page shows “Your community is live”. The second record exists only after the restart of the last approval. The administrator sends the two activation records.
+
+```sh
+. "$HOME/server.env"
+sudo cat "$STATE/admission/web2-publishing-activation.json" > "$OUT/web2-publishing-activation.json"
+sudo cat "$STATE/plans/web2-publishing-activation-applied.json" > "$OUT/web2-publishing-activation-applied.json"
+```
+
+The operator puts both in `STATE_DIR` under the same names, mode `0600`, and runs these.
+
+```sh
+(
+set -eu; umask 077; set -o noclobber
+case "$(realpath -e "$RUN_OUT")/" in "$(realpath -e "$STATE_DIR")"/*) echo run_out_inside_state_dir; exit 1;; esac
+node harness/managed-machine.ts --action attach "${MACHINE_ARGS[@]}" > "$RUN_OUT/attach-1.json"
+node harness/managed-machine.ts --action health "${MACHINE_ARGS[@]}" > "$RUN_OUT/health-1.json"
+)
+```
+
+Each took about 35 seconds and is given 15 minutes. `machine_outcome_unknown` from `attach` can mean that the page has not finished. Wait until it shows its last page, then run `attach` again with a new output name. `managed_registration_not_safe` from either means that the chain’s safe block has not reached the registration yet: run the same command again after a minute, with a new output name. Both can be repeated without a new approval. Both must pass before the handover.
+
 ### Hand over to the permanent service
 
-The owner’s work is done. Nothing here waits for a safe block. The administrator does this as soon as approval 4 has passed its check, or for a site with songs only as soon as `health` has passed. This is the first time the setup service stops.
+The owner’s work is done. Nothing here waits for a safe block. The administrator does this as soon as `health` has passed, and on a site with approval 4 also its check. This is the first time the setup service stops.
 
 ```sh
 . "$HOME/server.env"

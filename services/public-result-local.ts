@@ -59,6 +59,15 @@ export async function settledSongs<T>(
   }
 }
 
+/** The chain has another configuration than the one that was just read. Which
+ * one is not proved yet, so everything kept for this community ends. */
+export function retireCommunity(store: PublicResultStore, communityId: string, since: number) {
+  store.retire(
+    (value) => (value as { config?: CommunityConfig }).config?.communityId === communityId,
+    since,
+  );
+}
+
 /** A changed configuration ends the reuse of everything proved under another. */
 export function retireOtherConfigurations(
   store: PublicResultStore,
