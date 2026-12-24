@@ -317,7 +317,10 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
           await endRequest.catch(() => undefined);
         // A transient connection failure gets another tick inside the resume window.
         if (stopped) return;
-        if (lossOfControl(error)) lostCamera(errorCode(error));
+        const code = errorCode(error);
+        // An End live whose answer was lost, or is still to come.
+        if (code === "live_broadcast_ended" && phase() !== "broadcasting") await over(code, session);
+        else if (lossOfControl(error)) lostCamera(code);
         else setReconnecting(true);
       } finally {
         pending = false;
@@ -378,58 +381,74 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     if ([...watchedTracks].some(track => track.readyState === "ended")) reportFailure();
     else void pulse();
   };
+  /** The page without its picture, before End live has an answer. */
+  const waiting = (session: LiveCaptureSession) => {
+    const state = host();
+    return !disposed && capture() === session && state.phase === "interrupted" ? state : undefined;
+  };
+  /** Shows how a live ended that was waiting for that. False while it is not known. */
+  const over = async (code: string | undefined, session: LiveCaptureSession) => {
+    const stopped = waiting(session);
+    if (!stopped) return false;
+    const byItself = () => {
+      leaveCamera({ title: words.ended, action: words.done, locale,
+        line: stopped.cause === "end" ? words.endedItself : stopped.ending.line });
+      return true;
+    };
+    if (code === "live_capture_changed") {
+      lostCamera(code);
+      return true;
+    }
+    // Its time is up. An End live whose answer was lost may still be what ended it.
+    if (code === "live_capture_expired" && stopped.cause !== "end") return byItself();
+    const read = await ports.readBroadcast(stopped.broadcast.id).catch(() => undefined);
+    if (!waiting(session)) return false;
+    if (read?.endReason === "grace_expired") return byItself();
+    const known = read?.state === "ended" ? read : undefined;
+    if (!known && code === "live_capture_expired") return false;
+    stopPulses?.();
+    setConfirmEnd(false);
+    setHost({ phase: "ended", broadcast: known ?? { ...stopped.broadcast, state: "ended" }, incomplete: stopped.incomplete,
+      replay: known ? replayOf(known, session.uploadedPaths()) : "unknown" });
+    void session.cancel().catch(() => undefined);
+    return true;
+  };
   /** The server ends a stopped live by itself, or another page resumes it. A
    * repeated word that this camera failed changes nothing there, and its answer
    * tells, so that no question about it stays open. */
   const untilOver = async (tell: () => Promise<void>, session: LiveCaptureSession) => {
-    const mine = () => !disposed && capture() === session;
-    // End live gets its own answer.
-    const waiting = () => {
-      const state = host();
-      return mine() && state.phase === "interrupted" ? state : undefined;
-    };
-    /** Shows how it ended. False while that is not known. */
-    const over = async (code: string | undefined) => {
-      const stopped = waiting();
-      if (!stopped) return false;
-      const byItself = () => {
-        leaveCamera({ title: words.ended, action: words.done, locale,
-          line: stopped.cause === "end" ? words.endedItself : stopped.ending.line });
-        return true;
-      };
-      if (code === "live_capture_changed") {
-        lostCamera(code);
-        return true;
-      }
-      // Its time is up. An End live whose answer was lost may still be what ended it.
-      if (code === "live_capture_expired" && stopped.cause !== "end") return byItself();
-      const read = await ports.readBroadcast(stopped.broadcast.id).catch(() => undefined);
-      if (!waiting()) return false;
-      if (read?.endReason === "grace_expired") return byItself();
-      const known = read?.state === "ended" ? read : undefined;
-      if (!known && code === "live_capture_expired") return false;
-      setConfirmEnd(false);
-      setHost({ phase: "ended", broadcast: known ?? { ...stopped.broadcast, state: "ended" }, incomplete: stopped.incomplete,
-        replay: known ? replayOf(known, session.uploadedPaths()) : "unknown" });
-      void session.cancel().catch(() => undefined);
-      return true;
-    };
     let failures = 0;
-    for (let first = true; first || mine(); first = false) {
+    let askNow: (() => void) | undefined;
+    const back = (event: Event) => {
+      if (event.type === "visibilitychange" && document.visibilityState === "hidden") return;
+      failures = 0;
+      askNow?.();
+    };
+    const listening = new AbortController();
+    stopAsking = () => listening.abort();
+    window.addEventListener("online", back, { signal: listening.signal });
+    document.addEventListener("visibilitychange", back, { signal: listening.signal });
+    for (let first = true; first || (!disposed && capture() === session); first = false) {
       try {
-        if (first || waiting()) {
+        // End live gets its own answer.
+        if (first || waiting(session)) {
           await tell();
           failures = 0;
         }
       } catch (failure) {
-        if (lossOfControl(failure) && await over(errorCode(failure))) return;
+        if (lossOfControl(failure) && await over(errorCode(failure), session)) break;
         failures++;
       }
-      // Slower and slower while there is no answer, up to every 30 seconds.
+      // Slower and slower while there is no answer, up to every 30 seconds, but
+      // at once when the tab or the connection comes back.
       const pause = Math.min(3_000 * 2 ** Math.max(0, failures - 1), 30_000);
-      await new Promise<void>(resolve => { overTimer = setTimeout(resolve, pause); });
+      await new Promise<void>(resolve => { askNow = resolve; overTimer = setTimeout(resolve, pause); });
+      askNow = undefined;
+      clearTimeout(overTimer);
     }
+    listening.abort();
   };
+  let stopAsking: (() => void) | undefined;
   let overTimer: ReturnType<typeof setTimeout> | undefined;
   // One request id per flow, so a retried Go live reuses the same setup.
   const setupRequestId = requestId();
@@ -493,7 +512,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     if (read?.state === "ended") return;
     const resumable = active?.id === id;
     toast.warning(read || resumable ? words.stillOpen : words.maybeOpen,
-      { description: resumable ? words.endsItself : words.endsAlone, duration: 10_000 });
+      { description: resumable ? words.resumeSoon : words.endsAlone, duration: 10_000 });
   };
   // The tab asks for as long as the server has the live open, also while it ends.
   createEffect(
@@ -506,6 +525,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     const left = untrack(() => phase() === "blocked" ? undefined : broadcast());
     if (left?.state === "live") void sayStillOpen(left.id);
     disposed = true;
+    stopAsking?.();
     clearTimeout(overTimer);
     clearTimeout(elsewhereTimer);
     stopRefreshing();
