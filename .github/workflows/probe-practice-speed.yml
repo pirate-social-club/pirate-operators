@@ -1,0 +1,70 @@
+name: probe-practice-speed
+on:
+  push:
+    branches: ['probe/practice-speed-*-20261224']
+permissions:
+  contents: read
+jobs:
+  live:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - &node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            apps/web/package-lock.json
+            apps/community-wizard/package-lock.json
+      - run: |
+          npm ci --ignore-scripts
+          npm ci --ignore-scripts --prefix apps/web
+      - run: harness/ci/install-ci-deps.sh apt --profile playwright-chromium --app-dir apps/web --cache-dir "$RUNNER_TEMP/pw-apt"
+      - run: harness/ci/install-ci-deps.sh playwright-browser --app-dir apps/web
+      - name: The whole live suite
+        working-directory: apps/web
+        run: |
+          npm run build:live > /dev/null
+          npx playwright test practice-speed.spec.ts --config=playwright.live.config.ts --project=live
+  root:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    continue-on-error: ${{ matrix.before == true }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: dance
+            tests: test/dance-default-enabled.test.ts
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - if: matrix.before
+        run: git checkout 9c720e75 -- services
+      - *node
+      - uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.9.0
+      - run: npm ci --ignore-scripts && npm ci --ignore-scripts --prefix apps/community-wizard
+      - run: forge build
+      - run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy ffmpeg
+      - env:
+          TEST_SHARD: 1/1
+          TESTS: ${{ matrix.tests }}
+        run: |
+          sudo --preserve-env=PATH,HOME,TEST_SHARD,TESTS unshare --net bash -c '
+            set -euo pipefail
+            ip link set lo up
+            TMPDIR="$(mktemp -d)"
+            PIRATE_TEST_RUN_PARENT="$(mktemp -d /run/pirate-root-tests.XXXXXXXX)"
+            export TMPDIR PIRATE_TEST_RUN_PARENT
+            node --require=./harness/ci/miniflare-sync-wait.cjs --test --test-concurrency=2 $TESTS
+          '
