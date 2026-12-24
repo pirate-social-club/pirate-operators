@@ -203,7 +203,10 @@ export async function syncPublicPosts(
   let [, kept, newest] = await together([
     checkPostsDeployment(client, profile, current, head),
     cursorOnChain(client, cursor),
-    client.getBlock({ blockNumber: head }),
+    // Without new blocks there is nothing to compare it with.
+    cursor && BigInt(cursor.next_block) > head
+      ? undefined
+      : client.getBlock({ blockNumber: head }),
   ]);
   if (!kept) {
     cursor = await placeOnChain(db, client, profile, current.communityId, cursor);
@@ -211,6 +214,7 @@ export async function syncPublicPosts(
   }
   let from = cursor ? BigInt(cursor.next_block) : profile.deploymentBlock;
   for (let page = 0; page < 8 && from <= head; page++) {
+    newest ??= await client.getBlock({ blockNumber: head });
     let to = from + 9999n < head ? from + 9999n : head;
     let [logs, checkpoint] = await together([
       client.getLogs({
