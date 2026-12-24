@@ -381,6 +381,9 @@ export interface CommunityDependencies {
   deployment?: CommunityDeploymentProfile;
   /** Fresh canonical read for asynchronous publication fences; no request memo. */
   freshConfiguration?():Promise<CommunityConfig>;
+  /** Whether a configuration this request has read stands on a chain that is
+   * only slow to confirm. It may then show and take away, and grant nothing. */
+  onlySlow?(): boolean;
   /** Required server-side connected composition: authenticate explicit action,
    * reconstruct account/wallet/scope/cutoff/nonce, compare predecessor, and
    * retain the same actionId across uncertain retries. Never trust body facts. */
@@ -971,6 +974,7 @@ function dependencies(
       evidence: Awaited<ReturnType<typeof readWeb2Community>>["configurationEvidence"];
     };
   }
+  let slow = false;
   const readSettledSnapshot = async (): Promise<HistoryRead> => {
     if (isWeb2Deployment(deployment)) {
       const profile = parseWeb2ProfileDocument(deployment.directoryProfile),
@@ -994,6 +998,7 @@ function dependencies(
       if (read.eligibility.status !== "available") {
         insist(await slowAllowed(), "community_authority_unavailable", 503);
         await requireOnlySlow(client, profile, read, policy);
+        slow = true;
       }
       return {
         ...(read.eligibility.status === "available" ? {} : { once: true as const }),
@@ -1142,6 +1147,7 @@ function dependencies(
       return (await configurationHistory()).at(-1)!;
     },
     awaitsSafe: async () => !!(await loadHistorySnapshot()).provisional,
+    onlySlow: () => slow,
     settledConfiguration: async () => (await readSettledSnapshot()).history.at(-1)!,
     publicReads: ordinaryPublicReads,
     async verifyLogin(address, proof, signature) {
@@ -2313,7 +2319,7 @@ async function communityFetchBusiness(
                 ),
               () => "pending" as const,
             ),
-        publisher: await sessionPublisher(
+        publisher: !ports.onlySlow?.() && await sessionPublisher(
           session.account_id,
           session.wallet,
           sessionConfig,
@@ -2323,7 +2329,7 @@ async function communityFetchBusiness(
         ...(sessionConfig?.controller.toLowerCase() === session.wallet.toLowerCase()
           ? { operator: true }
           : {}),
-        danceBootstrap: await sessionDanceBootstrap(
+        danceBootstrap: !ports.onlySlow?.() && await sessionDanceBootstrap(
           session.wallet,
           sessionConfig,
         ),

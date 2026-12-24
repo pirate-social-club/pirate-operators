@@ -2277,6 +2277,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           mossAddress: current.mossAddress,
           csrf: current.csrf,
           authorityKey: `${communityId}:${current.authorId}:${current.csrf}`,
+          operator: current.operator === true,
         }
       : null;
   });

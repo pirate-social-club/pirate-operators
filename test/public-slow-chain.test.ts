@@ -113,6 +113,12 @@ test("public pages stay open while the chain is only slow, and nothing else does
       assert.deepEqual(await read(), plain, "a new process, with nothing kept");
       restart();
       assert.equal(await openPublicPage(env), "opened");
+      // The chain could be a node that lags behind what is stored here.
+      await db.prepare("UPDATE public_configurations SET revision=revision+1").run();
+      restart();
+      assert.equal(await openPublicPage(env), "nothing");
+      await db.prepare("UPDATE public_configurations SET revision=revision-1").run();
+      restart();
       refused(await strict());
     });
 
@@ -206,6 +212,19 @@ test("public pages stay open while the chain is only slow, and nothing else does
     const json = { "content-type": "application/json" },
       title = await controller.write(`/api/operator/songs/${song}/title`, "POST", JSON.stringify({ title: "Other" }), json);
     assert.deepEqual([title.status, await title.json()], [503, { error: "community_authority_unavailable" }]);
+    // What a page opened now asks before it offers any of this.
+    const ask = async (path: string, { cookie }: { cookie: string }) => {
+        const response = await f.application.fetch(path, { headers: { cookie } });
+        assert.equal(response.status, 200, `${path} ${await response.clone().text()}`);
+        return (await response.json()) as Record<string, unknown>;
+      },
+      session = await ask("/api/session", controller),
+      author = await ask("/api/session", owner),
+      own = (await ask("/api/media", owner)) as { items: { id: string }[] };
+    assert.deepEqual([session.operator, session.publisher, session.danceBootstrap], [true, false, false]);
+    assert.deepEqual([author.operator, author.publisher, author.danceBootstrap], [undefined, false, false]);
+    assert.ok(own.items.some(({ id }) => id === shown), "the author finds the clip");
+    assert.equal((await f.application.fetch("/api/media")).status, 401);
     for (const [remove, page] of [
       [() => owner.write(`/api/media/${shown}`, "DELETE", ""), `/api/media/${shown}/playback`],
       [() => controller.write(`/api/media/${revoked}/revoke`, "POST", ""), `/api/media/${revoked}/playback`],
