@@ -21,6 +21,7 @@ import { createDanceSourceServices } from "./source/services.ts";
 import { createBrowserDanceRecordingStorage } from "./source/dance-recording-storage.ts";
 import { assertCapture, captureTarget, danceScopeKey, type DanceScope, type DanceSourcePorts } from "./source/ports.ts";
 import { ErrorState } from "../ui/error-state.tsx";
+import { CHAIN_WAIT_MS, chainWaitWords, waitsForChain } from "../live/chain-wait.ts";
 
 /** What the community's public answer calls a song, if it has the song. */
 export type DanceSongNames = (postId: string) =>
@@ -219,6 +220,7 @@ export function DanceProductionPage(props: {
   /** Why there is nothing to show; empty while it loads. */
   const [problem, setProblem] = createSignal("");
   const [denied, setDenied] = createSignal(false);
+  const [chainWaits, setChainWaits] = createSignal(false);
   const request = new AbortController();
   const clear = () => {
     loaded()?.source.dispose?.();
@@ -229,8 +231,18 @@ export function DanceProductionPage(props: {
   const unsubscribe = props.producer.account.subscribe(() => {
     request.abort(); clear(); setDenied(true); setProblem("Sign in to view your recording."); props.onAccessLost();
   });
+  let again: ReturnType<typeof setTimeout> | undefined;
+  /** One that waits for the chain asks again by itself. */
+  const failed = (error: unknown, title: string) => {
+    const waits = waitsForChain(error);
+    setChainWaits(waits);
+    setProblem(waits ? chainWaitWords().title : title);
+    clearTimeout(again);
+    if (waits) again = setTimeout(load, CHAIN_WAIT_MS);
+  };
   const load = () => {
     if (route.kind === "song" || route.kind === "queue") return;
+    clearTimeout(again);
     setProblem("");
     if (route.kind === "post") {
       void props.producer.songKeyForPost(route.postId, request.signal).then(key => {
@@ -238,7 +250,7 @@ export function DanceProductionPage(props: {
       }).catch(error => {
         if (request.signal.aborted) return;
         if (privateAccessLost(error)) { setDenied(true); setProblem("Sign in to view this dance."); props.onAccessLost(); }
-        else setProblem("Couldn’t load this dance");
+        else failed(error, "Couldn’t load this dance");
       });
       return;
     }
@@ -262,11 +274,11 @@ export function DanceProductionPage(props: {
       if (request.signal.aborted) return;
       clear();
       if (privateAccessLost(error)) { setDenied(true); setProblem("Sign in to view your recording."); props.onAccessLost(); }
-      else setProblem("Couldn’t load your recording");
+      else failed(error, "Couldn’t load your recording");
     });
   };
   onSettled(load);
-  onCleanup(() => { unsubscribe(); request.abort(); loaded()?.source.dispose?.(); });
+  onCleanup(() => { clearTimeout(again); unsubscribe(); request.abort(); loaded()?.source.dispose?.(); });
   const waiting = () => (
     <Show
       when={problem()}
@@ -282,6 +294,7 @@ export function DanceProductionPage(props: {
           when={denied()}
           fallback={
             <ErrorState page error tone="failed" title={problem()}
+              description={chainWaits() ? chainWaitWords().page : undefined}
               primaryAction={{ label: "Try again", onClick: load }} />
           }
         >

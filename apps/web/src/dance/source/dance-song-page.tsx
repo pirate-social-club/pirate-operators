@@ -24,6 +24,7 @@ import {
 } from "../../design-system.ts";
 import { deviceRunsVerifierApp } from "../../lib/verifier-device.ts";
 import { ErrorState } from "../../ui/error-state.tsx";
+import { CHAIN_WAIT_MS, chainWaitWords, waitsForChain } from "../../live/chain-wait.ts";
 import { privateAccessLost } from "../client.ts";
 import { DANCE_PAGE, DanceGridSkeleton, DancePageHeader } from "../dance-page.tsx";
 import { PhoneHandoff } from "../phone-handoff.tsx";
@@ -176,6 +177,7 @@ export function DanceSongPage(props: DanceSongPageProps) {
     if (!allowed && !before && untrack(confirmed))
       await askToCreate(signal);
   }
+  const [chainWaits, setChainWaits] = createSignal(false);
   async function load() {
     clear();
     const attempt = generation,
@@ -245,6 +247,9 @@ export function DanceSongPage(props: DanceSongPageProps) {
       if (owns()) {
         setValue(null);
         setPhase(privateAccessLost(error) ? "anonymous" : "error");
+        const waits = waitsForChain(error);
+        setChainWaits(waits);
+        if (waits) setTimeout(() => { if (owns()) void load(); }, CHAIN_WAIT_MS);
       }
     }
   }
@@ -487,7 +492,8 @@ export function DanceSongPage(props: DanceSongPageProps) {
           page
           error
           tone="failed"
-          title="Couldn’t load dances"
+          title={chainWaits() ? chainWaitWords().title : "Couldn’t load dances"}
+          description={chainWaits() ? chainWaitWords().page : undefined}
           primaryAction={{ label: "Try again", onClick: () => void load() }}
         />
       </Show>

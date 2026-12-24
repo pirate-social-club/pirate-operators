@@ -47,6 +47,7 @@ import type {
 } from "../live/learning-consent.ts";
 import { enrollmentDisclosure } from "../live/learning-consent.ts";
 import { readableError, ShownError } from "../ui/readable-error.ts";
+import { CHAIN_WAIT_MS, chainWaitWords, waitsForChain } from "../live/chain-wait.ts";
 export type {
   KaraokeConsentRequest,
   KaraokeWallet,
@@ -355,8 +356,12 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
       retainHistoryDownload(view.result.body);
     }
   }
+  const [chainWaits, setChainWaits] = createSignal(false);
+  let loads = 0;
   async function loadSong() {
     if (!isCurrentOwner()) return;
+    loads++;
+    setChainWaits(false);
     setLoaded(false);
     setNotice(null);
     setStartError(null);
@@ -387,6 +392,11 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
       }
       setNotice(readableError(error, "Couldn’t load Karaoke."));
       setSong(null);
+      if (waitsForChain(error)) {
+        setChainWaits(true);
+        const mine = loads;
+        setTimeout(() => { if (mine === loads) void loadSong(); }, CHAIN_WAIT_MS);
+      }
     }
     if (isCurrentOwner()) setLoaded(true);
   }
@@ -954,7 +964,8 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
             when={song()}
             fallback={
               <ActivityStatusShell
-                title="Couldn’t load Karaoke"
+                title={chainWaits() ? chainWaitWords().title : "Couldn’t load Karaoke"}
+                description={chainWaits() ? chainWaitWords().page : undefined}
                 tone="retryable"
                 error
                 exitIcon="close"

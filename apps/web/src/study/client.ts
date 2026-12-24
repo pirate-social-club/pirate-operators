@@ -1,4 +1,5 @@
 import { practiceReadSignal } from "../live/practice-read.ts";
+import { chainWaitCode, chainWaitWords } from "../live/chain-wait.ts";
 import { lessonIsClosed } from "./closed-lesson.ts";
 import type { StudyAttempt } from "../../../../packages/study/contracts.ts";
 import {
@@ -172,7 +173,9 @@ export function createStudyClient(
                 ? "Speech is busy. Not counted. Try again in a minute."
                 : body.error === "study_recording_too_short"
                   ? "Record at least one second."
-                  : "Couldn’t save. Try again.",
+                  : chainWaitCode(body.error)
+                    ? chainWaitWords().action
+                    : "Couldn’t save. Try again.",
         ),
         { status: response.status, code: body.error },
       );

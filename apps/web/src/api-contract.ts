@@ -129,6 +129,8 @@ export interface CommunityCapabilities {
   upload: boolean;
   publication: boolean;
   policyVersion: string;
+  /** Posting and prizes are off only until the chain confirms again. */
+  waiting?: true;
 }
 export interface PublicSongView {
   /** Public fields used by this client. The server validates the complete
