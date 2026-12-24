@@ -1,0 +1,264 @@
+diff --git a/apps/web/live-e2e/karaoke-landmarks.spec.ts b/apps/web/live-e2e/karaoke-landmarks.spec.ts
+index 589284d2..42dc3cc2 100644
+--- a/apps/web/live-e2e/karaoke-landmarks.spec.ts
++++ b/apps/web/live-e2e/karaoke-landmarks.spec.ts
+@@ -175,15 +175,14 @@ for (const viewport of [
+       await page.goto(url.href);
+       let main = await failureMain(page);
+       expect(songReads).toEqual([songPath]);
+-      // Each opening asks once, beside its song.
+-      await expect.poll(() => attemptReads.length).toBe(1);
++      expect(attemptReads).toEqual([]);
+       await expectAccount(page, accounts.first, state.privateIds.first);
+ 
+       await retryByKeyboard(page, main);
+       await expect.poll(() => songReads.length).toBe(2);
+       main = await failureMain(page);
+       expect(songReads).toEqual([songPath, songPath]);
+-      await expect.poll(() => attemptReads.length).toBe(2);
++      expect(attemptReads).toEqual([]);
+ 
+       // Real failure control invokes App.closeStudy and disposes the source
+       // page/port; no fake onExit or alternate App entry is injected.
+@@ -221,7 +220,7 @@ for (const viewport of [
+       await expectInsideLearningActivityColumn(practice, startAction);
+       await expect(lyric).toMatchAriaSnapshot("- paragraph: Fixture timing");
+       await expect(startAction).toBeEnabled();
+-      expect(attemptReads).toEqual(Array(4).fill(`${origin}/api/karaoke/attempt?postId=${postId}`));
++      expect(attemptReads).toEqual([`${origin}/api/karaoke/attempt?postId=${postId}`]);
+       expect(new URL(page.url()).searchParams.get("sing")).toBe(postId);
+       await expectAccount(page, accounts.first, state.privateIds.first);
+ 
+diff --git a/apps/web/live-e2e/learning-entry.spec.ts b/apps/web/live-e2e/learning-entry.spec.ts
+index 61ee17e6..073cd355 100644
+--- a/apps/web/live-e2e/learning-entry.spec.ts
++++ b/apps/web/live-e2e/learning-entry.spec.ts
+@@ -528,8 +528,7 @@ test.describe("practice link resilience", () => {
+           expect(fixture.counts.starts).toBe(1);
+         } else {
+           await expect(startKaraoke(page)).toBeEnabled();
+-          // Each opening asks once, beside its song.
+-          expect(fixture.attemptReads()).toBe(2);
++          expect(fixture.attemptReads()).toBe(1);
+         }
+         expect(fixture.takeRequests).toEqual([]);
+       } finally {
+diff --git a/apps/web/src/dance/source/dance-song-page.tsx b/apps/web/src/dance/source/dance-song-page.tsx
+index a1bf936b..476aa855 100644
+--- a/apps/web/src/dance/source/dance-song-page.tsx
++++ b/apps/web/src/dance/source/dance-song-page.tsx
+@@ -184,12 +184,13 @@ export function DanceSongPage(props: DanceSongPageProps) {
+       }
+       if (!account.accountId || !account.sessionKey || !account.profileLabel)
+         throw Error("dance_owner_account_required");
+-      // The dances do not wait for it. New dance joins them when it is allowed.
+-      void askToCreate(pending.signal);
+-      const options = await props.catalogue.options(
+-        { communityId: community, songKey: song, accountId: account.accountId },
+-        pending.signal,
+-      );
++      const [options] = await Promise.all([
++        props.catalogue.options(
++          { communityId: community, songKey: song, accountId: account.accountId },
++          pending.signal,
++        ),
++        askToCreate(pending.signal),
++      ]);
+       if (!owns()) return;
+       const fresh = props.account.current();
+       if (
+diff --git a/apps/web/src/karaoke/operator-karaoke-adapter.ts b/apps/web/src/karaoke/operator-karaoke-adapter.ts
+index 20a4592a..647f6a6a 100644
+--- a/apps/web/src/karaoke/operator-karaoke-adapter.ts
++++ b/apps/web/src/karaoke/operator-karaoke-adapter.ts
+@@ -42,8 +42,7 @@ export type KaraokeAttemptView =
+ export interface OperatorKaraokePort {
+   playbackUrl(): string | undefined;
+   song(): Promise<KaraokeSong>;
+-  /** `opening` for the read a page opens with, beside its song. */
+-  attempt(opening?: boolean): Promise<KaraokeAttemptView>;
++  attempt(): Promise<KaraokeAttemptView>;
+   ticket(): Promise<OpenKaraokeTake>;
+   request<T>(path: string, body: unknown): Promise<T>;
+   dispose(): void;
+@@ -68,7 +67,7 @@ export function createOperatorKaraokePort(options: {
+   let startUnknownUntil = 0;
+   let originalStartFailure: unknown;
+   let disposed = false;
+-  const request = async <T>(path: string, body?: unknown, opening?: boolean): Promise<T> => {
++  const request = async <T>(path: string, body?: unknown): Promise<T> => {
+     if (disposed) throw new Error("Karaoke was closed.");
+     try {
+       const result = options.request
+@@ -78,7 +77,6 @@ export function createOperatorKaraokePort(options: {
+             csrf: options.csrf(),
+             body,
+             signal: controller.signal,
+-            opening,
+           });
+       if (disposed) throw new Error("Karaoke was closed.");
+       return result;
+@@ -92,11 +90,9 @@ export function createOperatorKaraokePort(options: {
+       }
+     }
+   };
+-  const attempt = (opening?: boolean) =>
++  const attempt = () =>
+     request<KaraokeAttemptView>(
+       `/api/karaoke/attempt?postId=${encodeURIComponent(options.postId)}`,
+-      undefined,
+-      opening,
+     );
+   const opened = (
+     view: Extract<KaraokeAttemptView, { state: "open" }>,
+@@ -113,13 +109,11 @@ export function createOperatorKaraokePort(options: {
+   return {
+     playbackUrl: () =>
+       `/api/karaoke/posts/${encodeURIComponent(options.postId)}/instrumental`,
+-    request: (path, body) => request(path, body),
++    request,
+     attempt,
+     song: () =>
+       request<KaraokeSong>(
+         `/api/public/posts/${encodeURIComponent(options.postId)}/karaoke`,
+-        undefined,
+-        true,
+       ),
+     ticket() {
+       if (inFlight) return inFlight;
+diff --git a/apps/web/src/karaoke/operator-learning-http.ts b/apps/web/src/karaoke/operator-learning-http.ts
+index c01c19b2..d0c0bf83 100644
+--- a/apps/web/src/karaoke/operator-learning-http.ts
++++ b/apps/web/src/karaoke/operator-learning-http.ts
+@@ -71,8 +71,6 @@ export async function learningRequest<T>(
+     csrf: string;
+     body?: unknown;
+     signal?: AbortSignal;
+-    /** A page's own first read, sent without asking for the session around it. */
+-    opening?: boolean;
+   },
+ ): Promise<T> {
+   if (!path.startsWith("/api/") || path.startsWith("//"))
+@@ -125,11 +123,8 @@ export async function learningRequest<T>(
+   // Existing MOSS session, never central auth. The post-read check prevents a
+   // response from another account being installed after a cross-tab sign-in.
+   // The server still owns authorization; this is a presentation lifetime fence.
+-  // The first read of a page needs neither: the page was opened for the account
+-  // the app has just read, and the server refuses a changed one by itself.
+-  const opening = options.opening === true && method === "GET";
+   try {
+-    if (!opening) await requireCurrentAccount();
++    await requireCurrentAccount();
+   } catch (error) {
+     throw uncertain(error, "before_dispatch");
+   }
+@@ -200,7 +195,7 @@ export async function learningRequest<T>(
+     });
+   }
+   try {
+-    if (!opening) await requireCurrentAccount();
++    await requireCurrentAccount();
+   } catch (error) {
+     // A successful endpoint response followed by a 401/409 session check is
+     // post-dispatch uncertainty, never evidence that the endpoint refused work.
+diff --git a/apps/web/src/karaoke/page.tsx b/apps/web/src/karaoke/page.tsx
+index 2bceb1ab..553b5aa5 100644
+--- a/apps/web/src/karaoke/page.tsx
++++ b/apps/web/src/karaoke/page.tsx
+@@ -256,10 +256,10 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
+       );
+   };
+ 
+-  const attemptView = async (opening?: boolean): Promise<AttemptView> => {
++  const attemptView = async (): Promise<AttemptView> => {
+     if (!isCurrentOwner()) throw new Error("Karaoke was closed.");
+     try {
+-      const value = await port.attempt(opening);
++      const value = await port.attempt();
+       if (!isCurrentOwner()) throw new Error("Karaoke was closed.");
+       return value;
+     } catch (error) {
+@@ -323,7 +323,7 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
+     if (metadata) props.onHistoryTicket?.(metadata);
+     learningActions?.({ download: () => downloadHistory(result.ticketId) });
+   };
+-  function apply(view: AttemptView, at = performance.now()) {
++  function apply(view: AttemptView) {
+     if (!isCurrentOwner()) return;
+     if (view.state === "open") {
+       setResultError(null);
+@@ -335,7 +335,7 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
+       // Line purchases run on the operator's clock, so a resumed take picks
+       // up where the song now is, measured on the server.
+       if (view.elapsedMs !== null)
+-        setResume({ elapsedMs: view.elapsedMs, at });
++        setResume({ elapsedMs: view.elapsedMs, at: performance.now() });
+     } else if (view.state === "finished") {
+       setResultError(null);
+       setResultPhase(null);
+@@ -363,21 +363,18 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
+     setResultPhase(null);
+     setStartPhase("idle");
+     try {
+-      // Asked beside the song. The time counts from its own answer.
+-      const asked = attemptView(true).then((view) => ({ view, at: performance.now() }));
+-      asked.catch(() => {}); // A song that failed is reported first.
+       const loaded = await port.song();
+       if (!isCurrentOwner()) return;
+       if (!loaded.lines.length)
+         throw new ShownError("This song does not have scorable lyrics yet.");
+       setSong(loaded);
+-      const { view: previous, at } = await asked;
++      const previous = await attemptView();
+       if (!isCurrentOwner()) return;
+       // A new visit offers a new take. Keep the retained history downloadable;
+       // only an open take resumes here. Current-run completion still uses apply.
+       if (previous.state === "finished")
+         retainHistoryDownload(previous.result.body);
+-      else apply(previous, at);
++      else apply(previous);
+     } catch (error) {
+       if (!isCurrentOwner()) return;
+       if (isLearningAuthorityLoss(error)) {
+diff --git a/apps/web/src/live/entry.tsx b/apps/web/src/live/entry.tsx
+index dcf4a5e0..7105fd0e 100644
+--- a/apps/web/src/live/entry.tsx
++++ b/apps/web/src/live/entry.tsx
+@@ -1690,7 +1690,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
+   const feedRefreshTimer = setInterval(() => {
+     if (walletPage || !boot() || !feed()) return;
+     if (
+-      practiceOpen() || document.visibilityState === "hidden" ||
++      opening() || learningRoute() || document.visibilityState === "hidden" ||
+       !["home", "community", "songs"].includes(view())
+     ) {
+       feedLeft = true;
+diff --git a/apps/web/src/study/page.tsx b/apps/web/src/study/page.tsx
+index befa1801..d898a373 100644
+--- a/apps/web/src/study/page.tsx
++++ b/apps/web/src/study/page.tsx
+@@ -112,14 +112,13 @@ function OwnedStudyPage(props: StudyPageProps & { account: string }) {
+     clearTimeout(timer);
+     clearActions();
+   });
+-  const request = async <T,>(path: string, body?: unknown, opening?: boolean) => {
++  const request = async <T,>(path: string, body?: unknown) => {
+     if (!current()) throw new Error("This Study was closed or replaced.");
+     try {
+       const value = await learningRequest<T>(path, {
+         account: owner.account,
+         csrf: owner.csrf,
+         body,
+-        opening,
+       });
+       if (!current()) throw new Error("This Study was closed or replaced.");
+       return value;
+@@ -171,8 +170,6 @@ function OwnedStudyPage(props: StudyPageProps & { account: string }) {
+     try {
+       const song = await request<StudySong>(
+         `/api/study/song?postId=${encodeURIComponent(props.postId)}`,
+-        undefined,
+-        true,
+       );
+       if (!current() || generation !== revision) return;
+       setClient(
