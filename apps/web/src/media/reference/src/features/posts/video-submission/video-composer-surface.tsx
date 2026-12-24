@@ -1,10 +1,11 @@
-import { createEffect, createSignal, Show } from "solid-js";
+import { createEffect, createSignal, Show, untrack } from "solid-js";
 import {
   ActionFooterShell,
   Button,
   buttonVariants,
   cn,
   FormNote,
+  IconVideoCamera,
   MobilePageHeader,
   Spinner,
   Type,
@@ -21,6 +22,9 @@ import { UnreadableVideo } from "../../../../../unreadable-video.tsx";
 import { videoPostText } from "../../../../../video-post-locale.ts";
 import { wordsAttrs } from "../../../../../../live-status-locale.ts";
 import type { VideoComposerSurfaceProps } from "../../../../../video-flow.ts";
+import { VideoPostPage } from "../../../../../post-page.tsx";
+import { createPhoneLayout } from "../../shell/composing-surface.tsx";
+
 export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
   const flow = props.flow;
   const {
@@ -84,6 +88,9 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
     publish,
     send,
   } = flow;
+  // Decided once: turning the page over halfway would drop the chosen song.
+  const phone = createPhoneLayout();
+  const page = !mobile && !untrack(phone);
   let picker: HTMLInputElement | undefined;
   let viewfinder: HTMLVideoElement | undefined;
   // Counts the chosen part of the song down. The take itself runs a moment
@@ -158,10 +165,72 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
       );
     return undefined;
   };
+  // The page starts on the song: while a saved video is looked for there is none yet.
+  const choosing = () => songSheetOpen() || (page && !selection());
+  const songReady = () =>
+    Boolean(selection()) && ["ready", "checking", "measuring"].includes(songPlan().kind);
+  const nextButton = (width: string, size?: "lg") => (
+    <Button
+      class={width}
+      disabled={
+        !songReady() || confirmingSound() || checkingPlayback() || !profileReady()
+      }
+      loading={confirmingSound() || checkingPlayback()}
+      onClick={confirmSound}
+      size={size}
+      type="button"
+    >
+      {playbackFailed() ? "Try again" : "Next"}
+    </Button>
+  );
+  const songFields = () => (
+    <>
+      <Show when={!profileReady()}>
+        <FormNote tone="warning">
+          Choose your active community profile before creating a video.
+        </FormNote>
+      </Show>
+      <Show when={songSheetOpen() && error()}>
+        {(message) => (
+          <FormNote tone="warning">
+            <span class="block" {...wordsAttrs(message())}>{message()}</span>
+          </FormNote>
+        )}
+      </Show>
+      <fieldset
+        class="contents"
+        disabled={captureStatus() === "recording" || finalizing()}
+      >
+        <section aria-label="Soundtrack" class="min-w-0">
+          <SongExcerptComposer
+            store={excerptStore}
+            read={props.songReader}
+            communityId={chosenCommunityId() || undefined}
+            personaId={chosenPersonaId() || undefined}
+            disabled={captureStatus() === "recording" || finalizing()}
+            clipLengthMs={songLengthForClip(clipDurationMs())}
+            preflight={songPreflight}
+            initialSong={
+              props.freshVideo === undefined
+                ? props.initialSong
+                : (props.freshVideo.song ?? undefined)
+            }
+            songs={props.songPicker}
+            onPlan={(plan) => send({ type: "SONG_PLAN", plan })}
+            onChoice={(choice) => send({ type: "SONG_CHOICE", choice })}
+            onSource={(source) => send({ type: "SONG_SOURCE", source })}
+            onSelection={(next) =>
+              send({ type: "SELECTION", selection: next })
+            }
+          />
+        </section>
+      </fieldset>
+    </>
+  );
   return (
-    <section class="grid gap-3" aria-label="Video composer">
+    <section class="relative grid gap-3" aria-label="Video composer">
       {/* The song choice is a screen of its own and names itself. */}
-      <Show when={!(editing() && songSheetOpen())}>
+      <Show when={page ? !editing() && !reviewVisible() : !(editing() && songSheetOpen())}>
         <h1 class="sr-only">
           {reviewVisible() ? "Review" : record() || flow.unreadable() || !mobile ? "Video" : "New video"}
         </h1>
@@ -181,7 +250,7 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
 
       <Show when={editing()}>
         {/* Capture carries the chosen song and a way to change it. */}
-        <Show when={!file() && !songSheetOpen()}>
+        <Show when={!file() && !choosing()}>
           <div inert={interactionBusy()}>
             <Show when={captureStatus() === "recording"}>
               <p role="status" class="sr-only">
@@ -191,6 +260,7 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
               </p>
             </Show>
             <OriginalVideoCaptureSurface
+              page={page}
               channel={mobile ? "camera" : "upload"}
               status={captureStatus()}
               unavailableReason={fileRefusal()}
@@ -199,6 +269,7 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
               onClose={props.onExit}
               onBack={openSongSheet}
               onUpload={() => picker?.click()}
+              uploadDisabled={!profileReady() || approvedSelection() === undefined}
               onRecordToggle={() => {
                 void toggleCapture();
               }}
@@ -239,103 +310,88 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
         {/* Full-screen song choice stays mounted while hidden so a draft and its
           current eligibility verdict remain available at review. */}
         <div
-          aria-hidden={songSheetOpen() ? undefined : "true"}
+          aria-hidden={choosing() ? undefined : "true"}
           aria-label={songSheetTitle()}
-          aria-modal="true"
+          aria-modal={page ? undefined : "true"}
           inert={!songSheetOpen()}
           class={cn(
-            "fixed inset-0 z-50 overflow-hidden bg-background",
-            songSheetOpen() ? "" : "pointer-events-none invisible",
+            page ? "min-w-0" : "fixed inset-0 z-50 overflow-hidden bg-background",
+            choosing()
+              ? ""
+              : cn("pointer-events-none invisible", page && "absolute inset-x-0 top-0 h-0 overflow-hidden"),
           )}
           data-song-choice-screen
-          role="dialog"
+          role={page ? "group" : "dialog"}
         >
-          <ActionFooterShell
-            fullViewport
-            header={
-              <MobilePageHeader
-                class="relative z-10"
-                title={songSheetTitle()}
-                onBackClick={() => send({ type: "BACK_FROM_SONG" })}
-              />
-            }
-            footerClass={
-              selection() &&
-              ["ready", "checking", "measuring"].includes(songPlan().kind)
-                ? undefined
-                : "hidden"
-            }
-            footer={
-              <Show
-                when={
-                  selection() &&
-                  ["ready", "checking", "measuring"].includes(songPlan().kind)
-                }
-              >
-                <div class="mx-auto w-full max-w-md">
-                  <Button
-                    class="w-full"
-                    disabled={
-                      confirmingSound() || checkingPlayback() || !profileReady()
-                    }
-                    loading={confirmingSound() || checkingPlayback()}
-                    onClick={confirmSound}
-                    type="button"
-                  >
-                    {playbackFailed() ? "Try again" : "Next"}
-                  </Button>
+          {page ? (
+            <VideoPostPage
+              frame={
+                <div class="grid justify-items-center gap-3 px-4 text-center text-muted-foreground">
+                  <IconVideoCamera aria-hidden="true" class="size-7" />
+                  <Show when={!selection()}>Pick a song first</Show>
                 </div>
-              </Show>
-            }
-          >
-            <div class="mx-auto grid min-w-0 w-full max-w-md grid-cols-1 gap-5 p-4">
-              <h1 class="sr-only">{songSheetTitle()}</h1>
-              <Show when={!profileReady()}>
-                <FormNote tone="warning">
-                  Choose your active community profile before creating a video.
-                </FormNote>
-              </Show>
-              <Show when={songSheetOpen() && error()}>
-                {(message) => (
-                  <FormNote tone="warning">
-                    <span class="block" {...wordsAttrs(message())}>{message()}</span>
-                  </FormNote>
-                )}
-              </Show>
-              <fieldset
-                class="contents"
-                disabled={captureStatus() === "recording" || finalizing()}
-              >
-                <section aria-label="Soundtrack" class="min-w-0">
-                  <SongExcerptComposer
-                    store={excerptStore}
-                    read={props.songReader}
-                    communityId={chosenCommunityId() || undefined}
-                    personaId={chosenPersonaId() || undefined}
-                    disabled={captureStatus() === "recording" || finalizing()}
-                    clipLengthMs={songLengthForClip(clipDurationMs())}
-                    preflight={songPreflight}
-                    initialSong={
-                      props.freshVideo === undefined
-                        ? props.initialSong
-                        : (props.freshVideo.song ?? undefined)
-                    }
-                    songs={props.songPicker}
-                    onPlan={(plan) => send({ type: "SONG_PLAN", plan })}
-                    onChoice={(choice) => send({ type: "SONG_CHOICE", choice })}
-                    onSource={(source) => send({ type: "SONG_SOURCE", source })}
-                    onSelection={(next) =>
-                      send({ type: "SELECTION", selection: next })
-                    }
-                  />
-                </section>
-              </fieldset>
-            </div>
-          </ActionFooterShell>
+              }
+              only={Boolean(file())}
+              footer={
+                <>
+                  <Button onClick={() => props.onExit()} size="lg" type="button" variant="outline">
+                    Cancel
+                  </Button>
+                  {nextButton("min-w-[120px]", "lg")}
+                </>
+              }
+            >
+              {songFields()}
+            </VideoPostPage>
+          ) : (
+            <ActionFooterShell
+              fullViewport
+              header={
+                <MobilePageHeader
+                  class="relative z-10"
+                  title={songSheetTitle()}
+                  onBackClick={() => send({ type: "BACK_FROM_SONG" })}
+                />
+              }
+              footerClass={
+                selection() &&
+                ["ready", "checking", "measuring"].includes(songPlan().kind)
+                  ? undefined
+                  : "hidden"
+              }
+              footer={
+                <Show
+                  when={
+                    selection() &&
+                    ["ready", "checking", "measuring"].includes(songPlan().kind)
+                  }
+                >
+                  <div class="mx-auto w-full max-w-md">
+                    {nextButton("w-full")}
+                  </div>
+                </Show>
+              }
+            >
+              <div class="mx-auto grid min-w-0 w-full max-w-md grid-cols-1 gap-5 p-4">
+                <h1 class="sr-only">{songSheetTitle()}</h1>
+                {songFields()}
+              </div>
+            </ActionFooterShell>
+          )}
         </div>
       </Show>
       <Show when={reviewVisible()}>
         <OriginalVideoReviewSurface
+          page={page}
+          onClose={props.onExit}
+          onAnother={
+            record()
+              ? undefined
+              : () => {
+                  clearPreviewUrls();
+                  send({ type: "BACK_FROM_REVIEW" });
+                }
+          }
           submitting={busy()}
           submitLabel={
             busy() && submittedFromReview()
