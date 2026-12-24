@@ -10,6 +10,7 @@ import { bytes32, CommunityError, exact, hashJson, insist, object } from "../pac
 import { closeRegistration, runBreak } from "./launch-break.ts";
 import { check, read, remember, sha, timed, type Ports } from "./launch-break-inputs.ts";
 import { endOnSignals, endTerminal, terminal } from "./launch-break-terminal.ts";
+import { noCoreDumps } from "./launch-key-custody.ts";
 import { CLOSE_AFTER_MS, GUARD_AFTER_MS, originCommands, registrationWindow } from "./launch-registration-window.ts";
 import { comparisons, verifySelection } from "./launch-break-rules.ts";
 import { fixedCode, pinnedJSON } from "./launch-cli.ts";
@@ -179,6 +180,8 @@ if (import.meta.main) {
     process.stderr.write('{"error":"setup_arguments_required"}\n');
     process.exitCode = 1;
   } else try {
+    // A crash must not write the logins to disk.
+    await noCoreDumps();
     if (checkOnly) {
       const problems = await checkInputs(file, look, terminal);
       for (const { what, reason } of problems) terminal.notice(what + " " + reason + ".");

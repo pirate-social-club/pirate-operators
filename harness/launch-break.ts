@@ -7,6 +7,7 @@ import { pinnedJSON } from "./launch-cli.ts";
 import { check, evidence, fresh, parsePlan, read, remember, sha, sources, timed, type Ports, type Source } from "./launch-break-inputs.ts";
 import { withBreakJournal, type Step } from "./launch-break-journal.ts";
 import { endOnSignals, endTerminal, terminal } from "./launch-break-terminal.ts";
+import { noCoreDumps } from "./launch-key-custody.ts";
 import { comparisons, learningContract, migrations, rolesOf, verifyHost, verifySelection, windowOpen } from "./launch-break-rules.ts";
 import { freshLook, recordLook, validateLook } from "./launch-break-approvals.ts";
 import { registrationWindow, type RegistrationWindow } from "./launch-registration-window.ts";
@@ -343,6 +344,8 @@ if (import.meta.main) {
     process.stderr.write('{"error":"break_arguments_required"}\n');
     process.exitCode = 1;
   } else try {
+    // A crash must not write the logins to disk.
+    await noCoreDumps();
     await runBreak(args[0]!, args[1]!, terminal, args[2]!, args[3]!, { checkOnly });
   } catch {
     process.stderr.write(checkOnly ? "Check failed. Do not arm. Verify the SSH alias, server.env and saved state.\n" :
