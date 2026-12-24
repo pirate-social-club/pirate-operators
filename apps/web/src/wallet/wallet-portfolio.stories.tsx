@@ -260,16 +260,16 @@ export const VerifyToClaim: Story = {
     const body = within(canvasElement.ownerDocument.body);
     await claimWin(canvasElement);
     await expect(
-      await body.findByRole("heading", { name: "Prove you’re human" }),
+      await body.findByRole("heading", { name: "Scan your palm" }),
     ).toBeVisible();
     await expect(
-      await body.findByAltText("Scan with Very to verify this claim"),
+      await body.findByAltText("Scan with Very.org to verify this claim"),
     ).toBeVisible();
     await expect(
-      body.getByText(deviceRunsVerifierApp() ? "Use the Very app." : "Scan with the Very app on your phone."),
+      body.getByText("You must prove you’re a unique human."),
     ).toBeVisible();
     await expect(
-      body.getByRole("button", { name: "Cancel" }),
+      body.getByRole("button", { name: "Close" }),
     ).toBeEnabled();
     await expect(body.queryByText(/Waiting for Very/)).toBeNull();
   },
@@ -282,11 +282,11 @@ export const ClaimWaiting: Story = {
     const body = within(canvasElement.ownerDocument.body);
     await claimWin(canvasElement);
     await expect(
-      await body.findByAltText("Scan with Very to verify this claim"),
+      await body.findByAltText("Scan with Very.org to verify this claim"),
     ).toBeVisible();
-    await expect(body.queryByRole("link", { name: "Open Very" })).toBeNull();
+    await expect(body.queryByRole("link", { name: "Open Very.org app" })).toBeNull();
     await expect(
-      body.getByRole("button", { name: "Cancel" }),
+      body.getByRole("button", { name: "Close" }),
     ).toBeEnabled();
   },
 };
@@ -322,7 +322,7 @@ export const ClaimExpired: Story = {
 async function tapOpenVeryOnPhone(canvasElement: HTMLElement) {
   if (!deviceRunsVerifierApp()) return;
   const body = within(canvasElement.ownerDocument.body);
-  await userEvent.click(await body.findByRole("button", { name: "Open Very" }));
+  await userEvent.click(await body.findByRole("button", { name: "Open Very.org app" }));
 }
 
 export const ClaimSubjectConflict: Story = {
@@ -350,11 +350,11 @@ export const ClaimOpeningRecovery: Story = {
     const phone = deviceRunsVerifierApp();
     const sheet = within(
       await within(canvasElement.ownerDocument.body).findByRole("dialog", {
-        name: phone ? "Very didn’t open" : "Couldn’t load the code",
+        name: phone ? "The app didn’t open" : "Couldn’t load the code",
       }),
     );
     await expect(
-      sheet.getByRole("button", { name: phone ? "Open Very" : "New code" }),
+      sheet.getByRole("button", { name: phone ? "Open Very.org app" : "New code" }),
     ).toBeEnabled();
   },
 };

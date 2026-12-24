@@ -13,6 +13,7 @@ type Step =
   | "start"
   | "loading"
   | "code"
+  | "getApp"
   | "waiting"
   | "failed"
   | "notOpened"
@@ -22,13 +23,13 @@ const phone = { viewport: { value: "mobile1", isRotated: false } };
 
 /** The sheet asks which device this is, so the story answers for it. */
 function HumanCheckFixture(props: {
-  device: "computer" | "phone";
+  device: "computer" | "phone" | "android";
   step: Step;
   locale?: LocaleCode;
 }) {
   Object.defineProperty(navigator, "userAgent", {
     configurable: true,
-    value: props.device === "phone" ? "Story iPhone" : "Story computer",
+    value: { phone: "Story iPhone", android: "Story Android", computer: "Story computer" }[props.device],
   });
   onCleanup(() => Reflect.deleteProperty(navigator, "userAgent"));
   const problem = (["unchecked", "timedOut", "linked", "noCode", "tooSoon"] as const).find(
@@ -59,6 +60,9 @@ function HumanCheckFixture(props: {
       retrying={props.step === "failed"}
       verifierOpened={props.step === "waiting"}
       notOpened={props.step === "notOpened"}
+      gettingApp={props.step === "getApp"}
+      onGetApp={fn()}
+      onHasApp={fn()}
       onOpenVerifier={fn()}
       onCheck={fn()}
       onCancel={fn()}
@@ -105,24 +109,32 @@ const onComputer = (step: Step, heading: string, button: string, locale?: Locale
   play: says(heading, button),
 });
 
-export const StartPhone = onPhone("start", "Prove you’re human", "Open Very");
-export const WaitingPhone = onPhone("waiting", "Waiting for Very", "Cancel");
+export const StartPhone = onPhone("start", "Scan your palm", "Get it on the App Store");
+export const WaitingPhone = onPhone("waiting", "Waiting for Very.org", "Cancel");
 export const FailedPhone = onPhone("failed", "Couldn’t check", "Try again");
-export const NotOpenedPhone = onPhone("notOpened", "Very didn’t open", "Open Very");
+export const NotOpenedPhone = onPhone("notOpened", "The app didn’t open", "Get it on the App Store");
+export const StartAndroid: Story = {
+  args: { device: "android", step: "start" },
+  globals: phone,
+  play: says("Scan your palm", "Get it on Google Play"),
+};
 export const TimedOutPhone = onPhone("timedOut", "Scan timed out", "Try again");
 export const PalmUsedPhone = onPhone("linked", "Palm already used", "Scan again");
 export const TooSoonPhone = onPhone("tooSoon", "Prove you’re human", "Cancel");
-export const CodeComputer = onComputer("code", "Prove you’re human", "Cancel");
-export const LoadingComputer = onComputer("loading", "Prove you’re human", "Cancel");
+export const CodeComputer = onComputer("code", "Scan your palm", "Get the app");
+export const AppCodeComputer = onComputer("getApp", "Get the Very.org app", "I have the app");
+export const LoadingComputer = onComputer("loading", "Scan your palm", "Get the app");
 export const ExpiredComputer = onComputer("timedOut", "Code expired", "New code");
 export const NoCodeComputer = onComputer("noCode", "Couldn’t load the code", "New code");
 export const FailedComputer = onComputer("failed", "Couldn’t check", "Try again");
 export const PalmUsedComputer = onComputer("linked", "Palm already used", "Scan again");
-export const WaitingPhoneArabic = onPhone("waiting", "في انتظار Very", "إلغاء", "ar");
+export const WaitingPhoneArabic = onPhone("waiting", "في انتظار Very.org", "إلغاء", "ar");
 export const FailedPhoneArabic = onPhone("failed", "تعذّر التحقّق", "حاول مرة أخرى", "ar");
-export const NotOpenedPhoneArabic = onPhone("notOpened", "لم يُفتح Very", "افتح Very", "ar");
+export const NotOpenedPhoneArabic = onPhone("notOpened", "لم يُفتح التطبيق", "افتح مرة أخرى", "ar");
+export const StartPhoneArabic = onPhone("start", "امسح راحة يدك", "احصل عليه من App Store", "ar");
 export const TimedOutPhoneArabic = onPhone("timedOut", "انتهى وقت المسح", "حاول مرة أخرى", "ar");
 export const PalmUsedPhoneArabic = onPhone("linked", "راحة اليد مستخدمة من قبل", "امسح مرة أخرى", "ar");
 export const TooSoonPhoneArabic = onPhone("tooSoon", "أثبت أنك إنسان", "إلغاء", "ar");
-export const CodeComputerArabic = onComputer("code", "أثبت أنك إنسان", "إلغاء", "ar");
+export const CodeComputerArabic = onComputer("code", "امسح راحة يدك", "نزّل التطبيق", "ar");
+export const AppCodeComputerArabic = onComputer("getApp", "نزّل تطبيق Very.org", "لديّ التطبيق", "ar");
 export const ExpiredComputerArabic = onComputer("timedOut", "انتهت صلاحية الرمز", "رمز جديد", "ar");

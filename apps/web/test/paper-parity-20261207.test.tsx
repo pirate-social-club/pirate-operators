@@ -504,7 +504,7 @@ const qrSheet = () =>
     );
     expect(sheet).not.toBeNull();
     expect(
-      sheet!.querySelector('img[alt="Scan with Very to verify this claim"]'),
+      sheet!.querySelector('img[alt="Scan with Very.org to verify this claim"]'),
     ).not.toBeNull();
     return sheet!;
   });
@@ -600,14 +600,14 @@ describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2X
     const promptDialog = document.body.querySelector<HTMLElement>(
       '[role="dialog"]',
     )!;
-    expect(promptDialog.textContent).toContain("Prove you’re humanUse the Very app.");
-    expect(promptDialog.textContent).not.toContain("Waiting for Very");
+    expect(promptDialog.textContent).toContain("Scan your palmYou must prove you’re a unique human.");
+    expect(promptDialog.textContent).not.toContain("Waiting for Very.org");
     expect(
-      promptDialog.querySelector('img[alt="Scan with Very to verify this claim"]'),
+      promptDialog.querySelector('img[alt="Scan with Very.org to verify this claim"]'),
     ).toBeNull();
 
     const scanBtn = Array.from(promptDialog.querySelectorAll("button")).find(
-      (b) => b.textContent?.trim() === "Open Very",
+      (b) => b.textContent?.trim() === "Open Very.org app",
     );
     expect(scanBtn).not.toBeUndefined();
     scanBtn!.click();
@@ -630,7 +630,7 @@ describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2X
     const waitingDialog = document.body.querySelector<HTMLElement>(
       '[role="dialog"]',
     )!;
-    expect(waitingDialog.textContent).toContain("Waiting for Very");
+    expect(waitingDialog.textContent).toContain("Waiting for Very.org");
     // Nobody can scan a code on the phone that shows it.
     expect(waitingDialog.querySelector("img, a")).toBeNull();
   });
@@ -665,7 +665,7 @@ describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2X
 
     const scanBtn = Array.from(
       document.body.querySelectorAll<HTMLButtonElement>('[role="dialog"] button'),
-    ).find((b) => b.textContent?.trim() === "Open Very");
+    ).find((b) => b.textContent?.trim() === "Open Very.org app");
     scanBtn!.click();
 
     // Popup blocked -> honest ready-to-open fallback instead of falsely claiming Waiting for Very.
@@ -677,9 +677,9 @@ describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2X
       ).not.toBeNull();
     });
     const readyDialog = document.body.querySelector<HTMLElement>('[role="dialog"]')!;
-    expect(readyDialog.textContent).toContain("Very didn’t open");
+    expect(readyDialog.textContent).toContain("The app didn’t open");
     expect(readyDialog.querySelector("img")).toBeNull();
-    expect(readyDialog.textContent).not.toContain("Waiting for Very");
+    expect(readyDialog.textContent).not.toContain("Waiting for Very.org");
 
     const openLink = readyDialog.querySelector<HTMLAnchorElement>(
       'a[href^="https://verify.example/palm"]',
@@ -762,7 +762,7 @@ describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2X
 
     const promptDialog = document.body.querySelector<HTMLElement>('[role="dialog"]')!;
     const scanBtn = Array.from(promptDialog.querySelectorAll("button")).find(
-      (b) => b.textContent?.trim() === "Open Very",
+      (b) => b.textContent?.trim() === "Open Very.org app",
     );
     scanBtn!.click();
 
@@ -814,13 +814,13 @@ describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2X
       await claimWin(wallet.host);
       const sheet = await qrSheet();
       expect(wallet.intent).toHaveBeenCalledTimes(1);
-      expect(sheet.textContent).toContain("Prove you’re humanScan with the Very app on your phone.");
-      expect(sheet.textContent).not.toContain("Open Very");
+      expect(sheet.textContent).toContain("Scan your palmYou must prove you’re a unique human.Scan with the Very.org app");
+      expect(sheet.textContent).not.toContain("Open Very.org app");
       expect(sheet.querySelector("a")).toBeNull();
       expect(wallet.launched).toEqual([]);
       expect(wallet.openWindow).not.toHaveBeenCalled();
 
-      await press(sheet, "Cancel");
+      await press(sheet, "Close");
       await vi.waitFor(() =>
         expect(document.body.querySelector('[role="dialog"]')).toBeNull(),
       );
@@ -846,10 +846,10 @@ describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2X
         },
       });
       await claimWin(wallet.host);
-      if (phone) await press(document.body, "Open Very");
+      if (phone) await press(document.body, "Open Very.org app");
       const sheet = await vi.waitFor(() => {
         const found = document.body.querySelector<HTMLElement>('[role="dialog"]');
-        if (phone) expect(found?.textContent).toContain("Waiting for Very");
+        if (phone) expect(found?.textContent).toContain("Waiting for Very.org");
         else expect(found?.querySelector('[aria-label="Loading QR code"]')).toBeTruthy();
         return found!;
       });
@@ -862,7 +862,7 @@ describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2X
       try {
         const { wallet, requests, sheet } = await heldCode();
         await vi.advanceTimersByTimeAsync(18_000);
-        const ended = phone ? "Very didn’t open" : "Couldn’t load the code";
+        const ended = phone ? "The app didn’t open" : "Couldn’t load the code";
         expect(sheet.textContent).not.toContain(ended);
         expect(requests[0]!.signal?.aborted).toBe(false);
         await vi.advanceTimersByTimeAsync(2_000);
@@ -870,7 +870,7 @@ describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2X
         expect(requests[0]!.signal?.aborted).toBe(true);
         expect(requests).toHaveLength(1);
 
-        await press(sheet, phone ? "Open Very" : "New code");
+        await press(sheet, phone ? "Open Very.org app" : "New code");
         await vi.advanceTimersByTimeAsync(0);
         expect(requests).toHaveLength(2);
 
@@ -893,7 +893,8 @@ describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2X
       }
     });
 
-    for (const control of ["Cancel", "Close"] as const) {
+    // The button under a code leads to the app, so there only the cross closes.
+    for (const control of phone ? (["Cancel", "Close"] as const) : (["Close"] as const)) {
       test(`on ${device}, ${control} works while the code loads and a late answer changes nothing`, async () => {
         const { wallet, requests, sheet } = await heldCode();
         await press(sheet, control);
@@ -1067,21 +1068,21 @@ describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2X
       expect(wallet.intent).not.toHaveBeenCalled();
       expect(wallet.launched).toEqual([]);
 
-      await press(document.body, "Open Very");
-      expect((await phoneSheet("waiting")).textContent).toContain("Waiting for Very");
+      await press(document.body, "Open Very.org app");
+      expect((await phoneSheet("waiting")).textContent).toContain("Waiting for Very.org");
       expect(wallet.launched).toEqual([NATIVE_VERIFIER_URL]);
       // Nothing covered the page, so the app may not be there.
       const sheet = await phoneSheet("ready");
-      expect(sheet.textContent).toContain("Very didn’t open");
+      expect(sheet.textContent).toContain("The app didn’t open");
       expect(
         sheet.querySelector('a[href^="veros://verify"]')?.textContent?.trim(),
-      ).toBe("Open Very");
+      ).toBe("Open again");
       expect(sheet.querySelector("img")).toBeNull();
 
       vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
       document.dispatchEvent(new Event("visibilitychange"));
       const waiting = await phoneSheet("waiting");
-      expect(waiting.textContent).toContain("Waiting for Very");
+      expect(waiting.textContent).toContain("Waiting for Very.org");
       expect(waiting.querySelector("a, img")).toBeNull();
     });
   }
@@ -1149,7 +1150,7 @@ describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2X
 
       const scanBtn = Array.from(
         document.body.querySelectorAll<HTMLButtonElement>('[role="dialog"] button'),
-      ).find((b) => b.textContent?.trim() === "Open Very");
+      ).find((b) => b.textContent?.trim() === "Open Very.org app");
       scanBtn!.click();
 
       await vi.waitFor(() => {
@@ -1166,7 +1167,7 @@ describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2X
       expect(clickedUris).toEqual([verosUrl]);
 
       const dialog = document.body.querySelector<HTMLElement>('[role="dialog"]')!;
-      expect(dialog.textContent).toContain("Very didn’t open");
+      expect(dialog.textContent).toContain("The app didn’t open");
       expect(dialog.querySelector("img")).toBeNull();
       const openLink = dialog.querySelector<HTMLAnchorElement>('a[href^="veros://verify"]');
       expect(openLink?.getAttribute("href")).toBe(verosUrl);

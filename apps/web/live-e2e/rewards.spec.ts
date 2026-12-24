@@ -449,7 +449,7 @@ iphoneTest("Wallet puts an earned credit before prior claims and drawing history
   await claimWin(page);
   const prompt = page.locator('[data-claim-sheet-state="prompt"]');
   await expect(prompt).toBeVisible();
-  await expect(prompt).toContainText("Use the Very app.");
+  await expect(prompt).toContainText("You must prove you’re a unique human.");
   expect(f.claims()).toBe(1);
   expect(f.intents()).toBe(0);
 });
@@ -475,7 +475,7 @@ iphoneTest("claim survives reload, credits stay separate from balance, and the l
     page.locator('[data-claim-sheet-state="prompt"]'),
   ).toBeVisible();
   await page
-    .getByRole("button", { name: "Open Very", exact: true })
+    .getByRole("button", { name: "Open Very.org app", exact: true })
     .click();
   await expect(phoneCheck(page)).toBeVisible();
   expect(f.intents()).toBe(1);
@@ -671,7 +671,7 @@ iphoneTest("phone Open Very hands off to the verifier on the first click and nev
   expect(verifierRequests).toBe(0);
 
   const popupPromise = page.waitForEvent("popup");
-  await page.getByRole("button", { name: "Open Very", exact: true }).click();
+  await page.getByRole("button", { name: "Open Very.org app", exact: true }).click();
   const popup = await popupPromise;
   await expect(popup).toHaveURL(verifierUrl);
   await expect(popup.getByRole("heading", { name: "Very Verifier Fixture" })).toBeVisible();
@@ -680,14 +680,14 @@ iphoneTest("phone Open Very hands off to the verifier on the first click and nev
     page.locator('[data-claim-sheet-state="waiting"]'),
   ).toBeVisible();
   await expect(
-    page.getByRole("heading", { name: "Waiting for Very", exact: true }),
+    page.getByRole("heading", { name: "Waiting for Very.org", exact: true }),
   ).toBeVisible();
   await expect(phoneCheck(page)).toBeVisible();
   expect(f.intents()).toBe(1);
   await popup.close();
 
   // Reloading /verify/very?...&intent=intent_0001 must NEVER auto-launch a popup;
-  // it keeps the honest ready-to-open fallback, QR, Cancel, and same-intent return.
+  // it keeps the honest ready-to-open fallback and same-intent return.
   let reloadPopupOpened = false;
   context.on("page", () => {
     reloadPopupOpened = true;
@@ -697,7 +697,7 @@ iphoneTest("phone Open Very hands off to the verifier on the first click and nev
     page.locator('[data-claim-sheet-state="ready"]'),
   ).toBeVisible();
   await expect(
-    page.getByText("Use the Very app.", { exact: true }),
+    page.getByText("You must prove you’re a unique human.", { exact: true }),
   ).toBeVisible();
   await expect(phoneCheck(page)).toBeVisible();
   expect(reloadPopupOpened).toBe(false);
@@ -758,19 +758,19 @@ for (const [label, width, qrWidth] of [
     expect(f.intents()).toBe(0);
 
     await claimWin(page);
-    const qr = page.getByAltText("Scan with Very to verify this claim");
+    const qr = page.getByAltText("Scan with Very.org to verify this claim");
     await expect(qr).toBeVisible();
     expect(f.intents()).toBe(1);
     const sheet = page.getByRole("dialog");
     await expect(
-      sheet.getByRole("heading", { name: "Prove you’re human", exact: true }),
+      sheet.getByRole("heading", { name: "Scan your palm", exact: true }),
     ).toBeVisible();
-    await expect(sheet.getByText("Scan with the Very app on your phone.", { exact: true })).toBeVisible();
+    await expect(sheet.getByText("Scan with the Very.org app", { exact: true })).toBeVisible();
     await expect(
-      sheet.getByRole("button", { name: "Cancel", exact: true }),
+      sheet.getByRole("button", { name: "Close", exact: true }),
     ).toBeEnabled();
     await expect(sheet.getByRole("link")).toHaveCount(0);
-    await expect(sheet.getByText("Open Very")).toHaveCount(0);
+    await expect(sheet.getByText("Open Very.org app")).toHaveCount(0);
     const box = await qr.boundingBox();
     expect(box!.width).toBeGreaterThanOrEqual(qrWidth);
     expect(box!.height).toBeCloseTo(box!.width, 0);
@@ -827,7 +827,7 @@ for (const [label, deviceTest, touchPoints] of [
     const f = await fixture(page);
     await page.goto(origin + "/wallet");
     await claimWin(page);
-    const scan = page.getByRole("button", { name: "Open Very", exact: true });
+    const scan = page.getByRole("button", { name: "Open Very.org app", exact: true });
     await expect(scan).toBeEnabled();
     expect(f.intents()).toBe(0);
     expect(await handoffs()).toEqual([]);
@@ -837,14 +837,28 @@ for (const [label, deviceTest, touchPoints] of [
       (await handoffs()).filter((url) => !url.startsWith("window:"));
     expect(await appLinks()).toEqual(["veros://verify?sessionId=fixture"]);
     await expect(
-      page.getByRole("link", { name: "Open Very", exact: true }),
+      page.getByRole("link", { name: "Open again", exact: true }),
     ).toBeVisible();
+    // Only the store of this device, in a page of its own.
+    const store = page.getByRole("link", { name: /^Get it on/ });
+    await expect(store).toHaveText(label === "Android phone" ? "Get it on Google Play" : "Get it on the App Store");
+    await expect(store).toHaveAttribute("rel", "noopener noreferrer");
+    // No test reaches a real store.
+    await page.context().route(/apps\.apple\.com|play\.google\.com/, (route) =>
+      route.fulfill({ contentType: "text/html", body: "<!doctype html><h1>Store Fixture</h1>" }));
+    const opened = page.waitForEvent("popup");
+    await store.click();
+    await (await opened).close();
+    // The scan is still there, and the same code opens.
+    await page.getByRole("link", { name: "Open Very.org app", exact: true }).click();
+    expect(await appLinks()).toEqual(Array(2).fill("veros://verify?sessionId=fixture"));
+    expect(f.intents()).toBe(1);
   });
 }
 
 for (const [label, deviceTest, ended, again] of [
   ["desktop", test, "Couldn’t load the code", "New code"],
-  ["iPhone", iphoneTest, "Very didn’t open", "Open Very"],
+  ["iPhone", iphoneTest, "The app didn’t open", "Open Very.org app"],
 ] as const) {
   deviceTest(`${label} code request that hangs can be cancelled, and ends after 20 seconds with ${again}`, async ({
     page,
@@ -856,17 +870,19 @@ for (const [label, deviceTest, ended, again] of [
     const start = async () => {
       await claimWin(page);
       if (deviceTest === iphoneTest)
-        await sheet.getByRole("button", { name: "Open Very", exact: true }).click();
+        await sheet.getByRole("button", { name: "Open Very.org app", exact: true }).click();
       await expect(
         deviceTest === iphoneTest
-          ? sheet.getByRole("heading", { name: "Waiting for Very", exact: true })
+          ? sheet.getByRole("heading", { name: "Waiting for Very.org", exact: true })
           : sheet.getByRole("status", { name: "Loading QR code", exact: true }),
       ).toBeVisible();
     };
 
     const answerCancelled = f.holdNextCode();
     await start();
-    await sheet.getByRole("button", { name: "Cancel", exact: true }).click();
+    await sheet
+      .getByRole("button", { name: deviceTest === iphoneTest ? "Cancel" : "Close", exact: true })
+      .click();
     await expect(sheet).toHaveCount(0);
     answerCancelled();
 
@@ -881,7 +897,7 @@ for (const [label, deviceTest, ended, again] of [
     const renew = sheet.getByRole("button", { name: again, exact: true });
     await expect(renew).toBeEnabled();
     await expect(
-      page.getByAltText("Scan with Very to verify this claim"),
+      page.getByAltText("Scan with Very.org to verify this claim"),
     ).toHaveCount(0);
     expect(f.intents()).toBe(2);
 
@@ -906,7 +922,7 @@ iphoneTest("ordinary browser without a veros:// handler leaves no about:blank ta
     page.locator('[data-claim-sheet-state="prompt"]'),
   ).toBeVisible();
 
-  await page.getByRole("button", { name: "Open Very", exact: true }).click();
+  await page.getByRole("button", { name: "Open Very.org app", exact: true }).click();
   await expect(
     page.locator('[data-claim-sheet-state="ready"]'),
   ).toBeVisible();
@@ -917,17 +933,17 @@ iphoneTest("ordinary browser without a veros:// handler leaves no about:blank ta
   expect(f.intents()).toBe(1);
 
   await expect(
-    page.getByText("Very didn’t open", { exact: true }),
+    page.getByText("The app didn’t open", { exact: true }),
   ).toBeVisible();
   await expect(phoneCheck(page)).toBeVisible();
-  const openLink = page.getByRole("link", { name: "Open Very", exact: true });
+  const openLink = page.getByRole("link", { name: "Open again", exact: true });
   await expect(openLink).toHaveAttribute("href", verosUrl);
   expect(await openLink.getAttribute("target")).toBeNull();
   await expect(
-    page.getByRole("button", { name: "Cancel", exact: true }),
+    page.getByRole("dialog").getByRole("button", { name: "Close", exact: true }),
   ).toBeEnabled();
 
-  // Clicking Open Very with a native veros:// URI must also not leave a blank tab open.
+  // Clicking Open again with a native veros:// URI must also not leave a blank tab open.
   await openLink.click();
   await expect
     .poll(() => context.pages().length)
@@ -968,7 +984,7 @@ iphoneTest("delayed post-verify credits read aborted by claim refresh keeps /wal
   // The page asks again three seconds after each answer. Wait for the answers.
   const asked = () => page.waitForResponse((response) => response.url().endsWith("/complete"));
   const first = asked();
-  await page.getByRole("button", { name: "Open Very", exact: true }).click();
+  await page.getByRole("button", { name: "Open Very.org app", exact: true }).click();
   await expect(phoneCheck(page)).toBeVisible();
   await first;
   expect(f.polls()).toBe(1);
@@ -1027,7 +1043,7 @@ iphoneTest("410 reward_credit_expired during verification stops polling, drops e
   await expect(page.getByText("You won $0.18", { exact: true })).toBeVisible();
 
   await claimWin(page);
-  await page.getByRole("button", { name: "Open Very", exact: true }).click();
+  await page.getByRole("button", { name: "Open Very.org app", exact: true }).click();
   await expect(phoneCheck(page)).toBeVisible();
   expect(f.polls()).toBe(1);
 
@@ -1048,7 +1064,7 @@ iphoneTest("410 reward_credit_expired during verification stops polling, drops e
   expect(pageErrors).toEqual([]);
 });
 
-iphoneTest("opening intent with null launch_url stops polling, says that Very didn’t open, and restores /wallet with zero page errors", async ({
+iphoneTest("opening intent with null launch_url stops polling, says that the app didn’t open, and restores /wallet with zero page errors", async ({
   page,
 }) => {
   await page.setViewportSize({ width: 390, height: 844 });
@@ -1060,9 +1076,9 @@ iphoneTest("opening intent with null launch_url stops polling, says that Very di
   await expect(page.getByText("You won $0.18", { exact: true })).toBeVisible();
 
   await claimWin(page);
-  await page.getByRole("button", { name: "Open Very", exact: true }).click();
-  const sheet = page.getByRole("dialog", { name: "Very didn’t open" });
-  await expect(sheet.getByRole("button", { name: "Open Very", exact: true })).toBeEnabled();
+  await page.getByRole("button", { name: "Open Very.org app", exact: true }).click();
+  const sheet = page.getByRole("dialog", { name: "The app didn’t open" });
+  await expect(sheet.getByRole("button", { name: "Open Very.org app", exact: true })).toBeEnabled();
   expect(new URL(page.url()).pathname + new URL(page.url()).search).toBe(
     "/wallet",
   );
