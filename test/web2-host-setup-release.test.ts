@@ -134,7 +134,7 @@ test("the six release files alone take a bare host to the attended Wizard", { ti
 
   // Nothing is prepared or signed until the provider key matches the profile.
   const journal = join(host, "s/a-example/steps.json");
-  const again = { recognitionKey: "Every run removes recognition-key.json, also one that stops. Send the key again, then run setup again." };
+  const again = { recognitionKey: "Every run removes recognition-key.json, also one that stops. The server removes it too when the last login of the account that sent it ends, so keep one open. Send the key again, then run setup again." };
   const unsigned = async () => {
     const done = JSON.parse(await readFile(journal, "utf8"));
     for (const step of ["recognition", "attempts", "prepare", "signed"]) assert(!(step in done), step);

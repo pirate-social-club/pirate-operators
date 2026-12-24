@@ -15,8 +15,23 @@ export const DATABASES = [
   /^wizard\/web2-configuration-pins\/configuration-pins\.sqlite$/,
 ];
 
-/** Setup makes these once, for every community. No other server can make them again. */
-export const NEEDED_KEYS = [...["channel", "media", "speech", "publisher"].map(name => `keys/roles/${name}.bin`), "keys/issuer/issuer-ed25519.pkcs8.der"];
+/** Setup makes these once, for every community. No other server can make them again, and
+ * a return stops without them. The policy names the others, such as `publisher.hex`. */
+export const NEEDED_KEYS = [...["channel", "media", "speech", "publisher"].map(name => `keys/roles/${name}.bin`), "keys/issuer/issuer-ed25519.pkcs8.der",
+  "state/inputs/operator.hex", "state/inputs/live-feed.hex"];
+
+/** Setup and the Wizard write these on every server. A return reads them too. */
+export const NEEDED_RECORDS: [record: string, pattern: RegExp][] = [
+  ["setup/public/identities.json", /^setup\/public\/identities\.json$/],
+  ["setup/public/host-*/provision.json", /^setup\/public\/host-[a-f0-9]{16}\/provision\.json$/],
+  ["state/wizard/web2-wizard-original.json", /^state\/wizard\/web2-wizard-original\.json$/],
+  ["keys/issuer/issuer-public.json", /^keys\/issuer\/issuer-public\.json$/],
+  ["state/inputs/upstream-ca.crt", /^state\/inputs\/upstream-ca\.crt$/],
+];
+
+/** A publishing renewal changed the keys and records of these sites in ways that
+ * a return does not follow yet. */
+export const RENEWED = /^(wizard\/web2-renewal-[a-z0-9-]+\.json|plans\/web2-renewal-(promotion|cutover)\.json|plans\/renewal-archives\/.+|service\/service-secrets\/managed-inputs\.json\.renewal)$/;
 
 export const FILES: Record<CopyRoot, RegExp[]> = {
   state: [

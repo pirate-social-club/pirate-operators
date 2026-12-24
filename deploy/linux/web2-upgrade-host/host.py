@@ -112,7 +112,7 @@ class Host(Machine):
         def waiting():
             say(status="waiting_for_system_update", next="The server is updating itself. The command goes on by itself afterwards.")
         if not down:
-            self.updates.write_rules()
+            self.updates.write_rules(self.id)
         if not self.updates.hold(UPDATE_WAIT[down], waiting):
             require(down, "system_update_running", next="The server is still updating itself. The site was not stopped. Repeat the command later.")
             say(warning="system_update_still_runs", next="The site is down, so the upgrade goes on beside the update.")

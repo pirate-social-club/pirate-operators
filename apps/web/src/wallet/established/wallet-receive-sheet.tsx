@@ -157,7 +157,7 @@ export function WalletReceiveSheet(props: WalletReceiveSheetProps) {
             </Type>
           }
         >
-          <div class="flex flex-col items-center gap-3 rounded-[var(--radius-md)] border border-border-soft p-4">
+          <div class="flex flex-col items-center gap-3">
             <Show when={qrDataUrl()}>
               {(url) => (
                 <img
@@ -165,7 +165,7 @@ export function WalletReceiveSheet(props: WalletReceiveSheetProps) {
                   alt="Receive address QR code"
                   width="160"
                   height="160"
-                  class="size-40"
+                  class="size-46 rounded-[var(--radius-xl)] bg-white p-3"
                 />
               )}
             </Show>
@@ -179,7 +179,7 @@ export function WalletReceiveSheet(props: WalletReceiveSheetProps) {
                 </Type>
               )}
             </Show>
-            <div class="flex w-full items-center gap-2">
+            <div class="flex w-full items-center gap-2 rounded-[var(--radius-lg)] border border-border-soft bg-background py-2 pe-2 ps-3.5">
               <Type
                 variant="body"
                 class="min-w-0 flex-1 truncate font-mono"

@@ -309,7 +309,7 @@ test("a pending publication says so plainly, and Check again re-reads the same r
   vi.mocked(service.attempt).mockRejectedValueOnce(new TypeError("Failed to fetch"));
   checkAgain(host)!.click();
   await vi.waitFor(() =>
-    expect(host.textContent).toContain("Couldn’t load your result."),
+    expect(host.textContent).toContain("Couldn’t check right now."),
   );
   expect(host.textContent).toContain("Your result is saved but not published yet.");
   vi.mocked(service.attempt).mockResolvedValue(finishedWith({ state: "published" }));
@@ -319,7 +319,7 @@ test("a pending publication says so plainly, and Check again re-reads the same r
   );
   expect(vi.mocked(service.attempt).mock.calls.length).toBe(reads + 2);
   expect(service.ticket).not.toHaveBeenCalled();
-  expect(host.textContent).not.toContain("Couldn’t load your result.");
+  expect(host.textContent).not.toContain("Couldn’t check right now.");
   expect(checkAgain(host)).toBeUndefined();
 });
 test.each([
@@ -572,7 +572,7 @@ test("an unresolved Karaoke start centers the check failure and Check again rech
   expect(host.textContent).toContain("Starting karaoke…");
   await vi.advanceTimersByTimeAsync(10_000);
   expect(host.querySelector('[role="alert"]')?.textContent).toContain(
-    "Couldn’t confirm it",
+    "Couldn’t check if Karaoke started",
   );
   expect(host.textContent).not.toContain("Go back and try again in a minute.");
   expect(host.textContent).not.toContain("Meet me by the old harbor");
