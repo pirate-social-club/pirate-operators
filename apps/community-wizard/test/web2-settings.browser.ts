@@ -143,6 +143,8 @@ const waits: [string, () => Partial<Web2WizardView>, string][] = [
   ["the posting wallet is low", () => ({ postingWallet: { ...wallet, balance: { posts: 0, low: true, waitingSongs: 2 } } }), "Add funds. 2 posts are waiting."],
   ["there is little room for posts", () => ({ postRoom: { left: 3 * GB, low: true, live: false } }), "About 3 GB left, then new posts stop."],
   ["Filebase refused the key", () => ({ mediaStorage: { state: "saved", generation: 1, observation: { outcome: "declined", checkedAt: 1 } } }), "Key declined by Filebase."],
+  ["Filebase did not answer the last check", () => ({ mediaStorage: { state: "saved", generation: 1, observation: { outcome: "unavailable", checkedAt: 1 } } }), "Couldn’t reach Filebase. Try again."],
+  ["ElevenLabs refused the key", () => ({ speechCredential: { state: "saved", generation: 1, observation: { outcome: "unavailable", checkedAt: 2 }, definitiveObservation: { outcome: "declined", checkedAt: 1 } } }), "ElevenLabs"],
   ["the Handshake name does not run", () => ({ handshake: { ...settled().handshake!, redirectRunning: false } }), "Not running"],
   ["the .eth name is not published", () => ({ ensMirror: { ...ens, state: "idle", ipns: null, published: null } }), "Not published"],
   ["the .eth name points elsewhere", () => ({ ensMirror: { ...ens, check: { outcome: "elsewhere", checkedAt: 1 } } }), "Needs attention"],
@@ -176,12 +178,10 @@ test("what passes by itself keeps the finished page, and its row still says so",
   const w = await wizard(page, {
     ...settled(),
     postingWallet: { ...wallet, feesTooHigh: true },
-    mediaStorage: { state: "saved", generation: 1, observation: { outcome: "unavailable", checkedAt: 1 } },
   });
   try {
     await openSettings(page);
     await expect(page.getByText("Network fees are too high.")).toBeVisible();
-    await expect(page.getByText("Couldn’t reach Filebase. Try again.")).toBeVisible();
     w.show({ ...settled(), postingWallet: { ...wallet, balance: undefined } });
     await page.reload();
     await openSettings(page);

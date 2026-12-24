@@ -473,9 +473,9 @@ test.describe("ElevenLabs key replacement", () => {
       await button("Back").click();
       await expect(heading("Settings")).toBeVisible();
       await expect(w.row().getByRole("img", { name: "Connected" })).toHaveCount(0);
+      // Only the owner can settle it, so opening setup again shows Settings.
       await page.reload();
-      await expect(heading("Your community is live")).toBeVisible();
-      await openSettings(page);
+      await expect(heading("Settings")).toBeVisible();
       await expect(w.row().getByRole("img", { name: "Connected" })).toHaveCount(0);
       await button(replaceHeading).click();
       await w.expectStillReplacing(why);

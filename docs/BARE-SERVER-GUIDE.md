@@ -1760,7 +1760,7 @@ If a post or a removal is on its way during approval 4, the schedule repairs it:
 
 The site pays at most 0.03 gwei per unit of gas for a post. While the network asks for more, songs and videos wait. They are saved, and they go out by themselves once the fee falls, so nobody posts them again. A waiting song says “Waiting for lower fees.” In Settings, the “Posting wallet” row says “Network fees are too high.”, and adds “Posts are waiting.” when there are any. More money in the wallet does not help.
 
-If the log says `publication_nonce_fee_too_low`, the network fee is above what one lost transaction may pay, and nobody can post until it falls. The site then sends that transaction again by itself. This can happen below 0.03 gwei, and then the row on Status does not mention fees.
+If the log says `publication_nonce_fee_too_low`, the network fee is above what one lost transaction may pay, and nobody can post until it falls. The site then sends that transaction again by itself. This can happen below 0.03 gwei, and then the row in Settings does not mention fees.
 
 In both cases, wait. Do not change the publisher or the controller. If the fee stays high for days, tell the reviewer: a new release is needed, and no setting on the server replaces it.
 
@@ -1843,7 +1843,7 @@ The owner needs the Wizard again to connect a Telegram bot, publish the `.eth` n
 sudo community-open
 ```
 
-The site keeps running. The command prints the `ssh` line and `readThisFile`. Only root can read that file, so open it with `sudo cat`. It holds the same `ssh` line and a link. Send both to the owner privately. The owner runs the line on their own computer, leaves it running, and pastes the link into the address bar of a new tab. The Wizard opens on the Status page.
+The site keeps running. The command prints the `ssh` line and `readThisFile`. Only root can read that file, so open it with `sudo cat`. It holds the same `ssh` line and a link. Send both to the owner privately. The owner runs the line on their own computer, leaves it running, and pastes the link into the address bar of a new tab. The Wizard opens on the finished page, or on Settings when something there waits for the owner.
 
 The link works once and for 24 hours, or until the site restarts. A new link ends an earlier unused one. A browser that is connected stays connected until the link is used, because only one browser can be connected at a time. Add `--site NAME` if the server has more than one community.
 
