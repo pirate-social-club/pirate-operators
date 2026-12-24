@@ -98,11 +98,12 @@ export function releasePostsFixture(
     getChainId: async () => 6343,
     getBlockNumber: async () => 101n,
     getCode: async () => code,
+    // Named by a tag, it is the newest block, which counts as safe here.
     getBlock: async ({
-      blockNumber,
+      blockNumber = 101n,
       includeTransactions,
     }: {
-      blockNumber: bigint;
+      blockNumber?: bigint;
       includeTransactions?: boolean;
     }) => {
       const hash = raw && mined && blockNumber === 100n ? keccak256(raw) : null;

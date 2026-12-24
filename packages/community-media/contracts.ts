@@ -125,6 +125,8 @@ export interface VideoJournal {
   video: import("../community/ipfs.ts").PinIntent;
   manifest: import("../community/ipfs.ts").PinIntent;
   operation?: VideoOperation;
+  /** The signature before it, which lost its nonce and was never sent. */
+  unsentCreate?: VideoOperation;
   transactionHash?: `0x${string}`;
   hide?: VideoOperation;
   /** Superseded private operations retained for fee and dispatch recovery. */
@@ -135,6 +137,8 @@ export interface VideoJournal {
     reason: "unsent" | "reverted" | "publisher_changed";
   }[];
   removed?: boolean;
+  /** The chain already had the removal, and this journal did not know it. */
+  hiddenBefore?: true;
   /** Set by an earlier release on a hide it could not finish. Dropped when
    * the hide is signed again. */
   hideOutdated?: true;

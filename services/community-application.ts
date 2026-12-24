@@ -90,6 +90,8 @@ import {
   installationReadbackTypedData,
 } from "../packages/community/web2-installation-readback.ts";
 import { includedWeb2Configuration, notYetSafe } from "./community-included-configuration.ts";
+import { postGone, restoreReplacedPosts } from "./replaced-posts.ts";
+import { endUnsentPosts } from "./unsent-posts.ts";
 import { recoverableWeb2Registration } from "../packages/community-setup/linux-web2-profile.ts";
 import type { Web2CommunityConfig } from "../packages/community/web2-config-manifest.ts";
 import {
@@ -2572,6 +2574,7 @@ async function communityFetchBusiness(
         return {config,ports:runtime};
       },
       async () => !!(await ports.awaitsSafe?.()),
+      async (post) => !!ports.publicReads && postGone(env.DB, ports.publicReads.client, post),
     );
     if (release) return release;
     // A loopback challenge can prove that a just restarted process loaded
@@ -3856,17 +3859,23 @@ async function maintainWeb2Community(
   // holds up nothing else.
   const nonces =
     env.OWNER_GRANT_JSON && env.OWNER_AUTHORIZATION_JSON
-      ? await run("lost_posts", async () =>
-          freeOutdatedNonce(
-            firstSongRuntime(env, config, freshAuthority(ports, deployment), deployment).posting,
-            {
-              clock: env.CLOCK_NOW ?? ports.now,
-              history: ports.publicReads?.configurationHistory,
-              danceVerifier: env.DANCE_PRIVATE_V2_SOURCE_JSON
-                ? parseCanonicalDanceSourceV2(env.DANCE_PRIVATE_V2_SOURCE_JSON).source.domain.verifier
-                : undefined,
-            },
-          ))
+      ? await run("lost_posts", async () => {
+          const { posting } = firstSongRuntime(env, config, freshAuthority(ports, deployment), deployment),
+            clock = env.CLOCK_NOW ?? ports.now,
+            history = ports.publicReads?.configurationHistory,
+            danceVerifier = env.DANCE_PRIVATE_V2_SOURCE_JSON
+              ? parseCanonicalDanceSourceV2(env.DANCE_PRIVATE_V2_SOURCE_JSON).source.domain.verifier
+              : undefined;
+          const errors: unknown[] = [];
+          for (const work of [
+            () => restoreReplacedPosts(posting, { clock, history, danceVerifier, transport: ports.publicReads?.transport }),
+            () => endUnsentPosts(posting, clock),
+            () => freeOutdatedNonce(posting, { clock, history, danceVerifier }),
+          ])
+            await work().catch((error: unknown) => errors.push(error));
+          if (errors.length > 1) throw new AggregateError(errors, "lost_posts_failed");
+          if (errors.length) throw errors[0];
+        })
       : [];
   // Start media only after checking fresh community authority. Await every
   // part before reporting failures to the persistent scheduler.
