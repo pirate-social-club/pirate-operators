@@ -646,6 +646,8 @@ export async function checkPaidOrders(
     await opening.otherPurchase(spare.reservationPath, host, sponsor, rows);
     // Continue with the fixed order below. The reservation above has done its job.
     await db.prepare("DELETE FROM live_paid_orders").run();
+    // The host goes back to the first title, so that its link is the latest again.
+    assert.equal((await privateReply(await post(setup, host, input)) as typeof created).reservationPath, invite);
 
     // Interleave two same-payer retries and a different sponsor before any quote returns.
     const loser = await post(invite, host, undefined, async (a) => {
@@ -670,8 +672,8 @@ export async function checkPaidOrders(
     assert.equal(quotes, before);
     assert.deepEqual(await rows(), first);
 
-    // Two tabs can prepare different invitations before either sponsor acts.
-    // Once one wins, the host must always recover exactly that reservation.
+    // Another tab can prepare a different invitation after a sponsor has reserved.
+    // The host must always recover exactly that reservation.
     const alternate = (await privateReply(
       await post(
         setup,
@@ -896,6 +898,16 @@ export async function checkPaidOrders(
     // A transfer included in the first window may finalize only after another
     // sponsor has reserved a newer setup. Recover the paid one without rotation.
     const late = alternate;
+    const quoteFor =
+      (digit: string): LiveOrderQuote =>
+      async (scope) => ({
+        ...(await quote(scope)),
+        order: hash(digit),
+        // Block 20 is past the last quoted block of order d. It counts all the same.
+        ...(digit === "d" ? { last: 15 } : {}),
+        expiresAtMs: now + 30_000,
+      });
+    assert.equal((await post(late.reservationPath, sponsor, undefined, quoteFor("d"))).status, 200);
     const fresh = (await privateReply(
       await post(
         setup,
@@ -907,16 +919,6 @@ export async function checkPaidOrders(
       ),
       201,
     )) as typeof created;
-    const quoteFor =
-      (digit: string): LiveOrderQuote =>
-      async (scope) => ({
-        ...(await quote(scope)),
-        order: hash(digit),
-        // Block 20 is past the last quoted block of order d. It counts all the same.
-        ...(digit === "d" ? { last: 15 } : {}),
-        expiresAtMs: now + 30_000,
-      });
-    assert.equal((await post(late.reservationPath, sponsor, undefined, quoteFor("d"))).status, 200);
     const lateLink = setup + "/" + late.setup.id + "/payment-link";
     const lateUrl = ((await (await post(lateLink, host)).json()) as { sponsorUrl: string }).sponsorUrl;
     const confirmLate = "/api/live/payment-confirmation/" + lateUrl.split("/").at(-1);
