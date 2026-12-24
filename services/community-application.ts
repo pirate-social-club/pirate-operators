@@ -111,6 +111,7 @@ import {
   text,
 } from "../packages/community/common.ts";
 import { readConfigurationHistory } from "../packages/community/directory-reader.ts";
+import { logUnnamedError } from "../packages/community/unnamed-error-log.ts";
 import type { readWeb2Community } from "../packages/community/web2-directory-reader.ts";
 import { memoryWeb2HistoryCheckpoints } from "../packages/community/web2-directory-checkpoint.ts";
 import { readAndCacheWeb2Configuration } from "./community-web2-configuration-cache.ts";
@@ -1601,7 +1602,7 @@ async function communityFetchBusiness(
               reused = await publicClipFeed(clips, limit, author);
           }
         } catch (error) {
-          const refusal = clipRefusal(error);
+          const refusal = clipRefusal(request, error);
           refusal.headers.set("server-timing", timing.header());
           return refusal;
         }
@@ -3272,6 +3273,8 @@ async function communityFetchBusiness(
     const asset = await env.ASSETS.fetch(request);
     return applyStaticAssetHeaders(asset, url.pathname, security);
   } catch (error) {
+    if (!(error instanceof CommunityError || error instanceof StudyError))
+      logUnnamedError(request, error);
     if (error instanceof CommunityError && error.code === "public_result_busy")
       security.set("retry-after", "5");
     return reply(

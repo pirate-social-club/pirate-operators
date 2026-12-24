@@ -403,16 +403,28 @@ test("sealed upload resumes across managed admission, pinning, ROOT mint and pen
       .prepare("UPDATE chain_scan_state SET checkpoint_hash=?")
       .bind(publicId())
       .run();
-    await assert.rejects(
-      syncPublicPosts(
-        community.db,
-        posts.client,
-        posts.profile,
-        [configuration],
-        configuration,
-        managed.service.pinTransport,
-      ),
-      /public_index_checkpoint_changed/,
+    // The song's own block is still on the chain, so the index goes on there.
+    assert.equal(
+      (
+        await syncPublicPosts(
+          community.db,
+          posts.client,
+          posts.profile,
+          [configuration],
+          configuration,
+          managed.service.pinTransport,
+        )
+      ).caughtUp,
+      true,
+    );
+    assert.deepEqual(
+      await community.db
+        .prepare("SELECT next_block,checkpoint_hash FROM chain_scan_state")
+        .first(),
+      {
+        next_block: "101",
+        checkpoint_hash: (await posts.client.getBlock({ blockNumber: 100n })).hash,
+      },
     );
     assert.equal(posts.broadcasts(), 1);
     assert.equal(managed.story.mints(), 1);

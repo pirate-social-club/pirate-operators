@@ -923,15 +923,15 @@ test("Dance catalogue and capture HTTP tolerate public feed reads that advance t
     f.faults.duringReference = null;
     await listsEveryChoice();
 
-    // After a reorg of its checkpoint block the indexer cannot move forward at
-    // all, so forward progress never carries a proof onto a different chain.
+    // After a reorg of its checkpoint block the indexer goes back to the song's
+    // own block, which is still on the chain, and proves the page from there.
     const reorged = (await cursor())!;
     f.faults.reorged.set(BigInt(reorged.next_block) - 1n, dh(903) as Hex);
     f.faults.latestBlock++;
-    const refused = await list();
-    assert.equal(refused.status, 503);
-    assert.deepEqual(await refused.json(), { error: "public_index_checkpoint_changed" });
-    assert.deepEqual(await cursor(), reorged);
+    await listsEveryChoice();
+    const recovered = (await cursor())!;
+    assert.ok(Number(recovered.next_block) > Number(reorged.next_block));
+    assert.notEqual(recovered.checkpoint_hash, reorged.checkpoint_hash);
   } finally { await http?.close(); await f.engine?.dispose(); f.close(); }
 });
 

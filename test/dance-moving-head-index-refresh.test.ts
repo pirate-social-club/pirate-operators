@@ -581,7 +581,8 @@ test("unbounded lag (>80,000 blocks) fails closed with 503 public_index_catching
 });
 
 test("reorg checkpoint mismatch and malformed cursor fail closed", async (t) => {
-  // 1. Lagging cursor whose saved checkpoint_hash no longer matches canonical block 100 -> 503 public_index_checkpoint_changed.
+  // 1. Block 100 was replaced, and the node still names its old log: the index
+  //    starts again, but saves neither the log nor a cursor.
   const reorgLag = await makeMovingHeadFixture({ latestBlock: 104n });
   t.after(() => reorgLag.close());
   reorgLag.blockHashes.set(100n, dh(999) as Hex);
@@ -591,11 +592,12 @@ test("reorg checkpoint mismatch and malformed cursor fail closed", async (t) => 
     (err: unknown) => {
       assert(err instanceof CommunityError);
       assert.equal(err.status, 503);
-      assert.equal(err.message, "public_index_checkpoint_changed");
+      assert.equal(err.message, "public_post_block_changed");
       return true;
     },
   );
-  assert.equal(reorgLag.state.getLogsCalls.length, 0);
+  assert.equal(reorgLag.state.getLogsCalls.length, 1);
+  assert.equal(reorgLag.readCursor(), undefined);
 
   // 2. Caught-up cursor whose checkpoint_hash mismatches canonical block 100 -> 503 dance_publication_checkpoint_changed.
   const reorgCaughtUp = await makeMovingHeadFixture({ latestBlock: 101n });

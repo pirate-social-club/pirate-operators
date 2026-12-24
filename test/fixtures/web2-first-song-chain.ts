@@ -124,6 +124,8 @@ export async function web2SongChain(recognition: RecognitionProfile, options: {c
     broadcastAckLost = false,
     holdReadsAfterBroadcast = false;
   let afterVerification: (()=>Promise<void>) | undefined;
+  let logSearch: { from: bigint; last: bigint; action: () => Promise<void>; done: Promise<void>; end: () => void } | undefined;
+  let afterBlock: { block: bigint; action: () => Promise<void> } | undefined;
   const broadcastTransactions: Hex[] = [];
   const sends = pendingSends();
   const gateway = httpServer(async (req, res) => {
@@ -179,6 +181,14 @@ export async function web2SongChain(recognition: RecognitionProfile, options: {c
             (at as { blockHash: Hex }).blockHash = `0x${"0".repeat(63)}1`;
         }
         if (replyDelayMs) await new Promise((done) => setTimeout(done, replyDelayMs));
+        const list = Array.isArray(calls) ? calls : [calls];
+        const searched = logSearch && list.some((call) => call.method === "eth_getLogs" &&
+          BigInt((call.params?.[0] as unknown as { fromBlock: Hex }).fromBlock) === logSearch!.from) ? logSearch : undefined;
+        // A reader that asks for the last block beside its search gets that
+        // answer after it. One that asked before is only held for a moment.
+        if (logSearch && !searched && list.some((call) => call.method === "eth_getBlockByNumber" &&
+          /^0x[0-9a-f]+$/.test(String(call.params?.[0])) && BigInt(call.params![0]!) === logSearch!.last))
+          await Promise.race([logSearch.done, new Promise((done) => setTimeout(done, 500))]);
         const response = await fetch(direct, {
           method: "POST",
           headers: { "content-type": "application/json" },
@@ -196,6 +206,18 @@ export async function web2SongChain(recognition: RecognitionProfile, options: {c
         // unreadable reply accepts nothing and is still passed on unchanged.
         if (broadcast && response.ok)
           sends.observe(Array.isArray(calls) ? calls : [calls], bytes.toString());
+        if (searched) {
+          await searched.action();
+          logSearch = undefined;
+          searched.end();
+        }
+        if (afterBlock && (Array.isArray(calls) ? calls : [calls]).some((call) =>
+          call.method === "eth_getBlockByNumber" && /^0x[0-9a-f]+$/.test(String(call.params?.[0])) &&
+          BigInt(call.params![0]!) === afterBlock!.block)) {
+          const { action } = afterBlock;
+          afterBlock = undefined;
+          await action();
+        }
         if ((Array.isArray(calls) ? calls : [calls]).some(c=>c.method === "eth_call") && afterVerification) {
           const after=afterVerification;afterVerification=undefined;await after();
         }
@@ -483,6 +505,15 @@ export async function web2SongChain(recognition: RecognitionProfile, options: {c
       /** Hold every RPC reply this long, as a remote node would. */
       delayReplies: (ms: number) => { replyDelayMs = ms; },
       afterNextVerification:(action:()=>Promise<void>)=>{afterVerification=action;},
+      /** Between the answer to the event search of these blocks and that to a
+       * read of the last one which travels beside it. */
+      afterNextSearch: (from: bigint, last: bigint, action: () => Promise<void>) => {
+        let end!: () => void;
+        const done = new Promise<void>((resolve) => { end = resolve; });
+        logSearch = { from, last, action, done, end };
+      },
+      /** Once this block was read, and before its reader has the answer. */
+      afterNextRead: (block: bigint, action: () => Promise<void>) => { afterBlock = { block, action }; },
       unavailable: (value: boolean) => {
         unavailable = value;
       },
