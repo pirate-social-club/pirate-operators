@@ -528,7 +528,8 @@ test.describe("practice link resilience", () => {
           expect(fixture.counts.starts).toBe(1);
         } else {
           await expect(startKaraoke(page)).toBeEnabled();
-          expect(fixture.attemptReads()).toBe(1);
+          // Each opening asks once, beside its song.
+          expect(fixture.attemptReads()).toBe(2);
         }
         expect(fixture.takeRequests).toEqual([]);
       } finally {

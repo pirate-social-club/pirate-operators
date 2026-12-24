@@ -112,13 +112,14 @@ function OwnedStudyPage(props: StudyPageProps & { account: string }) {
     clearTimeout(timer);
     clearActions();
   });
-  const request = async <T,>(path: string, body?: unknown) => {
+  const request = async <T,>(path: string, body?: unknown, opening?: boolean) => {
     if (!current()) throw new Error("This Study was closed or replaced.");
     try {
       const value = await learningRequest<T>(path, {
         account: owner.account,
         csrf: owner.csrf,
         body,
+        opening,
       });
       if (!current()) throw new Error("This Study was closed or replaced.");
       return value;
@@ -170,6 +171,8 @@ function OwnedStudyPage(props: StudyPageProps & { account: string }) {
     try {
       const song = await request<StudySong>(
         `/api/study/song?postId=${encodeURIComponent(props.postId)}`,
+        undefined,
+        true,
       );
       if (!current() || generation !== revision) return;
       setClient(

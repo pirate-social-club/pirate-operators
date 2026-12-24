@@ -272,12 +272,14 @@ export function createLocalSimulatedVerdictPublisher(input: {
   const deploymentBlock = source.pin.deploymentBlock;
   let headNumber = deploymentBlock;
   let headTimestamp = input.baseTimestampSeconds;
-  blocks.set(deploymentBlock, {
-    number: deploymentBlock,
-    hash: blockHashFor(deploymentBlock),
-    timestamp: headTimestamp,
-    transactions: [],
-  });
+  // Like any chain it has a block before the deployment, so its speed can be read.
+  for (const number of [deploymentBlock - 1n, deploymentBlock])
+    blocks.set(number, {
+      number,
+      hash: blockHashFor(number),
+      timestamp: headTimestamp - (deploymentBlock - number),
+      transactions: [],
+    });
 
   function appendBlock(timestamp: bigint): SimBlock {
     const nextNumber = headNumber + 1n;
