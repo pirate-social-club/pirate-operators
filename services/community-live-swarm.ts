@@ -1910,7 +1910,9 @@ export function createSwarmLiveTransport(
         throw new CommunityError("live_resume_unavailable", 409);
       const now = Date.now();
       if (captureExpired(capture, now)) throw new CommunityError("live_capture_expired", 409);
-      if (now + 500 >= until) throw new CommunityError("live_resume_pending", 503);
+      // No new turn of the pump can start any more. The page asks again in a
+      // second and gets a full one, while the grace period still runs.
+      if (now + MIN_TURN_MS >= until) throw new CommunityError("live_resume_pending", 503);
       await sleep(500);
     }
   }
@@ -1926,9 +1928,16 @@ export function createSwarmLiveTransport(
         AND b.admission_state='live' AND json_extract(b.broadcast_json,'$.hostCapture.id')=?)`;
       const args = [broadcast.communityId, broadcast.id, capture.id];
       await reopenFeedIntent(broadcast, held, args);
+      // A playlist without a slot was never written to the feed. Only the newest one
+      // is sent again. An older one is settled here, in the same step: a recovery turn
+      // that does not see the later ones could otherwise publish it after them.
       await db.prepare(
-        `UPDATE live_swarm_publication_events SET status='pending', attempts=0, error=NULL
-         WHERE community_id=? AND broadcast_id=? AND kind='media' AND status='failed' AND ${held}`,
+        `UPDATE live_swarm_publication_events AS e SET attempts=0, error=NULL,
+           status=CASE WHEN e.kind='playlist' AND EXISTS (SELECT 1 FROM live_swarm_publication_events later
+             WHERE later.community_id=e.community_id AND later.broadcast_id=e.broadcast_id
+             AND later.kind='playlist' AND later.sequence>e.sequence) THEN 'skipped' ELSE 'pending' END
+         WHERE e.community_id=? AND e.broadcast_id=? AND e.status='failed'
+           AND (e.kind='media' OR (e.kind='playlist' AND e.feed_index IS NULL)) AND ${held}`,
       ).bind(broadcast.communityId, broadcast.id, ...args).run();
       // The checks below decide what a failed or incomplete turn left behind.
       await pump(broadcast, runtimeFor(broadcast), undefined, until).catch(() => undefined);
