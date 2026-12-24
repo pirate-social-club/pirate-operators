@@ -33,7 +33,7 @@ const BACK: Record<CopyRoot, RegExp[]> = {
  * a return does not follow yet. */
 const RENEWED = /^(wizard\/web2-renewal-[a-z0-9-]+\.json|plans\/web2-renewal-(promotion|cutover)\.json|plans\/renewal-archives\/.+|service\/service-secrets\/managed-inputs\.json\.renewal)$/;
 const IDENTITIES = "public/identities.json", JOURNAL = "wizard/web2-wizard-original.json",
-  ACTIVATION = "wizard/web2-activation-sidecar.json", READY = /^data\/readiness\//;
+  SIGNING = "wizard/web2-signing-sidecar.json", ACTIVATION = "wizard/web2-activation-sidecar.json", READY = /^data\/readiness\//;
 const TOKEN = "inputs/swarm-auth.txt";
 
 export const comesBack = (root: CopyRoot, path: string) =>
@@ -50,6 +50,15 @@ export function returnedJournal(raw: string): Journal {
     installPlan: null, installationCommitment: null, observation: null, installationReselection: null };
 }
 
+/** The owner's permission to publish stays. The host had put it in force for the
+ * lost machine's plan, with the managed service's profile. The Wizard does that
+ * again once the site runs. */
+export function returnedPublishing(raw: string) {
+  const saved = JSON.parse(raw) as { schema: string; attachment: object | null };
+  assert(saved.schema === "pirate.web2-signing-sidecar/1", "community_return_publishing_invalid");
+  return saved.attachment === null ? saved : { ...saved, attachmentPending: true };
+}
+
 /** What the owner approved for Study, Karaoke and Dance. The host signed it for
  * the lost machine's plan, so the Wizard confirms it on the chain again. */
 export function returnedActivation(raw: string) {
@@ -57,6 +66,11 @@ export function returnedActivation(raw: string) {
   assert(saved.schema === "pirate.web2-activation-sidecar/1", "community_return_activation_invalid");
   return { ...saved, live: false, ...(saved.transactionHash === null ? {} : { confirmedOnChain: false, activationPending: true }) };
 }
+
+/** These come back changed. */
+const CHANGED: Record<string, (raw: string) => object> = {
+  [JOURNAL]: returnedJournal, [SIGNING]: returnedPublishing, [ACTIVATION]: returnedActivation,
+};
 
 async function files(root: string, folder = root): Promise<string[]> {
   const found: string[] = [];
@@ -124,7 +138,9 @@ export async function placeCommunityReturn(input: {
   assert(!names.state.some((path) => RENEWED.test(path)), "community_return_after_renewal_unsupported");
   assert(names.setup.includes(IDENTITIES) && names.state.includes(JOURNAL), "community_return_copy_incomplete");
   const identities = JSON.parse(await readFile(join(opened, "setup", IDENTITIES), "utf8")) as HostIdentities;
-  const journal = returnedJournal(await readFile(join(opened, "state", JOURNAL), "utf8"));
+  const changed = new Map<string, string>();
+  for (const [path, change] of Object.entries(CHANGED)) if (names.state.includes(path))
+    changed.set(path, JSON.stringify(change(await readFile(join(opened, "state", path), "utf8"))));
 
   const begun = await readOr(guard);
   if (begun === undefined) {
@@ -148,9 +164,8 @@ export async function placeCommunityReturn(input: {
       continue;
     }
     const target = join(input[root], path);
-    await write(target, root === "state" && path === JOURNAL ? { text: JSON.stringify(journal) }
-      : root === "state" && path === ACTIVATION ? { text: JSON.stringify(returnedActivation(await readFile(from, "utf8"))) }
-      : { file: from });
+    const text = root === "state" ? changed.get(path) : undefined;
+    await write(target, text === undefined ? { file: from } : { text });
     written[root].push(target);
     count++;
   }

@@ -62,7 +62,7 @@ It refuses, and changes nothing, in these cases:
 
 After a power cut the Wizard opens again. Continue there.
 
-If the community used Study, Karaoke or Dance, they are off when the site starts. The Wizard then looks on the chain for what the owner approved for them and switches them on again. The owner signs nothing more for this. It does so only if the chain still names the contract, the owner and the settings that are in the copy. If one of them is different, the Wizard cannot make the new plan and answers `install_current_authority_changed`. The site then does not start. Practice that was switched on after the copy was made is such a case, so use the newest copy.
+Nobody can post when the site starts. The Wizard first puts the owner's permission to publish in force again. If the community used Study, Karaoke or Dance, they are off too. The Wizard then looks on the chain for what the owner approved for them and switches them on again. The owner signs nothing more for any of this, but the Wizard's page must stay open until it says that the community is live. It does so only if the chain still names the contract, the owner and the settings that are in the copy. If one of them is different, the Wizard cannot make the new plan and answers `install_current_authority_changed`. The site then does not start. Practice that was switched on after the copy was made is such a case, so use the newest copy.
 
 ## 5. The owner starts what is on hold
 

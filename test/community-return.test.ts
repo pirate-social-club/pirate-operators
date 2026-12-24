@@ -186,8 +186,10 @@ test("a copy is put on a fresh server, blocked until it is finished, with a new 
   const saved = { schema: "pirate.web2-host-identities/1", hostname: "community.example", swarmTokenSha256: "0".repeat(64) };
   // Study, Karaoke and Dance were on. The signed activation names the lost machine's plan.
   const activation = { schema: "pirate.web2-activation-sidecar/1", learningRecords: "0x1", transactionHash: "0x2" };
-  Object.assign(old, { "state/admission/web2-private-practice-activation.json": "{}" });
+  const permission = { schema: "pirate.web2-signing-sidecar/1", attachment: { digest: "0x3" } };
+  Object.assign(old, { "state/admission/web2-publishing-activation.json": "{}", "state/admission/web2-private-practice-activation.json": "{}" });
   for (const [path, text] of Object.entries({ ...back, ...old,
+    "state/wizard/web2-signing-sidecar.json": JSON.stringify({ ...permission, attachmentPending: false }),
     "state/wizard/web2-activation-sidecar.json": JSON.stringify({ ...activation, confirmedOnChain: true, activationPending: false, live: true }),
     "state/wizard/web2-wizard-original.json": JSON.stringify(journal),
     "setup/public/identities.json": JSON.stringify(saved) })) await put(at("opened", path), text);
@@ -241,6 +243,7 @@ test("a copy is put on a fresh server, blocked until it is finished, with a new 
     pending: null, installDraft: null, installPlan: null, installationCommitment: null, observation: null });
   assert.deepEqual(JSON.parse(await text("state/wizard/web2-activation-sidecar.json")),
     { ...activation, confirmedOnChain: false, activationPending: true, live: false });
+  assert.deepEqual(JSON.parse(await text("state/wizard/web2-signing-sidecar.json")), { ...permission, attachmentPending: true });
   const made = await text("state/inputs/swarm-auth.txt");
   assert.match(made, /^[a-f0-9]{64}$/);
   if (token !== undefined) assert.equal(made, token);

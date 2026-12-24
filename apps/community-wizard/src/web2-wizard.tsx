@@ -1804,6 +1804,8 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
       if (!publishing && !terms) return { page: "cant-continue" };
       return { page: "approve", kind: "publish", approve: () => approvePublishing(v, terms!) };
     }
+    // A community that comes back has its permission, but no site here yet.
+    if (publishing.grantAttached && !publishing.attached && !v.observation) return installStage();
     if (!publishing.attached) {
       if (!publishing.pending && !publishing.live)
         return { page: "approve", kind: "publish", expired: true, approve: () => send("publishing-attach") };
