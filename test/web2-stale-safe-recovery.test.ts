@@ -945,6 +945,59 @@ test("stale beyond full 600_000ms wait budget ends in named 503 web2_waiting_net
   assert.equal(resumedAttempts, 1);
 });
 
+// Ways this can fail: the wait still ends after ten minutes and stops an app that
+// works; it goes on for an app that has ended or a launch that was cancelled; or
+// it takes a real refusal for a slow chain.
+test("a slow chain never stops an app that already serves", async () => {
+  let clockMs = 0;
+  const stale = new CommunityError("web2_safe_block_stale", 503),
+    running = new Promise<never>(() => {}),
+    clock = {
+      pollIntervalMs: 5_000,
+      nowMs: () => clockMs,
+      sleep: async (ms: number, signal?: AbortSignal) => {
+        clockMs += ms;
+        signal?.throwIfAborted();
+      },
+    };
+  const day = 24 * 3_600_000;
+  assert.equal(
+    await web2Launch.waitBesideWeb2App(async () => {
+      if (clockMs < day) throw stale;
+      return "fresh";
+    }, running, clock),
+    "fresh",
+  );
+  assert.equal(clockMs, day);
+
+  let end!: () => void;
+  const ended = new Promise<void>((done) => { end = done; });
+  let asked = 0;
+  await assert.rejects(
+    web2Launch.waitBesideWeb2App(async () => {
+      if (++asked === 3) end();
+      throw stale;
+    }, ended, { ...clock, sleep: async (ms, signal) => {
+      await new Promise((done) => setImmediate(done));
+      await clock.sleep(ms, signal);
+    } }),
+    { message: "unexpected_web2_native_exit" },
+  );
+  assert.equal(asked, 3);
+
+  const launch = new AbortController();
+  launch.abort(new Error("web2_native_cancelled"));
+  await assert.rejects(
+    web2Launch.waitBesideWeb2App(async () => "fresh", running, { ...clock, signal: launch.signal }),
+    { message: "web2_native_cancelled" },
+  );
+  const refusal = new CommunityError("install_directory_unavailable", 503);
+  await assert.rejects(
+    web2Launch.waitBesideWeb2App(async () => { throw refusal; }, running, clock),
+    (error: unknown) => error === refusal,
+  );
+});
+
 test("startup waits for a lost first activation, but not for one that failed or was replaced", async () => {
   const start = async (code: string) => {
     let attempts = 0;

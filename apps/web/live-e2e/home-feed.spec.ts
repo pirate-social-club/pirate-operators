@@ -170,6 +170,9 @@ async function home(options: Home = {}) {
             publicResults: "unavailable",
             publisher: false,
             ...(options.liveHost ? { liveHost: true } : {}),
+            ...(options.controller && options.controller === options.sessionWallet
+              ? { operator: true }
+              : {}),
           })
         : json(res, { error: "session_required" }, 401);
     if (path === "/api/media/feed") {
@@ -930,6 +933,45 @@ for (const [screen, viewport] of Object.entries(screens)) {
       await go(page, "#/");
       await expect(post(page, 6)).toHaveCount(0);
       await expect(videos(page)).toBeVisible();
+    });
+
+    test("Back to a shared link shows the video that was left, a new link its own", async ({ page }) => {
+      await using site = await home();
+      await page.goto(`${site.origin}/#video-${VIDEOS[4]!.id}`);
+      await plays(page, 5).toBe(true);
+      await swipe(page, 1);
+      await swipe(page, 2);
+      await go(page, "#/community");
+      await expect(videos(page)).toHaveCount(0);
+      await page.goBack();
+      await expect(post(page, 2)).toBeInViewport({ ratio: 0.99 });
+      await plays(page, 2).toBe(true);
+      await go(page, `#video-${VIDEOS[5]!.id}`);
+      await expect(post(page, 6)).toBeInViewport({ ratio: 0.99 });
+      await plays(page, 6).toBe(true);
+    });
+
+    test("removing another video keeps the linked one, and removing that one is not called missing", async ({ page }) => {
+      const wallet = `0x${"a".repeat(40)}`;
+      await using site = await home({
+        signedIn: true, sessionWallet: wallet, controller: wallet, capabilities: { publicVideo: true },
+      });
+      const remove = async (n: number) => {
+        await post(page, n).getByRole("button", { name: "More options" }).filter({ visible: true }).click();
+        await page.locator('[data-media-more-row="revoke"]').filter({ visible: true }).click();
+        await page.getByRole("dialog").getByRole("button", { name: "Confirm removal", exact: true }).click();
+        await expect(page.getByRole("dialog")).toBeHidden();
+        await expect(post(page, n)).toHaveCount(0);
+      };
+      await page.goto(`${site.origin}/#video-${VIDEOS[4]!.id}`);
+      await plays(page, 5).toBe(true);
+      await swipe(page, 1);
+      await remove(1);
+      await expect(post(page, 5)).toBeInViewport({ ratio: 0.99 });
+      await plays(page, 5).toBe(true);
+      await remove(5);
+      await plays(page, 2).toBe(true);
+      await expect(page.getByText("This video isn’t here.")).toHaveCount(0);
     });
 
     test("a link to a video that is gone says so, and a lost answer is not called gone", async ({ page }) => {

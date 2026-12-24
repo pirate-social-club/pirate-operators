@@ -198,6 +198,8 @@ import { authenticatedRegistrationBlock } from "./community-registration-block.t
 import type { PublicResultStore } from "./public-result-store.ts";
 import { watchChain } from "./public-chain-watch.ts";
 import { clipRefusal, hasClips, publicClip, publicClipFeed, type ReusedClips } from "./public-clips.ts";
+import { retireCommunity } from "./public-result-local.ts";
+import { publicReading, requireOnlySlow, runningBroadcast, takingAway } from "./public-slow-chain.ts";
 import { createPublicResults, publicConfiguration, publicSongFeed } from "./public-song-feed.ts";
 import { saveCheckedState } from "./public-checked-state.ts";
 import { openCheckedState } from "./public-state-opening.ts";
@@ -378,6 +380,9 @@ export interface CommunityDependencies {
   deployment?: CommunityDeploymentProfile;
   /** Fresh canonical read for asynchronous publication fences; no request memo. */
   freshConfiguration?():Promise<CommunityConfig>;
+  /** Whether a configuration this request has read stands on a chain that is
+   * only slow to confirm. It may then show and take away, and grant nothing. */
+  onlySlow?(): boolean;
   /** Required server-side connected composition: authenticate explicit action,
    * reconstruct account/wallet/scope/cutoff/nonce, compare predecessor, and
    * retain the same actionId across uncertain retries. Never trust body facts. */
@@ -939,6 +944,9 @@ function dependencies(
   env: CommunityEnv,
   timing = new RequestTiming(),
   opening: "included" | "settled" = "settled",
+  /** Asked only when the safe block is too old: whether this request may go on
+   * while the chain is only slow to confirm. */
+  slowAllowed: () => Promise<boolean> = async () => false,
 ): CommunityDependencies {
   const deployment=deploymentProfile(env);
   const privatePractice=communityPrivatePractice(env,deployment);
@@ -960,6 +968,7 @@ function dependencies(
       evidence: Awaited<ReturnType<typeof readWeb2Community>>["configurationEvidence"];
     };
   }
+  let slow = false;
   const readSettledSnapshot = async (): Promise<HistoryRead> => {
     if (isWeb2Deployment(deployment)) {
       const profile = parseWeb2ProfileDocument(deployment.directoryProfile),
@@ -977,9 +986,14 @@ function dependencies(
             cache: configurationBytes,
             checkpoints: directoryCheckpoints,
             origin: deployment.origin,
+            slowAllowed,
           })
         : await readWeb2Community(client, profile, policy, transport, configurationBytes, directoryCheckpoints);
-      insist(read.eligibility.status === "available", "community_authority_unavailable", 503);
+      if (read.eligibility.status !== "available") {
+        insist(await slowAllowed(), "community_authority_unavailable", 503);
+        await requireOnlySlow(client, profile, read, policy);
+        slow = true;
+      }
       return {
         history: [...read.history],
         web2Registration: {
@@ -1005,10 +1019,15 @@ function dependencies(
   };
   const readHistorySnapshot = async (): Promise<HistoryRead> => {
     let settled: HistoryRead | undefined, refusal: unknown;
+    const startedAt = env.PUBLIC_RESULTS?.now();
     try {
       settled = await readSettledSnapshot();
     } catch (error) {
       refusal = error;
+      // Whichever request finds it, it ends the kept answers of all of them.
+      if (env.PUBLIC_RESULTS && isWeb2Deployment(deployment) &&
+          error instanceof CommunityError && error.code === "community_configuration_changed")
+        retireCommunity(env.PUBLIC_RESULTS, deployment.directoryProfile.communityId, startedAt!);
     }
     const web2 = isWeb2Deployment(deployment) && !!env.NATIVE_APPLICATION_ORIGINAL_JSON;
     // The activities are bound once the owner has approved them. Until safe has
@@ -1117,6 +1136,7 @@ function dependencies(
       return (await configurationHistory()).at(-1)!;
     },
     awaitsSafe: async () => !!(await loadHistorySnapshot()).provisional,
+    onlySlow: () => slow,
     settledConfiguration: async () => (await readSettledSnapshot()).history.at(-1)!,
     publicReads: ordinaryPublicReads,
     async verifyLogin(address, proof, signature) {
@@ -1274,7 +1294,9 @@ export async function communityFetch(
     const { pathname } = new URL(request.url);
     const base = provided ?? dependencies(businessEnv, timing,
       /^\/api\/(?:operator\/)?rewards(?:\/|$)/.test(pathname) ||
-        (paidLiveSelected(businessEnv) && livePaymentPath(request.method, pathname)) ? "settled" : "included");
+        (paidLiveSelected(businessEnv) && livePaymentPath(request.method, pathname)) ? "settled" : "included",
+      async () => takingAway(request) || runningBroadcast(request) ||
+        publicReading(request, env.DB, deployment.directoryProfile.communityId));
     let actual = base;
     if (isWeb2Deployment(deployment)) {
       insist(!request.headers.has("X-Pirate-Native-Request"), "web2_native_profile_unqualified", 503);
@@ -2291,7 +2313,7 @@ async function communityFetchBusiness(
                 ),
               () => "pending" as const,
             ),
-        publisher: await sessionPublisher(
+        publisher: !ports.onlySlow?.() && await sessionPublisher(
           session.account_id,
           session.wallet,
           sessionConfig,
@@ -2301,7 +2323,7 @@ async function communityFetchBusiness(
         ...(sessionConfig?.controller.toLowerCase() === session.wallet.toLowerCase()
           ? { operator: true }
           : {}),
-        danceBootstrap: await sessionDanceBootstrap(
+        danceBootstrap: !ports.onlySlow?.() && await sessionDanceBootstrap(
           session.wallet,
           sessionConfig,
         ),

@@ -262,6 +262,58 @@ test("verified ranges avoid duplicate MP4s and fall back safely after local rete
   assert.equal((await f.play(post.id))?.status, 503);
 });
 
+// How deleting the local copy after 30 days can still lose a video:
+// 1. Nobody looked whether the pinned copy is there, or it is another file.
+// 2. One that is missing holds up the others, or its notice comes every minute.
+// 3. It is never looked for again, so the disk keeps it after it is back.
+// 4. A video whose local copy is gone is downloaded again on every sweep.
+test("the local copy of a video stays until its pinned copy was read back", async (t) => {
+  const f = await videos(t);
+  const posts = [await f.publish("video_one"), await f.publish("video_two"), await f.publish("video_three")];
+  const cid = (post: (typeof posts)[number]) => post.videoPost!.video.uri.slice(7);
+  // The fixture renders one file for every video, so they share one pin.
+  assert.equal(new Set(posts.map(cid)).size, 1);
+  const pinned = f.objects.get(cid(posts[0]!))!;
+  const notices: { event: string; mediaId: string }[] = [];
+  t.mock.method(console, "warn", (line: string) => notices.push(JSON.parse(line)));
+  let reads = 0;
+  const { reads: content } = f.service.ports.video!;
+  const { transport } = content;
+  content.transport = (request) => (reads++, transport!(request));
+  const local = async () => {
+    let count = 0;
+    for (const post of posts) if (await f.media.head(post.renditionKey!)) count++;
+    return count;
+  };
+  const sweeps = async (count: number) => {
+    for (let i = 0; i < count; i++) await f.service.recover();
+  };
+
+  f.setNow(f.now() + PUBLIC_RETENTION_MS);
+  f.objects.delete(cid(posts[0]!));
+  await sweeps(1);
+  f.objects.set(cid(posts[0]!), new Uint8Array(pinned.length));
+  await sweeps(5);
+  assert.equal(await local(), 3);
+  for (const post of posts) assert.equal((await f.play(post.id))?.status, 206);
+  assert.deepEqual(
+    notices.map(({ event, mediaId }) => [event, mediaId]).sort(),
+    posts.map(({ id }) => ["video_pinned_copy_unreadable", id]).sort(),
+    "one notice for each video",
+  );
+
+  // Back again: the next day every local copy goes, one with each sweep.
+  f.objects.set(cid(posts[0]!), pinned);
+  f.setNow(f.now() + 86_400_000);
+  await sweeps(3);
+  assert.equal(await local(), 0);
+  assert.equal(notices.length, 3);
+  for (const post of posts) assert.equal((await f.play(post.id))?.status, 206);
+  reads = 0;
+  await sweeps(3);
+  assert.equal(reads, 0);
+});
+
 test("a routine keeps its verified rendition, withdrawal retries cache erasure before releasing quota", async (t) => {
   const f = await videos(t);
   f.ports.quota.perAccount = 1;
