@@ -79,7 +79,7 @@ const walletAr: MessageCatalog<WalletStatusKey> = {
   signInAgainNotice: "سجّل الدخول مرة أخرى لعرض محفظتك.",
   rewardUnavailable: "لم يعد بالإمكان المطالبة بهذه المكافأة.",
   refreshFailed: "تعذّر التحديث",
-  refreshFailedLine: "هذه هي الأرقام السابقة.",
+  refreshFailedLine: "هذه هي الأرقام السابقة.\u200f",
   networkAction:
     "تعذّر الوصول إلى المجتمع. تحقّق من اتصالك وحاول مرة أخرى.",
   stepFailed: "تعذّر إكمال هذه الخطوة. حدّث المحفظة للتحقّق مرة أخرى.",
