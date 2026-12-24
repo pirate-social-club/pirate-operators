@@ -1371,8 +1371,8 @@ export async function communityFetch(
   /** What the server's entry has already read for this very request. */
   entry: { timing?: RequestTiming; original?: Web2InstalledOriginal } = {},
 ): Promise<Response> {
+  const timing = entry.timing ?? new RequestTiming();
   try {
-    const timing = entry.timing ?? new RequestTiming();
     const deployment = provided?.deployment ?? deploymentProfile(env);
     let businessEnv = env;
     let images: CommunityImages | undefined;
@@ -1413,7 +1413,7 @@ export async function communityFetch(
       privateDance:actual.privateDance,
       business:()=>communityFetchBusiness(request,businessEnv,actual,Boolean(provided?.privateDance),timing,images,provided)}), pathname, timing);
   } catch(error) {
-    if(error instanceof CommunityError)return Response.json({...(error.details??{}),error:error.code},{status:error.status,headers:{"cache-control":"no-store"}});
+    if(error instanceof CommunityError)return timed(Response.json({...(error.details??{}),error:error.code},{status:error.status,headers:{"cache-control":"no-store"}}),new URL(request.url).pathname,timing);
     throw error;
   }
 }

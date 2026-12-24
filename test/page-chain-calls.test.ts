@@ -69,9 +69,9 @@ test("the chain calls of each request that a page makes", { timeout: 300_000 }, 
   const table: Record<string, { "new block": number; "same block": number }> = {};
   await t.test("at a new block a request proves everything once, and at the same block it only looks for a new one", async () => {
     const ceilings: Record<string, readonly [number, number]> = {
-      "/api/capabilities": [26, 6],
+      "/api/capabilities": [25, 4],
       "/api/notifications": [21, 2],
-      "/api/session": [26, 6],
+      "/api/session": [25, 4],
       "/api/public/community": [0, 0],
     };
     // The public page stands on its own kept answer, as when the site is in use.
