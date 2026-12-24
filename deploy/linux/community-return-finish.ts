@@ -117,7 +117,7 @@ export async function finishCommunityReturn(input: {
     const { replaced } = await replaceReturnedPlan({ db: d1, permit, plan: input.plan, migrationPlan: input.migrationPlan,
       hostFingerprint: input.hostFingerprint, kept, assertStopped: input.assertStopped,
       assertApproved: async (plan) => { await input.assertApproved(plan); await checked(); } });
-    const hold: ReturnHold = { schema: "pirate.community-return-hold/1", broadcasts: true, drawings: true, payouts: true };
+    const hold: ReturnHold = { schema: "pirate.community-return-hold/1", copySha256: guard.copySha256 };
     // Held on the open site until the owner releases them. Written before the start block goes.
     if (!await optional(readFile(join(input.plans, RETURN_HOLD)))) await createJSON(input.plans, RETURN_HOLD.slice(0, -5), hold);
     await rm(guardFile);

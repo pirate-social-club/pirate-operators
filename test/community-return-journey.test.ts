@@ -13,14 +13,16 @@ import { chmod, cp, lstat, mkdir, readdir, readFile, rename, rm, writeFile } fro
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
-import { RETURN_HOLD } from "../services/return-hold.ts";
+import { heldAfterReturn, RETURN_HOLD } from "../services/return-hold.ts";
 import { readPublicKey } from "../deploy/linux/community-copy-format.ts";
 import { writeCommunityCopy } from "../deploy/linux/community-copy.ts";
-import { canonicalPublicKeyIdentity, signRecord } from "../deploy/linux/installed-records.ts";
+import { canonicalDigest, canonicalPublicKeyIdentity, signRecord } from "../deploy/linux/installed-records.ts";
 import { assertStartAllowed } from "../deploy/linux/maintenance-guard.ts";
 import { permitHostReturn, placeHostReturn } from "../deploy/linux/web2-host-return.ts";
 import type { Web2RuntimeBindingPolicy } from "../deploy/linux/web2-runtime-binding.ts";
 import { createWeb2Journal } from "../apps/community-wizard/server/web2-journal.ts";
+import { openSqliteD1 } from "../deploy/linux/d1-sqlite.ts";
+import { returnedDatabase } from "../deploy/linux/community-return-finish.ts";
 import { createKey, openCopy } from "../harness/community-copy.ts";
 import { createBranchBInstallation } from "./fixtures/web2-branch-b-installation.ts";
 import { runOperatorCli } from "./fixtures/web2-upgrade-installation.ts";
@@ -40,6 +42,7 @@ test("an upgraded community comes back from its copy on a new machine", { timeou
   const rows = await f.storedRows();
   const docker = await f.docker.readState();
   docker.containers = [];
+  docker.daemonId = "DAEMON-NEW-MACHINE-01";
   await f.docker.writeState(docker);
   const lost = (...path: string[]) => join(root, "lost", ...path);
   const put = async (path: string, value: unknown) => {
@@ -87,7 +90,10 @@ test("an upgraded community comes back from its copy on a new machine", { timeou
   await mkdir(join(root, "service"), { mode: 0o700 });
   await placeHostReturn({ opened, copySha256: sha("a"), state: root, keys: join(root, "keys"), setup: join(root, "setup"),
     hostname: f.originHost, serverIpv4: "127.0.0.9", oldServer: "127.0.0.4" });
-  const gen5 = f.gen5PolicyBody, body: Web2RuntimeBindingPolicy = { ...gen5, generation: 1, hostFingerprint: "0x" + sha("7") };
+  const gen5 = f.gen5PolicyBody, body: Web2RuntimeBindingPolicy = { ...gen5, generation: 1,
+    target: { ...gen5.target, daemonId: docker.daemonId },
+    hostFingerprint: canonicalDigest({ machineId: (await readFile("/etc/machine-id", "utf8")).trim(), daemonId: docker.daemonId,
+      installationId: f.installationId, stateRoot: root }) };
   delete body.retiredBindingPolicyFile;
   delete body.retiredBindingPolicyDigest;
   await put(join(root, "provision.json"), { bindingPolicyBody: body });
@@ -123,13 +129,46 @@ test("an upgraded community comes back from its copy on a new machine", { timeou
 
   // Everyone who was signed in signs in again; what they had is there.
   await assert.rejects(lstat(join(dirs.maintenance, "maintenance-guard.json")), { code: "ENOENT" });
-  assert.equal(JSON.parse(await readFile(join(dirs.plan, RETURN_HOLD), "utf8")).payouts, true);
+  assert.equal(JSON.parse(await readFile(join(dirs.plan, RETURN_HOLD), "utf8")).copySha256, sha("a"));
+  // Signed in on the lost server, and in the copy, is not signed in here.
+  await f.ready();
+  for (const { cookie } of [f.owner, f.member])
+    assert.equal((await f.call("/api/session", { headers: { cookie } })).status, 401);
+  Object.assign(f.owner, await f.signIn(f.owner.account));
+  Object.assign(f.member, await f.signIn(f.member.account));
   const after = await f.observe(), kept = await f.storedRows();
-  for (const [label, read] of Object.entries(before)) if (!/session|owner profile|member profile/.test(label))
+  for (const [label, read] of Object.entries(before)) if (!/session/.test(label))
     assert.deepEqual(after[label], read, label);
   const moving = new Set(["_pirate_web2_schema", "_pirate_linux_migrations", "_pirate_web2_active_release", "native_application_original",
-    "native_business_bindings", "native_readback_nonces", "chain_scan_state"]);
+    "native_business_bindings", "native_readback_nonces", "chain_scan_state", "community_sessions", "login_challenges"]);
   const gone = Object.entries(rows).filter(([table]) => !moving.has(table)).flatMap(([table, saved]) =>
     saved.filter((row) => !(kept[table] ?? []).includes(row)).map((row) => `${table}: ${String(row).slice(0, 200)}`));
   assert.deepEqual(gone, []);
+
+  // The owner releases payouts. A member cannot.
+  const release = async (who: typeof f.owner) => {
+    const { csrf } = JSON.parse((await f.call("/api/session", { headers: { cookie: who.cookie } })).body.toString("utf8"));
+    return (await f.call("/api/operator/return/release", { method: "POST", body: JSON.stringify({ work: "payouts" }),
+      headers: { cookie: who.cookie, origin: f.origin, "x-csrf-token": csrf, "content-type": "application/json" } })).status;
+  };
+  assert.equal(await release(f.member), 403);
+  assert.equal(await release(f.owner), 200);
+
+  // That release is in the next copy, and frees nothing after the next return.
+  const [running] = (await f.docker.readState()).containers.filter((row) => row.State.Running);
+  await run(f.docker.docker, ["container", "stop", "--time", "30", running!.Id]);
+  const next = join(root, "next"), again = join(root, "again.copy");
+  await mkdir(join(next, "state/data"), { recursive: true, mode: 0o700 });
+  await cp(dirs.database, join(next, "state/data/db"), { recursive: true });
+  for (const name of ["keys", "setup"]) await cp(join(root, name), join(next, name), { recursive: true });
+  await run("chmod", ["-R", "go-rwx", next]);
+  await writeCommunityCopy({ site: f.installationId, publicKey: readPublicKey(await readFile(publicKey)), out: createWriteStream(again),
+    state: join(next, "state"), keys: join(next, "keys"), setup: join(next, "setup"), steps: Buffer.from("{}"),
+    policy: { keys: [], tokens: [] }, readSpace: async () => ({ device: 1, free: 2 ** 50 }) });
+  await openCopy({ copy: again, privateKeyFile: privateKey, folder: join(root, "opened-again") });
+  const copied = openSqliteD1(await returnedDatabase(join(root, "opened-again/state/data/db")));
+  t.after(() => copied.close());
+  const held = (copySha256: string) => heldAfterReturn({ DB: copied as unknown as D1Database, UPGRADE_HOLD: {
+    fetch: async () => Response.json({ schema: "pirate.community-return-hold/1", copySha256 }) } as unknown as Fetcher }, "payouts");
+  assert.deepEqual([await held(sha("a")), await held(sha("b"))], [false, true]);
 });

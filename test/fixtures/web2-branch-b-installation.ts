@@ -1733,6 +1733,7 @@ export async function createBranchBInstallation(
     freshSafeBlock,
     writeOperation,
     openControlService,
+    signIn,
     approve,
     proxyUrl: hosted.proxyUrl,
     ready,

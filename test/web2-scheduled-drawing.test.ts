@@ -18,6 +18,8 @@ import {
 import {
   communityFetch, communityScheduled, type CommunityDependencies, type CommunityEnv,
 } from "../services/community-application.ts";
+import { RewardStore } from "../packages/rewards/store.ts";
+import { heldAfterReturn, returnReleaseApi } from "../services/return-hold.ts";
 import { ScheduledJobs } from "../services/scheduled-jobs.ts";
 import type { CommunityPrivateDance } from "../services/community-private-dance.ts";
 import { publicPostsProfile } from "../services/first-song-runtime.ts";
@@ -192,7 +194,8 @@ async function installation(managed = true) {
     headers["x-csrf-token"] = String(login.body.csrf);
     const one = (sql: string) => db.prepare(sql).first<string | number>("v");
     return {
-      env, ports, anchors, media, payments, one, post, deposit,
+      env, ports, anchors, media, payments, one, post, deposit, profile, headers, origin: deployment.origin,
+      owner: { context: { communityId: config.communityId, origin: deployment.origin } },
       beforeMs: cutoffAt + 9 * MINUTE, cutoffAt, opensAt,
       schedule: (change: Partial<CommunityEnv> = {}, jobs?: ScheduledJobs) =>
         communityScheduled({ ...env, ...change }, ports, jobs),
@@ -231,7 +234,7 @@ test("scheduled runs attach, close and seal an opened drawing past stalled media
 
   // The site came back from a copy: nothing is signed until the owner releases it.
   const sent = f.anchors.sent.length, hold = { answer: () => Response.json({ schema: "pirate.community-return-hold/1",
-    broadcasts: false, drawings: true, payouts: false }) };
+    copySha256: "a".repeat(64) }) };
   f.env.UPGRADE_HOLD = { fetch: async (url: string) => {
     assert.equal(url, "http://upgrade-hold/web2-return-hold.json");
     return hold.answer();
@@ -246,8 +249,18 @@ test("scheduled runs attach, close and seal an opened drawing past stalled media
     assert.equal(f.anchors.sent.length, sent);
     assert.equal(await f.one("SELECT state AS v FROM reward_offers"), "open");
   }
-  // A site that never came back has no such file, and goes on below.
-  hold.answer = () => new Response(null, { status: 404 });
+  // The owner is shown this drawing, releases it by name, and it goes on below.
+  hold.answer = () => Response.json({ schema: "pirate.community-return-hold/1", copySha256: "a".repeat(64) });
+  await f.env.DB.prepare("CREATE TABLE IF NOT EXISTS karaoke_state(key TEXT PRIMARY KEY, value TEXT NOT NULL)").run();
+  const owned = (path: string, body?: object) => returnReleaseApi(new Request(f.origin + "/api/operator/return" + path,
+    { headers: f.headers, ...(body && { method: "POST", body: JSON.stringify(body) }) }), f.env, { ...f.owner,
+    freshController: async () => f.profile.operatorWallet, rewards: () => new RewardStore(f.env.DB, f.profile), now: f.ports.now });
+  assert.deepEqual(await owned(""), { held: ["broadcasts", "payouts", "drawings"],
+    drawing: { offerId: "drawing_01", songKey, cutoffAt: f.cutoffAt, entries: null } });
+  for (const offerId of [null, "drawing_02"])
+    await assert.rejects(owned("/release", { work: "drawings", offerId }), /community_return_drawing_changed/);
+  assert.equal(await heldAfterReturn(f.env, "drawings"), true);
+  assert.deepEqual(await owned("/release", { work: "drawings", offerId: "drawing_01" }), { held: ["broadcasts", "payouts"], drawing: null });
 
   // At the cutoff, media never returns and the payment reader is down.
   f.at(f.cutoffAt);

@@ -24,6 +24,8 @@ const count = (value: { changes: number | bigint }) => Number(value.changes);
 /** The community's own database. */
 export function settleCommunity(file: string, now = Date.now()) {
   return change(file, (db) => {
+    // A copy holds no sign-in. This does not rely on what wrote it.
+    for (const table of ["community_sessions", "login_challenges"]) if (has(db, table)) db.exec(`DELETE FROM ${table}`);
     let broadcasts: string[] = [], paidWithoutBroadcast: string[] = [], payouts: string[] = [];
     if (has(db, "live_broadcasts")) {
       // Never `unpublished`: a paid order without a broadcast can start one again.

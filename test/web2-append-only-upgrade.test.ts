@@ -1338,7 +1338,7 @@ test("atomic D1 upgradeWeb2Schema applies 0022+0023 over populated b427d02b stat
     assert.equal((await finish())?.replaced, false);
     assert.deepEqual(digests(), [[newDigest], [newDigest]]);
     assert.deepEqual(JSON.parse(await readFile(join(plans, RETURN_HOLD), "utf8")),
-      { schema: "pirate.community-return-hold/1", broadcasts: true, drawings: true, payouts: true });
+      { schema: "pirate.community-return-hold/1", copySha256: JSON.parse(await readFile(join(state, "returned/placed.json"), "utf8")).copySha256 });
     assert.deepEqual(JSON.parse(await readFile(join(state, "returned/plan.json"), "utf8")), kept, "the old plan is kept");
     await assert.rejects(lstat(guardFile), { code: "ENOENT" });
     await assertStartAllowed(maintenance);

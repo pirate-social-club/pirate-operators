@@ -41,6 +41,8 @@ test("old broadcasts end, their paid orders stay used, and open payouts wait for
   db.exec("CREATE TABLE setup_schema(version INTEGER)");
   for (const name of ["0011_manual_rewards.sql", "0029_live.sql", "0031_live_paid_orders.sql"]) db.exec(await migration(name));
   db.exec("PRAGMA foreign_keys=OFF"); // The migrations turn it on, and members are not part of this test.
+  db.exec("CREATE TABLE community_sessions(session_hash TEXT); CREATE TABLE login_challenges(challenge_id TEXT)");
+  db.exec("INSERT INTO community_sessions VALUES('owner'); INSERT INTO login_challenges VALUES('open')");
   const broadcast = db.prepare(`INSERT INTO live_broadcasts(community_id,broadcast_id,setup_id,account_id,post_id,slug,
     admission_state,broadcast_json,created_at_ms,updated_at_ms) VALUES('c',?1,?1,'a',?1,?1,?2,?3,1,1)`);
   broadcast.run("live", "live", JSON.stringify({ id: "live", state: "live" }));
@@ -64,6 +66,8 @@ test("old broadcasts end, their paid orders stay used, and open payouts wait for
   assert.deepEqual(settleCommunity(file, NOW), {
     broadcasts: ["live", "replay"], paidWithoutBroadcast: ["failed", "never-started"], payouts: ["prepared", "sent"],
   });
+  // Nobody stays signed in, also not from a copy that some other tool wrote.
+  assert.deepEqual(rows(file, "SELECT session_hash FROM community_sessions UNION ALL SELECT challenge_id FROM login_challenges"), []);
   const read = () => rows(file, "SELECT broadcast_id,admission_state,revision,broadcast_json FROM live_broadcasts ORDER BY broadcast_id")
     .map((row) => [row.broadcast_id, row.admission_state, row.revision, JSON.parse(String(row.broadcast_json))]);
   const after = read();

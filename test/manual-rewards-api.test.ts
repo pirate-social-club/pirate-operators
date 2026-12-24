@@ -238,8 +238,8 @@ test("actual account cookies, Origin and CSRF protect credits, verification inte
     const attempt = { action: "pay", attemptId: "attempt_001" };
     // After a return from a copy, no payout begins until the owner releases them.
     const holding = { ...ports, requireReleased: (work: "drawings" | "payouts") => requireReleased({ UPGRADE_HOLD: {
-      fetch: async () => Response.json({ schema: "pirate.community-return-hold/1", broadcasts: false, drawings: false, payouts: true }),
-    } as unknown as Fetcher }, work) };
+      fetch: async () => Response.json({ schema: "pirate.community-return-hold/1", copySha256: "a".repeat(64) }),
+    } as unknown as Fetcher, DB: ports.db }, work) };
     const refused = await call(2, base + "/dispatch", "POST", attempt, true, context.origin, holding);
     assert.deepEqual([refused.status, await refused.json()], [409, { error: "community_return_payouts_held" }]);
     assert.equal(await payout(), "awaiting_payment");

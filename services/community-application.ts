@@ -180,7 +180,7 @@ import { cleanupUnfinishedUploads } from "./unfinished-upload-cleanup.ts";
 import type { LiveOrderQuote } from "./community-live-evidence.ts";
 import { withInstalledPaidLive } from "./live-paid-runtime.ts";
 import type { LiveStartAdmission } from "./community-live-start.ts";
-import { heldAfterReturn, requireReleased } from "./return-hold.ts";
+import { heldAfterReturn, requireReleased, returnReleaseApi } from "./return-hold.ts";
 import type { UpgradeHold } from "./upgrade-hold.ts";
 import { createSwarmLiveTransport, type LiveConfigEnvironment, livePaidWriterMatches, paidLiveSelected, publicationConfiguration } from "./community-live-swarm.ts";
 import { adoptCuratedPublication } from "../packages/community/adopt-curated.ts";
@@ -2366,6 +2366,19 @@ async function communityFetchBusiness(
       now: ports.now,
     });
     if (songChanged) return reply(songChanged);
+    const returned = await returnReleaseApi(request, env, {
+      context,
+      freshController: async () =>
+        checkedConfiguration(await freshAuthority(ports, deployment)()).controller,
+      rewards: () => {
+        const practice = communityPrivatePractice(env, deployment);
+        if (!practice?.activities.rewards) return null;
+        const profile = requirePrivateRewards(env, practice);
+        return profile.drawingWallet === undefined ? null : new RewardStore(env.DB, profile);
+      },
+      now: ports.now,
+    });
+    if (returned) return reply(returned);
     if (url.pathname === "/api/operator/owner-curated") {
       insist(request.method === "POST" && !url.search, "not_found", 404);
       requestOrigin(request, context.origin);
