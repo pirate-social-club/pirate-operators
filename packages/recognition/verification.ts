@@ -105,9 +105,8 @@ export function verificationFromReceipt(
   insist(cause !== "service", "recognition_verification_unusable", 503);
   // Console processing readiness can precede identification-index visibility.
   if (cause === "song") return { outcome: "waiting" };
-  const metadata = object(body.metadata),
+  const metadata = object(body.metadata ?? {}),
     retained: { kind: string; id: string }[] = [];
-  let older = false;
   for (const kind of ["music", "custom_files"]) {
     const rows = metadata[kind] ?? [];
     insist(
@@ -129,14 +128,14 @@ export function verificationFromReceipt(
       );
       // An older file of this same recording, left when an earlier song ended.
       if (kind === "custom_files" && row.acrid !== r.provider_match_id && markedRecording(row, meta) === r.recording_id) {
-        older = true;
         continue;
       }
       retained.push({ kind, id: row.acrid });
     }
   }
-  // Only that older file is heard so far: the new one is not in the index yet.
-  if (older && retained.length === 0) return { outcome: "waiting" };
+  // Nothing that counts is heard so far, or only that older file: the new one is
+  // not in the index yet.
+  if (retained.length === 0) return { outcome: "waiting" };
   return retained.length === 1 &&
     retained[0]!.kind === "custom_files" &&
     retained[0]!.id === r.provider_match_id

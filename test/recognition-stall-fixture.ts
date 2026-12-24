@@ -91,7 +91,7 @@ export async function stallFixture(options: { second?: boolean; providerTimer?: 
      * only the answer is replaced. */
     async stored(answer: unknown, status = 200, index = 0) {
       const song = await this.song(index), body = JSON.stringify(answer);
-      identify.push(Response.json({ refused: true }, { status: 400 }));
+      identify.push(unknownMatch());
       await f.runShared(song.id);
       const call = await this.call(song.id);
       assert.deepEqual([call?.state, await this.gate()], ["received", song.id]);
@@ -101,6 +101,9 @@ export async function stallFixture(options: { second?: boolean; providerTimer?: 
     },
   };
 }
+/** The answer that still keeps a song at the gate: it matches a file the service
+ * does not know. Every status or code that decides nothing is asked again. */
+export const unknownMatch = () => Response.json({ status: { code: 0, msg: "private provider text" }, metadata: { custom_files: [{ acrid: "missing" }] } });
 export type StallFixture = Awaited<ReturnType<typeof stallFixture>>;
 export const html = (status: number) => new Response("<html>upstream error</html>", { status, headers: { "content-type": "text/html" } });
 export function assertHeld(actual: unknown, id: string) { assert.equal(actual, id, "the song keeps the shared gate"); }

@@ -47,6 +47,7 @@ These are testnet research and expanded-release inputs. They establish no live d
 - [Wallet payments: known gaps for after launch](wallet-payments-after-launch.md)
 - [Early listing and early pins: accepted limits](early-listing-limits.md)
 - [Files left in the recognition catalog](left-catalog-files.md)
+- [Recognition: answers that are not told apart](recognition-answer-gaps.md)
 
 These are supporting design inputs, not deployed service commitments.
 ## Deferred Linux delivery acceptance

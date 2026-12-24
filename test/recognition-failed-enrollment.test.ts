@@ -378,6 +378,21 @@ test("a song whose own community has no permission any more ends after its hour,
   } finally { await s.f.dispose(); }
 });
 
+for (const [name, status, left] of [["stored nothing", 422, false], ["may have stored a file", 409, true]] as const)
+test(`a song cancelled after an upload that ${name} had failed stops nobody`, { timeout: 180_000 }, async () => {
+  const s = await stallFixture({ second: true });
+  try {
+    s.upload.push(html(status));
+    const song = await s.enrolled(), other = await s.song(1, "distinct");
+    assert.equal((await recording(s)).state, "failed");
+    await s.f.db.prepare("UPDATE shared_recognition_reservations SET state='cancelled',disposition_sha256=? WHERE reservation_id=?").bind(`0x${"1".repeat(64)}`, song.id).run();
+    await s.f.runRecording(String((await recording(s)).recording_id));
+    assert.equal((await recording(s)).state, "deleted");
+    assert.equal(s.alerts.some(a => a.status === "file_left"), left);
+    assert.equal((await drive(s.f, other.jobId, 1)).phase, "published");
+  } finally { await s.f.dispose(); }
+});
+
 test("a second member can post the same audio once the first song has ended without being public", { timeout: 300_000 }, async () => {
   const s = await stallFixture({ second: true });
   try {

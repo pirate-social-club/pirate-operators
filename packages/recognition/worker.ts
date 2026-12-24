@@ -16,10 +16,11 @@ import {
   type Recording,
   type VerifiedPublication,
 } from "./model.ts";
-import { isOfCommunity, markCommunity, ofCommunity, uploadOutcome, type FileFault } from "./provider-answers.ts";
+import { isOfCommunity, markCommunity, ofCommunity, providerAnswer, uploadOutcome, type FileFault } from "./provider-answers.ts";
 import { OPERATOR_RELEASED } from "./operator-recovery.ts";
 import { CHECK_REPEATED, RecognitionStore, SERVICE_FAILING, UPLOAD_REPEATED } from "./store.ts";
 import {
+  cancelledRecording,
   endedRecording,
   FILE_LEFT,
   noteFileLeft,
@@ -284,7 +285,7 @@ export async function advanceEnrollment(
         });
         return "deleted";
       }
-      const ended = await endedRecording(store.database, id);
+      const ended = await endedRecording(store.database, id) ?? await cancelledRecording(store.database, r, store.now());
       // The next songs wait for this removal, so it does not go on for ever.
       // The note comes first: a stop between the two repeats only the second.
       const leave = async () => {
@@ -310,7 +311,8 @@ export async function advanceEnrollment(
         if (ended && found.outcome === "none") {
           // Not listed an hour after an unclear or unanswered upload: a file may
           // still turn up. After several files were removed, there is none.
-          if (found.unproven || ended.reason === "catalog_unclear" || (["catalog_unanswered", OPERATOR_RELEASED].includes(ended.reason) && await store.lastUpload(r))) return await leave();
+          const last = await store.lastUpload(r), maybe = !!last && (!last.receipt || providerAnswer("upload", last.receipt).stored);
+          if (found.unproven || ended.reason === "catalog_unclear" || (["catalog_unanswered", OPERATOR_RELEASED].includes(ended.reason) && maybe)) return await leave();
           r = await store.transition(r, "deleted", { reason: "catalog_files_removed" });
           return "deleted";
         }

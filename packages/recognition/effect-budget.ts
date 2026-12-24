@@ -1,5 +1,6 @@
 import { insist, integer } from "../community/common.ts";
 import type { Recording } from "./model.ts";
+import { markCommunity } from "./provider-answers.ts";
 import type { RecognitionEffect } from "./worker.ts";
 /** Pin one finite allowance per namespace/community/effect. No rolling clock,
  * grant hash, restart counter or expiry can replace its original ceiling. */
@@ -17,7 +18,12 @@ export function recognitionEffectBudget(db:D1Database,namespace:string,limits:{s
     await db.batch([
       ...scopes.map((scope,i)=>db.prepare('INSERT INTO shared_recognition_quota_limits(scope,ceiling) VALUES(?,?) ON CONFLICT DO NOTHING').bind(scope,i===0?limits.service:limits.community)),
       ...scopes.map(scope=>db.prepare('INSERT INTO shared_recognition_quota_charges(operation_id,scope) VALUES(?,?) ON CONFLICT DO NOTHING').bind(operation!,scope)),
-    ]);
+    ]).catch(async error=>{
+      // An allowance that only this community has used up is its own obstacle.
+      const used=await db.withSession('first-primary').prepare('SELECT (SELECT count(*) FROM shared_recognition_quota_charges WHERE scope=?) AS service,(SELECT count(*) FROM shared_recognition_quota_charges WHERE scope=?) AS community')
+        .bind(...scopes).first<{service:number;community:number}>();
+      throw used && used.community>=limits.community && used.service<limits.service ? markCommunity(error) : error;
+    });
     const rows=await db.withSession('first-primary').prepare('SELECT scope,ceiling FROM shared_recognition_quota_limits WHERE scope IN (?,?)').bind(...scopes).all<{scope:string;ceiling:number}>();
     insist(scopes.every((s,i)=>rows.results.find(r=>r.scope===s)?.ceiling===(i===0?limits.service:limits.community)),"recognition_quota_changed",409);
   };
