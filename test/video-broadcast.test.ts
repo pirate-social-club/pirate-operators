@@ -1072,14 +1072,14 @@ test("recovery revisits a legacy removal that missed the accepted create", async
   );
 });
 
-async function withdrawnCreate(t: TestContext) {
+async function withdrawnCreate(t: TestContext, withdraw = true) {
   const f = await setup(t);
   const id = await f.queue("reverted_video");
   await f.service.process(id);
   assert.equal(f.posts.broadcasts(), 1);
-  await f.service.withdraw(id, actor);
+  if (withdraw) await f.service.withdraw(id, actor);
   const row = await f.repository.get(id);
-  assert.equal(row.erasePending, true);
+  assert.equal(row.erasePending, withdraw || undefined);
   const create = row.videoPost!.operation!;
   const raw = JSON.parse(create.prepared_json).replay.signedTransaction as Hex;
   const hash = keccak256(raw);
@@ -2455,3 +2455,96 @@ test("a video that new community settings overtook says that it was not posted, 
   await f.repository.save(row, { state: "expired" });
   assert.deepEqual([(await f.service.status(old, actor)).state, (await f.service.status(old, actor)).posted], ["expired", undefined]);
 });
+
+// The owner withdraws a song while the post of a video with it is under way.
+// Ways to fail: a post that is paid for is left "In progress" for ever; a second
+// one is sent; one that was never sent keeps its fee held; a stop between two
+// writes loses the end; the video is shown although its song is gone.
+const withdrawSong = (f: Awaited<ReturnType<typeof setup>>) => {
+  const { song } = f.service.ports;
+  f.service.ports.song = async (...asked) => ({ ...(await song(...asked)), withdrawn: true });
+};
+const failures = async (f: Awaited<ReturnType<typeof setup>>) =>
+  (await f.repository.failedVideos(actor.accountId, 5)).map(({ id, error }) => [id, error]);
+
+test("a signed video whose song is withdrawn before the send fails and frees its fee, also after a stop", async (t) => {
+  const f = await setup(t), id = await f.queue("signed_only");
+  let held = 0;
+  f.posting.beforeBroadcast = async () => {
+    held = (await heldFees(f.posting)).length;
+    withdrawSong(f);
+    delete f.posting.beforeBroadcast;
+  };
+  // The process stops after the fee was settled and before the end is saved.
+  const save = f.repository.save.bind(f.repository);
+  let stopped = false;
+  f.repository.save = async (record, changes, fence) => {
+    if (!stopped && changes.state === "failed") {
+      stopped = true;
+      throw Error("stopped");
+    }
+    return save(record, changes, fence);
+  };
+  await f.service.process(id);
+  assert.deepEqual([held, stopped, (await f.repository.get(id)).state], [1, true, "publishing"]);
+  await new CommunityMedia(f.service.ports).process(id);
+  assert.deepEqual(await failures(f), [[id, "song_withdrawn"]]);
+  assert.equal((await f.service.status(id, actor)).canRetry, false);
+  assert.deepEqual([f.posts.broadcasts(), await heldFees(f.posting)], [0, []]);
+  // Its nonce is free, and the member can still take it away.
+  const song = await prepareSong(f);
+  await assert.rejects(executePosting(song, f.posting), /publication_pending/);
+  assert.equal(f.posts.broadcasts(), 1);
+  await f.service.withdraw(id, actor);
+  assert.equal((await f.repository.get(id)).erasePending, false);
+});
+
+for (const stop of ["after the send", "just before the send"] as const)
+  test(`a video whose song is withdrawn after a stop ${stop} is confirmed once and shown to nobody`, async (t) => {
+    const f = await setup(t), id = await f.queue("sent_already");
+    if (stop === "just before the send") {
+      const save = f.repository.save.bind(f.repository);
+      f.repository.save = async (record, changes, fence) => {
+        const saved = await save(record, changes, fence);
+        const create = changes.videoPost?.operation as { retryAt?: number | null } | undefined;
+        if (typeof create?.retryAt === "number") {
+          f.repository.save = save;
+          throw Error("stopped once the send was noted");
+        }
+        return saved;
+      };
+    }
+    await f.service.process(id);
+    assert.equal(f.posts.broadcasts(), stop === "after the send" ? 1 : 0);
+    withdrawSong(f);
+    const restarted = new CommunityMedia(f.service.ports);
+    await restarted.process(id);
+    assert.equal((await f.repository.get(id)).state, "publishing");
+    if (stop === "just before the send") {
+      // It may be out, so the same bytes go once more when their time is over.
+      f.setNow(f.now() + 120_001);
+      await restarted.process(id);
+    }
+    f.posts.mine();
+    await restarted.process(id);
+    const row = await f.repository.get(id);
+    assert.equal(row.state, "ready");
+    assert.ok(row.videoPost?.transactionHash);
+    assert.deepEqual([f.posts.broadcasts(), (await f.logs()).length], [1, 1]);
+    assert.deepEqual([await heldFees(f.posting), await failures(f)], [[], []]);
+    assert.deepEqual((await f.service.feed()).items, []);
+    assert.equal((await f.http(`/api/media/${id}/playback`, null))?.status, 410);
+  });
+
+for (const gone of [false, true])
+  test(`a video whose post the chain refused fails and pays only its fee${gone ? ", also when its song is withdrawn" : ""}`, async (t) => {
+    const f = await withdrawnCreate(t, false);
+    if (gone) withdrawSong(f);
+    await f.restarted.process(f.id);
+    assert.deepEqual(await failures(f), [[f.id, "publication_reverted"]]);
+    assert.deepEqual(await f.fee(), { status: "settled", actual: "42001000000" });
+    assert.equal((await f.service.status(f.id, actor)).canRetry, false);
+    assert.equal(f.posts.broadcasts(), 1);
+    await f.service.withdraw(f.id, actor);
+    assert.equal((await f.repository.get(f.id)).erasePending, false);
+  });

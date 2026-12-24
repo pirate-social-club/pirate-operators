@@ -52,8 +52,9 @@ const RECORDING_FAULTS: ReadonlySet<string> = new Set([
  * it keeps its bound. */
 export const startsAfresh = (record: Pick<MediaRecord, "purpose" | "error">) =>
   record.purpose === "public-feed" && !RECORDING_FAULTS.has(record.error ?? "");
-export const mayRetry = (record: Pick<MediaRecord, "purpose" | "error" | "attempts">) =>
-  record.attempts < MAX_ATTEMPTS || startsAfresh(record);
+/** One whose post was signed has used up its one post, so it goes up anew instead. */
+export const mayRetry = (record: Pick<MediaRecord, "purpose" | "error" | "attempts" | "videoPost">) =>
+  !record.videoPost?.operation && (record.attempts < MAX_ATTEMPTS || startsAfresh(record));
 export function isRetryableMediaRenderError(code: string): boolean {
   return RETRYABLE_MEDIA_RENDER_ERRORS.has(code);
 }

@@ -1,7 +1,6 @@
 import type { CommunityMedia } from "./community-media.ts";
 import {
   digest,
-  failedLimit,
   isRetryableMediaRenderError,
   MediaError,
   NO_LIMIT,
@@ -13,6 +12,7 @@ import {
 import { reconcileMediaArtifact } from "./community-media-reconciliation.ts";
 
 import {
+  endUnpostable,
   publishVideo,
   projectVideoRoutine,
   videoAwaitsReceipt,
@@ -44,19 +44,10 @@ async function pendingPublication(
 ) {
   const { repository } = service.ports;
   if (saved.state !== "publishing") return null;
-  // The operator withdrew its song for good, so its turn never comes. One that is
-  // signed may be out already and is not judged here.
-  if (code === "song_withdrawn" && !saved.videoPost?.operation) {
-    await repository
-      .save(saved, {
-        ...failedLimit(saved, service.ports.now()),
-        state: "failed",
-        waitingSince: undefined,
-        error: code,
-      })
-      .catch(() => {}); // Another delivery moved it on, or the next sweep will.
-    return null;
-  }
+  // What cannot be settled now stays as it is, and the next sweep tries again.
+  if (await endUnpostable(service, saved, code).catch(() => false)) return null;
+  saved = await repository.get(saved.id);
+  if (saved.state !== "publishing") return null;
   // One that waits for its turn is woken by the sweep when that comes.
   const pinning = code === "video_pin_pending" && !saved.videoPost?.operation &&
     saved.waitingSince === undefined;

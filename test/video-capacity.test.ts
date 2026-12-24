@@ -10,6 +10,7 @@ import { readFilesystemSpace } from "../deploy/linux/web2-upgrade-space.ts";
 import { copyNeeds, DISK_RESERVE, mediaDisk, mediaRoom, postRoom, readMediaDisk, uploadsLeave } from "../packages/community-media/room.ts";
 import { CommunityError } from "../packages/community/common.ts";
 import { VIDEO_CONSENT } from "../packages/community-media/contracts.ts";
+import { BoundMediaProcessor, communityMediaRender } from "../packages/community-media/processor-transport.ts";
 import { MAX_MEDIA_BYTES, MediaError, PUBLIC_RETENTION_MS } from "../packages/community-media/validation.ts";
 import { songKeyOf } from "../packages/protocol/records.ts";
 import { ScheduledJobs } from "../services/scheduled-jobs.ts";
@@ -743,7 +744,8 @@ test("recovery propagates unrelated save failures", async (t) => {
 // How a video that waits to be posted can be lost or left over:
 // 1. Its limit from the upload passes while the wallet is empty or the row is
 //    long, and it is erased without a word. An earlier release stored that limit.
-// 2. The process stops while it is made ready, and the sweep takes it for old.
+// 2. The process stops while it is made ready, and the sweep or the renderer,
+//    which reads the row itself, takes it for old.
 // 3. It fails after that limit, and the notice goes in the same minute.
 // 4. Nothing ends any more: uploads that never came, private takes, failed ones.
 // 5. Its song is withdrawn for good, and it waits for ever.
@@ -752,6 +754,21 @@ const LONG = PUBLIC_RETENTION_MS + 86_400_000;
 test("a video waits for an empty wallet or a long row as long as it takes, and is posted", async (t) => {
   const f = await videos(t);
   const { client } = f.service.ports.video!.posting(), { getBalance } = client;
+  // The installed renderer's own request and checks. Only FFmpeg is a stand-in.
+  const encoder = f.ports.processor!;
+  f.ports.processor = new BoundMediaProcessor({
+    fetch: async (input, init) =>
+      communityMediaRender(
+        new Request(input, { ...init, body: await new Response(init?.body).arrayBuffer() }),
+        encoder,
+        {
+          authorize: async () => true,
+          current: (_community, id) => f.repository.get(id),
+          song: async () => f.song,
+          now: f.now,
+        },
+      ),
+  });
   client.getBalance = async () => 0n;
   const unpaid = await f.ready({ ...upload, requestId: "empty_wallet" });
   assert.deepEqual([unpaid.state, unpaid.videoPost], ["publishing", undefined]);
