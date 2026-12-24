@@ -55,7 +55,7 @@ import {
   ownerGrantDigest,
   validateOwnerGrant,
 } from "../packages/release/owner-grant.ts";
-import { web2Controller, web2Other } from "./fixtures/web2-first-song-chain.ts";
+import { web2Admin, web2Controller } from "./fixtures/web2-first-song-chain.ts";
 import {
   acquireOperation,
   hash,
@@ -1964,7 +1964,7 @@ for (const scenario of [3, 4, "recovery", "launch", "unreported"] as const) test
         const first = structuredClone(app.chain.current()), contract = practice.learning!.contract;
         let checkpoint = beforeApproval;
         for (const change of [
-          () => app.chain.transferController(web2Other, contract),
+          () => app.chain.transferController(web2Admin, contract),
           async () => {
             const other = await app.chain.deployLearningResultsV5();
             await app.chain.publishRevision(() => ({ ...first, configurationRevision: 2, learningRecords: other }));
