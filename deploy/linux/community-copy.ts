@@ -13,6 +13,7 @@ import { backup, DatabaseSync } from "node:sqlite";
 import { DATABASES, FILES, leftOutReason, NEEDED_KEYS, NEEDED_RECORDS, type CopyRoot } from "./community-copy-files.ts";
 import { copyWriter, databaseWhole, REPORT } from "./community-copy-format.ts";
 import { privateDirectory } from "./backend-state.ts";
+import { PUBLIC_RETENTION_MS } from "../../packages/community-media/validation.ts";
 import { readFilesystemSpace, UPGRADE_SPACE_RESERVE, type ReadFilesystemSpace } from "./web2-upgrade-space.ts";
 
 const WORK = /^copy-work-(\d+)$/;
@@ -111,13 +112,21 @@ function finishSnapshot(name: string, target: string) {
   } finally { db.close(); }
 }
 
-/** Whether the community ever stored a song, a video or a Live. */
-function hadMedia(application: string) {
+/** Rows whose object must be in the store at `now`. The site removes unfinished
+ * uploads, old videos and old recordings, and keeps the rows of some of them. */
+const STORED = {
+  media_submissions: "upload_state='sealed'",
+  community_media: `state IN ('queued','processing','publishing') OR state='ready' AND expires_at>:now AND
+    (purpose='private-review' OR ready_at>:now-${PUBLIC_RETENTION_MS} OR json_extract(body,'$.danceIntent')='new_choreography')`,
+  live_broadcasts: `admission_state IN ('live','ended') AND json_extract(broadcast_json,'$.replayUntilMs')>:now AND
+    json_extract(broadcast_json,'$.replayLostAtMs') IS NULL`,
+};
+function storesMedia(application: string, now: number) {
   const db = new DatabaseSync(application, { readOnly: true });
   try {
-    return ["media_submissions", "community_media", "live_broadcasts"].some(table =>
+    return Object.entries(STORED).some(([table, must]) =>
       db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(table) !== undefined &&
-      db.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get() !== undefined);
+      db.prepare(`SELECT 1 FROM ${table} WHERE ${must} LIMIT 1`).get(must.includes(":now") ? { now } : {}) !== undefined);
   } finally { db.close(); }
 }
 
@@ -302,9 +311,11 @@ export async function writeCommunityCopy(input: {
       } finally { release(); }
       const application = [...databases.entries()].filter(([number, row]) => finishSnapshot(row.name, join(work, String(number))));
       if (application.length !== 1) throw new CopyRefused("copy_community_database_not_one", { found: application.map(([, row]) => row.name) });
-      // Without the index nothing names the media, so nothing would say that all of it is gone.
-      const indexGone = !databases.some(row => row.name.startsWith(`state/${OBJECTS}/`)) &&
-        (blobFolders.length > 0 || hadMedia(join(work, String(application[0]![0]))));
+      // Without its index nothing would say that all media is gone. The store makes a new,
+      // empty one at the first request, also when its disk is not mounted.
+      const index = databases.some(row => row.name.startsWith(`state/${OBJECTS}/`));
+      const indexGone = named.size === 0 && (!index && blobFolders.length > 0 ||
+        storesMedia(join(work, String(application[0]![0])), Date.now()));
 
       await writer.file(STEPS, input.steps.length, [input.steps]); count++;
       for (const row of files) await addFile(row.name, row.path);
@@ -320,7 +331,7 @@ export async function writeCommunityCopy(input: {
         lost(id) ? [[object, "its file is missing on the server"]]
           : lengths.get(id) !== length ? [[object, "its file has another length than the index says"]] : []))]
         .map(([object, reason]) => ({ object, reason }));
-      if (indexGone) notComplete.push({ object: `state/${OBJECTS}`, reason: "the index of all media is missing on the server" });
+      if (indexGone) notComplete.push({ object: `state/${OBJECTS}`, reason: "the index of all media is missing or empty on the server" });
       // Setup makes this key once. A new one needs a new record at the name.
       const { handshake } = input.policy;
       for (const what of ["key", "certificate"] as const) {

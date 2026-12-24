@@ -512,16 +512,36 @@ test("no copy without the community's own database, a key that setup made or a r
     await refused("copy_record_missing", { path: named ?? path });
     await put(folder, { [path]: "{}" });
   }
-  // A site that never stored media has no index of it. After that, its absence means that the media is gone.
+  // Ways to fail: all media is gone and the copy says nothing, also when the store made a
+  // new, empty index; a healthy site whose old media was removed is called not complete.
   assert.deepEqual((await attempt()).notComplete, []);
-  const gone = [{ object: "state/data/objects", reason: "the index of all media is missing on the server" }];
-  await database("state/data/db/main/one.sqlite", "CREATE TABLE media_submissions(n INTEGER)");
-  assert.deepEqual((await attempt()).notComplete, []);
-  await database("state/data/db/main/one.sqlite", "INSERT INTO media_submissions VALUES(1)");
-  assert.deepEqual((await attempt()).notComplete, gone);
-  await database("state/data/db/main/one.sqlite", "DELETE FROM media_submissions");
+  const gone = [{ object: "state/data/objects", reason: "the index of all media is missing or empty on the server" }];
+  const main = "state/data/db/main/one.sqlite", old = Date.now() - 400 * 86_400_000, later = Date.now() + 86_400_000;
+  const live = (until: number) => `INSERT INTO live_broadcasts VALUES('ended','${JSON.stringify({ replayUntilMs: until })}')`;
+  await database(main, `CREATE TABLE media_submissions(upload_state TEXT);
+    CREATE TABLE community_media(state TEXT,purpose TEXT,expires_at INTEGER,ready_at INTEGER,body TEXT);
+    CREATE TABLE live_broadcasts(admission_state TEXT,broadcast_json TEXT)`);
+  const removed = `INSERT INTO media_submissions VALUES('uploading'); ${live(old)};
+    INSERT INTO community_media VALUES('expired','public-feed',${old},${old},'{}'),('ready','public-feed',9e15,${old},'{}')`;
+  await database(main, removed);
+  const rows = ["INSERT INTO media_submissions VALUES('sealed')", live(later),
+    `INSERT INTO community_media VALUES('ready','public-feed',9e15,${Date.now()},'{}')`,
+    `INSERT INTO community_media VALUES('ready','public-feed',9e15,${old},'{"danceIntent":"new_choreography"}')`];
+  const check = async (label: string) => {
+    assert.deepEqual((await attempt()).notComplete, [], label);
+    for (const row of rows) {
+      await database(main, row);
+      assert.deepEqual((await attempt()).notComplete, gone, `${label}: ${row}`);
+      await database(main, `DELETE FROM media_submissions; DELETE FROM community_media; DELETE FROM live_broadcasts; ${removed}`);
+    }
+  };
+  await check("no index");
   await put(folder, { "state/data/objects/media/blobs/0a": "song" });
-  assert.deepEqual((await attempt()).notComplete, gone);
+  assert.deepEqual((await attempt()).notComplete, gone, "files that nothing names");
+  await rm(join(folder, "state/data/objects"), { recursive: true });
+  const index = "state/data/objects/miniflare-R2BucketObject/index.sqlite";
+  await database(index, "CREATE TABLE _mf_objects(blob_id TEXT,key TEXT,size INTEGER)");
+  await check("a new, empty index");
   assert.deepEqual((await readdir(join(folder, "state"))).filter(name => name.startsWith("copy-work")), []);
 });
 

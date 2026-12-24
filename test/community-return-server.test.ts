@@ -116,8 +116,9 @@ exec unshare --mount bash -ec '
   await chmod(next.root, 0o755);
   await writeFile(join(next.lib, "migration-plan.json"), JSON.stringify({ ...plan, migrations: plan.migrations.slice(0, -1) }));
   const { remedy, ...other } = await next.setup(choices, OLD);
-  assert.deepEqual(other, { error: "return_other_release", copyRelease: "4".repeat(40), thisRelease: "5".repeat(40) });
-  assert.match(String(remedy), /Nothing is in place yet/);
+  assert.deepEqual(other, { error: "return_other_release", copyRelease: "4".repeat(40), thisRelease: "5".repeat(40),
+    deleteCopy: `sudo rm -rf -- /var/lib/pirate-web2-return/${SITE}` });
+  assert.match(String(remedy), /every key of the community in the clear, is still on this server/);
   assert.deepEqual([await readdir(join(next.state, "maintenance")), await readdir(join(next.root, "public")), await readdir(join(next.keys, "roles"))], [[], [], []]);
   await writeFile(join(next.lib, "migration-plan.json"), JSON.stringify(plan));
   assert.deepEqual(await next.setup(choices, "203.0.113.6"),

@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import stat
 
@@ -39,8 +40,10 @@ class ComposeSteps(Record):
         if "otherRelease" in done:
             raise Stop("return_other_release", copyRelease=done["otherRelease"]["copy"] or "unknown",
                        thisRelease=json.loads((self.inbox / "release-build-manifest.json").read_bytes())["sourceHead"],
-                       remedy="Nothing is in place yet. Run setup on an empty server with the release that the copy came from. "
-                              "Upgrade when the community is back.")
+                       remedy="Nothing is in place yet. The opened copy, with every key of the community in the clear, is still on this server. "
+                              "Delete it with the command in deleteCopy. Then send the copy to an empty server and run setup there with the "
+                              "release that it came from. Upgrade when the community is back.",
+                       deleteCopy=f"sudo rm -rf -- {shlex.quote(str(opened))}")
         return done
 
     def remove_opened(self):
