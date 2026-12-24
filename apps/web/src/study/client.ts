@@ -211,8 +211,10 @@ export function createStudyClient(
     if (firstPrivateOpen && account) {
       // The first private result updates its own URL without remounting.
       // Recheck the live account and session before exposing it or its ID.
-      const response = await (asked ?? askSession());
+      // Used once: a retry asks again instead of getting the same failure.
+      const early = asked;
       asked = undefined;
+      const response = await (early ?? askSession());
       if (response.status === 401 || response.status === 403)
         throw new StudyAuthorityLostError(response, "/api/session", "GET");
       if (!response.ok) throw new Error("Couldn’t check your account. Try again.");

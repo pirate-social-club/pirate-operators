@@ -89,6 +89,10 @@ export async function checkMountedGates(input: {
   const broken = { ...installed, ...stale };
   assert.deepEqual(await page(broken), { rewards: undefined, rewardsPage: true });
   assert.deepEqual(await page(broken, "/api/capabilities"), { rewards: undefined, rewardsPage: true });
+  // Settings that the wallet's own read refuses: the plain wallet, from both.
+  const refused = { ...installed, WEB2_REWARDS_MEGAPOT_RPC_URL: "https://rpc.example" };
+  for (const path of ["/api/capabilities/opening", "/api/capabilities"])
+    assert.deepEqual(await page(refused, path), { rewards: undefined, rewardsPage: undefined });
   // The operator is asked while another check is still waiting, not after it.
   let askedWhileWaiting = false;
   const asked = operator.probes();

@@ -185,10 +185,11 @@ test(
       f.chain.delayReplies(CHAIN_REPLY_MS);
       const opened = await measured(() => get(songPath)),
         read = await measured(() => get(latest)),
-        started = await measured(begin);
+        started = await measured(begin),
+        more = [await measured(begin), await measured(begin)];
       f.chain.delayReplies(0);
       console.log("practice-speed-server " + JSON.stringify({ chainReplyMs: CHAIN_REPLY_MS, study: {
-        song: [opened.ms, opened.chain], lesson: [read.ms, read.chain], newLesson: [started.ms, started.chain] } }));
+        song: [opened.ms, opened.chain], lesson: [read.ms, read.chain], newLesson: [started, ...more].map(({ ms, chain }) => [ms, chain]) } }));
       assert.deepEqual([opened.status, opened.body, opened.chain], [200, song, 0]);
       assert.deepEqual([read.status, read.body.lessonId], [200, id]);
       assert.equal(started.status, 200);

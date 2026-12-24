@@ -2849,11 +2849,13 @@ async function communityFetchBusiness(
           ]);
       // Which wallet page to open, never whether a prize may be claimed or paid.
       // Both answers say the same: Rewards that are chosen and not working now
-      // still have their wallet, whose balance and Send need none of them.
+      // still have their wallet, whose balance and Send need none of them. Where
+      // the settings themselves are refused, that wallet has no balance to read:
+      // the member keeps the plain one, with their address and Receive.
       let rewardsPage = !web2 && !!env.REWARDS_PROFILE_JSON;
       if (web2 && privatePractice?.activities.rewards) {
-        try { requirePrivateRewards(env, privatePractice); rewardsPage = true; }
-        catch { /* Another profile than the chosen one is none. */ }
+        try { validateWeb2RewardsPolicy(env, requirePrivateRewards(env, privatePractice)); rewardsPage = true; }
+        catch { /* No profile that the wallet's own read would accept. */ }
       }
       let privateStudy=false;
       if(web2 && privatePractice?.activities.study) {

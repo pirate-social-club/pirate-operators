@@ -26,24 +26,28 @@ const communityId = hex("2"), postId = hex("3"), songKey = hex("d"), authorId = 
 const accountId = "11111111-1111-4111-8111-111111111111", address = hex("7", 40);
 const song = { chainId: 6343, postsContract: hex("1", 40), communityId, postId, lyricRevision: 1 };
 
-/** Milliseconds. Unnamed reads take 200. The preflight was not measured: it does
- * the work of the capability read, so it counts as that one. */
+/** Milliseconds, measured on the installation. Unnamed reads take 200. Three are
+ * estimates: what the server tests save on them, taken off the measured time (the
+ * song, the list opened again, and the preflight, which was never measured and
+ * counted as the capability read before). */
 const TIMES: Record<string, number> = {
   "/.well-known/pirate-client.json": 480,
   "/api/public/community": 480,
   "/api/session": 640,
   "/api/capabilities": 2800,
   "/api/capabilities/opening": 500,
-  "/api/study/song": 1000,
+  "/api/study/song": 280,
   "GET /api/study/lessons": 650,
   "POST /api/study/lessons": 2000,
   "/api/profile/owner": 370,
   "/api/dance/catalogue": 1180,
   [`/api/media/songs/${postId}`]: 1160,
   "/api/media/capability": 2700,
-  [`/api/media/songs/${postId}/preflight`]: 2700,
+  [`/api/media/songs/${postId}/preflight`]: 1100,
   "/api/rewards/wallet": 460,
 };
+/** Opened again within 90 s. */
+const AGAIN: Record<string, number> = { "/api/dance/catalogue": 290 };
 /** One file of the application over the measured line, in a new browser. */
 const COLD_FILE = 250;
 
@@ -120,7 +124,7 @@ async function serve(page: Page) {
     if (path.startsWith("/api/") || path.startsWith("/.well-known/")) {
       // A read left over from the cold run stays with that run.
       const { began, rows } = state, from = Date.now() - began;
-      await new Promise((done) => setTimeout(done, TIMES[named] ?? TIMES[path] ?? 200));
+      await new Promise((done) => setTimeout(done, (state.cold ? undefined : AGAIN[path]) ?? TIMES[named] ?? TIMES[path] ?? 200));
       rows.push({ path: named, from, to: Date.now() - began });
       const body = bodies[named] ?? bodies[path];
       return route.fulfill(body ? { json: body() } : { status: 404, json: { error: "not_found" } }).catch(() => undefined);

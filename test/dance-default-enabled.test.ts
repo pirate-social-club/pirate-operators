@@ -600,7 +600,8 @@ test(
 // starts on a kept proof; a song switched off stays listed.
 test("opening Dance stands on the song's proof of a moment ago, and a take does not", { timeout: 300_000 }, async (t) => {
   const CHAIN_REPLY_MS = 100;
-  const f = await danceCommunity({ song: song48k() });
+  // With the local pin service and the owner's grant, so members may post here.
+  const f = await danceCommunity({ song: song48k(), http: true, authorizationVersion: 2, allowsDerivatives: true });
   t.after(f.close);
   f.install(f.policy("Stay on the beat."));
   await f.publish(await f.login());
