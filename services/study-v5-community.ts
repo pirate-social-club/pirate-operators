@@ -173,6 +173,7 @@ export function livePrivateStudyV5(
     return { row, state };
   }
   async function bound(id: string) {
+    await ports.confirmAuthority?.();
     const { state } = await original(id),
       saved = entry(state),
       source = saved.source;
@@ -264,6 +265,7 @@ export function livePrivateStudyV5(
         .bind(key)
         .first<{ present: number }>();
       if (existing) return;
+      await ports.confirmAuthority?.();
       const signed = await fetchPrivateStudyV5Result(
         operator,
         lesson.lessonId,

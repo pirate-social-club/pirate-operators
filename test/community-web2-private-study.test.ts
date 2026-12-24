@@ -166,8 +166,9 @@ test(
       base = "/api/study/lessons/" + id;
     // Ways this can fail: the song is proved again although the feed just did; a
     // withdrawn song can still be opened or started from the kept proof; a lesson
-    // starts on a kept proof; a page whose session was replaced
-    // gets the lesson, which Study's page now asks for beside its session check.
+    // starts on a kept proof; a wrong guess at the configuration decides
+    // a lesson; a page whose session was replaced gets the lesson, which Study's
+    // page now asks for beside its session check.
     await t.test("a song proved a moment ago opens Study, and a replaced session does not", async () => {
       const latest = "/api/study/lessons?song=" + encodeURIComponent(JSON.stringify(song)),
         songPath = "/api/study/song?postId=" + postId,
@@ -186,15 +187,23 @@ test(
       const opened = await measured(() => get(songPath)),
         read = await measured(() => get(latest)),
         started = await measured(begin),
-        more = [await measured(begin), await measured(begin)];
+        more = [await measured(begin), await measured(begin)],
+        session = await measured(() => get("/api/session"));
       f.chain.delayReplies(0);
       console.log("practice-speed-server " + JSON.stringify({ chainReplyMs: CHAIN_REPLY_MS, study: {
-        song: [opened.ms, opened.chain], lesson: [read.ms, read.chain], newLesson: [started, ...more].map(({ ms, chain }) => [ms, chain]) } }));
+        song: [opened.ms, opened.chain], lesson: [read.ms, read.chain], newLesson: [started, ...more].map(({ ms, chain }) => [ms, chain]), session: [session.ms, session.chain] } }));
       assert.deepEqual([opened.status, opened.body, opened.chain], [200, song, 0]);
       assert.deepEqual([read.status, read.body.lessonId], [200, id]);
       assert.equal(started.status, 200);
-      // Reading a lesson proves the configuration only.
-      assert.ok(started.chain > read.chain, "a new lesson proves the configuration and its song itself");
+      assert.equal(read.chain, 0, "an open lesson is read on the configuration of a moment ago");
+      const before = f.chain.rpcMethods.length;
+      await app.fetch("/.well-known/pirate-community.json");
+      assert.ok(started.chain > f.chain.rpcMethods.length - before, "a new lesson proves the configuration and its song itself");
+      // What was kept is only a guess: a lesson starts under the live answer.
+      app.env.PUBLIC_RESULTS.put(`authority:${config.communityId}`, { history: [{ ...config, name: "Another" }] }, at);
+      const guessed = await measured(begin);
+      assert.equal(guessed.status, 200);
+      assert.ok(guessed.chain >= started.chain, "a wrong guess saves nothing");
 
       const again = await f.login(),
         replaced = await measured(() => app.fetch(latest, { headers: {
@@ -276,6 +285,29 @@ test(
     }
     assert.equal(lesson.status, "completed");
     assert.equal(speechCalls, lesson.progress.total);
+    // Ways this can fail: reading a finished lesson asks the operator for its
+    // signed result on the kept configuration, or on one the chain no longer has.
+    await t.test("a finished lesson's result is asked for only after a live read of the configuration", async () => {
+      const at = Date.now(), operator = app.env.KARAOKE_OPERATOR!, asked: number[] = [];
+      app.env.KARAOKE_OPERATOR = {
+        fetch: (input: RequestInfo | URL, init?: RequestInit) => {
+          if (new URL(new Request(input, init).url).pathname.endsWith("/result")) asked.push(f.chain.rpcMethods.length);
+          return operator.fetch(input, init);
+        },
+      } as typeof operator;
+      app.env.PUBLIC_RESULTS = createPublicResults(() => at);
+      app.env.PUBLIC_RESULTS.put(`authority:${config.communityId}`, { history: [{ ...config, name: "Another" }] }, at);
+      assert.equal((await get(base)).status, 200);
+      assert.deepEqual(asked, [], "nothing is asked under another configuration");
+      app.env.PUBLIC_RESULTS = createPublicResults(() => at);
+      await ok(await app.fetch("/api/feed"));
+      const chain = f.chain.rpcMethods.length;
+      assert.equal((await get(base)).status, 200);
+      assert.equal(asked.length, 1);
+      assert.ok(asked[0]! > chain, "the chain is asked before the result is");
+      app.env.PUBLIC_RESULTS = undefined;
+      app.env.KARAOKE_OPERATOR = operator;
+    });
     assert.deepEqual(await ok(await post(base + "/publication", {})), {
       state: "private",
       receipt: null,
