@@ -18,7 +18,7 @@ export type Api = (method: string, path: string, body?: unknown, armed?: boolean
 /** `message` is a fixed code. `more` holds names of fields, roles and an HTTP status, never provider text or a token. */
 export class Stop extends Error { constructor(code: string, more?: Record<string, unknown>); more: Record<string, any> }
 export function sha(bytes: string | Uint8Array): string;
-export function WORKERS(page: number): string;
+export function everyPage(get: (path: string) => Promise<any>, path: string, key: string): Promise<any[]>;
 export function rightsCheck(target: Pick<Target, "accountId" | "prefix">): { path: string; body: unknown };
 export function readPackage(directory: string, prefix: string): { profileHash: string; roles: Record<Role, { sha256: string }> };
 export function cloudflare(target: Target, token: string, fetcher?: typeof fetch): Api;

@@ -26,11 +26,13 @@ function site(next = NEW) {
   // An attempt that ended before it created anything.
   mkdirSync(join(folder, "attempt-2/journal/publishing-break/state"), { recursive: true });
   w.state = join(dir, "workers-update/state"); // The stand-in checks there that a plan is saved before each write.
-  const s = { w, folder, said: [] as string[], built: 0, healthy: () => true };
+  const s = { w, folder, said: [] as string[], built: 0, hang: false, healthy: () => true };
   const fetcher = async (url: string, options: any) => {
     if (!String(url).startsWith(ORIGIN)) return w.fetch(url, options);
     assert(!JSON.stringify(options.headers).includes(TOKEN));
-    return s.healthy() ? reply(200, { service: "pirate-managed-web2/1", profileHash: OLD.hash }) : reply(503, { error: CANARY });
+    const good = s.healthy();
+    if (s.hang) return new Promise(() => {});
+    return good ? reply(200, { service: "pirate-managed-web2/1", profileHash: OLD.hash }) : reply(503, { error: CANARY });
   };
   const start = (workers = codeDigest()) => updateWorkers({ install: folder, workers }, { fetch: fetcher as unknown as typeof fetch, wait: async () => {},
     token: async () => TOKEN, say: line => { s.said.push(line); },
@@ -151,8 +153,84 @@ test("new Workers that do not answer the site go back, unless they did not answe
   assert.deepEqual(f.serving(), code(OLD));
   const g = site();
   g.s.healthy = () => false;
-  assert.equal((await g.start()).status, "updated");
-  assert.match(g.said.join("\n"), /did not answer the site before the update/);
+  // The new code stays, but neither run calls that a success.
+  for (const changed of [[R, P], []]) assert.deepEqual((await stops(g.start(), "publishing_does_not_answer")).changed, changed);
+  assert.deepEqual([g.serving(), g.w.writes], [code(NEW), both]);
+  g.s.healthy = () => true;
+  assert.equal((await g.start()).status, "current");
+});
+
+test("a way back that is cut at any point is finished by the next run, with another token", async () => {
+  // The two deployments of the way back, and the read before its record.
+  for (const at of [P, R, "record"]) {
+    const f = site();
+    f.s.healthy = () => f.w.serving(P) === uuid(1);
+    let back = 0;
+    const cut = new Promise<void>(done => {
+      const power = () => { done(); throw new Error("power cut"); };
+      f.w.hooks.deployed = (name: string) => { if (f.w.serving(name) !== uuid(name === P ? 1 : 2)) return; back++; if (at === name) power(); };
+      f.w.hooks.answer = () => { if (at === "record" && back === 2) power(); };
+    });
+    await Promise.race([cut, f.start().then(() => assert.fail("not cut"), e => { throw e; })]);
+    f.w.hooks = {};
+    f.w.token = { id: "9".repeat(32) };
+    // The next run ends the way back, and then tries this release again. It is still bad, so the old code is back again.
+    await stops(f.start(), "new_workers_do_not_answer");
+    assert.deepEqual(f.serving(), code(OLD), at);
+    f.s.healthy = () => true;
+    assert.equal((await f.start()).status, "updated", at);
+    assert.deepEqual(f.serving(), code(NEW));
+  }
+});
+
+test("after a cut before the site was answered, the next run asks again and decides", async () => {
+  for (const good of [true, false]) for (const receipt of [true, false]) {
+    const f = site();
+    // The cut comes in the wait, or already between the last deployment and its record.
+    const cut = new Promise<void>(done => {
+      if (receipt) f.s.healthy = () => { if (f.w.serving(P) === uuid(1)) return true; done(); f.s.hang = true; return false; };
+      else f.w.hooks.deployed = (name: string) => { if (name === P) { done(); throw new Error("power cut"); } };
+    });
+    await Promise.race([cut, f.start().then(() => assert.fail("not cut"))]);
+    f.w.hooks = {}; f.s.hang = false; f.w.token = { id: "9".repeat(32) };
+    f.s.healthy = () => good || f.w.serving(P) === uuid(1);
+    if (good) {
+      assert.equal((await f.start()).status, "current");
+      // Once it has answered, a later fault of the site takes no code back.
+      f.s.healthy = () => false;
+      await stops(f.start(), "publishing_does_not_answer");
+      assert.deepEqual(f.serving(), code(NEW));
+    } else {
+      assert.equal((await stops(f.start(), "new_workers_do_not_answer")).rolledBack, true);
+      assert.deepEqual(f.serving(), code(OLD));
+    }
+  }
+});
+
+test("an older account with more than one page of Workers, versions and queues is updated", async () => {
+  const f = site(), hex = (n: number) => n.toString(16).padStart(32, "0");
+  f.w.others = Array.from({ length: 230 }, (_, i) => ({ id: hex(i + 1000), name: "other-" + i }));
+  f.w.queues.unshift(...Array.from({ length: 130 }, (_, i) => ({ queue_id: hex(i + 5000), queue_name: "other-" + i, producers: [], consumers: [] })));
+  for (const name of [P, R]) {
+    const k = f.w.workers[name], now = f.w.versionOf(name);
+    now.number = 151;
+    k.versions = { ...Object.fromEntries(Array.from({ length: 150 }, (_, i) => [uuid(i + 1000), { ...now, id: uuid(i + 1000), number: i + 1 }])), [now.id]: now };
+  }
+  f.w.number = 200; f.w.ids = 3000;
+  assert.equal((await f.start()).status, "updated");
+  assert.deepEqual(f.serving(), code(NEW));
+  // A newer version of somebody else is seen on the last page too.
+  const g = site(), k = g.w.workers[P], now = g.w.versionOf(P);
+  for (let i = 0; i < 120; i++) k.versions[uuid(i + 1000)] = { ...now, id: uuid(i + 1000), number: i < 119 ? -i : 9 };
+  await stops(g.start(), "a_newer_version_exists");
+});
+
+test("a package folder that a power cut left with an empty file is built again", async () => {
+  const f = site();
+  await f.start();
+  const folder = readdirSync(join(f.w.state, "..")).find(name => name.startsWith("package-"))!;
+  writeFileSync(join(f.w.state, "..", folder, "deployment/worker/worker.mjs"), "");
+  assert.deepEqual([(await f.start()).status, f.s.built], ["current", 2]);
 });
 
 test("an unexpected error gives a fixed answer", () => {

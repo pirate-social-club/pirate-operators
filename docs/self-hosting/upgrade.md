@@ -148,12 +148,14 @@ It asks for a Cloudflare token of its own. Make it in the community's account un
 
 Paste it when the command asks. It is not shown, not saved and not written to a log. The command refuses the tokens of the first installation and a token that lasts longer than a week. It names every missing right before it changes anything. Delete the token at Cloudflare afterwards.
 
-The command replaces only the code, and only of a Worker that is not current. Settings, databases, secrets and addresses stay. If one Worker cannot be updated, or the publishing Worker no longer answers the site, the earlier code comes back by itself. After a power cut, repeat the same command, also with a new token: it first finishes or takes back what the last run began.
+The command replaces only the code, and only of a Worker that is not current. Settings, databases, secrets and addresses stay. If one Worker cannot be updated, or the publishing Worker no longer answers the site, the earlier code comes back by itself. After a power cut, repeat the same command, also with a new token: it first finishes or takes back what the last run began, also a way back that was cut.
 
 | Answer | Meaning |
 | --- | --- |
 | `"status":"updated"` | The Workers named in `changed` have the new code |
-| `"status":"current"` | Nothing had to be changed |
+| `"status":"current"` | Both have the new code already, and publishing answers the site |
+| `new_workers_do_not_answer` | Publishing no longer answered the site with the new code, so the earlier code is back |
+| `publishing_does_not_answer` | Both have the new code, but publishing does not answer the site. The code is not the known reason, so it stays. Look at Status in the Wizard |
 | `tools_of_another_release` | These operator tools are not those of the release that the site runs. Repeating `community-upgrade` with the same values shows its answer again |
 | `token_lacks_rights` | `missing` names the rights. Nothing was changed |
 | `update_failed` | With `"rolledBack":true` the earlier code serves again. `next` says what to do |
@@ -161,7 +163,7 @@ The command replaces only the code, and only of a Worker that is not current. Se
 
 Keep the folder `workers-update` that the command makes beside the files of the first installation. The next update needs it, and so do the later commands of the first installation, such as `managed-machine.ts`: they need `state` and `receipt` from the answer, see [the reference](../BARE-SERVER-REFERENCE.md). Run those from the tools of the first installation, as before.
 
-The registration service needs no update. It is used only while a community is being registered, and an installed site never asks it. For another community, make a new service with the tools of that release.
+The registration service needs no update for an installed site. The site asks it at most for the status of its own registration, when its server starts, and that answer has not changed. A failure there changes nothing on the site. For another community, make a new service with the tools of that release.
 
 ## If it is interrupted
 

@@ -130,21 +130,28 @@ export function readPackages(t) {
 
 // ---- Cloudflare
 
-/** All Workers of the account by name and id, for workers-update.ts, which asks nobody for an id. */
-export const WORKERS = page => `/workers/workers?page=${page}&per_page=100`
 /** Asks whether the token may write, and can change nothing: neither this Worker nor this version exists. */
 export const rightsCheck = t => ({ path: `/accounts/${t.accountId}/workers/scripts/${t.prefix}-rights-check/deployments`,
   body: deploymentBody("00000000-0000-4000-8000-000000000000", "rights check", "0".repeat(64)) })
-const DOMAINS = "/workers/domains?service=", VERSIONS = "/versions?page=1&per_page=100"
+const DOMAINS = "/workers/domains?service=", VERSIONS = "/versions", PAGE = /^\?page=[1-9][0-9]?&per_page=100$/
+/** Every row of a list. An account of some age has more than one page. A list that ignores the page number ends too, because it repeats itself. */
+export async function everyPage(get, path, key) {
+  const rows = new Map()
+  for (let page = 1; ; page++) {
+    const next = await get(`${path}?page=${page}&per_page=100`), before = rows.size
+    need(Array.isArray(next) && page < 100, "list_incomplete"); for (const row of next) rows.set(row[key], row)
+    if (next.length < 100 || rows.size === before) return [...rows.values()]
+  }
+}
 /** The only requests that can leave this program. The two writes need `armed`. */
 export function guard(t, method, path, body, armed) {
   const names = ORDER.map(r => t.prefix + ROLES[r].suffix), ids = Object.values(t.workerIds), a = "/accounts/" + t.accountId
   const m = path.startsWith(a + "/") ? path.slice(a.length) : null
   if (method === "GET") {
-    need(m === "/tokens/verify" || /^\/workers\/workers\?page=[1-9][0-9]?&per_page=100$/.test(m) || m === "/queues?page=1&per_page=100" || /^\/queues\/[0-9a-f]{32}(\/consumers)?$/.test(m) || /^\/d1\/database\/[0-9a-f-]{36}$/.test(m) ||
+    need(m === "/tokens/verify" || ["/workers/workers", "/queues"].some(x => m?.startsWith(x) && PAGE.test(m.slice(x.length))) || /^\/queues\/[0-9a-f]{32}(\/consumers)?$/.test(m) || /^\/d1\/database\/[0-9a-f-]{36}$/.test(m) ||
       names.some(n => ["deployments", "schedules", "subdomain", "secrets"].some(x => m === `/workers/scripts/${n}/${x}`) || m === DOMAINS + n) ||
       ["", "/domains/managed", "/domains/custom"].some(x => m === `/r2/buckets/${t.prefix}-media${x}`) ||
-      ids.some(i => m === "/workers/workers/" + i || m === "/workers/workers/" + i + VERSIONS || m?.startsWith(`/workers/workers/${i}/versions/`) && /^[0-9a-f-]{36}\?include=modules$/.test(m.split("/").at(-1)) && m.split("/").length === 6) ||
+      ids.some(i => m === "/workers/workers/" + i || m?.startsWith("/workers/workers/" + i + VERSIONS) && PAGE.test(m.slice(("/workers/workers/" + i + VERSIONS).length)) || m?.startsWith(`/workers/workers/${i}/versions/`) && /^[0-9a-f-]{36}\?include=modules$/.test(m.split("/").at(-1)) && m.split("/").length === 6) ||
       t.zoneIds.some(z => path === `/zones/${z}/workers/routes`), "request_not_allowed")
     return
   }
@@ -201,8 +208,8 @@ export function reader(t, api) {
   }
   /** Versions uploaded after the given one. Only our own rolled-back uploads may be among them. */
   async function newer(role, number) {
-    const list = await get("/workers/workers/" + t.workerIds[role] + VERSIONS)
-    need(Array.isArray(list) && list.length && list.length < 100 && list.every(v => UUID.test(v.id) && Number.isSafeInteger(v.number)) && list.some(v => v.number === number), "version_list_incomplete", { role })
+    const list = await everyPage(get, "/workers/workers/" + t.workerIds[role] + VERSIONS, "id")
+    need(list.every(v => UUID.test(v.id) && Number.isSafeInteger(v.number)) && list.some(v => v.number === number), "version_list_incomplete", { role })
     return list.filter(v => v.number > number).map(v => v.id)
   }
   /** Everything about one Worker that this command must leave alone, plus the version that serves. */
@@ -218,7 +225,7 @@ export function reader(t, api) {
       const list = await api("GET", `/zones/${zone}/workers/routes`); need(Array.isArray(list), "routes_unreadable")
       routes[zone] = list.filter(x => x.script === name).map(x => ({ id: x.id, pattern: x.pattern })).sort((x, y) => text(x) < text(y) ? -1 : 1)
     }
-    const queues = await get("/queues?page=1&per_page=100"); need(Array.isArray(queues) && queues.length < 100, "queue_list_incomplete")
+    const queues = await everyPage(get, "/queues", "queue_id")
     const uses = q => [...(q.producers ?? []), ...(q.consumers ?? [])].some(x => [x.script, x.script_name].includes(name))
     const q = one(queues.filter(x => x.queue_name === name + "-jobs"), "queue_not_found"), jobs = bound("JOBS")
     need(ID.test(q.queue_id) && jobs.type === "queue" && jobs.queue_name === q.queue_name && [undefined, q.queue_id].includes(jobs.queue_id), "queue_binding_unexpected", { role })
@@ -303,7 +310,8 @@ export function store(state) {
   const plan = digest => { const p = load("plan-" + digest); need(p.schema === PLAN && digestOf(p) === digest, "plan_is_not_the_approved_one"); return p }
   // A record with drift, also one of an earlier release of this command, never counts as rolled back.
   const rolledBack = i => has("rolled-back-" + i) && load("rolled-back-" + i).drift?.length === 0
-  const applied = i => has("applied-" + i) && !["rolled-back-", "rollback-drift-"].some(x => has(x + i))
+  // `returning` is there from before the first step back, so a way back that was cut is open and not applied.
+  const applied = i => has("applied-" + i) && !["returning-", "rolled-back-", "rollback-drift-"].some(x => has(x + i))
   /** Versions of one Worker that a clean rollback record names as our own upload. */
   const retired = (role, until) => Array.from({ length: until }, (_, i) => i + 1).filter(rolledBack).map(i => load("rolled-back-" + i))
     .filter(r => r.schema === RECEIPT && UUID.test(r.uploaded?.[role] ?? "")).map(r => r.uploaded[role])
@@ -459,6 +467,7 @@ export async function run({ mode, state, target, approve, tokenId }, connect, sl
   if (mode === "verify") {
     const cf = await connected(); seen("read-after"); const now = await cf.all()
     need(has("rolled-back-" + n) || !has("rollback-drift-" + n), "rollback_left_drift_run_rollback_again")
+    need(has("rolled-back-" + n) || !has("returning-" + n), "rollback_unfinished_run_rollback_again")
     if (has("rolled-back-" + n)) { checkBefore(now); return { ok: true, mode, writes: 0, digest: approve, serving: "old" } }
     need(has("uploaded-" + n), "update_never_reached_deployment"); const { versions } = load("uploaded-" + n); checkAfter(now, versions)
     const id = has("applied-" + n) ? sha(bytes("applied-" + n)) : receipt(versions, { by: "verify" })
@@ -466,7 +475,8 @@ export async function run({ mode, state, target, approve, tokenId }, connect, sl
   }
   if (mode === "rollback") {
     need(!has("rolled-back-" + n), "already_rolled_back")
-    const cf = await connected(); seen("rollback"); return { ok: true, mode, digest: approve, ...await restore(cf) }
+    const cf = await connected(); if (!has("returning-" + n)) save("returning-" + n, done())
+    seen("rollback"); return { ok: true, mode, digest: approve, ...await restore(cf) }
   }
 
   need(mode === "update", "arguments_invalid"); need(n === attempts + 1, "already_attempted")

@@ -8,14 +8,15 @@
 // Ways this can fail, each with a test in test/workers-update.test.ts:
 // a current Worker is written again; a missing right shows only after a change; one new and one old Worker stay; a power cut
 // leaves an attempt that no later run or token can finish; an upload without an answer blocks every later run; a wrong token
-// or tools of another release are used; the token is printed or saved; new Workers that do not answer the site stay.
+// or tools of another release are used; the token is printed or saved; new Workers that do not answer the site stay, also when
+// the wait for the answer or the way back is cut; good code goes back because the site is down for another reason much later.
 import { execFile, execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync,
+import { closeSync, constants, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync,
   rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { cloudflare, reader, readPackage, rightsCheck, run, sha, Stop, store, WORKERS, type Api, type Role, type Target }
+import { cloudflare, everyPage, reader, readPackage, rightsCheck, run, sha, Stop, store, type Api, type Role, type Target }
   from "./managed-worker-update.mjs";
 
 type Row = Record<string, any>;
@@ -85,7 +86,10 @@ export const packageInputs = (p: Row): Row => ({ prefix: p.prefix, planId: p.ide
  * signatures in them, and managed-worker-update.mjs refuses a package with another configuration, database or binding. */
 async function buildPackage(install: Install, digest: string, ports: Ports) {
   const { home, profile } = install, folder = join(home, "package-" + digest.slice(0, 16)), result = join(folder, "deployment");
-  if (existsSync(folder)) return result;
+  if (existsSync(folder)) {
+    // Whole files only. After a power cut right after a build some can be empty, and building them again gives the same.
+    try { readPackage(result, profile.prefix); return result; } catch { rmSync(folder, { recursive: true }); }
+  }
   // A power cut during a build leaves only such a name. The lock in main() excludes another run.
   for (const name of readdirSync(home)) if (name.startsWith("building-")) rmSync(join(home, name), { recursive: true });
   ports.say("Building the Workers of this release for the site. This takes about half a minute.");
@@ -130,15 +134,7 @@ async function checkRights(api: Api, target: Target, install: Install) {
   const allowed = async <T>(right: string, ask: () => Promise<T>) => {
     try { return await ask(); } catch (error) { if (!denied(error)) throw error; missing.push(right); return undefined; }
   };
-  const workers = async () => {
-    const rows: Row[] = [];
-    for (let page = 1; ; page++) {
-      const next = await api("GET", a + WORKERS(page));
-      need(Array.isArray(next) && page < 100, "worker_list_unreadable");
-      rows.push(...next);
-      if (next.length < 100) return rows;
-    }
-  };
+  const workers = () => everyPage(path => api("GET", a + path), "/workers/workers", "id") as Promise<Row[]>;
   const write = async () => {
     const { path, body } = rightsCheck(target);
     try { await api("POST", path, body, true); }
@@ -157,6 +153,14 @@ async function checkRights(api: Api, target: Target, install: Install) {
   return { publish: id(names.publish), recognition: id(names.recognition) };
 }
 
+/** Saves a note whole or not at all, and over an earlier one of the same name. */
+function note(state: string, name: string, value: unknown) {
+  const part = join(state, ".unfinished-note");
+  writeFileSync(part, JSON.stringify(value) + "\n", { mode: 0o600, flush: true });
+  renameSync(part, join(state, name + ".json"));
+  const folder = openSync(state, constants.O_DIRECTORY | constants.O_RDONLY);
+  try { fsyncSync(folder); } finally { closeSync(folder); }
+}
 /** What the site itself asks its publishing Worker before it uses it. No token goes there. */
 async function answers(install: Install, ports: Ports) {
   const body = install.profile.publishing?.registrations?.[0]?.body;
@@ -187,18 +191,39 @@ export async function updateWorkers(o: { install: string; workers: string }, por
   const act = (mode: "plan" | "update" | "verify" | "rollback", more: { target?: string; approve?: string; tokenId?: string }) =>
     run({ mode, state, ...more }, connect, ports.wait);
 
+  /** Six tries, because a new version needs a moment everywhere. */
+  const healthy = async () => {
+    for (let i = 0; ; i++) {
+      if (await answers(install, ports)) return true;
+      if (i === 5) return false;
+      await ports.wait(5000);
+    }
+  };
+  /** An applied update is over only when the publishing Worker has answered the site. If it did before the update and does not
+   * now, the old code comes back. `health-N` is saved before the first change and `answered-N` after the answer, so a later run
+   * goes on here after a cut, and never takes code back that has once answered. */
+  const settle = async (attempt: number) => {
+    const s = store(state);
+    if (!s.applied(attempt) || !s.has("health-" + attempt) || s.has("answered-" + attempt)) return;
+    if (await healthy()) return note(state, "answered-" + attempt, { at: Date.now() });
+    if (s.load("health-" + attempt).healthy !== true) return;
+    await act("rollback", { approve: s.load("intent-" + attempt).digest, tokenId });
+    throw new Stop("new_workers_do_not_answer", { rolledBack: true });
+  };
+
   // An earlier run that was cut. Finish its record if both Workers serve the new code, and otherwise bring the old code back.
   const before = store(state), n = before.attempts;
   if (n && !before.rolledBack(n) && !before.applied(n)) {
     ports.say("An earlier run was interrupted. Looking at what it changed.");
     const same = { approve: before.load("intent-" + n).digest as string, tokenId };
     let finished = false;
-    if (before.has("uploaded-" + n) && !before.has("rollback-drift-" + n)) {
+    if (before.has("uploaded-" + n) && !before.has("returning-" + n) && !before.has("rollback-drift-" + n)) {
       try { await act("verify", same); finished = true; }
       catch (error) { if (!(error instanceof Stop) || error.message.startsWith("provider_")) throw error; }
     }
     if (!finished) await act("rollback", same);
   }
+  if (n) await settle(n);
 
   const cf = reader(target, connect(target));
   const look = async () => Object.fromEntries(await Promise.all(ROLES.map(async role => {
@@ -221,8 +246,9 @@ export async function updateWorkers(o: { install: string; workers: string }, por
 
   const live = await look();
   if (serves(next, live)) {
-    if (!await answers(install, ports)) ports.say("Both Workers have the code of this release, but the publishing Worker does not answer as the site expects.");
-    return result("current", [], live);
+    const done = result("current", [], live);
+    need(await healthy(), "publishing_does_not_answer", done);
+    return done;
   }
   const known = [install.packageDir, ...readdirSync(home).filter(name => /^package-[0-9a-f]{16}$/.test(name)).map(name => join(home, name, "deployment"))];
   const running = known.find(folder => serves(folder, live));
@@ -230,16 +256,15 @@ export async function updateWorkers(o: { install: string; workers: string }, por
   const file = join(home, "target.json");
   writeFileSync(file, JSON.stringify({ schema: "pirate.managed-worker-update-target/1", ...target, installed: install.packageDir, running, target: next }), { mode: 0o600 });
   ports.say("Comparing the Workers with this release.");
-  const plan = await act("plan", { target: file }), healthy = await answers(install, ports);
+  const plan = await act("plan", { target: file }), attempt = store(state).attempts + 1;
+  note(state, "health-" + attempt, { healthy: await answers(install, ports) });
   ports.say(`Updating ${plan.steps.length === 2 ? "both Workers" : "one Worker"}. Do not stop the command. If it is cut, repeat it.`);
   await act("update", { approve: plan.digest });
-  for (let i = 0; !await answers(install, ports); i++) {
-    // Without an answer before the update, the new code is not the reason.
-    if (!healthy) { ports.say("The publishing Worker did not answer the site before the update, and it does not now. Look at the site’s Status page."); break; }
-    if (i === 5) { await act("rollback", { approve: plan.digest }); throw new Stop("new_workers_do_not_answer", { rolledBack: true }); }
-    await ports.wait(5000);
-  }
-  return result("updated", plan.steps, await look());
+  await settle(attempt);
+  const done = result("updated", plan.steps, await look());
+  // Without an answer before the update either, the new code is not the reason, and it stays.
+  need(store(state).has("answered-" + attempt), "publishing_does_not_answer", done);
+  return done;
 }
 
 const NEXT: Record<string, string> = {
@@ -259,6 +284,7 @@ const NEXT: Record<string, string> = {
   release_changes_migrations: "Nothing was changed. This release changes a database of the Workers, and this command never does that. Ask for help.",
   release_changes_the_resource_program: "Nothing was changed. This release changes more than the code of the Workers. Ask for help.",
   release_changes_configuration: "Nothing was changed. This release reads the settings of the Workers differently. Ask for help.",
+  publishing_does_not_answer: "Both Workers have the code of this release, but the publishing Worker does not answer the site. It did not before this update either, or an earlier run has already seen it work. Look at the site’s Status page, and repeat the command when it is well.",
   new_workers_do_not_answer: "The old code is back and serves. Ask for help before you repeat.",
   update_already_running: "Another run of this command is at work.",
 };
