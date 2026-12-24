@@ -239,7 +239,8 @@ export async function openInstalledCommunityStorage(
                 currentConfiguration,
                 now: () => Number(chain.now()),
                 maxSafeBlockAgeSeconds: chain.maxSafeBlockAgeSeconds,
-                setup: () => inclusion,
+                // Asked for each file, after its configuration was read.
+                get setup() { return inclusion; },
               },
             },
           },

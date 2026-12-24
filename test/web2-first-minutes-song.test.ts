@@ -26,6 +26,8 @@ const saved = async (db: D1Database, id: string) =>
 const newSite = async (t: { after(work: () => Promise<void>): void }, newest: Partial<Fixture["newest"]> = {}) => {
   const f = await web2FirstSongFixture({ http: true, localStorage: true, authorizationVersion: 2, nativeOriginal: true });
   t.after(f.close);
+  // Every test is a new process with the same community.
+  registrationSettled(f.chain.profile.communityId);
   Object.assign(f.newest, { service: true, pinner: true, ...newest });
   await f.chain.holdSafe(BigInt(f.chain.enrolled.receipt.blockNumber) - 1n);
   return f;
@@ -150,7 +152,7 @@ test("after a replaced registration block the site says so and posts only once s
 test("a block that a post stood on is watched until a safe block has the community", { timeout: 120_000 }, async (t) => {
   // The signed plan names the registration's block, but not that of a first
   // activation. Only this memory can notice that one's replacement.
-  const f = await newSite(t), { client, rpc } = f.chain, id = "0x" + "5".repeat(64);
+  const f = await newSite(t), { client, rpc } = f.chain, id = `0x${"5".repeat(64)}`;
   t.after(async () => registrationSettled(id));
   t.mock.method(console, "error", () => {});
   const snapshot = await rpc("evm_snapshot");

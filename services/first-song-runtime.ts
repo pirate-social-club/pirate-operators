@@ -220,7 +220,8 @@ export function ownerSongRuntime(
       client: managedChainClient, currentConfiguration,
       now: () => Math.floor((env.CLOCK_NOW ?? Date.now)() / 1000),
       maxSafeBlockAgeSeconds: BigInt(deployment.freshness.maxSafeBlockAgeSeconds),
-      setup: onInclusion,
+      // Asked at each check: the signature is read where the configuration was.
+      get setup() { return onInclusion?.() ?? false; },
     } : undefined,
     liveTransport: configuredSwarmLiveTransport(env) ?? undefined,
     async checkServices() {

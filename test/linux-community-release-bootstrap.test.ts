@@ -17,6 +17,7 @@ import { publishingAttachment } from "../deploy/linux/web2-publishing-attachment
 import type { Web2RuntimeBindingInputs, Web2RuntimeBindingPolicy } from "../deploy/linux/web2-runtime-binding.ts";
 import { linuxWeb2DraftFrom } from "../packages/community-setup/linux-web2-profile.ts";
 import { catalogPhaseTransitionStatements } from "../packages/community/catalog-phase-transition.ts";
+import { megaethReadClient } from "../packages/community/chain.ts";
 import { hashJson, hashText, publicId } from "../packages/community/common.ts";
 import { preparePin } from "../packages/community/ipfs.ts";
 import type { OwnerAuthorization } from "../packages/community/owner-authorization.ts";
@@ -659,7 +660,8 @@ for (const generation of [2, 1] as const) test(
         lease,
         now: () => Date.now(),
         chain: {
-          client: c.client,
+          // Through the gateway, which can hold the safe block back.
+          client: megaethReadClient(undefined, deployment.rpcUrl),
           send: chainIpfsTransport,
           now: () => BigInt(Math.floor(Date.now() / 1000)),
           maxSafeBlockAgeSeconds: BigInt(deployment.freshness.maxSafeBlockAgeSeconds),

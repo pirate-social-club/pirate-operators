@@ -12,9 +12,8 @@ export interface OwnerVerification {
   currentConfiguration(): Promise<CommunityConfig>;
   now(): number;
   maxSafeBlockAgeSeconds: bigint;
-  /** Checked at the newest block instead of the safe one: for the first Wizard
-   * attachment, and for posts while a new community is not in a safe block. */
-  setup?: boolean | (() => boolean);
+  /** Only the first Wizard attachment can use canonical inclusion. */
+  setup?: boolean;
 }
 /** Trusted caller selects the client and current authority. Provider exceptions
  * remain unavailable. Wrapped/account verification never uses address recovery. */
@@ -24,13 +23,12 @@ export async function verifyOwnerTypedAuthorization(
   verification?: OwnerVerification,
 ) {
   insist(verification, "owner_authorization_verification_unavailable", 503);
-  const v = verification,
-    newest = typeof v.setup === "function" ? v.setup() : v.setup;
+  const v = verification;
   try {
     // Asked together, judged in the order they were asked before.
     const [chain, head] = await Promise.allSettled([
       v.client.getChainId(),
-      v.client.getBlock({ blockTag: newest ? "latest" : "safe" }),
+      v.client.getBlock({ blockTag: v.setup ? "latest" : "safe" }),
     ]);
     if (chain.status === "rejected") throw chain.reason;
     insist(
