@@ -527,6 +527,7 @@ export async function rewardsCommunityApi(
       return reply({
         closeReadiness,
         ...(managed ? { managedDrawings: true } : {}),
+        ...(ports.profile.mode === "quicknet-6343" ? { mode: ports.profile.mode } : {}),
         offers: viewedOffers,
         // What a new offer accepts when the operator names no sources.
         resultSources: ports.sources?.resultSources ?? null,

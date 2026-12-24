@@ -531,7 +531,9 @@ export function LiveRewardOperator(props: {
                       onChange={(e) => setFundKind(e.currentTarget.value)}
                     >
                       <option value="prefunding">Prefunded reserve</option>
-                      <option value="conversion">Manual conversion</option>
+                      <Show when={current().mode !== "quicknet-6343"}>
+                        <option value="conversion">Manual conversion</option>
+                      </Show>
                     </select>
                   </label>
                   <label class="flex flex-col gap-2">

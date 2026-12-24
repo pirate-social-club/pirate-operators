@@ -68,6 +68,8 @@ export interface RewardOperatorView {
   closeReadiness?: RewardCloseReadinessV1;
   /** Present only when the service holds and sends the shared drawing. */
   managedDrawings?: true;
+  /** Present only while the profile runs the test drawing, which takes no conversions. */
+  mode?: "quicknet-6343";
 }
 import {
   assertRewardCreditOwner,
