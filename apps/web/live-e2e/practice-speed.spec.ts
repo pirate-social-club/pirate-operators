@@ -538,6 +538,9 @@ for (const { name, path, usable } of PAGES)
         const state = await serve(page), errors: string[] = [];
         state.cold = false;
         page.on("pageerror", (error) => errors.push(error.message));
+        // The account menu reads the profile's owner for itself.
+        const reads = () => state.rows.filter((row) => row.path === `GET ${second}`).length,
+          times = second === "/api/profile/owner" ? 2 : 1;
         let release!: () => void, asked = 0;
         const held = new Promise<void>((done) => { release = done; });
         await page.route((url) => url.origin === origin && url.pathname === second, async (route) => {
@@ -554,11 +557,12 @@ for (const { name, path, usable } of PAGES)
         await expect(page.getByRole("alert")).toHaveCount(0);
         release();
         await expect(usable(page)).toBeVisible();
+        // Some pages do not wait for the later one: it must be in before the rest is judged.
+        await expect.poll(reads).toBe(times);
         await page.waitForTimeout(500);
         await expect(usable(page)).toBeVisible();
         await expect(page.getByRole("alert")).toHaveCount(0);
         await expect(page.getByText("You were signed out")).toHaveCount(0);
-        // The account menu reads the profile's owner for itself.
-        expect(state.rows.filter((row) => row.path === `GET ${second}`)).toHaveLength(second === "/api/profile/owner" ? 2 : 1);
+        expect(reads()).toBe(times);
         expect(errors).toEqual([]);
       });
