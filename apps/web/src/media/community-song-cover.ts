@@ -8,6 +8,7 @@ import { fileHash } from "./community-contracts.ts";
 import type { CommunityHttp } from "./community-http.ts";
 import {
   extractEmbeddedAudioArtworkFile,
+  extractEmbeddedAudioArtist,
   extractEmbeddedAudioTitle,
 } from "./reference/src/features/posts/post-composer/audio-artwork.ts";
 
@@ -67,14 +68,16 @@ export async function prepareCover(file: File, draw = redraw): Promise<File> {
  * usable picture is an ordinary recording. */
 export async function readSongFile(
   file: File,
-): Promise<{ title: string; cover: File | null }> {
-  const [title, artwork] = await Promise.all([
+): Promise<{ title: string; artist: string; cover: File | null }> {
+  const [title, artist, artwork] = await Promise.all([
     extractEmbeddedAudioTitle(file),
+    extractEmbeddedAudioArtist(file),
     extractEmbeddedAudioArtworkFile(file),
   ]);
   const dot = file.name.lastIndexOf(".");
   return {
     title: title || (dot > 0 ? file.name.slice(0, dot) : file.name).trim(),
+    artist: (artist ?? "").slice(0, 200),
     cover: artwork ? await prepareCover(artwork).catch(() => null) : null,
   };
 }

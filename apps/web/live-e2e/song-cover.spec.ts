@@ -7,6 +7,7 @@
 // 3. What they chose is not what listeners see.
 // 4. Their photo's location is published with it.
 // 5. A cover the community will not take stops the song.
+// The artist in the MP3 goes the same way, and could be lost on it too.
 import { expect, test, type Page } from "@playwright/test";
 import { readFile } from "node:fs/promises";
 import { origin, serveCommunity } from "./community-fixture.ts";
@@ -50,6 +51,7 @@ function tagged(audio: Buffer, title: string, cover: Buffer) {
   };
   const body = Buffer.concat([
     frame("TIT2", Buffer.from("\0" + title, "latin1")),
+    frame("TPE1", Buffer.from("\0The Tidewater", "latin1")),
     frame("APIC", Buffer.concat([Buffer.from("\0image/png\0\x03\0", "latin1"), cover])),
   ]);
   const size = [21, 14, 7, 0].map((shift) => (body.length >> shift) & 127);
@@ -91,7 +93,7 @@ async function composer(page: Page) {
   return state;
 }
 
-test("the picture in an MP3 becomes the song's cover, from the composer to the listener", async ({ page }) => {
+test("the picture and artist in an MP3 become the song's, from the composer to the listener", async ({ page }) => {
   const state = await composer(page);
   const cover = await picture(page, "image/png", "red", 1600, 1200);
   await page
@@ -99,6 +101,7 @@ test("the picture in an MP3 becomes the song's cover, from the composer to the l
     .setInputFiles(song("take-3.mp3", tagged(await silence(), "Harbor Lights", cover)));
   expect(await shown(page, preview)).toEqual({ width: 1000, height: 750, color: "red" });
   await expect(page.locator("#song-track-title")).toHaveValue("Harbor Lights");
+  await expect(page.getByLabel("Artist", { exact: true })).toHaveValue("The Tidewater");
 
   await stems(page);
   await post(page).click();
@@ -110,6 +113,9 @@ test("the picture in an MP3 becomes the song's cover, from the composer to the l
   await expect(page.locator('[data-posted-song-status="processing"]')).toBeVisible();
   expect(sends()).toEqual(["PUT"]);
 
+  // Nothing that is signed or sealed names the artist.
+  expect(state.reservationRequests[0]!.rawBody).not.toContain("Tidewater");
+
   state.phase("published");
   const { postId } = (await retainedRelease(page, state.accountId))!;
   for (const [path, image] of [
@@ -120,6 +126,7 @@ test("the picture in an MP3 becomes the song's cover, from the composer to the l
     await page.goto("about:blank");
     await page.goto(origin + path);
     expect(await shown(page, image), path).toEqual({ width: 1000, height: 750, color: "red" });
+    await expect(page.getByText("The Tidewater", { exact: true }).first(), path).toBeVisible();
     await page.screenshot({ path: test.info().outputPath(`cover-${image.replace(/\W+/g, "-")}.png`) });
   }
 });

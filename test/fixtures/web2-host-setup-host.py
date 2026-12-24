@@ -72,6 +72,7 @@ class Machine(setup.Host):
     commands = root / "staged/usr/local/sbin"
     tmpfiles = root / "tmpfiles.d"
     runtime = Path(settings["runtime"])
+    updates = type(setup.Host.updates)(root)  # No real lock, rules or fstab.
     setup, keys, library = root / "s", root / "k", root / "lib"
     docker, socket = str(root / "bin/docker"), str(root / "docker.sock")
 

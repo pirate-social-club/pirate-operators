@@ -281,6 +281,7 @@ export function createProfileClient(
           !(manifest.publishedAt === undefined || Number.isSafeInteger(manifest.publishedAt)) ||
           post.audioUrl !== `/api/public/posts/${postId}/audio` ||
           post.postUrl !== `/#song-${postId}` ||
+          !(post.artist === undefined || typeof post.artist === "string") ||
           typeof post.transactionHash !== "string" ||
           !(
             post.lyricsText === undefined || typeof post.lyricsText === "string"
@@ -298,6 +299,7 @@ export function createProfileClient(
             ...(manifest.publishedAt !== undefined ? { publishedAt: manifest.publishedAt } : {}),
           },
           audioUrl: post.audioUrl,
+          ...(post.artist ? { artist: post.artist } : {}),
           postUrl: post.postUrl,
           transactionHash: post.transactionHash,
           ...(post.lyricsText !== undefined
@@ -331,6 +333,7 @@ export function createProfileClient(
             video.authorId !== id ||
             typeof video.id !== "string" ||
             typeof video.title !== "string" ||
+            !(video.artist === undefined || typeof video.artist === "string") ||
             !Number.isSafeInteger(video.readyAt) ||
             video.playbackUrl !== `/api/media/${video.id}/playback`
           )
@@ -338,6 +341,7 @@ export function createProfileClient(
           return {
             id: video.id as string,
             title: video.title as string,
+            ...(video.artist ? { artist: video.artist as string } : {}),
             readyAt: video.readyAt as number,
             playbackUrl: video.playbackUrl as string,
           };

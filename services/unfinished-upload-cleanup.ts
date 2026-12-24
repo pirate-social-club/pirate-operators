@@ -129,6 +129,8 @@ export async function cleanupUnfinishedUploads(
         .bind(id, row.lease, row.metadata_json)
         .all();
       result.removed += removed.results.length;
+      if (removed.results.length)
+        await db.prepare("DELETE FROM karaoke_state WHERE key=?").bind(`publicSong:${communityId}:${row.post_id}`).run();
     } catch (error) {
       failures.push(error);
     }
