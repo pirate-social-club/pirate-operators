@@ -48,6 +48,8 @@ const replayOf = (operation: Operation): Replay => JSON.parse(operation.prepared
 
 async function site(t: TestContext) {
   const f = await web2FirstSongFixture({ http: true, localStorage: true, authorizationVersion: 2, nativeOriginal: true, song: clipSong, allowsDerivatives: true,
+    // Every row mines hundreds of blocks, and the site reads its registration again and again.
+    historyLimit: 20_000,
     limits: { songs: 30, pinAdds: 300, pinBytes: String(1024 ** 3), recognitionRequests: 300, postFeeWei: "9000000000000000" } });
   t.after(f.close);
   const said: string[] = [];
@@ -228,7 +230,9 @@ async function site(t: TestContext) {
     chain.releaseSafe();
     await mine();
     for (let run = 0; run < 3; run++) await restoreReplacedPosts(posting(), { danceVerifier: verifier, history: async () => [] });
-    const next = await client.getTransactionCount({ address: web2Publisher.address }),
+    // The last nonce this site knows. A returned copy does not know the later ones.
+    const claims = (await db.prepare("SELECT guard_id FROM transaction_guards WHERE guard_id LIKE 'publisher:%:nonce:%'").all<{ guard_id: string }>()).results,
+      next = 1 + Math.max(...claims.map(({ guard_id }) => Number(guard_id.split(":").at(-2)))),
       guards = (await db.prepare("SELECT guard_id FROM transaction_guards WHERE guard_id LIKE 'lost-post:%' OR guard_id LIKE 'settled-posts:%'").all<{ guard_id: string }>()).results;
     assert.deepEqual(guards.map(({ guard_id }) => Number(guard_id.split(":").at(-1))), [next]);
     const before = chain.rpcMethods.length;
