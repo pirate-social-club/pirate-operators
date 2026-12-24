@@ -2,7 +2,7 @@
 
 This puts a [copy](community-copy.md) of a community on a fresh server. The community keeps its identity, accounts, songs, lessons, records and keys. It is not registered again. The owner signs one new installation plan.
 
-It works in tests with stand-in parts. It has not yet been done from start to finish on a real server.
+It has been done twice from start to finish on a test server that was emptied first, the second time on 24 December 2026 in 16.5 minutes from the empty server to the open site.
 
 ## Before you begin
 
