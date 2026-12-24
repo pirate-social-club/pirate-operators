@@ -130,6 +130,8 @@ export const Room: Story = { name: "settings-room", render: roomPage(41 * GB, fa
 export const RoomLow: Story = { name: "settings-room-low", render: roomPage(3 * GB, true) };
 /** No song fits any more, but a small video does. */
 export const RoomNoSong: Story = { name: "settings-room-no-song", render: roomPage(60 * 1024 ** 2, true) };
+/** Not empty, but not even a small video fits. */
+export const RoomNothingFits: Story = { name: "settings-room-nothing-fits", render: roomPage(32 * 1024 ** 2, true) };
 export const RoomFull: Story = { name: "settings-room-full", render: roomPage(0, true) };
 export const RoomUnread: Story = { name: "settings-room-unread", render: roomPage(undefined, true) };
 

@@ -167,6 +167,8 @@ for (const direction of ["ltr", "rtl"] as const) {
 const waits: [string, () => Partial<Web2WizardView>, string, string, string][] = [
   ["the posting wallet is low", () => ({ postingWallet: { ...wallet, balance: { posts: 0, low: true, waitingSongs: 2 } } }), "Posting wallet", "Add funds", "Add funds. 2 posts are waiting."],
   ["there is little room for posts", () => ({ postRoom: { left: 3 * GB, low: true, live: false } }), "Room for new posts", "Almost full", "Get a larger disk, or posting stops."],
+  ["not even a small video fits", () => ({ postRoom: { left: 32 * 1024 ** 2, low: true, live: true } }), "Room for new posts", "Full", "Full. Nobody can post or set up a new live."],
+  ["only a small video fits", () => ({ postRoom: { left: 32 * 1024 ** 2 + 1, low: true, live: true } }), "Room for new posts", "Almost full", "Almost full. Nobody can post a song or set up a new live."],
   ["no song fits any more", () => ({ postRoom: { left: 100 * 1024 ** 2 - 1, low: true, live: true } }), "Room for new posts", "Almost full", "Almost full. Nobody can post a song or set up a new live."],
   ["Filebase refused the key", () => ({ mediaStorage: { state: "saved", generation: 1, observation: { outcome: "declined", checkedAt: 1 } } }), "Storage", "Needs attention", "Filebase refused the key."],
   ["Filebase did not answer the last check", () => ({ mediaStorage: { state: "saved", generation: 1, observation: { outcome: "unavailable", checkedAt: 1 } } }), "Storage", "Needs attention", "Couldn’t reach Filebase. Try again."],

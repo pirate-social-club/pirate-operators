@@ -7,7 +7,8 @@ import {
   authenticatedWrite,
   type AuthContext,
 } from "../packages/community/accounts.ts";
-import { CommunityError, exact, insist, jsonBody, SONG_ROOM, text } from "../packages/community/common.ts";
+import { CommunityError, exact, insist, jsonBody, text } from "../packages/community/common.ts";
+import { SONG_ROOM } from "../packages/community/song-room.ts";
 import { hasMediaRoom, mediaRoom, type MediaRoom } from "../packages/community-media/room.ts";
 import {
   type Submission,

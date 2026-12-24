@@ -1,9 +1,9 @@
 // The disk that new posts fill, opened from Settings. The owner reads it before posts stop.
 import { Show } from "solid-js";
 import type { PostRoom } from "../../../../packages/community-media/room.ts";
-import { SONG_ROOM } from "../../../../packages/community/common.ts";
+import { SONG_ROOM } from "../../../../packages/community/song-room.ts";
 import { SettingsFact, SettingsFacts } from "./settings-facts.tsx";
-import { roomLeft } from "./settings-values.ts";
+import { roomFull, roomLeft } from "./settings-values.ts";
 import { SetupHeading, SetupShell } from "./setup-shell.tsx";
 
 /** What is wrong, if anything is. Uploads and paying for a new Live are refused
@@ -13,7 +13,7 @@ export function postRoomProblem({ left, low, live }: PostRoom): string | undefin
   const newLive = live ? " or set up a new live" : "";
   const nobody = `Nobody can post${newLive}.`;
   if (left === undefined) return `Couldn’t check the disk. ${nobody}`;
-  if (left === 0) return `Full. ${nobody}`;
+  if (roomFull(left)) return `Full. ${nobody}`;
   // A small video still fits when a song no longer does. A new Live needs more than a song.
   if (left < SONG_ROOM) return `Almost full. Nobody can post a song${newLive}.`;
   return low ? "Get a larger disk, or posting stops." : undefined;

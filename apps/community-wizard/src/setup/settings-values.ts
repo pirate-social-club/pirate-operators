@@ -1,5 +1,6 @@
 // What each Settings row says at its end. No SolidJS or DOM imports.
 import type { PostRoom } from "../../../../packages/community-media/room.ts";
+import { MAX_MEDIA_BYTES } from "../../../../packages/community-media/validation.ts";
 import type { Web2PostingWalletView } from "../../server/web2-posting-wallet.ts";
 import type { Web2WizardView } from "../../server/web2-setup.ts";
 import type { Web2MediaStorageView } from "../../server/web2-storage-setup.ts";
@@ -37,9 +38,12 @@ export function roomLeft(left: number): string {
   return left < GB ? "Less than 1 GB" : `${Math.floor(left / GB).toLocaleString("en-US")} GB`;
 }
 
+/** Nothing can be posted. Even the smallest video needs its own size and this much for its copy. */
+export const roomFull = (left: number) => left <= MAX_MEDIA_BYTES;
+
 export function roomValue({ left, low }: PostRoom): RowValue {
   if (left === undefined) return { text: "Couldn’t check", warning: true };
-  if (left === 0) return { text: "Full", warning: true };
+  if (roomFull(left)) return { text: "Full", warning: true };
   return low ? { text: "Almost full", warning: true } : { text: `${roomLeft(left)} left` };
 }
 
