@@ -39,6 +39,6 @@ jobs:
         with: { node-version: "24.18.1" }
       - uses: foundry-rs/foundry-toolchain@v1
         with: { version: v1.9.0, cache: false }
-      - run: harness/ci/build-release.sh tools f8068ff3d140becdd05c4fba21efb383a479c31e --trial
+      - run: harness/ci/build-release.sh tools 4c71a6a5e91a4210aa2c9dc7dfcd214a0435d6a1 --trial
       - if: always()
         run: grep -E '^(not )?ok|^# (pass|fail|skipped)' /artifacts/smoke.tap
