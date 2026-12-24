@@ -186,7 +186,9 @@ test(
       f.chain.delayReplies(CHAIN_REPLY_MS);
       const opened = await measured(() => get(songPath)),
         read = await measured(() => get(latest)),
+        trace = ((rows: [string, number][], t0: number, push: any) => { (f.chain.rpcMethods as any).push = (m: string) => { rows.push([m, Math.round(performance.now() - t0)]); return push.call(f.chain.rpcMethods, m); }; return rows; })([], performance.now(), Array.prototype.push),
         started = await measured(begin),
+        shownTrace = console.log("new-lesson-trace " + JSON.stringify(trace)),
         more = [await measured(begin), await measured(begin)],
         session = await measured(() => get("/api/session"));
       f.chain.delayReplies(0);
