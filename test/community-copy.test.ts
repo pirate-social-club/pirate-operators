@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash, generateKeyPairSync } from "node:crypto";
 import { createWriteStream } from "node:fs";
-import { chmod, chown, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { chmod, chown, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import { basename, join } from "node:path";
@@ -303,7 +303,7 @@ test("a damaged database is named, on the server and when a copy is opened, and 
   assert.equal(await readFile(join(opened, "keys/after"), "utf8"), "key");
 });
 
-test("an object whose file is missing on the server is named, and the rest is copied", { timeout: 120_000 }, async t => {
+test("an object whose file is missing or too short on the server is named, and the rest is copied", { timeout: 120_000 }, async t => {
   const folder = await realpath(await mkdtemp(join(tmpdir(), "community-copy-")));
   t.after(() => rm(folder, { recursive: true, force: true }));
   await put(folder, KEPT);
@@ -316,12 +316,23 @@ test("an object whose file is missing on the server is named, and the rest is co
   assert(gone && !others.length);
   await call(live, "/media?n=2");
   await rm(join(state, "data/objects", gone));
+  const cut = (await media(state)).at(-1)!;
+  await call(live, "/media?n=3");
+  await call(live, "/media?n=4");
+  const empty = (await media(state)).filter(path => path !== cut);
+  await truncate(join(state, "data/objects", cut), 100);
+  await truncate(join(state, "data/objects", empty[0]!), 0);
   const { opened, done } = await copyAndOpen(folder, roomy);
-  assert.deepEqual(done.notComplete, [{ object: "song-1", reason: "its file is missing on the server" }]);
-  assert.equal(done.objects, 1);
-  const kept = await media(state);
-  assert.equal(kept.length, 1);
-  assert.deepEqual(await media(join(opened, "state")), kept);
+  const reasons = new Map(done.notComplete.map(row => [row.object, row.reason]));
+  assert.equal(reasons.get("song-1"), "its file is missing on the server");
+  assert.equal(reasons.get("song-2"), "its file has another length than the index says");
+  // One of these two is empty and the other is whole.
+  assert.equal(["song-3", "song-4"].filter(name => reasons.get(name) === "its file has another length than the index says").length, 1);
+  assert.equal(reasons.size, 3);
+  assert.equal(done.objects, 3);
+  const kept = (await media(state)).sort();
+  assert.equal(kept.length, 3);
+  assert.deepEqual((await media(join(opened, "state"))).sort(), kept);
 });
 
 for (const upload of [false, true]) test(`a community without media can be copied${upload ? ", also when its first upload comes meanwhile" : ""}`, { timeout: 120_000 }, async t => {
