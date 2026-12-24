@@ -89,6 +89,8 @@ export type PublicLiveBroadcastView = Pick<LiveBroadcastView,
   "state" | "interrupted" | "replayPending" | "endReason" | "startedAtMs" | "endedAtMs" | "replayUntilMs" | "playlistPath"
 > & {
   readonly reportUrl?: string;
+  /** Who is live. One from before hosts were recorded names nobody. */
+  readonly authorId?: string;
   /** The host turned the microphone off, so the silence is meant. */
   readonly micOff?: true;
 };

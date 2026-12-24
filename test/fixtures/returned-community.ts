@@ -61,8 +61,9 @@ export async function returnToNewServer(site: {
   for (const name of FOLDERS) await rename(join(root, name), lost("state", name));
   await rename(join(root, "keys"), lost("keys"));
   await promisify(execFile)("chmod", ["-R", "go-rwx", lost()]);
-  for (const name of ["channel", "media", "speech", "publisher"])
-    await access(lost(`keys/roles/${name}.bin`)).catch(() => put(lost(`keys/roles/${name}.bin`), name));
+  for (const name of [...["channel", "media", "speech", "publisher"].map((role) => `keys/roles/${role}.bin`),
+    ...["operator.hex", "live-feed.hex", "upstream-ca.crt"].map((input) => `state/inputs/${input}`)])
+    await access(lost(name)).catch(() => put(lost(name), name));
   await put(lost("keys/issuer/issuer-public.json"), { schema: "pirate.web2-host-issuer-public/1", trust: site.trust,
     issuerDigest: canonicalPublicKeyIdentity(site.trust) });
   await put(lost("setup/public/identities.json"), { hostname: site.hostname, addresses: site.addresses });

@@ -677,7 +677,7 @@ function hostView(row: StoredLiveBroadcast) {
 function publicBroadcast(row: StoredLiveBroadcast, reportUrl?: string): PublicLiveBroadcastView {
   const { schema, communityId, postId, slug, postPath, title, state, startedAtMs, endedAtMs, replayUntilMs, playlistPath } = row;
   return { schema, communityId, postId, slug, postPath, title, state, startedAtMs, endedAtMs, replayUntilMs, playlistPath,
-    ...publicReport(reportUrl),
+    ...publicReport(reportUrl), ...(row.authorId ? { authorId: row.authorId } : {}),
     interrupted: hostView(row).interrupted, endReason: row.endReason, replayPending: row.replayPending,
     // An interrupted live has no sound for another reason.
     ...(state === "live" && row.hostCapture?.micOff && !hostView(row).interrupted ? { micOff: true as const } : {}) };

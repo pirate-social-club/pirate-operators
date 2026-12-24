@@ -60,6 +60,7 @@ export function ActivityStatusShell(props: ActivityStatusShellProps) {
           primaryLabel={props.primaryAction.label}
           primaryLoading={props.primaryLoading}
           primaryVariant="default"
+          results={Boolean(props.secondaryAction)}
           secondaryLabel={props.secondaryAction?.label}
         />
       ) : undefined}
@@ -79,9 +80,9 @@ export function ActivityStatusShell(props: ActivityStatusShellProps) {
             />
           }
         >
-          <div class="flex flex-col items-center gap-3 text-center" role="status">
-            <Spinner class="size-5" decorative />
-            <Type as={props.asMain ? "h1" : "h2"} variant="h3">{props.title}</Type>
+          <div class="self-center" role="status">
+            <Spinner class="size-6" decorative />
+            <Type as={props.asMain ? "h1" : "h2"} class="sr-only">{props.title}</Type>
           </div>
         </Show>
         <Show when={props.notice}>

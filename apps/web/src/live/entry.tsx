@@ -3174,6 +3174,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
               postId={postId()}
               song={linkedSong()?.state}
               onRetry={() => linkedSong()?.retry()}
+              onNavigate={navigateInApp}
               onBack={() => navigateInApp("/#/community")}
             />
           </DeferredFeatureBoundary>

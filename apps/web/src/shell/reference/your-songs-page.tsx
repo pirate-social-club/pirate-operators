@@ -169,7 +169,7 @@ function SongCollection(props: {
                 class="flex w-full items-center gap-3 rounded-lg bg-card p-3 text-left transition-colors hover:bg-card/80 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
                 onClick={(event) => props.onSelect(song, event.currentTarget)}
               >
-                <div class="grid size-12 shrink-0 place-items-center overflow-hidden rounded-md bg-muted">
+                <div class="grid size-12 shrink-0 place-items-center overflow-hidden rounded-md bg-secondary">
                   <Show
                     when={visibleArtwork()}
                     fallback={
@@ -349,7 +349,7 @@ export function YourSongsPage(props: YourSongsPageProps) {
           </Show>
           <Show when={props.loadMoreFailed}>
             <Type role="alert">
-              Couldn’t load more songs. Try Load more again.
+              Couldn’t load more songs.
             </Type>
           </Show>
           <Show when={props.onLoadMore}>
@@ -381,7 +381,7 @@ export function YourSongsPage(props: YourSongsPageProps) {
             <ListSkeleton label="Loading songs" rows={3} />
           </Show>
           <Show when={props.trendingState === "unavailable"}>
-            <Type>Couldn’t load your songs.</Type>
+            <Type>Couldn’t load songs.</Type>
             <Button variant="outline" onClick={props.onTrendingRetry}>
               Try again
             </Button>
