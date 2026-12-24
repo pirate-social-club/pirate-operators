@@ -1,3 +1,4 @@
+import type { Address } from "viem";
 import { VIDEO_HELD_PATH, VIDEO_PIN_PATH } from "../../packages/community-media/video-pin.ts";
 import {
   canonical,
@@ -118,6 +119,16 @@ export function communityReleaseService(input: CommunityReleaseInputs) {
         url.pathname === "/v1/owner-releases/pin/status"
           ? "release_pin_status"
           : "release_pin";
+      // It changes nothing, costs nothing and tells only the publisher's own key
+      // whether a file is there. So it reads nothing from the chain, which can
+      // take longer than the site waits for this answer.
+      if (url.pathname === VIDEO_HELD_PATH)
+        return await input.pins.held(request, {
+          communityId: d.directoryProfile.communityId,
+          postsContract: d.posts.address.toLowerCase() as Address,
+          publisher: input.source.signer.address,
+          app: { origin: d.origin },
+        });
       const attachmentStarted = Date.now();
       const attachment = publishingAttachment(await input.currentAttachment());
       attachmentMs += Date.now() - attachmentStarted;
@@ -223,11 +234,6 @@ export function communityReleaseService(input: CommunityReleaseInputs) {
         }
       };
       const checkClosingConfiguration = requireUnchangedConfiguration;
-      if (url.pathname === VIDEO_HELD_PATH) {
-        const response = await input.pins.held(request, openingConfig);
-        await checkClosingConfiguration();
-        return response;
-      }
       if (url.pathname === VIDEO_PIN_PATH) {
         const response = await input.pins.video(
           request,

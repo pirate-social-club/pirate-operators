@@ -25,6 +25,7 @@ import {
   VIDEO_PIN_LIMIT,
   VIDEO_PIN_PATH,
   videoPinScope,
+  type VideoPinSite,
   type VideoRole,
 } from "../../packages/community-media/video-pin.ts";
 import {
@@ -203,7 +204,7 @@ async function isLaterPage(
 }
 
 /** A request about one file of a video, signed by the community's publisher. */
-async function signedVideoRequest(request: Request, config: CommunityConfig, path: string) {
+async function signedVideoRequest(request: Request, config: VideoPinSite, path: string) {
   insist(
     request.method === "POST" && request.url === config.app.origin + path,
     "video_pin_route_invalid",
@@ -249,7 +250,7 @@ export async function videoHeld(
   input: CommunityPinExecutorInputs,
   send: IpfsTransport,
   request: Request,
-  config: CommunityConfig,
+  config: VideoPinSite,
 ) {
   await input.lease.assertHeld();
   const { message, intent, role, bytes } = await signedVideoRequest(request, config, VIDEO_HELD_PATH);

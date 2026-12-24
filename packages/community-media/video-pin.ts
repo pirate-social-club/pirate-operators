@@ -9,8 +9,14 @@ export const VIDEO_HELD_PATH = "/v1/owner-releases/video/held";
 export const VIDEO_PIN_LIMIT = 32 * 1024 * 1024 + 8196;
 export type VideoRole = "video" | "manifest" | "hidden";
 
+/** What a question or request about a video is bound to. None of it changes
+ * while a site is installed, so checking it needs no read from the chain. */
+export type VideoPinSite = Pick<CommunityConfig, "communityId" | "postsContract" | "publisher"> & {
+  readonly app: Pick<CommunityConfig["app"], "origin">;
+};
+
 export function videoPinScope(
-  config: CommunityConfig,
+  config: VideoPinSite,
   postId: string,
   role: VideoRole,
 ) {
