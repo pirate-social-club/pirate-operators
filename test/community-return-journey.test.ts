@@ -81,6 +81,7 @@ test("an upgraded community comes back from its copy on a new machine", { timeou
 
   // Setup on the new machine.
   for (const path of ["data", "plans", "service", "keys", "setup/public", "maintenance"]) await mkdir(join(root, path), { recursive: true, mode: 0o700 });
+  await chmod(join(root, "setup"), 0o755); // As setup makes it. community-return-server.test.ts has its real owners.
   await rm(join(root, "service"), { recursive: true });
   await mkdir(join(root, "service"), { mode: 0o700 });
   await writeFile(join(opened, "copy-sha256"), sha("a") + "\n", { mode: 0o600 }); // The receiving script does it.
