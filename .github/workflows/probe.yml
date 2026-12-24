@@ -1,0 +1,69 @@
+name: probe-page-speed
+permissions:
+  contents: read
+jobs:
+  root:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - name: old-as-committed
+          before: '25dfb446b'
+          print: ''
+          tests: test/web2-publishing-activation-restart.test.ts
+        - name: old-every-caller
+          before: '25dfb446b'
+          print: 'yes'
+          tests: test/web2-publishing-activation-restart.test.ts
+        - name: new-every-caller
+          before: ''
+          print: 'yes'
+          tests: test/web2-publishing-activation-restart.test.ts
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '24'
+        cache: npm
+        cache-dependency-path: 'package-lock.json
+
+          apps/web/package-lock.json
+
+          apps/community-wizard/package-lock.json
+
+          '
+    - uses: foundry-rs/foundry-toolchain@v1
+      with:
+        version: v1.9.0
+    - run: 'npm ci --ignore-scripts & a=$!
+
+        npm ci --ignore-scripts --prefix apps/web & b=$!
+
+        npm ci --ignore-scripts --prefix apps/community-wizard & c=$!
+
+        wait $a; wait $b; wait $c
+
+        '
+    - if: matrix.before != ''
+      run: git checkout ${{ matrix.before }} -- services packages deploy
+    - if: matrix.print != ''
+      run: cp .github/restart-print.ts test/web2-publishing-activation-restart.test.ts
+    - run: forge build
+    - run: npm run build --prefix apps/community-wizard
+    - run: 'sudo apt-get update -q
+
+        sudo apt-get install -qy ffmpeg
+
+        '
+    - env:
+        TEST_SHARD: 1/1
+        TESTS: ${{ matrix.tests }}
+      run: "sudo --preserve-env=PATH,HOME,TEST_SHARD,TESTS unshare --net bash -c '\n  set -euo pipefail\n  ip link set lo up\n  TMPDIR=\"$(mktemp -d)\"\n  PIRATE_TEST_RUN_PARENT=\"$(mktemp -d /run/pirate-root-tests.XXXXXXXX)\"\n  export TMPDIR PIRATE_TEST_RUN_PARENT\n  node --require=./harness/ci/miniflare-sync-wait.cjs --test --test-force-exit --test-name-pattern=first.generation --test-concurrency=2 $TESTS\n'\n"
+on:
+  push:
+    branches:
+    - probe/page-speed-*-20261224
