@@ -41,10 +41,10 @@ import {
   claimCard,
   ClaimStillOpenError,
   claimStep,
+  isOtherWallet,
   outOfTime,
   verifyToClaimUrl,
   type ActivityView,
-  type ClaimCard,
 } from "./winnings-model.ts";
 
 const TERMINAL_CLAIM_ERROR_CODES = new Set([
@@ -164,7 +164,7 @@ export function WalletWinnings(props: WalletWinningsProps) {
   const [message, setMessage] = createSignal<{ text: string; open?: readonly string[] }>();
   const setNotice = (text: string, open?: readonly string[]) =>
     setMessage(text ? { text, open } : undefined);
-  const [confirming, setConfirming] = createSignal<ClaimCard>();
+  const [confirming, setConfirming] = createSignal(false);
   const [more, setMore] = createSignal<ActivityView>();
   const locale = () => props.locale ?? "en";
   const attrs = () => liveStatusLocaleAttrs(locale());
@@ -220,6 +220,11 @@ export function WalletWinnings(props: WalletWinningsProps) {
             await load();
             if (!alive) return;
             continue;
+          }
+          // The same for every prize of this account, and trying again changes nothing.
+          if (isOtherWallet(error)) {
+            setNotice(t("otherWallet"));
+            return;
           }
           unconfirmed.push(creditId);
           // Nobody knows how this one ended, so no other one is asked for.
@@ -320,6 +325,13 @@ export function WalletWinnings(props: WalletWinningsProps) {
     },
   );
   const card = createMemo(() => claimCard(known(), locale(), now()));
+  // A sheet that went with its last prize does not come back with another one.
+  createEffect(
+    () => confirming() && !card(),
+    (gone) => {
+      if (gone) void Promise.resolve().then(() => alive && setConfirming(false));
+    },
+  );
   /** A prize that nobody could confirm: the words go once it is settled. */
   const notice = createMemo(() => {
     const said = message();
@@ -362,7 +374,7 @@ export function WalletWinnings(props: WalletWinningsProps) {
               aria-label={t("claim")}
               aria-busy={busy() ? "true" : undefined}
               disabled={props.disabled || busy()}
-              onClick={() => setConfirming(prizes())}
+              onClick={() => setConfirming(true)}
             >
               <span class={busy() ? "invisible" : undefined}>{t("claim")}</span>
               <Show when={busy()}>
@@ -391,19 +403,21 @@ export function WalletWinnings(props: WalletWinningsProps) {
           </ul>
         </section>
       </Show>
-      <Show when={confirming()}>
+      {/* It names what can be claimed now, and goes when nothing can. */}
+      <Show when={confirming() && card()}>
         {(prizes) => (
           <Sheet
             dir={attrs().dir}
             title={t("claimTitle", { amount: prizes().amount })}
             line={t("claimPaysTo", { name: props.walletLabel })}
-            onClose={() => setConfirming(undefined)}
+            onClose={() => setConfirming(false)}
           >
             <Button
               class="h-12 w-full"
+              disabled={props.disabled || busy()}
               onClick={() => {
                 const { creditIds } = prizes();
-                setConfirming(undefined);
+                setConfirming(false);
                 void claim(creditIds, false);
               }}
             >
@@ -412,7 +426,7 @@ export function WalletWinnings(props: WalletWinningsProps) {
             <Button
               variant="outline"
               class="h-12 w-full"
-              onClick={() => setConfirming(undefined)}
+              onClick={() => setConfirming(false)}
             >
               {t("cancel")}
             </Button>

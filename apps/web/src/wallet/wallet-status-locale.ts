@@ -22,6 +22,7 @@ const walletEn = {
     "This palm verification link is incomplete. Press Claim to start again.",
   palmClaimNotReady:
     "Couldn’t claim with this scan. Scan again.",
+  otherWallet: "This account’s prizes belong to its first wallet.",
   claim: "Claim",
   cancel: "Cancel",
   close: "Close",
@@ -87,6 +88,7 @@ const walletAr: MessageCatalog<WalletStatusKey> = {
     "رابط التحقّق براحة اليد غير مكتمل. اضغط على «المطالبة» للبدء من جديد.",
   palmClaimNotReady:
     "تعذّرت المطالبة بهذا المسح. امسح مجدداً.",
+  otherWallet: "جوائز هذا الحساب تخص محفظته الأولى.",
   claim: "المطالبة",
   cancel: "إلغاء",
   close: "إغلاق",
