@@ -12,6 +12,7 @@ import test from "node:test";
 import { AUTHORITATIVE_ANSWER, decode, encode, type Answer } from "@dnsquery/dns-packet";
 import { build } from "esbuild";
 import { Miniflare, Response as MiniflareResponse, type Request as MiniflareRequest } from "miniflare";
+import { filebasePinLs } from "./fixtures/filebase-pin-ls.ts";
 import type { Journal } from "../apps/community-wizard/server/web2-journal.ts";
 import { canonicalDigest, readPrivateJSON, verifyRecord, type SignedRecord } from "../deploy/linux/installed-records.ts";
 import { createProductionWeb2BootstrapInputs } from "../deploy/linux/web2-production-bootstrap.ts";
@@ -103,7 +104,7 @@ test("production paired setup " + mode + " recovers the registrar's original aft
     assert.equal(request.method, "POST");
     assert.equal(request.headers.get("authorization") === "Bearer " + token, true);
     if (url.pathname === "/api/v0/pin/ls")
-      return Response.json({ Keys: Object.fromEntries(added.map(cid => [cid, { Type: "recursive" }])) });
+      return filebasePinLs(url, added);
     assert.equal(url.pathname, "/api/v0/add");
     const file = (await request.formData()).get("file");
     assert(file instanceof File);
@@ -317,7 +318,7 @@ test("paired prepare succeeds with managed record absent and late grant transpor
       return fetch(services.chain.deployment.ipfsGateways[0] + url.pathname, { redirect: "error" });
     assert.equal(url.origin, "https://rpc.filebase.io");
     if (url.pathname === "/api/v0/pin/ls")
-      return Response.json({ Keys: Object.fromEntries(added.map(cid => [cid, { Type: "recursive" }])) });
+      return filebasePinLs(url, added);
     assert.equal(url.pathname, "/api/v0/add");
     const file = (await request.formData()).get("file");
     assert(file instanceof File);
@@ -541,7 +542,7 @@ test("production paired wizard drives consumed registration through managed atta
       return fetch(services.chain.deployment.ipfsGateways[0] + url.pathname, { redirect: "error" });
     assert.equal(url.origin, "https://rpc.filebase.io");
     if (url.pathname === "/api/v0/pin/ls")
-      return Response.json({ Keys: Object.fromEntries(added.map(cid => [cid, { Type: "recursive" }])) });
+      return filebasePinLs(url, added);
     assert.equal(url.pathname, "/api/v0/add");
     const file = (await request.formData()).get("file");
     assert(file instanceof File);
@@ -1134,7 +1135,7 @@ test("production bootstrap requires cfg.speech and wires installed Wizard Telegr
     if (url.origin === "https://rpc.filebase.io") {
       if (request.headers.get("authorization") !== "Bearer " + token) return new Response("refused", { status: 401 });
       if (url.pathname === "/api/v0/pin/ls")
-        return Response.json({ Keys: Object.fromEntries([...pinned.keys()].map((cid) => [cid, { Type: "recursive" }])) });
+        return filebasePinLs(url, pinned.keys());
       if (url.pathname === "/api/v0/add") {
         const form = await request.formData();
         const file = form.get("file");
