@@ -4752,7 +4752,6 @@ test(
         speechVault.dispose();
         keyClient.dispose();
         await keyAgent.close();
-        await lease.release();
         // The lost server sent more with the operator's key than its copy knows.
         const operatorAddress = operatorSignerAccount.address.toLowerCase() as Address;
         const operatorStore = async (writable = false) => {
