@@ -709,7 +709,7 @@ const COPIES: readonly Row[] = (() => {
     // The places or the room were taken while the file was on its way.
     ...["", "_community"].flatMap((limit): Row[] => [
       [`uploading, media_capacity_full${limit}`, at("uploading"), { upload: `429 media_capacity_full${limit}` }, "kept", "waits", "refused", "-"],
-      [`uploading, was media_capacity_full${limit}`, { ...at("uploading"), rejection: `media_capacity_full${limit}` }, {}, "kept", "waits", "sent", "gone"],
+      [`uploading, was media_capacity_full${limit}`, { ...at("uploading"), rejection: `media_capacity_full${limit}` }, {}, "kept", "waits", "sent", "-"],
       [`retry, media_capacity_full${limit}`, again, { retry: `429 media_capacity_full${limit}` }, "kept", "waits", "refused", "gone"],
     ]),
     ["uploading, song changed since", at("uploading"), { upload: "409 media_song_revision_changed" }, "kept", "waits", "refused", "-"],

@@ -2,6 +2,7 @@ import type { CommunityMedia } from "./community-media.ts";
 import {
   digest,
   isRetryableMediaRenderError,
+  mayBeVideo,
   MediaError,
   NO_LIMIT,
   outOfTime,
@@ -142,6 +143,7 @@ export async function processCommunityMedia(
   } // Another consumer owns this generation.
   const outputKey = `${service.prefix(id)}rendition/${claim}.mp4`;
   const times = new StageTimes();
+  let input: Uint8Array | undefined;
   try {
     const song = await service.usable(record);
     if (record.purpose === "public-feed") {
@@ -189,18 +191,18 @@ export async function processCommunityMedia(
     requireMedia(record.sourceKey, "media_source_missing", 422);
     const source = await service.ports.bucket.get(record.sourceKey);
     requireMedia(source, "media_source_missing", 422);
-    const input = new Uint8Array(await source.arrayBuffer());
+    const recording = (input = new Uint8Array(await source.arrayBuffer()));
     // It was right when it was stored, so what the author sent is lost here.
     requireMedia(
-      input.byteLength === record.sourceBytes &&
-        (await sha256(input)) === record.recordingSha256,
+      recording.byteLength === record.sourceBytes &&
+        (await sha256(recording)) === record.recordingSha256,
       "media_source_missing",
       422,
     );
     const { processor } = service.ports;
     const rendering = record;
     const output = await times.measure("render", () =>
-      processor.render(input, rendering, song));
+      processor.render(recording, rendering, song));
     requireMedia(
       output.bytes.byteLength <= 32 * 1024 * 1024 &&
         output.bytes.byteLength === output.facts.bytes &&
@@ -270,6 +272,12 @@ export async function processCommunityMedia(
         : "";
     if (reconciled.state === "queued" && isRetryableMediaRenderError(code)) {
       throw error instanceof MediaError ? error : new MediaError(code, 503);
+    }
+    if (reconciled.state === "failed") {
+      // The sweep does the same, should this stop in the middle.
+      if (code === "media_video_invalid" && input && !mayBeVideo(input))
+        await service.ports.repository.save(reconciled, { filesDropped: true }).catch(() => {});
+      await service.dropFailedFiles().catch(() => {});
     }
   }
 }
