@@ -1017,7 +1017,7 @@ describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2X
     });
   }
 
-  test("on a computer, Claim still shows the QR code when a balance refresh is running", async () => {
+  test("on a computer, Refresh is off while a claim runs, and the QR code follows", async () => {
     stubDevice(WINDOWS_CHROME, 0);
     window.history.replaceState(null, "", "/wallet");
     const story = createWalletStoryData("verify-claim");
@@ -1036,12 +1036,14 @@ describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2X
       },
     });
     await claimWin(wallet.host);
-    // The refresh starts after Claim and never answers.
+    // A refresh now would take over the read that settles the claim.
     hold = true;
     wallet.host
       .querySelector<HTMLButtonElement>('button[aria-label="Refresh balances"]')!
       .click();
-    await vi.waitFor(() => expect(hold).toBe(false));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(hold).toBe(true);
+    hold = false;
     answerClaim();
     await qrSheet();
     expect(wallet.intent).toHaveBeenCalledTimes(1);

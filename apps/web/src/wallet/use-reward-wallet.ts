@@ -158,6 +158,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
   const [view, setView] = createSignal<RewardWalletView | null>(null),
     [credits, setCredits] = createSignal<RewardCredit[]>([]),
     [busy, setBusy] = createSignal(false),
+    [claiming, setClaiming] = createSignal(false),
     [loadState, setLoadState] = createSignal<
       "loading" | "ready" | "reloading" | "failed"
     >("loading"),
@@ -455,11 +456,13 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
         }
       }
     } finally {
-      if (ownsBusy()) notBusy();
+      if (ownsBusy()) {
+        setBusy(false);
+        readWhatWaited();
+      }
     }
   }
-  function notBusy() {
-    setBusy(false);
+  function readWhatWaited() {
     if (!readAgain) return;
     readAgain = false;
     void Promise.resolve().then(() => run(readBalance));
@@ -470,7 +473,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
   }
   /** A read that is under way may have begun before what this one is for. */
   function refreshAfterSend() {
-    if (busy()) readAgain = true;
+    if (busy() || claiming()) readAgain = true;
     else void run(readBalance);
   }
   function creditFromUrl() {
@@ -973,6 +976,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
       clearNotice();
     },
     qr: () => (active() ? qr() : ""),
+    claiming,
     failedPolls,
     checksMissed: () => active() && failedPolls() >= MISSED_CHECKS,
     failedRefreshes: () => (active() ? failedRefreshes() : 0),
@@ -990,13 +994,15 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     async claimFromRow(id: string) {
       if (!active())
         throw Error("This changed. Reopen your wallet.");
-      // Busy, so that no refresh takes over the read that settles this claim.
-      const ticket = ++busySerial;
-      setBusy(true);
+      // No refresh may take over the read that settles this claim.
+      setClaiming(true);
       try {
         return await claimAndRead(id);
       } finally {
-        if (active() && ticket === busySerial) notBusy();
+        if (!stopped) {
+          setClaiming(false);
+          if (active() && !busy()) readWhatWaited();
+        }
       }
     },
     async resumeVerification() {

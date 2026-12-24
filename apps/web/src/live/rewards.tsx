@@ -133,7 +133,7 @@ export function LiveRewardWallet(props: LiveRewardWalletProps) {
               assetsUnavailable={wallet.busy()}
               totalBalanceUsd={current().balance}
               showChangeWalletAction={false}
-              walletActionsPending={wallet.busy()}
+              walletActionsPending={wallet.busy() || wallet.claiming()}
               beforeOpen={props.checkSession}
               accountInDoubt={props.accountInDoubt}
               onRefresh={() => void wallet.run(wallet.refresh)}
