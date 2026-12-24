@@ -1494,7 +1494,20 @@ test("a microphone that stops is named, and the host can leave without a questio
 test("a live whose upload was refused for good offers Resume at once, beside End live", async () => {
   const active = vi.fn<NonNullable<LiveBroadcastPorts["active"]>>(async () => null);
   const resume = vi.fn<NonNullable<LiveBroadcastPorts["resume"]>>(async () => sampleBroadcast);
-  const ui = await mountMobileLive({ active, resume }, sampleSetup);
+  // What the stopped capture still had on the way answers only after the Resume.
+  let refuseOld!: (error: Error) => void;
+  const heartbeat = vi.fn<NonNullable<LiveBroadcastPorts["heartbeat"]>>(async (_id, failed) => {
+    if (failed) await new Promise<void>((_, reject) => { refuseOld = reject; });
+  });
+  const ui = await mountMobileLive({ active, resume, heartbeat }, sampleSetup);
+  let cancelFails!: (error: Error) => void;
+  ui.cancelCapture.mockImplementationOnce(() => new Promise<void>((_, reject) => { cancelFails = reject; }));
+  // Each start of the recorder is a new session with its own outcome.
+  let failSecond!: (error: Error) => void;
+  const { startCapture } = ui;
+  const first = await startCapture.mock.results[0]!.value;
+  startCapture.mockResolvedValueOnce({ ...first, error: new Promise<void>((_, reject) => { failSecond = reject; }) });
+  const phase = () => ui.host.querySelector("[data-live-phase]")?.getAttribute("data-live-phase");
   const button = (label: string) => [...ui.host.querySelectorAll("button")].find(b => b.textContent?.trim() === label);
   active.mockResolvedValue({ id: sampleBroadcast.id, title: sampleBroadcast.title, revision: 9, interrupted: true });
   ui.failUpload(new LiveUploadRejected(400));
@@ -1510,8 +1523,16 @@ test("a live whose upload was refused for good offers Resume at once, beside End
   await advance();
   expect(resume.mock.calls.map(([host]) => [host.id, host.revision])).toEqual([[sampleBroadcast.id, 9]]);
   expect(ui.startCapture).toHaveBeenCalledTimes(2);
-  expect(ui.host.querySelector("[data-live-phase]")?.getAttribute("data-live-phase")).toBe("broadcasting");
+  expect(phase()).toBe("broadcasting");
+  refuseOld(new Error("live_capture_changed"));
+  cancelFails(new Error("live_upload_timeout"));
+  await advance(5_000);
+  expect(phase()).toBe("broadcasting");
   expect(ui.endBroadcast).not.toHaveBeenCalled();
+  // A failure of the new capture still counts.
+  failSecond(new LiveUploadRejected(400));
+  await advance();
+  expect(phase()).toBe("interrupted");
 });
 
 test("a server that fills up during a live says so and ends it, with nothing left to press", async () => {
