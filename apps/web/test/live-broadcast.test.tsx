@@ -562,6 +562,21 @@ test("in-flight camera flip cleans up opened tracks if broadcast ends or flow un
   expect(ui2.replaceVideoTrack).not.toHaveBeenCalled();
 });
 
+test("the host's page tells the server that the microphone is off, and that it is on again", async () => {
+  const ui = await mountMobileLive();
+  const said = () => ui.heartbeat.mock.calls.at(-1);
+  await advance(3_000);
+  expect(said()).toEqual([sampleBroadcast.id, false, false]);
+  ui.micButton().click();
+  await advance(3_000);
+  expect(ui.mic.enabled).toBe(false);
+  expect(said()).toEqual([sampleBroadcast.id, false, true]);
+  ui.micButton().click();
+  await advance(3_000);
+  expect(ui.mic.enabled).toBe(true);
+  expect(said()).toEqual([sampleBroadcast.id, false, false]);
+});
+
 test("an upload reporting takeover shuts the camera even if the next heartbeat is offline", async () => {
   const ui = await mountMobileLive({ heartbeat: unavailable });
   ui.failUpload(new Error("live_capture_changed"));

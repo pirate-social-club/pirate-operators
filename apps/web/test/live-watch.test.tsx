@@ -380,6 +380,40 @@ test("unavailable announces an alert and Try again recovers even across an in-fl
 
 // "Gone" is final to a reader, so only the host's own answer may say it, and a
 // live that is still being set up answers the same until it starts.
+test("the watch page says that the host's microphone is off, until it is on again", async () => {
+  const ui = await watch();
+  const live = { state: "live", replayUntilMs: Number.MAX_SAFE_INTEGER };
+  expect(ui.host.textContent).not.toContain("Mic off");
+  ui.serve({ ...live, micOff: true });
+  await advance(2_000);
+  expect(ui.host.textContent).toContain("Mic off");
+  ui.serve(live);
+  await advance(2_000);
+  expect(ui.host.textContent).not.toContain("Mic off");
+});
+
+test("a replay says how long it is and until when it can be watched, and a live says neither", async () => {
+  const ui = await watch();
+  expect(ui.host.textContent).not.toMatch(/Replay|Available until/);
+  const endedAtMs = Date.now() - 60_000, replayUntilMs = endedAtMs + 72 * 3_600_000;
+  ui.serve({ state: "ended", startedAtMs: endedAtMs - 42 * 60_000, endedAtMs, replayUntilMs });
+  await advance(2_000);
+  expect(ui.host.textContent).toContain("Replay · 42 minutes");
+  const line = [...ui.host.querySelectorAll("p")].find((node) => node.textContent?.startsWith("Available until "))!;
+  const day = String(new Date(replayUntilMs).getDate());
+  expect(line.textContent).toContain(day);
+  // A length the server does not know is left out, not guessed.
+  ui.serve({ state: "ended", replayUntilMs });
+  await advance(2_000);
+  expect(ui.host.textContent).toContain("Replay");
+  expect(ui.host.textContent).not.toMatch(/Replay ·|minute|NaN/);
+  // Once it is over, neither is promised.
+  ui.serve({ state: "ended", startedAtMs: endedAtMs - 42 * 60_000, endedAtMs, replayUntilMs: Date.now() - 1 });
+  await advance(2_000);
+  expect(ui.host.textContent).toContain("This replay has ended.");
+  expect(ui.host.textContent).not.toContain("Available until");
+});
+
 test("a post the host does not have is gone, and one that starts later opens by itself", async () => {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date", "performance"] });
   vi.spyOn(HTMLMediaElement.prototype, "play").mockImplementation(async () => {});
@@ -726,6 +760,48 @@ test("native HLS rejoins the live edge when returning to view, while respecting 
   } finally {
     delete (document as unknown as { visibilityState?: unknown }).visibilityState;
   }
+});
+
+// Ways to fail, before the code: offered to somebody who is live, or in a
+// replay; a press that goes backwards, stays paused or leaves the button.
+test("a phone viewer who paused is offered the way back to live, and one press takes it", async () => {
+  const ui = await watchNativeHls();
+  const video = ui.video()!;
+  let currentTime = 40, edge = 52, paused = false;
+  Object.defineProperties(video, {
+    currentTime: { configurable: true, get: () => currentTime, set: (at: number) => { currentTime = at; } },
+    seekable: { configurable: true, get: () => ({ length: 1, start: () => 0, end: () => edge }) },
+    readyState: { configurable: true, get: () => 4 },
+    paused: { configurable: true, get: () => paused },
+  });
+  const button = () => [...ui.host.querySelectorAll("button")].find((node) => node.textContent?.trim() === "Back to live");
+  video.dispatchEvent(new Event("loadeddata"));
+  video.dispatchEvent(new Event("playing"));
+  await advance(2_000);
+  expect(button()).toBeUndefined();
+
+  // Paused, while the live goes on.
+  paused = true;
+  video.dispatchEvent(new Event("pause"));
+  flush();
+  expect(button()).toBeUndefined();
+  edge = 90;
+  await advance(2_000);
+  expect(button()).toBeDefined();
+  ui.play.mockClear();
+  button()!.click();
+  flush();
+  expect(currentTime).toBe(78);
+  expect(ui.play).toHaveBeenCalledTimes(1);
+  expect(button()).toBeUndefined();
+
+  // A replay has no live to go back to.
+  currentTime = 5;
+  ui.serve({ state: "ended", replayUntilMs: Number.MAX_SAFE_INTEGER });
+  await advance(2_000);
+  video.dispatchEvent(new Event("timeupdate"));
+  flush();
+  expect(button()).toBeUndefined();
 });
 
 // A phone stops or stalls a live picture while the page is hidden. Returning must

@@ -53,12 +53,18 @@ These are testnet research and expanded-release inputs. They establish no live d
 - [Portable storage boundary](storage-provider-boundary.md)
 - [Wallet payments: known gaps for after launch](wallet-payments-after-launch.md)
 - [Lives that an old page left open](live-without-heartbeats.md)
+- [Upgrades that cannot finish or go back by themselves](upgrade-recovery.md)
 
 These are supporting design inputs, not deployed service commitments.
 
 ## While the chain is slow to confirm
 
-The community owner cannot remove a member's profile picture until the chain confirms again; songs and clips can be removed. This is left for after launch.
+These are left for after launch.
+
+- The community owner cannot remove a member's profile picture until the chain confirms again. Songs and clips can be removed.
+- A broadcast its host has abandoned stays live, shown as interrupted, until the chain confirms again: only then does the scheduler end it.
+- A check of the public page that began before a configuration changed can put the old answer back, for at most 90 seconds from its start.
+- The files of a clip removed meanwhile stay pinned on IPFS until the chain confirms again. This site stops showing it at once.
 
 ## Reports
 

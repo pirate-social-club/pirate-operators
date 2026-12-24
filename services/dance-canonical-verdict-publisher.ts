@@ -313,6 +313,7 @@ export function createCanonicalDanceV2RewardReaderFromEnv(input: {
         },
       }),
       authenticateSong: historicalDanceSong({
+        db: input.db,
         client: input.reads.client,
         posts: input.reads.profile,
         transport: input.reads.transport,

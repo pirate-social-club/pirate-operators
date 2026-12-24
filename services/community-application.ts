@@ -108,7 +108,7 @@ import {
   text,
 } from "../packages/community/common.ts";
 import { readConfigurationHistory } from "../packages/community/directory-reader.ts";
-import { readWeb2Community } from "../packages/community/web2-directory-reader.ts";
+import type { readWeb2Community } from "../packages/community/web2-directory-reader.ts";
 import { memoryWeb2HistoryCheckpoints } from "../packages/community/web2-directory-checkpoint.ts";
 import { readAndCacheWeb2Configuration } from "./community-web2-configuration-cache.ts";
 import {
@@ -982,19 +982,19 @@ function dependencies(
           now: () => BigInt(Math.floor(Date.now() / 1000)),
           maxSafeBlockAgeSeconds: BigInt(deployment.freshness.maxSafeBlockAgeSeconds),
         };
-      const read = privatePractice
-        ? await readAndCacheWeb2Configuration({
-            db: env.DB,
-            client,
-            profile,
-            policy,
-            transport,
-            cache: configurationBytes,
-            checkpoints: directoryCheckpoints,
-            origin: deployment.origin,
-            slowAllowed,
-          })
-        : await readWeb2Community(client, profile, policy, transport, configurationBytes, directoryCheckpoints);
+      // With or without activities: the stored revision is what refuses an
+      // earlier one, and with it the songs of a publisher revoked since.
+      const read = await readAndCacheWeb2Configuration({
+        db: env.DB,
+        client,
+        profile,
+        policy,
+        transport,
+        cache: configurationBytes,
+        checkpoints: directoryCheckpoints,
+        origin: deployment.origin,
+        slowAllowed,
+      });
       if (read.eligibility.status !== "available") {
         insist(await slowAllowed(), "community_authority_unavailable", 503);
         await requireOnlySlow(client, profile, read, policy);
@@ -1536,6 +1536,11 @@ async function communityFetchBusiness(
         request.method === "GET" || request.method === "HEAD"
           ? /^\/api\/media\/([a-f0-9-]{36})\/playback$/.exec(url.pathname)?.[1]
           : undefined;
+      // The one video a shared link names, proved as it is for playback.
+      const linkedId =
+        request.method === "GET" && url.pathname === "/api/media/feed"
+          ? (url.searchParams.get("video") ?? undefined)
+          : undefined;
       const isPublicClip = (id: string) =>
         new MediaRepository(env.DB, context.communityId).isPublicClip(id);
       const publicRead =
@@ -1577,10 +1582,11 @@ async function communityFetchBusiness(
           },
           limit = Number(url.searchParams.get("limit") ?? 20);
         try {
-          if (clipId !== undefined) reused = await publicClip(clips, clipId, (ports.now ?? Date.now)());
+          const oneId = clipId ?? linkedId;
+          if (oneId !== undefined) reused = await publicClip(clips, oneId, (ports.now ?? Date.now)());
           // Only first pages are kept: a cursor comes from the reader. So does an
           // author, and one without a video here takes no place.
-          else if (!url.searchParams.has("cursor") && Number.isInteger(limit) && limit >= 1 && limit <= 50) {
+          else if (!url.searchParams.has("video") && !url.searchParams.has("cursor") && Number.isInteger(limit) && limit >= 1 && limit <= 50) {
             const author = url.searchParams.get("author") ?? undefined;
             if (author === undefined || (await hasClips(clips, author)))
               reused = await publicClipFeed(clips, limit, author);
