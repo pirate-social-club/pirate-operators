@@ -933,6 +933,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     }
     setView(nextView);
     setFragment(location.hash);
+    if (location.hash.startsWith("#song-")) refreshRewardOffers();
     actionOwner.clear();
     setStudying(null);
     setSinging(null);
@@ -1509,13 +1510,20 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       if (gen === bootGeneration) setPublicRefreshing(false);
     }
   }
-  let offersRequest = 0;
+  let offersRequest = 0, offersReadAt = 0;
   async function loadRewardOffers() {
     const current = ++offersRequest;
+    offersReadAt = Date.now();
     const offers = await get<RewardAvailableOffers>("/api/rewards/offers", {
       timeoutMs: 10000,
     }).catch(() => null);
-    if (current === offersRequest) setRewardOffers(offers);
+    // A failed read keeps the draws already shown; each ends at its own time.
+    if (current === offersRequest && offers) setRewardOffers(offers);
+  }
+  /** A song page was opened: new draws may have come since the last read. */
+  function refreshRewardOffers() {
+    if (session() && capabilities()?.rewards && !walletPage && Date.now() - offersReadAt >= 60_000)
+      void loadRewardOffers();
   }
   async function run(action: () => Promise<void>, fallback = sessionRetryMessage) {
     if (busy()) return;
