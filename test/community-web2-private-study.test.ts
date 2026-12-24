@@ -495,8 +495,8 @@ test(
     app.env.DB = db;
     // Ways this can fail: Study closes while the chain is only slow, or opens
     // and then refuses the answer that somebody speaks; it goes on
-    // with a configuration that has just been replaced; the scheduler's look at
-    // the lessons waits for a job that needs a young safe block.
+    // with a configuration that has just been replaced; the scheduler
+    // stores results that count for prizes meanwhile.
     await t.test("Study goes on while the chain is only slow", async () => {
       const realNow = Date.now,
         latest = "/api/study/lessons?song=" + encodeURIComponent(JSON.stringify(song)),

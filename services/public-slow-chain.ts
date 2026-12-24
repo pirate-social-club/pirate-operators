@@ -143,8 +143,9 @@ async function intentOf(copy: ReadableStream<Uint8Array> | null): Promise<unknow
 
 /** Whether this request signs somebody in or belongs to private practice:
  * Study, Karaoke, and a Dance take until somebody decides on it. Not named
- * here: verdicts, the choice to publish, the queue and the switches of the
- * community owner, and any video for the public. Every signed-in member may post
+ * here: verdicts, a later change of the choice to publish, the queue and the
+ * switches of the community owner, and any video for the public. A take's
+ * consent can say to show it once it passes; only the verdict does that. Every signed-in member may post
  * those, so what the request or its stored row says it is for decides.
  *
  * Made before the request is answered, because its body can be read only once. */

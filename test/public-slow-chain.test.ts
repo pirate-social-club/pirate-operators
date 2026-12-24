@@ -6,11 +6,12 @@
 // own private take that has to wait, and an upload, a signature, a new broadcast
 // or a video for the public that goes on without a young safe block, also under
 // the name of a private take. A broadcast that runs already goes on. A scheduled
-// job that needs no chain must not wait for one that does.
+// job that needs no chain must not wait for one that does, and one that signs
+// or publishes, as the recovery of stored broadcasts does, must wait.
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
-import { communityTick, openPublicPage } from "../services/community-application.ts";
+import { communityScheduled, communityTick, openPublicPage } from "../services/community-application.ts";
 import { saveCheckedState } from "../services/public-checked-state.ts";
 import { createPublicResults } from "../services/public-song-feed.ts";
 import { publishedClips } from "./fixtures/published-clips.ts";
@@ -115,6 +116,34 @@ test("public pages stay open while the chain is only slow, and nothing else does
         offers: (await capabilities.json()) as Record<string, unknown>,
       };
     },
+    /** Whether a scheduler's round looks after stored broadcasts. One whose
+     * replay was never finished is the first thing it settles, without Swarm. */
+    recovers = async (refusal?: RegExp) => {
+      const id = crypto.randomUUID(),
+        at = Date.now(),
+        postId = `0x${"6".repeat(64)}`,
+        live = {
+          LIVE_HOST_WALLET: web2Owner.address,
+          LIVE_SWARM_NODE_URL: "https://swarm-node.example",
+          LIVE_SWARM_GATEWAY_URL: "https://swarm-gateway.example",
+          LIVE_SWARM_POSTAGE_BATCH_ID: "22".repeat(32),
+          LIVE_SWARM_FEED_PRIVATE_KEY: "11".repeat(32),
+        };
+      await db
+        .prepare(
+          `INSERT INTO live_broadcasts(community_id,broadcast_id,setup_id,account_id,post_id,slug,admission_state,broadcast_json,created_at_ms,updated_at_ms)
+           SELECT ?,?,?,account_id,?,?,'ended',?,?,? FROM media_submissions LIMIT 1`,
+        )
+        .bind(communityId, id, crypto.randomUUID(), postId, `unfinished-${id}`,
+          JSON.stringify({ id, communityId, postId, state: "ended", replayPending: true, replayUntilMs: at - 1_000 }), at, at)
+        .run();
+      const round = communityScheduled({ ...env, ...live });
+      if (refusal) await assert.rejects(round, refusal);
+      else await round.catch(() => undefined);
+      const row = await db.prepare("SELECT broadcast_json FROM live_broadcasts WHERE broadcast_id=?").bind(id).first<{ broadcast_json: string }>();
+      await db.prepare("DELETE FROM live_broadcasts WHERE broadcast_id=?").bind(id).run();
+      return "replayLostAtMs" in (JSON.parse(row!.broadcast_json) as object);
+    },
     refused = (errors: Record<string, string | undefined>) => {
       for (const [name, error] of Object.entries(errors))
         assert.equal(error, "community_authority_unavailable", name);
@@ -173,6 +202,7 @@ test("public pages stay open while the chain is only slow, and nothing else does
     assert.ok((await count()) > 0);
     await assert.rejects(communityTick(env), /community_authority_unavailable/);
     assert.equal(await count(), 0, "old sign-ins are deleted");
+    assert.equal(await recovers(/community_authority_unavailable/), false, "stored broadcasts wait");
   });
 
   // The row and the files are what a start on this server's own storage leaves.
@@ -223,6 +253,7 @@ test("public pages stay open while the chain is only slow, and nothing else does
     restart();
     late += (limit + 60) * 1_000;
     assert.ok((await statuses()).every((status) => status === 503));
+    assert.equal(await recovers(/community_authority_unavailable/), false, "stored broadcasts wait");
     await pass(0);
     assert.deepEqual(await read(), plain);
   });
@@ -254,6 +285,7 @@ test("public pages stay open while the chain is only slow, and nothing else does
     refused(await strict());
     const closed = await practice();
     assert.deepEqual([...closed.statuses, closed.own[0]], [503, 503, 503], "nor does practice go on with the old one");
+    assert.equal(await recovers(/community_(authority_unavailable|configuration_changed)/), false, "stored broadcasts wait");
     f.chain.releaseSafe();
     await f.chain.rpc("anvil_mine", ["0x80", "0x0"]);
     renewPolicy();
@@ -310,6 +342,14 @@ test("public pages stay open while the chain is only slow, and nothing else does
     assert.deepEqual(await jobs(controller), ["authority"]);
     assert.deepEqual(await jobs(owner), []);
     assert.equal((await f.application.fetch("/api/notifications")).status, 401);
+  });
+
+  await t.test("once the safe block is young again, stored broadcasts are looked after", async () => {
+    await pass(20);
+    f.chain.releaseSafe();
+    await f.chain.rpc("anvil_mine", ["0x80", "0x0"]);
+    renewPolicy();
+    assert.equal(await recovers(), true);
   });
 });
 

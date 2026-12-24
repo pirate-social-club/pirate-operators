@@ -3390,8 +3390,7 @@ async function recoverLivePublications(env: CommunityEnv) {
     transport.close();
   }
 }
-/** Study recovery and Study Rewards of a Web2 community. What counts for prizes
- * waits for a young safe block, so it is left out while the chain is slow. */
+/** Study recovery and Study Rewards of a Web2 community. */
 async function maintainWeb2Study(
   env: CommunityEnv,
   deployment: CommunityDeploymentProfile,
@@ -3405,7 +3404,6 @@ async function maintainWeb2Study(
       client:megaethReadClient(undefined,deployment.rpcUrl),profile:publicPostsProfile(deployment),
     },now:ports.now});
     if (
-      !ports.onlySlow?.() &&
       privatePractice.activities.study.kind === "private-v5" &&
       env.STUDY_RUNTIME === "private-v5" &&
       env.STUDY_PRIVATE_V5_PROFILE &&
@@ -3772,40 +3770,36 @@ async function maintainWeb2Rewards(
     ports.now,
   );
 }
-/** What needs no young safe block: this server's own records, for which the
- * community's identity is enough, and the lessons members have begun. `lessons`
- * finds nothing where not even a recent block could be read, and then only they
- * wait. `posting` is the part of the clean-up that uses the owner's
- * permission, and is left out without it. */
-async function maintainOwnRecords(
+/** Deletes what this server no longer keeps. It signs, sends and pays nothing
+ * and takes nothing away that the public still sees, so the community's
+ * identity is enough and no chain is needed. The rest of the work, stored
+ * broadcasts and lessons included, signs or publishes, and waits for fresh
+ * authority. With it, `posting` is the part of the clean-up that uses the
+ * owner's permission, and `then` is what follows the old lessons. */
+async function cleanOwnRecords(
   env: CommunityEnv,
-  deployment: CommunityDeploymentProfile,
+  { directoryProfile: { communityId } }: CommunityDeploymentProfile,
   { now }: Pick<CommunityDependencies, "now">,
   run: ScheduledJobs["run"],
-  lessons: () => Promise<{ config: CommunityConfig; ports: CommunityDependencies } | undefined>,
   posting?: () => Promise<unknown>,
+  then?: () => Promise<unknown[]>,
 ) {
-  const { communityId } = deployment.directoryProfile;
-  return [
-    ...await run("live_posts", () => recoverLivePublications(env)),
-    ...(await Promise.all([
-      run("replay_cleanup", () => cleanupExpiredLiveReplayMedia(env.DB, env.MEDIA, communityId, now)),
-      run("upload_cleanup", async () => {
-        const [sent, uploads] = await Promise.allSettled([
-          posting?.(),
-          cleanupUnfinishedUploads(env.DB, env.MEDIA, communityId, now),
-        ]);
-        if (sent.status === "rejected") throw sent.reason;
-        if (uploads.status === "rejected") throw uploads.reason;
-      }),
-      run("sign_in_cleanup", () => deleteOldSignIns(env.DB, now)),
-      (async () => [
-        ...await run("study_history", () => deleteExpiredStudyHistory(env.DB, communityId, now)),
-        ...await lessons().then((read) =>
-          read ? run("study", () => maintainWeb2Study(env, deployment, read.ports, read.config)) : []),
-      ])(),
-    ])).flat(),
-  ];
+  return (await Promise.all([
+    run("replay_cleanup", () => cleanupExpiredLiveReplayMedia(env.DB, env.MEDIA, communityId, now)),
+    run("upload_cleanup", async () => {
+      const [sent, uploads] = await Promise.allSettled([
+        posting?.(),
+        cleanupUnfinishedUploads(env.DB, env.MEDIA, communityId, now),
+      ]);
+      if (sent.status === "rejected") throw sent.reason;
+      if (uploads.status === "rejected") throw uploads.reason;
+    }),
+    run("sign_in_cleanup", () => deleteOldSignIns(env.DB, now)),
+    (async () => [
+      ...await run("study_history", () => deleteExpiredStudyHistory(env.DB, communityId, now)),
+      ...(await then?.()) ?? [],
+    ])(),
+  ])).flat();
 }
 /** Each part stands alone: what fails or waits in one holds up no other. */
 async function maintainWeb2Community(
@@ -3850,19 +3844,24 @@ async function maintainWeb2Community(
       const runtime = await web2DanceRuntime(env, deployment, ports, config, provided).catch(() => null);
       await runtime?.requireSpace();
     }, () => ({ quick: 0, longestMs: 60_000 })),
-    run("posts", async () => recoverCommunityJobs(env.DB, env.JOBS, ports.now?.(), installedPermissionValid(
-      env.OWNER_GRANT_JSON, env.OWNER_AUTHORIZATION_JSON, ports.now?.() ?? Date.now()))),
-    maintainOwnRecords(env, deployment, ports, run, async () => ({ config, ports }), async () => {
-      const runtime = () => ports.releaseRuntime?.(config) ??
-        firstSongRuntime(env, config, freshAuthority(ports, deployment), deployment);
-      const [files, cancels] = await Promise.allSettled([
-        removeEarlyPins(env.DB, () => firstSongRuntime(env, config, freshAuthority(ports, deployment), deployment).release, ports.now?.()),
-        cancelEndedSongs(env.DB, runtime, config, ports.now?.()),
-      ]);
-      if (cancels.status === "rejected") throw cancels.reason;
-      if (files.status === "rejected") throw files.reason;
-    }),
-    run("karaoke", () => alignWeb2Karaoke(env, deployment, ports, config)),
+    (async () => [
+      ...await run("posts", async () => recoverCommunityJobs(env.DB, env.JOBS, ports.now?.(), installedPermissionValid(
+        env.OWNER_GRANT_JSON, env.OWNER_AUTHORIZATION_JSON, ports.now?.() ?? Date.now()))),
+      ...await run("live_posts", () => recoverLivePublications(env)),
+      ...await cleanOwnRecords(env, deployment, ports, run, async () => {
+        const runtime = () => ports.releaseRuntime?.(config) ??
+          firstSongRuntime(env, config, freshAuthority(ports, deployment), deployment);
+        const [files, cancels] = await Promise.allSettled([
+          removeEarlyPins(env.DB, () => firstSongRuntime(env, config, freshAuthority(ports, deployment), deployment).release, ports.now?.()),
+          cancelEndedSongs(env.DB, runtime, config, ports.now?.()),
+        ]);
+        if (cancels.status === "rejected") throw cancels.reason;
+        if (files.status === "rejected") throw files.reason;
+      }, async () => (await Promise.all([
+        run("study", () => maintainWeb2Study(env, deployment, ports, config)),
+        run("karaoke", () => alignWeb2Karaoke(env, deployment, ports, config)),
+      ])).flat()),
+    ])(),
   ]);
   report([
     ...parts.flat(),
@@ -3894,28 +3893,17 @@ export async function communityScheduled(
       if (errors.length) throw errors[0];
     };
     const ports = provided??dependencies(env);
-    const readWith = async (from: CommunityDependencies) => {
-      const read = await freshAuthority(from,deployment)();
+    let config: CommunityConfig | undefined;
+    // Nothing that signs, posts, pays or decides starts without fresh
+    // authority, so this one is asked for again at once and for longer, and on
+    // every tick after that.
+    const authority = await run("authority", async () => {
+      const read = await freshAuthority(ports,deployment)();
       insist(read.schema === "pirate.community-config/4" && read.communityId === deployment.directoryProfile.communityId &&
         read.app.origin === deployment.origin, "community_configuration_changed", 503);
-      return read;
-    };
-    let config: CommunityConfig | undefined;
-    // Nothing that posts, pays or decides starts without fresh authority, so
-    // this one is asked for again at once and for longer, and on every tick
-    // after that.
-    const authority = await run("authority", async () => { config = await readWith(ports); }, () => urgent, 0);
-    if (!config)
-      return report([
-        ...authority,
-        ...await maintainOwnRecords(env, deployment, ports, run, async () => {
-          if (provided) return undefined;
-          const practice = dependencies(env, undefined, "settled", async () => true);
-          // Why it cannot be read is told by the job above.
-          const read = await readWith(practice).catch(() => undefined);
-          return read && { config: read, ports: practice };
-        }),
-      ]);
+      config = read;
+    }, () => urgent, 0);
+    if (!config) return report([...authority, ...await cleanOwnRecords(env, deployment, ports, run)]);
     await maintainWeb2Community(env, deployment, ports, config, provided, run, report);
     return;
   }

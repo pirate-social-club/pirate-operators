@@ -75,6 +75,7 @@ These are supporting design inputs, not deployed service commitments.
 These are left for after launch.
 
 - The community owner cannot remove a member's profile picture until the chain confirms again. Songs and clips can be removed.
+- A broadcast its host has abandoned stays live, shown as interrupted, until the chain confirms again: only then does the scheduler end it.
 - A check of the public page that began before a configuration changed can put the old answer back, for at most 90 seconds from its start.
 - The files of a clip removed meanwhile stay pinned on IPFS until the chain confirms again. This site stops showing it at once.
 

@@ -229,6 +229,7 @@ export function DanceProductionPage(props: {
   };
   const load = () => {
     if (route.kind === "song" || route.kind === "queue") return;
+    clearTimeout(again);
     setProblem("");
     if (route.kind === "post") {
       void props.producer.songKeyForPost(route.postId, request.signal).then(key => {
