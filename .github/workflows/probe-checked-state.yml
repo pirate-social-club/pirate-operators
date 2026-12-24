@@ -1,0 +1,74 @@
+name: probe-checked-state
+on:
+  push:
+    branches: [probe/checked-state-20261224]
+permissions:
+  contents: read
+jobs:
+  rounds:
+    strategy:
+      fail-fast: false
+      matrix:
+        rev: [312369b3, dea03534, eaefc9c2]
+        load: [rest, busy]
+    name: ${{ matrix.rev }} ${{ matrix.load }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: |
+          cp .github/checked-state-rounds.py "$RUNNER_TEMP/rounds.py"
+          git checkout -q ${{ matrix.rev }}
+          python3 "$RUNNER_TEMP/rounds.py" test/public-checked-state.test.ts
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+      - uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.9.0
+      - run: |
+          npm ci --ignore-scripts
+          forge build
+          sudo apt-get update -q
+          sudo apt-get install -qy ffmpeg
+      - env:
+          ROUNDS: "20"
+        run: |
+          if [ "${{ matrix.load }}" = busy ]; then
+            for i in $(seq $(( $(nproc) * 2 ))); do (while :; do :; done) & done
+            trap 'kill $(jobs -p)' EXIT
+          fi
+          node --test --test-reporter=spec test/public-checked-state.test.ts
+  repaired:
+    strategy:
+      fail-fast: false
+      matrix:
+        load: [rest, busy]
+    name: repaired file ${{ matrix.load }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+      - uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.9.0
+      - run: |
+          npm ci --ignore-scripts
+          forge build
+          npx tsc --noEmit -p tsconfig.json > types.txt || true
+          ! grep -E "^(services|test|packages)" types.txt
+          sudo apt-get update -q
+          sudo apt-get install -qy ffmpeg
+      - run: |
+          if [ "${{ matrix.load }}" = busy ]; then
+            for i in $(seq $(( $(nproc) * 2 ))); do (while :; do :; done) & done
+            trap 'kill $(jobs -p)' EXIT
+          fi
+          for i in 1 2 3; do node --test --test-reporter=spec test/public-checked-state.test.ts; done
