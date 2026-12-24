@@ -496,6 +496,7 @@ The names page replaces the first two fields below. Use a field only if the admi
 | `ensName` | One ENS name, such as `your-name.eth`, that opens a page for listening. You need control of it in the ENS app. You can change it until setup shows the review. See [ENS name](#ens-name) |
 | `ensKey` | Only if the name already points to `ipns://<key>`. `{ "label": "<its name in Filebase>", "ipns": "<key>" }` keeps that key |
 | `ensRpcUrl` | An HTTPS address for Ethereum. The default is `https://ethereum-rpc.publicnode.com`, a public service of Allnodes. Change it if you want another provider |
+| `reportUrl` | The `https` address of a page where visitors report a post, on a domain name and without `?` or `#`. Ask the community owner for it. Without it the site shows no Report. You can change it until setup shows the review. Once the owner has signed the plan it is fixed: no upgrade can add, change or remove it. So name a page that the owner controls and can keep at that address |
 
 ### ENS name
 

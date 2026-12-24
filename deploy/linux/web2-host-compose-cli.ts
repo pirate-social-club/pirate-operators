@@ -98,6 +98,7 @@ async function compose(request: ComposeRequest) {
     communityId: identities.communityId, addresses: identities.addresses,
     ...(facts.drawing ? { drawingWallet: facts.drawing.drawingWallet } : {}),
     ...(files.ensMirror ? { ensMirror: files.ensMirror } : {}),
+    ...(facts.reportUrl ? { reportUrl: facts.reportUrl } : {}),
     ...(facts.redirect ? { hnsRecords: redirectRecords(facts.redirect, facts.serverIpv4) } : {}),
     sourceHead: bootstrap.sourceHead, artifactDigest: bootstrap.artifactDigest, imageId: bootstrap.imageId,
     issuerDigest: request.issuer.issuerDigest, registrar: files.agent.registrationAuthority.registrar,

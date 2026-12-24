@@ -3,7 +3,7 @@
 // and offers Stop. There is no review step.
 
 import type { JSX } from "@solidjs/web";
-import { createSignal, Show } from "solid-js";
+import { createMemo, createSignal, Show } from "solid-js";
 
 import {
   Button,
@@ -17,17 +17,21 @@ import { PostPage } from "../post-page.tsx";
 import { SongStep, type CommunityReleaseUI } from "./song-step.tsx";
 import {
   SONG_FAILED_HEADING,
+  SONG_NOT_POSTED,
+  SONG_NOT_UPLOADED,
   SONG_ON_HOLD_HEADING,
   SONG_POSTED_HEADING,
   SONG_POSTED_TEXT,
   SONG_REPLY_LOST_TEXT,
   SONG_UNCONFIRMED_HEADING,
   SONG_UNKNOWN_END_TEXT,
+  uploadFailedCatalog,
 } from "../reference/src/features/posts/song-submission/song-failure.ts";
 import {
   SONG_PUBLISHING_TEXT,
   UPLOAD_CHECK_PROCESSING_TEXT,
 } from "../reference/src/features/posts/song-submission/pending-songs.tsx";
+import { liveStatusLocale, liveStatusLocaleAttrs } from "../../live-status-locale.ts";
 import { SongState, SongStateFrame } from "../reference/src/features/posts/song-submission/posted-song.tsx";
 import { createPostComposerController } from "../reference/src/features/posts/post-composer/controller.ts";
 import { defaultComposerCopy } from "../reference/src/features/posts/post-composer/copy.ts";
@@ -37,7 +41,7 @@ import { createPhoneLayout } from "../reference/src/features/shell/composing-sur
 /** A song saved in this browser, as the form's footer needs to know it. */
 export type SavedSong =
   /** Never sent for publishing: it can be posted, or edited. */
-  | { readonly kind: "unposted"; readonly startAgain: () => void }
+  | { readonly kind: "unposted"; /** The last try to post it failed. */ readonly failed: boolean; readonly startAgain: () => void }
   /** The publish request may have arrived and no job is known: the same request is sent again. */
   | { readonly kind: "unconfirmed" }
   /** On the chain and not listed yet: it is not posted again. */
@@ -125,6 +129,45 @@ export function CommunitySongComposer(props: CommunitySongComposerProps) {
       {label}
     </Button>
   );
+  /** What a failed upload says under its heading. A saved song that nobody has
+   * tried to post again is still the form. */
+  const uploadFailed = createMemo(() => {
+    const error = props.submit?.error;
+    if (props.saved?.kind !== "unposted" || !props.saved.failed || !error || props.submit?.loading === true || props.release.issue())
+      return undefined;
+    return error === SONG_NOT_UPLOADED || error === SONG_NOT_POSTED ? uploadFailedCatalog().kept : error;
+  });
+  /** The page of a failed upload. Its buttons stay the same ones while it is up. */
+  const notUploaded = (reason: () => string) => {
+    const words = uploadFailedCatalog(), attrs = liveStatusLocaleAttrs(liveStatusLocale());
+    return (
+      <SongStateFrame
+        wholePage
+        closeLabel="Close composer"
+        onClose={() => props.onClose?.()}
+        action={
+          <div class="flex flex-col gap-2 md:flex-row-reverse md:gap-3">
+            <Button {...attrs} class="w-full md:w-40" disabled={!props.release.authorized() || props.submit?.disabled === true} onClick={() => props.submit?.onSubmit?.()} size="lg">
+              {words.retry}
+            </Button>
+            <Button
+              {...attrs}
+              class="w-full md:w-40"
+              onClick={() => {
+                if (props.saved?.kind === "unposted") props.saved.startAgain();
+              }}
+              size="lg"
+              variant="outline"
+            >
+              {words.edit}
+            </Button>
+          </div>
+        }
+      >
+        <SongState mark="failed" title={words.title} detail={reason()} />
+      </SongStateFrame>
+    );
+  };
   /** A song that was sent has a screen of its own in place of the form. */
   const settled = () => {
     const saved = props.saved;
@@ -247,7 +290,14 @@ export function CommunitySongComposer(props: CommunitySongComposerProps) {
     </Show>
   );
   return (
-    <Show when={!uploading() && settled()} fallback={<Show when={uploading()} fallback={form()}>{sending()}</Show>}>
+    <Show
+      when={!uploading() && settled()}
+      fallback={
+        <Show when={uploading()} fallback={<Show when={uploadFailed()} fallback={form()}>{notUploaded}</Show>}>
+          {sending()}
+        </Show>
+      }
+    >
       {(state) => (
         <SongStateFrame closeLabel="Close composer" onClose={() => props.onClose?.()} action={state().action}>
           <SongState mark={state().mark} title={state().title} detail={state().detail} />
