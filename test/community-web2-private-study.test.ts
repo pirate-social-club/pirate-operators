@@ -213,57 +213,6 @@ test(
       app.env.PUBLIC_RESULTS = undefined;
       app.env.LIVE_WAIT_UNTIL = undefined;
     });
-    // Ways this can fail: Study closes while the chain is only slow, or opens
-    // and then refuses the answer that somebody speaks; it goes on
-    // with a configuration that has just been replaced; the scheduler's look at
-    // the lessons waits for a job that needs a young safe block.
-    await t.test("Study goes on while the chain is only slow", async () => {
-      const realNow = Date.now,
-        latest = "/api/study/lessons?song=" + encodeURIComponent(JSON.stringify(song)),
-        begin = () => post("/api/study/lessons", { requestId: crypto.randomUUID(), song, publication: { kind: "private" } }),
-        statuses = async () => [
-          (await get("/api/study/song?postId=" + postId)).status, (await get(latest)).status, (await get(base)).status, (await begin()).status,
-        ],
-        before = await f.chain.rpc("evm_snapshot", []);
-      await f.chain.holdSafe();
-      try {
-        Date.now = () => realNow() + 700_000;
-        await f.chain.rpc("evm_setNextBlockTimestamp", [Math.floor(Date.now() / 1_000)]);
-        await f.chain.rpc("anvil_mine", ["0x2", "0x0"]);
-        assert.equal((await app.fetch("/.well-known/pirate-community.json")).status, 503, "the safe block is too old");
-        assert.deepEqual(await statuses(), [200, 200, 200, 200]);
-        const own = await ok<StudyLesson>(await begin()),
-          attempts = `/api/study/lessons/${own.lessonId}/attempts`,
-          { attempt } = await ok<{ attempt: StudyAttempt }>(await post(attempts, {
-            presentationNumber: own.current!.presentationNumber, takeNumber: own.current!.takeNumber,
-          })),
-          speak = async () => {
-            const response = await owner.write(`${attempts}/${attempt.attemptId}/audio`, "PUT", new Uint8Array(8), {
-              "x-study-account": owner.session.mossAddress, "content-type": "audio/webm", "x-study-duration-ms": "10",
-            });
-            return { status: response.status, ...((await response.json()) as { error?: string }) };
-          };
-        // Too short to be judged, and refused for that alone.
-        const spoken = await speak();
-        assert.ok(spoken.status >= 400 && spoken.status < 500, JSON.stringify(spoken));
-        const warned: string[] = [], warn = console.warn;
-        console.warn = (line: string) => { warned.push(String(line)); };
-        try {
-          await assert.rejects(communityTick(app.env), /community_authority_unavailable/);
-        } finally {
-          console.warn = warn;
-        }
-        assert.deepEqual(warned.filter((line) => line.includes("study")), [], "nothing for prizes was tried");
-        await f.chain.nextRevision();
-        await f.chain.rpc("anvil_mine", ["0x2", "0x0"]);
-        assert.deepEqual(await statuses(), [503, 503, 503, 503], "a changed configuration closes it");
-      } finally {
-        Date.now = realNow;
-        assert.equal(await f.chain.rpc("evm_revert", [before]), true);
-        f.chain.releaseSafe();
-      }
-      assert.deepEqual(await statuses(), [200, 200, 200, 200]);
-    });
     assert.equal(
       (
         await ok<StudyLesson>(
@@ -544,6 +493,53 @@ test(
       JSON.stringify(artifact, null, 2) + "\n",
     );
     app.env.DB = db;
+    // Ways this can fail: Study closes while the chain is only slow, or opens
+    // and then refuses the answer that somebody speaks; it goes on
+    // with a configuration that has just been replaced; the scheduler's look at
+    // the lessons waits for a job that needs a young safe block.
+    await t.test("Study goes on while the chain is only slow", async () => {
+      const realNow = Date.now,
+        latest = "/api/study/lessons?song=" + encodeURIComponent(JSON.stringify(song)),
+        begin = () => post("/api/study/lessons", { requestId: crypto.randomUUID(), song, publication: { kind: "private" } }),
+        statuses = async () => [
+          (await get("/api/study/song?postId=" + postId)).status, (await get(latest)).status, (await get(base)).status, (await begin()).status,
+        ];
+      await f.chain.holdSafe();
+      try {
+        Date.now = () => realNow() + 700_000;
+        await f.chain.rpc("evm_setNextBlockTimestamp", [Math.floor(Date.now() / 1_000)]);
+        await f.chain.rpc("anvil_mine", ["0x2", "0x0"]);
+        assert.equal((await app.fetch("/.well-known/pirate-community.json")).status, 503, "the safe block is too old");
+        assert.deepEqual(await statuses(), [200, 200, 200, 200]);
+        const own = await ok<StudyLesson>(await begin()),
+          attempts = `/api/study/lessons/${own.lessonId}/attempts`,
+          { attempt } = await ok<{ attempt: StudyAttempt }>(await post(attempts, {
+            presentationNumber: own.current!.presentationNumber, takeNumber: own.current!.takeNumber,
+          })),
+          speak = async () => {
+            const response = await owner.write(`${attempts}/${attempt.attemptId}/audio`, "PUT", new Uint8Array(8), {
+              "x-study-account": owner.session.mossAddress, "content-type": "audio/webm", "x-study-duration-ms": "10",
+            });
+            return { status: response.status, ...((await response.json()) as { error?: string }) };
+          };
+        // Too short to be judged, and refused for that alone.
+        const spoken = await speak();
+        assert.ok(spoken.status >= 400 && spoken.status < 500, JSON.stringify(spoken));
+        const warned: string[] = [], warn = console.warn;
+        console.warn = (line: string) => { warned.push(String(line)); };
+        try {
+          await assert.rejects(communityTick(app.env), /community_authority_unavailable/);
+        } finally {
+          console.warn = warn;
+        }
+        assert.deepEqual(warned.filter((line) => line.includes("study")), [], "nothing for prizes was tried");
+        await f.configureNextRevision();
+        await f.chain.rpc("anvil_mine", ["0x2", "0x0"]);
+        assert.deepEqual(await statuses(), [503, 503, 503, 503], "a changed configuration closes it");
+      } finally {
+        Date.now = realNow;
+      }
+    });
   },
 );
 

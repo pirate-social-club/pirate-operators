@@ -124,8 +124,8 @@ const RECORDING = /^\/api\/media\/([a-f0-9-]{36})(?:\/(?:upload|playback|retry))
 /** What the request for a recording says, read from a copy of it. It is read at
  * once and never waits for the other copy: a body given up in one of two copies
  * ends only when the other is given up too. */
-async function intentOf(copy: Request): Promise<unknown> {
-  const reader = copy.body?.getReader(),
+async function intentOf(copy: ReadableStream<Uint8Array> | null): Promise<unknown> {
+  const reader = copy?.getReader(),
     decoder = new TextDecoder();
   let text = "",
     total = 0;
@@ -154,7 +154,7 @@ export function practising(request: Request, db: D1Database, communityId: string
     // The setup asks whether the site is complete, posting included.
     setup = request.headers.has("X-Pirate-Setup-Nonce"),
     reserving = method === "POST" && pathname === "/api/media"
-      ? intentOf(request.clone()).catch(() => null)
+      ? intentOf(request.clone().body).catch(() => null)
       : undefined;
   let answer: Promise<boolean> | undefined;
   const ask = async () => {
