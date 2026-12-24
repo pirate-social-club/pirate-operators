@@ -1460,6 +1460,48 @@ for (const [screen, viewport] of Object.entries(screens)) {
       await page.screenshot({ path: test.info().outputPath(`use-song-start-${screen}.png`) });
     });
 
+    test("a song in an open draw says so on its video, its card and its row, for a member", async ({ page }) => {
+      let answer!: () => void;
+      const read = new Promise<void>((done) => { answer = done; });
+      const offer = {
+        offerId: "draw", postId: SONGS[0]!.postId, drawingId: "1", ticketCount: 0, mode: "quicknet-6343",
+        chance: { numerator: "1", denominator: "2" }, opensAt: Date.now() - 60_000, cutoffAt: Date.now() + 86_400_000,
+      };
+      await page.route("**/api/rewards/offers", async (route) => {
+        await read;
+        await route.fulfill({ json: { practiceOnly: true, offers: [
+          offer,
+          { ...offer, offerId: "over", postId: SONGS[1]!.postId, cutoffAt: Date.now() - 1_000 },
+        ] } });
+      });
+      const capabilities = { publicVideo: true, rewards: true, learningServiceMode: "internal" };
+      await using site = await home({ signedIn: true, capabilities });
+      await page.goto(site.origin);
+      // The video plays without this answer.
+      await plays(page, 1).toBe(true);
+      const pill = (n: number) => post(page, n).locator("[data-feed-rewards]");
+      await expect(pill(1)).toHaveCount(0);
+      answer();
+      await expect(pill(1)).toHaveText("Lottery");
+      await expect(pill(2)).toHaveCount(0);
+      await page.screenshot({ path: test.info().outputPath(`feed-rewards-${screen}.png`) });
+      await pill(1).click();
+      await expect.poll(() => new URL(page.url()).hash).toBe(`#song-${SONGS[0]!.postId}`);
+      await expect(page.getByRole("button", { name: "Rewards, 1 activity" })).toBeVisible();
+
+      await go(page, "#/community");
+      const gift = page.getByRole("link", { name: "Rewards, 1 activity" });
+      await expect(gift).toHaveCount(1);
+      await expect(gift).toHaveAttribute("href", `/#song-${SONGS[0]!.postId}`);
+      await gift.scrollIntoViewIfNeeded();
+      await page.screenshot({ path: test.info().outputPath(`community-rewards-${screen}.png`) });
+
+      await go(page, "#/songs");
+      await page.getByRole("button", { name: new RegExp(SONGS[0]!.title) }).click();
+      await expect(page.getByRole("dialog").getByText("Lottery", { exact: true })).toBeInViewport({ ratio: 1 });
+      await page.screenshot({ path: test.info().outputPath(`your-songs-rewards-${screen}.png`), animations: "disabled" });
+    });
+
     test("the controller's own community says Owner", async ({ page }) => {
       const wallet = `0x${"9".repeat(40)}`;
       await using site = await home({

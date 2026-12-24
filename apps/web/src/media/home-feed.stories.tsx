@@ -25,7 +25,7 @@ const videos: MediaFeedItem[] = [
 const authors: FeedAuthor[] = [{ handle: "wavemaker", open: fn() }, { handle: "harbor.8s28" }];
 const activities: FeedActivity[] = [
   { id: "study", label: "Study", open: fn() },
-  { id: "karaoke", label: "Karaoke", open: fn() },
+  { id: "karaoke", label: "Karaoke", open: fn(), rewards: [{ label: "Lottery" }] },
   { id: "dance", label: "Dance", open: fn() },
 ];
 const answering = (items: MediaFeedItem[]): Pick<MediaClient, "feed"> => ({
