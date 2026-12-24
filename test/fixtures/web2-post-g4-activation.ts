@@ -88,7 +88,7 @@ export async function waitForUpstreamOrSurfaceStartupCode(
  * and an ordinary gen-1 container restart advancing StartedAt past t2. */
 export async function setupDualActivePostG4Gen1(
   f: Awaited<ReturnType<typeof createDisposableInstallationFixture>>,
-  options: { lowFeeQuote?: boolean } = {},
+  options: { lowFeeQuote?: boolean; speechDailyUnits?: number } = {},
 ) {
   const controller = f.hosted.accounts.controller;
   const operatorKey = ("0x" + "4".padStart(64, "0")) as Hex;
@@ -272,6 +272,7 @@ export async function setupDualActivePostG4Gen1(
     bootstrapArtifactDigest: gen2BootstrapBody.artifactDigest,
     preassignedCommunityKey: f.input.profile.communityKey,
     privatePracticeTemplate: structuredClone(template),
+    ...(options.speechDailyUnits === undefined ? {} : { speechDailyUnits: options.speechDailyUnits }),
   };
   const priorPolicy = signRecord(priorPolicyBody, f.trust, f.signingKey);
   const successorPolicy = signRecord(successorPolicyBody, f.trust, f.signingKey);

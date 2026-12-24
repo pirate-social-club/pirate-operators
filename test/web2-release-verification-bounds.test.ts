@@ -40,6 +40,7 @@ import type { InstalledContainer } from "../deploy/linux/local-target-controller
 import type { PublicIngress } from "../deploy/linux/public-ingress.ts";
 import { runWeb2Native, type Web2LaunchConfiguration } from "../deploy/linux/web2-launch.ts";
 import { createWeb2Installation } from "../deploy/linux/web2-local-installation.ts";
+import { createWeb2BootstrapInstallation } from "../deploy/linux/web2-service.ts";
 import {
   createWeb2RuntimeBinder,
   web2TargetDigest,
@@ -1468,19 +1469,20 @@ fi
     const capture = captureVerificationEvents();
     t.after(capture.restore);
 
+    const bindingInputs: Parameters<typeof createWeb2BootstrapInstallation>[0] = {
+      bootstrap: f.bootstrapRecord,
+      trust: f.trust,
+      policy: f.sign(policy),
+      lease,
+      chain,
+      now: () => Date.now(),
+      signRelease: async (body) => f.sign(body),
+      signApplicationRelease: async (body) => f.sign(body),
+      signAdmission: async (body) => f.sign(body),
+      signProfile: async (body) => f.sign(body),
+    };
     const binder = await createWeb2RuntimeBinder(
-      {
-        bootstrap: f.bootstrapRecord,
-        trust: f.trust,
-        policy: f.sign(policy),
-        lease,
-        chain,
-        now: () => Date.now(),
-        signRelease: async (body) => f.sign(body),
-        signApplicationRelease: async (body) => f.sign(body),
-        signAdmission: async (body) => f.sign(body),
-        signProfile: async (body) => f.sign(body),
-      },
+      bindingInputs,
       wizardDir,
     );
     assert.equal(capture.count(), 1, "binder creation performs 1 initial scan");
@@ -1644,5 +1646,45 @@ fi
       /complete_release_bytes_changed/,
     );
     assert.equal(capture.count(), 1, "tampered service.apply() must perform 1 fresh scan");
+
+    // 9. The running service behind the page. It polls the status while it
+    // waits. That could read every file again each time, or the exception for
+    // it could reach an effect, or a service without a start check could read
+    // nothing at all.
+    await service.shutdownService();
+    await f.tamperFile("wizard/index.html", "// INERT FIXTURE: wizard/index.html\n");
+    const open = async (scope?: ReturnType<typeof createInstalledArtifactVerificationScope>) => {
+      const opened = await createWeb2BootstrapInstallation(bindingInputs, wizardDir, undefined, scope);
+      t.after(() => opened.shutdownService().catch(() => {}));
+      await opened.resumeOriginal(scope);
+      return opened;
+    };
+    capture.reset();
+    const started = await open(createInstalledArtifactVerificationScope());
+    assert.equal(capture.count(), 1, "the start reads the release once");
+    capture.reset();
+    // The new ingress drops its first connections. The page asks again.
+    const polls: string[] = [];
+    while (polls.length < 6 && polls.at(-1) !== "running")
+      polls.push((await started.port.status(selection)).state);
+    assert.equal(polls.at(-1), "running");
+    assert(polls.length > 1);
+    assert.equal(capture.count(), 0, "observing compares with the check of the start");
+    assert.equal((await started.port.apply(selection)).state, "running");
+    assert.equal(capture.count(), 1, "apply keeps its own full check");
+    await f.tamperFile("wizard/index.html", "TAMPERED_AFTER_START\n");
+    capture.reset();
+    await assert.rejects(started.port.status(selection), /complete_release_bytes_changed/);
+    assert.equal(capture.count(), 1, "a moved file makes observing read the release");
+    capture.reset();
+    await assert.rejects(started.port.apply(selection), /complete_release_bytes_changed/);
+    assert.equal(capture.count(), 1);
+    await started.shutdownService();
+
+    await f.tamperFile("wizard/index.html", "// INERT FIXTURE: wizard/index.html\n");
+    const unchecked = await open();
+    capture.reset();
+    await unchecked.port.status(selection);
+    assert.equal(capture.count(), 1, "without a start check, observing reads the release");
   },
 );

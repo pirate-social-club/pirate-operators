@@ -97,11 +97,17 @@ export async function dispatch(ctx: Context, records: Records) {
     log.compare("deployment", "pinned+intent+clock", bootstrap(commitment, planDigest, stamp), "bootstrap", raw);
     return { log, stamp, commitment, planDigest, approval: hashJson(parseBootstrapPlan(raw)) };
   };
-  await step("inventory-to-dispatch", "recover", async recovering => {
+  /** An intent of older tools has no marker, so it counts as created. */
+  const mayHaveCreated = async () => {
     const files = await readdir(stateDir);
-    // The deployment saves its intent before it creates anything. Without that
-    // file nothing was deployed, whatever else is here, and it begins again.
-    if (files.includes("deploy-intent.json")) {
+    if (!files.includes("deploy-intent.json")) return false;
+    const intent = await read(state("deploy-intent"));
+    return intent.phase !== "dispatching" || intent.marksCreation !== true || files.includes("creation-began.json");
+  };
+  await step("inventory-to-dispatch", "recover", async recovering => {
+    // The deployment saves its intent, and then a marker directly before it creates
+    // anything. Without them nothing was created, and it begins again.
+    if (await mayHaveCreated()) {
       check(recovering);
       const { commitment, planDigest, approval } = await verify();
       const sent = await read(claim);
@@ -111,9 +117,13 @@ export async function dispatch(ctx: Context, records: Records) {
     }
     // Everything is kept, in the folder of the next attempt. A power cut can also
     // leave files that never got their name.
-    check(files.every(name => ["catalog-custody.json", "installation.json", "bootstrap-dispatch.json", "bootstrap-outcome.json"].includes(name) ||
-      name.startsWith(".unfinished-") || /^deploy-intent\.json\.\d+\.\d+\.tmp$/.test(name)));
-    if (files.includes("bootstrap-dispatch.json")) {
+    const movable = async () => {
+      const files = await readdir(stateDir);
+      check(files.every(name => ["catalog-custody.json", "installation.json", "bootstrap-dispatch.json", "bootstrap-outcome.json", "deploy-intent.json"].includes(name) ||
+        name.startsWith(".unfinished-") || /^deploy-intent\.json\.\d+\.\d+\.tmp$/.test(name)));
+      return files;
+    };
+    if ((await movable()).includes("bootstrap-dispatch.json")) {
       check(recovering);
       io.notice("The last deployment stopped before it created anything. It begins again, with new captures.");
     }
@@ -128,8 +138,9 @@ export async function dispatch(ctx: Context, records: Records) {
         // A deployment that outlived its program holds this lock. Later it finds
         // other files than it was started with, and refuses.
         await withInstallationState(stateDir, async () => {
-          check(!(await readdir(stateDir)).includes("deploy-intent.json"));
-          for (const name of files) await rename(join(stateDir, name), join(attempt, "previous-" + name));
+          check(!await mayHaveCreated());
+          // Read again: that deployment may have added files until now.
+          for (const name of await movable()) await rename(join(stateDir, name), join(attempt, "previous-" + name));
         });
         for (const name of ["capture-time", "config", "inventory", "candidate", "initial", "empty", "bootstrap"])
           if (existing.includes(name + ".json")) await rename(path(name), join(attempt, "previous-" + name + ".json"));

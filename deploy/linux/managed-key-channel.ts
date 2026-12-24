@@ -354,6 +354,7 @@ export async function startManagedKeyAgent(input:{
             requireLiveGraph(policy,body.graph as NativeGraph);
           }else{
             assert(!Object.hasOwn(graph!,"maintenancePredecessorConfiguration"),"web2_maintenance_policy_required");
+            assert(!Object.hasOwn(graph!,"speechDailyUnits"),"web2_speech_units_policy_required");
             validateMaintenanceGraph(body.graph as NativeGraph);
             assertNoDirectLiveGraphBindings(body.graph as NativeGraph);
           }

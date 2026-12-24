@@ -109,6 +109,7 @@ export class CommunityPrivateDance {
      * runtime needs none: it admits every signed-in account (no join gate) with
      * no per-member grant. Other runtimes stay undecided without an override. */
     video?: CommunityMediaPorts["video"];
+    room?: CommunityMediaPorts["room"];
     publicPosting?: CommunityMediaPorts["publicPosting"];
     onRoutineReady?: CommunityMediaPorts["onRoutineReady"];
     enqueue(job: PrivateMediaJob, options?: { delaySeconds: number }): Promise<void>;
@@ -165,6 +166,7 @@ export class CommunityPrivateDance {
         return fence;
       },
       video: input.video,
+      room: input.room,
       publicPosting:
         input.publicPosting ??
         (input.privateV2
@@ -375,6 +377,10 @@ export class CommunityPrivateDance {
     await finishPublicRemovals(this.media);
     await this.current?.();
   }
+  /** Fails while uploads are refused for want of space. */
+  requireSpace() {
+    return this.media.requireSpace();
+  }
   async tick() {
     await this.current?.();
     const previous = await this.db
@@ -528,7 +534,7 @@ export function createPublicDanceRuntime(input: {
 export function createPrivatePracticeDance(input:{db:D1Database;bucket:R2Bucket;config:CommunityConfig;reads:PublicReadPorts;
   policy:DancePrivatePolicyV2;referenceAccess?:DanceReferenceAccess;renderer:Pick<Fetcher,"fetch">;
   song?:CommunityMediaPorts["song"];songByPostId?:CommunityMediaPorts["songByPostId"];
-  video?:CommunityMediaPorts["video"];
+  video?:CommunityMediaPorts["video"];room?:CommunityMediaPorts["room"];
   publicPosting?:CommunityMediaPorts["publicPosting"];currentConfiguration?:()=>Promise<CommunityConfig>;
   operator?:(actor:DancePrivateActor)=>Promise<{allowed:boolean;fences:readonly import("../packages/dance/contracts.ts").DanceFence[]}>;
   verdictPublisher?:DancePrivateVerdictPublisher;
@@ -546,7 +552,7 @@ export function createPrivatePracticeDance(input:{db:D1Database;bucket:R2Bucket;
     privateV2:catalogue,source3,current:input.current,active:actor=>catalogue.active(actor),
     song:input.song ?? ((key,revision)=>catalogue.publishedSong(key,revision)),songByPostId:input.songByPostId,
     reservation:(actor,intent,song)=>source3.reservation(actor,intent,song),preview:(actor,media)=>source3.preview(actor,media),
-    video:input.video,publicPosting:input.publicPosting,verdictPublisher:input.verdictPublisher,
+    video:input.video,room:input.room,publicPosting:input.publicPosting,verdictPublisher:input.verdictPublisher,
     allowLocalSimulatedVerdictPublisher:input.allowLocalSimulatedVerdictPublisher,
     onRoutineReady:async media=>{
       await input.current?.();

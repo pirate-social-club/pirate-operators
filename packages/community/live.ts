@@ -78,7 +78,11 @@ export interface LiveBroadcastView {
 export type PublicLiveBroadcastView = Pick<LiveBroadcastView,
   "schema" | "communityId" | "postId" | "slug" | "postPath" | "title" |
   "state" | "interrupted" | "replayPending" | "endReason" | "startedAtMs" | "endedAtMs" | "replayUntilMs" | "playlistPath"
-> & { readonly reportUrl?: string };
+> & {
+  readonly reportUrl?: string;
+  /** The host turned the microphone off, so the silence is meant. */
+  readonly micOff?: true;
+};
 export interface LiveGoLiveResponse {
   readonly setup: LiveSetupView;
   readonly broadcast: LiveBroadcastView;

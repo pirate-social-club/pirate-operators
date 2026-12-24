@@ -249,8 +249,8 @@ export const SETUP: Step[] = [
   ["before-delivery", { windowLeftOpen: true, enrollmentClosed: true }],
   ["pair-again", CODE],
   ["before-publishing", { deliveryRecorded: true, agentStartedFirst: true, termsCompared: true }],
-  ["before-activation", { attachPassed: true, healthPassed: true, batchCompared: true }],
-  ["setup-finished", { setupFinished: true, walletWindowsClosed: true }],
+  ["before-activation", { batchCompared: true }],
+  ["setup-finished", { setupFinished: true, walletWindowsClosed: true, attachPassed: true, healthPassed: true }],
 ];
 export const SITE_READY: Step = ["confirm-top-up", { publisherFunded: true, siteStarted: true }];
 export const SIGNED_IN: Step = ["signed-in", { ownerSignedIn: true, noPromptOpen: true }];

@@ -17,7 +17,7 @@ import {
 } from "../packages/karaoke/audio-relay.ts";
 import { check, type Signed, type Ticket } from "../packages/protocol/index.ts";
 import type { SpeechAdmissionEnv } from "./study-speech-reservation.ts";
-import { SPEECH_MEMBER_LIMIT } from "./study-speech-admission.ts";
+import { isSpeechDayLimit } from "./study-speech-admission.ts";
 import {
   RECONNECT_WINDOW_S,
   type KaraokeManifest,
@@ -147,12 +147,13 @@ export class KaraokeAudioState extends ServiceState {
    * drops and reconnects, so this cannot wait for the next frame.
    */
   private tellLimit(ticketId: string, relay: KaraokeAudioRelay) {
-    if (relay.terminal !== `stt_${SPEECH_MEMBER_LIMIT}`) return;
+    const code = relay.terminal?.replace(/^stt_/, "");
+    if (!isSpeechDayLimit(code)) return;
     for (const socket of this.ctx.getWebSockets(ticketId)) {
       if (this.toldLimit.has(socket)) continue;
       this.toldLimit.add(socket);
       try {
-        socket.send(JSON.stringify({ type: "error", code: SPEECH_MEMBER_LIMIT }));
+        socket.send(JSON.stringify({ type: "error", code }));
       } catch {
         /* A closed listener has nobody to tell. */
       }

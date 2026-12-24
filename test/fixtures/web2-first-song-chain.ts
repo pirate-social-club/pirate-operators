@@ -116,7 +116,7 @@ export async function web2SongChain(recognition: RecognitionProfile, options: {c
     blockTags: string[] = [],
     logSearches: bigint[] = [],
     documentReads: string[] = [];
-  let heldSafe: Hex | undefined, safeUnavailable = false;
+  let heldSafe: Hex | undefined, safeUnavailable = false, lagging = false;
   let replyDelayMs = 0;
   let unavailable = false,
     loseBroadcastAck = false,
@@ -171,6 +171,12 @@ export async function web2SongChain(recognition: RecognitionProfile, options: {c
         if (heldSafe) for (const call of Array.isArray(calls) ? calls : [calls]) {
           if (call.method === "eth_getBlockByNumber" && String(call.params?.[0]) === "safe")
             call.params![0] = heldSafe;
+          const at = call.params?.[1] as unknown;
+          if (!lagging || call.method !== "eth_call") continue;
+          if (typeof at === "string" && at.startsWith("0x") && BigInt(at) > BigInt(heldSafe))
+            call.params![1] = heldSafe;
+          else if (typeof at === "object" && at && "blockHash" in at)
+            (at as { blockHash: Hex }).blockHash = `0x${"0".repeat(63)}1`;
         }
         if (replyDelayMs) await new Promise((done) => setTimeout(done, replyDelayMs));
         const response = await fetch(direct, {
@@ -459,6 +465,10 @@ export async function web2SongChain(recognition: RecognitionProfile, options: {c
         return BigInt(heldSafe);
       },
       releaseSafe: () => { heldSafe = undefined; },
+      /** With a held safe block: contract calls reach a node that has nothing
+       * above it. It answers a higher number from its own state, and has no
+       * block for a hash. */
+      lagCalls: (value: boolean) => { lagging = value; },
       /** Answer only the safe tag with the error a node without one returns. */
       safeUnavailable: (value: boolean) => { safeUnavailable = value; },
       /** Accept the next transaction without sending it to the chain. */

@@ -10,6 +10,8 @@ export interface NativeGraph {
   requiredRoles:string[];queueConfiguration:unknown;maintenanceConfiguration:unknown;
   /** Added only by the verified installed policy when upgrading a persisted clock. */
   maintenancePredecessorConfiguration?: unknown;
+  /** Added only by the installed policy. Only the speech ledger is given it. */
+  speechDailyUnits?: number;
   directoryRuntimeBinding:string;allowedOrigins:string[];
   secretBindings:Array<{name:string;path:string}>;
   listenAddress:string;tls:{keyFile:string;certificateFile:string};
@@ -109,7 +111,9 @@ export function renderFullNativeConfig(g:NativeGraph,mode:"serve"|"initialize"|"
     const store="actor-"+actor.service;assert(g.stateRoots[actor.role]?.startsWith("/"));
     if(actor.namespaces.length)services.push(disk(store,g.stateRoots[actor.role]!));
     const actorOutbound = actor.bindings.some(b=>b.service==="community-dance-renderer") && !actor.bindings.some(b=>b.name==="RENDERER_UPSTREAM_URL") ? "deny" : "egress";
-    services.push(worker(actor.service,actor.module,[...actor.bindings.map(binding),...(actor.namespaces.length?hold:[])].join(","),
+    services.push(worker(actor.service,actor.module,[...actor.bindings.map(binding),
+      ...(g.speechDailyUnits!==undefined && actor.namespaces.some(x=>x.className==="SpeechBudget")?[binding({name:"SPEECH_DAILY_UNITS",text:String(g.speechDailyUnits)})]:[]),
+      ...(actor.namespaces.length?hold:[])].join(","),
       actor.namespaces.map(x=>ns(actor.service,x.className,x.key)).join(","),actor.namespaces.length?store:undefined,actorOutbound));
   }
   if (telegramEnabled) {

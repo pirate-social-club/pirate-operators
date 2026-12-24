@@ -141,7 +141,7 @@ async function drive(outcome: "confirmed" | "timeout" | "blocked" | "ambiguous",
     },
     goto: async () => {
       mountedRevision = revision;
-      if (health) remounted = true;
+      if (index === 4) remounted = true;
     },
     hasPairingForm: async () => true,
     submitPairingCode: async () => true,
@@ -171,7 +171,7 @@ async function drive(outcome: "confirmed" | "timeout" | "blocked" | "ambiguous",
         catch { return false; }
         finally { checkingPrompt = false; }
       } else assert.equal(checkpoint, undefined);
-      if (index === 4) assert(health && remounted);
+      if (index === 4) assert(!health && remounted);
       actions.push(label);
       open = outcome !== "blocked" && !(index === 3 && fault === "popup");
       return open;
@@ -209,7 +209,7 @@ async function drive(outcome: "confirmed" | "timeout" | "blocked" | "ambiguous",
       }
       const view =
         open && outcome === "ambiguous" ? { ...fresh, installationUnconfirmed: true } : stages[index]![1];
-      if ((fault === "selection" || (fault === "stale" && health)) && index === 4)
+      if ((fault === "selection" && index === 4) || (fault === "stale" && health))
         return { ok: true, snapshot: { csrf: "private-csrf", view: { ...publishing,
           publishing: { ...publishing.publishing, selection: { ...publishing.publishing.selection,
             selectionDigest: h("other") } } } } };
@@ -349,9 +349,9 @@ test("intact machine receipts admit publishing and activation only for the match
     [{ seal: { operation: "seal", commitment, targetDigest: seal.targetDigest, sealDigest } }, 2],
     [{ seal: { ...seal, commitment: h("other") } }, 2],
     [{ seal: { ...seal, sealDigest: h("other") } }, 2],
-    [{ attach: health }, 3],
-    [{ attach: { ...attach, commitment: h("other") } }, 3],
-    [{ health: attach }, 3],
+    [{ attach: health }, 4],
+    [{ attach: { ...attach, commitment: h("other") } }, 4],
+    [{ health: attach }, 4],
   ] as const) {
     const { result, actions } = await drive("confirmed", undefined, { ...machine, ...change });
     assert.equal(result.reason, "handoff_unverified");
@@ -402,7 +402,7 @@ test("operator evidence cannot advance a different original or substitute contai
     const { result, events } = await drive("confirmed", fault);
     assert.equal(result.exitCode, 3, fault);
     assert.equal(events.filter(e => e.event === "waiting").length,
-      fault === "routing" || fault === "early" ? 0 : fault === "expired" || fault === "arm" ? 2 : fault === "health" || fault === "selection" || fault === "stale" ? 4 : 3, fault);
+      fault === "routing" || fault === "early" ? 0 : fault === "expired" || fault === "arm" ? 2 : fault === "health" || fault === "stale" ? 5 : fault === "selection" ? 4 : 3, fault);
   }
 });
 

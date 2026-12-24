@@ -9,6 +9,7 @@ import shutil
 import stat
 import subprocess
 import threading
+import time
 
 UID = 1000
 SETUP, KEYS = Path("/var/lib/pirate-web2-setup"), Path("/var/lib/pirate-web2-keys")
@@ -23,9 +24,11 @@ DOCKER, DOCKER_SOCKET = "/usr/bin/docker", "/run/docker.sock"
 PYTHON = "/usr/bin/python3"
 MAX = 16 * 1024 ** 2  # The release's own limit for a private record.
 UNSAFE = re.compile(r"""[\s"'`$%;&|<>\\*?\[\]{}()\x00-\x1f\x7f]""")  # web2-host-provision.ts
+MOUNTS = Path("/proc/self/mountinfo")
 SPACE_LEFT = 2 * 1024 ** 3  # For the running site on every disk, as in web2-upgrade-space.ts.
 TEMPORARY_LEFT = 32 * 1024 ** 2  # The same for a disk that holds only temporary files, often a part of the memory.
 SPACE_MARGIN = 512 * 1024 ** 2  # The release checks again after the stop. It must not refuse what was accepted here.
+STEP, STEP_FILES = 64 * 1024 ** 2, 200  # What is deleted before the disk gets time for the site.
 HEX, IMAGE = re.compile("[0-9a-f]{64}"), re.compile("sha256:[0-9a-f]{64}")
 
 
@@ -81,6 +84,23 @@ def disk(path):
             if path == path.parent:
                 raise
         path = path.parent
+
+
+def discard_mounts(folders):
+    """Where the disks of these folders are mounted with `discard`. As setup does it
+    in web2-host-setup/host.py. Only for a warning, so no answer is none."""
+    try:
+        devices = {disk(folder)[0] for folder in folders}
+        rows = [line.partition(" - ") for line in MOUNTS.read_text(errors="replace").splitlines()]
+    except OSError:
+        return []
+    wanted, found = {f"{os.major(device)}:{os.minor(device)}" for device in devices}, []
+    for left, _, right in rows:
+        fields, options = left.split(), right.split()
+        if len(fields) > 5 and len(options) > 2 and fields[2] in wanted and "discard" in f"{fields[5]},{options[2]}".split(","):
+            found.append(fields[4])
+            wanted.remove(fields[2])  # A disk can be mounted more than once.
+    return found
 
 
 def require_space(needs, margin=0, temporary=()):
@@ -145,6 +165,60 @@ def write(path, data, mode=0o600):
     except BaseException:
         temporary.unlink(missing_ok=True)
         raise
+
+
+def remove(path):
+    """Delete a file or a folder in small steps, each written to the disk before the
+    next. A disk with `discard` clears what is deleted at once, and one large piece
+    can stall it for the site. Follows no link. False if nothing was there."""
+    path = Path(path)
+    if not os.path.lexists(path):
+        return False
+    freed, count = 0, 0
+    def rest(fd):
+        nonlocal freed, count
+        began = time.monotonic()
+        os.fsync(fd)
+        time.sleep(max(0.05, time.monotonic() - began))
+        freed = count = 0
+    def unlink(name, above):
+        nonlocal freed, count
+        info = os.stat(name, dir_fd=above, follow_symlinks=False)
+        if stat.S_ISREG(info.st_mode) and info.st_size > STEP and info.st_nlink == 1:
+            reading = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=above)
+            os.fchmod(reading, 0o600)
+            os.close(reading)
+            fd = os.open(name, os.O_WRONLY | os.O_NOFOLLOW, dir_fd=above)
+            try:
+                for size in range(info.st_size - STEP, 0, -STEP):
+                    os.ftruncate(fd, size)
+                    rest(fd)
+            finally:
+                os.close(fd)
+        os.unlink(name, dir_fd=above)
+        freed, count = freed + min(info.st_size, STEP), count + 1
+        if freed >= STEP or count >= STEP_FILES:
+            rest(above)
+    above = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        if not stat.S_ISDIR(path.lstat().st_mode):
+            unlink(path.name, above)
+        else:
+            for *_, fd in os.fwalk(path):
+                os.fchmod(fd, 0o700)  # A release is read-only.
+            for _, folders, names, fd in os.fwalk(path, topdown=False):
+                for name in names:
+                    unlink(name, fd)
+                for name in folders:  # A link to a folder is one of them.
+                    if stat.S_ISLNK(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode):
+                        os.unlink(name, dir_fd=fd)
+                    else:
+                        os.rmdir(name, dir_fd=fd)
+            os.rmdir(path)
+        os.fsync(above)
+    finally:
+        os.close(above)
+    return True
 
 
 def bounded(argv, limit, input=None, timeout=None, **options):

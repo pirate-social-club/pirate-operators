@@ -14,6 +14,7 @@ import {
   buildWeb2PrivatePracticeFromPolicy,
   type Web2PrivatePracticePolicySelection,
 } from "../deploy/linux/web2-private-practice-release.ts";
+import { policySpeechUnits } from "../deploy/linux/web2-maintenance-transition.ts";
 import { validateFeatureContinuity } from "../deploy/linux/web2-state-preserving-upgrade.ts";
 import { digest } from "../packages/protocol/index.ts";
 import { parseSpeechAdmissionPolicy } from "../services/study-speech-admission.ts";
@@ -300,12 +301,13 @@ async function budgetObject(config: string) {
     external: ["cloudflare:workers"], logLevel: "silent",
   });
   const dir = await mkdtemp(join(tmpdir(), "speech-member-cap-"));
-  const make = (text: string) =>
+  const make = (text: string, units?: number) =>
     new Miniflare({
       modules: true,
       script: source.outputFiles[0]!.text,
       compatibilityDate: "2026-08-06",
-      bindings: { SPEECH_DAILY_LIMIT: "0", SPEECH_ADMISSION_CONFIG: text },
+      bindings: { SPEECH_DAILY_LIMIT: "0", SPEECH_ADMISSION_CONFIG: text,
+        ...(units === undefined ? {} : { SPEECH_DAILY_UNITS: String(units) }) },
       durableObjects: { SPEECH_BUDGET: { className: "SpeechBudget", useSQLite: true } },
       durableObjectsPersist: dir,
     });
@@ -318,9 +320,9 @@ async function budgetObject(config: string) {
       });
       return response.text();
     },
-    async restart(next: string) {
+    async restart(next: string, units?: number) {
       await runtime.dispose();
-      runtime = make(next);
+      runtime = make(next, units);
     },
     async close() {
       await runtime.dispose();
@@ -405,3 +407,70 @@ test(
     }
   },
 );
+
+// Ways a raised day can fail, written before it existed: the ledger or a saved
+// lesson no longer opens; the raise is lost at a restart; units spent above the
+// signed amount break the old version after a failed upgrade, or let it send
+// more; an upgrade takes away what was signed.
+test(
+  "an upgrade raises the day's total, and the version before it goes on with the signed amount",
+  { timeout: 30000 },
+  async () => {
+    const signed = practice();
+    Object.assign(signed.learning!.speechAdmission, { dailyUnits: 4, websiteStudyReservedUnits: 1 });
+    const { config } = release(signed)[1]!,
+      budget = await budgetObject(config);
+    const send = async (from: number, to: number) => {
+      const answers = [];
+      for (let i = from; i < to; i++) answers.push(await budget.send(`take-${i}`, ONE));
+      return answers;
+    };
+    const spent = "speech_budget_exhausted";
+    try {
+      assert.deepEqual(await send(0, 5), ["sent", "sent", "sent", "sent", spent]);
+      await budget.restart(config, 6);
+      assert.deepEqual(await send(5, 8), ["sent", "sent", spent]);
+      // The way back: the same ledger, the signed policy and no raise.
+      await budget.restart(config);
+      assert.deepEqual(await send(8, 9), [spent]);
+      assert.equal(await budget.send("take-5", ONE), "speech_dispatch_already_claimed");
+      await budget.restart(config, 7);
+      assert.deepEqual(await send(9, 11), ["sent", spent]);
+      await budget.restart(config, 3);
+      assert.deepEqual(await send(11, 12), ["speech_daily_units_invalid"]);
+    } finally {
+      await budget.close();
+    }
+  },
+);
+
+test("after the way back, the next UTC day has the signed amount again", () => {
+  const f = speechRepairFixture({ dailyUnits: 2, websiteStudyReservedUnits: 1, telegramTrialUnits: 0 });
+  try {
+    const day = Math.floor(f.store.now() / DAY);
+    // Five units were charged under the raise, in the ledger's own rows.
+    for (let i = 0; i < 5; i++)
+      f.db.prepare("INSERT INTO speech_reservations VALUES(?,?,?,?,?,?,?)")
+        .run(`raised-${i}`, day, "website-study", 1, "succeeded", 0, "{}");
+    const input = { communityId: f.policy.communityId, keyGeneration: f.policy.keyGeneration,
+      channel: "website-study" as const, payloadDigest: PAYLOAD, units: 1 };
+    assert.throws(() => f.admission.reserve({ ...input, requestId: "today" }), /^Error: speech_budget_exhausted$/);
+    f.advance(DAY);
+    for (const requestId of ["next-1", "next-2"]) f.admission.reserve({ ...input, requestId });
+    assert.throws(() => f.admission.reserve({ ...input, requestId: "next-3" }), /^Error: speech_budget_exhausted$/);
+  } finally {
+    f.close();
+  }
+});
+
+test("a policy can only raise the signed amount, and only where speech is used", () => {
+  for (const key of ["privatePractice", "privatePracticeTemplate"]) {
+    const policy = (units?: unknown) =>
+      ({ [key]: practice(), ...(units === undefined ? {} : { speechDailyUnits: units }) }) as never;
+    assert.equal(policySpeechUnits(policy()), undefined);
+    for (const units of [50, 900]) assert.equal(policySpeechUnits(policy(units)), units);
+    for (const units of [49, 0, 50.5, "900", null])
+      assert.throws(() => policySpeechUnits(policy(units)), /web2_speech_units_invalid/);
+  }
+  assert.throws(() => policySpeechUnits({ speechDailyUnits: 900 }), /web2_speech_units_invalid/);
+});

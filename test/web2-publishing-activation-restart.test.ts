@@ -30,7 +30,7 @@ import {
 import { existsSync } from "node:fs";
 import { createServer as createHttpServer } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
-import { createServer as createNetServer } from "node:net";
+import { connect, createServer as createNetServer } from "node:net";
 import { hostname, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -86,6 +86,7 @@ import {
 import {
   createWeb2Installation,
   type Web2InstallationHostInputs,
+  type Web2InstalledService,
   publishingActivationAdmissionBufferMs,
   publishingActivationStartAdmissionBufferMs,
 } from "../deploy/linux/web2-local-installation.ts";
@@ -3011,6 +3012,147 @@ test(
     assert.equal(resumed.stopCount, stopped.stopCount);
     assert.equal(resumed.startCount, stopped.startCount + 1);
     await verifyInstalledPair(b);
+    assert.equal(offline.providerCalls, 0);
+  },
+);
+
+// Ways an address that opens before approval 2 can do harm:
+// 1. A port in use stops the preparation, or the later installation.
+// 2. It starts a container or records a start that nobody approved.
+// 3. The installation starts a second ingress beside it.
+// 4. It outlives a setup that ends without the approval.
+// 5. It opens again for an installation that was already started.
+test(
+  "a prepared installation opens its address early, and installation goes on with the same ingress",
+  { timeout: 120_000 },
+  async (t) => {
+    const h = await createInstallationHarness(t);
+    let service = h.firstService as Web2InstalledService;
+    t.after(() => service.shutdownService().catch(() => {}));
+    const intent = join(h.planDir, "web2-start-intent.json"), saved = await readFile(intent);
+    const before = await h.docker.readState();
+    const { httpsPort } = h.ingress;
+    const reachable = () => new Promise<boolean>((resolve) => {
+      const socket = connect(httpsPort, "127.0.0.1", () => { socket.destroy(); resolve(true); });
+      socket.once("error", () => resolve(false));
+    });
+    assert.equal(await service.openPublicAddress(h.selection), false);
+    await rm(intent);
+
+    const other = createNetServer();
+    await new Promise<void>((resolve) => other.listen(httpsPort, "127.0.0.1", resolve));
+    assert.equal(await service.openPublicAddress(h.selection), false);
+    await new Promise((resolve) => other.close(resolve));
+
+    assert.equal(await service.openPublicAddress(h.selection), true);
+    assert.equal(await reachable(), true);
+    assert.deepEqual(await h.docker.readState(), before);
+    await assert.rejects(lstat(intent), { code: "ENOENT" });
+    await service.shutdownService();
+    assert.equal(await reachable(), false);
+
+    service = (await h.openService()).service as Web2InstalledService;
+    assert.equal(await service.openPublicAddress(h.selection), true);
+    await writeFile(intent, saved, { mode: 0o600 });
+    // A second ingress could not listen on this port.
+    assert.equal((await service.apply(h.selection)).state, "running");
+    assert.equal(await service.openPublicAddress(h.selection), false);
+  },
+);
+
+// Ways the first setup can fail when approval 3 leaves its restart to approval 4:
+// 1. The restart refuses, because publishing has no receipt of its own yet.
+// 2. It writes one receipt only, so renewal and upgrade refuse the site later.
+// 3. A lost Docker reply, or a stop between the two receipts, cannot be resumed.
+// 4. The site is started again between the approvals and does not come back.
+// 5. A site that has a receipt gets a staged publishing file attested, or an
+//    unreadable receipt is taken for none.
+test(
+  "the first setup restarts once, and that restart attests publishing and practice",
+  { timeout: 365_000 },
+  async (t) => {
+    const offline = await renewalInstallation();
+    const practice = renewalPractice(offline.draft, tmpdir());
+    const h = await createInstallationHarness(t, { offline, practice });
+    let service = h.firstService;
+    t.after(() => service.shutdownService().catch(() => {}));
+    const reopen = async () => {
+      await service.shutdownService();
+      service = (await h.openService()).service;
+    };
+    offline.register();
+    await offline.retainFirst(join(h.planDir, "wizard"));
+    const file = (name: string) => join(h.planDir, "web2-" + name + "-activation-applied.json");
+    const read = async (name: string) => JSON.parse(await readFile(file(name), "utf8"));
+    const absent = (name: string) => assert.rejects(lstat(file(name)), { code: "ENOENT" });
+
+    const publishing = await h.writeSignedActivation(1, offline.first);
+    const between = await h.docker.readState();
+    await h.docker.writeState({ ...between, running: false, pid: 0 });
+    await reopen();
+    await service.resumeOriginal();
+    assert.equal((await service.status(h.selection)).state, "running");
+    await absent("publishing");
+
+    const study = await h.activatePractice();
+    for (const name of ["publishing", "private-practice"]) {
+      await writeFile(file(name), "null\n", { mode: 0o600 });
+      await assert.rejects(service.activatePrivatePractice!(h.selection, study),
+        { code: "web2_activation_companion_changed" });
+      await rm(file(name));
+    }
+    const before = await h.docker.readState();
+    await h.docker.writeState({ ...before, loseStopReply: true });
+    await assert.rejects(service.activatePrivatePractice!(h.selection, study),
+      /backend_command_failed_or_custody_uncertain/);
+    await absent("publishing");
+    await absent("private-practice");
+    const fence = join(h.planDir, "web2-private-practice-activation-restart.json");
+    const intent = await readFile(fence, "utf8");
+    await reopen();
+    // The chain changes after the start. The wait asks only this server, so the
+    // full check that follows it has to refuse, and nothing is attested.
+    const resumed = service.resumeOriginal();
+    resumed.catch(() => {});
+    while ((await h.docker.readState()).startCount === before.startCount)
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    offline.register(false);
+    await assert.rejects(resumed);
+    await absent("publishing");
+    await absent("private-practice");
+    offline.register();
+    await reopen();
+    await service.resumeOriginal();
+    assert.equal((await service.status(h.selection)).state, "running");
+    const after = await h.docker.readState();
+    assert.deepEqual([after.stopCount - before.stopCount, after.startCount - before.startCount], [1, 1]);
+
+    const containers = [{ key: "application", id: after.containerId, startedAt: after.startedAt }];
+    assert.deepEqual(await read("publishing"), {
+      schema: "pirate.web2-publishing-activation-applied/1", ...h.selection,
+      activationDigest: publishing, privatePracticeActivationDigest: study, containers,
+    });
+    const applied = await read("private-practice");
+    assert.deepEqual([applied.activationDigest, applied.publishingActivationDigest, applied.containers],
+      [study, publishing, containers]);
+
+    // The process ended after the first receipt.
+    await rm(file("private-practice"));
+    await writeFile(fence, intent, { mode: 0o600 });
+    await reopen();
+    await service.resumeOriginal();
+    assert.equal((await service.status(h.selection)).state, "running");
+    await h.retainPracticeApproval((await read("private-practice")).restartElapsedMs);
+    const original = JSON.parse(await readFile(join(h.planDir, "web2-original.json"), "utf8"));
+    const evidence = await readPracticeEvidence({ policy: offline.binding.policy,
+      trust: offline.binding.trust, wizardDirectory: join(h.planDir, "wizard") }, original.body);
+    assert(evidence?.pair);
+    evidence.pair.verify(await readFile(file("publishing"), "utf8"), publishing, containers);
+
+    // Asking again for either changes nothing.
+    await service.activatePublishing!(h.selection, publishing);
+    await service.activatePrivatePractice!(h.selection, study);
+    assert.equal((await h.docker.readState()).startCount, after.startCount);
     assert.equal(offline.providerCalls, 0);
   },
 );

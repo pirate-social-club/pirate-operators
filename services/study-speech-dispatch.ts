@@ -16,8 +16,7 @@ import {
   type SpeechAdmissionEnv,
 } from "./study-speech-reservation.ts";
 import {
-  SPEECH_MEMBER_LIMIT,
-  speechMemberLimitReached,
+  speechDayLimit,
 } from "./study-speech-admission.ts";
 import { completeStudySpeech } from "./study-speech-receipt.ts";
 
@@ -76,9 +75,7 @@ export async function dispatchStudySpeech(options: {
       error:
         error instanceof StudySpeechError
           ? error.code
-          : speechMemberLimitReached(error)
-            ? SPEECH_MEMBER_LIMIT
-            : "speech_unavailable",
+          : (speechDayLimit(error) ?? "speech_unavailable"),
       ...(error instanceof StudySpeechError && error.provider
         ? { provider: error.provider }
         : {}),

@@ -266,6 +266,13 @@ export interface Web2InstalledService extends LinuxWeb2Installation {
     reselection?: Parameters<LinuxWeb2Installation["prepare"]>[1],
     verificationScope?: InstalledArtifactVerificationScope,
   ): Promise<LinuxWeb2PlanSummary>;
+  /** Start only the public ingress of a prepared first installation, so that its
+   * certificate is requested while the owner reads the approval. Containers and
+   * the start intent stay untouched. False means that `apply` starts it as before. */
+  openPublicAddress(
+    selection: LinuxWeb2PlanSelection,
+    verificationScope?: InstalledArtifactVerificationScope,
+  ): Promise<boolean>;
   apply(
     selection: LinuxWeb2PlanSelection,
     verificationScope?: InstalledArtifactVerificationScope,
@@ -625,6 +632,14 @@ export async function createWeb2Installation(
       );
       return false;
     }
+    // The first setup attaches publishing without a restart, and the restart of
+    // the practice activation loads both. The caller then writes both receipts.
+    // Any earlier receipt, even an unreadable one, means that this is not it.
+    if (!publishing && plan.generation === 1 && !selected.activeUpgrade) {
+      const saved = await readdir(selected.planDirectory);
+      if (!saved.includes("web2-publishing-activation-applied.json") &&
+          !saved.includes("web2-private-practice-activation-applied.json")) return false;
+    }
     const other = await optionalRecord<Applied>(
       publishing ? privatePracticeAppliedReceiptPath : appliedReceiptPath,
     );
@@ -824,6 +839,23 @@ export async function createWeb2Installation(
     await appRuns(true, round);
     return "started" as const;
   }
+  const admissionReader = (draft: LinuxWeb2Draft, planId?: string, retainedGeneration = selected.minimumGeneration) =>
+    () =>
+      readWeb2HostAdmission({
+        path: selected.currentAdmissionFile,
+        trust: selected.trust,
+        now,
+        installationId: lease.installationId,
+        draft,
+        releaseArtifactDigest: release.artifactDigest,
+        targetDigest,
+        hostFingerprint: selected.hostFingerprint,
+        minimumGeneration: Math.max(
+          selected.minimumGeneration,
+          retainedGeneration,
+        ),
+        ...(planId ? { planId } : {}),
+      });
   async function authorize(
     draft: LinuxWeb2Draft,
     planId?: string,
@@ -844,22 +876,7 @@ export async function createWeb2Installation(
       selected.trust,
       verificationScope,
     ));
-    const host = () =>
-      readWeb2HostAdmission({
-        path: selected.currentAdmissionFile,
-        trust: selected.trust,
-        now,
-        installationId: lease.installationId,
-        draft,
-        releaseArtifactDigest: release.artifactDigest,
-        targetDigest,
-        hostFingerprint: selected.hostFingerprint,
-        minimumGeneration: Math.max(
-          selected.minimumGeneration,
-          retainedGeneration,
-        ),
-        ...(planId ? { planId } : {}),
-      });
+    const host = admissionReader(draft, planId, retainedGeneration);
     await host();
     let effectiveChain = chain;
     const originalRecord =
@@ -927,13 +944,33 @@ export async function createWeb2Installation(
     if (hostRead.status === "rejected") throw hostRead.reason;
     const evidence = chainRead.value,
       actual = hostRead.value;
+    checkInstalledHost(actual);
+    const admission = await host();
+    await open();
+    return { evidence, admission, registrationWitness, host: actual };
+  }
+  function checkInstalledHost(actual: Awaited<ReturnType<typeof controller.inspectHost>>) {
     assert(
       actual.supported && actual.fingerprint === selected.hostFingerprint,
       "web2_installed_host_changed",
     );
-    const admission = await host();
+  }
+  /** Everything of `authorize` that this server decides: the lease, the
+   * admission, the release and the actual containers. It leaves out the chain,
+   * so use it only between two full checks of the same operation. */
+  async function authorizeHost(
+    body: Web2InstallPlan,
+    verificationScope: InstalledArtifactVerificationScope,
+  ) {
     await open();
-    return { evidence, admission, registrationWitness, host: actual };
+    await untilStopped(verifyInstalledRelease(selected.release, selected.trust, verificationScope));
+    const admitted = admissionReader(body.draft, body.planId, body.generation);
+    await admitted();
+    const host = await controller.inspectHost(serviceStop);
+    checkInstalledHost(host);
+    const admission = await admitted();
+    await open();
+    return { admission, host };
   }
   /** The host as one authority check found it. Pass it on only to a step that
    * follows at once. */
@@ -1242,11 +1279,14 @@ export async function createWeb2Installation(
   }
   /** Checks the authority right before a start and once more after it. A caller
    * whose ingress already runs gets one check. Returns the last one. */
-  async function ensurePublicIngress(current: () => Promise<HostCheck>) {
+  async function ensurePublicIngress(
+    current: () => Promise<HostCheck>,
+    whileRunning = current,
+  ) {
     let last: HostCheck | undefined;
     const check = async () => { last = await current(); };
     if (edge) {
-      await check();
+      last = await whileRunning();
       const actual = await processIdentity(edge.identity.hostPid);
       if (actual === null) edge = undefined;
       else
@@ -1268,7 +1308,7 @@ export async function createWeb2Installation(
   async function waitForUpstreamReadiness(
     body: Web2InstallPlan,
     originalBody: Web2InstallPlan,
-    current: () => Promise<unknown>,
+    current: (answered: boolean) => Promise<unknown>,
   ) {
     let ingressWait: CommunityIngressWaitObservation | undefined;
     const probe = await installationProbe(body, originalBody);
@@ -1365,6 +1405,25 @@ export async function createWeb2Installation(
         await lease.record("web2-original-profile-retained", summary(plan));
         return summary(plan);
       }),
+    openPublicAddress: (selection, verificationScope) =>
+      exclusive(async () => {
+        const scope =
+          verificationScope ?? createInstalledArtifactVerificationScope();
+        const { body } = await load(structuredClone(selection));
+        if (selected.activeUpgrade || checkVacancy || ingressFailure ||
+            (await readdir(selected.planDirectory)).includes("web2-start-intent.json")) return false;
+        try {
+          await ensurePublicIngress(async () =>
+            (await authorize(body.draft, body.planId, body.generation, false, scope)).host);
+          return true;
+        } catch (error) {
+          // The approval does not depend on this. An ingress that may still run
+          // is kept in ingressFailure, and apply refuses it.
+          process.stderr.write(JSON.stringify({ event: "early-public-ingress-unavailable",
+            reason: error instanceof Error ? error.message.slice(0, 200) : "unknown" }) + "\n");
+          return false;
+        }
+      }),
     apply: (selection, verificationScope) =>
       exclusive(async () => {
         const scope =
@@ -1374,6 +1433,7 @@ export async function createWeb2Installation(
         assert(!ingressFailure, "original_ingress_custody_unresolved");
         const current = async () =>
           (await authorize(body.draft, body.planId, body.generation, false, scope)).host;
+        const here = async () => (await authorizeHost(body, scope)).host;
         let checked: HostCheck | undefined = await current();
         let neverStarted = false;
         if (selected.activeUpgrade) {
@@ -1457,9 +1517,9 @@ export async function createWeb2Installation(
         // If nothing had to be started, that check is also the one before the
         // first question to the application.
         let justChecked = checked !== undefined && running === checked;
-        const probe = await waitForUpstreamReadiness(body, originalBody, async () => {
+        const probe = await waitForUpstreamReadiness(body, originalBody, async (answered) => {
           if (justChecked) justChecked = false;
-          else await current();
+          else await (answered ? current() : here());
         });
         checked = await ensurePublicIngress(current);
         // A running reply lets the Wizard register in this same request.
@@ -1561,6 +1621,7 @@ export async function createWeb2Installation(
             scope,
           );
         const current = async () => (await checkCurrent()).host;
+        const here = async () => (await authorizeHost(body, scope)).host;
         const { admission, host: before } = await checkCurrent();
         for (const row of before.resources) {
           insist(
@@ -1645,7 +1706,7 @@ export async function createWeb2Installation(
           containerCount,
         );
         const assertStopBuffer = async () => {
-          const latest = await checkCurrent();
+          const latest = await authorizeHost(body, scope);
           insist(
             latest.admission.expiresAt - now() >= fullBufferMs,
             "web2_host_admission_buffer_insufficient",
@@ -1654,7 +1715,7 @@ export async function createWeb2Installation(
           return latest.host;
         };
         const assertStartBuffer = async () => {
-          const latest = await checkCurrent();
+          const latest = await authorizeHost(body, scope);
           insist(
             latest.admission.expiresAt - now() >= startBufferMs,
             "web2_host_admission_buffer_insufficient",
@@ -1759,13 +1820,13 @@ export async function createWeb2Installation(
             assertStartBuffer,
           );
         }
-        await waitForUpstreamReadiness(body, originalBody, current);
-        await ensurePublicIngress(current);
+        await waitForUpstreamReadiness(body, originalBody, (answered) => answered ? current() : here());
+        await ensurePublicIngress(current, here);
         if (companion) {
           const practice = companion.body.privatePractice;
           await waitForPrivatePracticeCapabilities(
             ingress,
-            current,
+            here,
             {
               activation: probe?.confirming ? activationReadback(body, signedActivation.body, companion.body) : undefined,
               study: Boolean(practice.learning?.study),
@@ -1779,7 +1840,7 @@ export async function createWeb2Installation(
         } else
           await waitForPublishingCapabilities(
             ingress,
-            current,
+            here,
             PUBLISHING_CAPABILITY_PROBE_BUDGET_MS,
             undefined,
             probe?.confirming ? activationReadback(body, signedActivation.body) : undefined,
@@ -1956,6 +2017,7 @@ export async function createWeb2Installation(
             scope,
           );
         const current = async () => (await checkCurrent()).host;
+        const here = async () => (await authorizeHost(body, scope)).host;
         const { admission, host: before } = await checkCurrent();
         for (const row of before.resources) {
           insist(
@@ -2037,7 +2099,7 @@ export async function createWeb2Installation(
           containerCount,
         );
         const assertStopBuffer = async () => {
-          const latest = await checkCurrent();
+          const latest = await authorizeHost(body, scope);
           insist(
             latest.admission.expiresAt - now() >= fullBufferMs,
             "web2_host_admission_buffer_insufficient",
@@ -2046,7 +2108,7 @@ export async function createWeb2Installation(
           return latest.host;
         };
         const assertStartBuffer = async () => {
-          const latest = await checkCurrent();
+          const latest = await authorizeHost(body, scope);
           insist(
             latest.admission.expiresAt - now() >= startBufferMs,
             "web2_host_admission_buffer_insufficient",
@@ -2152,12 +2214,12 @@ export async function createWeb2Installation(
             assertStartBuffer,
           );
         }
-        await waitForUpstreamReadiness(body, originalBody, current);
-        await ensurePublicIngress(current);
+        await waitForUpstreamReadiness(body, originalBody, (answered) => answered ? current() : here());
+        await ensurePublicIngress(current, here);
         const pp = signedActivation.body.privatePractice;
         await waitForPrivatePracticeCapabilities(
           ingress,
-          current,
+          here,
           {
             activation: probe?.confirming ? activationReadback(body, companion?.body, signedActivation.body) : undefined,
             study: Boolean(pp.learning?.study),
@@ -2236,6 +2298,26 @@ export async function createWeb2Installation(
             startedAt: String(r.actual!.State.StartedAt ?? ""),
           })),
         };
+        // Publishing first: with that receipt alone, a retry still finds the
+        // restart intent and completes the pair.
+        if (companion && !(await readdir(selected.planDirectory))
+          .includes("web2-publishing-activation-applied.json")) {
+          const publishingReceipt: PublishingActivationAppliedReceipt = {
+            schema: "pirate.web2-publishing-activation-applied/1",
+            planId: body.planId,
+            planDigest,
+            activationDigest: companion.digest,
+            privatePracticeActivationDigest: postSigned.digest,
+            containers: appliedReceipt.containers,
+          };
+          await writeAtomicPrivateJson(appliedReceiptPath, publishingReceipt);
+          await lease.record("web2-publishing-activation-verified", {
+            planId: body.planId,
+            planDigest,
+            activationDigest: companion.digest,
+            containers: appliedReceipt.containers,
+          });
+        }
         await writeAtomicPrivateJson(
           privatePracticeAppliedReceiptPath,
           appliedReceipt,

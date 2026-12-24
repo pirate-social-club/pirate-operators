@@ -35,7 +35,7 @@ import {
   type LessonRow,
 } from "../packages/study/lesson-store.ts";
 import type { makeStudyService } from "./study-spoken.ts";
-import { SPEECH_MEMBER_LIMIT } from "./study-speech-admission.ts";
+import { isSpeechDayLimit } from "./study-speech-admission.ts";
 import { selectStudyLessonLines } from "../packages/study/line-selection.ts";
 
 /**
@@ -173,10 +173,10 @@ export function makeStudyLessonService(options: {
           );
           continue;
         }
-        // A member at their own daily limit is not a busy speech service. The
+        // A daily limit, the member's own or the community's, is not a busy speech service. The
         // refusal gets a fresh attempt id, so it cannot replay the next day,
         // but it never counts toward the cooldown.
-        const limited = attempt.failure === SPEECH_MEMBER_LIMIT,
+        const limited = isSpeechDayLimit(attempt.failure),
           failures =
             (state.speechTransientFailures ?? state.speechRetrySerial ?? 0) +
             (limited ? 0 : 1);

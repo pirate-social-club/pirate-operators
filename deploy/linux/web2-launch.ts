@@ -298,6 +298,23 @@ export async function waitForFreshWeb2Enrollment<T>(
   }
 }
 
+/** The same wait beside an app that already serves. A slow chain is no reason to
+ * stop that one, so this has no limit of its own. It ends with the app, with a
+ * cancelled launch, and with every answer other than a safe block that is late. */
+export async function waitBesideWeb2App<T>(
+  authenticate: () => Promise<T>,
+  ended: Promise<unknown>,
+  options: Web2StaleSafeWaitOptions = {},
+): Promise<T> {
+  const app = new AbortController();
+  void ended.then(() => app.abort(Error("unexpected_web2_native_exit")));
+  return waitForFreshWeb2Enrollment(authenticate, {
+    ...options,
+    maxWaitMs: Number.MAX_SAFE_INTEGER,
+    signal: options.signal ? AbortSignal.any([options.signal, app.signal]) : app.signal,
+  });
+}
+
 export async function runWeb2Native(
   configPath: string,
   options?: Web2StaleSafeWaitOptions,
@@ -371,6 +388,22 @@ export function startupReads(
         : response;
     }, sleep, request.signal)),
   };
+}
+
+/** The installer writes a restart record before it restarts the site for an
+ * approval and a receipt afterwards. Both stay with the installed plan. */
+async function publishingRestartApproved(planDirectory: string) {
+  for (const name of [
+    "web2-publishing-activation-applied.json",
+    "web2-publishing-activation-restart.json",
+  ])
+    try {
+      await readPrivateText(join(planDirectory, name));
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+  return false;
 }
 
 async function launch(
@@ -494,13 +527,24 @@ async function launch(
   progress.step = "private-practice";
   const activePrivatePractice = await readPrivatePracticeActivation();
   let graph = release.graph;
+  // Approval 3 leaves its signed grant beside a running site that still waits
+  // for approval 4. A restart in between must not open posting early. Only the
+  // installer's restart for an approval, or a signed approval 4, may load it.
+  progress.step = "publishing";
+  if (!activePrivatePractice && !(await publishingRestartApproved(release.graph.stateRoots.configuration!)))
+    graph = {
+      ...graph,
+      applicationBindings: graph.applicationBindings.filter(
+        (binding) => binding.name !== "WEB2_PUBLISHING_ACTIVATION_JSON",
+      ),
+    };
   if (activePrivatePractice) {
     const produced = buildWeb2PrivatePracticeFromPolicy(
       deployment,
       release.graph.durableScope,
       activePrivatePractice.privatePractice,
     );
-    graph = applyWeb2PrivatePracticeToGraph(release.graph, produced).graph;
+    graph = applyWeb2PrivatePracticeToGraph(graph, produced).graph;
     if (activePrivatePractice.danceOwnerContextExpiresAtSeconds !== undefined) {
       graph = {
         ...graph,
@@ -545,7 +589,10 @@ async function launch(
   const waitSignal = options?.signal
     ? AbortSignal.any([launchAbort.signal, options.signal])
     : launchAbort.signal;
-  const current = async (stage: "preflight" | "pre-config" | "pre-spawn" | "post-ready") => {
+  const current = async (
+    stage: "preflight" | "pre-config" | "pre-spawn" | "post-ready",
+    wait: typeof waitForFreshWeb2Enrollment = waitForFreshWeb2Enrollment,
+  ) => {
     progress.step = stage + "-maintenance";
     await assertStartAllowed(config.maintenanceDirectory);
     progress.step = stage + "-release";
@@ -615,7 +662,7 @@ async function launch(
       };
     })();
     progress.step = stage + "-enrollment";
-    await waitForFreshWeb2Enrollment(
+    await wait(
       async () => {
         await assertStartAllowed(config.maintenanceDirectory);
         await admission();
@@ -933,7 +980,9 @@ async function launch(
           "web2_upgrade_initialize_receipt_mismatch",
         );
       }
-      await current("post-ready");
+      await current("post-ready", mode === "serve"
+        ? (authenticate, wait) => waitBesideWeb2App(authenticate, terminal, wait)
+        : undefined);
       progress.step = "readback";
       await writeExclusive(
         join(scratch, mode + "-readback.json"),

@@ -29,6 +29,7 @@ import {
   mediaText,
   NEW_CHOREOGRAPHY_CLIP_POLICY,
   UNSUBMITTED_TTL_MS,
+  MAX_MEDIA_BYTES,
   PUBLIC_RETENTION_MS,
   readyFacts,
   requireMedia,
@@ -90,6 +91,17 @@ export class CommunityMedia {
       409,
     );
     return song;
+  }
+  async quota() {
+    return { ...this.ports.quota, room: await this.ports.room?.() };
+  }
+  /** Fails while the largest video would be refused for want of space. */
+  async requireSpace() {
+    requireMedia(
+      await this.ports.repository.hasSpace(MAX_MEDIA_BYTES, this.ports.now(), await this.quota()),
+      "media_capacity_full",
+      503,
+    );
   }
   publishingAvailable() {
     return this.ports.video?.publishingAvailable?.() ?? true;
@@ -286,7 +298,7 @@ export class CommunityMedia {
             : PUBLIC_RETENTION_MS),
         attempts: 0,
       },
-      this.ports.quota,
+      await this.quota(),
       fence,
     );
     requireMedia(
@@ -670,6 +682,9 @@ export class CommunityMedia {
         createdAt: row.createdAt,
         readyAt: row.readyAt ?? null,
         durationMs: row.rendition?.durationMs ?? null,
+        ...(row.state === "publishing" && row.waitingSince !== undefined
+          ? { waiting: true as const }
+          : {}),
       });
     }
     const last = rows.at(-1);

@@ -104,11 +104,11 @@ export function liveClient(csrf: () => string, transport: typeof fetch = fetch) 
     async goLive(id: string): Promise<LiveGoLiveResponse> {
       return call<LiveGoLiveResponse>(`/api/live/setup/${id}/go-live`, { method: "POST" });
     },
-    async heartbeat(id: string, failed: boolean): Promise<void> {
+    async heartbeat(id: string, failed: boolean, micOff = false): Promise<void> {
       await call(`/api/live/broadcast/${id}/heartbeat`, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ failed }),
+        body: JSON.stringify({ failed, ...(micOff ? { micOff } : {}) }),
         signal: AbortSignal.timeout(4_000),
       });
     },

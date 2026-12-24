@@ -3892,6 +3892,27 @@ describe("Web2 owner upgrade approval", () => {
       assert.equal(textOf(shown, "Study and Karaoke issuer account"), "none → " + operator.issuerAddress);
     });
 
+    it("shows the raised day in the main list, and refuses less than was signed", async (t) => {
+      const fx = await createSyntheticFixture();
+      t.after(() => fx.cleanup());
+      const { prior, priorRelease, nextRelease, priorPlan, nextPlan, describeNext } = await comparison(fx);
+      let plain: any;
+      describeNext((n) => { plain = structuredClone(n); });
+      const practice = { schema, learning: { speechBudget: { service: "operator", className: "SpeechBudget" },
+        speechAdmission: { keyGeneration: "gen-1", dailyUnits: 80, websiteStudyReservedUnits: 30, telegramTrialUnits: 5 } } } as any;
+      const raise = (before: number | undefined, after: number | undefined, key = "privatePracticeTemplate") => {
+        const units = (value: number | undefined) => ({ [key]: practice, ...(value === undefined ? {} : { speechDailyUnits: value }) });
+        return textOf(describeUpgrade({ prior: { ...prior, ...units(before) }, next: { ...plain, ...units(after) }, priorRelease, nextRelease,
+          priorMigrationPlan: priorPlan, nextMigrationPlan: nextPlan }), "Speech allowance: units per day");
+      };
+      assert.equal(raise(undefined, undefined), undefined);
+      assert.equal(raise(undefined, 900), "80 → 900");
+      assert.equal(raise(undefined, 900, "privatePractice"), "80 → 900");
+      assert.equal(raise(900, 1000), "900 → 1000");
+      assert.equal(raise(900, 900), undefined);
+      assert.throws(() => raise(900, 79), /web2_speech_units_invalid/);
+    });
+
     it("g: refuses an unknown field in the Dance consent terms and names every known one", async (t) => {
       const fx = await createSyntheticFixture();
       t.after(() => fx.cleanup());

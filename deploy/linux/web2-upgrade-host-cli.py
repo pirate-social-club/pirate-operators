@@ -1,18 +1,23 @@
 #!/usr/bin/python3 -IB
 """Upgrade the community on this server to a downloaded release.
 
-    sudo community-upgrade RELEASE RELEASE_DIGEST [--names] [--check] [--site NAME]
+    sudo community-upgrade RELEASE RELEASE_DIGEST [--names] [--speech-units N] [--check] [--site NAME]
 
 RELEASE is the commit of a public release, which is then downloaded, or a folder
 with its six files. RELEASE_DIGEST is the digest that the person who approved the
 release gave you, never one from the page of the download. --names first opens a
 page where the owner adds a Handshake name or an ENS name, which the upgrade then
-brings. --check prepares and shows the upgrade and stops nothing.
+brings. --speech-units raises how many speech units all members together may use
+in a day. --check prepares and shows the upgrade and stops nothing.
 --site is needed only if the server has more than one community.
 
 Repeat the same command after any interruption. Exit codes: 0 done, 1 refused and
 this run stopped nothing, 3 waiting for the owner, 4 the old version is back, 5 the
-site may be down: read the message and repeat.
+site may be down: read the message and repeat. Ctrl-C ends the command with one of
+these too, until the switch begins. From then on the upgrade goes on.
+
+After a finished upgrade it deletes older versions. The running one and the one before
+it stay, see web2-upgrade-host/clean.py.
 
 Any copy of this file may start. It checks the release against the digest, takes
 the upgrade program from that release into a folder of root, and starts it. So
@@ -30,13 +35,16 @@ import signal
 import stat
 import sys
 import tarfile
+import time
 
+SYSTEM = Path("/etc/systemd/system")
 LIBRARY, COMMAND = Path("/usr/local/lib/community-upgrade"), Path("/usr/local/sbin/community-upgrade")
 OPEN = COMMAND.with_name("community-open")  # web2-upgrade-host/open.py
 SOURCE = "source/deploy/linux/"
 NAME = "web2-upgrade-host-cli.py"
-ROUNDS = 6  # What the boot unit tries after one start of the server.
-USAGE = "community-upgrade COMMIT_OR_FOLDER RELEASE_DIGEST [--names] [--check] [--site NAME]"
+RUN = Path("/run")  # Empty after each start of the server, and never full with the disk.
+ROUNDS, PAUSE = 6, 540  # After so many failures since that start, the boot unit waits longer.
+USAGE = "community-upgrade COMMIT_OR_FOLDER RELEASE_DIGEST [--names] [--speech-units N] [--check] [--site NAME]"
 FILES = {"release-primary.tar", "image.tar", "release-build-manifest.json", "bootstrap-body.json", "web2-release-shipment-cli.py"}
 UNSAFE = re.compile(r"""[\s"'`$%;&|<>\\*?\[\]{}()\x00-\x1f\x7f]""")  # The boot unit names the folder.
 
@@ -46,8 +54,34 @@ def refuse(code, **detail):
     sys.exit(1)
 
 
+def interrupted():
+    """The end after Ctrl-C. The boot unit is there from just before the stop until
+    the end, so it also tells what an earlier or another run has begun."""
+    signal.signal(signal.SIGINT, signal.SIG_IGN)  # A second one must not cut the answer.
+    site = sys.argv[sys.argv.index("--site") + 1] if "--site" in sys.argv[:-1] else "*"
+    begun = any(SYSTEM.glob(f"community-upgrade-{site}.service"))
+    print(json.dumps({"error": "interrupted", "next": "This run changed nothing, but an earlier one began the upgrade and the site may be down. "
+                      "Repeat the command to finish it." if begun else
+                      "This run has stopped nothing and changed nothing on the site. Repeat the command to go on."}), file=sys.stderr, flush=True)
+    return 5 if begun else 1
+
+
+def stop_once(*_):
+    """Ctrl-C ends the wait or the clean-up. A second one must not cut the answer."""
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    raise KeyboardInterrupt
+
+
+def goes_on(*_):
+    """Ctrl-C during the switch. Not `print`, which may be at work right now."""
+    try:
+        os.write(2, b'\n{"status": "upgrade_goes_on", "next": "The switch has begun, so it goes on by itself. Wait here for its result."}\n')
+    except OSError:
+        pass  # The terminal is gone.
+
+
 def arguments(argv):
-    rest, flags, site = [], set(), None
+    rest, flags, site, units = [], set(), None, None
     argv = list(argv)
     while argv:
         word = argv.pop(0)
@@ -55,29 +89,52 @@ def arguments(argv):
             flags.add(word)
         elif word == "--site" and argv:
             site = argv.pop(0)
+        elif word == "--speech-units" and argv and re.fullmatch("[1-9][0-9]{0,8}", argv[0]):
+            units = int(argv.pop(0))
         else:
             rest.append(word)
     if len(rest) != 2 or not re.fullmatch("[0-9a-f]{64}", rest[1]) or (site and not re.fullmatch("[a-z0-9][a-z0-9-]{0,99}", site)):
         refuse("usage", usage=USAGE)
     if re.fullmatch("[0-9a-f]{40}", rest[0]) and not os.path.isdir(rest[0]):
-        return rest[0], rest[1], flags, site
+        return rest[0], rest[1], flags, site, units
     folder = os.path.abspath(rest[0])
     if UNSAFE.search(folder):
         refuse("release_folder_name_unsafe", next="Use a folder name without spaces or special characters.")
-    return Path(folder), rest[1], flags, site
+    return Path(folder), rest[1], flags, site, units
 
 
-def download(commit, digest):
+def make_room(site, digest, busy):
+    """Old versions go before the download if there is no room for it."""
+    from base import say
+    from clean import clean
+    from host import Host
+    h = Host(site or only_site(SYSTEM), digest)
+    try:
+        h.open()
+        return clean(h, busy)
+    except Exception as error:
+        say(warning="old_versions_not_removed", reason=getattr(error, "reason", type(error).__name__))
+        return False
+    finally:
+        h.unlock()
+
+
+def download(commit, digest, site):
     sys.path.insert(0, str(Path(__file__).resolve().parent / "web2-upgrade-host"))
     try:
-        from download import Refused, release
+        from download import HOME, Refused, release
     except ImportError:
         refuse("download_program_missing", next="Download the release first, as the upgrade guide says, and name its folder.")
     try:
+        try:
+            return release(commit, digest)
+        except Refused as refused:
+            if refused.code != "disk_space_insufficient" or not make_room(site, digest, HOME / commit):
+                raise
         return release(commit, digest)
     except Refused as refused:
         refuse(refused.code, **refused.detail)
-    except (OSError, KeyboardInterrupt) as error:
+    except OSError as error:
         refuse("download_failed", type=type(error).__name__, next="Repeat the command. It goes on where it stopped.")
 
 
@@ -184,22 +241,51 @@ def only_site(system):
     return names[0]
 
 
-def boot_id():
-    return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+def armed(site):
+    return os.path.lexists(SYSTEM / f"community-upgrade-{site}.service")
 
 
-def upgrade(folder, digest, flags, site):
+def wait_after_failure(site):
+    """For every failure of the boot unit, whatever failed. A person can repeat the
+    command meanwhile, because no lock is held here."""
+    if not armed(site):  # The switch is over and has removed the unit.
+        print(json.dumps({"status": "recovery_ended", "next": "The switch is over, but the site does not answer. No further try comes. "
+                          "Repeat the command to look again."}), file=sys.stderr, flush=True)
+        return
+    file = RUN / f"community-upgrade-{site}.failures"
+    try:
+        count = int(file.read_text()) + 1 if file.exists() else 1
+        file.write_text(str(count))
+    except (OSError, ValueError):
+        count = ROUNDS
+    # In the journal, because a unit that tries again never counts as failed.
+    print(json.dumps({"status": "recovery_waits", "next": f"The site may be down. The next try comes in about {10 if count >= ROUNDS else 1} min. "
+                      "The line above has the reason. If it stays the same, a person is needed: repeat the command and read its answer."}), file=sys.stderr, flush=True)
+    if count >= ROUNDS:
+        time.sleep(PAUSE)
+
+
+def upgrade(folder, digest, flags, site, units=None):
     sys.path.insert(0, str(Path(__file__).resolve().parent / "web2-upgrade-host"))
-    from base import PYTHON, SYSTEM, Stop, say
+    from base import PYTHON, Stop, say
+    from clean import clean
     from host import UNFINISHED, Host
     from owner import Approved
     from switch import Switch
     site = site or only_site(SYSTEM)
     command = [PYTHON, "-I", "-B", str(Path(__file__).resolve()), str(folder), digest, "--site", site]
-    h = Host(site, digest, command)
+    h, switching = Host(site, digest, command), False
 
     def finish(stage):
-        ok = h.site_answers()
+        # The switch is over, so from here on Ctrl-C ends the command again.
+        try:
+            signal.signal(signal.SIGINT, stop_once)
+            ok = h.site_answers()
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+        except KeyboardInterrupt:
+            print(json.dumps({"error": "interrupted", "stage": stage, "next": f"The {'new' if stage == 'done' else 'old'} version is started, "
+                              "but it has not answered yet. Repeat the command to look again."}), file=sys.stderr, flush=True)
+            return 5
         if ok and not h.reachable():
             say(warning="public_address_not_reached", next="The site answers on this server, but not at its public address from here. "
                 "Some routers never allow that. Open the site from another network.")
@@ -207,10 +293,21 @@ def upgrade(folder, digest, flags, site):
         back = "The old version is back with its data. A repeat asks the owner for a new approval."
         say(status=stage, siteOk=ok, receipts=str(h.state / "receipts.jsonl"), **({"reason": why} if why else {}),
             **({"next": " ".join(filter(None, [back, UNFINISHED.get(why)]))} if stage == "rolled_back" else {}))
+        if ok and stage == "done":
+            # The upgrade is over. From here on Ctrl-C ends only the clean-up.
+            try:
+                signal.signal(signal.SIGINT, stop_once)
+                clean(h)
+                signal.signal(signal.SIGINT, signal.SIG_IGN)
+            except KeyboardInterrupt:
+                say(status="clean_up_stopped", next="The new version runs. The next run of the command removes the rest.")
         return 5 if not ok else 0 if stage == "done" else 4
 
     try:
         h.open()
+        if "--continue" not in flags:
+            # Here and not in `install`, which can be the one of an older release.
+            point(OPEN, LIBRARY / digest / "web2-upgrade-host/open.py")
         stage, h.facts = h.stage(), h.done.get("facts")
         if h.facts:
             h.home = h.facts["stateRoot"]
@@ -223,7 +320,7 @@ def upgrade(folder, digest, flags, site):
         if "--continue" in flags and "plan" not in h.done:
             h.disarm()
             return 0
-        if flags & {"--check", "--names"} and begun:
+        if (flags & {"--check", "--names"} or units) and begun:
             raise Stop("upgrade_has_begun", 5, stage=stage, next=f"Repeat it plainly: {shlex.join(command)}")
         if not begun and "--continue" not in flags:
             if stage == "rolled_back":
@@ -231,41 +328,37 @@ def upgrade(folder, digest, flags, site):
                 h.done.pop("refused", None)
                 h.save("stage", "ready")
             prepare = Approved(h, folder)
-            prepare.all("--names" in flags)
+            prepare.all("--names" in flags, units)
             if "--check" in flags:
                 say(status="checked", next="Nothing was stopped. Repeat without --check to ask the owner and upgrade.")
                 return 0
             prepare.rest()
-        if "--continue" in flags:
-            # Counted here, because a reload of systemd can forget its own count.
-            boot, round = h.done.get("rounds", [None, 0])
-            round = round + 1 if boot == boot_id() else 1
-            if round > ROUNDS:
-                raise Stop("boot_rounds_used_up", stage=stage, next="Repeat the command. The next start of the server tries again too.")
-            h.save("rounds", [boot_id(), round])
-        # From here on, only the end stops this. A closed terminal does not.
-        signal.signal(signal.SIGINT, signal.SIG_IGN)
         for unit in (web, h.done["plan"]["agent"]):
             h.drop_stop_rule(unit)
-        return finish(Switch(h, h.done["plan"]).run())
+        switching = True
+        return finish(Switch(h, h.done["plan"], lambda: signal.signal(signal.SIGINT, goes_on)).run())
     except Stop as stop:
         if stop.reason == "upgrade_already_running":
             stop.facts.setdefault("next", f"It goes on by itself. After a reboot, watch it with: journalctl -fu {h.boot_unit()}")
         print(json.dumps({"status" if stop.status == 3 else "error": stop.reason, **stop.facts, "repeat": h.repeat()}), file=sys.stderr, flush=True)
-        return stop.status
+        # A 1 ends the boot unit for good. Only the switch knows that the old site
+        # runs. Anything before it, such as a lock that is taken, can pass.
+        return 5 if stop.status == 1 and not switching and "--continue" in flags else stop.status
+    finally:
+        h.unlock()
 
 
 def main(argv):
-    folder, digest, flags, site = arguments(argv)
+    folder, digest, flags, site, units = arguments(argv)
     if not (sys.flags.isolated and sys.dont_write_bytecode) or os.geteuid() != 0:
         refuse("run_as_root_with_python3_-I_-B")
     os.umask(0o022)
     for lost in (signal.SIGHUP, signal.SIGPIPE):
         signal.signal(lost, signal.SIG_IGN)
     if isinstance(folder, str):
-        folder = download(folder, digest)
+        folder = download(folder, digest, site)
         # Everything after this knows only the folder, also after a restart.
-        argv = [str(folder), digest, *sorted(flags), *(["--site", site] if site else [])]
+        argv = [str(folder), digest, *sorted(flags), *(["--speech-units", str(units)] if units else []), *(["--site", site] if site else [])]
     if Path(__file__).resolve() != LIBRARY / digest / NAME:
         try:
             program = install(folder, digest)
@@ -274,15 +367,19 @@ def main(argv):
             refuse("upgrade_program_not_installed", folder=str(LIBRARY), cause=errno.errorcode.get(error.errno, type(error).__name__),
                    next="The site keeps running. Look at the free space of that disk, then repeat the command.")
         os.execv("/usr/bin/python3", ["/usr/bin/python3", "-I", "-B", str(program), *argv])
-    # Here and not in `install`, which can be the one of an older release.
-    point(OPEN, LIBRARY / digest / "web2-upgrade-host/open.py")
     try:
-        return upgrade(folder, digest, flags, site)
+        status = upgrade(folder, digest, flags, site, units)
     except Exception as error:
         # The type is enough to report. The boot unit tries again after a 5.
         print(json.dumps({"error": "upgrade_failed", "type": type(error).__name__, "next": "Repeat the command."}), file=sys.stderr, flush=True)
-        return 5
+        status = 5
+    if status == 5 and "--continue" in flags:
+        wait_after_failure(site)
+    return status
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        sys.exit(interrupted())

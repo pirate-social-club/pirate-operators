@@ -13,6 +13,7 @@ import {
   publicationEvent,
   type PostsProfile,
 } from "../community/post-chain.ts";
+import { songLogRanges } from "../community/song-log-ranges.ts";
 import { validatePostForEvent } from "../community/post-manifest.ts";
 import { STUDY_SOURCE_MAX_BYTES } from "../study/public-source.ts";
 
@@ -22,6 +23,8 @@ export interface StudySourceContext {
   head: bigint;
   history: readonly CommunityConfig[];
   transport?: IpfsTransport;
+  /** Holds the saved post index, so an old contract is not read from its start. */
+  db?: D1Database;
 }
 
 /** The published post supplies the URI, including multi-block IPFS manifests. */
@@ -44,17 +47,14 @@ export function studySourceReader(input: StudySourceContext) {
     if (!code || keccak256(code) !== input.posts.runtimeCodeHash)
       return undefined;
     let matched: LyricManifest | undefined;
-    for (
-      let from = input.posts.deploymentBlock;
-      from <= input.head && !matched;
-      from += 10000n
-    ) {
+    for (const { from, to } of await songLogRanges(input.db, input.posts, song, input.head)) {
+      if (matched) break;
       const logs = await input.client.getLogs({
         address: input.posts.address,
         event: postsAbi[3],
         args: { communityId: song.communityId, postId: song.postId },
         fromBlock: from,
-        toBlock: from + 9999n < input.head ? from + 9999n : input.head,
+        toBlock: to,
         strict: true,
       });
       for (const log of logs) {
