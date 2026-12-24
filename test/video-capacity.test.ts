@@ -11,7 +11,7 @@ import { copyNeeds, DISK_RESERVE, mediaDisk, mediaRoom, postRoom, readMediaDisk,
 import { CommunityError } from "../packages/community/common.ts";
 import { VIDEO_CONSENT } from "../packages/community-media/contracts.ts";
 import { BoundMediaProcessor, communityMediaRender } from "../packages/community-media/processor-transport.ts";
-import { MAX_MEDIA_BYTES, MediaError, PUBLIC_RETENTION_MS } from "../packages/community-media/validation.ts";
+import { MAX_MEDIA_BYTES, MediaError, PUBLIC_RETENTION_MS, sha256 } from "../packages/community-media/validation.ts";
 import { songKeyOf } from "../packages/protocol/records.ts";
 import { ScheduledJobs } from "../services/scheduled-jobs.ts";
 import { publicIpfsCache, publicIpfsCacheKey } from "../services/public-ipfs-cache.ts";
@@ -182,13 +182,16 @@ test("where the host knows its disk, dances fill the disk and not a fixed number
   const f = await videos(t);
   f.ports.quota.bytesPerCommunity = 1;
   const one = f.source.length + MAX_MEDIA_BYTES; // An upload and its copy.
-  let free: number | undefined = 2 * one;
+  // Beside two uploads, the room for one more that only the owner may use.
+  let free: number | undefined = 2 * one + 2 * MAX_MEDIA_BYTES;
   f.service.ports.room = async () => free;
   await f.publish("dance_video_1", true);
   await f.publish("dance_video_2", true);
   await f.publish("dance_video_3", true);
-  await f.reserve({ ...upload, requestId: "arriving_1" });
-  await f.reserve({ ...upload, requestId: "arriving_2" });
+  for (const requestId of ["arriving_1", "arriving_2"]) {
+    const { id } = await f.reserve({ ...upload, requestId });
+    await f.service.upload(id, actor, f.source);
+  }
   const next = { ...upload, requestId: "arriving_3" };
   await assert.rejects(f.reserve(next), /^Error: media_capacity_full$/);
   free = 0;
@@ -201,7 +204,7 @@ test("where the host knows its disk, dances fill the disk and not a fixed number
 
 test("the operator hears that there is no room for videos until there is again", async (t) => {
   const f = await videos(t);
-  let clock = 0, free: number | undefined = 3 * MAX_MEDIA_BYTES;
+  let clock = 0, free: number | undefined = 5 * MAX_MEDIA_BYTES;
   f.service.ports.room = async () => free;
   const jobs = new ScheduledJobs(() => clock, () => {}),
     look = async () => {
@@ -214,7 +217,7 @@ test("the operator hears that there is no room for videos until there is again",
   await assert.rejects(f.reserve({ ...upload, requestId: "no_room_left" }), /^Error: media_capacity_full$/);
   await look();
   assert.deepEqual(await look(), ["media_space"]);
-  free = 3 * MAX_MEDIA_BYTES;
+  free = 5 * MAX_MEDIA_BYTES;
   assert.deepEqual(await look(), []);
   // A host that does not say leaves the fixed limit, and that is told as well.
   free = undefined;
@@ -499,25 +502,21 @@ test("community and byte ceilings apply independently, including competing inten
     f.service.reserve(other, { ...f.intent, ...upload, requestId });
   f.ports.quota.bytesPerCommunity = f.source.length;
   await assert.rejects(reserve("too_many_bytes"), /media_capacity_full/);
-  f.ports.quota.bytesPerCommunity *= 4;
-  const take = await f.ready({ requestId: "private_take" });
-  f.ports.quota.perCommunity = 2;
-  const results = await Promise.allSettled([
-    reserve("compete_1"),
-    reserve("compete_2"),
-  ]);
-  assert.equal(results.filter((r) => r.status === "fulfilled").length, 1);
-  await assert.rejects(
-    f.reserve({ requestId: "overlapping_activity" }),
-    /media_capacity_full/,
-  );
-  await f.service.withdraw(take.id, actor);
+  f.ports.quota.bytesPerCommunity *= 8;
+  // A finished take that is not handed in holds no place, and a reservation
+  // without a file holds none either. Of two files only one gets the last place.
+  await f.ready({ requestId: "private_take" });
   f.ports.quota.perCommunity = 1;
+  const both = await Promise.all([reserve("compete_1"), reserve("compete_2")]);
+  const results = await Promise.allSettled(both.map(({ id }) => f.service.upload(id, other, f.source)));
+  assert.equal(results.filter((r) => r.status === "fulfilled").length, 1);
+  await assert.rejects(f.reserve({ requestId: "overlapping_activity" }), /^Error: media_capacity_full_community$/);
   await assert.rejects(
     f.repository.reserve(
       {
         ...post,
         id: crypto.randomUUID(),
+        accountId: "third-learner",
         requestId: "released_copy",
         performance: { referenceId: null },
         state: "publishing",
@@ -821,20 +820,29 @@ test("a video waits for an empty wallet or a long row as long as it takes, and i
 
 test("a video that fails late is told to its author for thirty days, and then goes", async (t) => {
   const f = await videos(t);
-  const { id } = await f.reserve({ ...upload, requestId: "fails_late" });
-  await f.service.upload(id, actor, f.source);
+  // It has the parts of a video, so its file stays for another try.
+  const source = new TextEncoder().encode("....ftypisom....moov....");
+  const { id } = await f.reserve({
+    ...upload, requestId: "fails_late", bytes: source.length, recordingSha256: await sha256(source),
+  });
+  await f.service.upload(id, actor, source);
   f.setNow(f.now() + LONG);
   f.ports.processor = { render: async () => { throw new MediaError("media_video_invalid", 422); } };
   await f.service.process(id);
   const told = async () => (await f.repository.failedVideos(actor.accountId, 5)).map((video) => video.id);
-  await f.service.recover();
-  assert.deepEqual(await told(), [id]);
-  const status = await f.service.status(id, actor);
-  assert.deepEqual([status.state, status.canRetry], ["failed", true]);
-  f.setNow(f.now() + PUBLIC_RETENTION_MS);
+  const files = async () => (await f.media.list({ prefix: f.service.prefix(id) })).objects.length;
+  for (const later of [0, PUBLIC_RETENTION_MS - 1]) {
+    f.setNow(f.now() + later);
+    await f.service.recover();
+    assert.deepEqual(await told(), [id]);
+    const status = await f.service.status(id, actor);
+    assert.deepEqual([status.state, status.canRetry], ["failed", true]);
+    assert.equal(await files(), 1);
+  }
+  f.setNow(f.now() + 1);
   await f.service.recover();
   assert.deepEqual(await told(), []);
-  assert.equal((await f.media.list({ prefix: f.service.prefix(id) })).objects.length, 0);
+  assert.equal(await files(), 0);
 });
 
 test("a waiting video whose song was withdrawn fails with that reason", async (t) => {

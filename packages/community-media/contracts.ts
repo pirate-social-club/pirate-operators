@@ -170,6 +170,8 @@ export interface MediaRecord extends MediaBinding {
   leaseUntil?: number;
   sourceKey?: string;
   renditionKey?: string;
+  /** A failed one whose files are going or gone, so it cannot be tried again. */
+  filesDropped?: boolean;
   rendition?: RenditionFacts;
   sealedAt?: number;
   readyAt?: number;
@@ -251,6 +253,8 @@ export interface MediaQuota {
   bytesPerCommunity: number;
   /** What the disk can still take. Known, it replaces bytesPerCommunity. */
   room?: number;
+  /** The owner's account. Only it may use the last places, posts and room. */
+  owner?: string;
 }
 export interface MediaStatus {
   id: string;

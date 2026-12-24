@@ -549,6 +549,29 @@ test("a refused post is settled, not a lost sign-in", { timeout: 2000 }, async (
     }
 });
 
+// A full host at the upload or at a retry. The page must show that reason and
+// not an unknown result, and the same press must work once there is a place.
+test("a place refused at the upload or a retry is named, and the video goes later", { timeout: 2000 }, async () => {
+  for (const state of ["uploading", "failed"] as const) {
+    const before = status(state, { canRetry: state === "failed" });
+    const store = memory({ ...(await seed(null, state)), status: before });
+    let full = true;
+    const lane = make(store, async (_input, init) =>
+      (init?.method ?? "GET") === "GET"
+        ? Response.json(before)
+        : full
+          ? Response.json({ error: "media_capacity_full_community" }, { status: 429 })
+          : Response.json(status("processing")));
+    await assert.rejects(lane.submit(), /media_capacity_full_community|Too many videos/);
+    assert.equal(store.value()?.pending, null);
+    assert.equal(store.value()?.rejection, "media_capacity_full_community");
+    assert.equal(mediaNeedsStartOver(store.value()), false);
+    assert.equal(mediaMayStartOver(store.value()), true);
+    full = false;
+    assert.equal((await lane.submit())?.state, "processing");
+  }
+});
+
 test("a refused retry keeps the failed video, and letting it go withdraws it from the host", { timeout: 2000 }, async () => {
   const failed = status("failed", { canRetry: true });
   const store = memory({ ...(await seed(null, "failed")), status: failed }),
@@ -683,6 +706,12 @@ const COPIES: readonly Row[] = (() => {
     ["uploading, file refused", at("uploading"), { upload: "422 media_recording_mismatch" }, "kept", "waits", "refused", "-"],
     ["uploading, stopped, upload answer lost", { ...at("uploading"), pending: "upload", stopped: true }, {}, "kept", "waits", "sent", "gone"],
     ["uploading, file was refused", { ...at("uploading"), rejection: "media_recording_mismatch" }, { upload: "422 media_recording_mismatch" }, "kept", "waits", "refused", "-"],
+    // The places or the room were taken while the file was on its way.
+    ...["", "_community"].flatMap((limit): Row[] => [
+      [`uploading, media_capacity_full${limit}`, at("uploading"), { upload: `429 media_capacity_full${limit}` }, "kept", "waits", "refused", "-"],
+      [`uploading, was media_capacity_full${limit}`, { ...at("uploading"), rejection: `media_capacity_full${limit}` }, {}, "kept", "waits", "sent", "-"],
+      [`retry, media_capacity_full${limit}`, again, { retry: `429 media_capacity_full${limit}` }, "kept", "waits", "refused", "gone"],
+    ]),
     ["uploading, song changed since", at("uploading"), { upload: "409 media_song_revision_changed" }, "kept", "waits", "refused", "-"],
     // The host never had it: the same recording goes under a new reservation.
     ["uploading, hour over", at("uploading"), { video: "expired, never arrived" }, "kept", "waits", "sent", "gone"],
