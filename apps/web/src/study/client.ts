@@ -190,19 +190,18 @@ export function createStudyClient(
     return lesson;
   }
   let firstPrivateOpen = !!selectedPublication && !!account && !initialLessonId;
-  const askSession = () => fetch("/api/session", {
-    credentials: "same-origin",
-    cache: "no-store",
-    signal: practiceReadSignal(),
-    headers: { accept: "application/json" },
-  });
-  async function remember(lesson: StudyLesson, asked?: Promise<Response>) {
+  async function remember(lesson: StudyLesson) {
     if (active?.() === false) throw new Error("Study was closed.");
     assertOwner(); validate(lesson);
     if (firstPrivateOpen && account) {
       // The first private result updates its own URL without remounting.
       // Recheck the live account and session before exposing it or its ID.
-      const response = await (asked ?? askSession());
+      const response = await fetch("/api/session", {
+        credentials: "same-origin",
+        cache: "no-store",
+        signal: practiceReadSignal(),
+        headers: { accept: "application/json" },
+      });
       if (response.status === 401 || response.status === 403)
         throw new StudyAuthorityLostError(response, "/api/session", "GET");
       if (!response.ok) throw new Error("Couldn’t check your account. Try again.");
@@ -313,14 +312,10 @@ export function createStudyClient(
       // Pending starts take precedence over an eventually-consistent latest
       // projection. A null latest cannot authorize a replacement start.
       if (handoff.pending) return start();
-      // The account is asked for beside this read, not after it: the server
-      // itself refuses the read once the cookie belongs to another account.
-      const asked = firstPrivateOpen ? askSession() : undefined;
-      asked?.catch(() => undefined);
       const latest: StudyLesson | null = await call(
         "?song=" + encodeURIComponent(JSON.stringify(selectedSong)),
       );
-      return latest?.status === "active" ? remember(latest, asked) : start();
+      return latest?.status === "active" ? remember(latest) : start();
     },
     async refresh() {
       // After a lost response, read back the same lesson whatever its state,

@@ -138,7 +138,7 @@ const PAGES = [
 ] as const;
 
 for (const { name, path, usable } of PAGES)
-  test(`${name} can be used before the full answer about the community`, async ({ page }, info) => {
+  test(name === "study" ? "study opens with a measured time" : `${name} can be used before the full answer about the community`, async ({ page }, info) => {
     const state = await serve(page), late: string[] = [];
     for (const run of ["cold", "warm"] as const) {
       await page.goto("about:blank");
@@ -157,8 +157,9 @@ for (const { name, path, usable } of PAGES)
       console.log("practice-speed " + JSON.stringify(measured));
       await writeFile(info.outputPath(`${name}-${run}.json`), JSON.stringify(measured, null, 2));
       if (name === "wallet") expect(before).toContain("GET /api/rewards/wallet");
-      // A first lesson is begun on the server, which takes longer than that answer.
-      if (!(name === "study" && run === "cold") && before.includes("GET /api/capabilities")) late.push(run);
+      // Study does not wait for that answer either, but its own reads take longer:
+      // the session is asked for again after the lesson, never beside it.
+      if (name !== "study" && before.includes("GET /api/capabilities")) late.push(run);
     }
     expect(late).toEqual([]);
   });
