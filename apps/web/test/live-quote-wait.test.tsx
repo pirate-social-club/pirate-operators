@@ -17,6 +17,7 @@ const per = 28965150720n, total = per << 21n;
 const word = (value: bigint) => value.toString(16).padStart(64, "0");
 const amount = total.toString().slice(0, -16) + "." + total.toString().slice(-16) + " xBZZ";
 const reservePath = "POST /api/live/setup/reserve/" + invite;
+const carryPath = "POST /api/live/payer/live-invite/" + invite + "/continue";
 const reviewPath = "GET /api/live/payment-review/" + handle;
 const wait = (waitingFor: string): Reply => [503, { error: "live_quote_settling", waitingFor }];
 type Reply = [number, unknown] | "lost";
@@ -54,6 +55,7 @@ async function appears(check: () => unknown, label: string) {
 function start(view: () => JSX.Element, script: Record<string, Reply[]>) {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
   const calls: string[] = [];
+  let reserved = false;
   const funding = { method: "contract", network: "Gnosis", community, contractAddress: postage,
     amountDisplay: amount, expiresAtMs: Date.now() + 600_000, phase: "review", transactions: [] };
   const review = { community, payer, owner, order, token, perChunk: String(per), total: String(total),
@@ -73,9 +75,13 @@ function start(view: () => JSX.Element, script: Record<string, Reply[]>) {
     if (/\/(?:reserve|payment-review)\//.test(path) && new Headers(init.headers).get("x-live-payer") !== "1")
       return Response.json({ error: "session_required" }, { status: 401 });
     const queue = script[key];
-    const reply = queue ? queue.length > 1 ? queue.shift()! : queue[0]! : standard[key];
+    const reply = queue ? queue.length > 1 ? queue.shift()! : queue[0]!
+      // Until this wallet has reserved there is no payment to go on to.
+      : key === carryPath ? (reserved ? [200, { sponsorUrl: "/api/public/live-payment/" + handle }] : [404, {}]) as Reply
+      : standard[key];
     if (!reply) throw new Error("unexpected request " + key);
     if (reply === "lost") throw new TypeError("network");
+    if (key === reservePath && reply[0] === 200) reserved = true;
     return Response.json(reply[1], { status: reply[0] });
   });
   const root = document.body.appendChild(document.createElement("div"));
@@ -113,10 +119,35 @@ test("a sponsor sees what the reservation waits for, then gets exactly one", asy
   await advance(5_000);
   expect(ui.text()).toMatch(/Getting the price/);
   await advance(5_000);
-  expect(ui.text()).toMatch(/Ask the host for the payment link/);
+  await appears(() => location.hash === payment, "the page goes on to the price");
   expect(ui.text()).not.toMatch(/Getting the price/);
   await advance(300_000);
   expect(ui.count(reservePath)).toBe(3);
+});
+
+test("a page that cannot go on says what is reserved, and tries again without another reservation", async () => {
+  const ui = start(sponsor(invitation), {
+    [carryPath]: [[404, {}], "lost", [200, { sponsorUrl: "/api/public/live-payment/" + handle }]],
+  });
+  await ui.click("Reserve");
+  await appears(() => /Couldn’t open this payment/.test(ui.text()), "the failure");
+  expect(ui.text()).toMatch(/It’s reserved\. Nothing was paid\./);
+  expect(ui.button("Reserve")).toBeUndefined();
+  expect(location.hash).toBe(invitation);
+  await ui.click("Try again");
+  await appears(() => location.hash === payment, "the price");
+  expect(ui.count(reservePath)).toBe(1);
+});
+
+test("the one link opened again goes to the price it reserved, and reserves nothing", async () => {
+  const ui = start(sponsor(invitation), { [carryPath]: [[200, { sponsorUrl: "/api/public/live-payment/" + handle }]] });
+  await appears(() => location.hash === payment, "the price");
+  expect(ui.count(reservePath)).toBe(0);
+  unmount();
+  vi.useRealTimers();
+  // When that cannot be read, reserving stays possible: for the same wallet it changes nothing.
+  const unread = start(sponsor(invitation), { [carryPath]: [[503, {}]] });
+  await appears(() => unread.button("Reserve"), "the reservation");
 });
 
 test("a persistent price discrepancy ends the wait and leaves the next attempt to the sponsor", async () => {
@@ -133,7 +164,7 @@ test("a persistent price discrepancy ends the wait and leaves the next attempt t
   expect(ui.count(reservePath)).toBe(attempts);
   script[reservePath] = [[200, { reserved: true }]];
   await ui.click("Try again");
-  expect(ui.text()).toMatch(/Ask the host for the payment link/);
+  await appears(() => location.hash === payment, "the page goes on to the price");
 });
 
 test("only a confirmed refusal repeats, never a lost reply, conflict or other outage", async () => {
@@ -207,7 +238,7 @@ test("leaving the page or changing the link ends the wait", async () => {
   }
 });
 
-test("a broadcaster finds the sponsor's reservation and sees the price without a way to pay it", async () => {
+test("a broadcaster finds the reservation, and a wallet in this browser gets a link to the payer's own page", async () => {
   const setup = { id: setupId, communityId: community, title: "Evening session", createdAtMs: 1 };
   const provider = { request: vi.fn(async ({ method }: { method: string }) => {
     if (method === "eth_accounts") return [payer];
@@ -231,11 +262,14 @@ test("a broadcaster finds the sponsor's reservation and sees the price without a
   await ui.click("Continue to payment");
   await appears(() => ui.button("Copy link"), "the invitation");
   expect(ui.button("Reserve for myself")).toBeUndefined();
+  const pay = () => [...ui.root.querySelectorAll("a")].filter(a => a.textContent === "Pay").map(a => [a.getAttribute("href"), a.target]);
+  expect(pay()).toEqual([[location.origin + "/" + invitation, "_blank"]]);
   await advance(2_000);
   await appears(() => ui.button("Copy payment link"), "the link for the payer");
   await advance(60_000);
   expect(ui.text()).toContain("6.08 xBZZ");
   expect(ui.button("Pay")).toBeUndefined();
+  expect(pay()).toEqual([[location.origin + "/" + payment, "_blank"]]);
   expect(ui.text()).toContain("Price held until");
   expect(ui.count(reservePath)).toBe(0);
   expect(ui.count(reviewPath)).toBe(0);
@@ -271,7 +305,7 @@ test("a full server says so before anything is reserved or paid, and can be trie
   await advance(300_000);
   expect(ui.count(reservePath)).toBe(1);
   await ui.click("Try again");
-  expect(ui.text()).toMatch(/Ask the host for the payment link/);
+  await appears(() => location.hash === payment, "the page goes on to the price");
   unmount();
   vi.useRealTimers();
   ui = start(sponsor(payment), { [reviewPath]: [full] });
@@ -288,7 +322,7 @@ test("a community whose owner holds Live after a return reserves nothing and off
   expect(ui.text()).toMatch(/Live is on hold/);
   expect(ui.text()).toMatch(/Nothing is reserved/);
   await ui.click("Try again");
-  expect(ui.text()).toMatch(/Ask the host for the payment link/);
+  await appears(() => location.hash === payment, "the page goes on to the price");
   unmount();
   vi.useRealTimers();
   ui = start(sponsor(payment), { [reviewPath]: [held] });
@@ -303,7 +337,7 @@ test("a server that cannot say whether it has room says so, and takes nothing un
   await ui.click("Reserve");
   expect(ui.text()).toMatch(/Couldn’t check for room.*Nothing is reserved\. Try again in a moment/);
   await ui.click("Try again");
-  expect(ui.text()).toMatch(/Ask the host for the payment link/);
+  await appears(() => location.hash === payment, "the page goes on to the price");
   unmount();
   vi.useRealTimers();
   const script: Record<string, Reply[]> = { [reviewPath]: [silent] };

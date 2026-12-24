@@ -15,6 +15,8 @@
 // 11. An upgrade changes the writer under an order that somebody can still use.
 // 12. An old link asks a payer to pay again, or the owner never learns who paid.
 // 13. The site takes no new paid Live after such a return.
+// 14. Going on from the invitation gives the payment to a wallet that did not
+//     reserve it, to a member, before a reservation, or for longer than a day.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
@@ -401,6 +403,66 @@ test("a payer signs in beside the host and can only reserve, review and confirm 
   assert.deepEqual(await s.tally(), { ...before, sessions: Number(before.sessions) - 1 });
   s.clock.now += 86_400_001;
   await s.read(await s.call("/api/live/payer/live-payment/" + handle, again), 401);
+});
+
+test("the wallet that reserved goes on to its own payment, and nobody else does", { timeout: 120_000 }, async t => {
+  const s = await site();
+  t.after(() => s.community.dispose());
+  const hostAuth = await s.member();
+  const first = await s.invitation(hostAuth, "payer-setup-000001"), second = await s.invitation(hostAuth, "payer-setup-000002");
+  const carry = (link: string, who: object) => s.post(`/api/live/payer/${link}/continue`, who);
+  const links = async () => (await s.community.media.list({ prefix: `live/${configuration.communityId}/payment-link/` })).objects.length;
+  const payer = await s.payer(first.link), beside = { cookie: hostAuth.cookie + "; " + payer.cookie, csrf: payer.csrf };
+
+  // Nothing is reserved, so there is nothing to go on to and nothing is made.
+  await s.read(await carry(first.link, beside), 404);
+  assert.equal(await links(), 0);
+  await s.read(await s.post(first.path, { payer: true, ...beside }));
+
+  // The invitation can be in anyone's hands. Only the session of the wallet that reserved counts.
+  await s.read(await carry(first.link, await s.payer(first.link, stranger)), 404);
+  await s.read(await carry(first.link, await s.payer(first.link, host)), 404);
+  await s.read(await carry(second.link, await s.payer(second.link)), 404);
+  await s.read(await carry(second.link, beside), 401);
+  await s.read(await carry(first.link, hostAuth), 401);
+  await s.read(await carry(first.link, await s.member(wallet)), 401);
+  await s.read(await carry(first.link, { ...beside, csrf: hostAuth.csrf }), 403);
+  await s.read(await carry(first.link, { ...beside, from: "https://elsewhere.invalid" }), 403);
+  await s.read(await s.call(`/api/live/payer/${first.link}/continue`, beside), 405);
+  assert.equal(await links(), 0);
+
+  // Five minutes later the new session still ends with the one it came from.
+  const before = await s.tally();
+  s.clock.now += 300_000;
+  const moved = await carry(first.link, beside), cookie = moved.headers.get("set-cookie")!;
+  assert.match(cookie, /^__Host-live_payer=[a-f0-9]{64}; Path=\/; Secure; HttpOnly; SameSite=Strict; Max-Age=86100$/);
+  const { sponsorUrl, ...rest } = await s.read(moved);
+  assert.deepEqual(rest, {});
+  const link = "live-payment/" + sponsorUrl!.split("/").at(-1)!;
+  assert.notEqual(cookie.split(";")[0], payer.cookie);
+  const opened = { cookie: hostAuth.cookie + "; " + cookie.split(";")[0]! };
+  const session = await s.read(await s.call("/api/live/payer/" + link, opened));
+  assert.equal(session.payer, wallet.address.toLowerCase());
+  const review = "/api/live/payment-review/" + sponsorUrl!.split("/").at(-1)!;
+  const offered = await s.read(await s.call(review, { payer: true, ...opened })) as unknown as { funding: { review: { payer: string } } };
+  assert.equal(offered.funding.review.payer, wallet.address.toLowerCase());
+  // It opens the payment alone, and the invitation's session still opens the invitation alone.
+  await s.read(await s.call("/api/live/payer/" + first.link, opened), 401);
+  await s.read(await s.call(review, { payer: true, ...beside }), 401);
+  await s.read(await carry(link, { ...opened, csrf: session.csrf }), 404);
+
+  // The host's page issues the same link, and a lost reply is asked for again. One order, one link.
+  assert.equal((await s.read(await s.post(`/api/live/setup/${first.id}/payment-link`, hostAuth))).sponsorUrl, sponsorUrl);
+  assert.equal((await s.read(await carry(first.link, beside))).sponsorUrl, sponsorUrl);
+  assert.equal(await links(), 1);
+  assert.equal(await s.db.prepare("SELECT COUNT(*) AS n FROM live_paid_orders").first("n"), 1);
+  assert.deepEqual(await s.tally(), before);
+
+  // Once the price has run out there is nothing to go on to.
+  s.clock.now += 600_001;
+  await s.read(await carry(first.link, beside), 404);
+  s.clock.now += 86_400_000;
+  await s.read(await s.call("/api/live/payer/" + link, opened), 401);
 });
 
 test("a restored database keeps no session or challenge of a payer", { timeout: 120_000 }, async t => {

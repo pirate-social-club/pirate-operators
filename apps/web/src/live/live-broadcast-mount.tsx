@@ -11,7 +11,7 @@ import { browserLivePorts } from "../media/live-host-ports.ts";
 import { CheckoutUnavailable, diskFull, diskUnknown, liveCheckout, liveHeld, networkUnconfirmed, networkWait } from "./live-checkout.ts";
 import { liveStatusLocale } from "../live-status-locale.ts";
 import { livePayerCatalog } from "./live-payer-locale.ts";
-import { CopyLink, LiveOrder, PayFrame } from "./live-payment-status.tsx";
+import { CopyLink, hasWallet, LiveOrder, PayFrame, PayHere } from "./live-payment-status.tsx";
 
 interface HostProps {
   csrf: () => string;
@@ -263,7 +263,8 @@ function PaidLiveHost(props: HostProps) {
             button: signedOut() && props.signIn ? { label: words.signIn, press: props.signIn } : undefined }}
           extra={<>
             <Show when={captureNotice()}><p class="text-center text-muted-foreground">{captureNotice()}</p></Show>
-            <CopyLink route="live-invite" handle={invite()}
+            <Show when={hasWallet() && !signedOut()}><PayHere route="live-invite" handle={invite()} label={words.pay} /></Show>
+            <CopyLink route="live-invite" handle={invite()} variant={hasWallet() ? "secondary" : undefined}
               words={{ copy: words.copyLink, copied: words.copied, field: words.inviteLink }} />
             <Button class="w-full" size="lg" variant="ghost" onClick={() => setInvitation(undefined)}>{words.changeTitle}</Button>
           </>} />}

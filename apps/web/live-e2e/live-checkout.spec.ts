@@ -138,6 +138,13 @@ function checkout(publicPhase: "review" | "expired" | "preparing" = "review") {
           payers.set(link!, challenges.get(link!)!);
           return json({ payer: payers.get(link!), csrf: "fixture-csrf", title: "Evening session" });
         }
+        if (action === "continue") {
+          const by = signedIn(link!);
+          if (!by) return json({ error: "session_required" }, 401);
+          if (!state.reserved || reservedBy !== by) return json({ error: "live_payment_not_found" }, 404);
+          payers.set("live-payment/" + handle, by);
+          return json({ sponsorUrl: "/api/public/live-payment/" + handle });
+        }
         payers.delete(link!);
         return json({ signedOut: true });
       }
@@ -192,7 +199,9 @@ test("a paid host recovers the same reservation and waits for private readiness 
     await expect(button(sponsor, "Reserve")).toBeVisible();
     expect(state.reserved).toBe(false);
     await button(sponsor, "Reserve").click();
-    await expect(sponsor.getByText(/Ask the host for the payment link/)).toBeVisible();
+    // The payer's page goes on to the price by itself.
+    await expect(card(sponsor).getByText(price, { exact: true })).toBeVisible();
+    expect(sponsor.url()).toBe(payment);
     await expect(button(sponsor, "Go live")).toHaveCount(0);
   } finally { await sponsor.close(); }
   // The page finds the reservation by itself, and issues its link once.
@@ -792,20 +801,19 @@ test("a MOSS host invites, and an ordinary wallet in the same browser signs in, 
   await expect(card(tab).getByText("Switch to it in your wallet, then sign in.")).toBeVisible();
   await button(card(tab), "Sign in").click();
   await button(tab, "Reserve").click();
-  await expect(tab.getByText(/Ask the host for the payment link/)).toBeVisible();
+  // One link: the price follows by itself, with the same sign-in, and nothing is asked of the wallet for it.
+  const named = card(tab).getByText("Evening session", { exact: true });
+  await expect(card(tab).getByText("Price held until")).toBeVisible();
+  await expect(named).toBeVisible();
+  expect(tab.url()).toBe(payment);
+  expect(calls.filter(call => call.method === "personal_sign")).toHaveLength(2);
+  expect(sends()).toEqual([]);
 
   await comeBack(page);
   await expectPaymentLink(page);
   await expectNothingToPay(page);
   await expect(page.getByText(/Wrong account|Connect a wallet/)).toHaveCount(0);
 
-  await tab.goto("about:blank");
-  await tab.goto(payment);
-  // An invitation's session does not open a payment.
-  await expect(card(tab).getByText("Evening session", { exact: true })).toHaveCount(0);
-  await button(card(tab), "Sign in to pay").click();
-  const named = card(tab).getByText("Evening session", { exact: true });
-  await expect(named).toBeVisible();
   await button(tab, "Pay").click();
   await expect(card(tab).getByText("1 of 2")).toBeVisible();
   await expect(named).toBeVisible();

@@ -160,6 +160,15 @@ function latestInvitationKey(communityId: string, accountId: string) {
 function paymentPointer(communityId: string, handle: string) {
   return `live/${communityId}/payment-link/${hashJson(handle).slice(2)}.json`;
 }
+async function issuePaymentLink(env: LiveEnv, communityId: string, setupId: string, handle: string) {
+  const pointer = paymentPointer(communityId, handle);
+  await env.MEDIA.put(pointer, JSON.stringify({ setupId }), {
+    onlyIf: { etagDoesNotMatch: "*" }, httpMetadata: { contentType: "application/json" },
+  });
+  // A concurrent request may have created the pointer. Refuse a conflict.
+  const saved = await readJson<{setupId?: unknown}>(env.MEDIA, pointer);
+  insist(saved?.setupId === setupId, "live_payment_unavailable", 503);
+}
 async function storedPaymentLink(
   env: LiveEnv, communityId: string, hostWallet: string, owner: string, handle: string,
 ) {
@@ -845,6 +854,22 @@ export async function communityLiveApi(
     if (kind === "live-invite") return (await invitedSetup(env, context.communityId, host, owner, handle))?.title ?? null;
     const link = await storedPaymentLink(env, context.communityId, host, owner, handle);
     return link && (validSetup(await readJson<StoredLiveSetup>(env.MEDIA, key(context.communityId, link.setupId)))?.title ?? null);
+  }, async (invitation, wallet) => {
+    const hostWallet = liveHostWallet(env), owner = env.LIVE_PAID_OWNER, { communityId } = context;
+    insist(checkout && hostWallet && owner, "live_payment_unavailable", 503);
+    try {
+      const setup = await invitedSetup(env, communityId, hostWallet, owner, invitation);
+      const issued = setup && await reservedPaymentLink(env.DB, owner,
+        { communityId, setupId: setup.id, accountId: setup.accountId, hostWallet });
+      // Anyone may hold the invitation. Only the wallet that reserved learns of its order.
+      if (!issued || issued.payer !== wallet) return null;
+      const current = await currentReservedSetup(env, communityId, setup.accountId, hostWallet, owner, now);
+      if (current?.setupId !== setup.id || current.order !== issued.link.order) return null;
+      const { ports } = await authority();
+      insist(livePaidWriterMatches(ports.liveTransport, env, owner), "live_payment_unavailable", 503);
+      await issuePaymentLink(env, communityId, setup.id, issued.handle);
+      return issued.handle;
+    } catch { throw new CommunityError("live_payment_unavailable", 503); }
   });
   if (payer) return payer;
   if (url.pathname.startsWith("/api/live/payment-confirmation/")) {
@@ -1226,13 +1251,7 @@ export async function communityLiveApi(
       insist(current?.setupId === id && current.order === issued.link.order, "live_payment_not_found", 404);
       // Eligibility can change while the reservation and setup are being read.
       insist(livePaidWriterMatches(livePorts.liveTransport, env, paidStart.owner), "live_purchase_required", 409);
-      const pointer = paymentPointer(context.communityId, issued.handle);
-      await env.MEDIA.put(pointer, JSON.stringify({ setupId: id }), {
-        onlyIf: { etagDoesNotMatch: "*" }, httpMetadata: { contentType: "application/json" },
-      });
-      // A concurrent request may have created the pointer. Refuse a conflict.
-      const saved = await readJson<{setupId?: unknown}>(env.MEDIA, pointer);
-      insist(saved?.setupId === id, "live_payment_unavailable", 503);
+      await issuePaymentLink(env, context.communityId, id, issued.handle);
       const response = reply({ sponsorUrl: "/api/public/live-payment/" + issued.handle });
       response.headers.set("cache-control", "private, no-store");
       return response;

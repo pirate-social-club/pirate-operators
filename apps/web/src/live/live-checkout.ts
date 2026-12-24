@@ -134,6 +134,13 @@ export function liveCheckout(csrf: () => string, lifetime: AbortSignal, payer = 
       const reply = await request<{ reserved: boolean }>(setupPath + "reserve/" + handle, { post: true });
       check(reply.reserved === true);
     },
+    /** The payment of the order this wallet reserved. The server takes the payer's
+     * session along, so nobody signs twice. It refuses every other wallet. */
+    async carryOn(handle: string) {
+      check(key.test(handle));
+      const reply = await request<{ sponsorUrl: string }>("/api/live/payer/live-invite/" + handle + "/continue", { post: true });
+      return parseLink(publicPath, reply.sponsorUrl);
+    },
     /** The order that waits, or else the invitation that nobody has used yet. */
     async reserved() {
       const { setupId, invitation } = await request<{

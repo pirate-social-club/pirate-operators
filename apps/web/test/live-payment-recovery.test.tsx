@@ -894,7 +894,7 @@ test("another account or network is named before Pay can be pressed, and a chang
   expect(wallet.sends).toEqual([]);
 });
 
-test("a host whose sponsor reserved can only send the link", async () => {
+test("a host whose sponsor reserved can send the link or open it, and nothing is asked of a wallet here", async () => {
   const wallet = stubWallet(() => null);
   const signIn = vi.fn();
   const setup = { id: setupId, communityId: community, title: "Studio stream", createdAtMs: 1 };
@@ -984,6 +984,8 @@ test("a host whose session ends keeps the price, how long it holds and the link,
   expect(ui.text()).toContain("Price held until");
   expect(ui.button("Copy payment link")).toBeTruthy();
   expectNothingToPay(ui.button);
+  // No wallet in this browser, so no way to pay here.
+  expect([...ui.root.querySelectorAll("a")].map(a => a.textContent)).not.toContain("Pay");
   await ui.click("Sign in");
   expect(signIn).toHaveBeenCalledTimes(1);
 });
@@ -1021,7 +1023,7 @@ test("a new community's payment pages say what they wait for and open afterwards
   });
   await invite.click("Reserve");
   await appears(() => invite.line() === wait, "the invitation names the wait");
-  expect(invite.text()).not.toContain("Ask the host for the payment link.");
+  expect(location.hash).toBe("#/live-invite/" + handle);
   unmount();
 
   const host = mountView(

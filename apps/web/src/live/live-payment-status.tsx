@@ -57,6 +57,15 @@ export function CopyLink(props: {
   </Show>;
 }
 
+export const hasWallet = () =>
+  typeof (window as Window & { ethereum?: { request?: unknown } }).ethereum?.request === "function";
+/** Opens the payer's own page beside the host's, which stays and follows the
+ * payment. The wallet itself is not asked anything here. */
+export function PayHere(props: { route: "live-payment" | "live-invite"; handle: string; label: string }) {
+  return <a class={cn(buttonVariants({ size: "lg" }), "w-full")} target="_blank" rel="noopener noreferrer"
+    href={location.origin + "/#/" + props.route + "/" + props.handle}>{props.label}</a>;
+}
+
 export interface Screen {
   mark?: ErrorStateTone;
   title: string;
@@ -374,7 +383,7 @@ export function LiveOrder(props: {
     return {
       amount: true, title: storagePrice(value.funding.amountDisplay) + " xBZZ",
       // Only here can someone still pay, so the warning goes before the usual line.
-      detail: detail || props.share?.warning || "For this live stream and its replay",
+      detail: detail || (props.share ? props.share.warning || livePayerCatalog("en").invite : "For this live stream and its replay"),
       rows: [
         ...streamRow(props.share?.title ?? props.title),
         ...(step ? [["Step", step] as const] : []),
@@ -489,6 +498,9 @@ export function LiveOrder(props: {
     {value => <PayFrame onClose={props.leave} held={held()} screen={screen(value)} tx={tx()} extra={<>
       <Show when={shares()}>
         <Show when={props.share?.warning && !screen(value).amount}><p class="text-center text-muted-foreground">{props.share?.warning}</p></Show>
+        <Show when={hasWallet() && !screen(value).button}>
+          <PayHere route="live-payment" handle={props.handle} label="Pay" />
+        </Show>
         <CopyLink route="live-payment" handle={props.handle} variant="secondary" />
       </Show>
       <Show when={wrongWallet() && props.otherWallet}>
@@ -516,9 +528,20 @@ export function LivePaymentPage(props: {
   onCleanup(() => lifetime.abort());
   const client = liveCheckout(current, lifetime.signal, true);
   const handle = route.split("/").at(-1)!;
-  type Reserving = "ready" | "waiting" | "reserved" | "settling" | "unconfirmed" | "full" | "unknown" | "held" | "failed";
-  const [reserving, setReserving] = createSignal<Reserving>("ready");
+  const invited = route.startsWith("#/live-invite/");
+  type Reserving = "opening" | "ready" | "waiting" | "reserved" | "settling" | "unconfirmed" | "full" | "unknown" | "held" | "failed" | "stuck";
+  const [reserving, setReserving] = createSignal<Reserving>(invited && session ? "opening" : "ready");
   const [settling, setSettling] = createSignal(false);
+  /** From the invitation to the price of the order this wallet reserved. */
+  async function goOn(otherwise: Reserving) {
+    try {
+      const payment = await client.carryOn(handle);
+      current();
+      location.replace("#/live-payment/" + payment);
+    } catch { if (!lifetime.signal.aborted) setReserving(otherwise); }
+  }
+  // Whoever opens the one link again finds the order they reserved with it.
+  onSettled(() => { if (untrack(reserving) === "opening") void goOn("ready"); });
   async function reserve() {
     if (reserving() === "waiting") return;
     setReserving("waiting");
@@ -526,6 +549,7 @@ export function LivePaymentPage(props: {
       await whileSettling(() => client.reserve(handle), lifetime.signal, message => setSettling(!!message));
       current();
       setReserving("reserved");
+      void goOn("stuck");
     } catch (error) {
       if (!lifetime.signal.aborted) setReserving(networkUnconfirmed(error) ? "unconfirmed" : stillSettling(error) ? "settling" : diskFull(error) ? "full" : diskUnknown(error) ? "unknown" : liveHeld(error) ? "held" : "failed");
     }
@@ -539,8 +563,10 @@ export function LivePaymentPage(props: {
     switch (reserving()) {
       case "ready": return { title: "Reserve storage", detail: line, rows, button: { label: "Reserve", press } };
       case "waiting": return { title: "Reserve storage", detail: line, rows, button: { label: "Reserve" } };
-      case "reserved": return { mark: "done", title: "Reserved", detail: "Ask the host for the payment link.",
-        button: { label: "Done", press: () => props.leave() } };
+      case "opening": return { mark: "waiting", title: "Opening this link" };
+      case "reserved": return { mark: "waiting", title: "Opening this payment" };
+      case "stuck": return { mark: "recoverable", title: "Couldn’t open this payment", detail: "It’s reserved. Nothing was paid.",
+        button: { label: "Try again", press: () => { setReserving("reserved"); void goOn("stuck"); } } };
       case "settling": return { mark: "recoverable", title: "Couldn’t get the price", detail: "Try again in a few minutes.",
         button: { label: "Try again", press } };
       case "unconfirmed": return { ...unconfirmed, button: { label: "Try again", press } };
@@ -554,7 +580,7 @@ export function LivePaymentPage(props: {
         button: { label: "Try again", press } };
     }
   };
-  return <Show when={route.startsWith("#/live-invite/")} fallback={
+  return <Show when={invited} fallback={
     <LiveOrder client={client} community={props.community} handle={handle} leave={props.leave}
       payer={session?.mossAddress} current={current} signIn={props.signIn} otherWallet={props.otherWallet} title={props.title} />
   }>

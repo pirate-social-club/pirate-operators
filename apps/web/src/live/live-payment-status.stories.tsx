@@ -159,7 +159,7 @@ function RecordedPurchase(props: { failFirstRead?: boolean; failVerification?: b
   const funding = quote("preparing");
   let attempts = 0;
   return <HostOrder client={{
-    create: unexpected, reserve: unexpected, reserved: unexpected, paymentLink: unexpected, review: unexpected,
+    create: unexpected, reserve: unexpected, carryOn: unexpected, reserved: unexpected, paymentLink: unexpected, review: unexpected,
     status: async () => {
       if (props.failFirstRead && attempts++ === 0) throw new Error("Order unavailable");
       return { funding, view: sponsorReview(funding).view };
@@ -176,7 +176,7 @@ function RecordedPurchase(props: { failFirstRead?: boolean; failVerification?: b
 function openOrder(): LiveCheckout {
   const funding = quote("review");
   return {
-    create: unexpected, reserve: unexpected, reserved: unexpected, paymentLink: unexpected, review: unexpected,
+    create: unexpected, reserve: unexpected, carryOn: unexpected, reserved: unexpected, paymentLink: unexpected, review: unexpected,
     status: async () => ({ funding, view: sponsorReview(funding).view }),
     confirm: async () => ({ phase: "waiting" }),
   };
@@ -317,6 +317,37 @@ export const HostSharesLink: StoryObj<typeof meta> = {
     await expect(canvas.getByText("Saturday studio session")).toBeVisible();
     await expect(canvas.getByRole("button", { name: "Copy payment link" })).toBeEnabled();
     await expect(canvas.queryByRole("button", { name: /^(Pay|Approve)/ })).toBeNull();
+  },
+};
+
+/** The host's own browser has a Gnosis wallet, so the payer's page is one press away. */
+const payHere = async (canvas: Canvas, route: string) => {
+  await expect(await canvas.findByRole("link", { name: "Pay" })).toHaveAttribute("href", location.origin + "/" + route);
+  await expect(canvas.queryByRole("button", { name: /^(Pay|Approve)/ })).toBeNull();
+};
+export const HostInvitesWithWallet: StoryObj<typeof meta> = {
+  ...HostTitle,
+  beforeEach: async () => {
+    const wallet = await walletFixture()(), replies = (HostTitle.beforeEach as () => () => void)();
+    return () => { replies(); wallet(); };
+  },
+  play: async (context) => {
+    await HostTitle.play!(context);
+    const canvas = within(context.canvasElement.ownerDocument.body);
+    await userEvent.click(canvas.getByRole("button", { name: "Continue to payment" }));
+    await payHere(canvas, inviteRoute);
+    await expect(canvas.getByRole("button", { name: "Copy link" })).toBeEnabled();
+  },
+};
+export const HostSharesLinkWithWallet: StoryObj<typeof meta> = {
+  beforeEach: walletFixture(),
+  render: () => <HostOrder client={openOrder()} />,
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement.ownerDocument.body);
+    await payHere(canvas, "#/live-payment/" + handle);
+    await expect(canvas.getByText("6.08 xBZZ")).toBeVisible();
+    await expect(canvas.getByText("Open the link with a Gnosis wallet, or send it.")).toBeVisible();
+    await expect(canvas.getByRole("button", { name: "Copy payment link" })).toBeEnabled();
   },
 };
 
@@ -464,6 +495,7 @@ export const ReserveWaitingForPriceUpdate: StoryObj<typeof meta> = {
     const originalFetch = window.fetch;
     history.replaceState(null, "", location.pathname + location.search + inviteRoute);
     window.fetch = async (input, init) => {
+      if (input === "/api/live/payer/live-invite/" + invite + "/continue") return Response.json({}, { status: 404 });
       if (input === "/api/live/setup/reserve/" + invite && init?.method === "POST") {
         return Response.json({ error: "live_quote_settling", waitingFor: "price_update" }, { status: 503 });
       }

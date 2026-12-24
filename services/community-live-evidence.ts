@@ -159,7 +159,7 @@ export async function reservedPaymentLink(db: D1Database, owner: string, binding
   const { communityId, setupId, accountId, hostWallet } = binding;
   const link = { communityId, setupId, accountId, hostWallet, owner, order: stored.quote.order };
   const handle = hashJson(["pirate.live-payment-link/1", link]).slice(2);
-  return { handle, link };
+  return { handle, link, payer: stored.quote.payer };
 }
 
 function paymentTerms(quote: Order, expires: number, plan: ReturnType<typeof request>) {
