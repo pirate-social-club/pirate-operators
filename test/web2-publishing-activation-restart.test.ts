@@ -1432,7 +1432,7 @@ export async function createInstallationHarness(
   const holder = await processIdentity(process.pid);
   assert(holder);
   let onNowRead: (() => void) | undefined;
-  const openService = async () => {
+  const openService = async (wizardDirectory?: string) => {
     const controlDir = await mkdtemp(join(root, "lease-"));
     await privateDirectory(controlDir);
     const lease = await acquireOperation(
@@ -1453,6 +1453,7 @@ export async function createInstallationHarness(
       ...(options.practice
         ? { privatePracticeTemplate: options.practice }
         : {}),
+      ...(wizardDirectory ? { wizardDirectory } : {}),
       currentAdmissionFile: admissionFile,
       minimumGeneration: 1,
       planDirectory: planDir,
@@ -1920,9 +1921,24 @@ for (const scenario of [3, 4, "recovery", "launch"] as const) test(
       const read = await readWeb2InstallationDirectory(
         { ...application.authority, initialSetup: true }, app.chain.profile);
       const { args, transactionHash } = read.configurationEvidence.log;
+      // A stop before the server has signed the approval. The application was
+      // started without it, so the start must not ask it for the new settings:
+      // it opens the setup again, which then signs and restarts.
+      await h.firstService.shutdownService();
+      const wizard = join(h.planDir, "wizard");
+      await mkdir(wizard, { recursive: true, mode: 0o700 });
+      await writeFile(join(wizard, "web2-activation-sidecar.json"), canonical({ ...sidecar, transactionHash,
+        confirmedOnChain: true, activationPending: true, live: false }) + "\n", { mode: 0o600 });
+      const starts = (await h.docker.readState()).startCount;
+      const { service: unsigned } = await h.openService(wizard);
+      t.after(() => unsigned.shutdownService().catch(() => {}));
+      const began = Date.now();
+      assert(await unsigned.resumeOriginal());
+      assert(Date.now() - began < 30_000, "it does not wait for the application");
+      assert.equal((await h.docker.readState()).startCount, starts);
       const activation = await h.activatePractice({ uri: args.uri, sha256: args.sha256Digest, transactionHash, sidecar });
       await checkProbe();
-      const result = await h.firstService.activatePrivatePractice!(h.selection, activation);
+      const result = await unsigned.activatePrivatePractice!(h.selection, activation);
       assert.equal(result.state, "running");
       await assert.rejects(inspectCommunityCapabilities(h.ingress, undefined, 5_000, {
         attachment: record.attachment.digest, draftDigest: hashJson(h.draft),
@@ -1931,7 +1947,7 @@ for (const scenario of [3, 4, "recovery", "launch"] as const) test(
       }), /application_boot_pending/);
       // The setup service stops and the permanent one starts from the same
       // files. Safe has not moved, so neither start may ask it.
-      await h.firstService.shutdownService();
+      await unsigned.shutdownService();
       const stopped = await h.docker.readState();
       await h.docker.writeState({ ...stopped, running: false, pid: 0 });
       const { service: permanent } = await h.openService();
@@ -3154,6 +3170,37 @@ test(
     await service.activatePrivatePractice!(h.selection, study);
     assert.equal((await h.docker.readState()).startCount, after.startCount);
     assert.equal(offline.providerCalls, 0);
+  },
+);
+
+// The service stops after approval 4 is signed and before the restart record.
+// Ways the next start can fail:
+// 1. It asks the application, which was started before the approval, for the
+//    new settings, and setup stays down until the safe block has them.
+// 2. It takes the application as it is, and Study never starts.
+// 3. It restarts again at every start.
+test(
+  "a start after a stop just before the restart record of approval 4 finishes that restart once",
+  { timeout: 365_000 },
+  async (t) => {
+    const offline = await renewalInstallation();
+    const h = await createInstallationHarness(t, { offline, practice: renewalPractice(offline.draft, tmpdir()) });
+    let service = h.firstService;
+    t.after(() => service.shutdownService().catch(() => {}));
+    offline.register();
+    await offline.retainFirst(join(h.planDir, "wizard"));
+    const publishing = await h.writeSignedActivation(1, offline.first);
+    const study = await h.activatePractice();
+    const before = await h.docker.readState();
+    for (let start = 0; start < 2; start++) {
+      await service.shutdownService();
+      service = (await h.openService()).service;
+      assert.equal((await service.resumeOriginal())?.state, "running");
+      const after = await h.docker.readState();
+      assert.deepEqual([after.stopCount - before.stopCount, after.startCount - before.startCount], [1, 1]);
+    }
+    for (const [name, digest] of [["publishing", publishing], ["private-practice", study]])
+      assert.equal(JSON.parse(await readFile(join(h.planDir, `web2-${name}-activation-applied.json`), "utf8")).activationDigest, digest);
   },
 );
 

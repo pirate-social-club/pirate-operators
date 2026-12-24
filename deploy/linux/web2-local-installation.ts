@@ -1106,6 +1106,10 @@ export async function createWeb2Installation(
       enrollmentId: body.draft.enrollment.enrollmentId,
       configuration,
       confirming,
+      // The running application was started without this approval. It answers
+      // with the configuration before it until the safe block has it.
+      unsigned: Boolean(pendingPrivatePractice &&
+        await pendingWeb2Activation(chain.client, pendingPrivatePractice.activationTransactionHash)),
       generation: body.generation,
       planId: body.planId,
       durableScope: body.durableScope,
@@ -2352,6 +2356,32 @@ export async function createWeb2Installation(
           );
           return observation(selection, scope);
         });
+      }
+      if (!selected.activeUpgrade && selected.privatePracticeTemplate) {
+        // The service stopped after the owner's approval was signed here and
+        // before the restart record. The application still runs without it and
+        // cannot answer for it, so finish the approved restart.
+        const practice = await readSignedPrivatePracticeActivation(original);
+        if (practice) {
+          const saved = await readdir(selected.planDirectory);
+          if (!saved.includes("web2-private-practice-activation-applied.json"))
+            return service.activatePrivatePractice!(selection, practice.digest, verificationScope);
+        } else if (selected.wizardDirectory &&
+            (await readdir(selected.wizardDirectory)).includes("web2-activation-sidecar.json") &&
+            (await installationProbe(active, original))?.unsigned) {
+          // It stopped even before that signature, which only the Wizard makes.
+          // Start what is installed and let the Wizard open and finish.
+          return exclusive(async () => {
+            const scope = verificationScope ?? createInstalledArtifactVerificationScope();
+            const current = async () =>
+              (await authorize(active.draft, active.planId, active.generation, false, scope)).host;
+            const state = await current();
+            assert(state.resources.every((r) => r.actual !== null), "original_start_effect_uncertain");
+            await controller.start(serviceStop, current, state);
+            await ensurePublicIngress(current);
+            return observation(selection, scope);
+          });
+        }
       }
       return service.apply(selection, verificationScope);
     },

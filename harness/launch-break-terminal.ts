@@ -61,7 +61,7 @@ function environment() {
 }
 
 const waits = new Set<string>([...unanswered, ...unopened, "registration_inclusion_unconfirmed", "registration_export_observation_changed",
-  "install_receipt_unavailable", "managed_registration_not_safe"]);
+  "install_receipt_unavailable", "managed_registration_not_safe", "managed_canonical_unavailable"]);
 export function lostRead(result: { status: number | null; signal: string | null; stdout: string; error?: Error }) {
   return result.status === 255 || (result.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT" ||
     (result.status === 0 && !result.stdout?.trim() && !result.signal);

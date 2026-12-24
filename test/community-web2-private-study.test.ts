@@ -441,3 +441,45 @@ test(
     app.env.DB = db;
   },
 );
+
+// The block of approval 4 can be replaced after the site was restarted for it.
+// Ways this can fail:
+// 1. Study and Karaoke go on, and spend the speech budget, under a configuration
+//    that does not have them.
+// 2. They stay off after the approval is back.
+// 3. The rest of the site stops with them.
+test("an installed site offers Study and Karaoke only while the chain has the approval for them", { timeout: 120_000 }, async (t) => {
+  const f = await web2FirstSongFixture({ authorizationVersion: 2, nativeOriginal: true });
+  t.after(f.close);
+  const app = f.application, config = app.configuration();
+  const budget = speechRepairFixture({ communityId: config.communityId });
+  t.after(budget.close);
+  const contract = ("0x" + "5a".repeat(20)) as `0x${string}`;
+  const profile = {
+    schema: "pirate.study-private-runtime/5", version: 5, chainId: 6343, communityId: config.communityId,
+    sourceChainId: 6343, contract, releaseHash: hashText("offline private runtime identity"),
+    speechPolicyHash: hashJson(budget.policy),
+  };
+  const activity = { kind: "private-v5", profileHash: hashJson(profile) };
+  Object.assign(app.env, budget.env, {
+    STUDY_RUNTIME: "private-v5", STUDY_PRIVATE_V5_PROFILE: JSON.stringify(profile),
+    KARAOKE_SERVICE_MODE: "internal", KARAOKE_OPERATOR_ADDRESS: accounts[2].address,
+    KARAOKE_OPERATOR_ORIGIN: app.deployment.origin, KARAOKE_SIGNER_PRIVATE_KEY: keys[1],
+    KARAOKE_COMMUNITY_ADDRESS: accounts[1].address, KARAOKE_PAYMENT_CHAIN_ID: "6343",
+    KARAOKE_PAYMENT_ASSET: "native", KARAOKE_RPC_URL: app.deployment.rpcUrl,
+    KARAOKE_OPERATOR: { fetch: async () => assert.fail("nothing may reach the operator") },
+    COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON: JSON.stringify({
+      schema: "pirate.community-private-practice/1", communityId: config.communityId,
+      installationId: app.deployment.directoryProfile.installationId, deploymentDigest: hashJson(app.deployment),
+      activities: { study: activity, karaoke: activity, dance: null },
+    }),
+  });
+  const look = async () => {
+    const caps = await ok<{ study: boolean; learningServiceMode?: string }>(await app.fetch("/api/capabilities"));
+    assert.equal((await app.fetch("/api/feed")).status, 200);
+    return [caps.study, caps.learningServiceMode, (await app.fetch("/api/study/song")).status === 503];
+  };
+  assert.deepEqual(await look(), [false, undefined, true]);
+  await f.chain.nextRevision({ learningRecords: contract });
+  assert.deepEqual(await look(), [true, "internal", false]);
+});
