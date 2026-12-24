@@ -11,7 +11,8 @@ import { withInstallationState } from "./managed-web2-operations.ts";
 
 type Row = Record<string, unknown>;
 export type Records = { proof: { trust: string; registration: string; binding: string; body: string };
-  custody: string[]; reference: Row; install: Row; tx: string; hostTrust: Row; early: Promise<Early | null> };
+  custody: string[]; reference: Row; install: Row; tx: string; hostTrust: Row;
+  registration: { worker: string; accountId: string }; early: Promise<Early | null> };
 type Early = { folder: string; stamp: number };
 /** Evidence older than this when it is needed is captured again. */
 const EARLY_MS = 5 * 60_000;
@@ -55,9 +56,7 @@ export async function dispatch(ctx: Context, records: Records) {
   const { profileHash } = await read(path("profile")), { draftDigest } = await read(path("draft"));
   const binding = await source("binding"), inputsTrust = await source("inputsTrust");
   const packageDir = join(dir, "package", "deployment"), writer = prefix + "-recognition";
-  const registration = object((await source("request")).target);
-  check(typeof registration.prefix === "string" && registration.prefix && typeof registration.accountId === "string");
-  const registrationWorker = registration.accountId === accountId ? registration.prefix : null;
+  const registrationWorker = records.registration.accountId === accountId ? records.registration.worker : null;
   const base = { packageDir, stateDir, profileHash, accountId, cloudTokenId, bootstrapTokenId, installationId,
     registrationDigest: proof.registration, serviceTrust: await source("serviceTrust"), hostTrust, inputsTrust,
     publisherPolicy: await source("policy"), planId: install.planId, planDigest: install.planDigest, draftDigest,
