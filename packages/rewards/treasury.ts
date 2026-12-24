@@ -211,20 +211,6 @@ export class RewardTreasury {
         )
         .first();
       insist(!owed, "reward_cost_is_payment", 409);
-      // The copy can also be from before the drawing of that prize ended. A
-      // reserved pair without an offer is a drawing whose opening had just begun.
-      const unfinished = verified.payOnce && (await this.store
-        .statement(
-          "SELECT 1 AS yes FROM reward_offers WHERE program_id=? AND state NOT IN ('settled','no_prize') LIMIT 1",
-          this.store.program,
-        )
-        .first() ?? (this.store.profile.mode === "quicknet-6343" && await this.store
-        .statement(
-          "SELECT 1 AS yes FROM reward_anchor_slots s WHERE program_id=? AND NOT EXISTS(SELECT 1 FROM reward_offers o WHERE o.program_id=s.program_id AND o.offer_id=s.offer_id)",
-          this.store.program,
-        )
-        .first()));
-      insist(!unfinished, "reward_cost_drawing_unfinished", 409);
       const inventory = await this.store
         .statement(
           "SELECT received_atomic,reserved_atomic,paid_atomic,cost_atomic FROM reward_inventory WHERE program_id=?",
