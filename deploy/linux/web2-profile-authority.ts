@@ -166,6 +166,9 @@ export interface Web2ChainAuthority {
    * LearningResultsV5 contract and approved current principals while preserving
    * rev 1 registration history and immutable origin/posts identity. */
   privatePracticeRevision?: Web2PrivatePracticeRevisionBinding;
+  /** Only for the launcher of a site whose approval 4 is not signed yet. The
+   * directory may already have it. The site then starts without activities. */
+  unsignedActivation?: boolean;
   /** Optional chunking/retry bounds for cold-boot CommunityBound eth_getLogs scans. */
   logScan?: ChunkedLogScanOptions;
   /** Only first-install interactions opt into canonical inclusion. */
@@ -510,8 +513,11 @@ export async function authenticateWeb2Enrollment(
   // to start the normal history reader, which rechecks the checkpoint block,
   // all receipts, the overlapping log range and the current configuration.
   const activation = authority.activationTransaction;
-  const included = authority.initialSetup || Boolean(activation &&
+  // Asked in the first setup too: a replaced block then says pending, which a
+  // start waits for, and not that another transaction is there.
+  const activationPending = Boolean(activation &&
     await pendingWeb2Activation(authority.client, activation));
+  const included = authority.initialSetup || activationPending;
   const history = included ? undefined : historyFor(authority.client);
   const { blockNumber, blockHash } = observed.receipt;
   if (history && !history.load(p)) {
@@ -579,6 +585,10 @@ export async function authenticateWeb2Enrollment(
   const rev1 = current.history[0];
   const zeroAddress = "0x0000000000000000000000000000000000000000";
   const ppRev = authority.privatePracticeRevision;
+  // Approval 4 changes only the learning contract. Anything else stays refused.
+  const plain = authority.unsignedActivation && rev1 && current.history.length === 2 &&
+    canonical(c) === canonical({ ...rev1, configurationRevision: 2, learningRecords: c.learningRecords })
+    ? rev1 : c;
   const validCurrent = ppRev
     ? Boolean(
         rev1 &&
@@ -597,13 +607,13 @@ export async function authenticateWeb2Enrollment(
           c.learningRecords.toLowerCase() ===
             ppRev.learningContract.toLowerCase(),
       )
-    : canonical(c) === canonical(draft.configuration) &&
-      c.configurationRevision === draft.configuration.configurationRevision &&
-      c.controller === draft.configuration.controller &&
-      c.publisher === draft.configuration.publisher &&
-      c.app.origin === draft.origin &&
-      c.postsContract === draft.configuration.postsContract &&
-      c.learningRecords === zeroAddress;
+    : canonical(plain) === canonical(draft.configuration) &&
+      plain.configurationRevision === draft.configuration.configurationRevision &&
+      plain.controller === draft.configuration.controller &&
+      plain.publisher === draft.configuration.publisher &&
+      plain.app.origin === draft.origin &&
+      plain.postsContract === draft.configuration.postsContract &&
+      plain.learningRecords === zeroAddress;
   insist(validCurrent, "install_current_authority_changed", 409);
   const code = await authority.client.getCode({
     address: draft.deployment.posts.address,
