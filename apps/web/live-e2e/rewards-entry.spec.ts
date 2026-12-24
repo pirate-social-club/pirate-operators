@@ -11,6 +11,9 @@ async function openMore(page: Page, who: { operator?: boolean; rewardsOperator?:
   await serveCommunity(page, true, false, false, "strict-origin", {
     songs: true, rewards: true, membership: false, ...who,
   });
+  // What the page shows is tested in rewards.spec.ts. Here it only has to open.
+  await page.route("**/api/operator/rewards**", (route) =>
+    route.fulfill({ status: 503, json: { error: "fixture_unavailable" } }));
   await page.goto(`${origin}/#/community`);
   await page.getByRole("button", { name: "More community options" }).filter({ visible: true }).click();
   await expect(page.locator('[data-community-more-action="share"]').filter({ visible: true })).toBeVisible();
