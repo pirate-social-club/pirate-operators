@@ -268,6 +268,8 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   };
   let refreshTimer: ReturnType<typeof setTimeout> | undefined;
   let refreshVersion = 0;
+  /** The live of this page that Resume was pressed for. Its setup is used up. */
+  let resuming: ActiveLiveHost | undefined;
   const stopRefreshing = () => {
     clearTimeout(refreshTimer);
     // A read already in flight must not restore an old host or schedule another poll.
@@ -284,8 +286,9 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     }
     if (version !== refreshVersion) return;
     setAsked(true);
-    if (props.resumeHost && current !== undefined && current?.id !== props.resumeHost.id) {
-      setPrevious({ ...props.resumeHost, interrupted: false });
+    const only = resuming ?? props.resumeHost;
+    if (only && current !== undefined && current?.id !== only.id) {
+      setPrevious({ ...only, interrupted: false });
       setError("This live can’t be resumed. Close the camera.");
       return;
     }
@@ -343,6 +346,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       setError("");
       cameraOff();
       if (heartbeat) void untilOver(() => heartbeat(id, true), session);
+      if (!device && !full) void askResumable(session);
     };
     const onTrackEnded = (event: Event) => {
       if (switchingVideoTracks.has(event.currentTarget as MediaStreamTrack)) return;
@@ -861,10 +865,22 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     const replay = await readReplay(id);
     if (!disposed) setHost(state => state.phase === "ended" ? { ...state, replay } : state);
   };
-  /** The upload stopped, but the server still holds the live open. It resumes
-   * only what viewers could see: a playlist from here, or from the page before. */
-  const mayResume = () => cause() === "upload" && !!ports.active && !!ports.resume &&
-    (previous()?.id === broadcast()?.id || !!capture()?.uploadedPaths().includes("live.m3u8"));
+  /** The live that the server itself last named as one to resume. */
+  const [resumable, setResumable] = createSignal<string>();
+  /** A playlist that was taken is not yet one that viewers can see, and only
+   * then can the live be resumed. So the server says it, for as long as this page waits. */
+  const askResumable = async (session: LiveCaptureSession) => {
+    if (!ports.active || !ports.resume) return;
+    setResumable(undefined);
+    do {
+      // Without an answer the last one still holds.
+      const active = await ports.active().catch(() => undefined);
+      if (!waiting(session)) return;
+      if (active !== undefined) setResumable(active?.id);
+      await new Promise(resolve => setTimeout(resolve, 2_000));
+    } while (waiting(session));
+  };
+  const mayResume = () => cause() === "upload" && !!broadcast() && resumable() === broadcast()?.id;
   const resumeHere = () => {
     const state = host();
     if (state.phase !== "interrupted") return;
@@ -873,7 +889,8 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     unacknowledged.clear();
     void state.session.cancel().catch(() => undefined);
     // Resume opens once the server has named the revision to go on from.
-    setPrevious({ id: state.broadcast.id, title: state.broadcast.title, revision: 0, interrupted: false });
+    resuming = { id: state.broadcast.id, title: state.broadcast.title, revision: 0, interrupted: false };
+    setPrevious(resuming);
     setEncoderStoppedAtMs(undefined);
     setStall(null);
     setError("");
