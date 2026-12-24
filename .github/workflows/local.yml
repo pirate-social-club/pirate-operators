@@ -206,21 +206,31 @@ jobs:
         uses: foundry-rs/foundry-toolchain@v1
         with:
           version: v1.9.0
-      - name: Pull the pinned image
-        timeout-minutes: 5
-        run: |
-          set -euo pipefail
-          image=$(grep -oE 'node@sha256:[0-9a-f]{64}' test/web2-upgrade-real-docker.test.ts)
-          docker pull --quiet "$image"
       - name: Bootstrap dependencies and Solidity compiler
         run: |
           npm ci --ignore-scripts
           npm ci --ignore-scripts --prefix apps/community-wizard
           forge build
-      - name: Upgrade a running site in real containers
+      # A server that Docker was updated on keeps the classic image store. A fresh
+      # Docker 29 has the containerd store.
+      - name: Upgrade a running site in real containers, on both image stores
+        timeout-minutes: 8
         env:
           TMPDIR: ${{ runner.temp }}
-        run: node --test test/web2-upgrade-real-docker.test.ts
+        run: |
+          set -euo pipefail
+          image=$(grep -oE 'node@sha256:[0-9a-f]{64}' test/web2-upgrade-real-docker.test.ts)
+          settings=/etc/docker/daemon.json
+          sudo test -s "$settings" || echo '{}' | sudo tee "$settings" >/dev/null
+          for store in classic containerd-snapshotter; do
+            containerd=$([[ "$store" == classic ]] && echo false || echo true)
+            sudo jq --argjson on "$containerd" '.features["containerd-snapshotter"] = $on' "$settings" > "$RUNNER_TEMP/daemon.json"
+            sudo cp "$RUNNER_TEMP/daemon.json" "$settings"
+            sudo systemctl restart docker
+            docker pull --quiet "$image"
+            # The test fails if Docker has another store than this.
+            PIRATE_TEST_DOCKER_STORE="$store" node --test test/web2-upgrade-real-docker.test.ts
+          done
 
   local:
     if: always()
