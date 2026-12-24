@@ -14,6 +14,7 @@
 //   and it stays in processing for ever, or its author cannot post it again.
 import assert from "node:assert/strict";
 import test from "node:test";
+import type { Hex } from "viem";
 import { communityScheduled } from "../services/community-application.ts";
 import { loadJob, type PublicationJob } from "../packages/community/publication-store.ts";
 import { postingOnInclusion, registrationSettled, reliedBlockReplaced, relyOn } from "../services/posting-reliance.ts";
@@ -95,7 +96,7 @@ for (const [when, from] of [["before the song has started", "catalog_reserve"], 
       async deliver(id, run) {
         const { phase } = await saved(db, id);
         if (phase !== from) return run();
-        await f.chain.nextRevision({ publisher: web2Other.address.toLowerCase() });
+        await f.chain.nextRevision({ publisher: web2Other.address.toLowerCase() as Hex });
         effects = { ...f.effects };
         for (let n = 0; n < 4; n++) await run();
         assert.notEqual((await saved(db, id)).phase, "published");
