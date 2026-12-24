@@ -79,7 +79,7 @@ function ListenerApp(props: { readonly config: ListenerEntranceConfig }) {
    * or not reach back to it. */
   const [link, setLink] = createSignal<{
     readonly postId: string;
-    readonly state: "reading" | "failed" | "gone" | "found";
+    readonly state: "reading" | "failed" | "gone" | "elsewhere" | "found";
     readonly song?: PublicSongView;
   }>();
   const [avatarSrc, setAvatarSrc] = createSignal<string>();
@@ -137,11 +137,12 @@ function ListenerApp(props: { readonly config: ListenerEntranceConfig }) {
       (found) => {
         if (signal.aborted) return;
         if (found) keepAuthors(found);
-        setLink(
-          found
-            ? { postId, state: "found", song: found.posts[0] }
-            : { postId, state: "gone" },
-        );
+        const song = found?.posts[0];
+        setLink({
+          postId,
+          state: song ? "found" : found ? "elsewhere" : "gone",
+          song,
+        });
       },
       () => {
         if (!signal.aborted) setLink({ postId, state: "failed" });
@@ -246,7 +247,9 @@ function ListenerApp(props: { readonly config: ListenerEntranceConfig }) {
       ? "loading"
       : read === "failed"
         ? "error"
-        : "unavailable";
+        : read === "elsewhere"
+          ? read
+          : "unavailable";
   });
   const readAgain = () => {
     const current = snapshot();
@@ -578,15 +581,34 @@ function ListenerApp(props: { readonly config: ListenerEntranceConfig }) {
                 fallback={
                   <Card>
                     <CardContent class="flex flex-col gap-3 p-6">
-                      <Type as="h1" variant="h2">
-                        This isn’t here
-                      </Type>
-                      <a
-                        class={buttonVariants({ variant: "secondary" })}
-                        href="#/"
+                      <Show
+                        when={songState() === "elsewhere"}
+                        fallback={
+                          <>
+                            <Type as="h1" variant="h2">
+                              This isn’t here
+                            </Type>
+                            <a
+                              class={buttonVariants({ variant: "secondary" })}
+                              href="#/"
+                            >
+                              Go home
+                            </a>
+                          </>
+                        }
                       >
-                        Go home
-                      </a>
+                        <Type as="h1" variant="h2">
+                          Not available here
+                        </Type>
+                        <a
+                          class={buttonVariants({ variant: "secondary" })}
+                          data-action="open-canonical-song"
+                          href={signInHref()}
+                          rel="external"
+                        >
+                          <span class="truncate">Open on {host}</span>
+                        </a>
+                      </Show>
                     </CardContent>
                   </Card>
                 }
