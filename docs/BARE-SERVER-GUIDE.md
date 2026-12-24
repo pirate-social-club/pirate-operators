@@ -21,10 +21,10 @@ Collect everything in this table before you rent a server. Each item has a role,
 | Sponsorship | `service_operator` | Confirmation that the signing site pays the network fee of the owner’s activation | Step 10 | Arranged for each site. Nobody is named for outside teams |
 | Infisical and Cloudflare access | `service_operator` | Two Infisical projects, a signed-in CLI profile, a machine identity that reads one folder, and a Cloudflare account with the Workers Paid plan, an R2 subscription and a `workers.dev` name | Step 4 | Your own accounts, or the ones of the operator who helps you. Workers Paid costs at least 5 USD a month (at the time of writing) |
 | Two computers | `service_operator` | The server, with Ubuntu 24.04 on x86-64, and a separate Linux x86-64 computer for the operator | Steps 1 and 3 | Your own. [Below](#choose-these-values-first) are the server’s requirements |
-| Song recognition | `service_operator` | An ACRCloud account in which you can create one project and one bucket | Step 4 | See the limit at the end of step 4 |
+| Song recognition | `service_operator` | An ACRCloud account with room for one more project and one more File bucket | Step 4 | The plan may allow only one bucket. See [Recognition catalog](#recognition-catalog) |
 | Test ETH | `service_operator` | About 0.02 test ETH on chain `6343` | Steps 2 and 6 | From the public MegaETH testnet faucet at `https://testnet.megaeth.com` (at the time of writing) |
 | Karaoke test token, not for songs only | `community_owner` | A token address on chain `6343` and its decimals | Step 5 | Nobody is named to supply one. The recorded installation used `0xc5321666f425812d1c12f44da7bfe08ceb00044b`. Get its issuer’s agreement and read its decimals before you use it. The site calls the token of `rewards.token` “test USDm” in notices and in the wallet, whatever its real name is |
-| Hostname, storage key and speech key | `community_owner` | A domain, a Filebase bucket with an IPFS RPC token, and an ElevenLabs key | Steps 3 and 7 | Your own accounts |
+| Hostname, storage key and speech key | `community_owner` | A domain, a Filebase bucket with an IPFS RPC token, and an ElevenLabs key | Steps 3 and 7 | Your own accounts, with [a Filebase account for this site alone](#a-filebase-account-for-each-site). Choose its plan for videos: at the most 200 a day of 32 MiB, which is 6.25 GiB a day, and nothing is removed by itself |
 | First song | `community_owner` | Three MP3 files of up to 25 MB each: the full song, the instrumental and the vocals. For Study and Telegram also the lyrics, with at least four different lines | After setup | Music you have the right to publish. One ordinary MP3 is not enough |
 | Acceptance and approvals | `reviewer` | Written acceptance of the open risks below, and a check of every digest before a signature or a send | All steps | A person other than the one who prepared the file. Nobody is named for outside teams |
 | Swarm writer and gateway, for Live only | `service_operator` | Two more DNS names that point to the server, and an HTTPS address for Gnosis | Before step 5 | [Installed on the site’s own server](#for-live-only-install-the-storage-writer). It needs no money of its own |
@@ -39,7 +39,7 @@ Ask the `release_builder` to confirm these points in writing.
 3. The release was built for exactly the activities you want, with Live and Rewards only if you selected them. They cannot be added later. If the release does not exist yet, ask for a date. The recorded build and packing took 12:39 on the builder’s machine, and making the Worker file was not timed.
 4. The operator tools hold the [26 commands](#the-26-operator-commands) listed below, and the start test of that exact archive passed. Ask for its table, `COMMAND-SMOKE.md`.
 
-The `reviewer` accepts these open risks in writing. The command that creates the service keys has created and read back four keys on at least two staging installations. Refusal of a duplicate name has never been tested against the provider, and the command’s own page forbids use for a real installation until a recorded test of that passes. The registration commands completed one staging installation with an earlier release. The committed-lock registration and `observe-inclusion` have completed on a test server. The only command that signs the recognition settings is still labelled rehearsal-only. The three small Cloudflare tokens in step 4 have not been tried live. The setup program has prepared two sites on a test server that already had Docker and other sites, up to the point where the Wizard starts. Both then went live on the test network. Setup has not run on an empty server. If any of these is not acceptable, stop here.
+The `reviewer` accepts these open risks in writing. The command that creates the service keys has created and read back four keys on at least two staging installations. Refusal of a duplicate name has never been tested against the provider, and the command’s own page forbids use for a real installation until a recorded test of that passes. The registration commands completed one staging installation with an earlier release. The committed-lock registration and `observe-inclusion` have completed on a test server. The only command that signs the recognition settings is still labelled rehearsal-only. The three small Cloudflare tokens in step 4 have not been tried live. Setup has completed several sites on a test server that was emptied first, but no run on a newly rented server is recorded. If any of these is not acceptable, stop here.
 
 ## Who does what
 
@@ -59,9 +59,9 @@ The `reviewer` accepts these open risks in writing. The command that creates the
 | Hostname | A domain or new subdomain you control, lowercase | Owner |
 | Handshake name, optional | One name of two labels that redirects to the hostname, such as `club.example-name`. The owner enters it on [the names page](#choose-the-names). After the review it can only be added with a new release | Owner |
 | ENS name, optional | One name such as `your-name.eth` that the owner controls. Entered on the same page. Needs a release with the ENS page, a free IPNS name at Filebase and a small Ethereum fee, once | Owner |
-| `SITE` | The hostname with dots replaced by hyphens. For example, `pirate-community.example` becomes `pirate-community-example`. The optional managed login requires this installation ID to start with `pirate-`, followed by 1 to 40 lowercase letters or digits with single hyphens between groups. The ID cannot end in `-publish` for that login | Follows from the hostname |
+| `SITE` | The hostname with dots replaced by hyphens. For example, `pirate-community.example` becomes `pirate-community-example`. For the optional managed login it has at most 47 characters and does not end in `-publish` | Follows from the hostname |
 | Activities | Any of `study`, `karaoke` and `dance`. Rewards needs Karaoke | Owner |
-| Controller wallet | The MOSS account that will control the community. It opens in the signing site’s window. Choose “Create account” on `https://account.megaeth.com`, before the setup day. An ordinary Ethereum wallet does not work here | Owner |
+| Controller wallet | The owner’s MOSS account that will control the community [for good](#what-can-never-be-changed). It opens in the signing site’s window. Choose “Create account” on `https://account.megaeth.com`, before the setup day. An ordinary Ethereum wallet does not work here | Owner |
 | Registration prefix | `pirate-` and up to 48 lowercase letters, digits or hyphens, not ending in a hyphen | Operator |
 | Publishing prefix | The same rule, and a different name | Operator |
 | Chain endpoint | `https://carrot.megaeth.com/rpc`, or another HTTPS address without a login or query | Operator |
@@ -70,8 +70,30 @@ The `reviewer` accepts these open risks in writing. The command that creates the
 | Feed signing name, posting period | Short lowercase names, for example `feed` and `open` | Operator |
 | Worker addresses | `https://<publishing prefix>.<account subdomain>.workers.dev` and `https://<publishing prefix>-recognition.<account subdomain>.workers.dev`. Known before deployment, because the prefix fixes them | Operator |
 | Publishing terms | Songs, pins, bytes, recognition requests, post fee, dates, moderation cap and quotas. Step 5 has an example | Owner, reviewer |
-| Speech allowance | For example `400` units a day, `130` of them kept for Study and `30` for Telegram trials | Operator |
+| Speech allowance | For example `400` units a day, `130` of them kept for Study and at most `150` for Telegram guests | Operator |
 | Dance texts | Rules, judging text, consent text and publicity text. Step 5 has a sample | Owner |
+
+### What can never be changed
+
+Decide these before step 2. They are signed or stored once, and no upgrade, page or command changes them later. The way out of a wrong value is a new community, which starts empty.
+
+| Value | What it means later | What to choose |
+| --- | --- | --- |
+| Hostname and community key | They are the site’s identity | A domain that the owner will keep |
+| Controller wallet | It alone posts songs, and it approves every upgrade. Without its passkey there are no more songs and no more upgrades | The owner’s own MOSS account with a passkey they will not lose, never a throwaway or test account |
+| Handshake name and ENS name | An upgrade can add a missing one, but never change or remove one | Only names that the owner will keep |
+| Activities | Only Telegram can be added later | All that the community may ever want |
+| Paid Live: the host account (`hostWallet`), the two names of the storage writer and the two Gnosis addresses | Only the host account may broadcast. If it is lost, or one of the Gnosis addresses disappears, Live ends for good | A host account with a passkey that will not be lost, never a spare or test account, names under the community’s own domain, and two established providers |
+| Rewards: program wallet, payout account, drawing account, token, chance, prize, times and Very app ID | Every drawing has the same prize and chance. The upgrade’s approval page has labels for these fields, but the program refuses a changed value. With a wrong Very app ID no prize can be claimed | Accounts, a prize and an app ID that were tried on another site first. Once this site is funded, no other site may pay from its payout account, because a transfer that this site does not know stops all payouts and new drawings |
+| Publishing limits | 100,000 songs are 27 a day for ten years. A song also uses 3 of the 1,000,000 `pinAdds`, and a video uses 2, or 3 once it is hidden. That is enough for 333,333 songs or 500,000 videos. At the daily most of 200 videos it ends after less than 7 years, and then songs stop too | The largest numbers, as in [the example](#publishing-terms) |
+| Publishing period | Publishing ends after ten years. New terms can begin then, but a site with renewed terms [cannot come back from a copy](self-hosting/community-copy.md) yet. The permission for Study, Karaoke and Dance also lasts ten years | Ten years, the only length that is accepted |
+| Speech units kept for Study, and whether one member has a limit | The other speech numbers can be raised, never lowered below the signed ones | A limit for one member, because it cannot be added later |
+| Dance rules, judging text and consent | An upgrade refuses other texts | Texts that the owner has read and accepts for ten years |
+| Song recognition project and bucket | They are part of the signed settings | A pair that no other site uses |
+
+The server’s address is signed too. Another server means [bringing the community back](self-hosting/community-return.md) from its encrypted copy, so start on the one you will keep.
+
+### The server
 
 The server needs Ubuntu 24.04 on x86-64, systemd, a public IPv4 address, administrator rights through SSH and nothing on ports 80 and 443. Before it changes anything, the setup program prints the free and required space of each filesystem that it will use, and stops if one is short. If they are all one filesystem, it asks for about three times the size of the shipment plus 6 GB, which is about 10 GB free for a 1.3 GB shipment. That is counted after the shipment has been copied to the server, so with the copy plan about 12 GB. Give a community a disk of 20 GB or more. Members’ videos may use all of it except the last 2.5 GiB plus three times the size of the databases, which stay free for the site, its upgrades and the daily copy. The server keeps an ordinary video for 30 days after it was posted, and a dance that others can learn for good. When the disk is that full, the site goes on and only refuses new videos and dance recordings: the member reads that there is no room, and the owner sees it under Notifications until there is room again. A larger disk ends it. If space is short, setup stops with `disk_space_insufficient`, names each filesystem and has started no step. Processor count and memory have not been measured, so there is no tested minimum. For paid Live on the same server take at least 4 processor cores, 8 GB of memory and 40 GB of disk. That is calculated from the writer’s fixed limits and has not been measured. The operator machine is a second Linux x86-64 computer.
 
@@ -83,7 +105,7 @@ Work through the steps in order. Step 2 waits for the chain, so start step 3 as 
 
 No promise of a finish time is possible. One recorded installation of `586a9e81` took 1:16:09 without an outage of 0:13:03. Scripts did the operator’s work and a test account signed, so people will need longer. That release stopped for a safe block twice, 8:52 for the registration and 7:01 for the activation, so plan 7 to 9 minutes for each such wait there.
 
-A first installation of this release continues when the transaction is included, before its block is safe. In the recorded run, inclusion came within about 10 seconds of the send. No timed run of this release exists yet. It still waits for a safe block in the places where this guide says so. In samples, a block became safe 115 to 574 seconds after it was made. After 15 minutes without a new safe block, stop and ask the operator of the chain endpoint. Never send again to make a wait shorter.
+A first installation of this release continues when the transaction is included, before its block is safe. In the recorded run, inclusion came within about 10 seconds of the send. With [the one command](self-hosting/launch-setup.md) and a program that answered for the owner, an install on 24 December 2026 took 470 seconds from pairing to the open site. It still waits for a safe block in the places where this guide says so. In samples, a block became safe 115 to 574 seconds after it was made. After 15 minutes without a new safe block, stop and ask the operator of the chain endpoint. Never send again to make a wait shorter.
 
 ## Step 1. Prepare the operator machine
 
@@ -341,7 +363,7 @@ Verifying Dance writes `launch-contracts-result.json`. Keep it and its SHA-256. 
 The administrator does this. First compare the server’s SSH host key fingerprint with the one in the provider’s console. Then add the DNS-only A record for the hostname, and check that no old A, AAAA or CNAME record conflicts. If the hosting provider has a firewall, allow incoming TCP 80 and 443. Do not open any other port except SSH.
 
 ```sh
-sudo -v && echo administrator_can_use_sudo
+sudo true && echo administrator_can_use_sudo
 sudo apt-get update
 sudo apt-get install --yes jq openssl python3 curl ca-certificates
 sudo ss -lntp '( sport = :80 or sport = :443 )'
@@ -353,7 +375,7 @@ If the site will have Dance, also run `sudo apt-get install --yes ffmpeg` now an
 
 Nothing may listen on ports 80 and 443. If `ufw` is active, run `sudo ufw allow 80/tcp` and `sudo ufw allow 443/tcp`. If user ID `1000` exists, setup uses that account for the site. On a fresh Ubuntu server it is often the administrator’s own account. That works. If it belongs to something else, use another server.
 
-If the release is public, [download it on the server](self-hosting/upgrade.md#download-a-release) with one command, set `SHIPMENT` to its folder, and go on with the `tar` line. Use the same folder as `shipment.directory` below. Otherwise copy the six files to a private folder on the server with a tool that can resume, such as `rsync --partial`. The time depends on your line: 1.3 GB takes about 9 minutes at 20 Mbit/s. In the recorded run the copies took 5:39 in all. Then check them as an ordinary user, because the receiver refuses to run as root. The three digests came by another route.
+Copy the six files to a private folder on the server with `rsync --partial --compress --bwlimit=<KB per second>`, which can resume. Set the limit to about half of your upload speed. At full speed the copy slows the chain requests of the steps beside it until they stop. The files are 1.3 GB, or about 430 MB compressed, which takes about 6 minutes at half of 20 Mbit/s. If the release builder says that the release is public, you can instead [download it on the server](self-hosting/upgrade.md#download-a-release), set `SHIPMENT` to its folder, use the same folder as `shipment.directory` below and go on with the `tar` line. On 24 December 2026 no release was public, and that command ended with `release_not_found`. Then check them as an ordinary user, because the receiver refuses to run as root. The three digests came by another route.
 
 ```sh
 umask 077
@@ -374,7 +396,7 @@ printf '%s  %s\n' "$SETUP_SHA256" web2-host-setup-cli.py | sha256sum --check -
 
 Do this before the setup program, because the writer first reads the Gnosis chain. That usually takes 3 to 10 minutes, and setup refuses paid Live until it is done. Paid Live can only be chosen in this first setup, never later.
 
-1. Point two more names to this server, one for uploads and one for viewers. If `ufw` is active, run `sudo ufw allow 1634/tcp`. If the provider has a firewall of its own, open TCP `1634` there too.
+1. The owner adds two more A records at the registrar that point to this server, one name for uploads and one for viewers. The first signed policy names both, and [they can never be changed](#what-can-never-be-changed). If `ufw` is active, run `sudo ufw allow 1634/tcp`. If the provider has a firewall of its own, open TCP `1634` there too.
 2. Unpack the writer from the release that you just checked, and download Bee. The installer checks every program.
 
    ```sh
@@ -458,6 +480,8 @@ Write `choices.json` beside the program. Set `hostname`. The owner enters a Hand
 }
 ```
 
+`serverIpv4` is signed with the policy, so enter the address of the server that you will keep.
+
 Leave `serviceUser` out. Setup then uses the account that has user ID `1000`, or creates `pirate` if there is none. If you name an account, it must be the one with that ID.
 
 `installDocker` installs Ubuntu’s `docker.io` when Docker is missing. Setup downloads the pinned Caddy 2.11.9 from GitHub and checks it. To use a copy you already have, add its path as `caddy`. Local ports default to `8789` for the Wizard, `8790` behind it and `29443` for the application. Change them with `ports` only if one is in use.
@@ -475,7 +499,7 @@ The names page replaces the first two fields below. Use a field only if the admi
 
 ### ENS name
 
-Skip this without an ENS name. Ask the release builder first whether your release contains the ENS page. Nobody has set up an ENS name this way on a server yet.
+Skip this without an ENS name. Ask the release builder first whether your release contains the ENS page. Setup has named a `.eth` name on a test server, but nobody has pressed Publish there yet.
 
 1. The owner enters the name on [the names page](#choose-the-names).
 2. The owner opens the Wizard and pastes their Filebase key under Connect storage, as for every site. It also publishes the name.
@@ -498,7 +522,13 @@ Filebase allows one IPNS name on its free plan. When the limit is reached, Publi
 
 The site makes its IPNS key once, in the Filebase account of the first Publish. With any other account the page says “This Filebase account didn’t publish this name.”, and the owner connects the first one again under Storage on Status, after `sudo community-open`. If that account or its key is lost for good, the site cannot publish this name any more. Ask the release builder, and delete nothing.
 
-Never use one Filebase bucket for a test server and a live name. The key of a bucket can publish every name in it. A test server needs its own bucket and its own key, as [listener publication](self-hosting/listener-publication.md#optional-ens-mirror-host-setup) describes.
+#### A Filebase account for each site
+
+A site that stays gets a Filebase account of its own. Never give a test server a token of an account that holds a live name or a live site’s files, not even for another bucket. On 24 December 2026 [Filebase’s pages](https://filebase.com/docs/get-started/access-keys) said that it “currently issues one access key pair per account”, that scoped permissions are “on the roadmap”, and to consider “separate Filebase accounts for each isolated workload”. They call the RPC tokens [“bucket-specific”](https://filebase.com/docs/ipfs/rpc-api) and do not say what a token contains. The token we looked at has the shape of the account’s key pair with the name of the bucket, so treat every token as a key to the whole account. A new bucket in the same account separates nothing.
+
+The pair is changed by hand in the Filebase console, under Access Keys, with Rotate. The old one works “until you confirm rotation”. Expect that this then ends every token of the account at once, which the pages do not say. So first list everything that uses the account, give each its new token, and see that it works before you confirm.
+
+If a test server already had a token of the account with the live name, keep the name there with `ensKey`, and connect a new account under Connect storage. Before Publish, put a token of the old account in [a separate file](self-hosting/listener-publication.md#optional-ens-mirror-host-setup) on the live server, which then serves the name alone. Rotate the old account’s pair once no test server needs it.
 
 #### Add a name later
 
@@ -697,7 +727,7 @@ The creation and automation tokens need an expiry date, or they are refused. Let
 
 ### Infisical projects and secrets
 
-Create two projects in Infisical, one for the operator’s secrets and one for automation. The project ID is the UUID in the project’s settings. Both use the environment `staging` on `https://app.infisical.com`. The commands accept another site or environment, but that has no live record and the examples here do not cover it. In the automation project, create a machine identity that can only read the folder `/services/<publishing prefix>/automation`. Keep its client ID and secret for step 9.
+Create two projects in Infisical, one for the operator’s secrets and one for automation. The project ID is the UUID in the project’s settings. Both use the environment `staging` on `https://app.infisical.com`. The commands accept another site or environment, but that has no live record and the examples here do not cover it. In the automation project, create a machine identity. If Infisical answers only `BadRequest`, the plan’s number of identities is used up: on 24 December 2026 it refused the fifth in one account. Remove one of a retired site or take a larger plan. The identity can only read the folder `/services/<publishing prefix>/automation`. Keep its client ID and secret for step 9.
 
 Create these folders and secrets. Never put a secret in a command, a file or a chat.
 
@@ -714,7 +744,7 @@ Each state password is a new random text of at least 32 characters. If one is lo
 The `service_operator`, who holds the ACRCloud account, creates a new project and an empty bucket in the ACRCloud console for this installation alone. Do this before [the catalog capture](#journal-values-and-catalog-evidence).
 
 1. Use an account in the region of `https://api-v2.acrcloud.com` or `https://us-api-v2.acrcloud.com`. That address is `catalogOrigin`.
-2. Create one bucket of type File with private access and leave it empty. Its number is `bucketId`.
+2. Create one bucket of type File with private access and leave it empty. Its number is `bucketId`. On 24 December 2026 the plan in use allowed one File bucket for each account and refused the second with “Your bucket number exceeds limits”. Then use another account, a larger plan, or [the bucket of a retired site](#take-over-the-bucket-of-a-retired-site).
 3. Create one project for audio identification in the same account and region, with that bucket and no other. Its number is `projectId` and its host is `identifyHost`. Wait until the console shows the project, bucket and index as ready.
 4. Store the project’s access key and access secret, and a console token that can read the project and bucket and upload files, under the names in the table above.
 5. Before the capture, confirm in the console that the bucket holds 0 tracks. The reviewer confirms that no existing installation uses this pair of `projectId` and `bucketId`.
@@ -722,6 +752,10 @@ The `service_operator`, who holds the ACRCloud account, creates a new project an
 Keep only the public values in the launch record: `projectId`, `bucketId`, `identifyHost` and `catalogOrigin`, and later `accessKeySha256`, which [a command calculates in memory](#journal-values-and-catalog-evidence). Never write the access key itself to a file on disk.
 
 ACRCloud cannot show every outside writer to a catalog, so the product alone cannot prove that nobody else writes to it. Use a dedicated project for each site, and have the reviewer sign the list of people and systems that hold access.
+
+#### Take over the bucket of a retired site
+
+Only if that site is gone for good, because without its recognition Worker it can neither post nor come back from a copy. No command does this. The operator removes its recognition Worker at Cloudflare, which still holds the catalog token, and then deletes every track in the bucket and the old project in the ACRCloud console. Go on with point 3 above: the new project has a new access key.
 
 ### Four service keys
 
@@ -1034,7 +1068,7 @@ Where the example shows a text for `policy`, `recognition` or `source`, put the 
 
 ### Publishing terms
 
-Every site needs these, for step 9. Write them now, as `TERMS`, and have the owner and reviewer accept them. The limits and quotas shown are the largest that are accepted. Signed terms cannot be changed later, so a small number stops the site one day. The small balance of the publisher wallet protects network fees. Storage is billed by the pinning provider: every signed-in account can post up to 20 videos of 32 MiB a day. A video is stored only while the wallet can pay for its post, so the balance also limits how many are stored before the next refill. Over the whole life of the site `pinAdds` and `pinBytes` are the only totals. Decide on `pinBytes` with that in mind. The dates are examples. The command warns when a limit is enough for fewer than 1000 songs. [Publishing limits](self-hosting/publishing-limits.md) says what each one counts and what happens at its end.
+Every site needs these, for step 9. Write them now, as `TERMS`, and have the owner and reviewer accept them. The limits and quotas shown are the largest that are accepted. Signed terms cannot be changed later, so a small number stops the site one day. The small balance of the publisher wallet protects network fees. Storage is billed by the pinning provider: every signed-in account can post up to 20 videos of 32 MiB a day. A video is stored only while the wallet can pay for its post, so the balance also limits how many are stored before the next refill. Over the whole life of the site `pinAdds` and `pinBytes` are the only totals. Decide on `pinBytes` with that in mind. [The table above](#what-can-never-be-changed) says what the numbers mean in songs, videos and years. The dates are examples. The command warns when a limit is enough for fewer than 1000 songs. [Publishing limits](self-hosting/publishing-limits.md) says what each one counts and what happens at its end.
 
 ```json
 {
@@ -1052,7 +1086,7 @@ Every site needs these, for step 9. Write them now, as `TERMS`, and have the own
 
 | Field | Meaning |
 | --- | --- |
-| `songs`, `pinAdds`, `pinBytes`, `recognitionRequests` | The most songs, storage additions, stored bytes and song checks for the whole period. At any of these limits publishing stops |
+| `songs`, `pinAdds`, `pinBytes`, `recognitionRequests` | The most songs, storage additions, stored bytes and song checks for the whole period. At any of these limits publishing stops. `pinAdds` normally ends first, because videos use it too |
 | `postFeeWei` | The most that network fees may cost for the whole period, in wei. Hiding a video also uses it. When it is used up, publishing stops with `funding_cap_exhausted`. A post reserves at most 0.00003 ETH and gets back what it did not cost |
 | `requestCap` | Moderation requests, from `1` to `100` |
 | `quotas.service`, `quotas.community` | Recognition limits for the whole service and for this community, up to `1000000`. The second cannot be above the first |
@@ -1109,7 +1143,7 @@ Redirecting stdin from `/dev/null` makes setup stop cleanly at `awaiting_review`
 | --- | --- |
 | `awaiting_recognition_check` | There was no key file. Every run removes it, also one that stops, and the server removes it when the last login of the account that sent it ends. Keep one open, send the key again and rerun |
 | `host_setup_recognition_access_key_raw_sha256`, `host_setup_recognition_access_key_mismatch` | The binding has the wrong key digest. Make the binding, the evidence, the profile and `services.json` again |
-| `preflight_refused` | Correct the listed check and rerun. The missing storage and speech keys are expected and are not listed |
+| `preflight_refused` | Correct the listed check and rerun. `endpoint_reachability` means that [the registration service](#registration-service) does not answer, normally because it has not been created yet. The missing storage and speech keys are expected and are not listed |
 | `waiting_for_current_block` | The newest block is too old. Rerun after a minute |
 | `awaiting_review` | This is the normal stop |
 
@@ -1205,9 +1239,9 @@ Only when setup was started in the foreground of a private terminal: type `pair`
 The owner does this in the browser, except where another role is named.
 
 1. On “Name your community”, enter the public name and choose Continue. An avatar and a cover are optional.
-2. In “Connect storage”, paste the Filebase token into “Filebase key” and choose Save. In Filebase it is under Access Keys, for the IPFS RPC API and this one bucket. S3 keys fail, and copying one again does not help.
+2. In “Connect storage”, paste the Filebase token into “Filebase key” and choose Save. In Filebase it is under Access Keys, for the IPFS RPC API and this one bucket. S3 keys fail, and copying one again does not help. Take it from [an account that serves this site alone](#a-filebase-account-for-each-site), because it probably opens the whole account, and from the bucket that the site will keep. Files stay in the bucket where they were stored.
 3. In Domains, choose “Add” beside “Web2 domain”. The page shows the hostname from `choices.json` and refuses any other. Choose Continue.
-4. On “Connect your domain”, copy the type, name and value of each record into your DNS provider. The A record is there from step 3. Add the TXT record exactly. Some providers add the domain to the name for you, so do not add it twice.
+4. On “Connect your domain”, copy the type, name and value of each record into your DNS provider. The A record is there from step 3. Add the TXT record exactly. Some providers add the domain to the name for you, so do not add it twice. Every new installation asks for a new value, also for a domain that was proven before. An owner who cannot come back to the registrar each time can once set `_pirate-challenge.<hostname>` as a CNAME to a name in a zone of the operator, who then adds the TXT record there. The check follows it, but no installation has used it yet.
 5. After the TXT record is saved, and not before, the administrator checks it on the server. An early miss can be cached, so wait a minute between tries.
 
    ```sh
@@ -1220,7 +1254,7 @@ The owner does this in the browser, except where another role is named.
 6. Once both records resolve, choose Check. Afterwards remove only the TXT record.
 7. When the check succeeds, the page returns to Domains and shows your domain. Choose Continue there. In “Connect speech”, paste the ElevenLabs key and choose Save. It needs the Speech to Text, Forced Alignment and User read permissions.
 
-   Both key checks together took 5 seconds in the recorded run. If one shows no result after 2 minutes, choose “Check again” or “Check saved key” once. Do not paste a key again before that. The storage check proves access to the pin list only. The first song proves a real upload. To replace a key once the site runs, [open the setup page again](#open-the-setup-page-again) and choose Replace on Status.
+   Both key checks together took 5 seconds in the recorded run. If one shows no result after 2 minutes, choose “Check again” or “Check saved key” once. Do not paste a key again before that. The storage check proves access to the pin list only. The first song proves a real upload. To replace a key once the site runs, [open the setup page again](#open-the-setup-page-again) and choose Replace on Status. Use a key of the same bucket: the running site accepts one of another bucket without a warning, and then cannot remove earlier files or renew the page of its ENS name.
 
 8. Before Connect wallet, the administrator repeats the server checks for lifetimes, signing, enrollment, the chain and DNS. Leave the owner’s session in the paired browser. Never copy or send a session cookie.
 
@@ -1246,7 +1280,7 @@ Do not reload the tab or send a request twice. From “Connect wallet” the own
 
 ### Prepare registration
 
-[Setup with one start](self-hosting/launch-setup.md) does the operator’s work from here to approval 4 with one command. It has not run on a real server yet. The commands below do the same by hand. Do not mix the two.
+[Setup with one start](self-hosting/launch-setup.md) does the operator’s work from here to approval 4 with one command, and is the recommended way. It has completed two installs on a test server. The second took 8 minutes from pairing to the open site, with a program that answered for the owner. The commands below do the same by hand. Do not mix the two.
 
 The administrator exports two public files before the owner connects, and sends them to the operator.
 
@@ -1272,7 +1306,7 @@ node harness/launch-safe-block.ts setup --rpc "$RPC"
 
 Go on only after `setup_allowed`. If you wait past the `invite_before` time it prints, run it again. That time is not a deadline for the owner. After `setup_held`, wait a minute and run it again. In this release it looks at the newest block, so it normally passes at once. On `586a9e81` run it with `connect` in place of `setup` before the wallet, and with `prompt` before each approval. There the wait is usually 2 to 10 minutes.
 
-The owner chooses “Connect wallet” and checks the signing origin, account and network. If the page says “Waiting for network confirmation…”, leave it open. It checks again every 5 seconds. After 10 minutes the operator runs `setup` and `prompt` and reads both ages.
+The owner chooses “Connect wallet” and checks the signing origin, account and network. MOSS remembers one account for each site in a browser. So use the controller here, and open the payout account, the program wallet and a singer’s account each in a private window of its own later. If the page says “Waiting for network confirmation…”, leave it open. It checks again every 5 seconds. After 10 minutes the operator runs `setup` and `prompt` and reads both ages.
 
 If the page says “This server is set up for a different wallet.”, nothing was approved. It shows the connected wallet and, under “Wallet to use”, the `controller` from step 5. Choose “Use another wallet” and connect that one. If the wallet under “Wallet to use” is itself wrong, stop and call the operator.
 
@@ -1332,7 +1366,7 @@ Plan and arm only now, when the owner is present for approval 2. The owner may t
 
 An error from these commands has exit code 2 and can follow a real change. Repeat only the same command with the same values. Never delete the journal, and never arm again after a registration was sent, not even with a new journal. If the page or a command says `install_chain_reorganized`, try once more, then stop and call the reviewer.
 
-The owner now waits while step 9 is done. This took 21 minutes with scripts in the recorded run. By hand, expect 1 to 2 hours, which is an estimate and not a measurement. Once the page shows “Waiting for publishing”, the owner may close the tab, the tunnel and the computer. Until then all three stay on. Before the owner leaves, agree how to reach them, and tell them to come back in the same browser, not in a private window, and not to clear its cookies. The browser stays connected for 30 days. A restart of the setup service ends that at once. Setup stays saved, but the owner then needs a new code from the administrator, and the page says so. If the tunnel closed, they run the same `ssh` command with the same port again and open the same address.
+The owner now waits while step 9 is done. With the one command this takes about 3 minutes, so the owner stays. By hand, expect 1 to 2 hours, which is an estimate. Once the page shows “Waiting for publishing”, the owner may close the tab, the tunnel and the computer. Until then all three stay on. Before the owner leaves, agree how to reach them, and tell them to come back in the same browser, not in a private window, and not to clear its cookies. The browser stays connected for 30 days. A restart of the setup service ends that at once. Setup stays saved, but the owner then needs a new code from the administrator, and the page says so. If the tunnel closed, they run the same `ssh` command with the same port again and open the same address.
 
 ## Step 9. Deliver publishing in the same session
 
@@ -1918,7 +1952,7 @@ If the camera page closes, open Live again at once and choose “Resume live”.
 
 ## Run Rewards
 
-Skip this without Rewards. A song must be published and Karaoke must work. Both wallets must have been tried on another site first. Tell singers that a drawing takes at most 500 entries.
+Skip this without Rewards. The accounts, prize, chance and times are [fixed for good](#what-can-never-be-changed). Open each account in a private window of its own. A song must be published and Karaoke must work. Both wallets must have been tried on another site first. Tell singers that a drawing takes at most 500 entries.
 
 1. The operator sends the full prize of every open or unpaid drawing, in the prize token, to the payout account, and keeps test ETH in it for fees. After the safe block has passed, 2 to 10 minutes, sign in with the program wallet, open `/operator/rewards`, and record the transfer under “Record reserve funding” with “Prefunded reserve”, the transaction hash and the log index. Then choose “Audit outgoing transfers” until it has caught up.
 2. In the Drawing panel, choose the song and the times. Entries open at least 30 minutes from now. The reviewer compares them. Choose “Open drawing” once.
@@ -1946,7 +1980,7 @@ When a reply is lost, keep the original operation and look up its state. Do not 
 | “Setup can’t continue” | A transaction failed. Trying again does not help. Keep all records and call the operator, who asks the reviewer |
 | “This server isn’t ready” | The administrator finishes the setup of the server. Then choose Reload |
 | “Install was not confirmed.” or “Your community is not running on this server.” | The administrator runs `systemctl is-active pirate-web2-attended.service "$AGENT_UNIT"`. Both must be `active`. Then choose “Try again” |
-| “Publishing has expired” | The delivered dates have ended. The operator prepares and stages new terms |
+| “Publishing has expired” | The delivered dates have ended, normally after ten years. The operator prepares and stages new terms. After that the site cannot come back from a copy yet |
 | “Couldn’t check publishing” | Nothing was approved. Choose “Check again”. If it stays, tell the operator |
 | The tab or tunnel is lost after approval 2 | Run the same `ssh` command with the same port again and open the same address in the same browser. The setup is saved. If the page had not yet shown “Waiting for publishing”, do this at once and tell the operator |
 | “Setup session ended”, or the owner’s browser lost its cookies | Do not start a new session. Call the operator, who decides with the reviewer |
@@ -2013,4 +2047,4 @@ It must print nothing. If a command stops with `ERR_MODULE_NOT_FOUND` or `ENOENT
 
 ## What has not been shown
 
-Nobody has followed this text on a bare server yet. The commands were read against the source of `0647af563dd4e337c753479025033e070cea4c1a`, and the builders for the registration, package, config and receiver files were compared with the records of one real installation. The setup program has prepared two sites on a test server that already had Docker and other sites, up to the point where the Wizard starts. Both then went live on the test network, with the committed-lock registration. Setup has not run on an empty server. The command that captures provider replies and the custody command have run against live services. The three small Cloudflare tokens have not. Nobody has set up an ENS name with `ensName` on a server yet. The takeover after a crash or a forced reset has automated tests and passed once in a virtual machine with a stand-in for the service, but has no record on a server. The recorded times come from one scripted run of `586a9e81` on a server that already held other sites, on 21 December 2026.
+Nobody has followed this text word for word yet. The commands were read against the source of `0647af563dd4e337c753479025033e070cea4c1a`, and the builders for the registration, package, config and receiver files were compared with the records of one real installation. Setup has completed several sites on a test server that was emptied first, with a program that answered for the owner. The command that captures provider replies and the custody command have run against live services. The three small Cloudflare tokens have not. Setup has named a `.eth` name on a server, but nobody has pressed Publish. The takeover after a crash or a forced reset has automated tests and passed once in a virtual machine with a stand-in for the service, but has no record on a server. The recorded times come from one scripted run of `586a9e81` on a server that already held other sites, on 21 December 2026.

@@ -20,6 +20,15 @@ export interface LessonRow {
   song_json: string;
   history_deleted_at: number | null;
 }
+/** Which lesson is a member's latest for a song on the website: never one that
+ * a Telegram grant began. */
+const LATEST_ON_WEBSITE = `account_id=? AND community_id=? AND song_json=? AND history_deleted_at IS NULL
+        AND json_extract(state_json,'$.telegram.fenceHash') IS NULL
+        AND NOT EXISTS (SELECT 1 FROM study_publications p
+          WHERE p.lesson_id=study_lessons.lesson_id
+          AND (json_extract(p.binding_json,'$.offer.speechChannel') IS NOT NULL
+            OR json_extract(p.binding_json,'$.offer.telegramFence') IS NOT NULL))
+        ORDER BY started_at DESC,rowid DESC LIMIT 1`;
 export class StudyLessonStore {
   readonly db: D1Database;
   constructor(db: D1Database) {
@@ -50,28 +59,19 @@ export class StudyLessonStore {
     song: StudySong,
     entry?: { fenceHash: string | null },
   ) {
+    const of = [owner.accountId, owner.communityId, JSON.stringify(song)];
+    if (entry?.fenceHash === null)
+      return this.db
+        .prepare(`SELECT * FROM study_lessons WHERE ${LATEST_ON_WEBSITE}`)
+        .bind(...of)
+        .first<LessonRow>();
     return this.db
       .prepare(
         `SELECT * FROM study_lessons WHERE account_id=? AND community_id=? AND song_json=? AND history_deleted_at IS NULL
-        ${
-          entry
-            ? "AND json_extract(state_json,'$.telegram.fenceHash') IS ?" +
-              (entry.fenceHash === null
-                ? ` AND NOT EXISTS (SELECT 1 FROM study_publications p
-                WHERE p.lesson_id=study_lessons.lesson_id
-                AND (json_extract(p.binding_json,'$.offer.speechChannel') IS NOT NULL
-                  OR json_extract(p.binding_json,'$.offer.telegramFence') IS NOT NULL))`
-                : "")
-            : ""
-        }
+        ${entry ? "AND json_extract(state_json,'$.telegram.fenceHash') IS ?" : ""}
         ORDER BY started_at DESC,rowid DESC LIMIT 1`,
       )
-      .bind(
-        owner.accountId,
-        owner.communityId,
-        JSON.stringify(song),
-        ...(entry ? [entry.fenceHash] : []),
-      )
+      .bind(...of, ...(entry ? [entry.fenceHash] : []))
       .first<LessonRow>();
   }
   async byRequest(owner: StudyPrincipal, requestId: string) {
@@ -113,19 +113,42 @@ export class StudyLessonStore {
     return rows.results;
   }
   async create(owner: StudyPrincipal, requestId: string, state: LessonState) {
-    const id = crypto.randomUUID();
+    const row = await this.insert(owner, requestId, state, false);
+    studyCheck(row, "study_request_conflict", 409);
+    return row;
+  }
+  /** Begins a lesson unless the member's latest for this song is still open:
+   * then null. Decided where it is written, so two presses, two tabs or a
+   * reload that overtakes the first request still begin only one. */
+  createUnlessOpen(owner: StudyPrincipal, requestId: string, state: LessonState) {
+    return this.insert(owner, requestId, state, true);
+  }
+  private async insert(
+    owner: StudyPrincipal,
+    requestId: string,
+    state: LessonState,
+    unlessOpen: boolean,
+  ) {
+    const id = crypto.randomUUID(),
+      song = JSON.stringify(state.song);
     const insert = this.db
       .prepare(
-        "INSERT INTO study_lessons(lesson_id,account_id,community_id,request_id,song_json,state_json,started_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(account_id,community_id,request_id) DO NOTHING",
+        `INSERT INTO study_lessons(lesson_id,account_id,community_id,request_id,song_json,state_json,started_at) ${
+          unlessOpen
+            ? `SELECT ?,?,?,?,?,?,? WHERE COALESCE((SELECT json_extract(state_json,'$.status')
+              FROM study_lessons WHERE ${LATEST_ON_WEBSITE}),'')<>'active'`
+            : "VALUES(?,?,?,?,?,?,?)"
+        } ON CONFLICT(account_id,community_id,request_id) DO NOTHING`,
       )
       .bind(
         id,
         owner.accountId,
         owner.communityId,
         requestId,
-        JSON.stringify(state.song),
+        song,
         JSON.stringify(state),
         state.startedAt,
+        ...(unlessOpen ? [owner.accountId, owner.communityId, song] : []),
       );
     const native = await captureNativeBusiness(
       this.db,
@@ -136,8 +159,9 @@ export class StudyLessonStore {
     );
     await this.db.batch([insert, ...native]);
     const row = await this.byRequest(owner, requestId);
+    if (!row && unlessOpen) return null;
     studyCheck(
-      row && row.song_json === JSON.stringify(state.song),
+      row && row.song_json === song,
       "study_request_conflict",
       409,
     );

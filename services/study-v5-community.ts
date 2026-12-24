@@ -41,6 +41,7 @@ import {
   bindManagedPrivateStudyV5,
   fetchPrivateStudyV5Result,
   managedPrivateStudyV5Transcriber,
+  reachableForRecording,
   type StudyOperatorPorts,
 } from "./study-operator-client.ts";
 
@@ -48,6 +49,8 @@ import {
 export interface StudyV5Request {
   session: DancePrivateRequestSession;
   check(): Promise<void>;
+  /** The same database for reads that directly follow each other. */
+  near: D1Database;
   accept(fence: DanceFence): void;
 }
 export function livePrivateStudyV5(
@@ -57,7 +60,8 @@ export function livePrivateStudyV5(
 ) {
   const profile = privateStudyV5Profile(ports.env, ports.config.communityId);
   const now = ports.now ?? Date.now,
-    store = new StudyLessonStore(ports.db);
+    db = request.near,
+    store = new StudyLessonStore(db);
   const owner: StudyPrincipal = {
     accountId: session.account_id,
     communityId: ports.config.communityId,
@@ -94,7 +98,7 @@ export function livePrivateStudyV5(
     await check();
     studyCheck(records.length === 1, "public_song_not_found", 404);
     const record = records[0];
-    const indexed = await ports.db
+    const indexed = await db
       .prepare(
         `SELECT rowid,revision,manifest_json,manifest_sha256,block_hash,transaction_hash
       FROM public_post_revisions WHERE community_id=? AND post_id=? ORDER BY revision DESC LIMIT 1`,
@@ -108,7 +112,6 @@ export function livePrivateStudyV5(
         block_hash: string;
         transaction_hash: string;
       }>();
-    await check();
     studyCheck(
       indexed &&
         indexed.transaction_hash === record.transactionHash &&
@@ -168,12 +171,16 @@ export function livePrivateStudyV5(
   async function original(id: string) {
     const row = await store.row(owner, id),
       state = store.state(row);
-    await check();
     entry(state);
     return { row, state };
   }
-  async function bound(id: string) {
-    await ports.confirmAuthority?.();
+  /** Has the operator hold this lesson. Everything that needs it there asks by
+   * itself, the first Record first, and the same lesson binds only once. */
+  async function bound(id: string, through = operator) {
+    if (ports.confirmAuthority) {
+      await ports.confirmAuthority();
+      await check();
+    }
     const { state } = await original(id),
       saved = entry(state),
       source = saved.source;
@@ -208,12 +215,12 @@ export function livePrivateStudyV5(
       })),
     };
     validatePrivateV5Offer(offer, profile, Math.floor(now() / 1000));
-    const binding = await bindManagedPrivateStudyV5(operator, offer, check);
+    const binding = await bindManagedPrivateStudyV5(through, offer, check);
     await check();
     return { binding, source };
   }
   const attempts = makeStudyService({
-    db: ports.db,
+    db,
     now,
     resolveLine: async (selected, lesson) => {
       studyCheck(lesson, "study_lesson_not_bound", 409);
@@ -243,7 +250,7 @@ export function livePrivateStudyV5(
     },
   });
   const lessons = makeStudyLessonService({
-    db: ports.db,
+    db,
     attempts,
     now,
     consentExpiry: async () => Infinity,
@@ -317,7 +324,6 @@ export function livePrivateStudyV5(
   async function get(id: string) {
     await original(id);
     const result = await lessons.get(owner, id);
-    await check();
     if (result.status === "completed") {
       await syncRewardResultBestEffort(result);
     }
@@ -326,6 +332,75 @@ export function livePrivateStudyV5(
   async function publication(id: string) {
     await original(id);
     return { state: "private" as const, receipt: null };
+  }
+  async function start(requestId: string, input: unknown, unlessOpen: boolean) {
+    const song = studySong(input);
+    studyCheck(
+      /^[a-zA-Z0-9_-]{16,128}$/.test(requestId),
+      "invalid_study_request_id",
+    );
+    studyCheck(
+      song.communityId === owner.communityId &&
+        song.chainId === ports.config.chainId &&
+        song.postsContract === ports.config.postsContract,
+      "study_wrong_community",
+      403,
+    );
+    let row = await store.byRequest(owner, requestId);
+    if (row) {
+      studyCheck(
+        row.song_json === JSON.stringify(song),
+        "study_request_conflict",
+        409,
+      );
+      entry(store.state(row));
+    } else {
+      const lyrics = await source(song.postId as Hex);
+      studyCheck(
+        lyrics.revision === song.lyricRevision,
+        "study_source_changed",
+        409,
+      );
+      const history = await store.practice(owner, song);
+      const startedAt = now(),
+        activation = ports.env.STUDY_GRADER_ACTIVATION
+          ? (JSON.parse(
+              ports.env.STUDY_GRADER_ACTIVATION,
+            ) as StudyGraderActivation)
+          : undefined;
+      const initial = newLesson(
+        song,
+        selectStudyLessonLines(
+          song,
+          studySourceLines(lyrics).lines.map((item) => item.line),
+          history,
+        ),
+        startedAt,
+        // Private v5 has no public policy period to wait for, so it starts
+        // on grader v5 unless the host scheduled a change. Lessons already
+        // saved keep the grader they began with.
+        activation
+          ? studyGraderAt(startedAt, activation)
+          : STUDY_TRANSCRIPT_GRADER_POLICY_V5,
+      );
+      const state: LessonState = {
+        ...initial,
+        privateV5: {
+          schema: "pirate.study-private-entry/5",
+          version: 5,
+          publication: { kind: "private" },
+          profileHash: digest(profile) as Hex,
+          learner: request.session.actor.wallet.toLowerCase() as Address,
+          source: lyrics,
+        },
+      };
+      row = unlessOpen
+        ? await store.createUnlessOpen(owner, requestId, state)
+        : await store.create(owner, requestId, state);
+      if (!row) return null;
+      entry(store.state(row));
+    }
+    return get(row.lesson_id);
   }
   return {
     owner,
@@ -354,80 +429,18 @@ export function livePrivateStudyV5(
         lyricRevision: lyrics.revision,
       });
     },
-    async start(requestId: string, input: unknown) {
-      const song = studySong(input);
-      studyCheck(
-        /^[a-zA-Z0-9_-]{16,128}$/.test(requestId),
-        "invalid_study_request_id",
-      );
-      studyCheck(
-        song.communityId === owner.communityId &&
-          song.chainId === ports.config.chainId &&
-          song.postsContract === ports.config.postsContract,
-        "study_wrong_community",
-        403,
-      );
-      let row = await store.byRequest(owner, requestId);
-      await check();
-      if (row) {
-        studyCheck(
-          row.song_json === JSON.stringify(song),
-          "study_request_conflict",
-          409,
-        );
-        entry(store.state(row));
-      } else {
-        const lyrics = await source(song.postId as Hex);
-        studyCheck(
-          lyrics.revision === song.lyricRevision,
-          "study_source_changed",
-          409,
-        );
-        const history = await store.practice(owner, song);
-        await check();
-        const startedAt = now(),
-          activation = ports.env.STUDY_GRADER_ACTIVATION
-            ? (JSON.parse(
-                ports.env.STUDY_GRADER_ACTIVATION,
-              ) as StudyGraderActivation)
-            : undefined;
-        const initial = newLesson(
-          song,
-          selectStudyLessonLines(
-            song,
-            studySourceLines(lyrics).lines.map((item) => item.line),
-            history,
-          ),
-          startedAt,
-          // Private v5 has no public policy period to wait for, so it starts
-          // on grader v5 unless the host scheduled a change. Lessons already
-          // saved keep the grader they began with.
-          activation
-            ? studyGraderAt(startedAt, activation)
-            : STUDY_TRANSCRIPT_GRADER_POLICY_V5,
-        );
-        row = await store.create(owner, requestId, {
-          ...initial,
-          privateV5: {
-            schema: "pirate.study-private-entry/5",
-            version: 5,
-            publication: { kind: "private" },
-            profileHash: digest(profile) as Hex,
-            learner: request.session.actor.wallet.toLowerCase() as Address,
-            source: lyrics,
-          },
-        });
-        await check();
-        entry(store.state(row));
-      }
-      await bound(row.lesson_id);
-      return get(row.lesson_id);
+    async start(requestId: string, input: unknown): Promise<StudyLesson> {
+      const lesson = await start(requestId, input, false);
+      studyCheck(lesson, "study_request_conflict", 409);
+      return lesson;
     },
+    /** Null where the member's latest lesson for the song is still open. */
+    startUnlessOpen: (requestId: string, input: unknown) =>
+      start(requestId, input, true),
     async latest(input: unknown) {
       const row = await store.latest(owner, studySong(input), {
         fenceHash: null,
       });
-      await check();
       if (!row) return null;
       entry(store.state(row));
       return get(row.lesson_id);
@@ -439,7 +452,7 @@ export function livePrivateStudyV5(
       return result;
     },
     async open(id: string, presentation: number, take: number) {
-      await bound(id);
+      await bound(id, reachableForRecording(operator));
       const result = await lessons.openAttempt(owner, id, presentation, take);
       await check();
       return result;

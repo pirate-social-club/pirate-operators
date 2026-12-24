@@ -90,6 +90,8 @@ import {
   installationReadbackTypedData,
 } from "../packages/community/web2-installation-readback.ts";
 import { includedWeb2Configuration, notYetSafe } from "./community-included-configuration.ts";
+import { postGone, restoreReplacedPosts } from "./replaced-posts.ts";
+import { endUnsentPosts } from "./unsent-posts.ts";
 import { recoverableWeb2Registration } from "../packages/community-setup/linux-web2-profile.ts";
 import type { Web2CommunityConfig } from "../packages/community/web2-config-manifest.ts";
 import {
@@ -218,6 +220,7 @@ import { watchChain } from "./public-chain-watch.ts";
 import { clipRefusal, hasClips, publicClip, publicClipFeed, type ReusedClips } from "./public-clips.ts";
 import { keptSongProofs, type KeptSongProofs } from "./kept-song-proof.ts";
 import { songAhead } from "./song-ahead.ts";
+import { openLessonHeader, openLessonReading } from "./open-lesson-first.ts";
 import { expectedAuthority, keptAuthority, memberReading, reusedAuthority, showsOnly, type KeptAuthority } from "./member-reading.ts";
 import { SameBlockReads } from "./same-block-reads.ts";
 import { ownerAuthorizationRecord } from "../packages/community/owner-authorization-typed-data.ts";
@@ -1372,12 +1375,33 @@ export async function communityFetch(
   entry: { timing?: RequestTiming; original?: Web2InstalledOriginal } = {},
 ): Promise<Response> {
   const timing = entry.timing ?? new RequestTiming();
+  if (env.PUBLIC_RESULTS && request.method === "POST" && new URL(request.url).pathname === "/api/study/lessons") {
+    const deployment = provided?.deployment ?? deploymentProfile(env),
+      reading = isWeb2Deployment(deployment) && await openLessonReading(request, env.DB,
+        { communityId: deployment.directoryProfile.communityId, origin: deployment.origin });
+    if (reading) {
+      const answer = await answerRequest(reading, env, provided, timing, entry.original),
+        lesson = answer.ok ? (await answer.clone().json()) as { status?: unknown } | null : null;
+      if (lesson?.status === "active") {
+        const headers = new Headers(answer.headers);
+        // Nothing began. The page may count what it asked beside this request.
+        headers.set(openLessonHeader, "open");
+        return new Response(answer.body, { status: answer.status, headers });
+      }
+    }
+  }
+  return answerRequest(request, env, provided, timing, entry.original);
+}
+async function answerRequest(
+  request: Request, env: CommunityEnv, provided: CommunityDependencies | undefined,
+  timing: RequestTiming, installed: Web2InstalledOriginal | undefined,
+): Promise<Response> {
   try {
     const deployment = provided?.deployment ?? deploymentProfile(env);
     let businessEnv = env;
     let images: CommunityImages | undefined;
     if (isWeb2Deployment(deployment) && env.NATIVE_APPLICATION_ORIGINAL_JSON) {
-      const original = entry.original ?? await timing.measure("native_original", () => web2ApplicationOriginal(env));
+      const original = installed ?? await timing.measure("native_original", () => web2ApplicationOriginal(env));
       const draft = original.record.body.draft;
       if (draft.images) {
         insist(draft.enrollment.communityId === deployment.directoryProfile.communityId &&
@@ -2634,6 +2658,7 @@ async function communityFetchBusiness(
         return {config,ports:runtime};
       },
       async () => !!(await ports.awaitsSafe?.()),
+      async (post) => !!ports.publicReads && postGone(env.DB, ports.publicReads.client, post),
     );
     if (release) return release;
     // A loopback challenge can prove that a just restarted process loaded
@@ -3929,17 +3954,23 @@ async function maintainWeb2Community(
   // holds up nothing else.
   const nonces =
     env.OWNER_GRANT_JSON && env.OWNER_AUTHORIZATION_JSON
-      ? await run("lost_posts", async () =>
-          freeOutdatedNonce(
-            firstSongRuntime(env, config, freshAuthority(ports, deployment), deployment).posting,
-            {
-              clock: env.CLOCK_NOW ?? ports.now,
-              history: ports.publicReads?.configurationHistory,
-              danceVerifier: env.DANCE_PRIVATE_V2_SOURCE_JSON
-                ? parseCanonicalDanceSourceV2(env.DANCE_PRIVATE_V2_SOURCE_JSON).source.domain.verifier
-                : undefined,
-            },
-          ))
+      ? await run("lost_posts", async () => {
+          const { posting } = firstSongRuntime(env, config, freshAuthority(ports, deployment), deployment),
+            clock = env.CLOCK_NOW ?? ports.now,
+            history = ports.publicReads?.configurationHistory,
+            danceVerifier = env.DANCE_PRIVATE_V2_SOURCE_JSON
+              ? parseCanonicalDanceSourceV2(env.DANCE_PRIVATE_V2_SOURCE_JSON).source.domain.verifier
+              : undefined;
+          const errors: unknown[] = [];
+          for (const work of [
+            () => restoreReplacedPosts(posting, { clock, history, danceVerifier, transport: ports.publicReads?.transport }),
+            () => endUnsentPosts(posting, clock),
+            () => freeOutdatedNonce(posting, { clock, history, danceVerifier }),
+          ])
+            await work().catch((error: unknown) => errors.push(error));
+          if (errors.length > 1) throw new AggregateError(errors, "lost_posts_failed");
+          if (errors.length) throw errors[0];
+        })
       : [];
   // Start media only after checking fresh community authority. Await every
   // part before reporting failures to the persistent scheduler.

@@ -19,23 +19,18 @@ const frames = (count: number) => {
   return bytes;
 };
 
-/** One published song and `clips` published videos behind the real installed
- * routes. Every authority, song and video read reaches the local chain. */
-export async function publishedClips(clips: number, allowsDerivatives = true) {
-  const audio = frames(1600);
-  const f = await web2FirstSongFixture({
-    http: true,
-    authorizationVersion: 2,
-    allowsDerivatives,
-    song: { title: "Feed song", audio, instrumental: audio, vocals: audio },
-  });
-  try {
+const audio = frames(1600);
+/** A song that is long enough to take a clip from. */
+export const clipSong = { title: "Feed song", audio, instrumental: audio, vocals: audio };
+
+/** The tables and the policy that videos need, for a site with a published song. */
+export async function clipHost(f: Awaited<ReturnType<typeof web2FirstSongFixture>>) {
     const { env, deployment, db } = f.application;
-    const owner = await f.login();
-    await f.publish(owner);
     const config = f.application.configuration();
+    // An installed site has the media tables already.
+    const media = await db.prepare("SELECT 1 AS found FROM sqlite_schema WHERE name='community_media_recovery'").first();
     for (const sql of [
-      await readFile(new URL("../../apps/community-wizard/infra/migrations/0015_community_media.sql", import.meta.url), "utf8"),
+      ...(media ? [] : [await readFile(new URL("../../apps/community-wizard/infra/migrations/0015_community_media.sql", import.meta.url), "utf8")]),
       await readFile(new URL("../../packages/dance/schema.sql", import.meta.url), "utf8"),
       DANCE_HOST_INPUTS_SCHEMA_PROPOSAL,
       DANCE_SOURCE3_BINDINGS_SCHEMA_PROPOSAL,
@@ -93,7 +88,8 @@ export async function publishedClips(clips: number, allowsDerivatives = true) {
     installPolicy(config.configurationRevision);
 
     const row = await db
-      .prepare("SELECT post_id,account_id,author_id FROM media_submissions LIMIT 1")
+      .prepare(`SELECT s.post_id,s.account_id,s.author_id FROM media_submissions s
+        JOIN publication_jobs j ON j.submission_id=s.submission_id WHERE j.phase='published' LIMIT 1`)
       .first<{ post_id: Hex; account_id: string; author_id: Hex }>();
     assert.ok(row);
     const song = await f.chain.client.readContract({
@@ -109,6 +105,79 @@ export async function publishedClips(clips: number, allowsDerivatives = true) {
       communityId: config.communityId,
       postId: row.post_id,
     });
+    /** One video of that song, rendered and in local storage. */
+    const save = async (id: string, bytes: Uint8Array, changes: Record<string, unknown>) => {
+      const now = Date.now(),
+        { sha256, byteLength } = await preparePin(bytes, "video/mp4"),
+        renditionKey = `community-media/${encodeURIComponent(config.communityId)}/${id}/rendition`;
+      await env.MEDIA.put(renditionKey, bytes);
+      const record = {
+        version: "pirate.community-media/1",
+        id,
+        communityId: config.communityId,
+        accountId: row.account_id,
+        requestId: `feed_clip_${id}`,
+        revision: 1,
+        state: "ready",
+        purpose: "public-feed",
+        publicConsent: true,
+        publicationConsent: "pirate.public-video/1",
+        songKey,
+        songRevision: 1,
+        audioSha256: audioPin.sha256.slice(2),
+        recordingSha256: sha256.slice(2),
+        startSample: 0,
+        durationSamples: 6 * 48_000,
+        mediaPolicyVersion: "song-clip/1",
+        publicSong: {
+          postId: row.post_id,
+          manifestSha256: song.manifestSha256,
+          durationSamples: 1600 * 1152,
+        },
+        sourceBytes: byteLength,
+        createdAt: now,
+        uploadExpiresAt: now + DAY,
+        expiresAt: now + 30 * DAY,
+        attempts: 1,
+        renditionKey,
+        readyAt: now,
+        rendition: { sha256: sha256.slice(2), bytes: byteLength, durationMs: 6000,
+          width: 320, height: 240, videoCodec: "h264", audioCodec: "aac" },
+        ...changes,
+      };
+      await db
+        .prepare(
+          `INSERT INTO community_media(id,community_id,account_id,request_id,revision,state,purpose,expires_at,ready_at,body)
+           VALUES(?,?,?,?,?,?,?,?,?,?)`,
+        )
+        .bind(id, record.communityId, record.accountId, record.requestId, 1, record.state,
+          "public-feed", record.expiresAt, record.readyAt, JSON.stringify(record))
+        .run();
+    };
+    return {
+      config, row, song, audioPin, save, installPolicy,
+      /** A video whose post has not begun. Its queue message does the rest. */
+      async unposted() {
+        const id = crypto.randomUUID();
+        await save(id, new TextEncoder().encode(`explicit fixture video ${id}`), { state: "publishing" });
+        return id;
+      },
+    };
+}
+
+/** One published song and `clips` published videos behind the real installed
+ * routes. Every authority, song and video read reaches the local chain. */
+export async function publishedClips(clips: number, allowsDerivatives = true) {
+  const f = await web2FirstSongFixture({
+    http: true,
+    authorizationVersion: 2,
+    allowsDerivatives,
+    song: clipSong,
+  });
+  try {
+    const owner = await f.login();
+    await f.publish(owner);
+    const { config, row, song, audioPin, save, installPolicy } = await clipHost(f);
     const ids: string[] = [];
     for (let index = 0; index < clips; index++) {
       const id = crypto.randomUUID(),
@@ -166,32 +235,8 @@ export async function publishedClips(clips: number, allowsDerivatives = true) {
       });
       const receipt = await f.chain.client.waitForTransactionReceipt({ hash: transactionHash });
       assert.equal(receipt.status, "success");
-      const now = Date.now(),
-        renditionKey = `community-media/${encodeURIComponent(config.communityId)}/${id}/rendition`;
-      await env.MEDIA.put(renditionKey, bytes);
-      const record = {
-        version: "pirate.community-media/1",
-        id,
-        communityId: config.communityId,
-        accountId: row.account_id,
+      await save(id, bytes, {
         requestId: `feed_clip_${index}`,
-        revision: 1,
-        state: "ready",
-        purpose: "public-feed",
-        publicConsent: true,
-        publicationConsent: "pirate.public-video/1",
-        songKey,
-        songRevision: 1,
-        audioSha256: audioPin.sha256.slice(2),
-        recordingSha256: sha256.slice(2),
-        startSample: 0,
-        durationSamples: 6 * 48_000,
-        mediaPolicyVersion: "song-clip/1",
-        publicSong: {
-          postId: row.post_id,
-          manifestSha256: song.manifestSha256,
-          durationSamples: 1600 * 1152,
-        },
         videoPost: {
           postId,
           authorId: row.author_id,
@@ -200,24 +245,8 @@ export async function publishedClips(clips: number, allowsDerivatives = true) {
           manifest: pin,
           transactionHash,
         },
-        sourceBytes: byteLength,
-        createdAt: now,
-        uploadExpiresAt: now + DAY,
-        expiresAt: now + 30 * DAY,
-        attempts: 1,
-        renditionKey,
-        readyAt: now + index,
-        rendition: { sha256: sha256.slice(2), bytes: byteLength, durationMs: 6000,
-          width: 320, height: 240, videoCodec: "h264", audioCodec: "aac" },
-      };
-      await db
-        .prepare(
-          `INSERT INTO community_media(id,community_id,account_id,request_id,revision,state,purpose,expires_at,ready_at,body)
-           VALUES(?,?,?,?,?,?,?,?,?,?)`,
-        )
-        .bind(id, record.communityId, record.accountId, record.requestId, 1, "ready",
-          "public-feed", record.expiresAt, record.readyAt, JSON.stringify(record))
-        .run();
+        readyAt: Date.now() + index,
+      });
       ids.unshift(id);
     }
     // The clips need one more confirmed block before a reader accepts them.

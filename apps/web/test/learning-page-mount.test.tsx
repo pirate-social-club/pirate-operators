@@ -470,7 +470,7 @@ test("private Study resumes its acknowledged completed lesson after an owner rem
   completed = true;
   replaceOwner(1);
   await vi.waitFor(() => expect(opened).toHaveBeenCalledTimes(2));
-  expect({ linked, starts, latest, urlLesson }).toEqual({ linked: 1, starts: 1, latest: 1, urlLesson: "first" });
+  expect({ linked, starts, latest, urlLesson }).toEqual({ linked: 1, starts: 1, latest: 0, urlLesson: "first" });
   await vi.waitFor(() => expect(receipts).toBe(1));
   expect(publicationChecks).toBe(1);
   expect(opened.mock.calls[0]).toEqual(["first", "private-v5"]);
