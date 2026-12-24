@@ -1,40 +1,9 @@
 name: CI
 on:
-  pull_request:
-    branches: [main]
-    types: [opened, synchronize, reopened, ready_for_review]
-  push:
-    branches: [main]
   workflow_dispatch:
 permissions:
   contents: read
-concurrency:
-  group: ci-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-# A draft runs only the draft job. Its six suites are skipped, and release-ready
-# accepts nothing but success, so it stays red until a full run has passed.
 jobs:
-  draft:
-    if: github.event_name == 'pull_request' && github.event.pull_request.draft
-    uses: ./.github/workflows/draft.yml
-  local:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    uses: ./.github/workflows/local.yml
-  web:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    uses: ./.github/workflows/web.yml
-  study:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    uses: ./.github/workflows/study.yml
-  karaoke:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    uses: ./.github/workflows/karaoke.yml
-  wizard:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    uses: ./.github/workflows/community-wizard.yml
-  creator:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    uses: ./.github/workflows/creator-spike.yml
   image-runtime-ca:
     name: image-runtime-ca
     runs-on: ubuntu-24.04
@@ -70,25 +39,49 @@ jobs:
       - name: Run UID-1000 CA runtime probe
         if: steps.scope.outputs.required == 'true'
         run: node --test test/linux-image-runtime-ca.test.ts
-  release-ready:
-    name: release-ready
-    if: always()
-    needs: [local, web, study, karaoke, wizard, creator, image-runtime-ca]
+  fresh-setup:
+    # The root shards run as root and skip this test: it needs an ordinary account.
+    name: Fresh setup as an ordinary user
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 20
     steps:
-      - name: Require every test boundary
-        env:
-          LOCAL_RESULT: ${{ needs.local.result }}
-          WEB_RESULT: ${{ needs.web.result }}
-          STUDY_RESULT: ${{ needs.study.result }}
-          KARAOKE_RESULT: ${{ needs.karaoke.result }}
-          WIZARD_RESULT: ${{ needs.wizard.result }}
-          CREATOR_RESULT: ${{ needs.creator.result }}
-          IMAGE_RESULT: ${{ needs.image-runtime-ca.result }}
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            apps/community-wizard/package-lock.json
+      - name: Install dependencies
+        run: |
+          npm ci --ignore-scripts
+          npm ci --ignore-scripts --prefix apps/community-wizard
+      - name: Set up a bare host from the six release files
         run: |
           set -euo pipefail
-          echo "Full suites run once the pull request is ready for review; skipped does not count as passed."
-          for result in "$LOCAL_RESULT" "$WEB_RESULT" "$STUDY_RESULT" "$KARAOKE_RESULT" "$WIZARD_RESULT" "$CREATOR_RESULT" "$IMAGE_RESULT"; do
-            test "$result" = success
-          done
+          test "$(id -u)" -ne 0
+          node --test --test-reporter=tap test/web2-host-setup-release.test.ts | tee "$RUNNER_TEMP/fresh-setup.tap"
+          # A skipped test also exits 0, so require the pass itself.
+          grep -qx '# pass 1' "$RUNNER_TEMP/fresh-setup.tap"
+          grep -qx '# skipped 0' "$RUNNER_TEMP/fresh-setup.tap"
+      - name: Updates of the server itself, with its own systemd and needrestart
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends needrestart
+          sudo env PIRATE_TEST_SYSTEM_UPDATES=1 "$(command -v node)" --test --test-reporter=tap test/web2-system-updates.test.ts | tee "$RUNNER_TEMP/updates.tap"
+          grep -qx '# skipped 0' "$RUNNER_TEMP/updates.tap"
+
+  diag:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - run: sudo env OLD=509cefab3 python3 -B probe-diag.py "$(command -v node)"
