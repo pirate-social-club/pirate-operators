@@ -15,11 +15,11 @@ import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { copyFiles, databaseWhole, publicKeyArgument, readPublicKey, recipientOf, REPORT, SITE, wholeCopy, type CopyHeader } from "../deploy/linux/community-copy-format.ts";
 
-class Refused extends Error {
+export class Refused extends Error {
   readonly detail: Record<string, unknown>;
   constructor(code: string, detail: Record<string, unknown> = {}) { super(code); this.detail = detail; }
 }
-function check(ok: unknown, code: string, detail?: Record<string, unknown>): asserts ok { if (!ok) throw new Refused(code, detail); }
+export function check(ok: unknown, code: string, detail?: Record<string, unknown>): asserts ok { if (!ok) throw new Refused(code, detail); }
 
 /** Root finds the installation from its unit, takes the lock of setup and upgrades,
  * and hands over to the service account, which never gets that lock. Root reads
@@ -71,7 +71,7 @@ export async function createKey(file: string) {
     next: "Move the private key away from this machine and keep it twice. Without it every copy is worthless." };
 }
 
-const SIGNALS = ["SIGHUP", "SIGINT", "SIGTERM"] as const;
+export const SIGNALS = ["SIGHUP", "SIGINT", "SIGTERM"] as const;
 
 export async function pull(input: { server: string; site: string; publicKeyFile: string; folder: string; ssh?: string }): Promise<Record<string, unknown>> {
   const { server, site } = input, folder = resolve(input.folder);

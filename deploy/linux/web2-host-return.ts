@@ -11,7 +11,6 @@ import { otherSites, type OtherSite } from "./community-return-other-site.ts";
 import { readReturnedPlan, type CommunityReturn } from "./community-return-plan.ts";
 import { openSqliteD1 } from "./d1-sqlite.ts";
 import { canonicalDigest, readPrivateJSON, signRecord, verifyRecord, type SignedRecord } from "./installed-records.ts";
-import type { HostIssuer } from "./web2-host-compose.ts";
 import type { HostIdentities } from "./web2-host-keys.ts";
 import { readWeb2HostIssuerPublic, withIssuerKey } from "./web2-host-issuer.ts";
 
@@ -84,7 +83,7 @@ export async function permitHostReturn(input: { state: string; plans: string; is
   const body: CommunityReturn = { schema: "pirate.web2-community-return/1", installationId: policy.installationId,
     durableScope: policy.graph.durableScope, communityId: old.draft.enrollment.communityId, copySha256: placed.copySha256,
     originalDigest: plan.digest, hostFingerprint: policy.hostFingerprint };
-  const issuer: HostIssuer = await readWeb2HostIssuerPublic(input.issuerDir);
+  const issuer = await readWeb2HostIssuerPublic(input.issuerDir);
   const file = join(input.plans, "web2-return.json");
   const saved = await readPrivateJSON<SignedRecord<CommunityReturn>>(file).catch((error: NodeJS.ErrnoException) => {
     if (error.code === "ENOENT") return undefined;

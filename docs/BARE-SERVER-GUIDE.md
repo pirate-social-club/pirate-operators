@@ -1856,7 +1856,7 @@ When a reply is lost, keep the original operation and look up its state. Do not 
 
 ## The 22 operator commands
 
-The first 21 start from the unpacked archive without a source checkout, Git or an installed Node. The start test packed a real archive with a plain `npm ci` and the pinned Node `24.18.1`, unpacked it into a new empty folder and started each command there without arguments. The sandbox had no network, an empty home folder and no checkout, and `git` was masked. None failed. `community-copy.ts` came later and has not been through this test. The table shows the code with which each command refused to go on, which is the expected answer without arguments.
+The first 21 start from the unpacked archive without a source checkout, Git or an installed Node. The start test packed a real archive with a plain `npm ci` and the pinned Node `24.18.1`, unpacked it into a new empty folder and started each command there without arguments. The sandbox had no network, an empty home folder and no checkout, and `git` was masked. None failed. `community-copy.ts` and `community-return.ts` came later and have not been through this test. The table shows the code with which each command refused to go on, which is the expected answer without arguments.
 
 A clean start proves that the modules it loads are in the archive. It does not prove that a command finishes its work. Only `launch-digest.ts record` and `managed-install-cli.ts --action prebundle` ran to a successful end. The other 19 were tested only to that first refusal, and no command met a live service. The same test also loaded the modules of the guide’s inline scripts and `viem`, bundled the three Workers with the packed `esbuild`, and got `owned-committed-lock` from the package check.
 
@@ -1886,6 +1886,7 @@ The tested archive was a test build from commit `9c534f86d04192654be553d504ccb68
 | Repair of a stalled song | `recognition-recovery-cli.ts` | `managed-machine.ts` starts it | Yes | `recognition_recovery_arguments_required` |
 | 9 and 10, optional | `launch-managed-login.ts` | Requires the separate login project and an approved publishing prefix | Yes | `managed_login_arguments_refused` |
 | After setup, every day | `community-copy.ts` | [Keep a copy away from the server](self-hosting/community-copy.md) | Not tested | `copy_arguments_invalid` expected |
+| After the server is lost | `community-return.ts` |  | Not tested | `return_arguments_invalid` expected |
 
 `operator-signing-helper-cli.ts` is not in the archive, and no step here needs it. It deploys a signing site. The operator of that site runs it from a source checkout, because it needs the `alchemy` program and a retained dependency folder. That folder exists in the home of one workstation only, and a checkout alone does not replace it. You receive the site’s address and `closureSha256` from them. [Its own page](self-hosting/operator-signing-helper-cli.md) has the steps.
 
@@ -1895,7 +1896,7 @@ for NAME in launch-contracts megaeth/deploy-community-activation create-install-
   launch-terms enrollment-origin-cli launch-registration-export launch-key-custody \
   managed-registration-cli launch-recognition-check managed-recognition-signer-cli managed-install-cli \
   launch-deploy managed-machine launch-approval4 recognition-recovery-cli \
-  launch-managed-login community-copy
+  launch-managed-login community-copy community-return
 do test -f "harness/$NAME.ts" || echo "missing $NAME"; done
 ```
 

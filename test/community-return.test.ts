@@ -1,13 +1,17 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { createServer } from "node:tls";
 import { createServer as createHttp } from "node:http";
+import { createWriteStream } from "node:fs";
+import { copyWriter, readPublicKey, REPORT } from "../deploy/linux/community-copy-format.ts";
+import { createKey } from "../harness/community-copy.ts";
+import { sendReturn } from "../harness/community-return.ts";
 import { runHostCompose } from "../deploy/linux/web2-host-compose-cli.ts";
 import { initWeb2HostIssuer } from "../deploy/linux/web2-host-issuer.ts";
 import { verifyRecord } from "../deploy/linux/installed-records.ts";
@@ -255,6 +259,7 @@ test("setup reads the accounts once, needs the old server's address, and permits
   await put("opened/state/wizard/web2-wizard-original.json", { schema: "pirate.web2-wizard-original/1", revision: 1,
     enrollment: { operations: [{ kind: "registration", state: "consumed" }] } });
   await put("opened/state/data/db/x/metadata.sqlite", "");
+  await put("opened/keys/roles/channel.bin", "channel");
   const file = at("opened/state/data/db/x/community.sqlite"), db = new DatabaseSync(file);
   db.exec("CREATE TABLE application_identity(id INTEGER); CREATE TABLE native_application_original(singleton INTEGER,original_digest TEXT,original_json TEXT)");
   db.prepare("INSERT INTO native_application_original VALUES(1,?,?)").run("d".repeat(64),
@@ -292,4 +297,55 @@ test("setup reads the accounts once, needs the old server's address, and permits
   assert.equal(await readFile(at("state/plans/web2-return.json"), "utf8"), record);
   await provision("2".repeat(64));
   await assert.rejects(permit(), /community_return_permit_changed/);
+});
+
+// Ways to fail: every key stays in the clear on the operator's machine; half of a copy
+// gets the name that setup reads; a second copy replaces the first; a used server takes one.
+test("an opened copy reaches the server whole and private, once, and nothing of it stays behind", {
+  skip: process.getuid!() !== 0 && "needs root, as on the server",
+}, async (t) => {
+  const top = await folder(t), at = (...path: string[]) => join(top, ...path), site = "return-test-" + process.pid;
+  const base = "/var/lib/pirate-web2-return", target = join(base, site), unit = `/etc/systemd/system/pirate-web2-${site}.service`;
+  t.after(async () => { await rm(target, { recursive: true, force: true }); await rm(unit, { force: true }); });
+  const { privateKey, publicKey } = await createKey(at("key")), copy = at("a.copy");
+  const lists = { notComplete: [{ object: "song", reason: "gone" }], leftOut: [] };
+  const files = { "state/data/objects/a b": "song", "keys/roles/channel.bin": "channel-key", [REPORT]: JSON.stringify(lists) };
+  const writer = copyWriter(createWriteStream(copy), site, readPublicKey(await readFile(publicKey)));
+  for (const [path, text] of Object.entries(files)) await writer.file(path, text.length, [Buffer.from(text)]);
+  await writer.finish({});
+  // As SSH, it gives the last argument to a shell on the server.
+  const ssh = async (name: string, line: string) => {
+    await writeFile(at(name), `#!/bin/bash\ncommand=\${@: -1}\n${line}\n`, { mode: 0o700 });
+    return at(name);
+  };
+  const send = (program: string, work = at("work"), to = site) =>
+    sendReturn({ copy, privateKeyFile: privateKey, work, server: "admin@server.example", site: to, ssh: program });
+  const works = await ssh("ssh", 'exec bash -c "${command#sudo -n }"');
+  const nothing = async () => {
+    await assert.rejects(stat(at("work")), { code: "ENOENT" });
+    assert.deepEqual((await readdir(base).catch(() => [] as string[])).filter((name) => name.includes(site)), []);
+  };
+  await mkdir(at("mine"));
+  await assert.rejects(send(works, at("mine")), /return_work_folder_exists/);
+  assert((await stat(at("mine"))).isDirectory());
+  await assert.rejects(send(works, at("work"), "other"), /return_other_site/);
+  await nothing();
+  await assert.rejects(send(await ssh("ssh-cut", 'head -c 700 | bash -c "${command#sudo -n }"')), /return_incomplete/);
+  await nothing();
+  await writeFile(unit, "");
+  await assert.rejects(send(works), /return_server_in_use/);
+  await rm(unit);
+  await nothing();
+
+  const sent = await send(works);
+  assert.deepEqual([sent.status, sent.notComplete, sent.returning.directory], ["sent", lists.notComplete, target]);
+  assert.equal(sent.returning.copySha256, (await readFile(copy)).subarray(-32).toString("hex"));
+  await assert.rejects(stat(at("work")), { code: "ENOENT" });
+  assert.equal((await stat(target)).mode & 0o777, 0o700);
+  for (const [path, text] of Object.entries(files)) {
+    assert.equal(await readFile(join(target, path), "utf8"), text);
+    assert.equal((await stat(join(target, path))).mode & 0o777, 0o600);
+  }
+  await assert.rejects(send(works), /return_already_sent/);
+  assert.equal(await readFile(join(target, "keys/roles/channel.bin"), "utf8"), "channel-key");
 });
