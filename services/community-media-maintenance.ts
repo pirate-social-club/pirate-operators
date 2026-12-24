@@ -2,6 +2,8 @@ import { removeVideo, videoRemoved } from "./community-video-publication.ts";
 import type { CommunityMedia } from "./community-media.ts";
 import { MEDIA_LEASE_MS } from "./community-media-jobs.ts";
 import { publicIpfsCacheKey } from "./public-ipfs-cache.ts";
+import { fetchPublicIpfs } from "../packages/community/ipfs.ts";
+import { CommunityError } from "../packages/community/common.ts";
 import {
   VIDEO_CONSENT,
   type MediaRecord,
@@ -147,6 +149,39 @@ async function awaitsOutdatedReceipt(service: CommunityMedia, record: MediaRecor
   return !!config && record.videoPost!.configurationRevision < config.configurationRevision;
 }
 
+/** Once the local copy is gone the pinned one is the only one, so it is read
+ * back first and compared. A sweep reads one video and has to end well inside
+ * the scheduler's 30 seconds. One that cannot be read waits a day, so it neither
+ * holds up the others nor repeats its notice every minute. */
+const PINNED_READ_MS = 15_000;
+const PINNED_RETRY_MS = 24 * 60 * 60_000;
+/** When to look at a video's local copy again; never, once it is gone. */
+const nextTrim = new Map<string, number>();
+async function pinnedCopyReads(service: CommunityMedia, record: MediaRecord) {
+  const { uri, sha256, byteLength } = record.videoPost!.video;
+  try {
+    const { transport } = service.ports.video!.reads;
+    const deadline = AbortSignal.timeout(PINNED_READ_MS);
+    await fetchPublicIpfs(uri, sha256, byteLength, (request) => {
+      const bounded = new Request(request, {
+        signal: AbortSignal.any([request.signal, deadline]),
+      });
+      return transport ? transport(bounded) : fetch(bounded);
+    });
+    return true;
+  } catch (error) {
+    console.warn(
+      JSON.stringify({
+        event: "video_pinned_copy_unreadable",
+        mediaId: record.id,
+        uri,
+        code: error instanceof CommunityError ? error.code : "unknown",
+      }),
+    );
+    return false;
+  }
+}
+
 /** Waiting videos that one sweep sends on. The next sweep takes the next ones. */
 const TURNS_AT_ONCE = 20;
 
@@ -157,6 +192,7 @@ export async function recoverCommunityMedia(
   const records = await service.ports.repository.records(100, after);
   const wakes: string[] = [];
   const disposable = new Set<string>();
+  let readBack = false;
   for (let record of records) {
     // Nobody but freeOutdatedNonce may touch it, so it is not woken either.
     if (await awaitsOutdatedReceipt(service, record)) continue;
@@ -191,9 +227,19 @@ export async function recoverCommunityMedia(
         !record.videoPost.routinePending &&
         record.readyAt !== undefined &&
         service.ports.now() - record.readyAt >= PUBLIC_RETENTION_MS &&
-        record.renditionKey?.startsWith(service.prefix(record.id))
-      )
-        disposable.add(record.renditionKey);
+        record.renditionKey?.startsWith(service.prefix(record.id)) &&
+        !readBack &&
+        (nextTrim.get(record.id) ?? 0) <= service.ports.now()
+      ) {
+        if (!(await service.ports.bucket.head(record.renditionKey)))
+          nextTrim.set(record.id, Infinity);
+        else {
+          readBack = true;
+          if (await pinnedCopyReads(service, record))
+            disposable.add(record.renditionKey);
+          else nextTrim.set(record.id, service.ports.now() + PINNED_RETRY_MS);
+        }
+      }
     }
     if (
       ["receiving", "processing"].includes(record.state) &&

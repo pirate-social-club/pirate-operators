@@ -60,6 +60,42 @@ const eventFor = (
   manifestSha256: row.manifest_sha256,
 });
 
+/** Where to look for a song's publications up to a block, oldest first, however
+ * old the Posts contract is. The saved index holds the block of every song event
+ * before its cursor, so only those blocks and what it has not read yet are left.
+ * It only says where to look: the caller proves each event on chain. Without an
+ * index every block since the deployment is left. */
+export async function songLogRanges(
+  db: D1Database | undefined,
+  profile: PostsProfile,
+  song: { communityId: Hex; postId: Hex },
+  through: bigint,
+) {
+  const ranges: { from: bigint; to: bigint }[] = [];
+  const cursor = db && (await loadCursor(db, profile));
+  let from = profile.deploymentBlock;
+  if (db && cursor) {
+    const { results } = await db
+      .prepare(
+        "SELECT DISTINCT block_number FROM public_post_revisions WHERE community_id=? AND post_id=?",
+      )
+      .bind(song.communityId.toLowerCase(), song.postId.toLowerCase())
+      .all<{ block_number: string }>();
+    const next = BigInt(cursor.next_block);
+    if (next > from) from = next;
+    ranges.push(
+      ...results
+        .map((row) => BigInt(row.block_number))
+        .filter((block) => block >= profile.deploymentBlock && block < from && block <= through)
+        .sort((a, b) => (a < b ? -1 : 1))
+        .map((block) => ({ from: block, to: block })),
+    );
+  }
+  for (; from <= through; from += 10000n)
+    ranges.push({ from, to: from + 9999n < through ? from + 9999n : through });
+  return ranges;
+}
+
 /** Bounded, restartable public index. A cursor moves atomically with validated
  * content. A changed canonical checkpoint fails closed for explicit recovery. */
 export async function syncPublicPosts(

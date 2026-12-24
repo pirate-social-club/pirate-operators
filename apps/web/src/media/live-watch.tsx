@@ -1,7 +1,7 @@
 import { publicReport } from "../../../../packages/community/public-report.ts";
 import Hls from "hls.js";
 import { createEffect, createSignal, onCleanup, Show } from "solid-js";
-import { Button, IconArrowLeft, Spinner, Type } from "../design-system.ts";
+import { Button, IconArrowLeft, IconMicrophone, Spinner, Type } from "../design-system.ts";
 import {
   liveStatusLocale,
   liveStatusLocaleAttrs,
@@ -11,6 +11,7 @@ import {
   type LiveWatchStatusKey,
 } from "./live-watch-locale.ts";
 import type { LocaleCode } from "../locale.ts";
+import { liveMinutes } from "../shell/live-post-card.tsx";
 import { ErrorState } from "../ui/error-state.tsx";
 import type { PublicLiveBroadcastView } from "../../../../packages/community/live.ts";
 import { readPublicLiveBroadcast, readPublicLivePostBySlug } from "./live-client.ts";
@@ -47,6 +48,7 @@ export function LiveWatchPage(props: {
     return current !== null && (failedReads() >= 2 ||
       (playerLost() && !current.interrupted && measurements().firstPictureMs !== undefined));
   };
+  const [behindLive, setBehindLive] = createSignal(false);
   let video: HTMLVideoElement | undefined;
   let retryButton: HTMLElement | undefined;
   let hls: Hls | undefined;
@@ -117,6 +119,7 @@ export function LiveWatchPage(props: {
         focusRetryOnUnavailable = false;
       }
       setState(nextState);
+      noteBehindLive();
     } catch (error) {
       if (disposed) return;
       // Reads go on: a live that is still being set up answers this as well.
@@ -218,6 +221,18 @@ export function LiveWatchPage(props: {
     // Stop short of the end: playback at the very edge runs dry.
     const target = Math.max(seekable.start(last), seekable.end(last) - 12);
     if (Number.isFinite(target) && target > media.currentTime) media.currentTime = target;
+  };
+  // hls.js returns to the live edge by itself. The phone's own player stays
+  // where the viewer paused or went back to, so there the page offers the way.
+  const noteBehindLive = () => setBehindLive(
+    !hls && !!video && video.seekable?.length > 0 && !video.ended &&
+    measurements().firstPictureMs !== undefined && farBehind(video));
+  const backToLive = () => {
+    if (!video) return;
+    viewerPaused = false;
+    moveTowardLive(video);
+    void video.play().catch(() => undefined);
+    noteBehindLive();
   };
   // Timers are throttled or frozen while a page is hidden, so the broadcast may
   // have ended since the last read. Ask again before moving: a finished
@@ -445,6 +460,22 @@ export function LiveWatchPage(props: {
     current.state === "live"
       ? t("preparingVideo")
       : t("preparingRecording");
+  const replaying = () => {
+    const current = broadcast();
+    return state() === "ready" && current?.state === "ended" ? current : undefined;
+  };
+  /** "Replay · 42 minutes", or "Replay" while its length is not known. */
+  const replayLine = (current: PublicLiveBroadcastView) => {
+    const minutes = liveMinutes(current);
+    return minutes === undefined ? t("replay") : `${t("replay")} · ${new Intl.NumberFormat(locale, {
+      style: "unit", unit: "minute", unitDisplay: "long",
+    }).format(minutes)}`;
+  };
+  const availableUntil = (current: PublicLiveBroadcastView) => liveWatchStatusMessage(locale, "availableUntil", {
+    time: new Date(current.replayUntilMs).toLocaleString(locale === "ar" ? "ar" : [], {
+      day: "numeric", month: "short", hour: "2-digit", minute: "2-digit",
+    }),
+  });
   const reconnectingMark = () => (
     <div
       role="status"
@@ -481,6 +512,27 @@ export function LiveWatchPage(props: {
             <Type as="h1" class="truncate text-white" variant="body-strong">
               {broadcast()?.title ?? "Live"}
             </Type>
+          </Show>
+          <Show when={state() === "ready" && !reconnecting() && broadcast()?.micOff}>
+            <p
+              role="status"
+              class="flex w-fit items-center gap-1 text-[13px] font-semibold leading-4 text-white/85"
+              lang={statusAttrs.lang}
+              dir={statusAttrs.dir}
+            >
+              <span aria-hidden="true" class="relative grid size-3.5 place-items-center">
+                <IconMicrophone class="size-3.5" />
+                <span class="absolute h-4 w-px -rotate-45 bg-current" />
+              </span>
+              {t("micOff")}
+            </p>
+          </Show>
+          <Show when={replaying()}>
+            {(current) => (
+              <p class="truncate text-[13px] font-semibold leading-4 text-white/85" lang={statusAttrs.lang} dir={statusAttrs.dir}>
+                {replayLine(current())}
+              </p>
+            )}
           </Show>
         </div>
         <Show when={state() !== "gone" && !reconnecting() && broadcast()?.state === "live"}>
@@ -611,6 +663,8 @@ export function LiveWatchPage(props: {
                     ensurePlayback();
                     measureFrame();
                   });
+                for (const event of ["timeupdate", "seeked", "pause"])
+                  element.addEventListener(event, noteBehindLive);
               }}
             />
             <div class="pointer-events-none absolute inset-x-0 top-0 grid place-items-center p-8">
@@ -629,6 +683,24 @@ export function LiveWatchPage(props: {
             <Show when={reconnecting()}>
               <div class="pointer-events-none absolute inset-0 grid place-items-center">{reconnectingMark()}</div>
             </Show>
+            <Show when={behindLive() && !reconnecting() && current().state === "live" && !current().interrupted}>
+              {/* Above the player's own controls, whose Play stands in the middle. */}
+              <div class="pointer-events-none absolute inset-x-0 bottom-20 grid place-items-center">
+                <Button
+                  class="pointer-events-auto h-11 gap-2.5 rounded-full bg-black/70 px-4 text-[15px] font-semibold leading-5 text-white hover:bg-black/80"
+                  lang={statusAttrs.lang}
+                  dir={statusAttrs.dir}
+                  onClick={backToLive}
+                  type="button"
+                  variant="ghost"
+                >
+                  <svg aria-hidden="true" class="size-[18px] rtl:-scale-x-100" fill="currentColor" viewBox="0 0 256 256">
+                    <path d="M200,32a8,8,0,0,0-8,8v69.23L72.43,34.45A15.95,15.95,0,0,0,48,47.88V208.12a16,16,0,0,0,24.43,13.43L192,146.77V216a8,8,0,0,0,16,0V40A8,8,0,0,0,200,32ZM64,207.93V48.05l127.84,80Z" />
+                  </svg>
+                  {t("backToLive")}
+                </Button>
+              </div>
+            </Show>
             <div class="absolute bottom-4 right-4 flex gap-2">
               <Button
                 class="rounded-full bg-black/60 text-white hover:bg-black/80"
@@ -645,6 +717,13 @@ export function LiveWatchPage(props: {
               </Button>
             </div>
           </section>
+        )}
+      </Show>
+      <Show when={replaying()}>
+        {(current) => (
+          <p class="px-4 py-3 text-sm leading-5 text-white/70" lang={statusAttrs.lang} dir={statusAttrs.dir}>
+            {availableUntil(current())}
+          </p>
         )}
       </Show>
     </main>
