@@ -24,6 +24,7 @@ sys.path.insert(0, str(LINUX / "web2-upgrade-host"))
 import account  # noqa: E402
 import base  # noqa: E402
 import host  # noqa: E402
+import machine  # noqa: E402
 import owner  # noqa: E402
 import prepare  # noqa: E402
 import switch  # noqa: E402
@@ -31,6 +32,10 @@ import switch  # noqa: E402
 spec = importlib.util.spec_from_file_location("cli", LINUX / "web2-upgrade-host-cli.py")
 cli = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(cli)
+PLACE = tempfile.TemporaryDirectory()  # What the command writes on every server.
+cli.LIBRARY, cli.OPEN, cli.RUN = (Path(PLACE.name, name) for name in ("library", "community-open", "run"))
+cli.RUN.mkdir()
+FAILURES = cli.RUN / "community-upgrade-site.failures"
 
 APPROVED = owner.Approved  # The other tests replace it.
 WEB, AGENT = "pirate-web2-site.service", "pirate-web2-agent-site.service"
@@ -52,6 +57,7 @@ class Server:
         self.phases, self.fail_at, self.always, self.cut, self.after = phases, fail_at, always, cut, after
         self.count, self.trace, self.lock, self.armed = 0, [], "service", False
         self.locks, self.private, self.locked = [], [], 0
+        self.broken, self.agent_lock = set(), None
         self.done, self.facts, self.home, self.state = {}, {"stateRoot": "/", "origin": "https://site", "nextGeneration": 2, "service": "/service.json"}, "/", Path("/")
         self.done["facts"] = self.facts
         self.done["candidate"] = {"restartDeadlineAt": 1234567890123}
@@ -74,12 +80,15 @@ class Server:
 
     def restart(self):
         """systemd reads the files again. The web unit pulls in the agent."""
+        self.agent_lock = self.agent_lock or self.running.get(AGENT)
         self.loaded, self.running = dict(self.files), {}
         started = set(self.on) | ({AGENT} if WEB in self.on else set())
         if WEB in started:
             assert self.files == WHOLE[self.boot - 1] and self.journal is None, ("the site would start wrongly", self.files, self.boot, self.journal)
         for unit in started:
             self.running[unit] = self.files[unit]
+        if AGENT in started:
+            self.agent_lock = None
         if WEB in started and self.lock != "tool":
             self.lock = "service"
 
@@ -96,7 +105,7 @@ class Server:
     def reload_needed(self, unit): return self.loaded[unit] != self.files[unit]
     def read_unit(self, unit): return self.files[unit]
     def leftovers(self): return self.left or (["control-lock"] if self.lock else [])
-    def agent_leftovers(self): return []
+    def agent_leftovers(self): return [self.agent_lock] if self.agent_lock else []
     def approval_expired(self): return self.expired
     def owner_approved(self): return "owner" in self.done
     def verify_owner(self): pass
@@ -138,6 +147,10 @@ class Server:
                 self.loaded = dict(self.files)
             elif action == "start":
                 assert self.loaded[unit] == self.files[unit], "started from a stale definition"
+                if self.files[unit] in self.broken:
+                    raise base.Stop("command_failed", command="systemctl")
+                if unit == AGENT:
+                    self.agent_lock = None  # Each version takes over the lock of a dead one.
                 self.running[unit] = self.loaded[unit]
                 if unit == WEB and self.lock != "tool":
                     self.lock = "service"  # It takes over only a lock of its own kind.
@@ -230,6 +243,17 @@ def command_into(out, server, *flags):
         return cli.upgrade(Path("/srv/release"), "0" * 64, set(flags), "site")
 
 
+def unit(server):
+    """What the boot unit starts: the whole program, not only the upgrade."""
+    digest, out = "0" * 64, io.StringIO()
+    with (mock.patch.object(host, "Host", lambda *_: server), mock.patch.object(cli.signal, "signal"), mock.patch("os.geteuid", lambda: 0),
+          mock.patch("os.umask"), mock.patch.object(cli, "__file__", str(cli.LIBRARY.resolve() / digest / cli.NAME)),
+          mock.patch.object(cli, "LIBRARY", cli.LIBRARY.resolve()), mock.patch("sys.stdout", out), mock.patch("sys.stderr", out)):
+        code = cli.main(["/srv/release", digest, "--continue", "--site", "site"])
+    server.said = out.getvalue()
+    return code
+
+
 def nobody(server):
     """The server restarts and no person comes. systemd repeats a failed boot unit."""
     server.restart()
@@ -286,6 +310,47 @@ class Upgrade(unittest.TestCase):
         s.fail_at = None
         self.assertEqual(command(s), 0)  # A repeat asks the owner again.
         self.ends(s, 2)
+
+    def test_a_new_key_agent_that_cannot_start_gives_the_old_version_back(self):
+        """Broken from the start, with a power cut at any moment and nobody there."""
+        def broken():
+            s = Server()
+            s.broken.add("agent-2")
+            return s
+        whole = broken()
+        self.assertEqual(command(whole), 4)
+        self.ends(whole, 1)
+        for number in range(1, whole.count + 1):
+            for after in (False, True):
+                with self.subTest(cut=whole.trace[number - 1], after=after):
+                    s = broken()
+                    s.cut, s.after = number, after
+                    try:
+                        command(s)  # A start that fails has no moment after it.
+                        self.assertTrue(after and whole.trace[number - 1] == "start " + AGENT)
+                    except Cut:
+                        s.cut = None
+                        nobody(s)
+                    self.ends(s, 1)
+
+    def test_a_key_agent_whose_time_ends_during_a_power_cut_gives_the_old_version_back(self):
+        """The new agent ran, and the cut leaves its lock. After it, it never starts again."""
+        for phases, fails in ((BEFORE, None), (ROTATED, None), (BEFORE, "created")):
+            whole, locks = Server(phases, fails, bool(fails)), 0
+            command(whole)
+            for number in range(1, whole.count + 1):
+                s = Server(phases, fails, bool(fails), cut=number, after=True)
+                with self.assertRaises(Cut):
+                    command(s)
+                if s.boot == 2:
+                    break  # Then only the new version may run, docs/deferred/upgrade-recovery.md.
+                with self.subTest(cut=whole.trace[number - 1], phases=phases, fails=fails):
+                    s.cut = None
+                    s.broken.add("agent-2")
+                    locks += s.running.get(AGENT) == "agent-2"
+                    nobody(s)
+                    self.ends(s, 1)
+            self.assertGreater(locks, 5)
 
     def test_a_completed_upgrade_with_its_journal_is_not_done(self):
         """The service refuses to start over the journal, and `done` ends every repeat."""
@@ -566,15 +631,59 @@ class Upgrade(unittest.TestCase):
                     code, said = self.pressed(lambda: cli.upgrade(Path("/srv/release"), "0" * 64, set(), "site"))
                 self.assertEqual((code, [row["status"] for row in said]), (0, ["upgrade_goes_on"]))
                 self.ends(s, 2)
-        # The last checks can still refuse, so it may not promise an upgrade.
-        s = Server()
-        s.live = "web2_live_capture_active"
-        s.check_space = lambda: os.kill(os.getpid(), signal.SIGINT)
-        with mock.patch.object(host, "Host", lambda *_: s), mock.patch.object(owner, "Approved", Owner):
-            code, said = self.pressed(lambda: cli.upgrade(Path("/srv/release"), "0" * 64, set(), "site"))
-        self.assertEqual((code, said[-1]["error"]), (1, "live_work_unfinished"))
-        self.assertNotIn("upgrade goes on", said[0]["next"])
-        self.ends(s, 1)
+
+    def test_ctrl_c_in_the_last_checks_still_ends_the_command(self):
+        for name in ("check_docker", "check_space", "verify_owner"):
+            with self.subTest(during=name):
+                s = Server()
+                code, said = self.press_during(s, (Server, name))
+                self.assertEqual((code, [row["error"] for row in said], s.stage()), (1, ["interrupted"], "ready"))
+                self.assertIn("stopped nothing", said[0]["next"])
+                self.ends(s, 1)
+
+    def test_ctrl_c_after_the_switch_says_which_version_is_started(self):
+        for options, version in (({}, "new"), ({"fail_at": "created", "always": True}, "old")):
+            with self.subTest(version=version):
+                s, looks = Server(**options), []
+                def look(server):
+                    looks.append(server.armed)
+                    if not server.armed:
+                        os.kill(os.getpid(), signal.SIGINT)
+                    return True
+                with (mock.patch.object(host, "Host", lambda *_: s), mock.patch.object(owner, "Approved", Owner),
+                      mock.patch.object(Server, "site_answers", look)):
+                    code, said = self.asked(s, lambda: cli.upgrade(Path("/srv/release"), "0" * 64, set(), "site"))
+                self.assertEqual((code, [row["error"] for row in said]), (5, ["interrupted"]))
+                self.assertIn(f"The {version} version is started", said[0]["next"])
+
+    def test_the_second_command_is_offered_only_under_the_lock(self):
+        for flags, there in (((), True), (("--continue",), False)):
+            with self.subTest(flags=flags):
+                cli.OPEN.unlink(missing_ok=True)
+                s, seen = Server(), []
+                with mock.patch.object(Server, "clear_copies", lambda s: seen.append(cli.OPEN.is_symlink())):
+                    command(s, *flags)
+                self.assertEqual((seen, cli.OPEN.is_symlink()), ([there], there))
+                with mock.patch.object(Server, "open", side_effect=base.Stop("upgrade_already_running")):
+                    cli.OPEN.unlink(missing_ok=True)
+                    command(s, *flags)
+                self.assertFalse(cli.OPEN.is_symlink())
+
+    def test_the_records_of_endless_tries_stay_small(self):
+        with tempfile.TemporaryDirectory() as folder:
+            h, clock = host.Host("site", "a" * 64), [1000]
+            h.state = Path(folder)
+            def now():
+                clock[0] += 1
+                return clock[0]
+            with mock.patch.object(machine, "MAX", 4096), mock.patch.object(machine.time, "time", now):
+                for number in range(40):
+                    for action in ("upgrade", "restore-backup"):
+                        h.run([sys.executable, "-c", f"print({number})"], log=action)
+            self.assertEqual(sorted(p.read_bytes().split()[0] for p in h.state.glob("upgrade-*.log")), [b"37", b"38", b"39"])
+            self.assertEqual(len(list(h.state.glob("*.log"))), 6)
+            self.assertLess(sum(p.stat().st_size for p in h.state.glob("receipts*")), 3 * 4096)
+            self.assertEqual(json.loads((h.state / "receipts.jsonl").read_text().splitlines()[-1])["exit"], 0)
 
     def test_the_first_run_of_a_release_clears_what_another_one_left(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -698,13 +807,14 @@ class Upgrade(unittest.TestCase):
             self.assertEqual(s.locked, 0, "a person cannot repeat the command while the boot unit waits")
             clock[0] += seconds
         s.restart()
+        FAILURES.unlink(missing_ok=True)  # As /run after a start.
         with mock.patch.object(cli.time, "sleep", sleep):
             while s.armed and clock[0] < 48 * 3600:
                 if window and len([t for t in tries if t > clock[0] - window]) >= int(rule.get("StartLimitBurst", 5)):
                     break
                 until(clock[0])
                 tries.append(clock[0])
-                code = command(s, "--continue")
+                code = unit(s)
                 if code in good or code in final:
                     break
                 clock[0] += int(rule["RestartSec"])
@@ -737,8 +847,8 @@ class Upgrade(unittest.TestCase):
                         other.unlock()
                 tries = self.boots(s, until)
                 s.unlock()
-                self.assertGreater(len(tries), 6)
-                self.assertLess(tries[-1], 3 * 3600 + 60)
+                self.assertEqual(tries[1:7], [60, 120, 180, 240, 300, 900], "ten minutes after six failures, also for a lock")
+                self.assertLess(tries[-1], 3 * 3600 + 660)
                 self.ends(s, 2)
 
     def test_the_boot_unit_outlasts_a_network_that_is_away_for_a_day(self):
@@ -754,15 +864,29 @@ class Upgrade(unittest.TestCase):
         self.assertLess(len(tries), 160, "a long failure must not fill the disk with receipts")
         self.assertLess(tries[-1], 24 * 3600 + 660)
 
-    def test_a_boot_unit_that_waits_says_why(self):
+    def test_every_kind_of_failure_waits_and_says_why(self):
+        def raises(error):
+            def fail(*_):
+                raise error
+            return fail
+        for name, reason in ((None, "going_back_incomplete"), ("open", OSError("a full disk")), ("open", ValueError("a broken record")),
+                             ("clear_copies", base.Stop("command_failed")), ("open", base.Stop("another_upgrade_is_unfinished"))):
+            with self.subTest(at=name, reason=str(reason)):
+                s, slept = self.held(fail_at="created", always=True), []
+                s.refuse.add("rollback")
+                FAILURES.unlink(missing_ok=True)
+                if name:
+                    setattr(s, name, raises(reason))
+                with mock.patch.object(cli.time, "sleep", slept.append):
+                    for wait in [1] * 5 + [10] * 2:
+                        self.assertEqual(unit(s), 5)
+                        why, last = map(json.loads, s.said.splitlines()[-2:])
+                        self.assertIn(str(reason) if isinstance(reason, (str, base.Stop)) else type(reason).__name__, why.values())
+                        self.assertEqual((last["status"], s.locked), ("recovery_waits", 0))
+                        self.assertIn(f"about {wait} min", last["next"])
+                self.assertEqual(slept, [540, 540])
         s = self.held(fail_at="created", always=True)
         s.refuse.add("rollback")
-        with mock.patch.object(cli.time, "sleep", lambda _: None):
-            for wait in [1] * 5 + [10] * 2:
-                self.assertEqual(command(s, "--continue"), 5)
-                last = json.loads(s.said.splitlines()[-1])
-                self.assertEqual((last["status"], last["reason"]), ("recovery_waits", "going_back_incomplete"))
-                self.assertIn(f"about {wait} min", last["next"])
         self.assertEqual(command(s), 5)
         self.assertNotIn("recovery_waits", s.said, "a person who repeats it is not told to wait")
 

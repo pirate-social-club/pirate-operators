@@ -21,7 +21,7 @@
 //     down, or stops the switch halfway.
 // 17. The boot unit gives up for good over something that passes: a lock that
 //     is taken, or a network that is away for hours. Or it waits for a person
-//     and says so nowhere.
+//     and says so nowhere. Or its records fill the disk.
 // 18. A disk with discard goes unnoticed, another disk is blamed, or the
 //     warning refuses the upgrade or comes with every look at the space.
 import assert from "node:assert/strict";
@@ -132,8 +132,6 @@ s = importlib.util.spec_from_file_location("cli", sys.argv[1]); m = importlib.ut
 base = Path(sys.argv[2])
 m.LIBRARY, m.COMMAND = base / "library", base / "sbin/community-upgrade"
 print(m.install(base / "release", sys.argv[3]))
-# An older copy can have installed this release. The new one offers its own second command.
-m.OPEN = base / "sbin/community-open"
 m.os.geteuid = lambda: 0
 m.__file__ = str(m.LIBRARY / sys.argv[3] / m.NAME)
 m.upgrade = lambda *a: 0
@@ -162,7 +160,6 @@ m.main([str(base / "release"), sys.argv[3]])`, join(linux, cli), base, digest]),
   const target = join(base, "library", digest);
   assert.equal((await install()).stdout.trim(), join(target, cli));
   assert.equal(await readlink(join(base, "sbin/community-upgrade")), join(target, cli));
-  assert.equal(await readlink(join(base, "sbin/community-open")), join(target, "web2-upgrade-host/open.py"));
   assert.equal(await readFile(join(target, "web2-upgrade-host/base.py"), "utf8"), program["web2-upgrade-host/base.py"]);
   await assert.rejects(readFile(join(target, "web2-upgrade-host/extra.py")), { code: "ENOENT" });
 

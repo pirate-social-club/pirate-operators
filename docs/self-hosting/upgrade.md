@@ -103,7 +103,7 @@ The restart ends the owner's session in the Wizard. `sudo community-open` gives 
 
 Before the site stops, repeat the same command. It goes on where it was. After the site has stopped, a restart of the server goes on by itself, and you can also repeat the command. It never begins an upgrade that the owner has not approved.
 
-Ctrl-C ends the command until the switch begins. It then says `interrupted`, or that it waits for the owner. Once the switch has begun, the command answers `upgrade_goes_on` and works on until its result.
+Ctrl-C ends the command until the switch begins. It then says `interrupted`, or that it waits for the owner. Once the switch has begun, the command answers `upgrade_goes_on` and works on. After the switch it waits for the site to answer, and there Ctrl-C ends it with 5.
 
 | Exit code | Meaning |
 | --- | --- |
@@ -113,11 +113,13 @@ Ctrl-C ends the command until the switch begins. It then says `interrupted`, or 
 | 4 | The old version is back. A repeat asks the owner again |
 | 5 | The site may be down, also after Ctrl-C on a repeat of an upgrade that had begun. Read the message and repeat the command |
 
+If the new key agent does not start in two tries, or its signed time has passed, the old version comes back, also after a power cut.
+
 The new version starts no work of its own before the upgrade is finished: it posts nothing, pays nothing and deletes nothing. Jobs that waited when the site stopped are done by the new version afterwards, or by the old version if the upgrade goes back.
 
 The warning `public_address_not_reached` means that the site answers on the server, but the server cannot reach it at its public address. That is normal behind some routers. Open the site from another network to be sure.
 
-After a restart, the server tries to finish by itself until it succeeds, also when the network, the chain or a lock is away for hours. It waits one minute between two tries, and about ten minutes after six failures of the switch. You can repeat the command at any time; `upgrade_already_running` means that a try is at work.
+After a restart, the server tries to finish by itself until it succeeds, also when the network, the chain or a lock is away for hours. It waits one minute between two tries, and about ten minutes after six failures, whatever failed. You can repeat the command at any time; `upgrade_already_running` means that a try is at work.
 
 Some reasons need a person. The server cannot tell, so it keeps trying, and `systemctl --failed` does not list it. If the site stays down after a restart, read why:
 
@@ -125,7 +127,7 @@ Some reasons need a person. The server cannot tell, so it keeps trying, and `sys
 sudo journalctl -n 20 -u 'community-upgrade-*'
 ```
 
-`recovery_waits` gives the reason and the time of the next try. If the reason stays the same, repeat the command and follow its `next`.
+`recovery_waits` gives the time of the next try, and the line above it the reason. If the reason stays the same, repeat the command and follow its `next`.
 
 If you finished the upgrade by hand, then began a restore by hand and that was cut, `community-upgrade` ends with 5 and `going_back_incomplete`, because only you may give up what members did since. Finish that restore yourself, then repeat `community-upgrade`:
 
