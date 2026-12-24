@@ -1,0 +1,78 @@
+name: probe-return-lessons
+on:
+  push:
+    branches: ['probe/return-lessons-*']
+permissions:
+  contents: read
+jobs:
+  types:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - &node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            apps/web/package-lock.json
+            apps/community-wizard/package-lock.json
+      - &deps
+        run: |
+          npm ci --ignore-scripts & a=$!
+          npm ci --ignore-scripts --prefix apps/web & b=$!
+          npm ci --ignore-scripts --prefix apps/community-wizard & c=$!
+          wait $a; wait $b; wait $c
+      - run: npm run typecheck
+      - run: npm run typecheck
+        if: always()
+        working-directory: apps/web
+      - run: npm test && npm run test:components && npm run check:ui:tokens && npm run check:ui:stories
+        if: always()
+        working-directory: apps/web
+      - run: npm run build && cat dist/budget.json
+        if: always()
+        working-directory: apps/web
+  root:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: pins, tests: test/managed-worker-bundle-pins.test.ts}
+          - {name: activated, tests: test/linux-web2-community-activation-e2e.test.ts}
+          - {name: activated-old, tests: test/linux-web2-community-activation-e2e.test.ts, old: true}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - if: matrix.old
+        run: git checkout 4e58e91fd -- deploy
+      - *node
+      - uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.9.0
+      - *deps
+      - run: forge build
+      - run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy ffmpeg
+          harness/ci/install-caddy.sh
+      - env:
+          TESTS: ${{ matrix.tests }}
+          OLD: ${{ matrix.old }}
+        run: |
+          sudo --preserve-env=PATH,HOME,TESTS,OLD,PIRATE_CADDY_BINARY,PIRATE_CADDY_SHA256 unshare --net bash -c '
+            set -uo pipefail
+            ip link set lo up
+            TMPDIR="$(mktemp -d)"
+            PIRATE_TEST_RUN_PARENT="$(mktemp -d /run/pirate-root-tests.XXXXXXXX)"
+            export TMPDIR PIRATE_TEST_RUN_PARENT
+            node --require=./harness/ci/miniflare-sync-wait.cjs --test --test-concurrency=2 $TESTS | tee out.txt
+            code=$?
+            if [ "$OLD" = true ]; then [ $code != 0 ] && grep -q study_private_v5_entry_changed out.txt; else exit $code; fi
+          '
