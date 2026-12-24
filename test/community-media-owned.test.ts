@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { actor, fixture } from "./community-media-fixture.ts";
-import { MediaError } from "../packages/community-media/validation.ts";
+import { MediaError, sha256 } from "../packages/community-media/validation.ts";
 import type { MediaStatus, OwnerVideoPage } from "../packages/community-media/contracts.ts";
 
 /** Calls `seen` with the key before each object is stored. */
