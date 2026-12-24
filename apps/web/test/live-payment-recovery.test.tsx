@@ -216,8 +216,9 @@ test("after a reload a sent purchase is followed without a press and never offer
   await appears(() => ui.line() === checking, "a receipt outranks not found");
   expectNothingToPay(ui.button);
 
+  // The answer counts for a minute, so the page has to ask while it is fresh.
   script[confirmPath] = [reply("ready")];
-  await advance(60_000);
+  document.dispatchEvent(new Event("visibilitychange"));
   await appears(() => ui.line() === paid, "the service marks it paid");
   // Reading never asked the wallet for anything.
   expect(wallet.methods).not.toContain("eth_requestAccounts");
@@ -1140,8 +1141,8 @@ test("after a payer declines in the wallet, the page offers the same payment aga
 test("another browser says that a payment is on its way, or to look in the wallet first", async () => {
   const wallet = stubWallet(() => null);
   const said = (reported: string): Reply => [200, { handle, chainId: 100, phase: "waiting", heldUntilMs: Date.now() + 40 * 60_000, reported }];
-  // Sent: also when Pay is pressed before the page has heard of it.
-  const script: Record<string, Reply[]> = { [confirmPath]: [said("sent")] };
+  // Sent just after the page last asked: pressing Pay asks again and stops there.
+  const script: Record<string, Reply[]> = { [confirmPath]: [reply("waiting", false), said("sent")] };
   const sent = openPayment(script);
   await sent.click("Pay");
   await appears(() => sent.line() === "A payment is on its way / Don’t pay again.", "sent elsewhere");
