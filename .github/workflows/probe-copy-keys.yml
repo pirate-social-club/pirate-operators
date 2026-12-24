@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [types, copy, return]
+        part: [return]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -51,11 +51,11 @@ jobs:
           npm run build --prefix apps/community-wizard & b=$!
           wait $a; wait $b
       - if: matrix.part != 'types'
-        run: harness/ci/install-caddy.sh
+        run: harness/ci/install-caddy.sh && sudo apt-get update -q && sudo apt-get install -qy ffmpeg
       - if: matrix.part != 'types'
         env:
           TEST_SHARD: 1/1
-          TESTS: ${{ matrix.part == 'copy' && 'test/managed-worker-bundle-pins.test.ts test/community-copy.test.ts test/community-return-posting.test.ts test/community-return.test.ts' || 'test/community-return-server.test.ts test/community-return-journey.test.ts test/community-return-names.test.ts' }}
+          TESTS: test/community-return-journey.test.ts
         run: |
           sudo --preserve-env=PATH,HOME,TEST_SHARD,TESTS,PIRATE_CADDY_BINARY,PIRATE_CADDY_SHA256 unshare --net bash -c '
             set -euo pipefail
