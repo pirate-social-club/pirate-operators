@@ -9,6 +9,7 @@ import {
   type PublicClient,
   type TransactionSerializable,
 } from "viem";
+import { isBlockHash } from "../../../packages/community/canonical-transaction.ts";
 import { canonical, exact, object } from "../../../packages/community/common.ts";
 
 const SCHEMA = "pirate.web2-activation-transaction/1";
@@ -66,7 +67,7 @@ export async function resendActivationTransaction(
   const raw = await retained(directory, hash);
   if (!raw) return false;
   try {
-    return (await client.getTransaction({ hash })).blockHash === null ? "waiting" : false;
+    return isBlockHash((await client.getTransaction({ hash })).blockHash) ? false : "waiting";
   } catch (error) {
     // The next read decides. A refusal here is not evidence of failure.
     if (!(error instanceof TransactionNotFoundError)) return "waiting";

@@ -1,3 +1,4 @@
+import { agreesWithReceipt, isBlockHash } from "../packages/community/canonical-transaction.ts";
 import {
   batchCall,
   batchCreatedTopic as created,
@@ -56,16 +57,16 @@ function bytes(value: unknown, size?: number) {
 
 function hash(value: unknown) {
   const h = bytes(value, 32);
-  check(!/^0x0+$/.test(h));
+  check(isBlockHash(h));
   return h;
 }
 
-function checkLocation(item: Row, tx: Row) {
+function checkLocation(log: Row, receipt: Row) {
   check(
-    item.transactionHash === tx.hash &&
-      item.blockHash === tx.blockHash &&
-      item.blockNumber === tx.blockNumber &&
-      item.transactionIndex === tx.transactionIndex,
+    log.transactionHash === receipt.transactionHash &&
+      log.blockHash === receipt.blockHash &&
+      log.blockNumber === receipt.blockNumber &&
+      log.transactionIndex === receipt.transactionIndex,
   );
 }
 
@@ -145,26 +146,27 @@ export async function readLiveChain(
   // Another amount, or a call through another contract, is not this purchase.
   if (tx.chainId !== buy.chainId || tx.from !== q.payer || tx.to !== buy.to || tx.input !== buy.data || tx.value !== "0x0")
     throw new OtherPurchase("transaction", [txHash, tx.chainId, tx.from, tx.to, tx.input, tx.value]);
-  const height = quantity(tx.blockNumber),
-    index = quantity(tx.transactionIndex);
-  check(q.first <= height);
-  const blockHash = hash(tx.blockHash);
   const receipt = row(await rpc("eth_getTransactionReceipt", [txHash]));
-  checkLocation(receipt, tx);
+  const height = quantity(receipt.blockNumber),
+    index = quantity(receipt.transactionIndex);
+  check(q.first <= height);
+  const blockHash = hash(receipt.blockHash);
   check(
-    receipt.from === tx.from &&
+    receipt.transactionHash === txHash &&
+      agreesWithReceipt(tx, receipt) &&
+      receipt.from === tx.from &&
       receipt.to === tx.to &&
       receipt.status === "0x1",
   );
   check(Array.isArray(receipt.logs));
   const logs = receipt.logs.map((value) => {
     const log = row(value);
-    checkLocation(log, tx);
+    checkLocation(log, receipt);
     return readLog(log);
   });
   check(logs.every((log, i) => i === 0 || logs[i - 1].logIndex < log.logIndex));
   if (hit) {
-    checkLocation(hit, tx);
+    checkLocation(hit, receipt);
     const logIndex = quantity(hit.logIndex);
     const match = logs.find((log) => log.logIndex === logIndex);
     check(
@@ -180,8 +182,8 @@ export async function readLiveChain(
   const final = row(await rpc("eth_getBlockByNumber", ["finalized", false]));
   const finalized = quantity(final.number),
     finalHash = hash(final.hash);
-  const block = row(await rpc("eth_getBlockByNumber", [tx.blockNumber, false]));
-  check(block.number === tx.blockNumber && block.hash === blockHash);
+  const block = row(await rpc("eth_getBlockByNumber", [receipt.blockNumber, false]));
+  check(block.number === receipt.blockNumber && block.hash === blockHash);
   function checkInclusion(hashes: unknown) {
     check(
       Array.isArray(hashes) &&

@@ -503,3 +503,36 @@ test("inconsistent and overflowing quotes fail before any reads", async () => {
     await assert.rejects(readLiveChain(f.rpc, { ...order, ...delta }, null));
   assert.deepEqual(f.methods, []);
 });
+
+// A node can answer before the block is closed, and its cache can keep that
+// answer: the payment is then in the chain, and the transaction alone does not
+// say where. A receipt, log or block without its hash is only not ready.
+test("an early answer for the transaction leaves the place to the receipt and the block", async () => {
+  const early = hex("f");
+  const normal = await readLiveChain(fixture().rpc, order, null);
+  for (const stale of [
+    { blockHash: early },
+    { blockHash: null },
+    { blockHash: null, blockNumber: null, transactionIndex: null },
+  ]) {
+    for (const pin of [null, hash]) {
+      const f = fixture();
+      Object.assign(f.tx, stale);
+      assert.deepEqual(await readLiveChain(f.rpc, order, pin as string), normal);
+    }
+    const moved = fixture();
+    Object.assign(moved.tx, stale);
+    moved.block.transactions.reverse();
+    await assert.rejects(readLiveChain(moved.rpc, order, null), /invalid_chain_read/);
+  }
+  for (const wrong of [{ blockNumber: "0x15" }, { transactionIndex: "0x0" }]) {
+    const f = fixture();
+    Object.assign(f.tx, { blockHash: early }, wrong);
+    await assert.rejects(readLiveChain(f.rpc, order, null), /invalid_chain_read/);
+  }
+  // Everything carries the placeholder, so everything agrees and nothing is proved.
+  const f = fixture();
+  for (const item of [f.tx, f.receipt, f.event, f.hits[0]!]) item.blockHash = early;
+  f.block.hash = early;
+  await assert.rejects(readLiveChain(f.rpc, order, null), /invalid_chain_read/);
+});

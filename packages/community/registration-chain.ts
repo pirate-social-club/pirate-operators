@@ -13,6 +13,7 @@ import {
   type Hex,
   type PublicClient,
 } from "viem";
+import { agreesWithReceipt } from "./canonical-transaction.ts";
 import { bytes32, insist } from "./common.ts";
 import { address, ipfsUri } from "./manifest-core.ts";
 import {
@@ -102,8 +103,7 @@ export async function observeRootRegistration(
       transaction.to?.toLowerCase() === storyTestnet.workflow &&
       transaction.value === 0n &&
       transaction.input === rootRegistrationData(input) &&
-      transaction.blockNumber === receipt.blockNumber &&
-      transaction.blockHash === receipt.blockHash,
+      agreesWithReceipt(transaction, receipt),
     "registration_transaction_mismatch",
     503,
   );
@@ -215,10 +215,12 @@ export async function observeRootRegistration(
     );
   insist(
     block.hash === receipt.blockHash &&
+      block.transactions[receipt.transactionIndex] === transactionHash &&
       retained.status === "success" &&
       retained.transactionHash === transactionHash &&
       retained.blockHash === receipt.blockHash &&
       retained.blockNumber === receipt.blockNumber &&
+      retained.transactionIndex === receipt.transactionIndex &&
       logIdentity(retained.logs) === logIdentity(receipt.logs),
     "registration_receipt_binding_mismatch",
     503,
