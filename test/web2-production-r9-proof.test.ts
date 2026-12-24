@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
-import { chmod, mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { canonical, hashText } from "../packages/community/common.ts";
@@ -310,6 +310,63 @@ test("a setup file that never left is sent by the repeat, and by the same call a
   assert.equal(adds, 2);
   await pins.pin(second);
   assert.equal(adds, 2);
+});
+
+// Ways to fail: the site that came back looks for its setup file in the lost bucket for
+// ever and cannot be activated; the file is sent again on every repeat.
+test("a setup file of a bucket that is gone is stored once in the new one", { timeout: 30000 }, async (t) => {
+  const fixture = await custodyFixture();
+  t.after(() => fixture.close());
+  const buckets = new Map<string, Map<string, Uint8Array>>(), directory = join(fixture.root, "wizard");
+  let adds = 0;
+  const send = async (request: Request) => {
+    const url = new URL(request.url), token = request.headers.get("authorization") ?? "";
+    if (url.pathname.startsWith("/ipfs/")) {
+      const bytes = [...buckets.values()].map((bucket) => bucket.get(url.pathname.slice(6))).find(Boolean);
+      return bytes ? new Response(bytes.slice()) : new Response("missing", { status: 404 });
+    }
+    const bucket = buckets.get(token) ?? new Map<string, Uint8Array>();
+    buckets.set(token, bucket);
+    if (url.pathname === "/api/v0/add") {
+      adds++;
+      const bytes = new Uint8Array(await ((await request.formData()).get("file") as File).arrayBuffer());
+      const cid = (await preparePin(bytes, "application/json")).uri.slice(7);
+      bucket.set(cid, bytes);
+      return Response.json({ Hash: cid });
+    }
+    const asked = url.searchParams.get("arg");
+    return Response.json({ Keys: Object.fromEntries([...bucket.keys()].filter((cid) => !asked || cid === asked).map((cid) => [cid, { Type: "recursive" }])) });
+  };
+  const bytes = new TextEncoder().encode(canonical({ schema: "disposable-configuration" })), prepared = await preparePin(bytes, "application/json");
+  const file = { operationId: hashText("setup file") as `0x${string}`, uri: prepared.uri, bytes, sha256: prepared.sha256 };
+  const open = async () => {
+    const vault = await openCommunityMediaVault({ stateRoot: directory, lease: fixture.lease, channel: fixture.key,
+      keyRef: "community-media", keyGeneration: 1, installationId: fixture.installationId, send });
+    const pins = await openWeb2ConfigurationPins({ stateRoot: directory, vault, lease: fixture.lease, installationId: fixture.installationId, send });
+    return { vault, pins };
+  };
+  const lost = await open();
+  await lost.vault.checkAndSave({ requestId: "aa".repeat(16), token: "token-old-bucket", baseGeneration: null });
+  await lost.pins.pin(file);
+  await lost.pins.close();
+  lost.vault.dispose();
+
+  buckets.clear();
+  const tokens = join(directory, "community-media-vault");
+  await rename(tokens, tokens + "-lost");
+  await mkdir(tokens, { mode: 0o700 });
+  await writeFile(join(tokens, "returned-tokens.json"), JSON.stringify({ schema: "pirate.community-media-returned-tokens/1", last: 0,
+    roots: [file.uri.slice(7)] }), { mode: 0o600 });
+  const back = await open();
+  t.after(() => back.vault.dispose());
+  t.after(() => back.pins.close());
+  const save = { requestId: "bb".repeat(16), token: "token-new-bucket", baseGeneration: null };
+  assert.deepEqual(await back.vault.checkAndSave(save), { state: "other-bucket" });
+  assert.deepEqual(await back.vault.checkAndSave({ ...save, oldStorageGone: true }), { state: "saved", generation: 2, recovered: false });
+  await back.pins.pin(file);
+  await back.pins.pin(file);
+  const stored = await back.pins.journal(file.operationId);
+  assert.deepEqual([stored?.state, stored?.generation, adds], ["confirmed", 2, 2]);
 });
 
 test("managed key channel signs the two install authorities and authenticates rediscovery", { timeout: 120000 }, async t => {

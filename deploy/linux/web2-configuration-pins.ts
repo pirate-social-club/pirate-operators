@@ -103,6 +103,13 @@ export async function openWeb2ConfigurationPins(input: {
         "web2_configuration_pin_original_changed",
         409,
       );
+      // Its bucket is gone for good. The bytes are here, so it is stored in the new one.
+      if (row.generation !== null && row.generation <= await input.vault.goneThrough()) {
+        await db.prepare(
+          "UPDATE setup_pins SET state='prepared',generation=NULL,provider_receipt_json=NULL,result_json=NULL WHERE operation_id=? AND generation=?",
+        ).bind(value.operationId, row.generation).run();
+        row = (await load(value.operationId))!;
+      }
       if (row.state === "confirmed" && row.result_json) {
         try {
           const generation = row.generation;
