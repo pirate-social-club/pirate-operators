@@ -11,7 +11,8 @@ import { withInstallationState } from "./managed-web2-operations.ts";
 
 type Row = Record<string, unknown>;
 export type Records = { proof: { trust: string; registration: string; binding: string; body: string };
-  custody: string[]; reference: Row; install: Row; tx: string; hostTrust: Row; early: Promise<Early | null> };
+  custody: string[]; reference: Row; install: Row; tx: string; hostTrust: Row;
+  registration: { worker: string; accountId: string }; early: Promise<Early | null> };
 type Early = { folder: string; stamp: number };
 /** Evidence older than this when it is needed is captured again. */
 const EARLY_MS = 5 * 60_000;
@@ -26,17 +27,17 @@ const custodyOf = ({ plan: p }: Context, profileHash: unknown, binding: Row) => 
   writer: p.prefix + "-recognition", httpWriters: [], scheduledWriters: [], queueWriters: [], externalWriters: [] });
 
 /** The empty catalog and all Workers of the account, read while the program
- * exports, signs and packages. The package has no digest yet, so zeros stand in
- * for it. The files do not name it, and they are checked against the real one
- * later. Null when a capture was refused: it is then made again in its place. */
+ * exports, signs and packages. The package has no digest yet, so another one
+ * stands in for it: a digest of zeros is refused. The files do not name it, and
+ * they are checked against the real one later. Null when a capture was refused: it is then made again in its place. */
 export async function earlyEvidence(ctx: Context): Promise<Early | null> {
   const { plan: p, dir, source } = ctx, folder = join(dir, "early-" + fresh()), at = (name: string) => join(folder, name + ".json");
   try {
-    const binding = await source("binding"), zero = "0x" + "0".repeat(64), custody = custodyOf(ctx, zero, binding);
+    const binding = await source("binding"), standIn = hashJson("no package yet"), custody = custodyOf(ctx, standIn, binding);
     await mkdir(folder, { mode: 0o700 });
     await createJSON(folder, "candidate", custody);
-    await createJSON(folder, "initial", { profileHash: zero, stateDir: join(dir, "state"), accountId: p.accountId, installationId: p.site,
-      custody: { bindingDigest: hashJson(binding), writers: [custody.writer], inventoryDigest: zero } });
+    await createJSON(folder, "initial", { profileHash: standIn, stateDir: join(dir, "state"), accountId: p.accountId, installationId: p.site,
+      custody: { bindingDigest: hashJson(binding), writers: [custody.writer], inventoryDigest: standIn } });
     const stamp = Date.now();
     const results = await Promise.allSettled([
       capture(ctx, ["catalog", "--binding", p.pins.binding.path, "--output", at("empty")]),
@@ -55,6 +56,7 @@ export async function dispatch(ctx: Context, records: Records) {
   const { profileHash } = await read(path("profile")), { draftDigest } = await read(path("draft"));
   const binding = await source("binding"), inputsTrust = await source("inputsTrust");
   const packageDir = join(dir, "package", "deployment"), writer = prefix + "-recognition";
+  const registrationWorker = records.registration.accountId === accountId ? records.registration.worker : null;
   const base = { packageDir, stateDir, profileHash, accountId, cloudTokenId, bootstrapTokenId, installationId,
     registrationDigest: proof.registration, serviceTrust: await source("serviceTrust"), hostTrust, inputsTrust,
     publisherPolicy: await source("policy"), planId: install.planId, planDigest: install.planDigest, draftDigest,
@@ -146,7 +148,7 @@ export async function dispatch(ctx: Context, records: Records) {
           if (existing.includes(name + ".json")) await rename(path(name), join(attempt, "previous-" + name + ".json"));
         const saved = await records.early, recent = saved && Date.now() - saved.stamp < EARLY_MS;
         const early = recent && sameAccount(await read(join(saved.folder, "inventory.json")),
-          await capture(ctx, ["names", "--account", accountId])) ? saved : null;
+          await capture(ctx, ["names", "--account", accountId]), registrationWorker) ? saved : null;
         if (recent && !early) io.notice("The Workers of the account changed while the program signed. They are read again.");
         await createJSON(dir, "capture-time", { at: early?.stamp ?? Date.now() });
         await createJSON(dir, "initial", config("0x" + "0".repeat(64)));
@@ -183,7 +185,7 @@ export async function dispatch(ctx: Context, records: Records) {
         check(await verifyCustody(catalog, cfg) === (await read(catalog)).evidenceDigest);
         const names = await capture(ctx, ["names", "--account", accountId]);
         assertVacant(cloud, object(names.names));
-        if (!sameAccount(await read(inventory), names)) {
+        if (!sameAccount(await read(inventory), names, registrationWorker)) {
           io.notice("The Workers of the account changed again. Nothing was deployed. Start the same command again: it reads them anew.");
           check(false);
         }

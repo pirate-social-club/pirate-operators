@@ -454,7 +454,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     return location.pathname === "/" && /^#\/live-(?:invite|payment)\/[a-f0-9]{64}$/.test(route) &&
       community && sessionReady() ? {route, community} : null;
   });
-  const sessionRetryMessage = "Couldn’t check your sign-in. Try again.";
+  const sessionRetryMessage = "Couldn’t check your sign-in";
   const featureContext = (): ShellFeatureContext => ({
     version: 1,
     communityId: boot()?.communityId ?? "",
@@ -1570,8 +1570,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     setBusy(true);
     try {
       await action();
-    } catch (failure) {
-      toast.error(failure instanceof CommunityRequestError ? failure.message : fallback);
+    } catch {
+      toast.error(fallback);
     } finally {
       setBusy(false);
     }
@@ -1752,7 +1752,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       throw new Error("Couldn’t sign in. Try again.");
     }
     setSignInSheet(null);
-    toast.success("Signed in. Choose a song to study or sing.");
+    toast.success("Signed in");
   }
   // Owner-only publishing has no creator connection step. Preserved creator
   // connection routes stay on the server for the deferred integration.
@@ -3064,7 +3064,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                   actionOwner.clear();
                   setSessionEnded(false);
                   toast.info("Signed out.");
-                }, "Couldn’t confirm sign-out. Check your connection and try again.")
+                }, "Couldn’t confirm sign-out")
               }
               onRefresh={() => void refresh()}
               onDownload={
@@ -3076,7 +3076,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                         await actions.download();
                         if (actionOwner.current() === actions)
                           toast.success("Private history downloaded.");
-                      }, "Couldn’t download your history. Try again.")
+                      }, "Couldn’t download your history")
                   : undefined
               }
               pendingSongs={() => (

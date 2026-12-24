@@ -159,7 +159,9 @@ function remoteCheckout(
         return "0x" + BigInt(quote!).toString(16).padStart(64, "0");
       }
       case "eth_getLogs": return mined ? [event] : [];
-      case "eth_getTransactionByHash": return { ...where, ...v.tx, chainId: "0x64", value: "0x0" };
+      // One provider keeps its answer from before the block was closed, for ever.
+      case "eth_getTransactionByHash": return { ...where, ...(origin === a && { blockHash: "0x" + "f".repeat(64) }),
+        ...v.tx, chainId: "0x64", value: "0x0" };
       case "eth_getTransactionReceipt":
         return { ...where, transactionHash: tx, from: payer, to: buy.to, status: "0x1", logs: [event] };
       case "eth_getBlockByNumber":
@@ -552,11 +554,12 @@ export async function checkPaidOrders(
       expiresAtMs: expires,
     };
   };
-  async function call(path: string, member?: Login, method = "GET", body?: BodyInit, terms = quote): Promise<Response> {
+  async function call(path: string, member?: Login, method = "GET", body?: BodyInit, terms = quote, asPayer = false): Promise<Response> {
     const session = member && await onPayerLink(path, member, (link, sent) => call(link, undefined, "POST", sent));
     const headers = new Headers();
     if (path.endsWith("/go-live") || path.startsWith("/api/live/broadcast/")) headers.set("x-live-capture", capture);
     if (path.startsWith("/api/live/payer/")) headers.set("origin", host.origin);
+    if (asPayer) headers.set("x-live-payer", "1");
     if (session) {
       headers.set("cookie", session.cookie);
       headers.set("origin", session.origin);
@@ -1086,6 +1089,24 @@ export async function checkPaidOrders(
       .map(row => [row.nonce, row.tx]).sort();
     const both = [[hash("b"), hash("9")], [hash("c"), hash("e")]];
     assert.deepEqual(await paid(), both);
+    // Host and payer learn that two storages are paid, which one waits and until
+    // when: four of the eight days after block 20, the eleventh from the quote.
+    const extraUrl = ((await (await post(setup + "/" + extra.setup.id + "/payment-link", host)).json()) as
+      { sponsorUrl: string }).sponsorUrl;
+    const ledgerRows = await rows();
+    const until = (digit: string) =>
+      Number(ledgerRows.find(row => row.nonce === hash(digit))!.expires_ms) - 600_000 + 55_000 + 4 * 86_400_000;
+    for (const [url, forHost, forPayer] of [
+      [extraUrl, { own: false, untilMs: until("b") }, { own: false, untilMs: until("b") }],
+      [otherUrl, { own: false, untilMs: until("c") }, { own: true, untilMs: until("b") }],
+    ] as const) {
+      const path = "/api/live/payment-confirmation/" + url.split("/").at(-1);
+      const paying = await onPayerLink("/api/live/payment-review/" + url.split("/").at(-1), sponsor,
+        (link, sent) => call(link, undefined, "POST", sent));
+      const seen = async (response: Response) => (await privateReply(response) as { second?: unknown }).second;
+      assert.deepEqual(await seen(await post(path, host)), forHost);
+      assert.deepEqual(await seen(await call(path, paying, "POST", undefined, quote, true)), forPayer);
+    }
     for (const { setup: turn } of [extra, other]) {
       assert.deepEqual(await privateReply(await call(reservedPath, host)), { setupId: turn.id });
       const response = await post(setup + "/" + turn.id + "/go-live", host);

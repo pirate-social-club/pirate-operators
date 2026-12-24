@@ -1,4 +1,5 @@
 import { createPublicClient, http, numberToHex, type Hex } from "viem";
+import { agreesWithReceipt, isBlockHash } from "../community/canonical-transaction.ts";
 import { bytes32, hashJson, insist } from "../community/common.ts";
 import type { RewardOfferInput, RewardsProfile } from "./contracts.ts";
 import type { GroupSource } from "./quicknet.ts";
@@ -82,7 +83,9 @@ export function groupAnchors(
   });
   async function safeHead() {
     insist(await client.getChainId() === 6343, "reward_anchor_chain", 503);
-    return client.getBlock({ blockTag: "safe" });
+    const safe = await client.getBlock({ blockTag: "safe" });
+    insist(isBlockHash(safe.hash), "reward_anchor_unsafe", 503);
+    return safe;
   }
   async function included(hash: Hex, safe: Awaited<ReturnType<typeof safeHead>>) {
     const tx = await client.request({ method: "eth_getTransactionByHash", params: [hash] });
@@ -91,11 +94,9 @@ export function groupAnchors(
       receipt.transactionHash === hash && (receipt.status === "0x1" || receipt.status === "0x0") &&
       tx.from.toLowerCase() === operator && receipt.from.toLowerCase() === operator &&
       tx.to?.toLowerCase() === receipt.to?.toLowerCase() &&
-      tx.blockNumber && tx.blockNumber === receipt.blockNumber &&
-      tx.blockHash === receipt.blockHash && tx.transactionIndex != null &&
-      tx.transactionIndex === receipt.transactionIndex,
+      agreesWithReceipt(tx, receipt),
       "reward_anchor_receipt", 409);
-    const number = BigInt(tx.blockNumber);
+    const number = BigInt(receipt.blockNumber);
     insist(number > 0n && number <= safe.number, "reward_anchor_unsafe", 409);
     const block = await client.getBlock({ blockNumber: number });
     const timestampMs = rewardTime(Number(block.timestamp * 1000n));
@@ -204,8 +205,12 @@ export function groupAnchors(
       const consumed = BigInt(count) > BigInt(nonce);
       if (hash === undefined) return { state: consumed ? "foreign" : "absent", safeMs };
       const tx = await client.request({ method: "eth_getTransactionByHash", params: [bytes32(hash)] });
-      if (!tx?.blockNumber) return { state: consumed ? "foreign" : "absent", safeMs };
-      if (BigInt(tx.blockNumber) > safe.number) return { state: "unsafe", safeMs };
+      // An early answer can still call a mined transaction pending. Only its
+      // receipt then tells it apart from a foreign use of the nonce.
+      const height = tx?.blockNumber ?? (tx && consumed ? (await client.request({
+        method: "eth_getTransactionReceipt", params: [bytes32(hash)] }))?.blockNumber : null);
+      if (!height) return { state: consumed ? "foreign" : "absent", safeMs };
+      if (BigInt(height) > safe.number) return { state: "unsafe", safeMs };
       const { proof, anchor } = await included(bytes32(hash), safe);
       insist(proof.nonce === nonce, "reward_anchor_nonce", 409);
       return { state: "safe", safeMs, proof, anchor };

@@ -2,7 +2,7 @@
 
 import { createSignal, onCleanup, Show } from "solid-js";
 
-import { IconImage, IconX, Type } from "../../design-system.ts";
+import { IconImage, IconPlus, IconX, Type, cn } from "../../design-system.ts";
 import { CoverError, prepareCover } from "../community-song-cover.ts";
 import { FieldLabel } from "../reference/src/features/posts/post-composer/fields.tsx";
 import { createObjectUrl } from "../reference/src/features/posts/post-composer/media-hooks.ts";
@@ -10,6 +10,8 @@ import { createObjectUrl } from "../reference/src/features/posts/post-composer/m
 export function CoverField(props: {
   file: File | null;
   locked: boolean;
+  /** The picture has a column of its own, on a computer. */
+  large?: boolean;
   onChange: (file: File | null) => void;
   /** A chosen picture is still being made ready; the one before it is still in place. */
   onPreparing: (preparing: boolean) => void;
@@ -38,27 +40,26 @@ export function CoverField(props: {
     }
   }
   return (
-    <section class="w-[104px] shrink-0">
+    <section class={cn("shrink-0", props.large ? "w-40 lg:w-60" : "w-[104px]")}>
       <FieldLabel htmlFor="song-cover" label="Cover" />
       <Show
         when={props.file}
         fallback={
           <button
             aria-label="Add cover art"
-            class="flex size-[104px] cursor-pointer flex-col items-center justify-center gap-2 rounded-[var(--radius-lg)] border border-dashed border-input bg-background text-base text-muted-foreground transition-colors hover:border-primary/40 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
+            class="grid aspect-square w-full cursor-pointer place-items-center rounded-[var(--radius-2xl)] border border-dashed border-input bg-card text-foreground transition-colors hover:border-primary/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
             disabled={props.locked}
             onClick={() => input?.click()}
             type="button"
           >
-            <IconImage aria-hidden="true" class="size-5" />
-            Add
+            <IconPlus aria-hidden="true" class={props.large ? "size-6" : "size-5"} />
           </button>
         }
       >
-        <div class="relative size-[104px]">
+        <div class="relative aspect-square w-full">
           <button
             aria-label="Replace cover art"
-            class="grid size-full cursor-pointer place-items-center overflow-hidden rounded-[var(--radius-lg)] border-0 bg-card p-0 text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default"
+            class="grid size-full cursor-pointer place-items-center overflow-hidden rounded-[var(--radius-2xl)] border-0 bg-card p-0 text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default"
             disabled={props.locked}
             onClick={() => input?.click()}
             type="button"

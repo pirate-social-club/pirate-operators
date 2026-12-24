@@ -46,7 +46,9 @@ function anchorChain(now: () => number) {
   type Tx = { hash: Hex; nonce: number; data: Hex; block?: number };
   const blocks = [{ ms: now(), txs: [] as Tx[] }];
   const sent: Tx[] = [];
-  const state = { calls: 0, down: false, drop: false, broadcast: new Set<string>() };
+  const state = { calls: 0, down: false, drop: false, broadcast: new Set<string>(),
+    // Laid over the place of every mined transaction, or of its receipt, in the answers.
+    earlyTransaction: {}, earlyReceipt: {} };
   const pool = () => sent.filter((tx) => tx.block === undefined);
   const mine = () => {
     const txs = pool();
@@ -84,11 +86,11 @@ function anchorChain(now: () => number) {
         break;
       }
       case "eth_getTransactionByHash":
-        if (tx) result = { ...place, hash: tx.hash, chainId: "0x18c7", value: "0x0",
+        if (tx) result = { ...place, ...(tx.block !== undefined && state.earlyTransaction), hash: tx.hash, chainId: "0x18c7", value: "0x0",
           nonce: numberToHex(tx.nonce), input: tx.data };
         break;
       case "eth_getTransactionReceipt":
-        if (tx?.block !== undefined) result = { ...place, transactionHash: tx.hash, status: "0x1" };
+        if (tx?.block !== undefined) result = { ...place, ...state.earlyReceipt, transactionHash: tx.hash, status: "0x1" };
         break;
       case "eth_sendRawTransaction": {
         const parsed = parseTransaction(params[0] as Hex), hash = keccak256(params[0] as Hex);
@@ -351,6 +353,40 @@ test("a drawing opens on a published song whose lyrics file cannot be read", { t
   assert.equal(await f.one("SELECT json_extract(terms_json,'$.songKey') AS v FROM reward_drawing_intents"), song);
   assert.deepEqual(await f.kinds(), ["open"]);
   assert.equal(f.anchors.sent.length, 1);
+});
+
+// The node answers before the block is closed and keeps that answer for ever.
+test("an early answer about its transaction does not hold up a drawing", { timeout: 120000 }, async (t) => {
+  const early = "0x" + "f".repeat(64);
+  for (const answer of [
+    { blockHash: early },
+    { blockHash: null, blockNumber: null, transactionIndex: null },
+  ]) {
+    const f = await installation();
+    t.after(f.dispose);
+    const state = () => f.one("SELECT state AS v FROM reward_offers");
+    await f.fund();
+    await f.open();
+    f.at(f.opensAt - 30 * MINUTE);
+    // Another block is refused, and so is a receipt that names none yet.
+    f.anchors.state.earlyTransaction = { blockHash: hashText("another block") };
+    await assert.rejects(f.schedule(), { message: "reward_anchor_receipt" });
+    f.anchors.state.earlyTransaction = answer;
+    f.anchors.state.earlyReceipt = { blockHash: early };
+    await assert.rejects(f.schedule(), { message: "reward_anchor_receipt" });
+    assert.equal(await state(), null);
+    // The next run takes it over by itself, and the seal after it.
+    f.anchors.state.earlyReceipt = {};
+    await f.schedule();
+    assert.equal(await state(), "open");
+    f.at(f.cutoffAt);
+    await f.schedule();
+    f.at(f.cutoffAt + MINUTE);
+    await f.schedule();
+    assert.equal(await f.one("SELECT seal_hash AS v FROM reward_anchor_slots"), f.anchors.sent[1].hash);
+    assert.deepEqual(await f.kinds(), ["open", "seal"]);
+    assert.equal(f.anchors.sent.length, 2);
+  }
 });
 
 test("overlapping runs resend one stored seal after its deadline and release the prize once",

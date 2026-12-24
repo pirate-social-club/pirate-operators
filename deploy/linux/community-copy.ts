@@ -7,7 +7,7 @@ import { constants } from "node:fs";
 import { lstat, mkdir, open, readdir, readFile, rm, type FileHandle } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
-import type { KeyObject } from "node:crypto";
+import { createPrivateKey, createPublicKey, X509Certificate, type KeyObject } from "node:crypto";
 import type { Writable } from "node:stream";
 import { backup, DatabaseSync } from "node:sqlite";
 import { DATABASES, FILES, leftOutReason, NEEDED_KEYS, NEEDED_RECORDS, RENEWED, type CopyRoot } from "./community-copy-files.ts";
@@ -161,6 +161,20 @@ async function accountAddresses(setup: string) {
     return addresses;
   } catch { throw new CopyRefused("copy_record_damaged", { path: IDENTITIES }); }
 }
+const ISSUER_KEY = "keys/issuer/issuer-ed25519.pkcs8.der", ISSUER_PUBLIC = "keys/issuer/issuer-public.json";
+/** A return stops when the issuer's key does not give the public key in its record. */
+function checkIssuer(key: Buffer | undefined, record: Buffer | undefined) {
+  let spki: unknown, derived: string | undefined;
+  try { spki = JSON.parse(record!.toString("utf8")).trust.spki; } catch { /* Refused below. */ }
+  if (typeof spki !== "string") throw new CopyRefused("copy_record_damaged", { path: ISSUER_PUBLIC });
+  try {
+    derived = createPublicKey(createPrivateKey({ key: key!, format: "der", type: "pkcs8" })).export({ format: "der", type: "spki" }).toString("base64");
+  } catch { /* Refused below. */ }
+  if (derived !== spki) throw new CopyRefused("copy_key_damaged", { path: ISSUER_KEY });
+}
+function certificateFits(key: Buffer | undefined, certificate: Buffer | undefined) {
+  try { return new X509Certificate(certificate!).checkPrivateKey(createPrivateKey(key!)); } catch { return false; }
+}
 /** The objects that the community's database names and the store's index does not. */
 function notIndexed(application: string, index: Set<string>, now: number) {
   const db = new DatabaseSync(application, { readOnly: true }), gone = new Set<string>();
@@ -283,6 +297,9 @@ export async function writeCommunityCopy(input: {
 
   const writer = copyWriter(input.out, input.site, input.publicKey);
   let count = 0;
+  const { handshake } = input.policy;
+  /** Names and paths of keys that are compared with another file, and their bytes as they went into the copy. */
+  const compared = new Set([ISSUER_KEY, ISSUER_PUBLIC, handshake?.key, handshake?.certificate]), bytes = new Map<string | undefined, Buffer>();
   const add = (name: string, file: FileHandle) => reading(file, async (length, content) => {
     await writer.file(name, length, content);
     count++;
@@ -307,6 +324,7 @@ export async function writeCommunityCopy(input: {
         continue;
       }
       if (key && !keyWhole(key, body, addresses)) throw new CopyRefused("copy_key_damaged", { path: name });
+      for (const id of [name, path]) if (compared.has(id)) bytes.set(id, body);
       await writer.file(name, body.length, [body]);
       count++;
       return;
@@ -371,6 +389,7 @@ export async function writeCommunityCopy(input: {
 
       await writer.file(STEPS, input.steps.length, [input.steps]); count++;
       for (const row of files) await addFile(row.name, row.path);
+      checkIssuer(bytes.get(ISSUER_KEY), bytes.get(ISSUER_PUBLIC));
       for (const [number, row] of databases.entries()) {
         const copy = join(work, String(number));
         await add(row.name, await openSource(copy));
@@ -388,12 +407,14 @@ export async function writeCommunityCopy(input: {
       if (files.some(row => row.name.startsWith("state/") && RENEWED.test(row.name.slice("state/".length))))
         notComplete.push({ object: "publishing permission", reason: "it was renewed, and a return cannot bring such a site back yet" });
       // Setup makes this key once. A new one needs a new record at the name.
-      const { handshake } = input.policy;
-      for (const what of ["key", "certificate"] as const) {
-        const path = handshake?.[what];
-        if (!handshake || !path || files.some(row => row.path === path && !removed.some(gone => gone.path === row.name))) continue;
-        notComplete.push({ object: path.startsWith(keys + "/") ? "keys" + path.slice(keys.length) : path,
-          reason: `the ${what} of the Handshake name ${handshake.name} is missing on the server` });
+      if (handshake) {
+        const named = (path: string) => path.startsWith(keys + "/") ? "keys" + path.slice(keys.length) : path;
+        const gone = (["key", "certificate"] as const).filter(what =>
+          !files.some(row => row.path === handshake[what] && !removed.some(one => one.path === row.name)));
+        for (const what of gone)
+          notComplete.push({ object: named(handshake[what]), reason: `the ${what} of the Handshake name ${handshake.name} is missing on the server` });
+        if (!gone.length && !certificateFits(bytes.get(handshake.key), bytes.get(handshake.certificate)))
+          notComplete.push({ object: named(handshake.key), reason: `the key of the Handshake name ${handshake.name} does not fit its certificate` });
       }
       // Also in the copy itself, because nobody may have read the answer of this run.
       const report = { notComplete, leftOut: [...leftOut, ...removed] }, text = Buffer.from(JSON.stringify(report));

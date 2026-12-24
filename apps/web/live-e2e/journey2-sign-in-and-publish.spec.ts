@@ -641,8 +641,8 @@ for (const viewport of [
           await expect(
             page
               .getByRole("status")
-              .filter({ hasText: "Signed in. Choose a song to study or sing." }),
-          ).toHaveText("Signed in. Choose a song to study or sing.");
+              .filter({ hasText: "Signed in" }),
+          ).toHaveText("Signed in");
           expect(state.verifiedChallengeIds).toEqual(["challenge-2"]);
           await expect(page.locator("[data-refresh-notice]")).toHaveCount(0);
           const headingAfterSignIn = await page.locator("h1").first().boundingBox();
@@ -925,7 +925,7 @@ for (const viewport of [
           await expect(
             page
               .getByRole("status")
-              .filter({ hasText: "Signed in. Choose a song to study or sing." }),
+              .filter({ hasText: "Signed in" }),
           ).toBeVisible({ timeout: 5000 });
           await expect(
             page.getByRole("button", { name: "Sign in", exact: true }),
