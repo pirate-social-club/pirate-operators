@@ -190,8 +190,14 @@ test("after a replaced registration block the lost song comes back by itself, an
   assert.equal((await view(f, author.cookie, first.jobId)).phase, "published");
   assert.equal(second.job.phase, "published");
   assert.equal(f.effects.broadcasts - effects.broadcasts, 2, "each of the two once");
-  await f.assertPublicSong(first);
-  await f.assertPublicSong(second);
+  const { posts } = await (await f.application.fetch("/api/feed")).json() as { posts: { audioUrl: string; transactionHash: Hex }[] };
+  assert.deepEqual(posts.map((post) => post.transactionHash).sort(),
+    [hashOf(posted), hashOf(await postOf(f, second.jobId))].sort(), "both songs are public");
+  for (const { audioUrl } of posts) {
+    const audio = await f.application.fetch(audioUrl);
+    assert.equal(audio.status, 200);
+    assert.deepEqual(new Uint8Array(await audio.arrayBuffer()), first.audio);
+  }
   const back = await postOf(f, first.jobId), receipt = await chain.client.getTransactionReceipt({ hash: hashOf(posted) });
   assert.equal(back.prepared_json, posted.prepared_json, "nothing was signed again");
   assert.deepEqual([back.status, back.fee, back.actual],
