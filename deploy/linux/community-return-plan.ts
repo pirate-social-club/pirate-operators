@@ -50,7 +50,7 @@ const SCHEMA = `(SELECT json_group_array(json_array(type,name,tbl_name,sql)) FRO
 /** What must stay the same for this to be the same community. The rest of a plan
  * describes the machine, the release or the moment. */
 function identity({ record: { body }, durableScope, trust }: Web2NativeOriginal) {
-  const { draft, enrollment } = body;
+  const { draft } = body;
   return nativeCanonical({
     durableScope,
     issuer: canonicalPublicKeyIdentity(trust),
@@ -64,9 +64,12 @@ function identity({ record: { body }, durableScope, trust }: Web2NativeOriginal)
     configurationUri: draft.enrollment.configurationUri,
     deployment: draft.deployment,
     configuration: draft.configuration,
-    registration: enrollment.schema === "pirate.linux-web2-enrollment-evidence/1" ? enrollment.transactionHash : null,
   });
 }
+/** Null in the first plan of a site that was installed before it was registered.
+ * The enrollment and the community above are the same in both. */
+const registration = ({ record: { body: { enrollment } } }: Web2NativeOriginal) =>
+  enrollment.schema === "pirate.linux-web2-enrollment-evidence/1" ? enrollment.transactionHash : null;
 
 /** The records of the old machine, to keep before they are replaced. */
 export async function readReturnedPlan(db: D1Database) {
@@ -111,7 +114,7 @@ export async function replaceReturnedPlan(input: {
     permit.body.originalDigest === nativeDigest(old), "community_return_permit_changed");
   assert(permit.body.hostFingerprint === input.hostFingerprint &&
     body.hostFingerprint === input.hostFingerprint, "community_return_other_machine");
-  assert(identity(plan) === identity(old), "community_return_other_community");
+  assert(identity(plan) === identity(old) && [null, registration(plan)].includes(registration(old)), "community_return_other_community");
 
   const stored = await readReturnedPlan(db);
   if (stored.digest === digest) {
