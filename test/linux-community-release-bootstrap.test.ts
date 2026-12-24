@@ -453,7 +453,7 @@ test(
         durableScope,
         readbackKeyFile,
         releaseRoot: root,
-        stateRoots: { configuration: bindingDir },
+        stateRoots: { configuration: bindingDir, objects: join(root, "objects") },
         applicationBindings: [],
         secretBindings: [],
         requiredRoles: [],
