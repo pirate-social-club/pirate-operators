@@ -30,18 +30,44 @@ interface IntentRow {
 // keeping recovery short after an uncertain open failure.
 const OPENING_INTENT_TTL_MS = 30_000;
 const PENDING_INTENT_TTL_MS = 300_000;
+// Each scan writes about three times, and a closing or a payout must get its turn
+// between them. A second scan is free. From the third on, an account waits since
+// it opened its last one: 10, 20, 40, then 60 seconds, until ten minutes pass.
+const SCAN_WINDOW_MS = 600_000;
+const scanPause = (recent: number) =>
+  recent < 2 ? 0 : Math.min(60_000, 10_000 * 2 ** (recent - 2));
+// The page asks every three seconds. Anything quicker gets the last answer.
+const PROVIDER_PAUSE_MS = 2_000;
+const MAX_ASKED = 4096;
+/** When Very was last asked about each open scan, in this process only. */
+const askedAt = new Map<string, number>();
 export class RewardClaims {
   readonly store: RewardStore;
   readonly provider: RewardVerificationProvider;
   readonly now: () => number;
+  readonly asked: Map<string, number>;
   constructor(
     store: RewardStore,
     provider: RewardVerificationProvider,
     now: () => number = Date.now,
+    asked: Map<string, number> = askedAt,
   ) {
     this.store = store;
     this.provider = provider;
     this.now = now;
+    this.asked = asked;
+  }
+  /** False while the last question about this scan is too recent to repeat. */
+  private mayAsk(intentId: string) {
+    const at = this.now(),
+      last = this.asked.get(intentId);
+    if (last !== undefined && at >= last && at - last < PROVIDER_PAUSE_MS)
+      return false;
+    this.asked.delete(intentId);
+    if (this.asked.size >= MAX_ASKED)
+      this.asked.delete(this.asked.keys().next().value!);
+    this.asked.set(intentId, at);
+    return true;
   }
   private async owned(principal: RewardPrincipal, id: string) {
     const row = await this.store
@@ -99,17 +125,50 @@ export class RewardClaims {
     insist(status !== "expired", "reward_credit_expired", 410);
     insist(false, "reward_claim_not_available", 409);
   }
+  /** Counts the saved scans of the account, so that neither a new id, another
+   * wallet nor a restart ends the pause. */
+  private async refuseHurriedScan(accountId: string, at: number) {
+    const rows = await this.store
+      .statement(
+        "SELECT provider_id,expires_at FROM reward_verification_intents WHERE program_id=? AND account_id=? AND expires_at>?",
+        this.store.program,
+        accountId,
+        at - SCAN_WINDOW_MS,
+      )
+      .all<{ provider_id: string; expires_at: number }>();
+    // A scan runs out a fixed time after it was opened, longer once Very has it.
+    const opened = rows.results
+      .map((row) =>
+        row.expires_at - (row.provider_id ? PENDING_INTENT_TTL_MS : OPENING_INTENT_TTL_MS))
+      .filter((time) => time <= at && time > at - SCAN_WINDOW_MS);
+    insist(
+      at - Math.max(0, ...opened) >= scanPause(opened.length),
+      "reward_scan_too_soon",
+      429,
+    );
+  }
   private async expireIntent(intentId: string) {
-    await this.store.atomic(async () => ({
-      value: null,
-      statements: [
-        this.store.statement(
-          "UPDATE reward_verification_intents SET state='expired',key_hex='',launch_url='' WHERE intent_id=? AND program_id=? AND state IN ('opening','pending')",
+    await this.store.atomic(async () => {
+      const open = await this.store
+        .statement(
+          "SELECT 1 AS yes FROM reward_verification_intents WHERE intent_id=? AND program_id=? AND state IN ('opening','pending')",
           intentId,
           this.store.program,
-        ),
-      ],
-    }));
+        )
+        .first();
+      return {
+        value: null,
+        statements: open
+          ? [
+              this.store.statement(
+                "UPDATE reward_verification_intents SET state='expired',key_hex='',launch_url='' WHERE intent_id=? AND program_id=? AND state IN ('opening','pending')",
+                intentId,
+                this.store.program,
+              ),
+            ]
+          : [],
+      };
+    });
   }
   async claim(principal: RewardPrincipal, id: string) {
     const outcome = await this.store.atomic(async () => {
@@ -183,7 +242,6 @@ export class RewardClaims {
     };
   }
   async intent(principal: RewardPrincipal): Promise<VerificationIntent> {
-    await this.expire();
     const intentId = crypto.randomUUID(),
       key = token(),
       challenge = BigInt(`0x${token().slice(0, 32)}`).toString();
@@ -206,6 +264,7 @@ export class RewardClaims {
           value: { row: open, create: false, pendingExpires: open.expires_at },
           statements: [],
         };
+      await this.refuseHurriedScan(principal.accountId, at);
       const openingExpires = at + OPENING_INTENT_TTL_MS;
       const pendingExpires = at + PENDING_INTENT_TTL_MS;
       const row: IntentRow = {
@@ -223,6 +282,7 @@ export class RewardClaims {
       return {
         value: { row, create: true, pendingExpires },
         statements: [
+          this.lapse(at),
           this.store.statement(
             `INSERT INTO reward_verification_intents(intent_id,program_id,account_id,wallet,challenge,key_hex,provider_id,launch_url,state,expires_at)
              SELECT ?,?,?,?,?,?,'','','opening',?
@@ -295,19 +355,34 @@ export class RewardClaims {
     }
     return this.readIntent(principal, selected.row.intent_id, false);
   }
+  private lapse(at: number) {
+    return this.store.statement(
+      "UPDATE reward_verification_intents SET state='expired',key_hex='',launch_url='' WHERE program_id=? AND state IN ('opening','pending') AND expires_at<=?",
+      this.store.program,
+      at,
+    );
+  }
+  /** Closes lapsed scans and returns lapsed shares to the reserve. Run by the
+   * schedule, never by a member's request; it writes only if something lapsed. */
   async expire() {
-    await this.store.atomic(async () => ({
-      value: null,
-      statements: [
-        ...(this.store.profile.mode === "quicknet-6343"
-          ? await releaseExpired(this.store, this.now()) : []),
-        this.store.statement(
-          "UPDATE reward_verification_intents SET state='expired',key_hex='',launch_url='' WHERE program_id=? AND state IN ('opening','pending') AND expires_at<=?",
+    await this.store.atomic(async () => {
+      const at = this.now();
+      const lapsed = await this.store
+        .statement(
+          "SELECT 1 AS yes FROM reward_verification_intents WHERE program_id=? AND state IN ('opening','pending') AND expires_at<=? LIMIT 1",
           this.store.program,
-          this.now(),
-        ),
-      ],
-    }));
+          at,
+        )
+        .first();
+      return {
+        value: null,
+        statements: [
+          ...(this.store.profile.mode === "quicknet-6343"
+            ? await releaseExpired(this.store, at) : []),
+          ...(lapsed ? [this.lapse(at)] : []),
+        ],
+      };
+    });
   }
   async readIntent(
     principal: RewardPrincipal,
@@ -340,7 +415,7 @@ export class RewardClaims {
         this.refuseIneligible(status);
       }
     }
-    if (poll && row.state === "pending") {
+    if (poll && row.state === "pending" && this.mayAsk(id)) {
       const { scope, externalNullifier } = rewardProgramScope(
         this.store.program,
       );

@@ -122,7 +122,7 @@ export const ActivateApprove: Story = {
   render: () => <ApprovalPage total={4} kind="activate" rows={registerRows} terms={activateTerms} />,
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
-    await expect(canvas.getByRole("heading", { name: "Turn on Study, Karaoke, and Dance" })).toBeVisible();
+    await expect(canvas.getByRole("heading", { name: "Turn on Study, Karaoke and Dance" })).toBeVisible();
     await expect(canvas.getByText("Your site is open, but nobody can post yet. This turns on posting, and lets this server save Study, Karaoke and Dance results.")).toBeVisible();
   },
 };

@@ -10,7 +10,7 @@ const HEADINGS: Record<PersonalPage, { title: string; path: string; inHeader?: b
   profile: { title: "Profile", path: "/me", inHeader: true },
   settings: { title: "Settings", path: "/settings", back: "#/account" },
   notifications: { title: "Notifications", path: "/notifications" },
-  post: { title: "Post a song", path: "/publish" },
+  post: { title: "New post", path: "/publish" },
 };
 
 export function GateState(props: {
@@ -84,8 +84,12 @@ export function GateState(props: {
             backHref={HEADINGS[state().page].back}
             onClose={state().page === "post" ? props.onClose : undefined}
           >
-            <SignedOut page={state().page} ended={props.ended} busy={props.busy} onSignIn={props.onSignIn}
-              learningPolicy={props.learningPolicy} />
+            {/* New post stands in the middle of a computer's window, as a failed upload does:
+                as much is left out below as the frame's heading takes above. */}
+            <div class={state().page === "post" ? "md:flex md:min-h-[calc(100dvh-11rem)] md:items-center" : "contents"}>
+              <SignedOut page={state().page} ended={props.ended} busy={props.busy} onSignIn={props.onSignIn}
+                learningPolicy={props.learningPolicy} />
+            </div>
           </PageFrame>
         )}
       </Match>

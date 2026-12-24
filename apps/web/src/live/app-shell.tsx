@@ -49,6 +49,9 @@ export function CommunityAppShell(props: {
   ready: boolean;
   busy: boolean;
   canSignIn: boolean;
+  /** The community could not load. The page then offers no Sign in of its own, so a
+   * phone's header has it, also on a page that otherwise draws its own header. */
+  couldNotLoad?: boolean;
   accountHandle?: string | null;
   accountAvatarSrc?: string | null;
   accountSeed?: string;
@@ -98,6 +101,11 @@ export function CommunityAppShell(props: {
       props.publicProfileAuthor,
       props.ownPublicProfile,
     );
+  const signInInHeader = () =>
+    props.couldNotLoad === true && !props.signedIn && props.ready && props.canSignIn;
+  // The failed Settings page still has a header of its own.
+  const hideMobileHeader = () =>
+    policy().hideMobileHeader && !(signInInHeader() && props.view !== "settings");
   // ApplicationChrome highlights Home for the community's own home route.
   // All other routes keep the exact copied policy (including no active song tab).
   const active = () =>
@@ -135,7 +143,7 @@ export function CommunityAppShell(props: {
         : [];
   const items = (): SidebarItem[] => [
     { id: "home", label: "For You", href: "/#/", iconKind: "home" },
-    { id: "songs", label: "Your Songs", href: "/#/songs", iconKind: "songs" },
+    { id: "songs", label: "Your songs", href: "/#/songs", iconKind: "songs" },
     { id: "wallet", label: "Wallet", href: "/wallet", iconKind: "wallet" },
     {
       id: "notifications",
@@ -344,7 +352,7 @@ export function CommunityAppShell(props: {
               <Show
                 when={
                   !props.fullScreen &&
-                  !policy().hideMobileHeader &&
+                  !hideMobileHeader() &&
                   !props.composing
                 }
               >
@@ -359,10 +367,23 @@ export function CommunityAppShell(props: {
                     showWalletAction={false}
                     showConnectAction={false}
                     mobileLeadingContent={menuButton("-ms-1.5")}
+                    mobileTrailingContent={
+                      signInInHeader() ? (
+                        <Button
+                          class="text-base"
+                          variant="ghost"
+                          disabled={props.busy}
+                          onClick={() => props.onSignIn()}
+                        >
+                          Sign in
+                        </Button>
+                      ) : undefined
+                    }
                     mobileCenterContent={
                       <Show
                         when={
                           policy().mobileTitle &&
+                          !policy().hideMobileHeader &&
                           !props.walletPage &&
                           props.view !== "songs" &&
                           props.view !== "notifications" &&
@@ -384,7 +405,7 @@ export function CommunityAppShell(props: {
               class={
                 props.fullScreen
                   ? "relative min-h-[100dvh] w-full md:min-h-screen"
-                  : policy().hideMobileHeader || props.composing
+                  : hideMobileHeader() || props.composing
                     ? "min-h-[100dvh] w-full md:min-h-screen"
                     : "min-h-[100dvh] w-full pt-[calc(env(safe-area-inset-top)+4rem)] md:min-h-screen md:pt-0"
               }
@@ -407,7 +428,7 @@ export function CommunityAppShell(props: {
                 activeItem={mobileActive()}
                 labels={{
                   home: "For You",
-                  songs: "Your Songs",
+                  songs: "Your songs",
                   wallet: "Wallet",
                   notifications: "Notifications",
                   profile: "Profile",

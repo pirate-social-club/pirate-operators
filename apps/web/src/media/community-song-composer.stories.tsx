@@ -5,6 +5,7 @@ import {
   CommunityComposerHost,
   type ComposerUnavailableState,
 } from "./community-host.tsx";
+import { inArabic } from "../../test/story-language.ts";
 import { createCommunityComposerScope } from "./community-composer-scope.ts";
 import {
   browser,
@@ -246,8 +247,49 @@ export const UploadFailed: Story = {
   render: () => <HostPreview prepare={(server) => server.fail("vocals", 503)} />,
   play: async ({ canvasElement }) => {
     const canvas = await post(canvasElement);
-    await expect(await canvas.findByText("Couldn’t upload your song.")).toBeVisible();
-    await expect(await canvas.findByRole("button", { name: "Try again" })).toBeEnabled();
+    await expect(await canvas.findByRole("heading", { name: "Couldn’t upload your song" })).toBeVisible();
+    await expect(canvas.getByText("Nothing you added is lost.")).toBeVisible();
+    const again = await canvas.findByRole("button", { name: "Try again" });
+    await expect(again).toBeEnabled();
+    await expect(canvas.queryByRole("button", { name: "Post" })).toBeNull();
+    // In the middle of the page. A phone keeps its buttons at the bottom.
+    const alert = canvas.getByRole("alert").getBoundingClientRect();
+    const end = matchMedia("(min-width: 48rem)").matches ? again.getBoundingClientRect().bottom : alert.bottom;
+    await expect(Math.abs((alert.top + end) / 2 - innerHeight / 2)).toBeLessThan(48);
+  },
+};
+
+export const UploadFailedArabic: Story = {
+  ...UploadFailed,
+  beforeEach: inArabic,
+  play: async ({ canvasElement }) => {
+    const canvas = await post(canvasElement);
+    await expect(await canvas.findByRole("heading", { name: "تعذّر رفع أغنيتك" })).toHaveAttribute("dir", "rtl");
+    await expect(await canvas.findByRole("button", { name: "أعد المحاولة" })).toBeEnabled();
+    await expect(canvas.getByRole("button", { name: "تعديل الأغنية" })).toBeEnabled();
+  },
+};
+
+/** What was entered is still there behind Edit song. */
+export const UploadFailedThenEdited: Story = {
+  ...UploadFailed,
+  play: async ({ canvasElement }) => {
+    const canvas = await post(canvasElement);
+    await canvas.findByRole("heading", { name: "Couldn’t upload your song" });
+    await userEvent.click(canvas.getByRole("button", { name: "Edit song" }));
+    await expect(await canvas.findByLabelText(/^Title/)).toHaveValue(LONG_TITLE);
+    await expect(canvas.getByLabelText(/^Lyrics/)).toHaveValue(LONG_LYRICS);
+    await expect(await canvas.findByRole("button", { name: "Remove vocals" })).toBeVisible();
+  },
+};
+
+/** The server's own reason stands in place of the usual line. */
+export const UploadFailedNoRoom: Story = {
+  render: () => <HostPreview prepare={(server) => server.fail("reserve", { error: "media_capacity_full" })} />,
+  play: async ({ canvasElement }) => {
+    const canvas = await post(canvasElement);
+    await expect(await canvas.findByRole("heading", { name: "Couldn’t upload your song" })).toBeVisible();
+    await expect(canvas.getByText(/The server has no room for new songs/)).toBeVisible();
   },
 };
 

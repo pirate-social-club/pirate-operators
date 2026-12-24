@@ -150,6 +150,30 @@ test("a live host picks Live from New post, and the composer cannot take the bro
   expect(broadcast()).toBe(shown);
 });
 
+test("on a computer the title of a live keeps the row of kinds, and another kind opens its form", async () => {
+  await open();
+  (await until(() => button("Live"))).click();
+  await until(() => broadcast());
+  expect(host.querySelector("[data-post-page] h1")!.textContent!.trim()).toBe("New post");
+  const kind = (name: string) => host.querySelector<HTMLButtonElement>(`[data-post-kind="${name}"]`);
+  expect(kind("live")!.getAttribute("aria-pressed")).toBe("true");
+  const title = () => host.querySelector<HTMLInputElement>('input[aria-label="Live title"]');
+  (await until(title)).value = "Tonight, live";
+  title()!.dispatchEvent(new Event("input", { bubbles: true }));
+  kind("song")!.click();
+  await until(() => host.querySelector("#song-track-title"));
+  expect(broadcast()).toBeNull();
+  expect(kind("song")!.getAttribute("aria-pressed")).toBe("true");
+  kind("live")!.click();
+  await until(() => title()?.value === "Tonight, live");
+  expect(cameraAsks).toBe(0);
+  // Closing it is not a look at another kind: the next live starts empty.
+  button("Cancel")!.click();
+  await until(() => !broadcast());
+  (await until(() => button("Live"))).click();
+  expect((await until(title)).value).toBe("");
+});
+
 /** The browser restores the page, and the app reads the session again. */
 async function recheck() {
   const before = server.sessionReads;

@@ -431,6 +431,7 @@ export function CommunityProfilePage(
                 props.authorId ? () => props.navigate("/#/community") : undefined
               }
               moreActions={moreActions()}
+              controlBesideName={owns()}
               settingsControl={
                 <Show
                   when={owns()}
@@ -443,7 +444,7 @@ export function CommunityProfilePage(
                   <a
                     class={buttonVariants({
                       variant: "outline",
-                      class: "w-full rounded-lg bg-transparent",
+                      class: "w-full rounded-lg bg-transparent md:w-32",
                     })}
                     href={fragmentNavigationHref(
                       "/#/settings",
@@ -459,7 +460,7 @@ export function CommunityProfilePage(
                   </a>
                   <Show when={props.canGetHandle}>
                     <Button
-                      class="w-full rounded-lg"
+                      class="w-full rounded-lg md:w-auto"
                       onClick={() => props.getHandle?.()}
                     >
                       Claim handle

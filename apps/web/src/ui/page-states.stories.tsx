@@ -32,7 +32,7 @@ type Story = StoryObj<typeof meta>;
 const screen = (children: JSX.Element) => <div class="min-h-screen bg-background text-foreground">{children}</div>;
 
 /** The signed-out page as the app draws it: its heading, and no second Sign in in the shell. */
-const inShell = (view: AppView | "wallet", children: JSX.Element, canSignIn = false) => (
+const inShell = (view: AppView | "wallet", children: JSX.Element, canSignIn = false, couldNotLoad = false) => (
   <CommunityAppShell
     name="Harbor Collective"
     communityId="harbor"
@@ -43,6 +43,7 @@ const inShell = (view: AppView | "wallet", children: JSX.Element, canSignIn = fa
     ready
     busy={false}
     canSignIn={canSignIn}
+    couldNotLoad={couldNotLoad}
     onSignIn={fn()}
   >
     {children}
@@ -64,7 +65,12 @@ export const NotOpenSlow: Story = {
 
 export const FailedToLoad: Story = {
   name: "Couldn't load",
-  render: () => inShell("community", <CouldNotLoad thing="songs" onRetry={fn()} />),
+  render: () => inShell("community", <CouldNotLoad thing="songs" onRetry={fn()} />, true, true),
+  play: async ({ canvasElement }) => {
+    // In the sidebar on a computer, at the top on a phone.
+    const shown = within(canvasElement).getAllByRole("button", { name: "Sign in" }).filter((button) => button.checkVisibility());
+    await expect(shown).toHaveLength(1);
+  },
 };
 
 export const NoConnection: Story = {
@@ -167,6 +173,13 @@ export const SignedOutNotifications: Story = {
 
 export const SignedOutPost: Story = {
   render: () => screen(<GateState gate={{ kind: "signed-out", page: "post" }} onRetry={fn()} onSignIn={fn()} onClose={fn()} />),
+  play: async ({ canvasElement }) => {
+    if (!matchMedia("(min-width: 48rem)").matches) return;
+    // In the middle of a computer's window, from the mark to the button.
+    const mark = canvasElement.querySelector("[data-status-glyph]")!.getBoundingClientRect();
+    const button = within(canvasElement).getByRole("button", { name: "Sign in" }).getBoundingClientRect();
+    await expect(Math.abs((mark.top + button.bottom) / 2 - innerHeight / 2)).toBeLessThan(8);
+  },
 };
 
 export const SignedOutSongs: Story = {

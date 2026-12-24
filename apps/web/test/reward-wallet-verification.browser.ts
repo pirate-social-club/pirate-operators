@@ -318,25 +318,37 @@ for (const fail of [false, true]) {
   });
 }
 
-// A palm that belongs to another account: closing the sheet left the reason
-// under the Wallet, and offering a new code would only repeat it.
-test("a palm linked to another account says so on the sheet and offers no other scan", async ({ page }) => {
-  const errors = await setup(page, true);
-  await scheduledPoll(page, true);
-  await page.evaluate(() => window.rewardVerificationFixture.settlePoll(0, "subject_conflict"));
-  const sheet = page.getByRole("dialog", { name: "Palm already used" });
-  await expect(sheet.getByText("It’s linked to another account.", { exact: true })).toBeVisible();
-  await expect(sheet.getByAltText("Scan with Very to verify this claim")).toHaveCount(0);
-  await expect(sheet.getByRole("button", { name: /New code|Try again|Open Very|Cancel/ })).toHaveCount(0);
-  await page.clock.runFor(15000);
-  await expect(sheet).toBeVisible();
-  expect((await snapshot(page)).polls).toHaveLength(1);
-  await sheet.getByRole("button", { name: "Close", exact: true }).first().click();
-  await expect(sheet).toHaveCount(0);
-  await expect(page.getByText(/already used|another account/)).toHaveCount(0);
-  expect(new URL(page.url()).pathname).toBe("/wallet");
-  expect(errors).toEqual([]);
-});
+for (const next of ["Scan again", "Cancel"] as const) {
+  test(`a palm linked to another account says so on the sheet, and ${next} leaves the prize to claim`, async ({ page }) => {
+    const errors = await setup(page, true);
+    await scheduledPoll(page, true);
+    await page.evaluate(() => window.rewardVerificationFixture.settlePoll(0, "subject_conflict"));
+    const sheet = page.getByRole("dialog", { name: "Palm already used" });
+    await expect(sheet.getByText("It’s linked to another account.", { exact: true })).toBeVisible();
+    await expect(sheet.getByAltText("Scan with Very to verify this claim")).toHaveCount(0);
+    // The sheet waits for the member. It asks for no new scan by itself.
+    await page.clock.runFor(15000);
+    await expect(sheet).toBeVisible();
+    expect((await snapshot(page)).polls).toHaveLength(1);
+    expect((await snapshot(page)).records).toHaveLength(1);
+    await sheet.getByRole("button", { name: next, exact: true }).click();
+    await expect(sheet).toHaveCount(0);
+    await expect(page.getByText(/already used|another account/)).toHaveCount(0);
+    if (next === "Cancel") {
+      expect(new URL(page.url()).pathname).toBe("/wallet");
+      await expect(page.getByRole("button", { name: "Claim", exact: true })).toBeEnabled();
+      expect((await snapshot(page)).records).toHaveLength(1);
+    } else {
+      await expect(page.getByAltText("Scan with Very to verify this claim")).toBeVisible();
+      expect((await snapshot(page)).records.map((r) => r.id)).toEqual(["intent_0001", "intent_0002"]);
+      await page.clock.runFor(3000);
+      await expect.poll(async () => (await snapshot(page)).polls.length).toBe(2);
+      await page.evaluate(() => window.rewardVerificationFixture.settlePoll(1, "verified"));
+      await expect.poll(async () => (await snapshot(page)).accepted).toBe(true);
+    }
+    expect(errors).toEqual([]);
+  });
+}
 
 test("Cancel also fences the refresh awaited by a terminal conflict response", async ({
   page,

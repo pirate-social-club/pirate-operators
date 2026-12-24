@@ -130,7 +130,7 @@ export function RewardsHome(props: RewardsHomeProps) {
         />
       </Match>
       <Match when={!toDo() && !props.songs.length}>
-        <ErrorState page tone="calm" title="No rewards yet" description="Boost a song to start one." />
+        <ErrorState page tone="calm" title="No rewards yet" />
       </Match>
       <Match when={true}>
         <div class="flex items-center justify-between gap-4">

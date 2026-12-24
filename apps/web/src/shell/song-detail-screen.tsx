@@ -12,7 +12,6 @@ import {
   MobilePageHeader,
   Modal,
   ModalContent,
-  ModalDescription,
   ModalHeader,
   ModalTitle,
   Skeleton,
@@ -457,17 +456,6 @@ export function SongDetailScreen(props: SongDetailScreenProps) {
                   {earnTerms()?.title ?? "Rewards"}
                 </ModalTitle>
               </div>
-              <Show
-                when={
-                  !earnTerms() &&
-                  earnActivities().length > 0 &&
-                  earnActivities().every((item) => item.rewards.length > 0)
-                }
-              >
-                <ModalDescription class="text-base leading-7 text-muted-foreground">
-                  Each activity pays its own rewards.
-                </ModalDescription>
-              </Show>
             </ModalHeader>
             <Show when={earnTerms()}>{(terms) => terms().content()}</Show>
             <Show when={!earnTerms() && earnActivities().length > 0}>
