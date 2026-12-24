@@ -12,6 +12,8 @@
 //    dependency & post-upgrade Dance media accounting, and corrupt/mismatched
 //    archive refusals.
 import test from "node:test";
+import { finishCommunityReturn, RETURN_HOLD } from "../deploy/linux/community-return-finish.ts";
+import { assertStartAllowed, RETURN_GUARD } from "../deploy/linux/maintenance-guard.ts";
 import { readReturnedPlan, replaceReturnedPlan, type CommunityReturn } from "../deploy/linux/community-return-plan.ts";
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync } from "node:crypto";
@@ -1261,8 +1263,87 @@ test("atomic D1 upgradeWeb2Schema applies 0022+0023 over populated b427d02b stat
     await db.prepare("DROP TABLE rogue_drift_table").run();
     assert.equal(await storedNow(), untouched);
 
-    asked.length = 0;
+    // The whole last part of a return, on the file of this same database, as the
+    // service runs it. Ways to fail: something changes before the owner's approval
+    // is checked; the site can start after a cut; a cut run cannot go on.
     const firstPlan = newOriginal("fp-2");
+    const state = join(workDir, "returning"), maintenance = join(state, "maintenance"), plans = join(state, "plans");
+    for (const folder of ["", "maintenance", "plans", "returned", "data", "data/db", "wizard", "wizard/telegram-bot"])
+      await mkdir(join(state, folder), { mode: 0o700 });
+    const keep = (path: string, value: unknown) => writeFile(join(state, path), JSON.stringify(value), { mode: 0o600 });
+    const source = readdirSync(join(workDir, "d1"), { recursive: true, encoding: "utf8" }).filter((name) => name.endsWith(".sqlite"))
+      .map((name) => join(workDir, "d1", name));
+    const file = join(state, "data/db/community.sqlite");
+    let found = 0;
+    for (const [i, from] of source.entries()) {
+      // workerd still has the file open, so read a copy of it with its log.
+      const copy = join(workDir, `copied-${i}.sqlite`);
+      await copyFile(from, copy);
+      await copyFile(from + "-wal", copy + "-wal").catch(() => {});
+      const read = new DatabaseSync(copy);
+      if (read.prepare("SELECT 1 FROM sqlite_schema WHERE name='_pirate_web2_active_release'").get()) {
+        read.exec(`VACUUM INTO '${file}'`);
+        found++;
+      }
+      read.close();
+    }
+    assert.equal(found, 1);
+    await chmod(file, 0o600);
+    const readAt = Date.now(), guardFile = join(maintenance, "maintenance-guard.json"), botFile = join(state, "wizard/telegram-bot/state.json");
+    const site = { schema: "pirate.community-return-site/1", hostname: "community.example", own: ["127.0.0.9"], old: ["127.0.0.4"],
+      accounts: { publisher: { address: "0x01", transactions: 5 }, operator: { address: "0x02", transactions: 7 } }, readAt };
+    await keep("maintenance/maintenance-guard.json", { schema: RETURN_GUARD, copySha256: permit.copySha256 });
+    await keep("returned/placed.json", { copySha256: permit.copySha256 });
+    await keep("returned/site.json", site);
+    await keep("plans/web2-return.json", issuer.sign(permit));
+    await keep("wizard/telegram-bot/state.json", { schema: "pirate.web2-telegram-setup/1", state: "connected", generation: 3, botId: "9" });
+    const finish = (changed: Partial<Parameters<typeof finishCommunityReturn>[0]> = {}) => finishCommunityReturn({
+      maintenance, plans, plan: firstPlan, migrationPlan: returnedPlan, hostFingerprint: "fp-2",
+      transactions: async (address) => address === "0x02" ? 7 : 5, assertStopped: async () => {}, assertApproved: async () => {},
+      now: () => readAt + 600_000, look: { addresses: async () => [], port: 1, timeoutMs: 1000 }, ...changed,
+    });
+    const digests = () => {
+      const read = new DatabaseSync(file, { readOnly: true });
+      try { return ["native_application_original", "native_business_bindings"].map((table) =>
+        read.prepare(`SELECT DISTINCT original_digest AS d FROM ${table}`).all().map((row) => row.d)); } finally { read.close(); }
+    };
+    const oldDigests = [[kept.digest], [kept.digest]], newDigest = nativeDigest(JSON.parse(firstPlan)), bot = await readFile(botFile, "utf8");
+    const blocked = () => assert.rejects(assertStartAllowed(maintenance), /deployment_in_maintenance/);
+    for (const [changed, reason] of [
+      [{ now: () => readAt + 1000 }, /community_return_too_early/],
+      [{ transactions: async (address) => address === "0x02" ? 7 : 6 }, /community_return_keys_in_use/],
+      [{ look: { addresses: async () => { throw Error("community_return_address_unread"); } } }, /community_return_address_unread/],
+      [{ assertStopped: async () => { throw Error("still running"); } }, /still running/],
+      [{ assertApproved: async () => { throw Error("not signed"); } }, /not signed/],
+    ] as [Parameters<typeof finish>[0], RegExp][]) {
+      await assert.rejects(finish(changed), reason);
+      assert.deepEqual(digests(), oldDigests);
+      assert.equal(await readFile(botFile, "utf8"), bot);
+      await blocked();
+    }
+    // Cut after settling, before the plan.
+    let approvals = 0;
+    await assert.rejects(finish({ assertApproved: async () => { if (++approvals === 2) throw Error("cut"); } }), /cut/);
+    assert.deepEqual(digests(), oldDigests);
+    assert.equal(JSON.parse(await readFile(botFile, "utf8")).state, "disconnected");
+    await blocked();
+    // Cut after the plan, before the hold and the start block.
+    await mkdir(join(maintenance, RETURN_HOLD));
+    await assert.rejects(finish(), { code: "EISDIR" });
+    assert.deepEqual(digests(), [[newDigest], [newDigest]]);
+    await blocked();
+    await rm(join(maintenance, RETURN_HOLD), { recursive: true });
+
+    assert.equal((await finish())?.replaced, false);
+    assert.deepEqual(digests(), [[newDigest], [newDigest]]);
+    assert.deepEqual(JSON.parse(await readFile(join(maintenance, RETURN_HOLD), "utf8")),
+      { schema: "pirate.community-return-hold/1", broadcasts: true, drawings: true, payouts: true });
+    assert.deepEqual(JSON.parse(await readFile(join(state, "returned/plan.json"), "utf8")), kept, "the old plan is kept");
+    await assert.rejects(lstat(guardFile), { code: "ENOENT" });
+    await assertStartAllowed(maintenance);
+    assert.equal(await finish(), null, "it never runs twice");
+
+    asked.length = 0;
     assert.deepEqual(await bringBack({ plan: firstPlan }), { digest: nativeDigest(JSON.parse(firstPlan)), replaced: true });
     assert.deepEqual(asked, ["stopped", "approved"]);
     assert.deepEqual(await bringBack({ plan: firstPlan }), { digest: nativeDigest(JSON.parse(firstPlan)), replaced: false });

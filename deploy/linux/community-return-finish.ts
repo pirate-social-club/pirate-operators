@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { D1Database } from "@cloudflare/workers-types";
-import type { Web2NativeOriginal } from "../../packages/community/web2-native-business-binding.ts";
+import { web2NativeOriginal, type Web2NativeOriginal } from "../../packages/community/web2-native-business-binding.ts";
 import { createJSON, privateDirectory, syncDirectory } from "./backend-state.ts";
 import { otherSites, type OtherSite } from "./community-return-other-site.ts";
 import { readReturnedPlan, replaceReturnedPlan, type CommunityReturn, type ReturnMigrationPlan } from "./community-return-plan.ts";
@@ -14,6 +14,19 @@ import { RETURN_GUARD } from "./maintenance-guard.ts";
 
 const missing = (error: unknown) => (error as NodeJS.ErrnoException).code === "ENOENT";
 const optional = <T>(value: Promise<T>) => value.catch((error: unknown) => { if (missing(error)) return undefined; throw error; });
+
+/** What setup read before it placed the copy, in `returned/site.json`. */
+export interface ReturnedSite {
+  schema: "pirate.community-return-site/1";
+  hostname: string;
+  /** This server's public addresses, and the lost one's as a person typed them. */
+  own: string[]; old: string[];
+  /** The accounts whose keys are in the copy, with the chain's transaction count. */
+  accounts: Record<string, { address: string; transactions: number }>;
+  /** Milliseconds. The counts are compared again after some minutes. */
+  readAt: number;
+}
+const APART = 5 * 60_000;
 
 /** Payouts, drawings and broadcasts stay held on the open site until the owner
  * releases them. It is written before the start block goes. */
@@ -55,18 +68,19 @@ async function disconnectBot(state: string, now: number) {
  * the new plan, and no container exists. Every step can run again after a cut.
  * The start block goes last. Without that block this does nothing. */
 export async function finishCommunityReturn(input: {
-  state: string; plans: string; maintenance: string;
+  maintenance: string; plans: string;
   /** The original that this machine's setup wrote and signed. */
   plan: string; migrationPlan: ReturnMigrationPlan; hostFingerprint: string;
-  site: OtherSite;
-  /** The chain's next transaction number of the operator account. */
-  operatorNonce(): Promise<number>;
+  /** How many transactions the account has sent, from the chain. */
+  transactions(address: string): Promise<number>;
   assertStopped(): Promise<void>;
   /** Asks the chain too, so it fails without a network. */
   assertApproved(plan: Web2NativeOriginal): Promise<void>;
   now?: () => number;
+  look?: Pick<OtherSite, "addresses" | "port" | "timeoutMs">;
 }) {
-  const { state, maintenance } = input, now = (input.now ?? Date.now)();
+  const { maintenance } = input, state = dirname(maintenance), now = (input.now ?? Date.now)();
+  assert(basename(maintenance) === "maintenance", "community_return_maintenance_invalid");
   await privateDirectory(maintenance);
   const guardFile = join(maintenance, "maintenance-guard.json"), returned = join(state, "returned");
   const guard = await optional(readPrivateJSON<{ schema: string; copySha256: string }>(guardFile, 65536));
@@ -75,6 +89,10 @@ export async function finishCommunityReturn(input: {
   assert(placed?.copySha256 === guard.copySha256, "community_return_not_placed");
   const permit = await readPrivateJSON<SignedRecord<CommunityReturn>>(join(input.plans, "web2-return.json"));
   assert(permit.body.copySha256 === guard.copySha256, "community_return_other_copy");
+  const site = await readPrivateJSON<ReturnedSite>(join(returned, "site.json"), 65536);
+  assert(site.schema === "pirate.community-return-site/1" && Number.isSafeInteger(site.readAt) &&
+    site.own.length > 0 && site.old.length > 0 && site.accounts.operator, "community_return_site_invalid");
+  assert(now - site.readAt >= APART, "community_return_too_early");
   await input.assertStopped();
 
   const own = (await databases(join(state, "data/db"))).filter(hasPlan);
@@ -86,14 +104,17 @@ export async function finishCommunityReturn(input: {
     if (!await optional(readFile(keptFile))) await createJSON(returned, "plan", await readReturnedPlan(d1));
     const kept = JSON.parse(await readPrivateText(keptFile, 16 * 1024 ** 2)) as { digest: string; original: string };
     const checked = async () => {
-      const others = await otherSites(input.site);
+      const others = await otherSites({ ...input.look, hostname: site.hostname, own: site.own, old: site.old });
       assert(!others.length, "community_return_old_site_answers");
+      // Nothing here has sent yet, so whoever did has the same keys.
+      for (const { address, transactions } of Object.values(site.accounts))
+        assert(await input.transactions(address) === transactions, "community_return_keys_in_use");
     };
     await checked();
-    const nonce = await input.operatorNonce();
+    await input.assertApproved(await web2NativeOriginal(input.plan)); // Before the first change.
     const community = settleCommunity(own[0]!, now);
     const telegram = (await databases(join(state, "data/telegram"))).map((file) => settleTelegram(file, now));
-    for (const file of await databases(join(state, "data/operator"))) settleOperator(file, nonce);
+    for (const file of await databases(join(state, "data/operator"))) settleOperator(file, site.accounts.operator.transactions);
     const botDisconnected = await disconnectBot(state, now);
     const { replaced } = await replaceReturnedPlan({ db: d1, permit, plan: input.plan, migrationPlan: input.migrationPlan,
       hostFingerprint: input.hostFingerprint, kept, assertStopped: input.assertStopped,
