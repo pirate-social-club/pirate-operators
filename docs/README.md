@@ -48,6 +48,10 @@ Start here. When another document conflicts with these, the release plan wins.
 - [First-song configuration bootstrap](configuration-bootstrap-first-song.md) — configuration transaction evidence and recovery constraints.
 - [MegaETH testnet deployment](megaeth-testnet.md) — testnet deployment evidence and rerunning constraints.
 
+## Development
+
+- [Run named tests on a branch](draft-runs.md) — the three commands that a lane needs instead of a workflow of its own.
+
 ## Contracts and protocol surfaces
 
 - [Contract boundary index](contracts/README.md) — contract ownership and selection rules.
