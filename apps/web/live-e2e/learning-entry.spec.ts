@@ -669,6 +669,49 @@ test("a stalled linked lesson can resume without starting a second lesson", asyn
   }
 });
 
+// After a return of the community the server can refuse a stored lesson for ever.
+// Ways this can fail: the page only offers to try again; it takes away the lesson
+// without a word; the new lesson is refused because the old one cannot be closed; a
+// failed start leaves no way to a new lesson; a reader of Arabic gets English.
+for (const [lang, words, action] of [
+  ["en", "This lesson can’t be opened again", "New lesson"],
+  ["ar", "لا يمكن فتح هذا الدرس مرة أخرى", "درس جديد"],
+] as const)
+  test(`a lesson that the server no longer opens gives way to a new one: ${lang}`, async ({ page }) => {
+    const f = await serveLearningEntry(page, "web2-private");
+    await page.goto(`${origin}/?study=${f.postId}&lang=${lang}#/songs`);
+    await readyStudy(page);
+    const linked = page.url();
+    expect(new URL(linked).searchParams.get("lesson")).toBeTruthy();
+    let fail = true;
+    await page.route(/\/api\/study\/lessons([/?]|$)/, (route) => {
+      if (f.counts.starts > 1) return route.fallback();
+      if (route.request().method() === "POST" && route.request().url().endsWith("/lessons")) {
+        if (!fail) return route.fallback();
+        fail = false;
+        return route.fulfill({ status: 503, json: { error: "study_unavailable" } });
+      }
+      return route.fulfill({ status: 409, json: { error: "study_private_v5_entry_changed" } });
+    });
+    const start = study(page).getByRole("button", { name: action, exact: true });
+    // By the lesson's own link, and by the song's.
+    for (const url of [linked, `${origin}/?study=${f.postId}&lang=${lang}#/songs`]) {
+      await page.goto("about:blank");
+      await page.goto(url);
+      const title = study(page).getByRole("heading", { name: words });
+      await expect(title).toBeVisible();
+      if (lang === "ar") await expect(title).toHaveAttribute("dir", "rtl");
+      await expect(start).toBeVisible();
+      expect(f.counts.starts).toBe(1);
+    }
+    await start.click();
+    await expect.poll(() => fail).toBe(false);
+    await expect(study(page).getByRole("heading", { name: "Couldn’t load this lesson" })).toBeVisible();
+    await start.click();
+    await readyStudy(page);
+    expect(f.counts.starts).toBe(2);
+  });
+
 // A private start acknowledges its own lesson URL. It must not mount a second
 // page or expose a lesson to a replacement session while accepting that reply.
 test("private Study acknowledges its lesson once and rechecks a real reload", async ({ page }) => {
