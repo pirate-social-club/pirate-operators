@@ -43,7 +43,7 @@ async function connectLearner(page: Page, learner: number) {
   expect(address).toMatch(/^0x[0-9a-f]{40}$/i);
   learnerScopes.set(page, { learner, wallet: address.toLowerCase() });
   await expect(
-    page.getByText("Signed in. Choose a song to study or sing.", {
+    page.getByText("Signed in", {
       exact: true,
     }),
   ).toBeVisible({ timeout: 20000 });
