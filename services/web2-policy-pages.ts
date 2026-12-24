@@ -10,6 +10,19 @@ const resultTermsArabic = `\u2067نتائج Study وKaraoke المكتملة ع�
 
 const videoTermsArabic = `\u2067عند نشر فيديو، يمكن لأي شخص مشاهدته وسماع الأغنية فيه، ولا يُستخدم الصوت الذي سجّله جهازك. سجل النشر علني ودائم، وقد تبقى نسخ من الفيديو وصوته بعد إزالته. يُنشر فيديو الرقص إذا اجتاز المراجعة، إلا إذا أوقفت نشره قبل قرار المشغّل، أما نتيجة مراجعة الرقص فهي علنية في الحالتين.\u2069`;
 
+// Each paragraph has its own isolate marks: an isolate ends with its paragraph.
+const privacyArabic = `\u2067في Study وKaraoke، يمر صوت ميكروفونك عبر مشغّل المجتمع إلى ElevenLabs للتعرّف على الكلام، مع تفعيل السجلات لدى مقدّم الخدمة. تعمل هذه النسخة التجريبية على شبكة اختبار، ولا تعد بتشفير تام بين الطرفين من مقدّم خدمة الكلام ولا بعدم احتفاظه بأي بيانات. أما في الرقص، فيُرفع فيديو الكاميرا مع صوته إلى مشغّل المجتمع ويُعالَج على خادم المشغّل، الذي يضع الأغنية مكان ذلك الصوت ويجهّز المقطع للمراجعة.\u2069
+
+\u2067يُستخدم صوت Study وKaraoke الخام مؤقتًا ولا يُحفظ في ملفات السجل التي يمكن تنزيلها. عندما تُكمل درس Study أو أداء Karaoke، تصبح نتيجته علنية تحت عنوان محفظتك: الأغنية والوقت ونتيجتك في كل سطر، وفي Study في كل محاولة. ولا تتضمن كلمات الأغنية ولا الكلمات التي سُمعت ولا صوتك. ولا يظهر درس لم تكمله ولا أداء انقطع.\u2069
+
+\u2067يتضمن سجلك الخاص كلمات الأغنية والكلمات التي سُمعت والدرجات وإعادة المحاولات. يحتفظ به المشغّل نحو ثلاثين يومًا بعد انتهاء الدرس أو الأداء، وأنت وحدك من يمكنه تنزيله أثناء تسجيل دخولك. تزول نتيجة Study العلنية مع ذلك السجل، أما نتيجة Karaoke العلنية فتبقى.\u2069
+
+\u2067عندما يقرر المراجع بشأن رقصتك، تكون النتيجة علنية وتبقى. وهي تُظهر عنوان محفظتك والأغنية والجزء الذي رقصته والوقت وما إذا اجتزت المراجعة. وينطبق هذا أيضًا إذا لم تجتزها. ولا تتضمن التسجيلات الخاصة ولا نصوص الكلام المسموع ولا سجل إعادة المحاولات.\u2069
+
+\u2067مقطعك خاص أثناء مراجعته. لا يمكن لأحد مشاهدته سواك ومشغّل المجتمع الذي يراجعه، لمدة تصل إلى سبعة أيام، أو حتى يقرر المراجع أو تسحبه. تُحذف الملفات من خادم المشغّل بعد نحو سبعة أيام من رفعها، حتى إذا انتهت المراجعة قبل ذلك. إذا اجتزت المراجعة، يُنشر الفيديو في منشورات المجتمع إلا إذا أوقفت «Post if it passes» قبل أن يقرر المراجع. وبعد نشره يمكن لأي شخص مشاهدته، وقد تبقى نسخ منه بعد إزالته.\u2069
+
+\u2067استخدام الحساب نفسه في مجتمعات مختلفة يربط سجلاته العلنية فيها بعضها ببعض، وتغيير اسم العرض أو المعرّف لا يفصل السجلات التي أصبحت علنية. يحتفظ المشغّل بنتائج Karaoke والرقص العلنية وسجلات التشغيل الموجزة وإيصالات الإرسال وبيانات المعاملات لأكثر من ثلاثين يومًا لأغراض التحقق والاستعادة.\u2069`;
+
 export const web2Terms = `This community is an early pilot on a test network, offering Study, Karaoke and Dance for practising songs. Practice relies on the community's available allowance and may pause if that allowance or a required service is unavailable. Signing in does not authorize any payment and does not promise money or prizes; rewards apply only when an explicit offer is shown for a song, and identity verification is required only when claiming winnings.
 
 Using Study, Karaoke or Dance lets the community record your results under your account. ${resultTerms} An unfinished Study lesson earns no reward. Dance publishes a public, permanent pass or not-passed verdict linked to your account once the community operator reviews your submission, including a fail or a pass whose video you keep private.
@@ -32,7 +45,9 @@ When a reviewer decides about your dance, the result is public and stays. It sho
 
 Your clip is private while it is reviewed. Only you and the reviewing community operator can view it, for up to seven days, or until the reviewer decides or you withdraw it. The files are deleted from the operator's server about seven days after upload, also when the review ends sooner. If you pass, the video is posted to the community feed unless you switch off "Post if it passes" before the reviewer decides. Then anyone can see it, and copies can remain after you remove it.
 
-Using the same account in different communities links their public histories, and changing a display name or handle cannot unlink records that are already public. The operator keeps public Karaoke and Dance results, compact operational records, submission receipts and transaction data beyond thirty days for verification and recovery.`;
+Using the same account in different communities links their public histories, and changing a display name or handle cannot unlink records that are already public. The operator keeps public Karaoke and Dance results, compact operational records, submission receipts and transaction data beyond thirty days for verification and recovery.
+
+${privacyArabic}`;
 
 export function web2PolicyPage(path: string): Response | null {
   const text =
