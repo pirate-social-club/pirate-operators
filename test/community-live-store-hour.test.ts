@@ -147,6 +147,8 @@ test("a running Live keeps up with a slow and with a failing chain", { timeout: 
   await settled();
 
   const filled: number[] = [];
+  // A real chain goes on making blocks. This one would be older than its limit by the end.
+  await chain.rpc("evm_setIntervalMining", [1]);
   if (BEFORE) {
     chain.delayReplies(0);
     let beat = Date.now(), since = beat;
@@ -230,6 +232,7 @@ test("a running Live keeps up with a slow and with a failing chain", { timeout: 
   assert.ok(during > 0 && during <= 60, `${during} readings for ${results.length} requests`);
 
   chain.delayReplies(0);
+  await chain.rpc("evm_setIntervalMining", [0]);
   await settled();
   assert.equal((await put("live.m3u8", playlist(BEFORE + PIECES, true))).status, 201);
   await settled();
