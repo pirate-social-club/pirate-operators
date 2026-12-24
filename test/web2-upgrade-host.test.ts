@@ -41,6 +41,7 @@ import test, { type TestContext } from "node:test";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { sshForwardingHint } from "../deploy/linux/operator-forwarding.ts";
+import { uploadsLeave } from "../packages/community-media/room.ts";
 import { checkoutAccount } from "./fixtures/web2-shipment-root.ts";
 
 const run = promisify(execFile);
@@ -90,6 +91,42 @@ import units
 a = sys.argv[2:]
 print(json.dumps([units.web_unit(*a), units.web_unit(*a, "991", "site-run"), units.agent_unit(*a)]))`, parts, id, user, root, config]);
   assert.deepEqual(JSON.parse(stdout), expected);
+});
+
+// Ways to fail: uploads fill the disk until the download, the copies of the release or
+// those of the database no longer fit; or they stop long before that.
+test("an upgrade still fits on one disk that uploads have filled", async () => {
+  const GIB = 1024 ** 3;
+  // The release of 24 December 2026.
+  const release = { "release-primary.tar": 541378560, "image.tar": 769273344, "bootstrap-body.json": 4164955 };
+  const fits = async (free: number, database: number) => JSON.parse((await run(python, ["-I", "-B", "-c", `
+import contextlib, io, json, shutil, sys
+from types import SimpleNamespace
+sys.path.insert(0, sys.argv[1])
+import base, download, host, prepare
+free, database, files = int(sys.argv[2]), int(sys.argv[3]), json.loads(sys.argv[4])
+size, image, archive, installed = sum(files.values()), files["image.tar"], files["release-primary.tar"], 29113
+base.disk = lambda path: (1, free)
+shutil.disk_usage = lambda path: SimpleNamespace(free=free)
+h = SimpleNamespace(id="site", docker_folders=lambda: ["/docker"], warned=True, as_service=lambda action: str(database).encode(),
+    done={"release": {"files": {name: {"size": n} for name, n in files.items()}, "root": "/srv/release", "installedFiles": installed}, "place": {"root": "/srv/release"}},
+    facts={"databaseDirectory": "/db", "maintenanceDirectory": "/copies", "databaseCopies": {"maintenance": 3, "database": 2}, "stateRoot": "/state", "bindingDirectory": "/plans"})
+copy = prepare.Copy(SimpleNamespace(work=None, id=h.id, docker_folders=h.docker_folders, done={"release": h.done["release"]}), None)
+answer = "fits"
+with contextlib.redirect_stdout(io.StringIO()):
+    try:
+        download.room("/downloads", size)
+        free -= size
+        copy.check_space()
+        free -= size + 4 * image + archive + 4096 * installed
+        host.Host.check_space(h)
+    except (base.Stop, download.Refused) as stop:
+        answer = str(stop)
+print(json.dumps(answer))`, parts, String(free), String(database), JSON.stringify(release)])).stdout) as string;
+  for (const database of [0, GIB, 20 * GIB]) {
+    assert.equal(await fits(uploadsLeave(database), database), "fits");
+    assert.equal(await fits(uploadsLeave(database) - GIB, database), "disk_space_insufficient");
+  }
 });
 
 test("the command accepts the folder that the release build chooses", async t => {

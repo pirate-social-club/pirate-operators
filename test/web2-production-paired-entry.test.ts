@@ -911,7 +911,7 @@ test("production paired wizard drives consumed registration through managed atta
         COMMUNITY_PUBLISHER_PRIVATE_KEY: "0x" + Buffer.from(services.publisherKey).toString("hex"),
       },
       serviceBindings: {
-        COMMUNITY_PIN_SERVICE: async () => new MiniflareResponse(null, { status: 503 }),
+        COMMUNITY_PIN_SERVICE: async () => MiniflareResponse.json({ bytes: 2 ** 40 }),
         MANAGED_RELEASE_SERVICE: async (request: MiniflareRequest) =>
           services.health(Object.fromEntries(request.headers)),
       },

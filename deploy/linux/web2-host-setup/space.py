@@ -11,9 +11,9 @@ from web2_host_setup_record import RECEIVER, Record
 
 FILES = {"release-primary.tar", "image.tar", "release-build-manifest.json", "bootstrap-body.json", RECEIVER}
 GIB = 1024 ** 3
-# Left free on each filesystem after the install: the 2 GiB that videos never
-# use (packages/community-media/room.ts), and room for the first of them.
-RESERVE = 6 * GIB
+# Left free on each filesystem after the install: the 9 GiB that videos leave for
+# upgrades (packages/community-media/room.ts), and room for the first of them.
+RESERVE = 13 * GIB
 
 
 def shipment_index(raw):

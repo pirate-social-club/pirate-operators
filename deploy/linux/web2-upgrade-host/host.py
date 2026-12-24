@@ -126,7 +126,7 @@ class Host(Machine):
         f = self.facts
         try:
             size = int(self.as_service(["size", f["databaseDirectory"]]))
-            copies = f["databaseCopies"]  # From web2-upgrade-space.ts.
+            copies = f["databaseCopies"]  # From packages/community-media/room.ts.
             needs = [(f["maintenanceDirectory"], copies["maintenance"] * size), (f["databaseDirectory"], copies["database"] * size),
                      *((p, 0) for p in (f["stateRoot"], f["bindingDirectory"], self.done["place"]["root"], *self.docker_folders(),
                                      RECORDS, SETUP, KEYS, SYSTEM))]

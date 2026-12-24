@@ -229,15 +229,15 @@ test("the host answers with the free disk less a reserve for the site", async (t
   const refuse = async () => new Response(null, { status: 503 });
   const host = { fetch: (request: Request) => socketFetch(communityPinSocket(key), request) } as Fetcher;
   assert.equal(await mediaRoom(undefined, origin), undefined);
-  assert.equal(await mediaRoom(host, origin), undefined);
+  assert.equal(await mediaRoom(host, origin), 0, "uploads wait for a host that does not answer");
   const listener = await listenCommunityRelease(key, origin, refuse, undefined, folder);
   t.after(() => listener.close());
   const room = await mediaRoom(host, origin);
   const { free } = await readFilesystemSpace(folder);
   assert.ok(room !== undefined);
   // Other programs write to this disk at the same time.
-  assert.ok(Math.abs(room - Math.max(0, free - DISK_RESERVE)) < 1024 ** 3);
-  assert.equal(await mediaRoom(host, "https://other.test"), undefined);
+  assert.ok(Math.abs(room - mediaDisk(free, 0).uploads) < 1024 ** 3);
+  assert.equal(await mediaRoom(host, "https://other.test"), 0);
   const below = (await readMediaDisk(host, origin))!.below;
   assert.ok(Math.abs(below - Math.max(0, DISK_RESERVE - free)) < 1024 ** 3);
   assert.deepEqual(mediaDisk(DISK_RESERVE - 7, 0), { bytes: 0, uploads: 0, below: 7 });
@@ -257,8 +257,8 @@ test("uploads leave the room that the daily copy needs", async (t) => {
       assert.ok(free - (grown - databases) >= copyNeeds(grown), `${databases} grown to ${grown}`);
     assert.ok(mediaDisk(free, databases).bytes > 0, "a paid Live goes on");
   }
-  // Setup leaves at least 6 GiB free.
-  assert.ok(mediaDisk(6 * GIB, 50 * MIB).uploads > 3 * GIB);
+  // Setup leaves at least 13 GiB free.
+  assert.ok(mediaDisk(13 * GIB, 50 * MIB).uploads > 3 * GIB);
 
   const folder = await mkdtemp(join(tmpdir(), "room-"));
   t.after(() => rm(folder, { recursive: true }));

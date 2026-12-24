@@ -2,6 +2,7 @@ import { DatabaseSync } from "node:sqlite";
 import { filebasePinLs } from "./filebase-pin-ls.ts";
 import { communityStorageHost } from "./community-storage-host.ts";
 import { socketFetch } from "./community-pin-socket.ts";
+import { withMediaRoom } from "./media-room.ts";
 import { openCommunityMediaVault } from "../../deploy/linux/community-media-bootstrap.ts";
 import { openCommunityPinExecutor, type CommunityPinJournalView } from "../../deploy/linux/community-publication-pins.ts";
 import { communityReleaseService } from "../../deploy/linux/community-release-service.ts";
@@ -742,7 +743,7 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
         }));
       };
       await startLocal();
-      env.COMMUNITY_PIN_SERVICE = {fetch:(request:Request)=>socketFetch(communityPinSocket(readbackKeyFile),request)} as Fetcher;
+      env.COMMUNITY_PIN_SERVICE = {fetch:withMediaRoom((request:Request)=>socketFetch(communityPinSocket(readbackKeyFile),request))} as Fetcher;
     }
     if (options.http)
       http = await canonicalHttpFixture(
