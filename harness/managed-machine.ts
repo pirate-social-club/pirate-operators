@@ -56,6 +56,10 @@ const expired = "machine_deadline_elapsed";
 /** The refusals of attach and health that only waiting clears: the safe block is
  * behind the registration, or it is too old. Both steps may be repeated. */
 const unsettled = ["managed_registration_not_safe", "managed_canonical_unavailable"];
+/** The clock of this computer is behind the chain. Waiting does not clear it. */
+const clockBehind = "install_clock_behind_chain";
+/** What attach and health say under its own name. */
+const named = [...unsettled, clockBehind];
 const settles = (operation: string) => ["attach", "health", "attach-health"].includes(operation);
 const id = /^[a-f0-9]{32}(?![\s\S])/;
 
@@ -261,7 +265,7 @@ export async function launchManagedMachine(request: Request, ports: MachinePorts
   }
   const result = await protectedStep(unknown, async () => {
     const receipt = object(JSON.parse(await ports.dispatch(request, env)));
-    if (settles(operation) && unsettled.includes(receipt.error as string)) {
+    if (settles(operation) && named.includes(receipt.error as string)) {
       exact(receipt, ["error"]);
       return receipt.error as string;
     }
@@ -270,7 +274,7 @@ export async function launchManagedMachine(request: Request, ports: MachinePorts
     insist(receipt.action === operation && receipt.commitment === commitment, unknown);
     return { action: operation, commitment, targetDigest, ...(sealing ? { sealDigest: managedDigest(receipt.sealDigest) } : {}) };
   });
-  if (typeof result === "string") throw new CommunityError(result, 503);
+  if (typeof result === "string") throw new CommunityError(result, result === clockBehind ? 409 : 503);
   return result;
 }
 
@@ -328,7 +332,7 @@ async function main() {
         if (song && typeof error.code === "number" && !error.signal && !error.stdout) return { stdout: String(error.stderr), stderr: "" };
         const said = String(error.stderr).trim().split("\n").at(-1);
         if (settles(req.operation) && error.code === 1 && !error.signal && !error.stdout && said &&
-          unsettled.some(code => said === JSON.stringify({ error: code }))) return { stdout: said, stderr: "" };
+          named.some(code => said === JSON.stringify({ error: code }))) return { stdout: said, stderr: "" };
         throw error;
       });
       insist(!result.stderr, unknown);
@@ -339,7 +343,7 @@ async function main() {
 
 if (import.meta.main) {
   main().then(receipt => process.stdout.write(JSON.stringify(receipt) + "\n")).catch(error => {
-    const codes = [existing, changed, unverified, unavailable, approval, unknown, expired, ...unsettled];
+    const codes = [existing, changed, unverified, unavailable, approval, unknown, expired, ...named];
     const code = error instanceof CommunityError && (codes.includes(error.code) || refusal.test(error.code)) ? error.code : changed;
     process.stderr.write(JSON.stringify({error: code}) + "\n");
     process.exitCode = 1;

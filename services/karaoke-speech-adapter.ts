@@ -1,3 +1,6 @@
+import type { Address } from "viem";
+import { megaethReadClient } from "../packages/community/chain.ts";
+import { learningResultsV5Abi } from "../packages/protocol/generated/learning-results-v5.ts";
 import { check, digest } from "../packages/protocol/index.ts";
 import {
   ElevenLabsKaraokeSttAdapter,
@@ -14,6 +17,11 @@ import {
   type SpeechAdmissionEnv,
 } from "./study-speech-reservation.ts";
 
+export interface KaraokeSpeechEnv extends SpeechAdmissionEnv {
+  STUDY_PRIVATE_V5_PROFILE?: string;
+  RPC_URL?: string;
+}
+
 export interface KaraokeSpeechDispatch {
   requestId: string;
   ordinal: number;
@@ -22,11 +30,34 @@ export interface KaraokeSpeechDispatch {
   evidence?: Record<string, unknown>;
 }
 
+const APPROVAL_READ_MS = 3_000;
+
+/** A take can pause and reconnect long after its socket opened, and each start
+ * costs a unit. If the block of the owner's last approval was replaced, the
+ * contract says that the community does not have it, and nothing is spent.
+ * Only that answer refuses. The song goes on while a start waits, so a chain
+ * that fails or is slow must not cost the singer a part of it. */
+async function requireApprovedLearning(env: KaraokeSpeechEnv) {
+  if (!env.STUDY_PRIVATE_V5_PROFILE || !env.RPC_URL) return;
+  const { contract } = JSON.parse(env.STUDY_PRIVATE_V5_PROFILE) as { contract: Address };
+  let stop = () => {};
+  const approved = await Promise.race([
+    megaethReadClient(undefined, env.RPC_URL).readContract({
+      address: contract, abi: learningResultsV5Abi, functionName: "isAdmitted",
+    }).catch(() => undefined),
+    new Promise<undefined>((done) => {
+      const timer = setTimeout(done, APPROVAL_READ_MS);
+      stop = () => clearTimeout(timer);
+    }),
+  ]).finally(() => stop());
+  check(approved !== false, "private_practice_approval_missing");
+}
+
 /** Production relay factory, also usable by focused tests with a simulated
  * provider transport. Each physical provider start is allocated durably before
  * admission I/O; learner socket generation is correlation, never dispatch ID. */
 export function admittedKaraokeAdapter(options: {
-  env: SpeechAdmissionEnv;
+  env: KaraokeSpeechEnv;
   store: Pick<ResultStore, "get" | "set" | "transaction">;
   ticketId: string;
   /** The participant's wallet from the issuer-signed ticket. */
@@ -55,6 +86,7 @@ export function admittedKaraokeAdapter(options: {
   if (!options.admissionRequired) return adapter;
   const start = adapter.start.bind(adapter);
   adapter.start = async (input) => {
+    await requireApprovedLearning(options.env);
     const dispatch = options.store.transaction(() => {
       const key = `karaokeSpeechSequence:${options.ticketId}`;
       const ordinal = (options.store.get<number>(key) ?? 0) + 1;

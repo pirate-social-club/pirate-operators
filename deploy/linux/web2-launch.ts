@@ -685,7 +685,7 @@ async function launch(
             registrarRevision: BigInt(plan.registrationAuthority.registrarRevision),
             ...(privatePracticeBinding
               ? { privatePracticeRevision: privatePracticeBinding }
-              : {}),
+              : { unsignedActivation: true }),
           },
           plan.draft,
           undefined,

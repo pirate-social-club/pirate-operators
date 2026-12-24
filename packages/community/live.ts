@@ -1,5 +1,11 @@
 /** Community live broadcast setup contract. Times are integer Unix milliseconds. */
 export const LIVE_VERSION = "pirate.community-live/1" as const;
+/** What the host's page records, in bits per second. */
+export const LIVE_VIDEO_BITRATE = 1_100_000;
+export const LIVE_AUDIO_BITRATE = 96_000;
+/** Bytes that one hour of Live writes: the recording, and a quarter more for
+ * the playlist, which is stored anew with each segment. */
+export const LIVE_ROOM = (LIVE_VIDEO_BITRATE + LIVE_AUDIO_BITRATE) / 8 * 3600 * 1.25;
 /** A host's setup identifies a stream. Payment and start authorization
  * are checked separately on installations with paid storage. */
 export interface LiveSetupView {

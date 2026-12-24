@@ -183,7 +183,10 @@ export interface Web2ServiceStaleSafeWaitOptions {
 }
 
 export function isTransientStaleSafeServiceError(error: unknown): boolean {
-  return isStaleSafeError(error);
+  // As in the launcher: a replaced block can briefly take a signed first
+  // activation off the chain.
+  return isStaleSafeError(error) ||
+    (error instanceof CommunityError && error.code === "web2_activation_transaction_pending");
 }
 
 /** Bounded, cancellable wait for transient stale-safe 503 errors during

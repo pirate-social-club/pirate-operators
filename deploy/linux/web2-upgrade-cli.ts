@@ -42,6 +42,7 @@ import {
   executeWeb2StatePreservingUpgrade,
   insistPolicyInstallation,
   inspectWeb2UpgradeStatus,
+  removeUnfinishedUpgradeRecords,
   restoreWeb2PreMigrationBackup,
   rollbackStoppedWeb2Upgrade,
   tryRecoverCompletedWeb2Upgrade,
@@ -280,6 +281,9 @@ export async function runWeb2UpgradeOperation(
 
     // Taking the lock over has proven that its owner is gone. `finally` releases it.
     if (action === "release-control") return { controlReleased: true };
+    await removeUnfinishedUpgradeRecords(
+      priorPolicy.bindingDirectory, priorPolicy.target.maintenanceDirectory,
+    );
 
     const openTelegram = () => openUpgradeTelegram({
       usePrior: action === "rollback" || action === "restore-backup",

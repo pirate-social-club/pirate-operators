@@ -109,7 +109,8 @@ const PUBLIC_PATHS = new Set([
   "/api/public/dance/verdicts",
 ]);
 const PUBLIC_RESOURCES = [
-  /^\/api\/public\/posts\/0x[0-9a-f]{64}\/(?:audio|proof|artwork)$/,
+  // A song by its link, which may be older than the feed lists, and its files.
+  /^\/api\/public\/posts\/0x[0-9a-f]{64}(?:\/(?:audio|proof|artwork))?$/,
   /^\/api\/public\/study-reference\/0x[0-9a-f]{64}\/0x[0-9a-f]{64}$/,
   /^\/api\/public\/authors(?:\/|$)/,
 ];
