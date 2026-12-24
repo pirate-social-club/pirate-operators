@@ -159,10 +159,18 @@ export function telegramClock(
 }
 
 /** A clock that ran ahead leaves an alarm that rings only when that time comes.
+ * An old store can have a bot and no alarm at all.
  * The site's minute job calls this once the chain has confirmed the clock. */
-export async function wakeTelegramCleanup(storage: TelegramAlarmStorage) {
+export async function wakeTelegramCleanup(
+  storage: Pick<DurableObjectStorage, "sql" | "transactionSync"> &
+    TelegramAlarmStorage,
+) {
   const at = await storage.getAlarm();
-  if (at !== null && at > Date.now() + DAY_MS)
+  if (
+    at === null
+      ? new TelegramSqlJournal(storage).entries("bot:", 1).length
+      : at > Date.now() + DAY_MS
+  )
     await telegramAlarmScheduler(storage)(Date.now());
 }
 

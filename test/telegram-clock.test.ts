@@ -70,7 +70,7 @@ async function fixture(t: TestContext, chain?: () => Promise<unknown>) {
     dropObject: () => void (object = begin()),
     /** One tick of the site. What else fails in it is not asked. */
     minute: () => communityScheduled(site.application.env).catch(() => undefined),
-    setAlarm: (at: number) => void (next = at),
+    setAlarm: (at: number | null) => void (next = at),
     /** Rings the stored alarm if its time has come, as the server would. */
     async ringDue() {
       if (next === null || next > Date.now()) return false;
@@ -133,6 +133,21 @@ test("dates that an older version stored under a fast clock are brought back too
   await site.minute();
   assert.equal(await site.ringDue(), true);
   assert.equal(site.kept(), LESSONS - 20);
+});
+
+test("the minute job wakes a bot that has no alarm, and none where no bot ever was", { timeout: 300_000 }, async (t) => {
+  const site = await fixture(t);
+  await site.chainAt(31);
+  site.serverAt(31);
+  site.setAlarm(null);
+  await site.minute();
+  assert.equal(await site.ringDue(), true);
+  assert.equal(site.kept(), LESSONS - 20);
+
+  site.f.database.exec("DELETE FROM telegram_journal");
+  site.setAlarm(null);
+  await site.minute();
+  assert.equal(await site.ringDue(), false);
 });
 
 test("a chain that is out is asked once in five minutes, whatever rings", { timeout: 300_000 }, async (t) => {
