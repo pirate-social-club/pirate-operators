@@ -122,7 +122,7 @@ export function RewardsHome(props: RewardsHomeProps) {
       </Match>
       <Match when={props.state === "failed"}>
         <ErrorState
-          page
+          page="whole"
           error
           tone="failed"
           title="Couldn’t load rewards"
@@ -130,7 +130,7 @@ export function RewardsHome(props: RewardsHomeProps) {
         />
       </Match>
       <Match when={!toDo() && !props.songs.length}>
-        <ErrorState page tone="calm" title="No rewards yet" />
+        <ErrorState page="whole" tone="calm" title="No rewards yet" />
       </Match>
       <Match when={true}>
         <div class="flex items-center justify-between gap-4">

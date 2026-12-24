@@ -1062,9 +1062,6 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     const state = host();
     return state.phase === "interrupted" && state.ending;
   };
-  const watchUntil = (at: number) => new Date(at).toLocaleString([], {
-    day: "numeric", month: "short", hour: "2-digit", minute: "2-digit",
-  });
   return (
     <>
       <Switch fallback={
@@ -1098,37 +1095,39 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
               <Switch>
                 <Match when={state().replay === "saved"}>
                   <LiveEnding
-                    action="View post"
+                    action={words.viewPost}
                     href={postHref(state().broadcast)}
-                    line={`Watch the replay until ${watchUntil(state().broadcast.replayUntilMs)}.` +
-                      (state().incomplete ? " The end of the recording may be incomplete." : "")}
+                    line={words.replayStays + (state().incomplete ? ` ${words.replayIncomplete}` : "")}
                     onClose={props.onClose}
                     phase={phase()}
                     phone={phone()}
-                    title="Live ended"
+                    title={words.ended}
+                    locale={locale}
                     tone="done"
                   />
                 </Match>
                 <Match when={state().replay === "none"}>
                   <LiveEnding
-                    action={props.initialSetup ? "Start again" : "Close"}
-                    line={"No replay was saved." + (props.initialSetup ? " You can use your storage again." : "")}
+                    action={props.initialSetup ? words.startAgain : words.close}
+                    line={words.noReplay + (props.initialSetup ? ` ${words.storageAgain}` : "")}
                     onAction={props.initialSetup ? startAgain : props.onClose}
                     onClose={props.onClose}
                     phase={phase()}
                     phone={phone()}
-                    title="Live ended"
+                    title={words.ended}
+                    locale={locale}
                   />
                 </Match>
                 <Match when={state().replay === "unknown"}>
                   <LiveEnding
-                    action="Check again"
-                    line="Couldn’t check the replay."
+                    action={words.checkAgain}
+                    line={words.replayUnchecked}
                     onAction={() => void checkReplay(state().broadcast.id)}
                     onClose={props.onClose}
                     phase={phase()}
                     phone={phone()}
-                    title="Live ended"
+                    title={words.ended}
+                    locale={locale}
                   />
                 </Match>
               </Switch>

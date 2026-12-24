@@ -1209,12 +1209,12 @@ const ending = (host: HTMLElement) => ({
   post: host.querySelector("[data-live-ended] a")?.getAttribute("href") ?? null,
 });
 
-test("a confirmed replay is the only ending with a success mark, a date and the post", async () => {
+test("a confirmed replay is the only ending with a success mark, its time and the post", async () => {
   const ui = await mountMobileLive({ endBroadcast: async () => swarmEnd({ finalConfirmedAtMs: 3_000 }) });
   await ui.end();
   await advance();
   expect(ending(ui.host)).toMatchObject({ success: true, post: sampleBroadcast.postPath });
-  expect(ending(ui.host).text).toMatch(/Watch the replay until .*5/);
+  expect(ending(ui.host).text).toContain("The replay stays for 3 days.");
 });
 
 test("a stream that was never published ends without a replay or a post", async () => {

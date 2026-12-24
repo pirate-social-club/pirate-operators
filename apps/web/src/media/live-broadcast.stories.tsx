@@ -1,5 +1,6 @@
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
 import { expect, userEvent, waitFor, within } from "storybook/test";
+import { inArabic } from "../../test/story-language.ts";
 import { Toaster } from "../design-system.ts";
 import { TransactionLink } from "./live-storage-payment.tsx";
 import { LiveBroadcastFlow, type LiveBroadcastPorts } from "./live-broadcast.tsx";
@@ -257,6 +258,7 @@ export const MobileEnded: Story = {
     const canvas = await goLive(canvasElement);
     await endLive(canvas);
     await canvas.findByText("Live ended");
+    await expect(canvas.getByText("The replay stays for 3 days.")).toBeVisible();
   },
 };
 export const DesktopEnded: Story = {
@@ -266,6 +268,26 @@ export const DesktopEnded: Story = {
     const canvas = await goLive(canvasElement);
     await endLive(canvas);
     await canvas.findByText("Live ended");
+    await expect(canvas.getByText("The replay stays for 3 days.")).toBeVisible();
+  },
+};
+
+export const EndedArabic: Story = {
+  name: "Live ended, Arabic", globals: { viewport: { value: "livePhone" } },
+  beforeEach: inArabic,
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.type(await canvas.findByLabelText("عنوان البث"), "ليلة الموسيقى");
+    await userEvent.click(canvas.getByRole("button", { name: "متابعة" }));
+    const start = await canvas.findByRole("button", { name: "بدء البث" });
+    await waitFor(() => expect(start).toBeEnabled());
+    await userEvent.click(start);
+    await userEvent.click(await canvas.findByRole("button", { name: "إنهاء البث" }));
+    const dialog = within(await within(document.body).findByRole("dialog", { name: "هل تريد إنهاء البث؟" }));
+    await userEvent.click(dialog.getByRole("button", { name: "إنهاء البث" }));
+    await canvas.findByRole("heading", { name: "انتهى البث" });
+    await expect(canvas.getByText("تبقى إعادة البث متاحة لمدة 3 أيام.")).toBeVisible();
+    await expect(canvas.getByRole("link", { name: "عرض المنشور" })).toBeVisible();
   },
 };
 

@@ -478,17 +478,14 @@ function Sheet(props: {
         class="flex w-full flex-col gap-5 px-5 pb-6 pt-4 md:max-w-[480px] md:p-6"
       >
         <div aria-hidden="true" class="mx-auto h-1 w-12 shrink-0 rounded-full bg-muted md:hidden" />
-        <Show when={props.mark}>
-          {(mark) => (
-            <div class="mx-auto">
-              <StatusGlyph kind={mark()} size="page" />
-            </div>
-          )}
-        </Show>
-        <ModalHeader class="gap-1.5 pe-0 text-center md:px-8">
-          <ModalTitle>{props.title}</ModalTitle>
-          <ModalDescription>{props.line}</ModalDescription>
-        </ModalHeader>
+        {/* With a mark, the room of a state of the human check (human-check.tsx). */}
+        <div class={props.mark ? "flex min-h-44 flex-col items-center justify-center gap-4" : "contents"}>
+          <Show when={props.mark}>{(mark) => <StatusGlyph kind={mark()} size="page" />}</Show>
+          <ModalHeader class="gap-1.5 space-y-0 pe-0 text-center md:px-8">
+            <ModalTitle>{props.title}</ModalTitle>
+            <ModalDescription>{props.line}</ModalDescription>
+          </ModalHeader>
+        </div>
         <div class="flex w-full flex-col gap-2">{props.children}</div>
       </ModalContent>
     </Modal>
