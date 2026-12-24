@@ -1,0 +1,42 @@
+name: probe-practice-speed
+permissions:
+  contents: read
+jobs:
+  entry:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+        ref: b846d48e44b23d4f66b3e1f3b5826fa304b9618a
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '24'
+        cache: npm
+        cache-dependency-path: 'package-lock.json
+
+          apps/web/package-lock.json
+
+          apps/community-wizard/package-lock.json
+
+          '
+    - run: 'npm ci --ignore-scripts
+
+        npm ci --ignore-scripts --prefix apps/web
+
+        '
+    - run: harness/ci/install-ci-deps.sh apt --profile playwright-chromium --app-dir apps/web --cache-dir "$RUNNER_TEMP/pw-apt"
+    - run: harness/ci/install-ci-deps.sh playwright-browser --app-dir apps/web
+    - working-directory: apps/web
+      run: 'npx tsc --noEmit -p tsconfig.json
+
+        npm run test:e2e:owner-ui
+
+        '
+    - if: failure()
+      run: find .local/owner-ui-browser-20261111/results -name error-context.md | head -1 | xargs -r cat | head -120
+on:
+  push:
+    branches:
+    - probe/practice-speed-*-20261224
