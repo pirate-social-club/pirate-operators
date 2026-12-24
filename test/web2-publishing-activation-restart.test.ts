@@ -1980,7 +1980,7 @@ for (const scenario of [3, 4, "recovery", "launch", "unreported"] as const) test
         assert.equal(await app.chain.rpc("evm_revert", [beforeApproval]), true);
         const { service: waiting } = await h.openService(wizard);
         const codes: unknown[] = [];
-        await waitForFreshWeb2ServiceResume(() => waiting.resumeOriginal(), {
+        await waitForFreshWeb2ServiceResume(async () => { await waiting.resumeOriginal(); }, {
           pollIntervalMs: 10, maxWaitMs: 60_000,
           onWait: ({ error }) => { codes.push((error as CommunityError).code); },
           sleep: async () => { if (codes.length === 1) for (const raw of sent) {
