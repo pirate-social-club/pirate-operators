@@ -44,7 +44,7 @@ test("a posted song shows and plays while its catalogue entry is open, and nothi
     return ids;
   };
   const status = async (resource: string) =>
-    (await app.call(`/api/public/posts/${intent.postId}/${resource}`)).status;
+    (await app.call(`/api/public/posts/${intent.postId}${resource && `/${resource}`}`)).status;
   const builtOn = () => publicSongs(db, configuration, reads);
 
   // Up to the signed post, which is sent and not mined yet.
@@ -62,7 +62,8 @@ test("a posted song shows and plays while its catalogue entry is open, and nothi
 
   const shown = async () => {
     assert.deepEqual(await listed(), [intent.postId]);
-    assert.deepEqual([await status("audio"), await status("proof")], [200, 200]);
+    // The song by its link, its sound and its proof.
+    assert.deepEqual([await status(""), await status("audio"), await status("proof")], [200, 200, 200]);
     assert.deepEqual(await builtOn(), []);
     await assert.rejects(publicSongs(db, configuration, reads, intent.postId), /catalog_pending/);
   };
@@ -87,7 +88,7 @@ test("a posted song shows and plays while its catalogue entry is open, and nothi
     db.prepare("UPDATE publication_jobs SET phase=? WHERE job_id=?").bind(value, jobId).run();
   await phase("failed");
   assert.deepEqual(await listed(), []);
-  assert.equal(await status("audio"), 503);
+  assert.deepEqual([await status(""), await status("audio")], [503, 503]);
   await phase("uncertain");
   await shown();
 

@@ -24,6 +24,10 @@
 //     and says so nowhere. Or its records fill the disk.
 // 18. A disk with discard goes unnoticed, another disk is blamed, or the
 //     warning refuses the upgrade or comes with every look at the space.
+// 19. The clean-up takes the running version, the one before it, or what a way
+//     back or a journal needs; begins before the new version answers; leaves half
+//     a copy that a repeat takes for whole; follows a link; deletes one large
+//     piece at once; or turns a finished upgrade into a failure.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -51,6 +55,12 @@ async function folder(t: TestContext, parent = tmpdir()) {
 
 test("every interruption of the switch ends with a site that runs", { timeout: 300_000 }, async () => {
   const model = join(import.meta.dirname, "fixtures/web2-upgrade-host-model.py");
+  const { stderr } = await run(python, ["-I", "-B", model], { maxBuffer: 64 * 1024 ** 2 });
+  assert.match(stderr, /^Ran [1-9][0-9]* tests[^]*\nOK\n$/m);
+});
+
+test("a finished upgrade deletes only what no way back needs", { timeout: 300_000 }, async () => {
+  const model = join(import.meta.dirname, "fixtures/web2-upgrade-clean-model.py");
   const { stderr } = await run(python, ["-I", "-B", model], { maxBuffer: 64 * 1024 ** 2 });
   assert.match(stderr, /^Ran [1-9][0-9]* tests[^]*\nOK\n$/m);
 });

@@ -168,6 +168,14 @@ export interface MediaRecord extends MediaBinding {
   rendition?: RenditionFacts;
   sealedAt?: number;
   readyAt?: number;
+  /** Its place among those that wait, on a day with too many new videos. One
+   * that was refused at its turn gets a later time, before which it rests. */
+  waitingSince?: number;
+  /** How often it was refused at its turn. Each time it rests longer. */
+  missedTurns?: number;
+  /** When it took one of the day's places in the owner's storage. Given back if
+   * nothing was sent there. */
+  storedAt?: number;
   /** Quick looks already requested for the sent public post. */
   receiptWakes?: number;
   /** Quick looks already requested for pins that were not confirmed yet. */
@@ -228,7 +236,11 @@ export interface MediaQuota {
   perCommunity: number;
   /** Videos one member may post in 24 hours. */
   perAccountDaily?: number;
+  /** Videos this community sends to its owner's storage in 24 hours. */
+  perCommunityDaily?: number;
   bytesPerCommunity: number;
+  /** What the disk can still take. Known, it replaces bytesPerCommunity. */
+  room?: number;
 }
 export interface MediaStatus {
   id: string;
@@ -264,6 +276,8 @@ export interface OwnerVideoPage {
     createdAt: number;
     readyAt: number | null;
     durationMs: number | null;
+    /** Its turn has not come yet, on a day with too many new videos. */
+    waiting?: true;
   }>;
   cursor: string | null;
 }

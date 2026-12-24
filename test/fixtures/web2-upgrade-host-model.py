@@ -23,6 +23,8 @@ LINUX = Path(__file__).resolve().parents[2] / "deploy/linux"
 sys.path.insert(0, str(LINUX / "web2-upgrade-host"))
 import account  # noqa: E402
 import base  # noqa: E402
+import clean  # noqa: E402
+import download  # noqa: E402
 import host  # noqa: E402
 import machine  # noqa: E402
 import owner  # noqa: E402
@@ -200,7 +202,7 @@ class Server:
                 self.moving = self.journal = None
             self.effect(action + " ends", finish)
             return True
-        assert self.running.get(AGENT) == "agent-2", "only the new agent can sign"
+        assert self.boot == 2 or self.running.get(AGENT) == "agent-2", "only the new agent can sign"
         assert flags == ("--wait-for-chain-until", "1234567890123"), "the site would stay closed past the signed moment"
         if self.moving:
             return False
@@ -225,7 +227,7 @@ class Server:
 class Owner:
     """Prepares and signs at once."""
     def __init__(self, h, folder): self.h = h
-    def all(self, ask=False): assert self.h.active(WEB)
+    def all(self, ask=False, speech_units=None): assert self.h.active(WEB)
     def rest(self): self.h.done.update(owner=True, plan=PLAN)
 
 
@@ -239,6 +241,7 @@ def command(server, *flags):
 
 def command_into(out, server, *flags):
     with (mock.patch.object(host, "Host", lambda *_: server), mock.patch.object(owner, "Approved", Owner), mock.patch.object(cli.signal, "signal"),
+          mock.patch.object(clean, "clean", lambda *_: True),
           mock.patch("sys.stdout", out), mock.patch("sys.stderr", out)):
         return cli.upgrade(Path("/srv/release"), "0" * 64, set(flags), "site")
 
@@ -246,7 +249,8 @@ def command_into(out, server, *flags):
 def unit(server):
     """What the boot unit starts: the whole program, not only the upgrade."""
     digest, out = "0" * 64, io.StringIO()
-    with (mock.patch.object(host, "Host", lambda *_: server), mock.patch.object(cli.signal, "signal"), mock.patch("os.geteuid", lambda: 0),
+    with (mock.patch.object(host, "Host", lambda *_: server), mock.patch.object(cli.signal, "signal"),
+          mock.patch.object(cli, "armed", lambda _: server.armed), mock.patch("os.geteuid", lambda: 0),
           mock.patch("os.umask"), mock.patch.object(cli, "__file__", str(cli.LIBRARY.resolve() / digest / cli.NAME)),
           mock.patch.object(cli, "LIBRARY", cli.LIBRARY.resolve()), mock.patch("sys.stdout", out), mock.patch("sys.stderr", out)):
         code = cli.main(["/srv/release", digest, "--continue", "--site", "site"])
@@ -333,8 +337,8 @@ class Upgrade(unittest.TestCase):
                         nobody(s)
                     self.ends(s, 1)
 
-    def test_a_key_agent_whose_time_ends_during_a_power_cut_gives_the_old_version_back(self):
-        """The new agent ran, and the cut leaves its lock. After it, it never starts again."""
+    def test_a_key_agent_that_never_starts_again_after_a_power_cut_gives_the_old_version_back(self):
+        """The new agent ran, and the cut leaves its lock."""
         for phases, fails in ((BEFORE, None), (ROTATED, None), (BEFORE, "created")):
             whole, locks = Server(phases, fails, bool(fails)), 0
             command(whole)
@@ -351,6 +355,24 @@ class Upgrade(unittest.TestCase):
                     nobody(s)
                     self.ends(s, 1)
             self.assertGreater(locks, 5)
+
+    def test_a_cut_after_completion_needs_no_key_agent_to_remove_the_journal(self):
+        """The site still needs its agent. Once that starts, one repeat is enough."""
+        whole = Server()
+        command(whole)
+        first = whole.trace.index("phase completed") + 1
+        for number in range(first, whole.trace.index("save forward") + 2):
+            with self.subTest(cut=whole.trace[number - 1]):
+                s = Server(cut=number, after=True)
+                with self.assertRaises(Cut):
+                    command(s)
+                s.cut = None
+                s.broken.add("agent-2")
+                s.restart()
+                self.assertEqual((command(s), s.stage(), s.journal, s.armed), (5, "forward", None, True))
+                s.broken.clear()
+                self.assertEqual(command(s), 0)
+                self.ends(s, 2)
 
     def test_a_completed_upgrade_with_its_journal_is_not_done(self):
         """The service refuses to start over the journal, and `done` ends every repeat."""
@@ -627,7 +649,8 @@ class Upgrade(unittest.TestCase):
             with self.subTest(after=whole.trace[number - 1]):
                 s = Pressed()
                 s.press = number
-                with mock.patch.object(host, "Host", lambda *_: s), mock.patch.object(owner, "Approved", Owner):
+                with (mock.patch.object(host, "Host", lambda *_: s), mock.patch.object(owner, "Approved", Owner),
+                      mock.patch.object(clean, "clean", lambda *_: True)):
                     code, said = self.pressed(lambda: cli.upgrade(Path("/srv/release"), "0" * 64, set(), "site"))
                 self.assertEqual((code, [row["status"] for row in said]), (0, ["upgrade_goes_on"]))
                 self.ends(s, 2)
@@ -685,6 +708,33 @@ class Upgrade(unittest.TestCase):
             self.assertLess(sum(p.stat().st_size for p in h.state.glob("receipts*")), 3 * 4096)
             self.assertEqual(json.loads((h.state / "receipts.jsonl").read_text().splitlines()[-1])["exit"], 0)
 
+    def test_the_clean_up_comes_only_after_an_answer_and_never_changes_the_result(self):
+        for options, answers, code, cleaned in (({}, True, 0, 1), ({}, False, 5, 0), ({"fail_at": "created", "always": True}, True, 4, 0)):
+            with self.subTest(code=code):
+                s, seen = Server(**options), []
+                def tidy(h):
+                    seen.append((h.stage(), h.armed))
+                    os.kill(os.getpid(), signal.SIGINT)  # Now Ctrl-C may end the command.
+                with (mock.patch.object(host, "Host", lambda *_: s), mock.patch.object(owner, "Approved", Owner), mock.patch.object(clean, "clean", tidy),
+                      mock.patch.object(Server, "site_answers", lambda s: answers and WEB in s.running)):
+                    self.assertEqual(self.pressed(lambda: cli.upgrade(Path("/srv/release"), "0" * 64, set(), "site"))[0], code)
+                self.assertEqual(seen, [("done", False)] * cleaned)
+
+    def test_a_second_ctrl_c_after_a_finished_upgrade_changes_no_answer(self):
+        def press(*_, **__):
+            os.kill(os.getpid(), signal.SIGINT)
+        real = base.say
+        def say(**row):
+            if row.get("status") == "clean_up_stopped":
+                press()  # While the first one is being answered.
+            real(**row)
+        for tidy in (press, lambda _: True):
+            s = Server()
+            with (mock.patch.object(host, "Host", lambda *_: s), mock.patch.object(owner, "Approved", Owner), mock.patch.object(clean, "clean", tidy),
+                  mock.patch.object(base, "say", say), mock.patch.object(Server, "unlock", press)):
+                self.assertEqual(self.asked(s, lambda: cli.upgrade(Path("/srv/release"), "0" * 64, set(), "site")), (0, []))
+            self.ends(s, 2)
+
     def test_the_first_run_of_a_release_clears_what_another_one_left(self):
         with tempfile.TemporaryDirectory() as folder:
             gone = subprocess.Popen(["true"])
@@ -736,6 +786,13 @@ class Upgrade(unittest.TestCase):
             clock += 60
             self.assertNotEqual(attempt(), first)
             self.assertEqual(attempt(), h.done["candidate"]["keys"])
+            # Another number of speech units is another plan. A repeat keeps it without naming it.
+            before = attempt()
+            for asked in (900, None):
+                units = copy.speech_units(asked)
+                h.step("candidate", lambda: copy.candidate({}, units))
+                self.assertEqual(h.done["candidate"]["value"]["speechDailyUnits"], 900)
+                self.assertNotEqual(h.done["candidate"]["keys"], before)
 
     def test_a_live_that_began_just_before_the_stop_goes_on(self):
         whole = Server()
@@ -885,6 +942,11 @@ class Upgrade(unittest.TestCase):
                         self.assertEqual((last["status"], s.locked), ("recovery_waits", 0))
                         self.assertIn(f"about {wait} min", last["next"])
                 self.assertEqual(slept, [540, 540])
+        # The switch ends, but the new site does not answer. The unit is gone then.
+        s = self.held()
+        with mock.patch.object(Server, "site_answers", lambda _: False), mock.patch.object(cli.time, "sleep", self.fail):
+            self.assertEqual(unit(s), 5)
+        self.assertEqual((s.stage(), s.armed, json.loads(s.said.splitlines()[-1])["status"]), ("done", False, "recovery_ended"))
         s = self.held(fail_at="created", always=True)
         s.refuse.add("rollback")
         self.assertEqual(command(s), 5)

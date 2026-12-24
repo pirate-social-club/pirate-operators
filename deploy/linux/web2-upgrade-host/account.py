@@ -14,7 +14,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # Isolated Python leaves it out.
-from base import UID, Stop, require, sha256, sync_dir, write  # noqa: E402
+from base import UID, Stop, remove, require, sha256, sync_dir, write  # noqa: E402
 
 
 def private(path):
@@ -135,6 +135,19 @@ def files(args):
             write(path, pinned_chunks(source, args[1]))
     elif action == "forget":
         path.unlink(missing_ok=True)
+    elif action == "list":
+        return json.dumps(sorted(os.listdir(path))).encode()
+    elif action == "remove":
+        return b"removed" if remove(path) else b""
+    elif action in ("retire", "retired"):
+        # Under another name first, so nobody ever finds half a release.
+        gone = path.with_name(".gone-" + path.name)
+        found = remove(gone)
+        if action == "retire" and os.path.lexists(path):
+            os.rename(path, gone)
+            sync_dir(path.parent)
+            found = remove(gone)
+        return b"removed" if found else b""
     elif action == "aside":  # Only a file that is not complete JSON.
         if os.path.lexists(path):
             with regular(path) as f:

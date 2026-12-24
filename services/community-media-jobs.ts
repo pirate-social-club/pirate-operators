@@ -34,7 +34,9 @@ async function pendingPublication(
 ) {
   const { repository } = service.ports;
   if (saved.state !== "publishing") return null;
-  const pinning = code === "video_pin_pending" && !saved.videoPost?.operation;
+  // One that waits for its turn is woken by the sweep when that comes.
+  const pinning = code === "video_pin_pending" && !saved.videoPost?.operation &&
+    saved.waitingSince === undefined;
   const wakes = (pinning ? saved.pinWakes : saved.receiptWakes) ?? 0;
   const delay = (pinning ? PIN_WAKE_SECONDS : RECEIPT_WAKE_SECONDS)[wakes];
   // Otherwise only a transaction that was sent and is still inside its resend

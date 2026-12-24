@@ -1,6 +1,6 @@
 # From a bare server to a working community site
 
-This guide takes one community from an empty Linux server to a public HTTPS site on MegaETH testnet, chain `6343`. Read it from top to bottom. Every command, value and file format for a first installation is on this page, and each operator command runs from an unpacked archive instead of a source checkout. Whether a command has been shown to start that way is stated [near the end](#the-21-operator-commands). Optional features and incidents have their own chapters in the [reference](BARE-SERVER-REFERENCE.md). Release building is in the [builder document](BARE-SERVER-BUILDER.md).
+This guide takes one community from an empty Linux server to a public HTTPS site on MegaETH testnet, chain `6343`. Read it from top to bottom. Every command, value and file format for a first installation is on this page, and each operator command runs from an unpacked archive instead of a source checkout. Whether a command has been shown to start that way is stated [near the end](#the-22-operator-commands). Optional features and incidents have their own chapters in the [reference](BARE-SERVER-REFERENCE.md). Release building is in the [builder document](BARE-SERVER-BUILDER.md).
 
 ## What you receive and from whom
 
@@ -37,7 +37,7 @@ Ask the `release_builder` to confirm these points in writing.
 1. Both archives come from the same commit. `sourceHead` and `sourceTree` are equal in `operator-tools.json` and `release-build-manifest.json`.
 2. The release was built from `0647af563dd4e337c753479025033e070cea4c1a` or a later commit that contains it. Earlier commits lack parts that this guide uses. The [builder document](BARE-SERVER-BUILDER.md#what-the-release-commit-contains) lists them.
 3. The release was built for exactly the activities you want, with Live and Rewards only if you selected them. They cannot be added later. If the release does not exist yet, ask for a date. The recorded build and packing took 12:39 on the builder’s machine, and making the Worker file was not timed.
-4. The operator tools hold the [21 commands](#the-21-operator-commands) listed below, and the start test of that exact archive passed. Ask for its table, `COMMAND-SMOKE.md`.
+4. The operator tools hold the [22 commands](#the-22-operator-commands) listed below, and the start test of that exact archive passed. Ask for its table, `COMMAND-SMOKE.md`.
 
 The `reviewer` accepts these open risks in writing. The command that creates the service keys has created and read back four keys on at least two staging installations. Refusal of a duplicate name has never been tested against the provider, and the command’s own page forbids use for a real installation until a recorded test of that passes. The registration commands completed one staging installation with an earlier release. The committed-lock registration and `observe-inclusion` have completed on a test server. The only command that signs the recognition settings is still labelled rehearsal-only. The three small Cloudflare tokens in step 4 have not been tried live. The setup program has prepared two sites on a test server that already had Docker and other sites, up to the point where the Wizard starts. Both then went live on the test network. Setup has not run on an empty server. If any of these is not acceptable, stop here.
 
@@ -70,10 +70,10 @@ The `reviewer` accepts these open risks in writing. The command that creates the
 | Feed signing name, posting period | Short lowercase names, for example `feed` and `open` | Operator |
 | Worker addresses | `https://<publishing prefix>.<account subdomain>.workers.dev` and `https://<publishing prefix>-recognition.<account subdomain>.workers.dev`. Known before deployment, because the prefix fixes them | Operator |
 | Publishing terms | Songs, pins, bytes, recognition requests, post fee, dates, moderation cap and quotas. Step 5 has an example | Owner, reviewer |
-| Speech allowance | For example `80` units a day, `30` of them kept for Study and `5` for Telegram trials | Operator |
+| Speech allowance | For example `400` units a day, `130` of them kept for Study and `30` for Telegram trials | Operator |
 | Dance texts | Rules, judging text, consent text and publicity text. Step 5 has a sample | Owner |
 
-The server needs Ubuntu 24.04 on x86-64, systemd, a public IPv4 address, administrator rights through SSH and nothing on ports 80 and 443. Before it changes anything, the setup program prints the free and required space of each filesystem that it will use, and stops if one is short. If they are all one filesystem, it asks for about three times the size of the shipment plus 2 GB, which is about 6 GB free for a 1.3 GB shipment. That is counted after the shipment has been copied to the server, so with the copy plan about 7.4 GB. Leave another 4 GB for members’ videos, which setup does not check: uploads and the copies that a server keeps for 30 days may take that much before the site refuses new ones. If space is short, setup stops with `disk_space_insufficient`, names each filesystem and has started no step. Processor count and memory have not been measured, so there is no tested minimum. The operator machine is a second Linux x86-64 computer.
+The server needs Ubuntu 24.04 on x86-64, systemd, a public IPv4 address, administrator rights through SSH and nothing on ports 80 and 443. Before it changes anything, the setup program prints the free and required space of each filesystem that it will use, and stops if one is short. If they are all one filesystem, it asks for about three times the size of the shipment plus 6 GB, which is about 10 GB free for a 1.3 GB shipment. That is counted after the shipment has been copied to the server, so with the copy plan about 12 GB. Give a community a disk of 20 GB or more. Members’ videos may use all of it except the last 2 GB, which stay free for the site and its upgrades. The server keeps an ordinary video for 30 days after it was posted, and a dance that others can learn for good. When the disk is that full, the site goes on and only refuses new videos and dance recordings: the member reads that there is no room, and the owner sees it under Notifications until there is room again. A larger disk ends it. If space is short, setup stops with `disk_space_insufficient`, names each filesystem and has started no step. Processor count and memory have not been measured, so there is no tested minimum. The operator machine is a second Linux x86-64 computer.
 
 You need no external name reader and no mirror file. Those belong to sites with a name outside public DNS.
 
@@ -130,7 +130,7 @@ const install = await read(); await install.verify(); console.log(install.proven
 
 It must print `owned-committed-lock`. An earlier form of this check accepted only one existing workstation. That limit is gone with this archive.
 
-The archive has 21 operator commands. The [list near the end](#the-21-operator-commands) shows where each is used and has a check that all are present. Run it now.
+The archive has 22 operator commands. The [list near the end](#the-22-operator-commands) shows where each is used and has a check that all are present. Run it now.
 
 Run every later operator command from this folder. In a new shell, repeat the `cd`, `export PATH` and `umask` lines, and set again every value you use, such as `RPC` and `DIRECTORY` from step 2. Some commands refuse any environment variable they do not expect, so define this Bash function in each shell. `OPERATOR_PROFILE` is the signed-in Infisical profile.
 
@@ -874,11 +874,13 @@ curl --fail --silent --show-error "$SIGNING_ORIGIN/operator-signing/manifest.jso
 
 Do not copy the published value without the independent one, because then the check compares the site with itself.
 
-`speechAdmission.perAccountDailyUnits` is the most speech units one member may use in a UTC day, from 1 to `dailyUnits`. Leave it out for no member limit. Decide before the first signing, because an upgrade refuses any change to `speechAdmission`. Only this field reaches the signed host policy. The Wizard's learning settings have a field with the same name, but they make a plan for review with its own shape (`speechDailyUnits`, `websiteReservedUnits`, `telegramDailyUnits`), and nothing copies it to a host.
+`speechAdmission.perAccountDailyUnits` is the most speech units one member may use in a UTC day, from 1 to `dailyUnits`. Leave it out for no member limit. Decide before the first signing, because an upgrade refuses any change to `speechAdmission`. Only the total for all members together can be raised later, with [`community-upgrade --speech-units`](self-hosting/upgrade.md#raise-the-speech-units). Only this field reaches the signed host policy. The Wizard's learning settings have a field with the same name, but they make a plan for review with its own shape (`speechDailyUnits`, `websiteReservedUnits`, `telegramDailyUnits`), and nothing copies it to a host.
+
+One unit is one recording in Study or on Telegram, one connection of a Karaoke take to the speech service, which counts again if the line drops, or one song prepared for Karaoke. With songs of up to 4 minutes, the 400 units of the example cost at most about 4.50 dollars a day at the public ElevenLabs prices of December 2026 ($0.20 an hour for recordings, $0.22 for live Karaoke). Karaoke costs by the length of the song: with 10-minute songs a full day costs about 10 dollars, and with hour-long songs far more, about 60. To raise the 400 later, upgrade with [`--speech-units`](self-hosting/upgrade.md#raise-the-speech-units). When the units are used up, members read that practice is used up today and can go on after midnight UTC.
 
 Setup refuses a misspelt field or an impossible value in `speechAdmission` with `host_setup_speech_admission_invalid`, before anything is signed.
 
-`telegramTrialUnits` is the most units that all Telegram guests together may use in a UTC day. Guests have no community account, so `perAccountDailyUnits` does not cover them. One guest can use up to 30 units a day, or `telegramTrialUnits` if that is lower. A member who also practises as a guest can use that much on top of the member limit. Set `0` to close trials. To offer more trials than the example does, 20 is a suggested starting value, not 200.
+`telegramTrialUnits` is the most units that all Telegram guests together may use in a UTC day. Guests have no community account, so `perAccountDailyUnits` does not cover them. One guest can use up to 30 units a day, or `telegramTrialUnits` if that is lower. A member who also practises as a guest can use that much on top of the member limit. Set `0` to close trials. The example allows 30.
 
 ```json
 {
@@ -909,8 +911,8 @@ Setup refuses a misspelt field or an impossible value in `speechAdmission` with 
     "contract": "<Learning address from launch-contracts-result.json>",
     "paymentToken": "<Karaoke test token>",
     "speechAdmission": {
-      "keyGeneration": "gen-1", "dailyUnits": 80, "websiteStudyReservedUnits": 30, "telegramTrialUnits": 5,
-      "perAccountDailyUnits": 20
+      "keyGeneration": "gen-1", "dailyUnits": 400, "websiteStudyReservedUnits": 130, "telegramTrialUnits": 30,
+      "perAccountDailyUnits": 40
     }
   },
   "dance": {
@@ -1852,9 +1854,9 @@ When a reply is lost, keep the original operation and look up its state. Do not 
 | `web2_service_home_mismatch` | `HOME` differs from the signed value. Correct the unit, not the policy |
 | A setup command stops with a code that is not on this page | Nothing was approved by that. Give the code and the last step’s name to the reviewer |
 
-## The 21 operator commands
+## The 22 operator commands
 
-All 21 start from the unpacked archive without a source checkout, Git or an installed Node. The start test packed a real archive with a plain `npm ci` and the pinned Node `24.18.1`, unpacked it into a new empty folder and started each command there without arguments. The sandbox had no network, an empty home folder and no checkout, and `git` was masked. None failed. The table shows the code with which each command refused to go on, which is the expected answer without arguments.
+The first 21 start from the unpacked archive without a source checkout, Git or an installed Node. The start test packed a real archive with a plain `npm ci` and the pinned Node `24.18.1`, unpacked it into a new empty folder and started each command there without arguments. The sandbox had no network, an empty home folder and no checkout, and `git` was masked. None failed. `community-copy.ts` came later and has not been through this test. The table shows the code with which each command refused to go on, which is the expected answer without arguments.
 
 A clean start proves that the modules it loads are in the archive. It does not prove that a command finishes its work. Only `launch-digest.ts record` and `managed-install-cli.ts --action prebundle` ran to a successful end. The other 19 were tested only to that first refusal, and no command met a live service. The same test also loaded the modules of the guide’s inline scripts and `viem`, bundled the three Workers with the packed `esbuild`, and got `owned-committed-lock` from the package check.
 
@@ -1883,6 +1885,7 @@ The tested archive was a test build from commit `9c534f86d04192654be553d504ccb68
 | 10, approval 4 | `launch-approval4.ts` |  | Yes | `launch_arguments_invalid` |
 | Repair of a stalled song | `recognition-recovery-cli.ts` | `managed-machine.ts` starts it | Yes | `recognition_recovery_arguments_required` |
 | 9 and 10, optional | `launch-managed-login.ts` | Requires the separate login project and an approved publishing prefix | Yes | `managed_login_arguments_refused` |
+| After setup, every day | `community-copy.ts` | [Keep a copy away from the server](self-hosting/community-copy.md) | Not tested | `copy_arguments_invalid` expected |
 
 `operator-signing-helper-cli.ts` is not in the archive, and no step here needs it. It deploys a signing site. The operator of that site runs it from a source checkout, because it needs the `alchemy` program and a retained dependency folder. That folder exists in the home of one workstation only, and a checkout alone does not replace it. You receive the site’s address and `closureSha256` from them. [Its own page](self-hosting/operator-signing-helper-cli.md) has the steps.
 
@@ -1892,7 +1895,7 @@ for NAME in launch-contracts megaeth/deploy-community-activation create-install-
   launch-terms enrollment-origin-cli launch-registration-export launch-key-custody \
   managed-registration-cli launch-recognition-check managed-recognition-signer-cli managed-install-cli \
   launch-deploy managed-machine launch-approval4 recognition-recovery-cli \
-  launch-managed-login
+  launch-managed-login community-copy
 do test -f "harness/$NAME.ts" || echo "missing $NAME"; done
 ```
 
