@@ -59,41 +59,37 @@ export async function syncPublicSongs(
       ? await ports.configurationHistory()
       : [config]),
   ];
-  const sync = async () => {
-    let indexProfile = ports.profile;
-    if (ports.registrationBlock) {
-      // Matches packages/community/post-index.ts scanKey ([6343, profile.address]).
-      const existingCursor = await db
-        .prepare(
-          "SELECT next_block FROM chain_scan_state WHERE chain_id=? AND contract_address=?",
-        )
-        .bind(6343, ports.profile.address)
-        .first<{ next_block: string }>();
-      if (!existingCursor) {
-        let anchor: bigint | undefined;
-        try {
-          anchor = await ports.registrationBlock();
-        } catch (error) {
-          // Protocol, integrity, and unclassified errors fail closed; only
-          // positively identified availability or scan-budget failures fall back
-          // to scanning from the unclamped Posts deployment block.
-          if (!isRegistrationAnchorFallbackAllowed(error)) throw error;
-        }
-        indexProfile = postsIndexProfile(ports.profile, anchor);
+  let indexProfile = ports.profile;
+  if (ports.registrationBlock) {
+    // Matches packages/community/post-index.ts scanKey ([6343, profile.address]);
+    // post-index.ts is kept untouched to preserve managed Worker bundle pins.
+    const existingCursor = await db
+      .prepare(
+        "SELECT next_block FROM chain_scan_state WHERE chain_id=? AND contract_address=?",
+      )
+      .bind(6343, ports.profile.address)
+      .first<{ next_block: string }>();
+    if (!existingCursor) {
+      let anchor: bigint | undefined;
+      try {
+        anchor = await ports.registrationBlock();
+      } catch (error) {
+        // Protocol, integrity, and unclassified errors fail closed; only
+        // positively identified availability or scan-budget failures fall back
+        // to scanning from the unclamped Posts deployment block.
+        if (!isRegistrationAnchorFallbackAllowed(error)) throw error;
       }
+      indexProfile = postsIndexProfile(ports.profile, anchor);
     }
-    return syncPublicPosts(
-      db,
-      ports.client,
-      indexProfile,
-      history,
-      config,
-      ports.transport,
-    );
-  };
-  let scan = await sync();
-  // No saved place was still on the chain: read again from the registration.
-  if (scan.restarted) scan = await sync();
+  }
+  const scan = await syncPublicPosts(
+    db,
+    ports.client,
+    indexProfile,
+    history,
+    config,
+    ports.transport,
+  );
   insist(scan.caughtUp, "public_index_catching_up", 503);
   return { history, head: scan.head };
 }

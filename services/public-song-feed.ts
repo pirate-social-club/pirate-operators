@@ -1,4 +1,3 @@
-import { CommunityError } from "../packages/community/common.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import { songArtworkUrl } from "../packages/community/song-artwork.ts";
 import type { VideoHead } from "../packages/community-media/video-post.ts";
@@ -14,11 +13,7 @@ export const createPublicResults = (
 ) =>
   new PublicResultStore({
     now,
-    // An index that is still reading has refused nothing either. What was proved
-    // before is served for its 90 s, unless a song row changes meanwhile.
-    unreachable: (error) =>
-      chainUnreachable(error) ||
-      (error instanceof CommunityError && error.code === "public_index_catching_up"),
+    unreachable: chainUnreachable,
     // Page sizes share their places: a caller chooses the size freely.
     places: { playback: 8, clips: 2, authorclips: 2 },
     ...(wait ? { wait } : {}),
