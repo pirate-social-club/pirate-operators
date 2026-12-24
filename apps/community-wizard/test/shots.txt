@@ -1,0 +1,17 @@
+wizard-screens-handshake-name--live-handshake-running wide
+wizard-screens-handshake-name--live-handshake-running phone
+wizard-screens-handshake-name--live-handshake-not-running wide
+wizard-screens-handshake-name--live-handshake-not-running phone
+wizard-screens-handshake-name--live-handshake-not-running wide rtl
+wizard-screens-handshake-name--records wide
+wizard-screens-handshake-name--records-long-name wide
+wizard-screens-ens-name--live-ens wide
+wizard-screens-ens-name--live-ens-connected wide
+wizard-screens-ens-name--live-ens-attention wide
+wizard-screens-ens-name--points-elsewhere wide
+wizard-screens-speech--live-speech-declined wide
+wizard-screens-speech--live-speech wide
+wizard-screens-installed-recovery--speech-saved-not-checked wide
+wizard-screens-installed-recovery--speech-key-revoked wide
+wizard-screens-installed-web-2--addresses-handshake-name wide
+wizard-screens-installed-web-2--activate-approve wide
