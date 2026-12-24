@@ -915,9 +915,18 @@ export class CommunitySongController {
       phase: "publish" as const,
       reasonCode: reason,
     };
-    if (job.phase === "published") {
-      const feed = await this.http<CommunityFeed>("/api/feed", {}, signal);
+    // The list takes a posted song before its job has ended. Until it does, a
+    // read of the list that fails changes nothing: the song stays posted.
+    const early = job.phase !== "published" && reason === "publication_posted" &&
+      RUNNING_PHASES.includes(job.phase) ? saved : null;
+    if (job.phase === "published" || early) {
+      const look = <T>(path: string) => {
+        const read = this.http<T>(path, {}, signal);
+        return early ? read.catch(() => null) : read;
+      };
+      const feed = await look<CommunityFeed>("/api/feed");
       this.assertActive();
+      if (!feed) return early!;
       const matches = feed.posts.filter(
         (post) =>
           post.manifest.postId === draft.postId &&
@@ -934,11 +943,12 @@ export class CommunitySongController {
             ...progress,
           }
         );
-      const proof = await this.http<{
+      const proof = await look<{
         schema: string;
         post: { communityId: string; postId: string; authorId: string };
         transactionHash: string;
-      }>(`/api/public/posts/${draft.postId}/proof`, {}, signal);
+      }>(`/api/public/posts/${draft.postId}/proof`);
+      if (!proof) return early!;
       if (
         proof.schema !== "pirate.community-publication-proof/1" ||
         proof.post.communityId !== draft.communityId ||

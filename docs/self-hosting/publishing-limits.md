@@ -13,10 +13,20 @@ Storage is a cost of its own: the pinning provider bills the community for it. W
 | `pinBytes` | 109951162777600 (100 TiB) | The size of its three files, each at most 25 MiB | 1.4 million songs at the largest size | The same. Videos use it too |
 | `recognitionRequests` | 1000000 | 2: its identification, and the check of its own catalog entry | 500000 songs | The song waits and is asked again. The page shows it as still being processed |
 | `postFeeWei` | 10000000000000000000 (10 ETH) | At most 0.00003 ETH is reserved. What the post did not cost is given back | 333333 songs | The song is put on hold with `funding_cap_exhausted`. Videos, and hiding a video, use it too |
-| `quotas.service`, `quotas.community`, recognition effects | 1000000 | 4: look, upload, look, check. Each repeated look is one more | 250000 songs | The song waits and is asked again. A recording that stops here also holds up the songs after it |
+| `quotas.service`, `quotas.community`, recognition effects | 1000000 | 2: upload and check. Repeats and looks at the listing cost nothing | 500000 songs | At the community's own limit the song ends after an hour. At the service's limit it waits, and so do the songs after it |
 | `quotas.service`, `quotas.community`, identifications | 1000000 | 1. It is counted apart from the effects, with the same number | 1000000 songs | The song waits and is asked again |
 
 `requestCap` limits moderation requests, at most 100. Publishing on a new site does not use it.
+
+## Songs in a day
+
+The recognition service has one more limit, which is not part of the terms. It looks up at most 300 new songs of each community in any 24 hours. This bounds what a broken or taken-over site can spend there, whatever its terms and its wallet allow. A song is stored only after that service has found it ready, so the limit holds for the storage of songs too. It does not hold for videos.
+
+A song over the limit waits and goes on by itself when an earlier one is 24 hours old. It does not end, it costs nothing while it waits, and the songs of other communities go on. The page shows it as still being processed. A song counts once, from its first lookup, also if it is not published later. Repeated lookups and checks of the same song do not count again. The same audio posted again counts as a new song.
+
+`dailySongs` in the configuration of the recognition service sets another number, from 1 to 1000000, for every community it serves. It is not saved in the database, so each deployment of the service can raise or lower it. The configuration is signed again for that. A version of the service from before this limit refuses a configuration with `dailySongs`.
+
+## Raising the terms
 
 A larger number cannot be put into signed terms. The limits are fixed for their period, and a new period can begin only after the old one has ended. The recognition quotas are fixed in the database of the recognition service. [What happens when a quota is used up](../deferred/recognition-quota-end.md) describes that case. [Raising signed publishing limits](../deferred/raising-publishing-limits.md) says what exists for this and what is missing.
 

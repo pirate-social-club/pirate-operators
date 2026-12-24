@@ -18,6 +18,8 @@ import { DatabaseSync } from "node:sqlite";
 
 export const COPY_SCHEMA = "pirate.community-copy/1";
 const FRAME = 1024 ** 2, TAG = 16, DIGEST = 32, MAX_LINE = 16 * 1024;
+/** The last file of a copy: what is missing from it and what was left out. */
+export const REPORT = "copy-result.json";
 export const SITE = /^[a-z0-9][a-z0-9-]{0,99}$/;
 
 export interface CopyHeader { schema: typeof COPY_SCHEMA; site: string; createdAt: string; recipient: string; wrappedKey: string }

@@ -7,6 +7,7 @@
  * 4. The check reads some other HOME than the one this process received.
  * 5. A matching HOME, or a host without a signed HOME, is refused.
  * 6. An unsigned HOME is trusted.
+ * 7. A refused start ends with 0, so systemd does not start the unit again.
  *
  * Each case starts the real service entry in its own process and controls the
  * environment that process receives. */
@@ -14,7 +15,8 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { generateKeyPairSync } from "node:crypto";
 import { once } from "node:events";
-import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -41,7 +43,7 @@ function anchor(keyId: string): { trust: TrustAnchor; privateKey: Uint8Array } {
  * stops at release verification. That comes before the control lease. */
 const PAST_HOME_CHECK = /record_issuer_mismatch/;
 
-async function host(t: TestContext, policyBody: unknown, options: { afterSigning?: unknown } = {}) {
+async function host(t: TestContext, policyBody: unknown, options: { afterSigning?: unknown; command?: string[] } = {}) {
   const root = await realpath(await mkdtemp(join(tmpdir(), "web2-home-")));
   t.after(() => rm(root, { recursive: true, force: true }));
   const issuer = anchor("home-issuer"), other = anchor("home-other-issuer");
@@ -62,7 +64,8 @@ async function host(t: TestContext, policyBody: unknown, options: { afterSigning
   }), { mode: 0o600 });
 
   return async (home: string | undefined) => {
-    const child = spawn(process.execPath, [SERVICE, configurationFile], {
+    const [command, ...args] = [...(options.command ?? []), process.execPath, SERVICE, configurationFile];
+    const child = spawn(command!, args, {
       env: { PATH: "/usr/bin:/bin", ...(home === undefined ? {} : { HOME: home }) },
       stdio: ["ignore", "pipe", "pipe"],
     });
@@ -121,4 +124,21 @@ test("an unusable signed boot parent stops the service before pairing without pr
   }
   const changed = await host(t, body("/run/fixture"), { afterSigning: body("/var/lib/fixture") });
   assert.match((await changed(SIGNED_HOME)).stderr, /record_signature_invalid/);
+});
+
+test("a service that cannot open its Docker socket stops with an error", async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "web2-socket-")));
+  const socket = join(root, "s"), server = createServer().listen(socket);
+  t.after(async () => {
+    server.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  await once(server, "listening");
+  await chmod(socket, 0o000);
+  const body = { target: { ...signedTarget(SIGNED_HOME).target, socket } };
+  // Root opens every socket, unless it gives up that right.
+  const command = process.getuid!() === 0 ? ["setpriv", "--bounding-set=-dac_override"] : [];
+  const result = await (await host(t, body, { command }))(SIGNED_HOME);
+  assert.match(result.stderr, /^web2_docker_socket_access_denied: [^\n]*\n$/);
+  assert.deepEqual([result.code, result.stdout], [1, ""]);
 });

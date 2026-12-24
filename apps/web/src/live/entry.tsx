@@ -1711,7 +1711,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   const feedRefreshTimer = setInterval(() => {
     if (walletPage || !boot() || !feed()) return;
     if (
-      opening() || learningRoute() || document.visibilityState === "hidden" ||
+      practiceOpen() || document.visibilityState === "hidden" ||
       !["home", "community", "songs"].includes(view())
     ) {
       feedLeft = true;

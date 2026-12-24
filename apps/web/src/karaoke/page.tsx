@@ -256,10 +256,10 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
       );
   };
 
-  const attemptView = async (): Promise<AttemptView> => {
+  const attemptView = async (opening?: boolean): Promise<AttemptView> => {
     if (!isCurrentOwner()) throw new Error("Karaoke was closed.");
     try {
-      const value = await port.attempt();
+      const value = await port.attempt(opening);
       if (!isCurrentOwner()) throw new Error("Karaoke was closed.");
       return value;
     } catch (error) {
@@ -323,7 +323,7 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
     if (metadata) props.onHistoryTicket?.(metadata);
     learningActions?.({ download: () => downloadHistory(result.ticketId) });
   };
-  function apply(view: AttemptView) {
+  function apply(view: AttemptView, at = performance.now()) {
     if (!isCurrentOwner()) return;
     if (view.state === "open") {
       setResultError(null);
@@ -335,7 +335,7 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
       // Line purchases run on the operator's clock, so a resumed take picks
       // up where the song now is, measured on the server.
       if (view.elapsedMs !== null)
-        setResume({ elapsedMs: view.elapsedMs, at: performance.now() });
+        setResume({ elapsedMs: view.elapsedMs, at });
     } else if (view.state === "finished") {
       setResultError(null);
       setResultPhase(null);
@@ -363,18 +363,21 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
     setResultPhase(null);
     setStartPhase("idle");
     try {
+      // Asked beside the song. The time counts from its own answer.
+      const asked = attemptView(true).then((view) => ({ view, at: performance.now() }));
+      asked.catch(() => {}); // A song that failed is reported first.
       const loaded = await port.song();
       if (!isCurrentOwner()) return;
       if (!loaded.lines.length)
         throw new ShownError("This song does not have scorable lyrics yet.");
       setSong(loaded);
-      const previous = await attemptView();
+      const { view: previous, at } = await asked;
       if (!isCurrentOwner()) return;
       // A new visit offers a new take. Keep the retained history downloadable;
       // only an open take resumes here. Current-run completion still uses apply.
       if (previous.state === "finished")
         retainHistoryDownload(previous.result.body);
-      else apply(previous);
+      else apply(previous, at);
     } catch (error) {
       if (!isCurrentOwner()) return;
       if (isLearningAuthorityLoss(error)) {

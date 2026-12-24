@@ -2109,8 +2109,9 @@ const config :Workerd.Config = (
         const currentRec = await repo.get(mediaId);
         assert.equal(currentRec.state, "queued");
         assert.equal(currentRec.error, undefined);
-        // Wait briefly (in real queue, PersistentQueue waits delaySec) before retrying.
-        await delay(250);
+        // As long as the real queue waits. On a busy machine the other render
+        // alone took 2.5 s.
+        if (attempt < 5) await delay(delaySec * 1_000);
       }
     }
     assert.fail(`take ${mediaId} did not finish within retry bound`);

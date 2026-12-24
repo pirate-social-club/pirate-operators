@@ -612,6 +612,7 @@ export interface CommunityIngressWaitDiagnostic {
     probeTimeoutMs?: number;
     catchUpProbeTimeoutMs?: number;
     slowCheckMs?: number;
+    silentChainLookMs?: number;
   };
 }
 
@@ -650,15 +651,59 @@ export const CAPABILITY_REQUEST_TIMEOUT_MS = 25_000;
  * active after a container restart, allowing multiple slow or warming checks. */
 export const PUBLISHING_CAPABILITY_PROBE_BUDGET_MS = 60_000;
 
-/** Read-only startup wait. No create/start, journal replacement or TLS fallback.
- * Only a not-yet-listening connection, timeout or explicit503 can be retried. */
+/** While the application stays silent, look at the chain this often. */
+const SILENT_CHAIN_LOOK_MS = 60_000;
+
+/** The application does not start while the safe block is too old. The checks
+ * before each question do not read the chain, so a long silence is looked into
+ * here: if that was the reason, the end of the wait says so, and the callers
+ * wait on. Any other answer changes nothing, because nothing is accepted
+ * without the full check after the application's answer. */
 export async function waitForCommunityIngress(
   ingress: PublicIngress,
   expectedCommunityId: string,
-  /** Called before each question, and with true once the application answered. */
-  assertCurrent: (answered: boolean) => Promise<unknown>,
+  /** Called with false before each question. With true it is the full check:
+   * once the application answered, and during a long silence. */
+  assertCurrent: (full: boolean) => Promise<unknown>,
   installation?: CommunityIngressInstallationProbe,
   diagnostic: CommunityIngressWaitDiagnostic = {},
+) {
+  const started = Date.now(), every = diagnostic.waitBudget?.silentChainLookMs ?? SILENT_CHAIN_LOOK_MS;
+  let looked = started, stale: unknown;
+  const look = async () => {
+    try { await assertCurrent(true); }
+    catch (error) { if (isTransientStaleSafeIngressError(error)) stale = error; }
+    looked = Date.now();
+  };
+  let seen: CommunityIngressWaitObservation | undefined;
+  try {
+    return await waitForIngressAnswer(ingress, expectedCommunityId, async (answered) => {
+      if (!answered && Date.now() - looked >= every) await look();
+      await assertCurrent(answered);
+    }, installation, { ...diagnostic, observe: (observation) => { seen = observation; } });
+  } catch (error) {
+    if (seen?.outcome !== "deadline_exceeded" || !(error instanceof Error) ||
+        !["TimeoutError", "AbortError"].includes(error.name)) throw error;
+    if (!stale) await look();
+    if (!stale) throw error;
+    seen.outcome = "waiting_network_confirmation";
+    const waitedMs = Math.max(0, Date.now() - started);
+    const { code } = stale as { code?: unknown };
+    throw createStaleSafeWaitingError({ waitedMs, budgetMs: seen.elapsedMs,
+      ...(typeof code === "string" ? { lastCode: code } : {}) });
+  } finally {
+    if (seen) diagnostic.observe?.(seen);
+  }
+}
+
+/** Read-only startup wait. No create/start, journal replacement or TLS fallback.
+ * Only a not-yet-listening connection, timeout or explicit503 can be retried. */
+async function waitForIngressAnswer(
+  ingress: PublicIngress,
+  expectedCommunityId: string,
+  assertCurrent: (answered: boolean) => Promise<unknown>,
+  installation: CommunityIngressInstallationProbe | undefined,
+  diagnostic: CommunityIngressWaitDiagnostic,
 ) {
   // The first installation must finish native initialization before it can
   // answer a fresh publisher challenge. Registered starts keep the 150 s base

@@ -13,7 +13,7 @@ import {
   approvalUnknown, createStoragePayer, roundedUp, storagePrice, transactionHref, type StoragePayer,
 } from "../media/live-storage-payment.tsx";
 import {
-  CheckoutUnavailable, liveCheckout, networkUnconfirmed, stillSettling, whileSettling, type LiveCheckout,
+  CheckoutUnavailable, diskFull, liveCheckout, networkUnconfirmed, stillSettling, whileSettling, type LiveCheckout,
 } from "./live-checkout.ts";
 import { initialPayment, paymentTransition, paymentView, type PaymentState, type Refusal, youCanLeave } from "./live-payment-state.ts";
 
@@ -479,7 +479,7 @@ export function LivePaymentPage(props: {
   onCleanup(() => lifetime.abort());
   const client = liveCheckout(current, lifetime.signal);
   const handle = route.split("/").at(-1)!;
-  type Reserving = "ready" | "waiting" | "reserved" | "settling" | "unconfirmed" | "failed";
+  type Reserving = "ready" | "waiting" | "reserved" | "settling" | "unconfirmed" | "full" | "failed";
   const [reserving, setReserving] = createSignal<Reserving>("ready");
   const [settling, setSettling] = createSignal(false);
   async function reserve() {
@@ -490,7 +490,7 @@ export function LivePaymentPage(props: {
       current();
       setReserving("reserved");
     } catch (error) {
-      if (!lifetime.signal.aborted) setReserving(networkUnconfirmed(error) ? "unconfirmed" : stillSettling(error) ? "settling" : "failed");
+      if (!lifetime.signal.aborted) setReserving(networkUnconfirmed(error) ? "unconfirmed" : stillSettling(error) ? "settling" : diskFull(error) ? "full" : "failed");
     }
   }
   const screen = (): Screen => {
@@ -506,6 +506,8 @@ export function LivePaymentPage(props: {
       case "settling": return { mark: "recoverable", title: "Couldn’t get the price", detail: "Try again in a few minutes.",
         button: { label: "Try again", press } };
       case "unconfirmed": return { ...unconfirmed, button: { label: "Try again", press } };
+      case "full": return { mark: "recoverable", title: "No room for a live", detail: "Nothing is reserved. Ask the host to make room.",
+        button: { label: "Try again", press } };
       case "failed": return { mark: "uncertain", title: "Couldn’t reserve", detail: "Ask the host before trying again.",
         button: { label: "Try again", press } };
     }

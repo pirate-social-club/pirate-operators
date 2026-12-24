@@ -15,8 +15,9 @@ export interface RecognitionGateAlert {
   /** Null when no song is at the gate. */
   reservationId: string | null;
   /** `waiting`: a song waits for its next lookup without the gate.
-   * `refused`: the service itself ended the song. */
-  status: "automatic" | "resolvable" | "blocked" | "waiting" | "refused";
+   * `refused`: the service itself ended the song.
+   * `file_left`: an ended song's file may still be at the provider. */
+  status: "automatic" | "resolvable" | "blocked" | "waiting" | "refused" | "file_left";
   reason: string;
   heldMs: number;
 }
@@ -25,7 +26,7 @@ export type RecognitionGateAlertSink = (alert: RecognitionGateAlert) => void;
 export const logGateAlert: RecognitionGateAlertSink = alert => { console.error(JSON.stringify(alert)); };
 
 export interface GateEvent {
-  namespace: string; holder: string; kind: "resolved" | "adopted" | "late_answer";
+  namespace: string; holder: string; kind: "resolved" | "adopted" | "late_answer" | "alert";
   reason: string; actorRole: "service" | "operator"; evidenceSha256: string; at: number;
 }
 /** One history row, written only where `condition` holds and only once. */

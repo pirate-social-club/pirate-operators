@@ -41,6 +41,7 @@ import type { PublicReadPorts } from "./community-public.ts";
 import { keccak256, parseAbi, type Hex } from "viem";
 import { withRewardRehearsal } from "../packages/rewards/rehearsal.ts";
 import { MAX_OFFER_RESULT_SOURCES } from "../packages/rewards/offers.ts";
+import { longestResultWindow, MAX_RESULT_BLOCKS } from "../packages/rewards/window.ts";
 
 export interface RewardResultSource {
   schema: "pirate.reward-result-source/1";
@@ -136,7 +137,7 @@ export async function rewardOfferBlocks(
       : null;
   const start = before ? before.number + 1n : from;
   insist(start <= head.number, "reward_window_has_no_confirmed_blocks", 409);
-  insist(head.number - start <= 5000000n, "reward_results_scan_limit", 503);
+  insist(head.number - start <= MAX_RESULT_BLOCKS, "reward_results_scan_limit", 503);
   return { fromBlock: start, head };
 }
 export function resultSource(
@@ -337,6 +338,8 @@ const policyAbi = parseAbi([
 ]);
 /** Longest window whose daily policies are checked one by one. */
 export const MAX_POLICY_PERIODS = 32n;
+/** A window that starts inside a period touches one more than its days. */
+const MAX_POLICY_WINDOW_MS = Number(MAX_POLICY_PERIODS - 1n) * 86_400_000;
 /**
  * A V4 contract can schedule a new policy for a later period. Results under a
  * policy the source does not pin never qualify, so a rotation inside the
@@ -684,6 +687,17 @@ function composeRewardSources(
     }),
     async qualifiers(offer) {
       return (await collect(offer)).entries;
+    },
+    async longestWindow(offer) {
+      const pins = pinnedFor(offer);
+      const starts = pins.map((hash) => {
+        const from = categorical.get(hash)?.fromBlock ?? sources.get(hash)?.fromBlock;
+        insist(from !== undefined, "reward_result_source_unavailable", 503);
+        return BigInt(from);
+      });
+      const readable = await longestResultWindow(reads.client, starts.reduce((a, b) => (a < b ? a : b)));
+      const daily = pins.some((hash) => sources.has(hash) && sourceVersion(sources.get(hash)!) === 4);
+      return daily ? Math.min(readable, MAX_POLICY_WINDOW_MS) : readable;
     },
     ...(categorical.size
       ? {

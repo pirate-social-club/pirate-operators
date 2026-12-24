@@ -149,15 +149,14 @@ for (const [scenario, answer, prior = 0, sameCreator = false, withdraw = false] 
   ["a blank music identifier", { status: { code: 0 }, metadata: { music: [{ acrid: "   " }] } }],
   ["a duplicate across result lists", { status: { code: 0 }, metadata: { music: [{ acrid: "m" }], custom_files: [{ acrid: "m" }] } }],
   ["a blank second identifier", { status: { code: 0 }, metadata: { music: [{ acrid: "m" }, { acrid: "  " }] } }],
-  // Changed: code 2004 now ends its song; every other inconclusive code still waits for an operator.
-  ["an inconclusive response", { status: { code: 3000 } }],
+  // Changed: code 3000 and a video-only result are no longer here. The first is
+  // asked again and the second is no match: see recognition-lookup-recovery.
   ["a private match missing from the active catalog", { status: { code: 0 }, metadata: { custom_files: [{ acrid: "missing" }] } }],
   ["a mixed result without a local recording", mixed],
   ["a mixed result with the same creator", mixed, 1, true],
   ["a partly missing private match", privatePair, 1],
   ["two possible same-creator recordings", privatePair, 2, true],
   ["a private match withdrawn before disposition", mixed, 1, false, true],
-  ["a video-only result", { status: { code: 0 }, metadata: { music: [{ acrid: "excluded", user_defined: { content_type: "video_audio" } }] } }],
 ] as const) test(scenario + " keeps the unresolved original fenced", async () => {
   const { f, song, id, calls, receipts, catalog, charges } = await retainedAnswer(answer, prior, sameCreator);
   try {

@@ -412,6 +412,12 @@ export async function serveCommunity(
       return feedDown
         ? json({ error: "fixture_feed_unavailable" }, 503)
         : json(feed());
+    // One song as the feed shows it. The server says the same 404 for a
+    // withdrawn song as for one that never existed.
+    if (method === "GET" && /^\/api\/public\/posts\/0x[0-9a-f]{64}$/.test(path)) {
+      const found = feed().posts.find((post) => path.endsWith(`/${post.manifest.postId}`));
+      return found ? json(found) : json({ error: "public_song_not_found" }, 404);
+    }
     if (path === "/api/rewards/offers") return json({ offers: [] });
     if (path === "/api/notifications")
       return authenticated

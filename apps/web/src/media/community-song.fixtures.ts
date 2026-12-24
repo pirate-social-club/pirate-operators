@@ -90,7 +90,7 @@ export function service() {
   const requests: string[] = [];
   const faults = new Map<Step, Fault[]>();
   const holds = new Map<Step, Promise<void>>();
-  const state = { phase: "admission", errorCode: null as string | null, hideJob: false, inFeed: true, posted: false };
+  const state = { phase: "admission", errorCode: null as string | null, hideJob: false, inFeed: true, posted: false, listsPosted: false };
   const step = (method: string, path: string): Step | null => {
     if (path === "/api/uploads") return method === "POST" ? "reserve" : "list";
     if (path.endsWith("/audio")) return "audio";
@@ -152,7 +152,8 @@ export function service() {
       });
     }
     // A published song reaches the feed, which is what makes it read as posted.
-    const shown = () => (state.phase === "published" && state.inFeed ? uploads.filter((row) => row.jobId) : []);
+    // With `listsPosted` a posted one does too, as from a server that lists it early.
+    const shown = () => ((state.phase === "published" || (state.posted && state.listsPosted)) && state.inFeed ? uploads.filter((row) => row.jobId) : []);
     const transactionHash = "0x" + "33".repeat(32);
     if (path === "/api/feed")
       return Response.json({

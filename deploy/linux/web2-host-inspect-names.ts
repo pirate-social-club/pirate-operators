@@ -3,6 +3,7 @@
  * service that is running now count. */
 import { readFile, readlink } from "node:fs/promises";
 import type { ProcessIdentity } from "./backend-state.ts";
+import type { AppRecordPhase } from "./web2-app-watch.ts";
 import type { ExplanationItem } from "./web2-host-inspect.ts";
 import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
 import { serviceBootId } from "./web2-service-takeover.ts";
@@ -14,6 +15,8 @@ export interface BootNameRecords {
   /** The ingress processes that this boot recorded. */
   ingress: { process: RecordedProcess; redirectServed: boolean }[];
   names: { phase: NameRecordPhase; sequence: unknown; facts: unknown }[];
+  /** Stops and starts of the application. See web2-app-watch.ts. */
+  app: { phase: AppRecordPhase; sequence: unknown; at: unknown; facts: unknown }[];
 }
 export type RecordedProcess = "present" | "gone" | "unproven";
 const NAME_RECORD_PHASES = ["public-ingress-redirect-disabled", "ens-mirror-disabled", "ens-mirror-enabled"] as const;
