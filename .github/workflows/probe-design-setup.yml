@@ -1,0 +1,79 @@
+name: probe-design-setup
+on:
+  push:
+    branches: ["probe/design-setup-*"]
+permissions:
+  contents: read
+jobs:
+  root:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - &checkout
+        uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - &node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            apps/web/package-lock.json
+            apps/community-wizard/package-lock.json
+      - &foundry
+        uses: foundry-rs/foundry-toolchain@v1
+        with: { version: v1.9.0 }
+      - &install
+        run: |
+          npm ci --ignore-scripts & a=$!
+          npm ci --ignore-scripts --prefix apps/web & b=$!
+          npm ci --ignore-scripts --prefix apps/community-wizard & c=$!
+          wait $a; wait $b; wait $c
+          forge build
+          npm run build --prefix apps/community-wizard
+      - run: npx tsc --noEmit
+      - run: node --require=./harness/ci/miniflare-sync-wait.cjs --test --test-concurrency=2 test/wizard-pairing-session.test.ts test/wizard-pairing-renewal.test.ts test/web2-state-writer-conflicts.test.ts test/wizard-operator-pair-again.test.ts test/wizard-operator-pair-unconfirmed.test.ts test/web2-paired-startup.test.ts test/web2-owner-link.test.ts
+  wizard:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env: { PICTURES: /tmp/pictures-work }
+    steps:
+      - *checkout
+      - *node
+      - *foundry
+      - *install
+      - run: npx playwright install --with-deps chromium
+        working-directory: apps/community-wizard
+      - run: npm run check
+        working-directory: apps/community-wizard
+      - run: npm run test:stories
+        working-directory: apps/community-wizard
+      - if: always()
+        run: |
+          mkdir -p $PICTURES && cp -r apps/community-wizard/dist/storybook $PICTURES/storybook
+          (cd apps/community-wizard && node_modules/.bin/vite build --outDir $PICTURES/new --emptyOutDir)
+          git checkout b82a40c4 -- apps/community-wizard/moss-signing.html
+          (cd apps/community-wizard && node_modules/.bin/vite build --outDir $PICTURES/old --emptyOutDir)
+          node probe-pictures.mjs
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: pictures, path: /tmp/pictures-work/pictures }
+  browser:
+    strategy:
+      fail-fast: false
+      matrix: { shard: [1, 2, 3, 4, 5, 6] }
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - *checkout
+      - *node
+      - *foundry
+      - *install
+      - run: npx playwright install --with-deps chromium
+        working-directory: apps/community-wizard
+      - run: npm run test:browser -- --project=web2 --shard=${{ matrix.shard }}/6 web2-dns web2-community-address web2-speech web2-storage web2-telegram web2-handshake web2-identity web2-next-day web2-pairing-expiry-repair web2-approval-inputs web2-session-storage web2-funded web2.browser web2-wallet-switch web2-host-names web2-signing-gate web2-owner-selection web2-progress
+        working-directory: apps/community-wizard
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: "browser-${{ matrix.shard }}", path: apps/community-wizard/test-results }
