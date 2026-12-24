@@ -1520,9 +1520,11 @@ for (const [screen, viewport] of Object.entries(screens)) {
       const card = page.locator(`[data-community-post="${SONGS[0]!.postId}"]`);
       await expect(card.getByText(artist, { exact: true })).toBeVisible();
       await expect(page.locator(`[data-community-video="${VIDEOS[0]!.id}"]`).getByText(`Harbor Signal - ${artist}`)).toBeVisible();
+      await card.scrollIntoViewIfNeeded();
       await page.screenshot({ path: test.info().outputPath(`community-artist-${screen}.png`) });
       await go(page, "#/songs");
       await expect(page.getByText(artist, { exact: true }).first()).toBeVisible();
+      await page.screenshot({ path: test.info().outputPath(`your-songs-artist-${screen}.png`) });
     });
 
     test("the controller's own community says Owner", async ({ page }) => {

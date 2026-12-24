@@ -50,6 +50,7 @@ interface Release {
   errorCode?: string;
   master: Buffer | null;
   artwork: Buffer | null;
+  artist?: string;
   sealed: boolean;
   stems: Map<
     string,
@@ -292,6 +293,7 @@ export async function serveCommunity(
     ...(release.artwork
       ? { artworkUrl: `/api/public/posts/${release.postId}/artwork` }
       : {}),
+    ...(release.artist ? { artist: release.artist } : {}),
     postUrl: `/#song-${release.postId}`,
     transactionHash: hash("publication:" + release.jobId),
     lyricsText: release.body.lyrics,
@@ -638,7 +640,7 @@ export async function serveCommunity(
       });
     }
     const upload =
-      /^\/api\/uploads\/([^/]+)\/(audio|artwork|seal|stems)(?:\/(instrumental|vocals))?$/.exec(
+      /^\/api\/uploads\/([^/]+)\/(audio|artwork|artist|seal|stems)(?:\/(instrumental|vocals))?$/.exec(
         path,
       );
     if (upload) {
@@ -682,6 +684,13 @@ export async function serveCommunity(
             byteLength: row.artwork.byteLength,
           },
         });
+      }
+      if (upload[2] === "artist") {
+        csrf();
+        expect(method).toBe("PUT");
+        expect(row.sealed).toBe(false);
+        row.artist = request.postDataJSON().artist;
+        return json({ artist: row.artist });
       }
       if (upload[2] === "stems") {
         if (!upload[3]) {
