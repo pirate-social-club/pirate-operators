@@ -15,8 +15,9 @@ export async function hasMediaRoom(room: MediaRoom | undefined, bytes: number) {
   return free === undefined || free >= bytes;
 }
 
-/** `below`: how much of the reserve itself is used up. */
-export interface MediaDisk { bytes: number; below: number }
+/** `below`: how much of the reserve itself is used up. `writerFull`: the Swarm
+ * writer on this server has no room left on its own disk. */
+export interface MediaDisk { bytes: number; below: number; writerFull?: true }
 export const mediaDisk = (free: number): MediaDisk =>
   ({ bytes: Math.max(0, free - DISK_RESERVE), below: Math.max(0, DISK_RESERVE - free) });
 
@@ -31,8 +32,8 @@ export async function readMediaDisk(host: MediaHost, origin: string): Promise<Me
       new Request(origin + MEDIA_ROOM_PATH, { signal: AbortSignal.timeout(2_000) }),
     );
     if (response?.status !== 200) return undefined;
-    const { bytes, below } = (await response.json()) as { bytes?: unknown; below?: unknown };
-    return size(bytes) ? { bytes, below: size(below) ? below : 0 } : undefined;
+    const { bytes, below, writerFull } = (await response.json()) as { bytes?: unknown; below?: unknown; writerFull?: unknown };
+    return size(bytes) ? { bytes, below: size(below) ? below : 0, ...(writerFull === true ? { writerFull } : {}) } : undefined;
   } catch {
     return undefined;
   }

@@ -62,3 +62,61 @@ except m.Stop as stop: print(json.dumps(stop.report))`, program, choices, base, 
     [opened, "203.0.113.5", copySha256, "/tools/release/migration-plan.json"]);
   assert(!(await readdir(base)).includes("opened"));
 });
+
+/** One step of the shipped program, with the answers of the release's checks invented. */
+async function step(t: { after(done: () => Promise<void>): void }, code: string, input: object) {
+  const base = await realpath(await mkdtemp(join(tmpdir(), "setup-return-")));
+  t.after(() => rm(base, { recursive: true, force: true }));
+  const { stdout } = await run("/usr/bin/python3", ["-I", "-B", "-c", `
+import importlib.util, json, sys
+from pathlib import Path
+s = importlib.util.spec_from_file_location("setup", sys.argv[1]); m = importlib.util.module_from_spec(s); s.loader.exec_module(m)
+given = json.loads(sys.argv[3])
+class Checked(m.Setup):
+    def docker_held(self): pass
+    def writers(self): pass
+    def node(self, script, *args, **options):
+        refusals = given["refusals"] if "provisioning" in script else []
+        return 0, json.dumps({"ok": not refusals, "refusals": refusals})
+class Machine(m.Host):
+    setup = keys = library = Path(sys.argv[2])
+s = Checked(Machine(), {"hostname": "a.example", "serverIpv4": "203.0.113.10", "serviceUser": "u", "features": [], "drawingSender": False,
+    "ports": {"front": 1, "inner": 2, "upstream": 3}, **given["choices"]})
+s.host = Path(sys.argv[2])
+try:
+    ${code}
+except m.Stop as stop: print(json.dumps(stop.report))`, program, base, JSON.stringify(input)]);
+  return stdout.trim().split("\n").map((line) => JSON.parse(line));
+}
+const returning = { returning: { copySha256: "a".repeat(64) } };
+
+// Ways to fail: a registered community cannot come back because the service that
+// registered it is gone; nobody is told that it is; a first setup goes on without it;
+// a return goes on without another service, or with a services file that names none.
+test("only a return goes on without the registration service, and says so", async (t) => {
+  const refused = (check: string, status: string) => ({ check, status });
+  const preflight = (choices: object, ...refusals: object[]) => step(t, "print(json.dumps(s.preflight()))", { choices, refusals });
+  const storage = refused("storage_provider", "REFUSE_MISSING_EVIDENCE");
+  for (const status of ["REFUSE_UNREACHABLE", "REFUSE_MISMATCH"]) {
+    const gone = refused("endpoint_reachability", status);
+    const [said, done] = await preflight(returning, storage, gone);
+    assert.deepEqual([said.status, done], ["registration_service_silent", true]);
+    assert.deepEqual(await preflight({}, storage, gone), [{ error: "preflight_refused", refusals: [gone] }]);
+  }
+  const unnamed = refused("endpoint_reachability", "REFUSE_MISSING_EVIDENCE"), signing = refused("signing_helper", "REFUSE_UNREACHABLE");
+  for (const other of [unnamed, signing])
+    assert.deepEqual(await preflight(returning, storage, other), [{ error: "preflight_refused", refusals: [other] }]);
+  assert.deepEqual(await preflight(returning, storage), [true]);
+});
+
+// Ways to fail: what the copy says of raised speech units does not reach the policy; a
+// site without them gets other files than before.
+test("the raised speech units of the copy go into what setup composes", async (t) => {
+  const facts = async (returned: object) => (await step(t, `s.state = s.release = s.run_dir = Path("/x"); s.units, s.name = {}, "n"
+    s.done = {"verify": {"plans": "/p"}, "caddy": "/c", "tools": "/t", "engine": {"daemonId": "d"}, "measure": {"network": "n", "config": {}},
+        "identities": {}, "returned": given["returned"]}
+    print(json.dumps(s.facts()))`, { choices: returning, returned }))[0];
+  const names = { hns: null, ens: null }, speechUnits = { speechDailyUnits: 90, speechMemberDailyUnits: 9 };
+  assert.deepEqual((await facts({ names, speechUnits })).speechUnits, speechUnits);
+  assert(!("speechUnits" in await facts({ names })));
+});

@@ -665,7 +665,7 @@ export function LiveWatchPage(props: {
       <Match when={liveEnded()}>
         <div role="status" {...words} class="pointer-events-auto grid justify-items-center gap-4">
           {endedMark()}
-          {heading(openedReplay() ? "replayEnded" : "ended")}
+          {heading(openedReplay() ? "replayPlayed" : "ended")}
           <Button class="h-12 w-[180px]" onClick={watchReplay} type="button">{t("watchReplay")}</Button>
         </div>
       </Match>
@@ -742,7 +742,7 @@ export function LiveWatchPage(props: {
             ref={(element) => { frame = element; }}
             class={cn(
               "relative overflow-hidden",
-              picture() && state() === "ready" ? "bg-black" : "bg-[linear-gradient(180deg,#1F1C1A,#15100E)]",
+              picture() && state() === "ready" ? "bg-black" : "bg-[linear-gradient(180deg,var(--live-stage-from),var(--live-stage-to))]",
               wide() ? "shrink-0" : "size-full", wide() && !full() && "rounded-lg",
             )}
             style={wide() ? {

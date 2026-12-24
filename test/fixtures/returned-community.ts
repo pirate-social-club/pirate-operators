@@ -14,7 +14,7 @@ import { writeCommunityCopy } from "../../deploy/linux/community-copy.ts";
 import { readPublicKey } from "../../deploy/linux/community-copy-format.ts";
 import type { ReturnMigrationPlan } from "../../deploy/linux/community-return-plan.ts";
 import { selectWeb2PrivateDance, validateWeb2SchemaPlan } from "../../deploy/linux/web2-initialization.ts";
-import { canonicalDigest, canonicalPublicKeyIdentity, type TrustAnchor } from "../../deploy/linux/installed-records.ts";
+import { canonicalDigest, canonicalPublicKeyIdentity, signRecord, type TrustAnchor } from "../../deploy/linux/installed-records.ts";
 import { permitHostReturn, placeHostReturn } from "../../deploy/linux/web2-host-return.ts";
 import type { Web2RuntimeBindingPolicy } from "../../deploy/linux/web2-runtime-binding.ts";
 import { createKey, openCopy } from "../../harness/community-copy.ts";
@@ -54,20 +54,23 @@ export async function returnToNewServer(site: {
   const { root, policy } = site, lost = (...path: string[]) => join(root, "lost", ...path);
   const put = async (path: string, value: unknown) => {
     await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-    await writeFile(path, typeof value === "string" ? value : JSON.stringify(value), { mode: 0o600 });
+    await writeFile(path, typeof value === "string" || value instanceof Uint8Array ? value : JSON.stringify(value), { mode: 0o600 });
   };
   const probes = await readFile(policy.graph.probePlanFile, "utf8");
   await mkdir(lost("state"), { recursive: true, mode: 0o700 });
   for (const name of FOLDERS) await rename(join(root, name), lost("state", name));
   await rename(join(root, "keys"), lost("keys"));
   await promisify(execFile)("chmod", ["-R", "go-rwx", lost()]);
-  for (const name of [...["channel", "media", "speech", "publisher"].map((role) => `keys/roles/${role}.bin`),
-    ...["operator.hex", "live-feed.hex", "upstream-ca.crt"].map((input) => `state/inputs/${input}`)])
-    await access(lost(name)).catch(() => put(lost(name), name));
+  const publisher = Buffer.from((await readFile(lost("state/inputs/publisher.hex"), "utf8")).slice(2), "hex");
+  for (const [name, value] of [["keys/roles/channel.bin", Buffer.alloc(32, 1)], ["keys/roles/media.bin", Buffer.alloc(32, 2)],
+    ["keys/roles/publisher.bin", publisher], ["state/inputs/upstream-ca.crt", "certificate"]] as const)
+    await access(lost(name)).catch(() => put(lost(name), value));
   await put(lost("keys/issuer/issuer-public.json"), { schema: "pirate.web2-host-issuer-public/1", trust: site.trust,
     issuerDigest: canonicalPublicKeyIdentity(site.trust) });
   await put(lost("setup/public/identities.json"), { hostname: site.hostname, addresses: site.addresses });
   await put(lost("setup/public/host-0123456789abcdef/provision.json"), { dns: { serverIpv4: "127.0.0.4" }, rpcTransportUrl: site.rpcUrl });
+  await put(lost("state/service/service-secrets/backend.json"), { bindingPolicy: signRecord(policy, site.trust,
+    await readFile(lost("keys/issuer/issuer-ed25519.pkcs8.der"))) });
 
   const { privateKey, publicKey } = await createKey(join(root, "copy-key")), copy = join(root, "a.copy"), opened = join(root, "opened");
   const written = await writeCommunityCopy({ site: policy.installationId, publicKey: readPublicKey(await readFile(publicKey)),

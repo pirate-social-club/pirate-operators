@@ -11,6 +11,7 @@ import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
+import { pacer, pieceStore, sendPiece, viewerPlaces } from './viewer-pieces.mjs'
 
 const loopback = '127.0.0.1'
 const maxMedia = 16 * 1024 * 1024
@@ -49,8 +50,11 @@ function policy(config) {
   const hostname = v => typeof v === 'string' && v.length <= 253 && dnsName.test(v)
   // Only a host that already holds batches to protect lists any as retained.
   const optional = config !== null && typeof config === 'object' && Object.hasOwn(config, 'retainedBatches')
+  // What all viewers together may use of the line. Without it nothing holds them.
+  const limited = config !== null && typeof config === 'object' && Object.hasOwn(config, 'viewerMbit')
   check(exactKeys(config, 'batchBindingsFile,deniedBatches,gatewayHost,' +
-    (optional ? 'retainedBatches,' : '') + 'sites,writerHost'))
+    (optional ? 'retainedBatches,' : '') + 'sites,' + (limited ? 'viewerMbit,' : '') + 'writerHost'))
+  check(!limited || (Number.isSafeInteger(config.viewerMbit) && config.viewerMbit > 0 && config.viewerMbit <= 100000))
   const { batchBindingsFile, deniedBatches, gatewayHost, retainedBatches = [], sites, writerHost } = config
   check(hostname(writerHost) && hostname(gatewayHost) && writerHost !== gatewayHost)
   check(typeof batchBindingsFile === 'string' && batchBindingsFile.length <= 255 &&
@@ -79,7 +83,8 @@ function policy(config) {
     retained: new Set(retainedBatches),
     denied,
     origins: new Set(origins),
-    viewers: { active: 0, limit: 48 },
+    viewerMbit: config.viewerMbit,
+    viewers: { active: 0, limit: viewerPlaces(config.viewerMbit) },
     sites: sites.map(({ id, serviceIP, serviceHash, feedOwner }) => ({
       id, feedOwner, serviceIP, digest: Buffer.from(serviceHash, 'hex'),
       feed: new RegExp('^/feeds/' + feedOwner + '/[0-9a-f]{64}$'),
@@ -115,18 +120,6 @@ function parseRange(header) {
   return { first, last }
 }
 
-function rangeLength(range, header) {
-  const match = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(header ?? '')
-  if (!match) throw Error('missing_range')
-  const [start, end, size] = match.slice(1).map(Number)
-  const suffix = range.first === null
-  if (!Number.isSafeInteger(size) || size > maxMedia || end < start ||
-      start !== (suffix ? Math.max(0, size - range.last) : range.first) ||
-      end !== (suffix || range.last === null ? size - 1 : Math.min(size - 1, range.last)))
-    throw Error('wrong_range')
-  return end - start + 1
-}
-
 function playback(req, res, pins) {
   const { headers: h, method, url } = req
   const origin = h.origin
@@ -148,11 +141,10 @@ function playback(req, res, pins) {
     return
   }
   if (method !== 'HEAD' && method !== 'GET') return reject(res, 405)
-  const route = { role: 'viewer', pool: pins.viewers, limit: maxMedia, headers: {} }
+  const route = { role: 'viewer', pool: pins.viewers }
   if (h.range !== undefined) {
     route.range = parseRange(h.range)
     if (method !== 'GET' || !route.range) return reject(res, 416)
-    route.headers.range = h.range
   }
   return route
 }
@@ -456,49 +448,35 @@ function boundedBytes(limit, expected) {
   })
 }
 
-async function relay(reply, res, route, head) {
+async function relay(reply, res, route) {
   const { statusCode: status, headers: h } = reply
-  if (status !== 200 && status !== 206 && !(route.uploadLimit && status === 201)) {
-    if (status === 416 && route.range && /^bytes \*\/\d{1,16}$/.test(h['content-range'] ?? ''))
-      res.setHeader('Content-Range', h['content-range'])
+  if (status !== 200 && !(route.uploadLimit && status === 201)) {
     // Preserve missing-feed and collision semantics without exposing error text.
     return reject(res, [400, 401, 403, 404, 409, 413, 416, 429, 503].includes(status) ? status : 502)
   }
-  if ((status === 206) !== Boolean(route.range) || (h['content-encoding'] ?? 'identity') !== 'identity' ||
+  if ((h['content-encoding'] ?? 'identity') !== 'identity' ||
       reply.headersDistinct['content-type']?.length > 1) return reject(res, 502)
   const length = h['content-length'] === undefined ? undefined : Number(h['content-length'])
   if (length !== undefined && (!Number.isSafeInteger(length) || length > route.limit)) return reject(res, 502)
   const out = {}
-  let expected = length
-  if (route.role === 'viewer') {
-    if (!/^video\/mp4(?:;|$)/i.test(h['content-type'] ?? '')) return reject(res, 502)
-    out['content-type'] = 'video/mp4'
-    if (h['accept-ranges'] === 'bytes') out['accept-ranges'] = 'bytes'
-    if (h.etag) out.etag = h.etag
-    if (route.range) {
-      expected = rangeLength(route.range, h['content-range'])
-      if (length !== undefined && length !== expected) return reject(res, 502)
-      out['content-range'] = h['content-range']
-    }
-  } else {
-    out['content-type'] = route.json ? 'application/json' : 'application/octet-stream'
-    if (route.feed) {
-      for (const k of ['swarm-feed-index', 'swarm-feed-index-next']) {
-        if (!/^[a-f0-9]{16}$/.test(h[k] ?? '')) return reject(res, 502)
-        out[k] = h[k]
-      }
+  out['content-type'] = route.json ? 'application/json' : 'application/octet-stream'
+  if (route.feed) {
+    for (const k of ['swarm-feed-index', 'swarm-feed-index-next']) {
+      if (!/^[a-f0-9]{16}$/.test(h[k] ?? '')) return reject(res, 502)
+      out[k] = h[k]
     }
   }
-  if (expected !== undefined) out['content-length'] = String(expected)
+  if (length !== undefined) out['content-length'] = String(length)
   res.writeHead(status, out)
-  if (head) return res.end()
-  await pipeline(reply, boundedBytes(expected ?? route.limit, expected), res)
+  await pipeline(reply, boundedBytes(length ?? route.limit, length), res)
 }
 
 // Only the offline tests pass ports. The command line always uses these defaults.
 export function startProxy(config, { beePort = 1633, listenPort = 17633 } = {}) {
   const pins = policy(config)
   const store = bindingStore(pins.bindings, pins.retained)
+  const pace = pacer(pins.viewerMbit)
+  const withPiece = pieceStore((url, signal) => sendToBee(beePort, 'GET', url, {}, undefined, signal))
   async function serve(req, res) {
     res.setHeader('Cache-Control', 'no-store')
     res.setHeader('X-Content-Type-Options', 'nosniff')
@@ -506,7 +484,8 @@ export function startProxy(config, { beePort = 1633, listenPort = 17633 } = {}) 
     const route = routeFor(req, res, pins)
     if (!route) return
     const { pool } = route
-    if (pool.active >= pool.limit) return reject(res, 429)
+    // The player asks again after 503 and gives up after 429.
+    if (pool.active >= pool.limit) return reject(res, route.role === 'viewer' ? 503 : 429)
     pool.active++
     const controller = new AbortController()
     const cancel = () => controller.abort()
@@ -517,6 +496,11 @@ export function startProxy(config, { beePort = 1633, listenPort = 17633 } = {}) 
     }, 19000)
     let reply
     try {
+      if (route.role === 'viewer') {
+        const { signal } = controller
+        return await withPiece(req.url, signal, piece =>
+          sendPiece(piece, res, { range: route.range, head: req.method === 'HEAD', pace, signal }))
+      }
       let body
       if (route.uploadLimit) {
         // Refuse early where possible, but bind only a complete, acceptable upload.
@@ -530,7 +514,7 @@ export function startProxy(config, { beePort = 1633, listenPort = 17633 } = {}) 
       }
       if (controller.signal.aborted || res.destroyed) return
       reply = await sendToBee(beePort, req.method, req.url, route.headers, body, controller.signal)
-      await relay(reply, res, route, req.method === 'HEAD')
+      await relay(reply, res, route)
     } finally {
       clearTimeout(deadline)
       res.off('close', cancel)
@@ -544,11 +528,11 @@ export function startProxy(config, { beePort = 1633, listenPort = 17633 } = {}) 
   }, (req, res) => {
     req.on('error', () => res.destroy())
     res.on('error', () => res.destroy())
-    serve(req, res).catch(() => reject(res, 502))
+    serve(req, res).catch(error => reject(res, error?.status ?? 502))
   })
   server.on('close', () => { store.close().catch(() => {}) })
   server.maxHeadersCount = 0 // Retain every duplicate within the byte cap.
-  server.maxConnections = 160
+  server.maxConnections = 700 // The viewers' places, eight sites with 16 uploads each, and some to refuse.
   server.setTimeout(25000, socket => socket.destroy())
   server.on('checkContinue', (req, res) => reject(res, 417))
   server.on('checkExpectation', (req, res) => reject(res, 417))

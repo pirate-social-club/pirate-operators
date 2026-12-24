@@ -30,7 +30,8 @@ import { pageGate, type PageRoute } from "./page-state.ts";
 import { forgetNotOpen, watchForOpening } from "./open-watch.ts";
 import { asksWhichAccount, forgetSignIn, rememberSession, rememberSignIn } from "./last-sign-in.ts";
 import { SignInSheet, type SignInSheetState } from "./sign-in-sheet.tsx";
-import { isWalletPage, WalletPage } from "./wallet-page.tsx";
+import { loadOnce } from "./load-once.ts";
+import { isWalletPage, loadRewardWallet, WalletPage } from "./wallet-page.tsx";
 import {
   createSignInAttemptGuard,
   SignInCancelledByUser,
@@ -108,10 +109,12 @@ import { DancePageLoading, danceLoadingKind } from "../dance/dance-page.tsx";
 /** The server's code while a new community waits to open. */
 const NOT_OPEN = "community_registration_confirming";
 
-const LazyLearningPageMount = lazy(() => import("./learning-pages.tsx"), {
+const learningPages = loadOnce(() => import("./learning-pages.tsx"));
+const dancePages = loadOnce(() => import("./dance-pages.tsx"));
+const LazyLearningPageMount = lazy(learningPages, {
   export: "LearningPageMount",
 });
-const LazyDancePageMount = lazy(() => import("./dance-pages.tsx"), {
+const LazyDancePageMount = lazy(dancePages, {
   export: "DancePageMount",
 });
 const LazyChooseHandle = lazy(() => import("../shell/choose-handle.tsx"), {
@@ -628,11 +631,16 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   }
   const videoPublishing = () =>
     capabilities()?.publicVideo === true && capabilities()?.publicVideoPublishing !== false;
+  /** New dance has an answer of its own: the server checks the song, the account
+   * and the posting itself. So it waits for the full answer only to hear no. */
+  const newDanceOffered = () =>
+    capabilitiesReady() ? videoPublishing() : shownCapabilities()?.publicVideo === true;
   const openNewDanceComposer = (postId: string) => openVideoComposer(postId, "new_choreography");
   /** Post a video with this song: the composer opens past its song step. */
   function openVideoComposer(postId: string, danceIntent?: "new_choreography") {
     const config = boot();
-    if (!config || !session() || settling() || walletPage || !videoPublishing()) return;
+    if (!config || !session() || settling() || walletPage ||
+      !(danceIntent ? newDanceOffered() : videoPublishing())) return;
     clearPendingLearning();
     setComposerInitialVideo({
       song: { postId, communityId: config.communityId },
@@ -1487,7 +1495,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     if (!capabilities()) setCapabilitiesReady(false);
     const sessionTask = refreshSession();
     void refreshCapabilities(gen);
-    if (!walletPage && !capabilities()) void readOpeningCapabilities(gen);
+    if (!capabilities()) void readOpeningCapabilities(gen);
     try {
       await loadPublicCommunity(gen);
       if (gen === bootGeneration) {
@@ -1756,6 +1764,12 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     earlyPublic = readPublic();
     for (const answer of earlyPublic) answer.catch(() => undefined);
   }
+  // An address that names a practice, a dance or the wallet needs that page's
+  // code, whatever the server answers.
+  const early = (load: () => Promise<unknown>) => void load().catch(() => undefined);
+  if (location.pathname === "/wallet") early(loadRewardWallet);
+  else if (initialDance.kind === "dance") early(dancePages);
+  else if (opening()) early(learningPages);
   // Initial boot does not hold the user-action busy flag so startup never spins Post.
   // It starts once the page is built: a read writes state as it begins.
   queueMicrotask(() => void refresh());
@@ -2703,6 +2717,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       <Show when={!practiceOpen() && !showsPage()}>
         <GateState
           gate={gate()}
+          settings={gateRoute() === "settings"}
           offline={offline()}
           detail={identityProblem()}
           busy={publicRefreshing() || busy() || settling()}
@@ -2723,7 +2738,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           pathname={location.pathname}
           session={settling() ? null : session()}
           ready={sessionReady()}
-          rewards={capabilities()?.rewards ?? (capabilities() ? false : null)}
+          rewards={shownCapabilities()?.rewardsPage || capabilities()?.rewards || (capabilities() ? false : null)}
           rewardsReady={capabilitiesReady()}
           canSignIn={signInAvailable()}
           busy={busy() || settling()}
@@ -2763,9 +2778,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                 boot()?.communityId ?? "",
               )}
               loading={!boot() || (!canShow() && !activityCapabilities()) || sessionStatus() === "pending"}
-              onCreateDance={
-                videoPublishing() ? openNewDanceComposer : undefined
-              }
+              postingConfirmed={videoPublishing()}
+              onCreateDance={newDanceOffered() ? openNewDanceComposer : undefined}
               onOpenQueue={() => openDance({ kind: "queue" })}
               onBack={closeDance}
               onSignIn={() => void startFreshSignIn()}

@@ -1,4 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
+import { LOST_LIVE } from "../../services/return-hold-file.ts";
 
 /** What the lost server had begun and nobody can finish. It runs on the databases
  * of a copy while no site has them open. Each part is one transaction and changes
@@ -21,8 +22,12 @@ function change<T>(file: string, work: (db: DatabaseSync) => T) {
 }
 const count = (value: { changes: number | bigint }) => Number(value.changes);
 
+/** The paid Live that this site is signed for now, the copy it came from, and the
+ * orders that the lost server had closed as too short. */
+export interface PaidLiveNow { paidOwner: string; hostWallet: string; copySha256: string; closed?: string[] }
+
 /** The community's own database. */
-export function settleCommunity(file: string, now = Date.now()) {
+export function settleCommunity(file: string, now = Date.now(), live?: PaidLiveNow) {
   return change(file, (db) => {
     // A copy holds no sign-in. This does not rely on what wrote it.
     for (const table of ["community_sessions", "login_challenges"]) if (has(db, table)) db.exec(`DELETE FROM ${table}`);
@@ -45,6 +50,17 @@ export function settleCommunity(file: string, now = Date.now()) {
         WHERE o.tx IS NOT NULL AND NOT EXISTS(SELECT 1 FROM live_broadcasts b WHERE b.community_id=o.community_id
           AND b.setup_id=o.setup_id AND b.admission_state<>'unpublished') ORDER BY o.setup_id`).all() as { id: string }[])
         .map((row) => row.id);
+      // Only the writer's own key can use what was paid to it. With another writer
+      // nobody can finish these orders, so an upgrade need not wait for them. The
+      // rows stay: they are the only record of who paid. An order that was closed before
+      // is not lost by the return, so the owner is not told of it.
+      if (live && has(db, "live_paid_orders")) db.prepare(`INSERT OR IGNORE INTO karaoke_state(key,value)
+        SELECT :key||o.nonce, json_object('copySha256',:copy,'payer',o.payer,'paid',json(iif(o.tx IS NULL,'false','true')),'settledAt',:now,
+          'closed',json(iif(o.nonce IN (SELECT value FROM json_each(:closed)),'true','false')))
+        FROM live_paid_orders o WHERE (lower(o.owner)<>lower(:owner) OR lower(o.host_wallet)<>lower(:host))
+          AND (o.tx IS NOT NULL OR o.expires_ms>:now) AND NOT EXISTS(SELECT 1 FROM live_broadcasts b
+            WHERE b.community_id=o.community_id AND b.setup_id=o.setup_id AND b.admission_state='ended')`)
+        .run({ key: LOST_LIVE, copy: live.copySha256, now, owner: live.paidOwner, host: live.hostWallet, closed: JSON.stringify(live.closed ?? []) });
     }
     if (has(db, "reward_payments")) {
       // The lost server may have sent these after the copy was made. With a time of

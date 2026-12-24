@@ -15,7 +15,7 @@ import {web2PublishingActivationBody} from "../../packages/community/web2-publis
 import {web2PrivatePracticeActivationBody} from "../../packages/community/web2-private-practice-activation.ts";
 import type {Web2RuntimeBindingPolicy} from "./web2-runtime-binding.ts";
 import type {NativeGraph} from "./full-native-config.ts";
-import {requireMaintenanceGraph,validateMaintenanceGraph} from "./web2-maintenance-transition.ts";
+import {requireMaintenanceGraph,speechRaiseKeys,validateMaintenanceGraph} from "./web2-maintenance-transition.ts";
 import { assertNoDirectLiveGraphBindings, requireLiveGraph, verifyLiveSigningPolicy } from "./web2-live-release.ts";
 
 /** Per-exchange time limit shared by the managed key client and agent.
@@ -395,7 +395,7 @@ export async function startManagedKeyAgent(input:{
             requireLiveGraph(policy,body.graph as NativeGraph);
           }else{
             assert(!Object.hasOwn(graph!,"maintenancePredecessorConfiguration"),"web2_maintenance_policy_required");
-            assert(!Object.hasOwn(graph!,"speechDailyUnits"),"web2_speech_units_policy_required");
+            assert(!speechRaiseKeys.some(key=>Object.hasOwn(graph!,key)),"web2_speech_units_policy_required");
             validateMaintenanceGraph(body.graph as NativeGraph);
             assertNoDirectLiveGraphBindings(body.graph as NativeGraph);
           }

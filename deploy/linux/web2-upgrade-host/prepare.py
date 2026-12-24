@@ -197,8 +197,8 @@ class Copy:
     def speech_units(self, asked):
         """A repeat does not name them again. first() keeps them, once they are checked."""
         h = self.h
-        units = asked or h.done.get("speechUnits")
-        if "candidate" in h.done and h.done["candidate"].get("speechUnits") != units:
+        units = {**(h.done.get("speechUnits") or {}), **(asked or {})}
+        if "candidate" in h.done and h.done["candidate"].get("speechUnits", {}) != units:
             h.drop("candidate")
             h.save("attempt", h.attempt())
         return units
@@ -219,7 +219,7 @@ class Copy:
             "successorContainers": h.done["measure"], **h.done["window"],
             **({"expectedTelegram": h.facts["telegram"]} if h.facts["telegram"] else {}),
             **self.named(names),
-            **({"speechDailyUnits": units} if units else {}),
+            **(units or {}),
             "signingAdmissionPaths": {"bootstrapFile": str(keys / "bootstrap.json"), "bindingPolicyFile": str(keys / "binding-policy.json")},
         }, "restartDeadlineAt": min(latest, now + WEEK), "keys": str(keys), "names": names, **({"speechUnits": units} if units else {})}
 
@@ -290,6 +290,8 @@ def plain_diff(d, release, deadline):
         f"Files:     {files['changedCount']} changed, {files['addedCount']} added, {files['removedCount']} removed",
         "Database:  " + ("no change" if moves["mode"] == "same_schema" else "adds " + ", ".join(m["name"] for m in moves["appendedMigrations"])),
         *(f"New name:  {names[kind]}" for kind in ("hns", "ens") if kind in names),
-        *([f"Speech:    {d['speechDailyUnits']} units a day for all members together"] if "speechDailyUnits" in d else []),
+        *(f"Speech:    {d[key]} units a day for {whom}" for key, whom in (
+            ("speechDailyUnits", "all members together"), ("speechMemberDailyUnits", "one member"),
+            ("speechGuestDailyUnits", "all Telegram guests together")) if key in d),
         f"Deadline:  the switch must begin before {utc(deadline)}",
         "The site is offline during the switch. If the new version does not pass its check, the old version and its data come back."])

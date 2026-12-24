@@ -14,7 +14,7 @@ import {
   buildWeb2PrivatePracticeFromPolicy,
   type Web2PrivatePracticePolicySelection,
 } from "../deploy/linux/web2-private-practice-release.ts";
-import { policySpeechUnits } from "../deploy/linux/web2-maintenance-transition.ts";
+import { policySpeechUnits, requireMaintenanceContinuity } from "../deploy/linux/web2-maintenance-transition.ts";
 import { validateFeatureContinuity } from "../deploy/linux/web2-state-preserving-upgrade.ts";
 import { digest } from "../packages/protocol/index.ts";
 import { parseSpeechAdmissionPolicy } from "../services/study-speech-admission.ts";
@@ -290,8 +290,8 @@ async function budgetObject(config: string) {
         import {reserveCommunitySpeech} from './services/study-speech-reservation.ts';
         export {SpeechBudget};
         export default {async fetch(request, env) {
-          const {id, member}=await request.json();
-          try {await reserveCommunitySpeech(env,'website-study',id,${JSON.stringify(PAYLOAD)},1,member); return new Response('sent');}
+          const {id, member, channel='website-study'}=await request.json();
+          try {await reserveCommunitySpeech(env,channel,id,${JSON.stringify(PAYLOAD)},1,member); return new Response('sent');}
           catch(error) {return new Response(error.message,{status:409});}
         }};`,
       resolveDir: process.cwd(),
@@ -301,28 +301,28 @@ async function budgetObject(config: string) {
     external: ["cloudflare:workers"], logLevel: "silent",
   });
   const dir = await mkdtemp(join(tmpdir(), "speech-member-cap-"));
-  const make = (text: string, units?: number) =>
+  const make = (text: string, units?: number, more: Record<string, string> = {}) =>
     new Miniflare({
       modules: true,
       script: source.outputFiles[0]!.text,
       compatibilityDate: "2026-08-06",
       bindings: { SPEECH_DAILY_LIMIT: "0", SPEECH_ADMISSION_CONFIG: text,
-        ...(units === undefined ? {} : { SPEECH_DAILY_UNITS: String(units) }) },
+        ...(units === undefined ? {} : { SPEECH_DAILY_UNITS: String(units) }), ...more },
       durableObjects: { SPEECH_BUDGET: { className: "SpeechBudget", useSQLite: true } },
       durableObjectsPersist: dir,
     });
   let runtime = make(config);
   return {
-    async send(id: string, member: string) {
+    async send(id: string, member: string | null, channel?: string) {
       const response = await runtime.dispatchFetch("https://fixture.example/", {
         method: "POST",
-        body: JSON.stringify({ id, member }),
+        body: JSON.stringify({ id, member, channel }),
       });
       return response.text();
     },
-    async restart(next: string, units?: number) {
+    async restart(next: string, units?: number, more?: Record<string, string>) {
       await runtime.dispose();
-      runtime = make(next, units);
+      runtime = make(next, units, more);
     },
     async close() {
       await runtime.dispose();
@@ -444,6 +444,42 @@ test(
   },
 );
 
+// Ways a raised limit can fail, written before it existed: it is not read, or
+// read for the wrong people; it lets one member or the guests past the day's
+// total or into the units kept for Study; the old version no longer opens the
+// ledger; an upgrade in the middle of a day takes units away.
+test(
+  "an upgrade raises the limits for one member and for guests, within the day's total",
+  { timeout: 30000 },
+  async () => {
+    const signed = practice(1);
+    Object.assign(signed.learning!.speechAdmission, { dailyUnits: 8, websiteStudyReservedUnits: 2, telegramTrialUnits: 1 });
+    const { config } = release(signed)[1]!,
+      budget = await budgetObject(config),
+      member = "speech_member_daily_limit_reached",
+      guests = "speech_trial_budget_exhausted";
+    let id = 0;
+    const one = () => budget.send(`one-${id++}`, ONE),
+      guest = () => budget.send(`guest-${id++}`, null, "telegram-trial");
+    try {
+      assert.deepEqual([await one(), await one(), await guest(), await guest()], ["sent", member, "sent", guests]);
+      await budget.restart(config, undefined, { SPEECH_MEMBER_DAILY_UNITS: "3" });
+      assert.deepEqual([await one(), await one(), await one(), await guest()], ["sent", "sent", member, guests]);
+      await budget.restart(config, undefined, { SPEECH_MEMBER_DAILY_UNITS: "3", SPEECH_GUEST_DAILY_UNITS: "2" });
+      assert.deepEqual([await one(), await guest(), await guest()], [member, "sent", guests]);
+      // The way back counts with the signed limits, and still knows today's units.
+      await budget.restart(config);
+      assert.deepEqual([await one(), await guest(), await budget.send("two", TWO)], [member, guests, "sent"]);
+      for (const [name, units] of [["SPEECH_MEMBER_DAILY_UNITS", "9"], ["SPEECH_GUEST_DAILY_UNITS", "7"]] as const) {
+        await budget.restart(config, undefined, { [name]: units });
+        assert.equal(await one(), "speech_admission_policy_invalid");
+      }
+    } finally {
+      await budget.close();
+    }
+  },
+);
+
 test("after the way back, the next UTC day has the signed amount again", () => {
   const f = speechRepairFixture({ dailyUnits: 2, websiteStudyReservedUnits: 1, telegramTrialUnits: 0 });
   try {
@@ -467,10 +503,33 @@ test("a policy can only raise the signed amount, and only where speech is used",
   for (const key of ["privatePractice", "privatePracticeTemplate"]) {
     const policy = (units?: unknown) =>
       ({ [key]: practice(), ...(units === undefined ? {} : { speechDailyUnits: units }) }) as never;
-    assert.equal(policySpeechUnits(policy()), undefined);
-    for (const units of [50, 900]) assert.equal(policySpeechUnits(policy(units)), units);
+    assert.deepEqual(policySpeechUnits(policy()), {});
+    for (const units of [50, 900]) assert.deepEqual(policySpeechUnits(policy(units)), { speechDailyUnits: units });
     for (const units of [49, 0, 50.5, "900", null])
       assert.throws(() => policySpeechUnits(policy(units)), /web2_speech_units_invalid/);
   }
   assert.throws(() => policySpeechUnits({ speechDailyUnits: 900 }), /web2_speech_units_invalid/);
+});
+
+test("the limits for one member and for guests stay within the day, and never fall", () => {
+  // Signed: 50 a day, 10 kept for Study, 5 for one member, none for guests.
+  const policy = (raised: object, limit: number | undefined = 5) =>
+    ({ privatePractice: practice(limit), target: {}, graph: { applicationBindings: [], secretBindings: [], actors: [], maintenanceConfiguration: {} },
+      ...raised }) as never;
+  const member = (units: unknown, more = {}) => policy({ speechMemberDailyUnits: units, ...more }),
+    guests = (units: unknown, more = {}) => policy({ speechGuestDailyUnits: units, ...more });
+  for (const good of [member(5), member(50), member(900, { speechDailyUnits: 900 }),
+    guests(0), guests(40), guests(890, { speechDailyUnits: 900 })])
+    policySpeechUnits(good);
+  const uncapped = { privatePractice: practice(), speechMemberDailyUnits: 20 } as never;
+  for (const bad of [member(4), member(51), member("20"), member(901, { speechDailyUnits: 900 }),
+    guests(-1), guests(41), guests(1.5), guests(891, { speechDailyUnits: 900 }), uncapped])
+    assert.throws(() => policySpeechUnits(bad), /web2_speech_units_invalid/);
+  for (const limit of [member, guests]) {
+    requireMaintenanceContinuity(policy({}), limit(20));
+    requireMaintenanceContinuity(limit(20), limit(20));
+    requireMaintenanceContinuity(limit(20), limit(30));
+    for (const lower of [limit(19), policy({})])
+      assert.throws(() => requireMaintenanceContinuity(limit(20), lower), /web2_speech_units_lowered/);
+  }
 });
