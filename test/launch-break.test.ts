@@ -49,7 +49,7 @@ const forbidden: Record<string, string> = {
   tested: "sign", folder: "sign", owner: "sign", publisher: "sign", origin: "sign", configuration: "sign",
   learning: "sign", tracks: "sign", others: "sign", name: "sign", release: "sign", trust: "sign", package: "deploy", occupied: "deploy", stale: "deploy",
   extraBinding: "seal", extraRuntimeBinding: "seal", bundle: "seal", generation: "stage", credential: "stage", profile: "stage", "packet-terms": "stage",
-  foreign: "attach", signature: "recognition", activation: "attach",
+  foreign: "attach-health", signature: "recognition", activation: "attach-health",
   "setup-wallet": "plan", "setup-community": "arm-service", "setup-open": "approved",
   "setup-manifest": "approved", "setup-credential": "arm-service", "setup-failed": "observe-inclusion",
   "close-refused": "stage", "close-refused-late": "stage", "stopped-open": "sign",
@@ -59,7 +59,7 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
   "deploy-unbegun", "deploy-killed", "deploy-planless", "deploy-late", "deploy-running", "close-slow", "close-lost", "setup", "setup-interrupted", "setup-late", "setup-changed",
   "setup-outage", "setup-offline", "setup-cut", "setup-sent", "setup-unsettled", "setup-lost-opening", "setup-no-opening", "setup-busy", "setup-given-up", "setup-planned", "setup-plan-unanswered",
   "lost-preparation", "lost-registration", "lost-recognition", "lost-seal", "seal-tomorrow", "sealed-tomorrow", "paste-tomorrow", "left-key", "left-key-late", "left-key-unknown",
-  "absent-registration", "absent-recognition", "absent-seal", "safe-behind",
+  "absent-registration", "absent-recognition", "absent-seal", "safe-behind", "lost-attach",
   ...Object.keys(forbidden)]) test("attended handoff / " + scenario, async t => {
   const lost = scenario === "lost";
   const dir = await mkdtemp(join(tmpdir(), "launch-break-"));
@@ -164,7 +164,7 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
     if (scenario === "lost-" + operation) throw Error("lost");
   };
   const interruptions = new Set<string>();
-  let stateDir = "", absences = 0, planned = 0;
+  let stateDir = "", absences = 0, planned = 0, finishing: [string, string][] = [];
   let opened = 0, dropped = false;
   const ports: Ports = {
     wait: async ms => {
@@ -377,7 +377,13 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
           return { ok: true, command: called, digest: seal, keyRemoved: true, commandProcesses: "stopped" };
         }
         if (name === "launch-managed-login") {
-          if (scenario === "left-key-late" && operation === "health") await leaveKey();
+          if (scenario === "left-key-late" && operation === "attach-health") await leaveKey();
+          // It failed there. The same command tries again with the approvals that it has.
+          if (scenario === "lost-attach" && !absences++) {
+            finishing = [...grants];
+            throw Error("lost");
+          }
+          if (scenario === "lost-attach") assert.deepEqual([...grants], finishing);
           if (scenario === "safe-behind" && events.filter(x => x === operation).length < 3) return { error: "managed_registration_not_safe" };
           return { action: operation, commitment, targetDigest: hashJson({ accountId: base.accountId, prefix, profileHash: id,
             packageDir: fixed.packageDir, bindingDigest: hashJson(files.binding), operation }) };
@@ -507,10 +513,10 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
       try { await run(); break; }
       catch (error) { assert.equal((error as Error).message, "interruption"); }
     }
-    assert(interruptions.size >= 25);
+    assert.equal(interruptions.size, 24);
     for (const action of ["deploy", "seal", "recognition"]) assert.equal(events.filter(x => x === action).length, 1);
     assert.equal(grants.size, 4);
-    assert(events.includes("health"));
+    assert(events.includes("attach-health"));
     return;
   }
   if (scenario === "old-look" || delayed) {
@@ -534,7 +540,7 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
     await run();
     assert.equal(events.filter(x => x === "arm-service").length, 2);
     assert.equal(events.filter(x => x === "deploy").length, 1);
-    assert(events.includes("health"));
+    assert(events.includes("attach-health"));
     return;
   }
   if (scenario === "setup-interrupted") {
@@ -625,11 +631,10 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
   if (scenario === "close-slow") assert(events.indexOf("deploy") < events.indexOf("closed"));
   if (scenario === "close-slow" || scenario === "close-lost" || setup && !["setup", "setup-changed", "setup-outage"].includes(scenario)) return;
   assert.deepEqual(events.filter(x => ["disarm", "observe-inclusion", "registration", "recognition", "deploy",
-    "recover", "seal", "stage", "receipt", "activation", "attach", "health"].includes(x)),
+    "recover", "seal", "stage", "receipt", "activation", "attach-health"].includes(x)),
     ["registration", "observe-inclusion", "disarm", "observe-inclusion", "registration", ...(scenario === "absent-registration" ? ["registration"] : []),
       "recognition", ...(scenario === "absent-recognition" ? ["recognition"] : []), "deploy", ...(again ? ["deploy"] : []), ...(lost || running ? ["recover"] : []),
-      ...(resealed ? ["seal"] : []), "seal", "stage", "receipt", "receipt", "activation",
-      ...["attach", "health"].flatMap(x => scenario === "safe-behind" ? [x, x, x] : [x])]);
+      ...(resealed ? ["seal"] : []), "seal", "stage", "receipt", "receipt", "activation", ...(scenario === "lost-attach" ? ["attach-health"] : scenario === "safe-behind" ? ["attach-health", "attach-health"] : []), "attach-health"]);
   if (scenario === "safe-behind")
-    assert.equal(notices.filter(line => line.includes("goes on by itself")).length, 2, "each wait is named once");
+    assert.equal(notices.filter(line => line.includes("goes on by itself")).length, 1, "the wait is named once");
 });
