@@ -55,8 +55,8 @@ type Video = {
 };
 const replayOf = (operation: Operation): Replay => JSON.parse(operation.prepared_json).replay;
 
-async function site(t: TestContext) {
-  const f = await web2FirstSongFixture({ http: true, localStorage: true, authorizationVersion: 2, nativeOriginal: true, song: clipSong, allowsDerivatives: true,
+async function site(t: TestContext, nativeOriginal = true) {
+  const f = await web2FirstSongFixture({ http: true, localStorage: true, authorizationVersion: 2, nativeOriginal, song: clipSong, allowsDerivatives: true,
     // Every row mines hundreds of blocks, and the site reads its registration again and again.
     historyLimit: 20_000,
     limits: { songs: 30, pinAdds: 300, pinBytes: String(1024 ** 3), recognitionRequests: 300, postFeeWei: "9000000000000000" } });
@@ -122,6 +122,7 @@ async function site(t: TestContext) {
   const phase = async (id: string) => (await loadJob(db, id)).phase;
   const view = async (id: string) => {
     const response = await f.application.fetch(`/api/jobs/${id}`, { headers: { cookie: author.cookie } });
+    assert.equal(response.status, 200, await response.clone().text());
     return await response.json() as { phase: string; errorCode: string | null };
   };
   const stopped = new Error("this is the state");
@@ -583,13 +584,13 @@ test("a video that its author withdrew while it was lost fills its nonce and nev
   for (const included of [false, true]) {
     const id = await s.unposted(), snapshot = await s.mark();
     if (!included) chain.dropNextBroadcast();
-    // Included, it is not confirmed yet: only its first delivery runs.
+    // Included, its first delivery already finds it.
     await (included ? s.deliver({ kind: "community-media/1", communityId: s.communityId, mediaId: id }).then(() => {}) : s.show(id));
     const hash = replayOf((await s.video(id)).videoPost!.operation!).transactionHash;
     assert.equal(!!(await s.receipt(hash)), included);
-    // Mined as well, but the site has not looked since: nothing is recorded.
+    // The site has seen this one, and then its block is replaced.
     if (included) { await s.mine("0x2"); await s.undo(snapshot); }
-    assert.equal((await s.video(id)).videoPost!.transactionHash, undefined);
+    assert.equal((await s.video(id)).videoPost!.transactionHash, included ? hash : undefined);
     await s.withdraw(id, false);
     s.restart();
     let filled = 0;
@@ -607,7 +608,9 @@ test("a video that its author withdrew while it was lost fills its nonce and nev
 });
 
 test("a song that was lost when the owner renewed the permission comes to its end", { timeout: 600_000 }, async (t) => {
-  const s = await site(t), { validFrom, expiresAt } = s.f.application.grant,
+  // The fixture's installed original names the first permission, and only an
+  // upgrade of the host replaces it. Without it, a renewal is enough.
+  const s = await site(t, false), { validFrom, expiresAt } = s.f.application.grant,
     { id, hash } = await s.song("sent and not confirmed");
   await s.f.installOwnerWindow({ validFrom: validFrom + 1, expiresAt });
   s.restart();

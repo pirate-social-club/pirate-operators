@@ -98,11 +98,12 @@ export function ownerPostsFixture(
     getChainId: async () => 6343,
     getBlockNumber: async () => head(),
     getCode: async () => code,
+    // Named by a tag, it is the newest block, which counts as safe here.
     getBlock: async ({
-      blockNumber,
+      blockNumber = head(),
       includeTransactions,
     }: {
-      blockNumber: bigint;
+      blockNumber?: bigint;
       includeTransactions?: boolean;
     }) => {
       const inBlock = minedTx().filter((t) => t.block === blockNumber);
