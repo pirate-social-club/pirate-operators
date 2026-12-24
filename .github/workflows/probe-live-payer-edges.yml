@@ -1,0 +1,66 @@
+name: probe-live-payer-edges
+on:
+  push:
+    branches: ["probe/live-payer-edges-*"]
+permissions:
+  contents: read
+jobs:
+  run:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [types, wallet, components, server]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            apps/web/package-lock.json
+      - run: |
+          npm ci --ignore-scripts & a=$!
+          npm ci --ignore-scripts --prefix apps/web & b=$!
+          wait $a; wait $b
+      - if: matrix.part == 'types'
+        run: npm ci --ignore-scripts --prefix apps/community-wizard && npm run typecheck
+      - if: matrix.part == 'web-types'
+        working-directory: apps/web
+        run: |
+          bad=0
+          for c in typecheck check:ui:tokens check:ui:stories check:storybook:boards; do
+            if npm run $c; then echo "RESULT $c pass"; else echo "RESULT $c FAIL"; bad=1; fi
+          done
+          exit $bad
+      - if: matrix.part == 'wallet'
+        working-directory: apps/web
+        run: node --test test/live-storage-wallet.test.ts test/live-storage-recovery.test.ts test/locale.test.ts
+      - name: The same tests against the code before the change
+        if: matrix.part == 'today'
+        working-directory: apps/web
+        run: |
+          git checkout 4bf0a7f9b6232addc2b3bcef517745e6a013e8ea -- src/media/live-storage-wallet.ts src/media/live-storage-recovery.ts
+          if node --test --test-name-pattern "made faster in the wallet goes on after a reload" test/live-storage-recovery.test.ts; then
+            echo "a reload already helped"; exit 1
+          fi
+      - if: matrix.part == 'components'
+        working-directory: apps/web
+        run: npx vitest run --config test/components.vitest.config.ts $(ls test/live-*.test.tsx)
+      - if: matrix.part == 'server'
+        uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.9.0
+      - if: matrix.part == 'server'
+        run: |
+          forge build & a=$!
+          (npm ci --ignore-scripts --prefix apps/community-wizard && npm run build --prefix apps/community-wizard) & b=$!
+          wait $a; wait $b
+          node --test --test-concurrency=4 test/managed-worker-bundle-pins.test.ts test/live-payer-session.test.ts test/community-live-expired-orders.test.ts test/community-live-api.test.ts test/web2-first-minutes-live-payment.test.ts
+      - if: matrix.part == 'checkout'
+        working-directory: apps/web
+        run: npm run build:live && npx playwright install --with-deps chromium && npx playwright test --config playwright.live.config.ts --no-deps live-e2e/live-checkout.spec.ts
