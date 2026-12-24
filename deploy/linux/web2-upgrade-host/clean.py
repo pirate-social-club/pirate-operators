@@ -25,7 +25,7 @@ class Clean:
         self.rows = {path.parent: json.loads(path.read_bytes()) for path in h.state.parent.glob("*/steps.json")}
         self.rows[h.state] = h.done
         self.alone = len(list(SYSTEM.glob("pirate-web2-agent-*.service"))) == 1
-        self.removed = []
+        self.removed, self.left = [], []
 
     def save(self, state):
         write(state / "steps.json", json.dumps(self.rows[state]))
@@ -56,11 +56,15 @@ class Clean:
         before = self.find(facts["priorRoot"])
         say(status="removing_old_versions", next="The site runs. This takes some minutes, because it goes in steps. Ctrl-C ends only this.")
         self.backups(Path(facts["maintenanceDirectory"]) / "backups", Path(last["backupManifestPath"]).parent, facts["nextGeneration"])
-        kept = {now, before, h.state}
+        # It ran, but no upgrade of this command brought it: the first installation.
+        ran = {row["facts"]["priorRoot"] for row in rows.values() if row.get("stage") == "done"}
+        first = {state for state, row in rows.items() if row.get("stage") != "done" and row.get("place", {}).get("root") in ran}
+        kept = {now, before, h.state, *first}
         self.copies(kept, {facts["priorRoot"], *(rows[s]["place"]["root"] for s in kept if s and "place" in rows[s])}, before)
         if self.alone:
             self.downloads()
-        say(status="old_versions_removed", removed=self.removed)
+        say(status="old_versions_removed", removed=self.removed, **({
+            "imagesLeft": self.left, "next": "Docker has not removed these images. The next run of the command tries again."} if self.left else {}))
         return True
 
     def backups(self, folder, kept, generation):
@@ -113,13 +117,17 @@ class Clean:
 
     def image_gone(self, image):
         """Never by force: Docker keeps an image that a container uses. Without a
-        record of the version before, its image is not known, so none goes."""
-        if self.h.docker("image", "inspect", image, check=False).returncode == 0:
-            began = time.monotonic()
-            if self.h.docker("image", "rm", image, check=False).returncode:
-                return False
-            self.removed.append(image)
-            time.sleep(max(IMAGE_PAUSE, time.monotonic() - began))
+        record of the version before, its image is not known, so none goes. Only
+        Docker's own word counts as gone, not a Docker that does not answer."""
+        found = self.h.docker("image", "inspect", image, check=False)
+        if found.returncode and b"no such image" in found.stderr.lower():
+            return True
+        began = time.monotonic()
+        if found.returncode or self.h.docker("image", "rm", image, check=False).returncode:
+            self.left.append(image)
+            return False
+        self.removed.append(image)
+        time.sleep(max(IMAGE_PAUSE, time.monotonic() - began))
         return True
 
     def forget(self, row):

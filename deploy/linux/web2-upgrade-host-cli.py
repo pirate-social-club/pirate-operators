@@ -65,6 +65,12 @@ def interrupted():
     return 5 if begun else 1
 
 
+def stop_once(*_):
+    """Ctrl-C ends the wait or the clean-up. A second one must not cut the answer."""
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    raise KeyboardInterrupt
+
+
 def goes_on(*_):
     """Ctrl-C during the switch. Not `print`, which may be at work right now."""
     try:
@@ -269,15 +275,14 @@ def upgrade(folder, digest, flags, site):
 
     def finish(stage):
         # The switch is over, so from here on Ctrl-C ends the command again.
-        signal.signal(signal.SIGINT, signal.default_int_handler)
         try:
+            signal.signal(signal.SIGINT, stop_once)
             ok = h.site_answers()
-        except KeyboardInterrupt:
             signal.signal(signal.SIGINT, signal.SIG_IGN)
+        except KeyboardInterrupt:
             print(json.dumps({"error": "interrupted", "stage": stage, "next": f"The {'new' if stage == 'done' else 'old'} version is started, "
                               "but it has not answered yet. Repeat the command to look again."}), file=sys.stderr, flush=True)
             return 5
-        signal.signal(signal.SIGINT, signal.SIG_IGN)
         if ok and not h.reachable():
             say(warning="public_address_not_reached", next="The site answers on this server, but not at its public address from here. "
                 "Some routers never allow that. Open the site from another network.")
@@ -287,9 +292,10 @@ def upgrade(folder, digest, flags, site):
             **({"next": " ".join(filter(None, [back, UNFINISHED.get(why)]))} if stage == "rolled_back" else {}))
         if ok and stage == "done":
             # The upgrade is over. From here on Ctrl-C ends only the clean-up.
-            signal.signal(signal.SIGINT, signal.default_int_handler)
             try:
+                signal.signal(signal.SIGINT, stop_once)
                 clean(h)
+                signal.signal(signal.SIGINT, signal.SIG_IGN)
             except KeyboardInterrupt:
                 say(status="clean_up_stopped", next="The new version runs. The next run of the command removes the rest.")
         return 5 if not ok else 0 if stage == "done" else 4

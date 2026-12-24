@@ -202,7 +202,7 @@ class Server:
                 self.moving = self.journal = None
             self.effect(action + " ends", finish)
             return True
-        assert self.running.get(AGENT) == "agent-2", "only the new agent can sign"
+        assert self.boot == 2 or self.running.get(AGENT) == "agent-2", "only the new agent can sign"
         assert flags == ("--wait-for-chain-until", "1234567890123"), "the site would stay closed past the signed moment"
         if self.moving:
             return False
@@ -355,6 +355,24 @@ class Upgrade(unittest.TestCase):
                     nobody(s)
                     self.ends(s, 1)
             self.assertGreater(locks, 5)
+
+    def test_a_cut_after_completion_needs_no_key_agent_to_remove_the_journal(self):
+        """The site still needs its agent. Once that starts, one repeat is enough."""
+        whole = Server()
+        command(whole)
+        first = whole.trace.index("phase completed") + 1
+        for number in range(first, whole.trace.index("save forward") + 2):
+            with self.subTest(cut=whole.trace[number - 1]):
+                s = Server(cut=number, after=True)
+                with self.assertRaises(Cut):
+                    command(s)
+                s.cut = None
+                s.broken.add("agent-2")
+                s.restart()
+                self.assertEqual((command(s), s.stage(), s.journal, s.armed), (5, "forward", None, True))
+                s.broken.clear()
+                self.assertEqual(command(s), 0)
+                self.ends(s, 2)
 
     def test_a_completed_upgrade_with_its_journal_is_not_done(self):
         """The service refuses to start over the journal, and `done` ends every repeat."""
@@ -701,6 +719,21 @@ class Upgrade(unittest.TestCase):
                       mock.patch.object(Server, "site_answers", lambda s: answers and WEB in s.running)):
                     self.assertEqual(self.pressed(lambda: cli.upgrade(Path("/srv/release"), "0" * 64, set(), "site"))[0], code)
                 self.assertEqual(seen, [("done", False)] * cleaned)
+
+    def test_a_second_ctrl_c_after_a_finished_upgrade_changes_no_answer(self):
+        def press(*_, **__):
+            os.kill(os.getpid(), signal.SIGINT)
+        real = base.say
+        def say(**row):
+            if row.get("status") == "clean_up_stopped":
+                press()  # While the first one is being answered.
+            real(**row)
+        for tidy in (press, lambda _: True):
+            s = Server()
+            with (mock.patch.object(host, "Host", lambda *_: s), mock.patch.object(owner, "Approved", Owner), mock.patch.object(clean, "clean", tidy),
+                  mock.patch.object(base, "say", say), mock.patch.object(Server, "unlock", press)):
+                self.assertEqual(self.asked(s, lambda: cli.upgrade(Path("/srv/release"), "0" * 64, set(), "site")), (0, []))
+            self.ends(s, 2)
 
     def test_the_first_run_of_a_release_clears_what_another_one_left(self):
         with tempfile.TemporaryDirectory() as folder:

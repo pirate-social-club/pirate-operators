@@ -40,6 +40,7 @@ class Site:
 
     def __init__(self, folder):
         self.top, self.healthy, self.docker_images, self.in_use, self.slept = Path(folder), True, {"image-1"}, set(), []
+        self.docker_answers = True
         for name in ("setup/site", "records", "system", "downloads", "releases", "plans", "maintenance/backups", "maintenance/restore-preserved/x"):
             (self.top / name).mkdir(parents=True, mode=0o700)
         for unit in ("pirate-web2-agent-site.service", "pirate-web2-site.service"):
@@ -94,10 +95,13 @@ class Site:
 
     def docker(self, *args, check=True):
         image, there = args[-1], args[-1] in self.docker_images
+        if not self.docker_answers:
+            return mock.Mock(returncode=1, stderr=b"Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?")
         if args[1] == "rm" and there and image not in self.in_use:
             self.docker_images.discard(image)
-            return mock.Mock(returncode=0)
-        return mock.Mock(returncode=0 if args[1] == "inspect" and there else 1)
+            return mock.Mock(returncode=0, stderr=b"")
+        return mock.Mock(returncode=0 if args[1] == "inspect" and there else 1,
+                         stderr=b"" if there else b"Error response from daemon: No such image: " + image.encode())
 
     @contextlib.contextmanager
     def server(self, name="5"):
@@ -244,6 +248,29 @@ class CleanUp(unittest.TestCase):
         self.s.in_use.clear()
         self.assertTrue(self.s.clean())
         self.tidy(self.s)
+
+    def test_an_image_is_not_forgotten_while_docker_does_not_answer(self):
+        self.s.docker_answers = False
+        images = set(self.s.docker_images)
+        self.assertTrue(self.s.clean())
+        self.assertEqual(self.s.docker_images, images)
+        self.assertEqual(set(json.loads(self.s.out.getvalue().splitlines()[-1])["imagesLeft"]), images - {"image-1", "image-4", "image-5"})
+        self.s.docker_answers = True
+        self.assertTrue(self.s.clean())
+        self.tidy(self.s)
+
+    def test_the_release_of_the_first_setup_stays_after_the_command_ran_with_it(self):
+        """That run copied it, and then said that the site already runs it."""
+        s = self.s
+        s.state("1").mkdir(mode=0o700)
+        s.tree(s.work("1") / "inbox", {"image.tar": 9000})
+        (s.state("1") / "steps.json").write_text(json.dumps({
+            "release": {"sourceHead": s.commit("1")}, "receive": True, "image": {"daemonImage": "image-1"}, "parent": "x",
+            "place": {"root": str(s.root("1"))}, "facts": {**s.row("2")["facts"], "priorRoot": str(s.root("1"))}}))
+        for _ in (1, 2):  # The second run no longer finds the copies of version 2.
+            self.assertTrue(s.clean())
+            self.tidy(s)
+        self.assertIn("place", s.row("1"))
 
     def test_before_the_second_upgrade_no_image_is_guessed(self):
         """The version before is the first one, and no record names its image."""

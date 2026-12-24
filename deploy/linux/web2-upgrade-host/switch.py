@@ -153,6 +153,8 @@ class Switch:
     def upgrade(self):
         """`forward`, `back` or `undo`. A new version that fails twice goes back.
         Nobody has reached it, because the site opens only in `settle`."""
+        # The tool asks for a recent safe block once more, and may wait for it.
+        wait = ("--wait-for-chain-until", str(self.h.done["candidate"]["restartDeadlineAt"]))
         for _attempt in (1, 2):
             state = self.h.status()
             if state["state"] in ("rolling_back", "restoring"):
@@ -160,6 +162,9 @@ class Switch:
             if state["state"] == "idle" and self.h.approval_expired():
                 say(status="last_moment_to_begin_passed")
                 return "back"  # Nothing has been upgraded, so the old site can return.
+            # The tool removes the journal of a complete upgrade before it needs an agent.
+            if state["state"] == "completed" and self.h.tool("upgrade", *wait):
+                return "forward"
             try:
                 self.replace(self.agent, "new")
                 if not self.h.active(self.agent):
@@ -169,8 +174,7 @@ class Switch:
                 say(status="new_key_agent_does_not_start", reason=failure.reason)
                 self.h.terminate(self.agent)
                 continue
-            # The tool asks for a recent safe block once more, and may wait for it.
-            if self.h.tool("upgrade", "--wait-for-chain-until", str(self.h.done["candidate"]["restartDeadlineAt"])):
+            if self.h.tool("upgrade", *wait):
                 return "forward"
             state = self.h.status()
             if state["state"] == "idle":
