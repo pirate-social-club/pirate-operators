@@ -29,12 +29,13 @@ export async function videoPinRequest(
   role: VideoRole,
   intent: PinIntent,
   bytes?: Uint8Array,
+  action: "pin" | "remove" | "held" = bytes ? "pin" : "remove",
 ) {
   const scope = videoPinScope(config, postId, role);
   const message = {
     scope,
     intent,
-    action: bytes ? "pin" : "remove",
+    action,
     expiresAt: Date.now() + 120000,
   };
   const signature = await signer.signMessage({ message: hashJson(message) });

@@ -6,7 +6,7 @@ import {
   type MediaReviewWitness,
 } from "./contracts.ts";
 import { PUBLIC_CLIP as publication, UNFINISHED_PUBLIC_REMOVAL } from "./public-removal.ts";
-import { MAX_MEDIA_BYTES, PUBLIC_RETENTION_MS, requireMedia } from "./validation.ts";
+import { MAX_MEDIA_BYTES, requireMedia } from "./validation.ts";
 
 /** A fixed predicate from the admitted runtime, never from browser input. */
 export interface MediaReservationFence {
@@ -45,20 +45,14 @@ const turns = (now: number, communityId: string, quota?: Partial<MediaQuota>) =>
     values: [communityId, now, limit, communityId, now - DAY_MS],
   };
 };
-/** The rule by which recoverCommunityMedia deletes the converted copy of a
- * posted video. The record keeps its key, so the rule is repeated here. */
-const trimmed = `(state='ready' AND ${publication}
-  AND json_extract(body,'$.videoPost.transactionHash') IS NOT NULL
-  AND json_extract(body,'$.danceIntent') IS NOT 'new_choreography'
-  AND coalesce(json_extract(body,'$.videoPost.routinePending'),0)=0
-  AND json_extract(body,'$.readyAt') <= ?)`;
 /** Bytes on this server's disk: the upload, from its reservation until it is
- * deleted, and the converted copy. */
+ * deleted, and the converted copy, until recoverCommunityMedia has deleted it. */
 const stored = `CASE WHEN json_extract(body,'$.sourceKey') IS NOT NULL
     OR state IN ('uploading','receiving')
     OR (json_extract(body,'$.renditionKey') IS NULL AND ${erasing})
   THEN json_extract(body,'$.sourceBytes') ELSE 0 END
-  + CASE WHEN json_extract(body,'$.renditionKey') IS NULL OR ${trimmed}
+  + CASE WHEN json_extract(body,'$.renditionKey') IS NULL
+    OR json_extract(body,'$.renditionTrimmed') IS NOT NULL
   THEN 0 ELSE coalesce(json_extract(body,'$.rendition.bytes'),0) END`;
 
 /** Each upload that is not converted yet can still get a copy of this size. */
@@ -66,7 +60,6 @@ const unconverted = "state IN ('uploading','receiving','queued','processing')";
 function spaceLimit(
   communityId: string,
   sourceBytes: number,
-  now: number,
   quota?: Partial<MediaQuota>,
 ) {
   const code = "media_capacity_full";
@@ -85,7 +78,6 @@ function spaceLimit(
         sql: `(SELECT coalesce(sum(${stored}),0) FROM community_media
           WHERE community_id=? AND ${active}) + ? <= ?`,
         values: [
-          now - PUBLIC_RETENTION_MS,
           communityId,
           sourceBytes,
           quota?.bytesPerCommunity ?? defaultQuota.bytesPerCommunity,
@@ -122,7 +114,7 @@ export function mediaCapacity(record: MediaRecord, quota?: Partial<MediaQuota>) 
       sql: count(`${unfinished} AND NOT ${waiting}`),
       values: [communityId, perCommunity],
     },
-    spaceLimit(communityId, record.sourceBytes, createdAt, quota),
+    spaceLimit(communityId, record.sourceBytes, quota),
   ];
   // Every posted video is kept in storage that the community's owner pays for,
   // also one that was removed the same day. One that never got there is not.
@@ -308,8 +300,8 @@ export class MediaRepository {
     return rows.results.map((row) => row.id);
   }
   /** Whether an upload of this size still fits, by the limit that refuses it. */
-  hasSpace(sourceBytes: number, now: number, quota?: Partial<MediaQuota>) {
-    return this.allowed(spaceLimit(this.communityId, sourceBytes, now, quota));
+  hasSpace(sourceBytes: number, quota?: Partial<MediaQuota>) {
+    return this.allowed(spaceLimit(this.communityId, sourceBytes, quota));
   }
   async records(limit = 100, after = ""): Promise<MediaRecord[]> {
     const rows = await this.db

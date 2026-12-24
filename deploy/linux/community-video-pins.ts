@@ -18,7 +18,7 @@ import {
   type IpfsTransport,
 } from "../../packages/community/ipfs.ts";
 import { pinEntries } from "../../packages/community/pin-list.ts";
-import { pinMissing } from "../../packages/community/pin-missing.ts";
+import { holdsPin, pinMissing } from "../../packages/community/pin-missing.ts";
 import { ipfsUri } from "../../packages/community/manifest-core.ts";
 import {
   VIDEO_PIN_LIMIT,
@@ -41,6 +41,10 @@ import type {
 /** An add or a removal whose answer was lost can still arrive. After this it
  * cannot. */
 export const LATE_ADD_MS = 60 * 60_000;
+
+/** The site asks for at most one file a minute and does not wait longer for the
+ * answer. Meanwhile no video is stored. */
+const HELD_MS = 10_000;
 
 export const videoPinSchema = `CREATE TABLE IF NOT EXISTS video_pin_removals(
   operation_id TEXT PRIMARY KEY, completed INTEGER NOT NULL DEFAULT 0
@@ -235,8 +239,21 @@ export function videoPins(
       "video_pin_unauthorized",
       403,
     );
-    const bytes = wire.subarray(size + 4),
-      first = hashJson(scope),
+    const bytes = wire.subarray(size + 4);
+    if (message.action === "held") {
+      insist(!bytes.length && role === "video", "video_held_invalid");
+      const root = ipfsUri(intent.uri).slice(7);
+      // Without a number this is the token in use now, so a file that is only in
+      // an earlier bucket is missing here.
+      const storage = await input.vault.useToken((token) =>
+        holdsPin(root, token, (asked) =>
+          send(new Request(asked, {
+            signal: AbortSignal.any([asked.signal, AbortSignal.timeout(HELD_MS)]),
+          }))),
+      );
+      return Response.json({ storage });
+    }
+    const first = hashJson(scope),
       later = message.action === "pin" && role === "hidden" && (await isLaterPage(db, first, { scope, intent }, bytes, config)),
       id = later ? hashJson({ scope, intent }) : first;
     const removed = async () =>

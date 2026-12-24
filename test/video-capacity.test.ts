@@ -3,6 +3,8 @@ import { mkdir, mkdtemp, rm, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
+import { openCommunityMediaVault } from "../deploy/linux/community-media-bootstrap.ts";
+import { openCommunityPinExecutor } from "../deploy/linux/community-publication-pins.ts";
 import { communityPinSocket } from "../deploy/linux/community-release-path.ts";
 import { listenCommunityRelease } from "../deploy/linux/community-release-socket.ts";
 import { postRoomAfterUpgrade, readPostRoom } from "../deploy/linux/community-post-room.ts";
@@ -16,6 +18,8 @@ import { ScheduledJobs } from "../services/scheduled-jobs.ts";
 import { publicIpfsCache, publicIpfsCacheKey } from "../services/public-ipfs-cache.ts";
 import { actor, fixture, reviewer } from "./community-media-fixture.ts";
 import { socketFetch } from "./fixtures/community-pin-socket.ts";
+import { communityStorageHost } from "./fixtures/community-storage-host.ts";
+import { filebasePinLs } from "./fixtures/filebase-pin-ls.ts";
 import { ownerSongFixture } from "./fixtures/owner-song-job.ts";
 
 const upload = {
@@ -74,6 +78,7 @@ async function videos(t: TestContext) {
         objects.delete(cid);
         return Response.json({ removed: true });
       }
+      if (message.action === "held") return Response.json({ storage: "held" });
       objects.set(cid, new Uint8Array(frame, offset));
       return Response.json({ retained: message.intent });
     },
@@ -626,6 +631,86 @@ test("the local copy of a video stays until its pinned copy was read back", asyn
   reads = 0;
   await sweeps(3);
   assert.equal(reads, 0);
+});
+
+// How a gateway's answer can still cost the last copy of a video:
+// 1. The bucket in use does not have the file: it was changed, or the file went there.
+// 2. The storage does not answer, or there is no pin service, and that counts as a yes.
+// 3. The bucket has it, but nobody can read it from outside, and it goes all the same.
+// 4. The question is repeated every minute, or never again.
+// 5. The file stays, but its bytes no longer count, so uploads are promised its room.
+test("the local copy of a video stays until the bucket in use has the file", async (t) => {
+  const f = await videos(t);
+  const post = await f.publish("ordinary_video");
+  const { uri } = post.videoPost!.video, cid = uri.slice(7);
+  const file = f.objects.get(cid)!;
+
+  // The real pin service and vault. Only Filebase is simulated, a bucket for each token.
+  const installationId = "fixture-video-own-copy";
+  const host = await communityStorageHost(installationId);
+  t.after(() => host.close());
+  const buckets: Record<string, string[]> = { "earlier-bucket": [cid], "bucket-in-use": [] };
+  let offline = false;
+  const asked: string[] = [];
+  const send = async (request: Request) => {
+    const url = new URL(request.url), token = request.headers.get("authorization")!.slice("Bearer ".length);
+    assert.equal(url.pathname, "/api/v0/pin/ls", "the question changes nothing in the bucket");
+    if (url.searchParams.has("arg")) asked.push(token);
+    return offline ? new Response(null, { status: 503 }) : filebasePinLs(url, buckets[token]!);
+  };
+  const { lease, channel } = host, stateRoot = join(host.root, "pins");
+  const vault = await openCommunityMediaVault({ stateRoot, lease, channel, keyRef: "community-media", keyGeneration: 1, installationId, send });
+  for (const [index, token] of Object.keys(buckets).entries())
+    assert.equal((await vault.checkAndSave({ requestId: `${index}`.repeat(32), token, baseGeneration: index || null })).state, "saved");
+  const pins = await openCommunityPinExecutor({ stateRoot, lease, vault, installationId, send });
+  t.after(() => pins.close());
+  const video = f.service.ports.video!, { config, ownerGrant } = video.posting();
+  const service = (request: Request) => pins.video(request, config, ownerGrant!, async () => assert.fail("nothing is bought"));
+
+  const notices: string[] = [];
+  t.mock.method(console, "warn", (line: string) => {
+    const { event, mediaId } = JSON.parse(line);
+    assert.equal(mediaId, post.id);
+    notices.push(event);
+  });
+  f.ports.quota.bytesPerCommunity = post.rendition!.bytes + f.source.length - 1;
+  let uploads = 0;
+  const reserveNext = () => f.reserve({ ...upload, requestId: `room_probe_${++uploads}` });
+  /** A day later: three sweeps, one of which asks. */
+  const nextDay = async () => {
+    f.setNow(f.now() + (notices.length ? 86_400_000 : PUBLIC_RETENTION_MS));
+    for (let i = 0; i < 3; i++) await f.service.recover();
+    return notices.at(-1);
+  };
+  const kept = async (when: string) => {
+    assert.ok(await f.media.head(post.renditionKey!), when);
+    await assert.rejects(reserveNext(), /^Error: media_capacity_full$/, when);
+  };
+
+  video.pin = service;
+  assert.equal(await nextDay(), "video_missing_in_storage");
+  await kept("only the earlier bucket and the gateway have it");
+  buckets["bucket-in-use"] = [cid];
+  offline = true;
+  assert.equal(await nextDay(), "video_storage_unconfirmed");
+  await kept("the storage does not answer");
+  offline = false;
+  video.pin = async () => { throw Error("no pin service"); };
+  assert.equal(await nextDay(), "video_storage_unconfirmed");
+  await kept("the pin service does not answer");
+  video.pin = service;
+  f.objects.delete(cid);
+  assert.equal(await nextDay(), "video_pinned_copy_unreadable");
+  await kept("nobody can read it from outside");
+  assert.equal(notices.length, 4, "one question a day");
+
+  f.objects.set(cid, file);
+  await nextDay();
+  assert.equal(notices.length, 4);
+  assert.equal(await f.media.head(post.renditionKey!), null);
+  assert.equal((await reserveNext()).state, "uploading");
+  assert.equal((await f.play(post.id))?.status, 206);
+  assert.deepEqual(asked, Array(4).fill("bucket-in-use"));
 });
 
 test("a routine keeps its verified rendition, withdrawal retries cache erasure before releasing quota", async (t) => {
