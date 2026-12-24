@@ -375,11 +375,9 @@ test("unavailable announces an alert and Try again recovers even across an in-fl
   await advance();
   expect(calls).toBe(3);
   expect(host.querySelector("[data-live-watch]")?.getAttribute("data-live-watch-state")).toBe("preparing");
-  expect(host.querySelector('[role="status"]')?.textContent).toContain("The replay is not ready yet.");
+  expect(host.querySelector('[role="status"]')?.textContent).toContain("Preparing the replay");
 });
 
-// "Gone" is final to a reader, so only the host's own answer may say it, and a
-// live that is still being set up answers the same until it starts.
 test("the watch page says that the host's microphone is off, until it is on again", async () => {
   const ui = await watch();
   const live = { state: "live", replayUntilMs: Number.MAX_SAFE_INTEGER };
@@ -414,6 +412,8 @@ test("a replay says how long it is and until when it can be watched, and a live 
   expect(ui.host.textContent).not.toContain("Available until");
 });
 
+// "Gone" is final to a reader, so only the host's own answer may say it, and a
+// live that is still being set up answers the same until it starts.
 test("a post the host does not have is gone, and one that starts later opens by itself", async () => {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date", "performance"] });
   vi.spyOn(HTMLMediaElement.prototype, "play").mockImplementation(async () => {});
