@@ -10,10 +10,10 @@ import {
 import { settleBudget } from "../../packages/community/budgets.ts";
 import {
   publicGateways,
-  readBounded,
   type IpfsTransport,
   type PinIntent,
 } from "../../packages/community/ipfs.ts";
+import { pinEntries } from "../../packages/community/pin-list.ts";
 import { ipfsUri } from "../../packages/community/manifest-core.ts";
 import type { videoPinScope } from "../../packages/community-media/video-pin.ts";
 import { fundedPin } from "../../packages/release/pin-operations.ts";
@@ -57,13 +57,12 @@ function readback(
       throw Error("pin_readback_unconfirmed");
     }
     if (!lookup) return response;
-    const raw = await readBounded(response, 65536);
-    const body = object(
-      JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(raw)),
-    );
-    exact(body, ["Keys"]);
-    assert(Object.hasOwn(object(body.Keys), cid));
-    return new Response(raw);
+    assert(response.body);
+    let pin: unknown;
+    for await (const [root, found] of pinEntries(response.body, true))
+      if (root === cid) pin = found;
+    assert(pin !== undefined);
+    return Response.json({ Keys: { [cid]: pin } });
   };
 }
 
