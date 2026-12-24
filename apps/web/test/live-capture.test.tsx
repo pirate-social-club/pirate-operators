@@ -1139,13 +1139,12 @@ test.each(["outage", "timeout", "source loss", "expired", "heartbeat sees End", 
     const button = (label: string, within: ParentNode = host) =>
       [...within.querySelectorAll("button")].find(b => b.textContent?.trim() === label);
     const click = (label: string) => button(label)!.click();
-    /** On an ending, End live is its button. While live, the close mark asks first. */
+    /** End live asks first, except to try again an end that was chosen before. */
     const end = async () => {
-      if (!button("End live")) {
-        host.querySelector<HTMLButtonElement>('button[aria-label="Close live setup"]')!.click();
-        await advance();
-      }
-      (button("End live") ?? button("End live", document.querySelector('[role="dialog"]')!)!).click();
+      click("End live");
+      await advance();
+      const dialog = document.querySelector('[role="dialog"]');
+      if (dialog) button("End live", dialog)!.click();
     };
     try {
       await advance();

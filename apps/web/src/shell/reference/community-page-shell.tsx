@@ -479,9 +479,10 @@ export function CommunityPageShell(props: CommunityPageShellProps) {
         }
       >
         {/* Writing has the page to itself: the banner and the community header
-            give way to it. Only a live keeps them, on a computer. */}
+            give way to it. On a computer only the steps around a live keep them,
+            not its camera. */}
         <div
-          class={props.composer ? "hidden md:group-has-[.live-broadcast-surface]/page:block" : "contents"}
+          class={props.composer ? "hidden md:group-has-[.live-broadcast-surface:not([data-live-stage])]/page:block" : "contents"}
           data-community-chrome
         >
         <CommunityBanner

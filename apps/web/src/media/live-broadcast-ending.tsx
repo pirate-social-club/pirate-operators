@@ -2,7 +2,10 @@ import type { JSX } from "@solidjs/web";
 import { Match, Show, Switch } from "solid-js";
 import { Button, buttonVariants, IconCheckCircle, IconWarningCircle, IconX, Spinner, Type } from "../design-system.ts";
 import { liveStatusLocaleAttrs, type LocaleCode } from "../live-status-locale.ts";
+import type { liveHostCatalog } from "./live-host-locale.ts";
 import { StatusGlyph } from "../ui/error-state.tsx";
+
+type HostWords = ReturnType<typeof liveHostCatalog>;
 
 export interface LiveEndingText {
   readonly title: string;
@@ -25,16 +28,15 @@ export function lossEnding(reason?: string): LiveEndingText {
 }
 
 /** The live has no picture any more, but the server still holds it open. */
-export const uploadStopped: LiveEndingText = { title: "Live stopped", line: "The upload stopped." };
+export const liveStopped = (words: HostWords, what: "upload" | "camera" | "microphone"): LiveEndingText =>
+  ({ title: words.stopped, line: words[`${what}Stopped`] });
 /** The server ends such a live by itself, with everything that reached it. */
 export const serverFull: LiveEndingText = {
   title: "Live ended", line: "The server has no room for more. What was sent is kept.",
 };
-export const deviceStopped = (device: "camera" | "microphone"): LiveEndingText =>
-  ({ title: "Live stopped", line: `Your ${device} stopped.` });
 /** `unsent`: files are still here. Otherwise only the server's answer is missing. */
-export const endUnfinished = (unsent: boolean): LiveEndingText => ({
-  title: unsent ? "Couldn’t end live" : "Couldn’t confirm the end", line: "Try End live again.",
+export const endUnfinished = (words: HostWords, unsent: boolean): LiveEndingText => ({
+  title: unsent ? words.endFailed : words.endUnsure, line: words.endAgain,
 });
 
 /** Every ending of a broadcast: a mark, a heading, one line and one main
