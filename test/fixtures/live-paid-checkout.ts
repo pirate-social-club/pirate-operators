@@ -17,7 +17,7 @@ type Login = { cookie: string; origin: string; "x-csrf-token": string; accountId
   account: { address: string; signMessage(input: { message: string }): Promise<string> } };
 /** Reserving and the review take only a payer's session. So whoever goes there signs
  * in on that link first, with the same wallet. What a caller blanked stays blank. */
-async function onPayerLink(path: string, who: Login, send: (path: string, body: string) => Promise<Response>): Promise<Login> {
+export async function onPayerLink(path: string, who: Login, send: (path: string, body: string) => Promise<Response>): Promise<Login> {
   const [, reserve, review] = /^\/api\/live\/(?:setup\/reserve\/([a-f0-9]{64})|payment-review\/([a-f0-9]{64}))/.exec(path) ?? [];
   if (!reserve && !review) return who;
   const link = "/api/live/payer/" + (reserve ? "live-invite/" + reserve : "live-payment/" + review);
