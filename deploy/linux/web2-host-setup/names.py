@@ -74,4 +74,6 @@ class NamesSteps(Record):
         require(not (names.get("hns") and "hnsHostname" in self.c)
                 and not (names.get("ens") and {"ensName", "ensMirrorAdmissionFile"} & self.c.keys()), "names_chosen_twice")
         # As for a name in the choices file: the release gives Caddy no capability.
-        require("prepare" in self.done or not (names.get("hns") or self.brought("hns")) or not self.h.low_ports_restricted(), "hns_unprivileged_ports_required")
+        # A return can get a name in the choices file after `clear` looked at the ports.
+        named = names.get("hns") or self.brought("hns") or "returning" in self.c and "hnsHostname" in self.c
+        require("prepare" in self.done or not named or not self.h.low_ports_restricted(), "hns_unprivileged_ports_required")

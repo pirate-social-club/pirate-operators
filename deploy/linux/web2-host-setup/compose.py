@@ -8,7 +8,7 @@ import shutil
 import stat
 
 from web2_host_setup_base import ID, Stop, require
-from web2_host_setup_record import Record
+from web2_host_setup_writer import WriterSteps
 
 ADMISSION_LIMIT = 131072  # As the service reads it.
 SLOWEST_DISK = 4 * 1024 ** 2  # Bytes in a second that a server must manage while it places a copy.
@@ -22,7 +22,7 @@ Nothing on this server can check the first two for you.
 Type the IPv4 address of the old server: """
 
 
-class ComposeSteps(Record):
+class ComposeSteps(WriterSteps):
     def returned(self):
         """Put an opened copy in place before setup makes any key of its own."""
         opened = Path(self.c["returning"]["directory"])
@@ -75,6 +75,7 @@ class ComposeSteps(Record):
             said.append(f"When the site runs, the owner connects Filebase again. The page of {now['ens']} " + (
                 "is then renewed by itself." if same else "is a new one, so the owner then also publishes it once in the Wizard."))
         print(json.dumps({"status": "names_returned", **now, **({"hnsRecords": self.redirect()["records"]} if self.redirect() else {}),
+                          **({"speechUnits": self.done["returned"]["speechUnits"]} if self.done["returned"].get("speechUnits") else {}),
                           "next": " ".join(said) or "The community had no Handshake or .eth name."}), flush=True)
 
     def remove_opened(self):
@@ -161,6 +162,8 @@ class ComposeSteps(Record):
             facts["ensMirrorAdmissionFile"] = self.c["ensMirrorAdmissionFile"]
         if self.redirect():
             facts["redirect"] = self.redirect()["tls"]
+        if self.done.get("returned", {}).get("speechUnits"):
+            facts["speechUnits"] = self.done["returned"]["speechUnits"]
         return facts
 
     def layout(self):
@@ -238,8 +241,11 @@ class ComposeSteps(Record):
             facts["ensMirrorAdmissionSha256"] = self.admission()
         if "ens" in self.done:
             facts["ensMirrorRootCid"] = self.done["ens"]["rootCid"]
-        services = self.root / "requests" / "services.json"
-        self.write(services, self.services(), owned=True)
+        services, text = self.root / "requests" / "services.json", self.services()
+        self.write(services, text, owned=True)
+        writer = self.writer(text)
+        if writer:
+            facts["writer"] = writer
         pin = self.c["services"]["sha256"]
         name = hashlib.sha256((json.dumps(facts, sort_keys=True) + pin).encode()).hexdigest()[:16]
         output = self.root / "public" / ("host-" + name)

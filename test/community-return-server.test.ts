@@ -101,12 +101,15 @@ exec unshare --mount bash -ec '
   await recordRelease(db, plan);
   db.close();
   await put(join(old.state, "service/web2-local-installation.json"), { release: { body: { sourceHead: "4".repeat(40) } } });
-  // An upgrade added the Handshake name, so only the signed policy tells it.
+  // Upgrades added the Handshake name and raised speech units, so only the signed policy tells them.
+  const speechUnits = { speechDailyUnits: 90, speechGuestDailyUnits: 5 }, learning = { speechBudget: { className: "SpeechBudget" },
+    speechAdmission: { dailyUnits: 50, websiteStudyReservedUnits: 10, telegramTrialUnits: 0, perAccountDailyUnits: 5 } };
   execFileSync("chown", ["-R", "0:0", old.keys]);
   await mkdir(join(old.keys, "redirects"), { mode: 0o700 });
   const leaf = await hostRedirect(join(old.keys, "redirects"), "club.18p"), issuer = await readWeb2HostIssuerPublic(join(old.keys, "issuer"));
   await withIssuerKey(join(old.keys, "issuer"), issuer, (key) => put(join(old.state, "service/service-secrets/backend.json"), {
-    bindingPolicy: signRecord({ installationId: SITE, origin: "https://" + HOSTNAME, ingress: { hnsRedirect: leaf } }, issuer.trust, key) }));
+    bindingPolicy: signRecord({ installationId: SITE, origin: "https://" + HOSTNAME, ingress: { hnsRedirect: leaf },
+      privatePracticeTemplate: { learning }, ...speechUnits }, issuer.trust, key) }));
   // community-copy.test.ts copies as the service account. Here the test, as root, writes the copy.
   execFileSync("chown", ["-R", "0:0", old.state, old.keys]);
   const { privateKey, publicKey } = await createKey(join(top, "copy-key")), copy = join(top, "a.copy");
@@ -144,6 +147,8 @@ exec unshare --mount bash -ec '
   assert.deepEqual(steps.identities.identities.addresses, identities.addresses);
   assert(!("redirect" in steps.identities), "no second key for the name");
   assert.deepEqual(steps.returned.names.hns.redirect.records, ["club.18p. A 203.0.113.10", "_443._tcp.club.18p. TLSA 3 1 1 " + leaf.allowedSpkiSha256[0]]);
+
+  assert.deepEqual(steps.returned.speechUnits, speechUnits);
 
   // The permit is signed in the folder of the composed files.
   const host = join(next.root, "public/host-new");

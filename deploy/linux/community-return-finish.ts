@@ -9,6 +9,7 @@ import { createJSON, privateDirectory, syncDirectory } from "./backend-state.ts"
 import { RETURN_HOLD, type ReturnHold } from "../../services/return-hold-file.ts";
 import { otherSites, type OtherSite } from "./community-return-other-site.ts";
 import { readReturnedPlan, replaceReturnedPlan, type CommunityReturn, type ReturnMigrationPlan } from "./community-return-plan.ts";
+import { closedPaidOrders } from "./web2-live-paid-release.ts";
 import { settleCommunity, settleOperator, settleTelegram } from "./community-return-settle.ts";
 import { openSqliteD1 } from "./d1-sqlite.ts";
 import { readPrivateJSON, readPrivateText, type SignedRecord } from "./installed-records.ts";
@@ -71,9 +72,11 @@ async function disconnectBot(state: string, now: number) {
 export async function finishCommunityReturn(input: {
   maintenance: string; plans: string;
   /** The folders of the stores, as the signed release names them. */
-  stores: { database: string; telegram?: string; operator?: string };
+  stores: { database: string; objects?: string; telegram?: string; operator?: string };
   /** The original that this machine's setup wrote and signed. */
   plan: string; hostFingerprint: string;
+  /** With paid Live, as the signed release names them. */
+  live?: { paidOwner: string; hostWallet: string };
   /** Read only for a return. */
   migrationPlan(): Promise<ReturnMigrationPlan>;
   /** How many transactions the account has sent, from the chain. */
@@ -122,7 +125,9 @@ export async function finishCommunityReturn(input: {
     };
     await checked();
     await input.assertApproved(await web2NativeOriginal(input.plan)); // Before the first change.
-    const community = settleCommunity(own, now);
+    const closed = input.live && input.stores.objects
+      ? await closedPaidOrders(own, input.stores.objects, permit.body.durableScope, now, maintenance) : [];
+    const community = settleCommunity(own, now, input.live && { ...input.live, copySha256: guard.copySha256, closed });
     const telegram = (input.stores.telegram ? await databases(input.stores.telegram) : []).map((file) => settleTelegram(file, now));
     for (const file of input.stores.operator ? await databases(input.stores.operator) : []) settleOperator(file, site.accounts.operator.transactions);
     const botDisconnected = await disconnectBot(state, now);

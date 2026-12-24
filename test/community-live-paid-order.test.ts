@@ -312,7 +312,7 @@ async function start(t: TestContext, beforePut?: (key:string)=>Promise<void>, ob
     const cold=createSwarmLiveTransport(db,media,config,{recoverOnStart:false,releaseRecoveredLease:true});
     try { await cold.recover(); } finally { cold.close(); }
   }
-  return {go,recoverScheduled,installed,route,bee,db,media,view,scope,capture,transport,worker,put,play,state,journal,drain,gate,interrupt};
+  return {config,go,recoverScheduled,installed,route,bee,db,media,view,scope,capture,transport,worker,put,play,state,journal,drain,gate,interrupt};
 }
 const errorCode = (code:string) => (error:unknown) => (error as {code?:string})?.code===code;
 const uri = (content:string) => origin+"/bzz/"+sha(bytes(content))+"/";
@@ -1257,6 +1257,22 @@ test("paid closing: accepted ENDLIST fences new media before End, preserving exa
   assert.equal(f.bee.started.length,2);
   assert.equal(f.bee.feeds.length,2);
   await replay(f,render(manifest(1,true)));
+});
+
+test("a finished paid replay still plays when the site came back with another writer",async t=>{
+  const {createSwarmLiveTransport}=await import("../services/community-live-swarm.ts");
+  const f=await start(t);
+  await f.put("init.m4s");
+  await f.put(segment(1));
+  await f.play(1);
+  await f.drain();
+  await f.play(1,true);
+  await f.drain();
+  await replay(f,render(manifest(1,true)));
+  const next=createSwarmLiveTransport(f.db,f.media,{...f.config,paidOwner:"0x"+"7".repeat(40)},{recoverOnStart:false});
+  t.after(()=>next.close());
+  assert.equal(new TextDecoder().decode((await next.readPlaylist(f.view))!),render(manifest(1,true)));
+  assert.deepEqual(await next.readMedia(f.view,segment(1)),bytes(segment(1)));
 });
 
 test("paid grace expiry keeps a verified prefix when the final upload never reached Bee",async t=>{

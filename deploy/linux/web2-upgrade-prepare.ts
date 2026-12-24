@@ -8,7 +8,7 @@
 import assert from "node:assert/strict";
 import { requireLiveGraph, selectsPaidLive, type Web2LiveOptIn } from "./web2-live-release.ts";
 import { knownBackendConfigurationKeys } from "./web2-backend-configuration.ts";
-import { policySpeechUnits, requireMaintenanceGraph, requireMaintenanceContinuity, type Web2MaintenanceTransition } from "./web2-maintenance-transition.ts";
+import { policySpeechUnits, requireMaintenanceGraph, requireMaintenanceContinuity, speechRaiseKeys, speechRaises, type SpeechRaises, type Web2MaintenanceTransition } from "./web2-maintenance-transition.ts";
 import { requireDockerBinaryContinuity, type Web2DockerBinaryTransition } from "./web2-docker-transition.ts";
 import { verifyBeeShipment, verifyBeeSuccessor } from "./web2-bee-shipment.ts";
 import { createHash } from "node:crypto";
@@ -207,8 +207,6 @@ export type Web2UpgradePrepareConfiguration = (Web2ApprovedBuilds | Web2ShippedB
     /** Adds the Wizard's Telegram step to an installation without it. Its
      * folder is always `<state>/data/telegram`. */
     telegram?: Web2TelegramOptIn;
-    /** The day's speech units, at least the amount first signed. */
-    speechDailyUnits?: number;
     /** Adds a Handshake name to a site without one. */
     hnsRedirect?: HnsRedirectTls;
     /** Adds an ENS name to a site without one: the signed admission of the page
@@ -223,7 +221,7 @@ export type Web2UpgradePrepareConfiguration = (Web2ApprovedBuilds | Web2ShippedB
       bootstrapFile: string;
       bindingPolicyFile: string;
     };
-  };
+  } & SpeechRaises;
   signingAdmissionsFile?: string;
   signedInputs?: {
     successorBootstrapFile?: string;
@@ -235,14 +233,13 @@ export type Web2UpgradePrepareConfiguration = (Web2ApprovedBuilds | Web2ShippedB
   };
 };
 
-export interface Web2UpgradeReviewDiff {
+/** Names the raised speech units only when this upgrade sets them. */
+export interface Web2UpgradeReviewDiff extends SpeechRaises {
   maintenanceTransition?: Web2MaintenanceTransition;
   dockerBinaryTransition?: Web2DockerBinaryTransition;
   livePolicyDigest?: string;
   /** Present only when this upgrade adds Telegram. */
   addedTelegram?: Web2RuntimeBindingPolicy["telegram"];
-  /** Present only when this upgrade sets the day's speech units. */
-  speechDailyUnits?: number;
   /** Present only when this upgrade adds a name. */
   addedNames?: { hns?: string; ens?: string };
   schema: "pirate.linux-web2-upgrade-review-diff/1";
@@ -1681,7 +1678,7 @@ function shippedFacts(
   // Only the version changes, and the names that the owner approves with it.
   // Every other choice needs its own approval.
   exact(object(cfg.candidate), ["installedReleaseRoot", "imageId", "successorContainers", "issuedAt", "expiresAt",
-    ...["expectedTelegram", "readback", "signingAdmissionPaths", "hnsRedirect", "ensMirrorAdmission", "speechDailyUnits"].filter((name) => Object.hasOwn(cfg.candidate, name))]);
+    ...["expectedTelegram", "readback", "signingAdmissionPaths", "hnsRedirect", "ensMirrorAdmission", ...speechRaiseKeys].filter((name) => Object.hasOwn(cfg.candidate, name))]);
   return {
     releaseId: `${manifest.sourceHead.slice(0, 12)}-gen-${generation}`,
     sourceHead: manifest.sourceHead,
@@ -2335,7 +2332,7 @@ export async function prepareWeb2UpgradeCandidate(
   if (Object.hasOwn(cfg.candidate, "dockerSha256")) {
     assertHex64(cfg.candidate.dockerSha256, "web2_prepare_docker_sha256_invalid");
   }
-  const { hnsRedirect, ensMirrorAdmission } = cfg.candidate;
+  const { hnsRedirect, ensMirrorAdmission } = cfg.candidate, raised = speechRaises(cfg.candidate);
   insist(hnsRedirect === undefined || priorPolicy.ingress.hnsRedirect === undefined, "web2_prepare_hns_name_installed", 409);
   if (ensMirrorAdmission !== undefined) {
     insist(!Object.hasOwn(backendConfig, "ensMirrorAdmissionFile") && priorPolicy.ensMirrorAdmissionSha256 === undefined,
@@ -2365,7 +2362,7 @@ export async function prepareWeb2UpgradeCandidate(
     dockerSha256: cfg.candidate.dockerSha256,
     live: cfg.candidate.live,
     telegram: cfg.candidate.telegram,
-    speechDailyUnits: cfg.candidate.speechDailyUnits,
+    speechRaises: raised,
     hnsRedirect,
     ensMirrorAdmissionSha256: ensMirrorAdmission?.sha256,
     ...(mirrors !== undefined ? { mirrors } : {}),
@@ -2401,8 +2398,8 @@ export async function prepareWeb2UpgradeCandidate(
     await checkAddedTelegramStorage(priorPolicy, derived.successorPolicyBody);
   }
   // Refuse here, before anyone signs.
-  const speechDailyUnits = policySpeechUnits(derived.successorPolicyBody);
-  if (cfg.candidate.speechDailyUnits !== undefined)
+  policySpeechUnits(derived.successorPolicyBody);
+  if (Object.keys(raised).length)
     insist(shipped !== null || pinned, "web2_prepare_speech_units_approval_pin_required", 409);
   if (hnsRedirect || ensPage)
     insist(shipped !== null || pinned, "web2_prepare_names_approval_pin_required", 409);
@@ -2567,7 +2564,7 @@ export async function prepareWeb2UpgradeCandidate(
     ...telegramSelection,
     ...(cfg.candidate.live !== undefined ? { live: cfg.candidate.live } : {}),
     ...(cfg.candidate.telegram !== undefined ? { telegram: cfg.candidate.telegram } : {}),
-    ...(cfg.candidate.speechDailyUnits !== undefined ? { speechDailyUnits } : {}),
+    ...raised,
     ...(hnsRedirect ? { hnsRedirect } : {}),
     ...(ensMirrorAdmission ? { ensMirrorAdmission } : {}),
     ...(maintenanceTransition ? { maintenanceTransition } : {}),
@@ -2910,7 +2907,7 @@ export async function prepareWeb2UpgradeCandidate(
     ...(maintenanceTransition ? { maintenanceTransition } : {}),
     ...(dockerBinaryTransition ? { dockerBinaryTransition } : {}),
     ...(cfg.candidate.telegram !== undefined ? { addedTelegram: derived.successorPolicyBody.telegram } : {}),
-    ...(cfg.candidate.speechDailyUnits !== undefined ? { speechDailyUnits } : {}),
+    ...raised,
     ...(hnsRedirect || ensPage
       ? { addedNames: { ...(hnsRedirect ? { hns: hnsRedirect.hnsHostname } : {}), ...(ensPage ? { ens: ensPage.ens } : {}) } } : {}),
     generation: {

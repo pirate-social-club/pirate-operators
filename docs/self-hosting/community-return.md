@@ -17,9 +17,13 @@ You need:
 - a copy, and the private key that opens it;
 - the same release as on the lost server. The sending command below prints its commit as `release`, or `null` if the copy does not name it. Bring the community back first and upgrade it afterwards;
 - the choices file of the first setup, with the new server's address;
-- the same `services.json` as on the lost server, unchanged. Setup does not compare it with the copy. With another file the community could come back with other rules or limits, and nothing would say so;
+- the same `services.json` as on the lost server, unchanged. Setup does not compare it with the copy. With another file the community could come back with other rules or limits, and nothing would say so. Do not write speech units into it that an upgrade raised: setup takes those from the copy and shows them as `speechUnits` under `names_returned`;
+- the services of the site as they were, at the same addresses. The signing site is asked by setup, and the owner signs the new plan there. The publishing Worker, with its database, queue and secrets, puts the permission to publish in force again. The recognition Worker, with its database, bucket, queue and the queue's subscription, checks new songs. Never remove any of them while the community exists, also not after the server is lost;
+- the registration Worker and its database. Keep them too. If the Worker is gone, setup says `registration_service_silent` and goes on, because the community is registered already;
+- the recognition binding file and the provider's access key, for the same project as before. Setup asks for the key again;
 - an empty server for the site, with room for the media twice while setup runs;
-- the community owner's wallet.
+- the community owner's wallet;
+- with paid Live and the storage writer on the lost server, a new writer on the new one, [installed](../BARE-SERVER-GUIDE.md#for-live-only-install-the-storage-writer) before setup. Give it the same two names, or replays from before stop playing.
 
 This cannot bring back a site whose publishing permission was renewed. The copy says so itself, under `notComplete`, and setup refuses it with `community_return_after_renewal_unsupported`. A community that uses Study, Karaoke or Dance comes back with them. The permission for them lasts ten years from the day it was given, and cannot be renewed after a return yet.
 
@@ -99,6 +103,8 @@ Drawings cannot be started before Rewards is on again, because the site cannot s
 
 Everything after the copy: new accounts, posts that are not on the chain, lessons, results and entries. Broadcasts that were running have ended, and what was not yet stored of their recordings is gone. Telegram messages that were waiting are not sent.
 
-If a Live was paid between the copy and the loss, that payment is gone too: the new site does not know it, and the Live cannot start with it. So make a copy right after a Live is paid.
+If the storage writer was on the lost server, a new one has a new key, and nobody can use what was paid to the lost one. A Live that was paid but had not begun can no longer start, with or without a copy made after the payment. The site cannot give that payment back. Its old links ask nobody to pay, and the owner sees in Settings who paid. A payment that is confirmed after the return, in a wallet window that was opened before the loss, is lost too, also if its order was in the copy. A new Live is a new reservation with its own payment. Replays that were already stored keep playing for as long as Swarm has them.
+
+If the storage writer is on another server and still works, a Live that was paid before the copy was made can still start. One that was paid between the copy and the loss cannot: the new site does not know that payment, and it is gone. So with a writer on another server, make a copy right after a Live is paid.
 
 A Live that was reserved after the copy was made is lost as well, because the new site does not know that order. If its payer still confirms the payment in a wallet window that was already open, that payment is lost with it.

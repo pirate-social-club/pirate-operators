@@ -4183,7 +4183,7 @@ export async function openPublicPage(env: CommunityEnv, now?: () => number) {
     now,
   });
 }
-const scheduledJobs = new ScheduledJobs();
+const scheduledJobs = new ScheduledJobs(() => Date.now());
 /** Less than the minute between two ticks, or two rounds in a long one. */
 const WARM_NOT_BEFORE_MS = 45_000;
 let warmedAt = -Infinity;

@@ -28,6 +28,7 @@ class Host:
     keys = Path("/var/lib/pirate-web2-keys")
     library = Path("/usr/local/lib/pirate-web2")
     commands = Path("/usr/local/sbin")
+    writer = Path("/opt/pirate-writer/install-writer.py")
     updates = Updates()
     docker = "/usr/bin/docker"
     socket = "/run/docker.sock"
