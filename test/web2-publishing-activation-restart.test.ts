@@ -1932,10 +1932,15 @@ for (const scenario of [3, 4, "recovery", "launch"] as const) test(
       const starts = (await h.docker.readState()).startCount;
       const { service: unsigned } = await h.openService(wizard);
       t.after(() => unsigned.shutdownService().catch(() => {}));
-      const began = Date.now();
+      const began = Date.now(), asked = h.probes.length;
       assert(await unsigned.resumeOriginal());
       assert(Date.now() - began < 30_000, "it does not wait for the application");
       assert.equal((await h.docker.readState()).startCount, starts);
+      // The application without the approval vouches for nothing in between.
+      for (const p of h.probes.splice(asked).filter(p => p.path === "/.well-known/pirate-community.json" && p.status !== 200)) {
+        assert.equal(p.status, 503);
+        assert.deepEqual(Object.keys(JSON.parse(p.body)), ["error"]);
+      }
       const activation = await h.activatePractice({ uri: args.uri, sha256: args.sha256Digest, transactionHash, sidecar });
       await checkProbe();
       const result = await unsigned.activatePrivatePractice!(h.selection, activation);

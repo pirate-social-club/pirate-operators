@@ -454,7 +454,7 @@ test("an installed site offers Study and Karaoke only while the chain has the ap
   const app = f.application, config = app.configuration();
   const budget = speechRepairFixture({ communityId: config.communityId });
   t.after(budget.close);
-  const contract = ("0x" + "5a".repeat(20)) as `0x${string}`;
+  const contract = (await f.chain.deployLearningResultsV5()).toLowerCase() as `0x${string}`;
   const profile = {
     schema: "pirate.study-private-runtime/5", version: 5, chainId: 6343, communityId: config.communityId,
     sourceChainId: 6343, contract, releaseHash: hashText("offline private runtime identity"),
@@ -479,7 +479,15 @@ test("an installed site offers Study and Karaoke only while the chain has the ap
     assert.equal((await app.fetch("/api/feed")).status, 200);
     return [caps.study, caps.learningServiceMode, (await app.fetch("/api/study/song")).status === 503];
   };
-  assert.deepEqual(await look(), [false, undefined, true]);
-  await f.chain.nextRevision({ learningRecords: contract });
-  assert.deepEqual(await look(), [true, "internal", false]);
+  const on = [true, "internal", false], off = [false, undefined, true];
+  await f.chain.holdSafe();
+  const before = await f.chain.rpc("evm_snapshot", []);
+  await f.chain.publishPrivatePracticeRevision(contract);
+  assert.deepEqual(await look(), on, "included, and not safe yet");
+  assert.equal(await f.chain.rpc("evm_revert", [before]), true);
+  assert.deepEqual(await look(), off, "its block was replaced");
+  await f.chain.publishRevision(current => current);
+  assert.deepEqual(await look(), on, "included again");
+  f.chain.releaseSafe();
+  assert.deepEqual(await look(), on, "safe");
 });

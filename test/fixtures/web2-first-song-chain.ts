@@ -546,7 +546,7 @@ export async function web2SongChain(recognition: RecognitionProfile, options: {c
         await rpc("anvil_mine", ["0x40", "0x0"]);
         return config;
       },
-      async nextRevision(changes: Partial<Pick<typeof config, "publisher" | "publisherRevocations" | "learningRecords">> = {}) {
+      async nextRevision(changes: Partial<Pick<typeof config, "publisher" | "publisherRevocations">> = {}) {
         config = validateWeb2Configuration(
           {
             ...config,
