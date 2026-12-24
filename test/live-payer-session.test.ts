@@ -201,8 +201,8 @@ test("a site that returns with a new writer can be upgraded and takes a new paid
   await paid(s, open.id, "2");
 
   // The copy, as a file of the new server. Its writer has a key of its own.
-  const database = join(base, "database"), maintenance = join(base, "maintenance"), feedKeyFile = join(base, "feed"), file = join(database, "community.sqlite");
-  for (const folder of [database, maintenance]) await mkdir(folder, { mode: 0o700 });
+  const maintenance = join(base, "maintenance"), feedKeyFile = join(base, "feed"), file = join(base, "community.sqlite");
+  await mkdir(maintenance, { mode: 0o700 });
   await writeFile(feedKeyFile, "99".repeat(32), { mode: 0o600 });
   const copy = new DatabaseSync(file);
   copy.exec("PRAGMA foreign_keys=OFF");
@@ -214,15 +214,28 @@ test("a site that returns with a new writer can be upgraded and takes a new paid
     for (const row of (await s.db.prepare(`SELECT * FROM "${name}"`).all<Record<string, string | number | null>>()).results)
       copy.prepare(`INSERT INTO "${name}"(${Object.keys(row).join(",")}) VALUES(${Object.keys(row).map(() => "?").join(",")})`).run(...Object.values(row));
   }
-  for (const table of ["native_application_original", "_pirate_linux_migrations", "_pirate_web2_schema"])
-    copy.exec(`CREATE TABLE IF NOT EXISTS ${table}(id INTEGER)`);
+  // Every installed site has the Rewards tables, and the owner's view reads one.
+  copy.exec(await readFile(new URL("../apps/community-wizard/infra/migrations/0011_manual_rewards.sql", import.meta.url), "utf8"));
   copy.close();
   const newOwner = "0x" + "7".repeat(40), now = s.clock.now;
-  const upgrade = (paidOwner = newOwner, at = now) => requireSettledPaidLive({
-    live: { schema: "pirate.web2-live-policy/1", enabled: true, hostWallet: host.address, paidOwner, feedKeyFile,
-      swarmNodeUrl: "https://writer.invalid", swarmGatewayUrl: "https://gateway.invalid", gnosisRpcUrls: ["https://a.invalid", "https://b.invalid"] },
-    target: { maintenanceDirectory: maintenance }, graph: { stateRoots: { database }, durableScope: "scope" },
-  } as unknown as Parameters<typeof requireSettledPaidLive>[0], at);
+  let checks = 0;
+  const upgrade = async (paidOwner = newOwner, at = now) => {
+    // An installed site has these tables too, and the check finds its database by them.
+    const database = join(base, `database-${++checks}`), snapshot = join(database, "community.sqlite");
+    await mkdir(database, { mode: 0o700 });
+    const source = new DatabaseSync(file);
+    source.prepare("VACUUM INTO ?").run(snapshot);
+    source.close();
+    const installed = new DatabaseSync(snapshot);
+    for (const table of ["native_application_original", "_pirate_linux_migrations", "_pirate_web2_schema"])
+      installed.exec(`CREATE TABLE IF NOT EXISTS ${table}(id INTEGER)`);
+    installed.close();
+    await requireSettledPaidLive({
+      live: { schema: "pirate.web2-live-policy/1", enabled: true, hostWallet: host.address, paidOwner, feedKeyFile,
+        swarmNodeUrl: "https://writer.invalid", swarmGatewayUrl: "https://gateway.invalid", gnosisRpcUrls: ["https://a.invalid", "https://b.invalid"] },
+      target: { maintenanceDirectory: maintenance }, graph: { stateRoots: { database }, durableScope: "scope" },
+    } as unknown as Parameters<typeof requireSettledPaidLive>[0], at);
+  };
   await assert.rejects(upgrade(), /web2_live_paid_state_mismatch/);
   // The writer that came back too still owes this Live.
   settleCommunity(file, now, { paidOwner: firstOwner, hostWallet: host.address, copySha256: "a".repeat(64) });
