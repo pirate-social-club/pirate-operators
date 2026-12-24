@@ -108,11 +108,12 @@ const winnersPage = (winners: readonly StoryWinner[]) => async (): Promise<Rewar
 
 /** One winner in each state. */
 export const storyWinners = winnersPage([
-  ["nightowl.pirate", "ready"], ["wavemaker.pirate", "paying"], ["tidewatcher.pirate", "unclaimed"],
+  ["nightowl.pirate", "ready"], ["lanternfish.pirate", "finish"], ["wavemaker.pirate", "paying"], ["tidewatcher.pirate", "unclaimed"],
   ["reef.pirate", "paid"], [null, "expired"],
 ]);
 /** Names that need room, each beside the longest state. */
 export const storyLongNames = winnersPage([
+  ["harbourmaster.pirate", "finish"],
   ["tidewatcher.pirate", "unclaimed"],
   ["مغنية البحر والليل الطويل", "unclaimed"],
   ["Somebody who chose a name much longer than two lines on a phone can hold", "unclaimed"],

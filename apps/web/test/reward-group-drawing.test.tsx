@@ -606,17 +606,32 @@ test("a drawing over two pages is one list, and a refresh brings the new states"
   expect(card.rows()).toEqual([expect.stringContaining("b2$1.00Ready"), expect.stringContaining("a1$1.00Paid")]);
 });
 
-test.each([
-  ["set up and not sent", { state: "prepared", latestAttemptId: null, attempts: [] }, "Payments"],
-  ["on its way", { state: "submitted", latestAttemptId: "a1", attempts: [{ attemptId: "a1", action: "pay" }] }, "Ready claims"],
-])("with a payment that is %s, Pay winners leads to where the owner acts", async (_what, payment, heading) => {
-  const s = server({}, {
-    ready: [{ account_id: "singer_1", wallet: `0x${"55".repeat(20)}`, credit_id: "credit_1", amount_atomic: "1000000" }],
-    payments: [{ paymentId: "payment_1", amountAtomic: "1000000", decimals: 6, recipient: `0x${"66".repeat(20)}`,
-      guardNonce: "1", everDispatched: false, transactionHash: null, ...payment }],
+test.each([["", "Finish payment"], ["?lang=ar", "أكمل الدفع"]])(
+  "an open payment stands first and leads to the recorded payments (%s)", async (search, words) => {
+    const before = location.href;
+    history.replaceState(null, "", location.pathname + search);
+    try {
+      const s = server({}, {});
+      s.winners = () => winnersPage([won("a1", "ready"), won("b2", "finish")]);
+      const { host } = await page();
+      const card = winnersCard(host);
+      expect(card.rows()).toEqual([expect.stringContaining("b2$1.00" + words), expect.stringContaining("a1$1.00Ready")]);
+      card.click(words);
+      expect(document.activeElement?.textContent?.trim()).toBe("Recorded payments");
+    } finally {
+      history.replaceState(null, "", before);
+    }
   });
+
+test("a refresh that fails says so above the rows it leaves", async () => {
+  const s = server({}, {});
   s.winners = () => winnersPage([won("a1", "ready")]);
   const { host } = await page();
-  winnersCard(host).click("Pay winners");
-  expect(document.activeElement?.textContent?.trim()).toBe(heading);
+  const card = winnersCard(host);
+  s.winners = () => ({ status: 503, body: { error: "community_unavailable" } });
+  [...host.querySelectorAll("button")].find((button) => button.textContent?.trim() === "Refresh records")!.click();
+  await settle();
+  expect(card.rows()).toHaveLength(1);
+  expect(card.text().indexOf("Couldn’t load the winners.")).toBeLessThan(card.text().indexOf("First song"));
+  expect(card.text()).toContain("Couldn’t load the winners.");
 });

@@ -25,8 +25,10 @@ function winnerState(row: WinnerRow, now: number): RewardWinnerView["state"] {
   const payout = payoutStatus(row);
   if (row.paid_atomic !== "0" || payout === "confirmed") return "paid";
   // Only a payment that went out is on its way. One that was never sent, was
-  // refused, is being cancelled or is blocked still waits for the owner.
+  // refused, is being cancelled or is blocked waits for the owner, and nobody
+  // else can be paid before. A cancelled payment lets go of its prizes.
   if (payout === "sending" && !(row.guard_nonce && isOldPaymentId(row.guard_nonce))) return "paying";
+  if (row.payment_state !== null) return "finish";
   if (row.claim_state === "accepted") return "ready";
   return isRewardCreditExpired(row.claim_state, row.claim_start_at, now) ? "expired" : "unclaimed";
 }

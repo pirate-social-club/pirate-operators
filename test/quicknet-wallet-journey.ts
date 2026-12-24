@@ -174,7 +174,7 @@ export async function walletJourney(input: {
   const cancelling = await away<RewardPayment>(signer, path + "/dispatch",
     { attemptId: "attempt_group_03", action: "cancel" });
   assert.equal(cancelling.attempts.length, 2);
-  assert.equal(await prizes(away), "ready");
+  assert.equal(await prizes(away), "finish");
 
   // Only a confirmed guard receipt can turn acknowledgement into payment.
   mined = await minedPaymentGuard({

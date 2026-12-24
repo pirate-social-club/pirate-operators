@@ -3,6 +3,7 @@
 import type { JSX } from "@solidjs/web";
 import { For, Match, Show, Switch } from "solid-js";
 import { Avatar, Button, IconCaretRight, cn } from "../../design-system.ts";
+import { liveStatusLocale, wordsAttrs } from "../../live-status-locale.ts";
 import { ErrorState } from "../../ui/error-state.tsx";
 import { ListSkeleton } from "../../ui/list-skeleton.tsx";
 import { PageActions } from "./page-actions.tsx";
@@ -190,14 +191,28 @@ export function RewardsHome(props: RewardsHomeProps) {
 
 const winnerStatus: Record<WinnerStatus, { label: string; class: string }> = {
   ready: { label: "Ready", class: "text-primary-text" },
+  finish: { label: "Finish payment", class: "text-primary-text" },
   paying: { label: "Paying", class: "text-muted-foreground" },
   unclaimed: { label: "Not claimed yet", class: "text-muted-foreground" },
   paid: { label: "Paid", class: "text-success" },
   expired: { label: "Expired", class: "text-muted-foreground" },
 };
 
+const statusWords = (status: WinnerStatus) =>
+  status === "finish" && liveStatusLocale() === "ar" ? "أكمل الدفع" : winnerStatus[status].label;
+
 /** One winner: who, how much, and how it stands, or what `action` offers. */
-export function WinnerRow(props: { readonly winner: RewardWinner; readonly action?: JSX.Element }) {
+export function WinnerRow(props: {
+  readonly winner: RewardWinner;
+  readonly action?: JSX.Element;
+  /** Leads to the open payment that "Finish payment" speaks of. */
+  readonly onFinish?: () => void;
+}) {
+  const status = () => (
+    <span class={cn("text-sm", winnerStatus[props.winner.status].class)} {...wordsAttrs(statusWords(props.winner.status))}>
+      {statusWords(props.winner.status)}
+    </span>
+  );
   return (
     <li class="flex items-center gap-3 py-3">
       <Avatar size="sm" class="size-8 shrink-0" fallback={props.winner.name} fallbackSeed={props.winner.name} />
@@ -219,9 +234,11 @@ export function WinnerRow(props: { readonly winner: RewardWinner; readonly actio
             <span class={cn("font-semibold", props.winner.status === "expired" && "text-muted-foreground")}>
               {props.winner.amount}
             </span>
-            <span class={cn("text-sm", winnerStatus[props.winner.status].class)}>
-              {winnerStatus[props.winner.status].label}
-            </span>
+            <Show when={props.winner.status === "finish" && props.onFinish} fallback={status()}>
+              <button type="button" class="-my-1 py-1 underline underline-offset-4" onClick={() => props.onFinish?.()}>
+                {status()}
+              </button>
+            </Show>
             <Show when={props.winner.until}>
               <span class="text-xs text-muted-foreground">{props.winner.until}</span>
             </Show>

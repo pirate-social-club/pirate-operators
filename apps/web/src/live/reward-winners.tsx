@@ -1,5 +1,6 @@
 // Who has won and how each prize stands, for the wallet that pays. It only
-// reads: paying starts under Ready claims.
+// reads: paying starts under Ready claims
+// and goes on under Recorded payments.
 import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js";
 import { Button, Card, CardContent, CardHeader, Type } from "../design-system.ts";
 import type { RewardWinner, WinnerStatus } from "../shell/management/reward-tasks.ts";
@@ -7,7 +8,7 @@ import { WinnerRow } from "../shell/management/rewards-section.tsx";
 import { dollars } from "./reward-wallet.ts";
 import { rewardWinners, type RewardWinnersPage } from "./rewards-data.ts";
 
-const order: WinnerStatus[] = ["ready", "paying", "unclaimed", "paid", "expired"];
+const order: WinnerStatus[] = ["finish", "ready", "paying", "unclaimed", "paid", "expired"];
 const day = (at: number) =>
   new Date(at).toLocaleDateString(undefined, { day: "numeric", month: "short" });
 
@@ -45,8 +46,10 @@ export function RewardWinnersCard(props: {
   /** Another number reads the list again. */
   round: number;
   read?: typeof rewardWinners;
-  /** Leads to what waits for the owner, when anything does. */
+  /** Leads to the ready claims, when there are any. */
   onPay?: () => void;
+  /** Leads to the recorded payments. */
+  onFinish?: () => void;
 }) {
   const [pages, setPages] = createSignal<readonly RewardWinnersPage[] | null>(null),
     [failed, setFailed] = createSignal(false),
@@ -70,7 +73,7 @@ export function RewardWinnersCard(props: {
       setPages(next);
       setFailed(false);
     } catch {
-      // Rows already read stay, but may be old: the line below says so.
+      // Rows already read stay, but may be old: the line above them says so.
       if (mine === serial) setFailed(true);
     } finally {
       if (mine === serial) setReading(false);
@@ -86,19 +89,6 @@ export function RewardWinnersCard(props: {
         </Type>
       </CardHeader>
       <CardContent class="flex flex-col gap-4">
-        <For each={drawings()}>
-          {(drawing) => (
-            <section class="flex flex-col" aria-label={drawing.title}>
-              <h3 class="text-sm font-medium text-muted-foreground">{drawing.title}</h3>
-              <ul class="flex flex-col divide-y divide-border-soft border-b border-border-soft">
-                <For each={drawing.winners}>{(winner) => <WinnerRow winner={winner} />}</For>
-              </ul>
-            </section>
-          )}
-        </For>
-        <Show when={!failed() && !drawings().length}>
-          <Type as="p">{pages() ? "No winners yet." : "Loading winners…"}</Type>
-        </Show>
         <Show when={failed()}>
           <Type as="p" role="status">
             Couldn’t load the winners.
@@ -106,6 +96,19 @@ export function RewardWinnersCard(props: {
           <Button variant="outline" disabled={reading()} onClick={() => void read()}>
             Try again
           </Button>
+        </Show>
+        <For each={drawings()}>
+          {(drawing) => (
+            <section class="flex flex-col" aria-label={drawing.title}>
+              <h3 class="text-sm font-medium text-muted-foreground">{drawing.title}</h3>
+              <ul class="flex flex-col divide-y divide-border-soft border-b border-border-soft">
+                <For each={drawing.winners}>{(winner) => <WinnerRow winner={winner} onFinish={props.onFinish} />}</For>
+              </ul>
+            </section>
+          )}
+        </For>
+        <Show when={!failed() && !drawings().length}>
+          <Type as="p">{pages() ? "No winners yet." : "Loading winners…"}</Type>
         </Show>
         <Show when={pages()?.at(-1)?.next}>
           <Button

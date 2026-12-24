@@ -71,7 +71,7 @@ export const Winners: Story = {
     const canvas = within(canvasElement);
     const drawing = await canvas.findByRole("region", { name: /^Paper Moon · / });
     const rows = within(drawing).getAllByRole("listitem");
-    const said = ["Ready", "Paying", "Not claimed yet", "Paid", "Expired"];
+    const said = ["Finish payment", "Ready", "Paying", "Not claimed yet", "Paid", "Expired"];
     await expect(rows).toHaveLength(said.length);
     for (const [index, text] of said.entries()) await expect(rows[index]).toHaveTextContent(text);
   },
@@ -84,7 +84,7 @@ const namesStayReadable: NonNullable<Story["play"]> = async ({ canvasElement }) 
     const name = row.querySelector<HTMLElement>("[data-winner-name]")!;
     await expect(name.clientWidth).toBeGreaterThanOrEqual(120);
     await expect(row.scrollWidth).toBeLessThanOrEqual(row.clientWidth);
-    await expect(row).toHaveTextContent(/Not claimed yet.*until /);
+    await expect(row).toHaveTextContent(/Finish payment$|Not claimed yet.*until /);
   }
   // An ordinary name is there to its last letter; only a very long one is cut.
   for (const text of ["tidewatcher.pirate", "مغنية البحر والليل الطويل"]) {

@@ -198,6 +198,10 @@ test("each winner has one state, from the win to the payment or the end of the c
     assert.deepEqual(await states(), ["ready", "ready", "unclaimed", "unclaimed"]);
 
     await f.fund();
+    const cancelled = await f.payments.prepare("payment_pages_01", singer(1));
+    await f.payments.cancelPrepared(cancelled.paymentId);
+    assert.deepEqual(await states(), ["ready", "ready", "unclaimed", "unclaimed"]);
+
     const payment = await f.payments.prepare("payment_pages_02", singer(1)), sent = rewardHash(401);
     await f.payments.dispatch(payment.paymentId, "pay", "attempt_pages_02");
     await f.payments.outcome(payment.paymentId, "attempt_pages_02", "approved", sent);
@@ -240,7 +244,7 @@ for (const [what, act] of [
       .bind(String((0x5052n << 240n) | 1n), id).run();
   }],
 ] as [string, (f: Page, id: string) => Promise<void>][])
-  test(`a prize whose payment is ${what} still waits for the owner`, async () => {
+  test(`a prize whose payment is ${what} is there to finish`, async () => {
     const f = await operatorPage();
     try {
       await f.add(1, 1, "accepted");
@@ -248,7 +252,7 @@ for (const [what, act] of [
       const { paymentId } = await f.payments.prepare("payment_wait_01", singer(1));
       await act(f, paymentId);
       const [drawing] = (await f.get<Winners>(winnersPath)).drawings;
-      assert.deepEqual(drawing!.winners.map((winner) => winner.state), ["ready"]);
+      assert.deepEqual(drawing!.winners.map((winner) => winner.state), ["finish"]);
     } finally {
       await f.dispose();
     }

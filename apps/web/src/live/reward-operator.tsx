@@ -52,7 +52,7 @@ export function LiveRewardOperator(props: {
     [fee, setFee] = createSignal("0");
   // Counts the readings of the page: the winners are read again with each.
   const [round, setRound] = createSignal(0);
-  let readyClaims: HTMLElement | undefined, openPayments: HTMLElement | undefined;
+  let readyClaims: HTMLElement | undefined, recordedPayments: HTMLElement | undefined;
   let stopped = false,
     refreshing = false,
     refreshSerial = 0;
@@ -247,16 +247,6 @@ export function LiveRewardOperator(props: {
     }
     return [...rows.values()];
   });
-  /** A payment that was set up and is not on its way: nothing else can be paid
-   * before the owner finishes or cancels it. */
-  const waiting = createMemo(() =>
-    view()?.payments.some((payment) =>
-      !["confirmed", "cancelled"].includes(payment.state) &&
-      (payment.state !== "submitted" ||
-        isOldPaymentId(payment.guardNonce) ||
-        payment.attempts.some((attempt) =>
-          attempt.attemptId === payment.latestAttemptId && attempt.action === "cancel"))),
-  );
   const leadTo = (element: HTMLElement | undefined) => {
     element?.focus({ preventScroll: true });
     element?.scrollIntoView?.({ block: "center" });
@@ -354,10 +344,9 @@ export function LiveRewardOperator(props: {
               round={round()}
               read={props.winners}
               onPay={
-                waiting() || ready().length
-                  ? () => leadTo(waiting() ? openPayments : readyClaims)
-                  : undefined
+                ready().length ? () => leadTo(readyClaims) : undefined
               }
+              onFinish={() => leadTo(recordedPayments)}
             />
             <Card>
               <CardHeader>
@@ -470,10 +459,8 @@ export function LiveRewardOperator(props: {
                 </CardContent>
               </Card>
             </Show>
-            <h2 ref={(element) => (openPayments = element)} tabindex={-1} class="sr-only">
-              Payments
-            </h2>
             <RewardPaymentPanel
+              heading={(element) => (recordedPayments = element)}
               selected={selected()}
               onSelect={setSelected}
               payments={current().payments}

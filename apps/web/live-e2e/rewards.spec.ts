@@ -324,7 +324,7 @@ async function fixture(
               { id: "credit_0003", name: null, wallet: "0x6666…6666", amountAtomic: "90000",
                 state: "unclaimed", claimBy: Date.now() + 86400000 },
               { id: "credit_0001", name: "nightowl.pirate", wallet: "0x5555…5555", amountAtomic: "90000",
-                state: "ready", claimBy: null },
+                state: prepared && !cancelled ? "finish" : "ready", claimBy: null },
             ],
           },
         ],
@@ -539,11 +539,11 @@ test("operator sees one combined payment and can cancel it before requesting a s
   await expect(
     page.getByRole("heading", { name: "Review payment", exact: true }),
   ).toBeVisible();
-  // Not sent yet: it still waits for the owner, and the list leads there.
-  await expect(winners.first()).toHaveText(/Ready$/);
-  await page.evaluate(() => scrollTo(0, 0));
-  await page.getByRole("button", { name: "Pay winners", exact: true }).click();
-  await expect(page.getByRole("heading", { name: "Review payment", exact: true })).toBeInViewport();
+  // Not sent yet: it waits for the owner, and its row leads to the payment.
+  await expect(winners.first()).toHaveText(/Finish payment$/);
+  await winners.first().getByRole("button", { name: "Finish payment", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Recorded payments", exact: true })).toBeFocused();
+  await expect(page.getByRole("heading", { name: "Recorded payments", exact: true })).toBeInViewport();
   await expect(page.getByText(`To: ${address}`, { exact: true })).toBeVisible();
   await expect(
     page.getByRole("button", { name: "Approve in wallet", exact: true }),
