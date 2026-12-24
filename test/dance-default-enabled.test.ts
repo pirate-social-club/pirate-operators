@@ -830,3 +830,112 @@ test("a kept song proof is compared before every answer, and is as old as what i
   now += 20_000;
   await assert.rejects(facts(), /away/, "100 s old");
 });
+
+// The question before a post reads the configuration at its start and at its end.
+// The second look may stand on the first at the very same safe block. Ways this
+// can fail: it does so at a new block, at another block of the same height, after
+// another configuration, without asking for the block at all when the node is
+// gone, or for what the database holds; or it stands on another request's look.
+test("the question before a post asks the chain twice only when the block has changed", { timeout: 300_000 }, async (t) => {
+  const f = await danceCommunity({ song: song48k(), http: true, authorizationVersion: 2, localStorage: true, allowsDerivatives: true });
+  t.after(f.close);
+  f.install(f.policy("Stay on the beat."));
+  await f.publish(await f.login());
+  const postId = await f.posted(),
+    { env, db, fetch } = f.application,
+    learner = await f.signIn(web2Other as Signer),
+    refreshes: Promise<unknown>[] = [],
+    at = Date.now(),
+    settle = async () => { await Promise.all(refreshes.splice(0)); };
+  env.PUBLIC_RESULTS = createPublicResults(() => at);
+  env.LIVE_WAIT_UNTIL = (work) => { refreshes.push(work); };
+  const measured = async (request: () => Promise<Response>) => {
+      await settle();
+      const calls = f.chain.rpcMethods.length, tags = f.chain.blockTags.length,
+        response = await request(), text = await response.text();
+      return {
+        status: response.status,
+        text,
+        receipts: f.chain.rpcMethods.slice(calls).filter((method) => method === "eth_getTransactionReceipt").length,
+        looks: f.chain.blockTags.slice(tags).filter((tag) => tag === "safe").length,
+      };
+    },
+    ask = () => measured(() => learner.post(`/api/media/songs/${postId}/preflight`, { song_post_id: postId, dance_intent: "new_choreography" })),
+    mine = (blocks = "0x1") => f.chain.rpc("anvil_mine", [blocks, "0x0"]),
+    /** Does something once the first look has read its block again to confirm it. */
+    between = async (action: () => Promise<unknown>) => {
+      const { number } = (await f.chain.rpc("eth_getBlockByNumber", ["safe", false])) as { number: string };
+      let done = false;
+      f.chain.afterNextRead(BigInt(number), async () => { await action(); done = true; });
+      const answer = await ask();
+      assert.ok(done, "it happened during the request");
+      return answer;
+    };
+  // Measures the song's sound and keeps its proof, so that only the
+  // configuration is counted below.
+  assert.equal((await fetch("/api/feed")).status, 200);
+  await ask();
+  // The chain made a block every second until here. Now only this test does.
+  await f.chain.rpc("evm_setAutomine", [true]);
+  const one = (await measured(() => fetch("/.well-known/pirate-community.json"))).receipts;
+  assert.ok(one > 0);
+
+  await mine();
+  const plain = await ask();
+  assert.equal(plain.status, 200, plain.text);
+  assert.equal(plain.receipts, one, "one whole proof");
+  assert.ok(plain.looks >= 2, "and a second look at the block");
+
+  await t.test("no other request's look is used", async () => {
+    assert.equal((await measured(() => fetch("/api/capabilities"))).status, 200);
+    assert.equal((await ask()).receipts, one);
+  });
+
+  await t.test("a new block in between is proved from the start", async () => {
+    await mine();
+    const answer = await between(() => mine());
+    assert.deepEqual([answer.status, answer.text, answer.receipts], [200, plain.text, 2 * one]);
+  });
+
+  await t.test("so is another block of the same height", async () => {
+    const before = await f.chain.rpc("evm_snapshot", []),
+      height = async () => ((await f.chain.rpc("eth_getBlockByNumber", ["safe", false])) as { number: string; hash: string });
+    await mine("0x40");
+    const old = await height();
+    const answer = await between(async () => {
+      await f.chain.rpc("evm_revert", [before]);
+      await f.chain.rpc("anvil_setCoinbase", ["0x00000000000000000000000000000000000000aa"]);
+      await mine("0x40");
+    });
+    const now = await height();
+    assert.equal(now.number, old.number);
+    assert.notEqual(now.hash, old.hash);
+    assert.ok(answer.receipts >= 2 * one, JSON.stringify(answer));
+  });
+
+  await t.test("a node that fails in between refuses, and leaves nothing behind", async () => {
+    await mine();
+    const answer = await between(async () => { f.chain.unavailable(true); });
+    f.chain.unavailable(false);
+    assert.ok(answer.status >= 500, `${answer.status} ${answer.text}`);
+    const next = await ask();
+    assert.deepEqual([next.status, next.receipts], [200, one]);
+  });
+
+  await t.test("what the database holds is read again at the same block", async () => {
+    await mine();
+    const answer = await between(() => db.prepare(
+      `INSERT INTO public_configurations(community_id,revision,publisher,manifest_uri,manifest_sha256,manifest_json,block_number,block_hash,transaction_hash)
+       SELECT community_id,revision+1,publisher,manifest_uri,manifest_sha256,manifest_json,block_number,block_hash,transaction_hash
+       FROM public_configurations ORDER BY revision DESC LIMIT 1`).run());
+    assert.notEqual(answer.status, 200, answer.text);
+    await db.prepare("DELETE FROM public_configurations WHERE revision=(SELECT max(revision) FROM public_configurations)").run();
+    assert.equal((await ask()).status, 200);
+  });
+
+  await t.test("another configuration in between refuses", async () => {
+    await mine();
+    const answer = await between(() => f.chain.nextRevision());
+    assert.notEqual(answer.status, 200, answer.text);
+  });
+});
