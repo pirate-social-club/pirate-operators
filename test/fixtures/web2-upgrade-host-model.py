@@ -227,7 +227,7 @@ class Server:
 class Owner:
     """Prepares and signs at once."""
     def __init__(self, h, folder): self.h = h
-    def all(self, ask=False): assert self.h.active(WEB)
+    def all(self, ask=False, speech_units=None): assert self.h.active(WEB)
     def rest(self): self.h.done.update(owner=True, plan=PLAN)
 
 
@@ -786,6 +786,13 @@ class Upgrade(unittest.TestCase):
             clock += 60
             self.assertNotEqual(attempt(), first)
             self.assertEqual(attempt(), h.done["candidate"]["keys"])
+            # Another number of speech units is another plan. A repeat keeps it without naming it.
+            before = attempt()
+            for asked in (900, None):
+                units = copy.speech_units(asked)
+                h.step("candidate", lambda: copy.candidate({}, units))
+                self.assertEqual(h.done["candidate"]["value"]["speechDailyUnits"], 900)
+                self.assertNotEqual(h.done["candidate"]["keys"], before)
 
     def test_a_live_that_began_just_before_the_stop_goes_on(self):
         whole = Server()

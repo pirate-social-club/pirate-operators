@@ -70,10 +70,10 @@ The `reviewer` accepts these open risks in writing. The command that creates the
 | Feed signing name, posting period | Short lowercase names, for example `feed` and `open` | Operator |
 | Worker addresses | `https://<publishing prefix>.<account subdomain>.workers.dev` and `https://<publishing prefix>-recognition.<account subdomain>.workers.dev`. Known before deployment, because the prefix fixes them | Operator |
 | Publishing terms | Songs, pins, bytes, recognition requests, post fee, dates, moderation cap and quotas. Step 5 has an example | Owner, reviewer |
-| Speech allowance | For example `80` units a day, `30` of them kept for Study and `5` for Telegram trials | Operator |
+| Speech allowance | For example `400` units a day, `130` of them kept for Study and `30` for Telegram trials | Operator |
 | Dance texts | Rules, judging text, consent text and publicity text. Step 5 has a sample | Owner |
 
-The server needs Ubuntu 24.04 on x86-64, systemd, a public IPv4 address, administrator rights through SSH and nothing on ports 80 and 443. Before it changes anything, the setup program prints the free and required space of each filesystem that it will use, and stops if one is short. If they are all one filesystem, it asks for about three times the size of the shipment plus 2 GB, which is about 6 GB free for a 1.3 GB shipment. That is counted after the shipment has been copied to the server, so with the copy plan about 7.4 GB. Leave another 4 GB for members’ videos, which setup does not check: uploads and the copies that a server keeps for 30 days may take that much before the site refuses new ones. If space is short, setup stops with `disk_space_insufficient`, names each filesystem and has started no step. Processor count and memory have not been measured, so there is no tested minimum. The operator machine is a second Linux x86-64 computer.
+The server needs Ubuntu 24.04 on x86-64, systemd, a public IPv4 address, administrator rights through SSH and nothing on ports 80 and 443. Before it changes anything, the setup program prints the free and required space of each filesystem that it will use, and stops if one is short. If they are all one filesystem, it asks for about three times the size of the shipment plus 6 GB, which is about 10 GB free for a 1.3 GB shipment. That is counted after the shipment has been copied to the server, so with the copy plan about 12 GB. Give a community a disk of 20 GB or more. Members’ videos may use all of it except the last 2 GB, which stay free for the site and its upgrades. The server keeps an ordinary video for 30 days after it was posted, and a dance that others can learn for good. When the disk is that full, the site goes on and only refuses new videos and dance recordings: the member reads that there is no room, and the owner sees it under Notifications until there is room again. A larger disk ends it. If space is short, setup stops with `disk_space_insufficient`, names each filesystem and has started no step. Processor count and memory have not been measured, so there is no tested minimum. The operator machine is a second Linux x86-64 computer.
 
 You need no external name reader and no mirror file. Those belong to sites with a name outside public DNS.
 
@@ -874,11 +874,13 @@ curl --fail --silent --show-error "$SIGNING_ORIGIN/operator-signing/manifest.jso
 
 Do not copy the published value without the independent one, because then the check compares the site with itself.
 
-`speechAdmission.perAccountDailyUnits` is the most speech units one member may use in a UTC day, from 1 to `dailyUnits`. Leave it out for no member limit. Decide before the first signing, because an upgrade refuses any change to `speechAdmission`. Only this field reaches the signed host policy. The Wizard's learning settings have a field with the same name, but they make a plan for review with its own shape (`speechDailyUnits`, `websiteReservedUnits`, `telegramDailyUnits`), and nothing copies it to a host.
+`speechAdmission.perAccountDailyUnits` is the most speech units one member may use in a UTC day, from 1 to `dailyUnits`. Leave it out for no member limit. Decide before the first signing, because an upgrade refuses any change to `speechAdmission`. Only the total for all members together can be raised later, with [`community-upgrade --speech-units`](self-hosting/upgrade.md#raise-the-speech-units). Only this field reaches the signed host policy. The Wizard's learning settings have a field with the same name, but they make a plan for review with its own shape (`speechDailyUnits`, `websiteReservedUnits`, `telegramDailyUnits`), and nothing copies it to a host.
+
+One unit is one recording in Study or on Telegram, one connection of a Karaoke take to the speech service, which counts again if the line drops, or one song prepared for Karaoke. With songs of up to 4 minutes, the 400 units of the example cost at most about 4.50 dollars a day at the public ElevenLabs prices of December 2026 ($0.20 an hour for recordings, $0.22 for live Karaoke). Karaoke costs by the length of the song: with 10-minute songs a full day costs about 10 dollars, and with hour-long songs far more, about 60. To raise the 400 later, upgrade with [`--speech-units`](self-hosting/upgrade.md#raise-the-speech-units). When the units are used up, members read that practice is used up today and can go on after midnight UTC.
 
 Setup refuses a misspelt field or an impossible value in `speechAdmission` with `host_setup_speech_admission_invalid`, before anything is signed.
 
-`telegramTrialUnits` is the most units that all Telegram guests together may use in a UTC day. Guests have no community account, so `perAccountDailyUnits` does not cover them. One guest can use up to 30 units a day, or `telegramTrialUnits` if that is lower. A member who also practises as a guest can use that much on top of the member limit. Set `0` to close trials. To offer more trials than the example does, 20 is a suggested starting value, not 200.
+`telegramTrialUnits` is the most units that all Telegram guests together may use in a UTC day. Guests have no community account, so `perAccountDailyUnits` does not cover them. One guest can use up to 30 units a day, or `telegramTrialUnits` if that is lower. A member who also practises as a guest can use that much on top of the member limit. Set `0` to close trials. The example allows 30.
 
 ```json
 {
@@ -909,8 +911,8 @@ Setup refuses a misspelt field or an impossible value in `speechAdmission` with 
     "contract": "<Learning address from launch-contracts-result.json>",
     "paymentToken": "<Karaoke test token>",
     "speechAdmission": {
-      "keyGeneration": "gen-1", "dailyUnits": 80, "websiteStudyReservedUnits": 30, "telegramTrialUnits": 5,
-      "perAccountDailyUnits": 20
+      "keyGeneration": "gen-1", "dailyUnits": 400, "websiteStudyReservedUnits": 130, "telegramTrialUnits": 30,
+      "perAccountDailyUnits": 40
     }
   },
   "dance": {

@@ -237,6 +237,8 @@ export function LiveKaraoke(props: {
           stopFailedScoring(
             message.code === "speech_member_daily_limit_reached"
               ? "You have reached your daily speech practice limit. Try again tomorrow."
+              : message.code === "speech_budget_exhausted"
+              ? "Practice is used up today. Try again tomorrow."
               : "The scoring connection stopped. Press Start to try again.",
           );
       }

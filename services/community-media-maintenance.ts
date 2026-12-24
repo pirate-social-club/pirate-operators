@@ -182,6 +182,9 @@ async function pinnedCopyReads(service: CommunityMedia, record: MediaRecord) {
   }
 }
 
+/** Waiting videos that one sweep sends on. The next sweep takes the next ones. */
+const TURNS_AT_ONCE = 20;
+
 export async function recoverCommunityMedia(
   service: CommunityMedia,
   after = "",
@@ -261,6 +264,8 @@ export async function recoverCommunityMedia(
       if (!saved) continue;
       record = saved;
     }
+    // Until its turn comes there is nothing to do for a video that waits.
+    if (record.state === "publishing" && record.waitingSince !== undefined) continue;
     if (
       record.state === "queued" ||
       record.state === "publishing" ||
@@ -268,6 +273,10 @@ export async function recoverCommunityMedia(
     )
       wakes.push(record.id);
   }
+  // Asked for by their turn and not by this page of rows, so a free place is
+  // used at once, however many videos there are.
+  wakes.push(...await service.ports.repository.storageTurns(
+    service.ports.now(), TURNS_AT_ONCE, service.ports.quota));
   // At most two keys per row. A failed trim remains eligible next sweep.
   if (disposable.size)
     await service.ports.bucket.delete([...disposable]).catch(() => {});

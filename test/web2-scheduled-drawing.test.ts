@@ -176,7 +176,7 @@ async function installation(managed = true) {
       rewards: { chain, quicknetFetch: anchors.request,
         songs: async () => [{ songKey, title: "Scheduled song" }] },
       privateDance: async () => ({ communityId: config.communityId, privateV2: { policyHash },
-        tick: () => media.tick() }) as unknown as CommunityPrivateDance,
+        requireSpace: async () => {}, tick: () => media.tick() }) as unknown as CommunityPrivateDance,
     };
     const headers: Record<string, string> = { origin: deployment.origin, "content-type": "application/json" };
     const post = async (path: string, body: object) => {
