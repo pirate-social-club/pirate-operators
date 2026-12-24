@@ -19,7 +19,7 @@ export function forgetEarlyReads() {
 /** The answer already on its way for this address: once, and only soon after
  * the page began. Every later read, and every retry, asks the server again. */
 export function earlyRead(path: string, signal?: AbortSignal | null): Promise<Response> | undefined {
-  const reads = (page.pirateEarlyReads ??= new Map()),
+  const reads: EarlyReads = (page.pirateEarlyReads ??= new Map()),
     early = reads.get(path);
   if (!early) return undefined;
   reads.delete(path);
