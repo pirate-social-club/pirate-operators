@@ -674,6 +674,56 @@ for (const which of ["older","newest"] as const) {
   });
 }
 
+test("paid interruption: a recovery turn that began before a newer playlist never sends the older one after it",async t=>{
+  const claiming=latch(),claim=latch();
+  let holdClaim=false,reopened:(()=>Promise<void>)|undefined;
+  const f=await start(t,undefined,db=>new Proxy(db,{get(target,name){
+    if(name!=="prepare") {
+      const value=Reflect.get(target,name);
+      return typeof value==="function" ? value.bind(target) : value;
+    }
+    return (sql:string)=>{
+      const statement=target.prepare(sql),recovery=holdClaim && /SET lease_owner=\?/.test(sql),
+        resume=!!reopened && /UPDATE live_swarm_publication_events SET status=/.test(sql) && sql.includes("'$.hostCapture.id'");
+      if(!recovery && !resume) return statement;
+      return {bind:(...args:unknown[])=>({run:async()=>{
+        if(recovery) { holdClaim=false; claiming.release(); await claim.promise; }
+        const result=await statement.bind(...args).run(),next=reopened;
+        if(resume) { reopened=undefined; await next?.(); }
+        return result;
+      }})};
+    };
+  }}));
+  t.after(()=>claim.release());
+  await f.put("init.m4s");
+  for(let n=1;n<=2;n++) await f.put(segment(n));
+  await f.drain();
+  await leaseFor(f,60_000);
+  await f.play(1);
+  const older=(await snapshots(f)).at(-1)!.sequence,status=async()=>(await snapshots(f)).map(row=>row.status);
+  // It reads which file is the newest, and then waits for the lease.
+  holdClaim=true;
+  const recovering=f.recoverScheduled();
+  await claiming.promise;
+  await f.db.prepare("UPDATE live_swarm_publication_events SET status='failed',attempts=3 "+
+    "WHERE community_id=? AND broadcast_id=? AND sequence=?").bind(...f.scope,older).run();
+  await leaseFor(f,0);
+  await f.play(2);
+  await f.drain();
+  assert.deepEqual(await status(),["failed","confirmed"]);
+  const {revision}=await f.interrupt(11_000),epoch=crypto.randomUUID();
+  let turned=false;
+  // The recovery gets the lease before Resume does.
+  reopened=async()=>{ claim.release(); await recovering; turned=true; };
+  await f.route("/resume",JSON.stringify({revision}),f.worker(),epoch);
+  assert.ok(turned);
+  assert.deepEqual(f.bee.history,[render(manifest(2))]);
+  assert.deepEqual(await status(),["skipped","confirmed"]);
+  const {current}=await f.state();
+  assert.equal(current.hostCapture.id,epoch);
+  assert.equal(current.hostCapture.continuation?.offset,2);
+});
+
 test("paid interruption: Resume settles a playlist whose file the storage refused for a second",async t=>{
   const f=await start(t),pieces=31,media=new Set(["init.m4s",...Array.from({length:pieces},(_,i)=>segment(i+1))].map(name=>sha(bytes(name))));
   await f.put("init.m4s");
