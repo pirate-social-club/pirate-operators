@@ -12,6 +12,7 @@
 // - a post signed in time loses its own outcome.
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
+import { MEDIA_ROOM_PATH } from "../packages/community-media/room.ts";
 import { communityQueue, communityScheduled } from "../services/community-application.ts";
 import { loadJob, type ExternalOperation, type PublicationJob } from "../packages/community/publication-store.ts";
 import { ownerBudgetKey } from "../packages/release/owner-grant.ts";
@@ -108,13 +109,15 @@ function beforeQuery(f: Fixture, needle: string, nth: number, action: () => Prom
   env.DB = wrap(original);
   return { get seen() { return seen; }, restore: () => { env.DB = original; } };
 }
-/** What this song asked of the community's own pin service. */
+/** What this song asked of the community's own pin service. The question for free
+ * room, asked before a song is stored, uploads nothing and is passed on. */
 function pinCalls(f: Fixture) {
   const { env } = f.application, service = env.COMMUNITY_PIN_SERVICE!;
   const calls = { losing: false, uploads: 0, lookups: [] as number[] };
   env.COMMUNITY_PIN_SERVICE = {
     fetch: async (request: Request) => {
-      const status = new URL(request.url).pathname.endsWith("/status");
+      const path = new URL(request.url).pathname, status = path.endsWith("/status");
+      if (path === MEDIA_ROOM_PATH) return service.fetch(request);
       if (!status) calls.uploads++;
       if (!status && calls.losing) throw new Error("connection lost");
       const response = await service.fetch(request);
