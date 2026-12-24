@@ -257,6 +257,13 @@ export function createStoragePayer(props: PayProps) {
     if (over()) return;
     try {
       // Another tab may have asked the wallet since, so the mark is read each time.
+      if (reviewed) {
+        if (await known(reviewed) || over()) return;
+        // The server may have run out of room, or the price may have moved, since
+        // this page read the order. Without an answer Pay stays: it asks again.
+        try { reviewed = await load(lifetime.signal); }
+        catch (error) { if (over() || refused(error)) return; }
+      }
       const order = reviewed ?? await whileSettling(() => load(lifetime.signal), lifetime.signal,
         message => { if (message && !over()) setStep({ kind: "looking", again: true }); });
       if (over() || await known(order)) return;
