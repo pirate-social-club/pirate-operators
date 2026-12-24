@@ -117,7 +117,7 @@ export async function finishCommunityReturn(input: {
         // The next try compares with these, again after some minutes. So this
         // ends once the old server is destroyed, and never while it still sends.
         await replacePrivate(siteFile, { ...site, accounts: counts, readAt: (input.now ?? Date.now)() });
-        throw new Error("community_return_keys_in_use");
+        assert.fail("community_return_keys_in_use");
       }
     };
     await checked();

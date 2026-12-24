@@ -115,7 +115,7 @@ test("starts the backing track once the scored microphone session becomes active
   const { host, setStatus } = mount();
   button(host, "Start")!.click();
   await vi.waitFor(() =>
-    expect(button(host, "Start singing")?.disabled).toBe(true),
+    expect(button(host, "Start")?.disabled).toBe(true),
   );
   expect(play).not.toHaveBeenCalled();
   setStatus("active");
@@ -777,7 +777,7 @@ test.each(["before grant", "before metadata"])(
     if (phase === "before metadata") await h.resolve();
     h.setStatus("reconnecting");
     await vi.waitFor(() =>
-      expect(button(h.host, "Start singing")?.disabled).toBe(true),
+      expect(button(h.host, "Start")?.disabled).toBe(true),
     );
     if (phase === "before grant") await h.resolve();
     h.audio.dispatchEvent(new Event("loadedmetadata"));
@@ -799,7 +799,7 @@ test("ending during a reconnect cancels a pending grant and its continuation", a
   const h = await mountPendingRenewal();
   h.setStatus("reconnecting");
   await vi.waitFor(() =>
-    expect(button(h.host, "Start singing")?.disabled).toBe(true),
+    expect(button(h.host, "Start")?.disabled).toBe(true),
   );
   h.setStatus("ended");
   await vi.waitFor(() => expect(button(h.host, "Sing again")).toBeDefined());

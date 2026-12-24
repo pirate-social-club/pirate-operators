@@ -79,8 +79,10 @@ const messages = {
     "That video didn’t work. Choose another.",
   media_capacity_full:
     "There’s no room for another video. Remove one in Settings, or try later.",
+  // Videos and dances fill the same places, and the answer does not say which.
+  // Settings lists only the videos; a dance goes after UNSUBMITTED_TTL_MS.
   media_capacity_full_unfinished:
-    "You have too many unfinished videos. Finish one, or try later.",
+    "Too many unfinished videos or dances. Withdraw a video in Settings, Your videos. Unfinished dances clear after 2 days.",
   media_capacity_full_community:
     "Too many videos are being posted here. Try later.",
   media_capacity_full_today:

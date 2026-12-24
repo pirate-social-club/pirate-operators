@@ -97,7 +97,8 @@ export function ChooseHandle(props: ChooseHandleProps) {
             <form class="flex flex-col" onSubmit={(event) => { event.preventDefault(); props.onSubmit(); }}>
               <ModalTitle class="text-start text-xl font-semibold leading-7">Choose your handle</ModalTitle>
               <label class="sr-only" for={id + "-handle"}>Handle</label>
-              <div class="mt-5 flex h-11 items-center rounded-[var(--radius-lg)] border border-input bg-background px-4 focus-within:ring-2 focus-within:ring-ring" dir="ltr">
+              <div dir="ltr" class={"mt-5 flex h-11 items-center rounded-[var(--radius-lg)] border bg-background px-4 focus-within:ring-2 "
+                + (wrong() ? "border-destructive focus-within:ring-destructive" : "border-input focus-within:ring-ring")}>
                 <Input ref={(element: HTMLInputElement) => { field = element; }}
                   id={id + "-handle"}
                   class="h-full min-w-0 border-0 px-0 shadow-none focus-visible:ring-0"
