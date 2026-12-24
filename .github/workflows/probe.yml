@@ -1,0 +1,61 @@
+name: probe-telegram-song-list
+on:
+  push:
+    branches: ["probe/telegram-song-list-*"]
+permissions:
+  contents: read
+jobs:
+  types:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: "24", cache: npm, cache-dependency-path: "**/package-lock.json" }
+      - run: |
+          npm ci --ignore-scripts
+          npm ci --ignore-scripts --prefix apps/web
+          npm ci --ignore-scripts --prefix apps/community-wizard
+      - run: npm run typecheck
+      - run: npm run typecheck --prefix apps/web
+      - run: node_modules/.bin/tsc --noEmit
+        working-directory: apps/community-wizard
+  root:
+    name: root ${{ matrix.part }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [installed, others]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: "24", cache: npm, cache-dependency-path: "**/package-lock.json" }
+      - uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.9.0
+      - run: |
+          npm ci --ignore-scripts
+          npm ci --ignore-scripts --prefix apps/web
+          npm ci --ignore-scripts --prefix apps/community-wizard
+          forge build
+          npm run build --prefix apps/community-wizard
+          sudo apt-get update -q && sudo apt-get install -qy ffmpeg
+          harness/ci/install-caddy.sh
+      - env:
+          TEST_SHARD: 1/1
+          PART: ${{ matrix.part }}
+        run: |
+          sudo --preserve-env=PATH,HOME,TEST_SHARD,PART,PIRATE_CADDY_BINARY,PIRATE_CADDY_SHA256 unshare --net bash -c '
+            set -euo pipefail
+            ip link set lo up
+            TMPDIR="$(mktemp -d)"
+            PIRATE_TEST_RUN_PARENT="$(mktemp -d /run/pirate-root-tests.XXXXXXXX)"
+            export TMPDIR PIRATE_TEST_RUN_PARENT
+            slow="test/telegram-installed-linux.test.ts test/linux-web2-telegram-launcher.test.ts test/linux-telegram-real-caddy-webhook.test.ts test/web2-production-paired-entry.test.ts"
+            if [[ $PART == installed ]]; then files=$slow
+            else files="$(ls test/*telegram*.test.ts | grep -vE "installed-linux|telegram-launcher|real-caddy") test/missing-lyrics.test.ts test/managed-worker-bundle-pins.test.ts"; fi
+            echo "$files"
+            node --require=./harness/ci/miniflare-sync-wait.cjs --test --test-concurrency=2 $files
+          '
