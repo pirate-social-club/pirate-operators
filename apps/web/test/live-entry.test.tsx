@@ -105,7 +105,8 @@ async function toCamera() {
   expect(cameraAsks).toBe(0);
   title.value = "Tonight, live";
   title.dispatchEvent(new Event("input", { bubbles: true }));
-  (await until(() => button("Continue")?.disabled === false && button("Continue")!)).click();
+  await until(() => button("Continue")?.disabled === false);
+  button("Continue")!.click();
   return await until(() => host.querySelector("[data-live-broadcast]"));
 }
 
