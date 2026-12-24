@@ -56,7 +56,7 @@ def load_choices(path):
         raise Stop("choices_unreadable")
     c = closed(raw, ("schema", "hostname", "serverIpv4", "shipment", "features"),
                ("communityKey", "services", "recognition", "drawingSender", "installDocker", "serviceUser", "caddy", "ports",
-                "ensMirrorAdmissionFile", "hnsHostname", "ensName", "ensKey", "ensRpcUrl"))
+                "ensMirrorAdmissionFile", "hnsHostname", "ensName", "ensKey", "ensRpcUrl", "returning"))
     require(c["schema"] == "pirate.web2-host-setup/1", "choices_schema_invalid")
     require(type(c["hostname"]) is str and len(c["hostname"]) <= 200
             and re.fullmatch(rf"{LABEL}(?:\.{LABEL})+", c["hostname"]), "choices_hostname_invalid")
@@ -93,6 +93,9 @@ def load_choices(path):
     require(not c["drawingSender"] or "rewards" in c["features"], "drawing_sender_requires_rewards")
     if "serviceUser" in c:
         service_user(c["serviceUser"])
+    if "returning" in c:
+        absolute(closed(c["returning"], ("directory", "copySha256"))["directory"])
+        pinned(c["returning"]["copySha256"])
     if "caddy" in c:
         absolute(c["caddy"])
     if "ensMirrorAdmissionFile" in c:

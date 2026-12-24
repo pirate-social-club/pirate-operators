@@ -7,6 +7,11 @@ import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { createServer } from "node:tls";
+import { createServer as createHttp } from "node:http";
+import { runHostCompose } from "../deploy/linux/web2-host-compose-cli.ts";
+import { initWeb2HostIssuer } from "../deploy/linux/web2-host-issuer.ts";
+import { verifyRecord } from "../deploy/linux/installed-records.ts";
+import { placeHostReturn } from "../deploy/linux/web2-host-return.ts";
 import { otherSites } from "../deploy/linux/community-return-other-site.ts";
 import { placeCommunityReturn } from "../deploy/linux/community-return-files.ts";
 import { assertStartAllowed } from "../deploy/linux/maintenance-guard.ts";
@@ -222,4 +227,69 @@ test("only another machine with the community's certificate counts as the old si
   assert.deepEqual(await ask(["127.0.0.9"], ["127.0.0.3", "127.0.0.4"]), [], "a stranger, and nobody");
   await assert.rejects(otherSites({ hostname, own: [], old: [], addresses: async () => { throw Error("community_return_address_unread"); } }),
     /community_return_address_unread/);
+});
+
+// Ways to fail: a wrong address counts as a confirmation; the first reading of the
+// accounts is replaced by a later one; the permit names another machine or copy.
+test("setup reads the accounts once, needs the old server's address, and permits one copy on one machine", async (t) => {
+  const top = await folder(t), at = (...path: string[]) => join(top, ...path);
+  const put = async (path: string, value: unknown) => {
+    await mkdir(dirname(at(path)), { recursive: true, mode: 0o700 });
+    await writeFile(at(path), typeof value === "string" ? value : JSON.stringify(value), { mode: 0o600 });
+  };
+  let count = 5, chain = 6343;
+  const rpc = createHttp(async (request, response) => {
+    let text = "";
+    for await (const part of request) text += part;
+    const { id, method } = JSON.parse(text) as { id: number; method: string };
+    response.setHeader("content-type", "application/json");
+    response.end(JSON.stringify({ jsonrpc: "2.0", id, result: "0x" + (method === "eth_chainId" ? chain : count).toString(16) }));
+  });
+  await new Promise<void>((done) => rpc.listen(0, "127.0.0.1", done));
+  t.after(() => new Promise<void>((done) => { rpc.close(() => done()); rpc.closeAllConnections(); }));
+  const addresses = Object.fromEntries(["publisher", "operator", "live-feed"].map((name, i) => [name, "0x" + String(i + 1).repeat(40)]));
+  const communityId = "0x" + "c".repeat(64), hostname = "community.example";
+  await put("opened/setup/public/identities.json", { hostname, addresses });
+  await put("opened/setup/public/host-0123456789abcdef/provision.json", { dns: { serverIpv4: "127.0.0.4" },
+    rpcTransportUrl: `http://127.0.0.1:${(rpc.address() as { port: number }).port}` });
+  await put("opened/state/wizard/web2-wizard-original.json", { schema: "pirate.web2-wizard-original/1", revision: 1,
+    enrollment: { operations: [{ kind: "registration", state: "consumed" }] } });
+  await put("opened/state/data/db/x/metadata.sqlite", "");
+  const file = at("opened/state/data/db/x/community.sqlite"), db = new DatabaseSync(file);
+  db.exec("CREATE TABLE application_identity(id INTEGER); CREATE TABLE native_application_original(singleton INTEGER,original_digest TEXT,original_json TEXT)");
+  db.prepare("INSERT INTO native_application_original VALUES(1,?,?)").run("d".repeat(64),
+    JSON.stringify({ record: { body: { draft: { enrollment: { communityId } } } } }));
+  db.close();
+  for (const path of ["state/maintenance", "state/data", "state/plans", "state/wizard", "state/service", "keys", "setup/public"])
+    await mkdir(at(path), { recursive: true, mode: 0o700 });
+  const input = { opened: at("opened"), copySha256: "a".repeat(64), state: at("state"), keys: at("keys"), setup: at("setup"),
+    hostname, serverIpv4: "127.0.0.9", oldServer: "127.0.0.4" };
+  const place = (changed: Partial<typeof input> = {}) =>
+    placeHostReturn({ ...input, ...changed }, { addresses: async () => [], port: 1, timeoutMs: 1000 });
+  for (const oldServer of ["", "yes", "127.0.0.9"]) await assert.rejects(place({ oldServer }), /community_return_old_server_not_confirmed/);
+  await assert.rejects(place({ hostname: "other.example" }), /community_return_other_hostname/);
+  chain = 1;
+  await assert.rejects(place(), /community_return_chain_unreadable/);
+  await assert.rejects(stat(at("state/maintenance/maintenance-guard.json")), { code: "ENOENT" }, "nothing is placed yet");
+  chain = 6343;
+  const first = await place();
+  assert.deepEqual(first.accounts, Object.fromEntries(Object.entries(addresses).map(([name, address]) => [name, { address, transactions: 5 }])));
+  count = 6;
+  assert.deepEqual(await place(), first, "a later run keeps the first reading");
+
+  const issuerDir = at("issuer"), issuer = await initWeb2HostIssuer({ issuerDir, keyId: "community-example", excludeRoots: [at("state")] });
+  const provision = (hostFingerprint: string) => put("provision.json",
+    { bindingPolicyBody: { installationId: "community-example", hostFingerprint, graph: { durableScope: "e".repeat(64) } } });
+  await put("request.json", { state: at("state"), plans: at("state/plans"), issuerDir, provision: at("provision.json") });
+  const permit = () => runHostCompose("return-permit", at("request.json"));
+  await provision("1".repeat(64));
+  await permit();
+  const record = await readFile(at("state/plans/web2-return.json"), "utf8");
+  assert.deepEqual(verifyRecord(JSON.parse(record), issuer.trust), { schema: "pirate.web2-community-return/1",
+    installationId: "community-example", durableScope: "e".repeat(64), communityId, copySha256: "a".repeat(64),
+    originalDigest: "d".repeat(64), hostFingerprint: "1".repeat(64) });
+  await permit();
+  assert.equal(await readFile(at("state/plans/web2-return.json"), "utf8"), record);
+  await provision("2".repeat(64));
+  await assert.rejects(permit(), /community_return_permit_changed/);
 });

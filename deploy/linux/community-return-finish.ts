@@ -40,6 +40,11 @@ function hasPlan(file: string) {
       db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(table) !== undefined);
   } finally { db.close(); }
 }
+export async function returnedDatabase(state: string) {
+  const own = (await databases(join(state, "data/db"))).filter(hasPlan);
+  assert(own.length === 1, "community_return_database_not_one");
+  return own[0]!;
+}
 /** The old bot's token is not here, so it is not connected. Its number stays used,
  * and the next connection takes over the members' chats. */
 async function disconnectBot(state: string, now: number) {
@@ -88,9 +93,7 @@ export async function finishCommunityReturn(input: {
   assert(now - site.readAt >= APART, "community_return_too_early");
   await input.assertStopped();
 
-  const own = (await databases(join(state, "data/db"))).filter(hasPlan);
-  assert(own.length === 1, "community_return_database_not_one");
-  const db = openSqliteD1(own[0]!);
+  const own = await returnedDatabase(state), db = openSqliteD1(own);
   try {
     // Kept before anything changes, and never written again.
     const d1 = db as unknown as D1Database, keptFile = join(returned, "plan.json");
@@ -105,7 +108,7 @@ export async function finishCommunityReturn(input: {
     };
     await checked();
     await input.assertApproved(await web2NativeOriginal(input.plan)); // Before the first change.
-    const community = settleCommunity(own[0]!, now);
+    const community = settleCommunity(own, now);
     const telegram = (await databases(join(state, "data/telegram"))).map((file) => settleTelegram(file, now));
     for (const file of await databases(join(state, "data/operator"))) settleOperator(file, site.accounts.operator.transactions);
     const botDisconnected = await disconnectBot(state, now);

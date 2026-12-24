@@ -1,0 +1,98 @@
+import assert from "node:assert/strict";
+import { readdir, readFile } from "node:fs/promises";
+import { networkInterfaces } from "node:os";
+import { join } from "node:path";
+import type { D1Database } from "@cloudflare/workers-types";
+import { createPublicClient, http, type Address } from "viem";
+import { createJSON, privateDirectory } from "./backend-state.ts";
+import { placeCommunityReturn } from "./community-return-files.ts";
+import { returnedDatabase, type ReturnedSite } from "./community-return-finish.ts";
+import { otherSites, type OtherSite } from "./community-return-other-site.ts";
+import { readReturnedPlan, type CommunityReturn } from "./community-return-plan.ts";
+import { openSqliteD1 } from "./d1-sqlite.ts";
+import { canonicalDigest, readPrivateJSON, signRecord, verifyRecord, type SignedRecord } from "./installed-records.ts";
+import type { HostIssuer } from "./web2-host-compose.ts";
+import type { HostIdentities } from "./web2-host-keys.ts";
+import { readWeb2HostIssuerPublic, withIssuerKey } from "./web2-host-issuer.ts";
+
+/** The two steps of setup for a community that comes back from a copy. */
+export interface PlaceReturn {
+  opened: string; copySha256: string; state: string; keys: string; setup: string;
+  hostname: string; serverIpv4: string;
+  /** As a person typed it, to say that this server is destroyed. */
+  oldServer: string;
+}
+interface OldHost { dns: { serverIpv4: string }; rpcTransportUrl: string }
+const LIMIT = 16 * 1024 ** 2;
+
+export async function placeHostReturn(input: PlaceReturn, look: Pick<OtherSite, "addresses" | "port" | "timeoutMs"> = {}) {
+  const publicFiles = join(input.opened, "setup/public");
+  const hosts = await Promise.all((await readdir(publicFiles)).filter((name) => /^host-[a-f0-9]{16}$/.test(name))
+    .map((name) => readPrivateJSON<OldHost>(join(publicFiles, name, "provision.json"), LIMIT)));
+  const host = hosts.find((row) => row.dns.serverIpv4 === input.oldServer);
+  assert(host, "community_return_old_server_not_confirmed");
+  const identities = await readPrivateJSON<HostIdentities>(join(publicFiles, "identities.json"));
+  assert(identities.hostname === input.hostname, "community_return_other_hostname");
+  const own = [...new Set([input.serverIpv4, ...Object.values(networkInterfaces()).flatMap((rows) => rows ?? [])
+    .filter((row) => !row.internal).map((row) => row.address)])];
+  const old = [...new Set(hosts.map((row) => row.dns.serverIpv4))];
+  assert(!(await otherSites({ ...look, hostname: input.hostname, own, old })).length, "community_return_old_site_answers");
+
+  const returned = join(input.state, "returned"), file = join(returned, "site.json");
+  const saved = await readPrivateJSON<ReturnedSite>(file).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return undefined;
+    throw error;
+  });
+  let site = saved;
+  // Before anything is placed, so that the counts are compared after some time.
+  if (!site) {
+    const client = createPublicClient({ transport: http(host.rpcTransportUrl, { timeout: 20_000, retryCount: 2 }) });
+    const drawing = await drawingAddress(join(input.opened, "keys"));
+    try {
+      assert(await client.getChainId() === 6343);
+      site = { schema: "pirate.community-return-site/1", hostname: input.hostname, own, old, readAt: Date.now(),
+        accounts: Object.fromEntries(await Promise.all(Object.entries({ ...identities.addresses, ...(drawing ? { drawing } : {}) })
+          .map(async ([name, address]) => [name, { address, transactions: await client.getTransactionCount({ address: address as Address }) }]))) };
+    } catch {
+      throw new Error("community_return_chain_unreadable"); // An RPC error can quote its address.
+    }
+  }
+  const placed = await placeCommunityReturn(input);
+  await privateDirectory(returned);
+  if (!saved) await createJSON(returned, "site", site);
+  return { placed: placed.placed, kept: placed.kept.length, accounts: site.accounts };
+}
+async function drawingAddress(keys: string) {
+  const raw = await readFile(join(keys, "drawing/drawing.hex"), "utf8").catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return undefined;
+    throw error;
+  });
+  if (raw === undefined) return undefined;
+  const { privateKeyToAccount } = await import("viem/accounts");
+  return privateKeyToAccount(raw.trim() as `0x${string}`).address.toLowerCase();
+}
+
+/** Allows exactly this copy to come back on exactly this machine. */
+export async function permitHostReturn(input: { state: string; plans: string; issuerDir: string; provision: string }) {
+  const placed = await readPrivateJSON<{ copySha256: string }>(join(input.state, "returned/placed.json"), LIMIT);
+  const { bindingPolicyBody: policy } = await readPrivateJSON<{ bindingPolicyBody: { installationId: string; hostFingerprint: string;
+    graph: { durableScope: string } } }>(input.provision, LIMIT);
+  const db = openSqliteD1(await returnedDatabase(input.state));
+  let plan;
+  try { plan = await readReturnedPlan(db as unknown as D1Database); } finally { db.close(); }
+  const { record: { body: old } } = JSON.parse(plan.original) as { record: { body: { draft: { enrollment: { communityId: string } } } } };
+  const body: CommunityReturn = { schema: "pirate.web2-community-return/1", installationId: policy.installationId,
+    durableScope: policy.graph.durableScope, communityId: old.draft.enrollment.communityId, copySha256: placed.copySha256,
+    originalDigest: plan.digest, hostFingerprint: policy.hostFingerprint };
+  const issuer: HostIssuer = await readWeb2HostIssuerPublic(input.issuerDir);
+  const file = join(input.plans, "web2-return.json");
+  const saved = await readPrivateJSON<SignedRecord<CommunityReturn>>(file).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return undefined;
+    throw error;
+  });
+  if (saved) assert(canonicalDigest(verifyRecord(saved, issuer.trust)) === canonicalDigest(body), "community_return_permit_changed");
+  else await withIssuerKey(input.issuerDir, issuer, async (key) => {
+    await createJSON(input.plans, "web2-return", signRecord(body, issuer.trust, key));
+  });
+  return { copySha256: body.copySha256, originalDigest: body.originalDigest, hostFingerprint: body.hostFingerprint };
+}

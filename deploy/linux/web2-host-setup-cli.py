@@ -29,13 +29,13 @@ FOLDER = "web2-host-setup"
 PARTS = {
     "base": "acb14b3a131d5a824a61c727ad0237039ab8ce89aff431a26cbd415bc211a302",
     "download": "81b9e3a8c546c00c100797a4308d127c5c5017317e5b78160c57dacb312be6d8",
-    "choices": "3d328334cf3570a98b16d1047146529e7f7b07bb0c2e3bd4901b15cdc56afcf2",
+    "choices": "103aabdbd5a1fe4fdfd260f073c2ea43280e08294385d000f72ce199b114dc51",
     "host": "ee5338bdf86ad96d411fd86b6ea4af1ec75e86f06d2068ab2b2484434d3f3d3c",
     "record": "2b59bbf77ff84138577f067a57f6d28ab8a242eba949c14478871e3be18f5d58",
     "space": "291934f40bfca02baa9e1c986db6218ba2a229a8faedc778e039ade6fe7adeb1",
     "release": "c87fce6d7e1e9eb04866d89c721530af11678289dd4a67ba80c2cc323d3c2653",
     "names": "394dd909febb6d97782f3ecb14fe1732d1b300254324c6e543551e645b87b4e1",
-    "compose": "2cf7d8f14c73dd63f1fa9c3050ee407baef81b47aa53f03a9d057340b1810d3e",
+    "compose": "e011e294efe8cc1b9916358ab9a2f1510e96d1fe4936b6f883bab78a5ad18eee",
     "approval": "c8fd7bb028dbbe3ecfc0ad4e3f3bf5ad99f3c734c6478cdaf7091fa2dd2862cd",
     "units": "1d760f0ec118ad8e19e3abeac26f9209d25a2dfeb40c7d4e152581e1e834a830",
     "attended": "dcab3536a50c975b67b2ae02a26076a975c1cf1a33bcbf8b2453426c97bc2e73",
@@ -109,6 +109,8 @@ class Setup(ReleaseSteps, ComposeSteps, NamesSteps, ApprovalSteps, AttendedSteps
         fixed.update(shipment=self.c["shipment"]["sha256"], communityKey=self.c.get("communityKey"))
         if "hnsHostname" in self.c:
             fixed["hnsHostname"] = self.c["hnsHostname"]
+        if "returning" in self.c:
+            fixed["returning"] = self.c["returning"]["copySha256"]
         self.fixed = fixed
         require(self.done.get("choices", fixed) == fixed, "choices_changed")
         if "verify" in self.done:
@@ -136,6 +138,9 @@ class Setup(ReleaseSteps, ComposeSteps, NamesSteps, ApprovalSteps, AttendedSteps
         self.h.home = str(self.state)
         self.step("clear", self.clear)
         self.together("tools", "image", "folders")
+        if "returning" in self.c:
+            self.step("returned", self.returned)
+            self.remove_opened()
         self.step("issuer", self.issuer)
         public = self.step("identities", self.identities)
         self.step("measure", self.measure)
@@ -160,6 +165,8 @@ class Setup(ReleaseSteps, ComposeSteps, NamesSteps, ApprovalSteps, AttendedSteps
         self.step("prepare", self.prepare)
         self.step("review", self.review)
         self.step("signed", self.sign)
+        if "returning" in self.c:
+            self.step("return_permit", self.permit_return)
         self.step("temporary_agent", self.temporary_agent)
         self.step("provisioned", self.provisioned)
         self.step("credential", self.credential)
