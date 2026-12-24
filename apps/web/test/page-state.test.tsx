@@ -19,6 +19,7 @@ vi.setConfig({ testTimeout: 180_000, hookTimeout: 180_000 });
 const id = "0x" + "1".repeat(64);
 const postId = "0x" + "2".repeat(64);
 const olderId = "0x" + "6".repeat(64);
+const liveId = "0x" + "7".repeat(64);
 const CONFIG = "/.well-known/pirate-client.json";
 
 interface Server {
@@ -34,6 +35,10 @@ interface Server {
   sessionEnds?: boolean;
   /** A song older than the feed lists. The link to it can also fail once. */
   olderSong?: "there" | "fails" | "slow" | "removed";
+  /** The answers about the community wait for this. */
+  held?: Promise<void>;
+  /** A broadcast that the feed lists. */
+  live?: "live" | "ended";
 }
 
 let server: Server;
@@ -55,18 +60,22 @@ async function answer(input: RequestInfo | URL): Promise<Response> {
       csrf: "c", creator: null, pendingConnection: null, publicResults: "on", publisher: server.publisher === true });
   }
   if ([CONFIG, "/api/public/community", "/api/capabilities", "/api/feed"].includes(url.pathname)) {
+    await server.held;
     if (server.community === "slow") await new Promise<void>(() => {});
     if (server.community === "offline") throw new TypeError("Failed to fetch");
     if (server.community === "broken") return fail(500, "community_storage_unreadable");
     if (server.community === "not-open") return fail(503, "community_registration_confirming");
   }
+  const times = { startedAtMs: 1, replayUntilMs: Date.now() + 3_600_000, ...(server.live === "ended" ? { endedAtMs: 2 } : {}) };
+  const livePosts = server.live ? [{ schema: "pirate.community-live-post/1", postId: liveId, slug: "harbor-live",
+    title: "Harbor Live", state: server.live, postUrl: "/posts/harbor-live/", ...times }] : [];
   if (url.pathname === "/api/live/posts")
-    return Response.json({ schema: "pirate.community-live-posts/1", communityId: id, livePosts: [] });
+    return Response.json({ schema: "pirate.community-live-posts/1", communityId: id, livePosts });
   if (url.pathname === CONFIG)
     return Response.json({ schema: "pirate.community-client-config/1", communityId: id, canonicalOrigin: location.origin,
       apiBase: "/api", protocolVersions: [5], defaultLanguage: "en", supportedLanguages: ["en"], mirrors: [] });
   if (url.pathname === "/api/public/community")
-    return Response.json({ communityId: id, name: "Harbor Collective", posts: [{
+    return Response.json({ communityId: id, name: "Harbor Collective", livePosts, posts: [{
       manifest: { schema: "pirate.community-post/3", postId, authorId: "0x" + "5".repeat(64), title: "Harbor Lights", language: "en", rating: "general" },
       audioUrl: "/api/public/posts/" + postId + "/audio", postUrl: "/api/public/posts/" + postId, transactionHash: id }] });
   if (url.pathname === "/api/capabilities" && server.fullAnswer === "waits") await new Promise<void>(() => {});
@@ -76,6 +85,9 @@ async function answer(input: RequestInfo | URL): Promise<Response> {
   if (url.pathname === "/api/capabilities")
     return Response.json({ schema: "pirate.community-capabilities/1", signIn: server.signIn, study: true,
       learningServiceMode: "internal", policyVersion: "x" });
+  if (server.live && url.pathname === "/api/public/live/" + liveId)
+    return Response.json({ broadcast: { postId: liveId, slug: "harbor-live", title: "Harbor Live", state: server.live,
+      playlistPath: "live.m3u8", ...times } });
   if (url.pathname.startsWith("/api/public/live/")) return fail(404, "live_broadcast_not_found");
   if (url.pathname === "/api/public/posts/" + olderId && server.olderSong === "slow")
     await new Promise<void>((resolve) => { server.release = resolve; });
@@ -429,4 +441,72 @@ test.each([["removed", "removed"], ["unknown", undefined]] as const)("a song pag
   await open(`/#song-${olderId}`, { olderSong });
   await shows("This post is gone");
   expect(buttons("Try again")).toHaveLength(0);
+});
+
+// A link does not say whether it names a song or a broadcast. Ways the wait can
+// fail: it has the shape of a song; a broadcast is called gone while its page's
+// code loads; there is no way back; nothing is said to a screen reader; or the
+// wait stays behind the page that follows it.
+const holding = () => {
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  return { held, release };
+};
+const waiting = () => host.querySelector('[role="status"][aria-label="Loading post"]');
+const canGoBack = () => host.querySelector('main button[aria-label^="Back"]') !== null;
+/** Whatever was on the page at any moment, however short. */
+function watchFor(wrong: Record<string, () => boolean>) {
+  const seen = new Set<string>();
+  const look = () => { for (const [name, there] of Object.entries(wrong)) if (there()) seen.add(name); };
+  look();
+  const observer = new MutationObserver(look);
+  observer.observe(host, { childList: true, subtree: true, characterData: true });
+  return () => { look(); observer.disconnect(); return [...seen]; };
+}
+const songShape = () => host.querySelector("main[data-public-post-state] [data-list-skeleton-row]") !== null;
+const gone = () => text().includes("This post is gone");
+
+test.each(["live", "ended"] as const)("a link to a broadcast that is %s never shows a song page first", async (live) => {
+  const feed = holding(), code = holding();
+  let asked = false;
+  vi.doMock("../src/media/live-watch.tsx", async () => {
+    asked = true;
+    await code.held;
+    return vi.importActual("../src/media/live-watch.tsx");
+  });
+  try {
+    await open(`/#song-${liveId}`, { live, held: feed.held });
+    const wrong = watchFor({ "the shape of a song": songShape, "This post is gone": gone });
+    await vi.waitFor(() => expect(host.querySelector("main")).not.toBeNull(), { timeout: 30_000, interval: 50 });
+    await turn(200);
+    const beforeFeed = { waiting: waiting() !== null, canGoBack: canGoBack() };
+    feed.release();
+    await vi.waitFor(() => expect(asked).toBe(true), { timeout: 30_000, interval: 50 });
+    await turn(200);
+    const beforeCode = { waiting: waiting() !== null, canGoBack: canGoBack() };
+    code.release();
+    await vi.waitFor(() =>
+      expect(host.querySelector(`[data-live-watch][data-live-broadcast-state="${live}"]`)).not.toBeNull(),
+    { timeout: 30_000, interval: 50 });
+    expect(wrong()).toEqual([]);
+    expect(beforeFeed).toEqual({ waiting: true, canGoBack: true });
+    expect(beforeCode).toEqual({ waiting: true, canGoBack: true });
+    expect(host.querySelector("main[data-public-post-state]")).toBeNull();
+  } finally {
+    code.release();
+    vi.doUnmock("../src/media/live-watch.tsx");
+  }
+});
+
+test("a link to a listed song waits the same way, then shows the song", async () => {
+  const feed = holding();
+  await open(`/#song-${postId}`, { held: feed.held });
+  const wrong = watchFor({ "the shape of a song": songShape, "This post is gone": gone });
+  await vi.waitFor(() => expect(waiting()).not.toBeNull(), { timeout: 30_000, interval: 50 });
+  expect(canGoBack()).toBe(true);
+  feed.release();
+  await shows("Harbor Lights");
+  expect(waiting()).toBeNull();
+  expect(host.querySelector("[data-live-watch]")).toBeNull();
+  expect(wrong()).toEqual([]);
 });
