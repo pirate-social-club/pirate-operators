@@ -271,9 +271,8 @@ export function cloud(config: InstallConfig, action: string, reviewed?: { reserv
     return auth;
   }
   async function check(loaded: LoadedManagedWeb2Package, confirmation?: SetupConfirmation, finishing?: boolean) {
-    // Beside each other. If both refuse, the community's reason is reported.
-    await every([checkCommunity(loaded, confirmation, finishing),
-      catalog(loaded, ["deploy", "init", "seal", "init-seal"].includes(action))]);
+    await checkCommunity(loaded, confirmation, finishing);
+    await catalog(loaded, ["deploy", "init", "seal", "init-seal"].includes(action));
   }
   let bootstrap: string | undefined;
   return {
