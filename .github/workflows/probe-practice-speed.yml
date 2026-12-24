@@ -1,0 +1,58 @@
+name: probe-practice-speed
+permissions:
+  contents: read
+jobs:
+  repeat:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+        ref: ${{ matrix.ref }}
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '24'
+        cache: npm
+        cache-dependency-path: 'package-lock.json
+
+          apps/web/package-lock.json
+
+          apps/community-wizard/package-lock.json
+
+          '
+    - run: 'npm ci --ignore-scripts
+
+        npm ci --ignore-scripts --prefix apps/web
+
+        '
+    - run: harness/ci/install-ci-deps.sh apt --profile playwright-chromium --app-dir apps/web --cache-dir "$RUNNER_TEMP/pw-apt"
+    - run: harness/ci/install-ci-deps.sh playwright-browser --app-dir apps/web
+    - working-directory: apps/web
+      run: 'npm run build:live > /dev/null
+
+        npx playwright test --config playwright.live.config.ts --project=live live-e2e/notifications.spec.ts -g ''computer: new rows'' --repeat-each=200 || true
+
+        for f in test-results/*/error-context.md; do [ -f "$f" ] && echo "#### $f" && cat "$f"; done | head -400
+
+        '
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - name: mine-1
+          ref: ''
+        - name: mine-2
+          ref: ''
+        - name: train-1
+          ref: 45ed287f7473e221402a700be9a5017b0efba0a8
+        - name: train-2
+          ref: 45ed287f7473e221402a700be9a5017b0efba0a8
+        - name: batch19-1
+          ref: 91846313dd7db22667f8c646ea8479be04847524
+        - name: batch19-2
+          ref: 91846313dd7db22667f8c646ea8479be04847524
+on:
+  push:
+    branches:
+    - probe/practice-speed-*-20261224
