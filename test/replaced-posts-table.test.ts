@@ -659,15 +659,12 @@ test("a refused post of earlier settings ends only once its refusal is safe", { 
     s.restart();
     await s.settle(`a refused ${kind}, lost`, async () => (await s.receipt(hash))?.status === "reverted");
     chain.releaseSafe();
-    if (kind !== "removal") {
-      await s.settle(`a refused ${kind}, safe`, over);
-      continue;
-    }
-    // Paid for and settled, so its nonce holds up nobody. The installed store
-    // still refuses the page of the next removal: not repaired here.
-    const { hide } = (await s.video(id)).videoPost!;
-    await s.settle("a refused removal, safe", async () => await s.feeOf(hide!) === "settled");
-    assert.deepEqual(await s.seen(id), [false, 410], "the site shows it to nobody");
+    await s.settle(`a refused ${kind}, safe`, over);
+    if (kind !== "removal") continue;
+    await s.settle("the next removal", async () => {
+      assert.deepEqual(await s.seen(id), [false, 410], "the site shows it to nobody meanwhile");
+      return await s.revision(id) === 2n && (await s.video(id)).videoPost!.removed;
+    });
   }
   await ended(s);
 });
