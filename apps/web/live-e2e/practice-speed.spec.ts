@@ -3,7 +3,8 @@
 // Ways it can fail:
 // 1. A page waits for the full answer about the community, which asks the chain.
 // 2. Reads that need nothing from each other wait in a row.
-// 3. New dance is offered before the full answer allows posting.
+// 3. New dance is offered before the server has allowed this member to post, or
+//    stays when the full answer then says that nobody may.
 // 4. The wallet shows an amount that its own read has not brought.
 // 5. The two answers disagree: the later one takes an opened wallet away, also
 //    in the middle of a Send, whose result then has no place.
@@ -153,8 +154,8 @@ for (const { name, path, usable } of PAGES)
       if (name === "dance") {
         await page.getByRole("button", { name: "New dance" }).waitFor();
         newDanceMs = Date.now() - state.began;
-        // Offering to post waits for the full answer.
-        expect(state.rows.map((row) => row.path)).toContain("GET /api/capabilities");
+        // Offering to post waits for the server's own check of this member and song.
+        expect(state.rows.map((row) => row.path)).toContain(`POST /api/media/songs/${postId}/preflight`);
       }
       const measured = { page: name, run, usableMs, newDanceMs, requests: [...state.rows].sort((a, b) => a.from - b.from) };
       console.log("practice-speed " + JSON.stringify(measured));
@@ -236,4 +237,15 @@ test("New dance is asked about again when posting becomes possible after a refus
   await answer();
   await expect(button).toBeVisible();
   expect(asked).toBe(2);
+});
+
+test("New dance goes again when the full answer says that nobody may post", async ({ page }) => {
+  const state = await serve(page);
+  state.cold = false;
+  const answer = await holdFullAnswer(page, origin, () => ({ json: { ...full, publicVideoPublishing: false } }));
+  await page.goto(`${origin}/dance/${communityId}/posts/${postId}`);
+  const button = page.getByRole("button", { name: "New dance" });
+  await expect(button).toBeVisible();
+  await answer();
+  await expect(button).toHaveCount(0);
 });

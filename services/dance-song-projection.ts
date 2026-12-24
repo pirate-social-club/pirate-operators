@@ -79,6 +79,11 @@ export interface DancePublishedSongProjectionInput {
   currentConfiguration(): Promise<CommunityConfig>;
   probe?: typeof probeDanceSongAudio;
 }
+/** Song facts for a page. Whoever posts proves the song itself again. */
+export interface DanceShownSongInput extends DancePublishedSongProjectionInput {
+  /** The published song as it was proved a moment ago. */
+  provedSong?: (postId: string) => ReturnType<typeof publicSongs>;
+}
 
 function validatedProjectionScope(input: DancePublishedSongProjectionInput) {
   const config = structuredClone(input.config),
@@ -212,12 +217,12 @@ export function createDancePublishedSongProjection(
 /** PostId-indexed canonical video song facts over the same verified public post
  * and audio probe authority used at reservation and render time. */
 export function createDancePublishedSongFactsByPostId(
-  input: DancePublishedSongProjectionInput,
+  input: DanceShownSongInput,
 ): NonNullable<CommunityMediaPorts["songByPostId"]> {
   const { verifiedSongs, measurePost } = validatedProjectionScope(input);
   return async (postId): Promise<CanonicalVideoSongFacts> => {
     bytes32(postId);
-    const records = await verifiedSongs(publicSongs, postId);
+    const records = await (input.provedSong?.(postId) ?? verifiedSongs(publicSongs, postId));
     insist(records.length === 1, "dance_song_not_found", 404);
     const post = records[0]!.post;
     const base = await measurePost(post);

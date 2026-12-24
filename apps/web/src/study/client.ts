@@ -190,18 +190,29 @@ export function createStudyClient(
     return lesson;
   }
   let firstPrivateOpen = !!selectedPublication && !!account && !initialLessonId;
+  const askSession = () => fetch("/api/session", {
+    credentials: "same-origin",
+    cache: "no-store",
+    signal: practiceReadSignal(),
+    headers: { accept: "application/json" },
+  });
+  /** The account is asked for beside the lesson, never before it. The server
+   * itself refuses the lesson, before and after its own work, when the cookie
+   * has another session than the one this page sends. */
+  let asked: Promise<Response> | undefined;
+  function beside<T>(lesson: Promise<T>) {
+    asked = firstPrivateOpen ? askSession() : undefined;
+    asked?.catch(() => undefined);
+    return lesson;
+  }
   async function remember(lesson: StudyLesson) {
     if (active?.() === false) throw new Error("Study was closed.");
     assertOwner(); validate(lesson);
     if (firstPrivateOpen && account) {
       // The first private result updates its own URL without remounting.
       // Recheck the live account and session before exposing it or its ID.
-      const response = await fetch("/api/session", {
-        credentials: "same-origin",
-        cache: "no-store",
-        signal: practiceReadSignal(),
-        headers: { accept: "application/json" },
-      });
+      const response = await (asked ?? askSession());
+      asked = undefined;
       if (response.status === 401 || response.status === 403)
         throw new StudyAuthorityLostError(response, "/api/session", "GET");
       if (!response.ok) throw new Error("Couldn’t check your account. Try again.");
@@ -260,9 +271,9 @@ export function createStudyClient(
               if (active?.() === false) throw new Error("Study was closed.");
               assertOwner();
               pending.attempted = true;
-              const accepted = validate(await call("", { method: "POST",
+              const accepted = validate(await beside(call("", { method: "POST",
                 headers: { "content-type": "application/json" }, body: pending.requestJson,
-              }));
+              })));
               // Record only the exact original server acknowledgement. This
               // does not publish through the disposed original page's callbacks.
               pending.accepted = accepted;
@@ -312,9 +323,9 @@ export function createStudyClient(
       // Pending starts take precedence over an eventually-consistent latest
       // projection. A null latest cannot authorize a replacement start.
       if (handoff.pending) return start();
-      const latest: StudyLesson | null = await call(
+      const latest: StudyLesson | null = await beside(call(
         "?song=" + encodeURIComponent(JSON.stringify(selectedSong)),
-      );
+      ));
       return latest?.status === "active" ? remember(latest) : start();
     },
     async refresh() {
