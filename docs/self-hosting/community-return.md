@@ -20,7 +20,7 @@ You need:
 - an empty server for the site, with room for the media twice while setup runs;
 - the community owner's wallet.
 
-This cannot bring back a site whose publishing permission was renewed. Setup then refuses with `community_return_after_renewal_unsupported`. A community that uses Study, Karaoke or Dance comes back, but its permission cannot be renewed on the new server yet.
+This cannot bring back a site whose publishing permission was renewed. Setup then refuses with `community_return_after_renewal_unsupported`. A community that uses Study, Karaoke or Dance comes back with them. The permission for them lasts ten years from the day it was given, and cannot be renewed after a return yet.
 
 A copy that says `copy_report_missing` when it is opened is from an older version of the copy command and cannot be used here.
 
@@ -61,6 +61,10 @@ It refuses, and changes nothing, in these cases:
 | `community_return_address_unread` | The hostname could not be looked up. Try again. |
 
 After a power cut the Wizard opens again. Continue there.
+
+Nobody can post when the site starts, and Study, Karaoke and Dance are off. Keep the Wizard's page open until it says that the community is live. It first puts the owner's permission to publish in force again. If the community used Study, Karaoke or Dance, it then looks on the chain for what the owner approved for them and switches them on again. The owner signs nothing more for this.
+
+Study, Karaoke and Dance come back only if the chain still names the contract, the owner and the settings that are in the copy. If one of them is different, the Wizard cannot make the new plan and answers `install_current_authority_changed`. The site then does not start at all. Practice that was switched on after the copy was made is such a case, so use the newest copy.
 
 ## 5. The owner starts what is on hold
 

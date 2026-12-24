@@ -4616,6 +4616,8 @@ test(
         await callIngress("/api/capabilities")
       ).json()) as {
         study: boolean;
+        upload?: boolean;
+        publication?: boolean;
         studyRuntime?: string;
         learningServiceMode?: string;
         dance?: { version: string };
@@ -4871,13 +4873,17 @@ test(
         stored.close();
 
         const capabilities = async () => await (await callIngress("/api/capabilities")).json() as typeof postRestartCaps;
-        assert.equal((await capabilities()).study, false, "nothing new is signed yet");
+        const waiting = await capabilities();
+        assert.deepEqual([waiting.study, waiting.publication], [false, false], "nothing new is signed yet");
+        // The page does these two by itself, without a wallet.
+        assert.equal(started.publishing?.activationPending, true);
+        assert.equal((await owner.send("publishing-reconcile")).publishing?.attached, true);
         const finished = await owner.send("activation-reconcile");
         assert.deepEqual([finished.activation?.live, finished.activation?.transactionHash, finished.activation?.requestDigest],
           [true, batchTxHash.toLowerCase(), approved.requestDigest]);
-        const { study, studyRuntime, learningServiceMode, dance } = await capabilities();
-        assert.deepEqual([study, studyRuntime, learningServiceMode, dance?.version],
-          [true, "private-v5", "internal", "pirate.dance-capability/2"]);
+        const { study, studyRuntime, learningServiceMode, dance, upload, publication } = await capabilities();
+        assert.deepEqual([study, studyRuntime, learningServiceMode, dance?.version, upload, publication],
+          [true, "private-v5", "internal", "pirate.dance-capability/2", true, true]);
 
         // The member and the results are the same ones. Nobody is still signed in.
         assert.equal((await callIngress("/api/session", { headers: { cookie: learner.cookie } })).status, 401);

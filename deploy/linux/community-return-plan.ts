@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import type { D1Database } from "@cloudflare/workers-types";
 import { nativeCanonical, nativeDigest } from "../../packages/community/native-business-binding.ts";
 import { web2NativeOriginal, type Web2NativeOriginal } from "../../packages/community/web2-native-business-binding.ts";
-import { canonicalPublicKeyIdentity, verifyRecord, type SignedRecord } from "./installed-records.ts";
+import { join } from "node:path";
+import { canonicalPublicKeyIdentity, readPrivateJSON, verifyRecord, type SignedRecord, type TrustAnchor } from "./installed-records.ts";
 import { selectWeb2PrivateDance, validateWeb2SchemaPlan, type Web2SchemaPlan } from "./web2-initialization.ts";
 
 /** Allows one copy to come back on one machine. The community issuer signs it.
@@ -18,6 +19,20 @@ export interface CommunityReturn {
   originalDigest: string;
   /** The new machine. The record is worth nothing on another one. */
   hostFingerprint: string;
+}
+/** Whether this machine is the one that takes this community back. Such a site
+ * can have Study, Karaoke and Dance on the chain before its first plan. Throws
+ * on a record that the community's issuer did not sign. */
+export async function returnPermitted(plans: string, trust: TrustAnchor,
+  site: Pick<CommunityReturn, "installationId" | "durableScope" | "communityId" | "hostFingerprint">) {
+  const permit = await readPrivateJSON<SignedRecord<CommunityReturn>>(join(plans, "web2-return.json")).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return undefined;
+    throw error;
+  });
+  if (!permit) return false;
+  const body = verifyRecord(permit, trust);
+  return body.schema === "pirate.web2-community-return/1" && body.installationId === site.installationId &&
+    body.durableScope === site.durableScope && body.communityId === site.communityId && body.hostFingerprint === site.hostFingerprint;
 }
 export interface ReturnMigrationPlan {
   releaseSha256: string;
@@ -35,7 +50,7 @@ const SCHEMA = `(SELECT json_group_array(json_array(type,name,tbl_name,sql)) FRO
 /** What must stay the same for this to be the same community. The rest of a plan
  * describes the machine, the release or the moment. */
 function identity({ record: { body }, durableScope, trust }: Web2NativeOriginal) {
-  const { draft, enrollment } = body;
+  const { draft } = body;
   return nativeCanonical({
     durableScope,
     issuer: canonicalPublicKeyIdentity(trust),
@@ -49,9 +64,12 @@ function identity({ record: { body }, durableScope, trust }: Web2NativeOriginal)
     configurationUri: draft.enrollment.configurationUri,
     deployment: draft.deployment,
     configuration: draft.configuration,
-    registration: enrollment.schema === "pirate.linux-web2-enrollment-evidence/1" ? enrollment.transactionHash : null,
   });
 }
+/** Null in the first plan of a site that was installed before it was registered.
+ * The enrollment and the community above are the same in both. */
+const registration = ({ record: { body: { enrollment } } }: Web2NativeOriginal) =>
+  enrollment.schema === "pirate.linux-web2-enrollment-evidence/1" ? enrollment.transactionHash : null;
 
 /** The records of the old machine, to keep before they are replaced. */
 export async function readReturnedPlan(db: D1Database) {
@@ -96,7 +114,7 @@ export async function replaceReturnedPlan(input: {
     permit.body.originalDigest === nativeDigest(old), "community_return_permit_changed");
   assert(permit.body.hostFingerprint === input.hostFingerprint &&
     body.hostFingerprint === input.hostFingerprint, "community_return_other_machine");
-  assert(identity(plan) === identity(old), "community_return_other_community");
+  assert(identity(plan) === identity(old) && [null, registration(plan)].includes(registration(old)), "community_return_other_community");
 
   const stored = await readReturnedPlan(db);
   if (stored.digest === digest) {
