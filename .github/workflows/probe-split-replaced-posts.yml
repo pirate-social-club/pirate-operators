@@ -1,0 +1,81 @@
+name: probe-split-replaced-posts
+on:
+  push:
+    branches: ["probe/split-replaced-posts-*"]
+permissions:
+  contents: read
+jobs:
+  near-tests:
+    name: Root tests near the change
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            apps/web/package-lock.json
+            apps/community-wizard/package-lock.json
+      - uses: foundry-rs/foundry-toolchain@v1
+        id: foundry
+        continue-on-error: true
+        with:
+          version: v1.9.0
+      - name: Retry pinned Foundry installation
+        if: steps.foundry.outcome == 'failure'
+        uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.9.0
+      - name: Bootstrap dependencies and Solidity compiler
+        run: |
+          npm ci --ignore-scripts
+          npm ci --ignore-scripts --prefix apps/web
+          npm ci --ignore-scripts --prefix apps/community-wizard
+          forge build
+      - run: npm run typecheck
+      - name: Build Wizard assets for integration tests
+        run: npm run build --prefix apps/community-wizard
+      # local.yml saves this cache.
+      - name: Resolve media test tool cache key
+        id: ffmpeg-cache-key
+        timeout-minutes: 2
+        run: harness/ci/install-ci-deps.sh resolve-keys --profile ffmpeg
+      - name: Restore media test tool apt cache
+        id: ffmpeg-apt-cache
+        uses: actions/cache/restore@v4
+        timeout-minutes: 3
+        with:
+          path: ${{ steps.ffmpeg-cache-key.outputs.apt_cache_dir }}
+          key: ${{ steps.ffmpeg-cache-key.outputs.apt_key }}
+      - name: Install media test tools
+        id: ffmpeg-install
+        # Script worst case: 7m55s cold / 10m35s warm-fallback; 12m leaves >1m margin.
+        timeout-minutes: 12
+        run: harness/ci/install-ci-deps.sh apt --profile ffmpeg --cache-dir "${{ steps.ffmpeg-cache-key.outputs.apt_cache_dir }}"
+      - name: Install pinned Caddy for real HTTPS ingress tests
+        run: harness/ci/install-caddy.sh
+      - name: Run the chosen root tests without external networking
+        env:
+          # The shipment tests accept the hosted temporary folder only with a shard.
+          TEST_SHARD: 1/1
+        run: |
+          sudo --preserve-env=PATH,HOME,TEST_SHARD,PIRATE_CADDY_BINARY,PIRATE_CADDY_SHA256 unshare --net bash -c '
+            set -euo pipefail
+            ip link set lo up
+            TMPDIR="$(mktemp -d)"
+            PIRATE_TEST_RUN_PARENT="$(mktemp -d /run/pirate-root-tests.XXXXXXXX)"
+            export TMPDIR PIRATE_TEST_RUN_PARENT
+            mkdir -p .local
+            node --require=./harness/ci/miniflare-sync-wait.cjs --test --test-concurrency=2 --test-reporter=spec --test-reporter-destination=stdout --test-reporter=junit --test-reporter-destination=.local/four.xml test/replaced-posts-songs.test.ts test/replaced-posts-nonces.test.ts test/replaced-posts-lost-bucket.test.ts test/replaced-posts-videos.test.ts
+          '
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: four
+          path: .local/four.xml
+          include-hidden-files: true
