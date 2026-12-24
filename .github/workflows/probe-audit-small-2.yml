@@ -1,0 +1,60 @@
+name: probe-audit-small-2
+on:
+  push:
+    branches: ["probe/audit-small-2-*"]
+permissions:
+  contents: read
+jobs:
+  part:
+    name: ${{ matrix.part }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [types, pins, bootstrap]
+        include:
+          - { part: pins, tests: "managed-worker-bundle-pins" }
+          - { part: bootstrap, tests: "linux-community-release-bootstrap community-socket-restart community-release-drain web2-live-writer-beside-site video-pin-recovery web2-upgrade-space" }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            apps/web/package-lock.json
+            apps/community-wizard/package-lock.json
+      - run: |
+          npm ci --ignore-scripts & a=$!
+          npm ci --ignore-scripts --prefix apps/web & b=$!
+          npm ci --ignore-scripts --prefix apps/community-wizard & c=$!
+          wait $a; wait $b; wait $c
+      - if: matrix.part == 'types'
+        run: npm run typecheck && npm run typecheck --prefix apps/web
+      - if: matrix.part == 'web'
+        working-directory: apps/web
+        run: npm test && npm run test:components && npm run check:ui:stories
+      - if: matrix.part == 'wallet-browser'
+        working-directory: apps/web
+        run: |
+          npx playwright install --with-deps chromium
+          npm run test:e2e:wallet
+      - if: matrix.tests
+        uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.9.0
+      - if: matrix.tests
+        run: |
+          forge build
+          npm run build --prefix apps/community-wizard
+          sudo apt-get update -q && sudo apt-get install -qy ffmpeg
+          harness/ci/install-caddy.sh
+      - if: matrix.tests
+        run: |
+          sudo --preserve-env=PATH,HOME,PIRATE_CADDY_BINARY,PIRATE_CADDY_SHA256 unshare --net bash -c '
+            ip link set lo up
+            export TMPDIR="$(mktemp -d)"; export PIRATE_TEST_RUN_PARENT="$(mktemp -d /run/pirate-root-tests.XXXXXXXX)"
+            files=(); for one in ${{ matrix.tests }}; do files+=("test/$one.test.ts"); done
+            node --require=./harness/ci/miniflare-sync-wait.cjs --test --test-concurrency=2 "${files[@]}"'
