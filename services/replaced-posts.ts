@@ -328,8 +328,7 @@ export async function restoreReplacedPosts(
       if (refused && meta.changes) say("publication_refused", post, hash, nonce);
       return true;
     }
-    // The video's own sweep archives a refused removal and signs the next one.
-    if (refused ? post.kind === "video_hide" && !confirmed : ended) return true;
+    if (!refused && ended) return true;
     const cost = receipt.gasUsed * receipt.effectiveGasPrice,
       fee = await db.withSession("first-primary")
         .prepare("SELECT period,status,actual FROM spending_reservations WHERE reservation_id=? AND asset='post_fee_wei'")
@@ -339,10 +338,17 @@ export async function restoreReplacedPosts(
       // own run refuses the new window, so what the chain has is written here.
       renewed = "song" in found && !confirmed && !!fee && !!ports.ownerGrant &&
         fee.period !== ownerBudgetKey(ports.ownerGrant, "post_fee_wei").period,
-      charged = fee?.status === "settled" && fee.actual !== cost.toString();
-    if (!refused && !moved && !renewed && !charged) return true;
+      charged = fee?.status === "settled" && fee.actual !== cost.toString(),
+      // The video's own sweep archives a refused removal and signs the next one.
+      // It settles this cost too, and cannot while another one stands there.
+      sweeps = refused && post.kind === "video_hide" && !confirmed;
+    if ((sweeps || (!refused && !moved && !renewed)) && !charged) return true;
     const tx = await stored(post, ports), result = await outcome(tx, ports, head);
     if (!result || result.refused !== refused) return false;
+    if (sweeps) {
+      await correctFee(post, tx, ports, result.cost);
+      return true;
+    }
     if (refused) {
       await end(found, tx, ports, result.cost, clock());
       say("publication_refused", post, hash, nonce);
