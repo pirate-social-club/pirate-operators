@@ -1119,17 +1119,74 @@ test("after a payer declines in the wallet, the page offers the same payment aga
     if (ask.method === "eth_sendTransaction" && !declined++) throw Object.assign(new Error("declined"), { code: 4001 });
     return answer(ask);
   };
-  const ui = openPayment();
+  const script: Record<string, Reply[]> = {};
+  const ui = openPayment(script);
   await ui.click("Pay");
   await ui.click("Pay 6.08 xBZZ");
+  // From here on the service knows that the wallet was asked. This page knows more.
+  script[confirmPath] = [[200, { handle, chainId: 100, phase: "waiting", reported: "opened" }]];
   await appears(() => ui.line() === "Not paid / You declined it in your wallet.", "declined");
   await ui.click("Try again");
   await appears(() => ui.button("Pay 6.08 xBZZ")?.disabled === false, "the same payment");
   expect(ui.text()).toContain("Price held until");
+  await advance(15_000);
+  expect(ui.text()).not.toContain("may be on its way");
   expect(wallet.sends).toEqual([]);
   await ui.click("Pay 6.08 xBZZ");
   await appears(() => ui.line() === checking, "sent");
   expect(wallet.sends).toHaveLength(1);
+});
+
+test("another browser says that a payment is on its way, or to look in the wallet first", async () => {
+  const wallet = stubWallet(() => null);
+  const said = (reported: string): Reply => [200, { handle, chainId: 100, phase: "waiting", heldUntilMs: Date.now() + 40 * 60_000, reported }];
+  // Sent: also when Pay is pressed before the page has heard of it.
+  const script: Record<string, Reply[]> = { [confirmPath]: [said("sent")] };
+  const sent = openPayment(script);
+  await sent.click("Pay");
+  await appears(() => sent.line() === "A payment is on its way / Don’t pay again.", "sent elsewhere");
+  expectNothingToPay(sent.button);
+  await advance(6 * 60_000);
+  expectNothingToPay(sent.button);
+  script[confirmPath] = [reply("preparing")];
+  document.dispatchEvent(new Event("visibilitychange"));
+  await appears(() => sent.line() === preparing, "it arrived");
+  unmount();
+  vi.useRealTimers();
+
+  // Only asked: it may have been declined, so paying stays possible.
+  const opened = openPayment({ [confirmPath]: [said("opened")] });
+  await advance(5_000);
+  await appears(() => opened.text().includes("A payment may be on its way. Check your wallet first."), "the warning");
+  expect(opened.text()).toContain("6.08 xBZZ");
+  await opened.click("Pay");
+  await appears(() => opened.button("Pay 6.08 xBZZ"), "the payment");
+  expect(opened.text()).toContain("Check your wallet first.");
+  expect(wallet.sends).toEqual([]);
+});
+
+test("once the live has started or ended the payer reads so, and the page stops asking", async () => {
+  const funding = { method: "contract", network: "Gnosis", community, contractAddress: postage, amountDisplay: amount,
+    expiresAtMs: Date.now() - 60_000, phase: "preparing", transactions: [{ kind: "purchase", href: "https://gnosisscan.io/tx/" + purchaseHash }] };
+  for (const [phase, line] of [["live", "Paid / The live has started."], ["ended", "Paid / The live is over."]] as const) {
+    const ui = openPayment({ ["GET /api/public/live-payment/" + handle]: [[200, { funding }]],
+      [confirmPath]: [[200, { handle, chainId: 100, phase, tx: purchaseHash }]] });
+    await appears(() => ui.line() === line, phase);
+    const asked = () => ui.calls.filter(call => call === confirmPath).length;
+    const before = asked();
+    await advance(10 * 60_000);
+    expect(ui.line()).toBe(line);
+    expect(asked()).toBe(before);
+    expect(ui.button("Done")).toBeTruthy();
+    expectNothingToPay(ui.button);
+    unmount();
+    vi.useRealTimers();
+  }
+  // A page left open since the payment was ready promises nothing about a live it does not follow.
+  const left = openPayment({ [confirmPath]: [reply("ready")] });
+  await appears(() => left.line() === paid, "ready");
+  await advance(70_000);
+  expect(left.line()).toBe("Paid / Your part is done.");
 });
 
 const clock = (at: number) => new Intl.DateTimeFormat("en-GB", { hour: "2-digit", minute: "2-digit" }).format(at);

@@ -61,13 +61,16 @@ function checkout(publicPhase: "review" | "expired" | "preparing" = "review") {
     amountDisplay: amount, expiresAtMs: Date.now() + 120000 };
   const state = { reserved: false, issued: false, failed: false, paid: false, ready: false, drift: false, expired: false, camera: 0 };
   const setup = () => [...store.setups.values()][0]!;
-  /** The wallet that signed in on each link, as the server's second cookie holds it. */
-  const payers = new Map<string, string>(), challenges = new Map<string, string>();
+  /** The payer's one cookie in a browser: a new sign-in, or going on, replaces it. */
+  type Jar = { link?: string; by?: string };
+  const browserJar: Jar = {}, challenges = new Map<string, string>();
   let reservedBy = "";
   async function visit(page: Page, role: "host" | "publisher" | "payer" | "other" | "guest", target: string) {
     const host = role === "host" || role === "publisher";
     // "other" is signed in as payer too, with a wallet that did not reserve.
-    const signedIn = (link: string) => role === "payer" ? payer : role === "other" ? stranger : payers.get(link);
+    const jar: Jar = role === "payer" || role === "other" ? { by: role === "payer" ? payer : stranger,
+      link: /live-(?:invite|payment)\/[a-f0-9]{64}/.exec(target)?.[0] ?? "live-payment/" + handle } : browserJar;
+    const signedIn = (link: string) => jar.link === link ? jar.by : undefined;
     /** Who asks as the payer. A member's session is nobody here, so the server answers 401. */
     const payerOf = (req: Request, link: string) => req.headers()["x-live-payer"] === "1" ? signedIn(link) : undefined;
     await page.exposeFunction("openedCamera", () => state.camera++);
@@ -135,17 +138,17 @@ function checkout(publicPhase: "review" | "expired" | "preparing" = "review") {
         }
         if (action === "verify") {
           expect(body()).toEqual({ id: "a".repeat(64), signature: walletSignature });
-          payers.set(link!, challenges.get(link!)!);
-          return json({ payer: payers.get(link!), csrf: "fixture-csrf", title: "Evening session" });
+          Object.assign(jar, { link, by: challenges.get(link!) });
+          return json({ payer: jar.by, csrf: "fixture-csrf", title: "Evening session" });
         }
         if (action === "continue") {
           const by = signedIn(link!);
           if (!by) return json({ error: "session_required" }, 401);
           if (!state.reserved || reservedBy !== by) return json({ error: "live_payment_not_found" }, 404);
-          payers.set("live-payment/" + handle, by);
+          jar.link = "live-payment/" + handle;
           return json({ sponsorUrl: "/api/public/live-payment/" + handle });
         }
-        payers.delete(link!);
+        jar.link = jar.by = undefined;
         return json({ signedOut: true });
       }
       if (path.endsWith("/payment-link")) {
@@ -835,6 +838,10 @@ test("a MOSS host invites, and an ordinary wallet in the same browser signs in, 
   // The payer leaves and opens the one link again: the payment, and nothing more to reserve or pay.
   await tab.goto("about:blank");
   await tab.goto(invitation);
+  // The browser's sign-in went on to the payment, so the link asks for one and speaks of nothing else.
+  await expect(card(tab).getByText("Sign in to open this link")).toBeVisible();
+  await expect(card(tab).getByText(/reserve/i)).toHaveCount(0);
+  await button(card(tab), "Sign in").click();
   await expect(details(tab)).toHaveAttribute("href", purchaseUrl);
   await expect(button(tab, "Reserve")).toHaveCount(0);
   await expectNothingToPay(tab);

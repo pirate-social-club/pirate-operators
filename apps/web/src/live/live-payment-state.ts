@@ -176,6 +176,8 @@ const messages: Record<Exclude<Observation["phase"], "waiting">, PaymentNotice> 
   preparing: notice("waiting", "Getting storage ready", "Your payment went through."),
   released: notice("recoverable", "This storage ends too soon", "The host can set up a new stream."),
   ready: notice("done", "Paid", "The host can go live now."),
+  live: notice("done", "Paid", "The live has started."),
+  ended: notice("done", "Paid", "The live is over."),
 };
 
 export function paymentView({ purchase, last, inFlight, quote }: PaymentState) {
@@ -190,7 +192,10 @@ export function paymentView({ purchase, last, inFlight, quote }: PaymentState) {
   const missed = purchase.kind === "missing" || lost;
   const expired = purchase.kind === "submitted" && purchase.display.source === "server" &&
     purchase.display.phase === "expired";
+  /** The live has begun, so nothing about this payment can change any more. */
+  const used = result?.phase === "live" || result?.phase === "ended" ? result.phase : undefined;
   const message = (): PaymentNotice => {
+    if (used) return messages[used];
     if (purchase.kind === "released") return messages.released;
     if (expired || (purchase.kind === "none" && quote === "expired")) return messages.expired;
     if (missed) return notFound;
@@ -205,6 +210,9 @@ export function paymentView({ purchase, last, inFlight, quote }: PaymentState) {
     tx: purchase.kind === "none" ? undefined : purchase.tx,
     released: purchase.kind === "released",
     ready: result?.phase === "ready" ? result : undefined,
+    used: used !== undefined,
+    /** What another page of this payer said, while the service has found nothing. */
+    reported: open ? result?.reported : undefined,
     checking: inFlight !== undefined,
     answered: result !== undefined,
     heldUntilMs: result?.heldUntilMs,
@@ -213,7 +221,7 @@ export function paymentView({ purchase, last, inFlight, quote }: PaymentState) {
     /** Looking has gone on without the service finding it. */
     unseen: purchase.kind === "submitted" && purchase.display.source === "server" && purchase.display.phase === "waiting",
     /** The service may still have something new to say. */
-    follow: purchase.kind !== "released" && result?.phase !== "ready" && last.kind !== "stale",
+    follow: purchase.kind !== "released" && !used && result?.phase !== "ready" && last.kind !== "stale",
     /** The message already says why the check cannot go further by itself. */
     unclear: expired || missed || (purchase.kind === "none" && quote === "expired"),
     /** The wallet can still say what became of this purchase. */

@@ -1,6 +1,6 @@
 import { asPayer, livePayerApi, payerSession, payerWrite } from "./live-payer.ts";
 import { requireReleased } from "./return-hold.ts";
-import { heldAfter, openedPayments, recordPaymentStep, requireNoneOnItsWay, secondStorage, type PaymentStep } from "./live-payment-hold.ts";
+import { heldAfter, openedPayments, recordPaymentStep, reportedStep, requireNoneOnItsWay, secondStorage, type PaymentStep } from "./live-payment-hold.ts";
 import type { UpgradeHold } from "./upgrade-hold.ts";
 import { payerLiveReview, reserveLiveOrder, type LiveOrderQuote, publicLivePayment, reservedPaymentLink } from "./community-live-evidence.ts";
 // Host start and private purchase binding adapted from the v26 live service.
@@ -208,6 +208,14 @@ async function waitingInvitation(env: LiveEnv, communityId: string, accountId: s
 }
 
 // A start that never reached viewers leaves its paid storage usable.
+/** The live this wallet paid for, once viewers could see it. */
+async function paidLive(db: D1Database, link: { communityId: string; setupId: string; order: string }, payer: string) {
+  return db.prepare(`SELECT b.admission_state AS phase, o.tx FROM live_paid_orders o
+    JOIN live_broadcasts b ON b.community_id=o.community_id AND b.setup_id=o.setup_id
+    WHERE o.community_id=? AND o.setup_id=? AND o.nonce=? AND o.payer=? AND o.tx IS NOT NULL
+      AND b.admission_state IN ('live','ended') LIMIT 1`)
+    .bind(link.communityId, link.setupId, link.order, payer).first<{ phase: "live" | "ended"; tx: string }>();
+}
 async function orderStarted(db: D1Database, communityId: string, setupId: string) {
   const row = await broadcastAuthorityBySetup(db, communityId, setupId);
   return !!row && row.admissionState !== "unpublished";
@@ -901,6 +909,15 @@ export async function communityLiveApi(
       "live_payment_unavailable", 503);
     const link = await storedPaymentLink(env, context.communityId, host, owner, handle);
     insist(link, "live_payment_not_found", 404);
+    // The storage has done its work, and the payer has nothing left to learn from the
+    // chain. The host's page still needs the check: a lost "Go live" is asked again.
+    const used = asPayer(request) && await paidLive(env.DB, link, session.wallet.toLowerCase())
+      .catch(() => { throw new CommunityError("live_payment_unavailable", 503); });
+    if (used) {
+      const response = reply({ handle, chainId: 100, phase: used.phase, tx: used.tx });
+      response.headers.set("cache-control", "private, no-store");
+      return response;
+    }
     const { ports } = await authority();
     const current = () => livePaidWriterMatches(ports.liveTransport, env, owner);
     insist(current(), "live_payment_unavailable", 503);
@@ -919,9 +936,11 @@ export async function communityLiveApi(
       ? await otherPaid(env, link, !asPayer(request), now, paidStart).catch(() => undefined) : undefined;
     // Whoever has to start over learns here from when that works.
     const heldUntilMs = "tx" in result ? undefined : await heldAfter(env, link, now()).catch(() => undefined);
+    // Any browser of this payer learns that the wallet was already asked.
+    const reported = phase === "waiting" ? await reportedStep(env, link).catch(() => undefined) : undefined;
     const body = "tx" in result
       ? { handle, chainId: 100, phase, tx: result.tx, validUntilMs: result.validUntilMs, ...(second ? { second } : {}) }
-      : { handle, chainId: 100, phase, ...(heldUntilMs ? { heldUntilMs } : {}) };
+      : { handle, chainId: 100, phase, ...(heldUntilMs ? { heldUntilMs } : {}), ...(reported ? { reported } : {}) };
     const response = reply(body);
     response.headers.set("cache-control", "private, no-store");
     return response;
