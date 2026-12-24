@@ -1165,7 +1165,7 @@ test(
       "Pre-settlement Pool winnings must not render a Try again or Claim button",
     );
     const expectedDrawingDate = await memberPage.evaluate(
-      (cutoffMs: number) => new Date(cutoffMs).toLocaleDateString(),
+      (cutoffMs: number) => new Date(cutoffMs).toLocaleDateString(undefined, { day: "numeric", month: "short" }),
       expectedDrawing.cutoffAt,
     );
     const expectedWinningsLine = `Rewards0Activity${expectedDrawingDate}: Still checking if you qualify.`;

@@ -91,7 +91,7 @@ export async function sendReturn(input: { copy: string; privateKeyFile: string; 
       { server: said.trim().slice(-500) });
     return { status: "sent", site, createdAt: opened.createdAt, release, notComplete: opened.notComplete, leftOut: opened.leftOut,
       returning: { directory: answer.directory, copySha256: digest },
-      next: "Add `returning` to the choices file of setup, with the same choices as before and the release of the commit in `release`, and run setup at a terminal." };
+      next: "Add `returning` to the choices file of setup, with the same choices as before and the release of the commit in `release`, and run setup at a terminal. It takes the Handshake and .eth names from the copy, with their keys." };
   } finally {
     for (const signal of SIGNALS) process.off(signal, stopped);
     await rm(work, { recursive: true, force: true }); // It holds every key in the clear.

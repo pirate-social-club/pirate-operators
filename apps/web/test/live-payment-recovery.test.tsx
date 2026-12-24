@@ -896,21 +896,26 @@ test("another account or network is named before Pay can be pressed, and a chang
 
 test("a host whose sponsor reserved can only send the link", async () => {
   const wallet = stubWallet(() => null);
+  const signIn = vi.fn();
   const setup = { id: setupId, communityId: community, title: "Studio stream", createdAtMs: 1 };
   const ui = mountView(
-    () => <LiveBroadcastMount csrf={() => "csrf"} host={{ mossAddress: payer, livePaid: true }} onClose={() => {}} />,
+    () => <LiveBroadcastMount csrf={() => "csrf"} host={{ mossAddress: payer, livePaid: true }} onClose={() => {}} signIn={signIn} />,
     {
       "GET /api/live/reserved-setup": [[200, { setupId }]],
       ["GET /api/live/setup/" + setupId]: [[200, { setup }]],
       ["GET /api/live/setup/" + setupId + "/payment-link"]: [[200, { sponsorUrl: "/api/public/live-payment/" + handle }]],
     },
   );
-  await appears(() => ui.button("Copy payment link") && !ui.button("Pay"), "only the link");
+  await appears(() => ui.button("Copy payment link"), "the link");
+  const offered = () => [...ui.root.ownerDocument.querySelectorAll("button")].map(row => row.textContent?.trim()).filter(Boolean);
+  expect(offered().filter(label => /pay|sign in/i.test(label!))).toEqual(["Copy payment link"]);
   expect(ui.text()).toContain("6.08 xBZZ");
   expect(ui.text()).toContain("Studio stream");
   await advance(30_000);
   expect(ui.text()).toContain("Price held until");
   expectNothingToPay(ui.button);
+  expect(offered().filter(label => /pay|sign in/i.test(label!))).toEqual(["Copy payment link"]);
+  expect(signIn).not.toHaveBeenCalled();
   expect(ui.calls).not.toContain(reviewPath);
   expect(wallet.methods).toEqual([]);
 });

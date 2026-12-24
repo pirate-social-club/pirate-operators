@@ -9,6 +9,7 @@ import {
   Spinner,
   Type,
 } from "../design-system.ts";
+import { wordsAttrs } from "../live-status-locale.ts";
 
 export type StatusGlyphKind =
   | "waiting"
@@ -359,7 +360,7 @@ export function ErrorState(props: ErrorStateProps) {
         </Type>
         <Show when={props.description}>
           {(description) => (
-            <Type id={descriptionId} class="text-muted-foreground">{description()}</Type>
+            <Type id={descriptionId} class="text-muted-foreground" {...wordsAttrs(description())}>{description()}</Type>
           )}
         </Show>
       </div>

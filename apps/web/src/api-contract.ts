@@ -104,6 +104,10 @@ export interface CommunityCapabilities {
     unsupported: string[];
   };
   rewards?: boolean;
+  /** The community has chosen Rewards, so the wallet opens its rewards page, also
+   * while they do not work and `rewards` is missing. Every reward action is still
+   * checked by the server. */
+  rewardsPage?: true;
   study?: boolean;
   /** Explicit private practice; login supplies no public publication grant. */
   studyRuntime?: "private-v5";

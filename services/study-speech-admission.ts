@@ -23,6 +23,13 @@ export interface SpeechAdmissionPolicy {
    * limit existed omit it, keep their exact digest and have no member limit. */
   perAccountDailyUnits?: number;
 }
+/** What an upgrade may raise above the signed policy. */
+export type SpeechRaise = Partial<
+  Pick<
+    SpeechAdmissionPolicy,
+    "dailyUnits" | "perAccountDailyUnits" | "telegramTrialUnits"
+  >
+>;
 export interface SpeechReservationInput {
   communityId: string;
   keyGeneration: string;
@@ -274,23 +281,25 @@ export class CommunitySpeechAdmission {
   private storage: AdmissionStorage;
   private policy: SpeechAdmissionPolicy;
   private now: () => number;
-  private dailyUnits: number;
+  private limits: SpeechAdmissionPolicy;
   constructor(
     storage: AdmissionStorage,
     policy: SpeechAdmissionPolicy,
     now = Date.now,
-    options: { allowLegacyWidening?: boolean; dailyUnits?: number } = {},
+    options: { allowLegacyWidening?: boolean; raised?: SpeechRaise } = {},
   ) {
     this.storage = storage;
     this.policy = parseSpeechAdmissionPolicy(policy);
-    // A later upgrade may raise the day's total. The policy that names this
+    // A later upgrade may raise these amounts. The policy that names this
     // ledger and every saved lesson stays as it was first signed.
-    this.dailyUnits = options.dailyUnits ?? this.policy.dailyUnits;
+    const raised = options.raised ?? {};
     check(
-      Number.isSafeInteger(this.dailyUnits) &&
-        this.dailyUnits >= this.policy.dailyUnits,
+      (Object.keys(raised) as (keyof SpeechRaise)[]).every(
+        (key) => raised[key]! >= this.policy[key]!,
+      ),
       "speech_daily_units_invalid",
     );
+    this.limits = parseSpeechAdmissionPolicy({ ...this.policy, ...raised });
     this.now = now;
     const allowLegacyWidening = options.allowLegacyWidening ?? true;
     storage.transactionSync(() => {
@@ -397,7 +406,7 @@ export class CommunitySpeechAdmission {
         /^0x[0-9a-f]{64}$/.test(input.payloadDigest) &&
         Number.isSafeInteger(input.units) &&
         input.units > 0 &&
-        input.units <= this.dailyUnits,
+        input.units <= this.limits.dailyUnits,
       "speech_admission_request_invalid",
     );
     return this.storage.transactionSync(() => {
@@ -430,25 +439,25 @@ export class CommunitySpeechAdmission {
         }>(`SELECT COALESCE(SUM(units),0) total, COALESCE(SUM(CASE WHEN channel!='website-study' THEN units ELSE 0 END),0) other, COALESCE(SUM(CASE WHEN channel='telegram-trial' THEN units ELSE 0 END),0) trial, COALESCE(SUM(CASE WHEN json_extract(value,'$.memberDigest')=? THEN units ELSE 0 END),0) member FROM speech_reservations WHERE day=? AND state IN ${charged}`, member ?? "", day)
         .one();
       check(
-        usage.total + input.units <= this.dailyUnits,
+        usage.total + input.units <= this.limits.dailyUnits,
         SPEECH_COMMUNITY_LIMIT,
       );
       // Summed from the same rows as the community total, so releasing a
       // reservation returns its units to both, and a refusal costs neither.
       if (member !== undefined)
         check(
-          usage.member + input.units <= this.policy.perAccountDailyUnits!,
+          usage.member + input.units <= this.limits.perAccountDailyUnits!,
           SPEECH_MEMBER_LIMIT,
         );
       if (input.channel !== "website-study")
         check(
           usage.other + input.units <=
-            this.dailyUnits - this.policy.websiteStudyReservedUnits,
+            this.limits.dailyUnits - this.limits.websiteStudyReservedUnits,
           "speech_website_capacity_reserved",
         );
       if (input.channel === "telegram-trial")
         check(
-          usage.trial + input.units <= this.policy.telegramTrialUnits,
+          usage.trial + input.units <= this.limits.telegramTrialUnits,
           "speech_trial_budget_exhausted",
         );
       return this.save({

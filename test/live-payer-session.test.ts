@@ -11,34 +11,46 @@
 // 7. The payer passes for the host, or a wallet that did not sign passes for the payer.
 // 8. A payer reserves or is asked to pay while the owner holds broadcasts after a return.
 // 9. A payer's session comes back to life with a restored database.
+// 10. A site that comes back with a new writer can never be upgraded again.
+// 11. An upgrade changes the writer under an order that somebody can still use.
+// 12. An old link asks a payer to pay again, or the owner never learns who paid.
+// 13. The site takes no new paid Live after such a return.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { readdir, readFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { build } from "esbuild";
 import { Miniflare } from "miniflare";
 import { privateKeyToAccount } from "viem/accounts";
+import { settleCommunity } from "../deploy/linux/community-return-settle.ts";
+import { openSqliteD1 } from "../deploy/linux/d1-sqlite.ts";
+import { requireSettledPaidLive } from "../deploy/linux/web2-live-paid-state.ts";
 import { verifyLoginOffline } from "../harness/login-verifier.ts";
 import { LIVE_ROOM } from "../packages/community/live.ts";
 import { communityFetch, type CommunityDependencies, type CommunityEnv } from "../services/community-application.ts";
 import { liveOrders } from "../services/community-live-evidence.ts";
 import { createSwarmLiveTransport, publicationConfiguration } from "../services/community-live-swarm.ts";
 import { firstSong } from "../services/first-song-profile.ts";
+import { returnReleaseApi } from "../services/return-hold.ts";
 import { communityRuntime } from "./community-runtime.ts";
 import { configuration, publisher } from "./fixtures/release-admission.ts";
 import { releasePostsFixture } from "./fixtures/release-posts.ts";
 
 const host = privateKeyToAccount(`0x${"44".repeat(32)}`), wallet = privateKeyToAccount(`0x${"33".repeat(32)}`);
 const stranger = privateKeyToAccount(`0x${"55".repeat(32)}`);
-const owner = "0x" + "2".repeat(40), origin = configuration.app.origin;
+const firstOwner = "0x" + "2".repeat(40), origin = configuration.app.origin;
 type Auth = { cookie: string; csrf: string };
 
-async function site(runtime?: Miniflare) {
-  const hold = { on: false };
-  const community = await communityRuntime({ profiles: true, runtime });
+type Community = Pick<Awaited<ReturnType<typeof communityRuntime>>, "db" | "media" | "dispose">;
+async function site(runtime?: Miniflare, returned?: { community: Community; owner: string; now: number }) {
+  const hold = { on: false }, owner = returned?.owner ?? firstOwner;
+  const community: Community = returned?.community ?? await communityRuntime({ profiles: true, runtime });
   const { db } = community;
   const ddl = await readFile(new URL("../apps/community-wizard/infra/migrations/0031_live_paid_orders.sql", import.meta.url), "utf8");
-  for (const part of ddl.replace(/--.*$/gm, "").split(";")) if (part.trim()) await db.prepare(part).run();
+  if (!returned) for (const part of ddl.replace(/--.*$/gm, "").split(";")) if (part.trim()) await db.prepare(part).run();
   const env = {
     DB: db, MEDIA: community.media, JOBS: { send: async () => undefined },
     ASSETS: { fetch: async () => new Response("<main></main>", { headers: { "content-type": "text/html" } }) },
@@ -55,8 +67,8 @@ async function site(runtime?: Miniflare) {
   const live = publicationConfiguration(env);
   assert.ok(live);
   const writer = createSwarmLiveTransport(db, community.media, live, { recoverOnStart: false });
-  const clock = { now: Date.now() };
-  let quotes = 0;
+  const clock = { now: returned?.now ?? Date.now() };
+  let quotes = returned ? 100 : 0;
   const ports: CommunityDependencies = {
     now: () => clock.now,
     deployment: { ...firstSong, origin, posts: { ...firstSong.posts, address: configuration.postsContract },
@@ -105,7 +117,7 @@ async function site(runtime?: Miniflare) {
   }
   const tally = async () => (await db.prepare(`SELECT (SELECT COUNT(*) FROM community_accounts) AS accounts,
     (SELECT COUNT(*) FROM credential_bindings) AS wallets, (SELECT COUNT(*) FROM community_sessions) AS sessions`).first())!;
-  return { community, db, clock, hold, call, post, read, member, payer, invitation, tally };
+  return { community, db, env, clock, hold, call, post, read, member, payer, invitation, tally };
 }
 
 /** Every address the server names, as a request can spell it. */
@@ -161,6 +173,111 @@ test("a payer neither reserves nor pays while broadcasts are held after a return
   s.hold.on = false;
   const offered = await s.read(await s.call(review, paying)) as unknown as { funding: { review: { payer: string } } };
   assert.equal(offered.funding.review.payer, wallet.address.toLowerCase());
+});
+
+test("a site that returns with a new writer can be upgraded and takes a new paid Live", { timeout: 180_000 }, async t => {
+  const s = await site(), hostAuth = await s.member();
+  t.after(() => s.community.dispose());
+  const base = await realpath(await mkdtemp(join(tmpdir(), "live-return-")));
+  t.after(() => rm(base, { recursive: true, force: true }));
+  type Site = typeof s;
+  const reserve = async (at: Site, invited: { link: string; path: string }) =>
+    assert.deepEqual(await at.read(await at.post(invited.path, { payer: true, ...await at.payer(invited.link) })), { reserved: true });
+  const paid = (at: Site, setup: string, digit: string) => at.db.prepare(
+    "UPDATE live_paid_orders SET tx=?,height=5,block_hash=?,log_index=0 WHERE setup_id=?")
+    .bind("0x" + digit.repeat(64), "0x" + "b".repeat(64), setup).run();
+  // One Live is over, one was never paid in time, one is paid and has not begun.
+  const over = await s.invitation(hostAuth, "payer-setup-000001");
+  await reserve(s, over);
+  await paid(s, over.id, "1");
+  await s.db.prepare(`INSERT INTO live_broadcasts(community_id,broadcast_id,setup_id,account_id,post_id,slug,admission_state,broadcast_json,created_at_ms,updated_at_ms)
+    SELECT community_id,'over',setup_id,account_id,'over','over','ended','{"id":"over","state":"ended"}',1,1 FROM live_paid_orders WHERE setup_id=?`).bind(over.id).run();
+  const late = await s.invitation(hostAuth, "payer-setup-000002");
+  await reserve(s, late);
+  s.clock.now += 700_000;
+  const open = await s.invitation(hostAuth, "payer-setup-000003");
+  await reserve(s, open);
+  const link = (await s.read(await s.post(`/api/live/setup/${open.id}/payment-link`, hostAuth))).sponsorUrl!.split("/").at(-1)!;
+  await paid(s, open.id, "2");
+
+  // The copy, as a file of the new server. Its writer has a key of its own.
+  const maintenance = join(base, "maintenance"), feedKeyFile = join(base, "feed"), file = join(base, "community.sqlite");
+  await mkdir(maintenance, { mode: 0o700 });
+  await writeFile(feedKeyFile, "99".repeat(32), { mode: 0o600 });
+  const copy = new DatabaseSync(file);
+  copy.exec("PRAGMA foreign_keys=OFF");
+  const { results: parts } = await s.db.prepare(`SELECT type,name,sql FROM sqlite_schema WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%'
+    AND name NOT LIKE '_cf_%' ORDER BY type<>'table'`).all<{ type: string; name: string; sql: string }>();
+  for (const { type, name, sql } of parts) {
+    copy.exec(sql);
+    if (type !== "table") continue;
+    for (const row of (await s.db.prepare(`SELECT * FROM "${name}"`).all<Record<string, string | number | null>>()).results)
+      copy.prepare(`INSERT INTO "${name}"(${Object.keys(row).join(",")}) VALUES(${Object.keys(row).map(() => "?").join(",")})`).run(...Object.values(row));
+  }
+  // Every installed site has the Rewards tables, and the owner's view reads one.
+  copy.exec(await readFile(new URL("../apps/community-wizard/infra/migrations/0011_manual_rewards.sql", import.meta.url), "utf8"));
+  // Paid, and closed by the old server because its storage was too short for a replay.
+  const closed = ["0x" + "c".repeat(64)];
+  copy.prepare(`INSERT INTO live_paid_orders SELECT community_id,'short',account_id,host_wallet,owner,payer,?,price_per_block,per_chunk,
+    first_block,last_block,expires_ms,?,height,block_hash,log_index FROM live_paid_orders WHERE setup_id=?`).run(closed[0]!, "0x" + "4".repeat(64), open.id);
+  copy.close();
+  const newOwner = "0x" + "7".repeat(40), now = s.clock.now;
+  let checks = 0;
+  const upgrade = async (paidOwner = newOwner, at = now) => {
+    // An installed site has these tables too, and the check finds its database by them.
+    const database = join(base, `database-${++checks}`), snapshot = join(database, "community.sqlite");
+    await mkdir(database, { mode: 0o700 });
+    const source = new DatabaseSync(file);
+    source.prepare("VACUUM INTO ?").run(snapshot);
+    source.close();
+    const installed = new DatabaseSync(snapshot);
+    for (const table of ["native_application_original", "_pirate_linux_migrations", "_pirate_web2_schema"])
+      installed.exec(`CREATE TABLE IF NOT EXISTS ${table}(id INTEGER)`);
+    installed.close();
+    await requireSettledPaidLive({
+      live: { schema: "pirate.web2-live-policy/1", enabled: true, hostWallet: host.address, paidOwner, feedKeyFile,
+        swarmNodeUrl: "https://writer.invalid", swarmGatewayUrl: "https://gateway.invalid", gnosisRpcUrls: ["https://a.invalid", "https://b.invalid"] },
+      target: { maintenanceDirectory: maintenance }, graph: { stateRoots: { database }, durableScope: "scope" },
+    } as unknown as Parameters<typeof requireSettledPaidLive>[0], at);
+  };
+  await assert.rejects(upgrade(), /web2_live_paid_state_mismatch/);
+  // The writer that came back too still owes this Live.
+  settleCommunity(file, now, { paidOwner: firstOwner, hostWallet: host.address, copySha256: "a".repeat(64) });
+  await assert.rejects(upgrade(firstOwner), /web2_live_paid_purchase_outstanding/);
+  await assert.rejects(upgrade(), /web2_live_paid_state_mismatch/);
+  for (let run = 0; run < 2; run++)
+    assert.deepEqual(settleCommunity(file, now + run, { paidOwner: newOwner, hostWallet: host.address, copySha256: "a".repeat(64), closed }).paidWithoutBroadcast,
+      [open.id, "short"].sort());
+  await upgrade();
+
+  const db = openSqliteD1(file);
+  t.after(() => db.close());
+  const back = await site(undefined, { owner: newOwner, now,
+    community: { db: db as unknown as D1Database, media: s.community.media, dispose: async () => undefined } });
+  const hostBack = await back.member();
+  // Old links offer nothing to pay, to the payer or to the host.
+  for (const path of [open.link, late.link, "live-payment/" + link])
+    await back.read(await back.post(`/api/live/payer/${path}/challenge`, { body: { address: wallet.address } }), 404);
+  await back.read(await back.call("/api/public/live-payment/" + link), 404);
+  await back.read(await back.post(`/api/live/setup/${open.id}/payment-link`, hostBack), 404);
+  // The owner reads who paid for a Live that cannot come any more, and nothing of the one closed before.
+  const view = async () => (await returnReleaseApi(new Request(origin + "/api/operator/return", { headers: { cookie: hostBack.cookie } }), back.env, {
+    context: { communityId: configuration.communityId, origin }, freshController: async () => host.address, rewards: () => null }) as { lostLives?: object[] }).lostLives;
+  back.hold.on = true;
+  assert.deepEqual(await view(), [{ payer: wallet.address.toLowerCase(), paid: true }]);
+  back.hold.on = false;
+
+  const next = await back.invitation(hostBack, "payer-setup-000009");
+  await reserve(back, next);
+  assert.match((await back.read(await back.post(`/api/live/setup/${next.id}/payment-link`, hostBack))).sponsorUrl!, /[a-f0-9]{64}$/);
+  // From here on the guard holds for the new writer as it did for the old one.
+  await assert.rejects(upgrade(), /web2_live_paid_quote_open/);
+  await assert.rejects(upgrade("0x" + "8".repeat(40)), /web2_live_paid_state_mismatch/);
+  await upgrade(newOwner, now + 700_000);
+  await paid(back, next.id, "3");
+  await assert.rejects(upgrade(newOwner, now + 700_000), /web2_live_paid_purchase_outstanding/);
+  assert.deepEqual((await back.db.prepare("SELECT setup_id AS id,owner FROM live_paid_orders ORDER BY nonce").all<{ id: string; owner: string }>()).results
+    .map(row => [row.id, row.owner]).sort(), [[over.id, firstOwner], [late.id, firstOwner], [open.id, firstOwner], ["short", firstOwner], [next.id, newOwner]].sort());
 });
 
 test("a payer signs in beside the host and can only reserve, review and confirm one Live", { timeout: 180_000 }, async t => {

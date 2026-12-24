@@ -15,7 +15,7 @@ import type { ManagedOwnerGrantPort, PublisherProofSigner, Web2PublishingAttachm
 import assert from "node:assert/strict";
 import { requireFreshLivePaidLedger, requirePaidLivePlan } from "./web2-live-paid-ledger.ts";
 import { policyDockerBinary, type Web2DockerBinaryTransition } from "./web2-docker-transition.ts";
-import { policyMaintenance, policySpeechUnits, type Web2MaintenanceTransition } from "./web2-maintenance-transition.ts";
+import { policyMaintenance, policySpeechUnits, speechRaiseKeys, type Web2MaintenanceTransition } from "./web2-maintenance-transition.ts";
 import { validateBeeSelection, type Web2BeeSelection } from "./web2-bee-pack.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { constants } from "node:fs";
@@ -152,6 +152,10 @@ export interface Web2RuntimeBindingPolicy {
    * `speechAdmission.dailyUnits`. That one names saved lessons and the ledger,
    * so it stays as first signed and an upgrade raises the total here. */
   speechDailyUnits?: number;
+  /** Optional. The same for one member and for all Telegram guests together,
+   * never more than the day's total allows. */
+  speechMemberDailyUnits?: number;
+  speechGuestDailyUnits?: number;
   /** Optional opt-in signup-free Telegram runtime policy. */
   telegram?: Web2TelegramPolicySelection;
   /** Optional opt-in Live broadcast and Swarm storage runtime policy. */
@@ -473,10 +477,12 @@ export function applyWeb2PolicyFeatures(
   const clock = policyMaintenance(policy);
   validateLiveTarget(policy);
   assert(!Object.hasOwn(baseGraph, "maintenancePredecessorConfiguration"), "web2_maintenance_direct_binding");
-  assert(!Object.hasOwn(baseGraph, "speechDailyUnits"), "web2_speech_units_direct_binding");
-  let graph = clock ? { ...baseGraph, maintenancePredecessorConfiguration: clock.prior } : baseGraph;
-  const speechDailyUnits = policySpeechUnits(policy);
-  if (speechDailyUnits !== undefined) graph = { ...graph, speechDailyUnits };
+  assert(!speechRaiseKeys.some((key) => Object.hasOwn(baseGraph, key)), "web2_speech_units_direct_binding");
+  let graph: NativeGraph = {
+    ...baseGraph,
+    ...(clock ? { maintenancePredecessorConfiguration: clock.prior } : {}),
+    ...policySpeechUnits(policy),
+  };
   if (policy.privatePractice)
     graph = applyWeb2PrivatePracticeToGraph(
       graph,

@@ -17,6 +17,9 @@ export function DancePageMount(props: {
   capability: CommunityDanceCapability | null;
   loading: boolean;
   resolveSongPostId?(songKey: string): string | null;
+  /** False until the full answer lets members post: a refusal before that is
+   * asked about again. */
+  postingConfirmed?: boolean;
   onCreateDance?(postId: string): void;
   onOpenQueue?(): void;
   onBack(): void;
@@ -85,6 +88,7 @@ export function DancePageMount(props: {
           maximumBytes={owner.maximumBytes}
           profile={owner.profile}
           resolveSongPostId={props.resolveSongPostId}
+          postingConfirmed={props.postingConfirmed}
           onCreateDance={props.onCreateDance ? postId => { if (owns()) props.onCreateDance!(postId); } : undefined}
           onOpenQueue={props.onOpenQueue ? () => { if (owns()) props.onOpenQueue!(); } : undefined}
           onBack={() => { if (owns()) props.onBack(); }}
