@@ -964,7 +964,7 @@ describe("what the form says and offers", () => {
   });
 
   for (const [code, words] of [
-    ["media_capacity_full", "The server has no room for new songs. Free some disk space or use a larger disk."],
+    ["media_capacity_full", "There’s no room for new songs right now. Nothing you added is lost. Try again later."],
     ["unfinished_upload_limit", "Too many unfinished songs. Try again tomorrow."],
     ["upload_in_progress", "Still finishing the last upload. Try again in a few minutes."],
   ] as const)
@@ -977,6 +977,21 @@ describe("what the form says and offers", () => {
       await until(() => page.alert() === words, "the plain words");
       expect(server.publishes()).toBe(0);
     });
+
+  test("a member reads in Arabic that there is no room, and is not told to change the server", async () => {
+    history.replaceState(null, "", "/?lang=ar");
+    try {
+      const { server, open } = setup();
+      const page = open();
+      await page.fill();
+      server.fail("reserve", { error: "media_capacity_full" });
+      await page.tap("Post");
+      await until(() => page.alert() === "لا توجد مساحة لأغانٍ جديدة الآن. لم تفقد شيئًا مما أضفته. حاول لاحقًا.", "the Arabic words");
+      expect(page.host.querySelector('[role="alert"] [dir="rtl"], [role="alert"][dir="rtl"]')).toBeTruthy();
+    } finally {
+      history.replaceState(null, "", "/");
+    }
+  });
 });
 
 test("says once that a publish is unconfirmed, also when the check fails", async () => {

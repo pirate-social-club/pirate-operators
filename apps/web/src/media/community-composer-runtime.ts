@@ -35,6 +35,7 @@ import {
 import type { SongUploadProgress } from "./reference/src/features/posts/post-composer/types.ts";
 import { CoverError } from "./community-song-cover.ts";
 import { communityHttp, CommunityPortError } from "./community-http.ts";
+import { liveStatusLocale } from "../live-status-locale.ts";
 import { bindCommunitySongJob } from "./community-job-binding.ts";
 import { SONG_REPLY_LOST_TEXT, songFailureSentence, songSavedReason } from "./reference/src/features/posts/song-submission/song-failure.ts";
 
@@ -353,7 +354,9 @@ export function createCommunityComposerRuntime(
       if (code === "release_processing_unavailable")
         return "Posting is unavailable right now. Your song is saved. Try again.";
       if (code === "media_capacity_full")
-        return "The server has no room for new songs. Free some disk space or use a larger disk.";
+        return liveStatusLocale() === "ar"
+          ? "لا توجد مساحة لأغانٍ جديدة الآن. لم تفقد شيئًا مما أضفته. حاول لاحقًا."
+          : "There’s no room for new songs right now. Nothing you added is lost. Try again later.";
       if (code === "unfinished_upload_limit")
         return "Too many unfinished songs. Try again tomorrow.";
       if (!latest) return "Couldn’t upload your song.";
