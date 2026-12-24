@@ -22,7 +22,7 @@ import { pinOperationId, type ReleaseRole } from "../release/artifacts.ts";
 import { ownerReleaseKey } from "../release/owner-release.ts";
 import type { OwnerBudgetGrant } from "../release/owner-grant.ts";
 import type { RetainedPin } from "../release/pin-operations.ts";
-import type { OperationResult, Reconciliation } from "./publication.ts";
+import { STORAGE_REPLACED, type OperationResult, type Reconciliation } from "./publication.ts";
 
 export interface ReleasePorts {
   client: ManagedClient;
@@ -76,9 +76,6 @@ function validatedPin(value: unknown): RetainedPin {
     verifiedAt: integer(p.verifiedAt, 1, Math.floor(Date.now() / 1000)),
   };
 }
-/** Files of the song were in a bucket that its owner has given up. It has not
- * been posted, and can be posted again from the start. */
-export const STORAGE_REPLACED = "publication_storage_replaced";
 const ownerBudgetRefusals = new Set([
   "funding_cap_exhausted",
   "owner_budget_window_not_current",

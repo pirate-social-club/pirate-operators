@@ -37,7 +37,6 @@ import {
 import {
   releasePin,
   releaseRegistration,
-  STORAGE_REPLACED,
   validateReleaseResult,
   validateRetainedPin,
   type ReleasePorts,
@@ -55,7 +54,7 @@ import type {
   PublicationStep,
 } from "../packages/community/publication-store.ts";
 import { activeAdmissionOperation } from "../packages/community/publication-store.ts";
-import { preparedOperation } from "../packages/community/publication.ts";
+import { preparedOperation, STORAGE_REPLACED } from "../packages/community/publication.ts";
 import { originalOperationId } from "../packages/recognition/intent.ts";
 import { ownerBudgetKey, settleOwnerBudget } from "../packages/release/owner-grant.ts";
 import type {

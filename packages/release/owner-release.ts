@@ -507,7 +507,7 @@ export async function ownerReleaseFetch(
         .run();
       throw refusal.error;
     }
-    if (route.mode === "execute" && release.catalog && !purchaseAuthorized && result.state !== "lost") {
+    if (route.mode === "execute" && release.catalog && !purchaseAuthorized) {
       // Replay or reconcile-within-execute skipped authorizePurchase; enforce
       // any deferred ready receipt check and final canonical re-anchor now.
       await verifyCatalogFresh(!release.catalog.recordingId);
