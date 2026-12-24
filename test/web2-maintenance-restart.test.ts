@@ -159,7 +159,8 @@ async function lab(t: TestContext) {
     return bootBindings(schedulerBindings(config, predecessor), waitForDelivery, budget);
   }
 
-  function bootBindings(bindings: Record<string, string>, waitForDelivery = false, budget = 5000) {
+  /** `before` is what had already been delivered when this start began. */
+  function bootBindings(bindings: Record<string, string>, waitForDelivery = false, budget = 5000, before?: string) {
     return run(script, bindings, async runtime => {
       const deadline = Date.now() + budget;
       for (;;) {
@@ -168,7 +169,7 @@ async function lab(t: TestContext) {
         assert.equal(response.status, 200, body);
         const status = JSON.parse(body) as Status;
         if (!waitForDelivery) return status;
-        if (status.last) {
+        if (status.last && status.last.id !== before) {
           assert.deepEqual(status.deliveries, [status.last.scheduledAt]);
           return status;
         }
@@ -363,14 +364,14 @@ test("an overdue tick reaches the consumer with its original time and settles at
 // no drawing step either.
 for (const kind of ["finished", "failed", "interrupted"])
   test("a restart after the clock was put right goes on at once after a " + kind + " tick", { timeout }, async t => {
-    const { boot, bootBindings } = await lab(t);
+    const { bootBindings } = await lab(t);
     const ahead = 31 * 86_400_000;
     const wrong = await bootBindings({ MAINTENANCE_CONFIGURATION: authorized, AHEAD: String(ahead), TICK: kind });
     assert.equal(wrong.deliveries.length, 1);
     assert.ok(wrong.nextAt > Date.now() + ahead - 60_000, "it waits for the wrong date");
 
     const start = Date.now();
-    const right = await boot(prior, undefined, true);
+    const right = await bootBindings({ MAINTENANCE_CONFIGURATION: authorized }, true, 5000, wrong.last?.id);
     assert.equal(right.deliveries.length, 1);
     assert.equal(right.last?.id, wrong.tick, "the same tick goes on");
     assert.equal(right.last?.attempts, wrong.attempts + 1);
