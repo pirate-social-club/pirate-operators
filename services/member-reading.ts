@@ -1,3 +1,4 @@
+import { BaseError, ContractFunctionRevertedError, ExecutionRevertedError } from "viem";
 import { CommunityError } from "../packages/community/common.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import { ChainUnreachable, reported } from "./public-chain-watch.ts";
@@ -117,6 +118,15 @@ const lastAsked = new WeakMap<PublicResultStore, number>();
 export const keepForRunningLive = (store: PublicResultStore, config: CommunityConfig, startedAt: number) =>
   store.put(runningLiveKey(config.communityId), { config: structuredClone(config) }, startedAt);
 
+/** Whether the chain, or what this site proved with it, said no. Any other
+ * failure is an outage: the installed site's runtime reports a refused, a
+ * dropped and an unresolvable connection in words no list of outages knows. */
+const refused = (error: unknown) =>
+  error instanceof CommunityError
+    ? error.code !== "community_authority_unavailable"
+    : error instanceof BaseError && !!error.walk((part) =>
+        part instanceof ContractFunctionRevertedError || part instanceof ExecutionRevertedError);
+
 /** The configuration for a request of a broadcast that already runs. Only the
  * first one in a new process waits for the chain, and those beside it with it.
  * Another configuration that any request finds ends the kept one, and so does
@@ -132,9 +142,8 @@ export async function runningLiveConfiguration(
       try {
         return { config: await read() };
       } catch (error) {
-        if (error instanceof CommunityError && error.code === "community_authority_unavailable")
-          throw new ChainUnreachable("chain_unreachable", { cause: error });
-        throw error;
+        if (refused(error)) throw error;
+        throw new ChainUnreachable("chain_unreachable", { cause: error });
       }
     };
   let kept = store.peek<{ config: CommunityConfig }>(key, RUNNING_LIVE_MAX_MS + 1);
