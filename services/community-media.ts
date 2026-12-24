@@ -101,7 +101,7 @@ export class CommunityMedia {
   /** Fails while the largest video would be refused for want of space. */
   async requireSpace() {
     requireMedia(
-      await this.ports.repository.hasSpace(MAX_MEDIA_BYTES, this.ports.now(), await this.quota()),
+      await this.ports.repository.hasSpace(MAX_MEDIA_BYTES, await this.quota()),
       "media_capacity_full",
       503,
     );

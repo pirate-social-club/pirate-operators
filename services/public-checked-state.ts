@@ -5,7 +5,7 @@ import { VIDEO_CONSENT, type MediaRecord } from "../packages/community-media/con
 import { MediaRepository } from "../packages/community-media/repository.ts";
 import type { VideoHead } from "../packages/community-media/video-post.ts";
 import type { ProvedClip } from "./community-media.ts";
-import { clipRefused, heldClips } from "./public-clips.ts";
+import { clipRefused, heldClips, withoutTrimNote } from "./public-clips.ts";
 import { localSongs } from "./public-result-local.ts";
 import type { PublicResultStore } from "./public-result-store.ts";
 import { heldSongs } from "./public-song-feed.ts";
@@ -170,7 +170,7 @@ async function save(input: SaveInput, current: () => boolean) {
   for (const record of rows) {
     if (record.publicationConsent !== VIDEO_CONSENT || !record.publicSong) continue;
     const proof = clipProofs.get(record.id),
-      facts = { record: hashJson(record), song: row(record.publicSong.postId) },
+      facts = { record: hashJson(withoutTrimNote(record)), song: row(record.publicSong.postId) },
       before = earlier?.get(record.id);
     if (proof && !proof.opened) {
       if (!proof.published || !proof.block || canonical(proof.config) !== config) continue;
@@ -298,7 +298,7 @@ export async function fittingState(db: D1Database, state: CheckedState) {
       return clip &&
         record.publicationConsent === VIDEO_CONSENT &&
         record.publicSong &&
-        clip.record === hashJson(record) &&
+        clip.record === hashJson(withoutTrimNote(record)) &&
         clip.song === row(record.publicSong.postId)
         ? [clip]
         : [];

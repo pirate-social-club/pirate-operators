@@ -170,6 +170,8 @@ export interface MediaRecord extends MediaBinding {
   leaseUntil?: number;
   sourceKey?: string;
   renditionKey?: string;
+  /** Once the converted copy of a posted video is deleted here. The key stays. */
+  renditionTrimmed?: boolean;
   rendition?: RenditionFacts;
   sealedAt?: number;
   readyAt?: number;

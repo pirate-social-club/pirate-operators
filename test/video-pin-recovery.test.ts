@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import {
   encodeDeployData, erc6492SignatureValidatorAbi,
-  erc6492SignatureValidatorByteCode, hashTypedData,
+  erc6492SignatureValidatorByteCode, getAddress, hashTypedData,
 } from "viem";
 import { dirname, join } from "node:path";
 import { mkdir, readFile, readdir, rename, stat, symlink, writeFile } from "node:fs/promises";
@@ -25,7 +25,7 @@ import {
 import { openCommunityMediaVault } from "../deploy/linux/community-media-bootstrap.ts";
 import { openCommunityPinExecutor } from "../deploy/linux/community-publication-pins.ts";
 import { placeCommunityReturn } from "../deploy/linux/community-return-files.ts";
-import { communityReleaseService } from "../deploy/linux/community-release-service.ts";
+import { communityReleaseService, type CommunityReleaseInputs } from "../deploy/linux/community-release-service.ts";
 import { communityStorageHost } from "./fixtures/community-storage-host.ts";
 import { filebaseMissing, filebasePinLs } from "./fixtures/filebase-pin-ls.ts";
 import { largeBucket } from "./fixtures/large-bucket.ts";
@@ -115,7 +115,7 @@ async function setup(t: TestContext, content = bytes, token = "offline-fixture")
     loseAdd: false,
     loseRemove: false,
     list: undefined as undefined | (() => Response),
-    remove: undefined as undefined | (() => Response),
+    remove: undefined as undefined | (() => Response | Promise<Response>),
   };
   const send = async (req: Request) => {
     const url = new URL(req.url);
@@ -817,7 +817,11 @@ test("expiry during the final authority check prevents dispatch", async (t) => {
   assert.equal(await f.state(), "prepared");
 });
 
-async function mountedRelease(f: Awaited<ReturnType<typeof setup>>, stable = false) {
+async function mountedRelease(
+  f: Awaited<ReturnType<typeof setup>>,
+  stable = false,
+  chain: Partial<Pick<CommunityReleaseInputs, "currentAttachment" | "currentConfiguration">> = {},
+) {
   const { grant, provider } = f;
   const {
     communityId,
@@ -837,6 +841,8 @@ async function mountedRelease(f: Awaited<ReturnType<typeof setup>>, stable = fal
       communityKey,
       directory,
     },
+    // As a deployment may name it: not in lower case.
+    posts: { address: getAddress(postsContract) },
   };
   const scope = {
     schema: "pirate.web2-owner-grant-scope/1" as const,
@@ -910,6 +916,7 @@ async function mountedRelease(f: Awaited<ReturnType<typeof setup>>, stable = fal
         state: "attached" as const,
       };
     } },
+    ...chain,
     source: { signer: publisher, chain: {
       ownerVerification: { client, now: () => Math.floor(Date.now() / 1000), maxSafeBlockAgeSeconds: 180n },
     } as never },
@@ -944,6 +951,50 @@ test("the service checks closing configuration even for a signed no-cost removal
   const replay = await service(await request(second));
   assert.equal(replay.status, 403);
   assert.deepEqual(await replay.json(), { error: "community_authority_changed" });
+});
+
+// Ways to fail: the question waits behind a slow removal, or a removal behind the
+// question; the installed service does not know the question; it adds or removes.
+test("whether the storage has a video is answered while a removal is under way", async (t) => {
+  const f = await setup(t), { provider } = f;
+  await f.run();
+  const { service } = await mountedRelease(f, true);
+  const begun = Promise.withResolvers<void>(), finish = Promise.withResolvers<Response>();
+  provider.remove = () => (begun.resolve(), finish.promise);
+  const removal = f.run(post, true);
+  await begun.promise;
+  const held = await service(await videoPinRequest(config, publisher, post, "video", intent, undefined, "held"));
+  assert.deepEqual([held.status, await held.json()], [200, { storage: "held" }]);
+  provider.retained = false;
+  finish.resolve(Response.json({ Pins: [cid] }));
+  assert.deepEqual(await (await removal).json(), { removed: true });
+  const gone = await service(await videoPinRequest(config, publisher, post, "video", intent, undefined, "held"));
+  assert.deepEqual(await gone.json(), { storage: "missing" });
+  assert.deepEqual([provider.adds, provider.removals], [1, 1]);
+});
+
+// Ways to fail: the answer waits for the chain, which can take longer than the site
+// waits; without the chain anyone may ask; a refused question reaches the storage.
+test("whether the storage has a video is answered without the chain, to the publisher only", { timeout: 60_000 }, async (t) => {
+  const f = await setup(t), { provider } = f;
+  await f.run();
+  const never = () => new Promise<never>(() => {});
+  const { service } = await mountedRelease(f, true, { currentAttachment: never, currentConfiguration: never });
+  const ask = async (signer = publisher) => {
+    const response = await Promise.race([
+      service(await videoPinRequest(config, signer, post, "video", intent, undefined, "held")),
+      new Promise<never>((_, reject) => setTimeout(() => reject(Error("no answer without the chain")), 10_000).unref()),
+    ]);
+    return [response.status, await response.json()];
+  };
+  assert.deepEqual(await ask(), [200, { storage: "held" }]);
+  const { lookups } = provider;
+  assert.deepEqual(await ask(evaluator), [403, { error: "video_pin_unauthorized" }]);
+  assert.equal(provider.lookups, lookups, "a refused question asks nothing");
+  assert.deepEqual([provider.adds, provider.removals], [1, 0]);
+  await f.run(post, true);
+  assert.deepEqual(await ask(), [200, { storage: "missing" }]);
+  assert.deepEqual([provider.adds, provider.removals], [1, 1]);
 });
 
 test("a failed add cannot be charged to another owner or exclude a live shared reference", async (t) => {

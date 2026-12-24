@@ -18,12 +18,14 @@ import {
   type IpfsTransport,
 } from "../../packages/community/ipfs.ts";
 import { pinEntries } from "../../packages/community/pin-list.ts";
-import { pinMissing } from "../../packages/community/pin-missing.ts";
+import { holdsPin, pinMissing } from "../../packages/community/pin-missing.ts";
 import { ipfsUri } from "../../packages/community/manifest-core.ts";
 import {
+  VIDEO_HELD_PATH,
   VIDEO_PIN_LIMIT,
   VIDEO_PIN_PATH,
   videoPinScope,
+  type VideoPinSite,
   type VideoRole,
 } from "../../packages/community-media/video-pin.ts";
 import {
@@ -41,6 +43,9 @@ import type {
 /** An add or a removal whose answer was lost can still arrive. After this it
  * cannot. */
 export const LATE_ADD_MS = 60 * 60_000;
+
+/** The site does not wait longer for the answer. */
+const HELD_MS = 5_000;
 
 export const videoPinSchema = `CREATE TABLE IF NOT EXISTS video_pin_removals(
   operation_id TEXT PRIMARY KEY, completed INTEGER NOT NULL DEFAULT 0
@@ -198,6 +203,69 @@ async function isLaterPage(
   }
 }
 
+/** A request about one file of a video, signed by the community's publisher. */
+async function signedVideoRequest(request: Request, config: VideoPinSite, path: string) {
+  insist(
+    request.method === "POST" && request.url === config.app.origin + path,
+    "video_pin_route_invalid",
+    403,
+  );
+  const wire = await readBounded(new Response(request.body), VIDEO_PIN_LIMIT);
+  const size = new DataView(wire.buffer).getUint32(0);
+  insist(
+    size > 0 && size <= 8192 && wire.length >= 4 + size,
+    "video_pin_invalid",
+  );
+  const header = object(
+    JSON.parse(new TextDecoder().decode(wire.subarray(4, 4 + size))),
+  );
+  const message = object(header.message),
+    scope = object(message.scope),
+    intent = object(message.intent);
+  const role = scope.role;
+  insist(
+    role === "video" || role === "manifest" || role === "hidden",
+    "video_pin_invalid",
+  );
+  insist(
+    canonical(scope) ===
+      canonical(videoPinScope(config, bytes32(scope.postId), role)) &&
+      typeof message.expiresAt === "number" &&
+      message.expiresAt > Date.now() &&
+      message.expiresAt <= Date.now() + 120000 &&
+      (await verifyMessage({
+        address: config.publisher,
+        message: hashJson(message),
+        signature: header.signature as Hex,
+      })),
+    "video_pin_unauthorized",
+    403,
+  );
+  return { message, scope, intent, role, bytes: wire.subarray(size + 4) } as const;
+}
+
+/** Whether the storage account in use now has the file of a video. It reads only,
+ * so it waits for no pin or removal, and none waits for it. */
+export async function videoHeld(
+  input: CommunityPinExecutorInputs,
+  send: IpfsTransport,
+  request: Request,
+  config: VideoPinSite,
+) {
+  await input.lease.assertHeld();
+  const { message, intent, role, bytes } = await signedVideoRequest(request, config, VIDEO_HELD_PATH);
+  insist(message.action === "held" && !bytes.length && role === "video", "video_held_invalid");
+  const root = ipfsUri(intent.uri).slice(7),
+    limit = AbortSignal.any([request.signal, AbortSignal.timeout(HELD_MS)]);
+  // Without a number this is the token in use now, so a file that is only in an
+  // earlier bucket is missing here.
+  const storage = await input.vault.useToken((token) =>
+    holdsPin(root, token, (asked) =>
+      send(new Request(asked, { signal: AbortSignal.any([asked.signal, limit]) }))),
+  );
+  return Response.json({ storage });
+}
+
 /** The local executor serializes video pin and removal requests under its
  * installation lease. Tombstones also fence a delayed, signed add. */
 export function videoPins(
@@ -214,45 +282,8 @@ export function videoPins(
     beforePurchase: () => Promise<void>,
   ) {
     await input.lease.assertHeld();
-    insist(
-      request.method === "POST" &&
-        request.url === config.app.origin + VIDEO_PIN_PATH,
-      "video_pin_route_invalid",
-      403,
-    );
-    const wire = await readBounded(new Response(request.body), VIDEO_PIN_LIMIT);
-    const size = new DataView(wire.buffer).getUint32(0);
-    insist(
-      size > 0 && size <= 8192 && wire.length >= 4 + size,
-      "video_pin_invalid",
-    );
-    const header = object(
-      JSON.parse(new TextDecoder().decode(wire.subarray(4, 4 + size))),
-    );
-    const message = object(header.message),
-      scope = object(message.scope),
-      intent = object(message.intent);
-    const role = scope.role;
-    insist(
-      role === "video" || role === "manifest" || role === "hidden",
-      "video_pin_invalid",
-    );
-    insist(
-      canonical(scope) ===
-        canonical(videoPinScope(config, bytes32(scope.postId), role)) &&
-        typeof message.expiresAt === "number" &&
-        message.expiresAt > Date.now() &&
-        message.expiresAt <= Date.now() + 120000 &&
-        (await verifyMessage({
-          address: config.publisher,
-          message: hashJson(message),
-          signature: header.signature as Hex,
-        })),
-      "video_pin_unauthorized",
-      403,
-    );
-    const bytes = wire.subarray(size + 4),
-      first = hashJson(scope),
+    const { message, scope, intent, role, bytes } = await signedVideoRequest(request, config, VIDEO_PIN_PATH);
+    const first = hashJson(scope),
       later = message.action === "pin" && role === "hidden" && (await isLaterPage(db, first, { scope, intent }, bytes, config)),
       id = later ? hashJson({ scope, intent }) : first;
     const removed = async () =>

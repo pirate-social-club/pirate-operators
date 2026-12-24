@@ -120,6 +120,27 @@ async function changePin(
   );
 }
 
+/** Whether the owner's storage that is in use now has the file of a posted video. */
+export async function storageHolds(
+  service: CommunityMedia,
+  journal: VideoJournal,
+  signal: AbortSignal,
+): Promise<"held" | "missing" | "unavailable"> {
+  try {
+    const port = service.ports.video!;
+    const { config, publisher } = port.posting();
+    const request = await videoPinRequest(
+      config, publisher, journal.postId, "video", journal.video, undefined, "held",
+    );
+    const response = await port.pin(new Request(request, { signal }));
+    if (response.status !== 200) return "unavailable";
+    const { storage } = (await response.json()) as { storage?: unknown };
+    return storage === "held" || storage === "missing" ? storage : "unavailable";
+  } catch {
+    return "unavailable";
+  }
+}
+
 // Only an explicit null proves a new journal never crossed the send boundary.
 // Missing on older operations means dispatch is possible. A deadline throttles
 // identical retries, but its expiry never proves absence for a withdrawal.
