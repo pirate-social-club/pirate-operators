@@ -41,6 +41,7 @@ test("public pages stay open while the chain is only slow, and nothing else does
       "/api/public/community",
       "/.well-known/pirate-client.json",
       "/api/capabilities/opening",
+      `/api/public/posts/${song}`,
       `/api/public/posts/${song}/audio`,
       `/api/public/posts/${song}/proof`,
       "/api/media/feed",
@@ -239,6 +240,10 @@ test("public pages stay open while the chain is only slow, and nothing else does
     }
     const { items } = (await (await f.application.fetch("/api/media/feed")).json()) as { items: unknown[] };
     assert.deepEqual(items, []);
+    // Its link says the same as the feed, which no longer lists it.
+    const gone = await f.application.fetch(`/api/public/posts/${song}`),
+      { posts } = (await (await f.application.fetch("/api/feed")).json()) as { posts: unknown[] };
+    assert.deepEqual([gone.status, await gone.json(), posts], [404, { error: "public_song_not_found" }, []]);
   });
 });
 
