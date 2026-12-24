@@ -23,6 +23,12 @@
 // - a song that was sent before the owner renewed the permission does the same;
 // - a song that never reached the chain goes out although its public files are
 //   gone, and makes the feed unreadable, or never goes out once they are back;
+// - it waits although only its sound is missing or slow, which the feed does not
+//   read;
+// - its files were in a bucket that is gone for good, and it waits for ever,
+//   shows to anyone, stops the feed, or cannot be posted again by its author.
+//   The same if the owner has renewed the permission, if the site stops between
+//   its end and its last send, or if the chain already has it;
 // - a refused post of an earlier configuration ends while its refusal can still
 //   be replaced, and nobody looks after its nonce any more.
 //
@@ -672,19 +678,74 @@ test("a refused post of earlier settings ends only once its refusal is safe", { 
   await ended(s);
 });
 
+const feedOf = async (s: Site) => {
+  const response = await s.f.application.fetch("/api/feed");
+  assert.equal(response.status, 200, await response.clone().text());
+  return response.text();
+};
+const publicationOf = async (s: Site, id: string) => (JSON.parse((await s.db
+  .prepare("SELECT request_json FROM external_operations WHERE job_id=? AND step='publication'").bind(id).first<string>("request_json"))!) as {
+    publication: { manifestURI: string; postId: Hex } }).publication;
+
+for (const state of ["lost", "lost, with the site stopped before its last send", "lost, under an earlier permission", "never sent", "on the chain already"] as const)
+  test(`a song whose bucket is gone ends: ${state}`, { timeout: 600_000 }, async (t) => {
+    const earlier = state === "lost, under an earlier permission",
+      s = await site(t, earlier ? { nativeOriginal: false, ownerWindowSeconds: 120 } : {}), { chain } = s,
+      { expiresAt } = s.f.application.grant, { id, hash, raw } = await s.song("sent and not confirmed"),
+      { postId } = await publicationOf(s, id), sent = state !== "never sent";
+    if (earlier) {
+      const left = expiresAt * 1000 - Date.now();
+      assert.ok(left > 0, "SETUP TOO SLOW: the song was lost only after the end. Nothing was tested.");
+      await new Promise((resolve) => setTimeout(resolve, left + 1000));
+      await s.f.installOwnerWindow({ validFrom: expiresAt, expiresAt: expiresAt + 3600 });
+    }
+    if (!sent) await s.unclaim(hash);
+    if (state === "on the chain already") assert.equal((await s.include(raw)).status, "success");
+    await s.f.replaceStorage();
+    s.restart();
+    if (state === "lost, with the site stopped before its last send") {
+      chain.dropNextBroadcast();
+      await s.settle("the song", async () => await s.phase(id) === "failed");
+      assert.equal(await s.receipt(hash), null);
+      s.restart();
+    }
+    const over = async () => await s.phase(id) === "failed" && (await s.operation(id)).fee === "settled" && (!sent || await back(s, hash));
+    await s.settle("the song whose bucket is gone", over);
+    assert.equal((await s.view(id)).errorCode, "publication_storage_replaced");
+    const included = await s.receipt(hash), { status, actual } = await s.operation(id);
+    assert.deepEqual([status, actual, !!included],
+      ["failed", included ? (included.gasUsed * included.effectiveGasPrice).toString() : "0", sent]);
+    assert.equal((await feedOf(s)).includes(postId), false, "nobody is shown it");
+
+    const again = await s.song("published"), shown = await feedOf(s);
+    await s.published(again.id);
+    assert.ok(shown.includes((await publicationOf(s, again.id)).postId), "its author posts it again");
+    assert.equal(shown.includes(postId), false);
+    await s.quiet();
+    assert.deepEqual([(await s.operation(id)).status, (await s.operation(id)).actual], ["failed", actual], "it stays ended and is paid for once");
+  });
+
+test("a song whose sound alone cannot be read goes out all the same", { timeout: 600_000 }, async (t) => {
+  const s = await site(t), { contents } = s.chain, { id, hash } = await s.song("sent and not confirmed"),
+    { manifestURI, postId } = await publicationOf(s, id), { media } = JSON.parse(Buffer.from(contents.get(manifestURI.slice(7))!).toString()) as { media: { role: string; uri: string }[] },
+    cid = media.find(({ role }) => role === "audio")!.uri.slice(7), bytes = contents.get(cid)!;
+  contents.delete(cid);
+  s.restart();
+  await s.settle("the song without its sound", () => back(s, hash));
+  assert.ok((await feedOf(s)).includes(postId), "the feed can show it");
+  contents.set(cid, bytes);
+  await s.settle("the song itself", async () => await s.phase(id) === "published");
+  await s.published(id);
+  await ended(s);
+});
+
 test("a signed song whose files are gone waits for them, or leaves its nonce to the next post", { timeout: 600_000 }, async (t) => {
-  const s = await site(t), { contents } = s.chain;
-  const feed = async () => {
-    const response = await s.f.application.fetch("/api/feed");
-    assert.equal(response.status, 200, await response.clone().text());
-    return response.text();
-  };
+  const s = await site(t), { contents } = s.chain, feed = () => feedOf(s);
   for (const claimed of [true, false]) {
     const { id, hash } = await s.song("sent and not confirmed");
     assert.equal(await s.receipt(hash), null);
     if (!claimed) await s.unclaim(hash);
-    const request = (await s.db.prepare("SELECT request_json FROM external_operations WHERE job_id=? AND step='publication'").bind(id).first<string>("request_json"))!,
-      { publication: { manifestURI, postId } } = JSON.parse(request) as { publication: { manifestURI: string; postId: Hex } },
+    const { manifestURI, postId } = await publicationOf(s, id),
       manifest = Buffer.from(contents.get(manifestURI.slice(7))!).toString();
     const files = [manifestURI, ...manifest.match(/ipfs:\/\/[A-Za-z0-9]+/g)!].map((uri) => uri.slice(7));
     assert.ok(files.length > 1 && files.every((cid) => contents.has(cid)));
