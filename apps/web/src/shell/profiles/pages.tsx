@@ -440,14 +440,6 @@ export function CommunityProfilePage(
                     </Show>
                   }
                 >
-                  <Show when={props.canGetHandle}>
-                    <Button
-                      class="w-full rounded-lg"
-                      onClick={() => props.getHandle?.()}
-                    >
-                      Claim handle
-                    </Button>
-                  </Show>
                   <a
                     class={buttonVariants({
                       variant: "outline",
@@ -465,6 +457,14 @@ export function CommunityProfilePage(
                   >
                     {canEdit() ? "Edit" : "Settings"}
                   </a>
+                  <Show when={props.canGetHandle}>
+                    <Button
+                      class="w-full rounded-lg"
+                      onClick={() => props.getHandle?.()}
+                    >
+                      Claim handle
+                    </Button>
+                  </Show>
                 </Show>
               }
             >
