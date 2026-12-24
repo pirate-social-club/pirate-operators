@@ -34,9 +34,10 @@ export const ReviewTelegramSkipped: Story = {
   name: "review-telegram-skipped",
   args: { start: "review-telegram-skipped" },
 };
-export const LiveTelegramSkipped: Story = {
-  name: "live-telegram-skipped",
-  args: { start: "live-telegram-skipped" },
+export const Settings: Story = { name: "settings", args: { start: "settings" } };
+export const SettingsTelegramSkipped: Story = {
+  name: "settings-telegram-skipped",
+  args: { start: "settings-telegram-skipped" },
 };
 export const ConnectTelegram: Story = { name: "connect-telegram", args: { start: "connect-telegram" } };
 export const TelegramBot: Story = { name: "telegram-bot", args: { start: "telegram-bot" } };

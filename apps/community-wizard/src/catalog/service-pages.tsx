@@ -78,8 +78,8 @@ export function BotPreview(props: {
   go: (s: Screen) => void;
 }) {
   const { screen, go } = props;
-  const live = () => go("live");
-  const skip = () => go("live-telegram-skipped");
+  const connected = () => go("settings");
+  const skip = () => go("settings-telegram-skipped");
   const [token, setToken] = createSignal("TELEGRAMFIXTURE1");
   if (
     screen === "telegram-bot" ||
@@ -89,7 +89,7 @@ export function BotPreview(props: {
     return (
       <TelegramBotPage
         username={bot}
-        onBack={live}
+        onBack={connected}
         onDisconnect={skip}
         onReplace={() => go("connect-telegram")}
         disconnectFailed={screen === "telegram-disconnect-error"}
@@ -104,7 +104,7 @@ export function BotPreview(props: {
     <ConnectTelegramPage
       value={token()}
       onInput={setToken}
-      onContinue={live}
+      onContinue={connected}
       onBack={canSkip ? undefined : skip}
       onSkip={canSkip ? skip : undefined}
       confirming={screen === "telegram-not-confirmed" || screen === "telegram-reply-lost"}

@@ -16,7 +16,7 @@ import { availablePorts } from "../../../test/fixtures/linux-web2-installation.t
 import { hostedWizardFixture } from "../../../test/fixtures/web2-hosted-wizard.ts";
 import { createManualClock } from "../../../test/fixtures/wizard-pairing.ts";
 import { setupLayoutProblems } from "./setup-layout.ts";
-import { goLive } from "./web2-live.ts";
+import { goLive, openSettings } from "./web2-live.ts";
 
 const savedStorageKey = "filebase_fixture_saved_key";
 
@@ -276,6 +276,7 @@ test.describe("Paired operator expiry and re-pair without site restart", () => {
 
       await expect(page).toHaveURL(paired.origin + "/?setup=linux-web2");
       await expect(heading("Your community is live")).toBeVisible();
+      await openSettings(page);
       await expect(storageSection).toContainText("Connected · 3 pins");
       await expect.poll(daysLeft).toBeCloseTo(30, 1);
       expect(f.applies()).toBe(appliesBefore);
@@ -340,6 +341,7 @@ test.describe("Paired operator expiry and re-pair without site restart", () => {
 
       await expect(page).toHaveURL(paired.origin + "/?setup=linux-web2");
       await expect(heading("Your community is live")).toBeVisible();
+      await openSettings(page);
       await expect.poll(daysLeft).toBeCloseTo(30, 1);
       await expect(storageSection).toContainText("Connected · 3 pins");
 

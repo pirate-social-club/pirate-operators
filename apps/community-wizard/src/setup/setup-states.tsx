@@ -14,7 +14,6 @@ import {
   buttonVariants,
   cn,
 } from "../design-system.ts";
-import type { JSX } from "@solidjs/web";
 import { stoppedStatusPresentation } from "./setup-failure.ts";
 import { formatWaitElapsed, type WaitKind, type WaitProgress } from "./setup-progress.ts";
 import { SetupShell } from "./setup-shell.tsx";
@@ -204,8 +203,8 @@ export interface StatusPageProps {
   detail?: string;
   /** Omit it for Reload, which then loads this page again. */
   onAction?: () => void;
-  /** Live only: rows below, such as Telegram. */
-  children?: JSX.Element;
+  /** Live only: opens the community's settings. */
+  onSettings?: () => void;
 }
 
 function QuestionCircle(props: { class?: string }) {
@@ -235,7 +234,7 @@ export function StatusPage(props: StatusPageProps) {
   return (
     <SetupShell>
       <section
-        class="flex flex-col items-center gap-5 group-has-[.setup-rows>:nth-child(5)]/state:gap-2"
+        class="flex flex-col items-center gap-5"
         data-error-code={stopped()?.code}
         role={props.kind === "live" ? "status" : "alert"}
       >
@@ -243,9 +242,12 @@ export function StatusPage(props: StatusPageProps) {
           when={props.kind !== "live" && STATUSES[props.kind as Exclude<StatusKind, "live">]}
           fallback={
             <>
-              <IconCheckCircle class="size-14 text-success group-has-[.setup-rows>:nth-child(5)]/state:size-10 max-sm:group-has-[.setup-rows>:nth-child(5)]/state:hidden" />
+              <IconCheckCircle class="size-14 text-success" />
               <StateText line={props.domain} title="Your community is live" />
-              <div class="flex justify-center pt-2">
+              <div class="flex flex-wrap justify-center gap-3 pt-2">
+                <Button class="px-7" onClick={() => props.onSettings?.()} size="lg" type="button" variant="outline">
+                  Settings
+                </Button>
                 <a class={cn(buttonVariants({ size: "lg" }), "px-7")} href={props.href ?? `https://${props.domain}`}>
                   Open community
                 </a>
@@ -281,9 +283,6 @@ export function StatusPage(props: StatusPageProps) {
           )}
         </Show>
       </section>
-      <div class="setup-rows flex flex-col gap-3 pt-7 empty:hidden has-[>:nth-child(5)]:gap-2 has-[>:nth-child(5)]:pt-2 has-[>:nth-child(5)]:[&_.rounded-2xl]:py-3 max-sm:has-[>:nth-child(5)]:[&_.rounded-2xl]:px-4 max-sm:has-[>:nth-child(5)]:[&_.gap-4]:gap-3 max-sm:has-[>:nth-child(5)]:[&_.gap-3]:gap-2">
-        {props.children}
-      </div>
     </SetupShell>
   );
 }
