@@ -1,5 +1,11 @@
-import type { Address, Hex } from "viem";
+import type { Address, Hex, PublicClient } from "viem";
 import { bytes32, insist } from "./common.ts";
+
+/** Whether a safe block has the transaction with this nonce, so that what became
+ * of it cannot change any more. */
+export async function nonceSafe(client: PublicClient, address: Address, nonce: number) {
+  return (await client.getTransactionCount({ address, blockTag: "safe" })) > nonce;
+}
 
 // Nonce ownership is permanent across grant windows. Continue reading
 // earlier budget-based claims without writing new ones.

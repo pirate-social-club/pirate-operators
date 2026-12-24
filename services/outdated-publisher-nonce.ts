@@ -38,7 +38,7 @@ import {
 import { isPriorBudgetPeriod, ownerBudgetKey } from "../packages/release/owner-grant.ts";
 import { settleBudget } from "../packages/community/budgets.ts";
 import { outdatedPosted } from "../packages/community/outdated-posted.ts";
-import { publisherNonce } from "../packages/community/publisher-nonce.ts";
+import { nonceSafe, publisherNonce } from "../packages/community/publisher-nonce.ts";
 import {
   resendDecision,
   type ResendDecision,
@@ -291,6 +291,10 @@ export async function heldFee(post: StoredPost, ports: PostingPorts, maximumFee:
   return { key: { scope, period, asset }, status };
 }
 
+/** A removal that was signed anew is kept beside its successor. */
+export const ARCHIVED_HIDE = `EXISTS(SELECT 1 FROM json_each(body,'$.videoPost.hideHistory') h WHERE json_extract(
+  json_extract(h.value,'$.operation.prepared_json'),'$.replay.transactionHash')=?1)`;
+
 /** Every signed post is kept in exactly one place. Anything else is refused. */
 async function recordsOf(ports: PostingPorts, hash: Hex) {
   const present = await postTables(ports);
@@ -303,7 +307,8 @@ async function recordsOf(ports: PostingPorts, hash: Hex) {
       `SELECT ${[
         `(SELECT count(*) FROM external_operations
            WHERE json_extract(prepared_json,'$.replay.transactionHash')=?1)`,
-        ...(present.has("community_media") ? [inMedia("operation"), inMedia("hide")] : []),
+        ...(present.has("community_media") ? [inMedia("operation"), inMedia("hide"),
+          `(SELECT count(*) FROM community_media WHERE ${ARCHIVED_HIDE})`] : []),
         ...(present.has("dance_transaction_attempts")
           ? ["(SELECT count(*) FROM dance_transaction_attempts WHERE transaction_hash=?1)"]
           : []),
@@ -316,10 +321,13 @@ async function recordsOf(ports: PostingPorts, hash: Hex) {
 export type StoredTransaction = Awaited<ReturnType<typeof stored>>;
 
 /** How the transaction ended and what it cost. Absence proves nothing, so this
- * is null until a receipt at a confirmed block says so. */
+ * is null until a receipt at a confirmed block says so. A refusal needs a safe
+ * block: until then the network can still take the same bytes in where they post,
+ * and a post that had ended by then would be there without a record. */
 export async function outcome(tx: StoredTransaction, ports: PostingPorts, head: bigint) {
   const receipt = await receiptOf(ports, tx.hash);
   if (!receipt || receipt.blockNumber > head) return null;
+  if (receipt.status === "reverted" && !(await nonceSafe(ports.client, tx.from, tx.nonce))) return null;
   const { transaction } = await canonicalReceiptTransaction(ports.client, {
     hash: tx.hash,
     receipt,
@@ -401,7 +409,7 @@ async function closeVideo(
 
 /** A song is not signed again: its author agreed under the old configuration.
  * It fails with its own code once its transaction can no longer post it. */
-async function closeSong(
+export async function closeSong(
   post: StoredPost,
   tx: StoredTransaction,
   ports: PostingPorts,
@@ -475,8 +483,9 @@ export async function resendStored(
   reason: string,
   /** Reads the facts anew, as the very last thing before the send. */
   decideAgain: () => Promise<ResendDecision>,
-  /** It was confirmed before, so its fee may be settled. It is not held twice. */
-  replaced = false,
+  /** They own the nonce, so they may have been included and paid for already.
+   * A settled fee is not held twice. */
+  claimed = false,
 ) {
   const { client, db } = ports;
   const address = ports.config.publisher;
@@ -503,7 +512,7 @@ export async function resendStored(
   insist((await recordsOf(ports, tx.hash)) === 1, "publication_nonce_record_ambiguous", 503);
   if (post.kind !== "dance") {
     const fee = await heldFee(post, ports, tx.maximumFee);
-    if (fee?.status !== "reserved" && !(replaced && fee?.status === "settled")) return;
+    if (fee?.status !== "reserved" && !(claimed && fee?.status === "settled")) return;
   }
   if (await receiptOf(ports, tx.hash)) return;
   try {
@@ -584,7 +593,7 @@ export async function decideResend(
   present: bigint,
   ports: PostingPorts,
   now: number,
-  replaced = false,
+  claimed = false,
 ) {
   let permission: PostingPorts["ownerGrant"];
   try {
@@ -601,7 +610,7 @@ export async function decideResend(
     presentRevision: present,
     permission,
     now: Math.floor(now / 1000),
-    replaced,
+    claimed,
   });
 }
 

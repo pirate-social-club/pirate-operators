@@ -1,19 +1,19 @@
-// A post is confirmed one block below the newest one, minutes before a safe
-// block has it. Until then the network can replace its block: the post is lost,
-// stands in another block, or comes back where the contract refuses it. Its
-// nonce stays its own for ever, so a lost one would stop every later post.
+// A nonce belongs to one signed post for ever, and that post may be lost at any
+// time before a safe block has it: never taken in, or taken in by a block that
+// the network then replaced. Every later post would wait behind it for good.
 //
-// The records of a post are left as they are. The tick looks at every post by its
-// nonce until a safe block has it, and how far it got is kept in the database.
-// A lost post is sent again with the very same signed bytes, one that moved gets
-// its new receipt, and one that is refused for good ends. Nothing here signs.
+// The tick asks the chain about each claimed nonce until a safe block is past
+// it: does it have this post, or nothing? With nothing at the open nonce, the
+// very same signed bytes go out again. The claim and the chain decide that, and
+// never the post's record, which only holds the bytes. What the chain then has
+// is written to the record. A refused post ends once a safe block has the
+// refusal, and not before. Nothing here signs.
 import {
   parseTransaction,
   recoverTransactionAddress,
   type Address,
   type Hex,
   type PublicClient,
-  type TransactionReceipt,
   type TransactionSerializedLegacy,
 } from "viem";
 import { amount, canonical, insist, object, token } from "../packages/community/common.ts";
@@ -26,7 +26,10 @@ import { publisherNonce } from "../packages/community/publisher-nonce.ts";
 import type { MediaRecord, VideoOperation } from "../packages/community-media/contracts.ts";
 import { MediaRepository } from "../packages/community-media/repository.ts";
 import { terminal } from "../packages/community-media/validation.ts";
+import { ownerBudgetKey } from "../packages/release/owner-grant.ts";
 import {
+  ARCHIVED_HIDE,
+  closeSong,
   decideResend,
   heldFee,
   OUTDATED_SONG,
@@ -43,8 +46,6 @@ import {
 
 /** Posts looked at in one run. The next run goes on after them. */
 const POSTS_PER_RUN = 20;
-/** This post is lost and is being sent again. Kept until it is back or ended. */
-const LOST = "lost-post:";
 /** How many posts of a publisher, counted by nonce, need no more looking after. */
 const settledPrefix = (publisher: string) => `settled-posts:6343:${publisher.toLowerCase()}:`;
 const settledId = (publisher: string, count: number) => settledPrefix(publisher) + String(count).padStart(16, "0");
@@ -90,8 +91,8 @@ async function highestNonce(db: D1Database, publisher: Address) {
     .first<number>("n");
 }
 
-/** `confirmed`: the site has recorded that the chain has it. `ended`: its
- * refusal is recorded, or its own steps take care of it. */
+/** `confirmed`: the site has recorded that the chain has it. `ended`: its end is
+ * recorded. Neither says what the chain has now. */
 type Found = { post: StoredPost; confirmed: boolean; ended: boolean } & (
   | { song: ExternalOperation }
   | { media: MediaRecord }
@@ -120,7 +121,7 @@ async function postOf(ports: PostingPorts, hash: Hex): Promise<Found | null> {
     const row = await db
       .prepare(
         `SELECT id,CASE WHEN ${holds("operation")} THEN 'video_create' ELSE 'video_hide' END AS kind
-         FROM community_media WHERE community_id=?2 AND (${holds("operation")} OR ${holds("hide")})`,
+         FROM community_media WHERE community_id=?2 AND (${holds("operation")} OR ${holds("hide")} OR ${ARCHIVED_HIDE})`,
       )
       .bind(hash, communityId)
       .first<{ id: string; kind: "video_create" | "video_hide" }>();
@@ -129,12 +130,13 @@ async function postOf(ports: PostingPorts, hash: Hex): Promise<Found | null> {
         journal = media.videoPost!,
         create: (VideoOperation & { revertedHash?: string }) | undefined = journal.operation,
         isCreate = row.kind === "video_create",
-        { operation_id, request_hash, prepared_json } = (isCreate ? create : journal.hide)!;
+        archived = isCreate ? undefined : journal.hideHistory?.find(({ operation }) =>
+          JSON.parse(operation.prepared_json).replay.transactionHash === hash),
+        { operation_id, request_hash, prepared_json } = (isCreate ? create : archived?.operation ?? journal.hide)!;
       return {
         post: { ...row, operation_id, request_hash, prepared_json },
-        confirmed: isCreate ? !!journal.transactionHash : !!journal.removed,
-        // A removal that is not finished is repeated by the video's own sweep.
-        ended: isCreate ? !!create?.revertedHash : !journal.removed,
+        confirmed: isCreate ? !!journal.transactionHash : !archived && !!journal.removed,
+        ended: isCreate ? !!create?.revertedHash : !!archived,
         media,
       };
     }
@@ -161,7 +163,6 @@ async function postOf(ports: PostingPorts, hash: Hex): Promise<Found | null> {
 /** The first inclusion cost nothing once it was replaced. The receipt that
  * counts says what the post cost, and the owner's limit counts it once. */
 async function correctFee(post: StoredPost, tx: StoredTransaction, ports: PostingPorts, cost: bigint) {
-  if (post.kind === "dance") return;
   const held = await heldFee(post, ports, tx.maximumFee);
   if (held?.status !== "settled") return;
   const { scope, period, asset } = held.key, id = post.operation_id + ":fee", keys = [scope, period, asset],
@@ -263,16 +264,14 @@ async function end(found: Found, tx: StoredTransaction, ports: PostingPorts, cos
       // The video is still there. The sweep signs its removal anew.
       await videos.save(media, { videoPost: { ...journal, removed: false }, erasePending: true });
     }
-  } else
-    await db.prepare("UPDATE dance_outbox SET status='canceled' WHERE command_id=? AND status IN ('unknown','latest')").bind(post.id).run();
+  }
 }
 
 const say = (event: string, post: StoredPost, transactionHash: Hex, nonce: number) =>
   console.warn(JSON.stringify({ event, kind: post.kind, id: post.id, transactionHash, nonce }));
 
-/** Brings every post that no safe block has yet to its end. The lowest lost
- * nonce is sent first, and the next one in a later run. A site whose posts are
- * all settled asks the chain nothing. */
+/** Goes through the claimed nonces that no safe block is past yet. A site whose
+ * posts are all settled asks the chain nothing. */
 export async function restoreReplacedPosts(
   ports: PostingPorts,
   { clock = Date.now, history = async () => [], danceVerifier }: {
@@ -288,42 +287,52 @@ export async function restoreReplacedPosts(
     [safe, open] = await Promise.all((["safe", "latest"] as const).map((blockTag) =>
       client.getTransactionCount({ address, blockTag }))) as [number, number],
     owner = (nonce: number) => publisherNonce(db.withSession("first-primary"), address, nonce).owner(),
-    lost = new Set((await db.withSession("first-primary")
-      .prepare("SELECT guard_id FROM transaction_guards WHERE guard_id>=? AND guard_id<?")
-      .bind(LOST, after(LOST)).all<{ guard_id: string }>()).results.map((row) => row.guard_id.slice(LOST.length))),
     errors: unknown[] = [];
 
-  /** True once nothing about this nonce is open. It is final below `safe`. */
-  const look = async (nonce: number, final: boolean) => {
+  /** The chain has used this nonce. Writes what became of its post, and is true
+   * once nothing about it is open. It is final below the safe nonce. */
+  const record = async (nonce: number, final: boolean) => {
     const hash = await owner(nonce), found = hash && await postOf(ports, hash);
-    if (!found || found.ended) return true;
-    const receipt: TransactionReceipt | null = await receiptOf(ports, hash);
+    if (!found || (final && found.ended)) return true;
+    const receipt = await receiptOf(ports, hash);
     if (!receipt || receipt.blockNumber > head) return false;
-    const refused = receipt.status === "reverted";
+    const { post, confirmed, ended } = found, refused = receipt.status === "reverted";
     // The network could still take a refused post in again where it succeeds.
     if (refused && !final) return false;
-    const { post, confirmed } = found,
-      moved = "song" in found && confirmed &&
-        object(JSON.parse(found.song.result_json!)).blockHash !== receipt.blockHash;
-    if (refused || moved || lost.has(hash)) {
-      const tx = await stored(post, ports, danceVerifier), result = await outcome(tx, ports, head);
-      if (!result || result.refused !== refused) return false;
-      if (refused) {
-        await end(found, tx, ports, result.cost, clock());
-        say("publication_refused", post, hash, nonce);
-      } else {
-        if (moved) await renewReceipt(found, tx, ports, history);
-        if (confirmed) await correctFee(post, tx, ports, result.cost);
-      }
-      await db.prepare("DELETE FROM transaction_guards WHERE guard_id=?").bind(LOST + hash).run();
+    if ("dance" in found) {
+      const { meta } = await db.prepare("UPDATE dance_outbox SET status=?1 WHERE command_id=?2 AND status IN ('unknown','latest') AND status<>?1")
+        .bind(refused ? "canceled" : "latest", post.id).run();
+      if (refused && meta.changes) say("publication_refused", post, hash, nonce);
+      return true;
     }
-    if (!refused && "dance" in found && !confirmed)
-      await db.prepare("UPDATE dance_outbox SET status='latest' WHERE command_id=? AND status='unknown'").bind(post.id).run();
+    // The video's own sweep archives a refused removal and signs the next one.
+    if (refused ? post.kind === "video_hide" && !confirmed : ended) return true;
+    const cost = receipt.gasUsed * receipt.effectiveGasPrice,
+      fee = await db.withSession("first-primary")
+        .prepare("SELECT period,status,actual FROM spending_reservations WHERE reservation_id=? AND asset='post_fee_wei'")
+        .bind(post.operation_id + ":fee").first<{ period: string; status: string; actual: string | null }>(),
+      moved = "song" in found && confirmed && object(JSON.parse(found.song.result_json!)).blockHash !== receipt.blockHash,
+      // A song that was accepted before the owner renewed the permission. Its
+      // own run refuses the new window, so what the chain has is written here.
+      renewed = "song" in found && !confirmed && !!fee && !!ports.ownerGrant &&
+        fee.period !== ownerBudgetKey(ports.ownerGrant, "post_fee_wei").period,
+      charged = fee?.status === "settled" && fee.actual !== cost.toString();
+    if (!refused && !moved && !renewed && !charged) return true;
+    const tx = await stored(post, ports), result = await outcome(tx, ports, head);
+    if (!result || result.refused !== refused) return false;
+    if (refused) {
+      await end(found, tx, ports, result.cost, clock());
+      say("publication_refused", post, hash, nonce);
+      return true;
+    }
+    if (charged) await correctFee(post, tx, ports, result.cost);
+    if (moved) await renewReceipt(found, tx, ports, history);
+    if (renewed) await closeSong(post, tx, ports, result, clock(), [...await history(), ports.config]);
     return true;
   };
   let done = settled, unbroken = true;
   for (let nonce = settled; nonce < Math.min(open, settled + POSTS_PER_RUN); nonce++) {
-    const final = nonce < safe, over = await look(nonce, final).catch((error: unknown) => {
+    const final = nonce < safe, over = await record(nonce, final).catch((error: unknown) => {
       errors.push(error);
       return false;
     });
@@ -338,26 +347,21 @@ export async function restoreReplacedPosts(
     ]);
   }
 
-  // What the site has recorded as confirmed, and the chain has not.
-  for (let nonce = open; nonce <= Math.min(highest, open + POSTS_PER_RUN); nonce++) {
-    try {
-      const hash = await owner(nonce), found = hash && await postOf(ports, hash);
-      if (!found || found.ended || !(found.confirmed || "dance" in found) || await receiptOf(ports, hash)) continue;
-      const { post } = found;
-      if (found.confirmed && !lost.has(hash)) {
-        await db.prepare("INSERT INTO transaction_guards(guard_id,valid) VALUES(?,1) ON CONFLICT DO NOTHING").bind(LOST + hash).run();
-        say("publication_block_replaced", post, hash, nonce);
-      }
-      if (nonce !== open) continue;
-      const tx = await stored(post, ports, danceVerifier),
+  // Only the post at the open nonce can be taken in. The next one follows it.
+  try {
+    const hash = open <= highest ? await owner(open) : undefined;
+    if (hash && !(await receiptOf(ports, hash))) {
+      const found = await postOf(ports, hash);
+      insist(found, "publication_nonce_record_missing", 503);
+      const tx = await stored(found.post, ports, danceVerifier),
         decide = (revision: bigint) => decideResend(tx, revision, ports, clock(), true),
         decision = await decide(present);
       if (decision.kind === "send")
-        await resendStored(post, tx, ports, head, clock(), decision.reason, async () =>
+        await resendStored(found.post, tx, ports, head, clock(), decision.reason, async () =>
           decide((await presentRevision(ports)).present), true);
-    } catch (error) {
-      errors.push(error);
     }
+  } catch (error) {
+    errors.push(error);
   }
   if (errors.length > 1) throw new AggregateError(errors, "replaced_posts_failed");
   if (errors.length) throw errors[0];

@@ -15,7 +15,14 @@
 // - the nonce of any of them stays taken;
 // - a post whose nonce another one took between its signature and its claim
 //   stays in processing, is posted twice, or keeps its fee held;
-// - after a return from a copy, a removal that the chain already has never ends.
+// - after a return from a copy, a removal that the chain already has never ends;
+// - a post is lost after its fee was settled and before its record says that it
+//   is there, because a file could not be read or removed meanwhile;
+// - a video that its author withdrew before it was seen on the chain keeps its
+//   nonce, or shows on the site while its bytes go out once more;
+// - a song that was sent before the owner renewed the permission does the same;
+// - a refused post of an earlier configuration ends while its refusal can still
+//   be replaced, and nobody looks after its nonce any more.
 //
 // One state is not here: the catalogue had committed the song, and its answer
 // was lost as well. Only the recognition service can end that one.
@@ -24,12 +31,12 @@ import test, { type TestContext } from "node:test";
 import { keccak256, type Address, type Hex } from "viem";
 import { canonical, hashJson, hashText } from "../packages/community/common.ts";
 import { postsAbi } from "../packages/community/post-chain.ts";
+import { VIDEO_PIN_PATH } from "../packages/community-media/video-pin.ts";
 import { loadJob } from "../packages/community/publication-store.ts";
 import { publisherNonce } from "../packages/community/publisher-nonce.ts";
 import { danceCommand } from "../packages/dance-chain/v2/wire.ts";
 import { communityQueue, communityScheduled } from "../services/community-application.ts";
 import { firstSongRuntime } from "../services/first-song-runtime.ts";
-import { registrationSettled } from "../services/posting-reliance.ts";
 import { restoreReplacedPosts } from "../services/replaced-posts.ts";
 import { clipHost, clipSong } from "./fixtures/published-clips.ts";
 import { web2FirstSongFixture } from "./fixtures/web2-first-song.ts";
@@ -59,9 +66,11 @@ async function site(t: TestContext) {
     { communityId, postsContract } = chain.current(), author = await f.login(),
     transport = env.CATALOG_TRANSPORT!, waiting: object[] = [];
   Object.assign(env, { JOBS: { send: async (job: object) => { waiting.push(job); } } });
+  // What a process keeps in memory hangs on this object.
+  let live = env;
   const mine = (blocks = "0x100") => chain.mine({ method: "anvil_mine", params: [blocks, "0x0"] });
   const deliver = (body: object) =>
-    communityQueue({ messages: [{ body, ack() {}, retry() {} }] } as never, env);
+    communityQueue({ messages: [{ body, ack() {}, retry() {} }] } as never, live);
   /** The pauses before anything is sent or looked at again are over. */
   const minutesPass = () => db.batch([
     db.prepare("DELETE FROM transaction_guards WHERE guard_id LIKE 'outdated-resend:%'"),
@@ -77,7 +86,7 @@ async function site(t: TestContext) {
     for (let run = 0; run < 14; run++) {
       if (await over()) return;
       await minutesPass();
-      errors = await communityScheduled(env).then(() => [], (error: unknown) =>
+      errors = await communityScheduled(live).then(() => [], (error: unknown) =>
         (error instanceof AggregateError ? error.errors : [error]).map((each) => String(each instanceof Error ? each.stack : each).slice(0, 500)));
       const jobs = waiting.splice(0);
       if (!quiet) for (const job of jobs) await deliver(job);
@@ -86,7 +95,7 @@ async function site(t: TestContext) {
     assert.fail(`${what} does not end: ${errors.join("\n")}\n${said.slice(-6).join("\n")}`);
   };
   /** A new process knows only the database. */
-  const restart = () => registrationSettled(chain.profile.communityId);
+  const restart = () => { live = new Proxy(env, {}); };
   const receipt = (hash: Hex) => client.getTransactionReceipt({ hash }).catch(() => null);
   const mark = async () => {
     await chain.holdSafe();
@@ -165,11 +174,12 @@ async function site(t: TestContext) {
       await mine("0x2");
     }
   };
-  const withdraw = async (id: string) => {
+  /** Without `signs` nothing is there to remove yet. */
+  const withdraw = async (id: string, signs = true) => {
     const response = await author.write(`/api/media/${id}`, "DELETE", "");
     assert.equal(response.status, 200, await response.clone().text());
     // The answer does not wait for the chain.
-    for (let look = 0; look < 100 && !(await video(id)).videoPost?.hide; look++) await new Promise((resolve) => setTimeout(resolve, 100));
+    for (let look = 0; signs && look < 100 && !(await video(id)).videoPost?.hide; look++) await new Promise((resolve) => setTimeout(resolve, 100));
     await mine("0x2");
   };
   /** The site stopped after it had signed this post and before it claimed the
@@ -178,6 +188,32 @@ async function site(t: TestContext) {
     await db.prepare("DELETE FROM transaction_guards WHERE guard_id LIKE 'publisher:%' AND substr(guard_id,-66)=?").bind(hash).run();
     if (id && !noted)
       await db.prepare("UPDATE community_media SET body=json_set(body,'$.videoPost.operation.retryAt',json('null')) WHERE id=?").bind(id).run();
+  };
+  /** No public file can be read once a post has been sent from here on. */
+  const unreadable = () => {
+    const sent = effects.broadcasts, { contents } = chain;
+    contents.get = (cid) => effects.broadcasts > sent ? undefined : Map.prototype.get.call(contents, cid);
+    return () => { contents.get = Map.prototype.get; };
+  };
+  /** The storage does not confirm that it removed a file. */
+  const unremovable = () => {
+    const service = env.COMMUNITY_PIN_SERVICE!;
+    env.COMMUNITY_PIN_SERVICE = { async fetch(request: Request) {
+      if (new URL(request.url).pathname !== VIDEO_PIN_PATH) return service.fetch(request as never);
+      const body = new Uint8Array(await request.clone().arrayBuffer()), length = new DataView(body.buffer).getUint32(0),
+        { message } = JSON.parse(new TextDecoder().decode(body.subarray(4, 4 + length)));
+      return message.action === "pin" ? service.fetch(request as never) : new Response(null, { status: 503 });
+    } } as unknown as Fetcher;
+    return () => { env.COMMUNITY_PIN_SERVICE = service; };
+  };
+  const feeOf = (each: Operation) => db.prepare("SELECT status FROM spending_reservations WHERE reservation_id=?")
+    .bind(each.operation_id + ":fee").first<string>("status");
+  /** What a visitor gets: whether the feed has the video, and its playback. */
+  const seen = async (id: string) => {
+    const feed = await f.application.fetch("/api/media/feed");
+    assert.equal(feed.status, 200, await feed.clone().text());
+    const { items } = await feed.json() as { items: { id: string }[] };
+    return [items.some((item) => item.id === id), (await f.application.fetch(`/api/media/${id}/playback`)).status];
   };
   const fees = async (id: string) => {
     const { operation, unsentCreate } = (await video(id)).videoPost! as { operation?: Operation; unsentCreate?: Operation };
@@ -225,7 +261,7 @@ async function site(t: TestContext) {
     }
     assert.fail(`${what} does not end`);
   };
-  /** Nothing is marked as lost any more, and every post was looked after. */
+  /** Every post was looked after. */
   const quiet = async () => {
     chain.releaseSafe();
     await mine();
@@ -233,14 +269,14 @@ async function site(t: TestContext) {
     // The last nonce this site knows. A returned copy does not know the later ones.
     const claims = (await db.prepare("SELECT guard_id FROM transaction_guards WHERE guard_id LIKE 'publisher:%:nonce:%'").all<{ guard_id: string }>()).results,
       next = 1 + Math.max(...claims.map(({ guard_id }) => Number(guard_id.split(":").at(-2)))),
-      guards = (await db.prepare("SELECT guard_id FROM transaction_guards WHERE guard_id LIKE 'lost-post:%' OR guard_id LIKE 'settled-posts:%'").all<{ guard_id: string }>()).results;
+      guards = (await db.prepare("SELECT guard_id FROM transaction_guards WHERE guard_id LIKE 'settled-posts:%'").all<{ guard_id: string }>()).results;
     assert.deepEqual(guards.map(({ guard_id }) => Number(guard_id.split(":").at(-1))), [next]);
     const before = chain.rpcMethods.length;
     await restoreReplacedPosts(posting(), { danceVerifier: verifier });
     assert.equal(chain.rpcMethods.length, before, "a settled site asks the chain nothing");
   };
-  return { f, chain, effects, client, db, settle, settleDance, restart, receipt, mark, undo, include, mine, song, phase, view, published,
-    operation, unposted, installPolicy, unclaim, fees, author, communityId, video, show, withdraw, revision, dance, danceState, quiet };
+  return { f, chain, effects, client, db, settle, settleDance, restart, receipt, deliver, mark, undo, include, mine, song, phase, view, published,
+    operation, unposted, installPolicy, unclaim, fees, unreadable, unremovable, feeOf, seen, author, communityId, video, show, withdraw, revision, dance, danceState, quiet };
 }
 
 const songStates = ["sent and not confirmed", "catalogue entry not asked for", "catalogue silent", "stopped before the last write", "published"] as const;
@@ -497,6 +533,126 @@ test("a removal that the chain has and a returned copy does not know comes to it
     });
     assert.equal(s.effects.broadcasts, sent, "nothing is signed or sent again");
     assert.equal(await s.revision(id), 2n);
+  }
+  await ended(s);
+});
+
+test("a video that was paid for and not recorded when its block went comes to its end", { timeout: 600_000 }, async (t) => {
+  const s = await site(t);
+  for (const restarted of [false, true]) {
+    const id = await s.unposted(), snapshot = await s.mark(), readable = s.unreadable();
+    await s.show(id);
+    const { operation, transactionHash } = (await s.video(id)).videoPost!, hash = replayOf(operation!).transactionHash;
+    assert.deepEqual([(await s.video(id)).state, transactionHash, await s.feeOf(operation!)], ["publishing", undefined, "settled"]);
+    await s.undo(snapshot);
+    assert.equal(await s.receipt(hash), null);
+    if (restarted) s.restart();
+    await s.settle("the paid video", () => back(s, hash));
+    readable();
+    await s.settle("the paid video, shown", async () => (await s.video(id)).state === "ready");
+    assert.equal(await s.revision(id), 1n);
+  }
+  await ended(s);
+});
+
+test("a removal that was paid for and not recorded when its block went comes to its end", { timeout: 600_000 }, async (t) => {
+  const s = await site(t);
+  for (const restarted of [false, true]) {
+    const id = await s.unposted();
+    await s.show(id);
+    const snapshot = await s.mark(), removable = s.unremovable();
+    await s.withdraw(id);
+    const hide = (await s.video(id)).videoPost!.hide!;
+    await s.settle("the fee of a removal", async () => await s.feeOf(hide) === "settled");
+    assert.notEqual((await s.video(id)).videoPost!.removed, true);
+    await s.undo(snapshot);
+    assert.equal(await s.revision(id), 1n);
+    if (restarted) s.restart();
+    await s.settle("the paid removal", async () => await s.revision(id) === 2n);
+    removable();
+    await s.settle("the paid removal, recorded", async () => (await s.video(id)).videoPost!.removed);
+    assert.equal((await s.video(id)).videoPost!.hideHistory, undefined, "nothing was signed again");
+  }
+  await ended(s);
+});
+
+test("a video that its author withdrew while it was lost fills its nonce and never shows", { timeout: 600_000 }, async (t) => {
+  const s = await site(t), { chain } = s;
+  for (const included of [false, true]) {
+    const id = await s.unposted(), snapshot = await s.mark();
+    if (!included) chain.dropNextBroadcast();
+    // Included, it is not confirmed yet: only its first delivery runs.
+    await (included ? s.deliver({ kind: "community-media/1", communityId: s.communityId, mediaId: id }).then(() => {}) : s.show(id));
+    const hash = replayOf((await s.video(id)).videoPost!.operation!).transactionHash;
+    assert.equal(!!(await s.receipt(hash)), included);
+    if (included) await s.undo(snapshot);
+    await s.withdraw(id, false);
+    s.restart();
+    let filled = 0;
+    await s.settle("a withdrawn video", async () => {
+      assert.deepEqual(await s.seen(id), [false, 410], "no visitor sees it");
+      const revision = await s.revision(id);
+      if (revision === 1n) filled++;
+      return revision === 2n && (await s.video(id)).videoPost!.removed;
+    });
+    assert.ok(filled > 0, "its bytes did fill the nonce before the removal");
+    assert.equal(await back(s, hash), true);
+    assert.equal((await s.video(id)).state, "withdrawn");
+  }
+  await ended(s);
+});
+
+test("a song that was lost when the owner renewed the permission comes to its end", { timeout: 600_000 }, async (t) => {
+  const s = await site(t), { validFrom, expiresAt } = s.f.application.grant,
+    { id, hash } = await s.song("sent and not confirmed");
+  await s.f.installOwnerWindow({ validFrom: validFrom + 1, expiresAt });
+  s.restart();
+  await s.settle("the song of the earlier permission", () => back(s, hash));
+  // Its own run refuses the new permission, so its catalogue entry stays open.
+  await s.settle("its record", async () => (await s.view(id)).errorCode === "publication_outdated_posted");
+  const { status, fee } = await s.operation(id);
+  assert.deepEqual([status, fee], ["confirmed", "settled"]);
+  await ended(s);
+});
+
+test("a refused post of earlier settings ends only once its refusal is safe", { timeout: 600_000 }, async (t) => {
+  const s = await site(t), { chain } = s;
+  for (const kind of ["song", "video", "removal"] as const) {
+    let id = "", raw: Replay;
+    if (kind === "song") {
+      ({ id } = await s.song("sent and not confirmed"));
+      raw = replayOf(await s.operation(id));
+    } else {
+      id = await s.unposted();
+      if (kind === "removal") await s.show(id);
+      chain.dropNextBroadcast();
+      await (kind === "video" ? s.show(id) : s.withdraw(id));
+      const { operation, hide } = (await s.video(id)).videoPost!;
+      raw = replayOf(kind === "video" ? operation! : hide!);
+    }
+    chain.releaseSafe();
+    await chain.nextRevision();
+    s.installPolicy(chain.current().configurationRevision);
+    await s.mine();
+    const snapshot = await s.mark(), hash = raw.transactionHash;
+    const over = async () => {
+      if (kind === "song") return await s.phase(id) === "failed";
+      const { state, videoPost } = await s.video(id);
+      return kind === "video" ? state === "expired" : !!videoPost!.hideHistory;
+    };
+    await s.settle(`a ${kind} of earlier settings`, async () => (await s.receipt(hash))?.status === "reverted");
+    let looks = 0;
+    await s.settle(`a refused ${kind}, not safe`, async () => {
+      assert.equal(await over(), false, `a ${kind} ended although its refusal can still go`);
+      return ++looks > 3;
+    });
+    await s.undo(snapshot);
+    assert.equal(await s.receipt(hash), null);
+    s.restart();
+    await s.settle(`a refused ${kind}, lost`, async () => (await s.receipt(hash))?.status === "reverted");
+    chain.releaseSafe();
+    await s.settle(`a refused ${kind}, safe`, over);
+    if (kind === "removal") await s.settle("the next removal", async () => await s.revision(id) === 2n && (await s.video(id)).videoPost!.removed);
   }
   await ended(s);
 });
