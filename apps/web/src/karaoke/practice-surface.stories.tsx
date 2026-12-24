@@ -324,6 +324,7 @@ export const PlaybackRefused: Story = {
     await expect(canvas.getByRole("alert")).toHaveTextContent(
       "Couldn’t play audio",
     );
+    await expect(canvasElement.querySelector("[data-status-glyph=failed]")!.getBoundingClientRect().width).toBe(56);
     await expect(canvas.queryByText("Meet me by the old harbor")).toBeNull();
   },
 };

@@ -352,6 +352,8 @@ export function ErrorState(props: ErrorStateProps) {
             <span
               ref={props.titleRef}
               tabindex={-1}
+              // Focused for screen readers only: it cannot be reached with Tab.
+              class="outline-none"
               aria-describedby={props.description ? descriptionId : undefined}
             >
               {props.title}

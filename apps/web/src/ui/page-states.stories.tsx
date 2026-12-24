@@ -167,6 +167,13 @@ export const SignedOutNotifications: Story = {
 
 export const SignedOutPost: Story = {
   render: () => screen(<GateState gate={{ kind: "signed-out", page: "post" }} onRetry={fn()} onSignIn={fn()} onClose={fn()} />),
+  play: async ({ canvasElement }) => {
+    if (!matchMedia("(min-width: 48rem)").matches) return;
+    // In the middle of a computer's window, from the mark to the button.
+    const mark = canvasElement.querySelector("[data-status-glyph]")!.getBoundingClientRect();
+    const button = within(canvasElement).getByRole("button", { name: "Sign in" }).getBoundingClientRect();
+    await expect(Math.abs((mark.top + button.bottom) / 2 - innerHeight / 2)).toBeLessThan(8);
+  },
 };
 
 export const SignedOutSongs: Story = {
