@@ -8,6 +8,7 @@ import {
   type ChatActor,
 } from "../packages/telegram/contracts.ts";
 import {
+  TELEGRAM_MESSAGE_GONE,
   TelegramDeliveryError,
   type TelegramDeliveryPort,
   type TelegramNativeMessage,
@@ -29,6 +30,18 @@ export interface TelegramPublicAudioReader {
 }
 export interface TelegramWebhookRegistrar {
   registerWebhook(input: { url: string; secretToken: string }): Promise<void>;
+}
+
+const MESSAGE_UNCHANGED = "telegram_message_unchanged";
+/** Telegram says why it refuses an edit only in words. */
+function refusedEdit(description: unknown) {
+  if (typeof description !== "string") return null;
+  if (/message is not modified/i.test(description)) return MESSAGE_UNCHANGED;
+  return /message to edit not found|message can['’]t be edited|MESSAGE_ID_INVALID/i.test(
+    description,
+  )
+    ? TELEGRAM_MESSAGE_GONE
+    : null;
 }
 
 const PROXY_ERROR_HEADER = "x-pirate-telegram-proxy-error";
@@ -154,6 +167,7 @@ export function telegramApi(
         ok?: boolean;
         result?: T;
         error_code?: number;
+        description?: unknown;
         parameters?: { retry_after?: number };
       };
       if (!response.ok || !json.ok) {
@@ -200,7 +214,8 @@ export function telegramApi(
         }
         if ([400, 404, 413].includes(status)) {
           throw new TelegramDeliveryError(
-            "telegram_delivery_rejected",
+            (method === "editMessageText" && refusedEdit(json.description)) ||
+              "telegram_delivery_rejected",
             "known_failed",
             1000,
             false,
@@ -302,6 +317,13 @@ export function telegramApi(
         });
         return { messageId: targetMessageId };
       }
+      if (message.kind === "unpin") {
+        await call("unpinChatMessage", {
+          chat_id,
+          message_id: message.messageId,
+        });
+        return { messageId: message.messageId };
+      }
       if (message.kind === "text") {
         telegramCheck(
           message.text.length > 0 && message.text.length <= 4096,
@@ -338,18 +360,28 @@ export function telegramApi(
                 ),
               }
             : undefined;
-        result = await call(
-          message.editMessageId ? "editMessageText" : "sendMessage",
-          {
-            chat_id,
-            text: message.text,
-            ...(message.editMessageId
-              ? { message_id: message.editMessageId }
-              : {}),
-            ...(reply_markup ? { reply_markup } : {}),
-            link_preview_options: { is_disabled: true },
-          },
-        );
+        const { editMessageId } = message;
+        try {
+          result = await call(
+            editMessageId ? "editMessageText" : "sendMessage",
+            {
+              chat_id,
+              text: message.text,
+              ...(editMessageId ? { message_id: editMessageId } : {}),
+              ...(reply_markup ? { reply_markup } : {}),
+              link_preview_options: { is_disabled: true },
+            },
+          );
+        } catch (error) {
+          // The chat already shows exactly this.
+          if (
+            editMessageId &&
+            error instanceof TelegramDeliveryError &&
+            error.message === MESSAGE_UNCHANGED
+          )
+            return { messageId: editMessageId };
+          throw error;
+        }
       } else {
         const form = new FormData();
         form.set("chat_id", chat_id);

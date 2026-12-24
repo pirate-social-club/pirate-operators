@@ -36,12 +36,14 @@ export function rememberNotifications(
 const READ_AGAIN_AFTER_MS = 60_000;
 
 /** True while something is new to this member, until the page has been opened.
- * It reads once a member is known and when they come back to the tab. A read
+ * It reads once a member is known and when they come back to the tab, but not
+ * while a practice page covers the bell: then once that is closed. A read
  * that fails leaves the dot as it is. */
 export function createUnreadNotifications(input: {
   communityId: () => string;
   authorId: () => string | undefined;
   open: () => boolean;
+  covered: () => boolean;
 }) {
   const [unread, setUnread] = createSignal(false, { ownedWrite: true });
   let current = 0, readAt = 0, left: AbortController | undefined;
@@ -59,27 +61,33 @@ export function createUnreadNotifications(input: {
         setUnread(unseenNotifications(communityId, authorId, items).size > 0);
     } catch { /* The next return asks again. */ }
   };
+  /** A member is known, and the first read waits for the bell to show. */
+  let due = false;
   const forget = () => {
+    due = false;
     current++;
     left?.abort();
     setUnread(false);
   };
   createEffect(
-    () => [input.communityId(), input.authorId(), input.open()] as const,
-    ([communityId, authorId, open], before) => {
+    () => [input.communityId(), input.authorId(), input.open(), input.covered()] as const,
+    ([communityId, authorId, open, covered], before) => {
       const same = before?.[0] === communityId && before[1] === authorId;
-      if (same && before[2] === open) return;
+      if (same && before[2] === open && before[3] === covered) return;
       // The page reads for itself and remembers what it has shown.
       if (open || !communityId || !authorId) return forget();
       if (!same) {
         forget();
-        void read(communityId, authorId);
+        due = true;
       }
+      if (!due || covered) return;
+      due = false;
+      void read(communityId, authorId);
     },
   );
   const back = () => {
     const communityId = input.communityId(), authorId = input.authorId();
-    if (document.visibilityState === "hidden" || input.open() || !communityId || !authorId ||
+    if (document.visibilityState === "hidden" || input.open() || input.covered() || !communityId || !authorId ||
       Date.now() - readAt < READ_AGAIN_AFTER_MS) return;
     void read(communityId, authorId);
   };

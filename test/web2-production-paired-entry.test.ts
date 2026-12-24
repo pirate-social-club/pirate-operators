@@ -1586,7 +1586,7 @@ test("production bootstrap requires cfg.speech and wires installed Wizard Telegr
         },
       }),
     });
-  const waitForBotReply = async (botId: string, expectedToken: string, method: "sendMessage" | "editMessageText", minCount: number) => {
+  const waitForBotReply = async (botId: string, expectedToken: string, method: "sendMessage" | "unpinChatMessage", minCount: number) => {
     const deadline = Date.now() + 10_000;
     while (Date.now() < deadline) {
       const sent = telegramCalls.filter((c) => c.method === method && c.botId === botId);
@@ -1647,8 +1647,9 @@ test("production bootstrap requires cfg.speech and wires installed Wizard Telegr
   assert.equal(restartedView.telegram?.username, "@harbornightsbot");
   assert.equal(restartedView.telegram?.generation, 2);
   assert.equal((await deliverStartUpdate(6, hook2.secretToken)).status, 200);
-  // Persistent DO storage refreshes the existing pinned picker via editMessageText after restart.
-  await waitForBotReply("9221969588", bot2Token, "editMessageText", 1);
+  // A second /start sends a new list. The DO storage still knows the old one, whose pin goes.
+  await waitForBotReply("9221969588", bot2Token, "sendMessage", 2);
+  await waitForBotReply("9221969588", bot2Token, "unpinChatMessage", 1);
 
   // Disconnect Bot 2 -> webhook deleted, secrets removed, delivery immediately rejected (404),
   // and stays disconnected across restart.
