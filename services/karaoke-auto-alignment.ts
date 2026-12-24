@@ -24,6 +24,7 @@ import {
   reopenLostAlignment,
   usedTries,
 } from "./karaoke-tries.ts";
+import { judgeAnswerAgain, judgedAgainKey } from "./karaoke-judged-again.ts";
 import { songChangeKey } from "./song-changes.ts";
 
 /** How long a song waits after a send the provider refused or never got. */
@@ -97,6 +98,7 @@ export function alignmentSpeech(
 
 interface Candidate {
   post_id: Hex;
+  operation_id: string | null;
   state: string | null;
   lyrics_revision: number | null;
   started_at: number | null;
@@ -104,11 +106,15 @@ interface Candidate {
 }
 const lost = (state: string | null) =>
   state === "uncertain" || state === "running";
+/** The provider's answer is saved, so the song needs no send. */
+const answered = (state: string | null) =>
+  state === "received" || state === "unavailable";
 /** Published songs with a sealed vocal whose current words have no settled
  * alignment. A running one belongs to whoever claimed it until no send can
  * still be under way; then its answer is lost, as an uncertain one's is, and it
  * is due again after its pause while tries are left. An unavailable one was
- * answered, and is never sent again.
+ * answered, and is never sent again; its answer gets one more look, see
+ * karaoke-judged-again.ts.
  *
  * Each revision of a song's words has its own alignment. A published post pins
  * its current words by hash, and their revision number is part of what is
@@ -121,7 +127,7 @@ async function unalignedSongs(
   return (
     await db
       .prepare(
-        `SELECT s.post_id,a.state,a.lyrics_revision,a.started_at,${usedTries} AS tries
+        `SELECT s.post_id,a.operation_id,a.state,a.lyrics_revision,a.started_at,${usedTries} AS tries
       FROM media_submissions s
       JOIN publication_jobs j ON j.submission_id=s.submission_id
       JOIN media_stems m ON m.submission_id=s.submission_id
@@ -140,6 +146,8 @@ async function unalignedSongs(
         WHERE c.key=${songChangeKey("?1", "s.post_id")}
         AND json_extract(c.value,'$.withdrawnAt') IS NOT NULL)
       AND (a.state IS NULL OR a.state='received'
+        OR (a.state='unavailable' AND a.response_json IS NOT NULL
+          AND NOT EXISTS(SELECT 1 FROM karaoke_state d WHERE d.key=${judgedAgainKey("a.operation_id")}))
         OR (a.state='planned' AND COALESCE(a.started_at,0)<=?2)
         OR (a.state IN ('uncertain','running') AND COALESCE(a.started_at,0)
           <=?3-json_extract(?4,'$['||COALESCE(${usedTries},0)||']')))
@@ -203,13 +211,18 @@ export async function alignUntimedSongs(input: {
     const songs = await unalignedSongs(db, config.communityId, now());
     if (!songs.length) return outcomes;
     const ready =
-      songs.some((song) => song.state !== "received") &&
+      songs.some((song) => !answered(song.state)) &&
       (await speechReady(service));
     if (!ready) warn("karaoke_alignment_waiting_for_speech");
     for (const song of songs) {
       // A saved answer needs no provider, so it finishes even without one.
-      if (!ready && song.state !== "received") continue;
+      if (!ready && !answered(song.state)) continue;
       try {
+        if (
+          song.state === "unavailable" &&
+          !(await judgeAnswerAgain(db, song.operation_id!))
+        )
+          continue;
         if (
           lost(song.state) &&
           !(await reopenLostAlignment(
@@ -227,7 +240,7 @@ export async function alignUntimedSongs(input: {
         outcomes.push({ postId: song.post_id, state });
         if (state !== "complete")
           warn("karaoke_alignment_incomplete", { postId: song.post_id, state });
-        if (song.state !== "received") break;
+        if (!answered(song.state)) break;
       } catch (error) {
         warn("karaoke_alignment_deferred", {
           postId: song.post_id,
