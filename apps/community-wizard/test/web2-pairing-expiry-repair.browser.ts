@@ -244,11 +244,11 @@ test.describe("Paired operator expiry and re-pair without site restart", () => {
 
       // 1. Expired pairing code (>24 h) returns clean 403 HTML recovery page and recovers via TTY pair.
       await page.goto(paired.origin + "/");
-      await expect(page.getByLabel("Private operator pairing code")).toBeVisible();
+      await expect(page.getByLabel("Code")).toBeVisible();
       await expect(button("Connect")).toBeVisible();
 
       advance(PAIRING_CODE_TTL_MS);
-      await page.getByLabel("Private operator pairing code").fill(initialCode);
+      await page.getByLabel("Code").fill(initialCode);
       const [expiredSubmitResponse] = await Promise.all([
         page.waitForResponse(
           (res) => new URL(res.url()).pathname === "/pair" && res.request().method() === "POST",
@@ -270,8 +270,8 @@ test.describe("Paired operator expiry and re-pair without site restart", () => {
       const freshCode1 = await requestFreshCodeFromTty(ttyInput, ttyOutput);
       issuedCodes.push(freshCode1);
       await openPairingLink().click();
-      await expect(page.getByLabel("Private operator pairing code")).toBeVisible();
-      await page.getByLabel("Private operator pairing code").fill(freshCode1);
+      await expect(page.getByLabel("Code")).toBeVisible();
+      await page.getByLabel("Code").fill(freshCode1);
       await button("Connect").click();
 
       await expect(page).toHaveURL(paired.origin + "/?setup=linux-web2");
@@ -334,8 +334,8 @@ test.describe("Paired operator expiry and re-pair without site restart", () => {
       // This is also the page after a restart of the service. It must say what happened.
       await expect(page.getByText("your setup is saved")).toBeVisible();
       await expect(page.getByText("Ask the administrator of this server for it.")).toBeVisible();
-      await expect(page.getByLabel("Private operator pairing code")).toBeVisible();
-      await page.getByLabel("Private operator pairing code").fill(freshCode2);
+      await expect(page.getByLabel("Code")).toBeVisible();
+      await page.getByLabel("Code").fill(freshCode2);
       await button("Connect").click();
 
       await expect(page).toHaveURL(paired.origin + "/?setup=linux-web2");

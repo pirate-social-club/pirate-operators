@@ -245,7 +245,7 @@ export async function connectBrowser(input: {
     return observed(action);
   };
   await page.goto(origin);
-  await page.getByLabel("Private operator pairing code").fill(input.code);
+  await page.getByLabel("Code").fill(input.code);
   await press("Connect");
   await page.waitForURL(origin + "/?setup=linux-web2");
   if (named) {
